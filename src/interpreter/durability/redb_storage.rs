@@ -1,28 +1,31 @@
-//! A [`CheckpointStorage`] in a redb database file: the checkpoint storage a
+//! A [`CheckpointStorage`] in a directory of redb database files: the checkpoint storage a
 //! [`CheckpointCommitter`](super::CheckpointCommitter) writes to disk (`docs/durability.md`, "The
 //! implementation").
 //!
-//! The file holds two tables:
+//! The directory holds `run.redb`, the run's file, and one record file per [`CheckpointFile`]:
+//! `group-<n>.redb` for the group of the breaker at position `n`, and `sink-<i>.redb` for the root
+//! at index `i`, each created at its first commit. A record file holds a `records` table, which
+//! maps an encoded [`CheckpointKey`] to the key's latest durable record ([`encode`]). The parts of
+//! one breaker are one contiguous range of keys, its unkeyed part first. A commit writes each part
+//! a batch writes in place and deletes each part a batch deletes, so a file holds one record per
+//! part its breakers hold, or the root's one record.
 //!
-//! - `records` maps an encoded [`CheckpointKey`] to the key's latest durable record ([`encode`]).
-//!   The parts of one breaker are one contiguous range of keys, its unkeyed part first. A commit
-//!   writes each part a batch writes in place and deletes each part a batch deletes, so the table
-//!   holds one record per part a breaker holds, and one per root.
-//! - `meta` maps `"program"` to the digest of the program the first open recorded, and `"format"`
-//!   to the version of the key encoding ([`KEY_FORMAT`]). An open refuses a file that holds a
-//!   program and no format, or another format, rather than decoding keys it did not encode.
+//! Every file holds a `meta` table, which maps `"format"` to the version of the key encoding
+//! ([`KEY_FORMAT`]). An open refuses a file that holds records in no format or in another format,
+//! rather than decoding keys it did not encode. The run's file holds no records. Its `meta` also
+//! maps `"program"` to the digest of the program the first open recorded.
 //!
-//! Each open and each commit is one write transaction, committed with
-//! [`redb::Durability::Immediate`]. Every successful commit survives a crash. An interrupted
-//! commit survives in full or leaves the previous records intact.
+//! Each file commits independently with immediate durability. An interrupted commit survives in
+//! full or leaves the previous records intact.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
-use redb::{Database, ReadableTable, TableDefinition, WriteTransaction};
+use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition, WriteTransaction};
 
 use super::committer::CheckpointStorage;
-use super::records::{Batch, CheckpointError, CheckpointKey};
+use super::records::{Batch, CheckpointError, CheckpointFile, CheckpointKey};
 use crate::interpreter::tile_operators::Part;
 
 const RECORDS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("records");
@@ -31,6 +34,10 @@ const PROGRAM: &str = "program";
 const FORMAT: &str = "format";
 /// The version of the key encoding ([`encode`]) that `meta` records under `"format"`.
 const KEY_FORMAT: u64 = 1;
+/// The name of the run's file in the directory.
+const RUN_FILE: &str = "run.redb";
+/// The extension a record file has while it is created ([`RedbStorage::create_file`]).
+const CREATING: &str = "creating";
 
 const PART: u8 = 0;
 const SINK: u8 = 1;
@@ -44,10 +51,24 @@ const IDENTITY: u8 = 2;
 /// The byte after a breaker's index in the key of its released guards, past its identity.
 const RELEASED: u8 = 3;
 
-/// A [`CheckpointStorage`] in a redb database file (the module doc). A storage error in
+/// A [`CheckpointStorage`] in a directory of redb files (the module doc). A storage error in
 /// [`open`](CheckpointStorage::open) or [`commit`](CheckpointStorage::commit) is answered as
 /// [`CheckpointError::Storage`].
 pub(crate) struct RedbStorage {
+    /// The run's file, which holds the program's digest and the key format, and no records.
+    run: Arc<RedbFile>,
+    /// The directory, `None` where every record is in the run's file (a test's storage over one
+    /// backend).
+    directory: Option<PathBuf>,
+    // shared-state-ok: the storage's open record files, which every commit thread reaches; no
+    // operator reads it.
+    files: Mutex<HashMap<CheckpointFile, Arc<FileSlot>>>,
+}
+
+type FileSlot = std::sync::OnceLock<Result<Arc<RedbFile>, CheckpointError>>;
+
+/// One redb file of the storage.
+struct RedbFile {
     database: Database,
 }
 
@@ -56,26 +77,185 @@ pub(crate) struct RedbStorage {
 type Stored<T> = Result<Result<T, CheckpointError>, redb::Error>;
 
 impl RedbStorage {
-    /// The storage in the file at `path`, created empty where the file does not exist.
+    /// The storage in the directory at `path`, created empty where the directory or its run's file
+    /// does not exist.
     pub(crate) fn create(path: impl AsRef<Path>) -> Result<Self, CheckpointError> {
-        let path = path.as_ref();
-        let database = Database::create(path).map_err(storage)?;
-        let directory = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        // redb syncs the database file. Its directory entry must also survive the first commit.
-        std::fs::File::open(directory)
-            .and_then(|directory| directory.sync_all())
+        let directory = path.as_ref().to_path_buf();
+        let missing: Vec<_> = directory
+            .ancestors()
+            .take_while(|p| !p.as_os_str().is_empty() && !p.exists())
+            .collect();
+        std::fs::create_dir_all(&directory).map_err(storage)?;
+        for path in missing {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            std::fs::File::open(parent)
+                .and_then(|dir| dir.sync_all())
+                .map_err(storage)?;
+        }
+        let run = Arc::new(RedbFile::create(&directory.join(RUN_FILE)).map_err(storage)?);
+        std::fs::File::open(&directory)
+            .and_then(|dir| dir.sync_all())
             .map_err(storage)?;
-        Ok(Self { database })
+        Ok(Self {
+            run,
+            directory: Some(directory),
+            files: Mutex::new(HashMap::new()),
+        })
     }
 
-    /// The storage over `backend`, created empty where the backend holds no database.
+    /// The storage over `backend`, created empty where the backend holds no database, which holds
+    /// the records of every file.
     #[cfg(test)]
     fn with_backend(backend: impl redb::StorageBackend) -> Result<Self, redb::DatabaseError> {
         Ok(Self {
-            database: Database::builder().create_with_backend(backend)?,
+            run: Arc::new(RedbFile {
+                database: Database::builder().create_with_backend(backend)?,
+            }),
+            directory: None,
+            files: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// The name of `file`'s file in the directory.
+    fn file_name(file: CheckpointFile) -> String {
+        match file {
+            CheckpointFile::Group(head) => format!("group-{head}.redb"),
+            CheckpointFile::Sink(root) => format!("sink-{root}.redb"),
+        }
+    }
+
+    /// The file a name in the directory names, `None` for any other name.
+    fn file_of(name: &str) -> Option<CheckpointFile> {
+        let stem = name.strip_suffix(".redb")?;
+        if let Some(head) = stem.strip_prefix("group-") {
+            return head.parse().ok().map(CheckpointFile::Group);
+        }
+        stem.strip_prefix("sink-")?
+            .parse()
+            .ok()
+            .map(CheckpointFile::Sink)
+    }
+
+    /// The redb file that holds `file`'s records, opened or created at its first use. Without a
+    /// directory, the run's file holds every record.
+    fn file(&self, file: CheckpointFile) -> Result<Arc<RedbFile>, CheckpointError> {
+        let Some(directory) = &self.directory else {
+            return Ok(self.run.clone());
+        };
+        let slot = self
+            .files
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(file)
+            .or_default()
+            .clone();
+        slot.get_or_init(|| {
+            let path = directory.join(Self::file_name(file));
+            if path.try_exists().map_err(storage)? {
+                Database::open(path)
+                    .map(|database| Arc::new(RedbFile { database }))
+                    .map_err(storage)
+            } else {
+                Self::create_file(directory, &path)
+                    .map(Arc::new)
+                    .map_err(storage)
+            }
+        })
+        .clone()
+    }
+
+    /// Create the record file at `path` in `directory`, where none exists yet. redb writes a new
+    /// file's header before `Database::create` returns, so a crash inside the call can leave a file
+    /// redb refuses. The file is created under a temporary name and renamed into place, and the
+    /// directory is synced, so the file's name names a whole database once its first commit is
+    /// durable. An open removes what a crash left under the temporary name
+    /// ([`try_open`](Self::try_open)).
+    fn create_file(directory: &Path, path: &Path) -> Result<RedbFile, redb::Error> {
+        let creating = path.with_extension(CREATING);
+        let file = RedbFile::create(&creating)?;
+        std::fs::rename(&creating, path).map_err(redb::StorageError::Io)?;
+        std::fs::File::open(directory)
+            .and_then(|directory| directory.sync_all())
+            .map_err(redb::StorageError::Io)?;
+        Ok(file)
+    }
+
+    /// [`CheckpointStorage::open`], with a storage error answered rather than raised.
+    fn try_open(&self, program: u64) -> Stored<HashMap<CheckpointKey, Vec<u8>>> {
+        let transaction = self.run.begin()?;
+        let mut records = match RedbFile::try_open_run(&transaction, program)? {
+            Ok(opened) => opened,
+            Err(refused) => return Ok(Err(refused)),
+        };
+        if let Some(directory) = &self.directory {
+            let mut found = Vec::new();
+            for entry in std::fs::read_dir(directory).map_err(redb::StorageError::Io)? {
+                let entry = entry.map_err(redb::StorageError::Io)?;
+                let name = entry.file_name();
+                if let Some(file) = name.to_str().and_then(Self::file_of) {
+                    if name.to_str() != Some(&Self::file_name(file)) {
+                        return Ok(Err(CheckpointError::Mismatch(
+                            format!("noncanonical checkpoint filename {name:?}").into(),
+                        )));
+                    }
+                    found.push(file);
+                } else if entry.path().extension().is_some_and(|ext| ext == CREATING)
+                    && let Some(file) = entry
+                        .path()
+                        .with_extension("redb")
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .and_then(Self::file_of)
+                    && Path::new(&Self::file_name(file)).with_extension(CREATING)
+                        == Path::new(&name)
+                {
+                    // A record file a crash cut off while creating it holds no commit.
+                    std::fs::remove_file(entry.path()).map_err(redb::StorageError::Io)?;
+                }
+            }
+            found.sort_unstable();
+            for found in found {
+                let file = match self.file(found) {
+                    Ok(file) => file,
+                    Err(failed) => return Ok(Err(failed)),
+                };
+                let held = match file.try_open_records()? {
+                    Ok(held) => held,
+                    Err(refused) => return Ok(Err(refused)),
+                };
+                for (key, record) in held {
+                    if records.insert(key.clone(), record).is_some() {
+                        return Ok(Err(CheckpointError::Mismatch(
+                            format!("two files hold a record of {key:?}").into(),
+                        )));
+                    }
+                }
+            }
+        }
+        transaction.commit()?;
+        Ok(Ok(records))
+    }
+
+    /// [`CheckpointStorage::commit`], with a storage error answered rather than raised. The batches
+    /// are one write transaction of `file`'s file, so a crash keeps all of them or none, and the
+    /// latest write of each key wins.
+    fn try_commit(&self, file: CheckpointFile, batches: &[Batch]) -> Stored<()> {
+        let file = match self.file(file) {
+            Ok(file) => file,
+            Err(failed) => return Ok(Err(failed)),
+        };
+        file.try_commit(batches)
+    }
+}
+
+impl RedbFile {
+    /// The file at `path`, created empty where it does not exist.
+    fn create(path: &Path) -> Result<Self, redb::DatabaseError> {
+        Ok(Self {
+            database: Database::create(path)?,
         })
     }
 
@@ -86,9 +266,12 @@ impl RedbStorage {
         Ok(transaction)
     }
 
-    /// [`CheckpointStorage::open`], with a storage error answered rather than raised.
-    fn try_open(&self, program: u64) -> Stored<HashMap<CheckpointKey, Vec<u8>>> {
-        let transaction = self.begin()?;
+    /// Open the run's file for `program`: refuse another program or format, and answer the
+    /// records.
+    fn try_open_run(
+        transaction: &WriteTransaction,
+        program: u64,
+    ) -> Stored<HashMap<CheckpointKey, Vec<u8>>> {
         let records = {
             let mut meta = transaction.open_table(META)?;
             let recorded = meta.get(PROGRAM)?.map(|recorded| recorded.value());
@@ -102,28 +285,43 @@ impl RedbStorage {
             }
             meta.insert(PROGRAM, program)?;
             meta.insert(FORMAT, KEY_FORMAT)?;
-            let mut records = HashMap::new();
-            for entry in transaction.open_table(RECORDS)?.iter()? {
-                let (key, record) = entry?;
-                let Some(key) = decode(key.value()) else {
-                    return Ok(Err(CheckpointError::Mismatch(
-                        "unknown redb checkpoint key encoding".into(),
-                    )));
-                };
-                records.insert(key, record.value().to_vec());
+            match read_records(transaction)? {
+                Ok(records) => records,
+                Err(error) => return Ok(Err(error)),
             }
-            records
+        };
+        Ok(Ok(records))
+    }
+
+    /// Open a record file: refuse a file whose records are in no format or another format, and
+    /// answer its records.
+    fn try_open_records(&self) -> Stored<HashMap<CheckpointKey, Vec<u8>>> {
+        let transaction = self.begin()?;
+        let records = {
+            let mut meta = transaction.open_table(META)?;
+            let format = meta.get(FORMAT)?.map(|format| format.value());
+            let holds_records = !transaction.open_table(RECORDS)?.is_empty()?;
+            if format.is_some_and(|format| format != KEY_FORMAT)
+                || (holds_records && format.is_none())
+            {
+                return Ok(Err(CheckpointError::OtherFormat));
+            }
+            meta.insert(FORMAT, KEY_FORMAT)?;
+            match read_records(&transaction)? {
+                Ok(records) => records,
+                Err(error) => return Ok(Err(error)),
+            }
         };
         transaction.commit()?;
         Ok(Ok(records))
     }
 
-    /// [`CheckpointStorage::commit`], with a storage error answered rather than raised. The batches
-    /// are one write transaction, so a crash keeps all of them or none, and the latest write of
-    /// each key wins.
+    /// Write `batches` in one write transaction. A new file records its key format with the first
+    /// commit.
     fn try_commit(&self, batches: &[Batch]) -> Stored<()> {
         let transaction = self.begin()?;
         {
+            transaction.open_table(META)?.insert(FORMAT, KEY_FORMAT)?;
             let mut table = transaction.open_table(RECORDS)?;
             for batch in batches {
                 for removal in &batch.removals {
@@ -162,6 +360,21 @@ impl RedbStorage {
         transaction.commit()?;
         Ok(Ok(()))
     }
+}
+
+/// The records a transaction's `records` table holds.
+fn read_records(transaction: &WriteTransaction) -> Stored<HashMap<CheckpointKey, Vec<u8>>> {
+    let mut records = HashMap::new();
+    for entry in transaction.open_table(RECORDS)?.iter()? {
+        let (key, record) = entry?;
+        let Some(key) = decode(key.value()) else {
+            return Ok(Err(CheckpointError::Mismatch(
+                "unknown redb checkpoint key encoding".into(),
+            )));
+        };
+        records.insert(key, record.value().to_vec());
+    }
+    Ok(Ok(records))
 }
 
 /// A key's encoding: its tag and its breaker's or root's index as a big-endian `u64`, then, for a
@@ -227,8 +440,8 @@ impl CheckpointStorage for RedbStorage {
         self.try_open(program).map_err(storage)?
     }
 
-    fn commit(&self, batches: Vec<Batch>) -> Result<(), CheckpointError> {
-        self.try_commit(&batches).map_err(storage)?
+    fn commit(&self, file: CheckpointFile, batches: Vec<Batch>) -> Result<(), CheckpointError> {
+        self.try_commit(file, &batches).map_err(storage)?
     }
 }
 
@@ -237,30 +450,42 @@ fn storage(failed: impl std::fmt::Display) -> CheckpointError {
     CheckpointError::Storage(failed.to_string().into())
 }
 
-/// A path in the system's temporary directory that no other test names, and whose file the
-/// drop removes.
+/// A directory path in the system's temporary directory that no other test names, and whose
+/// directory the drop removes.
 #[cfg(test)]
-pub(crate) struct TempFile(pub(crate) std::path::PathBuf);
+pub(crate) struct TempDirectory(pub(crate) PathBuf);
 
 #[cfg(test)]
-impl TempFile {
-    /// A fresh path. A file left there by an earlier process with the same id is removed.
+impl TempDirectory {
+    /// A fresh path. A directory left there by an earlier process with the same id is removed.
     pub(crate) fn new() -> Self {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
-            "cambra-redb-storage-{}-{}.redb",
+            "cambra-redb-storage-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&path);
         Self(path)
+    }
+
+    /// A fresh directory holding a copy of each file of this one.
+    pub(crate) fn copy(&self) -> Self {
+        let copy = Self::new();
+        std::fs::create_dir_all(&copy.0).expect("the copy's directory is created");
+        for entry in std::fs::read_dir(&self.0).expect("the directory reads") {
+            let entry = entry.expect("the directory reads");
+            std::fs::copy(entry.path(), copy.0.join(entry.file_name()))
+                .expect("a checkpoint file copies");
+        }
+        copy
     }
 }
 
 #[cfg(test)]
-impl Drop for TempFile {
+impl Drop for TempDirectory {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -272,9 +497,14 @@ mod tests {
 
     use redb::{ReadableTable, StorageBackend};
 
-    use super::{RedbStorage, TempFile, decode, encode};
+    use super::{RedbStorage, TempDirectory, decode, encode};
     use crate::interpreter::durability::committer::{CheckpointCommitter, CheckpointStorage};
-    use crate::interpreter::durability::records::{Batch, CheckpointError, CheckpointKey};
+    use crate::interpreter::durability::records::{
+        Batch, CheckpointError, CheckpointFile, CheckpointKey,
+    };
+
+    /// The file most test batches go to.
+    const FILE: CheckpointFile = CheckpointFile::Group(0);
     use crate::interpreter::tile_operators::Part;
 
     fn record(key: usize, value: u8) -> Batch {
@@ -318,41 +548,62 @@ mod tests {
         }
     }
 
+    /// Each file's records survive reopening the directory, each in its own file, and an open
+    /// answers the records of every file.
     #[test]
-    fn records_survive_reopening_the_file() {
-        let file = TempFile::new();
+    fn records_survive_reopening_the_directory_each_in_its_files() {
+        let directory = TempDirectory::new();
         {
-            let storage = RedbStorage::create(&file.0).expect("the file is created");
+            let storage = RedbStorage::create(&directory.0).expect("the directory is created");
             let records = storage.open(7).expect("empty storage opens");
             assert!(records.is_empty());
             storage
-                .commit(vec![
-                    Batch::of(vec![
-                        (CheckpointKey::unkeyed(0), Some(vec![1])),
-                        (CheckpointKey::Sink(0), Some(vec![2])),
-                    ]),
-                    record(0, 3),
-                ])
+                .commit(FILE, vec![record(0, 1), record(0, 3)])
+                .expect("the storage commits");
+            storage
+                .commit(CheckpointFile::Group(5), vec![record(5, 4)])
+                .expect("the storage commits");
+            storage
+                .commit(
+                    CheckpointFile::Sink(0),
+                    vec![Batch::of(vec![(CheckpointKey::Sink(0), Some(vec![2]))])],
+                )
                 .expect("the storage commits");
         }
-        let storage = RedbStorage::create(&file.0).expect("the file reopens");
+        let mut names: Vec<String> = std::fs::read_dir(&directory.0)
+            .expect("the directory reads")
+            .map(|entry| {
+                entry
+                    .expect("the directory reads")
+                    .file_name()
+                    .into_string()
+                    .expect("a file name is UTF-8")
+            })
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["group-0.redb", "group-5.redb", "run.redb", "sink-0.redb"]
+        );
+        let storage = RedbStorage::create(&directory.0).expect("the directory reopens");
         let records = storage.open(7).expect("the same program opens");
         assert_eq!(
             records,
             HashMap::from([
                 (CheckpointKey::unkeyed(0), vec![3]),
+                (CheckpointKey::unkeyed(5), vec![4]),
                 (CheckpointKey::Sink(0), vec![2]),
             ]),
-            "each key keeps the latest record of the commit"
+            "each key keeps the latest record of its file"
         );
     }
 
     #[test]
     fn opening_an_unknown_key_format_refuses_the_run_before_recording_its_program() {
-        let file = TempFile::new();
+        let file = TempDirectory::new();
         let storage = RedbStorage::create(&file.0).unwrap();
         let raw_key = [u8::MAX; 10];
-        let tx = storage.begin().unwrap();
+        let tx = storage.run.begin().unwrap();
         tx.open_table(super::RECORDS)
             .unwrap()
             .insert(raw_key.as_slice(), &[17_u8][..])
@@ -362,7 +613,7 @@ mod tests {
             matches!(storage.open(9), Err(CheckpointError::Mismatch(_))),
             "opening an unknown format returns a checkpoint mismatch"
         );
-        let tx = storage.begin().unwrap();
+        let tx = storage.run.begin().unwrap();
         assert!(
             tx.open_table(super::META)
                 .unwrap()
@@ -384,19 +635,64 @@ mod tests {
     }
 
     #[test]
+    fn opening_removes_only_unpublished_checkpoint_files() {
+        let directory = TempDirectory::new();
+        let storage = RedbStorage::create(&directory.0).unwrap();
+        for name in ["group-1.creating", "sink-0.creating", "notes.creating"] {
+            std::fs::write(directory.0.join(name), b"unfinished").unwrap();
+        }
+        storage.open(7).unwrap();
+        for name in ["group-1.creating", "sink-0.creating"] {
+            assert!(
+                !directory.0.join(name).exists(),
+                "opening discards the unpublished {name}"
+            );
+        }
+        assert_eq!(
+            std::fs::read(directory.0.join("notes.creating")).unwrap(),
+            b"unfinished"
+        );
+    }
+
+    #[test]
+    fn refusing_a_record_file_leaves_the_program_unclaimed() {
+        let directory = TempDirectory::new();
+        let storage = RedbStorage::create(&directory.0).unwrap();
+        let file = storage.file(FILE).unwrap();
+        let transaction = file.begin().unwrap();
+        transaction
+            .open_table(super::META)
+            .unwrap()
+            .insert(super::FORMAT, super::KEY_FORMAT + 1)
+            .unwrap();
+        transaction.commit().unwrap();
+        assert!(matches!(storage.open(9), Err(CheckpointError::OtherFormat)));
+        let transaction = storage.run.begin().unwrap();
+        assert!(
+            transaction
+                .open_table(super::META)
+                .unwrap()
+                .get(super::PROGRAM)
+                .unwrap()
+                .is_none(),
+            "validating all group files precedes recording the program"
+        );
+    }
+
+    #[test]
     fn a_storage_refuses_another_program() {
-        let file = TempFile::new();
-        let storage = RedbStorage::create(&file.0).expect("the file is created");
+        let file = TempDirectory::new();
+        let storage = RedbStorage::create(&file.0).expect("the directory is created");
         let _ = storage.open(7).expect("empty storage opens");
         assert!(matches!(
             storage.open(8),
             Err(CheckpointError::OtherProgram)
         ));
         storage
-            .commit(vec![record(0, 1)])
+            .commit(FILE, vec![record(0, 1)])
             .expect("a refused open leaves the storage as it was");
         drop(storage);
-        let storage = RedbStorage::create(&file.0).expect("the file reopens");
+        let storage = RedbStorage::create(&file.0).expect("the directory reopens");
         assert!(
             matches!(storage.open(8), Err(CheckpointError::OtherProgram)),
             "the program persists across reopening"
@@ -407,13 +703,13 @@ mod tests {
     /// encoding the storage does not decode, and an open refuses it before reading a key.
     #[test]
     fn a_storage_refuses_a_file_without_its_key_format() {
-        let file = TempFile::new();
-        let storage = RedbStorage::create(&file.0).expect("the file is created");
+        let file = TempDirectory::new();
+        let storage = RedbStorage::create(&file.0).expect("the directory is created");
         let _ = storage.open(7).expect("empty storage opens");
         storage
-            .commit(vec![record(0, 1)])
+            .commit(FILE, vec![record(0, 1)])
             .expect("the record commits");
-        let transaction = storage.begin().expect("a write transaction begins");
+        let transaction = storage.run.begin().expect("a write transaction begins");
         {
             let mut meta = transaction.open_table(super::META).expect("meta opens");
             meta.remove(super::FORMAT).expect("the format is removed");
@@ -428,7 +724,7 @@ mod tests {
         }
         transaction.commit().expect("the transaction commits");
         assert!(matches!(storage.open(7), Err(CheckpointError::OtherFormat)));
-        let transaction = storage.begin().expect("a write transaction begins");
+        let transaction = storage.run.begin().expect("a write transaction begins");
         transaction
             .open_table(super::META)
             .expect("meta opens")
@@ -447,8 +743,8 @@ mod tests {
             breaker,
             part: Part::Key(vec![key]),
         };
-        let file = TempFile::new();
-        let storage = RedbStorage::create(&file.0).expect("the file is created");
+        let file = TempDirectory::new();
+        let storage = RedbStorage::create(&file.0).expect("the directory is created");
         let _ = storage.open(7).expect("empty storage opens");
         let mut writes = vec![
             (CheckpointKey::unkeyed(0), Some(vec![0])),
@@ -461,18 +757,21 @@ mod tests {
             ]
         }));
         storage
-            .commit(vec![Batch::of(writes)])
+            .commit(FILE, vec![Batch::of(writes)])
             .expect("the storage commits");
         let below_two: crate::interpreter::tile_operators::KeyFilter =
             Arc::new(|key: &[u8]| key[0] < 2);
         storage
-            .commit(vec![Batch {
-                removals: vec![super::super::records::Removal {
-                    breaker: 0,
-                    covers: below_two,
+            .commit(
+                FILE,
+                vec![Batch {
+                    removals: vec![super::super::records::Removal {
+                        breaker: 0,
+                        covers: below_two,
+                    }],
+                    writes: vec![(part(0, 1), Some(vec![9]))],
                 }],
-                writes: vec![(part(0, 1), Some(vec![9]))],
-            }])
+            )
             .expect("the storage commits");
         let records = storage.open(7).expect("the same program opens");
         let mut expected: HashMap<CheckpointKey, Vec<u8>> = HashMap::from([
@@ -494,8 +793,8 @@ mod tests {
             breaker: 0,
             part: Part::Key(vec![key]),
         };
-        let file = TempFile::new();
-        let storage = RedbStorage::create(&file.0).expect("the file is created");
+        let file = TempDirectory::new();
+        let storage = RedbStorage::create(&file.0).expect("the directory is created");
         let _ = storage.open(7).expect("empty storage opens");
         let mut sizes = Vec::new();
         for round in 1..=200u8 {
@@ -507,7 +806,9 @@ mod tests {
                     .chain([(CheckpointKey::unkeyed(0), Some(vec![round]))])
                     .collect(),
             );
-            storage.commit(vec![batch]).expect("the storage commits");
+            storage
+                .commit(FILE, vec![batch])
+                .expect("the storage commits");
             let records = storage.open(7).expect("the same program opens");
             assert_eq!(
                 records.len(),
@@ -518,7 +819,11 @@ mod tests {
                 records.values().all(|record| record[0] == round),
                 "every record is of round {round}"
             );
-            sizes.push(std::fs::metadata(&file.0).expect("the file exists").len());
+            sizes.push(
+                std::fs::metadata(file.0.join("group-0.redb"))
+                    .expect("the file exists")
+                    .len(),
+            );
         }
         // redb reuses the pages a commit frees, so the file stays near its size after the first
         // round rather than growing with the records written.
@@ -683,10 +988,10 @@ mod tests {
                 RedbStorage::with_backend(Shared(disk.clone())).expect("the storage is created");
             let _ = storage.open(7).expect("empty storage opens");
             storage
-                .commit(vec![record(0, 0)])
+                .commit(FILE, vec![record(0, 0)])
                 .expect("the first commit succeeds");
             disk.left.store(failing, Ordering::SeqCst);
-            let committed = storage.try_commit(&batches);
+            let committed = storage.try_commit(FILE, &batches);
             drop(storage);
             let (stopped, crashed) = {
                 let bytes = disk.bytes();
@@ -723,7 +1028,7 @@ mod tests {
         let _ = writer.open(7).expect("empty storage opens");
         disk.left.store(0, Ordering::SeqCst);
         let written = writer
-            .write(record(0, 1), vec![])
+            .write(FILE, record(0, 1), vec![])
             .expect("the write is queued");
         assert!(
             matches!(
@@ -734,23 +1039,23 @@ mod tests {
         );
         assert!(!written.durable());
         assert!(matches!(
-            writer.write(record(0, 2), vec![]),
+            writer.write(FILE, record(0, 2), vec![]),
             Err(CheckpointError::Storage(_))
         ));
     }
 
     #[test]
     fn records_written_through_the_writer_thread_survive_reopening_the_file() {
-        let file = TempFile::new();
+        let file = TempDirectory::new();
         {
-            let storage = Arc::new(RedbStorage::create(&file.0).expect("the file is created"));
+            let storage = Arc::new(RedbStorage::create(&file.0).expect("the directory is created"));
             let writer = CheckpointCommitter::new(storage);
             let _ = writer.open(7).expect("empty storage opens");
             let mut last = None;
             for value in 0..5 {
                 last = Some(
                     writer
-                        .write(record(usize::from(value % 2), value), vec![])
+                        .write(FILE, record(usize::from(value % 2), value), vec![])
                         .expect("the committer takes the write"),
                 );
             }
@@ -758,7 +1063,7 @@ mod tests {
             assert!(last.is_some_and(|last| last.durable()));
         }
         let writer = CheckpointCommitter::new(Arc::new(
-            RedbStorage::create(&file.0).expect("the file reopens"),
+            RedbStorage::create(&file.0).expect("the directory reopens"),
         ));
         let records = writer.open(7).expect("the same program opens");
         assert_eq!(

@@ -44,7 +44,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use super::CheckpointCommitter;
 use super::committer::Written;
-use super::records::{Batch, CheckpointError, CheckpointKey, Removal};
+use super::records::{Batch, CheckpointError, CheckpointFile, CheckpointKey, Removal};
 use super::{Identity, SinkRecord, inputs_of};
 use crate::interpreter::TileGuard;
 use crate::interpreter::tile_operators::Changes;
@@ -89,12 +89,12 @@ impl Recorder {
         self.committer.tokens().uncovered_len()
     }
 
-    /// Write `batch`, whose commit covers `tokens`, answering its handle, or `None` where the
-    /// committer refuses it. The committer keeps the refusal for the run
-    /// ([`CheckpointCommitter::failure`]) and refuses every later write, so `tokens` stay
-    /// uncovered and no gate passes on a release the batch would have covered.
-    fn write(&self, batch: Batch, tokens: Vec<u64>) -> Option<Arc<Written>> {
-        self.committer.write(batch, tokens).ok()
+    /// Write `batch` to `file`, whose commit covers `tokens`, answering its handle, or `None` where
+    /// the committer refuses it. The committer keeps the refusal for the run
+    /// ([`CheckpointCommitter::failure`]) and refuses every later write, so `tokens` stay uncovered
+    /// and no gate passes on a release the batch would have covered.
+    fn write(&self, file: CheckpointFile, batch: Batch, tokens: Vec<u64>) -> Option<Arc<Written>> {
+        self.committer.write(file, batch, tokens).ok()
     }
 
     /// Cover `tokens` once `latest` is durable ([`CheckpointCommitter::cover`]).
@@ -154,6 +154,8 @@ struct Group {
     store: Weak<crate::interpreter::tile_operators::Store>,
     /// The store's capture, `None` on the store's own.
     head: Option<Arc<Capture>>,
+    /// The head also copies shared members that the body walk can reach only through a nested store.
+    members: Vec<Weak<dyn BreakingProducer>>,
 }
 
 enum Of {
@@ -271,10 +273,16 @@ impl Capture {
     }
 
     /// Join the group of `store`, whose capture is `head`, `None` where this is the store's own.
-    pub(super) fn join(&self, store: &StoreCell, head: Option<Arc<Capture>>) {
+    pub(super) fn join(
+        &self,
+        store: &StoreCell,
+        head: Option<Arc<Capture>>,
+        members: Vec<Weak<dyn BreakingProducer>>,
+    ) {
         let joined = self.group.set(Group {
             store: Arc::downgrade(store),
             head,
+            members,
         });
         assert!(joined.is_ok(), "a breaker joins one group, once");
     }
@@ -300,6 +308,20 @@ impl Capture {
                 .get()
                 .and_then(|group| group.head.as_ref())
                 .is_some_and(|of| Arc::ptr_eq(of, head))
+    }
+
+    /// The file this breaker's or root's records are written to ([`CheckpointFile`]): a breaker's
+    /// group's, which it joins before any operation on it ends, or the root's own.
+    fn file(&self) -> CheckpointFile {
+        match &self.of {
+            Of::Sink { .. } => CheckpointFile::Sink(self.key),
+            Of::Breaker { .. } => CheckpointFile::Group(
+                self.group
+                    .get()
+                    .and_then(|group| group.head.as_ref())
+                    .map_or(self.key, |head| head.key),
+            ),
+        }
     }
 
     fn last(&self) -> MutexGuard<'_, Last> {
@@ -527,7 +549,12 @@ impl Capture {
         } else {
             // The batch is later than every breaker's latest, so its commit makes each of them
             // durable too: the committer commits its batches in the order written.
-            let Some(written) = self.recorder.write(batch, tokens) else {
+            let file = captures[0].file();
+            debug_assert!(
+                captures.iter().all(|capture| capture.file() == file),
+                "a batch copies the breakers of one file"
+            );
+            let Some(written) = self.recorder.write(file, batch, tokens) else {
                 // Each refused copy took its breaker's changes, which the record its capture holds
                 // does not have, so the breaker's next copy writes every part.
                 for (at, _) in changed {
@@ -938,7 +965,27 @@ impl Operation {
         };
         tokens.push(self.token);
         let mut group = Vec::new();
-        if copy_group(store, &self.capture, &mut group, true) {
+        let complete = copy_group(store, &self.capture, &mut group, true)
+            && self
+                .capture
+                .group
+                .get()
+                .expect("a store copies its own group")
+                .members
+                .iter()
+                .all(|member| {
+                    let Some(member) = member.upgrade() else {
+                        return true;
+                    };
+                    let capture = member
+                        .base()
+                        .capture
+                        .get()
+                        .expect("a group member has a capture");
+                    group.iter().any(|(seen, _)| Arc::ptr_eq(seen, capture))
+                        || copy_group(&*member, &self.capture, &mut group, true)
+                });
+        if complete {
             self.capture.write_copies(group, tokens, Drain::Given);
         } else {
             // The copies are discarded. An entry with a copy may be one whose flag this copy
@@ -979,6 +1026,7 @@ impl Operation {
                 before.released
             );
             let Some(written) = self.capture.recorder.write(
+                CheckpointFile::Sink(self.capture.key),
                 Batch::of(vec![(
                     CheckpointKey::Sink(self.capture.key),
                     Some(encode("a sink record", &record)),
@@ -1036,24 +1084,37 @@ fn copy_group(
         if group.iter().any(|(seen, _)| Arc::ptr_eq(seen, &capture)) {
             return true;
         }
-        let Ok(operations) = capture.operations.try_lock() else {
-            return false;
-        };
-        if *operations > 0 {
+        if !copy_member(breaker, &capture, group, shared) {
             return false;
         }
-        if !shared {
-            capture.touch();
-        }
-        let copy = copy_touched(&capture, breaker);
-        drop(operations);
-        group.push((capture, copy));
     }
     let mut complete = true;
     complete &= producer.try_visit_input_producers(&mut |_, input| {
         complete &= copy_group(input, head, group, false);
     });
     complete
+}
+
+/// Copy a member only while its operations are between steps.
+fn copy_member(
+    breaker: &dyn BreakingProducer,
+    capture: &Arc<Capture>,
+    group: &mut Vec<(Arc<Capture>, Copied)>,
+    shared: bool,
+) -> bool {
+    let Ok(operations) = capture.operations.try_lock() else {
+        return false;
+    };
+    if *operations > 0 {
+        return false;
+    }
+    if !shared {
+        capture.touch();
+    }
+    let copy = copy_touched(capture, breaker);
+    drop(operations);
+    group.push((capture.clone(), copy));
+    true
 }
 
 /// In a debug build, check that a fresh copy of each breaker a copy skips equals its latest
@@ -1217,13 +1278,13 @@ mod tests {
                 let borrow = cell.read();
                 let store = borrow.untouched();
                 let head = capture(&recorder, 0, store.as_breaking().unwrap());
-                head.join(&cell, None);
+                head.join(&cell, None, Vec::new());
                 assert!(store.base().capture.set(head.clone()).is_ok());
                 head
             };
             for (at, handle) in handles.iter().enumerate() {
                 let capture = capture(&recorder, at + 1, &**handle);
-                capture.join(&cell, Some(head.clone()));
+                capture.join(&cell, Some(head.clone()), Vec::new());
                 assert!(handle.base().capture.set(capture).is_ok());
             }
             // The captures start touched; the first borrow's end copies them all.
@@ -1295,6 +1356,7 @@ mod tests {
         assert!(!recorder.covered(token), "a minted token");
         let written = recorder
             .write(
+                super::CheckpointFile::Sink(0),
                 super::Batch::of(vec![(super::CheckpointKey::Sink(0), Some(vec![0]))]),
                 vec![token],
             )
@@ -1613,6 +1675,7 @@ mod tests {
         fn over(
             inputs: Vec<Box<dyn TileProducer>>,
             members: Vec<(BreakerHandle, Arc<AtomicU64>)>,
+            registered: Vec<std::sync::Weak<dyn BreakingProducer>>,
         ) -> Self {
             let (committer, recorder) = recorder();
             let recorder = Arc::new(recorder);
@@ -1620,17 +1683,16 @@ mod tests {
             let head = {
                 let borrow = cell.read();
                 let store = borrow.untouched();
-                let head = capture(&recorder, 0, store.as_breaking().unwrap());
-                head.join(&cell, None);
-                assert!(store.base().capture.set(head.clone()).is_ok());
-                head
+                capture(&recorder, 0, store.as_breaking().unwrap())
             };
             let (handles, values): (Vec<_>, Vec<_>) = members.into_iter().unzip();
             for (at, handle) in handles.iter().enumerate() {
                 let capture = capture(&recorder, at + 1, &**handle);
-                capture.join(&cell, Some(head.clone()));
+                capture.join(&cell, Some(head.clone()), Vec::new());
                 assert!(handle.base().capture.set(capture).is_ok());
             }
+            head.join(&cell, None, registered);
+            assert!(cell.read().untouched().base().capture.set(head).is_ok());
             drop(cell.write());
             committer.flush();
             Self {
@@ -1723,10 +1785,24 @@ mod tests {
     fn a_group_copies_a_member_reached_twice_once() {
         let (reader, handle, value) = shared_counter();
         let again = Edge::boxed(EdgeKind::Reads(handle.clone()));
-        let group = Group::over(vec![reader, again], vec![(handle, value)]);
+        let group = Group::over(vec![reader, again], vec![(handle, value)], Vec::new());
         group.bump(0);
         group.idle_borrow();
         assert_eq!(recorded(&group, 0), 1);
+    }
+
+    #[test]
+    fn a_group_copies_a_shared_member_outside_its_stores_input_tree() {
+        let (_reader, handle, value) = shared_counter();
+        let registered = vec![Arc::downgrade(&handle)];
+        let group = Group::over(Vec::new(), vec![(handle, value)], registered);
+        group.bump(0);
+        group.idle_borrow();
+        assert_eq!(
+            recorded(&group, 0),
+            1,
+            "the store's batch covers its detached member"
+        );
     }
 
     /// A breaker beneath the store that is in no group is not copied, and the copy goes on to the
@@ -1735,7 +1811,7 @@ mod tests {
     fn a_group_copy_passes_through_a_breaker_outside_the_group() {
         let (reader, handle, value) = shared_counter();
         let outside = Box::new(Counter::over(vec![reader]));
-        let group = Group::over(vec![outside], vec![(handle, value)]);
+        let group = Group::over(vec![outside], vec![(handle, value)], Vec::new());
         group.bump(0);
         group.idle_borrow();
         assert_eq!(recorded(&group, 0), 1);
@@ -1747,7 +1823,7 @@ mod tests {
     fn a_group_copy_stops_at_a_recurrence_slot() {
         let (reader, handle, value) = shared_counter();
         let slot = Edge::boxed(EdgeKind::Recurrence(reader));
-        let group = Group::over(vec![slot], vec![(handle, value)]);
+        let group = Group::over(vec![slot], vec![(handle, value)], Vec::new());
         group.bump(0);
         let token = group.idle_borrow();
         assert!(!group.head().deferred(), "the copy is complete");
@@ -1766,7 +1842,7 @@ mod tests {
     fn a_group_copy_that_finds_an_input_held_waits() {
         let (reader, handle, value) = shared_counter();
         let held = Edge::boxed(EdgeKind::Held(reader));
-        let group = Group::over(vec![held], vec![(handle, value)]);
+        let group = Group::over(vec![held], vec![(handle, value)], Vec::new());
         group.bump(0);
         let token = group.idle_borrow();
         assert!(group.head().deferred());
@@ -1789,8 +1865,8 @@ mod tests {
             let borrow = cell.read();
             let store = borrow.untouched();
             let head = capture(&recorder, 0, store.as_breaking().unwrap());
-            head.join(&cell, None);
-            member.join(&cell, Some(head.clone()));
+            head.join(&cell, None, Vec::new());
+            member.join(&cell, Some(head.clone()), Vec::new());
             assert!(store.base().capture.set(head).is_ok());
         }
         drop(cell.write());
@@ -2127,13 +2203,13 @@ mod tests {
             let borrow = cell.read();
             let store = borrow.untouched();
             let head = capture(&recorder, 1, store.as_breaking().unwrap());
-            head.join(&cell, None);
+            head.join(&cell, None, Vec::new());
             assert!(store.base().capture.set(head.clone()).is_ok());
             head
         };
         for (key, member) in [(0, &*keyed as &dyn BreakingProducer), (2, &*busy)] {
             let capture = capture(&recorder, key, member);
-            capture.join(&cell, Some(head.clone()));
+            capture.join(&cell, Some(head.clone()), Vec::new());
             assert!(member.base().capture.set(capture).is_ok());
         }
         drop(cell.write());

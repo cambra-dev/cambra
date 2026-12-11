@@ -2,11 +2,13 @@
 //! holder's release until a checkpoint covering it is durable (`docs/durability.md`,
 //! "Checkpoints").
 //!
-//! A [`CheckpointCommitter`] writes to a [`committer::CheckpointStorage`] through a thread of its
-//! own: a write queues its batch and returns, and the thread commits the batches queued since its
-//! last commit in one commit. The storage on disk is a [`redb_storage::RedbStorage`], which keeps
-//! the latest record of each key in a redb file and makes each commit one durable write
-//! transaction.
+//! A [`CheckpointCommitter`] writes to a [`committer::CheckpointStorage`] through threads of its
+//! own: a write queues its batch in its file's lane and returns, and a thread commits the batches
+//! queued in a lane since its last commit in one commit. Each store's group, each breaker in no
+//! group, and each root writes to a file of its own ([`records::CheckpointFile`]), and threads
+//! commit different files at the same time. The storage on disk is a [`redb_storage::RedbStorage`],
+//! a directory of redb files that each keep the latest record of each of their keys and make each
+//! commit one durable write transaction.
 //!
 //! A run is durable when it starts through [`DurableRun::start`]. The start restores the graph from
 //! the storage's records and installs a [`ReleaseGate`] on each data holder ([`visit_holders`]).
@@ -187,7 +189,7 @@ pub(crate) use gate::ReleaseGate;
 pub(crate) use records::{CheckpointError, CheckpointKey};
 pub(crate) use redb_storage::RedbStorage;
 #[cfg(test)]
-pub(crate) use redb_storage::TempFile;
+pub(crate) use redb_storage::TempDirectory;
 
 use crate::interpreter::TileGuard;
 use crate::interpreter::sinks::ProducerSlot;
@@ -392,6 +394,7 @@ impl DurableRun {
         roots: &[ProducerSlot],
     ) -> Result<Self, CheckpointError> {
         let mut records = committer.open(program)?;
+        let restoring = !records.is_empty();
         let mut identities = Vec::new();
         assert!(
             walk_roots(roots, &mut |breaker| identities.push(identity_of(breaker))),
@@ -559,13 +562,18 @@ impl DurableRun {
                 });
             }
         }
+        let mut enclosing = StoreGroups::gather(roots).expect(complete);
+        if restoring {
+            enclosing.settle_released_rows(roots);
+        }
         // Each breaker's and root's capture starts from its record, or, with none, from what it
         // had issued and its state at the start, which recovery needs no record of.
         let recorder = Arc::new(capture::Recorder::new(committer.clone()));
         let mut captures = Vec::new();
         // Each store's capture, by the store's address, which its members join.
-        let mut heads: Vec<(usize, Arc<Capture>)> = Vec::new();
-        let grouped = walk_roots_grouped(roots, &mut |breaker, group| {
+        let mut heads = HashMap::new();
+        let mut members = Vec::new();
+        let grouped = enclosing.visit(roots, &mut |breaker, group| {
             let at = captures.len();
             let capture = Capture::breaker(
                 &recorder,
@@ -574,30 +582,41 @@ impl DurableRun {
                 breaker,
                 recovered[at].take(),
             );
-            match group {
-                Group::None => {}
-                Group::Head(store) => {
-                    store.join_durable_run();
-                    capture.join(store, None);
-                    heads.push((store_address(store), capture.clone()));
+            // Reading a store during this walk can end a borrow on it. Install the head
+            // after its members have joined, so that borrow can copy the entire group.
+            if let Group::Head(store) = group {
+                heads.insert(store_address(store), (store.clone(), capture.clone()));
+            } else {
+                if let Group::Member(store, handle) = group {
+                    members.push((store.clone(), capture.clone(), handle.map(Arc::downgrade)));
                 }
-                Group::Member(store) => {
-                    let head = heads
-                        .iter()
-                        .find(|(at, _)| *at == store_address(store))
-                        .map(|(_, head)| head.clone())
-                        .expect("a walk reaches a store before the breakers beneath it");
-                    capture.join(store, Some(head));
-                }
+                assert!(
+                    breaker.base().capture.set(capture.clone()).is_ok(),
+                    "a walk visits {} once",
+                    breaker.name()
+                );
             }
-            assert!(
-                breaker.base().capture.set(capture.clone()).is_ok(),
-                "a walk visits {} once",
-                breaker.name()
-            );
             captures.push(capture);
         });
         assert!(grouped, "{complete}");
+        let mut handles = HashMap::<_, Vec<_>>::new();
+        for (store, member, handle) in members {
+            let at = store_address(&store);
+            let (_, head) = heads.get(&at).expect("each group's store has a capture");
+            member.join(&store, Some(head.clone()), Vec::new());
+            if let Some(handle) = handle {
+                handles.entry(at).or_default().push(handle);
+            }
+        }
+        for (at, (store, head)) in heads {
+            head.join(&store, None, handles.remove(&at).unwrap_or_default());
+            store.join_durable_run();
+            let producer = store.read();
+            assert!(
+                producer.untouched().base().capture.set(head).is_ok(),
+                "each store owns one group capture"
+            );
+        }
         assert_eq!(
             captures.len(),
             identities.len(),
@@ -917,6 +936,13 @@ fn walk(
         return true;
     }
     if let Some(read) = producer.store_read() {
+        if let Pass::Enclosing(groups) = pass {
+            groups.record_reader_release(read.fan, producer.obsolete_guard());
+            groups
+                .fans
+                .entry(read.fan)
+                .or_insert_with(|| read.store.clone());
+        }
         if !pass.reach(store_address(&read.store), stores) {
             return true;
         }
@@ -931,6 +957,16 @@ fn walk(
         return walk(store.untouched(), &within, true, pass);
     }
     if let Some(handle) = producer.shared_breaker() {
+        if let Pass::Enclosing(groups) = pass {
+            let address = address_of(&**handle);
+            groups
+                .handles
+                .entry(address)
+                .or_insert_with(|| handle.clone());
+            if let Some(fan) = handle.induction_recurrence() {
+                groups.drivers.insert(address, fan);
+            }
+        }
         return walk(&**handle, stores, head, pass);
     }
     let address = address_of(producer);
@@ -945,13 +981,18 @@ fn walk(
         let group = match (head, enclosing) {
             (true, _) => Group::Head(stores.last().expect("a store's head is beneath it")),
             (false, None) => Group::None,
-            (false, Some(enclosing)) => match enclosing[&address].last() {
+            (false, Some(groups)) if groups.drivers.contains_key(&address) => {
+                let fan = &groups.drivers[&address];
+                Group::Member(&groups.fans[fan], groups.handles.get(&address))
+            }
+            (false, Some(groups)) => match groups.paths[&address].last() {
                 None => Group::None,
                 Some(&innermost) => Group::Member(
                     stores
                         .iter()
                         .find(|store| store_address(store) == innermost)
                         .expect("a store that encloses every path to a breaker encloses the first"),
+                    groups.handles.get(&address),
                 ),
             },
         };
@@ -964,6 +1005,15 @@ fn walk(
     complete
 }
 
+#[derive(Default)]
+struct StoreGroups {
+    paths: HashMap<usize, Vec<usize>>,
+    fans: HashMap<usize, StoreCell>,
+    external_releases: HashMap<usize, TileGuard>,
+    drivers: HashMap<usize, usize>,
+    handles: HashMap<usize, crate::interpreter::dispatcher::BreakerHandle>,
+}
+
 /// What a [`walk`] does at each producer and store it reaches.
 enum Pass<'p> {
     /// Gather, per producer and store address, the stores that enclose every path the walk
@@ -972,11 +1022,11 @@ enum Pass<'p> {
     /// is beneath the nested loop's store on one path and not on another, so it joins the loop's
     /// group. A producer reached again with fewer enclosing stores is walked again, so the
     /// producers beneath it lose those stores too.
-    Enclosing(&'p mut HashMap<usize, Vec<usize>>),
+    Enclosing(&'p mut StoreGroups),
     /// Call `visit` on each breaker once, in the group of the innermost store that `enclosing`
     /// names for it. Without `enclosing`, every breaker but a store is in [`Group::None`].
     Visit {
-        enclosing: Option<&'p HashMap<usize, Vec<usize>>>,
+        enclosing: Option<&'p StoreGroups>,
         seen: &'p mut HashSet<usize>,
         visit: &'p mut dyn FnMut(&dyn BreakingProducer, Group<'_>),
     },
@@ -989,9 +1039,9 @@ impl Pass<'_> {
         match self {
             Pass::Enclosing(enclosing) => {
                 let path: Vec<usize> = stores.iter().map(|store| store_address(store)).collect();
-                match enclosing.get_mut(&address) {
+                match enclosing.paths.get_mut(&address) {
                     None => {
-                        enclosing.insert(address, path);
+                        enclosing.paths.insert(address, path);
                         true
                     }
                     Some(common) => {
@@ -1013,7 +1063,10 @@ enum Group<'a> {
     /// The store itself.
     Head(&'a StoreCell),
     /// Beneath the store, above the next one.
-    Member(&'a StoreCell),
+    Member(
+        &'a StoreCell,
+        Option<&'a crate::interpreter::dispatcher::BreakerHandle>,
+    ),
 }
 
 /// The address that tells `store` from every other store while it lives.
@@ -1118,7 +1171,10 @@ fn address_of(producer: &dyn TileProducer) -> usize {
 }
 
 /// [`walk`] beneath every root, in order.
-fn walk_roots(roots: &[ProducerSlot], visit: &mut dyn FnMut(&dyn BreakingProducer)) -> bool {
+pub(super) fn walk_roots(
+    roots: &[ProducerSlot],
+    visit: &mut dyn FnMut(&dyn BreakingProducer),
+) -> bool {
     let mut seen = HashSet::new();
     let mut visit = |breaker: &dyn BreakingProducer, _: Group<'_>| visit(breaker);
     walk_all(
@@ -1131,25 +1187,98 @@ fn walk_roots(roots: &[ProducerSlot], visit: &mut dyn FnMut(&dyn BreakingProduce
     )
 }
 
-/// [`walk_roots`], telling `visit` each breaker's place in a store's group: a first walk gathers
-/// the stores that enclose each breaker's paths ([`Pass::Enclosing`]), and a second visits.
-fn walk_roots_grouped(
-    roots: &[ProducerSlot],
-    visit: &mut dyn FnMut(&dyn BreakingProducer, Group<'_>),
-) -> bool {
-    let mut enclosing = HashMap::new();
-    if !walk_all(roots, &mut Pass::Enclosing(&mut enclosing)) {
-        return false;
+impl StoreGroups {
+    fn record_reader_release(&mut self, fan: usize, guard: TileGuard) {
+        self.external_releases
+            .entry(fan)
+            .and_modify(|release| *release = release.intersect(&guard))
+            .or_insert(guard);
     }
-    let mut seen = HashSet::new();
-    walk_all(
-        roots,
-        &mut Pass::Visit {
-            enclosing: Some(&enclosing),
-            seen: &mut seen,
-            visit,
-        },
-    )
+
+    /// A row is settled when every reader released every history position beneath it. Overlapping
+    /// releases of parts of the history can together cover the row.
+    fn released_rows(
+        &self,
+        fan: usize,
+        level: crate::interpreter::CurryLevel,
+    ) -> crate::interpreter::Predicate {
+        crate::interpreter::Projection::of(&self.external_releases[&fan])
+            .expect("an induction store reader releases enclosing rows or history positions")
+            .whole_keys_at(level)
+    }
+
+    fn gather(roots: &[ProducerSlot]) -> Option<Self> {
+        let mut groups = Self::default();
+        walk_all(roots, &mut Pass::Enclosing(&mut groups)).then_some(groups)
+    }
+
+    /// The recurrence slot is an internal reader. Each path from the nested driver to an
+    /// output must pass through its store before the external slots alone can settle a row.
+    /// A release to the body can settle further nested rows, so collect the slots again after
+    /// each advance. No dispatch or source delivery occurs during this pass.
+    fn settle_released_rows(&mut self, roots: &[ProducerSlot]) {
+        use crate::interpreter::{CurryLevel, Projection};
+        let bypassed: HashSet<_> = self
+            .drivers
+            .iter()
+            .filter_map(|(driver, fan)| {
+                (!self.paths[driver].contains(&store_address(&self.fans[fan]))).then_some(*fan)
+            })
+            .collect();
+        let mut applied: HashMap<usize, crate::interpreter::Predicate> = HashMap::new();
+        loop {
+            let mut advanced = false;
+            for (&driver, &fan) in &self.drivers {
+                let cell = &self.fans[&fan];
+                if bypassed.contains(&fan) {
+                    continue;
+                }
+                let store = cell.read();
+                let tiling = store.tiling();
+                let Some(level) = tiling.levels().checked_sub(1) else {
+                    continue;
+                };
+                let level = CurryLevel::new(level);
+                let keys = self.released_rows(fan, level);
+                if keys.is_false()
+                    || applied
+                        .get(&driver)
+                        .is_some_and(|previous| previous.subsumes(&keys))
+                {
+                    continue;
+                }
+                let rows = Projection::keys_at(level, keys.clone());
+                let induction = store
+                    .as_induction_store()
+                    .expect("an induction driver's recurrence reads its induction store");
+                induction.settle_recovered_rows(&rows);
+                drop(store);
+                self.handles[&driver].settle_recovered_rows(&rows);
+                applied.insert(driver, keys);
+                advanced = true;
+            }
+            if !advanced {
+                break;
+            }
+            *self = Self::gather(roots).expect("recovery runs before any worker borrows a store");
+        }
+    }
+
+    fn visit(
+        &self,
+        roots: &[ProducerSlot],
+        visit: &mut dyn FnMut(&dyn BreakingProducer, Group<'_>),
+    ) -> bool {
+        let mut seen = HashSet::new();
+        walk_all(
+            roots,
+            &mut Pass::Visit {
+                enclosing: Some(self),
+                seen: &mut seen,
+                visit,
+            },
+        )
+    }
 }
 
 /// [`walk`] `pass` beneath every root, in order.
@@ -1174,6 +1303,30 @@ mod tests {
     };
     use crate::interpreter::tile_operators::{InputId, MemoProducer, share_breaker};
     use crate::interpreter::{FunctionGuard, Predicate, TileGuard, Value};
+
+    #[test]
+    fn settling_a_store_row_requires_every_position_from_every_reader() {
+        use crate::interpreter::CurryLevel;
+        let row = |r| Predicate::point(Value::UInt(r));
+        let position = row(0);
+        let history = Predicate::qualified(row(0).union(&row(1)), position.clone()).union(
+            &Predicate::qualified(row(1).union(&row(2)), Predicate::True.minus(&position)),
+        );
+        let released =
+            CurryLevel::new(1).wrap_guard(TileGuard::Function(FunctionGuard::Domain(history)));
+        let mut groups = super::StoreGroups::default();
+        groups.record_reader_release(0, released);
+        assert_eq!(
+            groups.released_rows(0, CurryLevel::OUTERMOST),
+            row(1),
+            "overlapping releases cover the whole history of row 1 alone"
+        );
+        groups.record_reader_release(0, TileGuard::Function(FunctionGuard::Domain(row(2))));
+        assert!(
+            groups.released_rows(0, CurryLevel::OUTERMOST).is_false(),
+            "a second reader that still needs row 1 keeps the row live"
+        );
+    }
 
     /// A gated lookup holds the first attempt past its commit. Its later release admits the
     /// second item while the source stays open and makes no further delivery.
@@ -1364,7 +1517,11 @@ mod tests {
                 .open(0)
                 .expect("a committer over empty storage opens");
             committer
-                .write(super::records::Batch::of(vec![(key, Some(bytes))]), vec![])
+                .write(
+                    file_of(&key),
+                    super::records::Batch::of(vec![(key, Some(bytes))]),
+                    vec![],
+                )
                 .expect("the committer takes the write");
             committer.flush();
             Arc::new(committer.crashed())
@@ -1433,15 +1590,33 @@ mod tests {
         committer
             .open(0)
             .expect("a committer over empty storage opens");
-        let records = records
-            .into_iter()
-            .map(|(key, bytes)| (key, Some(bytes)))
-            .collect();
-        committer
-            .write(super::records::Batch::of(records), vec![])
-            .expect("the committer takes the write");
+        let mut files: std::collections::BTreeMap<_, Vec<_>> = std::collections::BTreeMap::new();
+        for (key, bytes) in records {
+            files
+                .entry(file_of(&key))
+                .or_default()
+                .push((key, Some(bytes)));
+        }
+        for (file, writes) in files {
+            committer
+                .write(file, super::records::Batch::of(writes), vec![])
+                .expect("the committer takes the write");
+        }
         committer.flush();
         Arc::new(committer.crashed())
+    }
+
+    /// The file a test writes `key`'s record to: the root's own for a root's record, and for a
+    /// breaker's, the file of a group the breaker heads.
+    fn file_of(key: &super::CheckpointKey) -> super::records::CheckpointFile {
+        match key {
+            super::CheckpointKey::Identity(breaker)
+            | super::CheckpointKey::Released(breaker)
+            | super::CheckpointKey::Part { breaker, .. } => {
+                super::records::CheckpointFile::Group(*breaker)
+            }
+            super::CheckpointKey::Sink(root) => super::records::CheckpointFile::Sink(*root),
+        }
     }
 
     /// A record that does not decode refuses the start: a breaker's identity, or a sink's record.
@@ -1749,8 +1924,9 @@ mod tests {
     fn groups(root: &ProducerSlot) -> Vec<(String, Option<(usize, bool)>)> {
         let mut stores = Vec::new();
         let mut groups = Vec::new();
-        let complete =
-            super::walk_roots_grouped(std::slice::from_ref(root), &mut |breaker, group| {
+        let complete = super::StoreGroups::gather(std::slice::from_ref(root))
+            .unwrap()
+            .visit(std::slice::from_ref(root), &mut |breaker, group| {
                 let mut index = |store: &crate::interpreter::tile_operators::StoreCell| {
                     let address = super::store_address(store);
                     stores
@@ -1764,7 +1940,7 @@ mod tests {
                 let place = match group {
                     super::Group::None => None,
                     super::Group::Head(store) => Some((index(store), true)),
-                    super::Group::Member(store) => Some((index(store), false)),
+                    super::Group::Member(store, _) => Some((index(store), false)),
                 };
                 let name = breaker.name();
                 groups.push((name.split('#').next().unwrap_or(&name).to_owned(), place));
@@ -1831,12 +2007,22 @@ mod tests {
                     .all(|(_, place)| *place == Some((0, false))),
             "the outer body above the inner store joins the outer group: {groups:?}"
         );
+        let mut drivers: Vec<_> = groups
+            .iter()
+            .filter(|(name, _)| name == "InductionDriver")
+            .map(|(_, place)| *place)
+            .collect();
+        drivers.sort();
+        assert_eq!(
+            drivers,
+            [Some((0, false)), Some((1, false))],
+            "each driver joins its own recurrence store in a nested loop: {groups:?}"
+        );
         assert!(
-            groups.len() > inner + 1
-                && groups[inner + 1..]
-                    .iter()
-                    .all(|(_, place)| *place == Some((1, false))),
-            "the breakers beneath the inner store join the inner group: {groups:?}"
+            groups[inner + 1..]
+                .iter()
+                .all(|(name, place)| name == "InductionDriver" || *place == Some((1, false))),
+            "the other breakers beneath the inner store belong to the inner group: {groups:?}"
         );
     }
 
@@ -1923,7 +2109,11 @@ mod tests {
             Ok(std::collections::HashMap::new())
         }
 
-        fn commit(&self, _: Vec<super::records::Batch>) -> Result<(), super::CheckpointError> {
+        fn commit(
+            &self,
+            _: super::records::CheckpointFile,
+            _: Vec<super::records::Batch>,
+        ) -> Result<(), super::CheckpointError> {
             Err(super::CheckpointError::Storage("the disk is full".into()))
         }
     }
@@ -2359,7 +2549,11 @@ mod tests {
             Ok(std::collections::HashMap::new())
         }
 
-        fn commit(&self, _: Vec<super::records::Batch>) -> Result<(), super::CheckpointError> {
+        fn commit(
+            &self,
+            _: super::records::CheckpointFile,
+            _: Vec<super::records::Batch>,
+        ) -> Result<(), super::CheckpointError> {
             if self
                 .commits
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst)

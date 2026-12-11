@@ -2038,9 +2038,9 @@ mod tests {
             context::{GlobalContext, compile_program},
             load::LoadedProgram,
         };
-        use crate::interpreter::durability::{CheckpointCommitter, RedbStorage, TempFile};
+        use crate::interpreter::durability::{CheckpointCommitter, RedbStorage, TempDirectory};
 
-        let file = TempFile::new();
+        let file = TempDirectory::new();
         let run = || {
             let mut ctx = GlobalContext::default();
             let loaded = LoadedProgram::test("[x * 2 for x in [1, 2, 3, 4]]");

@@ -1806,6 +1806,24 @@ enum EnginePart {
     },
 }
 
+#[cfg(test)]
+pub(super) fn stored_induction_frontier(
+    storage: &crate::interpreter::durability::CheckpointCommitter,
+    breaker: usize,
+    row: Path,
+) -> Option<Position> {
+    let key = crate::interpreter::durability::CheckpointKey::Part {
+        breaker,
+        part: Part::Key(checkpoint::encode_key(&EngineKey::Frontier(row))),
+    };
+    let bytes = storage.latest(&key)?;
+    let EnginePart::Frontier(frontier) = checkpoint::decode("induction engine frontier", &bytes)
+    else {
+        panic!("a frontier part holds an engine frontier")
+    };
+    frontier
+}
+
 impl CommitEngine {
     /// Every position at which the engine holds a part: its domain and the positions of the
     /// changes it keeps.
@@ -3844,6 +3862,24 @@ struct InductionState {
 }
 
 impl InductionStoreProducer {
+    pub(crate) fn settle_recovered_rows(&self, rows: &Projection) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state
+            .body_producer
+            .release(rows.guard(state.body_producer.tiling()));
+        for (_, seed) in &state.seed_producers {
+            seed.release(rows.guard(seed.tiling()));
+        }
+        for (depth, complete) in state.complete_rows.iter_mut().enumerate() {
+            *complete = complete.union(&rows.whole_keys_at(CurryLevel::new(depth)));
+        }
+        let tile = self.render_store(&state);
+        state.breaker.publish(tile);
+    }
+
     /// The checkpoint of `state`'s unkeyed part: everything but its engines.
     fn copy(&self, state: &InductionState) -> InductionStoreCheckpoint {
         InductionStoreCheckpoint {
@@ -6213,6 +6249,7 @@ impl TileOperator for InductionDriver {
             .breaking(shared_consumer(consumer), placement),
             read_keys: self.read_keys.clone(),
             state: std::sync::Mutex::new(InductionDriverState {
+                release_waker: None,
                 store_producer,
                 source_producer,
                 source_news,
@@ -6340,6 +6377,8 @@ struct InductionDriverProducer {
     state: std::sync::Mutex<InductionDriverState>,
 }
 struct InductionDriverState {
+    /// The coordinator to wake if a reader releases the prefix the store redelivered.
+    release_waker: Option<std::task::Waker>,
     store_producer: Box<dyn TileProducer>,
     source_producer: Box<dyn TileProducer>,
     /// Whether the source has notified since it was last read.
@@ -6354,7 +6393,7 @@ struct InductionDriverState {
     /// producer's own output, not recurrence state: a row is never read back to
     /// compute a later one.
     window: DriverWindow,
-    /// The path of the highest position emitted, or `None` before the first. This is the
+    /// The highest position emitted or skipped after its readers released it. This is the
     /// item cursor, and it is not recoverable from the window, which a release compacts
     /// emitted rows away from.
     emitted_through: Option<Path>,
@@ -6386,6 +6425,11 @@ struct InductionDriverState {
     reseeded: Option<(Path, Vec<Value>)>,
     /// What the last consume rendered.
     rendered: Tile,
+}
+
+#[cfg(test)]
+pub(super) fn stored_induction_emission(bytes: &[u8]) -> Option<Path> {
+    checkpoint::decode::<InductionDriverCheckpoint>("induction driver", bytes).emitted_through
 }
 
 impl InductionDriverProducer {
@@ -6573,15 +6617,33 @@ impl TileProducer for InductionDriverProducer {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = &mut *state_guard;
 
-        // Retention only: this driver's cursor is the store's frontier, so a
-        // release says nothing about progress — it only reclaims rows the body
-        // has consumed and the store has decided.
         state.window.reclaim(&obsolete_guard);
+        if let Some(waker) = &state.release_waker {
+            waker.wake_by_ref();
+        }
     }
 }
 
 /// A change to the source, seeds, enclosing parameters or store wakes the driver.
 impl Breaker for InductionDriverProducer {
+    fn begin_run(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .release_waker = None;
+    }
+
+    fn take_ready_input(&self) -> Option<TileGuard> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.release_waker.as_ref()?;
+        self.released_decision(&state)?;
+        state.release_waker = None;
+        Some(state.source_producer.tiling().universal_guard())
+    }
+
     fn poll_at_start(&self) -> bool {
         true
     }
@@ -6625,6 +6687,24 @@ impl Breaker for InductionDriverProducer {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.rendered = self.step(&mut state);
     }
+
+    fn consume_for_dispatch(
+        &self,
+        _: InputId,
+        _: TileGuard,
+        pushes: &mut crate::interpreter::dispatcher::Pushes<'_>,
+    ) {
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.rendered = self.step(&mut state);
+            state.release_waker =
+                (state.decided_through > state.emitted_through).then(|| pushes.claimant_waker());
+        }
+        pushes.push_final(self);
+    }
 }
 
 impl BreakingProducer for InductionDriverProducer {
@@ -6641,6 +6721,62 @@ impl BreakingProducer for InductionDriverProducer {
 }
 
 impl Checkpointed for InductionDriverProducer {
+    fn induction_recurrence(&self) -> Option<usize> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.store_producer.recurrence_of()
+    }
+
+    fn settle_recovered_rows(&self, rows: &Projection) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let depth = state.window.levels_above();
+        let row_level = CurryLevel::new(depth - 1);
+        let keys = rows.whole_keys_at(row_level);
+        let guard = rows.guard(self.tiling());
+        state.window.reclaim(&guard);
+        state.rendered.remove_guarded(guard);
+        if state
+            .emitted_through
+            .as_ref()
+            .and_then(Path::split_position)
+            .is_some_and(|(row, _)| keys.contains_path(row))
+        {
+            state.decided_through = state.emitted_through.clone();
+        }
+        if state
+            .reseeded
+            .as_ref()
+            .is_some_and(|(row, _)| keys.contains_path(row))
+        {
+            state.reseeded = None;
+        }
+        for input in [&state.source_producer, &state.store_producer]
+            .into_iter()
+            .chain(&state.seeds)
+        {
+            input.release(rows.guard(input.tiling()));
+        }
+        let pair_keys = keys.with_levels_paired(depth - 1, depth - 1, ("_0", "_1"));
+        let pairs = &state
+            .nested
+            .as_ref()
+            .expect("a nested drive has pairs")
+            .pairs;
+        pairs.release(Projection::keys_at(row_level, pair_keys).guard(pairs.tiling()));
+        if state.source_complete.len() <= depth {
+            state.source_complete.resize(depth + 1, Predicate::False);
+        }
+        for (level, complete) in state.source_complete.iter_mut().enumerate() {
+            *complete = complete.union(&rows.whole_keys_at(CurryLevel::new(level)));
+        }
+        state.source_fully_released |= keys.is_true();
+    }
+
     /// The window of emitted rows, the cursors over the source, what the source called complete
     /// and absent, and the last rendering. The decoded source is a cache of input the drive has
     /// not released. A drive compiled again reads its source whole at its first step, since
@@ -6691,9 +6827,53 @@ impl Checkpointed for InductionDriverProducer {
         state.reseeded = saved.reseeded;
         state.rendered = saved.rendered;
     }
+
+    fn recovered(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut released = state.source_producer.obsolete_guard();
+        // A flat drive over an advanced stream inherits the prefix consumed by its
+        // predecessor. The new source subscription has issued no release for that prefix.
+        if let Some(through) = &state.source_released_through {
+            let levels = path_levels(state.source_producer.tiling());
+            released = released.union(&domain_prefix_over(through.to_vec(), &levels));
+        }
+        retain_released_completion(&mut state.source_complete, &released);
+    }
+}
+
+/// Keep the facts about source keys the driver released. Its decoded source is rebuilt from
+/// the first read after a restart. That read can come from an older checkpoint, so only a new
+/// source statement can prove the unreleased part of a row has no outstanding positions.
+fn retain_released_completion(complete: &mut [Predicate], release: &TileGuard) {
+    let released =
+        Projection::of(release).expect("a driver's source release names whole positions");
+    for (depth, statement) in complete.iter_mut().enumerate() {
+        *statement = statement.intersect(&released.whole_keys_at(CurryLevel::new(depth)));
+    }
 }
 
 impl InductionDriverProducer {
+    /// A replayed decision can reach the store before the driver reaches its position.
+    /// The body needs no new row in the skipped interval once every reader has released it.
+    fn released_decision(&self, state: &InductionDriverState) -> Option<Path> {
+        let through = state
+            .decided_through
+            .as_ref()
+            .filter(|p| Some(*p) > state.emitted_through.as_ref())?;
+        let levels = path_levels(self.tiling());
+        let prefix = domain_prefix_over(through.to_vec(), &levels);
+        let owed = match &state.emitted_through {
+            Some(last) => guard_minus(&prefix, &domain_prefix_over(last.to_vec(), &levels)),
+            None => prefix,
+        };
+        self.reclaimed_guard()
+            .subsumes(&owed)
+            .then(|| through.clone())
+    }
+
     /// Emit the next safe position when the store has decided its predecessor, then
     /// release the consumed inputs and render the body's input.
     fn step(&self, state: &mut InductionDriverState) -> Tile {
@@ -6854,12 +7034,15 @@ impl InductionDriverProducer {
                 .cloned()
                 .unwrap_or(Predicate::False)
         };
-        debug_assert!(
-            frontier.as_ref() <= state.emitted_through.as_ref(),
-            "the store decided through {frontier:?} but the driver has only emitted \
-             through {:?} — a decision cannot precede the input it decides",
-            state.emitted_through
-        );
+        if let Some(through) = self.released_decision(state) {
+            if state.first_position && state.nested.is_none() {
+                for seed in &state.seeds {
+                    seed.release(seed.tiling().universal_guard());
+                }
+            }
+            state.first_position = false;
+            state.emitted_through = Some(through);
+        }
         // What the source calls complete, stated at the position level: each level's
         // statement read at the paths beneath it, completeness being downward-closed.
         let settled = (0..=levels_above)
@@ -12326,6 +12509,80 @@ mod tests {
         assert_eq!(restored.complete(), drive.complete());
     }
 
+    #[test]
+    fn a_late_reader_release_admits_the_replayed_decision_without_another_source_item() {
+        use crate::interpreter::dispatcher::{Dispatcher, PipelineId, in_pipeline_for_test};
+        let (fan, _reader) = summing_loop(&[1, 2]);
+        let drive = drive_of(&fan);
+        let mut saved: InductionDriverCheckpoint =
+            checkpoint::decode("a drive", &drive.encode_unkeyed());
+        saved.decided_through = Some(position_path(&[1]));
+        drive
+            .restore_parts(&checkpoint::encode("a drive", &saved), drive.keyed_parts())
+            .expect("the driver restores its observed store decision");
+        let dispatcher = Dispatcher::new(vec![vec![]], 1);
+        let mut pushes = dispatcher.pushes(PipelineId(0));
+        in_pipeline_for_test(|| {
+            drive.consume_held(
+                InputId::ONLY,
+                drive.input_tiling(InputId::ONLY).universal_guard(),
+                Some(&mut pushes),
+            )
+        });
+        dispatcher.land(pushes);
+        drive.release(through(0));
+        assert!(
+            drive.take_ready_input().is_none(),
+            "the reader still holds position 1"
+        );
+        let before = dispatcher.changes();
+        drive.release(through(1));
+        assert_ne!(
+            before,
+            dispatcher.changes(),
+            "the last reader release wakes the coordinator before it checks readiness"
+        );
+        let ready = drive
+            .take_ready_input()
+            .expect("releasing the whole decided interval readies the driver");
+        drive.consume_in_pipeline(InputId::ONLY, ready);
+        let saved: InductionDriverCheckpoint =
+            checkpoint::decode("a drive", &drive.encode_unkeyed());
+        assert_eq!(
+            saved.emitted_through,
+            Some(position_path(&[1])),
+            "the cursor advances past both released positions"
+        );
+        assert!(
+            saved.rendered.paths_at(CurryLevel::OUTERMOST).is_empty(),
+            "the driver produces neither released body row"
+        );
+    }
+
+    #[test]
+    fn recovery_keeps_the_consumed_prefix_of_a_new_source_subscription() {
+        let items = [1, 2, 3];
+        let (fan, _producer) = summing_loop(&items);
+        step_induction(&fan, 0..2);
+        let drive = drive_of(&fan);
+        let (new_fan, _new_producer) = summing_loop(&items);
+        let new_drive = drive_of(&new_fan);
+        new_drive
+            .restore_parts(&drive.encode_unkeyed(), drive.keyed_parts())
+            .expect("the drive restores its consumed prefix");
+        new_drive.recovered();
+        let recovered: InductionDriverCheckpoint =
+            checkpoint::decode("a drive", &new_drive.encode_unkeyed());
+        assert_eq!(
+            recovered.source_complete,
+            vec![Predicate::at_or_below_in(
+                Value::UInt(1),
+                &Extent::Base(BaseType::UInt)
+            )],
+            "the new subscription inherits completion through the consumed prefix alone"
+        );
+    }
+
     /// An induction drive's copy as its rendering and the encoding of the rest. A rendering's
     /// records hold their fields in a map, which encodes in its iteration order, so two copies of
     /// one rendering compare as tiles rather than as bytes.
@@ -14587,6 +14844,50 @@ mod tests {
             &rows_without_pending_positions(1, &none),
             &[7, 7]
         ));
+    }
+
+    #[test]
+    fn recovery_waits_for_the_source_to_restate_the_unreleased_part_of_a_row() {
+        let closed = Predicate::at_or_below(Value::UInt(1));
+        let mut complete = vec![closed.clone(), closed.descend(1)];
+        // All of row 0 and the first position of row 1 have been consumed. Before the
+        // crash the driver knew every position of row 1, but its source may restore behind it.
+        let released = domain_prefix_over(vec![Value::UInt(1), Value::UInt(0)], &[]);
+        retain_released_completion(&mut complete, &released);
+        assert!(
+            complete[0].contains(&Value::UInt(0)),
+            "the earlier released row stays closed"
+        );
+        assert!(
+            !complete[0].contains(&Value::UInt(1)),
+            "an empty read cannot finish the partial row"
+        );
+        assert!(
+            complete[1].contains_path(&position_path(&[1, 0])),
+            "the emitted position stays decided"
+        );
+        assert!(
+            !complete[1].contains_path(&position_path(&[1, 1])),
+            "the next position needs redelivery"
+        );
+    }
+
+    #[test]
+    fn recovery_keeps_a_whole_row_released_in_overlapping_parts() {
+        let first = Predicate::at_or_below(Value::UInt(1));
+        let second = Predicate::point(Value::UInt(1)).union(&Predicate::point(Value::UInt(2)));
+        let zero = Predicate::point(Value::UInt(0));
+        let keys = Predicate::qualified(first, zero.clone())
+            .union(&Predicate::qualified(second, Predicate::True.minus(&zero)));
+        let release =
+            CurryLevel::new(1).wrap_guard(TileGuard::Function(FunctionGuard::Domain(keys)));
+        let mut complete = [Predicate::True];
+        retain_released_completion(&mut complete, &release);
+        assert_eq!(
+            complete[0],
+            Predicate::point(Value::UInt(1)),
+            "only row 1 was released at every child key"
+        );
     }
 
     /// A source that delivered row 1 before row 0 leaves row 1 unfolded and has no say about

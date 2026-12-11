@@ -2170,6 +2170,17 @@ pub trait BreakingProducer: TileProducer + Breaker + Checkpointed {
 /// itself: a durable run skips the copy of a breaker that no call has reached since its last copy,
 /// and this restriction makes the skip sound (`crate::interpreter::durability::Capture::touch`).
 pub trait Checkpointed: TileProducer {
+    /// The recurrence fan whose store and induction driver must checkpoint the same decisions.
+    fn induction_recurrence(&self) -> Option<usize> {
+        None
+    }
+
+    /// Discharge whole enclosing rows after every external reader of a nested induction
+    /// has released them.
+    fn settle_recovered_rows(&self, _: &Projection) {
+        unreachable!("only a nested induction driver receives its store's settled rows")
+    }
+
     /// What changed since this method last answered ([`Changes`]), with the part of each key it
     /// changed encoded. The answer covers every change since the previous call, and the call starts
     /// the next interval: the breaker clears what it gathered. A keyed breaker records each change

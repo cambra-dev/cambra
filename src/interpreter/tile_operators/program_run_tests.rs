@@ -4284,10 +4284,10 @@ fn recovers_at_crash_points(run: &Run<'_>, every: bool) {
             else {
                 return false;
             };
-            for kept in 1..pending {
+            for kept in 1..pending.batches {
                 let crash = Crash::Step {
                     after: step,
-                    kept: Some(kept),
+                    kept: Some(Kept::First(kept)),
                 };
                 let reached = recovers(run, Durable::memory(lag), Some(crash)).is_some();
                 assert!(
@@ -4304,7 +4304,7 @@ fn recovers_at_crash_points(run: &Run<'_>, every: bool) {
     // and crash before committing it to exercise the loss regardless of the sampled schedules.
     let crash = Crash::FirstPending;
     assert!(
-        recovers(run, Durable::memory(LAG), Some(crash)).is_some_and(|pending| pending > 0),
+        recovers(run, Durable::memory(LAG), Some(crash)).is_some_and(|pending| pending.batches > 0),
         "a crash with a batch queued recovers after losing that batch: {source}"
     );
     // Storage in a redb file runs only with every row in one pull, a retaining source and one
@@ -4326,6 +4326,567 @@ fn recovers_at_crash_points(run: &Run<'_>, every: bool) {
             "a run over redb storage takes a step: {source}"
         );
     }
+}
+
+#[rstest_log::rstest]
+#[case::a_nested_loop(indoc! {"
+    total := 0
+    for x in source1():
+        for y in [1, 2]:
+            total += x * y
+    total
+"}, "45")]
+#[case::a_nested_accumulator(indoc! {"
+    total := 0
+    for x in source1():
+        inner := 0
+        for y in [1, 2, 3]:
+            inner += x + y
+        total += inner * x
+    total
+"}, "255")]
+#[case::three_nested_loops(indoc! {"
+    total := 0
+    for x in source1():
+        for y in [1, 2, 3]:
+            for z in [1, 2]:
+                total += x * y * z
+    total
+"}, "270")]
+#[case::two_nested_loops_in_one_loop(indoc! {"
+    total := 0
+    for x in source1():
+        for y in [1, 2]:
+            total += x * y
+        for z in [1, 2, 3]:
+            total += x * z
+    total
+"}, "135")]
+#[case::a_nested_loop_over_the_source(indoc! {"
+    total := 0
+    for x in source1():
+        for y in source1():
+            total += x * y
+    total
+"}, "225")]
+#[case::a_reader_of_each_inner_write(indoc! {"
+    total := 0
+    seen: Feed(_)
+    for x in source1():
+        for y in [1, 2]:
+            total += x * y
+            seen << total
+    total + sum(seen)
+"}, "225")]
+#[case::a_transaction(indoc! {"
+    pool: Cell(Int) := 100
+    for x in source1():
+        with begin():
+            pool := pool - x
+    await_final(pool)
+"}, "85")]
+#[case::a_reply_per_transaction(indoc! {"
+    out: Feed(_)
+    pool: Cell(Int) := 100
+    for x in source1():
+        with begin():
+            pool := pool - x
+            out << pool
+    out
+"}, "[u0: 99, u1: 97, u2: 94, u3: 90, u4: 85]")]
+#[case::a_reply_over_a_concatenation(indoc! {"
+    out: Feed(_)
+    pool: Cell(Int) := 100
+    for x in source1() ++ [10]:
+        with begin():
+            pool := pool - x
+            out << x
+    out
+"}, "[`0(u0): 1, `0(u1): 2, `0(u2): 3, `0(u3): 4, `0(u4): 5, `1(u0): 10]")]
+#[case::two_writers_replying_on_one_store(indoc! {"
+    out: Feed(_)
+    pool: Cell(Int) := 100
+    for x in source1():
+        with begin():
+            pool := pool - x
+            out << pool
+    for y in source1():
+        with begin():
+            pool := pool + 10 * y
+            out << pool
+    out
+"}, Answer::SomeSerialOrder {
+    start: 100,
+    writers: &[("`out<<", &[-1, -2, -3, -4, -5]), ("`out<<#1", &[10, 20, 30, 40, 50])],
+})]
+fn a_crash_that_keeps_one_file_behind_the_others_recovers(
+    #[case] source: &str,
+    #[case] expected: Answer,
+    #[values((1, false, 1), (1, true, 4), (usize::MAX, true, 1), (usize::MAX, false, 4))]
+    configuration: (usize, bool, usize),
+) {
+    let (rows, retains, workers) = configuration;
+    let run = Run {
+        source,
+        expected: &expected,
+        rows,
+        retains,
+        workers,
+    };
+    let mut crashes = 0;
+    let mut skipped_files = 0;
+    for lag in [1, LAG] {
+        at_crash_points(every_crash_point(), |step| {
+            let Some(pending) = recovers(&run, Durable::memory(lag), Some(Crash::after(step)))
+            else {
+                return false;
+            };
+            crashes += 1;
+            if pending.files > 1 {
+                for file in 0..pending.files {
+                    let crash = Crash::Step {
+                        after: step,
+                        kept: Some(Kept::AllBut(file)),
+                    };
+                    let cut = recovers(&run, Durable::memory(lag), Some(crash));
+                    skipped_files += usize::from(cut.is_some_and(|p| p.split_files));
+                    assert!(
+                        cut.is_some() || workers > 1,
+                        "a run that reached a crash point reaches it again: {source}, {rows} rows, \
+                         retains {retains}"
+                    );
+                }
+            }
+            true
+        });
+    }
+    if every_crash_point() && workers == 1 {
+        assert!(
+            skipped_files > 0,
+            "an exhaustive one-worker run exercises a split across checkpoint files"
+        );
+    }
+    eprintln!("{crashes} step crashes and {skipped_files} per-file crashes recovered");
+}
+
+#[test]
+fn nested_redelivery_ahead_of_the_outer_driver() {
+    let source = indoc! {"
+        total := 0
+        for x in source1():
+            for y in [1, 2]:
+                total += x * y
+        total
+    "};
+    let run = Run {
+        source,
+        expected: &Answer::Exactly("45".into()),
+        rows: usize::MAX,
+        retains: false,
+        workers: 1,
+    };
+    let cut = recover_inspecting(
+        &run,
+        Durable::memory(usize::MAX),
+        Some(Crash::Step {
+            after: 44,
+            kept: Some(Kept::AllBut(0)),
+        }),
+        |storage, recovery| {
+            use crate::interpreter::commit_operator::stored_induction_frontier;
+            use crate::interpreter::durability::{CheckpointKey, walk_roots};
+            use crate::interpreter::{Path, Position};
+            let mut index = 0;
+            let mut stores = 0;
+            let complete = walk_roots(&recovery.roots, &mut |breaker| {
+                let at = index;
+                index += 1;
+                if breaker.as_induction_store().is_none() {
+                    return;
+                }
+                stores += 1;
+                if breaker.tiling().levels() == 0 {
+                    assert!(
+                        storage.latest(&CheckpointKey::Identity(at)).is_none(),
+                        "the skipped outer store restarts before its first decision"
+                    );
+                } else {
+                    for (row, decided) in [(0, 1), (1, 0)] {
+                        let path = Path::from(vec![Value::UInt(row)]);
+                        assert_eq!(
+                            stored_induction_frontier(storage, at, path),
+                            Some(Position::new(Value::UInt(decided))),
+                            "the inner file holds the completed first row and part of the second"
+                        );
+                    }
+                }
+            });
+            assert!(
+                complete && stores == 2,
+                "the crash cut checks both store records"
+            );
+        },
+    )
+    .expect("the crash precedes the final output");
+    assert!(
+        cut.split_files,
+        "the crash keeps the inner file and loses the outer file"
+    );
+}
+
+/// Recover the finite nested accumulator after a cut and return its answer and the pending queue.
+fn recover_nested_accumulator(
+    step: usize,
+    kept: Option<Kept>,
+    workers: usize,
+    lag: usize,
+    crash_again: Option<u64>,
+    inspect: impl FnOnce(&crate::interpreter::durability::CheckpointCommitter, &Persisting),
+) -> Option<(String, Pending)> {
+    use crate::interpreter::dispatcher::Ended;
+    let source = indoc! {"
+        total := 0
+        for a in [1, 2, 3]:
+            inner := 0
+            for b in [1, 2, 3, 4]:
+                inner += a + b
+            total += inner * a
+        total
+    "};
+    let main = std::sync::Arc::new(MainAnswers::default());
+    let recipient: std::sync::Arc<dyn crate::interpreter::DataSink> =
+        std::sync::Arc::new(KeepsFirst {
+            answers: main.clone(),
+            ..KeepsFirst::default()
+        });
+    let (mut crashed, pending, stopped) = stop_nested_run(
+        source,
+        &recipient,
+        TestCommitter::new(Durable::memory(lag)),
+        Crash::Step { after: step, kept },
+        workers,
+        |_| {},
+    )?;
+    let mut inspect = Some(inspect);
+    if let Some(row) = crash_again {
+        crashed.lag = usize::MAX;
+        let (second, lost, _) = stop_nested_run(
+            source,
+            &recipient,
+            crashed,
+            Crash::FirstPending,
+            workers,
+            |recovery| {
+                inspect.take().unwrap()(&stopped, recovery);
+                recovery.committer.flush();
+                check_durable_discharge(&recovery.committer.committer.crashed(), recovery, row);
+            },
+        )
+        .expect("the restored graph writes a batch after recording the row discharge");
+        assert!(
+            lost.batches > 0,
+            "the second crash loses a batch after the discharge became durable"
+        );
+        crashed = second;
+    }
+    let (_ctx, _feed, slot, targets) =
+        compiled_over_source1(source, &[], crate::interpreter::Predicate::True, &recipient);
+    let mut observer = Persisting::start(source, vec![slot], crashed, None);
+    if let Some(inspect) = inspect {
+        inspect(&stopped, &observer);
+    }
+    drop(stopped);
+    let mut pauses = 0;
+    while let Ended::Paused(_) = targets
+        .run_with_workers(usize::MAX, workers, &mut observer)
+        .unwrap_or_else(|refused| panic!("{refused}"))
+    {
+        pauses += 1;
+        assert!(
+            pauses < RUNS_TO_END,
+            "the recovered run ends: crash after {step}, {kept:?}"
+        );
+    }
+    observer.settle();
+    let value = main.kept.value().expect("the `main` output's value");
+    Some((rendered_in_key_order(&value), pending))
+}
+
+fn stop_nested_run(
+    source: &str,
+    recipient: &std::sync::Arc<dyn crate::interpreter::DataSink>,
+    storage: TestCommitter,
+    crash: Crash,
+    workers: usize,
+    inspect: impl FnOnce(&Persisting),
+) -> Option<(
+    TestCommitter,
+    Pending,
+    std::sync::Arc<crate::interpreter::durability::CheckpointCommitter>,
+)> {
+    use crate::interpreter::dispatcher::Ended;
+    let sends_end = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
+    let first: std::sync::Arc<dyn crate::interpreter::DataSink> = std::sync::Arc::new(UntilCrash {
+        recipient: recipient.clone(),
+        crashed: sends_end.clone(),
+    });
+    let (_ctx, _feed, slot, targets) =
+        compiled_over_source1(source, &[], crate::interpreter::Predicate::True, &first);
+    let mut observer = Persisting::start(source, vec![slot], storage, Some(crash));
+    inspect(&observer);
+    observer.sends_end = sends_end;
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        while let Ended::Paused(_) = targets
+            .run_with_workers(usize::MAX, workers, &mut observer)
+            .unwrap_or_else(|refused| panic!("{refused}"))
+        {}
+    }));
+    match ran {
+        Ok(()) => return None,
+        Err(payload) if payload.is::<Crashed>() => {}
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+    let pending = observer.pending_at_crash.unwrap_or_default();
+    let crashed = observer
+        .crashed
+        .take()
+        .expect("the crash leaves a committer");
+    Some((crashed, pending, observer.committer.committer.clone()))
+}
+
+#[test]
+fn a_nested_accumulator_recovers_a_crash_that_leaves_a_reader_behind_its_breaker() {
+    let (answer, _) = recover_nested_accumulator(7, None, 1, 7, None, |_, _| {})
+        .expect("the seventh crash point is reached");
+    assert_eq!(answer, "116");
+}
+
+/// The enclosing store has decided row 0 while the inner group has no record. At the
+/// later cut the enclosing store has finished and the inner group still owes position (2, 3).
+#[rstest::rstest]
+#[case::inner_group_has_no_record(70, 1, usize::MAX, 0, None)]
+#[case::inner_groups_last_position_is_outstanding(115, 2, 102, 2, Some((2, 3)))]
+fn a_nested_accumulator_recovers_when_its_enclosing_group_is_ahead(
+    #[case] step: usize,
+    #[case] file: usize,
+    #[case] lag: usize,
+    #[case] outer: u64,
+    #[case] inner: Option<(u64, u64)>,
+    #[values(false, true)] crash_again: bool,
+) {
+    let (answer, cut) = recover_nested_accumulator(
+        step,
+        Some(Kept::AllBut(file)),
+        1,
+        lag,
+        crash_again.then_some(outer),
+        |storage, recovery| check_settled_cut(storage, recovery, outer, inner),
+    )
+    .expect("the nested accumulator reaches the cross-file cut");
+    assert!(
+        cut.split_files,
+        "the crash keeps one file and loses another"
+    );
+    assert_eq!(
+        answer, "116",
+        "each nested row contributes its sum exactly once"
+    );
+}
+
+/// Check the nested group's released inputs in storage before the second crash.
+fn check_durable_discharge(
+    storage: &crate::interpreter::durability::CheckpointCommitter,
+    recovery: &Persisting,
+    row: u64,
+) {
+    use crate::interpreter::durability::{CheckpointKey, walk_roots};
+    let mut at = 0;
+    let mut checked = Vec::new();
+    let complete = walk_roots(&recovery.roots, &mut |breaker| {
+        let index = at;
+        at += 1;
+        let edge = if breaker.as_induction_store().is_some() && breaker.tiling().levels() == 1 {
+            "body"
+        } else if breaker.induction_recurrence().is_some() && breaker.tiling().levels() == 2 {
+            "source"
+        } else {
+            return;
+        };
+        let bytes = storage
+            .latest(&CheckpointKey::Released(index))
+            .unwrap_or_else(|| {
+                panic!("the nested group's durable record names its {edge} release")
+            });
+        let guards: Vec<crate::interpreter::TileGuard> =
+            super::checkpoint::try_decode("a nested breaker's input releases", &bytes).unwrap();
+        let mut guards = guards.iter();
+        breaker.visit_input_producers(&mut |role, _| {
+            let guard = guards.next().expect("each recorded input has one release");
+            if role == edge {
+                assert!(guard.covers_path(&[Value::UInt(row)]),
+                    "the nested group's durable {edge} release covers the discharged row {row}: {guard:?}");
+                checked.push(edge);
+            }
+        });
+    });
+    checked.sort_unstable();
+    assert!(
+        complete && checked == ["body", "source"],
+        "both nested records carry the discharge"
+    );
+}
+
+/// Check the stopped process's durable cursors and the new process's input releases before
+/// the first claim. `inner` names the decided and emitted positions in the enclosing row.
+fn check_settled_cut(
+    storage: &crate::interpreter::durability::CheckpointCommitter,
+    recovery: &Persisting,
+    outer: u64,
+    inner: Option<(u64, u64)>,
+) {
+    use crate::interpreter::commit_operator::{
+        stored_induction_emission, stored_induction_frontier,
+    };
+    use crate::interpreter::durability::{CheckpointKey, walk_roots};
+    use crate::interpreter::{Path, Position};
+    let row = Value::UInt(outer);
+    let mut verified = Vec::new();
+    let mut index = 0;
+    let complete = walk_roots(&recovery.roots, &mut |breaker| {
+        let at = index;
+        index += 1;
+        let edge = if breaker.as_induction_store().is_some() {
+            if breaker.tiling().levels() == 0 {
+                let frontier = stored_induction_frontier(storage, at, Path::default());
+                assert_eq!(
+                    frontier,
+                    Some(Position::new(row.clone())),
+                    "the stopped enclosing store decided the specified row"
+                );
+                verified.push("outer store");
+                return;
+            }
+            let frontier = stored_induction_frontier(storage, at, Path::from(vec![row.clone()]));
+            assert_eq!(
+                frontier,
+                inner.map(|(at, _)| Position::new(Value::UInt(at))),
+                "the inner file holds the earlier store frontier"
+            );
+            if inner.is_none() {
+                assert!(
+                    storage.latest(&CheckpointKey::Identity(at)).is_none(),
+                    "the skipped inner store has no record"
+                );
+            }
+            "body"
+        } else if breaker.induction_recurrence().is_some() && breaker.tiling().levels() == 2 {
+            let emission = storage
+                .latest(&CheckpointKey::unkeyed(at))
+                .and_then(|bytes| stored_induction_emission(&bytes));
+            assert_eq!(
+                emission,
+                inner.map(|(_, at)| Path::from(vec![row.clone(), Value::UInt(at)])),
+                "the inner driver has emitted exactly the position given by the cut"
+            );
+            "source"
+        } else {
+            return;
+        };
+        breaker.visit_input_producers(&mut |role, input| {
+            if role == edge {
+                let release = input.obsolete_guard();
+                assert!(release.covers_path(std::slice::from_ref(&row)),
+                    "recovery discharges the whole inner row on the {role} edge before the first claim");
+                if inner.is_none() {
+                    assert!(!release.covers_path(&[Value::UInt(2)]),
+                        "the row the enclosing reader still needs stays live on the {role} edge");
+                }
+                verified.push(edge);
+            }
+        });
+    });
+    assert!(
+        complete,
+        "the restored graph can be read before the first claim"
+    );
+    verified.sort_unstable();
+    assert_eq!(
+        verified,
+        ["body", "outer store", "source"],
+        "the cut checks both store records and the nested driver's release"
+    );
+}
+
+/// A nested accumulator over literal lists recovers from a crash at every crash point of a run at
+/// four workers, with every prefix of the queued batches kept and with every file but one kept, as
+/// many times as `CAMBRA_CRASH_REPEATS` says (10 by default). `CAMBRA_CRASH_WORKERS` and
+/// `CAMBRA_CRASH_LAG` set the workers of both processes (4) and the crash points between commits
+/// (1). At four workers the crash state differs from run to run. In some of them an inner group
+/// memo's record holds a row complete that its readers' records lack, and recovery must deliver
+/// the row to them (`docs/durability.md`, "Recovery"). An observation, not a
+/// bound: with redelivery only where a round reruns a position the drive emitted before the
+/// restore, about one crash state in 35 stalled the recovered run.
+#[test]
+#[ignore = "a bounded search over crash states, about four minutes"]
+fn a_nested_accumulator_recovers_from_every_crash_at_four_workers() {
+    let knob = |name: &str, default: usize| -> usize {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(default)
+    };
+    let repeats = knob("CAMBRA_CRASH_REPEATS", 10);
+    let workers = knob("CAMBRA_CRASH_WORKERS", 4);
+    let lag = knob("CAMBRA_CRASH_LAG", 1);
+    // Each crash state that fails, with why, and how many ran. A failing recovery panics; the
+    // search goes on, so it reports how many of the crash states fail.
+    let mut failed: Vec<String> = Vec::new();
+    let mut runs = 0;
+    let mut recovered =
+        |step: usize, kept: Option<Kept>, failed: &mut Vec<String>| match std::panic::catch_unwind(
+            std::panic::AssertUnwindSafe(|| {
+                recover_nested_accumulator(step, kept, workers, lag, None, |_, _| {})
+            }),
+        ) {
+            Ok(Some((answer, pending))) => {
+                runs += usize::from(!matches!(kept, Some(Kept::AllBut(_))) || pending.split_files);
+                if answer != "116" {
+                    failed.push(format!("crash after {step}, {kept:?}: answers {answer}"));
+                }
+                Some(pending)
+            }
+            Ok(None) => None,
+            Err(payload) => {
+                runs += 1;
+                let why = payload
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| payload.downcast_ref::<&str>().map(|why| (*why).to_owned()))
+                    .unwrap_or_default();
+                failed.push(format!("crash after {step}, {kept:?}: {why}"));
+                None
+            }
+        };
+    for _ in 0..repeats {
+        for step in 1.. {
+            let Some(pending) = recovered(step, None, &mut failed) else {
+                break;
+            };
+            let kept = (1..pending.batches)
+                .map(Kept::First)
+                .chain((0..pending.files).map(Kept::AllBut));
+            for kept in kept {
+                recovered(step, Some(kept), &mut failed);
+            }
+        }
+    }
+    eprintln!("{runs} crash states, {} fail to recover", failed.len());
+    assert!(
+        failed.is_empty(),
+        "{} of {runs} crash states fail to recover:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
 }
 
 /// Crash after each coordinator claim, including between a body holder's consume and its
@@ -4655,9 +5216,28 @@ const LAG: usize = 3;
 enum Crash {
     /// Stop at coordinator step `after`. Keep the first `kept` queued batches if supplied.
     /// Otherwise the committer flushes at its usual interval.
-    Step { after: usize, kept: Option<usize> },
+    Step { after: usize, kept: Option<Kept> },
     /// Hold all batches until a coordinator step observes one, then lose the queue.
     FirstPending,
+}
+
+/// Which of the batches not durable yet a crash keeps.
+#[derive(Clone, Copy, Debug)]
+enum Kept {
+    /// The first this many, in the order written
+    /// ([`CheckpointCommitter::flush_first`](crate::interpreter::durability::CheckpointCommitter::flush_first)).
+    First(usize),
+    /// Every file's but those of the file at this index among the files that hold some
+    /// ([`CheckpointCommitter::halt_with_all_but`](crate::interpreter::durability::CheckpointCommitter::halt_with_all_but)).
+    AllBut(usize),
+}
+
+/// How many batches, and of how many files, were not durable yet at a crash.
+#[derive(Clone, Copy, Default)]
+struct Pending {
+    batches: usize,
+    files: usize,
+    split_files: bool,
 }
 
 impl Crash {
@@ -4692,17 +5272,17 @@ impl Durable {
 enum StorageKind {
     /// Storage in memory (`CheckpointCommitter::in_memory`).
     Memory,
-    /// A redb file. The test copies it while the committer is quiet and reopens the copy.
+    /// A redb directory. The test copies its files while the committer is quiet.
     Redb,
 }
 
 /// A recovery test's committer, and what a crash leaves of it.
 struct TestCommitter {
     committer: std::sync::Arc<crate::interpreter::durability::CheckpointCommitter>,
-    /// The file of redb storage, `None` for storage in memory. The durable run holds the committer
-    /// too, so the file's drop can remove the file while the redb storage is open. The storage then
-    /// writes to the removed file until the committer drops.
-    file: Option<crate::interpreter::durability::TempFile>,
+    /// The directory of redb storage, `None` for storage in memory. The durable run holds the
+    /// committer too, so the directory's drop can remove the files while the redb storage is open.
+    /// The storage then writes to the removed files until the committer drops.
+    file: Option<crate::interpreter::durability::TempDirectory>,
     lag: usize,
 }
 
@@ -4716,15 +5296,16 @@ impl TestCommitter {
                 file: None,
                 lag: durable.lag,
             },
-            StorageKind::Redb => {
-                Self::over_file(crate::interpreter::durability::TempFile::new(), durable.lag)
-            }
+            StorageKind::Redb => Self::over_file(
+                crate::interpreter::durability::TempDirectory::new(),
+                durable.lag,
+            ),
         }
     }
 
-    fn over_file(file: crate::interpreter::durability::TempFile, lag: usize) -> Self {
+    fn over_file(file: crate::interpreter::durability::TempDirectory, lag: usize) -> Self {
         let storage = crate::interpreter::durability::RedbStorage::create(&file.0)
-            .unwrap_or_else(|refused| panic!("the checkpoint file opens: {refused}"));
+            .unwrap_or_else(|refused| panic!("the checkpoint directory opens: {refused}"));
         Self {
             committer: std::sync::Arc::new(
                 crate::interpreter::durability::CheckpointCommitter::held(std::sync::Arc::new(
@@ -4762,15 +5343,13 @@ impl TestCommitter {
         }
     }
 
-    /// Keep the first `kept` batches not durable yet, as a committer that stops partway through
-    /// making them durable does.
-    fn flush_first(&self, kept: usize) {
-        self.committer.flush_first(kept);
-    }
-
-    /// How many batches are not durable yet.
-    fn uncommitted(&self) -> usize {
-        self.committer.uncommitted()
+    /// How many batches, and of how many files, are not durable yet.
+    fn uncommitted(&self) -> Pending {
+        Pending {
+            batches: self.committer.uncommitted(),
+            files: self.committer.queued_files(),
+            split_files: false,
+        }
     }
 
     /// The committer a crash leaves now, for a process recovered over it: a committer over what the
@@ -4783,11 +5362,7 @@ impl TestCommitter {
                 lag: 1,
             },
             Some(file) => {
-                let copy = crate::interpreter::durability::TempFile::new();
-                self.committer.while_quiet(|| {
-                    std::fs::copy(&file.0, &copy.0)
-                        .unwrap_or_else(|refused| panic!("the checkpoint file copies: {refused}"))
-                });
+                let copy = self.committer.while_quiet(|| file.copy());
                 Self::over_file(copy, 1)
             }
         }
@@ -4812,7 +5387,7 @@ struct Persisting {
     steps: usize,
     crash: Option<Crash>,
     /// How many batches were not durable yet at the crash point, before it made any durable.
-    pending_at_crash: Option<usize>,
+    pending_at_crash: Option<Pending>,
     /// The committer the crash left, taken at the crash point.
     crashed: Option<TestCommitter>,
     /// Set at the crash point, which cuts off the sends of this process ([`UntilCrash`]).
@@ -4889,14 +5464,22 @@ impl crate::interpreter::dispatcher::RunObserver for Persisting {
         self.steps += 1;
         let pending = match self.crash {
             Some(Crash::Step { after, kept }) if after == self.steps => {
-                let pending = self.committer.uncommitted();
+                let mut pending = self.committer.uncommitted();
                 match kept {
-                    Some(kept) => self.committer.flush_first(kept),
-                    None => self.committer.at_crash_point(self.steps),
+                    Some(Kept::AllBut(file)) => {
+                        pending.split_files = self.committer.committer.halt_with_all_but(file);
+                    }
+                    keep => {
+                        if let Some(Kept::First(count)) = keep {
+                            self.committer.committer.flush_first(count);
+                        } else {
+                            self.committer.at_crash_point(self.steps);
+                        }
+                        self.committer
+                            .halt_with_at_least(0)
+                            .expect("a crash always halts the committer");
+                    }
                 }
-                self.committer
-                    .halt_with_at_least(0)
-                    .expect("a crash always halts the committer");
                 pending
             }
             Some(Crash::FirstPending) => {
@@ -4905,7 +5488,11 @@ impl crate::interpreter::dispatcher::RunObserver for Persisting {
                 let Some(lost) = self.committer.halt_with_at_least(1) else {
                     return;
                 };
-                lost
+                Pending {
+                    batches: lost,
+                    files: 0,
+                    split_files: false,
+                }
             }
             _ => {
                 self.committer.at_crash_point(self.steps);
@@ -5007,7 +5594,7 @@ fn bytes_written_per_step_by_a_loop_feeding_out() {
 fn bytes_written_per_step_by_a_transaction() {
     bytes_written_per_step(
         indoc! {"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for x in source1():
                 with begin():
                     pool := pool - x
@@ -5025,7 +5612,7 @@ fn bytes_written_per_step_by_a_reply_per_transaction() {
     bytes_written_per_step(
         indoc! {"
             out: Feed(_)
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for x in source1():
                 with begin():
                     pool := pool - x
@@ -5189,7 +5776,16 @@ fn compiled_over_source1(
 /// durable there. Otherwise it crashes as `crash` says ([`Persisting`]), and the writes not yet
 /// durable are lost. Both runs use `workers` workers. The crash points are the coordinator's
 /// top-level steps, and a crash after step 𝑠 runs the 𝑠 steps before it again.
-fn recovers(run: &Run<'_>, durable: Durable, crash: Option<Crash>) -> Option<usize> {
+fn recovers(run: &Run<'_>, durable: Durable, crash: Option<Crash>) -> Option<Pending> {
+    recover_inspecting(run, durable, crash, |_, _| {})
+}
+
+fn recover_inspecting(
+    run: &Run<'_>,
+    durable: Durable,
+    crash: Option<Crash>,
+    inspect: impl FnOnce(&crate::interpreter::durability::CheckpointCommitter, &Persisting),
+) -> Option<Pending> {
     let Run {
         source,
         expected,
@@ -5206,7 +5802,7 @@ fn recovers(run: &Run<'_>, durable: Durable, crash: Option<Crash>) -> Option<usi
         });
     let batches = two_batches();
     let delivered = std::cell::Cell::new(1);
-    let (committer, released, old_source, pending, passed_on) = {
+    let (committer, released, old_source, pending, passed_on, stopped) = {
         let sends_end = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
         let first: std::sync::Arc<dyn crate::interpreter::DataSink> =
             std::sync::Arc::new(UntilCrash {
@@ -5271,12 +5867,20 @@ fn recovers(run: &Run<'_>, durable: Durable, crash: Option<Crash>) -> Option<usi
             .crashed
             .take()
             .unwrap_or_else(|| observer.committer.crashed());
+        let stopped = observer.committer.committer.clone();
         drop(observer);
         let released = feed
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .get_released_predicate();
-        (crashed, released, feed.downgrade(), pending, passed_on)
+        (
+            crashed,
+            released,
+            feed.downgrade(),
+            pending,
+            passed_on,
+            stopped,
+        )
     };
     assert!(
         old_source.upgrade().is_none(),
@@ -5291,6 +5895,8 @@ fn recovers(run: &Run<'_>, durable: Durable, crash: Option<Crash>) -> Option<usi
     let (_ctx, feed, slot, targets) =
         compiled_over_source1(source, &kept, batches[delivered - 1].1.clone(), &recipient);
     let mut observer = Persisting::start(source, vec![slot], committer, None);
+    inspect(&stopped, &observer);
+    drop(stopped);
     // A gate passes a release on only once a durable batch covers it, so each holder the stopped
     // run gated at its start has released, once recovered, at least what its gate had passed on.
     // Recovery releases a holder only through the replayed releases of breakers and roots, which

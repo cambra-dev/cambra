@@ -1019,7 +1019,7 @@ holds the rows covered by a release that still waits for the pass. The run's obs
 committer's refusal, and a quiescent run waits while a commit or a pass is pending
 (`DurableRun::settling`) instead of reporting a pipeline that may finish.
 
-The CLI starts or resumes a run with `cambra --durable FILE program.cambra`. It refuses a program
+The CLI starts or resumes a run with `cambra --durable DIR program.cambra`. It refuses a program
 that reads `stdin()` because each process numbers its lines from zero. The CLI currently accepts
 `std::http::serve`, `time::now()` and `random::next()` without recording their observations. After
 a restart a new HTTP request can take a position the previous process already released, and a
@@ -1035,13 +1035,33 @@ can place two breakers with those same properties in a different order.
 The run writes its records through a `CheckpointCommitter`. The committer takes records in batches,
 each with the tokens of the operations it covers ([Records and tokens](#records-and-tokens)), and
 makes each batch durable whole. Once a commit has made a batch durable, the committer covers the
-batch's tokens (`Tokens`). It commits batches in the order it takes them, so a batch is durable only
-once every earlier batch is. A committer opens once, and it is the only committer over its storage:
-the redb storage's file lock keeps a second process from opening the same file.
+batch's tokens (`Tokens`). It commits the batches of one file in the order it takes them, so a batch
+is durable only once every earlier batch of its file is. A committer opens once, and it is the only
+committer over its storage: the redb storage's file lock keeps a second process from opening the
+same files.
 
-The committer writes to a `CheckpointStorage`. Queuing a batch wakes the commit thread. The thread
-takes every queued batch in one storage commit and covers their tokens when the commit succeeds.
-Storage latency determines when those batches become durable.
+The committer writes to a `CheckpointStorage`, which holds its records in files
+(`CheckpointFile`). A store's group writes to one file, named by the store's position in the walk,
+and a breaker in no group writes to a file of its own. Each root's record is in a file of its own,
+so no two groups or roots share a file. A storage commit makes batches of one file durable, so a
+group's batch is durable whole, and the breakers of one file need no order against those of another
+([Checkpoints](#checkpoints)).
+
+The committer's `write` queues the batch in its file's lane and returns, so no operation waits for
+storage. A commit thread commits a lane when a caller waits for one of its batches, or once the
+lane's oldest queued batch has waited `COMMIT_INTERVAL` (10 ms). It then takes every batch queued in
+the lane since its last commit, commits them to the file in one commit, and covers their tokens.
+The interval makes a batch eligible even when the coordinator takes no steps.
+`COMMIT_THREADS` (4) threads commit different lanes at the same time, and at most one commits a
+lane at a time, so a lane's commits follow the order its batches were written in.
+An available worker can commit
+a second lane while the first waits for storage.
+
+The storage on disk is a `RedbStorage`: a directory that holds `run.redb` and one redb file per
+`CheckpointFile`, `group-<n>.redb` or `sink-<i>.redb`. Each record file keeps the latest record of
+each key and commits the batches of one commit in one write transaction with immediate durability.
+The run's file holds the program's digest and no records, and an open reads the records of every
+file in the directory.
 
 ##### Release gates
 
@@ -1084,9 +1104,12 @@ record like any other breaker of the recompiled graph.
 
 ##### Groups
 
-A store and the breakers beneath it, down to the next store, form a group whose records share one
-batch. A breaker that several paths reach joins the group of the innermost store that encloses all
-of them. A breaker's state can change with no release: a transaction writer numbers its proposals as
+An induction store and its driver share a checkpoint. The driver's recurrence slot identifies its
+store even when the path from the outer body to the driver passes through an inner store. The group
+copies the driver through its handle in that case. Its emitted cursor and the carry it read
+therefore describe the same cut as the store's decisions. Each other body breaker belongs to the
+innermost store that encloses every path to it. A breaker's state can change with no release.
+A transaction writer numbers its proposals as
 it decides them, and the commit operator's state counts the proposals of each writer it has
 attempted. A writer record older than the store's would number a recovered proposal below that
 count, and the recovered store would skip the proposal as attempted. So an operation on a group
@@ -1245,21 +1268,53 @@ therefore keep a region its gate passed on before the crash, until a later relea
 documentation of `src/interpreter/durability/mod.rs` names a run where no breaker's or root's
 release covers a `Converse` release.
 
-A breaker's record can be older than its reader's, since each breaker's record is copied on its own.
-A `RekeySorted` recovered from such a record reads a row again under a key that its reader's
-replayed release has reclaimed. It holds nothing of that row, and the row's input position goes
-upstream with the rest of the consume.
+**Readers and producers at different checkpoints.** Recovery replays each reader's release to its
+producer, including a producer for which no batch reached storage. A row released whole by all
+readers has no outstanding value to deliver. In the other direction, a producer can hold a decided
+row that a reader has yet to consume. After replay, each breaker publishes the part of its final
+guard that a projection can name. The ordinary subscribers receive it before the first claim,
+including when every source is finite. A body reader can take the row even if its driver never
+emits the position again. The new plan records the publication so later consumes publish the
+additional decisions.
 
-A transaction drive recovered from an older checkpoint emits its next attempt past every attempt its
-readers released (`ReaderEvent::Released`), since a row it emitted again would carry another
-frontier. The dispatcher rebuilds its queues when the run recovers.
+| Breaker | Effect of a replayed release |
+| --- | --- |
+| `RekeySorted` | Drops the released value and keeps the key's ordering evidence. |
+| `Memo` | Removes the reclaimed region from each input it consumes. |
+| `Aggregate`, `ExtractAggregate`, `ExtractFinal` | A whole release settles their scalar output. |
+| `MapAggregate` | Excludes reclaimed keys from the fold. |
+| `InductionStore` | Its readers release their slots and it reclaims their common region. |
+| `InductionDriver` | Reclaims its body window at the replayed guard. |
+| Transaction store | Its readers remove the regions their own readers released. |
+| Transaction driver | Emits new attempts past those its readers released. |
+| Transaction writer | Validates through its store group's saved cursor. |
 
-A crash can keep a body holder's record after it consumed a row and its reader's record before the
-reader took it. After recovery replays the recorded releases, each breaker publishes the part of its
-final guard that a projection can name. The publication reaches its ordinary subscribers before the
-first claim, including when every source is finite. A body reader can take the row even if the
-driver never emits that position again. The new plan records the publication, so a later consume or
-finish publishes only what it adds.
+A nested induction starts each row at that row's seed. When every observable path from its driver
+passes through its store, the row can affect another row only through a reader of the store.
+Recovery intersects the replayed guards of the store's external readers. A whole row in that
+intersection has no remaining reader, including readers of intermediate writes or taps. A reader
+that cached the result can release the row before the enclosing store decides it.
+
+Recovery discharges those rows from the inner store's body and seeds and from its driver's
+inputs. The driver's own recurrence slot participates in reclamation after this discharge. Its
+earlier release alone proves only which carry it last read. A partially released row keeps its
+ordinary recurrence. Releases to a body can reach another nested store, so recovery repeats the
+check until no further whole row is discharged.
+
+When an inner file is ahead, its body can redeliver decisions to the enclosing store before the
+enclosing driver reaches those positions. The driver advances to the store's decided frontier
+once its readers have released every position between its cursor and that frontier. A later
+release wakes the driver. The next position in the same row carries the store's decided value.
+
+An induction driver rebuilds its pending source positions from its first fresh read. Its saved
+completion remains valid evidence for its released prefix. For the rest it waits for the source
+to restate completion and redeliver the positions. Otherwise an older source file can yield an
+empty read of a row whose last positions the driver still has to emit.
+
+For rising rekeyed inputs, an arriving row's key can prove smaller keys absent even after the
+reader released the row. The rekey retains the key and input position above a gap until it can
+advance output completeness. The input release still includes each consumed position. This rule
+applies with a saved rekey record and with an empty file.
 
 A transaction writer's body holds no nested loop. A nested loop is the recurrence of a mutable
 write. Lowering refuses a `for` in a `with begin():` block, and the transaction phase refuses a
@@ -1278,14 +1333,14 @@ batches. The test samples coordinator steps and tries each proper
 prefix of the queue seen there. With one worker the steps repeat, and
 `CAMBRA_EVERY_CRASH_POINT=1` tries every step. With four workers a rerun can reach the same
 step with a different queue or finish before that step. With every row in one pull, a retaining
-source and one worker, the test also copies a redb file while the committer is quiet and starts
-a fresh run over the copy.
+source and one worker, the test also copies the redb directory while the committer is quiet and
+starts a fresh run over the copy.
 
 The command-line test (`tests/it/durable_cli.rs`) runs each program as its own process,
-`cambra --durable=FILE`, which aborts after `CAMBRA_ABORT_AFTER_POINTS` abort points
+`cambra --durable=DIR`, which aborts after `CAMBRA_ABORT_AFTER_POINTS` abort points
 (`durability::abort_point`). An abort point is a package's acknowledgement or a pipeline's finish,
 on any worker, including a worker running the body of a loop over a literal list. A second process
-over the same file recovers the run and must print the answer of an uncrashed run, and print
+over the same directory recovers the run and must print the answer of an uncrashed run, and print
 nothing where an earlier process recorded sending it. The default suite
 tries the early abort points at one worker and at four, and one deterministic case recovers from a
 transaction's committed record before the answer. `CAMBRA_EVERY_CRASH_POINT=1` tries every early
