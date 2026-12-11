@@ -46,7 +46,7 @@ use crate::{
         transact_phase, uniquify,
     },
     interpreter::{
-        Consumer, DataSink, SourceRegistry, StdinDataSource, SubscribeContext,
+        Consumer, DataSink, SourceRegistry, SubscribeContext,
         http_server::SharedHttpServer,
         operator_conversion::{
             ConversionError, OpConversionContext, OperatorMap, convert_outputs_to_operators,
@@ -886,6 +886,8 @@ struct HttpRoute {
 pub struct SourceSinkRegistry {
     /// Every open source, by the name `Source(name)` resolves against.
     sources: HashMap<String, crate::ccl::SourceDefinition>,
+    /// The host-registered sources exposed as unqualified calls.
+    named_sources: HashSet<String>,
     /// Every open HTTP route, by the route's source name. Keyed by route
     /// rather than by response-binding name, which a new version may spell
     /// differently.
@@ -1019,6 +1021,7 @@ impl SourceSinkRegistry {
         let mut lowering = LoweringContext::default();
         lowering.adopt_sources_and_sinks(
             self.sources.iter().map(|(n, s)| (n.clone(), s.clone())),
+            self.named_sources.iter().cloned(),
             self.http_routes
                 .iter()
                 .map(|(n, r)| (n.clone(), r.route.clone())),
@@ -1102,22 +1105,15 @@ pub struct GlobalContext {
 }
 
 impl GlobalContext {
-    /// Create a new context with stdin pre-registered in the lowering phase.
-    ///
-    /// Inference and operator-conversion registration for stdin (and all other
-    /// sources) happens in [`compile_program`] after lowering completes via
-    /// [`LoweringContext::take_sources`].
+    /// Create a context with no open sources or sinks.
     pub fn new() -> Self {
-        let mut result = Self {
+        Self {
             lowering: LoweringContext::default(),
             inference: TypeInferenceContext::for_program(),
             conversion: OpConversionContext::new(),
             subscribe: SubscribeContext::new(),
             sources_and_sinks: SourceSinkRegistry::default(),
-        };
-        let stdin = Arc::new(std::sync::RwLock::new(StdinDataSource::new()));
-        result.register_source(stdin);
-        result
+        }
     }
 
     /// A context around an already-seeded lowering registry, with every other
@@ -1288,6 +1284,7 @@ impl GlobalContext {
             .get_id()
             .to_string();
         self.lowering.register_source(name.clone(), source.clone());
+        self.sources_and_sinks.named_sources.insert(name.clone());
         self.sources_and_sinks.sources.insert(name, source);
     }
 
@@ -3565,8 +3562,9 @@ fn run_passes(
     // remain: channelization is type-preserving by construction and closes
     // channel domains by substitution; the strict `typecheck` below is the
     // release-visible enforcement.
+    let required = ctx.lowering_ctx().required_definitions().clone();
     let channelized = recorded(capture_provenance, Phase::Channelize, || {
-        channelize::run(phase_out)
+        channelize::run_requiring(phase_out, &required)
     })
     .map_err(|error| blame.channelize(error, ctx.lowering_ctx()))?;
     ctx.lowering_ctx()
@@ -4110,24 +4108,9 @@ mod tests {
         assert_eq!(contracts["declared"].written(&[]), "Int => String");
     }
 
-    /// The sources a default context registers are the sources `SURFACE_BUILTINS` lists.
     #[test]
-    fn default_sources_are_the_listed_sources() {
-        use crate::chl_parser::builtins::{SURFACE_BUILTINS, SurfaceBuiltinKind};
-        use std::collections::BTreeSet;
-        let ctx = GlobalContext::new();
-        let registered: BTreeSet<&str> = ctx
-            .sources_and_sinks
-            .sources
-            .keys()
-            .map(String::as_str)
-            .collect();
-        let listed: BTreeSet<&str> = SURFACE_BUILTINS
-            .iter()
-            .filter(|e| e.kind == SurfaceBuiltinKind::Source)
-            .map(|e| e.spelling)
-            .collect();
-        assert_eq!(registered, listed);
+    fn default_context_has_no_open_sources() {
+        assert!(GlobalContext::new().sources_and_sinks.sources.is_empty());
     }
 
     /// Driver that runs `compile_program` for an error-only test, returning

@@ -78,8 +78,14 @@ fn feed(source: &str, reads_n: bool, mark: &str) -> String {
 #[test]
 fn a_stdin_feed_resumes_after_the_cut_when_its_other_writer_is_edited() {
     let (reply, out) = stdin_across_reload(
-        &feed("stdin()", true, ""),
-        &feed("stdin()", true, "!"),
+        &format!(
+            "import std::io::stdin\n{}",
+            feed("stdin::lines()", true, "")
+        ),
+        &format!(
+            "import std::io::stdin\n{}",
+            feed("stdin::lines()", true, "!")
+        ),
         "a\nb",
         "c",
     );

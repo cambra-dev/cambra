@@ -1,15 +1,18 @@
-//! Recognizing a statement that declares a test sink, and refusing one outside the top-level
-//! block.
+//! Sink declarations.
 //!
 //! A sink's binding is a field of the program's sink record, which reads only the top-level
 //! block's bindings. [`sink_declaration`] recognizes `name = test_sink()`:
 //! [`lower_middle_stmt`](super::lower_middle_stmt) dispatches on it, the loop body and the
 //! `with` block refuse through [`refuse_nested_sink`], and
 //! [`sink_rebindings`](super::sink_rebindings) exempts the declaration from the rebinding check.
-//! An HTTP route's sink is a `@Builtin` Feed of `std::http::serve` ([`super::http`]).
+//! An HTTP route's sink is a `@Builtin` Feed of `std::http::serve` ([`super::http`]), and standard
+//! output's is one of `std::io::stdout` ([`super::stdio`]). Both declare it through
+//! [`sink_feed_declaration`].
 
+use crate::ccl::Annotation;
 #[cfg(test)]
-use crate::chl_parser::ast::{AssignTarget, Expr as ChlExpr, Spanned};
+use crate::chl_parser::ast::Expr as ChlExpr;
+use crate::chl_parser::ast::{AssignTarget, Spanned, TypeAnnotation};
 
 use super::*;
 
@@ -50,6 +53,22 @@ pub(super) fn refuse_nested_sink(
         Some(_) => Err(sink_not_top_level(span)),
         None => Ok(()),
     }
+}
+
+/// [`feed_declaration`] for a Feed the compiler binds to a sink: an HTTP route's responses or
+/// standard output. Its `Defer` is marked a sink binding ([`SINK_BINDING`]), so a contribution to
+/// it causes `AffectWorld` rather than `Append` (`docs/chl-spec.md`, "Output outside the
+/// program").
+pub(super) fn sink_feed_declaration(
+    target: &Spanned<AssignTarget>,
+    annotation: &TypeAnnotation,
+    span: Span,
+    ctx: &mut LoweringContext,
+) -> Result<(String, Occurrence, Expr, Annotation), LoweringError> {
+    let (name, occurrence, channel, annotation) = feed_declaration(target, annotation, span, ctx)?;
+    // The mark replaces the image tag `feed_declaration` gave the `Defer`.
+    let channel = ctx.tag_machinery(channel, span, SINK_BINDING);
+    Ok((name, occurrence, channel, annotation))
 }
 
 impl LoweringContext {

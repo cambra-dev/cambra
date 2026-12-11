@@ -1,5 +1,5 @@
 //! Stream stdin lines back out with a "> " prefix — minimal demo of the
-//! `stdin()` source.
+//! `stdin::lines()` source.
 //!
 //! Tested via a subprocess pipeline (`expect_stdin_program`) so we drive
 //! the real OS stdin file descriptor.  An in-process test with a

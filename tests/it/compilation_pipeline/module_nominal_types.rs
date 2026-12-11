@@ -773,11 +773,12 @@ fn a_run_s_type_joins_the_identity_of_a_type_calling_it() {
         1
     "},
     indoc! {"
+        run std::http::serve(port=\"8080\", method=\"GET\", path=\"/input\") as server
         pub type Price = Int
         pub def Price::lines(self) => Int:
-            len(stdin())
+            len(server::requests)
     "},
-    "reads the source `stdin`;"
+    "reads `server::requests`, a member of the run `server`;"
 )]
 #[case::module_parameter(
     indoc! {"

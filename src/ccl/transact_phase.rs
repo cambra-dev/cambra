@@ -2320,12 +2320,14 @@ pub fn refuse_uncompiled_aborting_blocks(
                 expr.node_id(),
             ));
         }
-        let sends = expr
-            .capabilities
-            .set()
-            .causes
-            .iter()
-            .any(|c| matches!(c, crate::ccl::capabilities::Effect::Append(_)));
+        // A block sends output by feeding a feed, the program's or one bound to a sink.
+        let sends = expr.capabilities.set().causes.iter().any(|c| {
+            matches!(
+                c,
+                crate::ccl::capabilities::Effect::Append(_)
+                    | crate::ccl::capabilities::Effect::AffectWorld
+            )
+        });
         if !is_site(&expr.capabilities, body, txn_mut_vars) && sends {
             return Err(Located::new(
                 "a `with begin():` block an exception escapes that sends output and mentions no \

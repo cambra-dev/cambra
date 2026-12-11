@@ -806,18 +806,44 @@ fn public_place_declarations_are_refused(#[case] declaration: &str) {
     );
 }
 
+#[test]
+fn stdin_is_importable_without_observing_world() {
+    check_program_scalar(&program("import std::io::stdin\n1\n", &[]), Value::Int(1));
+}
+
+#[test]
+fn a_library_can_export_a_function_that_acquires_stdin() {
+    check_program_scalar(
+        &program(
+            "import reader\n1\n",
+            &[(
+                "reader",
+                "import std::io::stdin\npub def input():\n    stdin::lines()\n",
+            )],
+        ),
+        Value::Int(1),
+    );
+}
+
+#[test]
+fn stdin_is_not_a_prelude_call() {
+    let errors = compile_errors(&program("import std::io::stdin as input\nstdin()\n", &[]));
+    assert!(errors.contains("Unbound variable: 'stdin'"), "{errors}");
+}
+
 /// Importing a module whose top level requires or causes what none of its scopes discharges is
 /// an error at the `import`, pointing at the statement that does (`docs/chl-spec.md`,
-/// "Shareable modules"): binding a sink, reading a source, declaring a transactional
+/// "Shareable modules"): writing a sink, reading a source, declaring a transactional
 /// variable, or declaring a public feed.
 #[rstest]
-#[case::a_sink(indoc! {"
-    out = test_sink()
-    out << 1
-"}, "its top level causes `AffectWorld`", "out = test_sink()")]
+#[case::a_sink(indoc! {r#"
+    import std::io::stdout
+    stdout::writeln("hi")
+"#}, "its top level causes `AffectWorld`", "stdout::writeln(\"hi\")")]
 #[case::a_source(indoc! {"
-    pub xs = stdin()
-"}, "its top level requires `ObserveWorld`", "stdin()")]
+    import std::io::stdin
+    pub xs = stdin::lines()
+"}, "its top level requires `ObserveWorld`", "stdin::lines()")]
 #[case::a_transactional_variable(indoc! {"
     stock: Mut(Int, Txn) := 0
     pub n = 1

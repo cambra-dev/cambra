@@ -94,15 +94,15 @@ Comprehensions and generators are CHL's primary collection-level construct — w
 
 A comprehension denotes the bag of element evaluations over the cross-product of its `for` clauses, filtered by its `if` guards. A guard that depends only on outer variables *prunes* the inner product — a semantic requirement, not an optimization. Over an unbounded source the comprehension is streaming: it produces elements as inputs arrive.
 
-A `def` whose body contains `yield` is a **generator function**: calling it produces the bag of yielded values, lazily, so a generator over `stdin()` is an unbounded stream. Today the compiler restricts generator bodies to a single top-level `for` loop (general shapes are **[Planned]**).
+A `def` whose body contains `yield` is a **generator function**: calling it produces the bag of yielded values, lazily, so a generator over `stdin::lines()` is an unbounded stream. Today the compiler restricts generator bodies to a single top-level `for` loop (general shapes are **[Planned]**).
 
 The compiler recognises comprehension shapes and emits specialised dataflow: an equality guard between two clauses compiles to a **hash join** rather than a nested loop, and `for g in groupby(c, key)` produces a **keyed aggregate** dispatch. Users get query-planner behaviour from ordinary language constructs — there is no embedded query DSL to switch into.
 
 
 ### Sources, sinks, and feeds
 
-Programs interact with the world through **sources** (`stdin`, `std::http` requests) and through
-**sinks** (`stdout`, http responses).
+Programs interact with the world through **sources** (`std::io::stdin`, `std::http` requests) and
+through **sinks** (`std::io::stdout`, http responses).
 
 Sources are simply collections of data that comes in from outside of the program.
 As more data comes in to a source, its corresponding collection grows, and expressions defined over that collection can proceed with their computation.
@@ -233,7 +233,7 @@ The connections between the layers above and the capabilities Cambra claims:
 | Feature | Status |
 | --- | --- |
 | Comprehensions, with hash-join and keyed-aggregate planning | Implemented |
-| Streaming sources and sinks (`stdin`, `std::http`) | Implemented |
+| Streaming sources and sinks (`std::io::stdin`, `std::http`) | Implemented |
 | Generator functions | Implemented (single-`for` bodies; general shapes **[Planned]**) |
 | `:=` mutation and loop accumulators (induction histories) | Implemented |
 | Transactions: `with begin():` over `Mut(V, Txn)` variables | Implemented; naming a transaction, `with txn = begin():`, **[Decided]** |

@@ -8,8 +8,8 @@ paths:
 # Writing CHL
 
 CHL looks like Python and is not Python. A program is a dataflow graph: the compiler turns every
-statement into operators over collections, and a live source such as `stdin()` or an HTTP route
-keeps the graph running. Most broken CHL is a Python habit, a construct the spec marks as not
+statement into operators over collections, and a live source such as `stdin::lines()` or an HTTP
+route keeps the graph running. Most broken CHL is a Python habit, a construct the spec marks as not
 implemented, or syntax copied from a program that does not compile.
 
 ## The model
@@ -51,6 +51,13 @@ implemented, or syntax copied from a program that does not compile.
 - **Output is a feed.** `out: Feed(_)` then `out << v`. A bare `out` is the feed's final collection,
   so `saved = out` copies it and `saved << v` is refused. A `<<` inside a block is sent only if its
   transaction commits ([3.7 Feed operator](../../../docs/chl-spec.md#37-feed-operator-)).
+- **`std::io::stdin` reads standard input.** After `import std::io::stdin`,
+  `stdin::lines()` returns the data function `stdin::StdinPositions |=> String`, one string per
+  input line. The call requires `ObserveWorld`.
+- **`std::io::stdout` writes to standard output.** After `import std::io::stdout`,
+  `stdout::write(text)` writes a String verbatim, and `stdout::writeln(line)` writes it with a
+  newline appended. Both calls cause `AffectWorld`. The runtime determines the order of the rows
+  ([10. Sinks](../../../docs/chl-spec.md#10-sinks)).
 - **A function writes a caller's variable or feed only through a borrow.** The call passes `&x`:
   `bump(&total, n)`, `emit(&out, v)`. An argument without `&` is a copy of the value
   ([Places and values](../../../docs/chl-spec.md#places-and-values)).
@@ -112,7 +119,7 @@ each one, so they compile on main. Read the one closest to the task first:
 | --- | --- |
 | [sales_report.cambra](examples/sales_report.cambra) | records, tags, `map` and `Option` lookup, a nominal type with a method, a refinement, a join, `groupby`, a generator |
 | [inventory_service.cambra](examples/inventory_service.cambra) | HTTP routes sharing `Txn` state, a function writing in its caller's transaction and the contract inferred for it, `raise`/`try`, a block's value as the reply |
-| [command_stream.cambra](examples/command_stream.cambra) | `stdin()`, a streaming filter, an ordered accumulator loop, when an aggregate over a live source answers |
+| [command_stream.cambra](examples/command_stream.cambra) | `stdin::lines()`, a streaming filter, an ordered accumulator loop, when an aggregate over a live source answers |
 | [modules/shop.cambra](examples/modules/shop.cambra) | `import`, `run … as`, `param`, private state behind `pub` functions and the contract of one, `await_final` |
 
 [references/python-habits.md](references/python-habits.md) maps each Python habit to its CHL form
@@ -131,7 +138,7 @@ because a run that never finishes prints nothing useful. macOS ships no `timeout
   codomain: … }`, whose `codomain` lists the values in the order of `domain`'s keys. A feed prints
   only when it is the program's last expression: `out << v` with another last expression prints
   that expression alone.
-- **`stdin()` program:** `printf 'a\nb\n' | cambra prog.cambra`.
+- **`stdin::lines()` program:** `printf 'a\nb\n' | cambra prog.cambra`.
 - **HTTP program:** start it in the background, `curl` each route, then stop it.
 
 Test a program as in any language. Choose inputs that exercise each path: a literal list, a stdin
@@ -152,7 +159,7 @@ compiler. Rewriting the program until the symptom disappears hides the defect. F
 
 1. Minimize the program to the smallest one that still fails, and keep it.
 2. Find the nearest working neighbour, such as the same shape without the `try`, or over a literal
-   list instead of `stdin()`. The difference between the two is the report.
+   list instead of `stdin::lines()`. The difference between the two is the report.
 3. Report the repro and its neighbour to the user. A program may use the neighbour's shape as a
    workaround only with a comment naming the bug, and the report lists every workaround.
 

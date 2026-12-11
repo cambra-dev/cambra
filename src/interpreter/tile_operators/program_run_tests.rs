@@ -2540,9 +2540,10 @@ fn a_drained_boundary_comes_while_a_busy_source_still_has_a_backlog() {
     let busy = ctx.register_test_sink("busy");
     let served = ctx.register_test_sink("served");
     let source = indoc! {"
+        import std::io::stdin
         busy = test_sink()
         served = test_sink()
-        busy << [line for line in stdin()]
+        busy << [line for line in stdin::lines()]
         served << [x * 10 for x in source1()]
     "};
     let program = compile_program(&mut ctx, &LoadedProgram::test(source), Box::new(|| {}))

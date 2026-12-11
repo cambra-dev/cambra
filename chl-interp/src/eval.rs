@@ -3387,8 +3387,7 @@ impl Interp {
                 | SurfaceBuiltin::EmptyMap
                 | SurfaceBuiltin::IntToUint
                 | SurfaceBuiltin::Begin
-                | SurfaceBuiltin::TestSink
-                | SurfaceBuiltin::Stdin,
+                | SurfaceBuiltin::TestSink,
             )
             | None => err(format!(
                 "unknown function `{name}` of {} argument(s)",

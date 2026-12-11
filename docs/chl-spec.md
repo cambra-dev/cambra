@@ -1208,9 +1208,8 @@ read as `m[i, j]` (§3.9).
 
 A function may declare no parameters, and a call of it passes no arguments: `f()` passes the empty
 list. `def zero() => Int:`, `\ -> 3`, an associated function `def Price::zero() => Price:` and
-a trait's `def one() => S` each take it. A call with no
-arguments also opens a registered **data source**, `stdin()` (§7.3), and builds the empty map,
-`empty_map()` (§3.11), and `begin()` is the context of `with begin():` (§8.2).
+a trait's `def one() => S` each take it. `empty_map()` (§3.11) builds an empty map,
+and `begin()` is the context of `with begin():` (§8.2).
 
 A pure function of no parameters returns one value at every call. One that requires or causes
 something returns what its effects give at each call
@@ -1483,7 +1482,7 @@ just an optimisation — the compiler is required to skip the inner
 product, not merely allowed to.
 
 Comprehensions are **finite** when each source is finite; over an
-infinite source (e.g. `stdin()`) they remain streaming and produce
+infinite source (e.g. `stdin::lines()`) they remain streaming and produce
 elements as inputs arrive.
 
 > **Implementation note.** The compiler recognises several
@@ -1740,7 +1739,7 @@ The returned collection participates in any downstream comprehension,
 aggregate, or feed just like a list literal would. The key difference
 is that a generator's elements are produced lazily as the body
 executes, so it can be the source of an unbounded stream (e.g. when
-`xs` itself is `stdin()`).
+`xs` itself is `stdin::lines()`).
 
 > **Currently supported shape.** Today the compiler only handles a
 > generator body that is exactly one top-level `for` loop (with
@@ -3677,9 +3676,9 @@ the context supplies. An effect is an output.
 | --- | --- |
 | `WriteTxn(x)` | a write to the transactional mutable variable `x`: `x := e` or a compound assignment, passing `&x` to a `Mut` parameter, or a call to a function that writes `x` |
 | `Write(x)` | a write to the induction variable `x`: `x := e`, a compound assignment, passing `&x` to a `Mut` parameter, or a call to a function that writes `x` |
-| `Append(f)` | a contribution to the feed `f`: `f << e`, `f <<= e`, passing `&f` to a `Feed` parameter, or a call to a function that appends to `f` |
+| `Append(f)` | a contribution to the feed `f`, unless a sink binds `f`: `f << e`, `f <<= e`, passing `&f` to a `Feed` parameter, or a call to a function that appends to `f` |
 | `RunTransaction` | a `with begin():` block ([8.2 Transactions: `with begin():`](#82-transactions-with-begin)) |
-| `AffectWorld` | an output outside the program ([Output outside the program](#output-outside-the-program)) |
+| `AffectWorld` | an output outside the program, a contribution to a feed a sink binds among them ([Output outside the program](#output-outside-the-program)) |
 | `Raise(E)` | `raise e` with `e` of type `E` ([Exceptions](#exceptions)) |
 
 `yield` is not an effect: what a generator function yields is its result
@@ -3981,11 +3980,14 @@ is resolved when the program is compiled, so each call path is fixed.
 
 #### Output outside the program
 
-`AffectWorld` is the effect of every output outside the program. A **sink** is an operation that
-hands data out: binding a feed to a sink, as `std::http::serve` binds its responses ([7.3
-Sources](#73-sources)), or calling a sink function, which takes a collection and writes it out. Each
-causes `AffectWorld`. A call that sends a request out and returns the reply causes `AffectWorld` and
-requires `ObserveWorld`.
+`AffectWorld` is the effect of every output outside the program. A **sink** hands data out. A
+feed a sink binds, as `std::http::serve` binds its responses ([7.3 Sources](#73-sources)) and
+`std::io::stdout` binds standard output ([10. Sinks](#10-sinks)), hands out what it is fed: a
+contribution to it causes `AffectWorld` in place of `Append`. The binding causes nothing, so
+`stdout::write`, which feeds standard output, causes `AffectWorld` at each call, and a module that
+only binds the sink causes nothing. Calling a sink function, which takes a collection and writes it
+out, causes `AffectWorld`. A call that sends a request out and returns the reply causes
+`AffectWorld` and requires `ObserveWorld`.
 
 No construct discharges `AffectWorld`. An output inside a `with begin():` block is sent only if its
 transaction commits ([8.4 Deferred collections](#84-deferred-collections)).
@@ -4881,7 +4883,7 @@ an empty collection is not defined, and neither is `min` of one
 ([Partiality is not yet defined](#partiality-is-not-yet-defined-open)).
 
 The north-star programs additionally assume non-aggregate built-ins —
-`str`, `open`, `stdout`, and a stream-restriction combinator
+`str`, `open`, and a stream-restriction combinator
 `restrict` — all **[Tentative]**: they exist only as usage sketches in
 [`tests/programs/`](../tests/programs/), with no design writeup.
 
@@ -4936,11 +4938,21 @@ what `groupby` is primarily designed to support.
 
 ### 7.3 Sources
 
-A source denotes the collection of data arriving from outside the program. `stdin()` supplies
-one element per line of UTF-8 input. HTTP routes expose a request collection and accept a response
-collection ([10. Sinks](#10-sinks)).
+A source denotes the collection of data arriving from outside the program.
+After `import std::io::stdin`, `stdin::lines()` returns a data function of type
+`stdin::StdinPositions |=> String`. The call requires `ObserveWorld`. Each position holds one
+line of UTF-8 input without its line terminator, and every call reaches the same process-owned
+source. HTTP routes expose a request collection and accept a response collection
+([10. Sinks](#10-sinks)).
 
-Opening a source requires `ObserveWorld`, and binding a sink causes `AffectWorld`
+```python
+import std::io::stdin
+import std::io::stdout
+for line in stdin::lines():
+    stdout::writeln(line)
+```
+
+Opening a source requires `ObserveWorld`, and feeding a sink causes `AffectWorld`
 ([Inputs from outside the program](#inputs-from-outside-the-program),
 [Output outside the program](#output-outside-the-program)). A reading, such as the clock, is a call
 of a `@Builtin` function a std module declares ([9.16 The std root](#916-the-std-root)).
@@ -5653,6 +5665,11 @@ The contributions that define a feed are those in its declaring scope, those in 
 scope lends it to with `&`, for the duration of that call, those in a module that receives it
 through a run’s `&` argument, for the duration of that run, and those in a `def` of the declaring
 module that captures it. Nothing else contributes to a feed.
+
+A feed nothing contributes to is the empty collection. Its element type is the one its declaration
+writes, since no contribution infers one: `out: Feed(_)` with no contribution is a type error. An
+HTTP route's response collection is not empty this way: the program defines it once per run
+([7.3 Sources](#73-sources)).
 
 #### Places and values
 
@@ -6398,12 +6415,14 @@ argument carries its state into the module it is passed to, which an import cann
 `run shop(counter=c)` with a run `c` is legal whatever `shop`'s top level does. The check is per
 module: a module that serves a route or holds a run's state is run, whatever else it exports.
 
-- **A top level that opens a source or takes a reading requires `ObserveWorld`,** and one that binds
-  a sink causes `AffectWorld`. Its module is run.
+- **A top level that opens a source or takes a reading requires `ObserveWorld`,** and one that feeds
+  a sink causes `AffectWorld`. Its module is run. Binding a sink causes nothing.
 - **A transactional mutable variable makes its module a run.** Its declaration writes it, which
   causes `WriteTxn(x)`, and no construct discharges that.
 - **A feed with an exported writer makes its module a run.** A public function appends to the
-  private feed, so its `Append` remains beyond the top level's scope.
+  private feed, so its `Append` remains beyond the top level's scope. A feed a sink binds does not:
+  a contribution to it causes `AffectWorld`, which its writer's callers cause, so
+  `std::io::stdout`, whose `write` feeds standard output, is imported.
 - **An induction variable and a private feed do not.** Each one's history ends with the top level,
   so its writes are discharged there, and a module whose only state is induction variables and
   private feeds is shareable when nothing else makes it a run. A public function that reads or
@@ -6775,6 +6794,8 @@ modules are CHL source the compiler embeds (`stdlib/src/`). A diagnostic in one 
 | Module | Holds |
 | -- | -- |
 | `std` | `Option`, its methods `is_none`, `value` and `unwrap_or`, and the traits operators, loops and aggregates require ([Trait requirements](#trait-requirements)), with their instances for base types |
+| `std::io::stdin` | `StdinPositions` and `lines()`, the process's standard input ([7.3 Sources](#73-sources)) |
+| `std::io::stdout` | `write(text)` and `writeln(line)` write to standard output ([10. Sinks](#10-sinks)) |
 | `std::random` | `next()`, a random `Int` read once per position and call path ([Inputs from outside the program](#inputs-from-outside-the-program)) |
 | `std::time` | `Instant`, `Duration`, `now()`, durations, and conversions to integer counts and Unix time ([7.5 Time [Decided]](#75-time-decided)) |
 
@@ -6792,8 +6813,8 @@ names nothing until a module imports it.
 - **The prelude holds `Option`** and every trait of [Trait requirements](#trait-requirements).
 
 **`@Builtin` marks a declaration whose behaviour the compiler supplies.** Only a std module
-declares one, and its declaration states its type. A `@Builtin def` stands in any std module,
-and every other `@Builtin` declaration only in `std`:
+declares one, and its declaration states its type. A std module can declare functions, types
+and values that the compiler supplies by path. Only `std` declares builtin traits and instances.
 
 - **A `@Builtin` trait** holds of types beyond its instances: `Equatable` of a product whose
   components are `Equatable`, `Orderable` of a tuple whose components are `Orderable`, and
@@ -6837,7 +6858,7 @@ own address.
 `time::now()` ([7.5 Time [Decided]](#75-time-decided)), and `import std::random` binds `random`,
 then `random::next()` ([Inputs from outside the program](#inputs-from-outside-the-program)).
 
-**[Planned]** — the builtins in the prelude: `sum`, `max`, `groupby`, `stdin`, `box`, `begin`, and
+**[Planned]** — the builtins in the prelude: `sum`, `max`, `groupby`, `box`, `begin`, and
 the rest stay unqualified in every module as prelude names of std modules.
 
 **A `@Builtin def`** is a signature with no `:` and no block, and its clauses are exact, as a
@@ -6901,7 +6922,17 @@ _responses: Feed(http::Response)
 `Reqs` is the type of a request's key, and a diagnostic prints it as the run reaches it, as
 `server::Reqs` for `run std::http::serve(…) as server`. `_requests` holds each request's method,
 target, headers and body, and `_responses` is the Feed whose definition answers them
-([7.3 Sources](#73-sources)).
+([7.3 Sources](#73-sources)). A `@Builtin` Feed is one a sink binds
+([Output outside the program](#output-outside-the-program)).
+
+`std::io::stdin` is importable. It declares the builtin key type `StdinPositions` and
+`@Builtin def lines() => (StdinPositions |=> String) requires ObserveWorld`. A call acquires the
+process's standard input source. An import alone requires no observation.
+
+`std::io::stdout` is importable. It declares `@Builtin _stdout: Feed(String)`, which the compiler
+binds to the process's standard output, and `write(text)`, which feeds `text` to it and so causes
+`AffectWorld`. Every import shares the module's one evaluation, so a program has one standard
+output. `writeln` calls `write` with a newline appended to its argument ([10. Sinks](#10-sinks)).
 
 **[Decided]** — `Set`, `Map` and `FullMap` stay compiler builtins, as nominal types with no
 constructors
@@ -6912,7 +6943,8 @@ constructors
 **[Planned]** — the rules of this section.
 
 A trailing value expression is an error in every module, since what a module does is its sinks. A
-script-shaped root therefore needs an output sink, which [10. Sinks](#10-sinks) does not yet define.
+script-shaped root therefore writes its result with a sink such as `std::io::stdout::writeln`
+([10. Sinks](#10-sinks)).
 
 ### 9.18 Reloading a program of modules
 
@@ -7081,10 +7113,16 @@ is discarded.
 
 Sinks may observe the indices of collections passed to them if needed.
 
-A sink is any operation that hands data out of the program, and each causes `AffectWorld`
-([Output outside the program](#output-outside-the-program)). Binding a feed to a sink is one.
+A sink is any operation that hands data out of the program
+([Output outside the program](#output-outside-the-program)). A feed a sink binds is one, and each
+contribution to it causes `AffectWorld`.
 **[Decided]** — so is calling a sink function that takes a collection and writes it out: feeds are
 one way to build the collection, not the only one.
+
+`import std::io::stdout` binds `stdout`. `stdout::write(text)` writes a `String` verbatim.
+`stdout::writeln(line)` writes a `String` followed by a newline in the same row. Both return
+unit and cause `AffectWorld`. Stdout writes complete UTF-8 strings as the runtime delivers
+them. The runtime determines the order of the rows.
 
 ## 11. Errors and recovery
 

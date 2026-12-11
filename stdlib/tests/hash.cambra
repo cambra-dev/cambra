@@ -3,4 +3,6 @@
 
 import std::hash
 
-[(hash::sha256_hex(line), hash::sha256_int64(line)) for line in stdin()]
+import std::io::stdin
+
+[(hash::sha256_hex(line), hash::sha256_int64(line)) for line in stdin::lines()]

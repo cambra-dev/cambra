@@ -1093,9 +1093,9 @@ program too, and each is a change of its own. What the design needs that only mo
 the [Implementation stack](#implementation-stack).
 
 - **A function that opens a transaction, called from a loop.** Over a list literal it panics in
-  `transact_phase` (`splice_stores: x escaped its binder`). Over `stdin()` it commits once whatever
-  the iteration count. The capture and `Mut`-parameter forms fail the same way. Needed by any module
-  function that owns a transaction and serves a request loop.
+  `transact_phase` (`splice_stores: x escaped its binder`). Over `stdin::lines()` it commits once
+  whatever the iteration count. The capture and `Mut`-parameter forms fail the same way. Needed by
+  any module function that owns a transaction and serves a request loop.
 - **Mutable writes inside a comprehension.** A function writing a mutable variable, called in a
   comprehension's element, has its writes dropped rather than applied or refused.
 - **Trait requirements in generalized types.** A requirement a body places on a generic parameter is
@@ -1113,8 +1113,6 @@ the [Implementation stack](#implementation-stack).
   value. Comparing an omitted argument with one equal to its default needs the default evaluated
   at link time too: until then they reach two shared imports, where chl-spec.md's
   "9.2 Imports" has them reach one ([Imports](#imports)).
-- **A user-facing output sink**, since trailing expressions are removed. The spec defines no sink a
-  script can write to ([chl-spec.md, "10. Sinks"](chl-spec.md#10-sinks)).
 - **`rec` bindings**, for cycles in the module graph ([chl-spec.md, "13. Reserved for future
   work"](chl-spec.md#13-reserved-for-future-work)).
 

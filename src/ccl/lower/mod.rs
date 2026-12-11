@@ -118,6 +118,7 @@ mod module_syntax;
 pub mod modules;
 mod nominal;
 mod sinks;
+mod stdio;
 mod stmts;
 #[cfg(test)]
 mod test_sink;
@@ -143,8 +144,8 @@ use exprs::*;
 use functions::*;
 use http::*;
 use loops::*;
-#[cfg(test)]
 use sinks::*;
+use stdio::*;
 use stmts::*;
 #[cfg(test)]
 use test_sink::*;
@@ -490,8 +491,8 @@ pub struct LoweringContext {
     pub(crate) prelude_names_declared: std::collections::BTreeSet<SmolStr>,
     /// Names each feed's and each call's place ([`crate::ccl::site`]).
     pub(crate) places: crate::ccl::site::Naming,
-    /// All sources for this compilation: pre-registered (e.g. stdin, test sources)
-    /// plus any discovered during lowering (e.g. an HTTP route's).  Drained by
+    /// All sources for this compilation: host-registered sources plus those
+    /// discovered during lowering (standard input and HTTP routes).  Drained by
     /// [`take_sources`](Self::take_sources) after `lower_program` returns so every
     /// source is registered with inference and operator-conversion in one pass.
     ///
@@ -500,6 +501,8 @@ pub struct LoweringContext {
     /// directly; external callers go through the `register_source` /
     /// `take_sources` methods.
     pub(super) sources: HashMap<String, crate::ccl::SourceDefinition>,
+    /// Sources explicitly registered by the host as unqualified calls.
+    pub(super) named_sources: HashSet<String>,
     /// Route templates supply types while checking modules but have no runtime source.
     pub(super) module_route_sources: HashSet<String>,
 
@@ -764,6 +767,11 @@ pub struct LoweringContext {
     pub(super) sink_reads: HashMap<String, (Name, Label)>,
     /// User-facing subjects for compiler-owned deferred outputs, by declaration identity.
     pub(super) sink_subjects: HashMap<Name, String>,
+    /// The compiler-owned deferred outputs the program must define, by declaration identity:
+    /// each HTTP route's response collection, whose connection is defined exactly once per run
+    /// (`docs/chl-spec.md`, "7.3 Sources"). Any other feed with no contribution is the empty
+    /// collection ([`crate::ccl::channelize::run_requiring`]).
+    pub(super) required_definitions: HashSet<Name>,
 
     /// The sinks the module being lowered declares, in the order lowered, which
     /// each run of it registers ([`Self::register_sinks`]).
@@ -818,7 +826,7 @@ pub struct LoweringContext {
 }
 
 /// A sink a module declares: lowering binds its name, and each run of the
-/// module registers it ([`LoweringContext::register_sinks`]).
+/// module, or its shared import, registers it ([`LoweringContext::register_sinks`]).
 #[derive(Debug, Clone)]
 enum DeclaredSink {
     /// `std::http::serve`'s `@Builtin` response Feed declared at `span`: its route, and the
@@ -828,6 +836,9 @@ enum DeclaredSink {
         responses: String,
         span: Span,
     },
+    /// `std::io::stdout`'s `@Builtin` Feed `feed`, declared at `span`, whose rows the process
+    /// writes to standard output.
+    Stdout { feed: String, span: Span },
     /// `name = test_sink()` at `span`.
     #[cfg(test)]
     Test {
@@ -837,8 +848,48 @@ enum DeclaredSink {
     },
 }
 
+/// What registers a module's sinks ([`LoweringContext::register_sinks`]): the root, a run at its
+/// path, declared by its `run` statement, or a shared import.
+#[derive(Clone, Copy)]
+enum SinkOwner<'a> {
+    Root,
+    Run(&'a (RunPath, Span)),
+    Import(&'a crate::ccl::SharedImport),
+}
+
+impl<'a> SinkOwner<'a> {
+    /// The key the sink `name` registers under: one per run, and one per shared import.
+    fn key(self, name: &str) -> String {
+        match self {
+            SinkOwner::Root => name.to_string(),
+            SinkOwner::Run((path, _)) => format!("{path}::{name}"),
+            SinkOwner::Import(shared) => format!("{shared}::{name}"),
+        }
+    }
+
+    /// The label of the sink `name`'s field in the program's sink record.
+    fn label(self, name: &str) -> Label {
+        match self {
+            SinkOwner::Root => Label::new(name),
+            SinkOwner::Run((path, _)) => Label::in_run(path.clone(), name),
+            SinkOwner::Import(shared) => Label::in_import(shared.clone(), name),
+        }
+    }
+
+    /// The run the owner is, `None` for the root and a shared import, which serve a route
+    /// once.
+    fn run(self) -> Option<&'a (RunPath, Span)> {
+        match self {
+            SinkOwner::Run(run) => Some(run),
+            SinkOwner::Root | SinkOwner::Import(_) => None,
+        }
+    }
+}
+
 struct SinkOutput {
     subject: Option<String>,
+    /// Whether the program must define the output ([`LoweringContext::required_definitions`]).
+    required: bool,
     key: String,
     binding: String,
     label: Label,
@@ -850,6 +901,7 @@ impl DeclaredSink {
     fn binding(&self) -> &str {
         match self {
             DeclaredSink::Http { responses, .. } => responses,
+            DeclaredSink::Stdout { feed, .. } => feed,
             #[cfg(test)]
             DeclaredSink::Test { name, .. } => name,
         }
@@ -901,6 +953,7 @@ fn sinks_at(
                     format!("the route declared here has no address in this run: {why}"),
                 )),
             },
+            DeclaredSink::Stdout { .. } => out.push(sink.clone()),
             #[cfg(test)]
             DeclaredSink::Test { .. } => out.push(sink.clone()),
         }
@@ -963,7 +1016,9 @@ impl LoweringContext {
         source: impl Into<crate::ccl::SourceDefinition>,
     ) {
         let source = source.into();
-        self.sources.insert(name.into(), source);
+        let name = name.into();
+        self.named_sources.insert(name.clone());
+        self.sources.insert(name, source);
     }
 
     /// Lower with `f` a term a later pass copies into a type ([`Self::in_copied_term`]).
@@ -1046,10 +1101,12 @@ impl LoweringContext {
     pub fn adopt_sources_and_sinks(
         &mut self,
         sources: impl IntoIterator<Item = (String, crate::ccl::SourceDefinition)>,
+        named_sources: impl IntoIterator<Item = String>,
         routes: impl IntoIterator<Item = (String, LoweredRoute)>,
         servers: impl IntoIterator<Item = (u16, Arc<SharedHttpServer>)>,
     ) {
         self.sources.extend(sources);
+        self.named_sources.extend(named_sources);
         self.http_routes.extend(routes);
         self.shared_servers.extend(servers);
     }
@@ -1065,7 +1122,7 @@ impl LoweringContext {
 
     /// Drain all sources accumulated for this compilation.
     ///
-    /// Returns every source that was either pre-registered (e.g. stdin, test
+    /// Returns every source that was either pre-registered (e.g. test
     /// stubs) or discovered during lowering (e.g. an HTTP route's).  Call
     /// after `lower_program` returns and pass each entry to
     /// [`GlobalContext`](crate::ccl::context::GlobalContext) for uniform
@@ -1101,24 +1158,20 @@ impl LoweringContext {
         }
     }
 
-    /// Register each sink in `sinks` for the run at `run`, declared by its
-    /// `run` statement, or for the root when `run` is `None`, and return each
-    /// one's key with the spelling of the binding it is read through.
+    /// Register each sink in `sinks` for `owner`, and return each one's key with the spelling
+    /// of the binding it is read through.
     ///
-    /// A test sink is keyed by its source binder, and an HTTP sink by its response channel.
-    /// A run prefixes the key with its path, so two runs bind two sinks (`docs/modules.md`,
-    /// "Registries keyed by spelling"). A test sink binds the sink registered
-    /// under its key, and a sink nothing registered is an error: writing to it
-    /// would drop the program's output without a trace.
+    /// A test sink is keyed by its source binder, an HTTP sink by its response channel, and
+    /// standard output by its Feed. A run prefixes the key with its path, so two runs bind two
+    /// sinks (`docs/modules.md`, "Registries keyed by spelling"), and a shared import with its
+    /// spelling. A test sink binds the sink registered under its key, and a sink nothing
+    /// registered is an error: writing to it would drop the program's output without a trace.
     fn register_sinks(
         &mut self,
         sinks: &[DeclaredSink],
-        run: Option<&(RunPath, Span)>,
+        owner: SinkOwner<'_>,
     ) -> (Vec<SinkOutput>, Vec<LoweringError>) {
-        let key = |name: &str| match run {
-            Some((path, _)) => format!("{path}::{name}"),
-            None => name.to_string(),
-        };
+        let key = |name: &str| owner.key(name);
         let mut registered = Vec::new();
         let mut errors = Vec::new();
         for sink in sinks {
@@ -1131,7 +1184,13 @@ impl LoweringContext {
                     responses,
                     responses,
                     *span,
-                    self.register_route(route, *span, run),
+                    self.register_route(route, *span, owner.run()),
+                ),
+                DeclaredSink::Stdout { feed, span } => (
+                    feed,
+                    feed,
+                    *span,
+                    Ok(Arc::new(crate::interpreter::StdoutSink) as Arc<dyn DataSink>),
                 ),
                 #[cfg(test)]
                 DeclaredSink::Test {
@@ -1161,15 +1220,14 @@ impl LoweringContext {
                                 "the response collection for HTTP route `{}` (call `respond`)",
                                 route.describe()
                             )),
+                            DeclaredSink::Stdout { .. } => None,
                             #[cfg(test)]
                             DeclaredSink::Test { .. } => None,
                         },
+                        required: matches!(sink, DeclaredSink::Http { .. }),
                         key: key(name),
                         binding: binding.clone(),
-                        label: match run {
-                            Some((path, _)) => Label::in_run(path.clone(), name.as_str()),
-                            None => Label::new(name.as_str()),
-                        },
+                        label: owner.label(name),
                     };
                     match sink {
                         DeclaredSink::Http { route, .. } => {
@@ -1181,6 +1239,7 @@ impl LoweringContext {
                                 ),
                             );
                         }
+                        DeclaredSink::Stdout { .. } => {}
                         #[cfg(test)]
                         DeclaredSink::Test { .. } => {}
                     }
@@ -1560,10 +1619,11 @@ impl LoweringContext {
 /// ([`marked_nodes`]).
 pub(crate) const EXPRESSION_STATEMENT: RewriteLabel = "lower.expression_statement";
 
-/// The rewrite label of the `Defer` a sink binding lowers to, `out = test_sink()` or the
-/// response Feed `std::http::serve` declares, which causes `AffectWorld` (`docs/chl-spec.md`, "Output outside
-/// the program"). Lowering registers the sink by name beside the tree, and every copy of the
-/// binding keeps its label, so inference finds each run's sinks by it ([`marked_nodes`]).
+/// The rewrite label of the `Defer` a sink binding lowers to: `out = test_sink()`, the response
+/// Feed `std::http::serve` declares, or standard output's Feed in `std::io::stdout`. A
+/// contribution to the feed causes `AffectWorld` (`docs/chl-spec.md`, "Output outside the
+/// program"). Lowering registers the sink by name beside the tree, and every copy of the binding
+/// keeps its label, so inference finds each run's sinks by it ([`marked_nodes`]).
 pub(crate) const SINK_BINDING: RewriteLabel = "lower.sink_binding";
 
 /// What lowering marks a node as, for inference, which reads the node by the mark.
@@ -1590,6 +1650,12 @@ pub(crate) fn marked_nodes(
 }
 
 impl LoweringContext {
+    /// The compiler-owned deferred outputs the program must define: each HTTP route's response
+    /// collection.
+    pub(crate) fn required_definitions(&self) -> &HashSet<Name> {
+        &self.required_definitions
+    }
+
     /// How a diagnostic names the deferred binding `name`: the call a minted channel stands
     /// for, or the binding the program wrote, `deferred binding 'out'`.
     pub fn deferred_subject(&self, name: &Name) -> String {

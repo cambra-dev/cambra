@@ -1,0 +1,6 @@
+# The process's standard input: one String per line.
+@Builtin
+pub type StdinPositions
+
+@Builtin
+pub def lines() => (StdinPositions |=> String) requires ObserveWorld

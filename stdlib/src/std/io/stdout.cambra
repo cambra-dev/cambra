@@ -1,0 +1,19 @@
+# Text output to the process's standard output.
+# Import this module to write strings as their rows become available.
+# Example:
+#     import std::io::stdout
+#     stdout::writeln("hello")
+# Status: implemented.
+
+# The compiler binds this Feed to the process's standard output, so a contribution to it causes
+# `AffectWorld`.
+@Builtin
+_stdout: Feed(String)
+
+# Writes a string verbatim.
+pub def write(text: String) causes only AffectWorld:
+    _stdout << text
+
+# Writes a string followed by a newline.
+pub def writeln(line: String):
+    write(line + "\n")

@@ -1768,8 +1768,15 @@ impl<'a> ProgramLowering<'a> {
                 &lowered.interface.source_renames(&arguments.consts, &prefix),
             );
         }
-        let (sinks, refused) = match &place {
-            Some(place) if !self.checking => ctx.register_sinks(&declared, Some(place)),
+        // A run registers its own sinks, and every import of a module reaches its one shared
+        // import, which registers the module's sinks once for the program.
+        let owner = match (&place, &home) {
+            (Some(place), _) => Some(super::super::SinkOwner::Run(place)),
+            (None, Some(Home::Import(shared))) => Some(super::super::SinkOwner::Import(shared)),
+            (None, _) => None,
+        };
+        let (sinks, refused) = match owner {
+            Some(owner) if !self.checking => ctx.register_sinks(&declared, owner),
             _ => (Vec::new(), Vec::new()),
         };
         if let Some(home) = &home {
@@ -1847,6 +1854,9 @@ impl<'a> ProgramLowering<'a> {
                 });
             if let Some(subject) = sink.subject {
                 ctx.sink_subjects.insert(name.clone(), subject);
+            }
+            if sink.required {
+                ctx.required_definitions.insert(name.clone());
             }
             ctx.sink_reads.insert(sink.key, (name.clone(), sink.label));
         }

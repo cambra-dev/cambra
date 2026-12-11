@@ -5,11 +5,25 @@ use std::io::Write;
 use std::process::{Output, Stdio};
 
 fn run_with(name: &str, source: &str, rows: Option<&str>, input: &str) -> Output {
+    run_with_modules(name, source, &[], rows, input)
+}
+
+/// [`run_with`], with each of `modules` written beside the program as `<name>.cambra`.
+fn run_with_modules(
+    name: &str,
+    source: &str,
+    modules: &[(&str, &str)],
+    rows: Option<&str>,
+    input: &str,
+) -> Output {
     let dir =
         std::env::temp_dir().join(format!("cambra-dispatch-cli-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("scratch directory");
     let path = dir.join("program.cambra");
     std::fs::write(&path, source).expect("program");
+    for (module, text) in modules {
+        std::fs::write(dir.join(format!("{module}.cambra")), text).expect("module");
+    }
     let input_path = dir.join("input");
     std::fs::write(&input_path, input).expect("input");
     let mut command = crate::it::cli::command();
@@ -106,7 +120,7 @@ fn a_live_product_runs_dispatched() {
     assert_eq!(
         printed_ints(&run_with(
             "live-product",
-            "sum([1 for line in stdin() for s in [1, 2]])",
+            "import std::io::stdin\nsum([1 for line in stdin::lines() for s in [1, 2]])",
             None,
             "a\nb\n"
         )),
@@ -115,12 +129,13 @@ fn a_live_product_runs_dispatched() {
 }
 
 #[rstest::rstest]
-#[case::map("stdin_map", "[\"> \" + line for line in stdin()]", &[], &["> a", "> b", "> c"])]
-#[case::filter("stdin_filter", "sum([1 for line in stdin() if line != \"b\"])", &[2], &[])]
-#[case::sum("stdin_sum", "sum([1 for line in stdin()])", &[3], &[])]
+#[case::map("stdin_map", "import std::io::stdin\n[\"> \" + line for line in stdin::lines()]", &[], &["> a", "> b", "> c"])]
+#[case::filter("stdin_filter", "import std::io::stdin\nsum([1 for line in stdin::lines() if line != \"b\"])", &[2], &[])]
+#[case::sum("stdin_sum", "import std::io::stdin\nsum([1 for line in stdin::lines()])", &[3], &[])]
 #[case::loop_count("stdin_loop", indoc! {"
+    import std::io::stdin
     count := 0
-    for line in stdin():
+    for line in stdin::lines():
         count += 1
     count
 "}, &[3], &[])]
@@ -135,6 +150,142 @@ fn stdin_programs_print_expected_values(
     assert_eq!(printed_strings(&output), strings);
 }
 
+#[test]
+fn stdout_writes_raw_text_and_uses_runtime_row_order() {
+    let output = run_with(
+        "stdout",
+        indoc! {r#"
+            import std::io::stdin
+            import std::io::stdout use (write, writeln)
+            write("raw\n")
+            write("café\n")
+            for chunk in ["computed"]:
+                write(chunk + "\n")
+            chunks: List(String) = box(["boxed"])
+            for chunk in chunks:
+                writeln(chunk)
+            for line in stdin::lines():
+                if line != "skip":
+                    writeln(line)
+            writeln("a")
+            42
+        "#},
+        Some("1"),
+        "a\nskip\nb\n",
+    );
+    let output = String::from_utf8(output.stdout).expect("stdout is UTF-8");
+    let mut lines: Vec<_> = output.split_inclusive('\n').collect();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        [
+            "a\n",
+            "a\n",
+            "b\n",
+            "boxed\n",
+            "café\n",
+            "computed\n",
+            "raw\n"
+        ]
+    );
+}
+
+/// Importing `std::io::stdout` binds its feed to the process's standard output whether or not
+/// anything writes it, and a program with an output writes only its outputs.
+#[test]
+fn stdout_import_and_uncalled_writer_are_silent() {
+    let output = run_with(
+        "stdout-unused",
+        indoc! {"
+            import std::io::stdout use writeln
+            def report():
+                writeln(\"unused\")
+            42
+        "},
+        None,
+        "",
+    );
+    assert!(output.stdout.is_empty());
+}
+
+/// Writes through a function reach standard output from nested loops, and from an argument
+/// whose type a `match` refines (`Option.unwrap_or`).
+#[test]
+fn stdout_writes_through_functions_in_loops() {
+    let output = run_with(
+        "stdout-functions",
+        indoc! {r#"
+            import std::http
+            import std::io::stdout use writeln
+            def say(text: String):
+                writeln(text)
+            for a in ["x", "y"]:
+                for b in ["1", "2"]:
+                    say(a + b)
+            for target in ["/foo?q=hello", "/bar"]:
+                writeln(http::query_param(target, "q").unwrap_or("-"))
+        "#},
+        None,
+        "",
+    );
+    let output = String::from_utf8(output.stdout).expect("stdout is UTF-8");
+    let mut lines: Vec<_> = output.split_inclusive('\n').collect();
+    lines.sort_unstable();
+    assert_eq!(lines, ["-\n", "hello\n", "x1\n", "x2\n", "y1\n", "y2\n"]);
+}
+
+/// A module that writes standard output only through the functions it exports is imported,
+/// not run: appending to the process's standard output causes `AffectWorld` where it runs
+/// (`docs/chl-spec.md`, "Shareable modules").
+#[test]
+fn a_module_exporting_a_stdout_writer_is_imported() {
+    let output = run_with_modules(
+        "stdout-library",
+        indoc! {r#"
+            import log
+            log::say("hi")
+        "#},
+        &[(
+            "log",
+            "import std::io::stdout\npub def say(text: String):\n    stdout::writeln(\"> \" + text)\n",
+        )],
+        None,
+        "",
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "> hi\n");
+}
+
+#[test]
+fn stdout_reads_the_committed_contributions_of_a_feed() {
+    let output = run_with(
+        "stdout-transaction",
+        indoc! {r#"
+            import std::io::stdout use writeln
+            count: Mut(Int, Txn) := 0
+            lines: Feed(String)
+            for r in [1, 2]:
+                try:
+                    with begin():
+                        count += r
+                        if r == 1:
+                            lines << "committed"
+                        else:
+                            lines << "aborted"
+                            raise r
+                except Int:
+                    lines << "caught"
+            for line in lines:
+                writeln(line)
+        "#},
+        Some("1"),
+        "",
+    );
+    let output = String::from_utf8(output.stdout).expect("stdout is UTF-8");
+    let mut lines: Vec<_> = output.split_inclusive('\n').collect();
+    lines.sort_unstable();
+    assert_eq!(lines, ["caught\n", "committed\n"]);
+}
+
 /// A map over stdin at the `main` output prints each line's answer before the next line arrives,
 /// each line is written to the binary's stdin once the answer to the
 /// line before it is printed.
@@ -144,7 +295,7 @@ fn a_map_over_stdin_prints_each_line_as_it_arrives() {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    let source = "[\"> \" + line for line in stdin()]\n";
+    let source = "import std::io::stdin\n[\"> \" + line for line in stdin::lines()]\n";
     let dir = std::env::temp_dir().join(format!(
         "cambra-dispatch-cli-{}-stdin-stream",
         std::process::id()

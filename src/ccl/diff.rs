@@ -2427,7 +2427,10 @@ mod tests {
             ("groupby", GROUPBY),
             ("accumulator", ACCUM),
             ("transaction", TXN),
-            ("source", "[\"> \" + line for line in stdin()]\n"),
+            (
+                "source",
+                "import std::io::stdin\n[\"> \" + line for line in stdin::lines()]\n",
+            ),
         ];
         for phase in [
             Phase::Lower,
@@ -2484,7 +2487,10 @@ mod tests {
             ("groupby", GROUPBY),
             ("accumulator", ACCUM),
             ("transaction", TXN),
-            ("source", "[\"> \" + line for line in stdin()]\n"),
+            (
+                "source",
+                "import std::io::stdin\n[\"> \" + line for line in stdin::lines()]\n",
+            ),
         ]
         .map(|(label, src)| (label, caret_operators(src)));
         for phase in [
@@ -2970,10 +2976,10 @@ mod tests {
 
     #[test]
     fn diff_programs_handles_source_using_programs() {
-        // A program reading `stdin()` compiles end-to-end — the source is
+        // A program reading `stdin::lines()` compiles end-to-end — the source is
         // registered for inference — and diffs cleanly against itself. Proves
         // the public API handles sources, not just literal programs.
-        let prog = "[\"> \" + line for line in stdin()]\n";
+        let prog = "import std::io::stdin\n[\"> \" + line for line in stdin::lines()]\n";
         let identical = diff_programs(
             &LoadedProgram::test(prog),
             &LoadedProgram::test(prog),

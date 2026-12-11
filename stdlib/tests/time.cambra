@@ -2,11 +2,13 @@
 
 import std::time
 
+import std::io::stdin
+
 started = time::now()
 deadlines: Mut(Map(String, time::Instant), Txn) := empty_map()
 elapsed: Mut(Map(String, time::Duration), Txn) := empty_map()
 
-for line in stdin():
+for line in stdin::lines():
     with begin():
         deadlines[line] := time::now() + time::minutes(30)
         elapsed[line] := time::now() - started

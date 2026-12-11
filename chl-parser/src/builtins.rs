@@ -30,7 +30,6 @@ pub enum SurfaceBuiltin {
     AwaitFinal,
     Begin,
     TestSink,
-    Stdin,
     Summon,
 }
 
@@ -81,10 +80,6 @@ pub enum SurfaceBuiltinKind {
     /// The right-hand side of an assignment statement that declares a sink, bound to the
     /// assignment's target.
     SinkDeclaration,
-    /// A data source. A host registers sources at runtime by name; the table lists the ones
-    /// every host registers. A registered source resolves by its registration, so a source
-    /// absent from the table still resolves and a listed one resolves only once registered.
-    Source,
     /// The instance before `::` in `summon(T)::f`, which the parser reads as
     /// [`Expr::Summon`](crate::ast::Expr::Summon), since its argument is a trait type rather
     /// than an expression. Called alone, it is refused.
@@ -122,7 +117,7 @@ const fn entry(
 pub const SURFACE_BUILTINS: &[SurfaceBuiltinEntry] = {
     use Arity::Exact;
     use SurfaceBuiltin as B;
-    use SurfaceBuiltinKind::{Function, Qualifier, SinkDeclaration, Source, TransactionMarker};
+    use SurfaceBuiltinKind::{Function, Qualifier, SinkDeclaration, TransactionMarker};
     &[
         entry("sum", B::Sum, Exact(1), Function),
         entry("max", B::Max, Exact(1), Function),
@@ -139,7 +134,6 @@ pub const SURFACE_BUILTINS: &[SurfaceBuiltinEntry] = {
         // and the differential interpreter always does; each consumer gates its own
         // recognition.
         entry("test_sink", B::TestSink, Exact(0), SinkDeclaration),
-        entry("stdin", B::Stdin, Exact(0), Source),
         entry("summon", B::Summon, Exact(1), Qualifier),
     ]
 };
@@ -198,7 +192,6 @@ mod tests {
             | B::AwaitFinal
             | B::Begin
             | B::TestSink
-            | B::Stdin
             | B::Summon => b,
         };
         [
@@ -214,7 +207,6 @@ mod tests {
             B::AwaitFinal,
             B::Begin,
             B::TestSink,
-            B::Stdin,
             B::Summon,
         ]
         .into_iter()

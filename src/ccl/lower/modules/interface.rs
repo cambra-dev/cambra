@@ -530,8 +530,8 @@ pub struct Reference {
 }
 
 impl Interface {
-    /// The names the route sources of this module take where `consts` gives its constant
-    /// parameters, reached through the run or qualifier `run`.
+    /// The names and spellings the sources of this module take where `consts` gives its
+    /// constant parameters, reached through the run or qualifier `run`.
     pub(super) fn source_renames<'a>(
         &self,
         consts: &HashMap<TypeParamId, ConstTerm>,
@@ -555,9 +555,11 @@ impl Interface {
         for (alias, member) in aliases {
             if let AliasType::Type(Type::DataSource(source)) = &member.ty
                 && spelled.insert(source.as_str())
-                && let Some(to) = names.get_mut(source.as_str())
             {
-                to.set_spelling(format!("{run}::{alias}"));
+                names
+                    .entry(source.as_str().to_string())
+                    .or_insert_with(|| source.clone())
+                    .set_spelling(format!("{run}::{alias}"));
             }
         }
         crate::ccl::lower::http::SourceRenames {
@@ -862,6 +864,7 @@ impl Interface {
         for sink in sinks {
             match sink {
                 DeclaredSink::Http { route, .. } => routes.push((**route).clone()),
+                DeclaredSink::Stdout { .. } => {}
                 #[cfg(test)]
                 DeclaredSink::Test { .. } => {}
             }
