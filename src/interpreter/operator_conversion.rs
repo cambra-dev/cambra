@@ -4236,7 +4236,12 @@ fn build_commit_store(
         .collect();
     let store_fan = Arc::new(FanOut::new_cyclic(Arc::new(commit)));
 
-    for ((set_writer, w), taps) in setters.into_iter().zip(writers.iter()).zip(per_writer_taps) {
+    for (writer, ((set_writer, w), taps)) in setters
+        .into_iter()
+        .zip(writers.iter())
+        .zip(per_writer_taps)
+        .enumerate()
+    {
         // Attribute this writer's operators to the writer, not to the binding
         // the whole store hangs off. Without this every operator of a
         // transaction resolves to one span, since each is minted after its
@@ -4320,23 +4325,16 @@ fn build_commit_store(
             // The driver is placed inside this store by `set_writer` below, so
             // its read of the store is a recurrence rather than a reader.
             store_fan.recurrence_slot(),
+            writer,
             source_op,
             w.read_keys.iter().map(runtime_key).collect(),
             read_extents,
             item_extent,
             drive_resume,
         );
-        // Two slots of the driver: the body consumes rows, and the writer acks
-        // finished attempts. The driver removes its source item on the release
-        // *intersection*, so a body that fans its input, and releases a row as it
-        // consumes it, cannot acknowledge an attempt still in flight. This is the one
-        // fan whose input is **not** memoized. A `Memo` releases its input as soon as it caches, which reaches the
-        // driver as an ack for an attempt no slot has finished.
+        // A driver window row is reclaimed when the writer and body slots both release it.
+        // The writer holds its slot until the store validates the proposal.
         let driver_fan = Arc::new(FanOut::new(Arc::new(driver)));
-        // The body's half of that intersection is the writer's: it releases the body's
-        // decisions for the attempts it supersedes and for the item it finishes
-        // (`TransactWriterProducer`), and the body passes the release down to this slot. The
-        // body runs over the store's own domain, whatever the `Transact` sits in.
         let body_op = convert_at(&w.body, Some(driver_fan.slot()), CurryLevel::new(1), ctx)?;
         // A reply (`out << e`) rides this writer body as `__to_<defer>` decision
         // taps. Each commits as a write-only key (appended after the mutable variable write

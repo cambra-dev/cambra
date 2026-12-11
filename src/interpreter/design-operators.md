@@ -525,8 +525,8 @@ and two or more read slots of a memoized `FanOut`, so a single reader pays for n
 the `Memo`. A leaf arm (a store read) is a source over its own domain and reads none. Without the
 `Memo`, the lone arm sees the input's deleted rows and releases the input only when its own consumer
 does, so an arm chain that does not hand back what it consumes holds the producer upstream. A
-`Transact` writer body reads the driver's slot directly: its consumer, the writer, releases the
-attempts it supersedes and the items it finishes, and the body passes both releases down.
+`Transact` writer body reads the driver's slot directly. The writer releases validated attempt
+rows, and the body forwards that release to its driver slot.
 
 ### A product value is a record of tiles
 
@@ -1254,8 +1254,8 @@ An induction store reads the body and its seeds whenever either changes. It appl
 body's whole decisions in order, then publishes its snapshot. A decision waiting for its
 row's seed stays in the body until a seed delivery wakes the store.
 
-A transaction writer's input positions name items of its source. Its request schedules
-the attempts that read the store and submit decisions. A deny validates its read set and
+A transaction driver retains a source item while its body computes a decision at the sampled
+store tick. The writer submits that decision for validation. A deny validates its read set and
 commits an empty write set.
 
 An induction store publishes the exact position prefix of each row and the enclosing rows its
@@ -1271,7 +1271,7 @@ decided. `StoreDenseRead` answers every decided position its reader has not rele
 reads no more and removes nothing from the store tile; a nested store's offer cuts the rows its
 readers released ([Induction pipelines](design-dispatcher.md#induction-pipelines)). A consuming store answers a pull from its
 snapshot. Its first consume opens it, and a pull before that answers the unopened store, which
-states nothing final. It steps only at its pipeline's consumes, or its scope's. A transaction
+states nothing final. The store advances when its pipeline consumes a package. A transaction
 store's writers decide only against a tile it published.
 
 An induction store releases its body whole once every decision is stepped and the body is terminal
@@ -1280,11 +1280,9 @@ whole once it is done. A nested induction drive releases each row of its source 
 A nested store
 releases its body a position at a time, and whole each row the body calls complete once its every
 decision is stepped, at every level above its positions: the release through the decided path names
-the row's positions only, not its paths past the last of them. A consuming store wakes no reader
-outside its cycle: its readers there take the rows it closes from its pushes, and the planner
-refuses a store read inside the cycle of a store that steps itself (`Planner::beneath_cycle`). An
+the row's positions only, not its paths past the last of them. An
 induction store and driver subscribe to the same seed through separate slots. Either pipeline can
-read its seed when its input changes. A transaction store reads its seeds as input 0. A drive with no
+read its seed when its input changes. Seed changes wake the transaction store through their entries. A drive with no
 rows above it states complete every position below its next one that its source calls complete along
 with every position before, so a position it reads past, one the source filtered out or holds
 nothing at, is stated as one it emitted. This progress is a region over the source extent,
@@ -1294,49 +1292,19 @@ transaction drive releases its source through what it has read past, so either r
 position without waiting for a later one to be decided. The dispatcher's finish checks that a
 store's input released every morsel the pipeline consumed.
 
-`run_program` plans a transaction store's pipelines where it reaches a reader slot of the store's
-fan-out (`TileProducer::store_read`), one per input, numbered one after another. The pipeline of an
-input reads the pipelines beneath the store's cycle under that input: a subtree that reaches no
-recurrence slot of the store (`reaches_recurrence`) is planned as any chain is, and inside the cycle
-a breaker is no pipeline. A store's pipelines are ordered, since a store decides its positions in
-order. A store that steps itself runs in the run's dispatcher, and the pipeline of an input that
-reads pipelines reads the input whole, or over a live source each delivery once those pipelines have
-decided it (below). A transaction store with seed streams reads them as its input 0, ahead
-of its writers' sources, which are its inputs from 1: each seed is subscribed behind an entry placed
-in input 0's pipeline, a push of any seed queues that input whole, and the store's consume of it
-opens the store. A store opens before it steps, so each writer's pipeline reads input 0's, its
-sibling, and takes no package before input 0's has finished
-([Waiting for input completion](design-dispatcher.md#waiting-for-input-completion)). A store's
-decided push that reaches its own
-pipelines around its recurrence is no read and records nothing. An induction store has a single pipeline ([Induction pipelines](design-dispatcher.md#induction-pipelines)). A reader of a store reads every pipeline of
-it, so its queue closes once the last of them has finished. The pipelines of
-one store share one record of what the store has pushed (`Dispatcher::share_pushes`), so no tick is
-pushed twice, and `plan_edges` plans their edges into one reader as one. A transaction key can
-close without a commit, which leaves the clock at the same tick. The store then pushes the region
-beyond that tick to the key's change-stream and final-value readers alone
-(`CommitProducer::push_store`). The change stream is complete there, and the final-value reader
-widens the region to its whole value.
-
-The planner refuses:
-
-- a nested transaction store whose frontier is per enclosing row;
-- a store inside the cycle of a store that steps itself, which no round reaches.
+The planner registers a store's pipeline before following the edges to its inputs. Each reader
+of its cyclic fan-out reads that pipeline. Seed and proposal deliveries wake a transaction store
+through its entries. A transaction key can close without advancing the clock. The store then
+publishes the remaining clock region to that key's change-stream and final-value readers.
+The planner refuses nested transaction stores whose frontier is per enclosing row.
 
 The source positions of different transaction writers need no common ordering.
-
-The planner asserts that a transaction store has a writer: its keys are the footprints of its `with
-begin():` blocks, each one of its writers ([How many commit stores a program
-has](../ccl/design/mutability.md#how-many-commit-stores-a-program-has)).
 
 #### Ready transaction decisions
 
 A consuming transaction store attempts ready decisions without comparing different writers' source
-positions. Each writer has a pipeline whose packages make its source rows ready. The request opens
-an attempt whose driver, body and writer run as ordinary dispatcher pipelines. The attempt's step
-takes that writer's new proposals (`CommitProducer::take`) and attempts each in step order
-(`CommitProducer::commit_ready`), so the store holds no decision between steps. An idle writer holds
-no other writer back. The dispatcher orders packages within each writer's pipeline; product
-deliveries need not arrive in source-key order. Commit ticks, allocated only for successful
+positions. A proposal delivery wakes the store, which validates new proposals in each writer's
+step order. An idle writer holds no other writer back. Commit ticks, allocated only for successful
 proposals, define the serialization. Arbitration guarantees no particular winner among independent
 transactions ([8.5 Ordering and concurrency](../../docs/chl-spec.md#85-ordering-and-concurrency)).
 
@@ -1355,34 +1323,20 @@ product key releases that key alone; a later delivery may contain a smaller key.
 source rows between notifications, removes acknowledged rows by key, and releases decided-absent
 positions when it reads source news. An induction drive retains its prefix ordering instead.
 
-Every decision is a proposal whose read set the engine validates, including a deny or grant that
-writes nothing. Each validated proposal takes one commit tick. The store releases a proposal step
-to its writer only once the decision commits. The writer then acknowledges its attempt, and the
-drive releases the item from its source.
+Every decision is a proposal whose read set the engine validates, including a deny or grant
+that writes nothing. A successful validation takes one commit tick. The store releases every
+validated proposal step. The writer forwards that release to the corresponding attempt row.
 
-A stale decision is released to nobody. Its row stays in the drive's window and its item stays in
-the source, so the request's guard is not released and the transaction request queues another
-dispatched attempt. That attempt publishes the store first, so the drive reads a frontier past the
-commit that made the decision stale and emits the item again at it. The writer decides the newest
-row and supersedes the older one ([The commit
-operator](#the-commit-operator-interpretercommit_operatorrs)). Consecutive attempts are counted
-across the store's writers. An attempt that commits, changes an input's release or finds a decision
-stale resets the count. Once more consecutive attempts than the store has writers do none of these,
-the request ends, and the positions it has not decided wait for inputs
-(`CommitProducer::finish_request`). The progress rule and why it terminates are [Transaction
-requests and attempts](design-dispatcher.md#transaction-requests-and-attempts).
-
-The planner places the transaction drive's source entry in its writer's store pipeline. Source
-pushes therefore reach that entry in source keys, before the drive converts them to attempt
-counters. A transaction over a memoized product inherits that product's live regions, holds them
-until the memo decides them, and consumes them without waiting for either source to close.
+The store publishes the latest outcome per writer, identified by the source item and the
+snapshot it read. A driver reads the outcome for its pending attempt. A commit lets the driver
+release the source item. A rejection lets it emit another attempt at the current frontier. An
+outcome can wake a driver independently of the commit watermark. A writer waiting for a body
+input wakes when that input delivers a row.
+See [Transaction pipelines](design-dispatcher.md#transaction-pipelines).
 
 The store reclaims its changelog where every fan-out slot has released it
-(`CommitProducer::release_impl`). The store attempts each proposal in the step that takes it, and
-the writer releases nothing of the store at or above its newest attempt's snapshot, so the engine
-can still validate that proposal's reads there. A writer's finish attempts again while its last
-decision is stale, and the store's finish for a writer refuses one still in flight
-(`CommitProducer::finish`).
+(`CommitProducer::release_impl`). Each writer retains the snapshot its proposal read until
+validation.
 
 A drive's source release is exactly the set of items whose decisions committed, plus the positions
 it decided absent, until the drive is exhausted and releases its source whole. A resuming
@@ -1803,8 +1757,9 @@ its keys. The operator validates proposals and serializes commits on the store's
 - **`CommitOperator` / `CommitProducer`** — the store's tile adapter. It owns the engine and
   publishes its history as one `Tile::Store` output. Each writer's pipeline submits proposals; ready
   proposals are validated and serialized without comparing different writers' source keys ([Ready
-  transaction decisions](#ready-transaction-decisions)). The store releases a proposal to its writer
-  once the proposal commits, and the proposal carries its item's source position. Writer inputs are
+  transaction decisions](#ready-transaction-decisions)). The store releases every validated
+  proposal and publishes the latest outcome for each writer. The proposal carries its item's
+  source position. Writer inputs are
   wired after construction through a cyclic `FanOut`, so every writer reads the published store
   snapshot. A writer's source may read another writer's item-keyed tap (`WriterSite::fed_back`):
   `build_commit_store` binds it to `RekeySorted` over `StoreValueStream` on the store's recurrence
@@ -1815,19 +1770,13 @@ its keys. The operator validates proposals and serializes commits on the store's
   frontier)`, so a retry at a moved frontier is a fresh position and a re-pull at an unchanged one
   emits nothing. It closes (terminal) once every transaction has committed over a source that can
   deliver no more — the writer's completeness signal, since the writer owns no source of its own. It
-  releases each finished source key on its ack and releases decided-absent regions when reading
-  source news. A product's next delivery may contain keys smaller than one already acknowledged. It
-  attempts one item at a time: the item whose rows its window holds is attempted until its ack, and
-  then the smallest delivered item goes next. An item delivered below the one in flight waits, as a
-  concatenation's live arm delivers below its whole list arm, since the writer supersedes every
-  attempt older than the newest and would abandon one of two items. An ack is the commit of the
-  attempt's decision. A stale decision leaves the item in flight, and the drive emits it again at
-  the next frontier it reads. It decodes the source after a notification or a source delivery
-  consumed by its store, and answers other pulls from the last decode (`DecodedSource`, with each
-  position a path of one component). A source delivery marks the source dirty once before its
-  attempts; retries do not by themselves discard the decoded source. It also releases the store
-  below the decided frontier, through the last change strictly below it, so the commit store can
-  reclaim its changelog.
+  releases each finished source key when the store reports that its attempt committed. The
+  driver reads the outcome for its writer, item and snapshot. A stale decision leaves the
+  item in flight, and the driver emits it again at the current frontier. Only one item is
+  pending at a time. An item delivered below the pending one waits until it finishes. The
+  driver decodes the source after a source notification and releases positions the source
+  has decided absent. It also releases the store below the decided frontier so the store
+  can reclaim its changelog.
 - **`TransactWriter` / `TransactWriterProducer`** — one *fused* writer per site (fused, not fanned:
   a stateful append-only proposal stream cannot be split across fanned slots without desyncing).
   Each consumption decides the driver's newest live position and appends a `{snap, reads, writes,
@@ -1838,29 +1787,11 @@ its keys. The operator validates proposals and serializes commits on the store's
   [mutability.md](../ccl/design/mutability.md#reading-an-induction-accumulator-in-a-commit-decision),
   "Reading an induction accumulator in a commit decision".
 
-  **The ack is a release intersection.** The driver sits behind a `FanOut` with two slots, the body
-  and the writer, and releases its source item on what they both release. The writer makes both
-  halves of that release: each time, it releases the same domain prefix on its own slot and on the
-  body. It releases the positions below the one it decides when it supersedes them
-  (`TransactWriterProducer::consume_impl`), and the item's attempts through the newest one when the
-  store commits that attempt's proposal (`CommitProducer::commit_ready`). It releases both whole
-  once the driver is terminal and no proposal is in flight. The intersection's release of the
-  newest row therefore means the item's decision committed, and the drive releases the item from
-  its source then ([Ready transaction decisions](#ready-transaction-decisions)). A body that fans
-  its input through a `Memo` also releases a row as soon as it consumes it. That release says
-  nothing about commitment, and the writer's own slot holds the row until the ack. The writer holds
-  a driver slot it barely reads because that slot is the ack channel.
+  The driver sits behind a `FanOut` with slots for the writer and the body. When the store
+  releases a proposal, the writer releases its attempt row through both slots. The body forwards
+  the prefix release to its driver slot. Their intersection reclaims the attempt row. The
+  source item remains the driver's responsibility and advances on a committed outcome.
 
-  The body chain forwards a domain-prefix release of its output to its input exactly, alongside
-  forwarding `domain_predicate`. Both of the writer's releases on the body reach the driver only
-  that way. A chain that dropped the supersession release would leave a superseded row in the
-  window until its item finished, so the window below would grow one row per retry. A chain that
-  dropped the commit-ack would never finish the item. The tests
-  `a_superseded_attempt_is_released_on_the_writers_body` and
-  `a_commit_ack_reaches_the_drive_through_the_writers_body` in `commit_operator.rs` check that the
-  writer issues both releases on its body.
-
-  **A release is not always an ack, though — supersession reclaims too.** The writer decides only the driver's *newest* live position, so every older one is abandoned and is released immediately rather than at the item's finish. That keeps a contended item's cost flat: the body re-renders the driver's whole live window each pull, so a window that grew one row per retry would make K retries cost K rows retained and K² body rows evaluated. The bound is `MAX_LIVE_ATTEMPTS`, asserted in the driver and measured at six contending writers — a window of 2 with the supersession release, 6 without it, over an item that lost five times. It also means the driver cannot read "a row was released" as "the store has the item's decision": only the release of its newest live row is the ack, as a release from the body alone is not one.
 - **`StoreFinalRead` / `StoreFinalReadProducer`** — the **settled read** of a store key: the key's carried value at the position its own writers finish, or the store's seed if nothing wrote it, in the tiling of `V` (`Tiling::from_extent`), so a collection-valued key arrives as a level, as every store read hands it out. Two terms reduce to it, differing in what mints them rather than in what they sample: a surface `await_final` on a `Txn` key, and `final_read`, an induction accumulator's trailing read. It samples through `store_current` at the store's closure, so it is neither a reduction nor a projection of the history, and needs no seed operand. Empty (and so non-terminal) until the store reports the key settled — `closed_keys.contains(key) || terminal`, so it settles once every writer that can write the key has drained rather than waiting on a store-mate's. It reads the store whole and cuts the settled value and its completeness to the requested output keys. Without enclosing rows, a partial output release hides those keys while retaining the store slot. A universal release retires it and releases the store slot; other readers hold their own guards through the fan, which the fan intersects, so the store still reclaims a version only once all of them have released it.
 - **`StoreValueStream` / `StoreValueStreamProducer`** — projects one key's commit-value stream,
   commit time ⇀ `V`, out of the store changelog, carrying the value forward across ticks that wrote
@@ -1910,11 +1841,11 @@ A writer body returns one **decision record** per transaction, `{writes: {𝑘: 
 
 ### Transaction progress
 
-Dispatcher request packages retain their source regions until their attempts settle. The driver,
-body breakers and proposal writer consume through ordinary pipelines on the shared dispatcher; the
-transaction step takes proposals and arbitrates ready decisions as specified in [Ready transaction
-decisions](#ready-transaction-decisions). Readers sample the committed snapshot; they do not drive
-the store to completion. A drained live writer waits for its source to gain items.
+The driver retains a source item until its proposal commits. Its body and writer run when their
+inputs publish. The store validates each new proposal, releases it, and publishes the latest
+validation outcome for its writer. An outcome notification reaches the driver independently of
+the commit watermark
+([Ready transaction decisions](#ready-transaction-decisions)).
 
 ### Every fed-out mutable variable read is an as-of sample
 
@@ -1924,7 +1855,7 @@ A `with begin():` block that reads or writes a `Txn` mutable variable is a site 
 
 ### Bounding a long-lived store
 
-Two release paths keep a store that never ends from growing without bound. The writer's proposal stream is an **offset window**: committed prefixes are compacted away, and superseded proposals are dropped. The engine's `gc_released_prefix` reclaims released committed versions below the frontier while keeping the carry source a live position still reads — this is the load-bearing GC, because the per-consumer `FanOut` view folds the changelog whole, which makes `Tile::Store`'s `remove_guarded` a no-op (a released tick is not a deletable position).
+Two release paths keep a store that never ends from growing without bound. The writer's proposal stream is an **offset window**: validated prefixes are compacted away. The store retains one validation outcome per writer. The engine's `gc_released_prefix` reclaims released committed versions below the frontier while keeping the carry source a live position still reads — this is the load-bearing GC, because the per-consumer `FanOut` view folds the changelog whole, which makes `Tile::Store`'s `remove_guarded` a no-op (a released tick is not a deletable position).
 
 ---
 

@@ -561,35 +561,54 @@ impl TileOperator for UnionOperator {
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
+        self.subscribe_arms(consumer, cx, false)
+    }
+
+    fn subscribe_present(
+        self: Arc<Self>,
+        _: TileGuard,
+        consumer: Box<dyn Consumer>,
+        cx: &mut SubscribeContext,
+    ) -> Box<dyn TileProducer> {
+        self.subscribe_arms(consumer, cx, true)
+    }
+}
+
+impl UnionOperator {
+    fn subscribe_arms(
+        self: Arc<Self>,
+        consumer: Box<dyn Consumer>,
+        cx: &mut SubscribeContext,
+        present: bool,
+    ) -> Box<dyn TileProducer> {
         let shared = shared_consumer(consumer);
-        // The arms of a flat union are disjoint slices of one collection, pulled at the
-        // projection. A tagged union keys an arm's rows by the arm's keys under its tag.
-        let flat = self.flat;
-        // The arms of a flat union share the merged keys, and which arm holds a key is decided
-        // once every arm has delivered it (`AlignedInputs`).
-        let aligned =
-            crate::interpreter::notifications::AlignedInputs::new(self.level, &self.inputs);
-        let input_producers: Vec<Box<dyn TileProducer>> = self
+        // Absence at a flat key needs every arm. A present row from one disjoint arm
+        // is sufficient to wake a reader that checks for a materialized value.
+        let aligned = (self.flat && !present).then(|| {
+            crate::interpreter::notifications::AlignedInputs::new(self.level, &self.inputs)
+        });
+        let input_producers = self
             .inputs
             .iter()
             .zip(&self.tags)
             .enumerate()
-            .map(|(arm, (op, tag))| match flat {
-                true => op.clone().subscribe(
-                    op.tiling().universal_guard(),
+            .map(|(arm, (op, tag))| {
+                let consumer = if let Some(aligned) = &aligned {
                     aligned.consumer(
                         arm,
                         crate::interpreter::notifications::InputRows::Keys,
                         forwarding_consumer_keeping_keys(&shared),
-                    ),
-                    cx,
-                ),
-                false => {
-                    let consumer =
-                        crate::interpreter::forwarding_consumer_tagging(&shared, tag.clone());
-                    op.clone()
-                        .clone()
-                        .subscribe(op.tiling().universal_guard(), consumer, cx)
+                    )
+                } else if self.flat {
+                    forwarding_consumer_keeping_keys(&shared)
+                } else {
+                    crate::interpreter::forwarding_consumer_tagging(&shared, tag.clone())
+                };
+                let guard = op.tiling().universal_guard();
+                if present {
+                    op.clone().subscribe_present(guard, consumer, cx)
+                } else {
+                    op.clone().subscribe(guard, consumer, cx)
                 }
             })
             .collect();
