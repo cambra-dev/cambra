@@ -379,26 +379,10 @@ impl Tile {
     /// Whether every held key has a value that the guard can name by its key alone.
     /// A keyed accumulator or store is released as one slot. A materialized value
     /// needs all its cells, including record fields that have yet to arrive.
-    ///
-    /// An aggregation that is a collection's own codomain is terminal at every key: `MapAggregate`,
-    /// the only operator that produces one, holds a group back while it still folds
-    /// (`src/interpreter/design-operators.md`, "MapAggregate"). An aggregation in a record field
-    /// under keys can still fold; a record codomain is read by `is_complete_column`.
     fn whole_at_every_key(&self, keys: usize) -> bool {
         match self {
             Tile::Aggregation { terminal, .. } => {
-                debug_assert_eq!(
-                    terminal.len(),
-                    keys,
-                    "an aggregation under a collection's keys holds one terminal flag per key: \
-                     {self:?}"
-                );
-                debug_assert!(
-                    terminal.iter().all(|&done| done),
-                    "an aggregation under a collection's keys holds only terminal accumulators: \
-                     {self:?}"
-                );
-                true
+                terminal.len() == keys && terminal.iter().all(|&done| done)
             }
             Tile::Store { .. } => true,
             _ => self.is_complete_column() && self.rows() == keys,
@@ -3349,6 +3333,16 @@ impl Tile {
                     ))),
                 ])
             }
+            Tile::Aggregation { terminal, .. } => TileGuard::Aggregation(Predicate::union_all(
+                row_paths
+                    .iter()
+                    .zip(terminal)
+                    .filter(|(_, done)| **done)
+                    .map(|(path, _)| {
+                        Predicate::qualified(Predicate::exactly(path), Predicate::True)
+                    })
+                    .collect(),
+            )),
             other => other.to_guard(),
         }
     }
@@ -6912,24 +6906,21 @@ mod tests {
         );
     }
 
-    /// An accumulator under a collection's keys is terminal: a producer holds a group back while it
-    /// folds, so the guard names every held key whole, and a tile holding a group still folding
-    /// is refused.
-    #[cfg(debug_assertions)]
     #[test]
-    #[should_panic(expected = "holds only terminal accumulators")]
-    fn a_folding_aggregation_under_a_key_is_refused() {
-        Tile::data_function(
+    fn only_a_terminal_keyed_accumulator_is_releasable() {
+        let tile = Tile::data_function(
             Tile::from_uints(vec![0, 1]),
             Box::new(Tile::Aggregation {
                 kind: AggregateKind::Sum,
-                accumulator: Box::new(Tile::Scalar(ColumnValue::Ints(vec![3, 4]))),
+                accumulator: Box::new(Tile::from_ints(vec![3, 4])),
                 terminal: vec![true, false],
             }),
             Predicate::False,
             BitSet::new(),
-        )
-        .to_guard();
+        );
+        let guard = tile.to_guard();
+        assert!(guard.covers_path(&[Value::UInt(0)]));
+        assert!(!guard.covers_path(&[Value::UInt(1)]));
     }
 
     /// A release names the level it is about, and what it names is physically gone after
@@ -9305,27 +9296,13 @@ mod tests {
         assert!(is_complete(&tile, 1), "1's arm holds a scalar: {tile:?}");
     }
 
-    /// An accumulator is complete once terminal, at the outermost level and beneath a key. Both
-    /// cases hold the sums in a record field, where an accumulator under keys can still fold. An
-    /// aggregation that is a collection's own codomain is terminal at every key
-    /// (`Tile::whole_at_every_key`).
+    /// An accumulator is complete once terminal, at the outermost level and beneath a key.
     #[test]
     fn a_running_sum_is_not_complete() {
-        let sums = |terminal: Vec<bool>| {
-            Tile::record(
-                [(
-                    "s".into(),
-                    Tile::Aggregation {
-                        kind: AggregateKind::Sum,
-                        accumulator: Box::new(Tile::Scalar(ColumnValue::Ints(vec![
-                            1;
-                            terminal.len()
-                        ]))),
-                        terminal,
-                    },
-                )]
-                .into(),
-            )
+        let sums = |terminal: Vec<bool>| Tile::Aggregation {
+            kind: AggregateKind::Sum,
+            accumulator: Box::new(Tile::Scalar(ColumnValue::Ints(vec![1; terminal.len()]))),
+            terminal,
         };
         let outermost = Tile::data_function(
             Tile::from_uints(vec![0, 1]),

@@ -45,13 +45,12 @@ use crate::{
         operator_graph::{record_kept_operators, record_sink},
         scalar_expr,
         tile_operators::{
-            Aggregate, CheckedLookup, Constant, Converse, ExtractAggregate, ExtractFinal, FanOut,
-            Filter, FlattenTupleDomain, IterateExtent, KeyOrder, Lookup, MakeRecord, MapAggregate,
-            MapDomain, MapExtractAggregate, MapResult, MapResultToConst, MapResultToConstMode,
-            MapResultWithSource, Memo, PermuteRecordDomain, Product, ReadingSource, Readings,
-            RekeySorted, Restrict, SelectField, SlotReader, TileOperator, Tiling, Uncurry,
-            UnionOperator, VariantIs, VariantProject, VariantWrap, Version, zip_arms_at,
-            zip_arms_named_at,
+            Aggregate, CheckedLookup, Constant, Converse, ExtractFinal, FanOut, Filter,
+            FlattenTupleDomain, IterateExtent, KeyOrder, Lookup, MakeRecord, MapAggregate,
+            MapDomain, MapResult, MapResultToConst, MapResultToConstMode, MapResultWithSource,
+            Memo, PermuteRecordDomain, Product, ReadingSource, Readings, RekeySorted, Restrict,
+            SelectField, SlotReader, TileOperator, Tiling, Uncurry, UnionOperator, VariantIs,
+            VariantProject, VariantWrap, Version, zip_arms_at, zip_arms_named_at,
         },
         tuple_field,
         uint_of_row,
@@ -3302,10 +3301,9 @@ fn convert_impl_inner(
                     apply_unaryop(input, op, ctx.level())
                 }
                 // If we have reached here, we are composing with sum, not applying it, so we are doing a MapAggregate
-                b if let Some(kind) = b.as_aggregate() => Ok(Arc::new(MapExtractAggregate::new(
-                    Arc::new(MapAggregate::new(input, kind)),
-                    kind,
-                ))),
+                b if let Some(kind) = b.as_aggregate() => {
+                    Ok(Arc::new(MapAggregate::new_at(input, kind, ctx.level())))
+                }
                 // Composed rather than applied would be a reduction per enclosing position, which
                 // nothing mints: a loop's trailing read is `final_read`, and a guard-`Case`
                 // is applied to its stream and its default.
@@ -6330,11 +6328,7 @@ fn apply_aggregate(
     input: Arc<dyn TileOperator>,
     op: AggregateKind,
 ) -> Result<Arc<dyn TileOperator>, ConversionError> {
-    Ok(Arc::new(ExtractAggregate::new(
-        Arc::new(Aggregate::new(input, op)),
-        op,
-        true,
-    )))
+    Ok(Arc::new(Aggregate::new(input, op)))
 }
 
 /// Returns the [`Builtin`] referenced by `expr`, if any.

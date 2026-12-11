@@ -784,10 +784,8 @@ Each operator answers a projection as its row of this table states.
 | `PermuteRecordDomain` | Reads its input whole and cuts the answer to the projection over the permuted keys: a region of record keys is componentwise, and the input's fields are renamed, so the projection is not forwarded. |
 | `FlattenTupleDomain` | Reads its input whole and cuts the answer to the projection over the flat keys, as `PermuteRecordDomain` does: the nested keys are restated flat, so the projection is not forwarded. |
 | `Lookup` | Reads the projected `(key, collection)` rows and looks up each key in its row's collection. The answer keeps the input's keys above those rows (`Restates::Above`). |
-| `Aggregate` | Admits `Everything` and `Nothing`: the accumulator has no keys, and the input is read whole whatever the consumer asks. A key projection panics. |
-| `ExtractAggregate` | Admits `Everything` and `Nothing`: one extracted value has no keys. A key projection panics. |
-| `MapAggregate` | Pulls the input at the projection, at any level (`Restates::Every`), and cuts the answer to it: the answer is built from every accumulator held, including those of keys pulled earlier, and from what every pull's answer stated, and each group beneath a key is whole. |
-| `MapExtractAggregate` | Pulls the input at the projection, at any level of the input (`Restates::Above`). The answer keeps the input's keys. Extraction can expose collection levels inside the accumulator; their completion statements are qualified by the finished groups' paths, preserving the input's enclosing statements. |
+| `Aggregate` | Cuts the final result to the requested projection. A collection-valued `Sole` can be read by key. |
+| `MapAggregate` | Builds the final values under their group keys and cuts the answer to the requested projection. |
 
 ### Producer attribution and probes
 
@@ -820,9 +818,9 @@ positions at any shared collection level. Both operators forward these releases 
 A field selector forwards a finished position unchanged for any record input.
 A release of a field inside the copied value fails before any part of the release reaches the input.
 
-`MapExtractAggregate` forwards releases of whole groups. A consumer can also release a
-scalar field of an extracted record. The shared read wrapper omits that field on subsequent
-reads. An attempt to release an item inside an extracted collection fails at the extractor.
+`MapAggregate` forwards releases through the enclosing group levels. A reader can also
+release a field or an item within a completed group’s value. Subsequent reads omit that
+region and retain its siblings. Releasing the whole group retires its accumulator.
 
 After `release(𝑅)`, the consumer must not request data in 𝑅 again and the producer must not
 return it. Subsequent pulls remain valid outside the accumulated obsolete region. After a
@@ -1106,9 +1104,9 @@ pulls.
 | `FanOutSlot` | the shared input | keeps | The fan-out forwards every notification to every live slot. |
 | `ExtractFinal` | the input | widens | Read whole; the keys are the last position. |
 | `PermuteRecordDomain`, `FlattenTupleDomain` | the input | restates | The keys are the input's with their fields renamed or spliced, so a region of the input's keys is the same keys renamed or spliced. |
-| `Aggregate`, `ExtractAggregate` | the input | widens | The accumulator has no keys. |
+| `Aggregate` | the input | widens | The fold produces one result for the input collection. |
 | `RekeySorted` | the pairs | widens at its input entry | Its pipeline consumes commit ticks, then publishes the output keys retained from those pairs. |
-| `MapAggregate`, `MapExtractAggregate` | the input | keeps | The groups keep the input's outermost keys. |
+| `MapAggregate` | the input | keeps | The groups keep the input's outermost keys. |
 | Stores, recurrences and the commit operators (`commit_operator.rs`) | every input | widens | A recurrence re-keys its inputs by its own positions. |
 
 A `Memo` reads its input only in `consume_impl`, at the guard its pipeline consumes, and every
@@ -1177,21 +1175,10 @@ cached region after each consume. There is no notification gate or deferred wake
 
 ### Aggregate
 
-A consuming `Aggregate` folds the rows its input answers at the guard into the accumulator, which is
-final when the input has been released whole and holds the one value until the consumer releases the
-output. A consume at part of the input folds that part once: the input releases what it answered and
-does not answer it again. Its guards are `Aggregation` guards, which are all or nothing. `complete`
-names the accumulator only once it is final, when the input has been released whole, so no guard
-names a partial aggregation. `finish` panics where the output is unreleased and the input has not
-been released whole, because no later consume completes the accumulator.
-
-### ExtractAggregate
-
-A consuming `ExtractAggregate` pulls its input, an aggregation, at the guard and extracts the value
-once the aggregation is terminal. A terminal aggregation states all of itself releasable and is
-released; a partial one states nothing releasable, so it is left in place for the next consume and
-the extraction holds nothing. The value is final once the input has been released whole, and stays
-until the consumer releases the output.
+A consume folds the input rows delivered at the package’s guard and releases those rows.
+Once the input closes, the producer finalizes its accumulator and publishes the result.
+Pulls before completion answer an empty tile. The producer keeps the final result for
+subsequent pulls and removes the cells its consumer releases.
 
 ### MapAggregate
 
@@ -1200,8 +1187,7 @@ accumulator and keeps what the answers state about completeness, united across c
 final per key once the input states it complete, at a level on its path or at the folded level under
 its key. An answer of a pull beneath the groups' keys states only the elements it reads, so the
 folded level's statements are united too, and a group is final once they cover every element under
-its key (`Stated::settled`). The output holds only final groups: a group still folding holds no
-decided value, so it is held back, and every accumulator under the output's keys is terminal. The
+its key (`Stated::settled`). The output holds each group’s final value once its path is complete. The
 input releases a complete group whole and an open one only beneath its key, so a group that arrives
 later in a region already consumed is still the input's to answer. Present enclosing keys whose
 children are empty are retained alongside the accumulators: no accumulator path names such a key,
@@ -1553,10 +1539,8 @@ would release given the same accumulated release and the same answers.
 | `MapDomain` | `DataFunction(A → *)` | `DataFunction(A → Scalar(A))` | Replaces the codomain of a function with a copy of the domain values (identity codomain), producing an identity mapping from domain to itself. |
 | `Filter` | Predicate: a function `A → bool`, or a collection over the input's levels down to some depth with `bool` beneath <br>Data: a collection holding at least the predicate's levels | Same as input | Keeps the entries the predicate maps to `true`, with their values. A function predicate is applied to the outermost keys; the filter marks each key it rejects deleted and states it complete (`Tile::reject_keys`), since a rejected key holds no element. A collection predicate's innermost values are the mask over the keys at the level op-conversion states ([The level a node is converted at](#the-level-a-node-is-converted-at)), which is the predicate's innermost level, and `Tile::retain_keys` re-cuts that level's groups and leaves the levels above standing. Its mask is positional: an input holding nothing at that level passes through, and any other difference in count is refused. A deeper predicate filters the inner collections one outer key at a time: the survivors differ per key, which a correlated filter and a per-group filter (`sum([s.amount for s in g if s.qty > 2])`) produce. `filter_values` compiles to it, and under `map` it filters each element collection. A rejected key stays inside the region the output states complete, so a consumer's release of that region releases it from the input, and from the predicate when the predicate is a collection. An entry the predicate has not answered is withheld and stated incomplete (`Tile::withhold`). <br>TODO the function form can probably be replaced by Restrict |
 | `Restrict` | Predicate: any tiling of type `A → bool` <br>Data: `DataFunction(A → *)` | Same as input | Filters a function tile by a boolean predicate: keeps only domain elements whose predicate evaluates to `true`. It marks each key it rejects deleted and states it complete (`Tile::reject_keys`). |
-| `Aggregate` | Collection with values supported by the aggregate kind | `Aggregation` | Folds the collection's values into one accumulator; see [Aggregation and extraction](#aggregation-and-extraction). |
-| `ExtractAggregate` | `Aggregation` | `Scalar` | Extracts a terminal result. Partial-result extraction is unsupported. |
-| `MapAggregate` | Collection chain of at least two levels | Enclosing levels ending in `Aggregation` | Folds the innermost collection, preserving the levels above it. |
-| `MapExtractAggregate` | Collection chain ending in `Aggregation` | Enclosing levels ending in the accumulator tiling | Extracts the results, every one terminal. |
+| `Aggregate` | Collection with elements supported by the aggregate kind | Final value | Folds the collection and publishes its result when the input closes. |
+| `MapAggregate` | A collection under one or more group levels | Enclosing levels holding final values | Folds the collection at the level where the aggregate is applied. |
 | `FanOut` | `*` | Same as input | Allows multiple operators to consume the output of the same operator. Each consumer subscribes via a `FanOut::slot()` handle; the fan-out forwards `get` requests and tracks the intersection of release guards across slots. Constructed via either `FanOut::new` (no cyclic-mode overhead — the common case) or `FanOut::new_cyclic` (for fan-outs whose slots feed back into their own input, e.g. a commit/induction store whose writer reads the store back before proposing, or a mutation-loop body whose other slot is wired to the cyclic prev-accumulator stream). Cyclic mode adds a per-pull tile-cache and a subscribe-in-progress flag so re-entrant subscribes / pulls skip redundant inner work and serve from the cached snapshot instead of re-entering the inner producer. |
 | `Memo` | `*` | Same as input | Caches input tiles and releases the regions consumed. Every pull answers its cache. See [Memo](#memo). |
 | `ExtractFinal` | Collection source and optional default | Source codomain | Extracts the last live position's value after source completion; see [Final-value extraction](#final-value-extraction). |
@@ -1567,23 +1551,15 @@ would release given the same accumulated release and the same answers.
 
 ### Aggregation and extraction
 
-`Aggregate` folds a collection into one aggregation. `MapAggregate` folds the innermost collection
-of a chain with at least two levels, leaving its enclosing levels intact. Both choose their
-accumulator tiling through `AggregateKind::output_tiling`; construction fails if the kind does not
-support the input values. The implementation is in `tile_operators/aggregate.rs`.
-
-Each pull reads the input universally, compacts the returned tile, and accumulates its live values.
-The producer releases the received tile's guard, captured before compaction so that it also covers
-deleted rows. `Aggregate` marks its result terminal when the input's accumulated obsolete guard is
-universal. An extremum without an identity emits an empty tile until its first element arrives;
-completion without an element panics through `AggregateKind::no_extreme_of_nothing`. Otherwise it
-re-emits the running accumulator until a universal output release, after which it returns empty
-tiles and releases the input universally. Empty releases have no effect; partial releases of its
-keyless aggregation are rejected.
+Both operators use `AggregateKind::output_tiling` to determine the result shape and
+`AggregateKind::extract` to finalize a fold. A `Sole` result has its member's tiling,
+including any collection levels within it. The compiler supplies the folded level
+explicitly so these inner levels remain part of the result. For a grouped fold, each
+result’s completion statements are qualified by the path of its group.
 
 `MapAggregate` stores one accumulator per complete parent path, not per final key alone: equal keys
 under different parents identify different groups. A group is final when `Tile::completion_at`
-covers its path, and the output holds only final groups, each with its terminal flag set. Completion
+covers its path, and the output holds only the final values of those groups. Completion
 at any enclosing level can complete the group; the whole outer collection need not be complete.
 Output levels retain their respective input completion predicates. Paths are sorted
 lexicographically to rebuild contiguous child runs, and incomparable keys at the same level cause a
@@ -1597,17 +1573,6 @@ in the output even when they no longer contain an accumulator. Input release is 
 the unchanged enclosing levels with `through_shared_levels`, since an output accumulator replaces
 an input collection. A universal release clears the accumulators and retained ancestor keys and
 releases the input universally.
-
-`ExtractAggregate` emits `AggregateKind::extract` only when its input has a terminal flag and that
-flag is true. An empty aggregation tile is not a completed fold of an empty collection.
-Construction with `only_terminal: false` is unsupported and panics. A universal output release
-releases its input universally; an empty release has no effect.
-
-`MapExtractAggregate` accepts a collection chain of any positive depth ending in an aggregation. It
-replaces that aggregation with the extracted value. Every accumulator it reads is terminal, since
-`MapAggregate` holds a group back while it folds. The enclosing levels remain intact. Releases pass
-through those shared levels; a partial release of an extracted value does not release its input
-aggregation.
 
 ### Final-value extraction
 
@@ -2044,7 +2009,7 @@ Three operators read their level off a tiling. `VariantProject` projects at the 
 holding its scrutinee's union column, which is always the deepest: an arm holds its payload as one
 materialized cell, so no level sits beneath a union. That level can be deeper than the AST's,
 because a feed tap inside a nest reaches the projection as a collection per enclosing position.
-`MapAggregate` folds the innermost collection its input holds. `StoreFinalRead` answers one value
+`MapAggregate` folds the collection at the mapped expression’s level. `StoreFinalRead` answers one value
 per row of the levels its store's tiling stands beneath, every one of which is an enclosing
 position.
 
@@ -2164,7 +2129,7 @@ Four arms share an input across multiple downstream consumers:
 The pipeline always bottoms out at one of three consumer shapes:
 
 1. A scalar produced by `Apply(<chain>, Sum)` / `Max` / `Min` (compiles to
-   `Aggregate` + `ExtractAggregate`) or `Apply(Tuple([stream, default]), FinalOrDefault)`
+   `Aggregate`) or `Apply(Tuple([stream, default]), FinalOrDefault)`
    (compiles to `ExtractFinal`), or `final_read` of an accumulator's history (compiles to
    `StoreFinalRead`).
 2. A function-typed program result — `convert_to_operators` is the entry
