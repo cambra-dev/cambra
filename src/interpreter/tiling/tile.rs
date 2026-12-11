@@ -584,24 +584,14 @@ impl Tile {
                         .filter(|arm| !arm.rows.is_empty())
                         .all(|arm| arm.tile.is_terminal())
             }
-            // Where the held keys' predicate is `True`, as for the one key of a `Unit` domain or
-            // both keys of a `Bool` one, keys held with whole values close the collection.
-            // `Tile::merge` extends a value with parts that arrive later, so a held key stays held.
-            // A value that is a collection states whether it is whole; a scalar value states
-            // nothing, so only the level statement closes a collection of scalars.
-            Tile::DataFunction {
-                domain, codomain, ..
-            } => {
-                let stated = self.level_statement();
-                stated.is_true()
-                    || matches!(&**codomain, Tile::DataFunction { .. })
-                        && stated
-                            .union(
-                                &Predicate::from_column_value(domain)
-                                    .intersect(&codomain.level_statement().rows_whole_beneath()),
-                            )
-                            .is_true()
-            }
+            Tile::DataFunction { row_starts, .. } => match row_starts.len() {
+                0 => self.level_statement().is_true(),
+                1 => self.rows_complete(&[Vec::new()])[0],
+                rows => self
+                    .rows_complete(&vec![Vec::new(); rows])
+                    .into_iter()
+                    .all(|whole| whole),
+            },
             Tile::Aggregation { terminal, .. } => terminal.as_slice() == [true],
             // A store is terminal once its domain is closed (no more writes will commit),
             // the only state in which a settled read of it resolves. Terminality is its own
@@ -2286,15 +2276,26 @@ impl Tile {
                 if stated.is_true() {
                     return vec![true; rows];
                 }
-                // Read only where some row's statement names part of its keys.
                 let mut keys_complete: Option<Vec<bool>> = None;
                 (0..rows)
                     .map(|row| {
                         let here = stated.within(&paths[row], 0);
-                        // With no key stated beneath the path, membership is open. Over a finite
-                        // domain whose every key is held complete, this is a false negative.
-                        if here.is_true() || here.is_false() {
-                            return here.is_true();
+                        if here.is_true() {
+                            return true;
+                        }
+                        // A finite batch alone cannot cover all integers or strings. Unit and
+                        // Bool columns can cover their domains, even with no statement.
+                        if here.is_false()
+                            && matches!(
+                                &**domain,
+                                Tile::Scalar(
+                                    ColumnValue::Ints(_)
+                                        | ColumnValue::UInts(_)
+                                        | ColumnValue::Strings(_)
+                                )
+                            )
+                        {
+                            return false;
                         }
                         let keys_complete = keys_complete.get_or_insert_with(|| {
                             let key_paths = match codomain.holds_a_level() {
@@ -6945,6 +6946,41 @@ mod tests {
         assert!(held(Tile::Scalar(ColumnValue::Bools(vec![false, true]))).is_terminal());
         assert!(!held(Tile::Scalar(ColumnValue::Bools(vec![true]))).is_terminal());
         assert!(!held(Tile::Scalar(ColumnValue::Ints(vec![7]))).is_terminal());
+    }
+
+    #[rstest::rstest]
+    #[case::scalar(Tile::from_ints(vec![7]))]
+    #[case::record(Tile::record([("a".into(), Tile::from_ints(vec![7]))].into()))]
+    #[case::terminal_sum(Tile::Aggregation {
+        kind: AggregateKind::Sum,
+        accumulator: Box::new(Tile::Scalar(ColumnValue::Ints(vec![7]))),
+        terminal: vec![true],
+    })]
+    fn held_value_completes_the_only_unstated_key(#[case] value: Tile) {
+        let tile = Tile::data_function(
+            Tile::from_uints(vec![0]),
+            Box::new(value),
+            Predicate::True.minus(&Predicate::point(uint(0))),
+            BitSet::new(),
+        );
+        assert_eq!(tile.rows_complete(&[vec![]]), [true]);
+        assert!(tile.is_terminal());
+    }
+
+    #[test]
+    fn held_scalars_cover_a_bool_domain_once_both_keys_arrive() {
+        for keys in [vec![false], vec![true], vec![false, true]] {
+            let complete = keys.len() == 2;
+            let values = Tile::Scalar(ColumnValue::Ints(vec![7; keys.len()]));
+            let tile = Tile::data_function(
+                Tile::Scalar(ColumnValue::Bools(keys)),
+                Box::new(values),
+                Predicate::False,
+                BitSet::new(),
+            );
+            assert_eq!(tile.rows_complete(&[vec![]]), [complete]);
+            assert_eq!(tile.is_terminal(), complete);
+        }
     }
 
     #[test]

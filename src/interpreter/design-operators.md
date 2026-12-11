@@ -104,8 +104,10 @@ the run. Equal adjacent offsets represent an empty group. The codomain has one r
 and a nested collection introduces another set of grouped runs. Records may occur between levels.
 
 `domain_predicate` states which key paths are complete, including all values below them.
-`is_terminal()` reads universal completion for a collection, the completion flag for a store,
-and the single-row completion flag for an aggregate. A scalar is terminal when its column is
+For a collection, `is_terminal()` uses the same coverage rule as `rows_complete`. A statement
+can cover some keys while held complete values cover the rest. On a Boolean domain, holding
+complete values at both keys suffices. For a store, `is_terminal()` reads the completion flag,
+and for an aggregate it reads the single-row completion flag. A scalar is terminal when its column is
 nonempty; a record requires every field to be terminal. Terminality does not prevent release
 of data already consumed.
 
