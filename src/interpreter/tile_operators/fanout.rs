@@ -1822,7 +1822,7 @@ impl MemoProducer {
         let delta = cache.append(input, &projection, self.tiling(), &self.obsolete_guard());
 
         if let Projection::Keys { level, keys } = &projection {
-            let complete = cache.completion_at(*level).intersect(keys);
+            let complete = cache.complete_paths_at(*level).intersect(keys);
             released =
                 released.union(&Projection::keys_at(*level, complete).guard(self.input.tiling()));
         }

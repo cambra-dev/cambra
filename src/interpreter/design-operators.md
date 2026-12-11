@@ -607,7 +607,8 @@ is that arm tile's level, so it grows as it arrives. A variant with no collectio
 stays a `ColumnValue::Union` column. `Tiling::from_extent` chooses between the two by
 `Extent::holds_a_collection`. A union column emits each row once its payload is complete,
 including its aggregates and record fields. At level zero the whole payload must be terminal;
-under enclosing keys, complete rows emit independently.
+under enclosing keys, complete rows emit independently. A later pull carrying only a completion
+statement preserves the statement and emits no payload or tag.
 
 `VariantWrap` places its payload, at the level the payload's type names, as the wrapped tag's arm
 over every row. Every other arm is present and empty, so the union is total over its tags.
@@ -1025,35 +1026,19 @@ level does not complete it: the collection can still gain a key whose group is e
 guard does not decide completeness. It names a value whole once everything beneath it is
 releasable ([Guard normalization](#guard-normalization)), and a releasable value can still grow.
 
-An answer states every held path whose value holds a level and is complete, at each level of its
-outermost chain of collections. A key whose value is a record with a collection field is such a
-path. The paths of a collection inside a record field or a variant arm are exempt. A statement
-survives a release of the values it was read from, which completeness read off held values does
-not. In a debug build, `TileProducer::get` panics on a pulled answer that leaves such a path
-unstated (`Tile::unstated_complete_paths`). Three steps state such paths:
+A consumer asks `Tile::complete_paths_at` for the union of stated paths and held paths whose
+values are complete. `complete_keys` gives the outermost predicate, and `complete_key_set`
+answers the same question one key at a time. `completion_at` reads the explicit statements,
+including statements inherited from enclosing levels.
 
-- `Lookup`, `MapResultWithSource`, `MapResultToConst` and `MapAggregate` place values holding a
-  collection beneath keys of their own. Each answers `true` to
-  `TileProducer::states_held_completeness`, and `TileProducer::get` then states each held key
-  whose new value is complete (`Tile::state_held_complete`) after the operator's own cuts and
-  before the answer's checks. A projection that cuts part of such a key's value takes back the
-  key's statement and states the paths kept beneath it.
-- `Tile::merge` states the rows a merge completes in parts. A merge unites the two sides'
-  statements level by level, so it never states a row whose parts each stated only themselves.
-  After the union, it reads the outermost keys the merged part states or holds: a held item,
-  field or aggregation is complete without a statement. It adds what `Tile::state_held_complete`
-  states over those rows alone, less what the tile already states, and drops the statements
-  beneath a newly stated row. A `Memo`'s appends that insert items without merging take the same
-  step (`Tile::append`).
-- A disjoint union's `flat_merge` states a key the arms do not all state where the arm holding it
-  states it: no sibling arm can hold the same key.
-
-At a level whose values hold no level, a held key's value is complete by its own shape, and no
-statement need name it. A consumer reads which paths are complete through
-`Tile::complete_paths_at`. Where the level's values hold a level, it answers the paths
-`completion_at` states. Elsewhere it adds the held keys whose values are complete by their shape.
-`Tile::complete_keys` is its answer at the outermost level, and `Tile::complete_key_set` answers
-there one key at a time. A producer building its own statements reads `completion_at`.
+When an operator places a collection-valued payload beneath keys, `replace_values_at` records
+the paths the new payload completes. A merge or memo append records that evidence on the
+incoming delivery and combines its statements with the cached statements. A row can also
+become complete through the combination of two deliveries. Its values carry that evidence
+while they are held. Before a release removes values, `remove_guarded` records the resulting
+complete collection-valued paths on the outer chain. This lets a later read recover the
+completion after the cells proving it have gone. Adding an item to an open group requires no
+second traversal of the accumulated group to discover these paths.
 
 ## The notification contract
 

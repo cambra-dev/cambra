@@ -752,12 +752,6 @@ fn reaches(tile: &Tile, level: CurryLevel) -> bool {
 impl TileProducer for LookupProducer {
     impl_producer_base!();
 
-    /// It places a value holding a collection beneath keys of its own, so its answer states the
-    /// held keys whose new values are complete (`Tile::state_held_complete`).
-    fn states_held_completeness(&self) -> bool {
-        true
-    }
-
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         visit("input", &*self.input);
     }
@@ -884,7 +878,7 @@ impl TileProducer for LookupProducer {
                 .collect();
             tile.withhold(rows_level, &keep, &withheld);
         }
-        *tile.values_at_mut(self.level) = value;
+        tile.replace_values_at(self.level, value);
         tile.restrict_to(&projection, self.tiling());
         tile
     }

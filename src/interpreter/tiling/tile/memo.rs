@@ -46,7 +46,7 @@ impl Tile {
     /// collection levels, a record delivery carries all its unreleased scalar siblings or none.
     pub(crate) fn append(
         &mut self,
-        incoming: Tile,
+        mut incoming: Tile,
         projection: &Projection,
         tiling: &Tiling,
         released: &TileGuard,
@@ -55,13 +55,9 @@ impl Tile {
         let before = self.to_guard().union(released);
         #[cfg(test)]
         let snapshots = CacheSnapshotCheck::enter(self);
-        // The append paths that insert items in place merge nothing, so the cache states the rows
-        // they complete here, as `Tile::merge` does for the path that merges.
-        let touched = self.whole_row_candidates(&incoming);
+        // A direct insertion bypasses Tile::merge. Record only this delivery's evidence.
+        incoming.state_held_complete();
         let delta = self.append_direct(incoming, projection, tiling, released);
-        if let Some(touched) = touched {
-            self.state_touched_rows_whole(&touched);
-        }
         #[cfg(test)]
         {
             drop(snapshots);
@@ -153,7 +149,7 @@ impl Tile {
         let arrived = incoming.to_guard();
         let known = self.memo_coverage_for(&arrived, tiling).union(released);
         let nested = nested_answer(&incoming, &arrived, projection);
-        self.merge_without_stating_rows(incoming);
+        self.merge_stated_part(incoming);
         if let Some(nested) = nested {
             nested.merge_into(self, tiling);
         }
@@ -1337,16 +1333,15 @@ mod tests {
         };
         parts.append_unreleased(row(&held, first, Predicate::False), &whole_row, &ty);
         parts.append_unreleased(late, &items_from_four, &ty);
-        assert!(
-            parts
-                .completion_at(CurryLevel::OUTERMOST)
-                .contains(&Value::UInt(0))
-        );
-
         let mut whole = ty.empty_tile();
         whole.append_unreleased(row(&[0, 1, 2, 3, 4], Predicate::True, key), &whole_row, &ty);
-        // The parts keep the statements each delivered beneath the key, which the key's own
-        // statement covers, so the two agree in what they state and release, not in spelling.
+        assert_eq!(parts.complete_keys(), whole.complete_keys());
+        let release = TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Record(
+            [("k".into(), TileGuard::Scalar(Predicate::True))].into(),
+        ))));
+        parts.remove_guarded(release.clone());
+        whole.remove_guarded(release);
+        assert!(parts.level_statement().contains(&Value::UInt(0)));
         assert_eq!(parts.level_statement(), whole.level_statement());
         let (parts_guard, whole_guard) = (parts.to_guard(), whole.to_guard());
         assert!(
@@ -1920,9 +1915,8 @@ mod tests {
         // in the opposite order. Row 8 has no delivery.
         let mut batch = customers(&[9, 7], &[0, 2], &[4, 2, 4], &[94, 92, 74]);
         let mut reference = cache.clone();
-        // `insert_memo_items` places items as a merge does; stating the rows they complete is the
-        // append's step after it, which this test does not take.
-        reference.merge_without_stating_rows(batch.clone());
+        // Compare the placement step directly. Both inputs carry the same statements.
+        reference.merge_stated_part(batch.clone());
         assert!(
             cache
                 .insert_memo_items(&mut batch, &histories(), &customers_tiling(integer()))
@@ -1951,7 +1945,7 @@ mod tests {
             unreachable!()
         };
         *domain_predicate = Predicate::qualified(Predicate::point(Value::UInt(9)), Predicate::True);
-        reference.merge_without_stating_rows(close.clone());
+        reference.merge_stated_part(close.clone());
         assert!(
             cache
                 .insert_memo_items(&mut close, &histories(), &customers_tiling(integer()))

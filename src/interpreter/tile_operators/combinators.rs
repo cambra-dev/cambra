@@ -5671,7 +5671,7 @@ mod product_projection_tests {
         );
         // Row 0 holds keys 0 and 1 and is whole; row 1 holds key 0, stated through 0; row 2
         // is stated whole and has nothing paired with it.
-        let mut inner = Tile::data_function(
+        let inner = Tile::data_function(
             Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
             Box::new(Tile::grouped(
                 vec![0, 2, 3],
@@ -5685,8 +5685,6 @@ mod product_projection_tests {
             Predicate::False,
             BitSet::new(),
         );
-        // `pair_one_level` reads its operands as answers, which state their held complete paths.
-        inner.state_held_complete();
         let paired = pair_one_level(&outer, &inner, Paired::Key);
         let Tile::DataFunction {
             domain_predicate, ..
@@ -5718,7 +5716,7 @@ mod product_projection_tests {
     #[test]
     fn a_pairing_leaves_the_pairs_of_a_growing_outer_value_open() {
         let point = |k: u64| Predicate::point(Value::UInt(k));
-        let mut inner = Tile::data_function(
+        let inner = Tile::data_function(
             Tile::Scalar(ColumnValue::UInts(vec![0])),
             Box::new(Tile::grouped(
                 vec![0],
@@ -5730,8 +5728,6 @@ mod product_projection_tests {
             Predicate::False,
             BitSet::new(),
         );
-        // `pair_one_level` reads its operands as answers, which state their held complete paths.
-        inner.state_held_complete();
         // Row 0's value is a collection of one element, stated open or whole by `row`.
         let outer = |row: Predicate| {
             Tile::data_function(

@@ -443,9 +443,8 @@ impl MapResultProducer {
         let complete = input_tile.completion_at(innermost);
         let mut applied = gather_applied(f_groups, &groups);
         applied.map_level_predicates(&mut |depth, _| complete.descend(depth + 1));
-        // The applied values state the input's completion, so a key they complete is one the
-        // input states already: `MapResult` does not opt in to stating held complete paths
-        // (`TileProducer::states_held_completeness`).
+        // A plain assignment, not `Tile::replace_values_at`: the applied values state the
+        // input's completion, so a key they complete is one the input states already.
         *input_tile.values_at_mut(self.level) = applied;
         input_tile
     }
@@ -506,9 +505,7 @@ impl MapResultProducer {
         function_tile.compact();
         // The keys the function has settled: the keys it states complete, absent ones included,
         // and the held keys whose values are complete by their own shape (`Tile::complete_keys`).
-        // A held scalar can be complete without its key being stated. A held value holding a
-        // collection is stated once complete (`src/interpreter/design-operators.md`, "The
-        // completeness contract").
+        // The value can complete a key even when no statement names it.
         let answered = match &function_tile {
             Tile::DataFunction { .. } => function_tile.complete_key_set(),
             _ => CompleteKeys::nothing(),
@@ -741,7 +738,8 @@ impl MapResultProducer {
                 }
             }
             input_tile.unfollow_values_at(self.level);
-            // The gathered values state no more than the input's completion.
+            // A plain assignment, not `Tile::replace_values_at`: the gathered values state no
+            // more than the input's completion.
             *input_tile.values_at_mut(self.level) = gathered;
             return input_tile;
         }
@@ -809,7 +807,8 @@ impl MapResultProducer {
                 "one kernel result per selected row"
             );
         }
-        // The kernel's statements are cut to the rows the input states complete.
+        // A plain assignment, not `Tile::replace_values_at`: the kernel's statements are cut
+        // to the rows the input states complete.
         *input_tile.values_at_mut(level) = result;
         input_tile
     }
@@ -1152,12 +1151,6 @@ impl MapResultToConstProducer {
 impl TileProducer for MapResultToConstProducer {
     impl_producer_base!();
 
-    /// It places a value holding a collection beneath keys of its own, so its answer states the
-    /// held keys whose new values are complete (`Tile::state_held_complete`).
-    fn states_held_completeness(&self) -> bool {
-        true
-    }
-
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         visit("input", &*self.input);
         visit("constant", &*self.constant);
@@ -1291,14 +1284,20 @@ impl MapResultToConstProducer {
             const_tile
                 .qualify_under_rows(&std::cell::LazyCell::new(|| output.paths_predicate(level)));
         }
-        *output.values_at_mut(self.level) = match mode {
-            MapResultToConstMode::Replace => const_tile,
-            MapResultToConstMode::ZipLeft => Tile::tuple(vec![const_tile, values]),
-            MapResultToConstMode::ZipRight => Tile::tuple(vec![values, const_tile]),
-        };
+        // Opening the live rows rewrites only the levels above the values, so it runs before
+        // the values are placed: placing them states each row whose new value is complete,
+        // which a later opening would take back.
         if let Some(live) = &growing {
             self.open_live_rows(live, &mut output);
         }
+        output.replace_values_at(
+            self.level,
+            match mode {
+                MapResultToConstMode::Replace => const_tile,
+                MapResultToConstMode::ZipLeft => Tile::tuple(vec![const_tile, values]),
+                MapResultToConstMode::ZipRight => Tile::tuple(vec![values, const_tile]),
+            },
+        );
         // Each row is rebuilt from the input and the constant on every pull, so what a
         // consumer has released beneath a row still open comes back unless it is left out.
         output.remove_guarded(self.obsolete_guard().clone());
@@ -1697,12 +1696,6 @@ impl MapResultWithSourceProducer {
 impl TileProducer for MapResultWithSourceProducer {
     impl_producer_base!();
 
-    /// It places a value holding a collection beneath keys of its own, so its answer states the
-    /// held keys whose new values are complete (`Tile::state_held_complete`).
-    fn states_held_completeness(&self) -> bool {
-        true
-    }
-
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         visit("input", &*self.input);
     }
@@ -1781,7 +1774,7 @@ impl TileProducer for MapResultWithSourceProducer {
                 input_tile.paths_predicate(level)
             }));
         }
-        *input_tile.values_at_mut(values_at) = values;
+        input_tile.replace_values_at(values_at, values);
         drop(source);
         // What the accumulated release frees grows with the keys the input settles, so a pull that
         // settles more applies the release again, as the next release would. A producer released

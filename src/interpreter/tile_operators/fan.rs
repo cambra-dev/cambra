@@ -693,8 +693,7 @@ impl ZipProducer {
                 };
                 let intersect_pred = tiles
                     .iter()
-                    // Each arm's answer states its held complete paths where its values hold a
-                    // level (`Tile::state_held_complete`), so the statements are what is complete.
+                    // Forward the promises all arms can repeat after releasing their values.
                     .map(Tile::level_statement)
                     .reduce(|a, b| a.intersect(&b))
                     .expect("Zip has inputs");

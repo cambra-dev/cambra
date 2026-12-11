@@ -654,8 +654,7 @@ impl UnionProducer {
             .iter()
             .map(|tile| tile.per_group(self.tiling(), self.level, &mut |_| empty_group.clone()))
             .reduce(|mut all, one| {
-                // The merge may state a standing row whole on one arm's share alone; the meet over
-                // every arm below replaces each standing level's statement.
+                // The meet below accounts for every arm's share of a standing row.
                 all.merge(one);
                 all
             })
@@ -669,7 +668,7 @@ impl UnionProducer {
             let met = tiles
                 .iter()
                 .filter(|tile| matches!(tile.values_at(depth), Tile::DataFunction { .. }))
-                .map(|tile| tile.completion_at(depth))
+                .map(|tile| tile.complete_paths_at(depth))
                 .fold(Predicate::True, |all, one| all.intersect(&one));
             if let Tile::DataFunction {
                 domain_predicate, ..
@@ -684,7 +683,7 @@ impl UnionProducer {
                 (
                     tile.values_at(self.level),
                     tile.rows_by_path(enclosing),
-                    tile.completion_at(enclosing),
+                    tile.complete_paths_at(enclosing),
                 )
             })
             .collect();
