@@ -1597,7 +1597,6 @@ impl TileOperator for SelectField {
                 .clone()
                 .subscribe(input_tiling.universal_guard(), consumer, cx);
         forwarding_subscription(SelectFieldProducer {
-            preserve_rejections: false,
             base: ProducerBase::new(
                 SelectFieldProducer::alloc_id(),
                 self.tiling(),
@@ -1629,7 +1628,6 @@ impl TileOperator for SelectField {
 /// its record. A release names this field's part; enclosing keys release their whole records
 /// ([`guard_at_field`]).
 struct SelectFieldProducer {
-    preserve_rejections: bool,
     base: ProducerBase,
     input: Box<dyn TileProducer>,
     name: SmolStr,
@@ -1637,11 +1635,6 @@ struct SelectFieldProducer {
 
 impl TileProducer for SelectFieldProducer {
     impl_producer_base!();
-
-    fn preserve_rejected_keys(&mut self) -> bool {
-        self.preserve_rejections = self.input.preserve_rejected_keys();
-        self.preserve_rejections
-    }
 
     /// A stream of records keeps its keys at every level above the record, so its input is pulled
     /// at a projection there; the levels of a field that is itself a collection are inside the
@@ -1681,29 +1674,19 @@ impl TileProducer for SelectFieldProducer {
             _ => None,
         };
         if let Some(missing) = missing {
+            let rows = tile.deepest_values().rows();
             let level = CurryLevel::innermost_of(self.input.tiling())
                 .expect("only a record beneath a level holds no cell at a row");
-            let collection = tile.values_at_mut(level);
-            let Tile::DataFunction {
-                domain, deleted, ..
-            } = collection
-            else {
-                unreachable!()
-            };
-            let keep: Vec<bool> = (0..domain.len())
-                .map(|row| {
-                    !missing.contains(row) || self.preserve_rejections && deleted.contains(row)
-                })
-                .collect();
-            if keep.contains(&false) {
-                collection.retain_keys(&keep);
-            }
+            tile.values_at_mut(level).retain_keys(
+                &(0..rows)
+                    .map(|row| !missing.contains(row))
+                    .collect::<Vec<bool>>(),
+            );
         }
         // The record stands at the chain's deepest values, so the field takes its place and
         // every level above it is left where it was.
         let slot = tile.deepest_values_mut();
-        let Tile::Record { mut fields, absent } =
-            std::mem::replace(slot, Tile::record(HashMap::new()))
+        let Tile::Record { mut fields, .. } = std::mem::replace(slot, Tile::record(HashMap::new()))
         else {
             panic!("SelectField({}) expected a record tile", self.name);
         };
@@ -1713,40 +1696,19 @@ impl TileProducer for SelectFieldProducer {
                 self.name
             )
         });
-        if self.preserve_rejections {
-            if let Some(missing) = absent.get(&self.name)
-                && slot.rows() != 0
-            {
-                // A scalar field is packed inside a record and positional after selection.
-                // Only deleted rows can still lack a slot here. No consumer reads their
-                // values, so reuse a held slot to align the live values with their keys.
-                let mut held = 0..slot.rows();
-                let slots: Vec<_> = (0..slot.rows() + missing.len())
-                    .map(|row| {
-                        if missing.contains(row) {
-                            0
-                        } else {
-                            held.next().unwrap()
-                        }
-                    })
-                    .collect();
-                *slot = slot.select_rows(&slots);
-            }
-        } else {
-            // Rows already deleted by the input never reach this consumer ([`compact_answer`]).
-            compact_answer(&mut tile, || {
-                crate::interpreter::tiling::onto_record_field(
-                    self.input.withheld_guard(),
-                    self.input.tiling().levels(),
-                    &self.name,
-                    self.tiling(),
-                )
-            });
-            // A row is complete for this field once the field's value is, where the input states a
-            // row complete only once all its fields are. A plain field is complete once held, so each
-            // held row is; a field of any other value states nothing here.
-            tile.state_held_values_complete();
-        }
+        // Rows already deleted by the input never reach this consumer ([`compact_answer`]).
+        compact_answer(&mut tile, || {
+            crate::interpreter::tiling::onto_record_field(
+                self.input.withheld_guard(),
+                self.input.tiling().levels(),
+                &self.name,
+                self.tiling(),
+            )
+        });
+        // A row is complete for this field once the field's value is, where the input states a
+        // row complete only once all its fields are. A plain field is complete once held, so each
+        // held row is; a field of any other value states nothing here.
+        tile.state_held_values_complete();
         tile.restrict_to(&projection, self.tiling());
         tile
     }
@@ -2467,7 +2429,6 @@ mod tests {
         );
         let output_tiling = select_field_tiling(&input_tiling, "a");
         let producer = SelectFieldProducer {
-            preserve_rejections: false,
             base: ProducerBase::unowned(SelectFieldProducer::alloc_id(), &output_tiling),
             input: Box::new(spy),
             name: "a".into(),
@@ -2576,7 +2537,6 @@ mod tests {
                 input_tiling.clone(),
             );
             let producer: Box<dyn TileProducer> = Box::new(SelectFieldProducer {
-                preserve_rejections: false,
                 base: ProducerBase::unowned(SelectFieldProducer::alloc_id(), &field_tiling),
                 input: Box::new(spy),
                 name: "xs".into(),
@@ -2627,7 +2587,6 @@ mod tests {
             BitSet::new(),
         );
         let mut producer = SelectFieldProducer {
-            preserve_rejections: false,
             base: ProducerBase::unowned(SelectFieldProducer::alloc_id(), &field_tiling),
             input: Box::new(TestTileProducer::new(input, input_tiling.clone())),
             name: "a".into(),
@@ -2679,7 +2638,6 @@ mod tests {
         };
         let (input, cell) = ScriptedProducer::new(part(earlier, 0), input_tiling.clone());
         let mut producer = SelectFieldProducer {
-            preserve_rejections: false,
             base: ProducerBase::unowned(SelectFieldProducer::alloc_id(), &field_tiling),
             input: Box::new(input),
             name: "a".into(),
@@ -4311,7 +4269,6 @@ mod projection_tests {
         let (input, pulled, _) = ProjectionSpy::new(rows, in_tiling.clone());
         (
             SelectFieldProducer {
-                preserve_rejections: false,
                 base: ProducerBase::unowned(SelectFieldProducer::alloc_id(), &ints()),
                 input: Box::new(input),
                 name: SmolStr::new("amount"),
@@ -4362,7 +4319,6 @@ mod projection_tests {
             let (input, pulled, _) = ProjectionSpy::new(product, product_tiling.clone());
             (
                 SelectFieldProducer {
-                    preserve_rejections: false,
                     base: ProducerBase::unowned(SelectFieldProducer::alloc_id(), &ints()),
                     input: Box::new(input),
                     name: SmolStr::new("a"),
