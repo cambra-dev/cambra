@@ -93,9 +93,8 @@ pub struct NotifyOrSubscribeResult {
 }
 
 impl Extent {
-    /// `region`, a region of this extent's keys a source has yielded, cut into the morsels the
-    /// source queues it as (`DataSourceDomainExtentImpl::morsels`). An extent that is no source's
-    /// domain answers `region` whole.
+    /// Cut a receiving input's region at this domain's held keys. An extent without a source
+    /// answers the region whole.
     pub(crate) fn morsels(&self, region: &Predicate, rows: usize) -> Vec<Predicate> {
         match self {
             Self::DataSourceDomain(source) => source
@@ -393,12 +392,9 @@ pub trait DataSourceDomainExtentImpl: Send + Sync {
     /// Returns the current yield predicate: the region of domain values
     /// available to consume.
     fn get_yield_predicate(&self) -> Predicate;
-    /// `region`, a region of the keys this source has yielded, cut into the morsels it is queued
-    /// as: at most `rows` of the keys it holds each, in key order. The pieces partition `region`.
-    /// A source pushes each morsel separately, so the pipeline reading it takes them in parallel,
-    /// or in key order where it is ordered. The default answers `region` whole, which every source
-    /// but the test source (`TestDataSource`) does: the HTTP and stdin sources queue each arrival
-    /// as one package.
+    /// Partition a receiving input's `region` in this source's key space. A source with known
+    /// cut points places at most `rows` held keys in each piece, in key order. The default keeps
+    /// the region whole.
     fn morsels(&self, region: &Predicate, _rows: usize) -> Vec<Predicate> {
         vec![region.clone()]
     }

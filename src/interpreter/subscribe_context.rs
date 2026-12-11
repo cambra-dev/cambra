@@ -112,11 +112,10 @@ impl SourceSubscriptions {
         groups
     }
 
-    pub(crate) fn finite(&self) -> impl Iterator<Item = (&SharedConsumer, &Projection)> {
-        self.groups()
-            .into_iter()
-            .flat_map(|group| &group.finite)
-            .map(|reader| (reader, &Projection::Everything))
+    pub(crate) fn open(&self, landing: &mut super::dispatcher::Landing<'_>) {
+        for reader in self.groups().into_iter().flat_map(|group| &group.finite) {
+            super::notifications::notify_shared(reader, &Projection::Everything, landing);
+        }
     }
 
     pub(crate) fn deliveries(&self) -> HashMap<usize, RangeDelivery<'_>> {

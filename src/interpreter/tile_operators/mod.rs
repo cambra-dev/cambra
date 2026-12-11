@@ -1830,8 +1830,7 @@ pub(crate) fn cut_before(region: &Predicate, cuts: &[Value], domain: &Extent) ->
 
 /// Why `morsels` do not partition `guard`, or `None` when they do: each morsel is non-empty, no
 /// two intersect, and their union is `guard`. An empty list partitions exactly an empty guard. One
-/// morsel partitions `guard` when it is `guard`; several are guards of a collection's outermost
-/// keys.
+/// morsel partitions `guard` when it is `guard`. Several name keys at the same collection level.
 pub(crate) fn partition_gap(guard: &TileGuard, morsels: &[TileGuard]) -> Option<String> {
     if morsels.is_empty() {
         return (!guard.is_empty()).then(|| format!("no morsel of {guard:?}"));
@@ -1839,15 +1838,28 @@ pub(crate) fn partition_gap(guard: &TileGuard, morsels: &[TileGuard]) -> Option<
     if let [only] = morsels {
         return (only != guard).then(|| format!("one morsel {only:?} that is not {guard:?}"));
     }
-    let TileGuard::Function(FunctionGuard::Domain(region)) = guard else {
+    fn keys_at_level(mut guard: &TileGuard) -> Option<(usize, &Predicate)> {
+        let mut depth = 0;
+        while let TileGuard::Function(FunctionGuard::Codomain(inner)) = guard {
+            guard = inner;
+            depth += 1;
+        }
+        match guard {
+            TileGuard::Function(FunctionGuard::Domain(keys)) => Some((depth, keys)),
+            _ => None,
+        }
+    }
+    let Some((depth, region)) = keys_at_level(guard) else {
         return Some(format!(
             "several morsels of {guard:?}, which has no keys to cut"
         ));
     };
     let mut union = Predicate::False;
     for morsel in morsels {
-        let TileGuard::Function(FunctionGuard::Domain(keys)) = morsel else {
-            return Some(format!("a morsel {morsel:?} not of outermost keys"));
+        let Some((_, keys)) = keys_at_level(morsel).filter(|(at, _)| *at == depth) else {
+            return Some(format!(
+                "a morsel {morsel:?} outside collection level {depth}"
+            ));
         };
         if keys.is_false() {
             return Some("an empty morsel".to_string());

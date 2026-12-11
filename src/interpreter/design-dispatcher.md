@@ -246,20 +246,18 @@ body. See [What a pause and a reload keep](#what-a-pause-and-a-reload-keep).
 
 ## Morsels of a live source
 
-A pusher cuts what it pushes into morsels of at most the run's morsel size, by its own keys: a
-breaker's final push (`Pushes::push_final`, through `BreakingProducer::morsels`) and a live
-source's arrivals alike. Each morsel is a package of its own, so the pipeline that reads it takes
-them in parallel, or one at a time in key order where it is ordered.
+A finite source announces `Projection::Everything` once its consumer is placed.
+A live range announces the keys it has newly decided.
+Each consumer restates the decision in its output coordinates.
+The dispatcher cuts the region that reaches the receiving entry.
+For example, a whole input with ten positions yields packages of four, four and two at a morsel size of four.
+An input that maps many source keys to one row queues that row once.
 
-A live pipeline's poll cuts the keys each of its own ranges newly yielded at the keys the range's
-source holds (`DataSourceDomainExtentImpl::morsels`, `LivePipeline::poll`), pushes each piece
-through the range's consumer, and queues each landing as one package. Only the test source
-(`TestDataSource`) cuts; the HTTP and stdin sources queue each arrival as one package. A range
-beneath the pipeline's outermost keys, as a nest's inner range is, is cut too: its pieces land as
-packages beneath the outermost keys ([Who claims what](#who-claims-what)). The poll pushes a range
-whole where its pieces land on overlapping regions of the pipeline's input, as a range re-keyed onto
-values its pieces share does (`lands_as_morsels`). Two ranges of one pipeline, as a join's two sides
-are, can deliver the same rows, so each morsel is queued less what the poll queued before it.
+A finite range supplies the positions for the cut.
+A source domain supplies its own cut points (`DataSourceDomainExtentImpl::morsels`), including at an inner level of the receiving input.
+The test source cuts at the keys it holds. The HTTP and stdin sources keep a delivery whole.
+Two ranges of a join can reach the same rows, so a poll subtracts what it already queued.
+A breaker's final push cuts its output at the breaker (`BreakingProducer::morsels`).
 
 ## Completeness in pushes
 

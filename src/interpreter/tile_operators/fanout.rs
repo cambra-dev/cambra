@@ -2641,11 +2641,11 @@ mod tests {
         let pipeline = PipelineId(0);
         place.set(Some(pipeline));
         let announce = |plan: &Dispatcher| {
-            let pending: Vec<_> = reader.inherited_completion().into_iter().collect();
-            Landing::initial_arrivals(
-                plan,
-                pending.iter().map(|(reader, region)| (reader, region)),
-            )
+            let mut landing = Landing::push(plan, None);
+            if let Some((reader, region)) = reader.inherited_completion() {
+                crate::interpreter::notifications::notify_shared(&reader, &region, &mut landing);
+            }
+            landing.arrivals()
         };
         {
             let plan = Dispatcher::new(vec![vec![]], 1);

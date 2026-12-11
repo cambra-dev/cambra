@@ -50,8 +50,8 @@ pub use plan::{
 pub(crate) use plan::{default_workers, run_program_polling_with_workers};
 
 /// A pipeline, by its index in the [`Dispatcher`].
-#[derive(Clone, Copy)]
-#[cfg_attr(test, derive(Debug, PartialEq))]
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(test, derive(Debug))]
 pub struct PipelineId(pub usize);
 
 /// A guard for one pipeline's breaker to consume: one morsel of a pushed guard, or of a source
@@ -1190,14 +1190,31 @@ impl Dispatcher {
         if info.limit != usize::MAX && self.state(pipeline).outstanding() >= info.limit {
             return Admission::Full;
         }
-        let morsels = cut_positions(guard, self.morsel_rows, None);
+        let morsels = self.input_morsels(pipeline, guard);
+        self.append_to_source(pipeline, &morsels);
+        Admission::Queued
+    }
+
+    fn input_morsels(&self, pipeline: PipelineId, guard: &TileGuard) -> Vec<TileGuard> {
+        if guard.is_empty() {
+            return Vec::new();
+        }
+        let morsels = match &self.infos[pipeline.0].input {
+            Some(input) => source_morsels(input, guard, self.morsel_rows),
+            None => cut_positions(guard, self.morsel_rows, None),
+        };
         debug_assert!(
             partition_gap(guard, &morsels).is_none(),
             "the morsels of a notified guard partition it: {}",
             partition_gap(guard, &morsels).unwrap_or_default()
         );
-        self.append_to_source(pipeline, &morsels);
-        Admission::Queued
+        morsels
+    }
+
+    fn queue_opening(&self, pipeline: PipelineId, guard: &TileGuard) {
+        for morsel in self.input_morsels(pipeline, guard) {
+            self.queue_for(pipeline, &morsel);
+        }
     }
 
     /// Refuse `pipeline` unless it takes arrivals: a source, one that reads no pipeline, or one
@@ -2022,35 +2039,31 @@ impl Drop for Pushes<'_> {
 /// it; and the pipeline that pushed it.
 pub struct Landing<'d> {
     target: Target<'d>,
-    from: usize,
+    from: Option<PipelineId>,
     /// Per shared consumer this landing has notified, by address, the region it passed on
     /// ([`unjoined`](Self::unjoined)).
-    joined: Vec<(usize, Projection)>,
+    joined: HashMap<usize, Projection>,
 }
 
 /// What a [`Landing`] does with the regions that reach an [`Entry`].
 enum Target<'d> {
     /// A range collects its field deliveries before its keys are cut into morsels.
     Range(&'d SharedConsumer, Projection),
-    /// Queues each in the reader's queue. A region that reaches the pushing pipeline's own entry,
-    /// pushed by a range in that pipeline's chain, is collected in `own` for the pipeline to queue
-    /// once it has dropped what its input released ([`Landing::push`]).
+    /// An external delivery or a range reaching its own pipeline collects the arrivals for
+    /// admission. A push between pipelines queues its package on the reader.
     Queue {
         dispatcher: &'d Dispatcher,
-        own: Vec<TileGuard>,
+        own: Vec<Arrival>,
     },
     /// Records each, for a planner that probes which region of a reader's input a pipeline's push
     /// names; which edges keep keys the planner reads off a route walk ([`Landing::route`]).
     Probe(Vec<Arrival>),
-    /// Inherited input has no publishing pipeline in this plan. Collect root work and let
-    /// body entries retain external arrivals until their scope opens a round.
-    Startup(&'d Dispatcher, Vec<Arrival>, HashMap<usize, Projection>),
     /// Records each entry the push reaches, for a planner that reads a pusher's routes
     /// ([`Landing::route`]).
     Route { routes: Vec<Route> },
 }
 
-/// A region that reached an [`Entry`] during planning or startup.
+/// A region that reached a placed [`Entry`].
 pub(crate) struct Arrival {
     /// The pipeline whose entry it reached.
     pub(crate) pipeline: PipelineId,
@@ -2062,13 +2075,14 @@ impl Landing<'_> {
     fn accepts_entry(&self, pipeline: PipelineId) -> bool {
         match &self.target {
             Target::Queue { dispatcher, .. } => {
-                pipeline.0 == self.from
+                self.from == Some(pipeline)
                     || dispatcher.infos[pipeline.0]
                         .ingress
                         .as_ref()
-                        .is_none_or(|from| from.contains(&self.from))
+                        .is_none_or(|ingress| {
+                            self.from.is_some_and(|from| ingress.contains(&from.0))
+                        })
             }
-            Target::Startup(dispatcher, ..) => dispatcher.infos[pipeline.0].ingress.is_none(),
             Target::Probe(_) | Target::Route { .. } => true,
             Target::Range(..) => unreachable!("a source field publishes to its range"),
         }
@@ -2076,38 +2090,31 @@ impl Landing<'_> {
 
     /// Whether consumers should process this notification as an actual delivery.
     pub(crate) fn is_delivery(&self) -> bool {
-        matches!(
-            self.target,
-            Target::Queue { .. } | Target::Startup(..) | Target::Range(..)
-        )
+        matches!(self.target, Target::Queue { .. } | Target::Range(..))
     }
 
-    fn new(target: Target<'_>, from: usize) -> Landing<'_> {
+    fn new(target: Target<'_>, from: Option<PipelineId>) -> Landing<'_> {
         Landing {
             target,
             from,
-            joined: Vec::new(),
+            joined: HashMap::new(),
         }
     }
 
-    /// The part of `region` that the shared consumer at address `join` has not passed on in this
-    /// landing, recorded as passed on; `None` where that part is empty. A push that fans out and
-    /// meets again at one shared consumer reaches it once per path, and a reader reads its
-    /// package only once the landing has ended, so a region repeated within one landing names
-    /// nothing new. A landing that queues nothing passes every region on: a planner's probe or
-    /// route walk reads every path.
+    /// Deliver the first region to each shared consumer, including an empty opening. On later
+    /// visits in this landing, deliver only the part the consumer has yet to see. A planner's
+    /// probe or route walk follows every path.
     pub(crate) fn unjoined(&mut self, join: usize, region: &Projection) -> Option<Projection> {
         if !self.is_delivery() {
             return Some(region.clone());
         }
-        let passed = if let Target::Startup(_, _, joined) = &mut self.target {
-            joined.entry(join).or_insert(Projection::Nothing)
-        } else {
-            let Some((_, passed)) = self.joined.iter_mut().find(|(at, _)| *at == join) else {
-                self.joined.push((join, region.clone()));
+        let passed = match self.joined.entry(join) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                // Even an empty first delivery lets a product observe keys its source already holds.
+                slot.insert(region.clone());
                 return Some(region.clone());
-            };
-            passed
+            }
+            std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
         };
         let new = region.minus(passed);
         if new == Projection::Nothing {
@@ -2119,40 +2126,21 @@ impl Landing<'_> {
 
     /// A landing that records where `from`'s push arrives, and queues nothing.
     pub(crate) fn probe(from: PipelineId) -> Landing<'static> {
-        Landing::new(Target::Probe(Vec::new()), from.0)
+        Landing::new(Target::Probe(Vec::new()), Some(from))
     }
 
-    /// Deliver pending subscription statements after placement, before workers start.
-    /// Root entries return startup work. An entry inside a scope remembers the same
-    /// delivery in its intake for the next round or attempt.
-    pub(crate) fn initial_arrivals<'a>(
+    /// Deliver through placed consumers. An external source has no publishing pipeline. Its
+    /// arrivals, and a range's arrivals at its own pipeline, are collected for admission.
+    pub(crate) fn push(
         dispatcher: &Dispatcher,
-        pending: impl IntoIterator<Item = (&'a SharedConsumer, &'a Projection)>,
-    ) -> Vec<Arrival> {
-        // All inherited regions are already readable before this delivery. Paths that
-        // reconverge can announce their common region once, as in a single fan-out push.
-        let mut landing = Landing::new(
-            Target::Startup(dispatcher, Vec::new(), HashMap::new()),
-            usize::MAX,
-        );
-        in_a_run(|| {
-            for (reader, region) in pending {
-                crate::interpreter::notifications::notify_shared(reader, region, &mut landing);
-            }
-        });
-        landing.arrivals()
-    }
-
-    /// A landing for a push of `from`: a breaker's, or the keys a range in `from`'s chain has newly
-    /// yielded. What reaches another pipeline's entry is queued there; what reaches `from`'s own
-    /// entry is collected ([`own_arrivals`](Self::own_arrivals)).
-    pub(crate) fn push(dispatcher: &Dispatcher, from: PipelineId) -> Landing<'_> {
+        from: impl Into<Option<PipelineId>>,
+    ) -> Landing<'_> {
         Landing::new(
             Target::Queue {
                 dispatcher,
                 own: Vec::new(),
             },
-            from.0,
+            from.into(),
         )
     }
 
@@ -2191,7 +2179,7 @@ impl Landing<'_> {
         reader: &SharedConsumer,
         deliver: impl FnOnce(&mut Landing<'_>),
     ) -> Predicate {
-        let mut landing = Landing::new(Target::Range(reader, Projection::Nothing), usize::MAX);
+        let mut landing = Landing::new(Target::Range(reader, Projection::Nothing), None);
         deliver(&mut landing);
         let Target::Range(_, published) = landing.target else {
             unreachable!()
@@ -2207,27 +2195,19 @@ impl Landing<'_> {
         }
     }
 
-    /// What a [`push`](Self::push) brought to its own pipeline's entry.
-    pub(crate) fn own_arrivals(self) -> Vec<TileGuard> {
-        match self.target {
-            Target::Queue { own, .. } => own,
-            _ => panic!("only a queueing landing collects its own pipeline's arrivals"),
-        }
-    }
-
     /// A landing that records the routes a push takes: each entry it reaches. A planner walks a
     /// pusher's consumer with it ([`Consumer::notify`]), so the routes it plans are the paths a
     /// push takes.
     pub(crate) fn route() -> Landing<'static> {
-        Landing::new(Target::Route { routes: Vec::new() }, usize::MAX)
+        Landing::new(Target::Route { routes: Vec::new() }, None)
     }
 
-    /// Arrivals recorded by a probe or during startup.
+    /// Entries reached by a probe or collected for admission by a delivery.
     pub(crate) fn arrivals(self) -> Vec<Arrival> {
         match self.target {
-            Target::Probe(arrivals) | Target::Startup(_, arrivals, _) => arrivals,
-            Target::Queue { .. } | Target::Route { .. } | Target::Range(..) => {
-                panic!("only probe and startup landings record arrivals")
+            Target::Probe(arrivals) | Target::Queue { own: arrivals, .. } => arrivals,
+            Target::Route { .. } | Target::Range(..) => {
+                panic!("only probes and deliveries record entry arrivals")
             }
         }
     }
@@ -2252,12 +2232,15 @@ impl Landing<'_> {
     /// queue.
     pub fn queue(&mut self, reader: PipelineId, guard: &TileGuard) {
         let dispatcher = match &mut self.target {
-            Target::Queue { own, .. } if reader.0 == self.from => {
-                own.push(guard.clone());
+            Target::Queue { own, .. } if self.from.is_none() || self.from == Some(reader) => {
+                own.push(Arrival {
+                    pipeline: reader,
+                    guard: guard.clone(),
+                });
                 return;
             }
             Target::Queue { dispatcher, .. } => *dispatcher,
-            Target::Probe(arrivals) | Target::Startup(_, arrivals, _) => {
+            Target::Probe(arrivals) => {
                 arrivals.push(Arrival {
                     pipeline: reader,
                     guard: guard.clone(),
@@ -2270,7 +2253,12 @@ impl Landing<'_> {
                 return;
             }
         };
-        let (from, r) = (self.from, reader.0);
+        let (from, r) = (
+            self.from
+                .expect("a push to another pipeline has a publisher")
+                .0,
+            reader.0,
+        );
         let guard = &dispatcher.rows_named(r, guard);
         dispatcher.state(reader);
         dispatcher.ensure(dispatcher.infos[r].reads.contains(&from), || {
@@ -2298,14 +2286,13 @@ impl Landing<'_> {
     /// Fail the run: the push re-entered a consumer it is passing through, so its chain is a
     /// cycle, which only a store closes.
     pub fn reentered(&mut self) {
-        let message = format!(
-            "a push of pipeline {} re-enters a consumer it is passing through",
-            self.from
+        let origin = self.from.map_or_else(
+            || "an external source".to_string(),
+            |p| format!("pipeline {}", p.0),
         );
+        let message = format!("a push of {origin} re-enters a consumer it is passing through");
         match &self.target {
-            Target::Queue { dispatcher, .. } | Target::Startup(dispatcher, ..) => {
-                dispatcher.ensure(false, || message)
-            }
+            Target::Queue { dispatcher, .. } => dispatcher.ensure(false, || message),
             Target::Probe(_) | Target::Route { .. } | Target::Range(..) => {
                 panic!("{message}")
             }
@@ -2581,6 +2568,52 @@ fn seed(input: &Tiling, rows: usize) -> Vec<TileGuard> {
     seed_within(input, &input.universal_guard(), rows)
 }
 
+/// Partition a decision in the receiving input's key space, after notification propagation.
+fn source_morsels(input: &Tiling, region: &TileGuard, rows: usize) -> Vec<TileGuard> {
+    if region.is_empty() {
+        return Vec::new();
+    }
+    if let (
+        Tiling::DataFunction { codomain, .. },
+        TileGuard::Function(FunctionGuard::Codomain(inner)),
+    ) = (input, region)
+    {
+        return source_morsels(codomain, inner, rows)
+            .into_iter()
+            .map(|part| TileGuard::Function(FunctionGuard::Codomain(Box::new(part))))
+            .collect();
+    }
+    if let TileGuard::Function(FunctionGuard::Domain(keys)) = region {
+        if let Predicate::Qualified { enclosing, here } = keys {
+            let local = TileGuard::Function(FunctionGuard::Domain((**here).clone()));
+            return source_morsels(input, &local, rows)
+                .into_iter()
+                .map(|piece| {
+                    let TileGuard::Function(FunctionGuard::Domain(keys)) = piece else {
+                        unreachable!("a cut of keys lies at the same collection level")
+                    };
+                    TileGuard::Function(FunctionGuard::Domain(Predicate::qualified(
+                        (**enclosing).clone(),
+                        keys,
+                    )))
+                })
+                .collect();
+        }
+        match input.domain_extent() {
+            Some(Extent::UIntRange(_)) => return seed_within(input, region, rows),
+            Some(extent @ Extent::DataSourceDomain(_)) if !keys.qualifies() => {
+                return extent
+                    .morsels(keys, rows)
+                    .into_iter()
+                    .map(|piece| TileGuard::Function(FunctionGuard::Domain(piece)))
+                    .collect();
+            }
+            _ => {}
+        }
+    }
+    cut_positions(region, rows, Some(64))
+}
+
 /// `region`, a guard of `input`, cut into morsels: every `rows` of the
 /// positions both the range and `region` hold, where `input` states a finite range of positions
 /// and `region` names runs of them, and whole otherwise. Only the positions `region` holds are
@@ -2828,7 +2861,7 @@ pub(crate) fn notify_for_test<C: Consumer + ?Sized>(consumer: &C, region: &Proje
             dispatcher: &dispatcher,
             own: Vec::new(),
         },
-        0,
+        Some(PipelineId(0)),
     );
     consumer.notify(region, &mut landing);
 }
@@ -3261,6 +3294,46 @@ mod tests {
         let pieces = cut_positions(&region, 1, Some(64));
         assert_eq!(pieces.len(), 64);
         assert_eq!(partition_gap(&region, &pieces), None);
+    }
+
+    #[test]
+    fn finite_inner_morsels_preserve_the_enclosing_key() {
+        let input = Tiling::data_function(
+            Extent::uint_range(2),
+            Tiling::data_function(
+                Extent::uint_range(10),
+                Tiling::cells(Extent::Base(BaseType::Int)),
+            ),
+        );
+        let level = crate::interpreter::CurryLevel::new(1);
+        let keys = Predicate::qualified(Predicate::point(Value::UInt(1)), Predicate::True);
+        let region = level.wrap_guard(TileGuard::Function(FunctionGuard::Domain(keys)));
+        let mut dispatcher = Dispatcher::new(vec![vec![]], 4);
+        dispatcher.consumes_input(PipelineId(0), input);
+        let groups: Vec<Vec<_>> = dispatcher
+            .input_morsels(PipelineId(0), &region)
+            .into_iter()
+            .map(|piece| {
+                let TileGuard::Function(FunctionGuard::Codomain(inner)) = piece else {
+                    panic!("expected inner keys")
+                };
+                let TileGuard::Function(FunctionGuard::Domain(keys)) = *inner else {
+                    panic!("expected a key selection")
+                };
+                (0..2)
+                    .flat_map(|x| (0..10).map(move |y| (x, y)))
+                    .filter(|&(x, y)| keys.contains_path(&[Value::UInt(x), Value::UInt(y)]))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                vec![(1, 0), (1, 1), (1, 2), (1, 3)],
+                vec![(1, 4), (1, 5), (1, 6), (1, 7)],
+                vec![(1, 8), (1, 9)]
+            ]
+        );
     }
 
     /// A package whose region meets one in flight waits for that package's acknowledgement, and the
