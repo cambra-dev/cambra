@@ -859,10 +859,6 @@ fn finish_store(store: &CommitProducer, state: &mut CommitState) {
 
 /// An induction store consumes the decisions its body publishes, in position order.
 impl Breaker for InductionStoreProducer {
-    fn poll_at_start(&self) -> bool {
-        true
-    }
-
     /// A store steps its positions in order.
     fn consumes_concurrently(&self) -> bool {
         false

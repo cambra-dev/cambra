@@ -427,6 +427,12 @@ A nested driver also subscribes to its enclosing parameters. The store subscribe
 and the body's decisions. The planner registers the store before walking its inputs so the
 driver's recurrence slot resolves to the same store pipeline.
 
+In the root graph, the dispatcher queues one initial poll for the induction driver. Its source
+may already hold positions or be complete and empty without a notification or a planned start
+region. The first read lets the driver emit a position or publish completion for an empty source.
+The store wakes on seed notifications and on the body's decisions, including the body's
+completion when the source is empty.
+
 On a delivery the driver considers the smallest available position beyond its cursor.
 It can emit that position when every earlier path is decided by the source, the previous
 position has been decided by the store, and the inputs for the new position are present.
@@ -628,8 +634,7 @@ therefore needs no copy of the regions the store has already released.
 
 A live run replays retained output before starting workers and polling sources.
 The run offers one initial readiness check for each scope group after starting its
-sources. An induction driver or store receives a single startup package to read inputs that
-are already available, including a constant seed.
+sources.
 
 The plan records which groups depend on each pipeline, including transitive reads, follows,
 nested bodies and writers sharing a store. Completing a package or finish, or a live source

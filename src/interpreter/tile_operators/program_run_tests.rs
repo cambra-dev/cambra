@@ -585,14 +585,9 @@ fn a_guarded_loop() {
     );
     assert_eq!(kinds(&unguarded, "InductionDriver"), 1);
     assert_eq!(kinds(&planned, "InductionDriver"), 1);
-    for kind in ["InductionDriver", "InductionStore"] {
-        assert!(
-            planned
-                .iter()
-                .find(|p| p.name.starts_with(kind))
-                .unwrap()
-                .started
-        );
+    for (kind, started) in [("InductionDriver", true), ("InductionStore", false)] {
+        let plan = planned.iter().find(|p| p.name.starts_with(kind)).unwrap();
+        assert_eq!(plan.started, started, "{kind} startup");
     }
     assert!(kinds(&planned, "Memo") > kinds(&unguarded, "Memo"));
 }
