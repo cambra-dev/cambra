@@ -96,7 +96,8 @@ pub(super) fn pair_correlated_sites(expr: &mut Expr, ctx: &mut PlanningCtx) -> R
         );
         through_strength(expr, ctx)?
     };
-    if let Some(rewritten) = rewritten {
+    if let Some(mut rewritten) = rewritten {
+        function_pushdown::at_chain(&mut rewritten);
         *expr = rewritten;
     }
     let mut result = Ok(());

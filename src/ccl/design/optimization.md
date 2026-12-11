@@ -661,7 +661,7 @@ carries, it is compiled to point-free form and stays a statement: it holds no pl
 types stating one predicate compare equal. Where planning lifts it into the tree to run, it is a
 term like any other.
 
-Planning runs one list of phases, `PlanningPhase`: conditional realization, group-by recognition,
+Planning runs one list of phases, `PlanningPhase`: function pushdown, conditional realization, group-by recognition,
 correlated filters, `simplify`, correlated pairing, constant folding, the iteration walk, predicate
 compilation (`compile_refinement_predicates`), per-group filters, and a last `simplify`. The
 program runs every phase (`run`). A term lifted into the tree during one of them runs, where it is
@@ -796,8 +796,12 @@ its parameter would be the source's where the body names its own. A composition 
 source makes the bodies of the strengths over its values generalized ([A generator over a dependent
 source composes with its source](#a-generator-over-a-dependent-source-composes-with-its-source)).
 
-A strength can also compute what the body needs from each collection value before it pairs the
-value with the enclosing row. If the body factors as `𝑏(𝑥, 𝑣) = ℎ(𝑥, 𝑞(𝑣))`, planning maps
+### Function pushdown
+
+After loop recognition, function pushdown moves a computation on each collection value before
+the strength that pairs it with the enclosing row. Group-by recognition then plans the grouping
+inside the resulting producer. Correlated pairing applies the same rule to a strength it creates.
+If the body factors as `𝑏(𝑥, 𝑣) = ℎ(𝑥, 𝑞(𝑣))`, planning maps
 `𝑞` over the values of `𝐹(𝑥)` under their original keys and maps `ℎ` over the new pairs.
 For a constant collection it composes the collection with `𝑞` inside the existing `const`.
 The broadcast still reads its constant only when a live enclosing row demands it.
@@ -807,7 +811,7 @@ The broadcast still reads its constant only when a live enclosing row demands it
     ⟹  (𝐶 ≫ sum) ▷ const ▷ strength_over ≫ ((.1, .0) ▷ zip ≫ add) ▷ map
 ```
 
-`strength_values` reads the head of compositions and the arms of eager zips. Every read
+`function_pushdown` reads the head of compositions and the arms of eager zips. Every read
 starting with `.1` must factor through a total computation yielding a bounded scalar. The
 pass recognizes product projections, total folds at those scalar types, and comparisons
 and boolean operations on bounded scalar pairs. It keeps each distinct result once. For a

@@ -1,12 +1,38 @@
 //! Map a strength's collection values to the parts its row body consumes.
-use super::projection_pruning::regeneralized;
 use crate::ccl::ccl_utils::{apply_primitive, is_builtin};
-use crate::ccl::generalize::body as quantified_body;
+use crate::ccl::generalize::{body as quantified_body, regeneralized};
 use crate::ccl::lambda_elim::typed_tuple;
+use crate::ccl::provenance;
 use crate::ccl::subst::is_dependent;
 use crate::ccl::{
     BaseType, BinOpKind, Builtin, Duplicate, Expr, ProjKey, Type, TypedExprNode as Node,
 };
+
+/// Push eligible value computations through adjacent strength and map steps in each chain.
+pub(super) fn run(expr: &mut Expr) {
+    at_chain(expr);
+    expr.walk_children_mut(run);
+}
+
+/// Apply the rule at one chain. Correlated pairing also calls this when it creates a strength.
+pub(super) fn at_chain(expr: &mut Expr) {
+    let site = expr.node_id();
+    if let Node::Compose(steps) = &mut expr.node {
+        let _recording = provenance::enter(
+            site,
+            "planning.function_pushdown",
+            provenance::Nature::Machinery,
+        );
+        for i in 1..steps.len() {
+            let (before, after) = steps.split_at_mut(i);
+            let (strength, map) = (&mut before[i - 1], &mut after[0]);
+            if let Some((pushed, residual)) = factor(strength, map) {
+                *strength = pushed;
+                *map = residual;
+            }
+        }
+    }
+}
 
 /// Each node keeps its own quantified parameters. Only the closed scalar result of a
 /// value computation crosses between the producer's and the consumer's type frames.
@@ -276,7 +302,7 @@ fn mapped_source(source: &Expr, step: &Expr, value: &Type) -> Option<Expr> {
 
 /// `strength_over(F) ≫ map(b)` with `b(x,v) = h(x,q(v))` becomes
 /// `strength_over(F ≫ map(q)) ≫ map(h)`, including a strength with an enclosing projection.
-pub(super) fn factor(strength: &Expr, map: &Expr) -> Option<(Expr, Expr)> {
+fn factor(strength: &Expr, map: &Expr) -> Option<(Expr, Expr)> {
     let Node::Apply {
         argument,
         function: builtin,
@@ -349,7 +375,104 @@ pub(super) fn factor(strength: &Expr, map: &Expr) -> Option<(Expr, Expr)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ccl::planning::test_helpers::{data_fun_ty, fun_ty, int_ty};
+    use crate::ccl::FunKind;
+    use crate::ccl::lambda_elim::{id, strength_over};
+    use crate::ccl::planning::test_helpers::{data_fun_ty, fun_ty, int_ty, tuple_ty};
+    use crate::ccl::symbolic::symbolic;
+
+    fn pair_ty() -> Type {
+        tuple_ty(vec![int_ty(), int_ty()])
+    }
+
+    /// Each row supplies a different collection of pairs. Only the first field of each
+    /// value and the scalar part of the enclosing row reach the strength.
+    #[test]
+    fn both_sides_of_a_per_row_strength_project_before_pairing() {
+        let collection = data_fun_ty(Type::UIntRange(3), pair_ty());
+        let outer = tuple_ty(vec![int_ty(), collection.clone()]);
+        let row = tuple_ty(vec![outer.clone(), pair_ty()]);
+        let project =
+            |index, domain, result| Expr::proj_index(index).with_ty(fun_ty(domain, result));
+        let source = project(1, outer.clone(), collection);
+        let strength = strength_over(source, &FunKind::Compute);
+        let path = |first, domain: Type| {
+            Expr::compose(vec![
+                project(first, row.clone(), domain.clone()),
+                project(0, domain, int_ty()),
+            ])
+            .with_ty(fun_ty(row.clone(), int_ty()))
+        };
+        let body = crate::ccl::lambda_elim::zip_pair(
+            path(1, pair_ty()),
+            path(0, outer.clone()),
+            &FunKind::Compute,
+        );
+        let mapped = data_fun_ty(Type::UIntRange(3), pair_ty());
+        let map = apply_primitive(
+            body,
+            Builtin::Map,
+            fun_ty(strength.ty.codomain().unwrap(), mapped.clone()),
+        );
+        let mut term = Expr::compose(vec![strength, map]).with_ty(fun_ty(outer, mapped));
+        run(&mut term);
+        assert_eq!(
+            symbolic(&term),
+            "(.1 ≫ .0 ▷ map) ▷ strength_over ≫ (.1, .0 ≫ .0) ▷ zip ▷ map"
+        );
+        super::super::projection_pruning::run(&mut term);
+        super::super::FragmentChecker::default()
+            .check(&term)
+            .unwrap();
+        assert_eq!(
+            symbolic(&term),
+            "(.1 ≫ .0 ▷ map, .0) ▷ strength_over ≫ (.1, .0) ▷ zip ▷ map"
+        );
+    }
+
+    #[test]
+    fn correlated_pairing_pushes_a_read_of_one_key_field() {
+        let field = Type::UIntRange(2);
+        let key = tuple_ty(vec![field.clone(), field.clone()]);
+        let row = tuple_ty(vec![int_ty(), key.clone()]);
+        let value = Expr::compose(vec![
+            Expr::proj_index(1).with_ty(fun_ty(row.clone(), key.clone())),
+            Expr::proj_index(0).with_ty(fun_ty(key.clone(), field.clone())),
+        ])
+        .with_ty(fun_ty(row.clone(), field.clone()));
+        let outer = Expr::proj_index(0).with_ty(fun_ty(row, int_ty()));
+        let body = crate::ccl::lambda_elim::zip_pair(outer, value, &FunKind::Compute);
+        let result = data_fun_ty(key, tuple_ty(vec![int_ty(), field]));
+        let mut term = crate::ccl::lambda_elim::curry_at(body, fun_ty(int_ty(), result));
+        let mut ctx = super::super::PlanningCtx::default();
+        super::super::correlated::pair_correlated_sites(&mut term, &mut ctx).unwrap();
+        ctx.checker.check(&term).unwrap();
+        assert_eq!(
+            symbolic(&term),
+            "(iterate ≫ .0) ▷ const ▷ strength_over ≫ (.0, .1) ▷ zip ▷ map"
+        );
+    }
+
+    #[test]
+    fn computing_both_value_fields_keeps_a_two_field_product() {
+        let collection = data_fun_ty(Type::UIntRange(3), pair_ty());
+        let row = tuple_ty(vec![collection.clone(), pair_ty()]);
+        let field = |i| {
+            Expr::compose(vec![
+                Expr::proj_index(1).with_ty(fun_ty(row.clone(), pair_ty())),
+                Expr::proj_index(i).with_ty(fun_ty(pair_ty(), int_ty())),
+            ])
+            .with_ty(fun_ty(row.clone(), int_ty()))
+        };
+        let body = crate::ccl::lambda_elim::zip_pair(field(1), field(0), &FunKind::Compute);
+        let source = id().with_ty(fun_ty(collection.clone(), collection.clone()));
+        let strength = strength_over(source, &FunKind::Compute);
+        let map = apply_primitive(
+            body,
+            Builtin::Map,
+            fun_ty(strength.ty.codomain().unwrap(), collection),
+        );
+        assert!(factor(&strength, &map).is_none());
+    }
 
     #[test]
     fn a_partial_fold_and_a_partial_intermediate_stay_on_the_demanded_rows() {
