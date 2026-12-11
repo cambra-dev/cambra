@@ -1053,8 +1053,6 @@ fn builtin_preserves_domain(builtin: &Builtin) -> bool {
         | Builtin::BinOp(_)
         | Builtin::Neg
         | Builtin::NotFn
-        | Builtin::IntToUint
-        | Builtin::IntEqUint
         | Builtin::Primitive(_)
         | Builtin::CtorIs(_)
         | Builtin::CtorPayload(_)

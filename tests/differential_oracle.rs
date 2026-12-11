@@ -806,7 +806,7 @@ fn differential_coalesce_vs_lean_model() {
         for b in &bounds[1..] {
             acc = CompactType::merge_bounds(solver, pol, acc, b.clone());
         }
-        // Materialized at the merge's polarity: a join and a meet settle a chain of `UInt` and
+        // Materialized at the merge's polarity: a join and a meet settle a chain of `Int` and
         // ranges at opposite ends.
         let (Some(ct), Some(got)) = (
             cty_json(&acc),

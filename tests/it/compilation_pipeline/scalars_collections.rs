@@ -772,28 +772,6 @@ fn a_constant_past_the_fold_cap_is_computed_at_run_time() {
     check_scalar("2 ** 1000000 // 2 ** 999999", Value::int(2));
 }
 
-/// `UInt - UInt` is an `Int`: the difference of two naturals is any integer, negative where
-/// the right is larger (`std.cambra`'s `Subtractable(UInt, UInt)`).
-#[rstest]
-#[timeout(Duration::from_secs(10))]
-#[case::negative(indoc! {"
-    def diff(a: UInt, b: UInt) => Int:
-        a - b
-    diff(int_to_uint(3), int_to_uint(5))
-"}, -2)]
-#[case::per_element("sum([int_to_uint(x) - int_to_uint(10) for x in [1, 2, 3]])", -24)]
-#[case::largest_uint_round_trip(
-    "int_to_uint(18446744073709551615) - int_to_uint(0)",
-    18446744073709551615
-)]
-#[case::addition_retains_uint(
-    "sum([(int_to_uint(x) + int_to_uint(2)) - int_to_uint(3) for x in [4, 5]])",
-    7
-)]
-fn a_uint_difference_is_an_int(#[case] code: &str, #[case] expected: i128) {
-    check_scalar(code, Value::Int(Int::from(expected)));
-}
-
 // ---------------------------------------------------------------------------
 // Comparisons
 // ---------------------------------------------------------------------------

@@ -52,15 +52,6 @@ impl<'a> ColumnView<'a> {
         self.len() == 0
     }
 
-    pub fn base_type(self) -> super::BaseType {
-        match self {
-            Self::Ints(_) => super::BaseType::Int,
-            Self::UInts(_) => super::BaseType::UInt,
-            Self::Strings(_) => super::BaseType::String,
-            Self::Bools(_) => super::BaseType::Bool,
-        }
-    }
-
     /// The empty column of this view's element type.
     pub fn empty_like(&self) -> Tile {
         match self {

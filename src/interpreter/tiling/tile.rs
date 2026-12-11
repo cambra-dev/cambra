@@ -5297,7 +5297,7 @@ mod tests {
         let empty = two_level_uint_int(vec![], vec![], vec![], vec![], Predicate::False);
         use crate::ccl::BaseType;
         use crate::interpreter::Extent;
-        let uint = Extent::Base(BaseType::UInt);
+        let uint = Extent::UInt;
         let out = Tiling::data_function(
             uint.clone(),
             Tiling::data_function(uint, Tiling::cells(Extent::Base(BaseType::Int))),
@@ -5555,7 +5555,7 @@ mod tests {
             outer_pred,
             BitSet::new(),
         );
-        let uint = Extent::Base(BaseType::UInt);
+        let uint = Extent::UInt;
         let tiling = Tiling::data_function(
             Extent::Union(TagMap::from_positional(vec![uint.clone(), uint.clone()])),
             Tiling::data_function(uint, Tiling::cells(Extent::Base(BaseType::Int))),

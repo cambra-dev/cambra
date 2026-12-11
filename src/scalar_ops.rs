@@ -211,64 +211,6 @@ pub(crate) fn zip_big_arithmetic<A: IntOperand, B: IntOperand>(
     }
 }
 
-/// `UInt` arithmetic other than `-`, whose difference is an `Int` ([`zip_uint_difference`]).
-///
-/// # Panics
-///
-/// On a zero divisor, and on a result above `u64::MAX`. `UInt` is 64-bit, and its overflow is
-/// not defined (`docs/chl-spec.md`, "Partiality is not yet defined \[Open\]"), so a result past
-/// it fails rather than wrapping to a wrong value.
-pub(crate) fn zip_uint_arithmetic(
-    op: ArithmeticKind,
-    l: View<'_, u64>,
-    r: View<'_, u64>,
-    out: &mut Vec<u64>,
-) {
-    let overflow = |what: &str| -> u64 { panic!("`UInt` overflow: {what} above u64::MAX") };
-    match op {
-        ArithmeticKind::Add => zip_views(l, r, out, |a, b| {
-            a.checked_add(*b).unwrap_or_else(|| overflow("a sum"))
-        }),
-        ArithmeticKind::Mul => zip_views(l, r, out, |a, b| {
-            a.checked_mul(*b).unwrap_or_else(|| overflow("a product"))
-        }),
-        ArithmeticKind::FloorDiv => zip_views(l, r, out, |a, b| a / b),
-        ArithmeticKind::Pow => zip_views(l, r, out, |a, b| {
-            u32::try_from(*b)
-                .ok()
-                .and_then(|e| a.checked_pow(e))
-                .unwrap_or_else(|| match a {
-                    0 | 1 if *b > 0 => *a,
-                    _ => overflow("a power"),
-                })
-        }),
-        ArithmeticKind::Sub => unreachable!(
-            "`UInt - UInt` is an `Int` (`std.cambra`'s `Subtractable(UInt, UInt)`), computed by \
-             `zip_uint_difference`"
-        ),
-    }
-}
-
-/// `l - r` over `UInt` operands, as an `Int`: the difference of two naturals is any integer.
-///
-/// The fast path, as [`zip_int_arithmetic`]'s: answers `false`, leaving `out` as it was, where
-/// some difference lies outside `i64` ([`flagged`]), and the caller then computes the column with
-/// [`zip_big_uint_difference`].
-pub(crate) fn zip_uint_difference(l: View<'_, u64>, r: View<'_, u64>, out: &mut Vec<i64>) -> bool {
-    zip_flagged(l, r, out, |a, b| {
-        let (v, borrowed) = a.overflowing_sub(*b);
-        // The wrapped difference read as signed is the true one exactly when the true one lies
-        // inside `i64`: below `2^63` when `a >= b`, at or above `-2^63` when `a < b`.
-        let v = v.cast_signed();
-        (v, borrowed != (v < 0))
-    })
-}
-
-/// [`zip_uint_difference`] at every size: the slow path.
-pub(crate) fn zip_big_uint_difference(l: View<'_, u64>, r: View<'_, u64>, out: &mut Vec<Int>) {
-    zip_views(l, r, out, |a, b| Int::from(*a) - Int::from(*b))
-}
-
 pub(crate) fn zip_concat(l: View<'_, SmolStr>, r: View<'_, SmolStr>, out: &mut Vec<SmolStr>) {
     zip_views(l, r, out, |a, b| {
         let mut builder = SmolStrBuilder::new();
@@ -540,56 +482,6 @@ mod tests {
     }
 
     #[test]
-    fn floor_division_unsigned() {
-        let mut out = Vec::new();
-        zip_uint_arithmetic(
-            ArithmeticKind::FloorDiv,
-            View::Slice(&[0_u64, 7, u64::MAX]),
-            View::Slice(&[2, 2, 1]),
-            &mut out,
-        );
-        assert_eq!(out, [0, 3, u64::MAX]);
-    }
-
-    /// The difference of two `UInt`s is an `Int`, negative where the right is larger: machine
-    /// integers while every difference fits, and exact otherwise.
-    #[test]
-    fn a_uint_difference_is_an_int() {
-        let mut small = Vec::new();
-        assert!(zip_uint_difference(
-            View::Slice(&[3_u64, 10, 1 << 63]),
-            View::Slice(&[5, 4, 1]),
-            &mut small,
-        ));
-        assert_eq!(small, [-2, 6, i64::MAX]);
-        let (l, r) = ([3_u64, 0, u64::MAX], [5, u64::MAX, 0]);
-        let mut out = vec![9];
-        assert!(!zip_uint_difference(
-            View::Slice(&l),
-            View::Slice(&r),
-            &mut out
-        ));
-        assert_eq!(out, [9]);
-        let mut exact = Vec::new();
-        zip_big_uint_difference(View::Slice(&l), View::Slice(&r), &mut exact);
-        assert_eq!(
-            exact,
-            [Int::small(-2), -Int::from(u64::MAX), Int::from(u64::MAX)]
-        );
-    }
-
-    #[test]
-    #[should_panic(expected = "`UInt` overflow: a sum above u64::MAX")]
-    fn a_uint_sum_past_u64_panics() {
-        zip_uint_arithmetic(
-            ArithmeticKind::Add,
-            View::Slice(&[u64::MAX]),
-            View::Slice(&[1]),
-            &mut Vec::new(),
-        );
-    }
-
-    #[test]
     #[should_panic(expected = "divide by zero")]
     fn floor_division_zero_divisor_panics() {
         fast(ArithmeticKind::FloorDiv, &[1], &[0]);
@@ -599,16 +491,5 @@ mod tests {
     #[should_panic(expected = "divide by zero")]
     fn exact_floor_division_zero_divisor_panics() {
         big(ArithmeticKind::FloorDiv, &[1], &[0]);
-    }
-
-    #[test]
-    #[should_panic(expected = "divide by zero")]
-    fn floor_division_unsigned_zero_divisor_panics() {
-        zip_uint_arithmetic(
-            ArithmeticKind::FloorDiv,
-            View::Slice(&[1_u64]),
-            View::Slice(&[0]),
-            &mut Vec::new(),
-        );
     }
 }

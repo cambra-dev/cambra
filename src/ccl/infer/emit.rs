@@ -309,7 +309,7 @@ fn emit_node_inner(
             } else if let crate::ccl::Builtin::Primitive(_) = b {
                 // A primitive's stamped type is the one its `@Builtin def` writes, so its
                 // predicates are typed as a written annotation's. The compiler builds every other
-                // stamped type with its predicates already typed, as `int_to_uint_type` does.
+                // stamped type with its predicates already typed.
                 let mut ty = expr.ty.clone();
                 ctx.type_annotation_predicates(&mut ty)?;
                 ctx.normalize_annotation(&ty)
@@ -1888,10 +1888,10 @@ fn keyed_access_value<C: Typing>(
 ) -> Result<Type, LocatedInferError> {
     // A common-supertype constraint would widen mismatched key types instead of rejecting
     // them. Keep the collection's base as the upper bound; only presence is checked later.
-    // A range's base is `UInt`: `0..𝑛` states which keys are present, and a key outside it is
+    // A range's base is `Int`: `0..𝑛` states which keys are present, and a key outside it is
     // a lookup that answers `none`.
     let base = match keys.peel_refinements() {
-        Type::UIntRange(_) => &Type::Base(BaseType::UInt),
+        Type::UIntRange(_) => &Type::Base(BaseType::Int),
         base => base,
     };
     ctx.require_sub(key_ty, base, at)?;

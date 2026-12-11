@@ -4132,30 +4132,30 @@ mod tests {
 
     #[test]
     fn normalization_keeps_an_outer_element_outside_a_nested_filter() {
-        let uint = Type::Base(BaseType::UInt);
+        let index = Type::Base(BaseType::Int);
         let limit = Name::fresh("limit");
         let predicate = Expr::binop(
-            Expr::var(Name::elem()).with_ty(uint.clone()),
+            Expr::var(Name::elem()).with_ty(index.clone()),
             BinOpKind::Compare(CompareKind::Greater),
-            Expr::var(&limit).with_ty(uint.clone()),
+            Expr::var(&limit).with_ty(index.clone()),
         )
         .with_ty(Type::Base(BaseType::Bool));
         let target = Type::data_fun(
             Type::refined_one(Type::UIntRange(3), Refinement::born(Rc::new(predicate))),
-            uint.clone(),
+            index.clone(),
         );
         let identity = Expr::lambda(
             "i",
             Occurrence::mint(),
             Type::UIntRange(3),
-            Expr::var("i").with_ty(uint.clone()),
+            Expr::var("i").with_ty(index.clone()),
         )
-        .with_ty(Type::data_fun(Type::UIntRange(3), uint.clone()));
+        .with_ty(Type::data_fun(Type::UIntRange(3), index.clone()));
         let body = Expr::cast(identity, target.clone());
-        let function = Expr::lambda(&limit, Occurrence::mint(), uint.clone(), body)
-            .with_ty(Type::pi(&limit, uint.clone(), target));
+        let function = Expr::lambda(&limit, Occurrence::mint(), index.clone(), body)
+            .with_ty(Type::pi(&limit, index.clone(), target));
         let normalized = normal_form(&Expr::apply(
-            Expr::var(Name::elem()).with_ty(uint),
+            Expr::var(Name::elem()).with_ty(index),
             function,
         ));
         let TypedExprNode::Cast { target, .. } = &normalized.node else {
@@ -4172,21 +4172,21 @@ mod tests {
     /// refinements filtering one collection by different bounds stay apart.
     #[test]
     fn a_cast_target_reading_a_let_keeps_its_definition() {
-        let uint = Type::UIntRange(3);
+        let range = Type::UIntRange(3);
         let int = || Type::Base(BaseType::Int);
         let filtered_sum = |bound: i64| {
             let t = Name::from("t");
             let target_pred = Expr::binop(
-                Expr::var(Name::elem()).with_ty(uint.clone()),
+                Expr::var(Name::elem()).with_ty(range.clone()),
                 BinOpKind::Compare(CompareKind::Greater),
                 Expr::var(t.clone()).with_ty(int()),
             )
             .with_ty(Type::Base(BaseType::Bool));
             let target = Type::data_fun(
-                Type::refined_one(uint.clone(), Refinement::born(Rc::new(target_pred))),
+                Type::refined_one(range.clone(), Refinement::born(Rc::new(target_pred))),
                 int(),
             );
-            let xs = Expr::var(Name::from("xs")).with_ty(Type::data_fun(uint.clone(), int()));
+            let xs = Expr::var(Name::from("xs")).with_ty(Type::data_fun(range.clone(), int()));
             let filtered = Expr::let_bind(
                 t,
                 Occurrence::mint(),

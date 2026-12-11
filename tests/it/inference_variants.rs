@@ -719,7 +719,7 @@ fn read_arm_payload_is_pinned_to_where_it_flows() {
 /// The cases below are chosen to separate the two halves of that choice:
 ///
 /// - `w + 1` narrows `Addable` to one row via the literal, so the choice is forced.
-/// - `w + w` narrows nothing — every `Addable` row (`Int`, `UInt`, `String`) still
+/// - `w + w` narrows nothing — every `Addable` row (`Int`, `String`) still
 ///   stands. **Any of them would do**, since the arm is unreachable and no value
 ///   ever flows through the binder; the table's order decides, so the test pins
 ///   reproducibility, not meaning.

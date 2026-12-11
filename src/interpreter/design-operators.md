@@ -19,11 +19,12 @@ distinguish a collection from a store or an aggregate from its final result.
 
 | Variant | Representation |
 | --- | --- |
-| `Base(BaseType)` | A primitive type: `Int`, `UInt`, `String`, `Bool` or `Unit`. |
+| `Base(BaseType)` | A primitive type: `Int`, `String`, `Bool` or `Unit`. |
+| `UInt` | The runtime's own counter: commit clock ticks and source stream indices, held as `Value::UInt`. No CHL value has this type. |
 | `Function { domain, codomain }` | A mapping between extents. |
 | `Record(fields)` | Field names mapped to their extents. |
 | `Union(variants)` | Tagged alternatives and their extents. |
-| `UIntRange(IntervalSet<u64>)` | A finite set of unsigned indices. `uint_range(n)` creates the half-open range from zero to `n`; `uint_range_interval(start, end)` creates a half-open interval. |
+| `UIntRange(IntervalSet<u64>)` | A set of list indices as keys. `uint_range(n)` creates the half-open range from zero to `n`; `uint_range_interval(start, end)` creates a half-open interval; `all_indices()` is the unbounded `0..`. |
 | `DataSourceDomain(…)` | A streaming source domain whose elements and completion are provided by the source implementation. |
 | `Restricted { base, restriction }` | A base extent with a placeholder restriction handle. The tile path does not implement iteration of this variant. |
 
@@ -31,6 +32,42 @@ An `IterateExtentProducer` subtracts released indices from its remaining `UIntRa
 Source-domain availability and release are delegated to the source implementation.
 Runtime filtering uses `Filter` operators, not a populated `Restriction` handle;
 `iterate_extent` panics on `Extent::Restricted`.
+
+### List indices as keys and as values
+
+A list index is a `Value::UInt` where it keys a collection and a `Value::Int` where it is a value a
+program computes with. `Extent::UIntRange` is the extent of the keys, and the extent of a value of
+a range type is `Int` (`Extent::as_values`). Keys stay `UInt`s so that the guards and releases over
+them keep the clamp at zero that [Predicate](#predicate) takes from the value type.
+
+Op-conversion converts a range type by where the type stands (`Role` in `operator_conversion.rs`).
+A function type's domain is a key, and a range in it converts to `UIntRange`, through records and
+unions. Every other range converts to `Int`. A computable function's arguments keep their own
+extent cut to the declared fields (`Extent::declared_by`), because a transaction driver's record
+holds its item position as a key beside value fields.
+
+Each operator that moves a list index between the two converts it:
+
+| Direction | Operators |
+| --- | --- |
+| values to keys | `MapResult` applying a data function, `Lookup`, `CheckedLookup`, `insert`'s new key, `Readings`' positions |
+| keys to values | `IterateExtent`, its Cartesian iteration included, `MapDomain`, the values `Converse` inverts, `Restrict`'s domain and its predicate's argument |
+
+`Tile::values_as_keys` and `Tile::keys_as_values` convert a tile against the key extent, and
+`Value::into_key_of`, `Value::key_of` and `Value::into_value_of_key` convert one value. A negative
+`Int` names no list index. A checked lookup answers `none` for it (`Value::key_of`). Every other
+values-to-keys crossing panics on it (`list_index`), because inference applies a range-domain
+collection only at a value it proved inside the range.
+
+An operator that makes keys of values keeps their extent. `Converse`'s output keys are the values
+it inverts, and `RekeySorted`'s keys are its pairs' first components, so a range-typed value there
+stays an `Int`. `MapResult`, `Lookup` and `CheckedLookup` read the key extent off the collection's
+tiling, not off its type, so a lookup in such a collection converts nothing. A reply tap's pair
+holds the item position as a key (`stored_tap_extent`), so the tap that `RekeySorted` re-keys is
+keyed by a range.
+
+A missed crossing fails loudly. A tile whose column does not match its tiling's extent fails the
+tiling conformance that `get` asserts in every build.
 
 ### Cartesian iteration
 
@@ -2281,12 +2318,13 @@ Two operators apply a collection at keys. `MapResult` applies one shared functio
 argument, and [`Lookup`] reads each row's key in that row's own collection.
 
 `MapResult` reads one shared function for its arguments. Construction asserts that the
-function's domain extent includes the arguments' value extent, with one exception: a `UInt` or
-range value extent at a `0..𝑛` domain, the erasure of a refined `UInt` or range that inference
-proved inside the range (`map.rs`, `MapResult::new_at`). The function is read with its deleted
-keys removed, which are the keys a gated leg's `Restrict` rejected. An entry is settled where the
-function's `complete_keys` contains its key, so a held scalar, or a held value whose parts are all
-complete, is settled whether or not the function states it. At one scalar key a settled
+function's domain extent includes the arguments' extent, both read as values
+([List indices as keys and as values](#list-indices-as-keys-and-as-values)). An argument applied
+at a `0..𝑛` domain is the erasure of `{Int | 𝑝}` or a range refined by `𝑝`, and inference admits
+it only where `𝑝` entails the bound (`map.rs`, `MapResult::new_at`). The function is read with
+its deleted keys removed, which are the keys a gated leg's `Restrict` rejected. An entry is settled
+where the function's `complete_keys` contains its key, so a held scalar, or a held value whose parts
+are all complete, is settled whether or not the function states it. At one scalar key a settled
 absent entry yields a complete empty group. Under a collection of arguments, a settled absent
 entry omits its row. A pending entry is withheld: its row is dropped from the output, and answered
 on a later pull. Arguments beneath more than one level are looked up the same way. Each key's

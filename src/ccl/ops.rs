@@ -25,8 +25,6 @@ pub const REFINE_OPS: bool = cfg!(feature = "refine-ops");
 pub enum BaseType {
     /// Signed 64-bit integer.
     Int,
-    /// Unsigned 64-bit integer.
-    UInt,
     /// Unicode string.
     String,
     /// Boolean value.
@@ -44,7 +42,6 @@ impl BaseType {
     pub const fn keyword(&self) -> &'static str {
         match self {
             BaseType::Int => "Int",
-            BaseType::UInt => "UInt",
             BaseType::String => "String",
             BaseType::Bool => "Bool",
             BaseType::Unit => "Unit",
@@ -53,12 +50,11 @@ impl BaseType {
 
     /// Inverse of [`keyword`](Self::keyword): recognise a primitive-type name.
     /// Total round-trip over every variant (`from_keyword(b.keyword()) ==
-    /// Some(b)`), so all five spellings — `UInt` and `Unit` included — are
+    /// Some(b)`), so all four spellings — `Unit` included — are
     /// accepted wherever a primitive annotation is read.
     pub fn from_keyword(s: &str) -> Option<Self> {
         Some(match s {
             "Int" => BaseType::Int,
-            "UInt" => BaseType::UInt,
             "String" => BaseType::String,
             "Bool" => BaseType::Bool,
             "Unit" => BaseType::Unit,
@@ -112,7 +108,7 @@ pub enum ArithmeticKind {
     ///
     /// Computes exactly what [`Add`](Self::Add) computes; the two differ only in
     /// the trait each states, and so in the type the result takes. `+` is
-    /// `Addable` — `Int`, `UInt` or `String` operands, and an unrefined result.
+    /// `Addable` — `Int` or `String` operands, and an unrefined result.
     /// `^+` is `AddableRefined`, whose one row accepts `Int` operands and refines
     /// the result by `__elem == a₁ + a₂` (`src/ccl/infer/solver/traits.rs`).
     AddRefined,
@@ -954,27 +950,6 @@ pub enum Builtin {
     /// CHECK-mode `typecheck` trusts it (like [`Self::VariantProject`]).
     VariantIs(FieldKey),
 
-    /// `int_to_uint : (𝑥 : Int) ⇒ {UInt | (𝑥, __elem) ▷ int_eq_uint}` — the `UInt` equal to an
-    /// `Int`. The result's refinement relates it to the argument, so the solver knows
-    /// `int_to_uint(1)` is the `UInt` `1`.
-    ///
-    /// The codomain is empty when `𝑥` is outside `0..=u64::MAX`. The runtime operator faults
-    /// in that case. The solver assumes `𝑥 == __elem` and the bounds of `UInt` for every result.
-    ///
-    /// Monomorphic, so it carries no [`crate::ccl::infer::OperatorSchemes`] scheme: lowering
-    /// stamps [`crate::ccl::ty::int_to_uint_type`] on the node.
-    ///
-    /// `IntToUInt` is a temporary feature supporting development of
-    /// the proven and checked lookups system, and will be removed
-    /// when `Int`s can be used directly for list lookups.
-    IntToUint,
-    /// `int_eq_uint : (Int, UInt) ⇒ Bool` — whether an `Int` and a `UInt` are the same
-    /// integer. The refinement encoding represents both as SMT `Int`, where this is `=`;
-    /// CCL's `==` cannot state it, because `Equatable` relates two operands of one type.
-    ///
-    /// **Never executed.** It appears only in [`Self::IntToUint`]'s codomain refinement,
-    /// which nothing compiles into a filter, and CHL has no spelling for it.
-    IntEqUint,
     /// `reading(i) : 𝐴 ⇒ 𝑉` — the reading `i` at the position its argument holds
     /// (`docs/chl-spec.md`, "Inputs from outside the program"): the run records one value per
     /// position, and returns it wherever the argument holds that position again.
@@ -1151,8 +1126,6 @@ impl Builtin {
             Self::LookupChecked => "lookup?",
             Self::Insert => "insert",
             Self::VariantIs(_) => "variant_is",
-            Self::IntToUint => "int_to_uint",
-            Self::IntEqUint => "int_eq_uint",
             Self::Reading(_) => "reading",
             Self::CtorIs(_) => "ctor_is",
             Self::CtorPayload(_) => "ctor_payload",
@@ -1330,7 +1303,6 @@ mod tests {
     fn base_type_keyword_round_trips() {
         for b in [
             BaseType::Int,
-            BaseType::UInt,
             BaseType::String,
             BaseType::Bool,
             BaseType::Unit,

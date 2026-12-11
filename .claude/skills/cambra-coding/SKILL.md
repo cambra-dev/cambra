@@ -74,13 +74,13 @@ implemented, or syntax copied from a program that does not compile.
   `strip_suffix`, `replace`, `repeat`, `pad_start`, `pad_end`, `to_lower`, `to_upper`, `casefold`,
   `trim`, `trim_start`, `trim_end`, `is_digit`, `is_alpha`, `is_alnum`, `is_space`, `is_upper`,
   `is_lower`, `code_point` and `from_code_point` are the rest. There is no `s[i]`, splitting,
-  joining or formatting ([7.7 Strings](../../../docs/chl-spec.md#77-strings)).
+  joining or formatting ([7.6 Strings](../../../docs/chl-spec.md#76-strings)).
 - **Encodings are in `std::encoding`.** After `import std::encoding`: `encoding::base64_encode(s)`,
   `encoding::url_encode(s)` for one URL component, `encoding::html_escape(s)`, and
   `encoding::json_quote(s)`, which is how a `String` enters a JSON body built with `+`. An `Int`
   enters it unquoted, as `string::from_int(n)`.
   `encoding::base64_decode(s)` and `encoding::url_decode(s)` are each an `Option(String)`
-  ([7.8 Encoding](../../../docs/chl-spec.md#78-encoding)).
+  ([7.7 Encoding](../../../docs/chl-spec.md#77-encoding)).
 - **Hashes are in `std::hash`.** After `import std::hash`: `hash::sha256_hex(s)`,
   and `hash::sha256_int(s)`, the digest as an `Int` from `0` through 2^256 - 1, the same in
   every run. No function answers a digest's bytes, so a program cannot compute a base64-encoded
@@ -88,11 +88,11 @@ implemented, or syntax copied from a program that does not compile.
   `HmacSha256`, which has no `==`. Check a received tag with
   `hash::hmac_verify_hex(key, message, tag)` or `hash::hmac_verify_base64(key, message, tag)`, and
   write one with `hash::hmac_tag_to_hex` or `hash::hmac_tag_to_base64`
-  ([7.9 Hashing](../../../docs/chl-spec.md#79-hashing)).
+  ([7.8 Hashing](../../../docs/chl-spec.md#78-hashing)).
 - **Integer functions are in `std::math`.** After `import std::math`: `math::abs(n)`,
   `math::sign(n)`, `math::max_of(a, b)`, `math::min_of(a, b)`, `math::clamp(n, low, high)`, and
   `math::mod(a, b)`, Python's `a % b`, whose `b` must be known to be nonzero
-  ([7.10 Math](../../../docs/chl-spec.md#710-math)).
+  ([7.9 Math](../../../docs/chl-spec.md#79-math)).
 - **A program's value is its last expression.** A program with any sink, an HTTP route included,
   produces only its sinks and discards its last expression without a diagnostic
   ([10. Sinks](../../../docs/chl-spec.md#10-sinks)).

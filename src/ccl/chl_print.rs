@@ -10,7 +10,7 @@
 //!
 //! Some of what it writes has no annotation syntax: a `Box`, a source's rows, a
 //! dependent function `(k: …) |=> …` or `(x: …) => …`, an index range written as
-//! `{UInt where _ < n}`. What the notation has no form for at all is described between
+//! `{Int where _ >= 0 and _ < n}`. What the notation has no form for at all is described between
 //! `‹…›`, never dropped and never written with a name the program did not write: an
 //! inference variable as `‹?1›`, numbered within its message ([`Writer`]), an argument outside
 //! the written type as [`OUTER_ARGUMENT`], and
@@ -436,7 +436,7 @@ impl Printer<'_, '_> {
         match ty {
             Type::Base(BaseType::Unit) => "{}".to_string(),
             Type::Base(b) => b.keyword().to_string(),
-            Type::UIntRange(n) => format!("{{UInt where _ < {n}}}"),
+            Type::UIntRange(n) => format!("{{Int where _ >= 0 and _ < {n}}}"),
             // A key type a declaration names prints as the program reaches it, `server::Reqs`.
             Type::DataSource(name) => name
                 .spelling()
@@ -505,11 +505,11 @@ impl Printer<'_, '_> {
                     .collect();
                 preds.sort();
                 match base.as_ref() {
-                    // An index range is the bound on its `UInt`, so a range refined further
-                    // is one refinement of `UInt`.
+                    // An index range is the bounds on its `Int`, so a range refined further
+                    // is one refinement of `Int`.
                     Type::UIntRange(n) => {
-                        preds.insert(0, format!("_ < {n}"));
-                        format!("{{UInt where {}}}", preds.join(" and "))
+                        preds.splice(0..0, ["_ >= 0".to_string(), format!("_ < {n}")]);
+                        format!("{{Int where {}}}", preds.join(" and "))
                     }
                     // Each refinement of the set is its own `where`: a set of two lowers
                     // from two nested refinements, and `p and q` would be one refinement,
@@ -1112,13 +1112,6 @@ impl Printer<'_, '_> {
                 let [l, r] = pair(argument)?;
                 written(infix(op, l.written(), r.written()))
             }
-            // The same integer as an `Int` and a `UInt`.
-            TypedExprNode::Builtin(Builtin::IntEqUint) => {
-                let [l, r] = pair(argument)?;
-                let (l, r) = (l.written(), r.written());
-                let (l, r) = (at_least(l, Prec::Cmp.next()), at_least(r, Prec::Cmp.next()));
-                written((Prec::Cmp, format!("{l} == {r}")))
-            }
             TypedExprNode::Builtin(Builtin::Neg) => written((
                 Prec::Unary,
                 format!("-{}", at_least(argument.written(), Prec::Unary)),
@@ -1492,7 +1485,6 @@ mod tests {
     /// to the same type.
     #[rstest::rstest]
     #[case("Int", "Int")]
-    #[case("UInt", "UInt")]
     #[case("{}", "{}")]
     #[case("{Int, String}", "{Int, String}")]
     #[case("{Int,}", "{Int,}")]
@@ -1713,6 +1705,9 @@ mod tests {
     /// A form only a diagnostic writes reads as CHL.
     #[test]
     fn an_index_range_reads_as_its_bound() {
-        assert_eq!(chl_type(&Type::UIntRange(3)), "{UInt where _ < 3}");
+        assert_eq!(
+            chl_type(&Type::UIntRange(3)),
+            "{Int where _ >= 0 and _ < 3}"
+        );
     }
 }

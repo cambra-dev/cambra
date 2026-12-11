@@ -1710,8 +1710,7 @@ fn value_is_of_extent(v: &Value, extent: &Extent) -> bool {
     matches!(
         (v, extent),
         (Value::Int(_), Extent::Base(BaseType::Int))
-            | (Value::UInt(_), Extent::Base(BaseType::UInt))
-            | (Value::UInt(_), Extent::UIntRange(_))
+            | (Value::UInt(_), Extent::UInt | Extent::UIntRange(_))
             | (Value::Bool(_), Extent::Base(BaseType::Bool))
             | (Value::String(_), Extent::Base(BaseType::String))
     )
@@ -1911,7 +1910,7 @@ pub fn sort_function_by_domain(tile: Tile) -> Tile {
 
     fn record_cv_to_extent(fields: &HashMap<SmolStr, Tile>) -> Extent {
         Extent::Record(transform_hashmap_values(fields, |cv| match cv {
-            Tile::Scalar(ColumnValue::UInts(_)) => Extent::Base(BaseType::UInt),
+            Tile::Scalar(ColumnValue::UInts(_)) => Extent::UInt,
             Tile::Record { fields: inner, .. } => record_cv_to_extent(inner),
             _ => todo!(),
         }))
@@ -2046,7 +2045,7 @@ mod tests {
     /// is not one, and neither is a point above an empty start.
     #[test]
     fn a_region_is_a_prefix_only_where_it_holds_every_position_through_its_last() {
-        let extent = Extent::Base(crate::interpreter::BaseType::UInt);
+        let extent = Extent::UInt;
         let uint = |n: u64| Value::UInt(n);
         let through = |pred: Predicate| match pred.as_prefix_in(Some(&extent)) {
             Some(Prefix::Through(last)) => Some(last.into_value()),
@@ -2323,10 +2322,7 @@ mod tests {
     /// none after, which is what a loop over a concatenation releases as it runs.
     #[test]
     fn a_union_key_prefix_takes_the_tags_before_it_whole() {
-        let domain = Extent::Union(TagMap::from_positional(vec![
-            Extent::Base(BaseType::UInt);
-            3
-        ]));
+        let domain = Extent::Union(TagMap::from_positional(vec![Extent::UInt; 3]));
         let upto = Predicate::at_or_below_in(tagged_uint(1, 2), &domain);
         let below = Predicate::below_in(tagged_uint(1, 2), &domain);
         for (key, in_upto, in_below) in [
@@ -2348,12 +2344,9 @@ mod tests {
         let domain = Extent::Record(HashMap::from([
             (
                 tuple_field(0),
-                Extent::Union(TagMap::from_positional(vec![
-                    Extent::Base(BaseType::UInt);
-                    3
-                ])),
+                Extent::Union(TagMap::from_positional(vec![Extent::UInt; 3])),
             ),
-            (tuple_field(1), Extent::Base(BaseType::UInt)),
+            (tuple_field(1), Extent::UInt),
         ]));
         let pair = |a: Value, b: u64| {
             Value::Record(HashMap::from([(tuple_field(0), a), (tuple_field(1), u(b))]))
@@ -2861,8 +2854,8 @@ mod tests {
         assert!(!prefix.contains(&pair(1, 1)));
         assert!(!Predicate::below(pair(1, 0)).contains(&pair(1, 0)));
         let extent = Extent::Record(HashMap::from([
-            ("_0".into(), Extent::Base(BaseType::UInt)),
-            ("_1".into(), Extent::Base(BaseType::UInt)),
+            ("_0".into(), Extent::UInt),
+            ("_1".into(), Extent::UInt),
         ]));
         assert!(prefix.is_applicable_to(&extent));
     }
@@ -2892,8 +2885,8 @@ mod tests {
     #[test]
     fn an_interval_over_record_values_is_not_applicable() {
         let extent = Extent::Record(HashMap::from([
-            ("_0".into(), Extent::Base(BaseType::UInt)),
-            ("_1".into(), Extent::Base(BaseType::UInt)),
+            ("_0".into(), Extent::UInt),
+            ("_1".into(), Extent::UInt),
         ]));
         let over_records =
             Predicate::Intervals(IntervalSet::new(vec![Interval::unbound_closed(pair(1, 0))]));
@@ -4099,7 +4092,7 @@ mod tests {
     // ── Predicate::is_applicable_to ───────────────────────────────────────────
 
     fn uint_ext() -> Extent {
-        Extent::Base(BaseType::UInt)
+        Extent::UInt
     }
 
     fn str_ext() -> Extent {

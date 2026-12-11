@@ -142,12 +142,6 @@ impl AggregateKind {
             (AggregateKind::Sum, Extent::Base(BaseType::Int)) => {
                 Tile::Scalar(ColumnValue::ints(vec![0]))
             }
-            (AggregateKind::Max, Extent::Base(BaseType::UInt)) => {
-                Tile::Scalar(ColumnValue::UInts(vec![0]))
-            }
-            (AggregateKind::Min, Extent::Base(BaseType::UInt)) => {
-                Tile::Scalar(ColumnValue::UInts(vec![u64::MAX]))
-            }
             (AggregateKind::Max, Extent::Base(BaseType::String)) => {
                 Tile::Scalar(ColumnValue::Strings(vec![SmolStr::default()]))
             }
@@ -228,13 +222,6 @@ impl AggregateKind {
             ) => acc.extreme_range_into(values, start..end, *kind == AggregateKind::Max),
             (
                 AggregateKind::Max,
-                Tile::Scalar(ColumnValue::UInts(acc)),
-                Tile::Scalar(ColumnValue::UInts(vs)),
-            ) => {
-                accumulate_max(acc, &vs[start..end]);
-            }
-            (
-                AggregateKind::Max,
                 Tile::Scalar(ColumnValue::Strings(acc)),
                 Tile::Scalar(ColumnValue::Strings(vs)),
             ) => {
@@ -249,13 +236,6 @@ impl AggregateKind {
                 if (start..end).any(|i| vs[i]) {
                     acc[0] = true;
                 }
-            }
-            (
-                AggregateKind::Min,
-                Tile::Scalar(ColumnValue::UInts(acc)),
-                Tile::Scalar(ColumnValue::UInts(vs)),
-            ) => {
-                accumulate_min(acc, &vs[start..end]);
             }
             (
                 AggregateKind::Min,
@@ -332,10 +312,8 @@ impl AggregateKind {
                 AggregateKind::Sum | AggregateKind::Max | AggregateKind::Min,
                 Tile::Scalar(ColumnValue::Ints(_)),
             )
-            | (AggregateKind::Max, Tile::Scalar(ColumnValue::UInts(_)))
             | (AggregateKind::Max, Tile::Scalar(ColumnValue::Strings(_)))
             | (AggregateKind::Max, Tile::Scalar(ColumnValue::Bools(_)))
-            | (AggregateKind::Min, Tile::Scalar(ColumnValue::UInts(_)))
             | (AggregateKind::Min, Tile::Scalar(ColumnValue::Strings(_)))
             | (AggregateKind::Min, Tile::Scalar(ColumnValue::Bools(_)))
             | (AggregateKind::Max | AggregateKind::Min, Tile::Record { .. })

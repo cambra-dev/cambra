@@ -29,7 +29,7 @@
 #     def partition(key: String) => Int:
 #         hash::sha256_int(key) // 2 ** 252
 #
-# Status: implemented (docs/chl-spec.md, "7.9 Hashing").
+# Status: implemented (docs/chl-spec.md, "7.8 Hashing").
 
 import std use Equatable, Option
 

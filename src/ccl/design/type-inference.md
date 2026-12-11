@@ -604,7 +604,7 @@ polymorphic scheme.
 | --- | --- |
 | No concrete shape | The retained arena variable, if available; otherwise a fresh `Type::Infer` placeholder |
 | One compatible shape | The corresponding concrete type, with materialized children |
-| `UInt` and ranges `0..𝑛` | The greatest at a positive position and the least at a negative one, since `0..𝑚 <: 0..𝑛 <: UInt` for `𝑚 ≤ 𝑛` |
+| `Int` and ranges `0..𝑛` | The greatest at a positive position and the least at a negative one, since `0..𝑚 <: 0..𝑛 <: Int` for `𝑚 ≤ 𝑛` |
 | Distinct incompatible shapes, such as `Int` and `String` | `IncompatibleBounds` |
 | A tagged variant shape | `Type::Variant`, retaining its tags rather than treating them as an untagged collision |
 
@@ -2076,7 +2076,7 @@ deposited lower bound, on the base the instance settles, rather than wrapping th
 a refinement around a variable is dropped where the variable resolves, so a mutable variable's
 write would lose it, and a `let` chain's discharge reads it off the bound. A scheme-typed operator
 (`and`, `or`, `not`) refines its scheme's result base where `emit_binop` or `emit_unary` types the
-node. `RefinementTemplate::predicate` states the operation only of an `Int`, `UInt` or `Bool`
+node. `RefinementTemplate::predicate` states the operation only of an `Int` or `Bool`
 result. These refinements do not establish that arbitrary arithmetic predicates are inferred. Any
 proposed richer rule must remain valid as operand bounds accumulate: a refinement inferred from
 only one lower-bound contribution can become too strong after another arrives. Recurrences also
@@ -2138,8 +2138,9 @@ equality does not itself prove implication between different terms.
 `constrain_go` transports both sides' predicates into the ambient binder frame before comparison.
 It computes the consumer predicates missing from the producer, then takes one of these paths:
 
-1. With no deficit, constrain the peeled base types. A `UInt` producer base against a `0..𝑛`
-   consumer base skips this path: the range's bound is a demand no refinement layer records.
+1. With no deficit, constrain the peeled base types. An `Int` producer base, or a range wider
+   than the consumer's, against a `0..𝑛` consumer base skips this path: the range's bound is a
+   demand no refinement layer records.
 2. If the producer base is an inference variable, constrain it against the consumer base, and
    record the edge as written, a guarded bound checked against each of the variable's lower
    bounds; see [A variable base takes a guarded bound](#a-variable-base-takes-a-guarded-bound).
@@ -2180,20 +2181,19 @@ it. Running the compiler needs no external solver.
 
 The expression encoder accepts integer, boolean and string literals, scalar variables and
 projected fields, unary negation and boolean negation, addition and subtraction, multiplication
-with a literal factor, comparisons, boolean connectives, and `(𝑎, 𝑏) ▷ int_eq_uint`, which encodes
-as `𝑎 = 𝑏`. Supported sorts include `Int`, `UInt`, `UIntRange`, `Bool` and `String`; every one of
-the three integer types encodes as SMT `Int`. The unsigned sorts assert `0 ≤ x ≤ 2⁶⁴ − 1` for
-`UInt` and `0 ≤ x < n` for `UIntRange(n)`. A `String` encodes at Z3's string sort with equality
+with a literal factor, comparisons and boolean connectives. Supported sorts include `Int`,
+`UIntRange`, `Bool` and `String`. Both integer sorts encode as SMT `Int`, and `UIntRange(n)`
+asserts `0 ≤ x < n`. A `String` encodes at Z3's string sort with equality
 alone, so a term that orders, concatenates or computes with strings has no encoding. A string
 literal holding a character past U+2FFFF, the last character of SMT-LIB's string theory, has no
 encoding either. Other function applications, nonlinear multiplication, floor division, and
 exponentiation are outside this fragment.
 
-A refined `UInt`, or a refined range `0..𝑚` with `𝑚 > 𝑛`, against a `0..𝑛` base asks
+A refined `Int`, or a refined range `0..𝑚` with `𝑚 > 𝑛`, against a `0..𝑛` base asks
 `smt_sub_at` instead, which declares the subject at the producer's base and adds its membership in
-the consumer's base, `0 ≤ __elem < 𝑛`, to the goal. `{UInt | (1, __elem) ▷ int_eq_uint} <: 0..3`
-holds and the same type at `3` does not. When the entailment holds the edge holds: the two bases
-are leaves, and `0..𝑚 <: 0..𝑛` for `𝑚 ≤ 𝑛` and `0..𝑛 <: UInt` are structural rules of
+the consumer's base, `0 ≤ __elem < 𝑛`, to the goal. `{Int | __elem == 1} <: 0..3` holds and the
+same type at `3` or `-1` does not. When the entailment holds the edge holds: the two bases are
+leaves, and `0..𝑚 <: 0..𝑛` for `𝑚 ≤ 𝑛` and `0..𝑛 <: Int` are structural rules of
 `constrain_go`.
 
 An unsupported predicate makes the query `Unreadable`. The subtype deficit rule treats that
@@ -2237,8 +2237,8 @@ through two kinds of path key (`Key` in `src/ccl/infer/solver/smt.rs`):
   `𝑜 ▷ ctor_is(N::c)` encodes as `𝑜.#tag == 𝑖` for `c` at position `𝑖`. The range states that each
   value has exactly one constructor.
 - `𝑜.c` is the payload that `c` took, at the declaration's payload type:
-  `𝑜 ▷ ctor_payload(N::c)`. A record payload, a nested nominal value or a `UInt` payload is then a
-  path like any other.
+  `𝑜 ▷ ctor_payload(N::c)`. A record payload or a nested nominal value is then a path like any
+  other.
 
 What a payload's type states holds only of a value its constructor built. Each assumption along a
 path through `𝑜.c`, and the sort constraint of a constant on such a path, is assumed under
@@ -4892,8 +4892,7 @@ concatenation and `Addable(Int, Int ⇝ Int)` is integer addition. Each compiler
 `@Builtin instance` of `std`, which lowering gives a primitive for each function its trait
 declares (`InstanceBody`, from `StdTrait::primitive`), and an operator a compiler row answers runs that
 primitive ([An operator's instance](#an-operators-instance)), so `+` on strings is `Concat` once
-coalescing has chosen the row. A primitive is one operation at every base its rows accept: `Add`
-at `Int` and at `UInt` is one primitive, and the interpreter runs it at the operand column's
+coalescing has chosen the row. The interpreter runs a primitive at the operand column's
 representation (`apply_binop_column`, in `src/interpreter/binop.rs`).
 
 A comparison associates no function because it is by value: two values are equal when they are
@@ -4933,7 +4932,7 @@ The compiler's rows mirror the interpreter's primitives (`apply_binop_column`, i
 `src/interpreter/binop.rs`), so a program inference accepts is one the interpreter can run.
 `Equatable` has a `Unit` row, which `Option(Unit)` requires (`nominal-types.md`,
 [A constructed value states its constructor and payload](nominal-types.md#a-constructed-value-states-its-constructor-and-payload)),
-and `Orderable` has none. There is no cross-base row, since `Int` and `UInt` never join.
+and `Orderable` has none.
 
 A nominal head names no one type, so the requirement sweep deposits nothing for
 it ([Requirements are read together, once](#requirements-are-read-together-once)), and a pin never
@@ -5792,7 +5791,7 @@ the ordinary trait solver to require `Orderable(𝑃, 𝑃)`. An orderable posit
 requirement whose capabilities remain abstract. An abstract condition that cannot be discharged
 stays in the inferred contract; a fully written contract must retain it. A keyed collection's
 positions are ordered by the key bound of its source's witness, and an index ranging over
-`UIntRanges` has `UInt`'s order. A refusal names the effect and source at the loop.
+`UIntRanges` has `Int`'s order. A refusal names the effect and source at the loop.
 
 Loops whose ordering capabilities are already known during emission also place the ordinary
 `Orderable` obligation immediately. That obligation participates in the existing type-variable

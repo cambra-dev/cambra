@@ -1027,13 +1027,13 @@ fn a_mismatch_between_dependent_tuples_names_no_minted_binder() {
     assert!(!message.contains("__uncurry"), "{message}");
     assert!(
         message.contains(
-            "expected {(k: {UInt where _ < 2}), ‹the keys of [box([1, 2]), box([3])][k]!›}"
+            "expected {(k: {Int where _ >= 0 and _ < 2}), ‹the keys of [box([1, 2]), box([3])][k]!›}"
         ),
         "{message}"
     );
     assert!(
         message.contains(
-            "found {(k: {UInt where _ < 2}), (k1: ‹the keys of [box([box([1, 2]), box([3])]), \
+            "found {(k: {Int where _ >= 0 and _ < 2}), (k1: ‹the keys of [box([box([1, 2]), box([3])]), \
              box([box([4])])][k]!›), ‹the keys of"
         ),
         "{message}"
@@ -1046,14 +1046,15 @@ fn a_mismatch_between_dependent_tuples_names_no_minted_binder() {
 
 /// The same flattening inside two comprehensions over its rows does not compile yet: each
 /// `xsss` holds one row, so its sum is erased to the collection over `0..1`, and `unbox` would
-/// narrow the keys a row of collections read at its key tiles as `UInt` to that bound. It must
+/// narrow the keys a row of collections read at its key tiles as, every list index `0..`, to
+/// that bound. It must
 /// answer `[[[(_0: 0, _1: 0): 1, (_0: 0, _1: 1): 2, (_0: 1, _1: 0): 3]], [[(_0: 0, _1: 0): 4]]]`.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 fn the_flattening_inside_two_comprehensions_over_its_rows_is_refused() {
     check_compile_error(
         "[[[x for xs in xss for x in xs] for xss in xsss] for xsss in [box([box([box([1, 2]), box([3])])]), box([box([box([4])])])]]",
-        "`unbox` narrowing keys tiled as UInt to its witness's bound 0..1 is not supported yet",
+        "`unbox` narrowing keys tiled as 0.. to its witness's bound 0..1 is not supported yet",
     );
 }
 

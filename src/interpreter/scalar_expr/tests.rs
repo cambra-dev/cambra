@@ -1249,31 +1249,6 @@ fn wrap_into(name: &str, payload: Type, union: Type) -> Expr {
     Expr::builtin(Builtin::VariantWrap(tag(name))).with_ty(Type::fun(payload, union))
 }
 
-#[test]
-fn wrapping_int_to_uint_builds_a_uint_payload_column() {
-    let uint = Type::Base(BaseType::UInt);
-    let union_ty = Type::variant(vec![(tag("r"), uint.clone())]);
-    let extent = Extent::Union(TagMap::from_arms(vec![(
-        tag("r"),
-        Extent::Base(BaseType::UInt),
-    )]));
-    let chain = [
-        Expr::builtin(Builtin::IntToUint),
-        wrap_into("r", uint, union_ty.clone()),
-    ];
-    let fused = fuse_typed(&chain, &int(), &[(union_ty, extent)]).unwrap();
-    let out = fused
-        .program
-        .eval(&Tile::Scalar(ColumnValue::ints(vec![1, 2, 3])));
-    let Tile::Union(arms) = out else {
-        panic!("expected a union")
-    };
-    assert_eq!(
-        arms.get(&tag("r")).unwrap().values(),
-        &Tile::Scalar(ColumnValue::UInts(vec![1, 2, 3]))
-    );
-}
-
 /// A wrap of a wrap is a union column whose payload is a union column, each numbered by input
 /// row across blocks: ``x + 1 ≫ variant_wrap(`inner) ≫ variant_wrap(`outer)``.
 #[test]
@@ -1409,7 +1384,7 @@ fn the_prefix_ends_before_a_wrap_with_no_column() {
         (
             tag("some"),
             Extent::Function {
-                domain: Box::new(Extent::Base(BaseType::UInt)),
+                domain: Box::new(Extent::UInt),
                 codomain: Box::new(int()),
             },
         ),

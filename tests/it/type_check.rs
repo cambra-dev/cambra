@@ -1642,7 +1642,7 @@ fn test_conditional_collection_heterogeneous_domains_rejected() {
     // to combine the two, so a diagnostic that reports the position names a domain the
     // program never wrote.
     assert!(
-        rendered.contains("{UInt where _ < 3}") && rendered.contains("Source(mysrc)"),
+        rendered.contains("{Int where _ >= 0 and _ < 3}") && rendered.contains("Source(mysrc)"),
         "expected both conflicting domains named, got:\n{rendered}"
     );
 }
@@ -2701,7 +2701,7 @@ fn test_source_list_comp_element_type() {
     );
 }
 
-/// A `List(_)` annotation is a value-witness Σ (`Σ n:UInt. {i | i < n} ⤇ V`).
+/// A `List(_)` annotation is a value-witness Σ (`Σ n. {Int where _ >= 0 and _ < n} ⤇ V`).
 /// Injecting a concrete collection into it tests **membership in the witness's type kind** —
 /// does the injecting domain realize the length witness (is it a range)? — which is a
 /// predicate on a shape, not a subtype constraint. When the injecting collection is
@@ -6299,12 +6299,10 @@ fn total_subscript_demands_a_provable_index() {
 /// `[…]` means **collection lookup only**, and `.0` / `.name` mean projection — disjoint
 /// spellings, so lowering never has to guess which operation a subscript was.
 ///
-/// The **proven** form does not type-check for a range domain: an `Array(3, 𝑇)`'s domain is
-/// the range `0..3`, which relates only by equality, so no integer carries the membership
-/// proof a total lookup needs and there is no refinement for the checked form to relax
-/// either (`src/ccl/design/collections.md`, "Lookup: membership discharge"). What this pins
-/// is that the *rejection* is uniform — `xs[0]`, `xs[i]` and `xs(0)` are one operation and
-/// fail alike — so none of them is quietly reinterpreted as projection.
+/// An `Array(3, 𝑇)`'s domain is the range `0..3`. A proven lookup at an `Int` key whose
+/// refinement entails the range bound answers `𝑇` (`src/ccl/design/collections.md`, "Lookup:
+/// membership discharge"). `xs[0]!`, `xs[i]!` and `xs(0)` are one operation and type alike,
+/// so none of them is reinterpreted as projection.
 #[test]
 fn subscript_is_lookup_and_dot_is_projection() {
     // Projection: both keys, on the shapes that have them.
@@ -6338,8 +6336,8 @@ fn subscript_is_lookup_and_dot_is_projection() {
         "a tuple has no domain to look up in"
     );
 
-    // BUG: these valid lookups should have type Int and evaluate to 10. All three spellings
-    // fail the same undischarged-membership edge. Replace rejection with success when fixed.
+    // A key a range lookup proves inside the range has the list's value type, whichever of
+    // the three spellings applies it.
     for program in [
         indoc::indoc! {r#"
             xs = [10, 20, 30]
@@ -6352,9 +6350,10 @@ fn subscript_is_lookup_and_dot_is_projection() {
             xs = [10, 20, 30]
             xs(0)"#},
     ] {
-        assert!(
-            !infer_program_err(program).is_empty(),
-            "BUG pin: valid range lookup now succeeds; replace this rejection assertion: {program}"
+        assert_eq!(
+            infer_program(program),
+            Type::Base(BaseType::Int),
+            "a range lookup at a key inside the range: {program}"
         );
     }
 }
@@ -6418,18 +6417,13 @@ fn a_key_dependent_lookup_discharges_the_key_binder() {
     );
 }
 
-/// Range domains and tuple targets are rejected. A bounded parameter remains unresolved
-/// at emission, whereas the exact Map annotation exposes its keyed type.
+/// Tuple targets are rejected, and a range domain's checked lookup answers an option. A
+/// bounded parameter remains unresolved at emission, whereas the exact Map annotation exposes
+/// its keyed type.
 /// See `src/ccl/design/collections.md`, "The checked lookup `𝑐[𝑘]`".
 #[test]
 fn checked_lookup_boundaries() {
     for (program, why) in [
-        (
-            indoc::indoc! {r#"
-                xs = [10, 20, 30]
-                xs[0]"#},
-            "a range domain has no membership refinement",
-        ),
         (
             indoc::indoc! {r#"
                 def f(m <: Map(Int, Int)):
@@ -6449,6 +6443,15 @@ fn checked_lookup_boundaries() {
             "expected a rejection: {why}"
         );
     }
+    // A list's key is an `Int`, the base of its range, so a key inside or outside the range
+    // types and the lookup answers `Option(Int)`.
+    assert_eq!(
+        infer_program(indoc::indoc! {r#"
+            xs = [10, 20, 30]
+            xs[0]"#})
+        .to_string(),
+        "Option(Int)"
+    );
     // The exact form binds `m` at `Map(Int, Int)` itself, so the relaxation has a domain
     // to strip the token from and the lookup answers `Option(Int)`.
     assert_eq!(

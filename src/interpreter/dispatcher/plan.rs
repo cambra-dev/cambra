@@ -1935,12 +1935,13 @@ pub(super) fn pushes_of(output: &Tiling) -> Vec<Projection> {
         Some(match extent {
             Extent::Base(base) => vec![match base {
                 BaseType::Int => Value::Int(Int::ZERO),
-                BaseType::UInt => Value::UInt(0),
                 BaseType::String => Value::String(SmolStr::default()),
                 BaseType::Bool => Value::Bool(false),
                 BaseType::Unit => Value::Unit,
             }],
-            Extent::UIntRange(_) | Extent::DataSourceDomain(_) => vec![Value::UInt(0)],
+            Extent::UInt | Extent::UIntRange(_) | Extent::DataSourceDomain(_) => {
+                vec![Value::UInt(0)]
+            }
             Extent::Record(fields) => {
                 let mut record = HashMap::new();
                 for (name, extent) in fields {
@@ -2381,7 +2382,7 @@ impl Planner {
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
                 .element_extent()
-                != Extent::Base(BaseType::UInt)
+                != Extent::UInt
         }) {
             self.refuse(format!(
                 "{} ranges over a live source without UInt positions",
@@ -3613,7 +3614,7 @@ mod tests {
 
         let int = Extent::Base(BaseType::Int);
         let pair = Tiling::tuple(&[Tiling::cells(int.clone()), Tiling::cells(int.clone())]);
-        let tiling = Tiling::data_function(Extent::Base(BaseType::UInt), pair.clone());
+        let tiling = Tiling::data_function(Extent::UInt, pair.clone());
         let data = Tile::data_function(
             Tile::from_uints(vec![7, 8]),
             Box::new(Tile::tuple(vec![

@@ -311,7 +311,13 @@ impl CartesianIteration {
         let pending = Projection::admitting(region.minus(&obsolete.whole_keys())).guard(tiling);
         let keys = self.keys(&pending, tiling);
         let decided = self.decided();
-        let mut tile = Tile::data_function(keys.clone(), Box::new(keys), decided, BitSet::new());
+        // Each key is also its value, read as one ([`Tile::keys_as_values`]).
+        let values = keys.clone().keys_as_values(
+            &tiling
+                .domain_extent()
+                .expect("an iteration is keyed by its extent"),
+        );
+        let mut tile = Tile::data_function(keys, Box::new(values), decided, BitSet::new());
         tile.restrict_to(&guard.projection("IterateExtent"), tiling);
         tile.remove_guarded(obsolete.clone());
         tile

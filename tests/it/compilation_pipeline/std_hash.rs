@@ -1,5 +1,5 @@
 //! `std::hash` as a program imports it: each function on constants and on a collection's elements
-//! (`docs/chl-spec.md`, "7.9 Hashing").
+//! (`docs/chl-spec.md`, "7.8 Hashing").
 
 use std::time::Duration;
 

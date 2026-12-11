@@ -3384,7 +3384,7 @@ pub(crate) mod test_helpers {
         use crate::interpreter::{BaseType, Extent, FunctionGuard, Position, Predicate, Value};
         use std::collections::HashMap;
         let tiling = full_store_tiling(
-            Extent::Base(BaseType::UInt),
+            Extent::UInt,
             HashMap::from([("acc".into(), Tiling::cells(Extent::Base(BaseType::Int)))]),
         );
         let mut engine = CommitEngine::unopened();
@@ -3814,10 +3814,8 @@ mod tests {
     #[test]
     #[should_panic(expected = "neither states complete")]
     fn compact_answer_refuses_an_unstated_unreleased_deleted_row() {
-        let tiling = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
-            Tiling::cells(Extent::Base(BaseType::Int)),
-        );
+        let tiling =
+            Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int)));
         let mut answer = Tile::data_function(
             Tile::from_uints(vec![0, 1]),
             Box::new(Tile::from_ints(vec![10, 11])),
@@ -4783,6 +4781,6 @@ pub(crate) fn keys_have_order(extent: &Extent) -> bool {
         Extent::Record(fields) => fields.values().all(keys_have_order),
         Extent::Union(arms) => arms.values().all(keys_have_order),
         Extent::Restricted { base, .. } => keys_have_order(base),
-        Extent::Base(_) | Extent::UIntRange(_) | Extent::DataSourceDomain(_) => true,
+        Extent::Base(_) | Extent::UInt | Extent::UIntRange(_) | Extent::DataSourceDomain(_) => true,
     }
 }
