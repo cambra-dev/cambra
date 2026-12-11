@@ -12,7 +12,14 @@ Each topic states its model first and its consequences after it. The model is th
 define the constructs. A consequence is behavior that follows from those rules, and it names the
 rules that it follows from.
 
+The [walkthrough](https://claude.ai/artifact/WBN1bJn8VaZWDK88ydyHmN) presents this proposal section
+by section, with interactive examples. Most sections below link to their part of the walkthrough,
+and its [status table](https://claude.ai/artifact/WBN1bJn8VaZWDK88ydyHmN#s-status) lists the status
+of each rule.
+
 ## The problem
+
+See the [walkthrough](https://claude.ai/artifact/WBN1bJn8VaZWDK88ydyHmN#s-problem).
 
 ```python
 for order in shop::orders:
@@ -37,6 +44,8 @@ Three other rules make order hard to see in the program text:
   source that never terminates. A second loop that continues the same `Mut` never starts.
 
 ## Overview
+
+See the [walkthrough](https://claude.ai/artifact/WBN1bJn8VaZWDK88ydyHmN#s-overview).
 
 The proposal adds six mechanisms:
 
@@ -77,6 +86,8 @@ Ordering and `Temporal` are independent:
 
 ## Sequential and concurrent contexts
 
+See the [walkthrough](https://claude.ai/artifact/WBN1bJn8VaZWDK88ydyHmN#s-juxta).
+
 ### The context model
 
 #### Juxtaposition
@@ -112,7 +123,6 @@ This table says when each kind of statement terminates:
 | A `with txn::begin():` block | it has committed; its body must terminate ([Which waits are errors](#which-waits-are-errors)) |
 | A call to a function | every effect that it causes has terminated; its result need not be available |
 | A loop | every iteration has terminated |
-| A statement that holds `await 𝑒` | also, `𝑒` has terminated and every part of its value is available ([Marking what may not terminate](#marking-what-may-not-terminate)) |
 
 **[Tentative]** **Only a source whose positions are orderable has a position order.** A
 concatenation `a ++ b` has none, and neither does a map whose key type is not `Orderable`. In a
@@ -124,6 +134,8 @@ at a time in any order, write the loop inside `with concurrency::limited(1):`.
 `Mut` declared outside the loop. This rule adds calls to the world.
 
 #### Where `Concurrency` comes from
+
+See the [walkthrough](https://claude.ai/artifact/WBN1bJn8VaZWDK88ydyHmN#s-where).
 
 **[Decided]**
 
@@ -196,6 +208,8 @@ their own `InOrder`, so the steps in one are not ordered with the steps in the o
 
 #### Which functions require `InOrder`
 
+See the [walkthrough](https://claude.ai/artifact/WBN1bJn8VaZWDK88ydyHmN#s-steps).
+
 **[Decided]** `InOrder` is a capability. `requires InOrder` marks a function as meant to be called
 from a sequential context.
 
@@ -259,6 +273,8 @@ A cell, `Cell(𝑉, 𝑅)`, is not a `Mut` ([Cells](../src/ccl/design/mutability
 
 #### Limits on a concurrent context
 
+See the [walkthrough](https://claude.ai/artifact/WBN1bJn8VaZWDK88ydyHmN#s-loops).
+
 **[Decided]** `with concurrency::limited(𝑛):` works like `with concurrency::unlimited():`, except
 that it allows at most `𝑛` statements, loop iterations and comprehension elements in progress at
 once. The `Concurrency` capability holds the limit, so a function that requires `Concurrency` can
@@ -297,6 +313,8 @@ so a value computed from it differs between runs. Like a clock reading, it would
 `ObserveWorld` and `Temporal`.
 
 #### Interacting sub-expressions in one statement
+
+See the [walkthrough](https://claude.ai/artifact/WBN1bJn8VaZWDK88ydyHmN#s-interact).
 
 **[Decided]** In a sequential context, two sub-expressions of one statement that interact must be
 ordered.
@@ -477,6 +495,8 @@ for sku -> reqs in groupby(requests, \r -> r.sku):   # SKUs run concurrently
 
 #### Moving code into and out of functions
 
+See the [walkthrough](https://claude.ai/artifact/WBN1bJn8VaZWDK88ydyHmN#s-moving).
+
 **[Decided]** These follow from the places that give `sequential` and `concurrent`. See
 [Where `Concurrency` comes from](#where-concurrency-comes-from).
 
@@ -505,6 +525,8 @@ When the statements are in a concurrent context, the action writes `requires c: 
 new function and puts its body in a `with c:` block.
 
 ## Exceptions
+
+See the [walkthrough](https://claude.ai/artifact/WBN1bJn8VaZWDK88ydyHmN#s-exceptions).
 
 ### The exception model
 
@@ -582,6 +604,8 @@ outcomes = try_each(orders, charge)    # one result or exception per order
 Over a source that may not terminate, the collection is live.
 
 ## Waits
+
+See the [walkthrough](https://claude.ai/artifact/WBN1bJn8VaZWDK88ydyHmN#s-waits).
 
 ### The wait model
 
@@ -705,6 +729,8 @@ These computations wait as follows:
 
 ## Temporal positions
 
+See the [walkthrough](https://claude.ai/artifact/WBN1bJn8VaZWDK88ydyHmN#s-anchors).
+
 ### The temporal model
 
 #### Anchors
@@ -784,6 +810,8 @@ Two operations convert between control and data:
   position, which becomes a key of the collection's domain.
 
 #### Temporal requirements and effects
+
+See the [walkthrough](https://claude.ai/artifact/WBN1bJn8VaZWDK88ydyHmN#s-check).
 
 **[Decided]** A signature states each of the four properties under [Anchors](#anchors) in its own
 form:
@@ -994,6 +1022,8 @@ available anchor the aggregate, and a call that uses the aggregate runs after th
 
 ## Termination
 
+See the [walkthrough](https://claude.ai/artifact/WBN1bJn8VaZWDK88ydyHmN#s-await).
+
 ### The termination model
 
 #### What terminates
@@ -1033,8 +1063,9 @@ can be `true` before its collection terminates is open. See
 **[Tentative]** `await` marks a wait on something that may not terminate, as `try` marks a place
 where control can leave. See [Marking a call that can raise](#marking-a-call-that-can-raise).
 
-1. **`await 𝑒` waits until `𝑒` terminates and its whole value is available.** Its value is `𝑒`'s
-   value.
+1. **`await 𝑒` has `𝑒`'s value and adds no wait.** Each part of its value becomes available when
+   the same part of `𝑒` does. So a sink called with `await xs` writes each element of `xs` as it
+   arrives.
 2. **Two kinds of wait need an `await`.** One is an effect that uses a value that may never be
    available, as in `reply(r, await total)`. The other is a statement that may not terminate in a
    sequential context, as in `await for line in stdin::lines:`. The last statement counts too,
@@ -1075,26 +1106,29 @@ wait happens:
 
 1. **A parameter counts as available.** A scalar parameter's value is there, and a collection
    parameter's elements are there as they arrive. The caller marks an argument that may never be
-   available. In `confirm`, below, `reply(r, x)` is not marked, and the caller writes
+   available. In `confirm`, below, `reply(r, x)` needs no mark, and the caller writes
    `confirm(r, await total)`. A variable that a closure captures from an enclosing function's
    parameters counts the same way.
-2. **A loop or call that may not terminate only through a parameter is not marked.** It makes the
+2. **A loop or call that may not terminate only through a parameter needs no mark.** It makes the
    function cause `NonTermination` of that parameter, and the caller marks its call where its
-   argument may not terminate. In `each`, below, neither the loop nor the call to `f` is marked.
+   argument may not terminate. In `each`, below, neither the loop nor the call to `f` needs a mark.
 3. **An effect that waits for a computation over a parameter that may not terminate is marked in
    the body.** In `summarize`, below, the wait happens in the body. The caller cannot mark it
    without also blocking callees that handle elements as they arrive. The mark does not change the
    signature: `summarize` causes `NonTermination(xs)` either way, and without the `await` the body
    is an error.
 
+A body may still mark a wait that rules 1 and 2 leave to the caller, as in `await for x in xs`
+inside `each`. See [Which waits are errors](#which-waits-are-errors).
+
 ```python
 def confirm(r, x):
-    reply(r, x)               # rule 1: not marked; x counts as available
+    reply(r, x)               # rule 1: needs no mark; x counts as available
 
 def each(xs, f) requires c: Concurrency:
     with c:
-        for x in xs:          # rule 2: not marked; may not terminate only through xs
-            f(x)              # rule 2: not marked; may not terminate only through f
+        for x in xs:          # rule 2: needs no mark; may not terminate only through xs
+            f(x)              # rule 2: needs no mark; may not terminate only through f
 
 def summarize(xs):
     post(await sum(xs))       # rule 3: marked; an effect waits for all of xs
@@ -1104,6 +1138,8 @@ def summarize(xs):
 writer of `x` terminates, so a wait on it is marked like any other.
 
 #### Deadlines
+
+See the [walkthrough](https://claude.ai/artifact/WBN1bJn8VaZWDK88ydyHmN#s-deadlines).
 
 **[Tentative]** A deadline stops a block that has not terminated by a given time.
 
@@ -1148,12 +1184,14 @@ placeholder.
 1. **A missing `await` is an error.** Report the use or the statement that waits, what it waits for,
    and why that may not terminate. At `total` in `reply(r, total)`, report "The reply uses `total`,
    which may never be available. `total` sums `deposits`, and the deposit endpoint can stay open.
-   Write `await total` to wait for it."
-2. **An `await` that marks no wait is an error.** An `await` marks no wait where no wait by an
-   effect or by a statement in a sequential context passes through it. Report that the `await` marks
-   no wait, and why. That holds in three cases:
-   - `𝑒` always terminates and every part of its value always becomes available;
-   - `𝑒` waits only for other `await`s, as in `await t` after `t = await total`;
+   Write `await total` to mark the wait."
+2. **An `await` on an expression that cannot wait is an error.** An expression cannot wait where it
+   always terminates and every part of its value always becomes available, as in
+   `await sum([1, 2, 3])`. Report that the `await` marks no wait, and why. A parameter can wait,
+   because its argument may not terminate. An `await` is allowed on any expression that can wait,
+   even where no wait needs a mark:
+   - a wait through a parameter, as in `await for x in xs` inside `each`;
+   - a wait that another `await` already marks, as in `await t` after `t = await total`;
    - `await for` over a server's requests at a module's top level, which is concurrent.
 3. **A wait that can never terminate is an error.** A computation that waits for itself can never
    terminate, even over a finite source. For example, suppose `a` is a cell and `b` is seeded with
@@ -1220,6 +1258,9 @@ under [Waits](#waits).
   the caller's own arguments.** `NonTermination(xs)` makes the call one that may not terminate only
   where the argument for `xs` may not terminate. So `reply(r, sum([1, 2, 3]))` needs no mark, and
   `reply(r, await sum(deposits))` does. The rule is the same at a module's boundary.
+- **Moving an `await` along its wait does not change what the program does.** In a sequential
+  context, `await append_all(stdin::lines)` and `append_all(await stdin::lines)` both append each
+  line as it arrives. The statements after either one wait for standard input to terminate.
 - **A service's loop over its requests needs no `await`.** A module's top level is concurrent, so
   the loop is not a statement in a sequential context. Each iteration waits only for parts that have
   arrived. An effect that uses a value that may never be available marks that use.
@@ -1250,7 +1291,7 @@ The names `stdin::lines` and `io::print` are placeholders.
 
 ```python
 def serve(requests):
-    for req in requests:      # not marked: may not terminate only through requests
+    for req in requests:      # needs no mark: may not terminate only through requests
         handle(req)
 ```
 
@@ -1278,7 +1319,7 @@ is marked. The names `primary::messages` and `backup::messages` are placeholders
   `total` that the credit loop makes, and the credit loop iterates a source that may not terminate.
   So the reply's use is written `await total`, and no reply is sent before the requests terminate.
   Where a sequential context puts the replying loop after the credit loop, the credit loop is
-  written `await for` instead, and the use is not marked again.
+  written `await for` instead, and the use needs no second mark.
 - **A reply from inside the credit loop can use the running total.** It waits for nothing that may
   not terminate.
 - **A transaction can read a cell's snapshot while writers of the cell are live.** The snapshot
@@ -1314,7 +1355,7 @@ termination of the first loop to show that the second one terminates. The second
 in a sequential context, so it is marked even as the last statement of the block.
 
 Without the first `await`, report at the first loop: "This loop iterates `requests`, which can stay
-open. The loop after it waits for this loop to terminate. Write `await for` to wait." Add a
+open. The loop after it waits for this loop to terminate. Write `await for` to mark the wait." Add a
 secondary label at the second loop. A helper that writes `&total` creates the same wait.
 
 Three other programs avoid the wait:
@@ -1371,6 +1412,8 @@ reply, and the checker cannot show that the adjustments importer progresses. The
 reports "This day-4 total waits for adjustments to finish supplying batches through receipt day 6."
 
 ## External transactions
+
+See the [walkthrough](https://claude.ai/artifact/WBN1bJn8VaZWDK88ydyHmN#s-external).
 
 **[Decided]** The direction below is decided. Its detailed design and its implementation are
 deferred until reloads need them.
@@ -1452,6 +1495,8 @@ is lost.
 
 ## Changes to other documents
 
+See the [walkthrough](https://claude.ai/artifact/WBN1bJn8VaZWDK88ydyHmN#s-changes).
+
 - [Collections are unordered](chl-spec.md#collections-are-unordered) and
   [Ordered loops](chl-spec.md#ordered-loops): an ordered loop occurs only in a sequential context. A
   loop whose body lets an exception escape is an error in a concurrent context. No loop has a header
@@ -1510,6 +1555,8 @@ is lost.
 
 ## Open questions
 
+See the [walkthrough](https://claude.ai/artifact/WBN1bJn8VaZWDK88ydyHmN#s-questions).
+
 1. **Spelling.** The blocks keep `with`. `concurrency`, `txn` and `external` are modules. The name
    `begin` is open.
 2. **The std audit.** Which std APIs require `InOrder`. The table under
@@ -1547,6 +1594,8 @@ is lost.
 
 ## Prior art
 
+See the [walkthrough](https://claude.ai/artifact/WBN1bJn8VaZWDK88ydyHmN#s-prior).
+
 - **C's as-if rule.** An implementation may reorder anything except volatile accesses and I/O. A
   sequential context applies the same rule within its block.
 - **Haskell's `IO`.** `IO` decides that an effect happens, and it also orders the effect. Here,
@@ -1572,7 +1621,7 @@ is lost.
   in Haskell* draws the same line.
 - **Swift's `try` and `await`.** Swift requires `try` before each call that can throw. It requires
   `await` before each call that can suspend. So the program text marks every point where control can
-  leave a function and every point where it can wait. This document uses `await` only where a
+  leave a function and every point where it can wait. This document requires `await` only where a
   computation that causes an effect waits for something that may not terminate.
 - **Trio's cancel scopes.** `with trio.fail_after(𝑡):` cancels its block at the deadline and raises
   `TooSlowError`. Calls inside the block are still written with `await`. Trio cancels only at a

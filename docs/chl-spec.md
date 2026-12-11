@@ -4040,8 +4040,9 @@ block commits ([8.4 Deferred collections](#84-deferred-collections)).
 
 > **Direction [Decided] — `try` at a call.** A call to a function that can raise is written
 > `try f(x)`, as in Swift
-> ([chl-proposal-sequencing.md](chl-proposal-sequencing.md#marking-a-call-that-can-raise)). The
-> marker coexists with the `try:` block below, since a `:` after `try` opens the block.
+> ([chl-proposal-sequencing.md](chl-proposal-sequencing.md#marking-a-call-that-can-raise)).
+> **[Tentative]** The marker coexists with the `try:` block below, since a `:` after `try` opens
+> the block.
 
 ```ebnf
 raise_stmt  ::= "raise" expression
