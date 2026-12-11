@@ -584,14 +584,13 @@ impl Tile {
                         .filter(|arm| !arm.rows.is_empty())
                         .all(|arm| arm.tile.is_terminal())
             }
-            Tile::DataFunction { row_starts, .. } => match row_starts.len() {
-                0 => self.level_statement().is_true(),
-                1 => self.rows_complete(&[Vec::new()])[0],
-                rows => self
-                    .rows_complete(&vec![Vec::new(); rows])
-                    .into_iter()
-                    .all(|whole| whole),
-            },
+            Tile::DataFunction { row_starts, .. } => {
+                if row_starts.is_empty() {
+                    return self.level_statement().is_true();
+                }
+                let paths = vec![Vec::new(); row_starts.len()];
+                self.rows_complete(&paths).into_iter().all(|whole| whole)
+            }
             Tile::Aggregation { terminal, .. } => terminal.as_slice() == [true],
             // A store is terminal once its domain is closed (no more writes will commit),
             // the only state in which a settled read of it resolves. Terminality is its own
@@ -6946,6 +6945,21 @@ mod tests {
         assert!(held(Tile::Scalar(ColumnValue::Bools(vec![false, true]))).is_terminal());
         assert!(!held(Tile::Scalar(ColumnValue::Bools(vec![true]))).is_terminal());
         assert!(!held(Tile::Scalar(ColumnValue::Ints(vec![7]))).is_terminal());
+    }
+
+    #[test]
+    fn a_collection_with_no_enclosing_rows_is_terminal_only_when_stated_whole() {
+        for stated in [Predicate::False, Predicate::point(uint(0)), Predicate::True] {
+            let whole = stated.is_true();
+            let collection = Tile::grouped(
+                vec![],
+                Tile::from_uints(vec![]),
+                Box::new(Tile::from_ints(vec![])),
+                stated,
+                BitSet::new(),
+            );
+            assert_eq!(collection.is_terminal(), whole);
+        }
     }
 
     #[rstest::rstest]
