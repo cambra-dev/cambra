@@ -880,6 +880,7 @@ pub(crate) fn one_key_store(
             watermark.into_iter().collect(),
         )))),
         closures: crate::interpreter::StoreClosures::uniform(terminal),
+        attempts: Vec::new(),
     }
 }
 

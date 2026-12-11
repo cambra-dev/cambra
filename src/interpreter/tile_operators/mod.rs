@@ -95,6 +95,14 @@ pub use scalar::*;
 pub(crate) use sink_breaker::{SinkBreaker, SinkOutput};
 pub use union::*;
 
+/// How a forwarding operator subscribes its input for this reader.
+type SubscribeInput = fn(
+    Arc<dyn TileOperator>,
+    TileGuard,
+    Box<dyn Consumer>,
+    &mut SubscribeContext,
+) -> Box<dyn TileProducer>;
+
 /// Static descriptor of a computation node in the tile dataflow graph.
 ///
 /// An operator knows its output [`Tiling`] and can instantiate a live
@@ -180,6 +188,18 @@ pub trait TileOperator: Send + Sync {
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer>;
+
+    /// Subscribe a reader that can act on a present row before the collection has
+    /// decided absence at that key. Disjoint alternatives can wake this reader on either
+    /// arm. It rereads the tile and acts only on a materialized value.
+    fn subscribe_present(
+        self: Arc<Self>,
+        intent_guard: TileGuard,
+        consumer: Box<dyn Consumer>,
+        cx: &mut SubscribeContext,
+    ) -> Box<dyn TileProducer> {
+        self.subscribe(intent_guard, consumer, cx)
+    }
 
     /// Render this operator and what it holds as an [`InspectNode`].
     ///
@@ -1357,61 +1377,6 @@ mod pull_levels {
     }
 }
 
-/// Walk the chain under `producer` toward the producers `target` picks, have every producer on a
-/// path to one read again the input that leads there ([`TileProducer::read_again`]), and answer
-/// whether `producer` is on such a path. `target` answers `Some(true)` at a producer to walk
-/// toward, `Some(false)` at one the walk does not descend beneath, and `None` to descend.
-///
-/// It reaches the producers in `producer`'s chain that a notification of `Everything` climbing the
-/// consumers from a picked producer passes. A notification also reaches consumers outside the
-/// chain. The fan-out's `visit_chain_inputs` skips a busy store. A producer two paths reach is
-/// walked once.
-///
-/// # Panics
-///
-/// Where the chain reaches a producer from inside itself: a recurrence slot, the one edge that
-/// closes a cycle, visits nothing.
-pub(crate) fn read_again_toward(
-    producer: &dyn TileProducer,
-    target: &dyn Fn(&dyn TileProducer) -> Option<bool>,
-) -> bool {
-    fn walk(
-        producer: &dyn TileProducer,
-        target: &dyn Fn(&dyn TileProducer) -> Option<bool>,
-        walked: &mut HashMap<usize, Option<bool>>,
-    ) -> bool {
-        let address = std::ptr::from_ref::<dyn TileProducer>(producer).cast::<()>() as usize;
-        match walked.get(&address) {
-            Some(Some(reads)) => return *reads,
-            Some(None) => panic!(
-                "the walk toward a producer reached {} from inside itself: a chain closes a cycle \
-                 only through a recurrence slot, which visits nothing",
-                producer.name()
-            ),
-            None => {}
-        }
-        walked.insert(address, None);
-        let reads = match target(producer) {
-            Some(reads) => reads,
-            None => {
-                let mut inputs = Vec::new();
-                producer.visit_chain_inputs(&mut |input, under| {
-                    if walk(under, target, walked) {
-                        inputs.push(input.to_owned());
-                    }
-                });
-                for input in &inputs {
-                    producer.read_again(input);
-                }
-                !inputs.is_empty()
-            }
-        };
-        walked.insert(address, Some(reads));
-        reads
-    }
-    walk(producer, target, &mut HashMap::new())
-}
-
 /// `held` less `released`, exactly. A guard of a collection's outermost keys, of a scalar and of an
 /// aggregation, none of them qualified by an enclosing path, each have a spelling for the
 /// difference, and so has a record of such guards, field by field, and a variant of them, arm by
@@ -1942,28 +1907,10 @@ pub trait Breaker {
     /// and a finish would push what rests on them.
     fn input_released(&self, input: InputId) -> TileGuard;
 
-    /// The part of a request its input still owes. Both kinds of scope keep this region
-    /// when parking and use its emptiness to decide whether the request can end.
-    fn unreleased_input(&self, input: InputId, request: &TileGuard) -> TileGuard {
-        guard_minus(request, &self.input_released(input))
-    }
-
     /// The breaker as a producer that other pipelines read: a [`BreakingProducer`] answers
     /// itself, and a breaker that is no producer, such as a sink's, answers `None`. A breaker
     /// that answers `None` pushes nothing, after a consume or at a finish.
     fn as_producer(&self) -> Option<&dyn BreakingProducer>;
-
-    /// How many inputs the breaker consumes, each the input of a pipeline of its own: one, but for
-    /// a transaction store, which consumes one per writer.
-    fn inputs(&self) -> usize {
-        1
-    }
-
-    /// Have every producer in this breaker's chain that reads the live source `source` read it
-    /// again at its next pull: a dispatched run calls it once the source yields more, where the
-    /// breaker is a transaction store, whose writer's drive caches what it read of its source. A
-    /// no-op for every other breaker.
-    fn read_source_again(&self, _source: &Arc<RwLock<dyn DataSourceDomainExtentImpl>>) {}
 
     /// Finish once the pipeline has consumed every package and nothing more can be queued for it,
     /// the breaker's last call. The default pushes what a
@@ -2163,12 +2110,6 @@ pub(crate) fn compact_answer(
 /// Created by [`TileOperator::subscribe`], a producer services `get` queries
 /// and accepts `release` notifications from its consumer.
 pub trait TileProducer: Send + Sync {
-    /// The entry before `input`, where an enclosing breaker's planner can receive that input's
-    /// pushes in its own keys. Unplaced inputs remain read by pull.
-    fn input_entry(&self, _input: &str) -> Option<crate::interpreter::dispatcher::Placement> {
-        None
-    }
-
     /// Whether a bare union subscription can retire this region inside one payload.
     fn accepts_arm_release(&self, _tag: &crate::ccl::FieldKey, _payload: &TileGuard) -> bool {
         false
@@ -2605,29 +2546,11 @@ pub trait TileProducer: Send + Sync {
     fn as_transaction_store(&self) -> Option<&crate::interpreter::commit_operator::CommitProducer> {
         None
     }
-    /// The transaction state behind a cyclic store cell, for dispatcher control.
-    fn as_transaction_store_mut(
-        &mut self,
-    ) -> Option<&mut crate::interpreter::commit_operator::CommitProducer> {
-        None
-    }
-
     /// The concrete induction store behind a cyclic store cell, where this is one.
     fn as_induction_store(
         &self,
     ) -> Option<&crate::interpreter::commit_operator::InductionStoreProducer> {
         None
-    }
-
-    /// Read the input `input` (a role [`visit_input_producers`](Self::visit_input_producers)
-    /// names) again at the next pull, where this producer caches what it read of it: a store's
-    /// step, or a live source's arrivals, changed what that input answers. A no-op for a producer
-    /// that caches nothing.
-    fn read_again(&self, _input: &str) {}
-
-    /// Whether this producer drives a transaction writer's attempts.
-    fn is_transaction_driver(&self) -> bool {
-        false
     }
 
     /// Take `cycle`, the handle on the cyclic fan-out whose input this producer is. A store
@@ -3002,6 +2925,7 @@ pub(crate) mod test_helpers {
     pub(crate) struct ProjectionSpy {
         pub(crate) base: ProducerBase,
         pub(crate) tile: Tile,
+        after_snapshot: Option<SnapshotHook>,
         /// The tile it answers from instead of `tile`, which a test rewrites between pulls to
         /// grow its input.
         script: Option<std::sync::Arc<std::sync::RwLock<Tile>>>,
@@ -3024,6 +2948,7 @@ pub(crate) mod test_helpers {
                     base: ProducerBase::unowned(Self::alloc_id(), &tiling),
                     tile,
                     script: None,
+                    after_snapshot: None,
                     pulled: pulled.clone(),
                     released: released.clone(),
                     restates: crate::interpreter::Restates::Every,
@@ -3078,6 +3003,12 @@ pub(crate) mod test_helpers {
                     .clone(),
                 None => self.tile.clone(),
             };
+            if let Some(hook) = &self.after_snapshot {
+                let action = hook.lock().unwrap().take();
+                if let Some(action) = action {
+                    action();
+                }
+            }
             tile.remove_guarded(self.obsolete_guard().clone());
             tile.compact();
             let projection = projection_guard.projection_for(self);
@@ -3303,10 +3234,15 @@ pub(crate) mod test_helpers {
             .expect("the operator was subscribed")
     }
 
+    /// A one-shot action after a scripted input captures the tile its current pull will return.
+    pub(crate) type SnapshotHook =
+        std::sync::Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
     /// An operator over a fixed tile that keeps the consumer it is subscribed with, so a test
     /// notifies an operator above it from where the operator's input would.
     pub(crate) struct NotifyingOp {
         pub(crate) pushed_keys: bool,
+        pub(crate) after_snapshot: Option<SnapshotHook>,
         tile: Tile,
         tiling: Tiling,
         consumer: InputConsumer,
@@ -3320,6 +3256,7 @@ pub(crate) mod test_helpers {
             (
                 Self {
                     pushed_keys: false,
+                    after_snapshot: None,
                     tile,
                     tiling,
                     consumer: consumer.clone(),
@@ -3374,6 +3311,7 @@ pub(crate) mod test_helpers {
                 .unwrap_or_else(PoisonError::into_inner) = Some(consumer.into());
             let (mut spy, _, _) = ProjectionSpy::new(self.tile.clone(), self.tiling.clone());
             spy.script = self.script.clone();
+            spy.after_snapshot = self.after_snapshot.clone();
             spy.pulled = self.pulled.clone();
             Box::new(spy)
         }

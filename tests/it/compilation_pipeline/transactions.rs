@@ -1208,17 +1208,9 @@ fn grant_deny_two_writers_single_commit() {
     );
 }
 
-// Sustained contention: two writers each draw ten times from one pool, every
-// draw conflicting on `pool`. Each pull one writer commits and the other goes
-// stale and retries at the advanced frontier — so the losing writer re-proposes
-// its stuck item many times over the run. This exercises the writer's
-// superseded-proposal reclamation (`TransactWriterProducer::drop_superseded`):
-// its retained window stays O(1) instead of accumulating one proposal per
-// retry, and the round-robin drain keeps either writer from starving. The test
-// asserts the order-independent invariant — all twenty draws commit, conserving
-// the pool at 1000 − 20 = 980 — and the 10s timeout would catch an unbounded
-// blow-up. (The `drop_superseded` debug-assert also validates the window
-// invariant throughout.)
+// Two writers each draw ten times from one pool. Both can read the same snapshot, so
+// a rejected proposal is released and its item retries at the next snapshot. Every draw
+// commits once, leaving the pool at 980.
 #[test]
 fn sustained_contention_conserves_pool() {
     let ones = "[1, 1, 1, 1, 1, 1, 1, 1, 1, 1]";
