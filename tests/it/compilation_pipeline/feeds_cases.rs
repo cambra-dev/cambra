@@ -1833,7 +1833,7 @@ fn a_feed_before_the_end_of_a_loop_body_is_keyed_by_its_loops(
             o << i
         sum(o)
     "#},
-    "this statement causes nothing and its value is discarded"
+    "this statement causes nothing"
 )]
 #[case(
     indoc! {r#"

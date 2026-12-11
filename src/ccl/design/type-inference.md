@@ -5685,27 +5685,31 @@ for the run's state, which binds only run-owned variables, and the one the funct
 body supplies one, so each read or write of a root cell that no block encloses,
 directly or through a call, is refused at the node it entered the top level at
 (`InferError::TransactionOutsideBlock`). A block whose body causes nothing does nothing, and is
-refused as an inert statement is (`InferCtx::does_nothing`, `InferError::EmptyTransaction`); a
-statement inside such a block is not reported again.
+refused as an inert statement is (`InferCtx::does_nothing`, `InferError::EmptyTransaction`).
 
-**Statements.** An expression statement a program writes before its block's last statement gets a
-capability variable of its own around its expression's, which keeps every capability, the enclosing
-function's own variables' included, as every node's does (`Typing::statement`; lowering labels each
-one `lower::EXPRESSION_STATEMENT`, which `lower::marked_nodes` reads). A parameter's capability is
-bound by its function: it reaches the statement's variable and no type of that function. A
-statement whose variable causes nothing is inert (`InferError::InertStatement`), unless it reaches
-an open input that only each use supplies (`CapabilityVar::supplied_only_by_uses`,
-`InferCtx::does_nothing`). An open input (`CapabilityVar::open_input`) is what calling a function
-no value of the definition flows into causes, such as a parameter's (`Typing::apply`), and what a
+**Statements.** A statement outside value position gets a capability variable of its own around its
+expression's: an expression statement before its block's last statement, a `for` loop, and an `if`,
+a `match` or a `try` in statement position. The variable keeps every capability, the enclosing
+function's own variables' included, as every node's does (`Typing::statement`; lowering labels the
+`ExprStmt` of each `lower::EXPRESSION_STATEMENT`, which `lower::marked_nodes` reads). A parameter's
+capability is bound by its function: it reaches the statement's variable and no type of that
+function. A statement whose variable causes nothing is inert (`InferError::InertStatement`), unless
+it reaches an open input that only each use supplies (`CapabilityVar::supplied_only_by_uses`,
+`InferCtx::does_nothing`). An open input (`CapabilityVar::open_input`) is what calling a function no
+value of the definition flows into causes, such as a parameter's (`Typing::apply`), and what a
 written clause ending in `_` leaves to each use (`InferCtx::normalize_capabilities`). Each use
 supplies it only while nothing flows into it, nothing is recorded on it, and no upper bound closes
 its effects: a clause bounding a `_` has the hole hold what the bound admits. In
-`def p(f: (Int => Int causes _), x: Int)`, a statement `f(x)` is kept, and under `causes nothing`
-it is inert. Inference returns the inert statements, and the compile reports them only where
-inference reports no error: an argument lent wrongly, which inference refuses, is the more precise
-diagnosis. The last statement of a block ending a function body is the function's value, which
-lowering builds as a statement: where its type is not `unit`, inference refuses it as not compiled
-rather than inert (`values_ending_function_blocks`).
+`def p(f: (Int => Int causes _), x: Int)`, a statement `f(x)` is kept, and under `causes nothing` it
+is inert. Of nested statements and blocks that do nothing, only the outermost is reported. Each
+records the statement or block body it stands in (`InferCtx::enclosing_judged`), across the
+functions made inside it, a loop's body among them: removing the outer one removes the inner. A
+block runs a transaction, so the statement around it is never inert. Inference returns the inert
+statements, and the compile reports them only where inference reports no error: an argument lent
+wrongly, which inference refuses, is the more precise diagnosis. The last statement of a block
+ending a function body is the function's value, which lowering builds as a statement: where its type
+is not `unit`, inference refuses it as not compiled rather than inert
+(`values_ending_function_blocks`).
 
 **Public members.** Every function nested in a public member's type is checked, including functions
 in products and returned functions. Its capabilities naming an induction variable the top level

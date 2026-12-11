@@ -1052,7 +1052,7 @@ fn a_misused_module_name_is_refused(#[case] root: &str, #[case] needle: &str) {
 #[case::expression_statement(indoc! {"
     pub x = 1
     x + 1
-"}, "this statement causes nothing and its value is discarded, so it does nothing")]
+"}, "this statement causes nothing, so it does nothing")]
 #[case::public_name_bound_twice(
     indoc! {"
         pub x = 1

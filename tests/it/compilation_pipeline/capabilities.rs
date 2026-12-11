@@ -923,9 +923,10 @@ fn an_unsupported_or_misplaced_clause_is_refused(#[case] code: &str, #[case] nee
     assert!(errors.contains(needle), "{errors}");
 }
 
-/// An expression statement before its block's last statement, or anywhere in a loop body, is
-/// evaluated only for what it causes, so one that causes nothing is refused (`docs/chl-spec.md`,
-/// "4.9 Expression statement"), in every module of the program.
+/// A statement outside value position is evaluated only for what it causes, so one that causes
+/// nothing is refused (`docs/chl-spec.md`, "4.9 Expression statement"), in every module of the
+/// program: an expression statement before its block's last statement or anywhere in a loop body,
+/// a `for` loop, and an `if`, a `match` or a `try` in statement position.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 #[case::a_pure_call(
@@ -1024,12 +1025,144 @@ fn an_unsupported_or_misplaced_clause_is_refused(#[case] code: &str, #[case] nee
     "},
     ""
 )]
-fn an_expression_statement_that_causes_nothing_is_refused(#[case] root: &str, #[case] lib: &str) {
+// A loop whose body passes, or only binds.
+#[case::a_loop_whose_body_passes(
+    indoc! {"
+        for i in [1, 2]:
+            pass
+        2
+    "},
+    ""
+)]
+#[case::a_loop_that_only_binds(
+    indoc! {"
+        for i in [1, 2]:
+            y = i + 1
+        2
+    "},
+    ""
+)]
+// An `if` with no `else` whose branch passes, or only binds.
+#[case::an_if_whose_branch_passes(
+    indoc! {"
+        out: Feed(_)
+        if 1 > 0:
+            pass
+        out << 1
+        sum(out)
+    "},
+    ""
+)]
+#[case::an_if_that_only_binds(
+    indoc! {"
+        out: Feed(_)
+        if 1 > 0:
+            y = 1
+        out << 1
+        sum(out)
+    "},
+    ""
+)]
+#[case::a_match_whose_arms_pass(
+    indoc! {"
+        v = `a(1) if 1 > 0 else `b(2)
+        match v:
+            case `a(_):
+                pass
+            case `b(_):
+                pass
+        2
+    "},
+    ""
+)]
+// A `try` whose clause catches all its block raises, and does nothing.
+#[case::a_try_that_causes_nothing(
+    indoc! {"
+        try:
+            raise 3
+        except Int as e:
+            pass
+        2
+    "},
+    ""
+)]
+// Inside a `with begin():` block that writes: the block does something, and the `if` in it
+// does nothing.
+#[case::an_if_in_a_transaction(
+    indoc! {"
+        b: Cell(Int) := 0
+        for i in [1, 2]:
+            with begin():
+                b := b + i
+                if i > 1:
+                    pass
+        await_final(b)
+    "},
+    ""
+)]
+// A loop in a `match` arm, beside an arm whose loop feeds.
+#[case::a_loop_in_an_arm(
+    indoc! {"
+        vs = [`a(1) if x > 0 else `b(2) for x in [0]]
+        out: Feed(_)
+        for v in vs:
+            match v:
+                case `a(_):
+                    for y in [10, 20]:
+                        out << y
+                case `b(_):
+                    for _ in [0, 0]:
+                        pass
+        sum(out)
+    "},
+    ""
+)]
+fn a_statement_that_causes_nothing_is_refused(#[case] root: &str, #[case] lib: &str) {
     let modules: &[(&str, &str)] = if lib.is_empty() { &[] } else { &[("lib", lib)] };
     let errors = super::modules::compile_errors(&program(root, modules));
+    assert!(errors.contains("this statement causes nothing"), "{errors}");
+}
+
+/// Of nested statements and `with begin():` blocks that cause nothing, only the outermost is
+/// reported: removing it removes the others. A block runs a transaction, so a statement around
+/// one is not inert.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::a_loop_in_a_loop(indoc! {"
+    for i in [1, 2]:
+        for j in [1, 2]:
+            pass
+    2
+"})]
+#[case::an_expression_statement_in_a_loop(indoc! {"
+    for i in [1, 2]:
+        i + 1
+    2
+"})]
+#[case::an_if_in_an_if(indoc! {"
+    if 1 > 0:
+        if 2 > 1:
+            pass
+    2
+"})]
+#[case::a_loop_in_an_arm_in_a_loop(indoc! {"
+    for i in [1, 2]:
+        v = `a(i) if i > 1 else `b(i)
+        match v:
+            case `a(_):
+                for _ in [0, 0]:
+                    pass
+            case `b(_):
+                pass
+    2
+"})]
+fn only_the_outermost_statement_that_causes_nothing_is_reported(#[case] root: &str) {
+    let errors = super::modules::compile_errors(&program(root, &[]));
+    assert_eq!(super::modules::report_count(&errors), 1, "{errors}");
+    assert!(errors.contains("this statement causes nothing"), "{errors}");
     assert!(
-        errors.contains("this statement causes nothing and its value is discarded"),
-        "{errors}"
+        errors.contains(":1:1]"),
+        "the report is the first line's: {errors}"
     );
 }
 

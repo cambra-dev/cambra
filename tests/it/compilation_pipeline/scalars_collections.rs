@@ -1121,11 +1121,13 @@ fn a_wildcard_is_no_outer_binding_of_a_loop() {
     check_scalar(
         indoc! {"
             a, _ = (1, 2)
+            out: Feed(_)
             for x in [1, 2]:
                 _ = x
-            a
+                out << x
+            a + sum(out)
         "},
-        Value::Int(1),
+        Value::Int(4),
     );
 }
 
