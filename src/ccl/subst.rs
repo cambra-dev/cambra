@@ -1629,6 +1629,39 @@ impl Subst {
         })
     }
 
+    /// The discharged binders `term` still reads free, leaving out each one a replacement term
+    /// reads, since a replacement may put that name back. One walk of `term`
+    /// ([`crate::ccl::free_names::among`]) finds the discharged binders it reads, and replacement
+    /// terms are walked only while one of those is left, so a check that finds none walks `term`
+    /// alone. Asking [`Self::range_mentions`] for each binder would walk every replacement term
+    /// once per binder.
+    #[cfg(debug_assertions)]
+    fn discharged_left_free(&self, term: &TypedExpr) -> BTreeSet<Name> {
+        use crate::ccl::free_names::{EVERY_READ, among};
+        let discharged = self
+            .binders
+            .iter()
+            .filter(|(_, m)| matches!(m, Mapping::Discharge(_)))
+            .map(|(b, _)| b);
+        let mut left = among(discharged, term, EVERY_READ);
+        for m in self.binders.values() {
+            if left.is_empty() {
+                break;
+            }
+            match m {
+                Mapping::Rename(to) => {
+                    left.remove(to);
+                }
+                Mapping::Discharge(t) | Mapping::Join(Some(t), _) => {
+                    let put_back = among(&left, t, EVERY_READ);
+                    left.retain(|b| !put_back.contains(b));
+                }
+                Mapping::Join(None, _) => {}
+            }
+        }
+        left
+    }
+
     /// How many term binders it maps.
     pub fn binder_count(&self) -> usize {
         self.binders.len()
@@ -3330,13 +3363,11 @@ impl Subst {
             // Check discharged names in the predicate's scope. Its element indices are one
             // deeper, and a replacement may introduce a name from the destination scope.
             #[cfg(debug_assertions)]
-            for (b, m) in &restricted.binders {
-                if matches!(m, Mapping::Discharge(_)) && !restricted.range_mentions(b) {
-                    debug_assert!(
-                        !is_free(b, &rewritten.predicate),
-                        "discharged binder `{b}` still free after substitution into predicate",
-                    );
-                }
+            if let Some(b) = restricted
+                .discharged_left_free(&rewritten.predicate)
+                .first()
+            {
+                panic!("discharged binder `{b}` still free after substitution into predicate");
             }
             rewritten
         } else {
@@ -7721,6 +7752,31 @@ mod locally_nameless_tests {
         assert_eq!(
             *predicate_of(&out),
             TypedExpr::tuple(vec![TypedExpr::var(y), TypedExpr::lit(Lit::Int(7))]),
+        );
+    }
+
+    /// The check after a discharge reports a discharged binder the rewritten term still reads,
+    /// and leaves out one that a replacement term reads, since the replacement put it there.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_discharged_binder_left_free_is_reported_unless_a_replacement_reads_it() {
+        let x = Name::fresh("x");
+        let y = Name::fresh("y");
+        let z = Name::fresh("z");
+        let subst = Subst::discharging(
+            &HashMap::from([
+                (x.clone(), TypedExpr::var(&y)),
+                (y.clone(), TypedExpr::lit(Lit::Int(7))),
+                (z.clone(), TypedExpr::lit(Lit::Int(8))),
+            ]),
+            Ids::Fresh,
+        );
+        let reads =
+            |names: &[&Name]| TypedExpr::tuple(names.iter().map(|n| TypedExpr::var(*n)).collect());
+        assert!(subst.discharged_left_free(&reads(&[])).is_empty());
+        assert_eq!(
+            subst.discharged_left_free(&reads(&[&x, &y, &z])),
+            BTreeSet::from([x, z]),
         );
     }
 
