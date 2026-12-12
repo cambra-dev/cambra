@@ -1804,7 +1804,17 @@ impl Product {
         inner: Arc<dyn TileOperator>,
         paired: CurryLevel,
     ) -> Self {
-        Self::build(outer, inner, paired, InnerSide::PerRow, Paired::Key)
+        Self::keys_at(outer, inner, paired, InnerSide::PerRow)
+    }
+
+    /// Pair each row with the keys of its own or the shared collection.
+    pub fn keys_at(
+        outer: Arc<dyn TileOperator>,
+        inner: Arc<dyn TileOperator>,
+        paired: CurryLevel,
+        side: InnerSide,
+    ) -> Self {
+        Self::build(outer, inner, paired, side, Paired::Key)
     }
 
     /// Pairs each row with the values `depth` levels down in its inner collection.
@@ -1966,6 +1976,14 @@ impl TileOperator for Product {
         );
         let downstream = forwarding_consumer_keeping_keys(&shared);
         let inner_consumer = match self.second {
+            Paired::Key if matches!(self.side, InnerSide::Broadcast) => {
+                // A delivery inside an inner value reaches the key holding it. The
+                // key-pair output has no level for that value's own items.
+                crate::interpreter::notifications::restating(
+                    Box::new(|region| region.above(CurryLevel::new(1))),
+                    pairing(inner_side, paired, delivered, downstream),
+                )
+            }
             Paired::Key => pairing(inner_side, paired, delivered, downstream),
             Paired::Value { depth } => crate::interpreter::notifications::product_values(
                 partners,
@@ -2116,10 +2134,25 @@ impl ProductProducer {
                 *keys_follow_beneath = KeysFollow::DoesNot;
             }
         }
-        inner.state_derived();
         let stated = Predicate::qualified(whole_rows.clone(), inner.level_statement());
         let paths = Predicate::qualified(whole_rows, Predicate::True);
-        inner.qualify_under_rows(&std::cell::LazyCell::new(|| held));
+        match self.second {
+            Paired::Key => {
+                // Only the keys repeat. Keep the row count while dropping the payload
+                // before repeating the groups, including any collections it carries.
+                let Tile::DataFunction {
+                    domain, codomain, ..
+                } = &mut inner
+                else {
+                    unreachable!("Product broadcasts a collection")
+                };
+                **codomain = Tile::Scalar(ColumnValue::Units(domain.len()));
+            }
+            Paired::Value { .. } => {
+                inner.state_derived();
+                inner.qualify_under_rows(&std::cell::LazyCell::new(|| held));
+            }
+        }
         let Tile::DataFunction {
             row_starts,
             domain,
@@ -4137,6 +4170,38 @@ mod tests {
         assert_eq!(
             fields[&tuple_field(1)],
             Tile::Scalar(ColumnValue::Ints(vec![7, 8, 9, 10, 11]))
+        );
+    }
+
+    #[test]
+    fn product_broadcast_keys_notify_the_pair_when_an_inner_value_gains_an_item() {
+        use crate::interpreter::tile_operators::test_helpers::{
+            NotifyingOp, RegionLog, notify_input,
+        };
+        let collection = |value| Tiling::data_function(Extent::uint_range(3), value);
+        let rows = collection(Tiling::cells(Extent::Base(BaseType::Int)));
+        let keys = collection(rows.clone());
+        let (mut driver, notify_rows) = NotifyingOp::new(rows.empty_tile(), rows);
+        driver.pushed_keys = true;
+        let (mut inner, notify_inner) = NotifyingOp::new(keys.empty_tile(), keys);
+        inner.pushed_keys = true;
+        let op = Arc::new(Product::keys_at(
+            Arc::new(driver),
+            Arc::new(inner),
+            CurryLevel::new(1),
+            InnerSide::Broadcast,
+        ));
+        let (log, received) = RegionLog::new();
+        let all = op.tiling().universal_guard();
+        let _producer = op.subscribe(all, Box::new(log), &mut SubscribeContext::new());
+        notify_input(&notify_rows, &Projection::of_path(&[Value::UInt(2)]));
+        notify_input(
+            &notify_inner,
+            &Projection::of_path(&[Value::UInt(1), Value::UInt(0)]),
+        );
+        assert_eq!(
+            *received.read().unwrap(),
+            [Projection::of_path(&[Value::UInt(2), Value::UInt(1)])]
         );
     }
 
