@@ -534,6 +534,11 @@ pub struct LoweringContext {
     /// and reuse the per-port server.
     pub(super) shared_servers: HashMap<u16, Arc<SharedHttpServer>>,
 
+    /// Whether a port this pass opens is a detached server, which the embedding host delivers
+    /// requests to, in place of a listener on a socket
+    /// ([`GlobalContext::hosted`](crate::ccl::context::GlobalContext::hosted)).
+    pub(super) host_served: bool,
+
     /// Every HTTP route this context knows: those seeded from the
     /// registry and those this pass opened, by the route's source name.
     ///
@@ -1018,6 +1023,11 @@ impl LoweringContext {
     /// this is called, so nothing looks a port up afterwards.
     pub fn take_servers(&mut self) -> impl Iterator<Item = (u16, Arc<SharedHttpServer>)> + use<> {
         std::mem::take(&mut self.shared_servers).into_iter()
+    }
+
+    /// Open each port as a detached server, which binds no socket.
+    pub fn serve_through_host(&mut self) {
+        self.host_served = true;
     }
 
     /// Answer against the endpoints this context already holds, opening none.

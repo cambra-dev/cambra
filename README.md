@@ -87,6 +87,7 @@ The ingest half of this program runs today, and so does the batch form of the qu
 
 Ordered for a newcomer; each layer is precise about what is implemented versus decided versus tentative.
 
+0. [guide/](guide/README.md) — the guide: what Cambra replaces in a conventional backend, one component per chapter, with programs the test suite runs. Start here if you have not seen the language.
 1. [docs/design.md](docs/design.md) — the guided tour: the language feature by feature, the compilation pipeline, and the execution model — with explicit markers for what runs today versus decided direction.
 2. [docs/chl-spec.md](docs/chl-spec.md) — the surface-language specification. Status markers separate implemented behaviour from decided-but-unimplemented direction.
 3. [docs/operational-semantics/summary.md](docs/operational-semantics/summary.md) — the runtime's formal model: **tilings** (progress algebras of monotonically-growing partial results), **guards** (structural decomposition of a computation), and **operators** (the producer/consumer counterpart of a function). Full definitions in [semantics.md](docs/operational-semantics/semantics.md), a worked end-to-end example in [example.md](docs/operational-semantics/example.md).

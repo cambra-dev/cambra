@@ -13,6 +13,9 @@ language overview, CHL/CCL split, and the end-to-end execution pipeline, see
 | `interpreter/` | Dataflow runtime: the tile producer/consumer operators, tilings, the scheduler, and data sources/sinks. | [design-operators.md](interpreter/design-operators.md), [design-http-server.md](interpreter/design-http-server.md), [CLAUDE.md](interpreter/CLAUDE.md) |
 | `pretty_graph.rs`, `pretty_tree.rs` | Human-readable rendering of the operator graph and AST trees (debug / inspector output). | — |
 | `scalar_ops.rs` | The scalar semantics of the binary operators, as a column kernel. Below both `ccl/` and `interpreter/` so the run-time operator and planning's constant fold run one implementation. | — |
+| `embed.rs` | Compiling and running a program inside a host: files, `stdin()` lines and HTTP requests are passed in, and what the program prints and replies is passed back. The WebAssembly exports and the guide's test call it. | [guide/wasm/README.md](../guide/wasm/README.md) |
+| `wasm_api.rs` | The WebAssembly build's exports and imports: JSON calls over `embed`, and the solver and clock the host supplies. Built only for `wasm32`. | [guide/wasm/README.md](../guide/wasm/README.md) |
+| `guide_check.rs` | Plays a guide chapter's blocks through `embed` and reports the first one the compiler disagrees with. | [guide/AUTHORING.md](../guide/AUTHORING.md) |
 | `util.rs` | Cross-cutting helpers. | — |
 | `main.rs`, `lib.rs` | CLI entry point and crate root (module declarations). | — |
 

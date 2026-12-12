@@ -50,16 +50,47 @@ test-log = "0.2.19"
 # CHL parser, its own crate so a consumer can depend on the front end alone.
 # See chl-parser/design-chl-parser.md.
 chl-parser = { path = "chl-parser" }
-# The language server `--lsp` runs. See cambra-lsp/design-cambra-lsp.md.
-cambra-lsp = { path = "cambra-lsp" }
 ariadne = "0.4"
 # Builds the SMT-LIB text of a refinement-entailment query.
 easy-smt = "0.3.2"
 indoc = "1.0"
 log = "0.4.29"
 env_logger = "0.11.9"
-tiny_http = { package = "teeny-http", version = "0.12.1" }
 bit-set = "0.8.0"
+intervalsets = "0.1.0-alpha.2"
+# Pinned to the version `intervalsets` already pulls in, so the tree builds one copy.
+itertools = "0.13"
+smol_str = { version = "0.3.6", features = ["serde"] }
+stacker = "0.1"
+# The inspector wire types (`src/inspector_model`) derive `Serialize`; the
+# transport (`src/inspector_server`) renders them with `serde_json`. Both are
+# unconditional: measured against a feature gate, the whole serde tree is ~7s of
+# serial compile work that lands off this crate's critical path and costs nothing
+# in wall-clock, while the gate cost a standing clippy configuration.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Full Unicode case folding for `std::string::casefold` (`src/primitive.rs`).
+unicase = "2.10"
+# `std::encoding`'s base64 and URL percent-encoding (`src/primitive.rs`). `base64`'s default
+# `simd-unsafe` feature adds SIMD engines, the crate's only `unsafe` code, and `src/primitive.rs`
+# uses the scalar `STANDARD` engine, so the feature is off.
+base64 = { version = "0.23", default-features = false, features = ["alloc"] }
+percent-encoding = "2.3"
+# `std::hash`'s SHA-256 and HMAC-SHA-256 (`src/primitive.rs`). Both use `digest` 0.11, which
+# `tungstenite`'s `sha1` already brings in.
+sha2 = "0.11"
+hmac = "0.13"
+
+# What the browser build leaves out. `wasm32-unknown-unknown` has no sockets, no processes and
+# no C++ toolchain: the HTTP listener, the inspector's transport, the language server and the
+# linked Z3 are native-only, and the wasm build reaches its solver and its routes through the
+# embedding host (`src/wasm_api.rs`). Scoped by target, not by a feature: a feature is a
+# configuration every clippy pass has to cover.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# The language server `--lsp` runs. See cambra-lsp/design-cambra-lsp.md.
+cambra-lsp = { path = "cambra-lsp" }
+tiny_http = { package = "teeny-http", version = "0.12.1" }
+tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 # Decides refinement-entailment queries in process (`src/ccl/infer/solver/smt.rs`) with Z3
 # built from source and linked statically (`vendored`: cmake and a C++ compiler at build time,
 # no network). Pinned exactly: its answers decide what the type checker accepts, so a new
@@ -76,30 +107,6 @@ cmake = "=0.1.58"
 find-msvc-tools = "=0.1.17"
 pkg-config = "=0.3.34"
 shlex = "=2.0.1"
-intervalsets = "0.1.0-alpha.2"
-# Pinned to the version `intervalsets` already pulls in, so the tree builds one copy.
-itertools = "0.13"
-smol_str = { version = "0.3.6", features = ["serde"] }
-stacker = "0.1"
-# The inspector wire types (`src/inspector_model`) derive `Serialize`; the
-# transport (`src/inspector_server`) renders them with `serde_json`. Both are
-# unconditional: measured against a feature gate, the whole serde tree is ~7s of
-# serial compile work that lands off this crate's critical path and costs nothing
-# in wall-clock, while the gate cost a standing clippy configuration.
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
-# Full Unicode case folding for `std::string::casefold` (`src/primitive.rs`).
-unicase = "2.10"
-# `std::encoding`'s base64 and URL percent-encoding (`src/primitive.rs`). `base64`'s default
-# `simd-unsafe` feature adds SIMD engines, the crate's only `unsafe` code, and `src/primitive.rs`
-# uses the scalar `STANDARD` engine, so the feature is off.
-base64 = { version = "0.23", default-features = false, features = ["alloc"] }
-percent-encoding = "2.3"
-# `std::hash`'s SHA-256 and HMAC-SHA-256 (`src/primitive.rs`). Both use `digest` 0.11, which
-# `tungstenite`'s `sha1` already brings in.
-sha2 = "0.11"
-hmac = "0.13"
 
 # Line tables only: backtraces, profilers and line breakpoints keep `file.rs:line`,
 # and a debugger loses variables, arguments and types. Full debug info is ~80% of
@@ -135,6 +142,19 @@ debug = "line-tables-only"
 # `Release` rather than `RelWithDebInfo`, as in `dev` above.
 [profile.release.package.z3-sys]
 debug = false
+
+# The WebAssembly module the language guide's pages download (`guide/wasm/build.sh`). A
+# separate profile, not a change to `release`: the module is a file a page fetches, so it
+# carries no line tables and is optimized for size, where the executable keeps its line tables
+# for backtraces and profilers.
+[profile.wasm]
+inherits = "release"
+debug = false
+strip = true
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
 
 # `dev`'s build with `debug_assertions` off — the configuration a release build compiles,
 # without paying release codegen. `debug-assertions` is a codegen flag rather than a runtime

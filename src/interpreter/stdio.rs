@@ -1,9 +1,10 @@
 use crate::interpreter::Tile;
 use std::sync::PoisonError;
+#[cfg(not(target_arch = "wasm32"))]
+use std::thread;
 use std::{
     io::BufRead,
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
-    thread,
 };
 
 use log::debug;
@@ -36,6 +37,10 @@ pub struct StdinDataSource {
 }
 
 /// What the stdin reader thread sends.
+#[cfg_attr(
+    target_arch = "wasm32",
+    allow(dead_code, reason = "the browser build reads no process stdin")
+)]
 pub(crate) enum StdinMessage {
     Line(SmolStr),
     /// Stdin reached end of file, and the reader has returned.
@@ -48,6 +53,10 @@ pub(crate) enum StdinMessage {
 ///
 /// A read error is sent rather than panicked on. A panic would end this thread alone, and the
 /// source would find the channel closed with neither an end of file nor an error to report.
+#[cfg_attr(
+    target_arch = "wasm32",
+    allow(dead_code, reason = "the browser build reads no process stdin")
+)]
 fn read_lines(mut reader: impl BufRead, sender: Sender<StdinMessage>) {
     let mut buf = String::new();
     loop {
@@ -74,7 +83,6 @@ fn read_lines(mut reader: impl BufRead, sender: Sender<StdinMessage>) {
 
 impl StdinDataSource {
     /// A source reading `receiver`, with no reader thread on stdin.
-    #[cfg(test)]
     pub(crate) fn reading(receiver: Receiver<StdinMessage>) -> Self {
         Self {
             buf: UIntStreamBuffer::new(),
@@ -96,9 +104,18 @@ impl StdinDataSource {
 }
 
 /// Start a thread reading stdin with [`read_lines`], and return the channel it sends on.
+#[cfg(not(target_arch = "wasm32"))]
 fn spawn_reader() -> Receiver<StdinMessage> {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || read_lines(std::io::BufReader::new(std::io::stdin()), sender));
+    receiver
+}
+
+/// `wasm32` has no process stdin, so a source no host feeds is at its end of file.
+#[cfg(target_arch = "wasm32")]
+fn spawn_reader() -> Receiver<StdinMessage> {
+    let (sender, receiver) = mpsc::channel();
+    let _ = sender.send(StdinMessage::Eof);
     receiver
 }
 

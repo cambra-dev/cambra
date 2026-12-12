@@ -64,6 +64,7 @@ use crate::live_program::{
     BranchError, LiveProgram, MAIN_BRANCH, MainConsumerFactory, ReloadError, ReloadReport,
     is_branch_name, render_unreadable,
 };
+pub use crate::live_program::{OFFERED_PHASES, phase_spelling};
 use crate::util::bound_port;
 
 /// What a control-port client asked for.
@@ -543,27 +544,6 @@ impl ControlPort {
     }
 }
 
-/// Every pipeline position `/diff` offers, with the `phase=` spelling that names
-/// it.
-///
-/// The compiler can stop at any [`Phase`]'s output; this table is the subset the
-/// control port offers, and it leaves out the three that answer no question a
-/// caller of `/diff` has — `uniquify`, whose tree diffs identically to `lowered`
-/// because the hash is uid-robust, and `transact`/`letrec`, which are the two
-/// halves of one rewrite and report a shape mid-rewrite.
-///
-/// One table rather than a lookup beside a list of spellings, so the set a
-/// caller may name, the set the rejection diagnostic offers, and the set
-/// `every_offered_phase_is_a_diff_point` exercises are the same set.
-pub const OFFERED_PHASES: &[(&str, Phase)] = &[
-    ("lowered", Phase::Lower),
-    ("inferred", Phase::Infer),
-    ("inlined", Phase::Inline),
-    ("channelized", Phase::Channelize),
-    ("lambda-elim", Phase::LambdaElim),
-    ("planned", Phase::Planning),
-];
-
 /// The phase `/diff` compares at when the request names none: `channelized`, the
 /// last position at which the tree still has binders, and the one `lambda_elim`
 /// consumes. The mutability and channelization rewrites are complete there and
@@ -577,15 +557,6 @@ pub fn phase_from_name(name: &str) -> Option<Phase> {
         .iter()
         .find(|(spelling, _)| *spelling == name)
         .map(|(_, phase)| *phase)
-}
-
-/// The `phase=` spelling that names `phase`, or `None` for a phase `/diff`
-/// does not offer.
-pub fn phase_spelling(phase: Phase) -> Option<&'static str> {
-    OFFERED_PHASES
-        .iter()
-        .find(|(_, offered)| *offered == phase)
-        .map(|(spelling, _)| *spelling)
 }
 
 /// Every `phase=` spelling, for a diagnostic.

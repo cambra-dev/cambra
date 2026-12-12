@@ -290,10 +290,21 @@ fn take(kind: ReadingKind) -> i64 {
 
 /// The system wall clock, in signed nanoseconds since the Unix epoch, without correction
 /// (`docs/chl-spec.md`, "`time::now()`").
+#[cfg(not(target_arch = "wasm32"))]
 fn clock() -> i64 {
     epoch_nanoseconds(SystemTime::now())
 }
 
+/// The embedding host's wall clock: `wasm32-unknown-unknown` has none of its own.
+#[cfg(target_arch = "wasm32")]
+fn clock() -> i64 {
+    crate::wasm_api::now_nanoseconds()
+}
+
+#[cfg_attr(
+    target_arch = "wasm32",
+    allow(dead_code, reason = "the browser build reads its host's clock")
+)]
 fn epoch_nanoseconds(sample: SystemTime) -> i64 {
     let nanos = match sample.duration_since(UNIX_EPOCH) {
         Ok(d) => d.as_nanos() as i128,

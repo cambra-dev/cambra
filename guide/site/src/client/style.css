@@ -1,0 +1,858 @@
+/* The palette is the inspector's (`web/src/style.css`): one cool-slate text
+   ramp, blue for focus and links, red for errors, amber for warnings, and the
+   same syntax inks, so a program reads the same in both. */
+:root {
+  color-scheme: light dark;
+  --bg: #ffffff;
+  --bg-panel: #f4f6f8;
+  --fg: #13202b;
+  --fg-muted: #566676;
+  --fg-faint: #728190;
+  --border: #d3dbe2;
+  --accent: #2a62b0;
+  --sel-here: rgba(42, 98, 176, 0.13);
+  --ok: #2c8a58;
+  --err: #c0392b;
+  --warn: #b8860b;
+  --syn-type: #0a6b3c;
+  --syn-comment: #767676;
+  --syn-keyword: #6f3fb3;
+  --syn-literal: #00707f;
+  --syn-special: #b0247a;
+  --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  --ui: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+  --code-size: 13.5px;
+  --radius: 4px;
+  /* About 70ch of the 17px body font. Prose keeps this measure; code, programs,
+     tables and figures take the wider column where the window has room. A
+     length in rem, not ch, so every element resolves it to the same width. */
+  --measure: 47rem;
+  --wide: calc(var(--measure) + 22rem);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1b2026;
+    --bg-panel: #161a1f;
+    --fg: #e3e8ed;
+    --fg-muted: #9aa7b2;
+    --fg-faint: #7f8b98;
+    --border: #313a44;
+    --accent: #6ea2e0;
+    --sel-here: rgba(110, 162, 224, 0.2);
+    --ok: #4fbf83;
+    --err: #ff6b5b;
+    --warn: #e0b34a;
+    --syn-type: #6fcf97;
+    --syn-comment: #8c8c8c;
+    --syn-keyword: #c3a0f0;
+    --syn-literal: #5ec8d6;
+    --syn-special: #f07ac0;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font: 17px/1.65 var(--ui);
+}
+
+a {
+  color: var(--accent);
+  text-underline-offset: 0.15em;
+}
+
+.skip {
+  position: absolute;
+  left: -100vw;
+}
+.skip:focus {
+  left: 0.5rem;
+  top: 0.5rem;
+  z-index: 10;
+  background: var(--bg);
+  padding: 0.25rem 0.5rem;
+}
+
+/* Header and layout */
+
+.site-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.6rem 1.25rem;
+  border-bottom: 1px solid var(--border);
+  font-size: 14px;
+}
+.site-title {
+  color: var(--fg);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.host-status {
+  color: var(--fg-muted);
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+.host-status::before {
+  content: "";
+  display: inline-block;
+  width: 0.5rem;
+  height: 0.5rem;
+  margin-right: 0.4rem;
+  border-radius: 50%;
+  border: 1px solid var(--fg-faint);
+  vertical-align: 0.05em;
+}
+.host-status[data-state="loading"]::before {
+  border-color: var(--warn);
+  background: var(--warn);
+}
+.host-status[data-state="live"]::before {
+  border-color: var(--ok);
+  background: var(--ok);
+}
+.host-status[data-state="recorded"]::before {
+  background: var(--fg-faint);
+}
+
+.layout {
+  display: grid;
+  grid-template-columns: 15rem minmax(0, 1fr);
+  gap: 3rem;
+  max-width: calc(15rem + 3rem + var(--wide) + 2.5rem);
+  padding: 0 1.25rem;
+}
+
+.toc {
+  position: sticky;
+  top: 0;
+  align-self: start;
+  max-height: 100vh;
+  overflow-y: auto;
+  padding: 1.5rem 0;
+  font-size: 14px;
+  line-height: 1.45;
+}
+.toc summary {
+  display: none;
+}
+.toc ul,
+.toc ol {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.toc ol {
+  margin-top: 0.5rem;
+}
+.toc a {
+  display: block;
+  padding: 0.2rem 0.5rem;
+  border-radius: var(--radius);
+  color: var(--fg-muted);
+  text-decoration: none;
+}
+.toc a:hover {
+  color: var(--fg);
+}
+.toc a[aria-current="page"] {
+  color: var(--fg);
+  background: var(--bg-panel);
+  font-weight: 600;
+}
+
+main {
+  min-width: 0;
+  max-width: var(--wide);
+  padding: 1.5rem 0 4rem;
+}
+.chapter > *,
+.cb-widget :is(p, ul, ol, blockquote, h4) {
+  max-width: var(--measure);
+}
+.chapter > :is(pre, table, .cb-block, .cb-panel, .cb-direction, .cb-widget) {
+  max-width: none;
+}
+
+.pager {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-top: 4rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--border);
+}
+.pager a {
+  display: flex;
+  flex-direction: column;
+  text-decoration: none;
+}
+.pager-next {
+  text-align: right;
+  margin-left: auto;
+}
+.pager-dir {
+  color: var(--fg-muted);
+  font-size: 13px;
+}
+
+@media (max-width: 56rem) {
+  .layout {
+    display: block;
+    padding: 0 1rem;
+  }
+  .toc {
+    position: static;
+    max-height: none;
+    padding: 0.75rem 0 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .toc summary {
+    display: list-item;
+    cursor: pointer;
+    color: var(--fg-muted);
+    padding-bottom: 0.5rem;
+  }
+  .toc-details[open] {
+    padding-bottom: 0.75rem;
+  }
+  main {
+    max-width: none;
+  }
+  body {
+    font-size: 16px;
+  }
+}
+
+/* Prose */
+
+.chapter h1,
+.chapter h2,
+.chapter h3,
+.chapter h4 {
+  line-height: 1.25;
+  font-weight: 600;
+  margin: 2.2em 0 0.6em;
+}
+.chapter h1 {
+  font-size: 1.9rem;
+  margin-top: 0.5em;
+}
+.chapter h2 {
+  font-size: 1.4rem;
+}
+.chapter h3 {
+  font-size: 1.15rem;
+}
+.chapter h4 {
+  font-size: 1rem;
+}
+.chapter p,
+.chapter ul,
+.chapter ol,
+.chapter blockquote,
+.chapter table {
+  margin: 0 0 1rem;
+}
+.chapter blockquote {
+  padding-left: 1rem;
+  border-left: 3px solid var(--border);
+  color: var(--fg-muted);
+}
+.chapter table {
+  border-collapse: collapse;
+  font-size: 15px;
+  line-height: 1.45;
+  display: block;
+  overflow-x: auto;
+}
+.chapter th,
+.chapter td {
+  border: 1px solid var(--border);
+  padding: 0.35rem 0.65rem;
+  text-align: left;
+  vertical-align: top;
+}
+.chapter th {
+  background: var(--bg-panel);
+  font-weight: 600;
+}
+.chapter img {
+  max-width: 100%;
+}
+.chapter hr {
+  border: none;
+  border-top: 1px solid var(--border);
+  margin: 2rem 0;
+}
+
+code {
+  font-family: var(--mono);
+  font-size: 0.88em;
+}
+:not(pre) > code {
+  background: var(--bg-panel);
+  border-radius: 3px;
+  padding: 0.1em 0.3em;
+}
+
+pre {
+  margin: 0 0 1rem;
+  padding: 0.7rem 0.9rem;
+  overflow-x: auto;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  font: var(--code-size) / 1.5 var(--mono);
+  tab-size: 4;
+}
+pre code {
+  font-size: inherit;
+}
+
+/* Blocks. A program reads as part of the text: one bordered box holding the
+   editor and, under a rule, its controls and output. */
+
+.cb-file,
+.cb-direction-label {
+  display: inline-block;
+  padding: 0.1rem 0.6rem;
+  border: 1px solid var(--border);
+  border-bottom: none;
+  border-radius: var(--radius) var(--radius) 0 0;
+  background: var(--bg-panel);
+  color: var(--fg-muted);
+  font: 12px/1.6 var(--mono);
+}
+.cb-direction-label {
+  font-family: var(--ui);
+  font-style: italic;
+}
+.cb-block > .cb-file + pre,
+.cb-direction-label + pre {
+  border-top-left-radius: 0;
+}
+
+.cb-block {
+  margin: 0 0 1rem;
+}
+.cb-block.is-live {
+  margin-bottom: 0;
+}
+.cb-block.is-live + .cb-block.is-live {
+  margin-top: 0.75rem;
+}
+.cb-editor {
+  border: 1px solid var(--border);
+  border-radius: var(--radius) var(--radius) 0 0;
+  background: var(--bg-panel);
+  overflow: hidden;
+}
+.cb-file + .cb-editor {
+  border-top-left-radius: 0;
+}
+/* A file of a group that is not the last one has no panel under it. */
+.cb-block.is-live:not(:has(+ .cb-panel)) .cb-editor {
+  border-radius: var(--radius);
+}
+.cb-editor:focus-within {
+  border-color: var(--accent);
+}
+
+.cb-panel {
+  margin: 0 0 1.25rem;
+  padding: 0.5rem 0.75rem 0.6rem;
+  border: 1px solid var(--border);
+  border-top: none;
+  border-radius: 0 0 var(--radius) var(--radius);
+  font-size: 14px;
+  line-height: 1.5;
+}
+/* A part the chapter set apart from its program, after prose. */
+.cb-panel.cb-part {
+  border-top: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding-top: 0.1rem;
+}
+/* The controls of a program a widget shows read-only, such as a stack map's. */
+.cb-block[data-static] + .cb-panel {
+  border-top: 1px solid var(--border);
+  border-radius: var(--radius);
+  margin-top: 0.75rem;
+}
+.cb-panel.is-busy {
+  cursor: progress;
+}
+
+.cb-actions,
+.cb-tries {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+.cb-tries {
+  margin-top: 0.4rem;
+}
+.cb-tries-label,
+.cb-status,
+.cb-stdin-label {
+  color: var(--fg-muted);
+  font-size: 13px;
+}
+.cb-status {
+  margin-left: 0.25rem;
+}
+.cb-panel.is-running .cb-status {
+  color: var(--ok);
+}
+
+.cb-panel button,
+.cb-panel select,
+.cb-panel input,
+.cb-tablist button {
+  font: inherit;
+  font-size: 13px;
+  color: inherit;
+}
+.cb-panel button {
+  padding: 0.15rem 0.6rem;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: var(--bg);
+  cursor: pointer;
+}
+.cb-panel button:hover:not(:disabled) {
+  background: var(--bg-panel);
+}
+.cb-panel button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.cb-panel button:focus-visible,
+.cb-panel input:focus-visible,
+.cb-panel select:focus-visible,
+.cb-panel textarea:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.cb-panel .cb-primary {
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.cb-stdin-block {
+  display: block;
+  margin-top: 0.5rem;
+}
+.cb-stdin-input {
+  display: block;
+  width: 100%;
+  margin-top: 0.15rem;
+  padding: 0.35rem 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: var(--bg-panel);
+  color: var(--fg);
+  font: var(--code-size) / 1.5 var(--mono);
+  resize: vertical;
+}
+
+.cb-output {
+  margin-top: 0.5rem;
+}
+.cb-output-label {
+  color: var(--fg-muted);
+  font-size: 12.5px;
+}
+.cb-output[data-tone="expected"] .cb-output-label {
+  font-style: italic;
+}
+.cb-output[data-tone="error"] .cb-output-label {
+  color: var(--err);
+}
+.cb-output-notice {
+  margin: 0.15rem 0 0.25rem;
+  color: var(--warn);
+  font-size: 13px;
+}
+.cb-output-text {
+  margin: 0.15rem 0 0;
+  padding: 0.4rem 0.6rem;
+  border: none;
+  border-left: 2px solid var(--border);
+  border-radius: 0;
+  background: transparent;
+  white-space: pre;
+}
+.cb-output[data-tone="expected"] .cb-output-text {
+  color: var(--fg-muted);
+  border-left-style: dashed;
+}
+.cb-output[data-tone="ok"] .cb-output-text {
+  border-left-color: var(--ok);
+}
+.cb-output[data-tone="error"] .cb-output-text {
+  border-left-color: var(--err);
+}
+
+/* The console of a serve or reload program. */
+
+.cb-console {
+  margin-top: 0.5rem;
+}
+.cb-exchanges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-bottom: 0.45rem;
+}
+.cb-exchange-pair {
+  display: inline-flex;
+}
+.cb-panel .cb-exchange {
+  font-family: var(--mono);
+  font-size: 12.5px;
+}
+.cb-exchange-pair .cb-exchange {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+.cb-panel .cb-exchange-many {
+  border-left: none;
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  color: var(--fg-muted);
+  font-size: 12px;
+}
+.cb-request,
+.cb-stdin {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  margin-bottom: 0.45rem;
+}
+.cb-request[hidden],
+.cb-stdin[hidden] {
+  display: none;
+}
+.cb-request input,
+.cb-stdin input,
+.cb-request select {
+  padding: 0.15rem 0.4rem;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: var(--bg-panel);
+  font-family: var(--mono);
+  font-size: 12.5px;
+  min-width: 0;
+}
+.cb-request input[aria-label="Path"] {
+  flex: 1 1 8rem;
+}
+.cb-request input[aria-label="Body"],
+.cb-stdin input {
+  flex: 2 1 10rem;
+}
+
+.cb-log {
+  max-height: 22rem;
+  overflow-y: auto;
+}
+.cb-log-label {
+  color: var(--fg-muted);
+  font-size: 12.5px;
+  font-style: italic;
+}
+.cb-log-lines {
+  margin: 0.15rem 0 0;
+  padding: 0.4rem 0.6rem;
+  border: none;
+  border-left: 2px solid var(--border);
+  border-radius: 0;
+  background: transparent;
+  min-height: 1.5em;
+}
+.cb-log-sent {
+  color: var(--accent);
+}
+.cb-log-printed {
+  color: var(--syn-literal);
+}
+.cb-log-expected {
+  color: var(--warn);
+}
+.cb-log-note {
+  color: var(--fg-muted);
+  font-style: italic;
+}
+.cb-log-error {
+  color: var(--err);
+}
+
+/* Code shown for reading. */
+
+.cb-direction {
+  margin: 0 0 1rem;
+}
+.cb-direction > pre {
+  margin: 0;
+}
+
+/* Syntax, one rule per Vim group in `editors/highlight-classes.json`, as in
+   the inspector. */
+.cm-cambra-Comment {
+  color: var(--syn-comment);
+  font-style: italic;
+}
+.cm-cambra-Todo {
+  color: var(--syn-comment);
+  font-style: italic;
+  font-weight: 700;
+}
+.cm-cambra-String,
+.cm-cambra-Number,
+.cm-cambra-Boolean,
+.cm-cambra-Constant {
+  color: var(--syn-literal);
+}
+.cm-cambra-SpecialChar {
+  color: var(--syn-literal);
+  font-weight: 700;
+}
+.cm-cambra-Statement,
+.cm-cambra-Keyword {
+  color: var(--syn-keyword);
+  font-weight: 600;
+}
+.cm-cambra-Function {
+  font-weight: 600;
+}
+.cm-cambra-Type {
+  color: var(--syn-type);
+}
+.cm-cambra-PreProc {
+  color: var(--syn-special);
+}
+.cm-cambra-Special {
+  color: var(--syn-special);
+  font-weight: 700;
+}
+.cm-cambra-Delimiter {
+  color: var(--fg-muted);
+}
+
+/* CodeMirror. `!important` where CodeMirror's injected theme would win. */
+.cb-editor .cm-editor {
+  font-size: var(--code-size);
+}
+.cb-editor .cm-editor.cm-focused {
+  outline: none;
+}
+.cb-editor .cm-scroller {
+  font-family: var(--mono);
+  line-height: 1.5;
+}
+.cb-editor .cm-content {
+  padding: 0.6rem 0;
+  caret-color: var(--fg);
+}
+.cb-editor .cm-gutters {
+  background: transparent !important;
+  border: none !important;
+  color: var(--fg-faint) !important;
+}
+.cb-editor .cm-lineNumbers .cm-gutterElement {
+  padding: 0 0.5rem 0 0.75rem;
+  font-size: 12px;
+}
+.cb-editor .cm-cursor {
+  border-left-color: var(--fg) !important;
+}
+.cb-editor .cm-selectionBackground {
+  background: var(--sel-here) !important;
+}
+.cb-editor .cm-focused .cm-selectionBackground {
+  background: color-mix(in srgb, var(--accent) 28%, transparent) !important;
+}
+.cm-tooltip {
+  background: var(--bg) !important;
+  color: var(--fg) !important;
+  border: 1px solid var(--border) !important;
+  border-radius: var(--radius);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.18);
+}
+.cm-tooltip-lint .cm-diagnostic {
+  font: 12.5px/1.45 var(--mono);
+  padding: 0.3rem 0.5rem;
+  white-space: pre-wrap;
+}
+.cm-tooltip-lint .cm-diagnostic-error {
+  border-left: 3px solid var(--err);
+}
+
+/* stack-map */
+
+.stack-map {
+  display: grid;
+  grid-template-columns: minmax(10rem, 15rem) minmax(0, 1fr);
+  gap: 1.25rem;
+  margin: 0 0 1.25rem;
+}
+.sm-caption {
+  margin: 0 0 0.35rem !important;
+  color: var(--fg-muted);
+  font-size: 13px;
+}
+.sm-boxes {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  margin: 0 !important;
+  padding: 0;
+  list-style: none;
+}
+.sm-box {
+  width: 100%;
+  padding: 0.45rem 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  color: var(--fg);
+  font: 14px/1.3 var(--ui);
+  text-align: left;
+  cursor: pointer;
+}
+.sm-box:hover,
+.sm-box.is-active {
+  border-color: var(--accent);
+  background: var(--sel-here);
+}
+.sm-box[aria-pressed="true"] {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+.sm-box:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.sm-note {
+  margin-top: 0.75rem;
+  font-size: 14px;
+  line-height: 1.5;
+  min-height: 4.5em;
+}
+.sm-note p {
+  margin: 0 0 0.5rem;
+}
+.sm-note-hint {
+  color: var(--fg-muted);
+  font-size: 13px;
+}
+.sm-note-name {
+  font-weight: 600;
+  margin-right: 0.4rem;
+}
+.sm-note-lines {
+  color: var(--fg-muted);
+  font-size: 12.5px;
+}
+.sm-note-text {
+  display: block;
+}
+.sm-program {
+  margin: 0;
+  padding: 0.6rem 0;
+}
+.sm-line {
+  display: block;
+  padding-right: 0.9rem;
+  min-width: max-content;
+}
+.sm-line.is-lit {
+  background: var(--sel-here);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.sm-ln {
+  display: inline-block;
+  width: 3ch;
+  margin-right: 1.2ch;
+  text-align: right;
+  color: var(--fg-faint);
+  user-select: none;
+}
+
+/* One column: the components wrap in rows above the program, so a selection
+   and the lines it lights stay close. */
+@media (max-width: 40rem) {
+  :root {
+    --code-size: 12.5px;
+  }
+  .chapter table {
+    font-size: 14px;
+  }
+  .chapter th,
+  .chapter td {
+    padding: 0.3rem 0.45rem;
+  }
+  .stack-map {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.75rem;
+  }
+  .sm-boxes {
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+  .sm-box {
+    width: auto;
+    padding: 0.3rem 0.6rem;
+  }
+  .sm-note {
+    min-height: 0;
+  }
+}
+
+/* tabs */
+
+.cb-tabs {
+  margin: 0 0 1.25rem;
+}
+.cb-tablist {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 0.9rem;
+}
+.cb-tab {
+  padding: 0.35rem 0.75rem;
+  margin-bottom: -1px;
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: none;
+  color: var(--fg-muted);
+  font: 600 14px/1.4 var(--ui);
+  cursor: pointer;
+}
+.cb-tab[aria-selected="true"] {
+  color: var(--fg);
+  border-bottom-color: var(--accent);
+}
+.cb-tab:focus-visible,
+.cb-tabpanel:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}

@@ -94,6 +94,19 @@ absolute-form target matches by its path. A target whose path is no URI path rec
 an unmatched request receives 404. The complete target, including its query string, remains
 available through `Request.target()`.
 
+## A server without a listener
+
+`SharedHttpServer::detached()` is a server with a route table and no listener. Its host hands it
+each request with `deliver(method, target, headers, body, reply)`, which dispatches as the
+listener's thread does: 400 for a target that is no URI path, 404 for an unmatched route, 413 for
+a body over 1 MiB. The response reaches the host through the `Reply` it passed, the trait a
+`tiny_http::Request` implements for the listening server.
+
+A lowering context that `serve_through_host()` was called on opens every port detached. The
+WebAssembly build always does, since it has no sockets. `cambra::embed::Session` is the host: it
+delivers a request, runs the program until a pass over its sources changes nothing, and answers
+the response the program fed (`src/embed.rs`).
+
 A route's declared method must be a token, and its declared path an absolute URI path; linking
 refuses any other. The route is keyed by its normalized path, so two runs that spell one path
 differently serve one route, which is refused as a duplicate.

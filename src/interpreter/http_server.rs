@@ -10,19 +10,24 @@
 //! domain and complete tuple values containing method, target, headers, and UTF-8
 //! body. The embedded run module constructs nominal Request values from these
 //! tuples. Each admitted request receives a monotonically increasing uint index.
+//!
+//! A server is either listening or detached. A listening server owns a socket and a thread
+//! that reads it. A detached server ([`SharedHttpServer::detached`]) owns neither: the host
+//! embedding the program hands it each request ([`SharedHttpServer::deliver`]) with the
+//! [`Reply`] its response is written to. `wasm32` has no sockets, so every server there is
+//! detached. Routing, the request value and the response checks are the same for both.
 
 use std::{
     collections::HashMap,
-    io::Read,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender, TryRecvError},
     },
-    thread,
 };
 
 use log::debug;
+#[cfg(not(target_arch = "wasm32"))]
 use tiny_http::{Header, Response, Server};
 
 use crate::ccl::Type;
@@ -37,7 +42,9 @@ use crate::interpreter::{
 // TODO: Make request limits configurable once the record API makes configuration ergonomic.
 const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
 
+#[cfg(not(target_arch = "wasm32"))]
 fn request_body(request: &mut tiny_http::Request) -> Result<String, (u16, &'static str)> {
+    use std::io::Read;
     if request
         .body_length()
         .is_some_and(|length| length > MAX_REQUEST_BODY_BYTES)
@@ -112,7 +119,7 @@ fn tuple_part(value: &Value, n: usize) -> &Value {
         .expect("the HTTP constructor has every argument")
 }
 
-fn response_header(name: &str, value: &str) -> Result<Header, String> {
+fn response_header(name: &str, value: &str) -> Result<(String, String), String> {
     // tiny_http checks ASCII encoding but permits CR/LF and caller-supplied framing lengths.
     let token = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
     if name.is_empty() || !name.bytes().all(token) {
@@ -140,11 +147,13 @@ fn response_header(name: &str, value: &str) -> Result<Header, String> {
     {
         return Err("response framing headers are managed by the HTTP transport".into());
     }
-    Header::from_bytes(name.as_bytes(), value.as_bytes())
-        .map_err(|_| "invalid response header".into())
+    Ok((name.to_string(), value.to_string()))
 }
 
-fn decode_response(value: &Value) -> Result<(u16, Vec<Header>, String), String> {
+/// A response's headers, each a name and a value.
+type Headers = Vec<(String, String)>;
+
+fn decode_response(value: &Value) -> Result<(u16, Headers, String), String> {
     let payload = nominal_payload(value);
     let status = tuple_part(payload, 0).as_int();
     let status = u16::try_from(status)
@@ -164,7 +173,12 @@ fn decode_response(value: &Value) -> Result<(u16, Vec<Header>, String), String> 
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
-    if headers.iter().filter(|h| h.field == "Content-Type").count() > 1 {
+    if headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("Content-Type"))
+        .count()
+        > 1
+    {
         return Err("a response has at most one Content-Type header".into());
     }
     let body = tuple_part(payload, 2).as_string().to_string();
@@ -174,17 +188,57 @@ fn decode_response(value: &Value) -> Result<(u16, Vec<Header>, String), String> 
     Ok((status, headers, body))
 }
 
-fn send_response(
-    request: tiny_http::Request,
-    status: u16,
-    headers: Vec<Header>,
-    body: String,
-) -> std::io::Result<()> {
-    let mut response = Response::from_data(body.into_bytes()).with_status_code(status);
-    for header in headers {
-        response.add_header(header);
+/// Where one admitted request's response is written: the client's connection on a listening
+/// server, and whatever the host passed [`SharedHttpServer::deliver`] on a detached one.
+pub trait Reply: Send {
+    /// Write the response. `headers` passed [`response_header`], or is empty.
+    fn respond(
+        self: Box<Self>,
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: String,
+    ) -> std::io::Result<()>;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Reply for tiny_http::Request {
+    fn respond(
+        self: Box<Self>,
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: String,
+    ) -> std::io::Result<()> {
+        let mut response = Response::from_data(body.into_bytes()).with_status_code(status);
+        for (name, value) in headers {
+            let header = Header::from_bytes(name.as_bytes(), value.as_bytes())
+                .map_err(|()| std::io::Error::other("invalid response header"))?;
+            response.add_header(header);
+        }
+        tiny_http::Request::respond(*self, response)
     }
-    request.respond(response)
+}
+
+/// The request value a route's source yields: `(method, target, headers, body)`.
+fn request_value(method: &str, target: &str, headers: &[(String, String)], body: String) -> Value {
+    let headers = Value::Function(
+        headers
+            .iter()
+            .enumerate()
+            .map(|(n, (name, value))| FuncBinding {
+                input: Value::UInt(n as u64),
+                output: http_tuple([
+                    Value::String(name.as_str().into()),
+                    Value::String(value.as_str().into()),
+                ]),
+            })
+            .collect(),
+    );
+    http_tuple([
+        Value::String(method.into()),
+        Value::String(target.into()),
+        headers,
+        Value::String(body.into()),
+    ])
 }
 
 // ---------------------------------------------------------------------------
@@ -194,7 +248,7 @@ fn send_response(
 /// What the dispatcher thread sends a route.
 pub enum RouteMessage {
     /// A request for the route, with its body read off.
-    Request(Value, Box<tiny_http::Request>),
+    Request(Value, Box<dyn Reply>),
     /// The dispatcher stopped for a reason other than the program releasing the port, so no
     /// request reaches the route again. An unrecoverable accept error closes the listener.
     /// A panic on the dispatcher thread leaves the listener open, with nothing reading requests.
@@ -241,7 +295,8 @@ pub struct SharedHttpServer {
     /// makes its `recv` return an error. Moving the server into the thread alone would leave
     /// the port bound for the life of the process, since nothing else can reach it to stop the
     /// loop.
-    server: Arc<Server>,
+    #[cfg(not(target_arch = "wasm32"))]
+    server: Option<Arc<Server>>,
 
     /// Set by [`Drop`] before it unblocks the dispatcher. The dispatcher reads an error from
     /// `recv` with this set as the program releasing the port, and sends no route anything;
@@ -255,6 +310,7 @@ impl SharedHttpServer {
     /// Binding before the spawn means a port-in-use or permission error is
     /// returned immediately at construction rather than causing a silent hang
     /// after the program appears to start successfully.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new(port: u16) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let server = Arc::new(Server::http(format!("0.0.0.0:{port}"))?);
         debug!("HTTP server listening on 0.0.0.0:{port}");
@@ -268,7 +324,7 @@ impl SharedHttpServer {
         let server_bg = server.clone();
         let releasing_bg = releasing.clone();
 
-        thread::spawn(move || {
+        std::thread::spawn(move || {
             let server = server_bg;
             let _report = ReportPanic(routes_bg.clone());
             loop {
@@ -304,26 +360,12 @@ impl SharedHttpServer {
                                         continue;
                                     }
                                 };
-                                let headers = Value::Function(
-                                    request
-                                        .headers()
-                                        .iter()
-                                        .enumerate()
-                                        .map(|(n, h)| FuncBinding {
-                                            input: Value::UInt(n as u64),
-                                            output: http_tuple([
-                                                Value::String(h.field.to_string().into()),
-                                                Value::String(h.value.as_str().into()),
-                                            ]),
-                                        })
-                                        .collect(),
-                                );
-                                let value = http_tuple([
-                                    Value::String(req_method.as_str().into()),
-                                    Value::String(req_url.clone().into()),
-                                    headers,
-                                    Value::String(body.into()),
-                                ]);
+                                let headers: Vec<(String, String)> = request
+                                    .headers()
+                                    .iter()
+                                    .map(|h| (h.field.to_string(), h.value.to_string()))
+                                    .collect();
+                                let value = request_value(&req_method, &req_url, &headers, body);
                                 if tx
                                     .send(RouteMessage::Request(value, Box::new(request)))
                                     .is_err()
@@ -331,7 +373,7 @@ impl SharedHttpServer {
                                     debug!("HTTP route {req_method} {req_url}: receiver dropped");
                                 }
                             }
-                            None => respond_not_found(request),
+                            None => respond_not_found(Box::new(request)),
                         }
                     }
                     // `unblock` from `Drop`. The registry drops the handle only once no route
@@ -352,9 +394,69 @@ impl SharedHttpServer {
 
         Ok(Self {
             routes,
-            server,
+            server: Some(server),
             releasing,
         })
+    }
+
+    /// A server with no socket, which receives its requests through [`Self::deliver`].
+    pub fn detached() -> Self {
+        Self {
+            routes: Arc::new(Mutex::new(RouteTable {
+                senders: HashMap::new(),
+                failure: None,
+            })),
+            #[cfg(not(target_arch = "wasm32"))]
+            server: None,
+            releasing: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Route one request as the listener thread routes one it read off the socket: to the
+    /// route registered at its method and path, and otherwise to a 404 or a 400 written to
+    /// `reply` at once. The route's source takes the request at its next poll.
+    pub fn deliver(
+        &self,
+        method: &str,
+        target: &str,
+        headers: &[(String, String)],
+        body: String,
+        reply: Box<dyn Reply>,
+    ) {
+        let Ok(path) = request_path(target) else {
+            let _ = reply.respond(400, Vec::new(), "invalid request target".into());
+            return;
+        };
+        let sender = self
+            .routes
+            .lock()
+            .unwrap()
+            .senders
+            .get(&(method.to_string(), path))
+            .cloned();
+        let Some(sender) = sender else {
+            respond_not_found(reply);
+            return;
+        };
+        if body.len() > MAX_REQUEST_BODY_BYTES {
+            let _ = reply.respond(413, Vec::new(), "request body exceeds 1 MiB".into());
+            return;
+        }
+        let value = request_value(method, target, headers, body);
+        if sender.send(RouteMessage::Request(value, reply)).is_err() {
+            debug!("HTTP route {method} {target}: receiver dropped");
+        }
+    }
+
+    /// The `(method, path)` of every route registered on this server.
+    pub fn routes(&self) -> Vec<(String, String)> {
+        self.routes
+            .lock()
+            .unwrap()
+            .senders
+            .keys()
+            .cloned()
+            .collect()
     }
 
     /// Register a new `(method, path)` route and return the `Receiver` for incoming requests.
@@ -507,7 +609,10 @@ impl Drop for SharedHttpServer {
         // `releasing` is set first, so the loop reads the error `unblock` makes `recv` return as
         // this release rather than as a listener failure.
         self.releasing.store(true, Ordering::Release);
-        self.server.unblock();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(server) = &self.server {
+            server.unblock();
+        }
     }
 }
 
@@ -516,6 +621,7 @@ impl Drop for SharedHttpServer {
 ///
 /// Reads a poisoned table too: [`ReportPanic`] calls this while the dispatcher unwinds, and the
 /// panic it reports may be the one that poisoned the lock.
+#[cfg(not(target_arch = "wasm32"))]
 fn fail_routes(routes: &RouteMap, reason: &str) {
     let mut table = routes.lock().unwrap_or_else(PoisonError::into_inner);
     table.failure = Some(reason.to_string());
@@ -529,11 +635,13 @@ fn fail_routes(routes: &RouteMap, reason: &str) {
 /// The routing table holds every route's sender for as long as [`SharedHttpServer`] lives, so a
 /// dispatcher that dies without reporting leaves each channel open and empty, and a source
 /// polling it reads no request and no failure.
+#[cfg(not(target_arch = "wasm32"))]
 struct ReportPanic(RouteMap);
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for ReportPanic {
     fn drop(&mut self) {
-        if thread::panicking() {
+        if std::thread::panicking() {
             fail_routes(&self.0, "the HTTP dispatcher thread panicked");
         }
     }
@@ -647,7 +755,7 @@ pub struct HttpServerSharedState {
     // design. It holds the *socket* a request arrived on, not a value the program
     // computed: the request's data reaches the sink as a tile like anything else,
     // and this is what the reply is finally written to.
-    pending: Mutex<HashMap<u64, tiny_http::Request>>,
+    pending: Mutex<HashMap<u64, Box<dyn Reply>>>,
 }
 
 impl HttpServerSharedState {
@@ -658,7 +766,7 @@ impl HttpServerSharedState {
     }
 
     /// Store a new pending request at `idx`.
-    fn insert(&self, idx: u64, request: tiny_http::Request) {
+    fn insert(&self, idx: u64, request: Box<dyn Reply>) {
         self.pending.lock().unwrap().insert(idx, request);
     }
 
@@ -668,7 +776,7 @@ impl HttpServerSharedState {
     /// Collects under the lock and responds outside it, for the reason
     /// [`process`](Self::process) does.
     fn answer_not_found(&self) {
-        let waiting: Vec<tiny_http::Request> = {
+        let waiting: Vec<Box<dyn Reply>> = {
             let mut pending = self.pending.lock().unwrap();
             pending.drain().map(|(_, request)| request).collect()
         };
@@ -774,9 +882,8 @@ fn request_path(target: &str) -> Result<String, String> {
 /// Shared by the dispatcher's no-such-route path and by retirement, so a client
 /// sees the same thing whether its request arrived before or after the route
 /// went.
-fn respond_not_found(request: tiny_http::Request) {
-    let response = Response::from_string("Not Found").with_status_code(404);
-    if let Err(e) = request.respond(response) {
+fn respond_not_found(request: Box<dyn Reply>) {
+    if let Err(e) = request.respond(404, Vec::new(), "Not Found".into()) {
         debug!("HTTP respond error: {e}");
     }
 }
@@ -831,15 +938,13 @@ impl DataSink for HttpServerSharedState {
         for (request, response) in to_send {
             match response {
                 Ok((status, headers, body)) => {
-                    if let Err(e) = send_response(request, status, headers, body) {
+                    if let Err(e) = request.respond(status, headers, body) {
                         debug!("HTTP respond error: {e}");
                     }
                 }
                 Err(reason) => {
                     log::error!("invalid HTTP response: {reason}");
-                    let _ = request.respond(
-                        Response::from_string("invalid HTTP response").with_status_code(500),
-                    );
+                    let _ = request.respond(500, Vec::new(), "invalid HTTP response".into());
                 }
             }
         }
@@ -899,7 +1004,7 @@ impl HttpServerDataSource {
     }
 
     /// Accept a new request: buffer its complete value and retain its handle for response dispatch.
-    fn add(&mut self, body: Value, request: tiny_http::Request) {
+    fn add(&mut self, body: Value, request: Box<dyn Reply>) {
         let idx = self.buf.ready_size;
         self.shared.insert(idx, request);
         self.buf.push(body);
@@ -922,7 +1027,7 @@ impl DataSourceDomainExtentImpl for HttpServerDataSource {
             .unwrap_or_else(PoisonError::into_inner)
             .try_recv()
         {
-            respond_not_found(*request);
+            respond_not_found(request);
         }
         self.shared.answer_not_found();
     }
@@ -943,7 +1048,7 @@ impl DataSourceDomainExtentImpl for HttpServerDataSource {
                 .try_recv()
             {
                 Ok(RouteMessage::Request(body, request)) => {
-                    self.add(body, *request);
+                    self.add(body, request);
                     got_data = true;
                 }
                 Ok(RouteMessage::Failed(reason)) => {
@@ -1024,6 +1129,7 @@ impl crate::ccl::SourceType for UnopenedRoute {
 
 #[cfg(test)]
 mod tests {
+    use std::thread;
     use std::{
         io::{Read, Write},
         net::TcpStream,
@@ -1054,10 +1160,12 @@ mod tests {
                 .unwrap();
             sink.insert(
                 key,
-                server
-                    .recv_timeout(Duration::from_secs(5))
-                    .unwrap()
-                    .unwrap(),
+                Box::new(
+                    server
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap()
+                        .unwrap(),
+                ),
             );
             client
         };

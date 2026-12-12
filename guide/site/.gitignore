@@ -1,0 +1,7 @@
+node_modules/
+.vite/
+*.tsbuildinfo
+# The site is built, never committed.
+dist/
+# guide/wasm/build.sh writes the compiler here.
+public/cambra/
