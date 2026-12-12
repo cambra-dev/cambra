@@ -1,3 +1,5 @@
+mod record_keys;
+
 use crate::interpreter::Tile;
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ReadInPipeline as _;
@@ -724,6 +726,8 @@ pub struct Uncurry {
     input: Arc<dyn TileOperator>,
     /// The level the pair is formed at — see [`Uncurry::new_at`].
     level: CurryLevel,
+    /// The ordered dimension names when flattening a static record extent's identity.
+    record_fields: Option<Arc<[SmolStr]>>,
 }
 
 impl Uncurry {
@@ -770,12 +774,17 @@ impl Uncurry {
             base: OperatorBase::new(with_values_at(input.tiling(), level, paired)),
             input,
             level,
+            record_fields: None,
         }
     }
 }
 
 impl TileOperator for Uncurry {
     impl_operator_base!();
+
+    fn result_correlation(&self) -> Option<Vec<TilePathStep>> {
+        self.record_fields.as_ref().map(|_| Vec::new())
+    }
 
     fn visit_inputs(&self, visit: &mut dyn FnMut(InputEdgeSpec<'_>)) {
         visit(value("input", &*self.input));
@@ -787,6 +796,9 @@ impl TileOperator for Uncurry {
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
+        if let Some(fields) = self.record_fields.clone() {
+            return self.subscribe_record(fields, consumer, cx);
+        }
         // Above the paired level the input's keys are the result's, and a region at or beneath it
         // names the pairs it heads, the outermost level's included: a change of outer keys is a
         // change of the pairs whose first field they are, and a decided region decides them.
