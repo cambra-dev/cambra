@@ -15,7 +15,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry};
 use std::fmt;
 use std::rc::Rc;
 
-use crate::ccl::infer_var::BarrierVarId;
 use crate::ccl::nominal::Variance;
 use crate::ccl::subst::{RefinementScope, Subst};
 use crate::ccl::{FieldKey, HistoryKind, InferVarId, Refinement, Type};
@@ -455,11 +454,11 @@ struct KeyCtx {
     #[cfg(debug_assertions)]
     visiting_scopes: HashMap<(InferVarId, bool), Vec<crate::ccl::FunBinder>>,
     /// Barrier variables whose lower bounds are currently being walked, the guard
-    /// `compact_go`'s `BarrierVar` arm runs on the same key, each with the innermost variable
+    /// `compact_go`'s barrier arm runs on the same key, each with the innermost variable
     /// being expanded when it was entered: a barrier's lowers are read at positive polarity
     /// whatever the reference's. A lower reaching its own barrier again is a recursive type:
     /// the walk truncates it, and no variable from that innermost one up is memoized.
-    visiting_barriers: HashMap<BarrierVarId, Option<usize>>,
+    visiting_barriers: HashMap<InferVarId, Option<usize>>,
     /// Completed keys per `(variable, polarity, enclosing binders)`, each with the
     /// substitution it was reached under, restricted to the names that substitution could
     /// act on below the variable ([`ConsultedNames`]).
@@ -480,6 +479,10 @@ struct KeyCtx {
     /// refinement two ways. A refinement lands index-spelled, so two α-variant
     /// instantiations key together and the memo shares their specialization.
     scope: RefinementScope,
+    /// Each variable's own reads, for deciding which of its bounds are its own
+    /// ([`bound_is_own`](crate::ccl::infer::solver::compact::bound_is_own)), as compaction
+    /// decides it.
+    own_content: crate::ccl::infer::solver::compact::ContentWalk,
 }
 
 /// The specialization key of `ty`: its two directed reads (see the module docs).
@@ -498,6 +501,7 @@ pub fn spec_key(solver: &mut Solver, ty: &Type) -> SpecKey {
         consulted: ConsultedNames::new(),
         chain_from: 0,
         scope: RefinementScope::default(),
+        own_content: Default::default(),
         #[cfg(test)]
         visits: 0,
     };
@@ -528,9 +532,8 @@ fn key_type_kind(
 }
 
 /// What the binder at `position` of a kind **variable** ranges over, keyed into `acc`, by the
-/// relations `compact`'s `var_binder_kind` reads — **change the two together**: the source
-/// that owns the position, else every kind below, else the demands above, read and not
-/// continued through. Whether anything answered.
+/// relations `compact`'s `var_binder_kind` reads — **change the two together**: every kind
+/// below, else the demands above, read and not continued through. Whether anything answered.
 #[expect(
     clippy::too_many_arguments,
     reason = "the run's solver, the question, and the key's accumulators"
@@ -549,24 +552,8 @@ fn key_var_binder(
         return false;
     }
     seen.push(k.uid);
-    let mut offset = 0;
-    for src in k.built_over(solver) {
-        let n = src.arity(solver).unwrap_or(0);
-        if position < offset + n {
-            return key_kind_at(
-                solver,
-                &src,
-                position - offset,
-                pol,
-                true,
-                subst_acc,
-                ctx,
-                seen,
-                acc,
-            );
-        }
-        offset += n;
-    }
+    // The walk reads `k`'s edges in `k`'s scope, so it carries only the entries acting there.
+    let subst_acc = &*subst_acc.binders_in(&k.telescope);
     let mut answered = false;
     for (f, edge) in k.lower_edges(solver) {
         let composed = Subst::then(solver, &edge, subst_acc);
@@ -623,10 +610,8 @@ fn key_go(
         // `BoundedHole` is a *pre-inference* annotation marker: `normalize_annotation`
         // erases it into a bounded variable before any constraint is emitted, so
         // the solver never sees one.
-        Type::BoundedHole(_) => {
-            unreachable!(
-                "Type::BoundedHole reached the solver; `normalize_annotation` must erase it"
-            )
+        Type::BoundedHole(_) | Type::BarrierHole(_) => {
+            unreachable!("{ty:?} reached the solver; `normalize_annotation` must erase it")
         }
         Type::Split { .. } => {
             unreachable!("a split argument stands only in a nominal type, which keys its sides")
@@ -639,7 +624,7 @@ fn key_go(
         | Type::DataSource(_)
         | Type::ChanDom(..)
         | Type::Param(_)
-        | Type::Txn => KeyView::from_atom(
+        | Type::Txn(_) => KeyView::from_atom(
             AtomKey::from_type(solver, ty).expect("every atomic type classifies as an AtomKey"),
         ),
         // No bound holds an undetermined type, since `constrain_go` records nothing for one, and
@@ -658,12 +643,12 @@ fn key_go(
         // lowering-time linkage and not part of the type, so there is nothing here to
         // key on either.
         Type::Hole | Type::SharedHole(_) => KeyView::default(),
-        // A barrier variable keys as its resolution, the `BarrierVar` arm of `compact_go`:
+        // A barrier variable keys as its resolution, as `compact_go` reads one:
         // its lower bounds, each read at positive polarity whatever the reference's, with
         // the refinements at their covariant positions dropped. It stands in a use's
         // instantiation wherever an opaque-binding function's type does, so two uses whose
         // barrier variables resolve differently clone differently.
-        Type::BarrierVar(barrier) => {
+        Type::Infer(barrier) if barrier.is_barrier() => {
             if let Some(&entered_in) = ctx.visiting_barriers.get(&barrier.uid) {
                 if let Some(from) = entered_in {
                     ctx.walk.taint_from(from);
@@ -674,7 +659,7 @@ fn key_go(
                 .insert(barrier.uid, ctx.walk.innermost());
             // The lowers are read as new positions, as `compact_go` reads them.
             let chain_from = std::mem::replace(&mut ctx.chain_from, ctx.walk.next_index());
-            let lowers = barrier.lowers(solver).to_vec();
+            let lowers = barrier.bounds(solver).lower().to_vec();
             let mut acc = KeyView::default();
             for b in &lowers {
                 let inner_acc = {
@@ -930,6 +915,10 @@ fn key_go(
         // the dual read already sees every bound either could reach, on whichever
         // root read follows that side.
         Type::Infer(state) => {
+            // The walk reads this variable in its scope, so it carries only the entries acting
+            // there, as compaction's `expand_variable` does.
+            let in_scope = subst_acc.binders_in(&state.telescope);
+            let subst_acc: &Subst = &in_scope;
             let visit_key = (state.uid, pol);
             let memo_key = (state.uid, pol, ctx.scope.enclosing().to_vec());
             let under = if subst_acc.is_id() {
@@ -989,13 +978,20 @@ fn key_go(
                 ctx.walk.enter(visit_key, &context);
                 let mut acc = KeyView::default();
                 for b in bounds.iter() {
+                    // A bound on an instance of this variable is the instance's, and the key
+                    // reads it where compaction does: at the variable standing for the instance.
+                    if !crate::ccl::infer::solver::compact::bound_is_own(
+                        solver,
+                        state,
+                        b,
+                        &mut ctx.own_content,
+                    ) {
+                        continue;
+                    }
                     // Compose the edge's morphism before descending, as `compact_go`
                     // does: a bound reached transitively arrives with every edge's
                     // substitution composed.
-                    let inner_acc = {
-                        let rendered = b.render_subst(solver);
-                        Subst::then(solver, &rendered, subst_acc)
-                    };
+                    let inner_acc = b.reading_subst(solver, under.as_ref().unwrap_or(subst_acc));
                     // A bound that is not a variable is a structural boundary, behind which
                     // reaching a variable being expanded is a recursive type.
                     let chain_from = ctx.chain_from;
@@ -1334,7 +1330,11 @@ mod tests {
     #[test]
     fn a_witness_operation_does_not_repeat_a_scalar_bound_graph() {
         let solver = &mut Solver::new();
-        let kind = crate::ccl::ty::FunKindVar::fresh(solver);
+        let kind = crate::ccl::ty::FunKindVar::fresh(
+            solver,
+            0,
+            &crate::ccl::infer_var::Telescope::empty(),
+        );
         let collection = Rc::new(TypedExpr::var("xs"));
         let edge = Subst::kind_elim(&kind, &collection);
         let (root, nodes) =
@@ -1454,7 +1454,11 @@ mod tests {
         // which keys as the `Compute` default rather than as its own point.
         let unresolved = |solver: &mut Solver| Type::Fun {
             binder: crate::ccl::FunBinder::None,
-            fun_kind: crate::ccl::ty::FunKind::fresh_var(solver),
+            fun_kind: crate::ccl::ty::FunKind::fresh_var(
+                solver,
+                0,
+                &crate::ccl::infer_var::Telescope::empty(),
+            ),
             domain: Box::new(int()),
             codomain: Box::new(int()),
             capabilities: crate::ccl::capabilities::Capabilities::none(),
@@ -1501,7 +1505,8 @@ mod tests {
     #[test]
     fn history_kind_is_part_of_the_key() {
         let solver = &mut Solver::new();
-        let history = |history_kind| Type::history(Type::Txn, int(), history_kind);
+        let history =
+            |history_kind| Type::history(Type::default_txn_for_tests(), int(), history_kind);
         assert_ne!(
             spec_key(solver, &history(HistoryKind::Overwrite)),
             spec_key(solver, &history(HistoryKind::Append))
@@ -1542,6 +1547,7 @@ mod tests {
             consulted: ConsultedNames::new(),
             chain_from: 0,
             scope: RefinementScope::default(),
+            own_content: Default::default(),
             visits: 0,
         }
     }
@@ -1557,15 +1563,26 @@ mod tests {
         use crate::ccl::Refinement;
         use crate::ccl::infer::solver::test_helpers::dep_pred;
         let solver = &mut Solver::new();
-        let barrier = crate::ccl::BarrierVar::fresh(solver, Rc::from([]), Vec::new(), Vec::new());
-        let b = Type::BarrierVar(Rc::clone(&barrier));
+        // The barrier stands under `x`, which its lower bound names.
+        let barrier = crate::ccl::InferVar::barrier(
+            solver,
+            0,
+            &crate::ccl::infer_var::Telescope::empty().extended(crate::ccl::Name::raw("x")),
+            Rc::from([]),
+        );
+        let b = Type::Infer(Rc::clone(&barrier));
         let lower = Type::fun(
             Type::refined_one(int(), Refinement::born(dep_pred("x"))),
             int(),
         );
         let mut cache = ConstrainCache::new();
         constrain_subtype(solver, &lower, &b, &mut cache).expect("the lower flows in");
-        let v = fresh_var(solver, 0);
+        // `?v` stands under `x` too, which what flows into it names.
+        let v = Type::Infer(crate::ccl::InferVar::fresh_in(
+            solver,
+            0,
+            &crate::ccl::infer_var::Telescope::empty().extended(crate::ccl::Name::raw("x")),
+        ));
         constrain_subtype(solver, &b, &v, &mut cache).expect("the barrier flows into ?v");
         let mut above = |xs: &[i64]| {
             let top = fresh_var(solver, 0);
@@ -1588,8 +1605,9 @@ mod tests {
     #[test]
     fn a_barrier_reaching_itself_through_its_lower_keys() {
         let solver = &mut Solver::new();
-        let barrier = crate::ccl::BarrierVar::fresh(solver, Rc::from([]), Vec::new(), Vec::new());
-        let b = Type::BarrierVar(Rc::clone(&barrier));
+        let barrier =
+            crate::ccl::infer_var::test_barrier(solver, Rc::from([]), Vec::new(), Vec::new());
+        let b = Type::Infer(Rc::clone(&barrier));
         let lower = Type::fun(int(), b.clone());
         constrain_subtype(solver, &lower, &b, &mut ConstrainCache::new())
             .expect("the lower flows in");

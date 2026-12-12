@@ -49,7 +49,7 @@ const DASHED_LOG: &str = indoc! {r#"
     http_get_resps_replies: Feed(http_api::Response)
     get_reqs = [request.body() for request in http_get_resps::requests]
 
-    log: Mut(String, Txn) := ""
+    log: Cell(String) := ""
 
     for msg in set_reqs:
         with begin():
@@ -73,7 +73,7 @@ const PLUSSED_LOG: &str = indoc! {r#"
     http_get_resps_replies: Feed(http_api::Response)
     get_reqs = [request.body() for request in http_get_resps::requests]
 
-    log: Mut(String, Txn) := ""
+    log: Cell(String) := ""
 
     for msg in set_reqs:
         with begin():
@@ -939,6 +939,79 @@ fn assert_lag_changes_nothing(install: Install) {
     assert_eq!(
         beside, alone,
         "a second, lagging branch changes what the installed version folds"
+    );
+}
+
+/// A reload that rebuilds the source read drops the old version's source reads, and their records
+/// on the source with them: the source's agreement then follows the new version alone, so the
+/// position the new version releases is released at the source too. A record left behind by the
+/// old read of `src()`'s values would hold the agreement where the old version stopped.
+#[test]
+fn a_reload_leaves_no_record_of_the_old_source_reads() {
+    let (mut ctx, src) = with_src();
+    let mut live = LiveProgram::start_text(&mut ctx, FOLD, &no_main).expect("v1 compiles");
+    add(&src, 0, &[1, 2, 4, 8]);
+    pull(&mut ctx, &mut live, MAIN_BRANCH);
+    live.reload_text(&mut ctx, MAIN_BRANCH, FOLD_VIA_OTHER_VIEW, &no_main)
+        .expect("rebuilding the iteration is accepted");
+    add(&src, 4, &[16]);
+    pull(&mut ctx, &mut live, MAIN_BRANCH);
+    assert_eq!(x_of(&live, MAIN_BRANCH), RESUMED_AT_16);
+    let agreed = src
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_released_predicate();
+    assert!(
+        agreed.contains(&Value::UInt(4)),
+        "every producer still on `src()` has released position 4: {agreed:?}"
+    );
+}
+
+/// A reload that keeps the loop can retry its parked row from the retained driver window.
+#[test]
+fn a_reload_retries_a_parked_row_once_when_its_input_closes() {
+    let (mut ctx, weights) = with_src();
+    let code = indoc! {"
+        x := 0
+        for item in [7, 11]:
+            x += item * sum(src())
+        x
+    "};
+    let mut live = LiveProgram::start_text(&mut ctx, code, &no_main).expect("v1 compiles");
+    add(&weights, 0, &[3]);
+    pull(&mut ctx, &mut live, MAIN_BRANCH);
+    let store = live
+        .held_operators(MAIN_BRANCH)
+        .unwrap()
+        .into_iter()
+        .find(|fan| {
+            fan.upgrade()
+                .is_some_and(|fan| fan.with_input(|input| input.kind() == "InductionStore"))
+        })
+        .expect("the loop owns an induction store");
+    assert_eq!(x_of(&live, MAIN_BRANCH), 0, "the sum is still open");
+
+    let edited = format!("{} + 1\n", code.trim_end());
+    live.reload_text(&mut ctx, MAIN_BRANCH, &edited, &no_main)
+        .expect("only the program result changes");
+    assert!(
+        live.held_operators(MAIN_BRANCH)
+            .unwrap()
+            .iter()
+            .any(|fan| store.ptr_eq(fan)),
+        "the edited version keeps the store and its loop driver"
+    );
+    weights
+        .write()
+        .unwrap()
+        .set_yield_predicate(Predicate::True);
+    pull(&mut ctx, &mut live, MAIN_BRANCH);
+    assert_eq!(x_of(&live, MAIN_BRANCH), 54, "each row contributes once");
+    pull(&mut ctx, &mut live, MAIN_BRANCH);
+    assert_eq!(
+        x_of(&live, MAIN_BRANCH),
+        54,
+        "an idle run cannot replay the row"
     );
 }
 

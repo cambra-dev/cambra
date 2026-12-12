@@ -2,13 +2,14 @@
 // InferCtx (Step 7c)
 // ---------------------------------------------------------------------------
 
+use crate::ccl::expr::CallObligation;
 use crate::ccl::infer::solver::Solver;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::ccl::capabilities::{
     Blame, Capabilities, Capability, CapabilitySet, CapabilityVar, CapabilityVarId, Effect, Every,
-    Filter, LocatedCapability, Repr, Requirement, Upper,
+    Filter, KeyTransport, LocatedCapability, Repr, Requirement, Upper,
 };
 use crate::ccl::ccl_utils::TermMemo;
 use crate::ccl::infer::solver::barrier::EdgeReport;
@@ -25,8 +26,8 @@ use std::rc::Rc;
 use crate::ccl::infer::{InferError, LocatedInferError};
 use crate::ccl::provenance::NodeId;
 use crate::ccl::{
-    BarrierVar, BindingTransparency, Bound, Expr, InferVar, Level, Lit, Name, Refinement, Type,
-    TypedBinding, TypedExpr, TypedExprNode,
+    BindingTransparency, Bound, Expr, InferVar, Level, Lit, Name, Refinement, Type, TypedBinding,
+    TypedExpr, TypedExprNode,
 };
 use crate::util::ScopeStack;
 
@@ -39,6 +40,7 @@ use crate::ccl::Duplicate;
 use crate::ccl::infer::solver::traits::{
     Assoc, InstanceTable, MethodCall, MethodRow, StdTrait, Trait, TraitObligation,
 };
+use crate::ccl::mut_read::selections::Selecting;
 use crate::ccl::ty::{KindPin, TraitRequirement};
 
 /// A lexical-scope entry: the binder's polymorphic scheme.
@@ -132,9 +134,7 @@ pub(super) fn should_generalize(
         TypedExprNode::TraitFn { .. } => true,
         _ => false,
     };
-    polymorphic_form
-        && (type_level(solver, &def.ty) > level
-            || crate::ccl::capabilities::input_capability_level(solver, &def.ty) > level)
+    polymorphic_form && type_level(solver, &def.ty) > level
 }
 
 /// Emission context for Cambra's inference algorithm (Pass 1).
@@ -154,11 +154,6 @@ pub(super) struct InferCtx {
     /// The nodes under emission, innermost last: each one's capability variable, which its
     /// `capabilities` slot holds until coalesce resolves it.
     node_capabilities: Vec<NodeCapabilities>,
-    /// Each use's copies of its definition's capability variables, which the specialization the
-    /// use mints takes.
-    pub(super) use_capabilities: crate::ccl::capabilities::UseCapabilities,
-    /// Each use's copies of its definition's capability variables, which the specialization the
-    /// use mints takes and is keyed by.
     /// The capability variable of the tree's root, once it has been emitted.
     root_capabilities: Option<Rc<CapabilityVar>>,
     /// How many refinement predicates of written types are under emission
@@ -172,6 +167,7 @@ pub(super) struct InferCtx {
     /// emitted; which capability variables a capability reaches is decided by their telescopes
     /// ([`CapabilityVar::in_scope`]).
     places: HashMap<Name, PlaceBinding>,
+    root_cells: HashSet<Name>,
     /// Each statement emitted, with the variable collecting what it causes and the one of
     /// the body it stands in.
     capability_statements: Vec<(NodeId, Rc<CapabilityVar>, Option<CapabilityVarId>)>,
@@ -181,29 +177,28 @@ pub(super) struct InferCtx {
     effect_loops: Vec<EffectLoop>,
     /// Each ordered loop's source, for [`InferCtx::order_keyed_loops`].
     ordered_loops: Vec<OrderedLoop>,
-    /// Each `with begin():` block in statement position emitted, with the variable collecting
-    /// what its body causes.
-    capability_transactions: Vec<(NodeId, Rc<CapabilityVar>)>,
+    /// The transaction blocks emitted and their body capabilities.
+    capability_transactions: Vec<TransactionBody>,
     /// Each `try` emitted, innermost first: a `try` is recorded once its body is emitted.
     capability_tries: Vec<TryFrame>,
     /// Each `raise`'s node and the type of what it raises, which must be one the compiler carries
     /// as an exception ([`InferCtx::uncompiled_exceptions`]).
     effect_raises: Vec<(NodeId, Type)>,
-    /// Each call whose callee's type was an inference variable when the call was emitted, by
-    /// the variable collecting what the call causes, with that type. The callee may be a
-    /// parameter, whose function each use of the definition passes ([`Self::settle_catches`]).
-    capability_calls_of_variables: Vec<(Rc<CapabilityVar>, Type)>,
     /// What lowering marks each marked node as: an expression statement, which an inert one
     /// is refused among, or a sink binding, which causes `AffectWorld`.
     pub(super) marks: HashMap<NodeId, crate::ccl::lower::Mark>,
+    /// The copies of read selections the `let`s in scope bind, and the operands whose selections
+    /// the nodes under emission take ([`super::selection`]).
+    pub(super) selector: crate::ccl::mut_read::selections::Selector<super::selection::Selection>,
+    /// The selection the rule of the node under emission began, at a read's mention.
+    pub(super) selection: Option<super::selection::Selection>,
+
     /// Each public member of the module, with its type and its `let`.
     capability_public: Vec<(Name, Type, NodeId)>,
     /// Each generalized `def` whose `requires` clause is an upper bound: its type, the level
     /// it generalized at, the trait requirements it writes, where its clauses are written,
     /// and its node ([`InferCtx::requirements_beyond_clauses`]).
     bounded_requires: Vec<BoundedRequires>,
-    /// The variable of every call site ([`InferCtx::call_capabilities`]).
-    capability_calls: HashSet<CapabilityVarId>,
     /// Lexical scope: name → [`Binding`] for in-scope variables and let-bound
     /// names. Lambda params and `Case`/`Loop` binders bind monomorphically; a
     /// polymorphic `let` additionally stashes its typed definition subtree so
@@ -316,7 +311,7 @@ pub(super) struct InferCtx {
     /// clauses of the polymorphic annotations whose right-hand sides enclose it.
     /// Every obligation `require_trait` mints takes those about its trait
     /// (`src/ccl/design/type-parameters.md`, "Obligations under assumptions").
-    assumptions: Vec<Rc<TraitRequirement>>,
+    pub(super) assumptions: Vec<Rc<TraitRequirement>>,
     /// The binders in lexical scope at the current emission position — what
     /// [`Typing::fresh`] stamps on each minted variable as its telescope.
     /// Extended and restored by `scoped` / `scoped_let` in lockstep with
@@ -352,10 +347,6 @@ pub(super) struct InferCtx {
     /// The [`DefGroup`](crate::ccl::TypedExprNode::DefGroup)s whose emission encloses the
     /// current position, innermost last.
     pub(super) groups: Vec<OpenGroup>,
-    /// Each trait function's call emitted, by its node: the obligation its emission placed,
-    /// and the function it calls, for the application that passes it its arguments
-    /// ([`Typing::bind_instance_function_called`]).
-    pub(super) trait_calls: HashMap<NodeId, (Rc<TraitObligation>, smol_str::SmolStr, Vec<Type>)>,
     /// How many errors emission has recovered from ([`Typing::recoveries`]).
     recoveries: usize,
     /// Failure nodes, including suppressed cascades, whose statements a restart omits.
@@ -453,15 +444,13 @@ impl DeferredMethod {
 
     /// The error for a call whose receiver's type never arrived.
     pub(super) fn unresolved(&self) -> LocatedInferError {
-        LocatedInferError {
-            error: InferError::UnresolvedMethod {
+        LocatedInferError::new(
+            InferError::UnresolvedMethod {
                 method: self.obligation.trait_.name().to_string(),
                 receiver: None,
             },
-            node_id: self.node,
-            also: Box::default(),
-            related: crate::ccl::infer::RelatedPositions::default(),
-        }
+            self.node,
+        )
     }
 }
 
@@ -494,9 +483,9 @@ struct CapabilityFrame {
 /// Where emission bound a mutable variable or a feed ([`InferCtx::places`]).
 #[derive(Debug, Clone)]
 struct PlaceBinding {
-    /// A transactional mutable variable, or a parameter passed one: reading or writing it
-    /// requires `Transaction`, and its capabilities are `ReadTxn` and `WriteTxn`.
-    transactional: bool,
+    /// A root cell, or a parameter passed one: reading or writing it
+    /// requires `Transaction`, and its capabilities are `ReadCell` and `WriteCell`.
+    transaction_domain: Option<Type>,
     /// A feed, which a clause names in `Append(f)`; every other binder here is a mutable
     /// variable.
     feed: bool,
@@ -507,12 +496,12 @@ struct PlaceBinding {
 }
 
 /// How what a node's children require and cause reaches the node's own capabilities.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Inflow {
     /// All of it: what a child does, evaluating the node does.
     All,
     /// All but `Transaction`, which a `with begin():` block supplies to its body.
-    DischargesTransaction,
+    DischargesTransaction(Requirement),
     /// None of it: making a function does nothing, and what its body does is latent in the
     /// function's type, which the body's variable flows into ([`Typing::function_body`]).
     Closed,
@@ -522,7 +511,9 @@ impl Inflow {
     fn of(node: &TypedExprNode) -> Inflow {
         match node {
             TypedExprNode::Lambda { .. } => Inflow::Closed,
-            TypedExprNode::Begin { .. } => Inflow::DischargesTransaction,
+            TypedExprNode::Begin { domain, .. } => {
+                Inflow::DischargesTransaction(Requirement::transaction_of_domain(domain))
+            }
             _ => Inflow::All,
         }
     }
@@ -611,7 +602,7 @@ struct OrderedLoop {
 /// Whether what `var` collects, a loop body's capabilities, makes its iterations interact: a write
 /// to an induction variable not among `declared`, the ones the body declares, outlives the
 /// iteration, and so does an exception, which a `try` in the body would have stopped before it
-/// reached `var` (`docs/chl-spec.md`, "Ordered loops"). `WriteTxn(x)` orders nothing:
+/// reached `var` (`docs/chl-spec.md`, "Ordered loops"). `WriteCell(x)` orders nothing:
 /// the run's transactions commit in commit order, whatever position the iteration has.
 fn iterations_interact(
     solver: &mut Solver,
@@ -656,7 +647,7 @@ fn interacting(
     // A write to a variable the iteration declares stays in it. `Effect` and `Write(*)` hold a
     // write to every variable, the accumulators outside the loop's too.
     var.resolved(solver).into_iter().find(|l| match &l.item {
-        Capability::Causes(Effect::Write(x)) => !declared.contains(x),
+        Capability::Causes(Effect::Write(x)) => !declared.contains(&x.root),
         // `Effect` and `Write(*)` hold a write to every variable, the accumulators outside the
         // loop's too, and `Raise(*)` an exception of every type.
         item => item.orders_a_loop(solver),
@@ -669,6 +660,13 @@ struct TryFrame {
     var: Rc<CapabilityVar>,
     clauses: Vec<Type>,
     node: NodeId,
+}
+
+struct TransactionBody {
+    node: NodeId,
+    var: Rc<CapabilityVar>,
+    domain: Type,
+    valued: bool,
 }
 
 /// The capabilities of every function nested in `ty`, including functions reached through
@@ -731,25 +729,6 @@ fn receives_a_value(solver: &mut Solver, ty: &Type) -> bool {
             continue;
         }
         stack.extend(v.bounds(solver).lower().iter().map(|b| b.ty.clone()));
-    }
-    false
-}
-
-/// Whether one of `targets` flows into `var`, through any edge whatever it filters.
-fn reaches_any(
-    solver: &Solver,
-    var: &Rc<CapabilityVar>,
-    targets: &HashSet<CapabilityVarId>,
-) -> bool {
-    let mut seen = HashSet::new();
-    let mut stack = vec![Rc::clone(var)];
-    while let Some(v) = stack.pop() {
-        if targets.contains(&v.uid) {
-            return true;
-        }
-        if seen.insert(v.uid) {
-            stack.extend(v.incoming(solver).into_iter().map(|(source, _)| source));
-        }
     }
     false
 }
@@ -998,7 +977,6 @@ impl InferCtx {
             poisoned_reads: 0,
             instances: Rc::default(),
             groups: Vec::new(),
-            trait_calls: HashMap::new(),
             recoveries: 0,
             failed_nodes: Vec::new(),
             statement_owners: HashMap::new(),
@@ -1007,20 +985,20 @@ impl InferCtx {
             selected_methods: Rc::default(),
             place_reads: HashMap::new(),
             node_capabilities: Vec::new(),
-            use_capabilities: Default::default(),
             root_capabilities: None,
             written_type_predicates: 0,
             predicate_root_next: false,
             places: HashMap::new(),
+            root_cells: HashSet::new(),
             capability_statements: Vec::new(),
             effect_loops: Vec::new(),
             ordered_loops: Vec::new(),
             capability_transactions: Vec::new(),
             capability_tries: Vec::new(),
             effect_raises: Vec::new(),
-            capability_calls_of_variables: Vec::new(),
             marks: HashMap::new(),
-            capability_calls: HashSet::new(),
+            selector: Default::default(),
+            selection: None,
             capability_public: Vec::new(),
             bounded_requires: Vec::new(),
         }
@@ -1076,25 +1054,15 @@ impl InferCtx {
     /// a `try` stops. The `try`s are taken innermost first, because what reaches an outer one's
     /// body is what its inner ones let through.
     pub(super) fn settle_catches(&mut self) -> Vec<LocatedInferError> {
-        crate::ccl::capabilities::exceptions_settled(&mut self.solver);
+        crate::ccl::capabilities::capability_types_settled(&mut self.solver);
         // A call of a function no value of the definition's own flows into, such as a
-        // parameter's, causes what each use passes. A `try` reaching one may catch at any use,
-        // so none of its clauses is dead at the definition.
-        let open: HashSet<CapabilityVarId> = self
-            .capability_calls_of_variables
-            .iter()
-            .filter(|(_, callee)| !receives_a_value(&mut self.solver, callee))
-            .map(|(call, _)| call.uid)
-            .collect();
+        // parameter's, causes what each use passes (`CapabilityVar::supplied_only_by_uses`). A
+        // `try` reaching one may catch at any use, so none of its clauses is dead at the
+        // definition.
         let mut errors = Vec::new();
         for t in &self.capability_tries {
-            if reaches_any(&self.solver, &t.var, &open)
-                || t.var.reaches(&self.solver, &|solver, v| {
-                    v.open_input(solver)
-                        && v.incoming(solver).is_empty()
-                        && v.own(solver).is_empty()
-                        && !v.closed(solver).1
-                })
+            if t.var
+                .reaches(&self.solver, &|solver, v| v.supplied_only_by_uses(solver))
             {
                 continue;
             }
@@ -1200,19 +1168,18 @@ impl InferCtx {
             .expect("the top level's frame stays open through emission")
     }
 
-    /// Enter into the root scope each transactional variable `tree`'s top level declares, whose history no scope ends (`docs/chl-spec.md`,
+    /// Enter into the root scope each root cell `tree`'s top level declares, whose history no scope ends (`docs/chl-spec.md`,
     /// "Discharging requirements and effects"). Every telescope of the run extends the root
     /// scope, so a capability naming one enters every capability variable. Run before
-    /// anything is minted. Lowering refuses a transactional variable declared anywhere but on
+    /// anything is minted. Lowering refuses a cell declared anywhere but on
     /// the top-level chain, and a public member is bound on it.
     pub(super) fn enter_run_owned(&mut self, tree: &Expr) {
+        self.root_cells = crate::ccl::place::root_cells(tree);
         for statement in tree.chain_statements() {
             let owned = match &statement.node {
-                TypedExprNode::MutDecl { binding, .. } => binding
-                    .ty
-                    .history_parts()
-                    .is_some_and(|(domain, _, _)| matches!(domain, Type::Txn))
-                    .then_some(&binding.name),
+                TypedExprNode::MutDecl {
+                    binding, storage, ..
+                } if storage.is_cell() => Some(&binding.name),
                 _ => None,
             };
             if let Some(name) = owned {
@@ -1281,14 +1248,14 @@ impl InferCtx {
             self.root_capabilities = var;
             return slots;
         };
-        let filter = match parent.inflow {
+        let filter = match &parent.inflow {
             Inflow::All => Filter {
                 at: node.at,
                 catches: node.catches,
                 ..Filter::default()
             },
-            Inflow::DischargesTransaction => Filter {
-                discharges: [Requirement::transaction()].into_iter().collect(),
+            Inflow::DischargesTransaction(requirement) => Filter {
+                discharges: [requirement.clone()].into_iter().collect(),
                 at: node.at,
                 catches: node.catches,
                 ..Filter::default()
@@ -1332,21 +1299,35 @@ impl InferCtx {
             .1
     }
 
+    /// Record `item` on `var`, a node's own capability variable, located at the node under
+    /// emission.
+    pub(super) fn record_capability_on(&mut self, var: &Rc<CapabilityVar>, item: Capability) {
+        if let Capability::Requires(r) = &item {
+            r.record(&mut self.solver);
+        }
+        let capability = self.capability(self.of_family(item));
+        var.record(&mut self.solver, capability);
+    }
+
     /// Record where `name` is bound, at the innermost function body, when `ty` is a
     /// mutable variable's or a feed's. `declares` is false for a parameter, whose history
     /// is its argument's.
-    fn bind_capability_name(&mut self, name: &Name, ty: &Type, declares: bool) {
+    fn bind_capability_name(
+        &mut self,
+        name: &Name,
+        ty: &Type,
+        declares: bool,
+        storage: Option<crate::ccl::StorageKind>,
+    ) {
         if let Some((domain, _, history_kind)) = ty.history_parts() {
-            let transactional = matches!(history_kind, crate::ccl::ty::HistoryKind::Overwrite)
-                && matches!(domain, Type::Txn);
+            let run_owned = storage.is_some_and(crate::ccl::StorageKind::is_cell);
             let top_level = self.at_top_level();
             debug_assert!(
-                !(declares && transactional) || top_level,
-                "lowering refuses `{name}`, a transactional variable declared below a module's \
+                !run_owned || top_level,
+                "lowering refuses `{name}`, a cell declared below a module's \
                  top level"
             );
-            // The root scope binds each run-owned transactional variable before emission.
-            let run_owned = declares && transactional;
+            // The root scope binds each run-owned cell before emission.
             assert!(
                 !run_owned || self.capability_frames[0].outer.contains(name),
                 "`{name}` is run-owned, so the root scope binds it before emission"
@@ -1360,8 +1341,7 @@ impl InferCtx {
                     .declares;
                 match history_kind {
                     crate::ccl::ty::HistoryKind::Append => declared.feed = true,
-                    _ if !transactional => declared.variable = true,
-                    _ => {}
+                    crate::ccl::ty::HistoryKind::Overwrite => declared.variable = true,
                 }
             }
             let outlived_by = if run_owned {
@@ -1374,14 +1354,14 @@ impl InferCtx {
             self.places.insert(
                 name.clone(),
                 PlaceBinding {
-                    transactional,
+                    transaction_domain: run_owned.then(|| domain.clone()),
                     feed: matches!(history_kind, crate::ccl::ty::HistoryKind::Append),
                     outlived_by,
                 },
             );
             // Declaring transactional state writes it; its capability outlives this scope.
-            if declares && transactional {
-                self.record_capability(Capability::Causes(Effect::Write(name.clone())));
+            if run_owned {
+                self.record_capability(Capability::Causes(Effect::Write(name.clone().into())));
             }
         }
     }
@@ -1689,30 +1669,6 @@ impl InferCtx {
         ))
     }
 
-    pub(super) fn assume_at_use(&self, obligations: &[Rc<TraitObligation>]) {
-        for obligation in obligations {
-            if obligation.assumptions().is_empty() {
-                obligation.assume_more(&self.assumptions);
-            }
-        }
-    }
-
-    pub(super) fn record_order_assumptions(
-        &mut self,
-        copies: &HashMap<CapabilityVarId, Rc<CapabilityVar>>,
-    ) {
-        for var in copies.values() {
-            for capability in var.own(&self.solver) {
-                if let Capability::Requires(r) = capability.item
-                    && let Some(order) = r.ordering()
-                {
-                    r.record(&mut self.solver);
-                    order.assume_more(&mut self.solver, self.assumptions.iter().cloned());
-                }
-            }
-        }
-    }
-
     /// Hold each loop's order to what its body was found to cause once emission is done. A loop
     /// is ordered, and requires `Orderable` of its positions, from what its body causes when it
     /// is emitted, which is when a requirement can enter the scheme of the function holding
@@ -1815,36 +1771,58 @@ impl InferCtx {
         kept
     }
 
+    pub(super) fn transaction_realm_errors(&mut self) -> Vec<LocatedInferError> {
+        let mut errors = Vec::new();
+        for body in &self.capability_transactions {
+            let active = Requirement::transaction_of_domain(&body.domain);
+            for located in body.var.resolved(&mut self.solver) {
+                let Capability::Requires(requirement) = &located.item else {
+                    continue;
+                };
+                // The block's filter discharges what `implied_by` accepts; this reports by the
+                // same test, so a body's transaction requirement is either discharged or reported.
+                if requirement.transaction_realm().is_none()
+                    || requirement.implied_by(&mut self.solver, &active)
+                {
+                    continue;
+                }
+                errors.push(LocatedInferError::new(
+                    InferError::WrongTransactionRealm {
+                        active: active.to_string(),
+                        required: requirement.resolved_types(&mut self.solver).to_string(),
+                    },
+                    located.at.unwrap_or(body.node),
+                ));
+            }
+        }
+        errors
+    }
+
     /// What was emitted that causes nothing and so does nothing: each `with begin():` block in
     /// statement position whose body writes and feeds nothing (`docs/chl-spec.md`, "8.2
     /// Transactions: `with begin():`"), then each expression statement outside those blocks
-    /// (`docs/chl-spec.md`, "4.9 Expression statement"). A block in value position is its value,
-    /// so [`Typing::transaction_body`] does not record one.
+    /// (`docs/chl-spec.md`, "4.9 Expression statement"). A block in value position produces a value.
     ///
     /// A statement in a polymorphic definition can call a function that only each use of the
-    /// definition determines: a parameter's. That call's variable has nothing flowing into it
-    /// at the definition, where each use fills a copy of its own, so a statement or a block
-    /// reaching one may do something and is not reported.
+    /// definition determines: a parameter's. What that call causes is an input each use supplies
+    /// ([`CapabilityVar::supplied_only_by_uses`]), so a statement or a block reaching one may do
+    /// something and is not reported.
     pub(super) fn does_nothing(&mut self) -> Vec<(NodeId, InferError)> {
-        let undetermined = |solver: &Solver, v: &CapabilityVar| {
-            self.capability_calls.contains(&v.uid)
-                && v.incoming(solver).is_empty()
-                && v.own(solver).is_empty()
-        };
+        let undetermined = |solver: &Solver, v: &CapabilityVar| v.supplied_only_by_uses(solver);
         let mut idle = |var: &CapabilityVar| {
             var.resolved_set(&mut self.solver).causes_nothing()
                 && !var.reaches(&self.solver, &undetermined)
         };
-        let empty: Vec<&(NodeId, Rc<CapabilityVar>)> = self
+        let empty: Vec<_> = self
             .capability_transactions
             .iter()
-            .filter(|(_, var)| idle(var))
+            .filter(|body| !body.valued && idle(&body.var))
             .collect();
         let in_empty =
-            |body: Option<CapabilityVarId>| empty.iter().any(|(_, var)| Some(var.uid) == body);
+            |body: Option<CapabilityVarId>| empty.iter().any(|empty| Some(empty.var.uid) == body);
         empty
             .iter()
-            .map(|(node, _)| (*node, InferError::EmptyTransaction))
+            .map(|body| (body.node, InferError::EmptyTransaction))
             .chain(
                 self.capability_statements
                     .iter()
@@ -1857,26 +1835,63 @@ impl InferCtx {
     /// `item` as a capability recorded at the current node, bound where the variable it names
     /// binds.
     fn capability(&mut self, item: Capability) -> LocatedCapability {
+        let item = item.map_keys(&|name| self.readable_access_key(name));
         LocatedCapability {
             at: Some(self.current_node_id),
             ..self.stated_capability(item)
         }
     }
 
-    /// `item`, a read or a write of a variable, as the capability of its family: `ReadTxn(x)`
-    /// and `WriteTxn(x)` for a transactional `x`, whose history belongs to the run rather than
+    /// [`Self::access_key`], or `None` where the key names the value a read of a mutable
+    /// variable or a cell gave: it is no immutable value outside the statement that reads it, so
+    /// the access ranges over every entry.
+    fn readable_access_key(&self, name: &Name) -> Option<crate::ccl::place::EvaluatedKey> {
+        let reads_a_place = (name.is_anf_temp() || name.is_mut_read())
+            && matches!(
+                self.scope_exits.get(name).and_then(|exits| exits.last()),
+                Some(ScopeExit::Keep)
+            );
+        (!reads_a_place).then(|| self.access_key(name))
+    }
+
+    /// A transparent binder of an atom denotes that atom wherever its key is read.
+    /// In particular a compound write names its index before its read and replacement.
+    fn access_key(&self, name: &Name) -> crate::ccl::place::EvaluatedKey {
+        use crate::ccl::place::EvaluatedKey;
+        let mut key = EvaluatedKey::Value(name.clone());
+        while let EvaluatedKey::Value(name) = &key {
+            let Some(ScopeExit::Discharge(definition)) =
+                self.scope_exits.get(name).and_then(|exits| exits.last())
+            else {
+                break;
+            };
+            let Some(restated) = EvaluatedKey::of(definition) else {
+                break;
+            };
+            if restated == key {
+                break;
+            }
+            key = restated;
+        }
+        key
+    }
+
+    /// `item`, a read or a write of a variable, as the capability of its family: `ReadCell(x)`
+    /// and `WriteCell(x)` for a transactional `x`, whose history belongs to the run rather than
     /// to a scope (`docs/chl-spec.md`, "Discharging requirements and effects").
     fn of_family(&self, item: Capability) -> Capability {
         let transactional = item
             .variable()
             .and_then(|x| self.places.get(x))
-            .is_some_and(|b| b.transactional);
+            .is_some_and(|b| b.transaction_domain.is_some());
         match item {
             Capability::Causes(Effect::Write(x)) if transactional => {
-                Capability::Causes(Effect::WriteTxn(x))
+                Capability::Causes(Effect::WriteCell(x))
             }
-            Capability::Requires(r) if transactional && r.requirement().trait_ == Trait::read() => {
-                Capability::Requires(Requirement::read_txn(r.requirement().terms[0].clone()))
+            Capability::Requires(r) if transactional && *r.trait_() == Trait::read() => {
+                Capability::Requires(Requirement::read_cell_region(
+                    r.footprint().expect("a read names a region").clone(),
+                ))
             }
             item => item,
         }
@@ -1885,11 +1900,16 @@ impl InferCtx {
     /// `item` as a capability a written clause states, bound where the variable it names binds.
     fn stated_capability(&mut self, item: Capability) -> LocatedCapability {
         let item = match item {
+            Capability::Requires(r) if r.transaction_realm().is_some() => {
+                let realm = self.normalize_annotation(r.transaction_realm().unwrap());
+                Capability::Requires(Requirement::transaction_in(&realm))
+            }
             Capability::Requires(r) if r.ordering().is_some() => {
                 let order = r.ordering().unwrap();
                 if matches!(order.capabilities.repr(), Repr::Written(_)) {
                     let positions = self.normalize_annotation(&order.positions);
-                    let capabilities = self.normalize_capabilities(&order.capabilities);
+                    let telescope = self.telescope.clone();
+                    let capabilities = self.normalize_capabilities(&order.capabilities, &telescope);
                     let r = Requirement::orderable_if_required_by(
                         &mut self.solver,
                         positions,
@@ -2221,11 +2241,33 @@ impl InferCtx {
         );
     }
 
+    /// Require `std::txn::Realm` of `realm` at `node`. `at` names what needs it, the subject of a
+    /// failed obligation's "…, which {at} needs".
+    fn require_realm_marker(
+        &mut self,
+        realm: &Type,
+        node: NodeId,
+        at: &dyn Fn() -> String,
+    ) -> Result<(), LocatedInferError> {
+        let trait_ = self.instances.realm_trait().ok_or_else(|| {
+            self.raise(InferError::Unsupported(format!(
+                "realm `{realm}` requires an instance of `std::txn::Realm`"
+            )))
+        })?;
+        self.require_trait(trait_, node, &[realm], None, at)?;
+        Ok(())
+    }
+
     /// Normalize the operands of built-in requirements before recording and bounding a clause.
     fn normalize_written(
         &mut self,
         written: &crate::ccl::capabilities::Written,
     ) -> crate::ccl::capabilities::Written {
+        let restated = Capabilities::written(written.clone())
+            .restate_keys(&|name| Some(self.access_key(name)));
+        let Repr::Written(written) = restated.repr() else {
+            unreachable!("key restatement preserves written clauses")
+        };
         let mut written = written.clone();
         written.set.requires = written
             .set
@@ -2247,7 +2289,11 @@ impl InferCtx {
         reason = "an `Item` reaches a `Type` only through its requirement's trait declaration, \
                   and a trait hashes and orders by its module path and name"
     )]
-    fn normalize_capabilities(&mut self, capabilities: &Capabilities) -> Capabilities {
+    fn normalize_capabilities(
+        &mut self,
+        capabilities: &Capabilities,
+        telescope: &Telescope,
+    ) -> Capabilities {
         let Repr::Written(written) = capabilities.repr() else {
             return capabilities.clone();
         };
@@ -2255,7 +2301,7 @@ impl InferCtx {
             return Capabilities::none();
         }
         let written = self.normalize_written(written);
-        let var = CapabilityVar::fresh(&mut self.solver, self.level, &self.telescope);
+        let var = CapabilityVar::fresh(&mut self.solver, self.level, telescope);
         var.set_open_input(&mut self.solver, written.open_causes);
         // A parameter a clause names relates both ways with the position: what flows in is
         // what the parameter stands for, and the position holds what it stands for. The items
@@ -2300,9 +2346,25 @@ impl InferCtx {
 
     /// The capabilities a call site expects of its callee: a fresh variable whose capabilities flow
     /// into the enclosing function body's, through the body's filter.
-    fn call_capabilities(&mut self) -> Capabilities {
-        let call = CapabilityVar::fresh(&mut self.solver, self.level, &self.telescope);
-        self.capability_calls.insert(call.uid);
+    fn call_capabilities(
+        &mut self,
+        binder: &crate::ccl::FunBinder,
+        discharge: &Subst,
+    ) -> Capabilities {
+        let params = binder.parameter_refs();
+        let keys: BTreeMap<_, _> = params
+            .iter()
+            .filter_map(|(name, slot)| {
+                let n = name.as_ref()?;
+                let key = discharge.footprint_key(n).map(|key| match key {
+                    crate::ccl::place::EvaluatedKey::Value(n) => self.access_key(&n),
+                    key => key,
+                });
+                Some((crate::ccl::place::EvaluatedKey::Value(slot.clone()), key))
+            })
+            .collect();
+        let telescope = with_parameter_references(&self.telescope, &params);
+        let call = CapabilityVar::fresh(&mut self.solver, self.level, &telescope);
         let at = Some(self.current_node_id);
         let node = self.node_own_capability_var();
         node.flows_from(
@@ -2310,6 +2372,7 @@ impl InferCtx {
             &call,
             Filter {
                 at,
+                keys: (!keys.is_empty()).then(|| Rc::new(KeyTransport::Parameters(keys))),
                 ..Filter::default()
             },
         );
@@ -2410,13 +2473,9 @@ impl InferCtx {
     ) -> (Binding, ScopeExit) {
         let (name, bound_ty) = (&binding.name, &binding.ty);
         // An opaque binder carries no definiens, so a type lifted past it keeps
-        // the name (`close_let_type`) and what the name means there is the type
-        // it is bound at — a fact with no scope, recorded once here. Recorded on
-        // entry rather than on exit because a bound naming it is recorded
-        // *inside* the scope, on a variable that may have been minted outside
-        // (see [`Telescope`]).
+        // the name (`close_let_type`), and what the name means there is the type
+        // it is bound at, recorded here.
         let exit = if binding.transparency == BindingTransparency::Opaque {
-            self.telescope.enter_opaque(name);
             self.opaque_binders.insert(name.clone(), bound_ty.clone());
             ScopeExit::Keep
         } else {
@@ -2467,7 +2526,9 @@ impl InferCtx {
                 Some(Type::Poly(poly)) => poly.requires.clone(),
                 _ => Vec::new(),
             };
-            PolyScheme::poly(self.level, bound_ty.clone()).with_requires(requires)
+            PolyScheme::poly(self.level, bound_ty.clone())
+                .with_requires(requires)
+                .defined_in(&self.telescope)
         } else {
             // Monomorphic: one type, shared by every use, so `instantiate` freshens
             // nothing — uses stay as `Var` references and share the binding's
@@ -2546,20 +2607,6 @@ impl InferCtx {
     /// Restore the node whose rule is running, on both exit paths.
     pub(super) fn leave_node(&mut self, prev: NodeId) {
         self.current_node_id = prev;
-    }
-
-    /// [`Typing::require_trait`], with a variable back for each of the associated types
-    /// `assoc` names, in that order.
-    pub(super) fn require_trait_associating(
-        &mut self,
-        trait_: Trait,
-        operator_node_id: NodeId,
-        operand_types: &[&Type],
-        assoc: &[Assoc],
-        at: &dyn Fn() -> String,
-    ) -> Result<Vec<Type>, LocatedInferError> {
-        self.require_trait_obligation(trait_, operator_node_id, operand_types, assoc, None, at)
-            .map(|(settled, _)| settled)
     }
 
     /// Pass the method calls of a statement, still waiting, to the statement enclosing it.
@@ -2644,9 +2691,9 @@ impl InferCtx {
         })
     }
 
-    /// [`require_trait_associating`](Self::require_trait_associating), with the refinement
-    /// the operator states of one associated type, if it states one, and returning the
-    /// obligation it placed.
+    /// Record an obligation of `trait_` over `operand_types`, with a variable back for each of
+    /// the associated types `assoc` names, in that order, and the refinement the operator
+    /// states of one associated type, if it states one; returns the obligation it placed too.
     pub(super) fn require_trait_obligation(
         &mut self,
         trait_: Trait,
@@ -2693,7 +2740,7 @@ impl InferCtx {
             "infer.require_trait",
             crate::ccl::provenance::Nature::Machinery,
         );
-        let obligation = TraitObligation::new_in(
+        let obligation = TraitObligation::new(
             &self.instances,
             trait_.clone(),
             wanted.clone(),
@@ -2783,13 +2830,38 @@ impl InferCtx {
 
     /// Normalize a user annotation / source type into a solver-ready
     /// `Type`: every `Hole` becomes a fresh inference variable and every
-    /// `BarrierVar` a fresh barrier variable, both at the current level. Everything
+    /// `BarrierHole` a fresh barrier variable, both at the current level. Everything
     /// else — including existing `Infer` vars, the structural variants the
     /// solver operates on, and `Refinement` wrappers (refinements ride the
     /// lattice as refinements) — is kept, recursing to normalize nested holes.
     pub(super) fn normalize_annotation(&mut self, ty: &Type) -> Type {
         let telescope = self.telescope.clone();
         self.normalize_annotation_in(ty, &telescope)
+    }
+
+    /// A function's kind as lowering wrote it, normalized at `telescope`. The witness binders
+    /// riding a data kind normalize like the domain: their types are annotation content at the
+    /// enclosing scope. A kind lowering minted, an annotation's hole or a consumer's data kind,
+    /// holds nothing of a run, so this run takes a fresh data kind of its own in its place per
+    /// occurrence, standing where the annotation does, as a `Hole` is a fresh type.
+    fn normalize_fun_kind_in(
+        &mut self,
+        fun_kind: &crate::ccl::ty::FunKind,
+        telescope: &Telescope,
+    ) -> crate::ccl::ty::FunKind {
+        match fun_kind {
+            crate::ccl::ty::FunKind::Data(Some(ws)) => {
+                crate::ccl::ty::FunKind::Data(Some(Rc::new(
+                    ws.iter()
+                        .map(|w| w.map_types(|t| self.normalize_annotation_in(t, telescope)))
+                        .collect(),
+                )))
+            }
+            crate::ccl::ty::FunKind::Var(v) if v.home().is_none() => {
+                crate::ccl::ty::FunKind::fresh_data_at(&mut self.solver, self.level, telescope)
+            }
+            other => other.clone(),
+        }
     }
 
     /// A function annotation's domain, normalized. A [`Type::SharedHole`] there names one
@@ -2819,22 +2891,14 @@ impl InferCtx {
             // A `Hole` annotation means "infer this" → fresh variable, at
             // the current lexical position (it carries the live telescope).
             Type::Hole => Type::Infer(InferVar::fresh_in(&mut self.solver, self.level, telescope)),
-            // A barrier variable is the same "infer this": each annotation gets its own
-            // copy, which gathers the bounds. Its level is the maximum level of those
-            // bounds (`BarrierVar::level`), so a generalized `let` quantifies it exactly
-            // when a bound reaches above the `let`'s level.
-            Type::BarrierVar(barrier) => {
-                debug_assert!(
-                    barrier.lowers(&self.solver).is_empty()
-                        && barrier.uppers(&self.solver).is_empty(),
-                    "an annotation's barrier variable carries no bounds before normalization"
-                );
-                Type::BarrierVar(BarrierVar::fresh(&mut self.solver,
-                    Rc::clone(barrier.opaque()),
-                    Vec::new(),
-                    Vec::new(),
-                ))
-            }
+            // A barrier is the same "infer this", standing under the opaque binders the body
+            // binds, which its lower bounds name and its resolution drops.
+            Type::BarrierHole(opaque) => Type::Infer(InferVar::barrier(
+                &mut self.solver,
+                self.level,
+                telescope,
+                Rc::clone(opaque),
+            )),
             // A `SharedHole` means "infer this, and it is the same one as that":
             // the *first* occurrence of an id mints the variable and every later
             // one reuses it. That identity is the entire mechanism — it is how a
@@ -2912,12 +2976,6 @@ impl InferCtx {
                 // The result is discarded because a fresh variable cannot conflict
                 // with its first upper bound; a genuine mismatch surfaces later,
                 // when a value flows in and fails against this bound.
-                //
-                // A `ConstrainError::SmtError` swallowed here is not local: a broken
-                // exchange poisons the thread's solver slot permanently
-                // (`smt::Slot::Poisoned`), so every later query returns the same
-                // failure and the first one that reaches `map_constrain_err` aborts
-                // naming a comparison that had nothing to do with it.
                 let _ = constrain_subtype_in(
                     &mut self.solver,
                     &v,
@@ -2944,30 +3002,29 @@ impl InferCtx {
                 codomain: c,
                 capabilities,
             } => {
+                let reads_binder = !binder.is_none()
+                    && crate::ccl::subst::references_enclosing_function(c);
+                let named;
+                let binder = if reads_binder {
+                    named = crate::ccl::subst::named_binder(binder);
+                    &named
+                } else {
+                    binder
+                };
                 let cod_telescope = binder
                     .names()
                     .fold(telescope.clone(), |t, b| t.extended(b.clone()));
-                // The witness binders riding the function normalize like the domain:
-                // their types are annotation content at the enclosing scope.
-                let fun_kind = match fun_kind {
-                        crate::ccl::ty::FunKind::Data(Some(ws)) => {
-                            crate::ccl::ty::FunKind::Data(Some(Rc::new(
-                                ws.iter()
-                                    .map(|w| {
-                                        w.map_types(|t| self.normalize_annotation_in(t, telescope))
-                                    })
-                                    .collect(),
-                            )))
-                        }
-                        // A funkind the annotation left to inference is a fresh one per
-                        // occurrence, as a `Hole` is a fresh type.
-                        crate::ccl::ty::FunKind::Var(v) if v.is_hole() => {
-                            crate::ccl::ty::FunKind::fresh_data_at(&mut self.solver, self.level)
-                        }
-                    other => other.clone(),
-                };
+                let fun_kind = self.normalize_fun_kind_in(fun_kind, telescope);
                 let domain = self.normalize_domain(d, telescope);
-                let codomain = self.normalize_annotation_in(c, &cod_telescope);
+                let codomain = if reads_binder {
+                    // Bounds on variables minted by normalization refer to the enclosing
+                    // binder by its lexical name. Keep the type itself in closed form.
+                    let opened = crate::ccl::subst::open_at_binder_in(&mut self.solver, binder, d, c, crate::ccl::Ids::Fresh);
+                    let normalized = self.normalize_annotation_in(&opened, &cod_telescope);
+                    crate::ccl::subst::close_at_binder(&mut self.solver, binder, &normalized, crate::ccl::Ids::Fresh)
+                } else {
+                    self.normalize_annotation_in(c, &cod_telescope)
+                };
                 // The parts are minted for this function, so they sit under the witness
                 // binders its kind may have, as an instantiated scheme's do.
                 InferVar::place_parts_under(&mut self.solver, &domain, &fun_kind);
@@ -2977,7 +3034,11 @@ impl InferCtx {
                     fun_kind,
                     domain: Box::new(domain),
                     codomain: Box::new(codomain),
-                    capabilities: self.normalize_capabilities(capabilities),
+                    capabilities: {
+                        let telescope =
+                            with_parameter_references(telescope, &binder.parameter_refs());
+                        self.normalize_capabilities(capabilities, &telescope)
+                    },
                 }
             }
             Type::Tuple(ts) => Type::Tuple(
@@ -3021,9 +3082,9 @@ impl InferCtx {
             // A family argument's domains are the index types at the other arguments, so they
             // take those arguments' variables rather than minting their own for a hole.
             Type::Nominal(decl, args) => {
-                let mut out: Vec<Type> = args
-                    .iter()
-                    .map(|t| self.normalize_annotation_in(t, telescope))
+                debug_assert!(args.len() <= decl.params().len());
+                let mut out: Vec<Type> = decl.params().iter().enumerate()
+                    .map(|(i, _)| self.normalize_annotation_in(args.get(i).unwrap_or(&Type::Hole), telescope))
                     .collect();
                 for i in 0..out.len() {
                     let domains = decl.family_domains_at(i, &out);
@@ -3036,7 +3097,7 @@ impl InferCtx {
                         if binders.iter().all(|(n, _)| n.is_none()) {
                             mark_constant_family_holes(&mut self.solver,
                                 body,
-                                &decl.params[i].spelling,
+                                &decl.params()[i].spelling,
                             );
                         }
                     }
@@ -3075,7 +3136,7 @@ impl InferCtx {
             | Type::ChanDom(..)
             | Type::WitnessRef(_)
             | Type::WitnessProjection(_)
-            | Type::Txn
+            | Type::Txn(_)
             // An opened type parameter stands for itself in its definition's body.
             | Type::Param(_)
             | Type::Infer(_) => ty.clone(),
@@ -3099,12 +3160,13 @@ impl InferCtx {
     ///
     /// `mismatch` runs after an edge, in two cases: when the edge records an upper bound on a
     /// barrier variable, whose report it renders whether or not the edge holds, and when the
-    /// edge fails. Either way it sees the bounds the edge recorded. A failing edge that also
-    /// recorded a barrier bound builds the error once, for both. A caller whose message shows
-    /// the inferred type as it stood before the edge resolves it first, as
-    /// [`Typing::bind_annotation`] and [`Typing::bind_poly_annotation`] do. Resolving the types
-    /// inside every predicate the inferred type carries is left to `mismatch`: it copies each
-    /// predicate, and nearly every ascription holds and records no barrier bound.
+    /// edge fails. A failing edge that also recorded a barrier bound builds the error once, for
+    /// both. Either way `mismatch` reads the bounds as they stood before the edge, which sets
+    /// aside the bounds of each variable it writes (`Solver::set_aside_bounds`): a failing
+    /// edge can record bounds before it fails, and the message shows the inferred type the
+    /// annotation was compared with (`src/ccl/design/type-inference.md`, "An annotation
+    /// mismatch shows the type before the edge"). Nearly every ascription holds and records no
+    /// barrier bound, so nearly none resolves anything for its message.
     fn reconcile_annotation(
         &mut self,
         inferred: &Type,
@@ -3221,6 +3283,7 @@ impl InferCtx {
             facts: &self.facts,
         };
         self.cache.at(self.here(), self.here());
+        self.solver.set_aside_bounds();
         let result = constrain_subtype_in(
             &mut self.solver,
             inferred,
@@ -3228,6 +3291,8 @@ impl InferCtx {
             &mut self.cache,
             &scope,
         );
+        let mut before = self.solver.bounds_before();
+        let mut mismatch = |solver: &mut Solver| before.read(solver, &mismatch);
         let failed = result.is_err();
         // A value reaching a type chosen outside a binder it reads is refused for that, whatever
         // else the annotation states: the remedy is a family that names the binder. A shape the
@@ -3240,7 +3305,7 @@ impl InferCtx {
             let refused = map_constrain_err(&mut self.solver, err, "annotation");
             self.settle_annotation_edge(true, |_| refused.clone())?;
         }
-        self.settle_annotation_edge(failed, &mismatch)?;
+        self.settle_annotation_edge(failed, &mut mismatch)?;
 
         Ok(ann_simple)
     }
@@ -3250,7 +3315,7 @@ impl InferCtx {
     fn settle_annotation_edge(
         &mut self,
         failed: bool,
-        mismatch: impl Fn(&mut Solver) -> InferError,
+        mut mismatch: impl FnMut(&mut Solver) -> InferError,
     ) -> Result<(), LocatedInferError> {
         if !failed {
             if self.cache.holds_unreported() {
@@ -3293,7 +3358,7 @@ impl InferCtx {
                 poisoned: false,
             },
         );
-        self.bind_capability_name(name, ty, false);
+        self.bind_capability_name(name, ty, false, None);
         let r = self.under_binder(name, f);
         self.scopes.pop_scope();
         self.scope_exits.get_mut(name).and_then(Vec::pop);
@@ -3379,7 +3444,18 @@ impl InferCtx {
         // bound, whose lower edge carries the exits, as a `let`'s lifted type does
         // (`close_let_type`): the contribution is usually a variable whose refinements
         // arrive as bounds, so the exits apply when the solver forces the edge.
-        let crossing = InferVar::fresh_in(&mut self.solver, self.level, &target_scope);
+        //
+        // A binder the exits keep stays in the contribution's type, erased before any consumer
+        // of it runs ([`ScopeExit::Keep`]), so the variable's scope holds it, as a feed's row
+        // does ([`Self::feed_row`]).
+        let joined = self.joined_in_crossing(&crossed);
+        let mut scope = target_scope;
+        for (name, joined) in crossed.iter().zip(joined).rev() {
+            if !joined && matches!(self.exit_of(name), ScopeExit::Keep) {
+                scope = scope.extended(name.clone());
+            }
+        }
+        let crossing = InferVar::fresh_in(&mut self.solver, self.level, &scope);
         let bound = Bound::with_subst(&mut self.solver, contribution.clone(), exits);
         enforce_bound_scope(&mut self.solver, &crossing, "lower", &bound);
         crossing
@@ -3825,6 +3901,82 @@ impl TelescopeWalk for InferCtx {
 }
 
 impl InferCtx {
+    /// A written clause's path against the type of the cell it starts at, as a projected write
+    /// is checked: each field exists, each key has the collection's key type and names an
+    /// immutable value, and the last entry may be missing.
+    fn check_clause_path(
+        &mut self,
+        name: &Name,
+        region: &crate::ccl::place::Footprint,
+        references: &[(Option<&Name>, Name)],
+    ) -> Result<(), LocatedInferError> {
+        use crate::ccl::infer::emit::{
+            PathAccess, check_projected_container, projected_entry_type, projected_field_type,
+        };
+        use crate::ccl::place::{EvaluatedKey, FootprintStep};
+        let ty = self.instantiate_binding(name)?;
+        let mut content = ty
+            .as_place()
+            .expect("a checked clause has a place root")
+            .value
+            .clone();
+        let at = self.current_node_id;
+        for (i, step) in region.path.iter().enumerate() {
+            check_projected_container(&content, at)?;
+            content = match step {
+                FootprintStep::Field(key) => projected_field_type(&content, name, key, at)?,
+                FootprintStep::Index(Some(key)) => {
+                    let ty = match key {
+                        EvaluatedKey::Literal(lit) => {
+                            let _g = crate::ccl::provenance::enter(
+                                at,
+                                "infer.clause_key",
+                                crate::ccl::provenance::Nature::Machinery,
+                            );
+                            self.lit_singleton(lit)
+                        }
+                        EvaluatedKey::Value(key) => {
+                            let key = if key.pi_bound_index() == Some(0) {
+                                references
+                                    .iter()
+                                    .find_map(|(n, reference)| {
+                                        (reference == key).then_some(*n).flatten()
+                                    })
+                                    .ok_or_else(|| {
+                                        self.raise(InferError::Unsupported(
+                                            "a written capability key names no parameter".into(),
+                                        ))
+                                    })?
+                            } else {
+                                key
+                            };
+                            let ty = self.instantiate_binding(key)?;
+                            if self.places.contains_key(key) || ty.is_place() {
+                                return Err(self.raise(InferError::Unsupported(format!("a written capability key must name an immutable value, got `{key}`"))));
+                            }
+                            ty
+                        }
+                    };
+                    projected_entry_type(
+                        &content,
+                        &ty,
+                        name,
+                        PathAccess::Capability,
+                        i + 1 == region.path.len(),
+                        at,
+                        self,
+                    )?
+                }
+                FootprintStep::Index(None) => {
+                    return Err(self.raise(InferError::Unsupported(
+                        "a written cell capability key must identify an exact entry".into(),
+                    )));
+                }
+            };
+        }
+        Ok(())
+    }
+
     /// `sub <: sup`, with `sup` read under `discharge`: an argument against its parameter, the
     /// parameters before it discharged at their arguments ([`Typing::apply`]).
     fn require_sub_discharged(
@@ -3906,6 +4058,38 @@ impl InferCtx {
 }
 
 impl Typing for InferCtx {
+    fn require_realm(
+        &mut self,
+        realm: &Type,
+        node: NodeId,
+        at: &dyn Fn() -> String,
+    ) -> Result<(), LocatedInferError> {
+        fn open(ty: &Type) -> bool {
+            match ty {
+                Type::Param(_)
+                | Type::FamilyApp(_)
+                | Type::Infer(_)
+                | Type::WitnessRef(_)
+                | Type::WitnessProjection(_)
+                | Type::BarrierHole(_)
+                | Type::SharedHole(_)
+                | Type::Hole
+                | Type::BoundedHole(_) => true,
+                Type::Nominal(decl, _) => {
+                    decl.implicit_args().iter().any(|t| t.holds_type(&open))
+                        || decl.const_args().iter().any(|arg| !arg.params().is_empty())
+                }
+                _ => false,
+            }
+        }
+        if realm.holds_type(&open) || !crate::ccl::free_names::names_in_type(realm).is_empty() {
+            return Err(self.raise(InferError::Unsupported(
+                "a realm must name a concrete nominal type".into(),
+            )));
+        }
+        self.require_realm_marker(realm, node, at)
+    }
+
     fn std_trait(&self, named: StdTrait) -> Trait {
         self.instances.std_trait(named)
     }
@@ -3932,18 +4116,32 @@ impl Typing for InferCtx {
         if parameter.parameter_mode == crate::ccl::place::ParameterMode::Borrow
             && let Type::Infer(variable) = ty
         {
-            let value = self
-                .require_trait(
-                    Trait::place_value(),
-                    parameter.occurrence.id(),
-                    &[ty],
-                    Some(Assoc::output()),
-                    &|| "the value read from a borrowed place".to_string(),
-                )?
-                .expect("PlaceValue associates its read type");
+            // A place read is no call, so its obligation is carried out by no node.
+            let (value, _) = self.require_trait(
+                Trait::place_value(),
+                parameter.occurrence.id(),
+                &[ty],
+                Some(Assoc::output()),
+                &|| "the value read from a borrowed place".to_string(),
+            )?;
+            let value = value.expect("PlaceValue associates its read type");
             self.place_reads.insert(variable.uid, value);
         }
         Ok(())
+    }
+
+    fn under_opaque_binders<R>(&mut self, names: &[Name], f: impl FnOnce(&mut Self) -> R) -> R {
+        for name in names {
+            self.scope_exits
+                .entry(name.clone())
+                .or_default()
+                .push(ScopeExit::Keep);
+        }
+        let r = self.under_binders(names, f);
+        for name in names {
+            self.scope_exits.get_mut(name).and_then(Vec::pop);
+        }
+        r
     }
 
     fn solver(&mut self) -> &mut Solver {
@@ -4016,11 +4214,21 @@ impl Typing for InferCtx {
         errors
     }
 
-    fn bind_instance_function_called(&mut self, function: NodeId) -> Result<(), LocatedInferError> {
-        let Some((obligation, name, operands)) = self.trait_calls.get(&function).cloned() else {
+    fn bind_instance_function_called(&mut self, function: &Expr) -> Result<(), LocatedInferError> {
+        let TypedExprNode::TraitFn {
+            function,
+            operands,
+            obligation,
+            ..
+        } = &function.node
+        else {
             return Ok(());
         };
-        super::emit::bind_selected_instance_function(&obligation, &name, &operands, self)
+        let obligation = obligation
+            .get()
+            .cloned()
+            .expect("emission places a trait function's obligation before its call applies it");
+        super::emit::bind_selected_instance_function(&obligation, function, operands, self)
     }
 
     fn pred_memo(&self) -> TermMemo {
@@ -4071,6 +4279,10 @@ impl Typing for InferCtx {
         self.scopes.lookup(name).is_some()
     }
 
+    fn is_root_cell(&self, name: &Name) -> bool {
+        self.root_cells.contains(name)
+    }
+
     fn binds_place(&self, name: &Name) -> bool {
         self.places.contains_key(name)
     }
@@ -4112,6 +4324,14 @@ impl Typing for InferCtx {
         self.normalize_annotation(ann)
     }
 
+    fn normalize_fun_kind(
+        &mut self,
+        fun_kind: &crate::ccl::ty::FunKind,
+    ) -> crate::ccl::ty::FunKind {
+        let telescope = self.telescope.clone();
+        self.normalize_fun_kind_in(fun_kind, &telescope)
+    }
+
     fn require_trait(
         &mut self,
         trait_: Trait,
@@ -4119,11 +4339,20 @@ impl Typing for InferCtx {
         operand_types: &[&Type],
         assoc: Option<Assoc>,
         at: &dyn Fn() -> String,
-    ) -> Result<Option<Type>, LocatedInferError> {
+    ) -> Result<(Option<Type>, CallObligation), LocatedInferError> {
         let wanted: Vec<Assoc> = assoc.into_iter().collect();
-        let settled =
-            self.require_trait_associating(trait_, operator_node_id, operand_types, &wanted, at)?;
-        Ok(settled.into_iter().next())
+        let (settled, obligation) = self.require_trait_obligation(
+            trait_,
+            operator_node_id,
+            operand_types,
+            &wanted,
+            None,
+            at,
+        )?;
+        Ok((
+            settled.into_iter().next(),
+            CallObligation::placed(obligation),
+        ))
     }
 
     fn require_trait_refined(
@@ -4135,8 +4364,8 @@ impl Typing for InferCtx {
         assoc: Assoc,
         refinement: crate::ccl::RefinementTemplate,
         at: &dyn Fn() -> String,
-    ) -> Result<Type, LocatedInferError> {
-        let (settled, _) = self.require_trait_obligation(
+    ) -> Result<(Type, CallObligation), LocatedInferError> {
+        let (settled, obligation) = self.require_trait_obligation(
             trait_,
             operator_node_id,
             operand_types,
@@ -4144,10 +4373,11 @@ impl Typing for InferCtx {
             Some((assoc.clone(), refinement, operand_exprs)),
             at,
         )?;
-        Ok(settled
+        let ty = settled
             .into_iter()
             .next()
-            .expect("an operator asking for an association gets its position back"))
+            .expect("an operator asking for an association gets its position back");
+        Ok((ty, CallObligation::placed(obligation)))
     }
 
     fn type_annotation_predicates(&mut self, ty: &mut Type) -> Result<(), LocatedInferError> {
@@ -4244,7 +4474,7 @@ impl Typing for InferCtx {
             // A parameter standing for a clause opens to a capability variable holding a capability
             // that names it rigidly, as an opened type parameter stands for itself: the body
             // is checked against what any use passes. Instantiation drops the capability, so a
-            // use's copy holds what its arguments bring (`freshen_capability_var`).
+            // use's copy holds what its arguments bring (`copy_var`).
             if let Some(Type::Nominal(decl, _)) = &bound
                 && (*decl == crate::ccl::nominal::effect()
                     || *decl == crate::ccl::nominal::context())
@@ -4264,7 +4494,7 @@ impl Typing for InferCtx {
                 );
                 // `E <: Effect except RunTransaction`: what each use passes for the
                 // parameter holds none of what the bound takes away, and each use's copy of
-                // the variable keeps the bound (`freshen_capability_var`).
+                // the variable keeps the bound (`copy_var`).
                 if !opened.clause_except.is_empty() {
                     let mut set = CapabilitySet::default();
                     let every = Every::of_direction(of_causes)
@@ -4451,15 +4681,27 @@ impl Typing for InferCtx {
             inner: &scope,
             facts: &facts,
         };
-        crate::ccl::infer::solver::smt::refuted(&mut self.solver, &scope).unwrap_or(false)
+        crate::ccl::infer::solver::smt::refuted(&mut self.solver, &scope).proven()
     }
 
     fn function_body<R>(
         &mut self,
         recorded: &Type,
-        f: impl FnOnce(&mut Self) -> R,
-    ) -> (R, Capabilities) {
-        let var = CapabilityVar::fresh(&mut self.solver, self.level, &self.telescope);
+        binder: &crate::ccl::FunBinder,
+        f: impl FnOnce(&mut Self) -> Result<R, LocatedInferError>,
+    ) -> Result<(R, Capabilities), LocatedInferError> {
+        let params = binder.parameter_refs();
+        let keys: BTreeMap<_, _> = params
+            .iter()
+            .filter_map(|(name, slot)| {
+                Some((
+                    crate::ccl::place::EvaluatedKey::Value((*name)?.clone()),
+                    Some(crate::ccl::place::EvaluatedKey::Value(slot.clone())),
+                ))
+            })
+            .collect();
+        let telescope = with_parameter_references(&self.telescope, &params);
+        let var = CapabilityVar::fresh(&mut self.solver, self.level, &telescope);
         // A `def`'s clauses, which lowering stamps on the lambda whose body is the `def`'s:
         // what they list is the function's whatever its body does, and a clause under `only`
         // bounds what the body may add (`docs/chl-spec.md`, "Writing requirements and
@@ -4525,25 +4767,30 @@ impl Typing for InferCtx {
         let r = f(self);
         let frame = self.capability_frames.pop().expect("this body's frame");
         self.last_body_declares = frame.declares;
-        // What the body does reaches the function's type, minted outside the function: nothing
-        // naming a variable the body binds, its parameters' included, enters it
-        // ([`CapabilityVar::in_scope`]). So does what its parameters' refinement predicates
-        // require, since each call supplies what the parameter types read: a version for a
-        // transactional variable, a position for an induction variable. A body or a predicate
-        // nothing reaches holds no variable, and adds nothing to the function's.
+        let r = r?;
+        // The function type retains the parameter coordinates of its keys. Its
+        // capabilities include those of the body and of the parameter predicates.
         let frame = self
             .node_capabilities
             .last_mut()
             .expect("a lambda's body is emitted inside its frame");
         let (body, predicates) = (frame.body.take(), std::mem::take(&mut frame.predicates));
+        let keys = (!keys.is_empty()).then(|| Rc::new(KeyTransport::Parameters(keys)));
         for reached in body.into_iter().chain(predicates) {
-            var.flows_from(&mut self.solver, &reached, Filter::default());
+            var.flows_from(
+                &mut self.solver,
+                &reached,
+                Filter {
+                    keys: keys.clone(),
+                    ..Filter::default()
+                },
+            );
         }
         // A `_` in a parameter's type whose capabilities reach a bounded clause of the `def`
         // takes the bound, so a use passing more is refused at the call.
         var.bound_holes_reaching(&mut self.solver);
         self.settle_by_kind(&var, recorded.fun_kind());
-        (r, Capabilities::var(var))
+        Ok((r, Capabilities::var(var)))
     }
 
     fn composed_capabilities(&mut self, recorded: &Type, parts: &[Type]) -> Capabilities {
@@ -4640,25 +4887,32 @@ impl Typing for InferCtx {
         self.settle_links_since(start, scheme);
     }
 
-    fn check_written(&self, capabilities: &Capabilities) -> Result<(), LocatedInferError> {
+    fn check_written(
+        &mut self,
+        capabilities: &Capabilities,
+        signature: &crate::ccl::FunBinder,
+    ) -> Result<(), LocatedInferError> {
         let Repr::Written(written) = capabilities.repr() else {
             return Ok(());
         };
-        // What `except` takes away is named like what the clauses list.
-        let taken: Vec<Capability> = written
-            .set
-            .params
-            .iter()
-            .flat_map(|p| p.except.iter().cloned())
-            .chain(
-                written
-                    .set
-                    .tops
-                    .iter()
-                    .flat_map(|t| t.except.iter().cloned()),
-            )
-            .collect();
-        for item in written.items().chain(taken) {
+        let mut items: Vec<Capability> = written.items().collect();
+        items.reverse();
+        let references = signature.parameter_refs();
+        while let Some(item) = items.pop() {
+            match &item {
+                Capability::Every(top) => items.extend(top.except.iter().rev().cloned()),
+                Capability::Param(param) => items.extend(param.except.iter().rev().cloned()),
+                _ => {}
+            }
+            if let Capability::Requires(requirement) = &item
+                && let Some(realm) = requirement.transaction_realm()
+            {
+                let realm = self.normalize_annotation(realm);
+                // A clause's realm may be a type parameter, which a failed obligation reports as
+                // "No requirement states that `R` is Realm, which a `Transaction(R)` clause needs".
+                let at = || format!("a `Transaction({realm})` clause");
+                self.require_realm_marker(&realm, self.current_node_id, &at)?;
+            }
             if let Capability::Causes(Effect::Raise(raised)) = &item
                 && crate::ccl::capabilities::uncompiled_exception_part(&raised.ty).is_some()
             {
@@ -4672,12 +4926,14 @@ impl Typing for InferCtx {
             let binder = self.places.get(name);
             let fits = match &item {
                 Capability::Causes(Effect::Append(_)) => binder.is_some_and(|b| b.feed),
-                Capability::Causes(Effect::WriteTxn(_)) => binder.is_some_and(|b| b.transactional),
-                Capability::Requires(r) if r.requirement().trait_ == Trait::read_txn() => {
-                    binder.is_some_and(|b| b.transactional)
+                Capability::Causes(Effect::WriteCell(_)) => {
+                    binder.is_some_and(|b| b.transaction_domain.is_some())
+                }
+                Capability::Requires(r) if *r.trait_() == Trait::read_cell() => {
+                    binder.is_some_and(|b| b.transaction_domain.is_some())
                 }
                 Capability::Causes(_) | Capability::Requires(_) => {
-                    binder.is_some_and(|b| !b.feed && !b.transactional)
+                    binder.is_some_and(|b| !b.feed && b.transaction_domain.is_none())
                 }
                 Capability::Param(_) | Capability::Every(_) => {
                     unreachable!("a parameter, `Effect` and `Context` name no variable")
@@ -4689,25 +4945,39 @@ impl Typing for InferCtx {
                     at: written.at,
                 }));
             }
+            if let Some(region) = item.footprint()
+                && !region.path.is_empty()
+            {
+                self.check_clause_path(name, region, &references)
+                    .map_err(|mut located| {
+                        located.error = InferError::WrittenClause {
+                            error: Box::new(located.error),
+                            at: written.at,
+                        };
+                        located
+                    })?;
+            }
         }
         Ok(())
     }
 
     fn record_capability(&mut self, item: Capability) {
-        if let Capability::Requires(r) = &item {
-            r.record(&mut self.solver);
-        }
         // Recorded on the node, whatever binds the variable: a node's capabilities are what
         // evaluating it does. What names a variable stops at the first capability variable
         // minted outside its binder ([`CapabilityVar::in_scope`]).
-        let capability = self.capability(self.of_family(item));
         let node = self.node_own_capability_var();
-        node.record(&mut self.solver, capability);
+        self.record_capability_on(&node, item);
     }
 
-    fn record_transactional_access(&mut self, name: &Name) {
-        if self.places.get(name).is_some_and(|b| b.transactional) {
-            self.record_capability(Capability::Requires(Requirement::transaction()));
+    fn record_cell_access(&mut self, name: &Name) {
+        if let Some(domain) = self
+            .places
+            .get(name)
+            .and_then(|b| b.transaction_domain.as_ref())
+        {
+            self.record_capability(Capability::Requires(Requirement::transaction_of_domain(
+                domain,
+            )));
         }
     }
 
@@ -4723,14 +4993,41 @@ impl Typing for InferCtx {
         let Some(place) = self.places.get(name) else {
             return;
         };
-        // A written type's predicate reading a transactional variable makes the type one per
+        // A written type's predicate reading a root cell makes the type one per
         // version, which needs a transaction to supply it and grants no access to the variable
         // (`src/ccl/design/mutability-model.md`, "Types that require a transaction").
-        let version_only = place.transactional && self.written_type_predicates > 0;
-        self.record_transactional_access(name);
-        if !version_only {
-            self.record_capability(Capability::Requires(Requirement::read(name.clone())));
+        let version_only = place.transaction_domain.is_some() && self.written_type_predicates > 0;
+        self.record_cell_access(name);
+        if version_only {
+            return;
         }
+        // A written type's predicate reads its variables whole, where the type stands. Any
+        // other read requires the parts its uses select.
+        if self.written_type_predicates > 0 {
+            self.record_capability(Capability::Requires(Requirement::read_region(
+                name.clone().into(),
+            )));
+        } else {
+            let var = self.node_own_capability_var();
+            self.selection = Some(super::selection::Selection::of_variable(var, name));
+        }
+    }
+
+    fn take_selection_from(&mut self, operand: NodeId) {
+        Selecting::take_selection(self, operand);
+    }
+
+    fn taken_selection(&mut self) -> Option<super::selection::Selection> {
+        Selecting::selection_taken(self)
+    }
+
+    fn with_read_copy<R>(
+        &mut self,
+        binding: &TypedBinding,
+        selection: Option<super::selection::Selection>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        Selecting::with_copy(self, binding, selection, f)
     }
 
     fn statement<R>(&mut self, node: NodeId, f: impl FnOnce(&mut Self) -> R) -> R {
@@ -4845,7 +5142,7 @@ impl Typing for InferCtx {
                 except: body
                     .declared
                     .iter()
-                    .map(|x| Capability::Causes(Effect::Write(x.clone())))
+                    .map(|x| Capability::Causes(Effect::Write(x.clone().into())))
                     .collect(),
                 ..Filter::default()
             },
@@ -4937,11 +5234,21 @@ impl Typing for InferCtx {
         }
     }
 
-    fn declare_mutable(&mut self, name: &Name, ty: &Type) {
-        self.bind_capability_name(name, ty, true);
+    fn declare_mutable(
+        &mut self,
+        name: &Name,
+        ty: &Type,
+        storage: Option<crate::ccl::StorageKind>,
+    ) {
+        self.bind_capability_name(name, ty, true, storage);
     }
 
-    fn transaction_body<R>(&mut self, valued: bool, f: impl FnOnce(&mut Self) -> R) -> R {
+    fn transaction_body<R>(
+        &mut self,
+        domain: &Type,
+        valued: bool,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
         // The body collects on a variable of its own, which no commit may reach, directly or
         // through a call: transactions do not nest (`docs/chl-spec.md`, "8.2 Transactions:
         // `with begin():`"). The bound is copied with the variable at each instantiation, so
@@ -4985,9 +5292,12 @@ impl Typing for InferCtx {
             .map(Rc::clone)
             .expect("a block's body holds its variable from the start");
         self.leave_node_capabilities();
-        if !valued {
-            self.capability_transactions.push((node, var));
-        }
+        self.capability_transactions.push(TransactionBody {
+            node,
+            var,
+            domain: domain.clone(),
+            valued,
+        });
         r
     }
 
@@ -5006,7 +5316,7 @@ impl Typing for InferCtx {
             self.places.insert(
                 parameter.name.clone(),
                 PlaceBinding {
-                    transactional: false,
+                    transaction_domain: None,
                     feed: false,
                     outlived_by: self.capability_frame().outer.clone(),
                 },
@@ -5033,12 +5343,10 @@ impl Typing for InferCtx {
         let err =
             crate::ccl::infer::solve::resolve_var_type(&mut self.solver, &binding.scheme.body)
                 .err()?;
-        Some(LocatedInferError {
-            error: crate::ccl::infer::map_coalesce_err(err, name.base()),
-            node_id: binding.defined_at,
-            also: Box::default(),
-            related: crate::ccl::infer::RelatedPositions::default(),
-        })
+        Some(LocatedInferError::new(
+            crate::ccl::infer::map_coalesce_err(err, name.base()),
+            binding.defined_at,
+        ))
     }
 
     fn is_generalizable(&mut self, def: &Expr) -> bool {
@@ -5120,7 +5428,7 @@ impl Typing for InferCtx {
         self.scopes.push_scope();
         self.scopes.bind(binding.name.clone(), entry);
         if binding.parameter_mode == crate::ccl::place::ParameterMode::Borrow {
-            self.bind_capability_name(&binding.name, &binding.ty, false);
+            self.bind_capability_name(&binding.name, &binding.ty, false, None);
         }
         let r = self.under_binder(&binding.name, f);
         self.scopes.pop_scope();
@@ -5201,12 +5509,8 @@ impl Typing for InferCtx {
     }
 
     fn bind_annotation(&mut self, inferred: &Type, ann: &Type) -> Result<Type, LocatedInferError> {
-        // The inferred type is read before the edge, which a failure can leave bounding its
-        // variables by the annotation too. The types inside its predicates are resolved
-        // only on failure, on a copy of each predicate: nearly every ascription holds.
-        let before = super::resolve_var_type(&mut self.solver, inferred).unwrap_or(Type::Hole);
         let mismatch = |solver: &mut Solver| {
-            let mut inferred = before.clone();
+            let mut inferred = super::resolve_var_type(solver, inferred).unwrap_or(Type::Hole);
             super::resolve_predicate_types(solver, &mut inferred);
             InferError::AnnotationMismatch {
                 annotation: Box::new(ann.clone()),
@@ -5224,22 +5528,21 @@ impl Typing for InferCtx {
     ) -> Result<Type, LocatedInferError> {
         // Called at the right-hand side's level, one above the binding's, which is
         // where every variable the right-hand side minted sits.
-        let mismatch = match poly_for_display(&mut self.solver, inferred, self.level - 1) {
+        let level = self.level - 1;
+        let mismatch = |solver: &mut Solver| match poly_for_display(solver, inferred, level) {
             Some(mut shown) => InferError::PolyAnnotationMismatch {
                 inferred: Box::new({
-                    shown.map_types(&mut |t| super::resolve_predicate_types(&mut self.solver, t));
+                    shown.map_types(&mut |t| super::resolve_predicate_types(solver, t));
                     shown
                 }),
                 annotation: Box::new(annotation.clone()),
             },
             None => InferError::AnnotationMismatch {
                 annotation: Box::new(annotation.clone()),
-                inferred: Box::new(coalesce_for_error(&mut self.solver, inferred)),
+                inferred: Box::new(coalesce_for_error(solver, inferred)),
             },
         };
-        // Rendered ahead of the edge: the polymorphic type a mismatch reports is the
-        // definition's, before the failed ascription adds its bounds to it.
-        self.reconcile_annotation(inferred, declared, |_| mismatch.clone())
+        self.reconcile_annotation(inferred, declared, mismatch)
     }
 
     fn binding_slot(&mut self, slot: &mut Type) -> Type {
@@ -5255,7 +5558,8 @@ impl Typing for InferCtx {
     ) -> Result<(Type, Type), LocatedInferError> {
         // The parts of whatever function `t` is, a sum's included: under the binders of the
         // demand's kind, which the edge relates to `t`'s.
-        let kind = crate::ccl::ty::FunKind::fresh_var(&mut self.solver);
+        let kind =
+            crate::ccl::ty::FunKind::fresh_var(&mut self.solver, self.level, &self.telescope);
         let d = self.fresh_part(&kind);
         let c = self.fresh_part(&kind);
         // Destructuring is kind-agnostic: `Data` and `Compute` are incomparable, so the
@@ -5281,7 +5585,8 @@ impl Typing for InferCtx {
     ) -> Result<(Type, Type), LocatedInferError> {
         // A named demand, as `apply`'s: the codomain edge relates `t`'s binder to `binder`,
         // and the codomain is minted where `binder` is in scope.
-        let kind = crate::ccl::ty::FunKind::fresh_var(&mut self.solver);
+        let kind =
+            crate::ccl::ty::FunKind::fresh_var(&mut self.solver, self.level, &self.telescope);
         let d = self.fresh_part(&kind);
         let c = self.scoped(binder, &d, |ctx| ctx.fresh_part(&kind));
         let shape =
@@ -5384,7 +5689,7 @@ impl Typing for InferCtx {
         // second variable describes one consumption twice; see [`Typing::apply`].
         let demand_kind = match kind {
             Some(k @ crate::ccl::ty::FunKind::Var(_)) => k.clone(),
-            _ => crate::ccl::ty::FunKind::fresh_var(&mut self.solver),
+            _ => crate::ccl::ty::FunKind::fresh_var(&mut self.solver, self.level, &self.telescope),
         };
         // A call of one argument expects a function of one parameter, its binder the whole
         // input; an argument list expects a parameter list as long, each parameter named
@@ -5452,15 +5757,16 @@ impl Typing for InferCtx {
                 )
             }
         };
-        let capabilities = self.call_capabilities();
+        let Type::Fun { binder, .. } = &expected else {
+            unreachable!("a call demands a function")
+        };
+        let capabilities = self.call_capabilities(binder, &discharge);
         if let Type::Infer(_) = fn_ty.peel_refinements()
             && let Repr::Var(call) = capabilities.repr()
         {
             let open = !receives_a_value(&mut self.solver, fn_ty)
                 && !kind.is_some_and(|k| k.resolved_in(&self.solver).is_data());
             call.set_open_input(&mut self.solver, open);
-            self.capability_calls_of_variables
-                .push((Rc::clone(call), fn_ty.clone()));
         }
         let expected = expected.with_capabilities(capabilities);
         self.require_sub(fn_ty, &expected, at)?;
@@ -5525,6 +5831,14 @@ impl Typing for InferCtx {
     }
 }
 
+/// `telescope` with a function's parameter references entered: a capability variable of the
+/// function's type can name its own parameters' keys, as its body states them.
+fn with_parameter_references(telescope: &Telescope, params: &[(Option<&Name>, Name)]) -> Telescope {
+    params.iter().fold(telescope.clone(), |scope, (_, slot)| {
+        scope.extended(slot.clone())
+    })
+}
+
 /// Whether `fn_ty` is a function of a parameter list some of whose types read an earlier
 /// parameter, `(a: A, b: B(a)) => C`, which its arguments meet one by one, each at its parameter
 /// with the earlier ones at their arguments. A function known only once inference solves it
@@ -5542,12 +5856,23 @@ fn reads_earlier_parameters(fn_ty: &Type) -> bool {
     else {
         return false;
     };
-    let names: Vec<&Name> = components.iter().filter_map(|(n, _)| n.as_ref()).collect();
     components.iter().enumerate().any(|(k, (_, t))| {
-        crate::ccl::subst::references_binder_within(t, k as u32)
+        let earlier: Vec<_> = components[..k]
+            .iter()
+            .filter_map(|(name, _)| name.as_ref())
+            .collect();
+        // A live capability variable may still acquire requirements in its telescope.
+        // It keeps those names until the type settles, unlike a closed written key.
+        let capability_depends = t.holds_type(&|ty| {
+            matches!(ty, Type::Fun { capabilities, .. }
+                if matches!(capabilities.repr(), Repr::Var(v)
+                    if earlier.iter().any(|name| v.telescope().contains(name))))
+        });
+        capability_depends
+            || crate::ccl::subst::references_binder_within(t, k as u32)
             || crate::ccl::subst::type_free_vars(t)
                 .iter()
-                .any(|v| names[..k.min(names.len())].contains(&v))
+                .any(|v| earlier.contains(&v))
     })
 }
 
@@ -5565,7 +5890,7 @@ pub(super) fn list_component(passed: &Expr, j: usize) -> Expr {
     match &passed.node {
         // A borrow's place is what a later parameter's type reads, as one argument's is.
         TypedExprNode::Tuple(parts) => match &parts[j].node {
-            TypedExprNode::Borrow(place) => place.as_ref().clone_preserving_ids(),
+            TypedExprNode::Borrow(place) => place.read_term(&parts[j].ty, crate::ccl::Ids::Kept),
             _ => parts[j].clone_preserving_ids(),
         },
         TypedExprNode::Let { body, .. } => {
@@ -5602,13 +5927,77 @@ mod tests {
     use crate::ccl::Name;
     use crate::ccl::infer::typing::Typing;
 
+    /// A function type whose domain and codomain are concrete still generalizes when its
+    /// capability variable stands above the binding level: one rule reads every solver variable
+    /// a type holds, a capability variable as a type variable.
+    #[test]
+    fn a_concrete_interface_generalizes_only_for_its_capability() {
+        use crate::ccl::TypedExpr;
+        let solver = &mut Solver::new();
+        let cap = CapabilityVar::fresh(solver, 1, &Telescope::empty());
+        let base = Type::Base(crate::ccl::BaseType::Int);
+        let mut def = TypedExpr::lambda(
+            "x",
+            crate::ccl::Occurrence::mint(),
+            base.clone(),
+            TypedExpr::var("x"),
+        );
+        def.ty = Type::Fun {
+            binder: crate::ccl::FunBinder::None,
+            fun_kind: crate::ccl::FunKind::Compute,
+            domain: Box::new(base.clone()),
+            codomain: Box::new(base),
+            capabilities: Capabilities::var(cap),
+        };
+        assert!(should_generalize(solver, &def, 0, |_| false));
+        let Type::Fun { capabilities, .. } = &mut def.ty else {
+            unreachable!();
+        };
+        *capabilities = Capabilities::none();
+        assert!(!should_generalize(solver, &def, 0, |_| false));
+    }
+
+    #[rstest::rstest]
+    #[case(false)]
+    #[case(true)]
+    fn a_concrete_interface_generalizes_for_a_capability_payload(#[case] excluded: bool) {
+        use crate::ccl::TypedExpr;
+        use crate::ccl::capabilities::{Capability, CapabilitySet, Effect, Every, Raised};
+        let solver = &mut Solver::new();
+        let base = Type::Base(crate::ccl::BaseType::Int);
+        let mut def = TypedExpr::lambda(
+            "x",
+            crate::ccl::Occurrence::mint(),
+            base.clone(),
+            TypedExpr::var("x"),
+        );
+        let raised = Raised::at(NodeId::fresh(), Type::Infer(InferVar::fresh(solver, 1)));
+        let mut set = CapabilitySet::default();
+        if excluded {
+            set.tops.insert(Every {
+                except: [Capability::Causes(Effect::Raise(raised))].into(),
+                ..Every::of_direction(true)
+            });
+        } else {
+            set.causes.insert(Effect::Raise(raised));
+        }
+        def.ty = Type::Fun {
+            binder: crate::ccl::FunBinder::None,
+            fun_kind: crate::ccl::FunKind::Compute,
+            domain: Box::new(base.clone()),
+            codomain: Box::new(base),
+            capabilities: Capabilities::known(set),
+        };
+        assert!(should_generalize(solver, &def, 0, |_| false));
+    }
+
     /// A variable minted inside `scoped` carries the binder in its telescope,
     /// and one minted outside does not. This is the threading end to end
     /// through the emission context.
     #[test]
     fn fresh_variables_carry_the_live_telescope() {
         let mut ctx = InferCtx::new(Solver::new(), HashMap::new(), NodeId::fresh());
-        ctx.instances = InstanceTable::std();
+        ctx.instances = Rc::new(crate::ccl::lower::std_instances());
         let k = Name::raw("k");
         let n = Name::raw("n");
         let inside = ctx.scoped(&k, &Type::Hole, |c| {
@@ -5635,7 +6024,7 @@ mod tests {
     #[test]
     fn an_unnamed_annotation_adopts_the_inferred_pi_binder() {
         let mut ctx = InferCtx::new(Solver::new(), HashMap::new(), NodeId::fresh());
-        ctx.instances = InstanceTable::std();
+        ctx.instances = Rc::new(crate::ccl::lower::std_instances());
         let k = Name::raw("__gb_k");
         let codomain = Type::infer(&mut ctx.solver);
         let inferred = Type::pi_kinded_in(

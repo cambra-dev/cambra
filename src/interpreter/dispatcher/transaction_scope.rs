@@ -16,10 +16,10 @@ pub(super) struct ReservedSeed<'a> {
 }
 
 impl ReservedSeed<'_> {
-    pub(super) fn reach(mut self, call: &mut Call<'_>) {
+    pub(super) fn reach(self, call: &mut Call<'_>) {
         call(
             self.store
-                .as_breaking_mut()
+                .as_breaking()
                 .expect("a transaction seed breaker"),
             self.input,
         );
@@ -236,7 +236,9 @@ impl CommitProducer {
         if !self.writer_body(writer).has_offers(dispatcher) {
             return false;
         }
-        let open = self.open_if_ready();
+        // The seed pipeline opens the store and releases its input. Reading a seed here can
+        // reclaim a newly completed value before its producer has queued the seed package.
+        let open = self.is_open();
         self.writer_body_mut(writer).queue_offered(dispatcher, open)
     }
 

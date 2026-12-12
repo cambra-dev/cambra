@@ -7,7 +7,7 @@
 //!
 //! Two things make these worth pinning end to end rather than at the IR level.
 //! First, they are the only path from source to a `Type::Variant`, so the
-//! *columnar* representation of a variant value — `ColumnValue::Union`, and in
+//! *columnar* representation of a variant value — `Tile::Union`, and in
 //! particular a `Unit` payload — had no source-level coverage before this
 //! syntax existed. Second, `match` is compiled by two different rules (a scalar
 //! scrutinee takes the C-form rather than the in-lambda fan-out), and only a
@@ -83,7 +83,7 @@ fn test_variant_construction(#[case] code: &str, #[case] expected: Value) {
 /// The binding fans the value out through a `Memo`, which `merge`s the tile it
 /// has with the one it fetches — so the payload column built for the value must
 /// be the same representation as the empty column built from the `Unit` extent.
-/// `Unit`'s canonical column is the dense `ColumnValue::Units(n)`; encoding a
+/// `Unit`'s canonical column is the dense `Tile::Units(n)`; encoding a
 /// singleton `Unit` as a one-element `Variants` column instead makes the merge
 /// fail as a mismatched-variant `append`.
 #[rstest]
@@ -121,7 +121,7 @@ fn test_let_bound_variant_payload_column(#[case] code: &str, #[case] expected: V
 ///
 /// The scalar C-form lifts each arm's value over a one-shot driver with
 /// `const`, which broadcasts a single-element column to the driver's length. A
-/// `ColumnValue::Union` has to broadcast by repeating its tag and its one
+/// `Tile::Union` has to broadcast by repeating its tag and its one
 /// inhabited arm while leaving the empty arms empty; without that it is a
 /// composite column with no `repeat`.
 #[rstest]
@@ -920,10 +920,9 @@ fn test_function_parameter_beside_a_compound_argument(#[case] code: &str, #[case
 ///
 /// The parameter's domain is a negative position, so its reading is the meet of both
 /// sides (`src/ccl/design/type-inference.md`, "The collapse happens at the position"),
-/// and that meet closes an open demand's marker and intersects its tags
-/// (`a_settled_negative_position_closes_an_open_child_demand`). The default arm fires
-/// regardless, being compiled from the `Case` — `final_or_default`'s default, as above —
-/// rather than from the domain's reading.
+/// and that meet keeps the value's tags and closes the open demand's marker
+/// (`a_settled_negative_position_keeps_a_closed_side_s_tags`). The default arm is
+/// compiled from the `Case`, `final_or_default`'s default, as above.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 #[case(
@@ -938,7 +937,7 @@ fn test_function_parameter_beside_a_compound_argument(#[case] code: &str, #[case
     "#},
     Value::Int(0)
 )]
-// The named arm still matches, so the narrowed reading does not cost the tag it keeps.
+// The named arm still matches.
 #[case(
     indoc! {r#"
         def pick(r):
@@ -2155,7 +2154,7 @@ fn a_collection_payload_per_row_is_one_variant_per_row() {
 )]
 #[case::transactional(
     indoc! {"
-        o: Mut(Held, Txn) := Held::some(box([1, 2]))
+        o: Cell(Held) := Held::some(box([1, 2]))
         for x in [3, 4]:
             with begin():
                 o := Held::some(box([7, 8]))
@@ -2168,7 +2167,7 @@ fn a_collection_payload_per_row_is_one_variant_per_row() {
 // other field no reader takes.
 #[case::transactional_in_a_branch(
     indoc! {"
-        o: Mut(Held, Txn) := Held::some(box([1, 2]))
+        o: Cell(Held) := Held::some(box([1, 2]))
         for x in [3, 4]:
             with begin():
                 if x > 3:
@@ -2298,5 +2297,120 @@ fn a_collection_payload_match_under_two_loops(
             total
         "},
         Value::Int(expected),
+    );
+}
+
+#[test]
+fn structural_variants_compare_by_tag_and_payload() {
+    check_scalar(
+        indoc! {r#"
+            def select(flag: Bool):
+                `first(1) if flag else `second("b")
+            a = select(True)
+            b = select(False)
+            a == `first(1) and a != `first(2) and b == `second("b") and a != b
+        "#},
+        Value::Bool(true),
+    );
+}
+
+#[test]
+fn structural_variants_compare_inside_covariant_nominal_types() {
+    check_scalar(
+        indoc! {"
+            type Box(T):
+                new(T)
+            instance forall (T) Equatable(Box(T), Box(T)) requires Equatable(T, T)
+            Box::new(`a(1)) == Box::new(`a(1)) and Box::new(`a(1)) != Box::new(`b(1))
+        "},
+        Value::Bool(true),
+    );
+}
+
+/// A variant whose tags differ from value to value as a set, map or `groupby` key: the
+/// key's parameter reads the meet of the closed values and the open equality demand,
+/// which keeps every tag a value carries.
+#[rstest]
+#[case::set_key(r#"sum([1 for v in set([`a(1), `b("s"), `a(1)])])"#, 2)]
+#[case::map_key(
+    indoc! {"
+        match map([(`a(1), 10), (`b(2), 20)])[`b(2)]:
+            case Option::some(v):
+                v
+            case Option::none:
+                0
+    "},
+    20
+)]
+#[case::groupby_key(
+    r"sum([sum(g) * sum(g) for g in groupby([1, 2, 3, 4, 5], \x -> `even if (x // 2) * 2 == x else `odd(x // 3))])",
+    101
+)]
+#[timeout(Duration::from_secs(10))]
+fn structural_variants_key_collections(#[case] source: &str, #[case] expected: i64) {
+    check_scalar(source, Value::Int(expected));
+}
+
+/// Not compiled yet: a comparison joining two variant collections whose tag sets differ.
+/// The answer is 2. The hash join types its key at the build side's key type
+/// (`join_plan_to_expr` in `planning/join.rs`), and the probe side's variant is not a
+/// subtype of it, so the plan fails to type.
+#[test]
+#[should_panic(expected = "Bad probe expr")]
+fn a_join_on_variants_with_different_tag_sets_panics_in_planning() {
+    check_scalar(
+        indoc! {r#"
+            xs = [`a(1), `b("s"), `a(3)]
+            ys = [`a(1), `c(2), `a(3)]
+            sum([1 for x in xs for y in ys if x == y])
+        "#},
+        Value::Int(2),
+    );
+}
+
+/// Not compiled yet: a variant comparison in a written refinement. The answer is 1.
+/// Inference refuses the call, and its message prints the predicate's variant as a
+/// placeholder.
+#[test]
+fn a_variant_comparison_in_a_refinement_is_refused() {
+    check_compile_error(
+        indoc! {r#"
+            def g(x: {{`a{Int} | `b{String}} where _ != `a(1)}) => Int:
+                1
+            g(`b("s"))
+        "#},
+        "Type mismatch for this call",
+    );
+}
+
+#[rstest]
+#[case::function_payload(r#"`a(\x -> x) == `b(1)"#, "Equatable")]
+#[case::different_payload_types(r#"`a(1) == `a("s")"#, "Equatable")]
+#[case::unordered("`a(1) < `b(1)", "Orderable")]
+fn structural_variant_comparison_refuses_invalid_payloads(
+    #[case] source: &str,
+    #[case] diagnostic: &str,
+) {
+    check_compile_error(source, diagnostic);
+}
+
+#[test]
+fn variant_equality_pins_unobservable_nominal_arguments() {
+    check_scalar(
+        indoc! {"
+            type Maybe(T):
+                some(T)
+                none
+            def choose(flag: Bool):
+                Maybe::some(`present(1)) if flag else Maybe::none
+            def check(x):
+                match x:
+                    case Maybe::some(v):
+                        v == `present(1)
+                    case Maybe::none:
+                        False
+            check(choose(True)) and not check(choose(False))
+        "},
+        Value::Bool(true),
     );
 }

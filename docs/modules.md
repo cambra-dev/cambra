@@ -382,8 +382,8 @@ Each module is lowered with fresh block state. Every spelling-keyed map in `Lowe
 (`transactional_vars`, `type_aliases`, `shadow_depth`, `nominal_types`,
 `associated_functions`, `used_nominal`, `traits`) covers one module. The
 transactional members a module seeds from interfaces and its parameters' Module types are keyed
-by qualified spelling in `transactional_vars`. The out-of-block read gate and the `MutWrite` shape
-then apply to `eu::stock` and
+by qualified spelling in `transactional_vars`. The gate on reads outside a transaction and the
+`MutWrite` shape then apply to `eu::stock` and
 `audit::stock` exactly as they apply to `stock` inside its own module.
 
 A module with no syntax tree or an uncontained lowering error has no usable interface. A
@@ -484,7 +484,10 @@ type parameter and `const` parameter it reaches joins the type's identity.
 `cambra check` prints each public type as its module declares it, with each type parameter's
 variance and the module's type parameters whose arguments tell its instances apart, and each
 public associated function with its contract (`NominalMember::written`). A contract writes the
-module's own nominal types by name and another module's qualified by it (`chl_type_in`).
+module's own nominal types by name and another module's qualified by it (`chl_type_in`). A nominal
+type's anonymous arguments follow its written ones past a `;`, and a type's head writes its
+anonymous parameters the same way
+([Anonymous parameters](../src/ccl/design/nominal-types.md#anonymous-parameters)).
 
 ### Traits and instances across modules
 
@@ -693,7 +696,7 @@ inlined or the run tree assembled:
 
 | Pass | What it can refuse |
 | --- | --- |
-| inlining (`Phase::Inline`), then `check_transact_rejections` | the mutable-variable checks: a nested transaction, a block that writes only induction variables, an induction variable written under a branch in a block, a reference after `await_final` |
+| inlining (`Phase::Inline`), then `check_transact_rejections` | the mutable-variable checks: a nested transaction, a transaction that writes only induction variables, an induction variable written under a branch inside a transaction, a reference after `await_final` |
 | the transaction phase (`Phase::Transact`) and `mut_elim` (`Phase::Letrec`) | recurrence shapes they do not support |
 | channelization (`Phase::Channelize`) | a feed whose contributions do not route |
 | lambda elimination, planning | shapes the planner cannot emit dataflow for |
@@ -945,7 +948,7 @@ and a node's spans in a std module's file do not ship.
 ## Worked example: two storefronts and an audit log
 
 The example uses private Feed declarations, exported collection reads, an input function that
-writes a transactional variable, and complete HTTP response comprehensions. The deployment supplies
+writes a root cell, and complete HTTP response comprehensions. The deployment supplies
 its order-body decoder as a function parameter; HTTP transport supplies UTF-8 Strings
 ([chl-spec.md, "7.3 Sources"](chl-spec.md#73-sources)).
 
@@ -971,7 +974,7 @@ pub Event = {app: String, event: String}
 import std::http
 import audit_api use Event
 
-log: Mut(List(Event), Txn) := []
+log: Cell(List(Event)) := []
 
 pub def receive(events):
     for e in events:
@@ -1000,10 +1003,10 @@ param region: String
 param decode_order: String => {sku: String, qty: Int}
 
 items: Map(String, catalog::Item) = [
-    "tee" -> (catalog::price=25, catalog::cost=11),
-    "mug" -> (catalog::price=12, catalog::cost=5),
+    "tee": (catalog::price=25, catalog::cost=11),
+    "mug": (catalog::price=12, catalog::cost=5),
 ]
-stock: Mut(Map(String, Int), Txn) := ["tee" -> 500, "mug" -> 200]
+stock: Cell(Map(String, Int)) := ["tee": 500, "mug": 200]
 _events: Feed(Event)
 pub events = _events
 
@@ -1101,7 +1104,7 @@ the [Implementation stack](#implementation-stack).
 - **Trait requirements in generalized types.** A requirement a body places on a generic parameter is
   part of the inferred type, so a use that fails it is rejected at the use.
 - **Refinements over mutable state.** A refinement whose predicate reads a mutable variable,
-  `{String where _ in stock.keys()}` over `stock: Mut(Map(String, Int), Txn)`, names a key set that
+  `{String where _ in stock.keys()}` over `stock: Cell(Map(String, Int))`, names a key set that
   changes with each commit. The compiler cannot name a mutable map's key set in a type today, in one
   file or several. Needed for a per-run type such as `InStock` ([chl-spec.md, "9.7 Importing
   asserts a shareable module"](chl-spec.md#97-importing-asserts-a-shareable-module)).

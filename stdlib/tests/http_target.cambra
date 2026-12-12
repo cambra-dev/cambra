@@ -1,0 +1,6 @@
+# A program that reads a request target's path and query parameters with `std::http`: each input
+# line is a target, and answers its path and its `q` parameter.
+
+import std::http
+
+[(http::path(target), http::query_param(target, "q").unwrap_or("")) for target in stdin()]

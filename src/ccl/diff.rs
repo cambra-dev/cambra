@@ -1658,7 +1658,7 @@ mod tests {
         acc
     "};
     const TXN: &str = indoc! {"
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         reqs = [1, 2, 3]
         for r in reqs:
             with begin():
@@ -2083,7 +2083,7 @@ mod tests {
         assert_stable_and_localizing(
             TXN,
             indoc! {"
-                pool: Mut(Int, Txn) := 100
+                pool: Cell(Int) := 100
                 reqs = [1, 2, 3]
                 for r in reqs:
                     with begin():
@@ -2599,8 +2599,8 @@ mod tests {
     fn a_deleted_cast_with_a_surviving_predicate_is_not_wholly_deleted() {
         // `diff_children` descends into a cast target's refinement predicate — a
         // comprehension filter or join condition, a term the matcher can match.
-        // The collapse tests must walk that same child set: over the narrower
-        // `all_children` the cast reads as wholly gone while a matched node is
+        // The collapse tests must walk that same child set: over `walk_children`'s
+        // narrower child set the cast reads as wholly gone while a matched node is
         // still live inside it, and `divergences()` then reports `Deleted` over
         // a subtree that survives in part.
         let pred = || {
@@ -2701,7 +2701,7 @@ mod tests {
         let program = |k: i64| {
             lower(&format!(
                 indoc! {"
-                    m: Mut(Map(Int, Int), Txn) := box(map([(0, 1)]))
+                    m: Cell(Map(Int, Int)) := box(map([(0, 1)]))
                     for r in [1, 2]:
                         with begin():
                             m[r + {}] := 10 * r
@@ -2771,8 +2771,8 @@ mod tests {
             format!(
                 "{}{tail}\n",
                 indoc! {"
-                    a: Mut(Int, Txn) := 0
-                    b: Mut(Int, Txn) := 0
+                    a: Cell(Int) := 0
+                    b: Cell(Int) := 0
                     for x in [1, 2]:
                         with begin():
                             a := a + x

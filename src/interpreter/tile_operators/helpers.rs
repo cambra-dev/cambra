@@ -7,13 +7,13 @@
 //! because it is part of the crate-public surface re-exported from
 //! `tile_operators`.
 
+use crate::interpreter::RecordPredicate;
 use smol_str::SmolStr;
 use std::collections::HashMap;
 
 use super::{Predicate, Tile, TilePathStep, Tiling};
 use crate::interpreter::{
-    ColumnValue, Extent, FuncBinding, UnionArm, UnionArmTile, Value, bindings_are_list,
-    transform_hashmap_values,
+    ColumnValue, Extent, FuncBinding, UnionArm, Value, bindings_are_list, transform_hashmap_values,
 };
 
 /// A column of values as the tile [`Tiling::from_extent`] gives `extent`: each map value
@@ -26,7 +26,7 @@ use crate::interpreter::{
 ///
 /// Keys are sorted within each row, which is the invariant
 /// [`Tile::DataFunction`](crate::interpreter::Tile::DataFunction) states of its `keys`.
-pub(crate) fn open_collections(cells: &ColumnValue, extent: &Extent) -> Tile {
+pub(crate) fn open_collections(cells: &Tile, extent: &Extent) -> Tile {
     match extent {
         Extent::Function { domain, codomain } => {
             let mut starts = Vec::with_capacity(cells.len());
@@ -50,9 +50,9 @@ pub(crate) fn open_collections(cells: &ColumnValue, extent: &Extent) -> Tile {
             }
             Tile::grouped(
                 starts,
-                ColumnValue::from_values(keys, domain),
+                Tile::from_values(keys, domain),
                 Box::new(open_collections(
-                    &ColumnValue::from_values(values, codomain),
+                    &Tile::from_values(values, codomain),
                     codomain,
                 )),
                 // The row's whole map arrives at once, so nothing more is coming under these
@@ -62,7 +62,10 @@ pub(crate) fn open_collections(cells: &ColumnValue, extent: &Extent) -> Tile {
             )
         }
         Extent::Record(fields) if extent.holds_a_collection() => {
-            let ColumnValue::Records(columns) = cells else {
+            let Tile::Record {
+                fields: columns, ..
+            } = cells
+            else {
                 panic!("a record-valued column holds one column per field, got {cells:?}")
             };
             Tile::record(
@@ -79,31 +82,28 @@ pub(crate) fn open_collections(cells: &ColumnValue, extent: &Extent) -> Tile {
         }
         // Each arm's payloads open into their own tile, over the rows carrying the arm.
         Extent::Union(arm_extents) if extent.holds_a_collection() => {
-            let ColumnValue::Union(arms) = cells else {
+            let Tile::Union(arms) = cells else {
                 panic!("a variant-valued column is a union column, got {cells:?}")
             };
             Tile::Union(arm_extents.map(|tag, arm_extent| match arms.get(tag) {
-                Some(arm) => UnionArmTile {
+                Some(arm) => UnionArm {
                     rows: arm.rows().to_vec(),
                     tile: open_collections(arm.values(), arm_extent),
                 },
-                None => UnionArmTile {
+                None => UnionArm {
                     rows: Vec::new(),
                     tile: Tiling::from_extent(arm_extent).empty_at_no_rows(),
                 },
             }))
         }
-        _ => Tile::Scalar(cells.clone()),
+        _ => cells.clone(),
     }
 }
 
 /// One stored value per position, opened by [`open_collections`] into the shape
 /// [`Tiling::from_extent`] declares.
 pub(crate) fn stored_value_tile(values: Vec<Value>, value_extent: &Extent) -> Tile {
-    let tile = open_collections(
-        &ColumnValue::from_values(values, value_extent),
-        value_extent,
-    );
+    let tile = open_collections(&Tile::from_values(values, value_extent), value_extent);
     debug_assert!(
         tile.check_from(&Tiling::from_extent(value_extent)),
         "a store read's values take the tiling of their extent: {tile:?} vs {value_extent}"
@@ -136,7 +136,7 @@ pub(crate) fn column_of_rows(rows: impl Iterator<Item = Tile>, tiling: &Tiling) 
 /// holding its keys, → one group per element, each a copy of that row's.
 pub(crate) fn repeat_tile(tile: Tile, len: usize) -> Tile {
     match tile {
-        Tile::Scalar(cv) => Tile::Scalar(cv.repeat(len)),
+        cv @ Tile::Scalar(_) => cv.repeat(len),
         Tile::Record { fields: m, absent } => Tile::record({
             assert_no_absent_cells(&absent);
             m.into_iter()
@@ -174,8 +174,8 @@ pub(crate) fn assert_no_absent_cells(absent: &HashMap<SmolStr, bit_set::BitSet>)
     );
 }
 
-/// Converts a Scalar tile or Record of Scalars to its underlying [`ColumnValue`].
-pub fn scalar_tile_to_column_value(tile: Tile) -> ColumnValue {
+/// Converts a Scalar tile or Record of Scalars to its underlying [`Tile`].
+pub fn scalar_tile_to_column_value(tile: Tile) -> Tile {
     try_scalar_tile_to_column_value(tile).expect("Not scalar")
 }
 
@@ -186,22 +186,60 @@ pub fn scalar_tile_to_column_value(tile: Tile) -> ColumnValue {
 /// invariant — a seed drained from a producer, where a record with a collection-valued
 /// field is a program the store cannot seed. Such a caller reports it; only a caller
 /// whose tile shape is an invariant may take the panicking form.
-pub fn try_scalar_tile_to_column_value(tile: Tile) -> Option<ColumnValue> {
-    match tile {
-        Tile::Scalar(cv) => Some(cv),
-        Tile::Record { fields: m, absent } => {
-            assert_no_absent_cells(&absent);
-            let mut fields = HashMap::with_capacity(m.len());
-            for (name, field) in m {
-                fields.insert(name, try_scalar_tile_to_column_value(field)?);
-            }
-            Some(ColumnValue::Records(fields))
-        }
-        _ => None,
-    }
+pub fn try_scalar_tile_to_column_value(tile: Tile) -> Option<Tile> {
+    tile.is_complete_column().then_some(tile)
 }
 
-/// Apply a function tile over a column of input values, producing a column of outputs.
+/// The values an application yields, given the function's values and, per output row, the
+/// entries of the function that row's argument matched.
+///
+/// Applying at a key yields that key's values. Where those values are a level, the key's
+/// group becomes a level of the output and several matched entries run together; where they
+/// are a record over the function's own rows, the key names one row of it and there is
+/// nothing to group.
+pub(crate) fn gather_applied(values: &Tile, groups: &[Vec<usize>]) -> Tile {
+    if values.is_data_function() {
+        return values.regroup_rows(groups);
+    }
+    let rows: Vec<usize> = groups.iter().flatten().copied().collect();
+    // Each retained output row selects exactly one source row for a non-collection payload.
+    assert_eq!(
+        rows.len(),
+        groups.len(),
+        "a function whose values are a record answers each argument with exactly one row"
+    );
+    values.select_rows(&rows)
+}
+
+/// A selected source value placed beneath destination rows. Completeness of its source
+/// entry makes every level of the value complete; otherwise its own predicates decide.
+pub(crate) struct ValueRead {
+    pub from: Vec<Value>,
+    pub rows: Predicate,
+    pub complete: bool,
+}
+
+/// Restate predicates of gathered values through their source and destination paths.
+/// `otherwise` states completion outside the selected reads, as the operator's input allows.
+pub(crate) fn restate_value_reads(
+    stated: &Predicate,
+    depth: usize,
+    reads: &[ValueRead],
+    otherwise: Predicate,
+) -> Predicate {
+    std::iter::once(otherwise)
+        .chain(reads.iter().map(|read| {
+            let own = if read.complete {
+                Predicate::True
+            } else {
+                stated.within(&read.from, depth)
+            };
+            own.qualified_by(&read.rows, depth)
+        }))
+        .collect()
+}
+
+/// Apply a function to the input rows selected by the caller, in the same order.
 ///
 /// Handles three function tile representations:
 /// - [`Tile::Scalar`] wrapping a [`Value::ComputableFunction`]: calls `f.apply` directly.
@@ -212,32 +250,32 @@ pub fn try_scalar_tile_to_column_value(tile: Tile) -> Option<ColumnValue> {
 /// `output_extent` types the output column for the bindings-table case and for an empty
 /// scalar; it is unused for `ComputableFunction`, which determines its own output type, and
 /// for a collection, whose values carry their own.
-pub(crate) fn apply_function_tile(
+pub(crate) fn apply_selected_function_tile(
     function_tile: Tile,
-    mut input: ColumnValue,
+    mut input: Tile,
     input_extent: &Extent,
     output_extent: &Extent,
-) -> ColumnValue {
+) -> Tile {
     match function_tile {
-        Tile::Scalar(func) => match func.as_single() {
-            Some(Value::ComputableFunction(f)) => f.apply_at(input, input_extent),
+        func @ Tile::Scalar(_) => match func.as_single() {
+            Some(Value::ComputableFunction(f)) => f.apply_selected_at(input, input_extent),
             Some(Value::Function(bindings)) => {
                 if bindings_are_list(&bindings) {
                     // Inputs are sequential u0, u1, … so input holds raw indices.
-                    let table = ColumnValue::from_values(
+                    let table = Tile::from_values(
                         bindings.into_iter().map(|b| b.output).collect(),
                         output_extent,
                     );
                     input.transform_by_list(table)
                 } else {
                     let (keys, values) = bindings.into_iter().map(|b| (b.input, b.output)).unzip();
-                    let keys = ColumnValue::from_values(keys, input_extent);
-                    let values = ColumnValue::from_values(values, output_extent);
+                    let keys = Tile::from_values(keys, input_extent);
+                    let values = Tile::from_values(values, output_extent);
                     input.transform_by_map(keys, values)
                 }
             }
-            None => ColumnValue::from_values(Vec::new(), output_extent),
-            _ => panic!("apply_function_tile: Scalar tile is not a function value"),
+            None => Tile::from_values(Vec::new(), output_extent),
+            _ => panic!("apply_selected_function_tile: Scalar tile is not a function value"),
         },
         Tile::DataFunction {
             row_starts,
@@ -248,11 +286,11 @@ pub(crate) fn apply_function_tile(
             assert_eq!(
                 row_starts.len(),
                 1,
-                "apply_function_tile pairs one collection's keys with its values"
+                "apply_selected_function_tile pairs one collection's keys with its values"
             );
-            input.transform_by_map(domain, scalar_tile_to_column_value(*codomain))
+            input.transform_by_map(*domain, scalar_tile_to_column_value(*codomain))
         }
-        tile => panic!("apply_function_tile: not a function tile: {tile:?}"),
+        tile => panic!("apply_selected_function_tile: not a function tile: {tile:?}"),
     }
 }
 /// A tile as a column, turning each collection it holds into one map value per row, for the
@@ -263,26 +301,22 @@ pub(crate) fn apply_function_tile(
 /// Distinct from [`scalar_tile_to_column_value`], which refuses a collection held as a tile:
 /// boxing one is a defect wherever the tile was the point, so the two are separate functions
 /// rather than one that always obliges.
-pub(crate) fn materialize_collections(tile: Tile) -> ColumnValue {
+pub(crate) fn materialize_collections(tile: Tile) -> Tile {
     match tile {
-        Tile::Scalar(cv) => cv,
+        cv @ Tile::Scalar(_) => cv,
         Tile::Aggregation {
             kind,
             accumulator,
             terminal,
         } => {
             assert!(
-                terminal
-                    .as_bools()
-                    .expect("aggregation terminality is Boolean")
-                    .iter()
-                    .all(|v| *v),
+                terminal.iter().all(|v| *v),
                 "a materialized aggregate is complete"
             );
             materialize_collections(kind.extract(*accumulator))
         }
 
-        Tile::Record { fields: m, absent } => ColumnValue::Records({
+        Tile::Record { fields: m, absent } => Tile::record({
             assert_no_absent_cells(&absent);
             m.into_iter()
                 .map(|(name, field)| (name, materialize_collections(field)))
@@ -300,7 +334,7 @@ pub(crate) fn materialize_collections(tile: Tile) -> ColumnValue {
                 unreachable!("matched as a collection")
             };
             let inner = materialize_collections(*codomain);
-            ColumnValue::Variants(
+            Tile::Scalar(ColumnValue::Variants(
                 runs.into_iter()
                     .map(|(from, to)| {
                         Value::Function(
@@ -314,11 +348,18 @@ pub(crate) fn materialize_collections(tile: Tile) -> ColumnValue {
                         )
                     })
                     .collect(),
-            )
+            ))
         }
-        Tile::Union(arms) => ColumnValue::Union(arms.map(|_, arm| {
-            UnionArm::new(arm.rows.clone(), materialize_collections(arm.tile.clone()))
-        })),
+        Tile::Union(arms) => Tile::Union(
+            arms.into_iter()
+                .map(|(tag, arm)| {
+                    (
+                        tag,
+                        UnionArm::new(arm.rows, materialize_collections(arm.tile)),
+                    )
+                })
+                .collect(),
+        ),
         other => panic!("materialize_collections: not a value-shaped tile: {other:?}"),
     }
 }
@@ -333,49 +374,56 @@ pub(crate) fn materialized_row(tile: Tile) -> Value {
 }
 
 /// Inverse of [`scalar_tile_to_column_value`]: reconstructs a [`Tile`] from a
-/// [`ColumnValue`] using the given [`Tiling`] to determine the output shape.
+/// [`Tile`] using the given [`Tiling`] to determine the output shape.
 ///
 /// - `Tiling::Scalar` → `Tile::Scalar(cv)`
 /// - `Tiling::Record` → a [`Tile::Record`] whose fields are each rebuilt recursively
 ///
 /// Open a fully materialized value. Nested collections are complete for every supplied row;
 /// a caller fetching only some source rows qualifies their completion by those fetched rows.
-pub(crate) fn column_value_to_tile(mut cv: ColumnValue, tiling: &Tiling) -> Tile {
+pub(crate) fn column_value_to_tile(mut cv: Tile, tiling: &Tiling) -> Tile {
+    if let (Tile::Scalar(ColumnValue::Variants(rows)), Tiling::Record(_) | Tiling::Union(_)) =
+        (&mut cv, tiling)
+    {
+        cv = Tile::from_values(std::mem::take(rows), &tiling.extent());
+    }
     match tiling {
         Tiling::Scalar(extent) => {
-            cv.retain_scalar_tile_fields(extent);
-            Tile::Scalar(cv)
+            cv.retain_declared_fields(extent);
+            cv
         }
         Tiling::Record(fields) => {
-            let ColumnValue::Records(mut cv_fields) = cv else {
-                panic!(
-                    "column_value_to_tile: expected Records ColumnValue for Record tiling, got {cv:?}"
-                );
+            let Tile::Record {
+                fields: mut cv_fields,
+                mut absent,
+            } = cv
+            else {
+                panic!("expected a record for {tiling}, got {cv:?}");
             };
-            Tile::record(
-                fields
-                    .iter()
-                    .map(|(k, t)| {
-                        let field_cv = cv_fields
-                            .remove(k)
-                            .unwrap_or_else(|| panic!("column_value_to_tile: missing field {k}"));
-                        (k.clone(), column_value_to_tile(field_cv, t))
-                    })
-                    .collect(),
-            )
+            absent.retain(|name, _| fields.contains_key(name));
+            let fields = fields
+                .iter()
+                .map(|(name, layout)| {
+                    let field = cv_fields
+                        .remove(name)
+                        .unwrap_or_else(|| panic!("missing field {name}"));
+                    (name.clone(), column_value_to_tile(field, layout))
+                })
+                .collect();
+            Tile::Record { fields, absent }
         }
         Tiling::Union(arm_tilings) => {
-            let ColumnValue::Union(arms) = cv else {
+            let Tile::Union(arms) = cv else {
                 panic!(
                     "column_value_to_tile: expected a union column for a union tiling, got {cv:?}"
                 );
             };
             Tile::Union(arm_tilings.map(|tag, tiling| match arms.get(tag) {
-                Some(arm) => UnionArmTile {
+                Some(arm) => UnionArm {
                     rows: arm.rows().to_vec(),
                     tile: column_value_to_tile(arm.values().clone(), tiling),
                 },
-                None => UnionArmTile {
+                None => UnionArm {
                     rows: Vec::new(),
                     tile: tiling.empty_at_no_rows(),
                 },
@@ -408,19 +456,17 @@ pub(crate) fn change_tiling_result(
     }
 }
 
-/// Apply the given transformation to the ColumnValue that is the deepest codomain of the
+/// Apply the given transformation to the Tile that is the deepest codomain of the
 /// provided nested function tile (i.e. the "result" of the tile).
 pub(crate) fn process_tile_result(
     input_tiling: &Tiling,
     input_tile: Tile,
-    transformation: impl FnOnce(ColumnValue) -> ColumnValue,
+    transformation: impl FnOnce(Tile) -> Tile,
 ) -> Tile {
     match input_tile {
-        Tile::Scalar(t) => column_value_to_tile(transformation(t), input_tiling),
-        record @ Tile::Record { .. } => column_value_to_tile(
-            transformation(scalar_tile_to_column_value(record)),
-            input_tiling,
-        ),
+        value @ (Tile::Scalar(_) | Tile::Record { .. } | Tile::Union(_)) => {
+            column_value_to_tile(transformation(value), input_tiling)
+        }
         Tile::DataFunction {
             row_starts,
             domain,
@@ -444,11 +490,18 @@ pub(crate) fn process_tile_result(
     }
 }
 pub(crate) fn extract_predicate(pred: &Predicate, path: &[TilePathStep]) -> Predicate {
-    if path.is_empty() || pred.as_bool().is_some() {
+    if path.is_empty() {
         return pred.clone();
-    };
+    }
+    if let Some(all) = pred.as_bool() {
+        return if all {
+            Predicate::True
+        } else {
+            Predicate::False
+        };
+    }
 
-    if let Predicate::Or(arms) = pred {
+    if let Some(arms) = pred.alternatives() {
         return Predicate::flatten_or(
             arms.iter()
                 .map(|arm| extract_predicate(arm, path))
@@ -458,7 +511,7 @@ pub(crate) fn extract_predicate(pred: &Predicate, path: &[TilePathStep]) -> Pred
 
     match &path[0] {
         TilePathStep::Record(f) => {
-            if let Predicate::Record(fields) = pred {
+            if let Predicate::Record(RecordPredicate::Factorized(fields)) = pred {
                 // If we see a Record predicate with our field where all other fields are false, then
                 // return our field.  Correlated predicates don't give us any information about the
                 // requested field in isolation, so return false.
@@ -481,15 +534,18 @@ mod tests {
     use crate::interpreter::BaseType;
 
     #[test]
-    fn a_scalar_tile_keeps_its_row_oriented_record_buffer() {
+    fn a_record_value_enters_the_kernel_as_columnar_fields() {
         let extent = Extent::Record(HashMap::from([("a".into(), Extent::Base(BaseType::Int))]));
-        let rows = vec![Value::Record(HashMap::from([("a".into(), Value::Int(7))]))];
-        let buffer = rows.as_ptr();
-        let tile = column_value_to_tile(ColumnValue::Variants(rows), &Tiling::Scalar(extent));
-        let Tile::Scalar(ColumnValue::Variants(rows)) = tile else {
-            panic!("expected row-oriented records");
-        };
-        assert_eq!(rows.as_ptr(), buffer);
+        let tile = column_value_to_tile(
+            Tile::Scalar(ColumnValue::Variants(vec![Value::Record(
+                [("a".into(), Value::Int(7))].into(),
+            )])),
+            &Tiling::cells(extent),
+        );
+        assert_eq!(
+            tile,
+            Tile::record([("a".into(), Tile::from_ints(vec![7]))].into())
+        );
     }
 
     #[test]
@@ -509,12 +565,10 @@ mod tests {
             };
             Value::Record([("v".into(), v)].into())
         };
-        let rows = ColumnValue::Variants(vec![row(false), row(true)]);
-        let tile = column_value_to_tile(rows, &Tiling::Scalar(extent));
-        assert_eq!(
-            tile,
-            Tile::Scalar(ColumnValue::Variants(vec![row(false), row(false)]))
-        );
+        let rows = Tile::Scalar(ColumnValue::Variants(vec![row(false), row(true)]));
+        let tile = column_value_to_tile(rows, &Tiling::cells(extent));
+        assert_eq!(tile.index_at(0), row(false));
+        assert_eq!(tile.index_at(1), row(false));
     }
 
     #[test]
@@ -523,15 +577,20 @@ mod tests {
         let domain = Extent::Record([("a".into(), int.clone())].into());
         let rows = [3, 1].map(|n| Value::Record([("a".into(), Value::Int(n))].into()));
         let input = column_value_to_tile(
-            ColumnValue::Variants(rows.into()),
-            &Tiling::Scalar(domain.clone()),
+            Tile::Scalar(ColumnValue::Variants(rows.into())),
+            &Tiling::cells(domain.clone()),
         );
-        let function = Tile::Scalar(ColumnValue::single(Value::ComputableFunction(
+        let function = Tile::single(Value::ComputableFunction(
             crate::interpreter::FunctionDef::RecordField("a".into()),
-        )));
+        ));
         assert_eq!(
-            apply_function_tile(function, scalar_tile_to_column_value(input), &domain, &int),
-            ColumnValue::Ints(vec![3, 1])
+            apply_selected_function_tile(
+                function,
+                scalar_tile_to_column_value(input),
+                &domain,
+                &int
+            ),
+            Tile::Scalar(ColumnValue::Ints(vec![3, 1]))
         );
     }
 
@@ -563,7 +622,7 @@ mod tests {
 
     /// Opens `cells` at `extent`, checks the tile against [`Tiling::from_extent`], and checks
     /// that [`materialize_collections`] gives the cells back.
-    fn open_checked(cells: &ColumnValue, extent: &Extent) -> Tile {
+    fn open_checked(cells: &Tile, extent: &Extent) -> Tile {
         let tile = open_collections(cells, extent);
         assert!(
             tile.check_from(&Tiling::from_extent(extent)),
@@ -580,13 +639,13 @@ mod tests {
     fn open_collections_opens_every_level() {
         let list = function(Extent::Base(BaseType::UInt), Extent::Base(BaseType::Int));
         let extent = function(Extent::Base(BaseType::String), list);
-        let cells = ColumnValue::Variants(vec![
+        let cells = Tile::Scalar(ColumnValue::Variants(vec![
             map_value(vec![
                 (Value::String("a".into()), list_value(&[1, 2])),
                 (Value::String("b".into()), list_value(&[3])),
             ]),
             map_value(vec![(Value::String("a".into()), list_value(&[4]))]),
-        ]);
+        ]));
         let Tile::DataFunction {
             row_starts,
             codomain,
@@ -619,17 +678,17 @@ mod tests {
                 function(Extent::Base(BaseType::String), Extent::Base(BaseType::Int)),
             ),
         ]));
-        let cells = ColumnValue::Records(HashMap::from([
-            ("a".into(), ColumnValue::Ints(vec![5, 6])),
+        let cells = Tile::record(HashMap::from([
+            ("a".into(), Tile::Scalar(ColumnValue::Ints(vec![5, 6]))),
             (
                 "b".into(),
-                ColumnValue::Variants(vec![
+                Tile::Scalar(ColumnValue::Variants(vec![
                     map_value(vec![(Value::String("x".into()), Value::Int(1))]),
                     map_value(vec![
                         (Value::String("x".into()), Value::Int(2)),
                         (Value::String("y".into()), Value::Int(3)),
                     ]),
-                ]),
+                ])),
             ),
         ]));
         let Tile::Record { fields, .. } = open_checked(&cells, &extent) else {

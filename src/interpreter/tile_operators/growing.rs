@@ -1,6 +1,7 @@
 //! A scripted input that grows and drops what it holds released, with the regions, steps and
 //! generator the dispatcher tests of the pipeline breakers share.
 
+use crate::interpreter::Tile;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::PoisonError;
 
@@ -16,7 +17,7 @@ pub(crate) const KEYS: u64 = 12;
 pub(crate) fn ints() -> Tiling {
     Tiling::data_function(
         Extent::uint_range(KEYS),
-        Tiling::Scalar(Extent::Base(BaseType::Int)),
+        Tiling::cells(Extent::Base(BaseType::Int)),
     )
 }
 
@@ -48,9 +49,9 @@ impl Source {
     /// it is closed or when it does not grow.
     fn statement(&self) -> Predicate {
         match self.growing && !self.closed {
-            true => Predicate::from_column_value(&ColumnValue::UInts(
+            true => Predicate::from_column_value(&Tile::Scalar(ColumnValue::UInts(
                 self.rows.keys().copied().collect(),
-            )),
+            ))),
             false => Predicate::True,
         }
     }
@@ -118,7 +119,7 @@ impl Input {
 impl TileProducer for Input {
     impl_producer_base!();
 
-    fn add_inspect_children(&self, node: InspectNode, _opts: &VizOptions) -> InspectNode {
+    fn add_inspect_children(&self, node: InspectNode, _walk: &mut Inspection<'_>) -> InspectNode {
         node
     }
 
@@ -141,7 +142,7 @@ impl TileProducer for Input {
             .rows
             .clone();
         let mut tile = Tile::data_function(
-            ColumnValue::UInts(rows.keys().copied().collect()),
+            Tile::Scalar(ColumnValue::UInts(rows.keys().copied().collect())),
             Box::new(Tile::Scalar(ColumnValue::Ints(
                 rows.values().copied().collect(),
             ))),
@@ -324,7 +325,9 @@ impl Released {
 
 /// The predicate naming exactly `keys`.
 pub(crate) fn points(keys: impl IntoIterator<Item = u64>) -> Predicate {
-    Predicate::from_column_value(&ColumnValue::UInts(keys.into_iter().collect()))
+    Predicate::from_column_value(&Tile::Scalar(ColumnValue::UInts(
+        keys.into_iter().collect(),
+    )))
 }
 
 /// A model of a growing [`Input`]: the rows it holds, whether it is closed, what it has been
@@ -446,7 +449,7 @@ pub(crate) fn nested_tiling() -> Tiling {
         Extent::uint_range(KEYS),
         Tiling::data_function(
             Extent::Base(BaseType::UInt),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         ),
     )
 }
@@ -493,7 +496,7 @@ impl NestedInput {
 impl TileProducer for NestedInput {
     impl_producer_base!();
 
-    fn add_inspect_children(&self, node: InspectNode, _opts: &VizOptions) -> InspectNode {
+    fn add_inspect_children(&self, node: InspectNode, _walk: &mut Inspection<'_>) -> InspectNode {
         node
     }
 
@@ -546,10 +549,10 @@ impl TileProducer for NestedInput {
         };
         drop(source);
         let mut tile = Tile::data_function(
-            ColumnValue::UInts(keys),
+            Tile::Scalar(ColumnValue::UInts(keys)),
             Box::new(Tile::grouped(
                 starts,
-                ColumnValue::UInts(inner),
+                Tile::Scalar(ColumnValue::UInts(inner)),
                 Box::new(Tile::Scalar(ColumnValue::Ints(values))),
                 beneath,
                 BitSet::new(),
@@ -581,11 +584,7 @@ pub(crate) struct ReadsBreaker {
 
 impl ReadsBreaker {
     pub(crate) fn of(breaker: &crate::interpreter::dispatcher::BreakerHandle) -> Self {
-        let tiling = breaker
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .tiling()
-            .clone();
+        let tiling = breaker.tiling().clone();
         Self {
             base: ProducerBase::unowned(Self::alloc_id(), &tiling),
             breaker: breaker.clone(),
@@ -596,21 +595,15 @@ impl ReadsBreaker {
 impl TileProducer for ReadsBreaker {
     impl_producer_base!();
 
-    fn add_inspect_children(&self, node: InspectNode, _opts: &VizOptions) -> InspectNode {
+    fn add_inspect_children(&self, node: InspectNode, _walk: &mut Inspection<'_>) -> InspectNode {
         node
     }
 
     fn get_impl(&self, guard: TileGuard) -> Tile {
-        self.breaker
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(guard)
+        self.breaker.get(guard)
     }
 
     fn release_impl(&self, guard: TileGuard) {
-        self.breaker
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .release(guard);
+        self.breaker.release(guard);
     }
 }

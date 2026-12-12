@@ -150,6 +150,9 @@ pub enum SyntheticKind {
     /// The mutable variable exception elimination gives a loop whose body may raise, holding
     /// the first exception in position order ([`crate::ccl::exceptions`]).
     ExceptionLoop,
+    /// The variable lambda elimination binds a `match`'s scrutinee to, so that every arm reads
+    /// the one value ([`crate::ccl::lambda_elim`]).
+    Scrutinee,
 }
 
 impl SyntheticKind {
@@ -168,6 +171,7 @@ impl SyntheticKind {
             SyntheticKind::Output | SyntheticKind::WrittenOutput => "__output",
             SyntheticKind::Component => "__component",
             SyntheticKind::ExceptionLoop => "__loop",
+            SyntheticKind::Scrutinee => "__scrutinee",
         }
     }
 }
@@ -251,13 +255,16 @@ impl std::hash::Hash for PiRef {
     }
 }
 
-/// The display metadata of a [`Name::Unique`] beyond its spelling.
+/// The metadata of a [`Name::Unique`] beyond its spelling.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct UniqueMeta {
     /// The imported module or the run whose top-level member it binds, and `None`
     /// for any other binder: a local, or a member of the root (`docs/modules.md`,
     /// "Names carry their home").
     home: Option<Arc<Home>>,
+    /// For the store key of one component of a product cell, the cell's binder and the
+    /// component ([`Name::for_cell_part`]).
+    cell_part: Option<(Name, crate::ccl::ProjKey)>,
 }
 
 /// Where a module's top-level member lives (`docs/modules.md`, "Names carry
@@ -512,13 +519,56 @@ impl Name {
         Name::Unique {
             base: base.into(),
             uid: Uid::fresh(),
-            meta: home.map(|home| Arc::new(UniqueMeta { home: Some(home) })),
+            meta: home.map(|home| {
+                Arc::new(UniqueMeta {
+                    home: Some(home),
+                    cell_part: None,
+                })
+            }),
+        }
+    }
+
+    /// The store key of `component` of the product cell `root` binds
+    /// (`src/ccl/design/mutability.md`, "Product cell keys").
+    ///
+    /// The key reaches the planner as a history binding, through every pass between the
+    /// transaction phase and planning, and its binder is what each of them carries, as a
+    /// member's binder carries its home. So the binder records the cell and the component
+    /// ([`Self::cell_part`]), and nothing reads them off its spelling. The spelling only keeps
+    /// the key's [`Self::field_key`] distinct from every other key's in its store.
+    pub(crate) fn for_cell_part(root: &Name, component: &crate::ccl::ProjKey) -> Self {
+        let spelled = component
+            .runtime_key()
+            .replace("%", "%25")
+            .replace(":", "%3A");
+        Name::Unique {
+            base: smol_str::format_smolstr!("__cell.{}.{}", root.base(), spelled),
+            uid: Uid::fresh(),
+            meta: Some(Arc::new(UniqueMeta {
+                home: root.home().cloned().map(Arc::new),
+                cell_part: Some((root.clone(), component.clone())),
+            })),
+        }
+    }
+
+    /// The product cell and the component whose store key this binds, for a binder
+    /// [`Self::for_cell_part`] minted.
+    pub(crate) fn cell_part(&self) -> Option<(&Name, &crate::ccl::ProjKey)> {
+        match self {
+            Self::Unique {
+                meta: Some(meta), ..
+            } => meta
+                .cell_part
+                .as_ref()
+                .map(|(root, component)| (root, component)),
+            _ => None,
         }
     }
 
     /// A fresh binder copying `name`'s spelling and metadata: what a pass that
     /// re-mints a binder it copies or renames gives the copy, so the copy keeps
-    /// its display and its [`field_key`](Self::field_key).
+    /// its display and its [`field_key`](Self::field_key). A synthetic binder's copy is
+    /// synthetic of the same kind.
     pub fn fresh_like(name: &Name) -> Self {
         match name {
             Name::Unique { base, meta, .. } => Name::Unique {
@@ -526,6 +576,7 @@ impl Name {
                 uid: Uid::fresh(),
                 meta: meta.clone(),
             },
+            Name::Synthetic { kind, .. } => Self::synthetic(kind.clone()),
             other => Self::fresh(other.base()),
         }
     }
@@ -687,6 +738,12 @@ impl Name {
     /// `SyntheticKind::Component`).
     pub fn component() -> Self {
         Self::synthetic(SyntheticKind::Component)
+    }
+
+    /// The variable a `match`'s scrutinee is bound to in lambda elimination
+    /// ([`SyntheticKind::Scrutinee`]).
+    pub fn scrutinee() -> Self {
+        Self::synthetic(SyntheticKind::Scrutinee)
     }
 
     /// The display spelling. Total over every variant; never use it for an

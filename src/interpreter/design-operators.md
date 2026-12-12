@@ -130,17 +130,29 @@ that level. `compact` physically removes marked keys. `retain_keys` can instead 
 enclosing key with an empty group, which is distinct from deleting that key.
 
 Logical deletion does not itself release input data. Guards built by `to_guard` include
-logically deleted keys when those keys are releasable. An operator that compacts its input
-before emitting must release the removed keys itself: its consumers cannot release keys
-they never receive. `MapResult`, `MapResultToConst`, `Zip`, `SelectField` and `CheckedLookup`
-use `deleted_keys_guard`; `Memo`, `Aggregate`, `MapAggregate` and a sink's breaker release the
-input's `to_guard` before compacting (`sinks::live_rows`).
+logically deleted keys when those keys are releasable. `MapResult`, `MapResultToConst`, `Zip`,
+`SelectField` and `CheckedLookup` compact their input before emitting and release nothing for the
+removed keys themselves (`compact_answer`). `Memo`, `Aggregate`, `MapAggregate` and a sink's breaker
+release the input's `to_guard` before compacting (`sinks::live_rows`).
 
-`deleted_keys_guard` names nested deletions by their complete key paths, preserving an equal
-key under another parent. It returns `None` when no rows are deleted. It panics on a tile that
-has deletions and stands over several enclosing rows: the paths above that tile are unavailable.
-It also panics on deletions inside an aggregate accumulator, for which aggregate guards have no
+`deleted_keys_guard` names nested deletions by their complete key paths, preserving an equal key
+under another parent. It returns `None` when no rows are deleted. It panics on a tile that has
+deletions and stands over several enclosing rows: the paths above that tile are unavailable. It
+also panics on deletions inside an aggregate accumulator, for which aggregate guards have no
 representation. These are limits of the guard constructor, not a ban on nested deletions.
+
+### A deleted row is stated complete or withheld
+
+Every row a producer answers deleted is stated complete by the answer, or lies in the producer's
+withheld region (`TileProducer::withheld_guard`). Two operations originate a deleted row in an
+answer, one for each case. `Tile::reject_keys` marks a row a filter rejected, and states it complete
+at its level. `Tile::remove_guarded` marks a row a release named, which the producer withholds.
+Every other operator that answers a deleted row carries it from an input together with the row's
+statement or withheld region: `Uncurry` deletes a pair whose outer key its input deleted, and a
+tile built over a `deleted` bitset copies one an input answered. A consumer that drops deleted rows
+therefore releases none of them itself: the consumer's release of a stated row names it, and a
+withheld row is already released ([The release contract](#the-release-contract)).
+`compact_answer` asserts the rule, in every build, on each answer it compacts.
 
 ### TileGuard
 
@@ -272,8 +284,8 @@ Tiles use predicates to state domain completeness; guards use them to select reg
 | `True` | All values. Universal predicate; identity under `intersect`. |
 | `False` | No values. Empty predicate; annihilator under `intersect`. |
 | `Intervals(IntervalSet<Value>)` | A scalar key's admitted values, clamped to the type's range. `Predicate::at_or_below(v)` builds the prefix `≤ v`, the upper-bound streaming signal, and `Predicate::below(v)` the strict one. Never built over records. |
-| `Record(fields)` | A componentwise predicate over a record key: one predicate per field, with AND semantics. |
-| `Or(arms)` | Union of the arms' regions. `flatten_or` removes nested `Or` nodes, joins two `Intervals` arms into one, and joins pairs of componentwise arms where possible. |
+| `Record` | Explicit field constraints form a factorized record. Materialized record keys use an interval index. |
+| `Or(arms)` | Union of the arms' regions. `flatten_or` removes nested `Or` nodes, joins two `Intervals` arms into one, joins compatible componentwise arms, and removes contained arms. When an operation keeps normalized arms, only new, clipped, or merged arms need checking. |
 | `Qualified { enclosing, here }` | Keys admitted by `here` under paths admitted by `enclosing`. See [Qualified predicates](#qualified-predicates). |
 | `Union { tags, rest }` | Predicate for each named tag of an `Extent::Union`; Boolean `rest` applies to every unnamed tag. |
 
@@ -406,7 +418,8 @@ transformation can attribute completeness to a different row and violate
 
 A componentwise predicate is a product of regions: a key is admitted when every component is
 admitted. `Componentwise` in `tiling/predicate.rs` implements this algebra for record fields
-in name order and for the `(enclosing, here)` components of a qualified predicate.
+by borrowing their maps, and for the `(enclosing, here)` components of a qualified predicate.
+Only the difference staircase sorts record fields by name.
 
 | Operation | Rule |
 | --- | --- |
@@ -418,13 +431,27 @@ in name order and for the `(enclosing, here)` components of a qualified predicat
 Subtracting every component independently into one product is incorrect: it would discard
 `(1, 0)` when subtracting `{1} × {1}`. The difference steps retain it.
 `flatten_or` repeatedly joins compatible pairs, which coalesces adjacent rows with the same
-remaining components. It does not find every possible product representation: three or more
+remaining components. An incremental union rechecks new, clipped, or merged arms against the
+other survivors. Unchanged arms were already normalized against each other. It does not find every possible product representation: three or more
 arms can jointly cover one product even when no pair combines.
+
+A record index tests its fields in a fixed order. Each edge covers an interval
+between two ordered cuts and selects the suffix for the remaining fields. Boolean, signed and
+unsigned integer, and string fields have native cuts. Materialized nested records, tagged
+values, and unit use dense slots sorted by their recursive field or tag coordinates. Only
+reachable slots survive a set operation, so permuting rows or combining the same batches in
+different orders gives the same index. Equal suffixes can share storage. The index survives construction and set operations even when
+its fields are independent. A consumer requesting a field split checks independence on demand.
+
+Intersection and subtraction can restrict an index to existing slots. Union can reuse the index
+when the other region fits its coordinates. Algebra that needs additional values outside those
+coordinates falls back to structural products. Consumers that traverse alternatives also expand
+the index into disjoint products. Collection and function values have no ordered coordinate here.
 
 A **prefix** of a lexicographic order is a staircase of componentwise predicates: `≤ (𝑎, 𝑏)` is
 `{_0 < 𝑎} ∪ {_0 = 𝑎, _1 ≤ 𝑏}`. `domain_prefix` builds one across levels, one qualified arm per
 level, and `Predicate::at_or_below` builds one across a record key's fields. An interval is
-never built over record values, so a record key has only the componentwise algebra. A level keyed
+never built over record values, so a record prefix uses the field order. A level keyed
 by a nested loop's `(outer, inner)` pairs is released as a prefix, and a cartesian product's keys
 are stated per field, because its factors grow independently; the two meet under the same rules
 as any two componentwise predicates.
@@ -626,6 +653,10 @@ that producer with an intent guard, a consumer notification handle and a `Subscr
 | `get(projection)` | Request the current tile for a projection. Tile values cross the edge only through this call. |
 | `release(obsolete)` | Permanently relinquish a region; see [The release contract](#the-release-contract). |
 
+A `get` of `MapResultWithSource` may forward its accumulated release to the source it looks values
+up in ([Materialized source values](#materialized-source-values)). A source is not an input
+producer, so no input receives a release from a `get`.
+
 `get` and `release` are provided `TileProducer` methods around required producer-specific
 `get_impl` and `release_impl` methods. The provided `get` reads through `checked_get`. A pull of
 part of some rows' values reads those rows whole from `get_impl` (`TileGuard::enclosing_rows`) and
@@ -781,6 +812,15 @@ Dropping a producer detaches its probe. The rendered frame is specified by
 
 ## The release contract
 
+`Restrict` and `MapDomain` copy a position key into the output value. Callers release whole
+positions at any shared collection level. Both operators forward these releases to their input.
+A field selector forwards a finished position unchanged for any record input.
+A release of a field inside the copied value fails before any part of the release reaches the input.
+
+`MapExtractAggregate` forwards releases of whole groups. A consumer can also release a
+scalar field of an extracted record. The shared read wrapper omits that field on subsequent
+reads. An attempt to release an item inside an extracted collection fails at the extractor.
+
 After `release(𝑅)`, the consumer must not request data in 𝑅 again and the producer must not
 return it. Subsequent pulls remain valid outside the accumulated obsolete region. After a
 universal release, every subsequent result must be empty.
@@ -793,10 +833,57 @@ An operator must also forward the releases permitted by its input
 usage. `FanOut` forwards the intersection of its slots' releases; a slot that retains a
 region prevents the shared input from reclaiming it.
 
-`release_impl` must honor or reject the incoming guard. The wrapper accumulates it before
-calling the implementation, so ignoring it does not cancel the promise. Operators that only
+A producer that drops the rows its input answered deleted keeps no record of them, so the same
+release replayed onto a fresh instance reaches its inputs the same (`assert_release_replays`).
+`compact_answer` drops the rows. The answer states each of them complete, or the input withholds it
+([A deleted row is stated complete or withheld](#a-deleted-row-is-stated-complete-or-withheld)).
+The output keeps the statement, the consumer's `Tile::to_guard` names the row, and the producer's
+ordinary translation forwards that release. A `Zip` meets its arms' statements, so it also states
+complete each row an arm rejected that the zip did not release to that arm: the pair never holds
+that row, and the meet would leave it stated nowhere when another arm does not state it.
+
+`CheckedLookup` is the exception. Its collection leg is read whole on every pull and has no keys in
+common with the output, so no consumer's release names a collection row. The lookup releases the
+collection only once the keys' release is universal. Until then, the operators upstream of the
+first filter in the chain that rejects a collection row hold that row with the collection's live
+rows. The bound is the size of that filter's input, for the lifetime of the key stream. For a
+selective filter over a source that frees rows on release, that input is larger than the
+collection. Releasing the rejected rows sooner would take a record of what was read, the state the
+paragraph above removes, or a read of the collection during a release.
+
+`release_impl` must honor or reject the incoming guard. A subscription that owns a release
+allocates its local record on first use. A forwarding operator reports the input’s release
+in output coordinates. Its ordinary read can use the tile that the input already filtered.
+In debug builds a subscription checks its reported release against the cumulative output releases,
+including the release inherited on subscription and permanently deleted output keys. It records
+a request before forwarding and samples the reported guard before checking the authorization.
+Active probes can also ask for the reported release. Operators that only
 support whole-value release use `TileGuard::expect_universal_or_empty` to reject partial guards
 at release time, even if no subsequent pull would exercise the `get` postcondition.
+
+`VariantIs` forwards released keys to its input. For a bare union, releasing the Boolean
+releases the entire union. In both cases the input owns the release record. A pull overlapping
+forwarding can still see the data until the input records the release. A pull started after
+the release returns omits it.
+
+`Uncurry` forwards a released pair `(customer, order)` to the input as that order under that
+customer. It reports the input's released region in pair coordinates. A read of the whole
+customer therefore omits the released pair, and the same order key under another customer
+remains available.
+
+`Filter` reports its data input's release. A collection-valued predicate keeps the mask for
+a row until the data releases the row whole. `RecordWrap` reports the same enclosing keys as
+its input and wraps releases beneath those keys in its one field.
+
+A key-preserving transform can forward an entire position even when it computes that
+position’s value. A release inside the computed value belongs to the transform if the
+input still needs the original key or accumulator. A store reader likewise retains a
+partial value release and forwards reclamation only for complete store positions.
+
+A projected union arm can forward a release in its payload’s coordinates when the
+input has the same layout. For a keyed union the upstream guard must also be expressible
+as a projection. Otherwise the projection remembers the partial release when rebuilding
+its output. A flat union reports a key released once every input subscription has released it.
 
 A scalar, finished accumulator, or closed store field can be released at its enclosing row
 while sibling fields are still live. `Tile::to_guard` names each ready field, and
@@ -925,6 +1012,13 @@ states complete each row it holds whose cells of that field have arrived
 of a record field, has not arrived. The selector states only the rows it holds: that no further row
 arrives is the input's statement of its keys, so over an outer live source the selected collection
 stays open until that source's rows are complete.
+
+A level's statement need not name every complete key it holds. A held key is also complete where
+`Tile::to_guard` names its value whole (`TileGuard::whole_keys`): a held scalar, a collection value
+whose own level states it complete beneath the key, or a record row whose fields completed in
+separate deliveries, none of which states the row. `Tile::complete_keys` reads both sources, and
+`Tile::complete_key_set` answers the same question one key at a time. An operator deciding whether
+a held key is complete reads one of them, not `domain_predicate`.
 
 ## The notification contract
 
@@ -1256,8 +1350,9 @@ transactions ([8.5 Ordering and concurrency](../../docs/chl-spec.md#85-ordering-
 The store, its writers and their drives speak through tiles. Each body-input row carries its item's
 source position after the read slots and the item (`item_position_field`, `_{r+1}`). The body reads
 no position (`transaction_body_domain`, `src/ccl/infer/emit.rs`). Its writer copies the position
-into the proposal `{snap, reads, writes, pos}` (`proposal_stream_tiling`). A source position
-identifies an item to retry; it is not a priority among writers.
+into the proposal `{snap, reads, writes, pos}` (`proposal_stream_tiling`). The source position
+identifies the item to retry. Writers of map entry proposals also carry the decision's
+`entry_accesses` field.
 
 A drive outputs its attempt-row collection and a writer outputs its proposal-row collection.
 The attempt row carries `item_position` and `attempt_snapshot` beside the body's slots. The latter
@@ -1389,9 +1484,35 @@ collection completion predicates are qualified by the input rows fetched in that
 pull therefore closes no collection beneath a request that has not arrived.
 
 A release can cover individual output fields or collection cells. `through_shared_levels`
-projects the accumulated obsolete guard back to the source key tiling. The source receives a
-key release only when the complete value at that key is released. Partial output releases remain
-recorded by the producer and do not discard fields another consumer still needs.
+projects the accumulated obsolete guard back to the source key tiling. Where the source key stands
+at the outermost level, the source receives a key release only when the complete value at that key
+is released. Beneath enclosing rows it also receives keys that no path holds unreleased and that
+no path can still reach, as below. Partial output releases remain recorded by the producer and do
+not discard fields another consumer still needs.
+
+Where the source key stands beneath enclosing rows, one source row serves the key under every row.
+The producer frees the keys no path can still arrive through, less the source keys that the paths
+it holds unreleased read. If the rows above the key are stated complete, no path through any key
+can arrive, since completeness closes downward. Otherwise no path can arrive through a key that the
+key level calls complete beneath every row, which is the unqualified arms of its statement. A
+correlation that reads a field of a record key reads the held keys through that field, so a source
+key stays held while any unreleased record holds it. `HeldBeneathKeys::releasable` reads both
+conditions and the held paths from the accumulated release and the input's answers, and
+enumerates no candidate keys.
+
+Beneath rows stated complete, the release names every source key except the held ones, including
+keys the source has not delivered yet. Within a run, the source releases a key only where every
+producer reading it has (`ProducerReleases::agreed`), so the key stays for any other producer that
+still reads it. A producer that registers after a handover starts where the predecessor's iterations
+of the source stopped (`SubscribeContext::note_source_producer`), not at this release. A
+`MapResultWithSource` producer registers with the source when it is subscribed and retires its
+record when it is dropped (`SourceReaderRetirement`), so a torn-down version's record does not hold
+the agreement ([a record dies with its producer](../ccl/design/program-evolution.md#retention-is-the-agreement-and-a-record-dies-with-its-producer)).
+
+A pull applies the accumulated release again when its answer settles more keys, its first answer
+included. A release that arrived before any pull therefore frees its source rows at the first pull.
+After each pull and each release, a running producer has released the keys that a fresh producer
+would release given the same accumulated release and the same answers.
 
 ### Operator catalog
 
@@ -1402,11 +1523,11 @@ recorded by the producer and do not discard fields another consumer still needs.
 | `MapResultWithSource` | `DataFunction(DataSourceDomain → Scalar(DataSourceDomain))` | `DataFunction(DataSourceDomain → Tiling::from_extent(output))` | Looks up each key of a data-source domain via `DataSourceDomainExtentImpl::get` to produce a function from keys to their output values.  Built with paths (`MapResultWithSource::projecting`, from `Source(name, paths)`: an empty list reads the whole value), it returns the leaf at the one path, or the tuple of the leaves in the order named, and its output extent is that of the leaf or tuple. |
 | `Zip` | `N` inputs of `DataFunction(shared_extent → *)` tilings |  `DataFunction(shared_domain → Record(_0, … _N))` | Merges N function operators that share a domain into one function whose codomain is a Record Tiling of all their codomains. Prefer the free `zip_arms_at` factory at op-conversion call sites: it dispatches to `Zip` (function-tiled arms) or `MakeRecord` (scalar arms) based on the compiled arms' tilings, since the same CCL-level `zip` maps to either tile shape depending on upstream `input`. A row stands where every arm holds it, and a level beneath the pair is complete only beneath the rows the pair holds or calls complete: an arm may call its own collection under a row complete before another arm reaches that row ([qualified predicates](#qualified-predicates)). |
 | `MakeRecord` | `N` inputs at any tilings | `Record(name: input's own tiling, …)` | Builds a product value ([A product value is a record of tiles](#a-product-value-is-a-record-of-tiles)). Pulls each operand at its field's part of the projection, and forwards each field's release to that field's operand. |
-| `MapResult` | Function: any tiling of type `A → B`<br>Data: any tiling whose deepest codomain is `Scalar(A)` | The data's levels, then the function's below the one applied, over the function's codomain | Applies a function to the data's **deepest codomain**, element-wise. Application consumes the function's outermost level, and whatever sits below that level becomes further levels of the output, because a tile holds one flat level list. So a one-level function leaves the data's shape alone and changes only its deepest codomain, while the two-level lookup a keyed collection presents contributes its inner level: a collection of keys yields one group per key, and a `Scalar` key yields just that key's group — the single-key lookup `groupby(c, k)(v)`, one level shallower because the scalar contributes none of its own. A key absent from a *settled* grouping is the empty group; absent from an unsettled one it is simply not answered yet, which the function's `domain_predicate` distinguishes. Construction asserts that the function's domain extent includes the data's value extent, with one exception: a `UInt` or range value extent at a `0..𝑛` domain, the erasure of a refined `UInt` or range that inference proved inside the range. A row whose key the function has not answered is **withheld** — dropped from the output, and its outermost-level owner subtracted from the output's `domain_predicate` — and answered on a later pull. Keys beneath more than one level of the data are looked up the same way: each key's group stands in its place beneath the data's levels, an unanswered key is withheld (`Tile::withhold`, so no level calls a prefix of its path complete), a key the function settled without holding is dropped, and each group is complete beneath a complete path. A one-level function drops such a row too, beneath any level of the data: the function is read with its deleted keys removed, which are the keys a gated leg's `Restrict` rejected. The **data** input tracks the consumer's release; the **function** operand is re-read whole on every pull, so it is released only on a universal release. |
+| `MapResult` | Arguments at a specified level and a function | The argument levels above the application, with the function's values at that level | Applies one shared function to each argument. A collection-valued result contributes its own levels. See [Applying a collection at a key](#applying-a-collection-at-a-key). |
 | `MapResultToConst` | `DataFunction(extent → *)` | `DataFunction(extent → C)`, `C` the constant's tiling | Replaces each value of a function input at the level op-conversion states with the same constant (or zips it in, per its mode), preserving the levels above it. A value at that level may itself be a collection, which the constant replaces or pairs with whole. A scalar constant must be present (terminal) before it can be broadcast: a still-absent one (e.g. a scalar read from a sibling induction loop that has not yet converged) yields an empty, non-terminal output rather than fabricating a value for the unknown positions. A collection constant streams: each row holds what has arrived of it and is left open until it is complete, and the constant is released once everything is. |
-| `Readings` | `DataFunction(extent → *)`, or none | `DataFunction(extent → Int)`, or `Int` | Replaces each value of a function input at the level op-conversion states with the reading at that value's position, the key path above it; with no input, the reading at the one position with no keys. Every `Readings` of one call path reads one `ReadingSource`, boundary state like a data source's arrival state, which holds the value taken the first time any of them asks for a position and returns it to each after, so copies of one call agree and a position's value never changes (`docs/chl-spec.md`, "Inputs from outside the program"). The source drops a position once every reader has released it, a reader whose producer is gone counting as having released everything, and a row the input marks deleted takes no reading. The input's values are not read. |
+| `Readings` | `DataFunction(extent → *)`, or none | `DataFunction(extent → Int)`, or `Int` | Replaces each value of a function input at the level op-conversion states with the reading at that value's position, the key path above it; with no input, the reading at the one position with no keys. Every `Readings` of one call path reads one `ReadingSource`, boundary state like a data source's arrival state, which holds the value taken the first time any of them asks for a position and returns it to each after, so copies of one call agree and a position's value never changes (`docs/chl-spec.md`, "Inputs from outside the program"). The source drops a position once every reader has released it, a reader whose producer is gone counting as having released everything, and a row the input marks deleted takes no reading. The input's values are not read. The clock reading is the uncorrected system wall clock in signed nanoseconds since the Unix epoch; a reading outside the range of `Int` fails. The random reading may equal a prior reading and has no cryptographic security guarantee. |
 | `RecordWrap` | `DataFunction(… → T)` | `DataFunction(… → Record(name: T))` | The values of the input at one level as a one-field record, keeping the input's keys: `Zip` with one arm. `zip_arms_named_at` builds it for a record literal with one field over a collection; a lone scalar field is a `MakeRecord`. Forwards a release to the input, naming the field's part at its level. |
-| `SelectField` | `Record{name: T, …}` | `T` | Hands back one field's tile, the eliminator for `MakeRecord`. Pulls the product at its field's part, and releases what its consumer released of the field it selects and every other field whole (`guard_at_field`). |
+| `SelectField` | `Record{name: T, …}` | `T` | Hands back one field's tile, the eliminator for `MakeRecord`. Pulls the product at its field's part, and forwards releases of enclosing positions unchanged. Within a bare record it releases the selected region and the unused fields (`guard_at_field`). |
 | `Converse` | `DataFunction(domain → Scalar(codomain))` | `DataFunction(codomain → domain)` | Inverts a function operator: each codomain value maps to the list of domain values that produced it. |
 | `Uncurry` | `A ⤇ B ⤇ C` | `{_0: A, _1: B} ⤇ C` | Flattens a collection of collections into one keyed by pairs: the two key extents pack into a record key and the values stand as they were. |
 | `MapDomain` | `DataFunction(A → *)` | `DataFunction(A → Scalar(A))` | Replaces the codomain of a function with a copy of the domain values (identity codomain), producing an identity mapping from domain to itself. |
@@ -1504,7 +1625,19 @@ release. That release suppresses further emissions and releases both inputs univ
 
 Pointwise functions are applied through `MapResult(input, Constant(FunctionDef))`, not standalone
 operators. The variants are `BinOp(op)` over a `{_0, _1}` record column, `UnaryOp(op)` over one
-column, `RecordField(f)` projecting a field, and `Scalar(program)` evaluating a fused chain.
+column, `Primitive(p)` applying a std primitive, `RecordField(f)` projecting a field, and
+`Scalar(program)` evaluating a fused chain. A primitive of one parameter reads its argument's
+column, and one of several reads the record column `{_0, _1, …}` of its arguments' tuple, one
+field per parameter ([ir.md, "Primitives"](../ccl/design/ir.md#primitives)).
+
+`apply_primitive_views` (`primitive_op.rs`) applies a primitive to one view per parameter. It
+matches the primitive and the columns' types once, then maps the primitive's `primitive::row`
+function over the views and appends the results to a typed column. The unfused `Primitive(p)` calls
+it once on whole columns, and a program's `Prim` calls it once per block. A primitive answering a
+base type writes that column. One answering an `Option` writes a union column with the arms `none`
+and `some` (`primitive_result_column`), numbering its rows from the column's length as appending
+to a union numbers them. Conversion checks that column against the extent of the declared result
+type (`apply_primitive`).
 
 #### Scalar programs
 
@@ -1517,15 +1650,16 @@ defines slot 𝑖, and operands refer only to earlier slots. The last instructio
 | `Const(value)` | One value of type `Unit`, `Int`, `UInt`, `String`, or `Bool`, repeated over the input rows |
 | `Bin(op, a, b)` | Binary operation on slots `a` and `b` |
 | `Un(op, a)` | Unary operation on slot `a` |
+| `Prim(p, args)` | The std primitive `p` on the slots `args`, one per parameter in order |
 | `Record(fields)` | Record column with a slot per field, sorted by field name |
 | `Wrap { tag, payload }` | Union column whose one arm, `tag`, holds every row, with its payloads in slot `payload` |
 | `Case { case, captures, constructs, shape }` | A conditional applied to the slots `captures` ([Conditional programs](#conditional-programs)) |
 
-`Record`, `Wrap` and a `Case` that constructs are the constructors. Operations consume columns of
-`Int`, `UInt`, `String` and `Bool`, never a constructor or a `Unit` or union column
-(`ScalarProgram::operands_have_views`). A constructor is the last instruction or a field, payload or
-capture of a later constructor or `Case`, so constructors build only the result
-(`ScalarProgram::constructors_build_only_the_result`). A variant constant is
+`Record`, `Wrap`, a `Prim` answering an `Option`, and a `Case` that constructs are the
+constructors. Operations consume columns of `Int`, `UInt`, `String` and `Bool`, never a constructor
+or a `Unit` or union column (`ScalarProgram::operands_have_views`). A constructor is the last
+instruction or a field, payload or capture of a later constructor or `Case`, so constructors build
+only the result (`ScalarProgram::constructors_build_only_the_result`). A variant constant is
 recognized as the `Wrap` of its payload.
 
 `==` and `!=` are expanded during recognition (`Parser::comparison`). Two records compare the fields
@@ -1557,9 +1691,11 @@ Its eligible forms, operation-count threshold, and operator-conversion boundarie
 `Int`, `UInt`, `String` and `Bool` are borrowed [column views](#column-views), with no scratch
 column. Each intermediate operation writes
 a scratch column that is cleared and reused for the next block. The last instruction appends
-directly to the output: an operation runs its kernel, and a constructor appends each field's or its
-payload's block, recursively for nested constructors. A `Wrap` numbers the block's rows by their
-input positions (`UnionArm::extend_rows`). A `Unit` or union input has no view, so a constructor
+directly to the output: an operation or a `Prim` runs its kernel, and another constructor appends
+each field's or its payload's block, recursively for nested constructors. A `Wrap` numbers the
+block's rows by their input positions (`UnionArm::extend_rows`), and a `Prim` answering an `Option`
+numbers them from the output's length, which is the same position.
+A `Unit` or union input has no view, so a constructor
 copies its block (`ColumnValue::slice`), and a `Unit` constant adds rows to a `Units` column.
 Output capacity for all input rows is reserved before evaluation, except in a union column, whose
 arms grow block by block. Intermediate columns hold at most one block each rather than one column
@@ -1582,7 +1718,8 @@ conditionals nest by recursion.
 
 A `Case` hands its `CaseFn` each capture's block as a `Captured`: a view of a column the program
 already holds, the input's own column with the block's offset, or a column built for the block, for
-a `Case` that constructs. `CaseFn::eval_into` keeps the rows no arm has taken as a `Rows`: the whole
+a `Case` that constructs or a `Prim` answering an `Option`.
+`CaseFn::eval_into` keeps the rows no arm has taken as a `Rows`: the whole
 block, which lists no position, or ascending positions. A `Holds` gate whose program holds at every
 row of that set moves the whole set to its arm, and one that holds at no row leaves the set as it
 is. A `Holds` gate that holds at some rows and not others lists positions and splits the set row by
@@ -1664,7 +1801,11 @@ evaluate the operation, so an empty division by a constant zero does not fault.
 
 ## The commit operator (`interpreter/commit_operator.rs`)
 
-The transaction engine that backs a `Type::Txn` [`Transact`](../ccl/design/ir.md#transact--the-domain-parameterized-recurrence-carrier) store: concurrent writers propose transactions against a shared multi-key mutable variable, and the operator serializes them onto one monotonic commit-time clock with optimistic-concurrency validation (allocate-on-validate + backward validation + serialize-and-retry). Op-conversion's `build_commit_store` assembles it. The design splits into a **pure engine** and its **tile adapters**:
+The commit operator backs a
+[`Transact`](../ccl/design/ir.md#transact--the-domain-parameterized-recurrence-carrier) store whose
+domain is a realm's commit domain, `Type::Txn(R)`. Each store's writers propose transactions against
+its keys. The operator validates proposals and serializes commits on the store's own monotonic
+`UInt` clock. Op-conversion's `build_commit_store` assembles the engine and its tile adapters.
 
 - **`CommitEngine`** (tile-free, unit-tested) — the serialization logic. The store is `Position ⇀ {key: value}`, held as one changelog per key. `attempt(proposal)` allocates the next tick and commits iff no read key was overwritten after the proposal's snapshot (else `Stale`, and the writer retries at the advanced watermark). `read_as_of(t, key)` folds the key's changelog.
 - **`CommitOperator` / `CommitProducer`** — the store's tile adapter. It owns the engine and
@@ -1729,7 +1870,12 @@ The transaction engine that backs a `Type::Txn` [`Transact`](../ccl/design/ir.md
 
   **A release is not always an ack, though — supersession reclaims too.** The writer decides only the driver's *newest* live position, so every older one is abandoned and is released immediately rather than at the item's finish. That keeps a contended item's cost flat: the body re-renders the driver's whole live window each pull, so a window that grew one row per retry would make K retries cost K rows retained and K² body rows evaluated. The bound is `MAX_LIVE_ATTEMPTS`, asserted in the driver and measured at six contending writers — a window of 2 with the supersession release, 6 without it, over an item that lost five times. It also means the driver cannot read "a row was released" as "the store has the item's decision": only the release of its newest live row is the ack, as a release from the body alone is not one.
 - **`StoreFinalRead` / `StoreFinalReadProducer`** — the **settled read** of a store key: the key's carried value at the position its own writers finish, or the store's seed if nothing wrote it, in the tiling of `V` (`Tiling::from_extent`), so a collection-valued key arrives as a level, as every store read hands it out. Two terms reduce to it, differing in what mints them rather than in what they sample: a surface `await_final` on a `Txn` key, and `final_read`, an induction accumulator's trailing read. It samples through `store_current` at the store's closure, so it is neither a reduction nor a projection of the history, and needs no seed operand. Empty (and so non-terminal) until the store reports the key settled — `closed_keys.contains(key) || terminal`, so it settles once every writer that can write the key has drained rather than waiting on a store-mate's. It reads the store whole and cuts the settled value and its completeness to the requested output keys. Without enclosing rows, a partial output release hides those keys while retaining the store slot. A universal release retires it and releases the store slot; other readers hold their own guards through the fan, which the fan intersects, so the store still reclaims a version only once all of them have released it.
-- **`StoreValueStream` / `StoreValueStreamProducer`** — projects one key's commit-value stream, commit time ⇀ `V`, out of the store changelog, carrying the value forward across ticks that wrote other keys (the step interpolation), so its own output is a `DataFunction` with a decided value at every tick. It backs the in-block reply tap (`carry_forward: false` — one entry per committed transaction) and the read-your-writes mutable variable carry (`carry_forward: true`).
+- **`StoreValueStream` / `StoreValueStreamProducer`** — projects one key's commit-value stream,
+  commit time ⇀ `V`, out of the store changelog, carrying the value forward across ticks that wrote
+  other keys (the step interpolation), so its own output is a `DataFunction` with a decided value at
+  every tick. It backs the tap of a reply inside a transaction (`carry_forward: false` — one entry
+  per committed transaction) and the read-your-writes mutable variable carry (`carry_forward:
+  true`).
 - **`RekeySorted` / `RekeySortedProducer`** (`tile_operators/rekey_sorted.rs`) — re-keys a collection of pairs by each pair's first component, `𝐾 ⇀ (𝐽, 𝑉)` to `𝐽 ⇀ 𝑉`, for an input whose new keys are distinct: the `map` constructor's re-keying, with completeness passing through. No CCL term names it. Op-conversion builds it for every reply tap of a commit store, a `with begin():` block's value among them ([mutability.md](../ccl/design/mutability.md#replies-ride-their-transaction), "Replies ride their transaction"): the tap's `StoreValueStream` holds `(item position, value)` at each commit, the `TransactWriter` having paired the value with the position the `TransactDriver`'s row carries (`F_ITEM_POSITION`), and a site commits each item once. `KeyOrder::of_items` reads the order a site commits in off its source's positions. Over a stream, whose `UInt` positions are delivered in their own order, the keys rise with the commit ticks (`KeyOrder::Rising`): once the input is complete through a position, the output is complete through the key carried there, so an item's value is final at its commit rather than when the source ends. That prefix is spelled over the output's domain, the pairs' first component's extent. Any other source's keys come in any order (`KeyOrder::Any`): a product's positions are a record, a concatenation's a union, and a keyed collection's keys arrive as their groups complete, so a site over one commits its items as they arrive: the output is complete at the keys of the rows in the continuous prefix of positions the input states complete, and everywhere once the input completes, and the answer is sorted by key. Its input release is exact, above a gap as well: a direct input read releases the position of each row whose key its consumer released, and a consuming read releases each position it consumed. Completeness is separate from that release. Under either key order it reads only the rows in the continuous prefix of positions the input states complete, so a key above a gap waits for the gap to close although its position may already be released. Under `KeyOrder::Rising`, keys that do not rise stop it with a panic in every build.
   Rekeying qualifies nested collection predicates by each row’s new key, including collections
   inside records and variants.
@@ -1758,9 +1904,11 @@ is present with an empty changelog. Two consequences follow. A key carries its o
 where one shared codomain could only name the union of what the keys hold. And two renders of one
 store carry the same fields, which is what lets `merge` append them field by field.
 
-A key's tiling is `Tiling::Scalar` of its value extent, so each change holds the key's whole value
-as one cell, a collection included. A collection's entries do not yet stand as a level beneath the
-change (`TODO(store-key-levels)`).
+A key's changelog holds one scalar cell per write. A collection-valued key uses a tagged cell
+that holds either a replacement or entry edits. An entry edit sets or removes a binding.
+Replacements and edits use the key's existing changelog and commit positions. A snapshot folds
+the edits over the latest replacement or the seed. Entry validation searches backward for the
+requested key and ends at the first edit of that entry, a replacement, or the seed.
 
 A proposal's `reads` and `writes` ride one `map_to_value` cell each, and their key sets vary
 from one decision to the next. A write set holds every carry key of the store consuming it and
@@ -1780,9 +1928,21 @@ the store to completion. A drained live writer waits for its source to gain item
 
 ### Every fed-out mutable variable read is an as-of sample
 
-### Every read of a transactional variable is a transaction's
+### Every read of a root cell is a transaction's
 
 A `with begin():` block that reads or writes a `Txn` mutable variable is a site of its store, a block that only reads included, so every read of one is a snapshot read at the tick the `CommitEngine` places that transaction at, and a reply the block feeds is a tap keyed by the item it answers ([mutability.md](../ccl/design/mutability.md#every-transaction-takes-a-tick), "Every transaction takes a tick"). A bare read *outside* a block never reaches here: lowering rejects it (`lower_expr`'s read gate). The **terminal** read, `await_final(x)` (see `src/ccl/design/mutability.md`, "`await_final`"), is a `StoreFinalRead`, which samples the key once its own writers have drained.
+
+The components of a [product cell](../ccl/design/mutability.md#product-cell-keys) are separate
+commit keys. `CommitOperator::with_completion_keys` gives those keys the cell's common completion
+condition. The proposal's write set and snapshot still contain only the keys the transaction
+writes and reads.
+
+For [map entry commits](../ccl/design/mutability.md#map-entry-commits), the producer
+passes the attempt's evaluated entry keys to `CommitEngine` with the proposal. If a map was written
+since the snapshot, the engine compares the selected entries in the proposal's observed map
+with the current map. An entry can be absent from either value. The engine also compares the
+candidate write entries before applying them to the current map. It appends the resulting
+map value at the same commit tick as the proposal's other writes.
 
 ### Bounding a long-lived store
 
@@ -2106,6 +2266,25 @@ reconstruction"](../ccl/design/type-inference.md#dependent-application-and-recon
 
 ### Applying a collection at a key
 
+Two operators apply a collection at keys. `MapResult` applies one shared function to every
+argument, and [`Lookup`] reads each row's key in that row's own collection.
+
+`MapResult` reads one shared function for its arguments. Construction asserts that the
+function's domain extent includes the arguments' value extent, with one exception: a `UInt` or
+range value extent at a `0..𝑛` domain, the erasure of a refined `UInt` or range that inference
+proved inside the range (`map.rs`, `MapResult::new_at`). The function is read with its deleted
+keys removed, which are the keys a gated leg's `Restrict` rejected. An entry is settled where the
+function's `complete_keys` contains its key, so a held scalar, or a held value whose parts are all
+complete, is settled whether or not the function states it. At one scalar key a settled
+absent entry yields a complete empty group. Under a collection of arguments, a settled absent
+entry omits its row. A pending entry is withheld: its row is dropped from the output, and answered
+on a later pull. Arguments beneath more than one level are looked up the same way. Each key's
+group stands in its place beneath the arguments' levels, an unanswered key is withheld
+(`Tile::withhold`, so no level calls a prefix of its path complete), a key the function settled
+without holding is dropped, and each group is complete beneath a complete path. The argument input
+follows the output's release at the shared levels. The function is read again on each pull and
+released only on a universal release.
+
 `apply` over `(key, collection)` rows converts to [`Lookup`], which reads each row's key in that
 row's own collection. A collection is a data function, and `apply`'s type keeps the key inside
 its domain, so the answer is the value at the key, not an option. A read of a dependent loop's
@@ -2120,6 +2299,24 @@ level's completeness. A key proven absent is omitted without withholding complet
 projection can produce this absence in an unselected match arm after refinements are erased.
 The answer keeps the input's keys at every level above the rows, so a release passes through
 to the input, each row's collection going with its row.
+
+The value read takes the pair's place under its row, whatever it tiles as: a column, a record of
+columns, or a collection a level beneath the key, such as an entry's group. `gather_applied`
+gathers the read entries' values, a collection value through `regroup_rows`. A value's own levels
+move from beneath `(row, key)` to beneath `row`, so their predicates are restated per row with
+`qualified_by` (`restate_value_reads`;
+[Restating a moved group](#restating-a-moved-group)). A value whose entry its collection calls
+complete, directly or through a complete row, is complete at every level. At the outermost level
+the input is one `(key, collection)` record with no keys to project, so it is read whole and the
+answer is cut to the requested projection.
+
+Both operators preserve the selected payload's layout. Completion predicates are restated from
+the source entry to the destination row. A complete entry makes each level of its value complete.
+
+A release naming part of a row's value names the same part beneath every key of that row's
+collection, a level inserted at the key's position (`with_level_inserted`). The region is exact:
+the row's own key holds the value the answer read, and the lookup never reads the others. The
+row's key and the collection's keys are released with the row.
 
 ### Where a collection is materialized
 
@@ -2160,15 +2357,15 @@ and runs the slices together, so that slot's tiling is the source's own (`source
 `column_of_rows`). Deriving it from the item's extent instead reads a record of columns as one
 column of records, which is a store read's rule and not a source's.
 
-A body's writes go the other way, because a store holds each key's value as one cell per change
-([One changelog per key](#one-changelog-per-key)). A keyed write's `insert` takes the level, at
-any depth, and the payload materializes where it becomes the decision's value
-(`FunctionDef::apply_tile`, `materialize_collections`). The written value reopens into the shape
-the collection's values take, so the rebuilt level is one gather over the collection's entries
-followed by the written ones, and a keyed write costs the size of the whole collection. An
-accumulator's seed and the stand-in an absent snapshot slot takes are values for the same reason,
-read out of the row their producer delivered (`materialized_row`). A collection's entries standing
-as a level beneath each change would make a keyed write one entry (`TODO(store-key-levels)`).
+A keyed write's `insert` takes the collection level. It gathers the previous entries and the
+written entry into a new level (`FunctionDef::apply_tile`), which the writer materializes for its
+decision. The proposal carries the whole collection, and `StoreChange::between_entries` diffs it
+against the snapshot to the edits the commit engine stores in the changelog (see
+[One changelog per key](#one-changelog-per-key)). So the changelog holds one edit per write while
+the writer still pays for the size of the whole collection: a keyed write costs the size of the
+collection. A seed and a proposal snapshot carry the whole collection as well. Carrying a
+collection's entries as a level beneath the writer's inputs and outputs would make a keyed write
+one entry (`TODO(store-key-levels)`).
 
 **A per-row collection is complete as soon as its row arrives.** A map value carries its own
 keys, so nothing waits on a domain closing to know the group is whole. A producer opening one
@@ -2400,41 +2597,53 @@ materializes and `column_value_to_tile` opens a value into a declared tiling. Th
 the seed decode (`seed_value`, reading a tile's row as the one value a store holds), the
 conditional-write decision merge (`flat_merge`), and the trailing read. A compound accumulator
 therefore folds, reads its own writes, carries and writes conditionally as a scalar one does. The
-commit store shares all three, so a `Mut((Int, Int), Txn)` or `Mut({x: Int}, Txn)` threads
+commit store shares all three, so a `Cell({Int, Int})` or `Cell({x: Int})` threads
 through the same seed decode and decision merge.
 
 ### Reclaiming the changelog
 
-The compiler subscribes a flat store's final reads through `FanOut::current_slot`. On publication,
-these slots release history through the current frontier. The release meet still includes every
-historical reader, and the store preserves the carry values needed to read its current state.
-A final read therefore retains its eventual value without pinning every preceding change while
-its source stays open. The slot's answer leaves out the history it released this way, which its
-reader never released, so the slot's `TileProducer::withheld_guard` names it, and the release and
-completeness checks in `TileProducer::get` exempt it.
+The compiler subscribes a store's final reads through a current-value slot: a flat store's through
+`FanOut::current_slot`, and a nested store's per-row reads through `FanOut::current_slot_read_by`.
+Each publication of the store widens these slots' release (`Cycle::publish`). A flat store's slot
+releases through the current frontier. A nested store's slot releases, under each running row, the
+positions strictly below that row's frontier. A release that named every position of a row would
+release the row whole, and the store would reclaim a row the per-row read has not yet answered. A
+complete row names nothing further, and holds what its last publications left until its consumer
+releases it whole (`commit_operator::current_values_release`). The release meet
+still includes every historical reader, and the store preserves the carry values needed to read its
+current state. A final read therefore retains its eventual value without pinning every preceding
+change while its source stays open. The slot's answer leaves out the history it released this way,
+which its reader never released, so the slot's `TileProducer::withheld_guard` names it, and the
+release and completeness checks in `TileProducer::get` exempt it.
 
 An induction store reclaims its changelog as it runs, at any depth. Each reader releases what its
 consumer has taken; the drive releases through the frontier; the `FanOut` in front of the store
 meets the branches; and `InductionStoreProducer::release_impl` hands the meet to
 `CommitEngine::gc_released_prefix`, one store at a time. The meet cannot advance past a branch that
 has released nothing, so a reader holding its branch until it retires holds every version of every
-key for the length of the run. The flat trailing read therefore holds no history: `StoreFinalRead`
-reads through a current slot, records the frontier at each pull and releases it when its consumer
-releases, and `ExtractFinal` over a stream releases below the highest position it has seen.
+key for the length of the run. `StoreFinalRead` releases a flat store only when it retires, and a
+row of a nested store only when its consumer releases the row. `ExtractFinal` over a stream releases
+below the highest position it has seen.
 
-Measured over a 90-position flat loop: 4 retained changelog entries with the reads releasing, and
-180 without. Over `for y in [1, 2]: total += x * y` nested in 5, 10 or 20 enclosing positions,
-the stores never hold more than 10 values at once, counting seeds, changelog entries and decided
-positions as `TileProducer::state_info` does
-(`a_long_nest_holds_the_same_store_state_at_any_length`); without the reclaim they hold two more
-per enclosing position. Retention is O(keys) plus the slowest
-reader's lag, independent of how many positions have run and of how many rows.
+A flat loop's induction stores hold at most 2 values at 10, 45 and 90 positions
+(`a_flat_loop_holds_the_same_store_state_at_any_length`). Over `for y in [1, 2]: total += x * y`
+nested in 5, 10 or 20 enclosing positions, the stores never hold more than 10 values at once,
+counting seeds, changelog entries and decided positions as `TileProducer::state_info` does
+(`a_long_nest_holds_the_same_store_state_at_any_length`); without the reclaim they hold two more per
+enclosing position. Over `for y in [1, …, 𝑛]` nested in 5 enclosing positions, the stores and the
+fan-outs over them hold the same number of values at 𝑛 of 5, 10 and 20
+(`a_long_inner_loop_holds_the_same_store_state_at_any_length`); without the per-row slot's release
+the fan-outs hold four more per inner position. While the rows run, every publication leaves a
+nested store holding the same number of values at any row length
+(`a_per_row_current_slot_bounds_a_running_store_at_every_publication`). Retention is O(keys) plus the slowest reader's lag,
+independent of how many positions have run and of how many rows.
 
-A commit store reclaims the same way. The `TransactDriver` releases through the last change
-strictly below the frontier; a `TransactWriter` with read keys releases strictly
-below the oldest tick it read, and one without releases through the frontier; the final read
-releases through the frontier. `release_store_below` states the strictly-below bounds once, and
-`release_store_through` the inclusive bound of a writer without read keys.
+A commit store reclaims the same way. The `TransactDriver` releases through the last change strictly
+below the frontier; a `TransactWriter` with read keys releases strictly below the oldest tick it
+read, and one without releases through the frontier; each publication of the store widens the
+release of the final read's current slot through the frontier (`Cycle::publish`).
+`release_store_below` states the strictly-below bounds once, and `release_store_through` the
+inclusive bound of a writer without read keys.
 
 **A reader forwards the region it was released, unchanged.** It computes no bound of its own,
 because the rules below make which versions a later fold can reach the store's question, and the
@@ -2445,18 +2654,32 @@ store, so it passes on a row's release only once that row's value is released wh
 (`through_shared_levels`).
 
 **A reclaim keeps the carry source a live position reads.** For each key the entry kept from the
-released prefix is its latest write at or below the boundary, and it is kept only where some
-position can still fold back to it:
+released prefix is the prefix folded to one replacement (`CommitEngine::gc_released_prefix`), and
+it is kept only where some position can still fold back to it:
 
-- where the key has no write above the boundary, since every later position reads this entry,
+- where the key has no change above the boundary, since every later position reads this entry,
   including positions the store has not run yet; or
-- where the earliest live position lies below the key's next write above the boundary.
+- where the key's next change above the boundary is a replacement and the earliest live position
+  lies below it; or
+- where the key's next change above the boundary is an entry edit, which folds over whatever
+  stands beneath it, so the prefix is always kept.
 
-Otherwise every live position reads a write of its own and the entry goes. Keeping each key's
-latest write overall instead is wrong: a key written at positions 1 and 5 and released through 3
-still answers position 4 from the write at 1, and without it position 4 folds back to the seed, a
-value the recurrence never held there. The drive and `StoreFinalRead` both release through the
-frontier and then fold at it, which the first case keeps safe.
+Otherwise every live position reads a change of its own and the entry goes. The kept entry is
+a replacement holding the folded value, not a copy of the prefix's latest write: for a scalar the
+two are the same value, and for a collection the fold of the prefix's replacements and edits is
+what the later positions read. Keeping each key's latest write overall instead is wrong: a key
+written at positions 1 and 5 and released through 3 still answers position 4 from the write at 1,
+and without it position 4 folds back to the seed, a value the recurrence never held there. The
+drive, and the current slot a flat `StoreFinalRead` reads through, both release through the
+frontier, and the read then folds at it, which the first case keeps safe.
+
+The replacement is stored at the position of the prefix's last change, so a reclaim rewrites the
+cell at a position that already has one: an edit there becomes a replacement. That is the one place
+a producer changes a value at a known position, an exception to the rule in
+`src/interpreter/CLAUDE.md`, and it is sound because the fold at every position still live is
+unchanged. It is also why `completion_view` checks a store's changelogs by their positions and by
+the folded value at each, and not by their cells: two renders of one store, before and after a
+reclaim, agree on those and may differ in the cells.
 
 **A reclaim trims the domain and leaves the frontier.** A release says a position will not be read
 at again, not that the store never ran it, and where each row has got to is its own entry of the
@@ -2525,20 +2748,22 @@ The immutable `get` wrapper validates tiling, projections, releases and complete
 probe observations. Validation history and read bookkeeping use interior mutability on each
 canonical producer; there is no separate read context or mutable post-read traversal.
 
-Dropped input-row guards, Converse correlations, zip presence and nested source-key correlations
-remain on their canonical operators. Reads record newly discovered rows without releasing inputs.
-Consumption and native release callbacks reclaim retained state. Repeated and empty release
-deliveries also run native reclamation, because a later read can discover additional rows belonging
-to a region already released. Fan-out intersections suppress unchanged upstream releases at shared
-and cyclic boundaries.
+Converse correlations, zip presence and nested source-key correlations remain on their canonical
+operators. A producer that compacts the rows its input answered deleted keeps no record of them
+([The release contract](#the-release-contract)). Reads record newly discovered rows without
+releasing inputs. Consumption and native release callbacks reclaim retained state. Repeated and
+empty release deliveries also run native reclamation, because a later read can discover additional
+rows belonging to a region already released. An ordinary fan-out forwards one empty callback after a
+new input pull if the shared release stays unchanged. A cyclic fan-out stops an unchanged release at
+the recurrence.
 
 ## Concurrent native consumption
 
 Memo caches, aggregate accumulators, and map-aggregate group state use canonical `RwLock`s.
 Their immutable `consume_impl` reads the existing input, integrates the received tile into
 shared state, drops its output lock, and releases consumed input through native `release(&self)`.
-Parallel dispatcher claims call the same method under a shared breaker handle; the coordinator
-publishes completion before acknowledging each claim.
+Each claimant calls the shared breaker directly and lands its buffered publications before
+acknowledging the package.
 
 There is no producer-wide lock around `get` or `release`. Shared caches, accumulated obsolete
 guards, correlations and read validation history synchronize their own state. Reads obtain owned

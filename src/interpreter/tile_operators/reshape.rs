@@ -1,3 +1,5 @@
+use crate::interpreter::RecordPredicate;
+use crate::interpreter::Tile;
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ReadInPipeline as _;
 use smol_str::SmolStr;
@@ -7,9 +9,7 @@ use std::sync::PoisonError;
 
 use super::*;
 use crate::interpreter::operator_graph::value;
-use crate::interpreter::{
-    ColumnValue, Consumer, Extent, Projection, SubscribeContext, tuple_field,
-};
+use crate::interpreter::{Consumer, Extent, Projection, SubscribeContext, tuple_field};
 
 /// An operator that permutes the fields of the domain of a `DataFunction`, according
 /// to a specified permutation of field indices.
@@ -72,7 +72,7 @@ impl TileOperator for PermuteRecordDomain {
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
-        Box::new(PermuteRecordDomainProducer {
+        forwarding_subscription(PermuteRecordDomainProducer {
             base: ProducerBase::new(
                 PermuteRecordDomainProducer::alloc_id(),
                 self.tiling(),
@@ -135,10 +135,6 @@ impl TileProducer for PermuteRecordDomainProducer {
         visit("input", &*self.input);
     }
 
-    fn visit_input_producers_mut(&mut self, visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {
-        visit("input", &mut *self.input);
-    }
-
     impl_producer_base!();
 
     /// The keys are renamed fieldwise, so the input is read whole and the answer is cut to the
@@ -160,10 +156,14 @@ impl TileProducer for PermuteRecordDomainProducer {
         else {
             unreachable!();
         };
-        let ColumnValue::Records(input_fields) = domain else {
+        let Tile::Record {
+            fields: input_fields,
+            ..
+        } = *domain
+        else {
             unreachable!();
         };
-        let output_domain = ColumnValue::Records(permute_record(input_fields, &self.permutation));
+        let output_domain = Tile::record(permute_record(input_fields, &self.permutation));
         let output_domain_pred = permute_componentwise(&domain_predicate, &self.permutation);
         // A collection beneath names its paths through this level's keys, which are now
         // permuted.
@@ -185,22 +185,54 @@ impl TileProducer for PermuteRecordDomainProducer {
         permuted
     }
 
-    fn release_impl(&self, obsolete_guard: TileGuard) {
-        let upstream_guard = match obsolete_guard {
-            g if g.is_universal() => self.input.tiling().universal_guard(),
-            g if g.is_empty() => self.input.tiling().empty_guard(),
-            // A release names output keys, whose field `at` is input field `permutation[at]`, so
-            // it reaches the input through the inverse permutation.
-            TileGuard::Function(FunctionGuard::Domain(pred)) => {
-                TileGuard::Function(FunctionGuard::Domain(permute_componentwise(
-                    &pred,
-                    &inverse_permutation(&self.permutation),
-                )))
-            }
-            g => unreachable!("PermuteRecordDomain cannot honor the release guard {g:?}"),
-        };
-        self.input.release(upstream_guard);
+    fn obsolete_guard(&self) -> TileGuard {
+        restate_tuple_guard(
+            self.input.obsolete_guard(),
+            CurryLevel::OUTERMOST,
+            &|keys| permute_componentwise(keys, &self.permutation),
+        )
     }
+
+    fn forward_release(&self, guard: TileGuard) {
+        assert!(
+            guard.check_from(self.tiling()),
+            "{guard:?} vs {:?}",
+            self.tiling()
+        );
+        self.release_impl(TileGuard::flatten_or(vec![guard]));
+    }
+
+    fn release_impl(&self, guard: TileGuard) {
+        let inverse = inverse_permutation(&self.permutation);
+        self.input
+            .release(restate_tuple_guard(guard, CurryLevel::OUTERMOST, &|keys| {
+                permute_componentwise(keys, &inverse)
+            }));
+    }
+}
+
+/// Rename the tuple component in each path. Keys above that level stand unchanged.
+fn restate_tuple_guard(
+    guard: TileGuard,
+    at: CurryLevel,
+    rename: &dyn Fn(&Predicate) -> Predicate,
+) -> TileGuard {
+    if let TileGuard::Function(FunctionGuard::Domain(keys)) = &guard {
+        if at != CurryLevel::OUTERMOST {
+            return guard;
+        }
+        // A universal index can still carry the old tuple's field layout.
+        if let Some(all) = keys.as_bool() {
+            return TileGuard::Function(FunctionGuard::Domain(TileGuard::leaf(all)));
+        }
+    }
+    guard.map_level_predicates(&mut |depth, keys| {
+        if depth < at.index() {
+            keys.clone()
+        } else {
+            keys.with_component_restated(depth, at.index(), rename)
+        }
+    })
 }
 
 /// The permutation that undoes `permutation`: field `permutation[at]` of its input goes back to
@@ -219,10 +251,17 @@ fn inverse_permutation(permutation: &[usize]) -> Vec<usize> {
 /// (`src/interpreter/design-operators.md`, "Componentwise predicates and prefixes"), so it permutes
 /// one componentwise predicate at a time.
 fn permute_componentwise(pred: &Predicate, permutation: &[usize]) -> Predicate {
+    if let Some(arms) = pred.alternatives() {
+        return Predicate::union_all(
+            arms.iter()
+                .map(|arm| permute_componentwise(arm, permutation))
+                .collect(),
+        );
+    }
     match pred {
         Predicate::True | Predicate::False => pred.clone(),
         // A field the record does not name is unconstrained.
-        Predicate::Record(fields) => Predicate::Record(
+        Predicate::Record(RecordPredicate::Factorized(fields)) => Predicate::record(
             permutation
                 .iter()
                 .enumerate()
@@ -230,11 +269,6 @@ fn permute_componentwise(pred: &Predicate, permutation: &[usize]) -> Predicate {
                     let field = fields.get(&tuple_field(from)).cloned();
                     (tuple_field(at), field.unwrap_or(Predicate::True))
                 })
-                .collect(),
-        ),
-        Predicate::Or(arms) => Predicate::flatten_or(
-            arms.iter()
-                .map(|arm| permute_componentwise(arm, permutation))
                 .collect(),
         ),
         p => unreachable!(
@@ -276,62 +310,61 @@ fn tuple_field_index(field: &str) -> usize {
 /// A predicate `{a: {x: P1, y: P2}, b: P3}` on the nested domain becomes
 /// `{_0: P1, _1: P2, _2: P3}` on the flat domain.
 fn flatten_predicate(pred: &Predicate, field_map: &[(SmolStr, Option<SmolStr>)]) -> Predicate {
+    if let Some(arms) = pred.alternatives() {
+        return Predicate::union_all(
+            arms.iter()
+                .map(|arm| flatten_predicate(arm, field_map))
+                .collect(),
+        );
+    }
     match pred {
         Predicate::True | Predicate::False => pred.clone(),
-        // A flattened field named by a union of componentwise predicates splices each, so the
-        // record is the union of the records with that field taking each arm.
-        Predicate::Record(outer_preds)
-            if let Some((outer_k, Predicate::Or(arms))) = field_map
-                .iter()
-                .filter(|(_, inner)| inner.is_some())
-                .find_map(|(outer_k, _)| {
-                    outer_preds
-                        .get_key_value(outer_k)
-                        .filter(|(_, pred)| matches!(pred, Predicate::Or(_)))
-                }) =>
-        {
-            Predicate::flatten_or(
-                arms.iter()
-                    .map(|arm| {
-                        let mut taking = outer_preds.clone();
-                        taking.insert(outer_k.clone(), arm.clone());
-                        flatten_predicate(&Predicate::Record(taking), field_map)
+        Predicate::Record(RecordPredicate::Factorized(outer_preds)) => {
+            // Distribute a flattened field's alternatives, keeping sibling fields fixed.
+            for (name, inner) in field_map {
+                if inner.is_some()
+                    && let Some(field) = outer_preds.get(name)
+                    && let Some(arms) = field.alternatives()
+                {
+                    return Predicate::union_all(
+                        arms.iter()
+                            .map(|arm| {
+                                let mut taking = outer_preds.clone();
+                                taking.insert(name.clone(), arm.clone());
+                                flatten_predicate(&Predicate::record(taking), field_map)
+                            })
+                            .collect(),
+                    );
+                }
+            }
+            // A field the record does not name is unconstrained.
+            Predicate::record(
+                field_map
+                    .iter()
+                    .enumerate()
+                    .map(|(out_idx, (outer_k, inner_k_opt))| {
+                        let outer_pred = outer_preds.get(outer_k).unwrap_or(&Predicate::True);
+                        let out_pred = match inner_k_opt {
+                            None => outer_pred.clone(),
+                            Some(inner_k) => match outer_pred {
+                                Predicate::True => Predicate::True,
+                                Predicate::False => Predicate::False,
+                                Predicate::Record(RecordPredicate::Factorized(inner_preds)) => {
+                                    inner_preds.get(inner_k).cloned().unwrap_or(Predicate::True)
+                                }
+                                p => unreachable!(
+                                    "a flattened field of a tuple domain is named field by field, \
+                                 got {p:?} for {outer_k}"
+                                ),
+                            },
+                        };
+                        (tuple_field(out_idx), out_pred)
                     })
                     .collect(),
             )
         }
-        // A field the record does not name is unconstrained.
-        Predicate::Record(outer_preds) => Predicate::Record(
-            field_map
-                .iter()
-                .enumerate()
-                .map(|(out_idx, (outer_k, inner_k_opt))| {
-                    let outer_pred = outer_preds.get(outer_k).unwrap_or(&Predicate::True);
-                    let out_pred = match inner_k_opt {
-                        None => outer_pred.clone(),
-                        Some(inner_k) => match outer_pred {
-                            Predicate::True => Predicate::True,
-                            Predicate::False => Predicate::False,
-                            Predicate::Record(inner_preds) => {
-                                inner_preds.get(inner_k).cloned().unwrap_or(Predicate::True)
-                            }
-                            p => unreachable!(
-                                "a flattened field of a tuple domain is named field by field, \
-                                 got {p:?} for {outer_k}"
-                            ),
-                        },
-                    };
-                    (tuple_field(out_idx), out_pred)
-                })
-                .collect(),
-        ),
         // A region of records is a union of componentwise predicates, and flattening acts one
         // componentwise predicate at a time.
-        Predicate::Or(arms) => Predicate::flatten_or(
-            arms.iter()
-                .map(|arm| flatten_predicate(arm, field_map))
-                .collect(),
-        ),
         p => panic!("FlattenTupleDomain: unsupported domain predicate: {p:?}"),
     }
 }
@@ -340,9 +373,16 @@ fn flatten_predicate(pred: &Predicate, field_map: &[(SmolStr, Option<SmolStr>)])
 ///
 /// Inverse of [`flatten_predicate`]; used when propagating release guards upstream.
 fn unflatten_predicate(pred: &Predicate, field_map: &[(SmolStr, Option<SmolStr>)]) -> Predicate {
+    if let Some(arms) = pred.alternatives() {
+        return Predicate::union_all(
+            arms.iter()
+                .map(|arm| unflatten_predicate(arm, field_map))
+                .collect(),
+        );
+    }
     match pred {
         Predicate::True | Predicate::False => pred.clone(),
-        Predicate::Record(flat_preds) => {
+        Predicate::Record(RecordPredicate::Factorized(flat_preds)) => {
             let mut outer_groups: HashMap<SmolStr, HashMap<SmolStr, Predicate>> = HashMap::new();
             let mut pass_through: HashMap<SmolStr, Predicate> = HashMap::new();
             for (out_idx, (outer_k, inner_k_opt)) in field_map.iter().enumerate() {
@@ -364,16 +404,10 @@ fn unflatten_predicate(pred: &Predicate, field_map: &[(SmolStr, Option<SmolStr>)
             }
             let mut result: HashMap<SmolStr, Predicate> = pass_through;
             for (outer_k, inner_preds) in outer_groups {
-                result.insert(outer_k, Predicate::Record(inner_preds));
+                result.insert(outer_k, Predicate::record(inner_preds));
             }
-            Predicate::Record(result)
+            Predicate::record(result)
         }
-        Predicate::Or(preds) => Predicate::flatten_or(
-            preds
-                .iter()
-                .map(|p| unflatten_predicate(p, field_map))
-                .collect(),
-        ),
         p => panic!("FlattenTupleDomain: unsupported flat predicate: {p:?}"),
     }
 }
@@ -536,7 +570,7 @@ impl TileOperator for FlattenTupleDomain {
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
-        Box::new(FlattenTupleDomainProducer {
+        forwarding_subscription(FlattenTupleDomainProducer {
             base: ProducerBase::new(
                 FlattenTupleDomainProducer::alloc_id(),
                 self.tiling(),
@@ -606,10 +640,6 @@ impl TileProducer for FlattenTupleDomainProducer {
         visit("input", &*self.input);
     }
 
-    fn visit_input_producers_mut(&mut self, visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {
-        visit("input", &mut *self.input);
-    }
-
     /// The keys are restated flat, so the input is read whole and the answer is cut to the
     /// projection over the flat keys.
     fn get_impl(&self, projection_guard: TileGuard) -> Tile {
@@ -623,20 +653,34 @@ impl TileProducer for FlattenTupleDomainProducer {
         } else {
             // Flatten beneath the standing levels, which stand unchanged: a row's group is a
             // collection in its own right, flattened as a whole tile is.
-            input_tile.regroup_beneath(self.level, self.empty_level.clone(), &mut |row| {
-                match input_tile.group_at(self.level, row) {
-                    Some(group) => flatten_level(group.into_owned(), &self.field_map),
-                    None => self.empty_level.clone(),
-                }
+            input_tile.map_groups(self.level, self.empty_level.clone(), &mut |_, group| {
+                flatten_level(group.into_owned(), &self.field_map)
             })
         };
         flat.restrict_to(&projection, self.tiling());
         flat
     }
 
-    fn release_impl(&self, obsolete_guard: TileGuard) {
-        let upstream_guard = self.unflatten_guard(obsolete_guard);
-        self.input.release(upstream_guard);
+    fn obsolete_guard(&self) -> TileGuard {
+        restate_tuple_guard(self.input.obsolete_guard(), self.level, &|keys| {
+            flatten_predicate(keys, &self.field_map)
+        })
+    }
+
+    fn forward_release(&self, guard: TileGuard) {
+        assert!(
+            guard.check_from(self.tiling()),
+            "{guard:?} vs {:?}",
+            self.tiling()
+        );
+        self.release_impl(TileGuard::flatten_or(vec![guard]));
+    }
+
+    fn release_impl(&self, guard: TileGuard) {
+        self.input
+            .release(restate_tuple_guard(guard, self.level, &|keys| {
+                unflatten_predicate(keys, &self.field_map)
+            }));
     }
 }
 
@@ -655,11 +699,14 @@ fn flatten_level(tile: Tile, field_map: &[(SmolStr, Option<SmolStr>)]) -> Tile {
     else {
         panic!("FlattenTupleDomain expected a collection");
     };
-    let ColumnValue::Records(outer_cols) = domain else {
+    let Tile::Record {
+        fields: outer_cols, ..
+    } = *domain
+    else {
         panic!("FlattenTupleDomain expected Records domain column");
     };
 
-    let flat_domain = ColumnValue::Records(
+    let flat_domain = Tile::record(
         field_map
             .iter()
             .enumerate()
@@ -670,11 +717,13 @@ fn flatten_level(tile: Tile, field_map: &[(SmolStr, Option<SmolStr>)]) -> Tile {
                         .cloned()
                         .unwrap_or_else(|| panic!("missing outer column {outer_k}")),
                     Some(inner_k) => match outer_cols.get(outer_k) {
-                        Some(ColumnValue::Records(inner_map)) => inner_map
+                        Some(Tile::Record {
+                            fields: inner_map, ..
+                        }) => inner_map
                             .get(inner_k)
                             .cloned()
                             .unwrap_or_else(|| panic!("missing inner column {inner_k}")),
-                        _ => panic!("outer column {outer_k} is not a Records ColumnValue"),
+                        _ => panic!("outer column {outer_k} is not a Records Tile"),
                     },
                 };
                 (tuple_field(out_idx), col)
@@ -689,69 +738,6 @@ fn flatten_level(tile: Tile, field_map: &[(SmolStr, Option<SmolStr>)]) -> Tile {
     });
 
     Tile::grouped(row_starts, flat_domain, codomain, flat_pred, deleted)
-}
-
-impl FlattenTupleDomainProducer {
-    /// The input guard naming what `guard` names over the flat keys: the region of keys
-    /// restated over the nested keys, and what it names beneath them restated alike, as
-    /// [`get_impl`](TileProducer::get_impl) restated the levels beneath on the way out.
-    fn unflatten_guard(&self, guard: TileGuard) -> TileGuard {
-        if self.level != CurryLevel::OUTERMOST {
-            let at = self.level.index();
-            return crate::interpreter::tiling::through_standing_levels(
-                guard,
-                at,
-                self.input.tiling(),
-                &mut |arm| self.unflatten_beneath(arm, at),
-            );
-        }
-        let field_map = &self.field_map;
-        match guard {
-            g if g.is_universal() => self.input.tiling().universal_guard(),
-            g if g.is_empty() => self.input.tiling().empty_guard(),
-            TileGuard::Function(FunctionGuard::Domain(pred)) => {
-                TileGuard::Function(FunctionGuard::Domain(unflatten_predicate(&pred, field_map)))
-            }
-            TileGuard::Function(FunctionGuard::Codomain(inner)) => {
-                TileGuard::Function(FunctionGuard::Codomain(Box::new(
-                    inner.map_level_predicates(&mut |depth, pred| {
-                        pred.with_component_restated(depth + 1, 0, &|keys| {
-                            unflatten_predicate(keys, field_map)
-                        })
-                    }),
-                )))
-            }
-            // Each arm names its own region, so each is restated on its own.
-            TileGuard::Or(arms) => arms
-                .into_iter()
-                .fold(self.input.tiling().empty_guard(), |all, arm| {
-                    all.union(&self.unflatten_guard(arm))
-                }),
-            g => unreachable!("FlattenTupleDomain's tiling is a collection, released by {g:?}"),
-        }
-    }
-
-    /// One arm of a guard released at the flattened level `at`, beneath the standing levels,
-    /// restated over the nested keys. Paths there name every level from the outermost, so the
-    /// restated component is `at`.
-    fn unflatten_beneath(&self, arm: TileGuard, at: usize) -> TileGuard {
-        let field_map = &self.field_map;
-        let unflatten = |keys: &Predicate| unflatten_predicate(keys, field_map);
-        match arm {
-            TileGuard::Function(FunctionGuard::Domain(pred)) => TileGuard::Function(
-                FunctionGuard::Domain(pred.with_component_restated(at, at, &unflatten)),
-            ),
-            TileGuard::Function(FunctionGuard::Codomain(inner)) => TileGuard::Function(
-                FunctionGuard::Codomain(Box::new(inner.map_level_predicates(
-                    &mut |depth, pred| pred.with_component_restated(at + 1 + depth, at, &unflatten),
-                ))),
-            ),
-            g => unreachable!(
-                "FlattenTupleDomain's tiling is a collection at {}, released by {g:?}",
-                self.level
-            ),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -825,28 +811,34 @@ mod tests {
         let outer_cols = HashMap::from([
             (
                 tuple_field(0),
-                ColumnValue::Records(HashMap::from([
-                    (tuple_field(0), ColumnValue::Ints(vec![10, 20])),
-                    (tuple_field(1), ColumnValue::Ints(vec![30, 40])),
+                Tile::record(HashMap::from([
+                    (
+                        tuple_field(0),
+                        Tile::Scalar(ColumnValue::Ints(vec![10, 20])),
+                    ),
+                    (
+                        tuple_field(1),
+                        Tile::Scalar(ColumnValue::Ints(vec![30, 40])),
+                    ),
                 ])),
             ),
             (
                 tuple_field(1),
-                ColumnValue::Records(HashMap::from([(
+                Tile::record(HashMap::from([(
                     tuple_field(0),
-                    ColumnValue::Ints(vec![50, 60]),
+                    Tile::Scalar(ColumnValue::Ints(vec![50, 60])),
                 )])),
             ),
         ]);
 
-        let flat_domain: HashMap<SmolStr, ColumnValue> = field_map
+        let flat_domain: HashMap<SmolStr, Tile> = field_map
             .iter()
             .enumerate()
             .map(|(out_idx, (outer_k, inner_k))| {
                 let inner_col = match outer_cols.get(outer_k) {
-                    Some(ColumnValue::Records(inner_map)) => {
-                        inner_map[inner_k.as_ref().unwrap()].clone()
-                    }
+                    Some(Tile::Record {
+                        fields: inner_map, ..
+                    }) => inner_map[inner_k.as_ref().unwrap()].clone(),
                     _ => panic!("expected Records for outer field {outer_k}"),
                 };
                 (tuple_field(out_idx), inner_col)
@@ -854,15 +846,15 @@ mod tests {
             .collect();
         assert_eq!(
             flat_domain[&tuple_field(0)],
-            ColumnValue::Ints(vec![10, 20])
+            Tile::Scalar(ColumnValue::Ints(vec![10, 20]))
         );
         assert_eq!(
             flat_domain[&tuple_field(1)],
-            ColumnValue::Ints(vec![30, 40])
+            Tile::Scalar(ColumnValue::Ints(vec![30, 40]))
         );
         assert_eq!(
             flat_domain[&tuple_field(2)],
-            ColumnValue::Ints(vec![50, 60])
+            Tile::Scalar(ColumnValue::Ints(vec![50, 60]))
         );
 
         assert_eq!(
@@ -879,10 +871,10 @@ mod tests {
             (tuple_field(0), Some(tuple_field(1))),
             (tuple_field(1), Some(tuple_field(0))),
         ];
-        let pred = Predicate::Record(HashMap::from([
+        let pred = Predicate::record(HashMap::from([
             (
                 tuple_field(0),
-                Predicate::Record(HashMap::from([
+                Predicate::record(HashMap::from([
                     (tuple_field(0), Predicate::True),
                     (tuple_field(1), Predicate::False),
                 ])),
@@ -890,7 +882,7 @@ mod tests {
             (tuple_field(1), Predicate::True),
         ]));
         let flat = flatten_predicate(&pred, &field_map);
-        let Predicate::Record(fields) = flat else {
+        let Predicate::Record(RecordPredicate::Factorized(fields)) = flat else {
             panic!("expected Record predicate");
         };
         assert_eq!(fields[&tuple_field(0)], Predicate::True);
@@ -903,7 +895,7 @@ mod tests {
     }
 
     fn tuple(fields: Vec<Predicate>) -> Predicate {
-        Predicate::Record(
+        Predicate::record(
             fields
                 .into_iter()
                 .enumerate()
@@ -916,7 +908,7 @@ mod tests {
     /// `(_1: 2)` permuted by `[1, 0]` is `(_0: 2, _1: anything)`.
     #[test]
     fn permute_componentwise_reads_a_missing_field_as_any_key() {
-        let pred = Predicate::Record(HashMap::from([(tuple_field(1), point(2))]));
+        let pred = Predicate::record(HashMap::from([(tuple_field(1), point(2))]));
         assert_eq!(
             permute_componentwise(&pred, &[1, 0]),
             tuple(vec![point(2), Predicate::True])
@@ -935,15 +927,15 @@ mod tests {
             (tuple_field(1), None),
         ];
         let either = Predicate::Or(vec![tuple(vec![point(1), point(2)]), Predicate::False]);
-        assert_eq!(
-            flatten_predicate(&tuple(vec![either.clone(), point(5)]), &field_map),
-            tuple(vec![point(1), point(2), point(5)])
-        );
-        let unnamed = Predicate::Record(HashMap::from([(tuple_field(0), either)]));
-        assert_eq!(
-            flatten_predicate(&unnamed, &field_map),
-            tuple(vec![point(1), point(2), Predicate::True])
-        );
+        assert!(crate::interpreter::same_region(
+            &flatten_predicate(&tuple(vec![either.clone(), point(5)]), &field_map),
+            &tuple(vec![point(1), point(2), point(5)])
+        ));
+        let unnamed = Predicate::record(HashMap::from([(tuple_field(0), either)]));
+        assert!(crate::interpreter::same_region(
+            &flatten_predicate(&unnamed, &field_map),
+            &tuple(vec![point(1), point(2), Predicate::True])
+        ));
     }
 
     #[test]
@@ -987,21 +979,21 @@ mod tests {
             (tuple_field(0), Some(tuple_field(1))),
             (tuple_field(1), Some(tuple_field(0))),
         ];
-        let flat = Predicate::Record(HashMap::from([
+        let flat = Predicate::record(HashMap::from([
             (tuple_field(0), Predicate::True),
             (tuple_field(1), Predicate::False),
             (tuple_field(2), Predicate::True),
         ]));
         let nested = unflatten_predicate(&flat, &field_map);
-        let Predicate::Record(outer) = nested else {
+        let Predicate::Record(RecordPredicate::Factorized(outer)) = nested else {
             panic!("expected Record predicate");
         };
-        let Predicate::Record(inner0) = &outer[&tuple_field(0)] else {
+        let Predicate::Record(RecordPredicate::Factorized(inner0)) = &outer[&tuple_field(0)] else {
             panic!("expected inner Record for _0");
         };
         assert_eq!(inner0[&tuple_field(0)], Predicate::True);
         assert_eq!(inner0[&tuple_field(1)], Predicate::False);
-        let Predicate::Record(inner1) = &outer[&tuple_field(1)] else {
+        let Predicate::Record(RecordPredicate::Factorized(inner1)) = &outer[&tuple_field(1)] else {
             panic!("expected inner Record for _1");
         };
         assert_eq!(inner1[&tuple_field(0)], Predicate::True);
@@ -1038,7 +1030,7 @@ mod tests {
     fn nested_outer_tiling() -> Tiling {
         Tiling::data_function(
             nested_outer_extent(),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         )
     }
 
@@ -1050,7 +1042,7 @@ mod tests {
                 (tuple_field(1), Extent::Base(BaseType::Int)),
                 (tuple_field(2), Extent::Base(BaseType::Int)),
             ])),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         )
     }
 
@@ -1066,19 +1058,25 @@ mod tests {
             (tuple_field(1), Some(tuple_field(0))),
         ];
         let input_tile = Tile::data_function(
-            ColumnValue::Records(HashMap::from([
+            Tile::record(HashMap::from([
                 (
                     tuple_field(0),
-                    ColumnValue::Records(HashMap::from([
-                        (tuple_field(0), ColumnValue::Ints(vec![10, 20])),
-                        (tuple_field(1), ColumnValue::Ints(vec![30, 40])),
+                    Tile::record(HashMap::from([
+                        (
+                            tuple_field(0),
+                            Tile::Scalar(ColumnValue::Ints(vec![10, 20])),
+                        ),
+                        (
+                            tuple_field(1),
+                            Tile::Scalar(ColumnValue::Ints(vec![30, 40])),
+                        ),
                     ])),
                 ),
                 (
                     tuple_field(1),
-                    ColumnValue::Records(HashMap::from([(
+                    Tile::record(HashMap::from([(
                         tuple_field(0),
-                        ColumnValue::Ints(vec![50, 60]),
+                        Tile::Scalar(ColumnValue::Ints(vec![50, 60])),
                     )])),
                 ),
             ])),
@@ -1103,12 +1101,21 @@ mod tests {
         else {
             panic!("expected a collection");
         };
-        let ColumnValue::Records(cols) = domain else {
+        let Tile::Record { fields: cols, .. } = *domain else {
             panic!("expected record keys");
         };
-        assert_eq!(cols[&tuple_field(0)], ColumnValue::Ints(vec![10, 20]));
-        assert_eq!(cols[&tuple_field(1)], ColumnValue::Ints(vec![30, 40]));
-        assert_eq!(cols[&tuple_field(2)], ColumnValue::Ints(vec![50, 60]));
+        assert_eq!(
+            cols[&tuple_field(0)],
+            Tile::Scalar(ColumnValue::Ints(vec![10, 20]))
+        );
+        assert_eq!(
+            cols[&tuple_field(1)],
+            Tile::Scalar(ColumnValue::Ints(vec![30, 40]))
+        );
+        assert_eq!(
+            cols[&tuple_field(2)],
+            Tile::Scalar(ColumnValue::Ints(vec![50, 60]))
+        );
         assert_eq!(domain_predicate, Predicate::True);
     }
 
@@ -1121,19 +1128,25 @@ mod tests {
         let flat_tiling = Tiling::data_function(uint(), flat_three_int_tiling());
         let groups = Tile::grouped(
             vec![0, 1],
-            ColumnValue::Records(HashMap::from([
+            Tile::record(HashMap::from([
                 (
                     tuple_field(0),
-                    ColumnValue::Records(HashMap::from([
-                        (tuple_field(0), ColumnValue::Ints(vec![10, 20])),
-                        (tuple_field(1), ColumnValue::Ints(vec![30, 40])),
+                    Tile::record(HashMap::from([
+                        (
+                            tuple_field(0),
+                            Tile::Scalar(ColumnValue::Ints(vec![10, 20])),
+                        ),
+                        (
+                            tuple_field(1),
+                            Tile::Scalar(ColumnValue::Ints(vec![30, 40])),
+                        ),
                     ])),
                 ),
                 (
                     tuple_field(1),
-                    ColumnValue::Records(HashMap::from([(
+                    Tile::record(HashMap::from([(
                         tuple_field(0),
-                        ColumnValue::Ints(vec![50, 60]),
+                        Tile::Scalar(ColumnValue::Ints(vec![50, 60])),
                     )])),
                 ),
             ])),
@@ -1142,7 +1155,7 @@ mod tests {
             BitSet::new(),
         );
         let input_tile = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(groups),
             Predicate::True,
             BitSet::new(),
@@ -1175,7 +1188,7 @@ mod tests {
         else {
             panic!("expected a collection");
         };
-        assert_eq!(rows, ColumnValue::UInts(vec![0, 1]));
+        assert_eq!(rows, Box::new(Tile::Scalar(ColumnValue::UInts(vec![0, 1]))));
         let Tile::DataFunction {
             row_starts, domain, ..
         } = *codomain
@@ -1183,12 +1196,21 @@ mod tests {
             panic!("expected a collection beneath the standing level");
         };
         assert_eq!(row_starts, vec![0, 1]);
-        let ColumnValue::Records(cols) = domain else {
+        let Tile::Record { fields: cols, .. } = *domain else {
             panic!("expected record keys");
         };
-        assert_eq!(cols[&tuple_field(0)], ColumnValue::Ints(vec![10, 20]));
-        assert_eq!(cols[&tuple_field(1)], ColumnValue::Ints(vec![30, 40]));
-        assert_eq!(cols[&tuple_field(2)], ColumnValue::Ints(vec![50, 60]));
+        assert_eq!(
+            cols[&tuple_field(0)],
+            Tile::Scalar(ColumnValue::Ints(vec![10, 20]))
+        );
+        assert_eq!(
+            cols[&tuple_field(1)],
+            Tile::Scalar(ColumnValue::Ints(vec![30, 40]))
+        );
+        assert_eq!(
+            cols[&tuple_field(2)],
+            Tile::Scalar(ColumnValue::Ints(vec![50, 60]))
+        );
     }
 
     /// A release of flat keys under one standing row names the nested keys under that row; the
@@ -1197,22 +1219,22 @@ mod tests {
     fn flatten_release_beneath_a_standing_level_unflattens_under_the_row() {
         let producer = flatten_beneath_a_standing_level();
         let p = |n: i64| Predicate::point(Value::Int(n));
-        let flat = Predicate::Record(HashMap::from([
+        let flat = Predicate::record(HashMap::from([
             (tuple_field(0), p(10)),
             (tuple_field(1), p(30)),
             (tuple_field(2), p(50)),
         ]));
-        let nested = Predicate::Record(HashMap::from([
+        let nested = Predicate::record(HashMap::from([
             (
                 tuple_field(0),
-                Predicate::Record(HashMap::from([
+                Predicate::record(HashMap::from([
                     (tuple_field(0), p(10)),
                     (tuple_field(1), p(30)),
                 ])),
             ),
             (
                 tuple_field(1),
-                Predicate::Record(HashMap::from([(tuple_field(0), p(50))])),
+                Predicate::record(HashMap::from([(tuple_field(0), p(50))])),
             ),
         ]));
         let under_row = |keys: Predicate| {
@@ -1220,9 +1242,14 @@ mod tests {
                 FunctionGuard::Domain(Predicate::qualified(Predicate::point(Value::UInt(0)), keys)),
             ))))
         };
+        producer.release(under_row(flat.clone()));
         assert_eq!(
-            producer.unflatten_guard(under_row(flat)),
+            producer.input.obsolete_guard(),
             TileGuard::flatten_or(vec![under_row(nested)])
+        );
+        assert_eq!(
+            producer.obsolete_guard(),
+            TileGuard::flatten_or(vec![under_row(flat)])
         );
     }
 
@@ -1247,18 +1274,21 @@ mod tests {
                 ),
                 (tuple_field(1), Extent::Base(BaseType::Int)),
             ])),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let input_tile = Tile::data_function(
-            ColumnValue::Records(HashMap::from([
+            Tile::record(HashMap::from([
                 (
                     tuple_field(0),
-                    ColumnValue::Records(HashMap::from([(
+                    Tile::record(HashMap::from([(
                         tuple_field(0),
-                        ColumnValue::Ints(vec![10, 20]),
+                        Tile::Scalar(ColumnValue::Ints(vec![10, 20])),
                     )])),
                 ),
-                (tuple_field(1), ColumnValue::Ints(vec![99, 88])),
+                (
+                    tuple_field(1),
+                    Tile::Scalar(ColumnValue::Ints(vec![99, 88])),
+                ),
             ])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![0, 0]))),
             Predicate::True,
@@ -1269,7 +1299,7 @@ mod tests {
                 (tuple_field(0), Extent::Base(BaseType::Int)),
                 (tuple_field(1), Extent::Base(BaseType::Int)),
             ])),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let mut producer = FlattenTupleDomainProducer {
             base: ProducerBase::unowned(FlattenTupleDomainProducer::alloc_id(), &out_tiling),
@@ -1282,11 +1312,17 @@ mod tests {
         let Tile::DataFunction { domain, .. } = result else {
             panic!("expected Function");
         };
-        let ColumnValue::Records(cols) = domain else {
+        let Tile::Record { fields: cols, .. } = *domain else {
             panic!("expected Records domain");
         };
-        assert_eq!(cols[&tuple_field(0)], ColumnValue::Ints(vec![10, 20]));
-        assert_eq!(cols[&tuple_field(1)], ColumnValue::Ints(vec![99, 88]));
+        assert_eq!(
+            cols[&tuple_field(0)],
+            Tile::Scalar(ColumnValue::Ints(vec![10, 20]))
+        );
+        assert_eq!(
+            cols[&tuple_field(1)],
+            Tile::Scalar(ColumnValue::Ints(vec![99, 88]))
+        );
     }
 
     // ── PermuteRecordDomainProducer ───────────────────────────────────────────
@@ -1299,13 +1335,13 @@ mod tests {
                 (tuple_field(1), Extent::Base(BaseType::Int)),
                 (tuple_field(2), Extent::Base(BaseType::Int)),
             ])),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let tile = Tile::data_function(
-            ColumnValue::Records(HashMap::from([
-                (tuple_field(0), ColumnValue::Ints(vec![1, 2])),
-                (tuple_field(1), ColumnValue::Ints(vec![3, 4])),
-                (tuple_field(2), ColumnValue::Ints(vec![5, 6])),
+            Tile::record(HashMap::from([
+                (tuple_field(0), Tile::Scalar(ColumnValue::Ints(vec![1, 2]))),
+                (tuple_field(1), Tile::Scalar(ColumnValue::Ints(vec![3, 4]))),
+                (tuple_field(2), Tile::Scalar(ColumnValue::Ints(vec![5, 6]))),
             ])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![0, 0]))),
             Predicate::True,
@@ -1333,12 +1369,21 @@ mod tests {
         let Tile::DataFunction { domain, .. } = result else {
             panic!("expected Function");
         };
-        let ColumnValue::Records(cols) = domain else {
+        let Tile::Record { fields: cols, .. } = *domain else {
             panic!("expected Records domain");
         };
-        assert_eq!(cols[&tuple_field(0)], ColumnValue::Ints(vec![5, 6]));
-        assert_eq!(cols[&tuple_field(1)], ColumnValue::Ints(vec![1, 2]));
-        assert_eq!(cols[&tuple_field(2)], ColumnValue::Ints(vec![3, 4]));
+        assert_eq!(
+            cols[&tuple_field(0)],
+            Tile::Scalar(ColumnValue::Ints(vec![5, 6]))
+        );
+        assert_eq!(
+            cols[&tuple_field(1)],
+            Tile::Scalar(ColumnValue::Ints(vec![1, 2]))
+        );
+        assert_eq!(
+            cols[&tuple_field(2)],
+            Tile::Scalar(ColumnValue::Ints(vec![3, 4]))
+        );
     }
 
     /// `PermuteRecordDomainProducer::get_impl` with identity permutation leaves domain unchanged.
@@ -1358,12 +1403,21 @@ mod tests {
         let Tile::DataFunction { domain, .. } = result else {
             panic!("expected Function");
         };
-        let ColumnValue::Records(cols) = domain else {
+        let Tile::Record { fields: cols, .. } = *domain else {
             panic!("expected Records domain");
         };
-        assert_eq!(cols[&tuple_field(0)], ColumnValue::Ints(vec![1, 2]));
-        assert_eq!(cols[&tuple_field(1)], ColumnValue::Ints(vec![3, 4]));
-        assert_eq!(cols[&tuple_field(2)], ColumnValue::Ints(vec![5, 6]));
+        assert_eq!(
+            cols[&tuple_field(0)],
+            Tile::Scalar(ColumnValue::Ints(vec![1, 2]))
+        );
+        assert_eq!(
+            cols[&tuple_field(1)],
+            Tile::Scalar(ColumnValue::Ints(vec![3, 4]))
+        );
+        assert_eq!(
+            cols[&tuple_field(2)],
+            Tile::Scalar(ColumnValue::Ints(vec![5, 6]))
+        );
     }
 
     /// `PermuteRecordDomainProducer::get_impl` permutes a `Record` domain predicate.
@@ -1379,7 +1433,7 @@ mod tests {
             ..
         } = input_tile
         {
-            *domain_predicate = Predicate::Record(HashMap::from([
+            *domain_predicate = Predicate::record(HashMap::from([
                 (tuple_field(0), Predicate::True),
                 (tuple_field(1), Predicate::False),
                 (tuple_field(2), Predicate::True),
@@ -1401,7 +1455,7 @@ mod tests {
         else {
             panic!("expected Function");
         };
-        let Predicate::Record(fields) = domain_predicate else {
+        let Predicate::Record(RecordPredicate::Factorized(fields)) = domain_predicate else {
             panic!("expected Record predicate");
         };
         assert_eq!(fields[&tuple_field(0)], Predicate::True); // in_2 = True
@@ -1425,7 +1479,11 @@ mod tests {
         }
         impl TileProducer for SenderProducer {
             impl_producer_base!();
-            fn add_inspect_children(&self, node: InspectNode, _: &VizOptions) -> InspectNode {
+            fn add_inspect_children(
+                &self,
+                node: InspectNode,
+                _: &mut Inspection<'_>,
+            ) -> InspectNode {
                 node
             }
             fn get_impl(&self, _: TileGuard) -> Tile {
@@ -1453,7 +1511,7 @@ mod tests {
         // empty release rather than forwarding it — which tests the short-circuit
         // instead of the permutation this case is about.
         let obsolete =
-            TileGuard::Function(FunctionGuard::Domain(Predicate::Record(HashMap::from([
+            TileGuard::Function(FunctionGuard::Domain(Predicate::record(HashMap::from([
                 (tuple_field(0), Predicate::True),
                 (tuple_field(1), Predicate::at_or_below(Value::Int(1))),
                 (tuple_field(2), Predicate::True),
@@ -1464,7 +1522,10 @@ mod tests {
         let upstream = rx
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("release_impl did not send upstream guard");
-        let TileGuard::Function(FunctionGuard::Domain(Predicate::Record(fields))) = upstream else {
+        let TileGuard::Function(FunctionGuard::Domain(Predicate::Record(
+            RecordPredicate::Factorized(fields),
+        ))) = upstream
+        else {
             panic!("expected Function/Domain/Record guard, got {upstream:?}");
         };
         assert_eq!(
@@ -1604,7 +1665,7 @@ mod tests {
     #[test]
     fn permuting_a_record_domain_permutes_a_staircase_statement() {
         let (mut input_tile, input_tiling) = make_three_field_records_tile_and_tiling();
-        let whole = Predicate::Record(HashMap::from([
+        let whole = Predicate::record(HashMap::from([
             (tuple_field(0), Predicate::at_or_below(Value::Int(3))),
             (tuple_field(1), Predicate::True),
             (tuple_field(2), Predicate::True),
@@ -1676,8 +1737,8 @@ mod projection_tests {
             .collect()
     }
 
-    fn uints(values: &[u64]) -> ColumnValue {
-        ColumnValue::UInts(values.to_vec())
+    fn uints(values: &[u64]) -> Tile {
+        Tile::Scalar(ColumnValue::UInts(values.to_vec()))
     }
 
     /// The keys whose field `field` is `position`, and nothing about the others.
@@ -1686,7 +1747,7 @@ mod projection_tests {
             Value::UInt(position),
             Value::UInt(position),
         )));
-        TileGuard::Function(FunctionGuard::Domain(Predicate::Record(
+        TileGuard::Function(FunctionGuard::Domain(Predicate::record(
             (0..fields)
                 .map(|i| {
                     let admitted = if i == field {
@@ -1708,7 +1769,10 @@ mod projection_tests {
         else {
             panic!("a collection, got {tile:?}")
         };
-        let ColumnValue::Records(columns) = domain else {
+        let Tile::Record {
+            fields: columns, ..
+        } = &**domain
+        else {
             panic!("record keys, got {domain:?}")
         };
         let mut names: Vec<_> = columns.keys().cloned().collect();
@@ -1716,7 +1780,7 @@ mod projection_tests {
         let keys = names
             .iter()
             .map(|name| match &columns[name] {
-                ColumnValue::UInts(column) => column.clone(),
+                Tile::Scalar(ColumnValue::UInts(column)) => column.clone(),
                 other => panic!("a column of positions, got {other:?}"),
             })
             .collect();
@@ -1731,11 +1795,11 @@ mod projection_tests {
     fn swapped_pairs() -> (PermuteRecordDomainProducer, GuardLog) {
         let tiling = Tiling::data_function(
             Extent::Record(record_of(vec![uint(), uint()])),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let (input, pulled, _) = ProjectionSpy::new(
             Tile::data_function(
-                ColumnValue::Records(record_of(vec![uints(&[0, 0, 1, 1]), uints(&[0, 1, 0, 1])])),
+                Tile::record(record_of(vec![uints(&[0, 0, 1, 1]), uints(&[0, 1, 0, 1])])),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 11, 12, 13]))),
                 Predicate::True,
                 BitSet::new(),
@@ -1772,7 +1836,7 @@ mod projection_tests {
     fn a_release_of_rotated_keys_names_the_input_field_each_came_from() {
         let tiling = Tiling::data_function(
             Extent::Record(record_of(vec![uint(), uint(), uint()])),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let (input, _, released) = ProjectionSpy::new(tiling.empty_tile(), tiling.clone());
         let rotated = PermuteRecordDomainProducer {
@@ -1780,10 +1844,14 @@ mod projection_tests {
             input: Box::new(input),
             permutation: vec![1, 2, 0],
         };
+        rotated.input.release(field_is(2, 9, 3));
+        // This fixture injects the input release directly, before the reader subscribes.
+        let rotated = forwarding_subscription(rotated);
+        assert_eq!(rotated.obsolete_guard(), field_is(1, 9, 3));
         rotated.release(field_is(0, 1, 3));
         assert_eq!(
             *released.read().unwrap_or_else(PoisonError::into_inner),
-            [field_is(1, 1, 3)]
+            [field_is(2, 9, 3), field_is(1, 1, 3)]
         );
     }
 
@@ -1807,12 +1875,12 @@ mod projection_tests {
             Extent::Record(record_of(vec![uint(), uint()])),
             Extent::Record(record_of(vec![uint()])),
         ]));
-        let in_tiling = Tiling::data_function(nested, Tiling::Scalar(Extent::Base(BaseType::Int)));
+        let in_tiling = Tiling::data_function(nested, Tiling::cells(Extent::Base(BaseType::Int)));
         let (input, pulled, _) = ProjectionSpy::new(
             Tile::data_function(
-                ColumnValue::Records(record_of(vec![
-                    ColumnValue::Records(record_of(vec![uints(&[0, 0, 1]), uints(&[0, 1, 0])])),
-                    ColumnValue::Records(record_of(vec![uints(&[0, 1, 0])])),
+                Tile::record(record_of(vec![
+                    Tile::record(record_of(vec![uints(&[0, 0, 1]), uints(&[0, 1, 0])])),
+                    Tile::record(record_of(vec![uints(&[0, 1, 0])])),
                 ])),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 11, 12]))),
                 Predicate::True,
@@ -1822,7 +1890,7 @@ mod projection_tests {
         );
         let flat = Tiling::data_function(
             Extent::Record(record_of(vec![uint(), uint(), uint()])),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         (
             FlattenTupleDomainProducer {
@@ -1838,6 +1906,25 @@ mod projection_tests {
             },
             pulled,
         )
+    }
+
+    #[test]
+    fn releasing_one_component_through_both_reshapes_keeps_the_other_rows() {
+        let (flat, _) = flattened_triples();
+        let rotated = PermuteRecordDomainProducer {
+            base: ProducerBase::unowned(PermuteRecordDomainProducer::alloc_id(), flat.tiling()),
+            input: Box::new(flat),
+            permutation: vec![1, 2, 0],
+        };
+        // ((a,b),(c)) becomes (b,c,a). Release b=1 without naming a or c.
+        rotated.release(field_is(0, 1, 3));
+        let mut answer = rotated.get(rotated.tiling().universal_guard());
+        answer.compact();
+        assert_eq!(
+            keyed_rows(&answer),
+            (vec![vec![0, 0], vec![0, 0], vec![0, 1]], vec![10, 12])
+        );
+        assert_eq!(rotated.obsolete_guard(), field_is(0, 1, 3));
     }
 
     #[test]

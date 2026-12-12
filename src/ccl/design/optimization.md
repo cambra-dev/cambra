@@ -226,7 +226,13 @@ binders. Everywhere else it relates a refined type by its base, and a `UInt` or 
 `UInt` a range `0..𝑛` refines. A proven lookup's key, erased to `UInt`, meets its list's domain
 `0..𝑛` this way. Each check entry point takes the mode as a parameter, and the pipeline
 (`ccl/context.rs`) passes it at every boundary. `planning::run` takes it too, and its
-`FragmentChecker` checks every term a rewrite builds in it.
+`FragmentChecker` checks every term a rewrite builds in it. A rewrite's term stands inside the
+program and can read binders around it, as a group-by key reads a collection bound before it. The
+fragment check puts every name read free in its term or type slots in the telescope
+(`check_fragment`). This checks the fragment's typing under its outer binders; it does
+not supply facts about their values or verify the fragment's placement in the program. The closed
+post-planning check verifies placement: a name that escaped its binder into a type trips
+`enforce_bound_scope`, and `assert_well_scoped` audits it in debug builds.
 
 ---
 
@@ -332,12 +338,13 @@ contains `binding`, `bound_expr`, and `body`; it has no `bound_ty` field.
 ### A generator over a sum composes with its source
 
 A comprehension over a Σ-typed collection lowers to a lambda whose key ranges over the source's
-witness, `λ k : σ → (k ▷ 𝑆) ▷ 𝑓`. The witness is a reference `σ` where the lambda is itself a sum, and
-a projection `σ₁(𝑐)` where `𝑆` is the unboxed source `unbox(𝑐)`. Before elimination,
-`compose_sum_generators` rewrites each such generator to `𝑆 ≫ 𝑓` when `k` is free in neither `𝑆`
-nor `𝑓`. The composite takes its kind from `𝑆`, retaining its sum and using `𝑓`'s codomain.
-A filtered
-generator is left to the cast-wrapped arm, since the filter's refinement reads the key.
+witness, `λ k : σ → (k ▷ 𝑆) ▷ 𝑓`. The witness is a reference `σ` where the lambda is itself a sum,
+and a projection `σ₁(𝑐)` where `𝑆` is the unboxed source `unbox(𝑐)`. Before elimination,
+`compose_sum_generators` rewrites each such generator to `𝑆 ≫ 𝑓` when `k` is free in neither `𝑆` nor
+`𝑓`. The composite takes its kind from `𝑆`, retaining its sum and using `𝑓`'s codomain. A filtered
+generator is left to the cast-wrapped arm, since the filter's refinement reads the key. The one
+exception is a filtered generator over its source's own domain ([A filtered generator over a group
+composes with the group](#a-filtered-generator-over-a-group-composes-with-the-group)).
 
 The rewrite keeps the witness out of the nested-lambda rule. That rule turns `λ 𝑥 → λ 𝑦 → body`
 into `curry(λ __pair → body)` with `__pair : (𝑋, 𝑌)`. For a Σ-typed inner lambda, `𝑌` is `σ`. Its
@@ -355,16 +362,71 @@ pairs each input with each value of its own collection under that value's key, s
 once, by the outer sum, and no dependent pair is needed. An `𝑆` whose keys are a projection through
 its input, `(𝑥 : 𝐴) ⇒ (σ(𝑥 ▷ 𝑝) ⤇ 𝑉)`, keeps its binder, and `map(𝑔)` reads the projection by it.
 Operator conversion compiles `strength_over` to `Product::per_row_values_at`, which pairs each row
-with the values of its own collection. Both rules are scoped to a generator's source, a morphism to a sum or
-one ending in `unbox` (`over_a_witness`), followed by any `map`s a filter on the generator leaves,
-because planning's recurrence recognition reads a history through the unrewritten form. A history over a projected domain has the type an unboxed source has,
-so the source is recognized by its last morphism.
+with the values of its own collection. Both rules are scoped to a generator's source
+(`a_generator_source`), because planning's recurrence recognition reads a history through the
+unrewritten form. A generator's source is a morphism to a sum, one ending in `unbox`, or a read
+collection whose domain its scope narrows (below), followed by any `map`s a filter on the generator
+leaves. A history over a projected domain has the type an unboxed source has, so the source is
+recognized by its last morphism.
+
+A generator over a group composes with the group the same way. Its key ranges over the group's
+own domain, `{𝑖 | 𝑆[𝑖] ▷ 𝑘 == 𝑔}`, whose refinement reads the group's key `𝑔`. Composing a
+generator with its source needs only that the key ranges over the source's own domain.
+`compose_sum_generators` also composes such a generator where two more conditions hold:
+- a refinement on that domain reads a binding outside it, as the group's key, or the list a
+  let-bound filter reads (`ccl_utils::refinement_reads_its_scope`);
+- the source is read, not built: a variable or a field of one.
+
+`a_generator_source` admits the source it leaves, a read collection of that kind. The inner
+comprehension of `[[sum([x + y for x in g]) for g in groupby(𝑆, 𝑘)] for y in 𝑌]` then pairs each
+`(y, group)` with the group's values, `.1 ▷ strength_over`, rather than ranging over every row of
+`𝑆` and finding the group's rows again by their key. Where a closed filter refines the domain, the
+generator keeps the iterate-and-restrict site that elimination compiles. A collection the term
+builds, as a filtered comprehension reading the enclosing value, keeps its correlated site.
 
 A correlated inner comprehension over a collection every row reads is the same shape with that
 collection constant: planning rewrites its `curry(𝑔)` to `const(𝐾) ▷ strength_over ≫ map(𝑔)`, where
 `𝐾` is the collection the inner comprehension ranges over (`src/ccl/planning/correlated.rs`). A site
 whose type is dependent stays one node, `(const(𝐾), 𝑔) ▷ curry_over`, since the chain has no
 spelling for a domain narrowed by its input (`src/ccl/ops.rs`, `Builtin::CurryOver`).
+
+#### A filtered generator over a group composes with the group
+
+A filtered generator over a group, `[𝑓(x) for x in g if 𝑝(x)]`, lowers to a lambda under a cast to
+the filtered domain: `cast(λ k → (k ▷ g) ▷ 𝑓, {𝐷 | __elem ▷ g ▷ 𝑝} ⤇ 𝑉)`.
+`lambda_elim::split_filtered_generator` splits it into the filtered group and the element function:
+
+```text
+cast(λ k → (k ▷ g) ▷ f, {D | r} ⤇ V)   ⟹   cast(λ k → k ▷ g, {D | r} ⤇ W) ≫ f
+```
+
+`𝑊` is `g`'s value type. The split applies where `over_its_source` holds of the generator, as for
+[an unfiltered generator over a group](#a-generator-over-a-sum-composes-with-its-source), and three
+more conditions hold:
+- each refinement reads `g` only at its own element, `__elem ▷ g ▷ 𝑞`, and the filter function `𝑞`
+  reads no name besides the program's constants: names a `let` outside every lambda binds to a
+  value that reads only constants;
+- `g` reads the parameter of the innermost lambda around the generator;
+- the element function reads a name that is not a constant and that `g` does not read, as `y` in
+  `x + y`.
+
+Under these conditions elimination leaves the filtered group a read of `g` followed by `id ▷ map`,
+whose codomain carries the filter. `a_generator_source` admits a read followed by that `map`, so the
+strength pairs each `(y, group)` with the values the filter keeps. Planning then materializes the
+filter as `filter_values` under the `map` (`src/ccl/planning/per_group_filter.rs`).
+
+Each other filtered generator keeps its correlated site. A filter reading a name that is not a
+constant, as `x > y` in a comprehension over `y`, a `let` in a loop body, or a `let` in a `match`
+arm that reads the arm's payload, would make the filtered group read the enclosing value, a
+correlated site of its own. A filter that aggregates the group, as `x >= max(g)`, reads the whole
+group rather than one value, and planning cannot materialize it as a filter on the values. A group
+bound outside the innermost lambda, as `g` in
+`[[sum([x + z for x in g if x > 2]) for z in 𝑍] for g in 𝐺]`, is paired with that lambda's
+parameter, so its filtered group would be a correlated site too. A generator over a collection built
+from the group, as `[z * 2 for z in g]`, is refused by the read-not-built condition. An element
+reading only the group and the program's constants, as `sum(g)` in `[sum(g) for x in g if x > 2]`,
+has no value for a strength to pair, and keeps the per-group filter that planning materializes
+(`src/ccl/planning/per_group_filter.rs`).
 
 #### A pair naming a sum's witness is refused
 
@@ -451,9 +513,16 @@ would name the witness outside its binder. See
 `plan_loops` recognizes the point-free causal form emitted by mutation and transaction
 rewriting. It turns each supported `LetRec` group into a `let __hist = Transact { keys, writers,
 domain } in body`, then rewrites history reads to that binding. Each writer has an iteration
-source, a decision body, and read and write key sets. Operator conversion compiles a concrete
-iteration domain to the induction store and `Txn` to the commit engine. The transaction
-recognizer also retains feed taps alongside writes in the history record. Guard-free, acyclic
+source, a decision body, and read and write key sets. For transactions, the recognizer factors
+the normalized decision at its snapshot reads and independent source inputs rather than requiring
+the source to occupy a particular zip slot. See
+[Loop planning](mutability.md#loop-planning-plan_loops-letrec-patterns--transact).
+The recognized transaction writer's decision carries the entry keys its proposal validates
+and updates. See [Map entry commits](mutability.md#map-entry-commits).
+The transaction recognizer takes the commit domain from the guarded history bindings. Operator
+conversion sends a commit domain `Txn(R)` to the commit engine and an induction domain to the
+induction store. The transaction recognizer retains feed taps alongside writes in the history
+record. Guard-free, acyclic
 channel groups emitted by `channelize` instead flatten to dependency-ordered `Let` bindings.
 An unrecognized causal group panics at compile time; there is no fallback recognition strategy.
 
@@ -644,9 +713,9 @@ literal read nothing. Any other head may read the record whole, and the source s
 
 The paths depend only on which leaves the head reads. They are sorted, so `b.2 - b.0` and
 `b.0 + b.2` give the same `source(𝑆, [0, 2])`. No path lies inside another: where the head reads
-`.1` whole and `.1 ≫ .0`, the source reads `[1]` and the longer read becomes `.𝑘 ≫ .0` on the
-leaf. A path goes through tuples and records only, so the step that crosses a variant, a
-collection or a box stays in the head.
+`.1` whole and `.1 ≫ .0`, the source reads `[1]` and the longer read becomes `.𝑘 ≫ .0` on the leaf.
+A path goes through tuples, records and dependent tuples only, and ends before a projection whose
+type is dependent, so the step that crosses a variant, a collection or a box stays in the head.
 
 The new head 𝑓₀′ takes the leaf (one path) or the tuple of leaves (several) as its input: each
 path becomes the projection of its position, or `id` for one path. A head that is then the
@@ -655,6 +724,29 @@ in order. The reader fetches only the leaves ([`source(𝑆, paths)`](ir.md#sour
 The pass follows the final `simplify` so every projection it sees is the planned one. No
 `simplify` rule introduces a projected source, so every rewrite before the pass matches a
 source read whole.
+
+### A strength pairs only what its body reads
+
+Projection pruning prunes a strength's paired value the way it prunes a source. It rewrites
+`𝐹 ▷ strength_over ≫ 𝑏 ▷ map` to `(𝐹, 𝑝) ▷ strength_over ≫ 𝑏′ ▷ map`. The body `𝑏` takes a row
+`(𝑥, 𝑣)`, and its reads of `𝑥` are the paths after a leading `.0`. They are collected from the
+shapes a source's head is read through. A read of `𝑣`, `.1`, prunes nothing. The part `𝑝` is
+the kept path, or the `zip` of the kept paths, as projections of the enclosing value. `𝑏′` reads
+`.0`, or `.0 ≫ .𝑖`, in their place. The strength is natural in the value it pairs, so selecting `𝑝`
+before pairing gives the same collection as selecting it in each row after pairing.
+
+```text
+.1 ▷ strength_over ≫ ((.1, .0 ≫ .0 ≫ .0) ▷ zip ≫ add) ▷ map
+    ⟹  (.1, .0 ≫ .0) ▷ strength_over ≫ ((.1, .0) ▷ zip ≫ add) ▷ map
+```
+
+`Product::per_row_values_at` copies the paired value into each row it pairs. An enclosing value
+holding the collection the strength iterates is copied once per value of that collection. A row
+holding a collection cannot enter the scalar kernel, which reads only rows of plain values. With the
+part, the rows hold only what the body reads. A body that reads `.0` whole, or reads nothing of it,
+keeps its strength as it is. A correlated group's enclosing value is a dependent tuple,
+`(key : 𝐾) × (g : …)`, so a path goes through a dependent tuple too, and ends before a projection
+whose type is dependent.
 
 ---
 
@@ -676,6 +768,7 @@ boundary and is rejected.
 | `zip((a: f, b: g))` | `zip_arms_named_at` selects `Zip` or `MakeRecord`, unless the enclosing chain is element-wise (see [Element-wise chains](#element-wise-chains)) |
 | `.n`, `.field` | Project a tuple or record field |
 | `add`, `neg`, and other scalar builtins | Apply the corresponding scalar operator |
+| `primitive(𝑝)` | `MapResult` applying `FunctionDef::Primitive(𝑝)` to its argument, the value or the tuple of the values ([ir.md, "Primitives"](ir.md#primitives)) |
 | `(true ▷ const) ▷ iterate` | `IterateExtent` over the declared domain |
 | `p ▷ iterate`, nontrivial `p` | `IterateExtent` followed by `Restrict` |
 | `upstream ▷ (p ▷ restrict)` | Filter the upstream with `Restrict` |
@@ -688,16 +781,28 @@ boundary and is rejected.
 ### Element-wise chains
 
 `operator_conversion::fusable_prefix` reads each `Compose` chain at every position where an input
-operator exists. It takes the longest prefix that is a function of the input column built from `id`,
+operator exists. `convert_lifted` reads the function a node lifts over its input's elements (`𝑓`
+in `𝑓 ▷ map`) as a chain at the lifted level, of one element when it is not a `Compose`.
+`fusable_prefix` takes the longest prefix that is a function of the input column built from `id`,
 projections, closed constants (a literal, or a tuple, record or variant of them), binary and unary
-scalar builtins, `variant_wrap`, and `zip`s of such chains, and converts it to `MapResult(input,
+scalar builtins, std primitives, `variant_wrap`, `zip`s of such chains, and `let`s whose definiens
+and body are such chains, and reads of the variables they bind. It converts the prefix to
+`MapResult(input,
 Constant(FunctionDef::Scalar(program)))` (`interpreter/scalar_expr/parse.rs`, `fuse_prefix`). The
 program is a straight-line sequence of instructions over slots. Equal instructions share a slot, so
 a value is computed once however many times the chain expresses it, and a field path is read from
 the input as one slice. The arms of a `zip` in the prefix read the same input, so the fused chain
-has no `Memo`, `FanOut`, `Zip` or intermediate pair. A prefix is taken only when it holds at least
-two operations: `id` and a composition count as none, a `zip` as two, and every other element as
-one. A `zip` alone meets the count, so `(x, x)` and the one-field `(a=x)` fuse. A lone unary
+has no `Memo`, `FanOut`, `Zip` or intermediate pair. A `let` in the prefix reads its definiens once,
+at the rows the `let` reads, and each read of its variable reads that value whatever the variable is
+applied to. Conversion compiles an unfused `let` the same way: it fans the input to the definiens
+and the body, and reads the variable off the bound operator. So the wrap lowering puts around a
+function's result, `let __output = 𝑒 in __output`, reads as `𝑒`, and a function call inlined into a
+chain fuses with it. An unfused `let` converts its definiens as a chain, of one element when it is
+not a composition, so a definiens fuses even where its body does not. A variable the prefix does
+not bind is read from an operator outside the program, so the prefix ends before it. A prefix is
+taken only when it holds at least two operations:
+`id`, a composition, a `let` and a variable count as none, a `zip` as two, and every other element
+as one. A `zip` alone meets the count, so `(x, x)` and the one-field `(a=x)` fuse. A lone unary
 operation keeps its own conversion, since it is one operator either way. A comparison of two
 records, `==` or `!=`, is read as one comparison per field both records carry, joined by `and` or
 `or`. Each record is read from the input, a constant, or built by a `zip` in the prefix. Two
@@ -714,7 +819,9 @@ with an arm that holds a collection is a union of tiles, not a column, so its wr
 constants stay operators. The union's extent comes from the node's codomain
 (`OpConversionContext::extent_of`), since the payload names only its own arm. No operation reads a
 union column, so the prefix ends before a `variant_project`, a `variant_is`, or a comparison that
-reads a union from the input.
+reads a union from the input. A primitive answering an `Option` yields a union column with the arms
+`none` and `some`. It is the prefix's result, a field or payload of a product or variant the prefix
+builds, or the input of a conditional.
 
 The prefix ends before the first element outside that set. An aggregate, a lookup, a store read,
 a constant that is not closed, and a conditional whose arms are not proved to split the rows
@@ -756,14 +863,18 @@ takes one of three forms:
 - `(𝑔 ▷ filter_values) ≫ 𝑒`, where `𝑔` is an element-wise chain yielding `Bool`. The arm holds the
   rows where `𝑔` holds.
 - ``𝑠 ≫ variant_project(`𝑐) ≫ 𝑒``, where `𝑠` is an element-wise chain yielding a union read from
-  the input. The arm holds the rows whose value of `𝑠` carries `𝑐`, and `𝑒` reads the payload.
+  the input, or a union the program built before the conditional, as its input or a `let`
+  variable's value. A primitive answering an `Option` builds a union, and so does a conditional
+  whose arms construct one. The arm holds the rows whose value of `𝑠` carries `𝑐`, and `𝑒` reads
+  the payload.
 - ``(𝑓, 𝑠 ≫ variant_project(`𝑐)) ▷ zip ≫ 𝑒``, a `zip` of which exactly one item projects, such as
   ``(id, 𝑠 ≫ variant_project(`𝑐))``: the arm holds the same rows, and `𝑒` reads the pair of the
   other items and the payload.
 
 The operands are parsed as chains of the enclosing program. Equal expressions share an identity
 for gate proofs. Each arm's gate and result are then outlined into programs of their own.
-An input path or computed column supplied by the value entering the conditional becomes a capture.
+An input path, or a computed column held by the value entering the conditional or by a `let`
+variable in scope, becomes a capture.
 All other computations used by an arm are copied into its program, including equal expressions
 interned by a sibling. A payload path becomes the arm's payload field. Outlining discards the
 temporary instructions and leaves the conditional's result in the enclosing program. A conditional
@@ -788,8 +899,9 @@ element-wise, since a row in no arm leaves the output and a row in two arms is a
   and name every tag of `𝑠`'s extent.
 - A join that mixes the two kinds of gate is not fused.
 
-A `𝑠` built in the chain carries one known tag, so the arm naming it holds every row and the
-others hold none: the join reads as that arm alone, and the program builds no `Case`. Each arm's
+A `𝑠` that a `variant_wrap` or a variant constant in the chain builds carries one known tag, so
+the arm naming it holds every row and the others hold none: the join reads as that arm alone, and
+the program builds no `Case`. Each arm's
 result must have a column, as a prefix's result must, and the layout of the join's type. The
 result's extent is the join node's codomain (`OpConversionContext::extent_of`), so arms that wrap
 different tags yield one union column holding each arm's tag. A `DisjointJoin` counts as one

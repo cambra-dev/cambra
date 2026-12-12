@@ -237,12 +237,26 @@ impl fmt::Display for Value {
                         if dense {
                             format!("{v}")
                         } else {
-                            format!("{k} -> {v}")
+                            format!("{k}: {v}")
                         }
                     })
                     .collect();
                 write!(f, "[{}]", body.join(", "))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn displays_explicit_collection_entries_without_changing_string_contents() {
+        let value = Value::Collection(Collection::from_entries(vec![(
+            Value::Str("key -> value".into()),
+            Value::Str("arrow -> text".into()),
+        )]));
+        assert_eq!(value.to_string(), r#"["key -> value": "arrow -> text"]"#);
     }
 }

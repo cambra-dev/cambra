@@ -1,0 +1,198 @@
+# String functions: length, case, whitespace, character classes, searching, substrings,
+# replacement, repetition and padding, and conversions to and from `Int` and code points.
+#
+# `std::string` declares no state and opens no source, so a module imports it
+# (docs/chl-spec.md, "9.7 Importing asserts a shareable module").
+#
+# A string is a sequence of characters, each a Unicode scalar value, and every position and count
+# here is in characters, not bytes. Each function is total: it answers every argument of its
+# parameter types, except `repeat`, and the padding functions through it, where the result would be
+# longer than the largest string, which is not defined
+# (docs/chl-spec.md, "Partiality is not yet defined [Open]"). Two strings are equal when they hold
+# the same characters in the same order. No function here normalizes, and two strings compare
+# without case by comparing their `casefold`s. Unicode mappings and properties use the
+# implementation's Unicode data versions and can change between builds with different tables.
+#
+# Example, a reply stating how many characters a request's body holds:
+#
+#     import std::http
+#     import std::string
+#     run std::http::serve(port="8080", method="POST", path="/count") as server
+#     server::respond([
+#         http::ok_text(string::from_int(string::len(r.body())))
+#         for r in server::requests
+#     ])
+#
+# Status: implemented (docs/chl-spec.md, "7.7 Strings").
+
+import std use Option
+
+# Returns the number of characters in `s`.
+@Builtin
+pub def len(s: String) => {Int where _ >= 0}
+
+# Returns `n` in decimal: ASCII digits, with a leading `-` when `n` is negative, and no leading
+# zero except in `"0"`.
+@Builtin
+pub def from_int(n: Int) => String
+
+# Returns the `Int` that `s` spells, or `none` where `s` spells none.
+#
+# `s` spells an `Int` when `trim(s)` is an optional sign, `+` or `-`, followed by ASCII digits, and
+# the value is within `Int`'s range. A single `_` may stand between two digits, and leading zeros
+# are allowed: `" -1_000\n"` spells `-1000`. Whitespace inside, `_` at either end of the digits or
+# doubled, and digits of other scripts are not: `"- 1"`, `"_1"`, `"1__0"` and `"١"` spell none.
+@Builtin
+pub def parse_int(s: String) => Option(Int)
+
+# Returns the Unicode scalar value of `s`'s one character, as Python's `ord(s)`, or `none` where
+# `s` holds no character or more than one: `code_point("A")` is `some(65)`.
+@Builtin
+pub def code_point(s: String) => Option({Int where _ >= 0 and _ <= 1114111 and (_ < 55296 or _ > 57343)})
+
+# Returns the string of the one character whose Unicode scalar value is `n`, as Python's `chr(n)`,
+# or `none` where `n` is none: negative, above `1114111` (U+10FFFF), or a surrogate, `55296`
+# through `57343` (U+D800 through U+DFFF).
+@Builtin
+pub def from_code_point(n: Int) => Option(String)
+
+# Returns `s` with each character replaced by its Unicode lowercase mapping. A mapping may hold
+# several characters, so the result's length can differ from `s`'s.
+@Builtin
+pub def to_lower(s: String) => String
+
+# Returns `s` with each character replaced by its Unicode uppercase mapping: `"ß"` becomes `"SS"`.
+@Builtin
+pub def to_upper(s: String) => String
+
+# Returns `s` with each character replaced by its full Unicode case folding, as Python's
+# `s.casefold()`, for comparing strings without case: `casefold("Straße")` is `"strasse"`, as is
+# `casefold("STRASSE")`. Folding is not meant for display.
+@Builtin
+pub def casefold(s: String) => String
+
+# Returns `s` without the whitespace at either end. Whitespace is each character with Unicode's
+# `White_Space` property, and the controls U+001C through U+001F.
+@Builtin
+pub def trim(s: String) => String
+
+# Returns `s` without the whitespace, as `trim` removes it, at its start.
+@Builtin
+pub def trim_start(s: String) => String
+
+# Returns `s` without the whitespace, as `trim` removes it, at its end.
+@Builtin
+pub def trim_end(s: String) => String
+
+# Returns whether `s` holds at least one character and each is an ASCII digit, `0` through `9`.
+# These are the digits `parse_int` reads; digits of other scripts are not, so `is_digit("١")` is
+# `False`.
+@Builtin
+pub def is_digit(s: String) => Bool
+
+# Returns whether `s` holds at least one character and each has Unicode's `Alphabetic` property:
+# the letters of every script, and the letter numbers and marks Unicode counts with them.
+@Builtin
+pub def is_alpha(s: String) => Bool
+
+# Returns whether `s` holds at least one character and each is whitespace, as `trim` reads it.
+@Builtin
+pub def is_space(s: String) => Bool
+
+# Returns whether `s` holds at least one character and each is a letter, as `is_alpha` reads one,
+# or a digit, as `is_digit` reads one.
+@Builtin
+pub def is_alnum(s: String) => Bool
+
+# Returns whether `s` holds at least one uppercase character and no lowercase or titlecase one, as
+# Python's `s.isupper()`. Characters without case, such as digits, are ignored: `is_upper("A1")`
+# is `True`, and `is_upper("1")` is `False`.
+@Builtin
+pub def is_upper(s: String) => Bool
+
+# Returns whether `s` holds at least one lowercase character and no uppercase or titlecase one, as
+# Python's `s.islower()`, ignoring characters without case as `is_upper` does.
+@Builtin
+pub def is_lower(s: String) => Bool
+
+# Returns whether `part` occurs in `s` as a run of consecutive characters. The empty string occurs
+# in every string.
+@Builtin
+pub def contains(s: String, part: String) => Bool
+
+# Returns the position of the first occurrence of `part` in `s`, counting from `0`, or `none` where
+# `part` does not occur: `find("hello", "l")` is `some(2)`. The empty string occurs at `0`.
+@Builtin
+pub def find(s: String, part: String) => Option({Int where _ >= 0})
+
+# Returns the position of the last occurrence of `part` in `s`, or `none` where `part` does not
+# occur: `rfind("hello", "l")` is `some(3)`. The empty string's last occurrence is at `len(s)`.
+@Builtin
+pub def rfind(s: String, part: String) => Option({Int where _ >= 0})
+
+# Returns the number of occurrences of `part` in `s`, found as `replace` finds them: left to right,
+# without overlap. `count("aaaa", "aa")` is `2`, and the empty string occurs `len(s) + 1` times.
+@Builtin
+pub def count(s: String, part: String) => {Int where _ >= 0}
+
+# Returns whether `s` begins with `prefix`.
+@Builtin
+pub def starts_with(s: String, prefix: String) => Bool
+
+# Returns whether `s` ends with `suffix`.
+@Builtin
+pub def ends_with(s: String, suffix: String) => Bool
+
+# Returns the characters of `s` at positions `start` up to and excluding `end`, counting from `0`.
+#
+# A negative position counts back from the end, as in Python's `s[start:end]`: `len(s)` is added to
+# it, so `-1` is the last character. Each position is then clamped to `0` through `len(s)`, and the
+# result is empty where `end` is at or before `start`. `slice("hello", -3, -1)` is `"ll"`,
+# `slice("hello", 3, 99)` is `"lo"`, and `slice(s, -2, len(s))` is the last two characters of `s`.
+@Builtin
+pub def slice(s: String, start: Int, end: Int) => String
+
+# Returns `s` without `prefix` at its start, or `s` itself where it does not begin with `prefix`, as
+# Python's `s.removeprefix(prefix)`.
+pub def strip_prefix(s: String, prefix: String) => String:
+    slice(s, len(prefix), len(s)) if starts_with(s, prefix) else s
+
+# Returns `s` without `suffix` at its end, or `s` itself where it does not end with `suffix`, as
+# Python's `s.removesuffix(suffix)`.
+pub def strip_suffix(s: String, suffix: String) => String:
+    slice(s, 0, len(s) - len(suffix)) if ends_with(s, suffix) else s
+
+# Returns `s` with each occurrence of `part` replaced by `replacement`.
+#
+# The occurrences are found left to right and do not overlap: `replace("aaa", "aa", "b")` is
+# `"ba"`. The empty string occurs before each character and at the end, so `replace("ab", "", "-")`
+# is `"-a-b-"`.
+@Builtin
+pub def replace(s: String, part: String, replacement: String) => String
+
+# Returns `s` repeated `n` times, as Python's `s * n`: `repeat("ab", 3)` is `"ababab"`, and the
+# result is empty where `n` is `0` or negative.
+@Builtin
+pub def repeat(s: String, n: Int) => String
+
+# The first n characters of the repeated fill pattern; an empty pattern contributes none.
+def padding(fill: String, n: Int) => String:
+    size = len(fill)
+    step = size if size > 0 else 1
+    full = n // step
+    repeat(fill, full) + slice(fill, 0, n - full * step)
+
+# Returns `s` with its start padded to `width` characters by repeating and truncating `fill`.
+# `s` is unchanged if it is already at least that wide or `fill` is empty.
+# `pad_start("7", 4, "ab")` is `"aba7"`.
+pub def pad_start(s: String, width: Int, fill: String) => String:
+    length = len(s)
+    target = width if width > length else length
+    padding(fill, target - length) + s
+
+# Returns `s` with its end padded to `width` characters as `pad_start` pads the start.
+# `pad_end("7", 4, "ab")` is `"7aba"`.
+pub def pad_end(s: String, width: Int, fill: String) => String:
+    length = len(s)
+    target = width if width > length else length
+    s + padding(fill, target - length)

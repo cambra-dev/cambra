@@ -84,6 +84,18 @@ pub enum Lit {
     Unit,
 }
 
+impl Lit {
+    /// The base type every value of this literal's kind has.
+    pub fn base_type(&self) -> BaseType {
+        match self {
+            Lit::Int(_) => BaseType::Int,
+            Lit::String(_) => BaseType::String,
+            Lit::Bool(_) => BaseType::Bool,
+            Lit::Unit => BaseType::Unit,
+        }
+    }
+}
+
 /// Arithmetic sub-operations for [`BinOpKind::Arithmetic`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ArithmeticKind {
@@ -446,6 +458,8 @@ impl UnaryOpKind {
 ///   authority for those. The rest are minted post-inference: their type is
 ///   stamped on the node at emission, and the post-phase CHECK-mode
 ///   `typecheck` trusts the stamp.
+/// - A primitive ([`Builtin::Primitive`]) is visible to inference too, and carries no scheme:
+///   lowering stamps on its node the type its `@Builtin def` declares, and inference reads that.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Builtin {
     // Categorical combinators (introduced by lambda elimination).
@@ -480,12 +494,9 @@ pub enum Builtin {
     /// **\[Interim\].**
     ///
     /// The one collection term that **is** a sum rather than entering one through
-    /// [`Box`](Self::Box). `box` pins its candidate to the argument's own type, which a
-    /// value with no entries does not have: a re-keying reads its key domain off the key
-    /// morphism's image, and with nothing to map there is no image. So the term states the
-    /// sum it is and leaves both parameters to the use site. See
-    /// `src/ccl/design/collections.md`,
-    /// "The empty collection has no key morphism \[Interim\]".
+    /// [`Box`](Self::Box). `box` pins its candidate to the argument's own type, while this
+    /// term states the sum it is and leaves both parameters to the use site. See
+    /// `src/ccl/design/collections.md`, "`empty_map()` \[Interim\]".
     ///
     /// A `Map(𝐾, 𝑉)` or `Set(𝐾)` annotation is what supplies them. Nothing else reaches
     /// them — a keyed write states its obligation on the value, not the key — so an
@@ -537,6 +548,11 @@ pub enum Builtin {
     /// check holds to the rule above (`check_strength_over` in `src/ccl/infer/check.rs`).
     /// Compiles to `Product::per_row_values_at` over the input and `𝐹` applied to it, with no
     /// pair built between them.
+    ///
+    /// **With a part**, `strength_over : (𝐴 ⇒ Σ (𝐷 : 𝐾). 𝐷 ⤇ 𝑉, 𝐴 ⇒ 𝐵) ⇒
+    /// (𝐴 ⇒ Σ (𝐷 : 𝐾). 𝐷 ⤇ (𝐵, 𝑉))`: `(𝐹, 𝑝) ▷ strength_over` pairs each value with `𝑝` of the
+    /// input rather than the input whole. Projection pruning mints it from what the mapped body reads
+    /// (`src/ccl/planning/projection_pruning.rs`).
     StrengthOver,
     /// `const : A → (B → A)` — lift a value to a constant function.
     Const,
@@ -704,13 +720,13 @@ pub enum Builtin {
     /// `LetRec`'s.
     GetPrevSeq,
 
-    /// `get_prev_txn : Tuple(Fun(Txn, {time: Txn, write: V}), Txn, V) → V` —
+    /// `get_prev_txn : ((I ⤇ {time: D, write: V}), D, V) → V` —
     /// the write carried by the latest commit in the history stream *strictly
     /// before* the given time, or the default if none.
     ///
     /// Applied as a tupled argument, same convention as [`Self::GetPrevSeq`]:
     /// `Apply(Tuple([history, time, default]), Builtin(GetPrevTxn))`. Its
-    /// polymorphic scheme `∀ν. ((Txn ⇒ {time: Txn, write: ν}), Txn, ν) ⇒ ν`
+    /// polymorphic scheme `∀ι τ ν. ((ι ⤇ {time: τ, write: ν}), τ, ν) ⇒ ν`
     /// lives in [`crate::ccl::infer::OperatorSchemes`].
     ///
     /// This is the **transaction-domain guard accessor** for a
@@ -726,15 +742,15 @@ pub enum Builtin {
     /// complex) consumes it, so its op-conversion arm is a deliberate error.
     GetPrevTxn,
 
-    /// `begin_<site> : 𝐼 ⇒ Txn` — the commit-time **oracle** for one `with
-    /// begin():` site: where the site's iteration `𝑟` lands in the global
-    /// commit order. Applied as `begin(r)` (`Apply(Var(r), Builtin(BeginTxn))`)
+    /// `begin_<site> : 𝐼 ⇒ 𝐷` — the commit-time **oracle** for one transaction site.
+    /// It places the site's iteration `𝑟` in its store's commit order, of domain `𝐷`.
+    /// Applied as `begin(r)` (`Apply(Var(r), Builtin(BeginTxn))`)
     /// inside a commit-record binding, it produces the transaction's commit time
     /// `t`, at which that writer's mutable variable snapshots are read (`balance(t)`).
     ///
     /// Minted by [`crate::ccl::transact_phase`] — one application per site,
     /// *after* inference, so it carries no scheme in
-    /// [`crate::ccl::infer::OperatorSchemes`]; its type `𝐼 ⇒ Txn` is
+    /// [`crate::ccl::infer::OperatorSchemes`]. Its type `𝐼 ⇒ 𝐷` is
     /// stamped on the node at emission and the post-phase CHECK-mode `typecheck`
     /// (which trusts a builtin's recorded type) validates it directly. Opaque
     /// and consumed by [`crate::ccl::planning::plan_loops`], which reads the
@@ -746,16 +762,15 @@ pub enum Builtin {
     /// lives in the commit-record binding, not in the oracle.
     BeginTxn,
 
-    /// `await_final : Mut(𝑉, Txn) ⇒ 𝑉` — the **terminal read** of a transactional
-    /// mutable variable: its final committed value, once the whole commit history is
+    /// `await_final : Mut(𝑉, 𝐷) ⇒ 𝑉` — the **terminal read** of a root
+    /// cell: its final committed value, once the whole commit history is
     /// complete. Applied to the mutable variable's *place* (`x ▷ await_final`), which is
     /// why its domain is a `Mut` and not a `𝑉`: `await_final` reduces the history rather than
     /// consuming one sampled value, so the operand is a place position like a
     /// borrowing argument or a write target (see
     /// `src/ccl/design/mutability.md`, "A mutable variable read is an explicit operation").
-    /// Its scheme `∀ν. Mut(ν, Txn) ⇒ ν` lives in
-    /// [`crate::ccl::infer::OperatorSchemes`] — the domain pins `Txn`, so awaiting
-    /// an induction accumulator is a type error and not a silent success.
+    /// Its scheme `∀τ ν. Mut(ν, τ) ⇒ ν` lives in
+    /// [`crate::ccl::infer::OperatorSchemes`]. Lowering requires a declared transactional place.
     ///
     /// This is the only surface term that waits for a `Txn` history's
     /// *completeness*, and the only read of one outside a `with begin():` block. It is a
@@ -806,7 +821,7 @@ pub enum Builtin {
     /// per-arm sub-streams are re-totaled by a **flat** `UnionOperator` (the
     /// tags partition the domain exhaustively).
     ///
-    /// **Restrict and project are one op** because [`crate::interpreter::ColumnValue::Union`]
+    /// **Restrict and project are one op** because [`crate::interpreter::Tile::Union`]
     /// stores each arm against the rows that carry it (see the tile-op docs), so
     /// reading the arm *is* the restriction; there is no separate boolean
     /// `Restrict` step and no tag-discriminating `Predicate`.
@@ -896,7 +911,7 @@ pub enum Builtin {
     ///
     /// This is what a keyed write `m[k] := v` denotes; the mutable variable's history stays
     /// `Txn ⇒ Map(𝐾, 𝑉)` under the overwrite law and the value written is the whole
-    /// collection ([`crate::ccl::mut_elim::desugar_keyed_writes`]).
+    /// collection ([`crate::ccl::mut_elim::prepare_mutable_writes`]).
     ///
     /// The result's key domain is the argument's with `𝐾`'s key adjoined — the same domain
     /// where the key was already present, which is the read-modify-write shape. Both are
@@ -904,7 +919,7 @@ pub enum Builtin {
     /// type above names neither: an abstract map ranges over every key domain over `𝐾`
     /// (`src/ccl/design/collections.md`).
     ///
-    /// Minted by [`crate::ccl::mut_elim::desugar_keyed_writes`] *after* inference,
+    /// Minted by [`crate::ccl::mut_elim::prepare_mutable_writes`] *after* inference,
     /// so it carries no scheme in [`crate::ccl::infer::OperatorSchemes`]; its type is
     /// stamped on the node at emission and the post-phase CHECK-mode `typecheck`
     /// validates it directly, as [`Self::BeginTxn`]'s is.
@@ -978,6 +993,13 @@ pub enum Builtin {
     ///
     /// **Never executed**, for the reason [`Self::CtorIs`] is not.
     CtorPayload(CtorRef),
+    /// `primitive(p) : 𝐴 ⇒ 𝐵` — the scalar function `p` that a std module's `@Builtin def` with
+    /// parameters runs (`docs/chl-spec.md`, "9.16 The std root"). `𝐴` is the declared type of the
+    /// definition's one parameter, or the tuple of its parameters' declared types, and `𝐵` its
+    /// declared result type, refinements included. Lowering stamps that type on the node and
+    /// applies the node to the parameters as the definition's body. It checks the types under any
+    /// refinement against [`crate::primitive::Signature`], which supplies no type.
+    Primitive(crate::primitive::Primitive),
 }
 
 /// A constructor of a nominal type, as [`Builtin::CtorIs`] and [`Builtin::CtorPayload`] name
@@ -986,6 +1008,21 @@ pub enum Builtin {
 pub struct CtorRef {
     pub decl: std::rc::Rc<crate::ccl::nominal::NominalDecl>,
     pub ctor: SmolStr,
+}
+
+impl PartialOrd for CtorRef {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for CtorRef {
+    /// Structural term order, not the order of values built by the constructors.
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.decl
+            .term_order(&other.decl)
+            .then_with(|| self.ctor.cmp(&other.ctor))
+    }
 }
 
 impl CtorRef {
@@ -1114,6 +1151,7 @@ impl Builtin {
             Self::Reading(_) => "reading",
             Self::CtorIs(_) => "ctor_is",
             Self::CtorPayload(_) => "ctor_payload",
+            Self::Primitive(p) => p.declared_at().1,
         }
     }
 
@@ -1234,6 +1272,25 @@ pub enum ProjKey {
     Index(usize),
     /// Named record-field projection: `.fieldname`.
     Field(Label),
+}
+
+impl ProjKey {
+    /// The field a value's runtime record holds this component under: a record field's
+    /// [`Label::runtime_key`], or `_i` for tuple position `i`.
+    pub fn runtime_key(&self) -> SmolStr {
+        match self {
+            ProjKey::Index(i) => smol_str::format_smolstr!("_{i}"),
+            ProjKey::Field(label) => label.runtime_key(),
+        }
+    }
+
+    /// The position in a tuple, including the tuple field spelling `_0`, `_1`, etc.
+    pub(crate) fn tuple_index(&self) -> Option<usize> {
+        match self {
+            ProjKey::Index(i) => Some(*i),
+            ProjKey::Field(name) => name.name().strip_prefix('_')?.parse().ok(),
+        }
+    }
 }
 
 /// Renders bare — `0`, `name` — with the leading dot supplied by the caller, the

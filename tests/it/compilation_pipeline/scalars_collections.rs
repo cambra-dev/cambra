@@ -54,7 +54,7 @@ fn test_type_annotation_forms(#[case] code: &str, #[case] expected: Value) {
 // type to name "nothing here" with (CHL spec, "6.6 The empty product is unit").
 // `pin_empty_list_element` makes it, after the constraints are in — which is what leaves
 // `empty_list_takes_its_element_type_from_the_use_site` free to name another element type.
-#[case("[]", Tile::data_function(ColumnValue::UInts(vec![]), Box::new(Tile::Scalar(ColumnValue::Units(0))), Predicate::True, BitSet::new()))]
+#[case("[]", Tile::data_function(Tile::Scalar(ColumnValue::UInts(vec![])), Box::new(Tile::Scalar(ColumnValue::Units(0))), Predicate::True, BitSet::new()))]
 #[case("[1, 2]", make_int_list(&[1, 2]))]
 // A `List(_)` annotation lowers the wildcard to a `Hole` element type
 // (inferred), so the annotation is accepted and unifies with the list literal.
@@ -248,7 +248,7 @@ fn an_empty_map_answers_a_set_annotation() {
             s: Set(String) = empty_map()
             s"#},
         Tile::data_function(
-            ColumnValue::Strings(vec![]),
+            Tile::Scalar(ColumnValue::Strings(vec![])),
             Box::new(Tile::Scalar(ColumnValue::Units(0))),
             Predicate::True,
             BitSet::new(),
@@ -267,7 +267,7 @@ fn an_empty_map_is_a_typed_empty_tile() {
             m: Map(String, Int) = empty_map()
             m"#},
         Tile::data_function(
-            ColumnValue::Strings(vec![]),
+            Tile::Scalar(ColumnValue::Strings(vec![])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![]))),
             Predicate::True,
             BitSet::new(),
@@ -305,6 +305,14 @@ fn an_unannotated_empty_map_is_rejected(#[case] code: &str) {
     check_compile_error(code, "Nothing determines the type of this expression");
 }
 
+#[rstest]
+#[case::entries("[1: 10, 1: 20]")]
+#[case::comprehension("[1: v for v in [10, 20]]")]
+#[case::tuples("[(1, 10), (1, 20)]")]
+fn an_entry_list_preserves_repeated_keys(#[case] entries: &str) {
+    check_scalar(&format!("sum([v for k, v in {entries}])"), Value::Int(30));
+}
+
 // A map's entry is a key and a value, so an entry of any other width is refused rather than
 // read for its first two components.
 #[rstest]
@@ -315,33 +323,85 @@ fn a_map_entry_is_a_pair(#[case] code: &str) {
     check_compile_error(code, "tuples of different widths are different types");
 }
 
-// `map` does not accept an empty literal. The literal is bound once, so the empty-literal
-// pin decides its one binding (`src/ccl/design/collections.md`, "A group-by's collection is
-// bound once"), but the pin decides no component of the pair an entry is declared to be. The
-// rejection is an inference error rather than a diagnosis of the construct.
-// `empty_map()` is the spelling that works, because it states its type rather than deriving
-// one from entries it does not have (CHL spec, "3.11 List, tuple, record literals").
+// A re-keying constructor takes an empty literal, whose element type comes from the
+// constructor's uses as any empty literal's does (`src/ccl/design/collections.md`, "The empty
+// collection's key type comes from its uses"). An annotation gives the key type: a `Set(String)`
+// annotation is met by a `String` key, and an element type chosen without it would be refused.
+// With no use the element is unit, as a positional literal's is.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-#[case::map("map([])")]
-#[case::map_under_an_annotation(indoc! {r#"
-    m: Map(String, Int) = box(map([]))
-    m
+#[case::set_under_an_annotation("s: Set(String) = box(set([]))\nsum([1 for _ in s])")]
+#[case::map_under_an_annotation("m: Map(String, Int) = box(map([]))\nsum([1 for _ in m])")]
+#[case::set("s = set([])\nsum([1 for _ in s])")]
+#[case::map("m = map([])\nsum([1 for _ in m])")]
+#[case::boxed_set("s = box(set([]))\nsum([1 for _ in s])")]
+#[case::boxed_group_by("g = box(groupby([], \\x -> x))\nsum([1 for _ in g])")]
+#[case::empty_comprehension("s: Set(String) = box(set([x for x in []]))\nsum([1 for _ in s])")]
+#[case::beside_a_nonempty_set(indoc! {r#"
+    s: Set(String) = box(set([]))
+    t: Set(String) = box(set(["a"]))
+    sum([1 for _ in s]) + sum([1 for _ in t])
 "#})]
-fn a_re_keying_constructor_rejects_an_empty_literal(#[case] code: &str) {
-    check_compile_error(code, "Nothing determines the type of this expression");
+fn a_re_keying_constructor_takes_an_empty_literal(#[case] code: &str) {
+    let expected = if code.contains(r#"["a"]"#) { 1 } else { 0 };
+    check_scalar(code, Value::Int(expected));
 }
 
-/// `set([])` is the empty set: the empty-literal pin decides the one binding of its literal.
-#[test]
-fn a_set_of_an_empty_literal_is_empty() {
-    check_sink(
-        indoc! {"
-            out = test_sink()
-            out << set([])
-        "},
-        "[() -> []]",
-    );
+/// An empty re-keyed literal joined with another takes the other's key type, as a joined value
+/// is a use of an empty literal's element, and a mutable variable's annotation is a use as a
+/// `let`'s is (`src/ccl/design/collections.md`, "The empty collection's key type comes from its
+/// uses").
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::a_joined_map(indoc! {r#"
+    c = 1 == 1
+    m = box(map([("a", 1)])) if c else box(map([]))
+    sum([1 for _ in m])
+"#}, 1)]
+#[case::a_joined_set(indoc! {r#"
+    c = 1 == 1
+    s = box(set(["a"])) if c else box(set([]))
+    sum([1 for _ in s])
+"#}, 1)]
+#[case::a_joined_set_under_an_annotation(indoc! {r#"
+    c = 1 == 1
+    s: Set(String) = box(set(["a"])) if c else box(set([]))
+    sum([1 for _ in s])
+"#}, 1)]
+#[case::tuple_map_annotation(indoc! {r#"
+    m: Map({Int, String}, Int) = box(map([]))
+    sum([1 for _ in m])
+"#}, 0)]
+#[case::tuple_set_annotation(indoc! {r#"
+    s: Set({Int, String}) = box(set([]))
+    sum([1 for _ in s])
+"#}, 0)]
+#[case::tuple_map_join(indoc! {r#"
+    c = 1 == 1
+    m = box(map([((1, "x"), 2)])) if c else box(map([]))
+    sum([1 for _ in m])
+"#}, 1)]
+#[case::tuple_set_join(indoc! {r#"
+    c = 1 == 1
+    s = box(set([(1, "x")])) if c else box(set([]))
+    sum([1 for _ in s])
+"#}, 1)]
+#[case::a_mutable_set(indoc! {r#"
+    seen: Cell(Set(String)) := box(set([]))
+    0
+"#}, 0)]
+#[case::a_mutable_map(indoc! {r#"
+    seen: Cell(Map(String, Int)) := box(map([]))
+    0
+"#}, 0)]
+#[case::returned_by_a_def(indoc! {r#"
+    def mk():
+        box(set([]))
+    a: Set(String) = mk()
+    sum([1 for _ in a])
+"#}, 0)]
+fn an_empty_re_keyed_literal_takes_its_key_from_its_uses(#[case] code: &str, #[case] count: i64) {
+    check_scalar(code, Value::Int(count));
 }
 
 // A collection literal's elements are compile-time values, so an element written as a
@@ -719,24 +779,24 @@ fn arithmetic_and_comparison_on_computed_operands(#[case] code: &str, #[case] ex
 #[rstest]
 #[case(
     "[1, 2, 3] ++ [4, 5]",
-    Tile::data_function(ColumnValue::positional_union(&[0, 0, 0, 1, 1], vec![
-                ColumnValue::UInts(vec![0, 1, 2]),
-                ColumnValue::UInts(vec![0, 1]),
+    Tile::data_function(Tile::positional_union(&[0, 0, 0, 1, 1], vec![
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             ]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3, 4, 5]))), Predicate::over_every_tag(TagMap::from_positional(vec![Predicate::True, Predicate::True])), BitSet::new()))]
 #[case(
     "x = [1, 2]; x ++ x ++ x",
-    Tile::data_function(ColumnValue::positional_union(&[0, 0, 1, 1, 2, 2], vec![
-                ColumnValue::UInts(vec![0, 1]),
-                ColumnValue::UInts(vec![0, 1]),
-                ColumnValue::UInts(vec![0, 1]),
+    Tile::data_function(Tile::positional_union(&[0, 0, 1, 1, 2, 2], vec![
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
 
             ]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 1, 2, 1, 2]))), Predicate::over_every_tag(TagMap::from_positional(vec![Predicate::True, Predicate::True, Predicate::True])), BitSet::new()))]
 #[case(
     "x = [1, 2]; y = x ++ x ++ x; y",
-    Tile::data_function(ColumnValue::positional_union(&[0, 0, 1, 1, 2, 2], vec![
-                ColumnValue::UInts(vec![0, 1]),
-                ColumnValue::UInts(vec![0, 1]),
-                ColumnValue::UInts(vec![0, 1]),
+    Tile::data_function(Tile::positional_union(&[0, 0, 1, 1, 2, 2], vec![
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
 
             ]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 1, 2, 1, 2]))), Predicate::over_every_tag(TagMap::from_positional(vec![Predicate::True, Predicate::True, Predicate::True])), BitSet::new()))]
 #[case("sum([1] ++ [2])", Tile::Scalar(ColumnValue::Ints(vec![3])))]
@@ -1088,7 +1148,7 @@ fn a_pattern_binding_a_name_twice_is_refused(#[case] code: &str) {
 #[case(
     indoc! {"
         out: Feed(_)
-        for k -> v in [(1, 10), (2, 20)]:
+        for k, v in [(1, 10), (2, 20)]:
             out << k + v
         sum(out)
     "},
@@ -1125,10 +1185,7 @@ fn a_pattern_binding_a_name_twice_is_refused(#[case] code: &str) {
     Value::Int(133)
 )]
 #[case("sum([a * b for (a, b) in [(1, 10), (2, 20)]])", Value::Int(50))]
-#[case(
-    "sum([k + v for k -> v in [(1, 10), (2, 20)] if k > 1])",
-    Value::Int(22)
-)]
+#[case("sum([k + v for k, v in [(1, 10), (2, 20)] if k > 1])", Value::Int(22))]
 #[case("sum([a * b for a, b in [(1, 10), (2, 20)]])", Value::Int(50))]
 #[case("sum([1 for _ in [7, 8, 9]])", Value::Int(3))]
 // A later generator rebinding a pattern's name shadows it there.
@@ -1248,7 +1305,7 @@ fn list_element_errors(body: &str) -> Option<String> {
         out << [acc]
 "}, None)]
 #[case::transactional_variable_written_in_the_block(indoc! {"
-    q: Mut(Int, Txn) := 0
+    q: Cell(Int) := 0
     with begin():
         q := q + 1
         out << [q, 1]

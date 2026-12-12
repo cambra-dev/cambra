@@ -18,7 +18,8 @@ first: forall (A, T <: {A, ..}) T => A = head
 reqs, resps = serve(8080, 'GET', "/count")
 
 @LoadFrom(previous)
-total: Mut(Int, Txn)
+initial_total: Int
+total: Cell(Int) := initial_total
 
 events: Feed(_)
 events << `seen(1)
@@ -54,7 +55,7 @@ except Overdrawn as e:
     total := 0
 
 opaque ^= False
-pairs = [k -> v for k in keys] ++ [x for x in "a\tb\"c\d"]
+pairs = [k: v for k in keys] ++ [x for x in "a\tb\"c\d"]
 escapes = ["\n\r\\\0", '\'']
 totals = sum([max(xs), groupby(xs, \x -> x)])
 inc = \x -> x + 1

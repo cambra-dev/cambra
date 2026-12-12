@@ -98,8 +98,9 @@ breaker's input has not released. Subsequent polls announce additional progress.
 of one source do not turn one delivered position into several loop requests.
 
 A record of values is read field by field, so a pipeline whose input is one is queued, at the
-start, each field that no push, arrival or range names (`unnamed_fields`): such a field holds values
-its own chain computes, as a constant does, and nothing else reads it.
+start, each field that no push, arrival or range names (`unnamed_fields`). The rule descends through
+nested products. If a push names `.a.y`, the unmentioned field `.a.x` still needs a start.
+Within a collection, the arrival's region determines its positions; the rule adds none.
 
 A route that preserves source positions can admit them as they arrive. A route that widens them
 names every row of the input ([A widened push](#a-widened-push)). A loop or transaction whose source
@@ -278,7 +279,16 @@ Its intake queues the ready retry alone or with the delivered rows, and never cl
 (`Body::queue_offered`). The loop around it settles its body between requests too
 ([A loop in rounds](#a-loop-in-rounds)).
 
-Waiting positions are scope state, which a pause or reload does not keep.
+Waiting positions and the round to rerun belong to the plan. A pause drops both, but keeps
+the loop driver's window and the store. A reload that retains those operators can retry the same
+way. On the first request, the store takes as waiting the positions the driver has emitted or
+read past and the store has yet to decide (`InductionStoreProducer::emitted_undecided`). It steps
+the store and reruns the body at those positions, which can still read their rows from the
+driver's window. See `a_reload_retries_a_parked_row_once_when_its_input_closes`.
+
+A rebuilt driver inherits its predecessor's cursor and starts with an empty window. The release
+guard identifies positions the driver read, but cannot supply a previously emitted row to its
+body. See [What a pause and a reload keep](#what-a-pause-and-a-reload-keep).
 
 ## Morsels of a live source
 
@@ -344,10 +354,13 @@ A sink's release follows the release contract: a plain value held under a key is
 there, so a read can release a row whole. A field selector states complete each row it holds where
 the field it selects is plain and its cells have arrived (`Tile::state_held_values_complete`). Its
 input states a row complete only once all its fields are, so without it `[p.0 for p in xs]` over
-rows whose collection field grows would answer no row complete. A sink's or a `main` output's
-producer that its reader released whole has handed all it holds, so where its pull at the run's
-finish does not state it complete, the finish states it complete (`pull_at_finish`, for
-`SinkConsumer::complete` and `SinkBreaker::finish`).
+rows whose collection field grows would answer no row complete.
+
+Collection rows reach a sink or `main` output in its packages. After the pipelines finish,
+`terminal_at_finish` supplies an empty tile that closes every collection level. In debug builds
+it checks the outer keys the reader still holds against the paths delivered in packages. A
+previously delivered group may remain empty after its members are released. An unseen group or
+remaining payload means a package was missed.
 
 A breaker that folds or extracts what it is handed, or steps until its guard is released, reads
 its input once, after every source yields everything. An aggregate, an extract and a store are
@@ -466,9 +479,9 @@ Transaction control retains no dispatcher handle and constructs no additional pr
 
 An induction store owns its accumulator, published snapshot and optional run-local body
 (`InductionRun`). The loop's `Scope` owns its request and round state (`LoopSchedule`): an active
-round holds its request, and a loop between rounds can retain one emitted position to retry. The request, body and
-store-step pipelines share the program's dispatcher. The run's handlers hold the store cell, and
-the store holds no handle to its own cell.
+round holds its request, and a loop between rounds can retain the emitted positions it left
+undecided to retry. The request, body and store-step pipelines share the program's dispatcher. The
+run's handlers hold the store cell, and the store holds no handle to its own cell.
 
 A request remains unacknowledged until all its positions and any closing round have stepped. Each
 position first runs the body, publishes held output, and then steps the store. The next position
@@ -530,6 +543,23 @@ A scope's pipeline that reads pipelines and no live source closes once those rea
 and the scope has queued what was offered (`Execution::close_on_reads`). Each read's finish counts
 down after its final pushes have landed, and the finish then asks its reading scopes to admit what
 was offered. An admission that misses the last count finds it on a later one (`Body::intake`).
+A scope's pipeline that reads no pipeline and no live source, a loop's or a transaction writer's,
+starts with its whole input and stays open (`Execution::start_whole`). Its scope closes it once no
+position waits, as it closes a live loop's pipeline. Other sources close when they start
+(`Dispatcher::start_source`).
+
+A loop begins its finish only between requests, with no round left undecided
+(`LoopSchedule::BetweenRounds` with no `rerun`) and no position waiting for inputs
+(`Offered::retry`). `InductionStoreProducer::begin_shared_finish` asserts it. A root loop's
+pipeline closes through its scope whether it reads pipelines (`Execution::close_on_reads`), reads
+nothing (`Execution::start_whole`) or reads a live source. In each case the scope closes it only
+while no position waits (`Body::queue_offered`), so the pipeline is still open when a wake queues
+the waiting positions' retry.
+
+A nested loop's pipeline reads pipelines of the loop around it and closes when they finish, in that
+loop's drain, whatever its own positions wait for. A row the nested loop leaves waiting leaves the
+outer round's position undecided, so the outer loop's position waits too, and the outer loop does
+not begin its finish.
 
 The finish of a loop's pipeline closes its body's sources and its step's arrivals. The step reads
 every inner pipeline, so its queue closes after their final pushes have landed. The step's finish
@@ -672,8 +702,8 @@ With more than one worker, two kinds of claimant share the dispatcher:
 
 A worker consumes, publishes and acknowledges its own claim, in that order:
 
-1. For a concurrent pipeline, the worker consumes under the shared breaker handle, and a memo
-   pushes the region its own consume newly completes:
+1. The worker calls the shared breaker's consume method. A memo pushes the region its own
+   consume newly completes.
    - `Tile::append` returns that region while the worker holds the cache lock. It excludes the
      paths the cache already stated complete, so two workers never push one path twice.
    - A flat keyed memo pushes the keys it has just cached, less the released keys, cut at the
@@ -693,11 +723,12 @@ A worker consumes, publishes and acknowledges its own claim, in that order:
    seen those paths in the cache. Two workers' deltas are disjoint because `Tile::append` returns
    only paths the cache had not stated complete; the dispatcher subtracts the region pushed so far
    from each push as well (`Pushes::push_region`).
-2. When another breaker needs a snapshot, the worker takes the breaker handle exclusively to run
-   `Pushes::push_final`. An ordered pipeline holds the handle exclusively through consume and
-   publication. A sink or a breaker that defers publication only consumes here.
-3. After the input release and with no breaker handle held, the worker lands the pushes and
-   acknowledges the package.
+2. A scalar aggregate or final-value extraction publishes when its consume makes the result
+   terminal. A map aggregate records newly complete groups under its state lock. Ordered
+   breakers can read their final guard after consuming because the dispatcher admits one of
+   their packages at a time.
+3. The worker lands the buffered pushes, restores any follower hold, and acknowledges the
+   package. Downstream reads and releases can run while other packages are still in flight.
 
 A finish is claimable only once every package is acknowledged, so no claimant holds the pipeline.
 The claimant releases a concurrently consumed input whole (`Breaker::finish_parallel_input`) and
@@ -749,14 +780,18 @@ first wake until it goes idle, including while it waits for a store unlock. A ba
 
 No two threads wait on each other through these rules:
 
-- A thread holding a breaker handle takes only the handles of pipelines that breaker's chain
-  reads, shared, and takes a store only with `try_write`.
-- No thread waits for a store's blocking `write` or in `Dispatcher::wait` while it holds a breaker
-  handle. Pushes land after the handle is released, in both package consumption and startup replay.
-- A landing reaches every consumer through `notifications::notify_shared`, which takes no lock. A
-  consumer takes only the lock on its own state and releases it before it notifies another, so a
-  landing holds at most one consumer's lock at a time. No consumer takes a breaker handle or a store
-  while it is notified.
+- Readers and workers call the same subscription through an `Arc`. Each operator synchronizes
+  access to its retained state. The worker leaves the breaker call before landing its buffered
+  pushes, including during startup replay.
+- `visit_chain_inputs` holds a commit or induction store's state mutex while visiting its
+  inputs. Nested visits acquire locks from the consumer toward its upstream producers. A
+  recurrence slot ends the walk at the edge back to its store. An ordinary fan-out reader
+  drops the fan-out's shared-state guard before visiting its input. If that input is a store,
+  the reader uses `try_write` and skips it when busy. With the recurrence edges cut, the
+  remaining input graph is acyclic, so a chain of waiting visitors cannot lead back to a
+  mutex one of them already holds.
+- A landing reaches consumers through `notifications::notify_shared`. A consumer releases its
+  own state lock before forwarding a notification.
 - A scope handler takes its schedule lock before its store and releases the store before queuing
   body packages. A writer validates commits under the shared store lock. A readiness check tries the
   schedule and store and reads the body’s dispatcher queues. Any claimant can run a transaction
@@ -764,10 +799,6 @@ No two threads wait on each other through these rules:
   store is busy it tries other pipelines.
   After the seed publishes, scope settlement admits pending writers and closes their request
   pipelines once their reads have finished.
-
-A wait for a handle is therefore a wait on a thread that holds a handle further upstream and waits
-for nothing but handles further upstream still. The pipelines form a DAG, since a loop's cycle runs
-through its store, so these waits end.
 
 ### Failure and pause
 

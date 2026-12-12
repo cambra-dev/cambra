@@ -134,8 +134,10 @@ export function theNode(pane: IrPane, label: string): IrNode {
  * Give jsdom the geometry APIs the views call. Idempotent; jsdom-only tests
  * call it from a `beforeAll`.
  *
- * jsdom implements neither `scrollIntoView` (CodeMirror and TreeView call it)
- * nor layout, so CodeMirror's measure pass — fired from a requestAnimationFrame
+ * jsdom implements neither `scrollIntoView` nor layout. No view calls
+ * `scrollIntoView`, which would scroll the page as well as the pane
+ * (`scrollWithin` in `dom.ts`); the stub is what a test spies on to hold that.
+ * Without layout, CodeMirror's measure pass — fired from a requestAnimationFrame
  * *after* the test body — calls `getClientRects` on a Range or Element and
  * throws an uncaught exception that fails an unrelated test. The rects are
  * empty because no test asserts on geometry: selection is driven through the

@@ -147,7 +147,7 @@ Place variables share these rules:
 - **A place type nests in nothing.** A place holds a value, which may be nested to any depth. No
   type places a `Mut` in a cell, a feed in a `Mut`, or a cell in a record. A function that writes
   or appends to a place carries that place, so no function type in a place's value type causes
-  `Write`, `WriteTxn` or `Append`.
+  `Write`, `WriteCell` or `Append`.
 - **Using a place variable as a value copies its value at the reader's position.** A `Mut` gives its
   value at that point in the program. A cell gives its content at the reading transaction's version.
   A deferred collection gives its final value wherever the read stands. Assignment, return, storing
@@ -269,7 +269,7 @@ This design adds:
 ```python
 def tally(counts: Mut(Map(Sku, Int)), order: Order):
     for line in order.lines:
-        counts[line.sku] += line.qty      # writes one entry, in place
+        counts[line.sku]! += line.qty      # writes one entry, in place
 
 def swap(a: Mut(Int), b: Mut(Int)):
     t = a                                 # a snapshot of a's value
@@ -319,9 +319,7 @@ either a structure of cells linked by `Ref`s, or a table whose rows hold keys.
 | `Ref(𝑉, 𝑅)` | An opaque reference to a cell | Yes | Keeps its cell alive |
 | `Pin(𝑉, 𝑅)` | A transparent key to an allocated cell, for references that leave the program | Yes, and serializable | Until `unpin`, or until its time-to-live passes |
 
-`Cell(𝑉, 𝑅)` replaces `Mut(𝑉, Txn)`. With `Txn` gone from `Mut`, the domain slot of `Mut` holds
-only induction domains, which inference always supplies, so the surface type is `Mut(𝑉)`. `Txn(𝑅)`
-remains as the internal domain of cell histories.
+`Mut(𝑉)` has an inferred sequencing domain. `Txn(𝑅)` is the internal domain of cell histories.
 
 The second argument is the cell's realm ([Realms](#realms)), fixed where the cell is created. A root
 cell's declaration names it; `x: Cell(𝑉) := init` places the cell in the default realm.
@@ -389,14 +387,15 @@ two cases, which differ in whether the access goes through a `Ref`:
   field holds a `Ref(Cart)`, the cart's items are `s->cart->items`, as in [Example](#example).
 - **`.` never dereferences.** A `Ref` is opaque and has no fields, so `r.f` with `r: Ref(𝑉)` is a
   type error. Field projection keeps one meaning whatever type inference assigns its receiver.
-- **A map entry is written `k: v` inside brackets.** A map literal is `[k: v, …]` and a map
-  comprehension is `[k: v for …]`. Each entry is the two-tuple `(k, v)`. `:` separates a key from
-  its value only as an element of `[ … ]`, so a pair anywhere else is written `(k, v)`. A loop
-  binds an entry's halves with a tuple target, `for k, v in m`. The key is an expression without a
-  one-line `match`, and a `forall … requires` type inside brackets is parenthesized, because both
-  forms contain their own `:`.
-- **`->` is the field access through a `Ref` and the lambda's separator.** It is no longer the pair
-  arrow ([spec 2.4](../../../docs/chl-spec.md#24-atoms)). A lambda keeps `\x -> body`. The parse is
+- **Entry lists and entry comprehensions are bracketed collection forms.** An entry list
+  `[k: v, …]` contains only key/value entries, and an entry comprehension is `[k: v for …]`.
+  These forms denote collections of pairs; repeated keys are allowed, and `map` constructs a
+  map from the entries. `:` is not tuple syntax. An ordinary tuple is `(k, v)`, including when
+  it is an element of an ordinary list. A loop binds an entry's halves with a tuple target,
+  `for k, v in m`. The key is an expression without a one-line `match`, and a `forall … requires`
+  type inside brackets is parenthesized, because both forms contain their own `:`.
+- **`->` is the field access through a `Ref` and the lambda's separator.** A lambda keeps
+  `\x -> body`. The parse is
   unambiguous, because a lambda's binders are names and type annotations, and no type uses `->`.
 
 `to_mut` is a projection, not an ordinary function. Rule 2 of [The rules](#the-rules) forbids a
@@ -414,9 +413,9 @@ The `Ref` operations follow from it:
 | `r.f` | A type error: a `Ref` has no fields |
 | `r == s` | Whether `r` and `s` point at the same cell |
 
-`to_mut(𝑥)` holds the cell's content at the transaction's current version. A write to it, or to a
-path within it, produces the transaction's next version, and the cell receives the write when the
-transaction commits ([Transaction boundaries](#transaction-boundaries)).
+`to_mut(𝑥)` is a `Mut` seeded with the cell's content at the transaction's read version. A write to
+it, or to a path within it, changes that `Mut` and nothing else. The commit writes only its final
+value to the cell ([Transaction boundaries](#transaction-boundaries)).
 
 Nothing is inserted at an argument, so an argument's spelling says which place is lent.
 `tally(&counts, order)` with `counts: Cell(Map(Sku, Int))` lends the root cell's content, and
@@ -475,7 +474,7 @@ for req in adds:
     with begin():
         match resolve(parse_pin(req.token)):
             case Option::some(s):
-                s->cart->items[req.sku] += req.qty
+                s->cart->items[req.sku]! += req.qty
             case Option::none:
                 pass                                      # unknown session: no write
 ```
@@ -496,21 +495,21 @@ outside a block never runs as its own transaction, and a loop iteration is a tra
 its body opens a block.
 
 Inside a block, a cell is read and written through `to_mut`, and a `Mut` declared outside the block
-is read and written as a `Mut`. The block reads its own writes. Nothing outside the block sees them
-before the commit: another transaction sees a cell's new content at the commit's version, and the
-enclosing loop sees a write to an outer `Mut` at that loop step. A denied or aborted transaction
+is read and written as a `Mut`. The transaction reads its own writes. Nothing outside the block sees
+them before the commit: another transaction sees a cell's new content at the commit's version, and
+the enclosing loop sees a write to an outer `Mut` at that loop step. A denied or aborted transaction
 leaves no write. An append to a feed inside a block is therefore a contribution only on commit,
-which is the gating [spec 8.4](../../../docs/chl-spec.md#84-deferred-collections)
-states for a reply fed inside `with begin():`. A `OnceMap` definition inside a block is partial
-([Totality and transactions](#totality-and-transactions)).
+which is the gating [spec 8.4](../../../docs/chl-spec.md#84-deferred-collections) states for a reply
+fed inside `with begin():`. A `OnceMap` definition inside a block is partial ([Totality and
+transactions](#totality-and-transactions)).
 
 ### Transaction outcomes
 
 [Spec 8.2](../../../docs/chl-spec.md#82-transactions-with-begin) decides what a block yields. A
 block in value position is the value of its last statement. A path that writes nothing, such as the
 deny idiom, commits with no writes, and the code after the block runs with that path's value. An
-exception that escapes the block aborts it: none of its writes commits, it takes a commit position
-at which it commits nothing, and the exception propagates to a `try`
+exception that escapes the block aborts the transaction: none of its writes commits, it takes a
+commit position at which it commits nothing, and the exception propagates to a `try`
 ([Exceptions](../../../docs/chl-spec.md#exceptions)). This design adds a deadline:
 
 ```python
@@ -528,13 +527,13 @@ for k, req in srv::reqs:
   attempt count, because the number of attempts depends on the engine's strategy.
 - **A block with a deadline causes `Raise(GaveUp)` and requires `ObserveWorld`.** Whether it gives
   up depends on load and time, as a reading of the clock does.
-- **A block that gives up takes a commit position with no writes, as an aborted block does.** Its
-  outcome depends on load and time, so the commit order records it, and reload and recovery replay
-  it. The commit position is where the sequencer decides between the last attempt committing and
-  the deadline firing.
+- **A transaction that gives up takes a commit position with no writes, as an aborted transaction
+  does.** Its outcome depends on load and time, so the commit order records it, and reload and
+  recovery replay it. The commit position is where the sequencer decides between the last attempt
+  committing and the deadline firing.
 - **A program catches `GaveUp` inside the loop body.** An exception that escapes an iteration
   orders the iterations ([Exceptions](../../../docs/chl-spec.md#exceptions)).
-- **Conflict retries are internal to the engine.** A program observes one result per block and
+- **Conflict retries are internal to the engine.** A program observes one result per transaction and
   never the attempts behind it.
 - **The engine guarantees progress under contention.** A transaction that conflicts repeatedly
   still commits, so no program needs a retry limit to terminate. Many established techniques
@@ -543,8 +542,8 @@ for k, req in srv::reqs:
   policy is ordinary code outside the block: it catches the exception, counts attempts in its own
   `Mut`, and passes the attempt number into the body as an argument. A policy that needs data from
   a failed attempt gets it from the exception's payload.
-- **Isolation is unchanged.** An aborted block and a block that gave up write nothing, so no other
-  transaction can tell them apart from a transaction that wrote nothing.
+- **Isolation is unchanged.** An aborted transaction and a transaction that gave up write nothing,
+  so no other transaction can tell them apart from a transaction that wrote nothing.
 - **A failed attempt has no output.** No log or sink receives output from an attempt that did not
   commit, so whether the engine retries or takes locks stays unobservable. The engine's
   per-transaction metrics show contention. A logging channel for failed attempts is left out until
@@ -887,7 +886,7 @@ total = sum(out)                          # 60
 
 ### Totality and transactions
 
-A contribution inside a `with begin():` block happens only if the block commits
+A contribution inside a `with begin():` block happens only if its transaction commits
 ([Transaction outcomes](#transaction-outcomes)). A `OnceMap` definition inside a block is therefore
 partial, and it does not count toward totality. The program defines the entry outside the block,
 from the block's value:
@@ -903,8 +902,8 @@ Every path through a block in value position commits, a deny path included, so t
 after the block runs on every path. A block that may raise needs a `try` around it, as in
 [Transaction outcomes](#transaction-outcomes), for the definition to be total.
 
-A feed has no totality obligation. An append inside a block is a contribution only if the block
-commits ([Transaction boundaries](#transaction-boundaries)).
+A feed has no totality obligation. An append inside a block is a contribution only if its
+transaction commits ([Transaction boundaries](#transaction-boundaries)).
 
 ### Which contributions participate
 
@@ -1375,12 +1374,12 @@ Places, and Variables](#values-places-and-variables)). A place with no steps nam
 An access's footprint names the place the access names, so `r->f := v` has the effect
 `WriteCell(r->f)`. A place the type checker rejects as an access is rejected in a footprint.
 
-`ReadCell` and `WriteCell` replace the per-variable `ReadTxn(x)` requirement and `WriteTxn(x)`
-effect of the effects stack, which cannot name an allocated cell or a key within a collection, and
-cannot decide whether `xs[i]` and `xs[j]` are disjoint. A written clause follows the effects
-stack's rules unchanged (its spec, "6.9 Capabilities"): in a `def` it is a lower bound that
-inference extends, `only` makes it an upper bound as well, and a written function type's clauses
-are exact.
+`ReadCell(𝑝)` and `WriteCell(𝑝)` extend the per-variable `ReadCell(x)` requirement and
+`WriteCell(x)` effect of the effects stack, which cannot name an allocated cell or a key within a
+collection, and cannot decide whether `xs[i]` and `xs[j]` are disjoint. A written clause follows the
+effects stack's rules unchanged (its spec, "6.9 Capabilities"): in a `def` it is a lower bound that
+inference extends, `only` makes it an upper bound as well, and a written function type's clauses are
+exact.
 
 A `Ref`'s type carries the allocation sites of the cells it can name, as the kind of its `Σ` binder
 ([Ref as a key into an implicit map](#ref-as-a-key-into-an-implicit-map)), inferred from the flow of
@@ -1428,7 +1427,7 @@ those bounds keep other modules' plans ([Reloads that widen
 footprints](#reloads-that-widen-footprints)).
 
 A `Ref` that crosses a module boundary has an abstract site kind. Its effects name the run's cells
-as a whole. The effects stack writes this `WriteTxn(inv::*)`, a glob over the run's variables.
+as a whole. The clause `WriteCell(inv::*)` covers the run's cells.
 That is not a place expression, and in this design `*` is the dereference of a `Ref`.
 
 ## Garbage collection
@@ -1538,9 +1537,9 @@ that land with it. Work not listed here is in [Future work](#future-work).
    `ReadCell(𝑝)` and `WriteCell(𝑝)` ([Footprints and elision](#footprints-and-elision)). Spec 8.2
    changes.
 4. **`Ref`, with reference counting.** `Ref::new`, `ref(x)`, `*` and `->` reach cells allocated at
-   run time, and `Pin` hands them outside the program ([Operations](#operations)). Map entries
-   become `k: v` first, which frees `->` (spec 2.4). The collector counts the `Ref`s stored in cells
-   and scans the roots, and a cycle in the type graph of cells is a compile error ([Garbage
+   run time, and `Pin` hands them outside the program ([Operations](#operations)). The collector
+   counts the `Ref`s stored in cells and scans the roots. A cycle in the type graph of cells is a
+   compile error ([Garbage
    collection](#garbage-collection)). Footprints name allocation sites, and a transaction that
    reads a `Ref` from a cell needs a reconnaissance step ([References read from
    cells](#references-read-from-cells)).
@@ -1552,18 +1551,18 @@ that land with it. Work not listed here is in [Future work](#future-work).
    writing transaction, and `@index` ([In-transaction materialized
    views](#in-transaction-materialized-views)). Their footprint and latency fall on the writers.
 
-## Changes relative to the current implementation and the effects stack
+## Changes from the implementation before the mutability rework
 
-| Today | This design |
+| Earlier implementation | This design |
 |---|---|
 | `Mut(𝑉, Txn)` | `Cell(𝑉, 𝑅)`, with `𝑅` the default realm when omitted |
 | `Mut(𝑉, 𝐷)` with an inferred induction domain | `Mut(𝑉)` |
 | Transactional variables only at a module's top level | Root cells at the top level, and cells allocated with `Ref::new` anywhere a transaction is supplied |
 | A `Mut` argument written like a copy, with the call shape taken from the callee's type ([spec 9.6](../../../docs/chl-spec.md#96-qualified-references)) | `&x` at the call; an unmarked argument is always a copy |
 | `to_mut` inserted wherever a `Mut` is expected and a cell or a `Ref` is given | Inserted for a root cell named directly; a `Ref` is dereferenced with `*` or `->`, never implicitly |
-| `k -> v`, the pair arrow | `[k: v]` in a map literal or comprehension, `for k, v in m` in a loop, and the tuple `(k, v)` elsewhere; `->` is the field access through a `Ref` |
+| `->` separates a lambda's parameters from its body | `->` also accesses a field through a `Ref` |
 | `Mut(_, Txn)` parameters | `Ref(𝑉, 𝑅)` parameters, effects on captured cells, or a cell passed to a `Mut(𝑉)` parameter through `to_mut` |
-| `requires ReadTxn(x)`, `causes WriteTxn(x)` per variable | `requires ReadCell(𝑝)`, `causes WriteCell(𝑝)` per path, resolved to sites by the compiler |
+| `requires ReadCell(x)`, `causes WriteCell(x)` per variable | `requires ReadCell(𝑝)`, `causes WriteCell(𝑝)` per path, resolved to sites by the compiler |
 | `causes Append(x)` on a feed, from any module | `causes Append(x)` only from the feed's declaring scope ([Which contributions participate](#which-contributions-participate)) |
 | Footprints per variable | Footprints per site and path |
 | `Mut` writes to a whole variable | Writes to paths, with exclusivity checked per part |
@@ -1591,12 +1590,9 @@ Proposals for the owners of each part.
   removed. A parameter's borrow mode is inferred from the body where it is not written. A method
   that takes `self: Mut(Self)` is called on a marked receiver, `&xs.push(v)`, where `&` binds
   tighter than `.` and `[ ]`. Prefix `&` leaves infix `&` (logical and) unchanged.
-- **[Spec 2.4](../../../docs/chl-spec.md#24-atoms) and the precedence table.** The pair arrow
-  is removed. A map literal is `[k: v, …]`, a map comprehension is `[k: v for …]`, and a loop over
-  entries binds `for k, v in m`. The note in spec 2.4 that records `[k: v, …]` as superseded is
-  reversed. `->` becomes a postfix operator beside `.`, the field access through a `Ref`, and
-  prefix `*` is the dereference, binding looser than the postfix operators. A lambda keeps
-  `\x -> body`.
+- **[Expression precedence](../../../docs/chl-spec.md#23-expression-precedence).** `->` becomes a
+  postfix operator beside `.` for field access through a `Ref`. Prefix `*` dereferences a `Ref`
+  and binds looser than the postfix operators. A lambda keeps `\x -> body`.
 - **[Spec 8.4](../../../docs/chl-spec.md#84-deferred-collections).** "Feeds are
   the second form of mutability" becomes: a feed is a deferred collection, an immutable place with
   no history ([Deferred collections](#deferred-collections)).
@@ -1627,9 +1623,9 @@ Proposals for the owners of each part.
   `audit::receive(eu::events ++ us::events)` below the runs. Today's `audit` handler reads the whole
   of a live feed, so it never responds.
 - **[Spec 8.2](../../../docs/chl-spec.md#a-block-is-also-the-value-it-computes), "A block is also
-  the value it computes".** `with begin(deadline=𝑑):` raises `std::txn::GaveUp` when the
-  transaction has not committed within `𝑑`, and a block that gives up takes a commit position with
-  no writes ([Transaction outcomes](#transaction-outcomes)). A block whose result type is
+  the value it computes".** `with begin(deadline=𝑑):` raises `std::txn::GaveUp` when the transaction
+  has not committed within `𝑑`, and a transaction that gives up takes a commit position with no
+  writes ([Transaction outcomes](#transaction-outcomes)). A block whose result type is
   version-indexed needs an explicit cast ([Leaving a transaction](#leaving-a-transaction)); the
   check may land after the rest, with an `[Open]` marker that 1.0 removes.
 - **[Spec 8.5](../../../docs/chl-spec.md#85-ordering-and-concurrency).** "Nothing is ordered by its

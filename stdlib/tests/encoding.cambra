@@ -1,0 +1,9 @@
+# A program that imports `std::encoding`: each input line answers its base64 encoding and whether
+# that encoding reads back.
+
+import std::encoding
+
+def reads_back(line: String) => Bool:
+    not encoding::base64_decode(encoding::base64_encode(line)).is_none()
+
+[(encoding::base64_encode(line), reads_back(line)) for line in stdin()]

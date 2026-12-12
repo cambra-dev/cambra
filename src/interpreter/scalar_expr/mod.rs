@@ -7,6 +7,7 @@
 //! The program format and evaluation rules are in `src/interpreter/design-operators.md`, "Scalar
 //! programs". Conversion eligibility is in `src/ccl/design/optimization.md`, "Element-wise chains".
 
+use crate::interpreter::Tile;
 mod case;
 mod eval;
 mod parse;
@@ -20,7 +21,7 @@ use smol_str::SmolStr;
 
 use crate::ccl::FieldKey;
 
-use super::{BaseType, BinOpKind as InterpreterBinOp, ColumnValue, Extent, UnaryOpKind, Value};
+use super::{BaseType, BinOpKind as InterpreterBinOp, Extent, UnaryOpKind, Value};
 use case::{CaseFn, CaseGate, PAYLOAD, Shape};
 
 /// The index of an instruction, which is also the slot it writes.
@@ -41,6 +42,11 @@ enum Instr {
     Const(Value),
     Bin(InterpreterBinOp, Slot, Slot),
     Un(UnaryOpKind, Slot),
+    /// A std primitive applied to its arguments, one slot per parameter in order, answering the
+    /// column [`primitive_result_column`](super::primitive_result_column) shapes. One answering a
+    /// base type is an operation. One answering an `Option`, a union, is a constructor, as
+    /// [`Instr::Record`] is ([`constructs`]).
+    Prim(crate::primitive::Primitive, Vec<Slot>),
     /// A column of records, one field per slot named, sorted by field name. A tuple's fields are
     /// `_0`, `_1`, …, which sort as strings: `_10` before `_2`.
     ///
@@ -49,7 +55,7 @@ enum Instr {
     Record(Vec<(SmolStr, Slot)>),
     /// A union column whose every row carries `tag`, with the payload in `payload`. The column
     /// holds only that arm, since an absent arm reads as an empty one
-    /// ([`ColumnValue::Union`](super::ColumnValue::Union)).
+    /// ([`Tile::Union`](super::Tile::Union)).
     ///
     /// A constructor, as [`Instr::Record`] is.
     Wrap {
@@ -70,19 +76,36 @@ enum Instr {
     },
 }
 
+/// Whether the primitive `p` answers a column with no view, a union for an `Option`, so that its
+/// [`Instr::Prim`] is a constructor rather than an operation.
+fn constructs(p: crate::primitive::Primitive) -> bool {
+    match p.signature().result {
+        crate::primitive::ResultType::Base(_) => false,
+        crate::primitive::ResultType::Option(_) => true,
+    }
+}
+
 impl Instr {
+    /// Whether this instruction computes a column of a base type from operand slots: a
+    /// [`Instr::Bin`], an [`Instr::Un`], or an [`Instr::Prim`] answering a base type. An operation
+    /// writes its slot's scratch buffer, and its operands are never constructors.
+    fn is_operation(&self) -> bool {
+        match self {
+            Instr::Bin(..) | Instr::Un(..) => true,
+            Instr::Prim(p, _) => !constructs(*p),
+            _ => false,
+        }
+    }
+
     /// Whether this instruction builds part of the result: a [`Instr::Record`], a [`Instr::Wrap`],
-    /// or a [`Instr::Case`] that constructs.
+    /// an [`Instr::Prim`] answering an `Option`, or a [`Instr::Case`] that constructs.
     fn is_constructor(&self) -> bool {
-        matches!(
-            self,
-            Instr::Record(_)
-                | Instr::Wrap { .. }
-                | Instr::Case {
-                    constructs: true,
-                    ..
-                }
-        )
+        match self {
+            Instr::Record(_) | Instr::Wrap { .. } => true,
+            Instr::Prim(p, _) => constructs(*p),
+            Instr::Case { constructs, .. } => *constructs,
+            Instr::Input { .. } | Instr::Const(_) | Instr::Bin(..) | Instr::Un(..) => false,
+        }
     }
 }
 
@@ -96,6 +119,25 @@ pub struct ScalarProgram {
 }
 
 impl ScalarProgram {
+    pub(crate) fn input_views<'a>(
+        &self,
+        input: &'a Tile,
+    ) -> Option<Vec<crate::interpreter::TileRows<'a>>> {
+        self.instrs
+            .iter()
+            .filter_map(|instruction| match instruction {
+                Instr::Input { path } => Some(path),
+                _ => None,
+            })
+            .map(|path| {
+                path.iter()
+                    .try_fold(crate::interpreter::TileRows::new(input), |rows, name| {
+                        rows.field(name)
+                    })
+            })
+            .collect()
+    }
+
     /// The input fields this program reads, other than [`PAYLOAD`]: the first segment of each
     /// input path, once each.
     pub(crate) fn input_fields(&self) -> Vec<SmolStr> {
@@ -147,33 +189,32 @@ impl ScalarProgram {
             _ => false,
         };
         arms_are_placed
-            && self
-                .instrs
-                .iter()
-                .enumerate()
-                .all(|(slot, instr)| match instr {
+            && self.instrs.iter().enumerate().all(|(slot, instr)| {
+                let reads_no_constructor = match instr {
                     Instr::Bin(_, a, b) => !is_constructor(a) && !is_constructor(b),
                     Instr::Un(_, a) => !is_constructor(a),
-                    instr if instr.is_constructor() => {
-                        slot == last
-                            || self.instrs[slot + 1..]
-                                .iter()
-                                .any(|later| builds(later, slot))
-                    }
+                    Instr::Prim(_, args) => !args.iter().any(is_constructor),
                     _ => true,
-                })
+                };
+                let placed = !instr.is_constructor()
+                    || slot == last
+                    || self.instrs[slot + 1..]
+                        .iter()
+                        .any(|later| builds(later, slot));
+                reads_no_constructor && placed
+            })
     }
 
     /// Check operand views after outlining, including the captures and payloads of each case.
     fn operands_have_views(&self, input: &Extent) -> bool {
-        self.checked_output(&ColumnValue::from_values(Vec::new(), input))
+        self.checked_output(&Tile::from_values(Vec::new(), input))
             .is_some()
     }
 
     /// The empty output shape, if the program and every subprogram read valid operand views.
-    fn checked_output(&self, input: &ColumnValue) -> Option<ColumnValue> {
-        let mut shapes: Vec<ColumnValue> = Vec::with_capacity(self.instrs.len());
-        let captures_of = |captures: &[(SmolStr, Slot)], shapes: &[ColumnValue]| {
+    fn checked_output(&self, input: &Tile) -> Option<Tile> {
+        let mut shapes: Vec<Tile> = Vec::with_capacity(self.instrs.len());
+        let captures_of = |captures: &[(SmolStr, Slot)], shapes: &[Tile]| {
             captures
                 .iter()
                 .map(|(name, slot)| Some((name.clone(), shapes.get(*slot as usize)?.clone())))
@@ -184,13 +225,13 @@ impl ScalarProgram {
                 Instr::Input { path } => path
                     .iter()
                     .try_fold(input, |column, name| {
-                        let ColumnValue::Records(fields) = column else {
+                        let Tile::Record { fields, .. } = column else {
                             return None;
                         };
                         fields.get(name)
                     })?
                     .clone(),
-                Instr::Const(value) => ColumnValue::single(value.clone()).empty_like(),
+                Instr::Const(value) => Tile::single(value.clone()).empty_like(),
                 Instr::Un(op, operand) => {
                     let operand = shapes.get(*operand as usize)?.view()?;
                     super::unaryop_result_column(*op, &operand)
@@ -200,13 +241,17 @@ impl ScalarProgram {
                     shapes.get(*b as usize)?.view()?;
                     super::binop_result_column(*op, &left)
                 }
-                Instr::Record(fields) => ColumnValue::Records(captures_of(fields, &shapes)?),
-                Instr::Wrap { tag, payload } => {
-                    ColumnValue::Union(crate::ccl::TagMap::from_arms(vec![(
-                        tag.clone(),
-                        super::UnionArm::new(Vec::new(), shapes.get(*payload as usize)?.clone()),
-                    )]))
+                Instr::Prim(p, args) => {
+                    for arg in args {
+                        shapes.get(*arg as usize)?.view()?;
+                    }
+                    super::primitive_result_column(*p)
                 }
+                Instr::Record(fields) => Tile::record(captures_of(fields, &shapes)?),
+                Instr::Wrap { tag, payload } => Tile::Union(crate::ccl::TagMap::from_arms(vec![(
+                    tag.clone(),
+                    super::UnionArm::new(Vec::new(), shapes.get(*payload as usize)?.clone()),
+                )])),
                 Instr::Case {
                     case,
                     captures,
@@ -219,12 +264,12 @@ impl ScalarProgram {
                         match &arm.gate {
                             CaseGate::Holds { program, .. } => {
                                 program
-                                    .checked_output(&ColumnValue::Records(inputs.clone()))?
+                                    .checked_output(&Tile::record(inputs.clone()))?
                                     .view()?;
                             }
                             CaseGate::Rest => {}
                             CaseGate::Tag { scrutinee, tag } => {
-                                let ColumnValue::Union(arms) = inputs.get(scrutinee)? else {
+                                let Tile::Union(arms) = inputs.get(scrutinee)? else {
                                     return None;
                                 };
                                 // The input extent can be narrower than the matched union.
@@ -235,7 +280,7 @@ impl ScalarProgram {
                                 inputs.insert(PAYLOAD.into(), arm.values().clone());
                             }
                         }
-                        arm.body.checked_output(&ColumnValue::Records(inputs))?;
+                        arm.body.checked_output(&Tile::record(inputs))?;
                     }
                     shape.0.clone()
                 }
@@ -255,6 +300,10 @@ impl std::fmt::Display for Instr {
             Instr::Un(op, a) => write!(f, "{op:?}(s{a})"),
             Instr::Bin(op, a, b) => {
                 write!(f, "{}(s{a}, s{b})", crate::pretty_graph::fmt_binop(op))
+            }
+            Instr::Prim(p, args) => {
+                let args: Vec<String> = args.iter().map(|a| format!("s{a}")).collect();
+                write!(f, "{}({})", p.spelling(), args.join(", "))
             }
             Instr::Record(fields) => {
                 write!(f, "(")?;

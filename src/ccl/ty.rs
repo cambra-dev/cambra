@@ -4,7 +4,7 @@
 use crate::ccl::infer::solver::Closed;
 use crate::ccl::infer::solver::Solver;
 use crate::ccl::infer::solver::Vars;
-use crate::ccl::infer::solver::var::{Solved, SolverVar};
+use crate::ccl::infer::solver::var::{Solved, SolverVar, VarState};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::fmt;
@@ -14,8 +14,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use smol_str::SmolStr;
 
 use crate::ccl::{
-    BarrierVar, BaseType, InferVar, Label, Lit, ProjKey, TypedExpr, TypedExprNode, ccl_utils,
-    symbolic,
+    BaseType, InferVar, Label, Lit, ProjKey, TypedExpr, TypedExprNode, ccl_utils, symbolic,
 };
 
 /// The introduction level riding a [`Type::ChanDom`] — deliberately
@@ -271,12 +270,9 @@ impl<T> IntoIterator for TagMap<T> {
 /// *be* that sum, where what it failed was to be a subtype of a partial one. The
 /// rendering keeps the two apart with a trailing `| …`.
 ///
-/// Nothing else reads it. [`Extent`](crate::interpreter::Extent) has no counterpart,
-/// and no AST node's coalesced type comes out open — a demand is what a consumer
-/// requires, not what any expression *is*. That is an invariant rather than a
-/// theorem, so it is watched instead of assumed: `types_agree_modulo_unread`
-/// compares openness, and an `Open` that escaped onto a node surfaces there as a
-/// disagreement.
+/// Nothing else reads it. [`Extent`](crate::interpreter::Extent) has no counterpart. A
+/// node's coalesced type can carry it: a function whose domain demands an arm set
+/// is stamped with that demand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum Openness {
     /// These arms and no others. The default, and what every sum *value* has.
@@ -343,6 +339,36 @@ pub enum FunKind {
     /// the variable's `uid`, so `FunKind` (and `Type`) keep deriving
     /// `PartialEq`/`Eq`/`Hash` — the [`FunKindVar`] impls compare by `uid` only.
     Var(Rc<FunKindVar>),
+}
+
+/// The entries of `subst` that act on `k`, the far side of a funkind edge, as a type edge keeps
+/// the entries that act on its content (`Subst::acting_on_type`): the entries for a variable's
+/// telescope, and the entries acting on the types a sum's binders range over. A compute function
+/// and a plain collection hold no type, so no binder entry acts on them. The witness half and the
+/// eliminations are kept whole.
+fn acting_on_kind(
+    solver: &mut Solver,
+    k: &FunKind,
+    subst: &crate::ccl::subst::Subst,
+) -> crate::ccl::subst::Subst {
+    match k {
+        FunKind::Var(v) => subst.binders_in(&v.telescope).into_owned(),
+        FunKind::Data(Some(ws)) => {
+            let mut tys = Vec::new();
+            for w in ws.iter() {
+                w.map_types(|t| {
+                    tys.push(t.clone());
+                    t.clone()
+                });
+            }
+            let mut keep = std::collections::BTreeSet::new();
+            for t in &tys {
+                keep.extend(subst.acting_on_type(solver, t).binders().cloned());
+            }
+            subst.without_binders(|b| !keep.contains(b))
+        }
+        FunKind::Compute | FunKind::Data(None) => subst.without_binders(|_| true),
+    }
 }
 
 impl FunKind {
@@ -471,9 +497,14 @@ impl FunKind {
         self.resolved_in(vars).arity()
     }
 
-    /// A fresh inferred kind (a new [`FunKindVar`] with empty bounds), owned by `solver`.
-    pub fn fresh_var(solver: &mut Solver) -> FunKind {
-        FunKind::Var(FunKindVar::fresh(solver))
+    /// A fresh inferred kind (a new [`FunKindVar`] with empty bounds), owned by `solver`, for
+    /// a function standing at `level`.
+    pub fn fresh_var(
+        solver: &mut Solver,
+        level: crate::ccl::infer_var::Level,
+        telescope: &crate::ccl::infer_var::Telescope,
+    ) -> FunKind {
+        FunKind::Var(FunKindVar::fresh(solver, level, telescope))
     }
 
     /// A fresh kind variable **pinned to `Data`** — a consumer's function, polymorphic in
@@ -486,10 +517,13 @@ impl FunKind {
 
     /// [`fresh_data`](Self::fresh_data) for a function an annotation's normalization mints at
     /// `level`.
-    pub fn fresh_data_at(solver: &mut Solver, level: crate::ccl::infer_var::Level) -> FunKind {
-        let v = FunKindVar::fresh(solver);
+    pub fn fresh_data_at(
+        solver: &mut Solver,
+        level: crate::ccl::infer_var::Level,
+        telescope: &crate::ccl::infer_var::Telescope,
+    ) -> FunKind {
+        let v = FunKindVar::fresh(solver, level, telescope);
         v.stamp_data(solver);
-        v.place_at(solver, level);
         FunKind::Var(v)
     }
 
@@ -628,10 +662,8 @@ impl KindPin {
     /// How many binders this pin is over, where it says.
     ///
     /// **A plain collection binds nothing, and that is an answer.** `Plain` is one of the
-    /// three settled points, so a comprehension built over a plain source adds zero
-    /// positions to its own width; reading it as unknown loses the width of every *other*
-    /// source beside it, and the comprehension then binds nothing at all. `Data` is the
-    /// genuine absence — data with plain-vs-sum still open.
+    /// three settled points, so its arity is zero rather than unknown. `Data` is the genuine
+    /// absence: data with plain-vs-sum still open.
     pub fn arity(&self) -> Option<usize> {
         match self {
             KindPin::Sum(n) => Some(*n),
@@ -643,10 +675,10 @@ impl KindPin {
 
 /// What a [`FunKindVar`] has recorded — polar bounds, like any other variable's.
 ///
-/// Everything a kind answers is *derived* from these rather than stored: whether it is a
-/// collection at all, how many binders it is over, and what each of those binders ranges
-/// over. That is what makes a fact reaching one end of an edge visible from the other, and
-/// what removes any need to propagate by hand.
+/// What each binder ranges over is derived from these rather than stored. What the kind is, a
+/// collection or not and over how many binders, is its pin class's ([`PinClasses`]), which each
+/// edge recorded here joins. So a fact reaching one end of an edge is visible from the other,
+/// with no propagation by hand.
 #[derive(Default)]
 struct FunKindBounds {
     /// What **construction** said this kind is, before any edge.
@@ -659,16 +691,6 @@ struct FunKindBounds {
     /// Kinds recorded **below** this variable — what has flowed into it — each with the
     /// substitution its edge was recorded under ([`FunKindVar::record_under`]).
     lower: Vec<(FunKind, crate::ccl::subst::Subst)>,
-    /// The kinds this one is a collection **built over**, in generator order.
-    ///
-    /// A different relation from the bounds, because it states something different. A
-    /// `Fun <: Fun` edge relates two spellings of *one* collection, so the two are over the
-    /// same number of binders and position *i* is position *i*. A comprehension is a
-    /// collection built over its generators, so it binds one position per position of each —
-    /// its arity is their **sum** and the correspondence is a concatenation. Recording it as
-    /// a bound would claim a subtyping that does not hold and pair positions that are not
-    /// the same position.
-    built_over: Vec<FunKind>,
     /// Kinds recorded **above** it — what it must satisfy — each with the substitution its
     /// edge was recorded under.
     upper: Vec<(FunKind, crate::ccl::subst::Subst)>,
@@ -676,7 +698,7 @@ struct FunKindBounds {
     ///
     /// Not a bound, and not a pair of them. Mutual bounds would say the two kinds are equal,
     /// which recouples the pins that freshening exists to separate — "a pin the definition
-    /// site acquires later must not reach this instantiation" (`freshen_kind_var`). What a
+    /// site acquires later must not reach this instantiation" (`copy_var`). What a
     /// copy shares is *which binder each position is*, not what the kind resolves to, and a
     /// bound cannot say the first without saying the second.
     instantiated_from: Option<Rc<FunKindVar>>,
@@ -685,22 +707,6 @@ struct FunKindBounds {
     /// Not an `Option` per slot: a name is picked for every position at once, because the
     /// arity is what says how many there are, and nothing before it can name any of them.
     settled: Vec<crate::ccl::infer_var::WitnessBinderId>,
-}
-
-/// The combined width of the sources a collection is **built over**, or `None` where
-/// nothing has said.
-///
-/// One position per position of each source, so the widths add. An empty list is not width
-/// zero: a kind nothing was built over says nothing about its width, and folding it to `0`
-/// would call every ordinary collection plain.
-fn built_width(vars: &dyn Vars, sources: &[FunKind]) -> Option<usize> {
-    if sources.is_empty() {
-        return None;
-    }
-    sources
-        .iter()
-        .map(|k| k.arity(vars))
-        .try_fold(0, |acc, n| Some(acc + n?))
 }
 
 /// A kind-inference variable — an unknown [`FunKind`], and **the identity of the binders the
@@ -735,7 +741,9 @@ impl Solved for FunKind {
     }
 }
 
-/// What a funkind variable carries besides what every solver variable has.
+/// What a funkind variable carries besides what every solver variable has, fixed where it is
+/// minted.
+#[derive(Clone)]
 pub struct FunKindVarFixed {
     /// Whether this is an annotation's **funkind hole** ([`FunKind::data_hole`]): a funkind the
     /// program left to inference, which normalization replaces with a fresh data funkind at
@@ -745,22 +753,31 @@ pub struct FunKindVarFixed {
     /// ([`FunKind::fresh_data`]) and an annotation's funkind hole, which lowering mints before
     /// any run. A run can stamp it data later ([`FunKindVar::stamp_data`]).
     minted: KindPin,
+    /// The kind whose binders this one binds, where it binds another's: an extrusion's proxy
+    /// binds its original's ([`FunKindVar::proxy`]), so the function type it stands in, whose
+    /// parts name those binders, stays closed. `None` for a kind naming its own.
+    binders_of: Option<Rc<FunKindVar>>,
+}
+
+impl FunKindVarFixed {
+    /// These facts, binding `owner`'s binders: a copy of a proxy binds the binders of its
+    /// original's copy, or of its original where the copy leaves that in place.
+    pub(crate) fn binding_binders_of(self, owner: Rc<FunKindVar>) -> Self {
+        debug_assert!(
+            owner.fixed.binders_of.is_none(),
+            "the kind a kind binds the binders of binds its own"
+        );
+        FunKindVarFixed {
+            binders_of: Some(owner),
+            ..self
+        }
+    }
 }
 
 /// What a run has recorded on a [`FunKindVar`].
 #[derive(Default)]
 pub struct FunKindState {
-    /// The scope level of what owns this funkind variable, the variable it is the funkind of or
-    /// the annotation's function it was minted for, where that is known: a freshening copies it
-    /// only above its cutoff, as it copies a variable, so an instantiation leaves an outer
-    /// definition's funkind variable its own (`src/ccl/design/type-inference.md`, "Funkind
-    /// variables are copied by level"). `None` where nothing records an owner's level, and such
-    /// a funkind variable is copied by every freshening that reaches it.
-    level: Option<crate::ccl::infer_var::Level>,
     bounds: FunKindBounds,
-    /// [`FunKindVar::resolved`]'s answer, at the funkind revision it was computed at
-    /// ([`Solver::funkind_revision`](crate::ccl::infer::solver::Solver::funkind_revision)).
-    resolved_at: crate::ccl::infer::solver::state::Stamped<u64, KindPin>,
     /// [`FunKindVar::component`]'s answer, at the funkind revision it was computed at. Weak
     /// references, so a kind does not keep its relations alive through the cache.
     component_at: crate::ccl::infer::solver::state::Stamped<u64, Rc<KindComponent>>,
@@ -787,6 +804,92 @@ impl FunKindState {
     }
 }
 
+/// The **pin classes** of a run's funkind variables: the variables kind edges relate, as
+/// classes, each holding what its members say the kind is ([`FunKindVar::resolved_in`]).
+///
+/// A class holds the pin because an edge equates its two ends' pins. The `FunKind` lattice is
+/// flat, so an edge fixes both ends to one point, whichever side it was recorded on and under
+/// whatever substitution. What an edge says beyond the pin is directional and stays on the
+/// edges: a binder's range reaches a kind from what arrived below it (`var_binder_kind` in
+/// `crate::ccl::infer::solver::compact`), and a binder's position is read through each edge's
+/// substitution ([`FunKindVar::binder_position`]). A copy is in no class with its original: a
+/// pin the definition acquires later must not reach the instantiation.
+#[derive(Default)]
+pub struct PinClasses {
+    /// Each variable's node, made where the run first records on the variable.
+    index: std::collections::HashMap<FunKindVarId, usize>,
+    /// Each node's parent, the node itself at a class's root.
+    parent: Vec<usize>,
+    /// What each class says, held at its root.
+    facts: Vec<PinFacts>,
+}
+
+/// What a pin class's members say the kind is.
+#[derive(Default)]
+struct PinFacts {
+    /// The join of every point recorded on a member: its construction stamp, a stamp since, and
+    /// each kind an edge relates it to that is no run's variable.
+    pin: KindPin,
+    /// How many members the class has.
+    size: usize,
+}
+
+impl PinClasses {
+    /// `var`'s node, made in a class of its own with its construction stamp where it has none.
+    fn node(&mut self, var: &FunKindVar) -> usize {
+        if let Some(&n) = self.index.get(&var.uid) {
+            return n;
+        }
+        let n = self.parent.len();
+        self.index.insert(var.uid, n);
+        self.parent.push(n);
+        self.facts.push(PinFacts {
+            pin: var.fixed.minted.clone(),
+            size: 1,
+        });
+        n
+    }
+
+    fn find(&self, mut n: usize) -> usize {
+        while self.parent[n] != n {
+            n = self.parent[n];
+        }
+        n
+    }
+
+    /// What `var`'s class says it is, where the run has recorded on `var`.
+    pub(crate) fn pin_of(&self, var: &FunKindVar) -> Option<KindPin> {
+        let n = *self.index.get(&var.uid)?;
+        Some(self.facts[self.find(n)].pin.clone())
+    }
+
+    /// Join the classes of nodes `a` and `b`.
+    fn relate(&mut self, a: usize, b: usize) {
+        let (ra, rb) = (self.find(a), self.find(b));
+        if ra == rb {
+            return;
+        }
+        // The smaller class joins the larger, so no node is more than `log₂ 𝑛` steps from its
+        // root. Which root stays does not matter: the join is commutative.
+        let (keep, gone) = if self.facts[ra].size >= self.facts[rb].size {
+            (ra, rb)
+        } else {
+            (rb, ra)
+        };
+        self.parent[gone] = keep;
+        let moved = std::mem::take(&mut self.facts[gone]);
+        let into = &mut self.facts[keep];
+        into.pin = into.pin.clone().join(moved.pin);
+        into.size += moved.size;
+    }
+
+    /// Join `point` into the class of node `n`.
+    fn join_point(&mut self, n: usize, point: KindPin) {
+        let root = self.find(n);
+        self.facts[root].pin = self.facts[root].pin.clone().join(point);
+    }
+}
+
 /// One entry per field of a [`FunKindVar`] and of the [`FunKindState`] a run holds for it, for a
 /// copy of a funkind variable to name each field it carries or leaves, with why
 /// ([`FunKindVar::fields`]). A field added to either fails to compile in `fields`, and then at
@@ -795,10 +898,10 @@ pub(crate) struct FunKindVarFields {
     pub(crate) uid: (),
     pub(crate) hole: (),
     pub(crate) minted: (),
+    pub(crate) binders_of: (),
     pub(crate) home: (),
     pub(crate) level: (),
     pub(crate) bounds: (),
-    pub(crate) resolved_at: (),
     pub(crate) component_at: (),
     pub(crate) binder_positions_at: (),
 }
@@ -810,13 +913,21 @@ impl FunKindVar {
         let SolverVar {
             uid: _,
             home: _,
+            initial_level: _,
             telescope: _,
-            fixed: FunKindVarFixed { hole: _, minted: _ },
+            fixed:
+                FunKindVarFixed {
+                    hole: _,
+                    minted: _,
+                    binders_of: _,
+                },
         } = self;
+        let VarState {
+            lowered_to: _,
+            own: _,
+        } = solver.var_state(self);
         let FunKindState {
-            level: _,
             bounds: _,
-            resolved_at: _,
             component_at: _,
             binder_positions_at: _,
         } = solver.funkind_state(self);
@@ -824,10 +935,10 @@ impl FunKindVar {
             uid: (),
             hole: (),
             minted: (),
+            binders_of: (),
             home: (),
             level: (),
             bounds: (),
-            resolved_at: (),
             component_at: (),
             binder_positions_at: (),
         }
@@ -835,57 +946,94 @@ impl FunKindVar {
 }
 
 impl FunKindVar {
-    /// Mint a fresh funkind variable owned by `solver`, with nothing recorded.
-    pub fn fresh(solver: &mut Solver) -> Rc<FunKindVar> {
+    /// Mint a fresh funkind variable owned by `solver`, with nothing recorded, for an owner
+    /// standing at `level` in `telescope`. The owner is the variable it is the funkind of, or the
+    /// annotation's function it was minted for: a freshening copies a funkind variable only above
+    /// its cutoff, as it copies a type variable, so an instantiation leaves an outer definition's
+    /// funkind variable its own (`src/ccl/design/type-inference.md`, "Funkind variables are
+    /// copied by level").
+    pub fn fresh(
+        solver: &mut Solver,
+        level: crate::ccl::infer_var::Level,
+        telescope: &crate::ccl::infer_var::Telescope,
+    ) -> Rc<FunKindVar> {
         FunKindVar::mint(
             solver,
-            crate::ccl::infer_var::Telescope::empty(),
+            level,
+            telescope.clone(),
             FunKindVarFixed {
                 hole: false,
                 minted: KindPin::Unpinned,
+                binders_of: None,
             },
             FunKindState::default(),
         )
     }
 
-    /// Mint a data funkind variable outside every run, as lowering does.
+    /// Mint a proxy of `original` at `level`: a fresh funkind variable in `original`'s
+    /// telescope that binds `original`'s binders ([`FunKindVarFixed::binders_of`]). The caller
+    /// relates the two by the edges the extrusion's polarity draws.
+    pub fn proxy(
+        solver: &mut Solver,
+        level: crate::ccl::infer_var::Level,
+        original: &Rc<FunKindVar>,
+    ) -> Rc<FunKindVar> {
+        FunKindVar::mint(
+            solver,
+            level,
+            original.telescope.clone(),
+            FunKindVarFixed {
+                hole: false,
+                minted: KindPin::Unpinned,
+                binders_of: Some(Rc::clone(original.binders_owner())),
+            },
+            FunKindState::default(),
+        )
+    }
+
+    /// The kind naming this one's binders: this one, or the kind it binds the binders of.
+    pub(crate) fn binders_owner(self: &Rc<Self>) -> &Rc<FunKindVar> {
+        self.fixed.binders_of.as_ref().unwrap_or(self)
+    }
+
+    /// [`Self::binders_owner`], borrowed. One step reaches it: a proxy takes its original's
+    /// owner ([`Self::proxy`]), so an owner binds its own binders.
+    fn names_owner(&self) -> &FunKindVar {
+        let owner = self.fixed.binders_of.as_deref().unwrap_or(self);
+        debug_assert!(
+            owner.fixed.binders_of.is_none(),
+            "the kind a kind binds the binders of binds its own"
+        );
+        owner
+    }
+
+    /// The kind whose binders this one binds where it is not their owner
+    /// ([`FunKindVarFixed::binders_of`]).
+    pub(crate) fn binders_of(&self) -> Option<&Rc<FunKindVar>> {
+        self.fixed.binders_of.as_ref()
+    }
+
+    /// Mint a data funkind variable outside every run, as lowering does: a mark in the program
+    /// that a run's normalization replaces with a kind of its own
+    /// (`InferCtx::normalize_fun_kind_in`), so no run records anything on it.
     fn unowned_data(hole: bool) -> Rc<FunKindVar> {
         SolverVar::unowned(FunKindVarFixed {
             hole,
             minted: KindPin::Data,
+            binders_of: None,
         })
     }
 
     /// This variable as its run closes it ([`crate::ccl::infer`]'s `Closer`): a variable no run
     /// minted, minted alike, which every solver reads as nothing recorded, as it reads
-    /// lowering's marks.
-    pub(crate) fn closed(&self) -> Rc<FunKindVar> {
+    /// lowering's marks. Where this one binds another's binders, the copy binds those of
+    /// `binders_of`, the other's closed copy.
+    pub(crate) fn closed(&self, binders_of: Option<Rc<FunKindVar>>) -> Rc<FunKindVar> {
         SolverVar::unowned(FunKindVarFixed {
             hole: self.fixed.hole,
             minted: self.fixed.minted.clone(),
+            binders_of,
         })
-    }
-
-    /// Mint an unpinned funkind variable outside every run, for a generator of test types that
-    /// mints no solver.
-    pub fn unowned_unpinned() -> Rc<FunKindVar> {
-        SolverVar::unowned(FunKindVarFixed {
-            hole: false,
-            minted: KindPin::Unpinned,
-        })
-    }
-
-    /// The scope level of what owns this funkind variable ([`FunKindState`]'s `level`).
-    pub fn level(&self, solver: &Solver) -> Option<crate::ccl::infer_var::Level> {
-        solver.funkind_state(self).level
-    }
-
-    /// Record that what owns this funkind variable stands at `level`, or lower it there: it
-    /// stands as low as its lowest owner.
-    pub fn place_at(&self, solver: &mut Solver, level: crate::ccl::infer_var::Level) {
-        if self.level(solver).is_none_or(|l| l > level) {
-            solver.funkind_state_mut(self).level = Some(level);
-        }
     }
 
     fn bounds<'s>(&self, vars: &'s dyn Vars) -> &'s FunKindBounds {
@@ -915,6 +1063,7 @@ impl FunKindVar {
         if matches!(&k, FunKind::Var(v) if v.uid == self.uid) {
             return;
         }
+        let subst = acting_on_kind(solver, &k, &subst);
         let b = self.bounds(solver);
         let side = if lower { &b.lower } else { &b.upper };
         if side
@@ -925,7 +1074,22 @@ impl FunKindVar {
         }
         let b = &mut solver.funkind_state_mut(self).bounds;
         let side = if lower { &mut b.lower } else { &mut b.upper };
-        side.push((k, subst));
+        side.push((k.clone(), subst));
+        // The two ends of an edge have one pin ([`PinClasses`]).
+        let mine = solver.pin_classes_mut().node(self);
+        match &k {
+            FunKind::Var(other) if other.home().is_some() => {
+                let classes = solver.pin_classes_mut();
+                let theirs = classes.node(other);
+                classes.relate(mine, theirs);
+            }
+            // A concrete kind is its own point, and a kind lowering minted, on which no run
+            // records, is the point it was minted as.
+            outside => {
+                let point = outside.resolved_in(solver);
+                solver.pin_classes_mut().join_point(mine, point);
+            }
+        }
     }
 
     /// **What this kind is**, as far as everything recorded says: the join of every point
@@ -933,88 +1097,18 @@ impl FunKindVar {
     ///
     /// Both sides, because the `FunKind` lattice is flat — a compute function, a plain collection
     /// and a sum of a given width are mutually incomparable — so an edge fixes a variable
-    /// rather than bounding it, and which side the fact arrived on says nothing.
-    ///
-    /// `seen` guards the walk: a collection reaches itself through a recurrence, so the
-    /// relation is not required to be acyclic.
-    ///
-    /// The answer is the join over every kind the walk reaches, and a kind it reaches
-    /// reaches only kinds this one does, so a reached kind's cached answer stands in for
-    /// walking it. An answer is cached once a whole walk computes it, and is current until a
-    /// funkind variable is written ([`Solver::funkind_revision`](crate::ccl::infer::solver::Solver::funkind_revision)).
+    /// rather than bounding it, and which side the fact arrived on says nothing. So the answer
+    /// is what the kind's pin class says ([`PinClasses`]), and what construction said of a kind
+    /// the run has recorded nothing on.
     pub fn resolved_in(&self, vars: &dyn Vars) -> KindPin {
-        let now = vars.funkind_revision();
-        fn cached(vars: &dyn Vars, v: &FunKindVar, now: u64) -> Option<KindPin> {
-            vars.funkind_state(v).resolved_at.at(&now)
-        }
-        fn go(
-            vars: &dyn Vars,
-            v: &FunKindVar,
-            now: u64,
-            seen: &mut std::collections::HashSet<FunKindVarId>,
-        ) -> KindPin {
-            if !seen.insert(v.uid) {
-                return KindPin::Unpinned;
-            }
-            if let Some(pin) = cached(vars, v, now) {
-                return pin;
-            }
-            let b = v.bounds(vars);
-            // **What a collection is built over says what it is.** It binds one position
-            // per position of each source, so its width is their sum — a sum of that
-            // width, or a plain collection where the sources bind nothing. Answered here
-            // rather than beside this, so "what is this kind" and "how wide is it" cannot
-            // give different answers about one kind.
-            let over = match built_width(vars, &b.built_over) {
-                Some(0) => KindPin::Plain,
-                Some(n) => KindPin::Sum(n),
-                None => KindPin::Unpinned,
-            };
-            b.lower.iter().chain(b.upper.iter()).map(|(k, _)| k).fold(
-                v.fixed.minted.clone().join(b.stamped.clone()).join(over),
-                |acc, k| {
-                    let point = match k {
-                        FunKind::Var(x) => go(vars, x, now, seen),
-                        other => other.resolved_in(vars),
-                    };
-                    acc.join(point)
-                },
-            )
-        }
-        if let Some(pin) = cached(vars, self, now) {
-            return pin;
-        }
-        let pin = go(vars, self, now, &mut std::collections::HashSet::new());
-        if vars.funkind_has_state(self) {
-            vars.funkind_state(self).resolved_at.store(now, pin.clone());
-        }
-        pin
+        vars.class_pin(self)
+            .unwrap_or_else(|| self.fixed.minted.clone())
     }
 
     /// [`Self::resolved_in`] outside every typing run, through
     /// [`Closed`](crate::ccl::infer::solver::Closed).
     pub fn resolved(&self) -> KindPin {
         self.resolved_in(&Closed::default())
-    }
-
-    /// Record that this collection is **built over** `src`, ahead of what is already there.
-    ///
-    /// See [`built_width`] for how the sources' widths add up to this one's.
-    ///
-    /// Front-first because a sum's positions are ordered — the outermost binds the first
-    /// generator — and the caller that has sources to register walks them backwards to nest
-    /// its applications. The order is the generator order, not the visit order.
-    pub fn contributes_first(&self, solver: &mut Solver, src: FunKind) {
-        solver
-            .funkind_state_mut(self)
-            .bounds
-            .built_over
-            .insert(0, src);
-    }
-
-    /// The kinds this one is built over, in generator order.
-    pub fn built_over(&self, solver: &Solver) -> Vec<FunKind> {
-        self.bounds(solver).built_over.clone()
     }
 
     /// How many binders this kind's function is over, where anything has said.
@@ -1033,12 +1127,13 @@ impl FunKindVar {
         let Some(arity) = self.arity(vars) else {
             return Vec::new();
         };
-        if self.bounds(vars).settled.len() < arity {
+        let owner = self.names_owner();
+        if owner.bounds(vars).settled.len() < arity {
             vars.solver_mut()
-                .funkind_names_mut(self)
+                .funkind_names_mut(owner)
                 .resize_with(arity, crate::ccl::infer_var::fresh_witness_binder_id);
         }
-        self.bounds(vars).settled[..arity]
+        owner.bounds(vars).settled[..arity]
             .iter()
             .copied()
             .map(WitnessId)
@@ -1053,17 +1148,19 @@ impl FunKindVar {
     /// The name of this funkind's binder at `position`, minted now whatever its arity
     /// turns out to be. A position past the arity is never bound.
     pub fn binder_id_at(&self, vars: &mut dyn Vars, position: usize) -> WitnessId {
-        if self.bounds(vars).settled.len() <= position {
+        let owner = self.names_owner();
+        if owner.bounds(vars).settled.len() <= position {
             vars.solver_mut()
-                .funkind_names_mut(self)
+                .funkind_names_mut(owner)
                 .resize_with(position + 1, crate::ccl::infer_var::fresh_witness_binder_id);
         }
-        WitnessId(self.bounds(vars).settled[position])
+        WitnessId(owner.bounds(vars).settled[position])
     }
 
     /// Every binder name minted so far, arity known or not.
     pub fn named_binder_ids(&self, vars: &dyn Vars) -> Vec<WitnessId> {
-        self.bounds(vars)
+        self.names_owner()
+            .bounds(vars)
             .settled
             .iter()
             .copied()
@@ -1075,6 +1172,9 @@ impl FunKindVar {
     /// fact that is not an edge, because no `FunKind` spells it.
     pub fn stamp_data(&self, solver: &mut Solver) {
         solver.funkind_state_mut(self).bounds.stamped = KindPin::Data;
+        let classes = solver.pin_classes_mut();
+        let node = classes.node(self);
+        classes.join_point(node, KindPin::Data);
     }
 
     /// A one-line rendering of everything recorded, for tracing.
@@ -1083,7 +1183,6 @@ impl FunKindVar {
         let stamped = self.stamped(solver);
         let lower: Vec<FunKind> = b.lower.iter().map(|(k, _)| k.clone()).collect();
         let upper: Vec<FunKind> = b.upper.iter().map(|(k, _)| k.clone()).collect();
-        let over = b.built_over.clone();
         let f = |ks: &Vec<FunKind>| {
             ks.iter()
                 .map(|k| match k {
@@ -1102,10 +1201,10 @@ impl FunKindVar {
         };
         // The names this kind has picked, where it has picked any: a reader comparing a
         // dump against a rendered type needs to know which `σ@n` belongs to which kind.
-        let names = b
-            .settled
+        let names = self
+            .named_binder_ids(solver)
             .iter()
-            .map(|b| format!("\u{03c3}@{b}"))
+            .map(|b| format!("\u{03c3}@{}", b.0))
             .collect::<Vec<_>>()
             .join(",");
         let from = match self.instantiated_from(solver) {
@@ -1113,11 +1212,10 @@ impl FunKindVar {
             None => String::new(),
         };
         format!(
-            "k{} stamp={stamped:?} lower=[{}] upper=[{}] over=[{}] arity={:?} binds=[{names}]{from}",
+            "k{} stamp={stamped:?} lower=[{}] upper=[{}] arity={:?} binds=[{names}]{from}",
             self.uid.0,
             f(&lower),
             f(&upper),
-            f(&over),
             self.arity(solver),
         )
     }
@@ -1150,6 +1248,42 @@ impl FunKindVar {
     /// [`Self::upper`] with each edge's substitution.
     pub fn upper_edges(&self, solver: &Solver) -> Vec<(FunKind, crate::ccl::subst::Subst)> {
         self.bounds(solver).upper.clone()
+    }
+
+    /// Rewrite each kind recorded on an edge of this variable, below and above, through `f`:
+    /// a copy's candidates read under the copy's names for its definition's binders.
+    ///
+    /// `f` keeps what each kind is: the pin class ([`PinClasses`]) joined it when the edge was
+    /// recorded, and a rewrite does not reach the class.
+    pub(crate) fn map_edge_kinds(
+        &self,
+        solver: &mut Solver,
+        mut f: impl FnMut(&mut Solver, &FunKind) -> FunKind,
+    ) {
+        let (lower, upper) = {
+            let b = self.bounds(solver);
+            (b.lower.clone(), b.upper.clone())
+        };
+        let mut rewrite = |solver: &mut Solver, k: &FunKind| {
+            let rewritten = f(solver, k);
+            debug_assert_eq!(
+                rewritten.resolved_in(solver),
+                k.resolved_in(solver),
+                "an edge's kind rewritten to another point leaves its pin class stale"
+            );
+            rewritten
+        };
+        let lower: Vec<_> = lower
+            .iter()
+            .map(|(k, s)| (rewrite(solver, k), s.clone()))
+            .collect();
+        let upper: Vec<_> = upper
+            .iter()
+            .map(|(k, s)| (rewrite(solver, k), s.clone()))
+            .collect();
+        let b = &mut solver.funkind_state_mut(self).bounds;
+        b.lower = lower;
+        b.upper = upper;
     }
 
     /// Record that this kind is a copy of `original` — see
@@ -1480,6 +1614,18 @@ pub enum FunBinder {
 }
 
 impl FunBinder {
+    /// The binder of a lambda with these parameters, in order: one parameter is
+    /// [`Whole`](Self::Whole), any other count a [`Parameters`](Self::Parameters) list. Lowering
+    /// stamps a `def`'s clauses with it and inference types the lambda under it, so the keys
+    /// the clauses close resolve only while the two agree.
+    pub fn of_parameters<'a>(names: impl IntoIterator<Item = &'a crate::ccl::Name>) -> Self {
+        let mut names: Vec<&crate::ccl::Name> = names.into_iter().collect();
+        match names.as_slice() {
+            [name] => Self::Whole((*name).clone()),
+            _ => Self::Parameters(names.drain(..).map(|n| Some(n.clone())).collect()),
+        }
+    }
+
     /// The name of the whole input, for a [`FunBinder::Whole`].
     pub fn whole(&self) -> Option<&crate::ccl::Name> {
         match self {
@@ -1499,6 +1645,42 @@ impl FunBinder {
         match self {
             FunBinder::Parameters(ps) => Some(ps.len()),
             _ => None,
+        }
+    }
+
+    /// The canonical reference to a named parameter of this binder.
+    pub(crate) fn reference(
+        &self,
+        name: &crate::ccl::Name,
+        depth: u32,
+    ) -> Option<crate::ccl::Name> {
+        use crate::ccl::Name;
+        match self {
+            FunBinder::Whole(n) if n == name => Some(Name::pi_bound(depth, n)),
+            FunBinder::Parameters(names) => names
+                .iter()
+                .position(|n| n.as_ref() == Some(name))
+                .map(|i| Name::pi_component(depth, i as u32, name)),
+            _ => None,
+        }
+    }
+
+    /// The parameters' canonical references paired with their names, if named.
+    pub(crate) fn parameter_refs(&self) -> Vec<(Option<&crate::ccl::Name>, crate::ccl::Name)> {
+        use crate::ccl::Name;
+        match self {
+            FunBinder::None => vec![(None, Name::pi_bound_bare(0))],
+            FunBinder::Whole(n) => vec![(Some(n), Name::pi_bound(0, n))],
+            FunBinder::Parameters(names) => names
+                .iter()
+                .enumerate()
+                .map(|(i, n)| {
+                    (
+                        n.as_ref(),
+                        Name::pi_component(0, i as u32, n.as_ref().unwrap_or(&Name::raw("_"))),
+                    )
+                })
+                .collect(),
         }
     }
 
@@ -1742,10 +1924,12 @@ pub enum Type {
     ///
     /// See `src/ccl/design/type-inference.md`, "Annotation kinds: exact and bounded".
     BoundedHole(Box<Type>),
-    /// Unresolved type that needs to hide opaque variables from the
-    /// outer scope, identified by a unique [`crate::ccl::BarrierVarId`].
-    /// Gathers its lower bounds.
-    BarrierVar(Rc<BarrierVar>),
+    /// A lambda body's output annotation, which hides the opaque binders `opaque_output` found
+    /// the body binding: what the body produces with the refinements naming them dropped
+    /// (`src/ccl/design/type-inference.md`, "A lambda's codomain drops the body's opaque
+    /// binders"). A pre-inference marker, as [`Type::Hole`] is: normalization replaces it
+    /// with a barrier variable ([`InferVar::barrier`]), so the solver never meets one.
+    BarrierHole(Rc<[crate::ccl::Name]>),
     /// An inference variable of a typing run, identified by a unique
     /// [`crate::ccl::InferVarId`]. What is recorded on it lives in its run's
     /// [`Solver`]. No `Infer` outlives its run: the run closes each one it hands back to
@@ -1785,13 +1969,12 @@ pub enum Type {
     /// shared. Identity-transparent (see [`ChanLevel`]) and inference-only —
     /// dead weight after `channelize` erases the type.
     ChanDom(crate::ccl::Name, ChanLevel),
-    /// The transaction-commit domain: an anonymous total order of commit times
-    /// issued by the runtime (the prototype's `CommitTime`). It is the domain of
-    /// transactional histories (`Txn ⤇ V`), the codomain of the per-site
-    /// `begin_<site>` oracles, and the type of a transaction handle. Like
-    /// `DataSource`, it has no enumerable static domain — its positions exist only
-    /// in the tile. See src/ccl/design/mutability.md.
-    Txn,
+    /// The commit domain of the realm `R`, a concrete nominal type: an anonymous total order of
+    /// commit times issued by the runtime. It is the domain of the histories of `R`'s cells
+    /// (`Txn(R) ⤇ V`) and of the blocks `begin(R)` opens. Like `DataSource`, it has no
+    /// enumerable static domain: its positions exist only in the tile. The default realm's
+    /// renders `Txn`. See `src/ccl/design/mutability.md`, "Named realms".
+    Txn(Box<Type>),
     /// The **place type** of a history: a function `domain ⤇ value` that a
     /// `:=` mutable variable or a `defer`/`<<` channel writes incrementally. One variant
     /// for both — a mutable variable and a feed channel are the same object (an
@@ -1952,7 +2135,7 @@ pub enum Type {
     ///
     /// Stands only there. An argument that is any other type is both sides at once, which
     /// is every argument a program writes and every value a constructor builds; a join of
-    /// two values is what makes the sides differ, `Cell(Int@1)` and `Cell(Int@2)` joining
+    /// two values is what makes the sides differ, `Transform(Int@1)` and `Transform(Int@2)` joining
     /// to the input both accept and the output `Int`.
     Split { input: Box<Type>, output: Box<Type> },
     // Planned:
@@ -1998,7 +2181,10 @@ pub struct TypeParam {
     /// `E <: Effect except RunTransaction` (`docs/chl-spec.md`, "Kinds and bounds").
     pub clause_except: std::collections::BTreeSet<crate::ccl::capabilities::Capability>,
     /// Whether lowering made the parameter for a `_` in a written bound, so no source spells it
-    /// ([`TypeParam::anonymous`]).
+    /// ([`TypeParam::bound_hole`]).
+    pub bound_hole: bool,
+    /// Whether the parameter is an anonymous parameter of a nominal declaration, whose argument
+    /// an application outside the declaring module omits ([`TypeParam::anonymous`]).
     pub anonymous: bool,
 }
 
@@ -2010,6 +2196,17 @@ impl TypeParam {
 
     /// A declared parameter lowering makes for a `_` in a written bound: `spelling` names it in
     /// diagnostics, and no source writes it.
+    pub fn bound_hole(spelling: impl Into<SmolStr>) -> Rc<TypeParam> {
+        let mut param = TypeParam::declared(spelling);
+        Rc::get_mut(&mut param)
+            .expect("a parameter just made has one owner")
+            .bound_hole = true;
+        param
+    }
+
+    /// An anonymous parameter, which lowering introduces for an omitted nominal argument
+    /// (`src/ccl/design/nominal-types.md`, "Anonymous parameters"). `spelling` names it in
+    /// diagnostics.
     pub fn anonymous(spelling: impl Into<SmolStr>) -> Rc<TypeParam> {
         let mut param = TypeParam::declared(spelling);
         Rc::get_mut(&mut param)
@@ -2039,6 +2236,7 @@ impl TypeParam {
             generalized: false,
             arity: 0,
             clause_except: except,
+            bound_hole: false,
             anonymous: false,
         })
     }
@@ -2066,6 +2264,7 @@ impl TypeParam {
             generalized: true,
             arity,
             clause_except: Default::default(),
+            bound_hole: false,
             anonymous: false,
         })
     }
@@ -2082,6 +2281,7 @@ impl TypeParam {
             generalized: false,
             arity,
             clause_except: Default::default(),
+            bound_hole: false,
             anonymous: false,
         })
     }
@@ -2114,6 +2314,7 @@ impl TypeParam {
             generalized: false,
             arity,
             clause_except: Default::default(),
+            bound_hole: false,
             anonymous: false,
         })
     }
@@ -2137,6 +2338,7 @@ impl TypeParam {
             generalized: self.generalized,
             arity: self.arity,
             clause_except: except,
+            bound_hole: self.bound_hole,
             anonymous: self.anonymous,
         })
     }
@@ -2277,6 +2479,20 @@ impl TraitRequirement {
                 .map(|(n, t)| (n.clone(), f(t)))
                 .collect(),
             at: self.at,
+        }
+    }
+
+    /// This requirement with each term argument and each binder through `name`: the names it
+    /// reads and the ones it binds.
+    pub fn map_names(&self, mut name: impl FnMut(&crate::ccl::Name) -> crate::ccl::Name) -> Self {
+        TraitRequirement {
+            terms: self.terms.iter().map(&mut name).collect(),
+            binders: self
+                .binders
+                .iter()
+                .map(|(n, t)| (name(n), t.clone()))
+                .collect(),
+            ..self.clone()
         }
     }
 
@@ -3569,7 +3785,7 @@ fn fmt_type(
         // The mirror of `BoundedHole`'s `<:𝑇`. Rendered by identity like
         // `Infer`'s `?N`, never by reading `lowers`, which may be cyclic or
         // mutably borrowed.
-        Type::BarrierVar(var) => write!(f, ":>{}", var.uid),
+        Type::BarrierHole(_) => write!(f, "_"),
         Type::UIntRange(n) => write!(f, "0..{n}"),
         // The rendered symbol reflects the resolved `kind`: `⇒` for a compute
         // function (and an unresolved kind var), `⤇` for a data collection
@@ -3827,7 +4043,8 @@ fn fmt_type(
                 ctx.clauses(requires, &capabilities)
             )
         }
-        Type::Txn => write!(f, "Txn"),
+        Type::Txn(realm) if realm.is_default_realm() => write!(f, "Txn"),
+        Type::Txn(realm) => write!(f, "Txn({})", at(ctx, realm, binders)),
         Type::History {
             function,
             history_kind,
@@ -3893,6 +4110,7 @@ pub(crate) fn singleton_value(ty: &Type) -> Option<&TypedExpr> {
         left,
         op: crate::ccl::BinOpKind::Compare(crate::ccl::CompareKind::Equals),
         right,
+        ..
     } = &r.predicate.node
     else {
         return None;
@@ -3990,6 +4208,22 @@ impl Type {
         match self {
             Type::Param(p) if p.generalized => Some(p),
             Type::FamilyApp(app) => Some(&app.param),
+            _ => None,
+        }
+    }
+
+    /// The position and type of a field of a non-dependent product.
+    pub(crate) fn product_field(&self, key: &ProjKey) -> Option<(usize, &Type)> {
+        match (self.peel_refinements(), key) {
+            (Type::Tuple(fields), key) => {
+                let i = key.tuple_index()?;
+                Some((i, fields.get(i)?))
+            }
+            (Type::Record(fields), ProjKey::Field(name)) => fields
+                .iter()
+                .enumerate()
+                .find(|(_, (n, _))| n == name)
+                .map(|(i, (_, ty))| (i, ty)),
             _ => None,
         }
     }
@@ -4481,10 +4715,17 @@ impl Type {
         }
     }
 
-    /// A **consumer's** collection function: data by construction, polymorphic in the
-    /// slot ([`FunKind::fresh_data`]) so a plain collection and a sum satisfy it alike.
-    pub fn consumer_fun(solver: &mut Solver, domain: Self, codomain: Self) -> Self {
-        let fun_kind = FunKind::fresh_data();
+    /// A **consumer's** collection function standing at `level`: data by construction,
+    /// polymorphic in the slot ([`FunKind::fresh_data_at`]) so a plain collection and a sum
+    /// satisfy it alike.
+    pub fn consumer_fun(
+        solver: &mut Solver,
+        level: crate::ccl::infer_var::Level,
+        telescope: &crate::ccl::infer_var::Telescope,
+        domain: Self,
+        codomain: Self,
+    ) -> Self {
+        let fun_kind = FunKind::fresh_data_at(solver, level, telescope);
         // The parts sit under the binders the kind may come to have.
         InferVar::place_parts_under(solver, &domain, &fun_kind);
         InferVar::place_parts_under(solver, &codomain, &fun_kind);
@@ -4597,7 +4838,7 @@ impl Type {
     pub fn is_unresolved_variable(&self) -> bool {
         matches!(
             self,
-            Type::Infer(_) | Type::BarrierVar(_) | Type::Undetermined(_)
+            Type::Infer(_) | Type::BarrierHole(_) | Type::Undetermined(_)
         )
     }
 
@@ -4784,6 +5025,26 @@ impl Type {
         self.structure_in(&mut Closed::default())
     }
 
+    /// Whether this holds no inference variable and no type parameter: a type an instance head
+    /// can be matched against.
+    pub fn names_no_variable(&self) -> bool {
+        if matches!(
+            self,
+            Type::Infer(_)
+                | Type::Param(_)
+                | Type::FamilyApp(_)
+                | Type::BarrierHole(_)
+                | Type::Hole
+                | Type::SharedHole(_)
+                | Type::Undetermined(_)
+        ) {
+            return false;
+        }
+        let mut closed = true;
+        self.walk_children(|child| closed &= child.names_no_variable());
+        closed
+    }
+
     /// Whether a [`Type::Nominal`] occurs anywhere in this type.
     pub fn mentions_nominal(&self) -> bool {
         self.holds_type(&|ty| matches!(ty, Type::Nominal(..)))
@@ -4846,8 +5107,8 @@ impl Type {
                     .history_parts()
                     .expect("an overwrite history holds a value");
                 Some(PlaceType {
-                    kind: if matches!(domain.peel_refinements(), Type::Txn) {
-                        PlaceKind::Transactional
+                    kind: if domain.is_txn() {
+                        PlaceKind::Cell
                     } else {
                         PlaceKind::Mutable
                     },
@@ -5285,7 +5546,7 @@ impl Type {
             | Type::UIntRange(_)
             | Type::Hole
             | Type::SharedHole(_)
-            | Type::BarrierVar(_)
+            | Type::BarrierHole(_)
             | Type::Infer(_)
             | Type::DataSource(_)
             | Type::Undetermined(_)
@@ -5294,7 +5555,7 @@ impl Type {
             | Type::WitnessProjection(_)
             | Type::Param(_)
             | Type::FamilyApp(_)
-            | Type::Txn => self.clone(),
+            | Type::Txn(_) => self.clone(),
         }
     }
 
@@ -5396,7 +5657,7 @@ impl Type {
             | Type::UIntRange(_)
             | Type::Hole
             | Type::SharedHole(_)
-            | Type::BarrierVar(_)
+            | Type::BarrierHole(_)
             | Type::Infer(_)
             | Type::DataSource(_)
             | Type::Undetermined(_)
@@ -5405,7 +5666,7 @@ impl Type {
             | Type::WitnessProjection(_)
             | Type::Param(_)
             | Type::FamilyApp(_)
-            | Type::Txn => {}
+            | Type::Txn(_) => {}
             // A `Poly`'s bounds are its children as its body is: a pass that rewrites
             // types (uniquify's α-renaming, `subst`) must reach a refinement in a bound.
             Type::Poly(poly) => poly.types().for_each(f),
@@ -5474,7 +5735,7 @@ impl Type {
             | Type::UIntRange(_)
             | Type::Hole
             | Type::SharedHole(_)
-            | Type::BarrierVar(_)
+            | Type::BarrierHole(_)
             | Type::Infer(_)
             | Type::DataSource(_)
             | Type::Undetermined(_)
@@ -5483,7 +5744,7 @@ impl Type {
             | Type::WitnessProjection(_)
             | Type::Param(_)
             | Type::FamilyApp(_)
-            | Type::Txn => {}
+            | Type::Txn(_) => {}
             Type::Poly(poly) => Rc::make_mut(poly).types_mut().for_each(f),
             Type::Nominal(_, args) => args.iter_mut().for_each(f),
             Type::Split { input, output } => {
@@ -5567,6 +5828,39 @@ impl Type {
         found
     }
 
+    /// The commit domain of the realm `realm`.
+    pub fn txn(realm: Type) -> Self {
+        Type::Txn(Box::new(realm))
+    }
+
+    /// The default realm's commit domain, for a test that builds IR without lowering
+    /// `std::txn` ([`crate::ccl::nominal::default_realm_for_tests`]).
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn default_txn_for_tests() -> Self {
+        Type::txn(Type::Nominal(
+            crate::ccl::nominal::default_realm_for_tests(),
+            Vec::new(),
+        ))
+    }
+
+    /// The realm whose transactions sequence this domain, if it is a commit domain.
+    pub fn transaction_realm(&self) -> Option<&Type> {
+        match self.peel_refinements() {
+            Type::Txn(realm) => Some(realm),
+            _ => None,
+        }
+    }
+
+    /// Whether the domain sequences a transaction store.
+    pub fn is_txn(&self) -> bool {
+        self.transaction_realm().is_some()
+    }
+
+    /// Whether this is `std::txn`'s default realm.
+    pub fn is_default_realm(&self) -> bool {
+        matches!(self, Type::Nominal(decl, _) if decl.is_default_realm())
+    }
+
     /// Whether this type, or a type in its own structure, satisfies `hit`: this type, then
     /// each child [`Self::walk_children`] reaches, at any depth. Refinement predicates are
     /// not entered, so a type a predicate's own nodes carry is not reached; that needs
@@ -5583,6 +5877,60 @@ impl Type {
             f(v);
         }
         self.walk_children(|child| child.walk_infer_vars(f));
+    }
+
+    /// [`Self::walk_infer_vars`], with each variable the term names this type binds around it:
+    /// a function's binder over its codomain, a family's binders over its body, and a dependent
+    /// tuple's component names over the components after them.
+    pub fn walk_infer_vars_under_binders(
+        &self,
+        f: &mut impl FnMut(&Rc<InferVar>, &[crate::ccl::Name]),
+    ) {
+        use crate::ccl::Name;
+        fn go(t: &Type, bound: &mut Vec<Name>, f: &mut impl FnMut(&Rc<InferVar>, &[Name])) {
+            if let Type::Infer(v) = t {
+                f(v, bound);
+            }
+            let binds: Vec<Name> = match t {
+                Type::Fun { binder, .. } => binder.names().cloned().collect(),
+                Type::Family { binders, .. } => {
+                    binders.iter().filter_map(|(n, _)| n.clone()).collect()
+                }
+                _ => Vec::new(),
+            };
+            match t {
+                Type::Fun { codomain, .. } => t.walk_children(|child| {
+                    if std::ptr::eq(child, codomain.as_ref()) {
+                        let depth = bound.len();
+                        bound.extend(binds.iter().cloned());
+                        go(child, bound, f);
+                        bound.truncate(depth);
+                    } else {
+                        go(child, bound, f);
+                    }
+                }),
+                Type::Family { body, .. } => t.walk_children(|child| {
+                    if std::ptr::eq(child, body.as_ref()) {
+                        let depth = bound.len();
+                        bound.extend(binds.iter().cloned());
+                        go(child, bound, f);
+                        bound.truncate(depth);
+                    } else {
+                        go(child, bound, f);
+                    }
+                }),
+                Type::DepTuple(components) => {
+                    let depth = bound.len();
+                    for (name, component) in components {
+                        go(component, bound, f);
+                        bound.extend(name.iter().cloned());
+                    }
+                    bound.truncate(depth);
+                }
+                _ => t.walk_children(|child| go(child, bound, f)),
+            }
+        }
+        go(self, &mut Vec::new(), f);
     }
 }
 
@@ -6041,10 +6389,7 @@ impl RefinementTemplate {
     /// states nothing of it.
     pub fn refine(self, solver: &mut Solver, result: Type, operands: &[TypedExpr]) -> Type {
         match self.predicate(solver, &result, operands) {
-            Some(predicate) => Type::Refinement(
-                Box::new(result),
-                RefinementSet::one(Refinement::born(Rc::new(predicate))),
-            ),
+            Some(predicate) => Type::refined_one(result, Refinement::born(Rc::new(predicate))),
             None => result,
         }
     }
@@ -6252,12 +6597,12 @@ pub(crate) fn cmp_type_for_term(a: &Type, b: &Type) -> std::cmp::Ordering {
             Hole => 9,
             SharedHole(_) => 10,
             BoundedHole(_) => 11,
-            BarrierVar(_) => 12,
+            BarrierHole(_) => 12,
             Infer(_) => 13,
             Undetermined(_) => 14,
             DataSource(_) => 15,
             ChanDom(..) => 16,
-            Txn => 17,
+            Txn(_) => 17,
             History { .. } => 18,
             WitnessRef(_) => 19,
             WitnessProjection(_) => 20,
@@ -6272,6 +6617,7 @@ pub(crate) fn cmp_type_for_term(a: &Type, b: &Type) -> std::cmp::Ordering {
     match (a, b) {
         (Base(a), Base(b)) => a.cmp(b),
         (UIntRange(a), UIntRange(b)) => a.cmp(b),
+        (Txn(a), Txn(b)) => cmp_type_for_term(a, b),
         (
             Fun {
                 binder: a,
@@ -6306,10 +6652,10 @@ pub(crate) fn cmp_type_for_term(a: &Type, b: &Type) -> std::cmp::Ordering {
             bp.sort();
             ap.cmp(&bp)
         }),
-        (Hole, Hole) | (Txn, Txn) => Equal,
+        (Hole, Hole) => Equal,
         (SharedHole(a), SharedHole(b)) => a.cmp(b),
         (BoundedHole(a), BoundedHole(b)) => cmp_type_for_term(a, b),
-        (BarrierVar(a), BarrierVar(b)) => a.uid.cmp(&b.uid),
+        (BarrierHole(a), BarrierHole(b)) => a.cmp(b),
         (Infer(a), Infer(b)) => a.uid.cmp(&b.uid),
         (Undetermined(a), Undetermined(b)) => a.cmp(b),
         (DataSource(a), DataSource(b)) => a.cmp(b),
@@ -6463,12 +6809,7 @@ fn cmp_capabilities_for_term(
         a.requires
             .len()
             .cmp(&b.requires.len())
-            .then_with(|| {
-                first_unequal(a.requires.iter().zip(&b.requires).map(|(x, y)| {
-                    cmp_trait_for_term(x.requirement(), y.requirement())
-                        .then_with(|| x.ordering().map(|r| r.id).cmp(&y.ordering().map(|r| r.id)))
-                }))
-            })
+            .then_with(|| a.requires.cmp(&b.requires))
             .then_with(|| a.causes.cmp(&b.causes))
             .then_with(|| a.params.cmp(&b.params))
             .then_with(|| {
@@ -6920,6 +7261,7 @@ fn cmp_builtins(a: &crate::ccl::Builtin, b: &crate::ccl::Builtin) -> std::cmp::O
             B::Reading(_) => 43,
             B::CtorIs(_) => 44,
             B::CtorPayload(_) => 45,
+            B::Primitive(_) => 46,
         }
     }
     match (a, b) {
@@ -6929,9 +7271,8 @@ fn cmp_builtins(a: &crate::ccl::Builtin, b: &crate::ccl::Builtin) -> std::cmp::O
         | (B::VariantWrap(x), B::VariantWrap(y))
         | (B::VariantIs(x), B::VariantIs(y)) => x.cmp(y),
         (B::Reading(x), B::Reading(y)) => x.cmp(y),
-        (B::CtorIs(x), B::CtorIs(y)) | (B::CtorPayload(x), B::CtorPayload(y)) => {
-            x.decl.term_order(&y.decl).then_with(|| x.ctor.cmp(&y.ctor))
-        }
+        (B::Primitive(x), B::Primitive(y)) => x.cmp(y),
+        (B::CtorIs(x), B::CtorIs(y)) | (B::CtorPayload(x), B::CtorPayload(y)) => x.cmp(y),
         _ => rank(a).cmp(&rank(b)),
     }
 }
@@ -6956,6 +7297,25 @@ fn cmp_pattern_heads(
     }
 }
 
+fn cmp_places_modulo_ty_slots(
+    a: &crate::ccl::place::Place,
+    b: &crate::ccl::place::Place,
+    pairs: &mut Vec<(crate::ccl::Name, crate::ccl::Name)>,
+) -> std::cmp::Ordering {
+    use crate::ccl::place::Projection::{Field, Index};
+    use std::cmp::Ordering::{Greater, Less};
+    cmp_paired_refs(pairs, &a.root, &b.root)
+        .then_with(|| a.path.len().cmp(&b.path.len()))
+        .then_with(|| {
+            first_unequal(a.path.iter().zip(&b.path).map(|(x, y)| match (x, y) {
+                (Field { key: x, .. }, Field { key: y, .. }) => x.cmp(y),
+                (Index(x), Index(y)) => cmp_term_modulo_ty_slots_go(x, y, pairs),
+                (Field { .. }, Index(_)) => Less,
+                (Index(_), Field { .. }) => Greater,
+            }))
+        })
+}
+
 /// Recursive worker for [`cmp_term_modulo_ty_slots`].
 fn cmp_term_modulo_ty_slots_go(
     a: &TypedExpr,
@@ -6967,7 +7327,7 @@ fn cmp_term_modulo_ty_slots_go(
     match (&a.node, &b.node) {
         (N::Lit(x), N::Lit(y)) => x.cmp(y),
         (N::Var(x), N::Var(y)) => cmp_paired_refs(pairs, x, y),
-        (N::Borrow(x), N::Borrow(y)) => cmp_term_modulo_ty_slots_go(x, y, pairs),
+        (N::Borrow(x), N::Borrow(y)) => cmp_places_modulo_ty_slots(x, y, pairs),
         (N::Builtin(x), N::Builtin(y)) => cmp_builtins(x, y),
         (
             N::TraitFn {
@@ -7018,17 +7378,19 @@ fn cmp_term_modulo_ty_slots_go(
                 left: l1,
                 op: o1,
                 right: r1,
+                ..
             },
             N::BinOp {
                 left: l2,
                 op: o2,
                 right: r2,
+                ..
             },
         ) => o1
             .cmp(o2)
             .then_with(|| cmp_term_modulo_ty_slots_go(l1, l2, pairs))
             .then_with(|| cmp_term_modulo_ty_slots_go(r1, r2, pairs)),
-        (N::UnaryOp(k1, e1), N::UnaryOp(k2, e2)) => k1
+        (N::UnaryOp(k1, e1, _), N::UnaryOp(k2, e2, _)) => k1
             .cmp(k2)
             .then_with(|| cmp_term_modulo_ty_slots_go(e1, e2, pairs)),
         (
@@ -7079,19 +7441,24 @@ fn cmp_term_modulo_ty_slots_go(
                 bound_expr: e2,
                 body: b2,
             },
-        )
-        | (
+        ) => cmp_term_modulo_ty_slots_go(e1, e2, pairs)
+            .then_with(|| cmp_under_binder(pairs, &bd1.name, &bd2.name, &[(b1, b2)])),
+        (
             N::MutDecl {
+                storage: s1,
                 binding: bd1,
                 init: e1,
                 body: b1,
             },
             N::MutDecl {
+                storage: s2,
                 binding: bd2,
                 init: e2,
                 body: b2,
             },
-        ) => cmp_term_modulo_ty_slots_go(e1, e2, pairs)
+        ) => s1
+            .cmp(s2)
+            .then_with(|| cmp_term_modulo_ty_slots_go(e1, e2, pairs))
             .then_with(|| cmp_under_binder(pairs, &bd1.name, &bd2.name, &[(b1, b2)])),
         (
             N::For {
@@ -7116,33 +7483,28 @@ fn cmp_term_modulo_ty_slots_go(
         }),
         (
             N::MutWrite {
-                name_occurrence: _,
-                name: n1,
-                key: k1,
+                place: p1,
                 value: v1,
             },
             N::MutWrite {
-                name_occurrence: _,
-                name: n2,
-                key: k2,
+                place: p2,
                 value: v2,
             },
-            // The written name is a *use* of the binder the introduction made, so it
-            // resolves through the pairing exactly as a `Feed`/`Define` name does.
-        ) => cmp_paired_refs(pairs, n1, n2)
-            .then_with(|| cmp_optional_terms(k1.as_deref(), k2.as_deref(), pairs))
+        ) => cmp_places_modulo_ty_slots(p1, p2, pairs)
             .then_with(|| cmp_term_modulo_ty_slots_go(v1, v2, pairs)),
         (
             N::Begin {
                 body: b1,
                 commits_on: c1,
+                domain: d1,
             },
             N::Begin {
                 body: b2,
                 commits_on: c2,
+                domain: d2,
             },
-        ) => c1
-            .cmp(c2)
+        ) => cmp_type_for_term(d1, d2)
+            .then_with(|| c1.cmp(c2))
             .then_with(|| cmp_term_modulo_ty_slots_go(b1, b2, pairs)),
         (N::List(x), N::List(y))
         | (N::Tuple(x), N::Tuple(y))
@@ -7245,18 +7607,17 @@ fn cmp_term_modulo_ty_slots_go(
                 name: m1,
                 args: a1,
                 candidates: c1,
-                deferred: d1,
+                ..
             },
             N::Method {
                 name: m2,
                 args: a2,
                 candidates: c2,
-                deferred: d2,
+                ..
             },
         ) => m1
             .cmp(m2)
             .then_with(|| a1.cmp(a2))
-            .then_with(|| d1.as_ref().map(|d| d.uid).cmp(&d2.as_ref().map(|d| d.uid)))
             .then_with(|| c1.len().cmp(&c2.len()))
             .then_with(|| {
                 first_unequal(c1.iter().zip(c2).map(|(x, y)| {
@@ -7365,7 +7726,7 @@ fn hash_term_modulo_ty_slots<H: std::hash::Hasher>(
         },
         TypedExprNode::Builtin(b) => b.hash(state),
         TypedExprNode::BinOp { op, .. } => op.hash(state),
-        TypedExprNode::UnaryOp(kind, _) => kind.hash(state),
+        TypedExprNode::UnaryOp(kind, ..) => kind.hash(state),
         TypedExprNode::Aggregate { kind, .. } => kind.hash(state),
         TypedExprNode::VariantCtor { tag, .. } => tag.hash(state),
         TypedExprNode::NominalCtor { decl, ctor, .. } => {
@@ -7413,10 +7774,12 @@ fn hash_term_modulo_ty_slots<H: std::hash::Hasher>(
         // hashes by name where `eq` matched it by position, so two terms `eq` equates
         // hash apart — the direction that breaks the `Eq`/`Hash` contract.
         TypedExprNode::MutDecl {
+            storage,
             binding,
             init,
             body,
         } => {
+            storage.hash(state);
             hash_term_modulo_ty_slots(init, state, scope);
             hash_under_binder(state, scope, &binding.name, &[body]);
         }
@@ -7994,7 +8357,12 @@ mod tests {
     #[test]
     fn foreign_kinds_answer_their_own_pins_and_components() {
         let data = FunKindVar::unowned_data(false);
-        let open = FunKindVar::unowned_unpinned();
+        let open = FunKindVar::fresh(
+            &mut Solver::new(),
+            0,
+            &crate::ccl::infer_var::Telescope::empty(),
+        )
+        .closed(None);
         for vars in [&Solver::new() as &dyn Vars, &Closed::default()] {
             assert_eq!(data.resolved_in(vars), KindPin::Data);
             assert_eq!(open.resolved_in(vars), KindPin::Unpinned);
@@ -8011,24 +8379,69 @@ mod tests {
         assert!(crate::ccl::subst::type_contains_infer(&ty));
     }
 
+    /// A funkind edge keeps the entries of its substitution that act on its far side
+    /// (`acting_on_kind`): a variable's telescope, or the types a sum's binders range over. Drawn
+    /// again under a substitution that differs only off that side, the edge records once; drawn
+    /// under one that differs on it, the edge records again.
+    #[test]
+    fn a_kind_edge_records_the_entries_acting_on_its_far_side() {
+        use crate::ccl::infer_var::Telescope;
+        use crate::ccl::subst::Subst;
+        let solver = &mut Solver::new();
+        let (x, z) = (Name::raw("x"), Name::raw("z"));
+        let at = |solver: &mut Solver, x_at: i64, z_at: i64| {
+            Subst::then(
+                solver,
+                &Subst::discharge(x.clone(), TypedExpr::lit(Lit::Int(x_at))),
+                &Subst::discharge(z.clone(), TypedExpr::lit(Lit::Int(z_at))),
+            )
+        };
+        let reading_x = Type::refined_one(
+            Type::Base(BaseType::Int),
+            Refinement::born(Rc::new(TypedExpr::binop(
+                TypedExpr::var(Name::elem()),
+                BinOpKind::Compare(CompareKind::Equals),
+                TypedExpr::var(x.clone()),
+            ))),
+        );
+        let over_x = FunKind::Var(FunKindVar::fresh(
+            solver,
+            0,
+            &Telescope::empty().extended(x.clone()),
+        ));
+        let sum_over_x = FunKind::Data(Some(Rc::new(vec![Witness::mint(TypeKind::SubtypesOf(
+            Box::new(reading_x),
+        ))])));
+        for far in [over_x, sum_over_x] {
+            let near = FunKindVar::fresh(solver, 0, &Telescope::empty());
+            let (first, off_the_far_side, on_it) =
+                (at(solver, 0, 1), at(solver, 0, 2), at(solver, 1, 1));
+            near.record_under(solver, far.clone(), true, first);
+            near.record_under(solver, far.clone(), true, off_the_far_side);
+            assert_eq!(near.lower_edges(solver).len(), 1, "{far:?}");
+            near.record_under(solver, far.clone(), true, on_it);
+            assert_eq!(near.lower_edges(solver).len(), 2, "{far:?}");
+        }
+    }
+
     #[test]
     fn cached_witness_positions_read_new_names_edges_and_copies() {
         let solver = &mut Solver::new();
-        let a = FunKindVar::fresh(solver);
-        let b = FunKindVar::fresh(solver);
+        let a = FunKindVar::fresh(solver, 0, &crate::ccl::infer_var::Telescope::empty());
+        let b = FunKindVar::fresh(solver, 0, &crate::ccl::infer_var::Telescope::empty());
         a.record(solver, FunKind::Var(Rc::clone(&b)), true);
         let absent = *Witness::mint(TypeKind::UIntRanges).id();
         assert_eq!(a.binder_position(solver, &absent), None);
         let first = b.binder_id_at(solver, 0);
         assert_eq!(a.binder_position(solver, &first), Some(0));
 
-        let c = FunKindVar::fresh(solver);
+        let c = FunKindVar::fresh(solver, 0, &crate::ccl::infer_var::Telescope::empty());
         let second = c.binder_id_at(solver, 1);
         assert_eq!(a.binder_position(solver, &second), None);
         b.record(solver, FunKind::Var(Rc::clone(&c)), false);
         assert_eq!(a.binder_position(solver, &second), Some(1));
 
-        let original = FunKindVar::fresh(solver);
+        let original = FunKindVar::fresh(solver, 0, &crate::ccl::infer_var::Telescope::empty());
         let third = original.binder_id_at(solver, 2);
         assert_eq!(a.binder_position(solver, &third), None);
         c.copied_from(solver, &original);
@@ -8047,21 +8460,21 @@ mod tests {
     #[test]
     fn a_cached_kind_component_reads_new_binders_and_edges() {
         let solver = &mut Solver::new();
-        let a = FunKindVar::fresh(solver);
-        let b = FunKindVar::fresh(solver);
+        let a = FunKindVar::fresh(solver, 0, &crate::ccl::infer_var::Telescope::empty());
+        let b = FunKindVar::fresh(solver, 0, &crate::ccl::infer_var::Telescope::empty());
         a.record(solver, FunKind::Var(Rc::clone(&b)), true);
         assert!(a.component_binder_ids(solver).is_empty());
 
         let first = b.binder_id_at(solver, 0);
         assert_eq!(a.component_binder_ids(solver), vec![first]);
 
-        let c = FunKindVar::fresh(solver);
+        let c = FunKindVar::fresh(solver, 0, &crate::ccl::infer_var::Telescope::empty());
         let second = c.binder_id_at(solver, 0);
         b.record(solver, FunKind::Var(Rc::clone(&c)), true);
         assert!(a.same_component(solver, &c));
         assert_eq!(a.component_binder_ids(solver), vec![first, second]);
 
-        let original = FunKindVar::fresh(solver);
+        let original = FunKindVar::fresh(solver, 0, &crate::ccl::infer_var::Telescope::empty());
         let third = original.binder_id_at(solver, 0);
         c.copied_from(solver, &original);
         assert_eq!(a.component_binder_ids(solver), vec![first, second, third]);
@@ -8382,17 +8795,20 @@ mod tests {
                     HistoryKind::Overwrite,
                 ),
                 TypedExpr::lit(Lit::Int(0)),
-                TypedExpr::begin(TypedExpr::for_loop(
-                    item.clone(),
-                    Occurrence::mint(),
-                    TypedExpr::var(Name::raw("xs")),
-                    TypedExpr::mut_write_keyed(
-                        acc,
+                TypedExpr::begin(
+                    Type::default_txn_for_tests(),
+                    TypedExpr::for_loop(
+                        item.clone(),
                         Occurrence::mint(),
-                        TypedExpr::lit(Lit::Int(key)),
-                        TypedExpr::var(item),
+                        TypedExpr::var(Name::raw("xs")),
+                        TypedExpr::mut_write_keyed(
+                            acc,
+                            Occurrence::mint(),
+                            TypedExpr::lit(Lit::Int(key)),
+                            TypedExpr::var(item),
+                        ),
                     ),
-                )),
+                ),
             )
         };
         let (a, b) = (build("total", "x", 1), build("sum__2", "y", 1));
@@ -8642,15 +9058,17 @@ mod tests {
         );
     }
 
-    /// A kind's cached [`resolved`](FunKindVar::resolved) answer follows a later write to a
-    /// kind it reaches. `record` is exercised throughout the suite; `stamp_data` and
-    /// `contributes_first` are written today only on variables nothing reaches yet, so
-    /// only this pins their invalidation.
+    /// A kind's [`resolved`](FunKindVar::resolved) answer follows a later stamp on a kind it
+    /// reaches. `record` is exercised throughout the suite; `stamp_data` is written today only
+    /// on variables nothing reaches yet.
     #[test]
     fn a_resolved_kind_follows_a_later_write_to_a_kind_it_reaches() {
         let solver = &mut Solver::new();
         let reaching = |solver: &mut Solver| {
-            let (k1, k2) = (FunKindVar::fresh(solver), FunKindVar::fresh(solver));
+            let (k1, k2) = (
+                FunKindVar::fresh(solver, 0, &crate::ccl::infer_var::Telescope::empty()),
+                FunKindVar::fresh(solver, 0, &crate::ccl::infer_var::Telescope::empty()),
+            );
             k1.record(solver, FunKind::Var(Rc::clone(&k2)), true);
             assert_eq!(k1.resolved_in(solver), KindPin::Unpinned);
             (k1, k2)
@@ -8658,9 +9076,31 @@ mod tests {
         let (k1, k2) = reaching(solver);
         k2.stamp_data(solver);
         assert_eq!(k1.resolved_in(solver), KindPin::Data);
-        let (k1, k2) = reaching(solver);
-        k2.contributes_first(solver, FunKind::Data(None));
-        assert_eq!(k1.resolved_in(solver), KindPin::Plain);
+    }
+
+    /// Two kinds related through others share one pin ([`PinClasses`]): an edge between two
+    /// classes of several members each joins what both say, and every member reads the join.
+    #[test]
+    fn kinds_related_through_others_share_one_pin() {
+        let solver = &mut Solver::new();
+        let ks: Vec<_> = (0..5)
+            .map(|_| FunKindVar::fresh(solver, 0, &crate::ccl::infer_var::Telescope::empty()))
+            .collect();
+        // Two classes, {k0, k1, k2} and {k3, k4}, related both ways round.
+        ks[0].record(solver, FunKind::Var(Rc::clone(&ks[1])), true);
+        ks[2].record(solver, FunKind::Var(Rc::clone(&ks[1])), false);
+        ks[4].record(solver, FunKind::Var(Rc::clone(&ks[3])), true);
+        ks[4].stamp_data(solver);
+        assert_eq!(ks[0].resolved_in(solver), KindPin::Unpinned);
+        assert_eq!(ks[3].resolved_in(solver), KindPin::Data);
+        ks[3].record(solver, FunKind::Var(Rc::clone(&ks[2])), true);
+        for k in &ks {
+            assert_eq!(k.resolved_in(solver), KindPin::Data);
+        }
+        ks[1].record(solver, FunKind::Compute, false);
+        for k in &ks {
+            assert_eq!(k.resolved_in(solver), KindPin::Conflict);
+        }
     }
 
     /// Two predicates that each contain a [`TypedExprNode::Cast`] and differ
@@ -8857,7 +9297,7 @@ mod tests {
         let refinement = Refinement::born(Rc::new(TypedExpr::lit(Lit::Bool(true))));
         let refine = |t: Type| Type::refined_one(t, refinement.clone());
         let int = Type::Base(BaseType::Int);
-        let mut_var = Type::mutable(Type::Txn, int.clone());
+        let mut_var = Type::mutable(Type::default_txn_for_tests(), int.clone());
         let channel = Type::feed(Type::UIntRange(3), int.clone());
 
         assert_eq!(refine(mut_var.clone()).mut_value_type(), Some(&int));
@@ -8870,7 +9310,10 @@ mod tests {
         // The two kinds are not interchangeable: a channel reads as its whole
         // collection, a mutable variable as one value, so neither accessor answers for the other.
         assert_eq!(channel.mut_value_type(), None);
-        assert_eq!(Type::mutable(Type::Txn, int.clone()).as_feed(), None);
+        assert_eq!(
+            Type::mutable(Type::default_txn_for_tests(), int.clone()).as_feed(),
+            None
+        );
 
         // A refined *non*-place type peels to a non-place type, which is the case every
         // caller of these accessors actually hits (`x = 0; x += 1`).
@@ -8892,14 +9335,25 @@ mod tests {
         assert_eq!(wrapped.peel_refinements(), &inner);
     }
 
-    /// The transaction-commit domain renders by its bare name (mirrors the
-    /// prototype's `CommitTime` Display), including as a function domain.
+    /// The default realm's commit domain renders by its bare name, including as a function
+    /// domain, and another realm's names the realm.
     #[test]
     fn txn_type_display() {
-        assert_eq!(Type::Txn.to_string(), "Txn");
+        let txn = Type::default_txn_for_tests();
+        assert_eq!(txn.to_string(), "Txn");
         assert_eq!(
-            Type::fun(Type::Txn, Type::Base(BaseType::Int)).to_string(),
+            Type::fun(txn, Type::Base(BaseType::Int)).to_string(),
             "(Txn ⇒ Int)"
+        );
+        let inventory = crate::ccl::nominal::NominalDecl::declared(
+            "Inventory".into(),
+            Vec::new(),
+            chl_parser::ast::Span::new(chl_parser::FileId::ROOT, 0, 0),
+            false,
+        );
+        assert_eq!(
+            Type::txn(Type::Nominal(inventory, Vec::new())).to_string(),
+            "Txn(Inventory)"
         );
     }
 

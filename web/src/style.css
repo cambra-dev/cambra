@@ -1,53 +1,95 @@
+/* One palette for every pane and the graph. Text is one cool-slate ramp, and
+   what a pane says about a node takes the same step of it everywhere: a name
+   `--fg`, a type and a role `--fg-muted`, an id `--fg-faint`. Hue is kept for
+   what is not text: the selection and its pane links, diagnostics, the graph's
+   operator families, and the source pane's syntax, which has inks of its own. */
 :root {
   color-scheme: light dark;
   --bg: #ffffff;
-  --bg-panel: #fafafa;
-  --bg-header: #f0f0f0;
-  --fg: #1a1a1a;
-  --fg-muted: #6a6a6a;
-  --border: #d8d8d8;
-  --type: #0a6b3c;
-  --node-id: #9a6a00;
-  --edge: #2a5fa5;
-  /* The three source-highlight roles. Distinct hues, not one hue at three
-     alphas: the tiers have to be told apart at a glance, and stacked alpha of
-     one colour is what made the old two-tier split unreadable. */
-  --sel-here: rgba(42, 95, 165, 0.26);
-  --sel-elsewhere: rgba(245, 163, 55, 0.34);
+  --bg-panel: #f4f6f8;
+  --bg-header: #eceff3;
+  --fg: #13202b;
+  --fg-muted: #566676;
+  --fg-faint: #728190;
+  --border: #d3dbe2;
+  --type: var(--fg-muted);
+  --role: var(--fg-muted);
+  --node-id: var(--fg-faint);
+  /* Focus, dividers, links, and the selection's outline. */
+  --accent: #2a62b0;
+  /* The two highlight roles: blue for what the reader selected, amber for where
+     the pane links trace it. Each is a tint and an outline, in every pane and
+     in the source. The hues differ rather than one hue at two strengths, so
+     the roles are told apart at a glance. */
+  --sel-here: rgba(42, 98, 176, 0.13);
+  --sel-here-line: var(--accent);
+  --sel-elsewhere: rgba(214, 145, 40, 0.15);
+  --sel-elsewhere-line: #b87812;
+  --ok: #2c8a58;
   --caret: #d75a2e;
   --err: #c0392b;
   --warn: #b8860b;
   /* A deleted row's ink. Dimmed rather than struck through, and paired with a
      glyph and the word, so the flag carries on three channels rather than on
      colour alone. */
-  --deleted: #8a8a8a;
+  --deleted: #8a96a2;
+  /* Every edge of the graph, told apart by dash rather than by hue. */
+  --graph-ink: #6b7a89;
+  /* An operator's family, the square in its box's header. */
+  --family-source: #3d8b37;
+  --family-map: #8796a5;
+  --family-reshape: #7650b5;
+  --family-aggregate: #b0407a;
+  --family-store: #1a7f94;
+  --family-other: #9aa7b2;
+  --family-sink: var(--fg);
   /* Source syntax ink. Hues outside the bands the roles above own (red and
-     amber for errors and the caret, blue for selection, green for types), so a
-     coloured token never reads as a resolved span or a diagnostic. */
+     amber for errors and the caret, blue for selection), so a coloured token
+     never reads as a resolved span or a diagnostic. */
+  --syn-type: #0a6b3c;
   --syn-comment: #767676;
   --syn-keyword: #6f3fb3;
   --syn-literal: #00707f;
   --syn-special: #b0247a;
   --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  --ui: system-ui, -apple-system, "Segoe UI", sans-serif;
+  /* The header's height, which it is held to, and the height of a screen under
+     it: what a region of panes is tall. */
+  --header-height: 36px;
+  --screen: calc(100vh - var(--header-height));
+  /* The tallest a region is while the page scrolls: a screen less a pane's
+     title bar, so the next region's titles stay in view. */
+  --region-max: calc(var(--screen) - 30px);
+  /* The strip down the right edge that scrolls the page (`paneLayout.ts`). */
+  --gutter: 16px;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #1e1e1e;
-    --bg-panel: #242424;
-    --bg-header: #2c2c2c;
-    --fg: #e4e4e4;
-    --fg-muted: #9a9a9a;
-    --border: #3a3a3a;
-    --type: #6fcf97;
-    --node-id: #d8b25a;
-    --edge: #79a9e8;
-    --sel-here: rgba(121, 169, 232, 0.30);
-    --sel-elsewhere: rgba(245, 163, 55, 0.30);
+    --bg: #1b2026;
+    --bg-panel: #161a1f;
+    --bg-header: #20262d;
+    --fg: #e3e8ed;
+    --fg-muted: #9aa7b2;
+    --fg-faint: #7f8b98;
+    --border: #313a44;
+    --accent: #6ea2e0;
+    --sel-here: rgba(110, 162, 224, 0.2);
+    --sel-elsewhere: rgba(224, 162, 74, 0.16);
+    --sel-elsewhere-line: #d99a3e;
+    --ok: #4fbf83;
     --caret: #f18b40;
     --err: #ff6b5b;
     --warn: #e0b34a;
-    --deleted: #7d7d7d;
+    --deleted: #6b7785;
+    --graph-ink: #7d8b99;
+    --family-source: #6cc46a;
+    --family-map: #6f7d8b;
+    --family-reshape: #a687dd;
+    --family-aggregate: #e07aa8;
+    --family-store: #4bbfd6;
+    --family-other: #5d6975;
+    --syn-type: #6fcf97;
     --syn-comment: #8c8c8c;
     --syn-keyword: #c3a0f0;
     --syn-literal: #5ec8d6;
@@ -76,14 +118,20 @@ body {
 #app {
   display: flex;
   flex-direction: column;
-  height: 100vh;
+  min-height: 100vh;
 }
 
 /* Header / status bar */
+/* Held at the top while the page scrolls. It is never a scroll container, so
+   the wheel over it always moves the page. */
 .header {
+  position: sticky;
+  top: 0;
+  z-index: 20;
   display: flex;
   align-items: baseline;
   gap: 1rem;
+  height: var(--header-height);
   padding: 0.5rem 0.9rem;
   background: var(--bg-header);
   border-bottom: 1px solid var(--border);
@@ -116,6 +164,7 @@ body {
 .pane-menu {
   position: relative;
 }
+.layout-toggle,
 .pane-menu-button {
   font-family: var(--mono);
   font-size: 11px;
@@ -126,8 +175,16 @@ body {
   color: var(--fg-muted);
   cursor: pointer;
 }
+.layout-toggle:hover,
 .pane-menu-button:hover {
   background: rgba(127, 127, 127, 0.12);
+  color: var(--fg);
+}
+.layout-toggle {
+  margin-right: 0.4rem;
+}
+.layout-toggle[aria-pressed="true"] {
+  border-color: var(--accent);
   color: var(--fg);
 }
 .pane-menu-panel {
@@ -168,25 +225,142 @@ body {
 }
 
 /* N-pane layout: each pane gets an equal share (flex: 1 1 0). */
+/* Two regions, top and bottom (`paneLayout.ts`), each a row of panes. The
+   `row` layout leaves the bottom one empty and hidden. */
 .panels {
   display: flex;
-  flex: 1 1 auto;
-  min-height: 0;
+  flex-direction: column;
+  flex: none;
 }
+/* A region is a screen tall, unless the page scrolls. */
+.panes-region {
+  display: flex;
+  flex: none;
+  height: var(--screen);
+  min-width: 0;
+  overflow: hidden;
+}
+/* With the graph under the row of panes, the page scrolls, and neither region
+   is taller than `--region-max`. The graph's region is as tall as the graph
+   pane draws, and at least 260px, which leaves the detail panel room. The row
+   takes the rest of the screen, and at least half of it, so a short graph
+   leaves the page one screen tall. A height set on the divider under the row
+   (`.fixed`, `--top-height`) holds the row instead. */
+.panels.page-scrolls {
+  min-height: var(--screen);
+}
+.panels.page-scrolls > .panes-region {
+  height: auto;
+  max-height: var(--region-max);
+}
+.panels.page-scrolls > .panes-top {
+  flex: 1 0 calc(var(--screen) / 2);
+}
+.panels.page-scrolls > .panes-top.fixed {
+  flex: none;
+  height: var(--top-height);
+}
+.panels.page-scrolls > .panes-bottom {
+  min-height: 260px;
+}
+/* Fixed beside the page's scrollbar, so it stays under the pointer while the
+   page moves; the panes leave it the room. */
+.page-gutter {
+  display: none;
+}
+.panels.page-scrolls {
+  margin-right: var(--gutter);
+}
+.panels.page-scrolls > .page-gutter {
+  display: block;
+  position: fixed;
+  top: var(--header-height);
+  right: 0;
+  bottom: 0;
+  width: var(--gutter);
+  background: var(--bg-header);
+  border-left: 1px solid var(--border);
+}
+.panes-region.hidden {
+  display: none;
+}
+.panes-bottom {
+  border-top: 1px solid var(--border);
+}
+/* `--pane-weight` is the pane's share of its split, which `splitters.ts` writes
+   from `paneSizes.ts`. */
 .panel {
   display: flex;
   flex-direction: column;
-  flex: 1 1 0;
+  flex: var(--pane-weight, 1) 1 0;
   min-width: 0;
   min-height: 0;
+  /* A pane dragged narrower than its title clips it, rather than painting it
+     over its neighbour. */
+  overflow: hidden;
   border-right: 1px solid var(--border);
+}
+/* A divider takes no length: its grab region overhangs the border it sits
+   beside, so the panes' widths are their weights' alone. */
+.splitter {
+  position: relative;
+  flex: 0 0 0;
+  z-index: 3;
+  outline: none;
+  touch-action: none;
+}
+.splitter::before {
+  content: "";
+  position: absolute;
+  inset: 0 -4px 0 -4px;
+  cursor: col-resize;
+}
+.splitter-column::before {
+  inset: -4px 0 -4px 0;
+  cursor: row-resize;
+}
+.splitter:hover::after,
+.splitter:focus-visible::after,
+.splitter.dragging::after {
+  content: "";
+  position: absolute;
+  inset: 0 0 0 -2px;
+  width: 3px;
+  background: var(--accent);
+  opacity: 0.6;
+}
+.splitter-column:hover::after,
+.splitter-column:focus-visible::after,
+.splitter-column.dragging::after {
+  inset: -2px 0 0 0;
+  width: auto;
+  height: 3px;
+}
+/* A drag in progress keeps its cursor over the panes it passes, and selects no
+   text in them. */
+body.resizing-row,
+body.resizing-row * {
+  cursor: col-resize !important;
+  user-select: none;
+}
+body.resizing-column,
+body.resizing-column * {
+  cursor: row-resize !important;
+  user-select: none;
+}
+/* A pane dragged under `CLOSE_BELOW`, which closes if the drag ends there. */
+.split-closing {
+  background: color-mix(in srgb, var(--err) 28%, var(--bg-panel)) !important;
+}
+.split-closing > * {
+  opacity: 0.35;
 }
 .panel.hidden {
   display: none;
 }
 /* Not `:last-child` — that is DOM order, so hiding the rightmost pane would
-   leave a border against the window edge. renderApp marks the last *visible*
-   panel instead. */
+   leave a border against the window edge. `paneLayout.ts` marks each region's
+   last visible panel instead. */
 .panel.last-visible {
   border-right: none;
 }
@@ -236,8 +410,8 @@ body {
   color: var(--fg);
 }
 .pane-copy[data-state="copied"] {
-  color: var(--type);
-  border-color: var(--type);
+  color: var(--ok);
+  border-color: var(--ok);
 }
 .pane-copy[data-state="failed"] {
   color: var(--err);
@@ -286,7 +460,7 @@ body {
   opacity: 0.3;
 }
 .edge-label {
-  color: var(--edge);
+  color: var(--role);
   font-size: 11px;
 }
 .node-label {
@@ -315,7 +489,6 @@ body {
 .node-id {
   color: var(--node-id);
   font-size: 11px;
-  opacity: 0.85;
 }
 /* The operator pane draws a graph rather than rows, so its nodes are absolutely
    positioned over one SVG sheet of edges. Positions come from the layout; the
@@ -335,42 +508,102 @@ body {
   pointer-events: stroke;
   cursor: pointer;
 }
-/* Kind by colour and by dash, so the three stay apart in greyscale and for a
-   reader who cannot separate the hues. */
-.graph-edge-value {
-  stroke: var(--edge);
-  stroke-width: 1.4;
-  opacity: 0.65;
-}
-.graph-edge-share {
-  stroke: var(--node-id);
+/* Every edge in one ink, its kind told by the dash: solid for `value`, dashed
+   for `share`, dotted for a back edge. A dash needs no hue to read, so the
+   kinds stay apart in greyscale and for a reader who cannot separate hues. The
+   key's samples (`.graph-key-edge`) take the same rules, so the key cannot
+   disagree with the drawing. */
+.graph-edge-value,
+.graph-edge-share,
+.graph-edge-back,
+.graph-key-edge {
+  fill: none;
+  stroke: var(--graph-ink);
   stroke-width: 1.3;
-  stroke-dasharray: 4 3;
-  opacity: 0.8;
 }
-/* A back edge closes a cycle — an edge a `CycleSlot` filled. It is bowed out to
-   the side as well as dotted, so the return reads from the shape and not only
-   the colour, and it overrides the `value` or `share` styling it also carries. */
-.graph-edge-back {
-  stroke: var(--caret);
+.graph-edge-share,
+.graph-key-edge[data-kind="share"] {
+  stroke-dasharray: 5 4;
+}
+/* A back edge closes a cycle — an edge a `CycleSlot` filled. It is bowed out
+   below the graph as well as dotted, so the return reads from the shape, and
+   it overrides the `value` or `share` styling it also carries. */
+.graph-edge-back,
+.graph-key-edge[data-kind="back"] {
   stroke-width: 1.5;
   stroke-dasharray: 1.5 3.5;
-  opacity: 0.9;
 }
+/* A box is a column of fixed-height lines, which `web/src/graph/box.ts` decides
+   and sizes: the layout needs each box's height before anything is drawn, so no
+   line here may wrap or change height. Every size and weight the layout
+   measures with is a `--layout-*` property, which `OperatorView` writes from
+   `box.ts`'s `BOX`; a rule here that sizes a box any other way draws it at a
+   size the layout did not place (`markCut` in `operatorView.ts` reports it).
+   The faces are `--mono` and `--ui`, which the measure reads. */
 .graph-node {
   position: absolute;
   display: flex;
-  align-items: center;
-  gap: 0.3em;
-  padding-right: 0.4em;
+  flex-direction: column;
+  padding: var(--layout-pad-y) var(--layout-pad-x);
   background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  white-space: nowrap;
+  border: var(--layout-border) solid var(--border);
+  border-radius: 6px;
+  box-shadow: 0 1px 2px rgba(19, 32, 43, 0.06);
+  white-space: pre;
   overflow: hidden;
-  font-size: 11px;
+  font-family: var(--mono);
+  font-size: var(--layout-line-size);
+  font-weight: var(--layout-line-weight);
   cursor: default;
 }
+/* The family's square, the operator's name in the UI face, and its id at the
+   right edge. */
+.graph-head {
+  display: flex;
+  align-items: center;
+  gap: var(--layout-head-gap);
+  flex: 0 0 var(--layout-head-line);
+  line-height: var(--layout-head-line);
+}
+.graph-head .node-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-family: var(--ui);
+  font-size: var(--layout-name-size);
+  font-weight: var(--layout-name-weight);
+}
+.graph-head .node-id {
+  margin-left: auto;
+  padding-left: var(--layout-id-pad);
+  font-size: var(--layout-line-size);
+}
+.graph-line {
+  flex: 0 0 var(--layout-line);
+  line-height: var(--layout-line);
+  font-size: var(--layout-line-size);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* A wrapped tiling's continuation, set in. */
+.graph-line.graph-cont {
+  padding-left: var(--layout-indent);
+}
+/* An operator's family (`graph/family.ts`). The family a kind has no place
+   for is hollow. */
+.graph-swatch {
+  flex: 0 0 var(--layout-swatch);
+  width: var(--layout-swatch);
+  height: var(--layout-swatch);
+  border-radius: 2px;
+  box-shadow: inset 0 0 0 1.5px var(--family-other);
+}
+.graph-swatch[data-family="source"] { background: var(--family-source); box-shadow: none; }
+.graph-swatch[data-family="map"] { background: var(--family-map); box-shadow: none; }
+.graph-swatch[data-family="reshape"] { background: var(--family-reshape); box-shadow: none; }
+.graph-swatch[data-family="aggregate"] { background: var(--family-aggregate); box-shadow: none; }
+.graph-swatch[data-family="store"] { background: var(--family-store); box-shadow: none; }
+.graph-swatch[data-family="sink"] { background: var(--family-sink); box-shadow: none; }
 /* Layout failed, so there are no coordinates to position against: the same
    boxes stack as rows and stay clickable, rather than the pane going blank. */
 .graph-canvas.graph-listed {
@@ -380,95 +613,87 @@ body {
   padding: 6px;
 }
 .graph-canvas.graph-listed .graph-node {
-  position: static;
+  position: relative;
 }
 .graph-failed {
   color: var(--err);
   font-size: 11px;
   padding-bottom: 4px;
 }
-/* A sink is where the program ends, which is the one distinction worth a
-   border of its own. */
-/* The tiling gives way first when a box reaches its width cap, so the label and
-   the id stay whole. */
-.graph-node .node-type {
-  min-width: 0;
-  max-width: 110px;
-  flex: 0 1 auto;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  font-size: 10px;
+/* An input's role, beside the edge where it enters a consumer that draws two
+   or more. Haloed in the pane's background, so a wire passing behind it does
+   not cut the text. */
+.graph-role {
+  font-family: var(--mono);
+  font-size: var(--layout-label-size);
+  font-weight: var(--layout-line-weight);
+  fill: var(--role);
+  paint-order: stroke;
+  stroke: var(--bg-panel);
+  stroke-width: 3px;
+  stroke-linejoin: round;
+  pointer-events: none;
 }
-.graph-node .node-label,
-.graph-node .node-id {
-  flex: 0 0 auto;
+.graph-arrow path {
+  fill: var(--graph-ink);
 }
-/* Arrowheads take the colour of the stroke they end. */
-.graph-arrow-value path {
-  fill: var(--edge);
-  opacity: 0.65;
-}
-.graph-arrow-share path {
-  fill: var(--node-id);
-  opacity: 0.8;
-}
-.graph-arrow-back path {
-  fill: var(--caret);
-  opacity: 0.9;
-}
-.graph-node[data-role="sink"] {
-  border-color: var(--caret);
-}
-.graph-strip {
-  align-self: stretch;
-  flex: 0 0 3px;
-  background: var(--border);
-}
-.graph-node[data-role="sink"] .graph-strip {
-  background: var(--caret);
-}
-/* A constant drawn inside the operator that reads it, labelled by its type,
-   which is the only thing its own node carried. It keeps its id, because a
-   pane link may name it. */
+/* A constant drawn inside the operator that reads it, as a line of its own:
+   the input it fills, then its type, which is the only thing its own node
+   carried. It keeps its id, because a pane link may name it. Cut at the box's
+   edge; its title and, once selected, the detail panel have it whole. */
 .graph-chip {
-  font-size: 9.5px;
   color: var(--type);
-  border: 1px solid var(--border);
-  border-radius: 3px;
-  padding: 0 0.25em;
-  max-width: 5em;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  border-radius: 2px;
+}
+.graph-chip-role {
+  color: var(--role);
 }
 /* An operator suppressed from the drawing, on the edge that replaced it. The
    edge is a two-pixel target; this is one a reader can hit. */
-.graph-glyph {
+.graph-glyph,
+.graph-key-glyph {
   position: absolute;
-  width: 9px;
-  height: 9px;
-  margin: -4.5px 0 0 -4.5px;
-  border: 1.5px solid var(--edge);
-  background: var(--bg);
-  border-radius: 2px;
-  transform: rotate(45deg);
+  width: 7px;
+  height: 7px;
+  margin: -3.5px 0 0 -3.5px;
+  border: 1.3px solid var(--graph-ink);
+  border-radius: 50%;
+  background: var(--bg-panel);
   cursor: default;
 }
-.graph-glyph[data-kind="share"] {
-  border-color: var(--node-id);
+.graph-node:hover {
+  border-color: var(--fg-faint);
 }
+/* The two highlight roles as every pane paints them, a tint and an outline.
+   The tint goes over the box's own background, which would otherwise let the
+   pane's show through. The selected box also takes a ring, which finds it in a
+   large graph. */
 .graph-node.selected,
-.graph-glyph.selected,
-.graph-chip.selected {
-  background: var(--sel-here);
-  border-color: var(--edge);
+.graph-key-node.selected {
+  border-color: var(--sel-here-line);
+  background: linear-gradient(var(--sel-here), var(--sel-here)), var(--bg);
+  box-shadow: 0 0 0 3px var(--sel-here);
 }
 .graph-node.linked,
-.graph-glyph.linked,
+.graph-key-node.linked {
+  border-color: var(--sel-elsewhere-line);
+  background: linear-gradient(var(--sel-elsewhere), var(--sel-elsewhere)), var(--bg);
+}
+.graph-chip.selected {
+  background: var(--sel-here);
+  box-shadow: inset 0 0 0 1px var(--sel-here-line);
+}
 .graph-chip.linked {
   background: var(--sel-elsewhere);
+  box-shadow: inset 0 0 0 1px var(--sel-elsewhere-line);
 }
-.graph-node:hover {
-  background: rgba(127, 127, 127, 0.12);
+.graph-glyph.selected {
+  background: var(--sel-here-line);
+  border-color: var(--sel-here-line);
+}
+.graph-glyph.linked {
+  background: var(--sel-elsewhere-line);
+  border-color: var(--sel-elsewhere-line);
 }
 .tree-children {
   margin-left: 1.1em;
@@ -577,7 +802,7 @@ body {
   background: none;
   font-family: var(--mono);
   font-size: 11px;
-  color: var(--edge);
+  color: var(--accent);
   cursor: pointer;
   text-align: left;
 }
@@ -591,7 +816,7 @@ body {
   background: none;
   font-family: var(--mono);
   font-size: 11px;
-  color: var(--edge);
+  color: var(--accent);
   cursor: pointer;
   text-align: left;
 }
@@ -603,22 +828,25 @@ body {
      - the caret is where the reader clicked;
      - `.cm-sel-node` is the span the click resolved to, in the pane the
        gesture happened in;
-     - `.cm-link-node` is a span some *other* pane traces the same node to,
+     - `.cm-link-node` is a span some other pane traces the same node to,
        which is a different claim and so a different colour rather than the
-       same one fainter. */
+       same one fainter.
+   Each takes its role's tint, and its role's line under the text: a span runs
+   on across lines, and an outline would box every line of it. */
 .cm-sel-node {
   background: var(--sel-here);
   border-radius: 2px;
+  box-shadow: inset 0 -1px 0 var(--sel-here-line);
 }
 .cm-link-node {
   background: var(--sel-elsewhere);
   border-radius: 2px;
-  box-shadow: inset 0 -1px 0 var(--caret);
+  box-shadow: inset 0 -1px 0 var(--sel-elsewhere-line);
 }
 
 /* Source syntax, one rule per Vim group in `editors/highlight-classes.json`
    (`cambraSyntax.ts`, `cssClasses`). Literals share one ink, and keywords
-   another. Types take `--type`, the ink the tree panes give a node's type.
+   another.
    `:=`, `<<`, `<<=` and the lambda `\` are Special: the places a program
    moves a value into a store, a feed or a function body. */
 .cm-cambra-Comment {
@@ -649,7 +877,7 @@ body {
   font-weight: 600;
 }
 .cm-cambra-Type {
-  color: var(--type);
+  color: var(--syn-type);
 }
 .cm-cambra-PreProc {
   color: var(--syn-special);
@@ -696,7 +924,7 @@ body {
   color: var(--fg-muted);
   padding: 2px 6px;
   margin-bottom: 2px;
-  border-left: 3px solid var(--sel-elsewhere);
+  border-left: 3px solid var(--sel-elsewhere-line);
   background: var(--bg-header);
   cursor: help;
 }
@@ -704,12 +932,16 @@ body {
 /* The same two roles the source pane paints, in the same two colours: blue for
    what the reader selected, amber for where the panes trace it. The coding has
    to be one coding — a row lit for a different reason than the span that lit it
-   is the thing that made this unreadable. */
+   is the thing that made this unreadable. A row takes its role's tint and its
+   role's line down the left edge, which joins across a run of rows where an
+   outline would box each one. */
 .tree-row.selected {
   background: var(--sel-here);
+  box-shadow: inset 2px 0 0 var(--sel-here-line);
 }
 .tree-row.linked {
   background: var(--sel-elsewhere);
+  box-shadow: inset 2px 0 0 var(--sel-elsewhere-line);
 }
 .twisty.clickable {
   cursor: pointer;
@@ -867,12 +1099,12 @@ button.live-group-head:hover {
    which is what makes a hue-only ring indistinguishable under dichromacy.
 
    Hues avoid the bands the semantic tokens already own — err/caret 29-86°,
-   node-id/warn, type 155°, edge/sel-here 250-256° — so a chip never reads as an
-   error or a selection. That reserves the whole warm half, and the warm half is
-   what survives colour-vision deficiency, so lightness carries the separation
-   instead of hue. Three of the seven land on Coral Coast's cool family:
-   teal near `--color-lagoon`, ocean near `--color-deep-sea`, slate near
-   `--color-muted`.
+   warn/sel-elsewhere-line, ok/syn-type 155°, accent/sel-here 250-256° — so a
+   chip never reads as an error or a selection. That reserves the whole warm
+   half, and the warm half is what survives colour-vision deficiency, so
+   lightness carries the separation instead of hue. Three of the seven land on
+   Coral Coast's cool family: teal near `--color-lagoon`, ocean near
+   `--color-deep-sea`, slate near `--color-muted`.
 
    Every fill/ink pair clears WCAG 2.2 SC 1.4.3 at 4.5:1 (the chip's text is
    11.96px at normal weight, so the large-text 3:1 allowance does not apply);
@@ -1046,8 +1278,252 @@ button.live-group-head:hover {
   color: var(--fg);
 }
 .edit-status[data-kind="ok"] {
-  color: var(--type);
+  color: var(--ok);
 }
 .edit-status[data-kind="error"] {
   color: var(--err);
+}
+
+/* ---------------------------------------------------------------------------
+   The operator pane's body: the graph scrolls on its own, and the selected
+   operator's details sit under it. A left-to-right graph is wide and short, so
+   the panel takes height the graph leaves unused. */
+.panel-body.graph-body {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+/* The graph and its key, one column beside or above the detail panel. */
+.graph-view {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+}
+.graph-scroll {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+}
+/* Under the other panes the graph is wide and short, so the detail panel goes
+   at its right end rather than under it. The key runs under both, so opening
+   the detail panel changes neither the key's width nor the region's height.
+   The view steps aside (`display: contents`) so that its drawing and its key
+   take cells of the grid; its `--layout-*` properties still reach them. The
+   detail panel's content does not size the region (`contain: size`), so the
+   panel scrolls in the height the drawing sets. */
+.layout-below .panes-bottom .graph-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-rows: minmax(0, 1fr) auto;
+}
+.layout-below .panes-bottom .graph-view {
+  display: contents;
+}
+.layout-below .panes-bottom .graph-scroll {
+  grid-area: 1 / 1;
+}
+.layout-below .panes-bottom .graph-key {
+  grid-area: 2 / 1 / 3 / 3;
+  max-height: none;
+}
+.layout-below .panes-bottom .operator-detail {
+  grid-area: 1 / 2;
+  width: 380px;
+  max-height: none;
+  contain: size;
+  border-top: none;
+  border-left: 1px solid var(--border);
+}
+.operator-detail {
+  flex: 0 1 auto;
+  max-height: 55%;
+  overflow: auto;
+  border-top: 1px solid var(--border);
+  background: var(--bg);
+  font-size: 12px;
+  padding: 0.4rem 0.9rem 0.6rem;
+}
+.operator-detail[hidden] {
+  display: none;
+}
+.detail-head {
+  display: flex;
+  align-items: baseline;
+  gap: 0.4rem;
+  margin-bottom: 0.3rem;
+  font-size: 13px;
+}
+.detail-close {
+  margin-left: auto;
+  border: none;
+  background: none;
+  color: var(--fg-muted);
+  font-size: 15px;
+  cursor: pointer;
+}
+.detail-close:hover {
+  color: var(--fg);
+}
+.detail-source-text {
+  font-family: var(--mono);
+  font-size: 11px;
+}
+.detail-missing {
+  color: var(--fg-muted);
+  font-style: italic;
+}
+/* Field names in a narrow column, values beside them. */
+.detail-grid {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0.25rem 0.8rem;
+  margin: 0;
+}
+.detail-grid dt {
+  color: var(--fg-muted);
+  font-size: 11px;
+}
+.detail-grid dd {
+  margin: 0;
+  min-width: 0;
+  font-family: var(--mono);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+.detail-line {
+  color: var(--fg-muted);
+  margin-right: 0.5rem;
+}
+.detail-source-text {
+  white-space: pre-wrap;
+}
+/* In a narrow pane the operator goes to the next line, whole, rather than
+   breaking between characters. */
+.detail-edge {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 0.5rem;
+}
+.detail-role {
+  min-width: 5em;
+  color: var(--role);
+}
+.detail-kind {
+  min-width: 6em;
+  color: var(--fg-muted);
+}
+.detail-jump {
+  display: inline-flex;
+  gap: 0.3rem;
+  white-space: nowrap;
+  border: none;
+  background: none;
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+.detail-jump:hover .node-label {
+  text-decoration: underline;
+}
+.detail-values .live-producer,
+.detail-values .live-row {
+  padding-left: 0;
+}
+
+/* ---------------------------------------------------------------------------
+   The graph's key, a strip under the graph rather than over it, so it covers
+   none of the drawing. It folds to its title. */
+.graph-key[hidden] {
+  display: none;
+}
+.graph-key {
+  display: flex;
+  align-items: baseline;
+  gap: 3px 16px;
+  flex: 0 0 auto;
+  max-height: 40%;
+  overflow: auto;
+  padding: 4px 10px;
+  border-top: 1px solid var(--border);
+  background: var(--bg);
+  font: 11px/17px var(--ui);
+  color: var(--fg-muted);
+}
+.graph-key-toggle {
+  flex: 0 0 auto;
+  padding: 0;
+  border: none;
+  background: none;
+  font: 600 11px/17px var(--ui);
+  color: var(--fg);
+  cursor: pointer;
+}
+.graph-key-toggle::after {
+  content: " ▾";
+  color: var(--fg-faint);
+}
+.graph-key-toggle[aria-expanded="false"]::after {
+  content: " ▸";
+}
+.graph-key-body,
+.graph-key-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  min-width: 0;
+}
+.graph-key-body {
+  gap: 3px 22px;
+}
+.graph-key-body[hidden] {
+  display: none;
+}
+.graph-key-group {
+  gap: 3px 12px;
+}
+.graph-key-title {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--fg-faint);
+}
+.graph-key-item {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+.graph-key-sample {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 14px;
+}
+.graph-key-sample svg {
+  overflow: visible;
+}
+.graph-key-glyph {
+  left: 50%;
+  top: 50%;
+}
+.graph-key-node {
+  width: 22px;
+  height: 12px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg);
+}
+.graph-key-role {
+  font: 9.5px var(--mono);
+  color: var(--role);
+}
+.graph-key-chip {
+  font: 10px var(--mono);
+  color: var(--type);
 }

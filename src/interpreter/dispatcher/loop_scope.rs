@@ -37,7 +37,9 @@ pub(super) enum LoopSchedule {
     #[default]
     New,
     BetweenRounds {
-        /// An emitted position left undecided. The next request retries it first.
+        /// The emitted positions left undecided: within a run, the one position a round parked
+        /// on; at a run's first request, those an earlier run left undecided. The next request
+        /// retries them first.
         rerun: Option<TileGuard>,
     },
     InRound {
@@ -693,6 +695,15 @@ impl Body {
             .map(|retry| retry.guard)
     }
 
+    /// Whether positions wait for inputs (`Offered::retry`), ready or not.
+    pub(super) fn waits_for_inputs(&self) -> bool {
+        self.offers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retry
+            .is_some()
+    }
+
     /// A peer changed the transaction store. Retry any parked positions. An attempt already
     /// in progress checks the store epoch when it settles.
     pub(super) fn offer_waiting(&self) {
@@ -829,6 +840,15 @@ impl InductionStoreProducer {
 
     /// Begin the loop's finish: close the body's sources and the step's arrivals, so the step
     /// finishes once every inner pipeline has.
+    ///
+    /// # Panics
+    ///
+    /// Where a request is open, or a position waits for inputs: a round left undecided
+    /// (`LoopSchedule::BetweenRounds::rerun`) or a parked retry (`Offered::retry`). A root loop's
+    /// pipeline stays open while one of its positions waits ([`Body::queue_offered`]). A
+    /// nested loop's pipeline closes in the drain of the loop around it. A row the nested loop
+    /// leaves waiting leaves a position of that loop waiting, so that drain has not begun
+    /// (`src/interpreter/design-dispatcher.md`, "A loop in rounds").
     pub(super) fn begin_shared_finish(
         &mut self,
         schedule: &mut LoopSchedule,
@@ -837,9 +857,14 @@ impl InductionStoreProducer {
         assert!(
             matches!(
                 schedule,
-                LoopSchedule::New | LoopSchedule::BetweenRounds { .. }
+                LoopSchedule::New | LoopSchedule::BetweenRounds { rerun: None }
             ),
-            "a scope finishes after completing its requests"
+            "a loop finishes after completing its requests, with no round left undecided"
+        );
+        assert!(
+            !self.run().body.waits_for_inputs(),
+            "a loop finishes with no position waiting for inputs: its pipeline stays open while \
+             one waits"
         );
         *schedule = LoopSchedule::Draining;
         self.run().body.begin_drain(dispatcher);
@@ -862,7 +887,7 @@ impl InductionStoreProducer {
         self.run = None;
     }
 
-    pub(crate) fn begin_loop_run(&mut self) {
+    pub(crate) fn begin_loop_run(&self) {
         let Some(run) = &self.run else { return };
         let count = run.body.members.len();
         for local in 0..count {
@@ -1018,19 +1043,33 @@ impl InductionStoreProducer {
             ),
             "a loop completes one request before starting another"
         );
-        let waited = self.run().body.take_waited();
-        let covers = match &waited {
-            Some(waited) => package.guard.union(waited),
-            None => package.guard.clone(),
-        };
+        let mut waited = self.run().body.take_waited();
         if matches!(schedule, LoopSchedule::New) {
+            // An earlier run's plan held the positions its drive emitted and its store left
+            // undecided as waiting and as the round to rerun. A new plan holds neither, and the
+            // retained drive still has their rows in its window. The first request takes them as waiting:
+            // it steps the store over them first and runs their round again. See
+            // `src/interpreter/design-dispatcher.md`, "Waiting for input completion".
+            let carried = self.emitted_undecided();
+            if !carried.is_empty() {
+                waited = Some(match waited {
+                    Some(waited) => waited.union(&carried),
+                    None => carried.clone(),
+                });
+            }
             // The drive reads before the opening step, so the step emits no position outside
             // a round. Each emitted position must run the body before the next store step.
             self.read_source();
             let none = self.input_tiling(InputId::ONLY).empty_guard();
             self.consume_impl(InputId::ONLY, none);
-            *schedule = LoopSchedule::BetweenRounds { rerun: None };
+            *schedule = LoopSchedule::BetweenRounds {
+                rerun: (!carried.is_empty()).then_some(carried),
+            };
         }
+        let covers = match &waited {
+            Some(waited) => package.guard.union(waited),
+            None => package.guard.clone(),
+        };
         let rows = !matches!(self.tiling(), Tiling::Store { .. });
         if rows {
             self.read_source();
@@ -1046,6 +1085,18 @@ impl InductionStoreProducer {
             waited: waited.is_some(),
             package,
         }
+    }
+
+    /// The positions the drive has emitted or read past and the store has not decided.
+    fn emitted_undecided(&self) -> TileGuard {
+        let mut emitted = None;
+        self.reach_local(self.drive(), &mut |breaker, input| {
+            emitted = Some(breaker.input_released(input));
+        });
+        let emitted = emitted.expect("a reach calls the breaker it reaches");
+        let all = self.input_tiling(InputId::ONLY).universal_guard();
+        self.unreleased_input(InputId::ONLY, &all)
+            .intersect(&emitted)
     }
 
     /// Keep `waiting`, the positions a request leaves undecided, waiting for inputs: a push that
@@ -1222,10 +1273,7 @@ impl InductionStoreProducer {
 pub(super) fn reach_member(member: &Member, call: &mut Call<'_>) {
     match member {
         Member::Scope(store) => call(&mut *induction(store), InputId::ONLY),
-        Member::Chain(handle) => call(
-            &mut *handle.write().unwrap_or_else(PoisonError::into_inner),
-            InputId::ONLY,
-        ),
+        Member::Chain(handle) => call(&**handle, InputId::ONLY),
     }
 }
 
@@ -1554,6 +1602,52 @@ mod tests {
         assert!(scope.body_mut().take_waited().is_none());
     }
 
+    /// A loop's pipeline over a source started whole stays open while a position waits, so the
+    /// wake queues the retry there and the pipeline closes only after it.
+    #[test]
+    fn a_loop_started_whole_stays_open_while_a_position_waits() {
+        let compiled = Compiled::of(SUM);
+        let dispatcher = &compiled.dispatcher;
+        let request = PipelineId(0);
+        let input = induction(&compiled.scope).input_tiling(InputId::ONLY);
+        compiled
+            .execution
+            .start_whole(dispatcher, request, &input, &input.empty_guard());
+        let package = dispatcher.claim_of(request).expect("the whole input");
+        let mut scope = induction(&compiled.scope);
+        let (entry, placement) = Entry::unplaced(input);
+        let body = scope.body_mut();
+        let waiting = keys_between(0, 0);
+        body.set_waiting(Some(waiting.clone()), Some(&placement));
+        dispatcher.acknowledge(package);
+        assert!(!body.queue_offered(dispatcher, true));
+        assert!(
+            !dispatcher.ready_to_finish(request.0),
+            "a loop's pipeline stays open while a position waits"
+        );
+        entry.wake(&Projection::Everything);
+        assert!(body.queue_offered(dispatcher, true));
+        let retry = dispatcher.claim_of(request).expect("the woken retry");
+        assert_eq!(retry.guard, waiting);
+        assert_eq!(body.take_waited(), Some(waiting));
+        body.set_waiting(None, None);
+        dispatcher.acknowledge(retry);
+        assert!(body.queue_offered(dispatcher, true), "the scope closes it");
+        assert!(dispatcher.ready_to_finish(request.0));
+    }
+
+    #[test]
+    #[should_panic(expected = "a loop finishes with no position waiting for inputs")]
+    fn a_loop_does_not_begin_its_finish_while_a_position_waits() {
+        let compiled = Compiled::of(SUM);
+        let mut scope = induction(&compiled.scope);
+        scope.body_mut().set_waiting(Some(keys_between(0, 0)), None);
+        scope.begin_shared_finish(
+            &mut LoopSchedule::BetweenRounds { rerun: None },
+            &compiled.dispatcher,
+        );
+    }
+
     /// `total` summed over `[1, 2, 3]` and written to `out`: 6.
     const SUM: &str = indoc! {"
         out = test_sink()
@@ -1873,19 +1967,19 @@ mod tests {
         compiled
             .execution
             .close_on_reads(&mut compiled.dispatcher, request);
-        let tiling = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let tiling = Tiling::cells(Extent::Base(BaseType::Int));
         let (input, _, _) =
             ProjectionSpy::new(Tile::Scalar(ColumnValue::Ints(vec![1])), tiling.clone());
         let mut memo = MemoProducer::over(Box::new(input), &tiling);
-        memo.base_mut().downstream = Some(Arc::new(OfferRows(
+        memo.base_mut().pushing_to(Arc::new(OfferRows(
             induction(&compiled.scope).body_mut().offers.clone(),
         )));
-        let handle: BreakerHandle = Arc::new(RwLock::new(memo));
+        let handle: BreakerHandle = Arc::new(memo);
         let workers = compiled
             .execution
             .worker_pool(&mut compiled.dispatcher, 2, |p| {
                 assert_eq!(p, feeder.0);
-                Some(workers::WorkerBreaker::Chain(handle.clone()))
+                Some(handle.clone())
             });
         let dispatcher = &compiled.dispatcher;
         let entries = {
@@ -2246,22 +2340,22 @@ mod tests {
     }
 
     /// A call on the drive [`with_drive`] finds.
-    type OnDrive<'f> = dyn FnMut(&mut dyn TileProducer) + 'f;
+    type OnDrive<'f> = dyn FnMut(&dyn TileProducer) + 'f;
 
     /// Call `f` with the drive in `scope`'s store's chain: the producer that answers a next
     /// position.
-    fn with_drive(scope: &mut InductionStoreProducer, f: impl FnOnce(&mut dyn TileProducer)) {
-        fn find(producer: &mut dyn TileProducer, f: &mut Option<&mut OnDrive<'_>>) {
+    fn with_drive(scope: &mut InductionStoreProducer, f: impl FnOnce(&dyn TileProducer)) {
+        fn find(producer: &dyn TileProducer, f: &mut Option<&mut OnDrive<'_>>) {
             if producer.next_position().is_some() {
                 (f.take().expect("one drive in the store's chain"))(producer);
                 return;
             }
-            producer.visit_input_producers_mut(&mut |_, input| find(input, f));
+            producer.visit_chain_inputs(&mut |_, input| find(input, f));
         }
         let mut f = Some(f);
-        let mut call = |drive: &mut dyn TileProducer| (f.take().expect("called once"))(drive);
+        let mut call = |drive: &dyn TileProducer| (f.take().expect("called once"))(drive);
         let mut call: Option<&mut OnDrive<'_>> = Some(&mut call);
-        scope.visit_input_producers_mut(&mut |_, input| find(input, &mut call));
+        scope.visit_chain_inputs(&mut |_, input| find(input, &mut call));
         assert!(call.is_none(), "the store's chain holds a drive");
     }
 
@@ -2285,20 +2379,20 @@ mod tests {
         // As the scope's first consume does: the drive reads its source, then the store opens.
         induction(&compiled.scope).read_source();
         {
-            let mut store = induction(&compiled.scope);
+            let store = induction(&compiled.scope);
             let none = store.input_tiling(InputId::ONLY).empty_guard();
             store.consume_in_pipeline(InputId::ONLY, none);
         }
-        let held = |drive: &mut dyn TileProducer| {
+        let held = |drive: &dyn TileProducer| {
             drive
-                .as_breaking_mut()
+                .as_breaking()
                 .expect("the drive is a pipeline breaker")
                 .complete()
         };
         with_drive(&mut induction(&compiled.scope), |drive| {
             assert_eq!(drive.next_position(), Some(Some(vec![Value::UInt(0)])));
             let breaker = drive
-                .as_breaking_mut()
+                .as_breaking()
                 .expect("the drive is a pipeline breaker");
             breaker.consume_in_pipeline(InputId::ONLY, keys_between(1, 1));
             breaker.consume_in_pipeline(
@@ -2310,7 +2404,7 @@ mod tests {
                 "nothing emitted"
             );
             let breaker = drive
-                .as_breaking_mut()
+                .as_breaking()
                 .expect("the drive is a pipeline breaker");
             breaker.consume_in_pipeline(InputId::ONLY, keys_between(0, 0));
             assert!(

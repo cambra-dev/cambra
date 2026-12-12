@@ -19,41 +19,50 @@ use crate::{
 /// `__` spelling lowering mints is; uniquification gives each loop its own.
 pub(super) const LOOP_POSITION: &str = "__pos";
 
-/// Return `true` if any statement in `stmts` contains a `yield` expression
-/// (checked recursively through `if` guards and nested `for` loops).
+/// Whether a `yield` statement sits in `stmts` or beneath it, in the blocks [`any_stmt_beneath`]
+/// enters: a nested `for` body, an `if` branch or its `else`, a `match` arm, a `try` block or an
+/// `except` clause.
 ///
-/// Does not recurse into `with`/`try` blocks — those are rejected later by
-/// the "only assignments and function definitions" check in `lower_for_body_stmts`.
+/// A `yield` in a `with` body is not found. Lowering refuses it there as "yield outside a
+/// generator for-loop context".
 pub(super) fn for_body_has_yield(stmts: &[Spanned<ChlStmt>]) -> bool {
-    stmts.iter().any(stmt_has_yield)
+    any_stmt_beneath(stmts, &|stmt| match &stmt.node {
+        ChlStmt::Expr(value) => matches!(value.node, ChlExpr::Yield(_)),
+        _ => false,
+    })
 }
 
-fn stmt_has_yield(stmt: &Spanned<ChlStmt>) -> bool {
-    match &stmt.node {
-        ChlStmt::Expr(value) => matches!(&value.node, ChlExpr::Yield(_)),
-        ChlStmt::For { body, .. } => for_body_has_yield(body),
-        node => node.branch_blocks().into_iter().any(for_body_has_yield),
-    }
-}
-
-/// Return `true` if any statement in `stmts` contains a `<<` feed expression
-/// (checked recursively through `if` guards and nested `for` loops), mirroring
-/// [`for_body_has_yield`].
+/// Whether a `<<` feed statement sits in `stmts` or beneath it, in the blocks
+/// [`for_body_has_yield`] searches.
 ///
 /// Used to keep a feed-bearing side-effect loop on the `Compose`/`channelize`
 /// path: only a loop with neither a feed nor a yield (a bare-effect body such
 /// as `for x: bump(cnt)`, whose only possible effect is a hidden mutable write
 /// inside a call) is routed to the direct-mirror `For` marker.
 pub(super) fn for_body_has_feed(stmts: &[Spanned<ChlStmt>]) -> bool {
-    stmts.iter().any(stmt_has_feed)
+    any_stmt_beneath(stmts, &|stmt| match &stmt.node {
+        ChlStmt::Expr(value) => matches!(value.node, ChlExpr::Feed { .. }),
+        _ => false,
+    })
 }
 
-fn stmt_has_feed(stmt: &Spanned<ChlStmt>) -> bool {
-    match &stmt.node {
-        ChlStmt::Expr(value) => matches!(&value.node, ChlExpr::Feed { .. }),
-        ChlStmt::For { body, .. } => for_body_has_feed(body),
-        node => node.branch_blocks().into_iter().any(for_body_has_feed),
-    }
+/// Whether `p` holds of a statement in `stmts` or of one beneath it: in a `for` body or one of
+/// a statement's [`branch_blocks`](ChlStmt::branch_blocks) (an `if` branch or its `else`, a
+/// `match` arm, a `try` block or an `except` clause). The search enters nothing else: not a
+/// `def` body, a `with` body, an `impl` or instance block, the statement under `pub`, or any
+/// expression, so it misses an `if` or `match` in value position ([`ChlExpr::Block`],
+/// [`block_value_stmt`]).
+fn any_stmt_beneath(stmts: &[Spanned<ChlStmt>], p: &dyn Fn(&Spanned<ChlStmt>) -> bool) -> bool {
+    stmts.iter().any(|stmt| {
+        p(stmt)
+            || match &stmt.node {
+                ChlStmt::For { body, .. } => any_stmt_beneath(body, p),
+                node => node
+                    .branch_blocks()
+                    .into_iter()
+                    .any(|block| any_stmt_beneath(block, p)),
+            }
+    })
 }
 
 /// Whether the loop body contains a `with begin():` transaction block, as one of its
@@ -83,13 +92,8 @@ fn is_with(stmt: &Spanned<ChlStmt>) -> bool {
 /// path, whose body is a statement chain exception elimination rewrites, and which carries the
 /// loop state it adds when an exception escapes the body.
 pub(super) fn for_body_has_exceptions(stmts: &[Spanned<ChlStmt>]) -> bool {
-    stmts.iter().any(|stmt| match &stmt.node {
-        ChlStmt::Raise(_) | ChlStmt::Try { .. } => true,
-        ChlStmt::For { body, .. } => for_body_has_exceptions(body),
-        node => node
-            .branch_blocks()
-            .into_iter()
-            .any(for_body_has_exceptions),
+    any_stmt_beneath(stmts, &|stmt| {
+        matches!(stmt.node, ChlStmt::Raise(_) | ChlStmt::Try { .. })
     })
 }
 
@@ -179,7 +183,7 @@ pub(super) fn lower_generator_for(
         let frame_introduced = HashSet::from([iter_var.clone()]);
         // Plain yield without loop-carried mutation: desugar yield → defer + feed.
         let defer_name = ctx.fresh_result_name();
-        // The loop target shadows a like-named transactional mutable variable in the body.
+        // The loop target shadows a like-named root cell in the body.
         let for_body = ctx.with_shadowed([iter_var.clone()], |ctx| {
             lower_for_body_stmts(
                 body,
@@ -204,7 +208,7 @@ pub(super) fn lower_generator_for(
     } else {
         let source = lower_loop_source(iter, ctx)?;
         let frame_introduced = HashSet::from([iter_var.clone()]);
-        // The loop target shadows a like-named transactional mutable variable in the body.
+        // The loop target shadows a like-named root cell in the body.
         let for_body = ctx.with_shadowed([iter_var.clone()], |ctx| {
             lower_for_body_stmts(body, None, outer_bindings, frame_introduced, ctx)
         })?;
@@ -360,6 +364,7 @@ pub(super) fn lower_loop_source(
             assoc: Vec::new(),
             trait_,
             function: ITERABLE_ELEMENTS.into(),
+            obligation: crate::ccl::expr::CallObligation::default(),
         }),
         iter.span,
         label,
@@ -494,6 +499,8 @@ fn lower_for_body_stmts_scoped(
         "lower_for_body_stmts: empty body (parser invariant violated)"
     );
 
+    refuse_nested_cells(stmts)?;
+
     // The body's value is its last *contributing* statement ([`contributing_stmts`]).
     // A body that contributes nothing is `unit` — the same terminal a guard with no
     // `else` falls through to — so the loop still runs, once per element of its source,
@@ -554,7 +561,7 @@ fn lower_for_body_stmts_scoped(
                 if mutation_scope.contains(&name) {
                     return Err(outer_binding_write_error(stmt.span, &name));
                 }
-                if mut_annotation_parts(&annotation.ty, ctx).is_some() {
+                if mut_annotation_value(&annotation.ty, ctx).is_some() {
                     return Err(mut_decl_with_assign_error(stmt.span, &name));
                 }
                 let ann = Annotation::new(
@@ -654,7 +661,7 @@ fn lower_for_body_stmts_scoped(
                 let (func_expr, annotation) = lower_def(
                     stmt.span,
                     type_params,
-                    params,
+                    ParameterList::new(params),
                     output.as_ref(),
                     requires,
                     causes,
@@ -685,8 +692,8 @@ fn lower_for_body_stmts_scoped(
             // `x := e` and `x: T := e` introduce a mutable variable inside the body. This
             // loop writes no mutable variable declared before it, so it has no recurrence
             // for the introduction to nest in, and the introduction is rejected
-            // ([`in_loop_mut_var_error`]). A subscript target is a keyed write to a
-            // collection rather than an introduction, and falls through below.
+            // ([`in_loop_mut_var_error`]). A projected target writes an existing
+            // variable rather than introducing one, and falls through below.
             ChlStmt::MutAssign { target, .. } if name_target_as_name(target).is_some() => {
                 let name = extract_name_target(target, "mutable assignment")?;
                 if mutation_scope.contains(&name) {
@@ -945,7 +952,7 @@ fn lower_for_body_stmt(
                 None => inner_mutation_scope,
             };
             let inner_frame = HashSet::from([inner_var.clone()]);
-            // The inner loop target shadows a like-named transactional mutable variable.
+            // The inner loop target shadows a like-named root cell.
             let inner_body = ctx.with_shadowed([inner_var.clone()], |ctx| {
                 lower_for_body_stmts(body, defer_name, &inner_mutation_scope, inner_frame, ctx)
             })?;
@@ -1009,7 +1016,7 @@ fn lower_for_body_stmt(
 /// rejected here automatically.
 fn mutation_target_name(stmt: &Spanned<ChlStmt>) -> Option<&str> {
     match &stmt.node {
-        ChlStmt::AugAssign { target, .. } => name_target_as_name(target),
+        ChlStmt::AugAssign { target, .. } => write_target_name(target),
         // `write_target_name`, not `name_target_as_name`: `m[k] := v` mutates `m`, so
         // the loop carries `m` as an accumulator even though the target binds nothing.
         ChlStmt::MutAssign { target, .. } => write_target_name(target),
@@ -1144,16 +1151,19 @@ pub(super) struct ForSite<'a> {
     pub for_span: Span,
 }
 
-/// Whether a statement list holds a `with begin():` block anywhere beneath it.
+/// Whether a statement list holds a `with begin():` block anywhere beneath it. The search enters
+/// the blocks [`any_stmt_beneath`] enters, and also a block statement in value position on an
+/// assignment's right-hand side or in an expression statement ([`block_value_stmt`]), as in
+/// `z = if c: …`.
 ///
 /// [`for_body_has_with`] asks only about the body's own statements, which is what
 /// routes a loop carrying a transaction. This asks the transitive question an inner
 /// loop needs: a commit site anywhere inside it is one the nested `Transact` cannot key.
 fn body_has_with(stmts: &[Spanned<ChlStmt>]) -> bool {
-    stmts.iter().any(|stmt| match &stmt.node {
-        _ if is_with(stmt) => true,
-        ChlStmt::For { body, .. } => body_has_with(body),
-        node => node.branch_blocks().into_iter().any(body_has_with),
+    any_stmt_beneath(stmts, &|stmt| {
+        matches!(stmt.node, ChlStmt::With { .. })
+            || block_value_stmt(stmt)
+                .is_some_and(|inner| body_has_with(std::slice::from_ref(inner)))
     })
 }
 
@@ -1161,10 +1171,9 @@ fn body_has_with(stmts: &[Spanned<ChlStmt>]) -> bool {
 /// borrowed parameter ([`for_body_terminal_is_bare_effect`]) — anywhere a write in it would
 /// reach the enclosing loops: in a branch, an arm or a deeper loop.
 fn body_has_bare_call(body: &[Spanned<ChlStmt>]) -> bool {
-    body.iter().any(|stmt| match &stmt.node {
-        ChlStmt::Expr(value) => !matches!(&value.node, ChlExpr::Yield(_) | ChlExpr::Feed { .. }),
-        ChlStmt::For { body, .. } => body_has_bare_call(body),
-        node => node.branch_blocks().into_iter().any(body_has_bare_call),
+    any_stmt_beneath(body, &|stmt| match &stmt.node {
+        ChlStmt::Expr(value) => !matches!(value.node, ChlExpr::Yield(_) | ChlExpr::Feed { .. }),
+        _ => false,
     })
 }
 
@@ -1318,11 +1327,7 @@ fn nested_feed_only_gap(
 
 /// Whether a statement list holds a `match` anywhere beneath it.
 fn body_has_match(stmts: &[Spanned<ChlStmt>]) -> bool {
-    stmts.iter().any(|stmt| match &stmt.node {
-        ChlStmt::Match { .. } => true,
-        ChlStmt::For { body, .. } => body_has_match(body),
-        node => node.branch_blocks().into_iter().any(body_has_match),
-    })
+    any_stmt_beneath(stmts, &|stmt| matches!(stmt.node, ChlStmt::Match { .. }))
 }
 
 /// Lower an inner `for` in a loop body to the direct-mirror `For` node a top-level
@@ -1522,8 +1527,8 @@ pub(super) fn lower_direct_mirror_loop(
 
     // Build the statement chain right-to-left, ending in Unit (the For's
     // body is a statement, not a value). The loop target is in scope over the
-    // body — shadow it so a body read of a like-named transactional mutable variable is
-    // read as the loop local, not gated as an out-of-block mutable variable read.
+    // body — shadow it so a body read of a like-named root cell is
+    // read as the loop local, not gated as a mutable variable read outside a transaction.
     let chain = ctx.with_shadowed([iter_var.clone()], |ctx| {
         lower_loop_body_chain(
             body_stmts,
@@ -1600,6 +1605,7 @@ fn lower_loop_body_chain_scoped(
     for_span: Span,
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
+    refuse_nested_cells(body_stmts)?;
     // Every node this chain mints is recorded: an unrecorded lowering mint is a
     // `Leak::Unrecorded` at the lowering boundary. A statement's own image gets
     // `tag_image`; the `ExprStmt` that sequences one statement before the rest is
@@ -1660,14 +1666,25 @@ fn lower_loop_body_chain_scoped(
             // at the iteration boundary, and `op=` reads the old value, so a
             // per-iteration rebind reads the *seed* every time.
             ChlStmt::AugAssign { target, op, value } => {
-                let name = extract_name_target(target, "augmented assignment")?;
+                let name = write_target_name(target)
+                    .ok_or_else(|| {
+                        LoweringError::unsupported(
+                            target.span,
+                            "augmented assignment must name a place",
+                        )
+                    })?
+                    .to_string();
                 if !acc_names.contains(&name) {
                     return Err(in_loop_aug_assign_error(stmt.span, &name));
                 }
                 let rhs = lower_assigned_value(value, &[], outer_bindings, ctx)?;
-                let val = lower_aug_binop(&name, *op, rhs, stmt.span, ctx)?;
-                let occurrence = ctx.occurrence_at(target.span);
-                let write = ctx.tag_image(Expr::mut_write(name, occurrence, val), stmt.span);
+                let write = if let AssignTarget::Projected(path) = &target.node {
+                    lower_projected_aug_write(path, *op, rhs, stmt.span, ctx)?
+                } else {
+                    let val = lower_aug_binop(&name, *op, rhs, stmt.span, ctx)?;
+                    let occurrence = ctx.occurrence_at(target.span);
+                    ctx.tag_image(Expr::mut_write(name, occurrence, val), stmt.span)
+                };
                 ctx.tag_image(Expr::expr_stmt(write, chain), stmt.span)
             }
             // `x := value` — a write to an accumulator, lowered to the `MutWrite` the
@@ -1689,16 +1706,14 @@ fn lower_loop_body_chain_scoped(
                     })?
                     .to_string();
                 if introduced.get(&name) == Some(&i) {
-                    // A transactional mutable variable is sequenced by commit time, not by
-                    // the loop around it, so an introduction inside a body has no domain
-                    // the nest can carry.
-                    let (value_ty, is_txn) = match annotation {
-                        None => (Type::Hole, false),
+                    let (value_ty, _, storage) = match annotation {
+                        None => (Type::Hole, Type::Hole, crate::ccl::StorageKind::Induction),
                         Some(ann) => check_mut_decl_annotation(&name, ann, stmt.span, ctx)?,
                     };
-                    if is_txn {
-                        return Err(in_loop_mut_var_error(stmt.span, &name));
-                    }
+                    assert!(
+                        !storage.is_cell(),
+                        "`refuse_nested_cells` refuses a cell declared in a loop body"
+                    );
                     // `D = Hole`: the domain is whatever writes it — an inner `for`, or
                     // the rest of this body — which the unified phase resolves exactly as
                     // it does for one declared before a top-level loop.
@@ -1712,13 +1727,11 @@ fn lower_loop_body_chain_scoped(
                     if !acc_names.contains(&name) {
                         return Err(in_loop_mut_var_error(stmt.span, &name));
                     }
-                    // A keyed write writes one key of the accumulator; the unkeyed form
-                    // replaces it wholesale. Both are writes to the same accumulator, so
-                    // only the emitted node differs.
+                    // Both projected and whole-place writes target the same accumulator.
                     let write = match &target.node {
-                        AssignTarget::Subscript { target, index } => lower_keyed_write(
-                            target,
-                            index,
+                        AssignTarget::Projected(path) => lower_projected_write(
+                            path,
+                            annotation.as_ref(),
                             value,
                             &[],
                             outer_bindings,
@@ -1745,7 +1758,7 @@ fn lower_loop_body_chain_scoped(
                 value,
             } => {
                 let name = extract_name_target(target, "annotated assignment")?;
-                if mut_annotation_parts(&annotation.ty, ctx).is_some() {
+                if mut_annotation_value(&annotation.ty, ctx).is_some() {
                     return Err(mut_decl_with_assign_error(stmt.span, &name));
                 }
                 let ann = Annotation::new(
@@ -1895,8 +1908,7 @@ fn lower_loop_body_chain_scoped(
             // keyed on this loop and leaves the induction remainder for the
             // recurrence — which is what lets one loop mix both.
             ChlStmt::With { .. } => {
-                let block = lower_with_block(stmt, outer_bindings, ctx)?;
-                let begin = ctx.tag_image(Expr::begin(block), stmt.span);
+                let begin = lower_with_block(stmt, outer_bindings, ctx)?;
                 ctx.tag_machinery(Expr::expr_stmt(begin, chain), stmt.span, "lower.stmt_seq")
             }
             // An inner `for` — a nested recurrence. It images the same direct-mirror
@@ -2178,7 +2190,7 @@ mod tests {
     )]
     fn test_lower_generator_fn(#[case] code: &str, #[case] expected: &str) {
         let stmts = parse_module(code);
-        let ccl = lower_stmts(&stmts, &mut LoweringContext::default())
+        let ccl = lower_stmts(&stmts, &mut std_context())
             .into_result()
             .expect("lowering failed");
         assert_eq!(symbolic(&ccl), expected);
@@ -2296,7 +2308,7 @@ mod tests {
                 for j in [10, 20]:
             {inner}"};
         let stmts = parse_module(&code);
-        let lowered = lower_stmts(&stmts, &mut LoweringContext::default()).into_result();
+        let lowered = lower_stmts(&stmts, &mut std_context()).into_result();
         match gap {
             None => {
                 lowered.expect("lowering failed");
@@ -2323,7 +2335,7 @@ mod tests {
                     for j in [10, 20]:
                         yield j
             g"#};
-        let err = expect_one_lowering_error(&parse_module(code));
+        let err = expect_one_lowering_error(code);
         let LoweringError::Internal { message, .. } = &err else {
             panic!("expected an internal error, got {err:?}")
         };
@@ -2340,8 +2352,7 @@ mod tests {
                 for x in xs:
                     x += 1
             bad"#};
-        let stmts = parse_module(code);
-        let err = expect_one_lowering_error(&stmts);
+        let err = expect_one_lowering_error(code);
         assert!(matches!(err, LoweringError::Unsupported { .. }));
     }
 
@@ -2361,7 +2372,7 @@ mod tests {
                     yield total
             running_totals"#};
         let stmts = parse_module(code);
-        let ccl = lower_stmts(&stmts, &mut LoweringContext::default())
+        let ccl = lower_stmts(&stmts, &mut std_context())
             .into_result()
             .expect("running_totals should lower as a direct-mirror generator loop");
         let s = symbolic(&ccl);
@@ -2398,8 +2409,7 @@ mod tests {
                     n = n + 1
                     yield n
             bad"#};
-        let stmts = parse_module(code);
-        let err = expect_one_lowering_error(&stmts);
+        let err = expect_one_lowering_error(code);
         let LoweringError::Unsupported { message: msg, .. } = &err else {
             panic!("expected an unsupported error, got {err:?}")
         };
@@ -2424,8 +2434,7 @@ mod tests {
                         y = y + z
                         yield y
             bad"#};
-        let stmts = parse_module(code);
-        let err = expect_one_lowering_error(&stmts);
+        let err = expect_one_lowering_error(code);
         let LoweringError::Unsupported { message: msg, .. } = &err else {
             panic!("expected an unsupported error, got {err:?}")
         };
@@ -2445,8 +2454,7 @@ mod tests {
             for i in [1, 2, 3]:
                 x = x + i
             x"#};
-        let stmts = parse_module(code);
-        let err = expect_one_lowering_error(&stmts);
+        let err = expect_one_lowering_error(code);
         let LoweringError::Unsupported { message: msg, .. } = &err else {
             panic!("expected an unsupported error, got {err:?}")
         };
@@ -2475,7 +2483,7 @@ mod tests {
                     x := x - i
             x"#};
         let stmts = parse_module(code);
-        let ccl = lower_stmts(&stmts, &mut LoweringContext::default())
+        let ccl = lower_stmts(&stmts, &mut std_context())
             .into_result()
             .expect("conditional if/else induction write should lower");
         let s = symbolic(&ccl);
@@ -2503,7 +2511,7 @@ mod tests {
                         yield 0
             bad"#};
         let stmts = parse_module(code);
-        lower_stmts(&stmts, &mut LoweringContext::default())
+        lower_stmts(&stmts, &mut std_context())
             .into_result()
             .expect("if/else in a generator for-loop body should lower");
     }
@@ -2519,7 +2527,7 @@ mod tests {
                     yield x + a
             f"#};
         let stmts = parse_module(code);
-        let ccl = lower_stmts(&stmts, &mut LoweringContext::default())
+        let ccl = lower_stmts(&stmts, &mut std_context())
             .into_result()
             .expect("lowering failed");
         let s = symbolic(&ccl);
@@ -2543,7 +2551,7 @@ mod tests {
                     x += i
             x"#};
         let stmts = parse_module(code);
-        let ccl = lower_stmts(&stmts, &mut LoweringContext::default())
+        let ccl = lower_stmts(&stmts, &mut std_context())
             .into_result()
             .expect("conditional induction write should lower");
         let s = symbolic(&ccl);

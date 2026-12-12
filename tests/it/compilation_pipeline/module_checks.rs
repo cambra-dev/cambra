@@ -29,7 +29,7 @@ fn a_concrete_run_can_settle_an_abstract_modules_public_member() {
     let module = indoc! {"
         param x: _
         pub y = x
-        visits: Mut(Int, Txn) := 0
+        visits: Cell(Int) := 0
     "};
     let root = indoc! {"
         run m(x=3) as a
@@ -52,7 +52,7 @@ const ADDER: &str = indoc! {"
     param T
     param x: T
     pub y = x + 1
-    visits: Mut(Int, Txn) := 0
+    visits: Cell(Int) := 0
 "};
 
 #[rstest]
@@ -425,7 +425,7 @@ fn an_argument_for_an_open_parameter_is_checked_through_its_uses() {
         param T
         param x: T
         pub y = [x, 1]
-        visits: Mut(Int, Txn) := 0
+        visits: Cell(Int) := 0
     "},
     indoc! {r#"
         run m(T=String, x="a") as a
@@ -440,7 +440,7 @@ fn an_argument_for_an_open_parameter_is_checked_through_its_uses() {
         param T
         param x: T
         pub y = x.name
-        visits: Mut(Int, Txn) := 0
+        visits: Cell(Int) := 0
     "},
     indoc! {"
         run m(T=Int, x=1) as a
@@ -515,8 +515,8 @@ fn a_checked_module_prints_its_interface() {
 /// modules").
 #[rstest]
 #[case::transactional(
-    "stock: Mut(Int, Txn) := 0\npub n = 1\n",
-    "module main\npub n: {Int where _ == 1}\nrun, since its top level causes `WriteTxn(stock)`\n"
+    "stock: Cell(Int) := 0\npub n = 1\n",
+    "module main\npub n: {Int where _ == 1}\nrun, since its top level causes `WriteCell(stock)`\n"
 )]
 #[case::a_sink(
     "out = test_sink()\nout << 1\n",
@@ -749,12 +749,10 @@ fn a_member_after_a_statement_has_its_contract(#[case] file: &str) {
 fn a_def_with_a_mut_parameter_is_written_uncurried() {
     let program = program(
         indoc! {"
-            pub def draw(p: Mut(Int, Txn), amt: Int):
-                with begin():
-                    p := p - amt
-            pub def reset(p: Mut(Int, Txn)):
-                with begin():
-                    p := 0
+            pub def draw(p: Mut(Int), amt: Int):
+                p := p - amt
+            pub def reset(p: Mut(Int)):
+                p := 0
         "},
         &[],
     );
@@ -764,8 +762,8 @@ fn a_def_with_a_mut_parameter_is_written_uncurried() {
         interface,
         indoc! {"
             module main
-            pub draw: (Mut(Int, Txn), Int) => {} causes RunTransaction
-            pub reset: Mut(Int, Txn) => {} causes RunTransaction
+            pub draw: forall (A) (Mut(Int), Int) => {}
+            pub reset: forall (A) Mut(Int) => {}
         "}
     );
 }
@@ -1038,7 +1036,7 @@ const PRICING: &str = indoc! {"
 const LEDGER: &str = indoc! {"
     import pricing
     param fee: Int
-    _balance: Mut(Int, Txn) := 0
+    _balance: Cell(Int) := 0
     for amount in [100, 250]:
         with begin():
             _balance += pricing::with_fee(amount, fee)
@@ -1106,4 +1104,41 @@ fn importing_a_module_that_runs_another_reports_only_the_refusal() {
         messages[0].contains("module `wallet` is run, since it runs another module"),
         "{messages:?}"
     );
+}
+
+/// An omitted definition whose declaration leaves a position for inference establishes no
+/// contract, while a healthy export beside it keeps its own.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+fn an_omitted_definition_with_a_partial_declaration_has_no_contract() {
+    let root = indoc! {r#"
+        pub def partial(x: Int, y: _) => Int:
+            1 + "s"
+        pub healthy = 7
+    "#};
+    let result = check_program(&mut GlobalContext::default(), &program(root, &[])).unwrap_err();
+    let interface = result
+        .interface
+        .expect("healthy export establishes a contract");
+    assert!(interface.contains("pub healthy:"), "{interface}");
+    assert!(!interface.contains("pub partial:"), "{interface}");
+}
+
+/// In a failed module, a monomorphic binding whose type is still an inference variable
+/// establishes no contract.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+fn a_binding_of_an_unresolved_parameter_type_has_no_contract_in_a_failed_module() {
+    let root = indoc! {r#"
+        param x: _
+        pub y = x
+        pub healthy = 7
+        pub bad = [1, "a"]
+    "#};
+    let result = check_program(&mut GlobalContext::default(), &program(root, &[])).unwrap_err();
+    let interface = result
+        .interface
+        .expect("healthy export establishes a contract");
+    assert!(interface.contains("pub healthy:"), "{interface}");
+    assert!(!interface.contains("pub y:"), "{interface}");
 }

@@ -1,10 +1,13 @@
 use super::*;
+#[cfg(test)]
+use crate::interpreter::ColumnValue;
+use crate::interpreter::Tile;
 use crate::interpreter::operator_graph::value;
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::Announce as _;
 use crate::{
-    interpreter::{ColumnValue, Consumer, Projection, SubscribeContext, Value},
-    pretty_graph::VizOptions,
+    interpreter::{Consumer, Projection, SubscribeContext, Value},
+    pretty_graph::Inspection,
     pretty_tree::InspectNode,
 };
 #[cfg(test)]
@@ -135,7 +138,7 @@ struct FinalValueState {
     final_tile: Option<Tile>,
     /// Completion survives reclamation of the extracted value.
     complete: bool,
-    /// The source rows [`Breaker::consume_impl`] merged, kept to the row at the
+    /// The compacted source rows [`Breaker::consume_impl`] merged, kept to the row at the
     /// greatest key where the values are a column, and empty before the first consume.
     merged: Tile,
 }
@@ -148,11 +151,11 @@ pub(crate) fn extract_final_of(
     default: Option<Box<dyn TileProducer>>,
     tiling: &Tiling,
 ) -> crate::interpreter::dispatcher::BreakerHandle {
-    Arc::new(RwLock::new(ExtractFinalProducer::new(
+    Arc::new(ExtractFinalProducer::new(
         ProducerBase::unowned(ExtractFinalProducer::alloc_id(), tiling),
         source,
         default,
-    )))
+    ))
 }
 
 #[cfg(test)]
@@ -180,7 +183,7 @@ impl ExtractFinal {
     /// [`unplaced_producer`](Self::unplaced_producer) once it has consumed its source whole.
     fn consumed_whole(&self) -> ExtractFinalProducer {
         use crate::interpreter::tile_operators::test_helpers::ConsumeInPipeline as _;
-        let mut producer = self.unplaced_producer();
+        let producer = self.unplaced_producer();
         let whole = producer.source.tiling().universal_guard();
         producer.consume_in_pipeline(InputId::ONLY, whole);
         producer
@@ -226,9 +229,8 @@ impl ExtractFinalProducer {
             // Built at the *declared* extent: a tag `match` collapses its arms to their
             // join, and the arm that answers carries only its own tag. Laid out as this
             // operator's tiling, which keeps a product a record of columns.
-            let cv = scalar_tile_to_column_value((**codomain).clone());
             column_value_to_tile(
-                ColumnValue::from_values(vec![cv.index_at(final_idx)], &self.tiling().extent()),
+                Tile::from_values(vec![codomain.index_at(final_idx)], &self.tiling().extent()),
                 self.tiling(),
             )
         }
@@ -262,9 +264,9 @@ impl ExtractFinalProducer {
             return Some(default_tile);
         }
         // A subsequent pull can retry an incomplete default.
-        let value = scalar_tile_to_column_value(default_tile).as_single()?;
+        let value = default_tile.as_single()?;
         default.release(default_tiling.universal_guard());
-        Some(Tile::Scalar(ColumnValue::from_values(vec![value], &extent)))
+        Some(Tile::from_values(vec![value], &extent))
     }
 }
 
@@ -287,21 +289,14 @@ impl TileProducer for ExtractFinalProducer {
         }
     }
 
-    fn visit_input_producers_mut(&mut self, visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {
-        visit("source", &mut *self.source);
-        if let Some(default) = &mut self.default {
-            visit("default", &mut **default);
-        }
-    }
-
-    fn as_breaking_mut(&mut self) -> Option<&mut dyn BreakingProducer> {
+    fn as_breaking(&self) -> Option<&dyn BreakingProducer> {
         Some(self)
     }
 
-    fn add_inspect_children(&self, node: InspectNode, opts: &VizOptions) -> InspectNode {
-        let node = node.child("source", self.source.inspect(opts));
+    fn add_inspect_children(&self, node: InspectNode, walk: &mut Inspection<'_>) -> InspectNode {
+        let node = node.child("source", self.source.inspect_in(walk));
         match &self.default {
-            Some(d) => node.child("default", d.inspect(opts)),
+            Some(d) => node.child("default", d.inspect_in(walk)),
             None => node.annotate("total (no default)".to_string()),
         }
     }
@@ -322,12 +317,10 @@ impl TileProducer for ExtractFinalProducer {
             return self.tiling().empty_tile();
         }
         // A final record of values is pulled at a part of it as any record is.
-        let mut tile = state
-            .final_tile
-            .clone()
-            .unwrap_or_else(|| self.tiling().empty_tile());
-        tile.restrict_to(&projection, self.tiling());
-        tile
+        state.final_tile.as_ref().map_or_else(
+            || self.tiling().empty_tile(),
+            |tile| projection.apply(tile, self.tiling()),
+        )
     }
 
     fn release_impl(&self, obsolete_guard: TileGuard) {
@@ -362,7 +355,7 @@ impl Breaker for ExtractFinalProducer {
     /// released whole, or the default it fell back to has not converged. A dispatcher issues no
     /// `consume_impl` after the finish, so nothing would read that default again, and pushing
     /// nothing would leave the reader with no value.
-    fn finish(&mut self, _input: InputId, pushes: &mut Pushes<'_>) {
+    fn finish(&self, _input: InputId, pushes: &mut Pushes<'_>) {
         let mut state_guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let state = &mut *state_guard;
 
@@ -380,42 +373,17 @@ impl Breaker for ExtractFinalProducer {
         Some(self)
     }
 
-    /// Merges the source rows it answers at `guard`, a guard of the source's tiling, keeps the
-    /// row at the greatest key, and releases the source at what the answer stated. Rows merge in
-    /// the order they arrive, so the last row is not the final one: the key says which is. Once
-    /// the source has been released whole the value is extracted, or the default read when the
-    /// source held nothing.
-    ///
-    /// The source is pulled with no lock held, so packages of disjoint keys pull at once. The
-    /// merge, the release and the extraction run under the state's lock, so the consume that
-    /// sees the source released whole has merged every row another consume released.
     fn consume_impl(&self, _: InputId, guard: TileGuard) {
-        debug_assert!(
-            guard.check_from(self.source.tiling()),
-            "{} consumes a guard of its source's tiling: {guard:?}",
-            self.name()
-        );
-        if self.obsolete_guard().is_universal() || guard.is_empty() || self.extracted() {
-            return;
-        }
-        let mut answered = self.source.get(guard);
-        let upstream_guard = answered.to_guard();
-        answered.compact();
-        let mut state_guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let state = &mut *state_guard;
-        // A peer can extract the value and its reader can reclaim it during the pull.
-        // Completion survives that release even though the cached tile is gone.
-        if state.complete || self.obsolete_guard().is_universal() {
-            self.source.release(upstream_guard);
-            return;
-        }
-        state.merged.merge(answered);
-        self.keep_greatest_key(state);
-        self.source.release(upstream_guard);
-        self.extract_once_released(state);
+        self.consume_input(guard);
     }
 
-    fn finish_parallel_input(&mut self) {
+    fn consume_for_dispatch(&self, _: InputId, guard: TileGuard, pushes: &mut Pushes<'_>) {
+        if self.consume_input(guard) {
+            pushes.push_final(self);
+        }
+    }
+
+    fn finish_parallel_input(&self) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if self.obsolete_guard().is_universal() || state.complete {
             return;
@@ -426,6 +394,42 @@ impl Breaker for ExtractFinalProducer {
 }
 
 impl ExtractFinalProducer {
+    /// Merges the source rows it answers at `guard`, a guard of the source's tiling, keeps the
+    /// row at the greatest key, and releases the source at what the answer stated. Rows merge in
+    /// the order they arrive, so the last row is not the final one: the key says which is. Once
+    /// the source has been released whole the value is extracted, or the default read when the
+    /// source held nothing.
+    ///
+    /// The source is pulled with no lock held, so packages of disjoint keys pull at once. The
+    /// merge, the release and the extraction run under the state's lock, so the consume that
+    /// sees the source released whole has merged every row another consume released.
+    fn consume_input(&self, guard: TileGuard) -> bool {
+        debug_assert!(
+            guard.check_from(self.source.tiling()),
+            "{} consumes a guard of its source's tiling: {guard:?}",
+            self.name()
+        );
+        if self.obsolete_guard().is_universal() || guard.is_empty() || self.extracted() {
+            return false;
+        }
+        let mut answered = self.source.get(guard);
+        let upstream_guard = answered.to_guard();
+        answered.compact();
+        let mut state_guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = &mut *state_guard;
+        // A peer can extract the value and its reader can reclaim it during the pull.
+        // Completion survives that release even though the cached tile is gone.
+        if state.complete || self.obsolete_guard().is_universal() {
+            self.source.release(upstream_guard);
+            return false;
+        }
+        state.merged.merge(answered);
+        self.keep_greatest_key(state);
+        self.source.release(upstream_guard);
+        self.extract_once_released(state);
+        state.complete
+    }
+
     /// Whether the value has been extracted.
     fn extracted(&self) -> bool {
         self.state
@@ -438,13 +442,12 @@ impl ExtractFinalProducer {
     /// once it is, extract the row at the greatest key, or read the default where the source held
     /// nothing.
     fn extract_once_released(&self, state: &mut FinalValueState) {
+        let Tile::DataFunction { domain, .. } = &state.merged else {
+            panic!("ExtractFinal source must be a collection tile");
+        };
         if !self.source.obsolete_guard().is_universal() {
-            let greatest = state
-                .merged
-                .live_keys()
-                .into_iter()
-                .flatten()
-                .filter_map(|(_, key)| match key {
+            let greatest = (0..domain.len())
+                .filter_map(|row| match domain.index_at(row) {
                     Value::UInt(position) => Some(position),
                     _ => None,
                 })
@@ -457,13 +460,7 @@ impl ExtractFinalProducer {
             }
             return;
         }
-        let Tile::DataFunction {
-            domain, deleted, ..
-        } = &mut state.merged
-        else {
-            panic!("ExtractFinal source must be a collection tile");
-        };
-        state.final_tile = match greatest_live_key(domain, deleted) {
+        state.final_tile = match greatest_key_row(domain) {
             Some(final_idx) => Some(self.value_at(&state.merged, final_idx)),
             None => self.pull_default(),
         };
@@ -494,18 +491,15 @@ impl ExtractFinalProducer {
     /// value keeps every merged row.
     fn keep_greatest_key(&self, state: &mut FinalValueState) {
         let Tile::DataFunction {
-            domain,
-            codomain,
-            deleted,
-            ..
+            domain, codomain, ..
         } = &state.merged
         else {
             return;
         };
-        let Tile::Scalar(values) = &**codomain else {
+        let values @ Tile::Scalar(_) = &**codomain else {
             return;
         };
-        let Some(idx) = greatest_live_key(domain, deleted) else {
+        let Some(idx) = greatest_key_row(domain) else {
             return;
         };
         let Tile::DataFunction {
@@ -516,24 +510,21 @@ impl ExtractFinalProducer {
         };
         state.merged = Tile::data_function(
             domain.select_indices(std::iter::once(idx), 1),
-            Box::new(Tile::Scalar(values.select_indices(std::iter::once(idx), 1))),
+            Box::new(values.select_indices(std::iter::once(idx), 1)),
             domain_predicate.clone(),
             bit_set::BitSet::new(),
         );
     }
 }
 
-/// The row at the greatest key among the rows `deleted` does not name. Merged rows are in the
-/// order they arrived, which is not the order of their keys.
-fn greatest_live_key(domain: &ColumnValue, deleted: &bit_set::BitSet) -> Option<usize> {
-    (0..domain.len())
-        .filter(|row| !deleted.contains(*row))
-        .max_by(|a, b| {
-            domain
-                .index_at(*a)
-                .partial_cmp(&domain.index_at(*b))
-                .expect("the keys of one collection compare")
-        })
+/// The row at the greatest key in the compacted domain. Rows can arrive out of key order.
+fn greatest_key_row(domain: &Tile) -> Option<usize> {
+    (0..domain.len()).max_by(|a, b| {
+        domain
+            .index_at(*a)
+            .partial_cmp(&domain.index_at(*b))
+            .expect("the keys of one collection compare")
+    })
 }
 
 #[cfg(test)]
@@ -582,7 +573,7 @@ mod tests {
         impl_producer_base!();
         fn get_impl(&self, _projection_guard: TileGuard) -> Tile {
             Tile::data_function(
-                ColumnValue::from_uints(vec![0, 1, 2]),
+                Tile::from_uints(vec![0, 1, 2]),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20, 30]))),
                 Predicate::False,
                 bit_set::BitSet::new(),
@@ -604,14 +595,14 @@ mod tests {
     /// `domain`, used to drive `ExtractFinal` to its extract / default paths.
     struct TerminalSource {
         tiling: Tiling,
-        domain: ColumnValue,
-        codomain_tile: ColumnValue,
+        domain: Tile,
+        codomain_tile: Tile,
     }
 
     struct TerminalSourceProducer {
         base: ProducerBase,
-        domain: ColumnValue,
-        codomain_tile: ColumnValue,
+        domain: Tile,
+        codomain_tile: Tile,
     }
 
     impl TileOperator for TerminalSource {
@@ -639,7 +630,7 @@ mod tests {
         fn get_impl(&self, _projection_guard: TileGuard) -> Tile {
             Tile::data_function(
                 self.domain.clone(),
-                Box::new(Tile::Scalar(self.codomain_tile.clone())),
+                Box::new(self.codomain_tile.clone()),
                 Predicate::True,
                 bit_set::BitSet::new(),
             )
@@ -705,10 +696,10 @@ mod tests {
         TerminalSource {
             tiling: Tiling::data_function(
                 Extent::Base(BaseType::UInt),
-                Tiling::Scalar(Extent::Base(BaseType::Int)),
+                Tiling::cells(Extent::Base(BaseType::Int)),
             ),
-            domain: ColumnValue::from_uints(keys),
-            codomain_tile: ColumnValue::Ints(values),
+            domain: Tile::from_uints(keys),
+            codomain_tile: Tile::Scalar(ColumnValue::Ints(values)),
         }
     }
 
@@ -719,7 +710,7 @@ mod tests {
         let ready = Arc::new(Cell::new(false));
         let consumer = Arc::new(RwLock::new(None));
         let default = DelayedDefault {
-            tiling: Tiling::Scalar(Extent::Base(BaseType::Int)),
+            tiling: Tiling::cells(Extent::Base(BaseType::Int)),
             ready: ready.clone(),
             consumer: consumer.clone(),
         };
@@ -742,7 +733,7 @@ mod tests {
         ready.set(true);
         test_helpers::subscribed(&consumer).announce(&Projection::Everything);
         assert_eq!(notifications.get(), 0, "bug pin: the fallback wake is lost");
-        let Tile::Scalar(result) = producer.read_in_pipeline(guard) else {
+        let result @ Tile::Scalar(_) = producer.read_in_pipeline(guard) else {
             panic!("expected a scalar fallback");
         };
         assert_eq!(
@@ -763,7 +754,7 @@ mod tests {
 
     impl RecordSource {
         fn new() -> Self {
-            let int = || Tiling::Scalar(Extent::Base(BaseType::Int));
+            let int = || Tiling::cells(Extent::Base(BaseType::Int));
             RecordSource {
                 tiling: Tiling::data_function(
                     Extent::Base(BaseType::UInt),
@@ -796,7 +787,7 @@ mod tests {
         fn get_impl(&self, _projection_guard: TileGuard) -> Tile {
             let int = |v: i64| Tile::Scalar(ColumnValue::Ints(vec![v]));
             Tile::data_function(
-                ColumnValue::from_uints(vec![0]),
+                Tile::from_uints(vec![0]),
                 Box::new(Tile::record(
                     [("a".into(), int(1)), ("b".into(), int(2))].into(),
                 )),
@@ -896,7 +887,7 @@ mod tests {
 
         let (entered, reading) = mpsc::sync_channel(0);
         let (resume, paused) = mpsc::channel();
-        let output = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let output = Tiling::cells(Extent::Base(BaseType::Int));
         let input = Tiling::data_function(Extent::uint_range(3), output.clone());
         let extract = ExtractFinalProducer::new(
             ProducerBase::unowned(ExtractFinalProducer::alloc_id(), &output),
@@ -939,7 +930,7 @@ mod tests {
         )));
         let guard = op.tiling().universal_guard();
         let mut producer = op.consumed_whole();
-        let Tile::Scalar(result) = producer.read_in_pipeline(guard) else {
+        let result @ Tile::Scalar(_) = producer.read_in_pipeline(guard) else {
             panic!("expected a scalar final value");
         };
         assert_eq!(result.as_single(), Some(Value::Int(20)));
@@ -952,9 +943,9 @@ mod tests {
         }
     }
 
-    /// The tags a `ColumnValue::Union` carries, and which of them hold rows.
-    fn arm_occupancy(cv: &ColumnValue) -> Vec<(String, usize)> {
-        let ColumnValue::Union(arms) = cv else {
+    /// The tags a `Tile::Union` carries, and which of them hold rows.
+    fn arm_occupancy(cv: &Tile) -> Vec<(String, usize)> {
+        let Tile::Union(arms) = cv else {
             panic!("expected a union column, got {cv:?}");
         };
         arms.iter()
@@ -976,13 +967,10 @@ mod tests {
         let source = TerminalSource {
             tiling: Tiling::data_function(
                 Extent::Base(BaseType::UInt),
-                Tiling::Scalar(merged.clone()),
+                Tiling::cells(merged.clone()),
             ),
-            domain: ColumnValue::from_uints(vec![0]),
-            codomain_tile: ColumnValue::from_values(
-                vec![union_value("pos", Value::Int(5))],
-                &merged,
-            ),
+            domain: Tile::from_uints(vec![0]),
+            codomain_tile: Tile::from_values(vec![union_value("pos", Value::Int(5))], &merged),
         };
         // The default is the *other* arm, so its own extent is width-narrower.
         let default = Constant::new(
@@ -996,8 +984,8 @@ mod tests {
         let mut producer = op.consumed_whole();
         let tile = producer.read_in_pipeline(producer.tiling().universal_guard());
 
-        let Tile::Scalar(cv) = tile else {
-            panic!("expected a scalar tile");
+        let cv @ Tile::Union(_) = tile else {
+            panic!("expected a union tile");
         };
         assert_eq!(
             arm_occupancy(&cv),
@@ -1018,10 +1006,10 @@ mod tests {
         let source = TerminalSource {
             tiling: Tiling::data_function(
                 Extent::Base(BaseType::UInt),
-                Tiling::Scalar(merged.clone()),
+                Tiling::cells(merged.clone()),
             ),
-            domain: ColumnValue::from_uints(vec![]),
-            codomain_tile: ColumnValue::from_values(vec![], &merged),
+            domain: Tile::from_uints(vec![]),
+            codomain_tile: Tile::from_values(vec![], &merged),
         };
         let default = Constant::new(
             union_value("neg", Value::Int(7)),
@@ -1034,8 +1022,8 @@ mod tests {
         let mut producer = op.consumed_whole();
         let tile = producer.read_in_pipeline(producer.tiling().universal_guard());
 
-        let Tile::Scalar(cv) = tile else {
-            panic!("expected a scalar tile");
+        let cv @ Tile::Union(_) = tile else {
+            panic!("expected a union tile");
         };
         assert_eq!(
             arm_occupancy(&cv),
@@ -1050,7 +1038,7 @@ mod tests {
     /// never-terminating scalar-final loop would otherwise pin.
     #[test]
     fn extract_final_releases_below_the_running_max() {
-        let value_tiling = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let value_tiling = Tiling::cells(Extent::Base(BaseType::Int));
         let releases = Arc::new(RwLock::new(Vec::<u64>::new()));
         let source = PartialSource {
             tiling: Tiling::data_function(Extent::Base(BaseType::UInt), value_tiling.clone()),
@@ -1092,9 +1080,9 @@ mod projection_tests {
     /// stream logged.
     fn final_of_finished_stream() -> (ExtractFinalProducer, GuardLog) {
         let int = || Extent::Base(BaseType::Int);
-        let tiling = Tiling::data_function(Extent::uint_range(3), Tiling::Scalar(int()));
+        let tiling = Tiling::data_function(Extent::uint_range(3), Tiling::cells(int()));
         let finished = Tile::data_function(
-            ColumnValue::from_uints(vec![0, 1, 2]),
+            Tile::from_uints(vec![0, 1, 2]),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20, 30]))),
             Predicate::True,
             bit_set::BitSet::new(),
@@ -1166,7 +1154,7 @@ mod consuming_tests {
     use Step::{Add, Close, Consume, Release};
 
     fn int() -> Tiling {
-        Tiling::Scalar(Extent::Base(BaseType::Int))
+        Tiling::cells(Extent::Base(BaseType::Int))
     }
 
     fn default_of(value: i64) -> Option<Box<dyn TileProducer>> {
@@ -1326,7 +1314,7 @@ mod consuming_tests {
     #[test]
     fn nothing_consumed_pulls_nothing() {
         let source = source(0..10);
-        let mut extract = final_over(&source, None);
+        let extract = final_over(&source, None);
         extract.begin_run();
         extract.consume_in_pipeline(InputId::ONLY, ints().empty_guard());
         assert!(
@@ -1379,7 +1367,7 @@ mod consuming_tests {
     fn finish_with_an_unconverged_default_panics() {
         let source = source([]);
         let (default, _) = ScriptedProducer::new(Tile::Scalar(ColumnValue::Ints(vec![])), int());
-        let mut extract = final_over(&source, Some(Box::new(default)));
+        let extract = final_over(&source, Some(Box::new(default)));
         extract.begin_run();
         extract.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
         extract.finish(
@@ -1410,7 +1398,7 @@ mod consuming_tests {
     #[should_panic(expected = "declared total emitted no value")]
     fn an_empty_total_source_fails_loudly() {
         let source = source([]);
-        let mut extract = final_over(&source, None);
+        let extract = final_over(&source, None);
         extract.begin_run();
         extract.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
     }
@@ -1486,7 +1474,7 @@ mod consuming_tests {
     #[test]
     fn a_consume_after_a_release_pulls_nothing() {
         let source = growing_source(0..4);
-        let mut extract = final_over(&source, None);
+        let extract = final_over(&source, None);
         extract.begin_run();
         extract.consume_in_pipeline(InputId::ONLY, keys_between(0, 1));
         extract.release(int().universal_guard());
@@ -1515,7 +1503,7 @@ mod consuming_tests {
     #[test]
     fn a_consuming_extraction_pulled_before_its_first_consume_pulls_nothing() {
         let source = growing_source(0..4);
-        let mut extract = final_over(&source, None);
+        let extract = final_over(&source, None);
         extract.begin_run();
         assert_eq!(scalar_of(&extract.get(int().universal_guard())), None);
         assert!(
@@ -1546,7 +1534,7 @@ mod consuming_tests {
             let sut_source = growing_source(initial.iter().copied());
             Self {
                 sut: {
-                    let mut breaker = final_over(&sut_source, default_of(-1));
+                    let breaker = final_over(&sut_source, default_of(-1));
                     breaker.begin_run();
                     breaker
                 },

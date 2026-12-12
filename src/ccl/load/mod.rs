@@ -42,6 +42,34 @@ const STD_MODULES: &[(&str, &str)] = &[
         "std::http",
         include_str!("../../../stdlib/src/std/http.cambra"),
     ),
+    (
+        "std::string",
+        include_str!("../../../stdlib/src/std/string.cambra"),
+    ),
+    (
+        "std::encoding",
+        include_str!("../../../stdlib/src/std/encoding.cambra"),
+    ),
+    (
+        "std::hash",
+        include_str!("../../../stdlib/src/std/hash.cambra"),
+    ),
+    (
+        "std::math",
+        include_str!("../../../stdlib/src/std/math.cambra"),
+    ),
+    (
+        "std::random",
+        include_str!("../../../stdlib/src/std/random.cambra"),
+    ),
+    (
+        "std::time",
+        include_str!("../../../stdlib/src/std/time.cambra"),
+    ),
+    (
+        "std::txn",
+        include_str!("../../../stdlib/src/std/txn.cambra"),
+    ),
 ];
 
 /// The prelude's source: the `import` statements whose `use` items every module outside

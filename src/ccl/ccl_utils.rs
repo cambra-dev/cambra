@@ -12,9 +12,9 @@ use std::rc::Rc;
 use crate::ccl::feed_nest::FeedValue;
 use crate::ccl::subst::Subst;
 use crate::ccl::{
-    BaseType, BinOpKind, BindingTransparency, Branch, Builtin, Expr, F_WRITES, FieldKey, HeldTerm,
-    Lit, LogicKind, Name, PredicateId, ProjKey, Refinement, RefinementSet, Type, TypedBinding,
-    TypedExprNode, UnaryOpKind, V_FIRED, V_IDLE,
+    BaseType, BinOpKind, BindingTransparency, Branch, Builtin, Expr, F_ENTRY_ACCESSES, F_WRITES,
+    FieldKey, HeldTerm, Lit, LogicKind, Name, PredicateId, ProjKey, Refinement, RefinementSet,
+    Type, TypedBinding, TypedExprNode, UnaryOpKind, V_FIRED, V_IDLE,
 };
 use crate::ccl::{Duplicate, Ids};
 
@@ -207,6 +207,7 @@ pub(crate) fn tag_test(scrut: &Expr, tag: Label) -> Expr {
 pub(crate) fn writer_decision(
     writes: &[(Label, Expr, Expr, Type)],
     feeds: &[(Label, FeedValue, Expr)],
+    entry_accesses: Option<Expr>,
 ) -> Expr {
     let written: Vec<(Label, Expr)> = writes
         .iter()
@@ -239,8 +240,17 @@ pub(crate) fn writer_decision(
         Expr::new(TypedExprNode::Record(RecordEntry::minted(fields))).with_ty(ty)
     };
     let mut fields = vec![(F_WRITES, record(written))];
+    if let Some(entries) = entry_accesses {
+        fields.push((F_ENTRY_ACCESSES, entries));
+    }
     fields.extend(fed);
     record(fields)
+}
+
+/// Whether `label` names a tap of a [`writer_decision`]: any field but the two it builds from
+/// the writer's own operands, `writes` and `entry_accesses`.
+pub(crate) fn is_decision_tap(label: &Label) -> bool {
+    label != F_WRITES && label != F_ENTRY_ACCESSES
 }
 
 /// The type of field `field` of a writer decision's record type `decision_ty`, peeling its
@@ -723,6 +733,13 @@ fn reduce_head(vars: &mut dyn Vars, e: Expr, fuel: &mut usize) -> Expr {
                 &binding.name,
                 bound_expr,
             );
+            // A handle's target holds only a name, so a discharge leaves a feed's target naming
+            // the binder. The let is then a handle's declaration rather than a definition, and
+            // discharging it is no equivalence: it stays. Type slots are not read, as the
+            // comparison the normal form serves does not read them.
+            if is_free_in_value(&binding.name, &substituted) {
+                return e;
+            }
             normalize(vars, substituted, fuel)
         }
         TypedExprNode::Apply { argument, function } => {
@@ -817,6 +834,185 @@ fn applied(
     reduce_head(vars, Expr::throwaway(node).with_ty(ty), fuel)
 }
 
+/// `argument ▷ (inner ▷ combinator)` reduced at its head, for [`reduce_application`]. A
+/// separate function because the reduction recurses through it: in a debug build every arm's
+/// temporaries share one frame, and the combinators' arms would otherwise ride on every level
+/// of a deep reduction.
+fn reduce_combinator_application(
+    vars: &mut dyn Vars,
+    argument: &Expr,
+    function: &Expr,
+    inner: &Expr,
+    combinator: &Expr,
+    ty: &Type,
+    fuel: &mut usize,
+) -> Option<Expr> {
+    let a = || argument.clone_preserving_ids();
+    let codomain = |f: &Expr| f.ty.codomain().unwrap_or(Type::Hole);
+    let pair = |e: &Expr| match &e.node {
+        TypedExprNode::Tuple(parts) if parts.len() == 2 => Some((
+            parts[0].clone_preserving_ids(),
+            parts[1].clone_preserving_ids(),
+        )),
+        _ => None,
+    };
+    match &combinator.node {
+        TypedExprNode::Builtin(Builtin::Const) => Some(inner.clone_preserving_ids()),
+        TypedExprNode::Builtin(Builtin::Converse) => {
+            let position = Name::fresh("__fiber_position");
+            let read = Expr::throwaway(TypedExprNode::Var(position.clone())).with_ty(Type::Hole);
+            let element = Expr::throwaway(TypedExprNode::Var(Name::elem())).with_ty(Type::Hole);
+            let (key_function, at_key) = (
+                crate::ccl::subst::shift_elems(vars, inner, 1, Ids::Kept),
+                crate::ccl::subst::shift_elems(vars, argument, 1, Ids::Kept),
+            );
+            let key = applied(vars, element, key_function, Type::Hole, fuel);
+            let predicate = Expr::throwaway(TypedExprNode::BinOp {
+                left: Box::new(key),
+                op: BinOpKind::Compare(crate::ccl::CompareKind::Equals),
+                right: Box::new(at_key),
+                obligation: crate::ccl::expr::CallObligation::default(),
+            })
+            .with_ty(Type::Base(BaseType::Bool));
+            let domain = Type::refined_one(
+                inner.ty.domain().unwrap_or(Type::Hole),
+                Refinement::born(Rc::new(predicate)),
+            );
+            let lambda = normal_lambda(position, read, ty);
+            Some(normal_cast_collection(lambda, domain, ty))
+        }
+        TypedExprNode::Builtin(Builtin::Map) => {
+            let position = Name::fresh("__mapped_position");
+            let read = Expr::throwaway(TypedExprNode::Var(position.clone())).with_ty(Type::Hole);
+            let value = applied(vars, read, a(), Type::Hole, fuel);
+            let body = applied(vars, value, inner.clone_preserving_ids(), Type::Hole, fuel);
+            let mapped = normal_function_value(vars, function, argument, ty, position, body);
+            Some(if let TypedExprNode::Cast { target, .. } = &argument.node {
+                let lambda = match mapped.node {
+                    TypedExprNode::Cast { value, .. } => *value,
+                    _ => mapped,
+                };
+                normal_cast_collection(lambda, target.domain().unwrap_or(Type::Hole), ty)
+            } else {
+                mapped
+            })
+        }
+        // `zip` fans its input out to each component, of a tuple or of a record.
+        TypedExprNode::Builtin(Builtin::Zip) => {
+            let mut at = |f: &Expr| applied(vars, a(), f.clone_preserving_ids(), codomain(f), fuel);
+            let node = match &inner.node {
+                TypedExprNode::Tuple(parts) => {
+                    TypedExprNode::Tuple(parts.iter().map(&mut at).collect())
+                }
+                TypedExprNode::Record(fields) => TypedExprNode::Record(
+                    fields
+                        .iter()
+                        .map(|entry| {
+                            RecordEntry::new(
+                                entry.label.clone(),
+                                Occurrence::PLACEHOLDER,
+                                at(&entry.value),
+                            )
+                        })
+                        .collect(),
+                ),
+                _ => return None,
+            };
+            Some(Expr::throwaway(node).with_ty(ty.clone()))
+        }
+        // A staged form reads as what it stages
+        // (`src/ccl/design/type-inference.md`, "Predicates are compared by normal form").
+        // `𝑚 ▷ filter_values` is the identity on the elements `𝑚` keeps. Its stamped type
+        // is the unrefined `𝐷 ⤇ 𝐷`, so the reading holds where the enclosing refinement
+        // keeps the argument among them.
+        TypedExprNode::Builtin(Builtin::FilterValues) => Some(a()),
+        // `iterate` and `map_domain` map each key of their domain to itself.
+        TypedExprNode::Builtin(Builtin::Iterate | Builtin::MapDomain) => Some(a()),
+        // `𝑢 ▷ (𝑝 ▷ restrict)` maps each key it keeps to itself, as its upstream does, and
+        // `𝑘 ▷ (𝑓 ▷ converse)` maps each key of `𝑘`'s fiber under `𝑓` to itself. Each one's
+        // type states the domain it is the identity on.
+        TypedExprNode::Apply {
+            function: transformer,
+            ..
+        } if matches!(
+            transformer.node,
+            TypedExprNode::Builtin(Builtin::Restrict | Builtin::Converse)
+        ) =>
+        {
+            Some(a())
+        }
+        TypedExprNode::Builtin(Builtin::StrengthOver) => {
+            let k = Name::fresh("__strength_key");
+            let k_var = Expr::throwaway(TypedExprNode::Var(k.clone())).with_ty(Type::Hole);
+            // A strength with a part pairs each value with what its second operand takes of the
+            // input, and reads the collection through its first.
+            let (source, paired) = match pair(inner) {
+                Some((source, part)) => (source, applied(vars, a(), part, Type::Hole, fuel)),
+                None => (inner.clone_preserving_ids(), a()),
+            };
+            let collection = applied(vars, a(), source, Type::Hole, fuel);
+            let element = applied(vars, k_var, collection, Type::Hole, fuel);
+            let body =
+                Expr::throwaway(TypedExprNode::Tuple(vec![paired, element])).with_ty(Type::Hole);
+            let param = TypedBinding {
+                parameter_mode: Default::default(),
+                name: k,
+                occurrence: Occurrence::PLACEHOLDER,
+                ty: Type::Hole,
+                user_annotation: None,
+                transparency: BindingTransparency::Transparent,
+                site: None,
+            };
+            Some(
+                Expr::throwaway(TypedExprNode::Lambda {
+                    params: vec![param],
+                    body: Box::new(body),
+                })
+                .with_ty(ty.clone()),
+            )
+        }
+        // `map(𝑔)` keeps a collection's keys and maps its values by `𝑔`.
+        TypedExprNode::Apply {
+            argument: g,
+            function: map,
+        } if matches!(map.node, TypedExprNode::Builtin(Builtin::Map)) => {
+            let at = applied(vars, a(), inner.clone_preserving_ids(), Type::Hole, fuel);
+            Some(applied(
+                vars,
+                at,
+                g.as_ref().clone_preserving_ids(),
+                ty.clone(),
+                fuel,
+            ))
+        }
+        TypedExprNode::Builtin(Builtin::Curry | Builtin::CurryOver) => {
+            let inner = match &combinator.node {
+                TypedExprNode::Builtin(Builtin::CurryOver) => pair(inner)?.1,
+                _ => inner.clone_preserving_ids(),
+            };
+            let y = Name::fresh("__curried");
+            let y_var = Expr::throwaway(TypedExprNode::Var(y.clone())).with_ty(Type::Hole);
+            let both = Expr::throwaway(TypedExprNode::Tuple(vec![a(), y_var])).with_ty(Type::Hole);
+            let body = applied(vars, both, inner, Type::Hole, fuel);
+            Some(normal_function_value(vars, function, argument, ty, y, body))
+        }
+        // At a tuple `(𝑘₁, …, 𝑘ₙ)`, `uncurry(𝑛)` of `𝑔` reads `𝑘ₙ ▷ (… ▷ (𝑘₁ ▷ 𝑔))`.
+        TypedExprNode::Builtin(Builtin::Uncurry(n)) => {
+            let project = |k: usize| {
+                Expr::throwaway(TypedExprNode::Proj(ProjKey::Index(k))).with_ty(Type::Hole)
+            };
+            let mut level = inner.clone_preserving_ids();
+            for k in 0..*n {
+                let key = applied(vars, a(), project(k), Type::Hole, fuel);
+                let at = if k + 1 == *n { ty.clone() } else { Type::Hole };
+                level = applied(vars, key, level, at, fuel);
+            }
+            Some(level)
+        }
+        _ => None,
+    }
+}
+
 /// `argument ▷ function` reduced at its head, for normal `argument` and `function`; `None`
 /// where it is already normal.
 fn reduce_application(
@@ -868,176 +1064,7 @@ fn reduce_application(
         TypedExprNode::Apply {
             argument: inner,
             function: combinator,
-        } => match &combinator.node {
-            TypedExprNode::Builtin(Builtin::Const) => Some(inner.as_ref().clone_preserving_ids()),
-            TypedExprNode::Builtin(Builtin::Converse) => {
-                let position = Name::fresh("__fiber_position");
-                let read =
-                    Expr::throwaway(TypedExprNode::Var(position.clone())).with_ty(Type::Hole);
-                let element = Expr::throwaway(TypedExprNode::Var(Name::elem())).with_ty(Type::Hole);
-                let (key_function, at_key) = (
-                    crate::ccl::subst::shift_elems(vars, inner, 1, Ids::Kept),
-                    crate::ccl::subst::shift_elems(vars, argument, 1, Ids::Kept),
-                );
-                let key = applied(vars, element, key_function, Type::Hole, fuel);
-                let predicate = Expr::throwaway(TypedExprNode::BinOp {
-                    left: Box::new(key),
-                    op: BinOpKind::Compare(crate::ccl::CompareKind::Equals),
-                    right: Box::new(at_key),
-                })
-                .with_ty(Type::Base(BaseType::Bool));
-                let domain = Type::refined_one(
-                    inner.ty.domain().unwrap_or(Type::Hole),
-                    Refinement::born(Rc::new(predicate)),
-                );
-                let lambda = normal_lambda(position, read, ty);
-                Some(normal_cast_collection(lambda, domain, ty))
-            }
-            TypedExprNode::Builtin(Builtin::Map) => {
-                let position = Name::fresh("__mapped_position");
-                let read =
-                    Expr::throwaway(TypedExprNode::Var(position.clone())).with_ty(Type::Hole);
-                let value = applied(vars, read, a(), Type::Hole, fuel);
-                let body = applied(
-                    vars,
-                    value,
-                    inner.as_ref().clone_preserving_ids(),
-                    Type::Hole,
-                    fuel,
-                );
-                let mapped = normal_function_value(vars, function, argument, ty, position, body);
-                Some(if let TypedExprNode::Cast { target, .. } = &argument.node {
-                    let lambda = match mapped.node {
-                        TypedExprNode::Cast { value, .. } => *value,
-                        _ => mapped,
-                    };
-                    normal_cast_collection(lambda, target.domain().unwrap_or(Type::Hole), ty)
-                } else {
-                    mapped
-                })
-            }
-            // `zip` fans its input out to each component, of a tuple or of a record.
-            TypedExprNode::Builtin(Builtin::Zip) => {
-                let mut at =
-                    |f: &Expr| applied(vars, a(), f.clone_preserving_ids(), codomain(f), fuel);
-                let node = match &inner.node {
-                    TypedExprNode::Tuple(parts) => {
-                        TypedExprNode::Tuple(parts.iter().map(&mut at).collect())
-                    }
-                    TypedExprNode::Record(fields) => TypedExprNode::Record(
-                        fields
-                            .iter()
-                            .map(|entry| {
-                                RecordEntry::new(
-                                    entry.label.clone(),
-                                    Occurrence::PLACEHOLDER,
-                                    at(&entry.value),
-                                )
-                            })
-                            .collect(),
-                    ),
-                    _ => return None,
-                };
-                Some(Expr::throwaway(node).with_ty(ty.clone()))
-            }
-            // A staged form reads as what it stages
-            // (`src/ccl/design/type-inference.md`, "Predicates are compared by normal form").
-            // `𝑚 ▷ filter_values` is the identity on the elements `𝑚` keeps. Its stamped type
-            // is the unrefined `𝐷 ⤇ 𝐷`, so the reading holds where the enclosing refinement
-            // keeps the argument among them.
-            TypedExprNode::Builtin(Builtin::FilterValues) => Some(a()),
-            // `iterate` and `map_domain` map each key of their domain to itself.
-            TypedExprNode::Builtin(Builtin::Iterate | Builtin::MapDomain) => Some(a()),
-            // `𝑢 ▷ (𝑝 ▷ restrict)` maps each key it keeps to itself, as its upstream does, and
-            // `𝑘 ▷ (𝑓 ▷ converse)` maps each key of `𝑘`'s fiber under `𝑓` to itself. Each one's
-            // type states the domain it is the identity on.
-            TypedExprNode::Apply {
-                function: transformer,
-                ..
-            } if matches!(
-                transformer.node,
-                TypedExprNode::Builtin(Builtin::Restrict | Builtin::Converse)
-            ) =>
-            {
-                Some(a())
-            }
-            TypedExprNode::Builtin(Builtin::StrengthOver) => {
-                let k = Name::fresh("__strength_key");
-                let k_var = Expr::throwaway(TypedExprNode::Var(k.clone())).with_ty(Type::Hole);
-                let collection = applied(
-                    vars,
-                    a(),
-                    inner.as_ref().clone_preserving_ids(),
-                    Type::Hole,
-                    fuel,
-                );
-                let element = applied(vars, k_var, collection, Type::Hole, fuel);
-                let body =
-                    Expr::throwaway(TypedExprNode::Tuple(vec![a(), element])).with_ty(Type::Hole);
-                let param = TypedBinding {
-                    parameter_mode: Default::default(),
-                    name: k,
-                    occurrence: Occurrence::PLACEHOLDER,
-                    ty: Type::Hole,
-                    user_annotation: None,
-                    transparency: BindingTransparency::Transparent,
-                    site: None,
-                };
-                Some(
-                    Expr::throwaway(TypedExprNode::Lambda {
-                        params: vec![param],
-                        body: Box::new(body),
-                    })
-                    .with_ty(ty.clone()),
-                )
-            }
-            // `map(𝑔)` keeps a collection's keys and maps its values by `𝑔`.
-            TypedExprNode::Apply {
-                argument: g,
-                function: map,
-            } if matches!(map.node, TypedExprNode::Builtin(Builtin::Map)) => {
-                let at = applied(
-                    vars,
-                    a(),
-                    inner.as_ref().clone_preserving_ids(),
-                    Type::Hole,
-                    fuel,
-                );
-                Some(applied(
-                    vars,
-                    at,
-                    g.as_ref().clone_preserving_ids(),
-                    ty.clone(),
-                    fuel,
-                ))
-            }
-            TypedExprNode::Builtin(Builtin::Curry | Builtin::CurryOver) => {
-                let inner = match &combinator.node {
-                    TypedExprNode::Builtin(Builtin::CurryOver) => pair(inner)?.1,
-                    _ => inner.as_ref().clone_preserving_ids(),
-                };
-                let y = Name::fresh("__curried");
-                let y_var = Expr::throwaway(TypedExprNode::Var(y.clone())).with_ty(Type::Hole);
-                let both =
-                    Expr::throwaway(TypedExprNode::Tuple(vec![a(), y_var])).with_ty(Type::Hole);
-                let body = applied(vars, both, inner, Type::Hole, fuel);
-                Some(normal_function_value(vars, function, argument, ty, y, body))
-            }
-            // At a tuple `(𝑘₁, …, 𝑘ₙ)`, `uncurry(𝑛)` of `𝑔` reads `𝑘ₙ ▷ (… ▷ (𝑘₁ ▷ 𝑔))`.
-            TypedExprNode::Builtin(Builtin::Uncurry(n)) => {
-                let project = |k: usize| {
-                    Expr::throwaway(TypedExprNode::Proj(ProjKey::Index(k))).with_ty(Type::Hole)
-                };
-                let mut level = inner.as_ref().clone_preserving_ids();
-                for k in 0..*n {
-                    let key = applied(vars, a(), project(k), Type::Hole, fuel);
-                    let at = if k + 1 == *n { ty.clone() } else { Type::Hole };
-                    level = applied(vars, key, level, at, fuel);
-                }
-                Some(level)
-            }
-            _ => None,
-        },
+        } => reduce_combinator_application(vars, argument, function, inner, combinator, ty, fuel),
         TypedExprNode::Builtin(Builtin::Apply) => {
             let (x, f) = pair(argument)?;
             Some(applied(vars, x, f, ty.clone(), fuel))
@@ -1080,6 +1107,7 @@ fn reduce_application(
                     left: Box::new(left),
                     op: *op,
                     right: Box::new(right),
+                    obligation: crate::ccl::expr::CallObligation::default(),
                 })
                 .with_ty(ty.clone()),
             )
@@ -1182,7 +1210,12 @@ fn normal_cast_collection(value: Expr, domain: Type, ty: &Type) -> Expr {
 
 /// `op operand`, built without an identity.
 fn unary(op: UnaryOpKind, operand: Expr, ty: &Type) -> Expr {
-    Expr::throwaway(TypedExprNode::UnaryOp(op, Box::new(operand))).with_ty(ty.clone())
+    Expr::throwaway(TypedExprNode::UnaryOp(
+        op,
+        Box::new(operand),
+        crate::ccl::expr::CallObligation::default(),
+    ))
+    .with_ty(ty.clone())
 }
 
 /// A `match` with each arm's head spelled by its tag, the one [`read_eliminated_match`] reads
@@ -1437,6 +1470,7 @@ fn conjuncts_of(guard: Expr, into: &mut Vec<Expr>) {
             left,
             op: BinOpKind::BoolLogic(LogicKind::And),
             right,
+            ..
         } => {
             conjuncts_of(*left, into);
             conjuncts_of(*right, into);
@@ -1450,7 +1484,7 @@ fn conjuncts_of(guard: Expr, into: &mut Vec<Expr>) {
 /// conjunction, so the negation names several conjuncts at once.
 fn excludes(negating: &[Expr], negated: &[Expr]) -> bool {
     negating.iter().any(|conjunct| {
-        let TypedExprNode::UnaryOp(UnaryOpKind::Not, inner) = &conjunct.node else {
+        let TypedExprNode::UnaryOp(UnaryOpKind::Not, inner, _) = &conjunct.node else {
             return false;
         };
         let mut denied = Vec::new();
@@ -1640,7 +1674,7 @@ fn read_fan_out(
             // folding reduces to `¬𝑔₀` (`planning::const_fold`), so the bare negation of the
             // first guard reads back as the guard `true`.
             if i == 0
-                && let TypedExprNode::UnaryOp(UnaryOpKind::Not, negated) = &guard.node
+                && let TypedExprNode::UnaryOp(UnaryOpKind::Not, negated, _) = &guard.node
                 && crate::ccl::eq_term_modulo_ty_slots(negated, &earlier.guard)
             {
                 guard = Expr::throwaway(TypedExprNode::Lit(Lit::Bool(true)))
@@ -1651,12 +1685,13 @@ fn read_fan_out(
                 left,
                 op: BinOpKind::BoolLogic(LogicKind::And),
                 right,
+                ..
             } = &guard.node
             else {
                 return None;
             };
             match &right.node {
-                TypedExprNode::UnaryOp(UnaryOpKind::Not, negated)
+                TypedExprNode::UnaryOp(UnaryOpKind::Not, negated, _)
                     if crate::ccl::eq_term_modulo_ty_slots(negated, &earlier.guard) => {}
                 _ => return None,
             }
@@ -1859,6 +1894,7 @@ fn read_back_application(vars: &mut dyn Vars, input: &Expr, f: &Expr, ty: &Type)
                     left: Box::new(parts[0].duplicate()),
                     op: *op,
                     right: Box::new(parts[1].duplicate()),
+                    obligation: crate::ccl::expr::CallObligation::default(),
                 })
                 .with_ty(ty.clone()),
             ),
@@ -3111,7 +3147,7 @@ pub(crate) fn strip_refinements_in(vars: &mut dyn Vars, ty: &Type) -> Type {
         | Type::UIntRange(_)
         | Type::Hole
         | Type::SharedHole(_)
-        | Type::BarrierVar(_)
+        | Type::BarrierHole(_)
         | Type::Infer(_)
         | Type::DataSource(_)
         | Type::Undetermined(_)
@@ -3120,7 +3156,7 @@ pub(crate) fn strip_refinements_in(vars: &mut dyn Vars, ty: &Type) -> Type {
         | Type::WitnessProjection(_)
         | Type::Param(_)
         | Type::FamilyApp(_)
-        | Type::Txn => ty.clone(),
+        | Type::Txn(_) => ty.clone(),
         Type::Poly(poly) => Type::Poly(Rc::new(poly.map_types(|x| strip_refinements_in(vars, x)))),
         Type::Nominal(decl, args) => Type::Nominal(
             decl.clone(),
@@ -3539,6 +3575,17 @@ pub fn free_names_in_value(expr: &Expr) -> BTreeSet<Name> {
     crate::ccl::free_names::names(expr, crate::ccl::free_names::VALUE_READS)
 }
 
+/// Whether a refinement on `ty` reads a name besides an element it refines, `__elem` or an outer
+/// one's `__elem^𝑛`: a domain that a binding outside it narrows, as a group's keys read the
+/// group's key, or a filter over a let-bound list reads the list.
+pub fn refinement_reads_its_scope(ty: &Type) -> bool {
+    ty.refinements().iter().any(|r| {
+        free_names(&r.predicate)
+            .iter()
+            .any(|name| name.elem_index().is_none())
+    })
+}
+
 /// Every name free in `expr`, in its term structure **and** inside the
 /// refinement predicates riding its type slots — the set counterpart of
 /// [`is_free`], as [`free_names_in_value`] is of [`is_free_in_value`].
@@ -3561,8 +3608,8 @@ pub fn free_names(expr: &Expr) -> BTreeSet<Name> {
 }
 
 /// [`free_names`] without the names a `Feed`, `Define` or `MutWrite` writes: the variables
-/// `expr` reads. A write's target is a place bound elsewhere, which a caller copying the
-/// bindings a term reads must not copy.
+/// `expr` reads. A projected write reads its root to retain the parts it does not replace;
+/// a whole write names its target without reading it.
 pub fn free_reads(expr: &Expr) -> BTreeSet<Name> {
     crate::ccl::free_names::names(
         expr,

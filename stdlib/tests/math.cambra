@@ -1,0 +1,7 @@
+# A program that imports `std::math`: each input line's length, clamped to at most 80, and that
+# length's remainder by 8.
+
+import std::math
+import std::string
+
+[(math::clamp(string::len(line), 0, 80), math::mod(string::len(line), 8)) for line in stdin()]

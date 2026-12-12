@@ -43,14 +43,20 @@ implemented, or syntax copied from a program that does not compile.
 - **`=` binds once; `:=` declares and writes a mutable variable.** Declare it before the loop that
   writes it. After the loop, a bare reference is its final value
   ([8.1](../../../docs/chl-spec.md#81-mutation-is-explicit-the--operator)).
-- **State shared between loops is `x: Mut(V, Txn) := init`.** It is read and written only inside
-  `with begin():`, or in a function such a block calls. The blocks of a loop commit in an order the
-  runtime picks, and each block reads one snapshot plus its own writes. `await_final(x)` is the only
-  read of a final value ([8. Mutability, transactions, and
+- **State shared between loops is `x: Cell(V) := init`.** It is read and written only inside
+  `with begin():`, or in a function such a block calls. The transactions of a loop commit in an
+  order the runtime picks, and each transaction reads one snapshot plus its own writes.
+  `await_final(x)` is the only read of a final value ([8. Mutability, transactions, and
   feeds](../../../docs/chl-spec.md#8-mutability-transactions-and-feeds)).
+- **A cell's realm is the commit order its transactions share.** After `import std::txn`, a realm
+  is a marker type, declared as the unit type with an instance of `Realm`: `type R = {}` and
+  `instance txn::Realm(R)`. `Cell(V, R)` places a cell in it, and `with begin(R):` opens a block
+  that supplies `Transaction(R)`. A block touches only cells of its own realm. `Cell(V)`,
+  `begin()` and `Transaction` name the default realm
+  ([Named realms](../../../docs/chl-spec.md#named-realms)).
 - **Output is a feed.** `out: Feed(_)` then `out << v`. A bare `out` is the feed's final collection,
-  so `saved = out` copies it and `saved << v` is refused. A `<<` inside a block is sent only if the
-  block commits ([3.7 Feed operator](../../../docs/chl-spec.md#37-feed-operator-)).
+  so `saved = out` copies it and `saved << v` is refused. A `<<` inside a block is sent only if its
+  transaction commits ([3.7 Feed operator](../../../docs/chl-spec.md#37-feed-operator-)).
 - **A function writes a caller's variable or feed only through a borrow.** The call passes `&x`:
   `bump(&total, n)`, `emit(&out, v)`. An argument without `&` is a copy of the value
   ([Places and values](../../../docs/chl-spec.md#places-and-values)).
@@ -58,12 +64,41 @@ implemented, or syntax copied from a program that does not compile.
   `run std::http::serve(port="8080", method="POST", path="/echo") as route` takes string constants.
   With `import std::http`, `route::respond([http::ok_text(r.body()) for r in route::requests])`
   returns each request's body as a text response ([7.3 Sources](../../../docs/chl-spec.md#73-sources)).
+  `http::path(r.target())` is the path before the `?`. `http::query_param(r.target(), name)` and
+  `http::form_field(r.body(), name)` are each an `Option(String)` of the first value of `name`.
+- **String functions are in `std::string`.** After `import std::string`: `string::len(s)` counts
+  characters, `string::from_int(n)` writes an `Int`, `string::parse_int(s)` is an `Option(Int)`,
+  `string::slice(s, start, end)` takes characters by position as Python's `s[start:end]` does, and
+  `string::find(s, part)` and `string::rfind(s, part)` are each an `Option(Int)` where Python's
+  `find` and `rfind` answer `-1`. `contains`, `count`, `starts_with`, `ends_with`, `strip_prefix`,
+  `strip_suffix`, `replace`, `repeat`, `pad_start`, `pad_end`, `to_lower`, `to_upper`, `casefold`,
+  `trim`, `trim_start`, `trim_end`, `is_digit`, `is_alpha`, `is_alnum`, `is_space`, `is_upper`,
+  `is_lower`, `code_point` and `from_code_point` are the rest. There is no `s[i]`, splitting,
+  joining or formatting ([7.7 Strings](../../../docs/chl-spec.md#77-strings)).
+- **Encodings are in `std::encoding`.** After `import std::encoding`: `encoding::base64_encode(s)`,
+  `encoding::url_encode(s)` for one URL component, `encoding::html_escape(s)`, and
+  `encoding::json_quote(s)`, which is how a `String` enters a JSON body built with `+`. An `Int`
+  enters it unquoted, as `string::from_int(n)`.
+  `encoding::base64_decode(s)` and `encoding::url_decode(s)` are each an `Option(String)`
+  ([7.8 Encoding](../../../docs/chl-spec.md#78-encoding)).
+- **Hashes are in `std::hash`.** After `import std::hash`: `hash::sha256_hex(s)`,
+  and `hash::sha256_int64(s)`, an `Int` from `0` through `9223372036854775807` that is the same in
+  every run. No function answers a digest's bytes, so a program cannot compute a base64-encoded
+  digest. An HMAC is typed: `hash::hmac_sha256(hash::hmac_key_utf8(secret), message)` answers an
+  `HmacSha256`, which has no `==`. Check a received tag with
+  `hash::hmac_verify_hex(key, message, tag)` or `hash::hmac_verify_base64(key, message, tag)`, and
+  write one with `hash::hmac_tag_to_hex` or `hash::hmac_tag_to_base64`
+  ([7.9 Hashing](../../../docs/chl-spec.md#79-hashing)).
+- **Integer functions are in `std::math`.** After `import std::math`: `math::abs(n)`,
+  `math::sign(n)`, `math::max_of(a, b)`, `math::min_of(a, b)`, `math::clamp(n, low, high)`, and
+  `math::mod(a, b)`, Python's `a % b`, whose `b` must be known to be nonzero
+  ([7.10 Math](../../../docs/chl-spec.md#710-math)).
 - **A program's value is its last expression.** A program with any sink, an HTTP route included,
   produces only its sinks and discards its last expression without a diagnostic
   ([10. Sinks](../../../docs/chl-spec.md#10-sinks)).
 - **A function's type states its capabilities.** `requires` lists what a call takes from where it
-  is made, such as `Transaction` or `ReadTxn(x)`. `causes` lists what it does besides returning,
-  such as `WriteTxn(x)`, `Append(out)`, `Raise(T)` or `RunTransaction`. Inference derives both from
+  is made, such as `Transaction` or `ReadCell(x)`. `causes` lists what it does besides returning,
+  such as `WriteCell(x)`, `Append(out)`, `Raise(T)` or `RunTransaction`. Inference derives both from
   the body and passes them on to every caller, so a contract is written only to bound it. Touching a
   `Txn` variable requires `Transaction`, which only a `with begin():` body supplies; a block causes
   `RunTransaction`, so blocks do not nest. A function-typed parameter annotated without clauses,
@@ -82,7 +117,7 @@ each one, so they compile on main. Read the one closest to the task first:
 | Example | Shows |
 | --- | --- |
 | [sales_report.cambra](examples/sales_report.cambra) | records, tags, `map` and `Option` lookup, a nominal type with a method, a refinement, a join, `groupby`, a generator |
-| [inventory_service.cambra](examples/inventory_service.cambra) | HTTP routes sharing `Txn` state, a function writing in its caller's block and the contract inferred for it, `raise`/`try`, a block's value as the reply |
+| [inventory_service.cambra](examples/inventory_service.cambra) | HTTP routes sharing `Txn` state, a function writing in its caller's transaction and the contract inferred for it, `raise`/`try`, a block's value as the reply |
 | [command_stream.cambra](examples/command_stream.cambra) | `stdin()`, a streaming filter, an ordered accumulator loop, when an aggregate over a live source answers |
 | [modules/shop.cambra](examples/modules/shop.cambra) | `import`, `run … as`, `param`, private state behind `pub` functions and the contract of one, `await_final` |
 

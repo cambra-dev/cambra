@@ -702,8 +702,8 @@ mod tests {
             vec![node],
             "stdin",
             2,
-            &ColumnValue::from_uints(vec![0, 1]),
-            &ColumnValue::Strings(vec!["a".into(), "b".into()]),
+            &Tile::from_uints(vec![0, 1]),
+            &Tile::Scalar(ColumnValue::Strings(vec!["a".into(), "b".into()])),
         );
         let channel = live.channel();
         thread::spawn(move || {

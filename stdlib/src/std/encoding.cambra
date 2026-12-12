@@ -1,0 +1,59 @@
+# Encodings of strings: base64, URL percent-encoding, HTML escaping and JSON string literals.
+#
+# `std::encoding` declares no state and opens no source, so a module imports it
+# (docs/chl-spec.md, "9.7 Importing asserts a shareable module").
+#
+# An encoder reads a string's UTF-8 bytes. `base64_decode` answers `Option::none` where its
+# argument is not `base64_encode` of any string. Both decoders answer `Option::none` where the
+# decoded bytes are not UTF-8. An encoding of zero bytes decodes to the empty string. Each function
+# is total.
+#
+# Example, a reply that shows a request's body as the text of an HTML paragraph:
+#
+#     import std::encoding
+#     import std::http
+#     run std::http::serve(port="8080", method="POST", path="/echo") as server
+#     server::respond([
+#         http::ok_html("<p>" + encoding::html_escape(r.body()) + "</p>")
+#         for r in server::requests
+#     ])
+#
+# Status: implemented (docs/chl-spec.md, "7.8 Encoding").
+
+import std use Option
+
+# Returns the base64 encoding of the UTF-8 bytes of `s`, with the standard alphabet and `=`
+# padding (RFC 4648, section 4): `base64_encode("hi")` is `"aGk="`.
+@Builtin
+pub def base64_encode(s: String) => String
+
+# Returns `Option::some` of the string whose base64 encoding is `s`, and `Option::none` where no
+# string's is. `s` is read as `base64_encode` writes it: with padding, without line breaks, and with
+# zero bits after the last byte.
+@Builtin
+pub def base64_decode(s: String) => Option(String)
+
+# Returns `s` as one URL component: each UTF-8 byte other than an ASCII letter or digit, `-`, `.`,
+# `_` or `~` is written as `%` and two uppercase hexadecimal digits. `url_encode("a b/c")` is
+# `"a%20b%2Fc"`.
+@Builtin
+pub def url_encode(s: String) => String
+
+# Returns `Option::some` of `s` with each `%` and two hexadecimal digits replaced by the byte they
+# write, and `Option::none` where those bytes are not UTF-8. A `%` that two hexadecimal digits do
+# not follow stays as it is, and so does `+`.
+@Builtin
+pub def url_decode(s: String) => Option(String)
+
+# Returns `s` with `&`, `<`, `>`, `"` and `'` replaced by `&amp;`, `&lt;`, `&gt;`, `&quot;` and
+# `&#x27;`. The result stands for `s` in the text of any element except `script` and `style`, and
+# in a quoted attribute value that holds text, such as `title` or `alt`. It does not encode for an
+# attribute whose value is a URL (`href`, `src`), a script (`onclick`) or a style (`style`).
+@Builtin
+pub def html_escape(s: String) => String
+
+# Returns `s` as a JSON string literal, quotes included: where `s` holds the characters `a"b`, the
+# result holds `"a\"b"`. `"` and `\` are escaped, and so are the controls U+0000 through U+001F;
+# every other character stands as itself.
+@Builtin
+pub def json_quote(s: String) => String

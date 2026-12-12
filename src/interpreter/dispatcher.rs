@@ -26,11 +26,11 @@ use std::thread;
 
 use intervalsets::Bounding;
 
+use crate::interpreter::tile_operators::InputId;
 use crate::interpreter::tile_operators::{
     Breaker, BreakingProducer, FunctionGuard, Tiling, cut_before, guard_covers, guard_minus,
     partition_gap, spelled_part,
 };
-use crate::interpreter::tile_operators::{InputId, closed_keeping_row_ends};
 use crate::interpreter::{
     Consumer, Extent, Predicate, Projection, SharedConsumer, TileGuard, Value,
 };
@@ -65,12 +65,7 @@ pub struct WorkPackage {
 }
 
 impl WorkPackage {
-    fn consume<'b>(
-        &self,
-        breaker: &'b dyn Breaker,
-        input: InputId,
-        pushes: &mut Pushes<'_>,
-    ) -> Option<&'b dyn BreakingProducer> {
+    fn consume(&self, breaker: &dyn Breaker, input: InputId, pushes: &mut Pushes<'_>) {
         debug_assert!(
             self.guard.check_from(&breaker.input_tiling(input)),
             "pipeline {} consumes a guard of the tiling its breaker's input answers: {:?}",
@@ -1107,6 +1102,18 @@ impl Dispatcher {
     /// When `pipeline` reads a pipeline, or is closed, and where the guard algebra has no exact
     /// difference of the input and `released` ([`guard_minus`]).
     pub fn start_source(&self, pipeline: PipelineId, input: &Tiling, released: &TileGuard) {
+        self.queue_whole(pipeline, input, released);
+        self.close(pipeline);
+    }
+
+    /// Queue a source pipeline's input as [`start_source`](Self::start_source) does, and leave
+    /// the source open: a scope's pipeline, a loop's or a transaction writer's, closes once no
+    /// position waits for inputs ([`Body::queue_offered`](loop_scope::Body::queue_offered)).
+    ///
+    /// # Panics
+    ///
+    /// As [`start_source`](Self::start_source).
+    fn queue_whole(&self, pipeline: PipelineId, input: &Tiling, released: &TileGuard) {
         let _publisher = self.publisher();
         self.ensure(self.infos[pipeline.0].reads.is_empty(), || {
             format!(
@@ -1125,7 +1132,6 @@ impl Dispatcher {
             partition_gap(&left, &morsels).unwrap_or_default()
         );
         self.append_to_source(pipeline, &morsels);
-        self.close(pipeline);
     }
 
     /// Queue `guard`, a region of a source pipeline's input that has arrived, as one package per
@@ -2483,13 +2489,14 @@ pub(crate) fn rows_named_in(input: &Tiling, guard: &TileGuard) -> TileGuard {
 /// universal guard, as a pull of every arm is.
 pub(crate) fn pushed_guard(region: &Projection, input: &Tiling) -> Option<TileGuard> {
     match region {
-        Projection::Within { .. } | Projection::Or(_) => {
-            Some(region.guard(input).closed_over(input))
-        }
+        Projection::Within { .. } => Some(region.guard(input).closed_over(input)),
         Projection::Nothing => None,
         Projection::Everything => Some(input.universal_guard()),
-        // A push of a row's remainder lands as itself: it states the row's end.
-        Projection::Keys { .. } => Some(closed_keeping_row_ends(region.guard(input), input)),
+        // Keys past the last position state the enclosing row's end. Keep that statement
+        // both on its own and beside the final values of a field in a combined notification.
+        Projection::Keys { .. } | Projection::Or(_) => {
+            Some(region.guard(input).closed_keeping_row_ends(input))
+        }
         // A tagged delta closes only the selected parts of each payload.
         Projection::Arms(parts) => {
             let Tiling::Union(arms) = input else {
@@ -2672,11 +2679,8 @@ fn cuts_every(runs: Vec<(u128, u128)>, rows: u128) -> Vec<Value> {
     cuts
 }
 
-/// A shared handle on a pipeline's breaker. A reader's chain reads the breaker through another
-/// handle, so the driver borrows it for one call at a time.
-// shared-state-ok: the driver's handle on a breaker it calls, and in a test the handle a reader's
-// input reads the breaker through; no tile passes between operators through it.
-pub type BreakerHandle = Arc<RwLock<dyn BreakingProducer>>;
+/// One breaker subscription shared by the execution plan and its downstream readers.
+pub type BreakerHandle = Arc<dyn BreakingProducer>;
 
 /// What the workers did.
 #[cfg(test)]
@@ -2704,10 +2708,7 @@ pub(crate) enum Event {
 pub fn run(dispatcher: &Dispatcher, breakers: &[BreakerHandle]) {
     in_a_run(|| {
         for breaker in breakers {
-            breaker
-                .write()
-                .unwrap_or_else(PoisonError::into_inner)
-                .begin_run();
+            breaker.begin_run();
         }
         assert_eq!(
             breakers.len(),
@@ -2736,7 +2737,7 @@ pub(crate) fn in_pipeline_for_test<R>(work: impl FnOnce() -> R) -> R {
             *self.result.borrow_mut() = Some(self.work.borrow_mut().take().expect("one command")());
         }
         fn input_tiling(&self, _: InputId) -> Tiling {
-            Tiling::Scalar(Extent::Base(crate::interpreter::BaseType::Unit))
+            Tiling::cells(Extent::Base(crate::interpreter::BaseType::Unit))
         }
         fn input_released(&self, _: InputId) -> TileGuard {
             TileGuard::Scalar(if self.work.borrow().is_none() {
@@ -2765,7 +2766,7 @@ pub(crate) fn in_pipeline_for_test<R>(work: impl FnOnce() -> R) -> R {
 /// Evaluate a component query inside one dispatched unit command, for protocol fixtures.
 #[cfg(any(test, feature = "test-helpers"))]
 pub fn read_for_test<P: crate::interpreter::tile_operators::TileProducer + ?Sized>(
-    producer: &mut P,
+    producer: &P,
     guard: TileGuard,
 ) -> crate::interpreter::Tile {
     in_pipeline_for_test(|| producer.get(guard))
@@ -2790,20 +2791,18 @@ type Reach<'r> = dyn FnMut(PipelineId, &mut Call<'_>) + 'r;
 
 /// One call on a pipeline's breaker, which a [`Reach`] makes, with the input of the breaker the
 /// pipeline consumes.
-type Call<'c> = dyn FnMut(&mut dyn Breaker, InputId) + 'c;
+type Call<'c> = dyn FnMut(&dyn Breaker, InputId) + 'c;
 
 /// The breakers `breakers` holds, by pipeline, each borrowed for one call.
 fn handles(breakers: &[BreakerHandle]) -> impl FnMut(PipelineId, &mut Call<'_>) {
     move |pipeline, call| {
-        let mut breaker = breakers[pipeline.0]
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
+        let breaker = &*breakers[pipeline.0];
         debug_assert!(
             breaker.as_producer().is_some(),
             "{} answers itself as a producer, so its pushes reach its readers",
             breaker.name()
         );
-        call(&mut *breaker, InputId::ONLY)
+        call(breaker, InputId::ONLY)
     }
 }
 
@@ -2857,9 +2856,7 @@ pub(crate) fn consume(dispatcher: &Dispatcher, breakers: &[BreakerHandle], packa
 fn consume_with(dispatcher: &Dispatcher, reach: &mut Reach<'_>, package: WorkPackage) {
     let mut pushes = dispatcher.pushes(package.pipeline);
     reach(package.pipeline, &mut |breaker, input| {
-        if let Some(producer) = package.consume(breaker, input, &mut pushes) {
-            pushes.push_final(producer);
-        }
+        package.consume(breaker, input, &mut pushes);
     });
     pushes.acknowledge(package);
 }
@@ -2925,6 +2922,69 @@ fn finish_with(dispatcher: &Dispatcher, reach: &mut Reach<'_>, pipeline: Pipelin
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_row_end_lands_alongside_the_last_field_delivery() {
+        use crate::interpreter::CurryLevel;
+
+        let int = Tiling::cells(Extent::Base(BaseType::Int));
+        let input = Tiling::data_function(
+            Extent::Base(BaseType::Unit),
+            Tiling::data_function(
+                Extent::uint_range(2),
+                Tiling::Record([("x".into(), int.clone()), ("y".into(), int)].into()),
+            ),
+        );
+        let level = CurryLevel::new(1);
+        let rows = Predicate::at_or_below(Value::UInt(1));
+        let end = Projection::keys_at(level, Predicate::True.minus(&rows));
+        let field = Projection::within(
+            level,
+            rows,
+            Projection::fields(
+                [("x".into(), Projection::Everything)].into(),
+                Projection::Nothing,
+            ),
+        );
+        let both = end.union(&field);
+        assert_eq!(
+            pushed_guard(&both, &input).unwrap(),
+            end.guard(&input).union(&field.guard(&input))
+        );
+    }
+
+    #[test]
+    fn an_absent_nested_tag_drops_when_a_field_update_lands() {
+        use crate::ccl::{FieldKey, TagMap};
+        use crate::interpreter::CurryLevel;
+        let present = FieldKey::Name("present".into());
+        let absent = FieldKey::Name("absent".into());
+        let int = Tiling::cells(Extent::Base(BaseType::Int));
+        let input = Tiling::data_function(
+            Extent::Base(BaseType::Unit),
+            Tiling::data_function(
+                Extent::Union(TagMap::from_arms(vec![(
+                    present.clone(),
+                    Extent::Base(BaseType::Unit),
+                )])),
+                Tiling::Record([("x".into(), int.clone()), ("y".into(), int)].into()),
+            ),
+        );
+        let tag = |name| Predicate::tagged(TagMap::from_arms(vec![(name, Predicate::True)]), false);
+        let level = CurryLevel::new(1);
+        let field = Projection::within(
+            level,
+            tag(present),
+            Projection::fields(
+                [("x".into(), Projection::Everything)].into(),
+                Projection::Nothing,
+            ),
+        );
+        let missing = Projection::keys_at(level, tag(absent));
+        let landed = pushed_guard(&missing.union(&field), &input).unwrap();
+        assert!(landed.check_from(&input));
+        assert_eq!(landed, field.guard(&input));
+    }
+
     #[test]
     fn a_read_counts_as_finished_for_intake_only_after_its_last_push_lands() {
         use crate::interpreter::tile_operators::test_helpers::keys_between;
@@ -3092,124 +3152,6 @@ mod tests {
         );
     }
 
-    mod input_walks {
-        use crate::interpreter::tile_operators::test_helpers::{
-            TestTileProducer, two_levels_of_ints,
-        };
-        use crate::interpreter::tile_operators::{
-            ProducerBase, TileGuard, TileProducer, impl_producer_base,
-        };
-        use crate::interpreter::{Tile, Tiling};
-
-        /// How a [`TwoInputs`] walks its inputs mutably.
-        enum Walk {
-            AsListed,
-            Swapped,
-            RolesSwapped,
-            FirstTwice,
-        }
-
-        /// A producer of two inputs, `a` then `b`, whose mutable walk is `walk`.
-        struct TwoInputs {
-            base: ProducerBase,
-            a: Box<dyn TileProducer>,
-            b: Box<dyn TileProducer>,
-            walk: Walk,
-        }
-
-        impl TileProducer for TwoInputs {
-            impl_producer_base!();
-
-            fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
-                visit("a", &*self.a);
-                visit("b", &*self.b);
-            }
-
-            fn visit_input_producers_mut(
-                &mut self,
-                visit: &mut dyn FnMut(&str, &mut dyn TileProducer),
-            ) {
-                match self.walk {
-                    Walk::AsListed => {
-                        visit("a", &mut *self.a);
-                        visit("b", &mut *self.b);
-                    }
-                    Walk::Swapped => {
-                        visit("a", &mut *self.b);
-                        visit("b", &mut *self.a);
-                    }
-                    Walk::RolesSwapped => {
-                        visit("b", &mut *self.a);
-                        visit("a", &mut *self.b);
-                    }
-                    Walk::FirstTwice => {
-                        visit("a", &mut *self.a);
-                        visit("b", &mut *self.a);
-                    }
-                }
-            }
-
-            fn get_impl(&self, _projection_guard: TileGuard) -> Tile {
-                self.tiling().empty_tile()
-            }
-
-            fn release_impl(&self, _obsolete_guard: TileGuard) {}
-        }
-
-        fn two_inputs(walk: Walk) -> TwoInputs {
-            let (tile, tiling): (Tile, Tiling) = two_levels_of_ints();
-            TwoInputs {
-                base: ProducerBase::unowned(TwoInputs::alloc_id(), &tiling),
-                a: Box::new(TestTileProducer::new(tile.clone(), tiling.clone())),
-                b: Box::new(TestTileProducer::new(tile, tiling)),
-                walk,
-            }
-        }
-
-        /// A mutable walk that visits what the listing does is visited through, input by input.
-        #[test]
-        fn a_walk_as_listed_visits_each_input_once() {
-            let mut roles = Vec::new();
-            let inputs = super::super::plan::visit_inputs_checked(
-                &mut two_inputs(Walk::AsListed),
-                &mut |role, _| roles.push(role.to_owned()),
-            );
-            assert_eq!(inputs, 2);
-            assert_eq!(roles, ["a", "b"]);
-        }
-
-        /// A mutable walk that swaps two inputs keeps the count and panics, naming the input.
-        #[test]
-        #[should_panic(expected = "mutably as its input 0, where it lists")]
-        fn a_walk_that_swaps_two_inputs_panics() {
-            super::super::plan::visit_inputs_checked(
-                &mut two_inputs(Walk::Swapped),
-                &mut |_, _| {},
-            );
-        }
-
-        /// A mutable walk that visits each input under the other's role keeps the producers and
-        /// the count and panics.
-        #[test]
-        #[should_panic(expected = "under `b` mutably as its input 0, where it lists")]
-        fn a_walk_that_swaps_two_roles_panics() {
-            super::super::plan::visit_inputs_checked(
-                &mut two_inputs(Walk::RolesSwapped),
-                &mut |_, _| {},
-            );
-        }
-
-        /// A mutable walk that visits one input twice keeps the count and panics.
-        #[test]
-        #[should_panic(expected = "mutably as its input 1, where it lists")]
-        fn a_walk_that_repeats_an_input_panics() {
-            super::super::plan::visit_inputs_checked(
-                &mut two_inputs(Walk::FirstTwice),
-                &mut |_, _| {},
-            );
-        }
-    }
-
     use intervalsets::{Interval, IntervalSet};
 
     use super::*;
@@ -3294,7 +3236,7 @@ mod tests {
 
     #[test]
     fn disjoint_fields_can_be_claimed_on_the_same_row() {
-        let scalar = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let scalar = Tiling::cells(Extent::Base(BaseType::Int));
         let tiling = Tiling::data_function(
             Extent::uint_range(2),
             Tiling::Record([("a".into(), scalar.clone()), ("b".into(), scalar)].into()),
@@ -3585,7 +3527,7 @@ mod tests {
         use crate::interpreter::tile_operators::Predicate;
         let input = Tiling::data_function(
             Extent::UIntRange(IntervalSet::from(Interval::closed(0, 999_999))),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let released = |through: u64| {
             TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(Value::UInt(
@@ -3615,7 +3557,7 @@ mod tests {
     fn a_seed_within_a_region_counts_only_its_positions() {
         let input = Tiling::data_function(
             Extent::UIntRange(IntervalSet::from(Interval::closed(0, 9))),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let region = TileGuard::Function(FunctionGuard::Domain(Predicate::Intervals(
             IntervalSet::new(vec![
@@ -3644,7 +3586,7 @@ mod tests {
     fn a_seed_over_every_u64_is_cut_at_the_multiples_of_rows() {
         let input = Tiling::data_function(
             Extent::UIntRange(IntervalSet::from(Interval::closed(0, u64::MAX))),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let morsels = seed(&input, 1 << 63);
         assert_eq!(morsels.len(), 2);
@@ -3663,7 +3605,7 @@ mod tests {
         let runs = IntervalSet::new(vec![Interval::closed(0, 3), Interval::closed(6, 8)]);
         let input = Tiling::data_function(
             Extent::UIntRange(runs),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let morsels = seed(&input, 2);
         assert_eq!(partition_gap(&input.universal_guard(), &morsels), None);

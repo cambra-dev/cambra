@@ -110,10 +110,8 @@ EXPECTED_EXCEPTIONS = [
     ("src/interpreter/tile_operators/cycle_slot.rs", "shared cell of `Arc<T>`"),
     # `BreakerHandle`, the dispatcher's handle on a pipeline's breaker; see its type doc. The
     # driver calls the breaker through it, and what crosses it is a call, never a tile.
-    ("src/interpreter/dispatcher.rs", "shared cell of `dyn BreakingProducer`"),
     # A worker's handle on a `main` or tap sink's breaker, as `BreakerHandle` is on a chain's: the
     # workers call it, and what crosses it is a call, never a tile.
-    ("src/interpreter/dispatcher/workers.rs", "shared cell of `crate::interpreter::tile_operators::SinkBreaker`"),
     # A pipeline's queue: its unclaimed and in-flight packages and the region they partition, which
     # appends grow and claims and acknowledgements take from under the lock, on any thread. What
     # crosses it is guards naming regions of the pipeline's input, never a tile.
@@ -160,11 +158,6 @@ EXPECTED_EXCEPTIONS = [
     # one at a time. What crosses it is guards of the scope's input, never a tile.
     ("src/interpreter/dispatcher/scope.rs", "cell of `LoopSchedule`"),
     ("src/interpreter/dispatcher/scope.rs", "cell of `WriterPhase`"),
-    # The dispatcher tests' typed handle on a breaker they also pass to the driver. The file is
-    # a `#[cfg(test)] mod` declared in `tile_operators/mod.rs`, which `_blank_test_items` does
-    # not see.
-    ("src/interpreter/tile_operators/dispatcher_tests.rs", "shared cell of `T`"),
-    ("src/interpreter/tile_operators/fanout.rs", "cell of `bool`"),
     # The ordinary fan-out releases its slot lock before accessing the shared input producer.
     ("src/interpreter/tile_operators/fanout.rs", "shared cell of `Box<dyn TileProducer>`"),
     # A cyclic fan-out's store (`Store`, shared as `StoreCell`): its producer, held in a cell apart
@@ -193,11 +186,13 @@ EXPECTED_EXCEPTIONS = [
     ("src/interpreter/tile_operators/map.rs", "cell of `Option<HeldBeneathKeys>`"),
     # Every producer's release state and its debug record of its last output (`ProducerBase`),
     # which `release` and `get` change through `&self`; no other operator holds them.
+    ("src/interpreter/tile_operators/mod.rs", "cell of `Box<RwLock<TileGuard>>`"),
     ("src/interpreter/tile_operators/mod.rs", "cell of `TileGuard`"),
     ("src/interpreter/tile_operators/mod.rs", "cell of `Vec<RecordedAnswer>`"),
     # A sink breaker's own state at the I/O boundary, which each consume changes through `&self`;
     # nothing reads it back into the graph.
     ("src/interpreter/tile_operators/sink_breaker.rs", "cell of `Hands`"),
+    ("src/interpreter/tile_operators/sink_breaker.rs", "shared cell of `HashMap<EntryKey, DeliveredIdentity>`"),
     # A Cartesian iteration's state, twice: the producer's field and the field of its own leaf
     # consumer (`CartesianSource`), which ingests arrivals from data sources at the I/O boundary into
     # it. No other operator reaches the cell.

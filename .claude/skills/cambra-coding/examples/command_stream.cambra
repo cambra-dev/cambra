@@ -12,8 +12,8 @@ commands = [c for c in stdin() if c != ""]
 # `reset` lands between the second and third `inc`. A loop that writes no outer mutable variable is
 # unordered: its iterations may run in any order, including in parallel.
 #
-# Strings support `==` and `+` and nothing else. There is no formatting, indexing, splitting, or
-# conversion between `String` and `Int`.
+# String operations and conversions to and from `Int` are in `std::string`. There is no string
+# formatting, indexing or splitting.
 total := 0
 for c in commands:
     if c == "inc":

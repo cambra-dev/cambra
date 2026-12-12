@@ -49,9 +49,9 @@ const SHOP: &str = indoc! {"
         self.extract()
 "};
 
-/// [`SHOP`] with a transactional variable, so it is run and not imported.
+/// [`SHOP`] with a root cell, so it is run and not imported.
 fn store() -> String {
-    format!("{SHOP}\nvisits: Mut(Int, Txn) := 0\n")
+    format!("{SHOP}\nvisits: Cell(Int) := 0\n")
 }
 
 /// A module with a public type, its public method, and a private one.
@@ -63,9 +63,9 @@ const SHOP_PRICE: &str = indoc! {"
         1
 "};
 
-/// [`SHOP_PRICE`] with a transactional variable, so it is run and not imported.
+/// [`SHOP_PRICE`] with a root cell, so it is run and not imported.
 const STATEFUL_SHOP_PRICE: &str = indoc! {"
-    visits: Mut(Int, Txn) := 0
+    visits: Cell(Int) := 0
     pub type Price = Int
     pub def Price::doubled(self) => Int:
         self.extract() * 2
@@ -85,7 +85,7 @@ const STATEFUL_SHOP_PRICE: &str = indoc! {"
         run shop as s
         s::p
     "},
-    "visits: Mut(Int, Txn) := 0\n"
+    "visits: Cell(Int) := 0\n"
 )]
 #[timeout(Duration::from_secs(10))]
 fn a_module_uses_the_types_it_declares(#[case] root: &str, #[case] state: &str) {
@@ -196,6 +196,32 @@ fn a_public_associated_function_is_called_through_its_module(
     );
 }
 
+#[rstest]
+#[case::imported(indoc! {r#"
+    import shop
+    c: Mut(shop::Counter) := shop::Counter::new(1)
+    &c.inc(2)
+    c.extract()
+"#}, "")]
+#[case::run(indoc! {r#"
+    run shop as s
+    c: Mut(s::Counter) := s::Counter::new(1)
+    &c.inc(2)
+    c.extract()
+"#}, "visits: Cell(Int) := 0
+")]
+fn borrowed_methods_through_a_module(#[case] root: &str, #[case] state: &str) {
+    let shop = format!(
+        "{}{state}",
+        indoc! {r#"
+        pub type Counter = Int
+        pub def Counter::inc(self: Mut(Counter), n: Int):
+            self := Counter::new(self.extract() + n)
+    "#}
+    );
+    check_program_scalar(&program(root, &[("shop", &shop)]), Value::Int(3));
+}
+
 /// A `use` name names another module's type, its constructors and its methods, under the
 /// type's name or another.
 #[rstest]
@@ -301,10 +327,10 @@ fn a_method_call_through_another_module_takes_the_values_instance(
     #[case] root: &str,
     #[case] mid: &str,
 ) {
-    // `lib` declares a transactional variable, so it is run.
+    // `lib` declares a root cell, so it is run.
     let lib = indoc! {"
         param T
-        visits: Mut(Int, Txn) := 0
+        visits: Cell(Int) := 0
         pub type Box = Int
         pub def Box::wrap(self, x: T) => T:
             x
@@ -626,9 +652,54 @@ fn a_method_call_takes_its_receivers_copy() {
     );
 }
 
-/// A module with a transactional variable, so it is run and not imported.
+/// An associated function that lends module state with `&` reaches it, as one that reads or
+/// writes it does.
+#[rstest]
+#[case::state(
+    indoc! {"
+        stock := 0
+        def bump(c: Mut(Int)):
+            c += 1
+        pub type Price = Int
+        pub def Price::get(self) => Int:
+            bump(&stock)
+            1
+    "},
+    indoc! {"
+        run shop as s
+        s::Price::new(5).get()
+    "},
+    "reads `stock`, a mutable variable of its module;"
+)]
+#[case::feed(
+    indoc! {"
+        events: Feed(_)
+        def emit(out: Feed(Int)):
+            out << 1
+        pub type Price = Int
+        pub def Price::log(self) => Int:
+            emit(&events)
+            1
+    "},
+    indoc! {"
+        run shop as s
+        s::Price::new(5).log()
+    "},
+    "reads `events`, a feed of its module;"
+)]
+#[timeout(Duration::from_secs(10))]
+fn an_associated_function_reaches_what_it_borrows(
+    #[case] shop: &str,
+    #[case] root: &str,
+    #[case] needle: &str,
+) {
+    let errors = compile_errors(&program(root, &[("shop", shop)]));
+    assert!(errors.contains(needle), "{errors}");
+}
+
+/// A module with a root cell, so it is run and not imported.
 const INNER: &str = indoc! {"
-    visits: Mut(Int, Txn) := 0
+    visits: Cell(Int) := 0
     pub n = 2
 "};
 
@@ -702,7 +773,7 @@ fn an_associated_function_reaches_nothing_an_import_or_a_run_gives_its_module(
 
 /// A run's module with a public type, so a module runs it and names the type through it.
 const COUNTED: &str = indoc! {"
-    visits: Mut(Int, Txn) := 0
+    visits: Cell(Int) := 0
     pub type Tally = Int
 "};
 
@@ -947,7 +1018,7 @@ const RECEIPT_WITH_TYPE_ARGUMENTS: &str = indoc! {"
             Receipt::new(x)
         pub def amount(r: Receipt(Int)) => Int:
             r.extract()
-        visits: Mut(Int, Txn) := 0
+        visits: Cell(Int) := 0
     "},
     indoc! {"
         run stripe as st

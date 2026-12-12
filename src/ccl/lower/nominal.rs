@@ -394,7 +394,7 @@ fn lower_family_domains(
     ctx: &mut LoweringContext,
 ) -> Result<(), LoweringError> {
     let aliases = ctx.snapshot_type_aliases();
-    for param in head.params.iter().filter(|p| p.arity == 0) {
+    for param in head.declared_params().iter().filter(|p| p.arity == 0) {
         ctx.declare_type_throughout(
             param.spelling.as_str(),
             written_param_span(decl, &param.spelling),
@@ -488,7 +488,56 @@ pub(super) fn define_nominal_types(
     for i in 0..lowered.len() {
         define_after_references(i, &lowered, &edges, &mut slots, &mut defined, &mut errors);
     }
+    if errors.is_empty() {
+        // A family's index types name only declared parameters, so an index type that leaves
+        // out a nominal type's arguments is refused at the index type.
+        for (decl, _) in type_decls(stmts) {
+            let Some(head) = lowered
+                .iter()
+                .map(|(head, _)| head)
+                .find(|head| head.name == decl.name.node)
+            else {
+                continue;
+            };
+            for (i, (param, written)) in head.declared_params().iter().zip(&decl.params).enumerate()
+            {
+                let Ok(indices) = family_indices(written) else {
+                    continue;
+                };
+                for (domain, index) in head.family_domains(i).iter().zip(indices) {
+                    let omits = domain.holds_type(&|ty| {
+                        matches!(ty, Type::Nominal(d, args) if args.len() != d.params().len())
+                    });
+                    if omits {
+                        errors.push(LoweringError::unsupported(
+                            index.span,
+                            format!(
+                                "the index type of `{0}`'s family parameter `{1}` leaves out \
+                                 nominal arguments, and a family's index type names them all; \
+                                 name the index type as a parameter of `{0}`: \
+                                 `type {0}(K, {1}: K => Type)`",
+                                head.name, param.spelling
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
     errors
+}
+
+/// Complete the omitted suffix of each nominal application in a lowered type.
+/// Constructors abstract over omissions; uses introduce inference holes.
+pub(super) fn complete_omitted_arguments(
+    ty: &mut Type,
+    omitted: &mut impl FnMut(&TypeParam) -> Type,
+) {
+    ty.walk_children_mut(|child| complete_omitted_arguments(child, omitted));
+    if let Type::Nominal(decl, args) = ty {
+        debug_assert!(args.len() <= decl.params().len());
+        args.extend(decl.params().iter().skip(args.len()).map(|p| omitted(p)));
+    }
 }
 
 /// How far [`define_after_references`] has taken a declaration.
@@ -525,7 +574,18 @@ fn define_after_references(
         return;
     }
     let decl = &lowered[i].0;
-    let ctors = slots[i].take().expect("each declaration is defined once");
+    let mut ctors = slots[i].take().expect("each declaration is defined once");
+    let mut anonymous = Vec::new();
+    for ctor in &mut ctors {
+        for (_, ty) in &mut ctor.params {
+            complete_omitted_arguments(ty, &mut |_| {
+                let param = TypeParam::anonymous(format!("_{}", anonymous.len() + 1));
+                anonymous.push(Rc::clone(&param));
+                Type::Param(param)
+            });
+        }
+    }
+    decl.set_anonymous_params(anonymous);
     if let Err(unused) = decl.define(ctors) {
         defined[i] = Progress::Failed;
         errors.push(LoweringError::unsupported(
@@ -647,7 +707,7 @@ fn with_decl_params<T>(
 ) -> Result<T, LoweringError> {
     let aliases = ctx.snapshot_type_aliases();
     let scoped = ctx.type_param_scope();
-    for (i, param) in head.params.iter().enumerate() {
+    for (i, param) in head.declared_params().iter().enumerate() {
         if param.arity == 0 {
             ctx.declare_type_throughout(
                 param.spelling.as_str(),
@@ -700,7 +760,7 @@ fn lower_decl_requirements(
     ctx: &mut LoweringContext,
 ) -> Result<crate::ccl::nominal::DeclRequirements, LoweringError> {
     let mut params: Vec<PolyParam> = head
-        .params
+        .params()
         .iter()
         .enumerate()
         .map(|(i, p)| PolyParam {
@@ -839,7 +899,16 @@ pub(in crate::ccl::lower) fn predicate_holds(term: &crate::ccl::constant::ConstT
         ConstTerm::BinOp(_, l, r) => predicate_holds(l) && predicate_holds(r),
         ConstTerm::Neg(t) | ConstTerm::Not(t) => predicate_holds(t),
         ConstTerm::If(c, t, e) => predicate_holds(c) && predicate_holds(t) && predicate_holds(e),
-        ConstTerm::Tuple(_) | ConstTerm::Record(_) | ConstTerm::List(_) => false,
+        ConstTerm::Tuple(_)
+        | ConstTerm::Record(_)
+        | ConstTerm::List(_)
+        | ConstTerm::Constructor(..) => false,
+        ConstTerm::Primitive(p, args) => {
+            matches!(
+                p.operation().signature().result,
+                crate::primitive::ResultType::Base(_)
+            ) && args.iter().all(predicate_holds)
+        }
         // A field or an element of a constant reads a tuple, a record or a list.
         ConstTerm::Field(..) | ConstTerm::Element(..) => false,
         // A predicate holds a call as its function's body over the arguments.
@@ -863,6 +932,44 @@ pub(in crate::ccl::lower) fn predicate_term(
                 .inlined()
                 .expect("a predicate holds the call's body over its arguments");
             return predicate_term(&inlined, param, span, ctx);
+        }
+        ConstTerm::Primitive(p, args) => {
+            use crate::primitive::{ResultType, ScalarType};
+            let base = |t| {
+                Type::Base(match t {
+                    ScalarType::Int => crate::ccl::BaseType::Int,
+                    ScalarType::Bool => crate::ccl::BaseType::Bool,
+                    ScalarType::String => crate::ccl::BaseType::String,
+                })
+            };
+            let signature = p.operation().signature();
+            let ResultType::Base(result) = signature.result else {
+                unreachable!("a predicate holds only base primitive results");
+            };
+            let pack_ty = |mut types: Vec<Type>| {
+                if types.len() == 1 {
+                    types.pop().unwrap()
+                } else {
+                    Type::Tuple(types)
+                }
+            };
+            let domain = pack_ty(signature.params.iter().copied().map(base).collect());
+            let mut args: Vec<_> = args
+                .iter()
+                .map(|arg| predicate_term(arg, param, span, ctx))
+                .collect();
+            let argument = if args.len() == 1 {
+                args.pop().unwrap()
+            } else {
+                ctx.tag_machinery(Expr::tuple(args), span, "lower.constant_primitive")
+            };
+            let function = ctx.tag_machinery(
+                Expr::builtin(crate::ccl::Builtin::Primitive(p.operation()))
+                    .with_ty(Type::fun(domain, base(result))),
+                span,
+                "lower.constant_primitive",
+            );
+            Expr::apply(argument, function)
         }
         ConstTerm::Lit(lit) => Expr::lit(lit.clone()),
         ConstTerm::Param(p) => Expr::var(param(p)),
@@ -930,7 +1037,7 @@ fn replace_in_predicates(ty: &mut Type, name: &str, with: &mut dyn FnMut() -> Ex
         }
         let mut shadowed = false;
         for_each_scoped_item_mut(expr, &mut |item| match item {
-            ScopedItemMut::VarRef(_) | ScopedItemMut::KeyRef(_) => {}
+            ScopedItemMut::VarRef(_) | ScopedItemMut::KeyRef(_) | ScopedItemMut::PlaceRef(_) => {}
             ScopedItemMut::Scope(binders) => shadowed = binders.iter().any(|b| b == name),
             ScopedItemMut::Child(child) if !shadowed => replace(child, name, terms),
             ScopedItemMut::Child(_) => {}
@@ -1204,8 +1311,8 @@ pub(super) fn associated_reach(
             ));
         }
     }
-    // An instance belongs to the whole program, and every copy of its module binds its
-    // functions under one binder, so they reach what an associated function may
+    // An instance belongs to the whole program, and a call it answers takes whichever copy of
+    // its module's functions is in scope, so they reach what an associated function may
     // (`docs/chl-spec.md`, "Traits and instances across modules [Decided]").
     for block in &ctx.instance_blocks {
         let mut reaches = Vec::new();
@@ -1354,7 +1461,7 @@ impl AssociatedReach {
     /// it: what the type's identity takes there is reached.
     fn other_type(&mut self, decl: Rc<NominalDecl>) {
         let params = decl
-            .params
+            .params()
             .iter()
             .map(|p| Type::Param(Rc::clone(p)))
             .collect();
@@ -1416,49 +1523,55 @@ fn first_reached<'a>(
     through: &mut Vec<String>,
     reach: &mut AssociatedReach,
 ) -> Option<(String, Forbidden<'a>)> {
-    let read = match &expr.node {
-        TypedExprNode::Source(name, _) => return Some((name.clone(), Forbidden::Source)),
-        TypedExprNode::Var(name)
-        | TypedExprNode::MutWrite { name, .. }
-        | TypedExprNode::Feed { name, .. }
-        | TypedExprNode::Define { name, .. } => Some(name),
-        _ => None,
-    };
-    if let Some(name) = read {
+    use crate::ccl::scope::{ScopedItem, for_each_scoped_item};
+    if let TypedExprNode::Source(name, _) = &expr.node {
+        return Some((name.clone(), Forbidden::Source));
+    }
+    let mut found = None;
+    // Uniquification has removed lexical shadowing. Scope analysis enumerates the
+    // declaration references, including a borrowed path's root.
+    for_each_scoped_item(expr, &mut |item| {
+        if found.is_some() {
+            return;
+        }
+        let name = match item {
+            ScopedItem::Child { expr: child, .. } => {
+                found = first_reached(child, top, runs, ctx, seen, through, reach);
+                return;
+            }
+            ScopedItem::VarRef(name) => name,
+            _ => return,
+        };
         if name.is_raw()
             && let Some((qualifier, _)) = name.base().split_once("::")
         {
-            // A function of another module's type reaches what the type's identity takes
-            // where the import or run gives it, and reads nothing of a run's.
+            // A function of another module's type reaches what the type's identity takes.
             match ctx.qualified_type(name.base()) {
                 Some(decl) => reach.other_type(decl),
                 None => {
                     if let Some(run) = runs.get(qualifier) {
-                        return Some((name.base().to_string(), Forbidden::Run(run)));
+                        found = Some((name.base().to_string(), Forbidden::Run(run)));
+                        return;
                     }
                 }
             }
         }
         match top.get(name) {
-            Some(TopLevel::Is(reached)) => return Some((name.base().to_string(), *reached)),
+            Some(TopLevel::Is(reached)) => {
+                found = Some((name.base().to_string(), *reached));
+            }
             Some(TopLevel::Const(id)) => {
                 reach.consts.insert(*id);
             }
             Some(TopLevel::Defined(binding, def)) if seen.insert(name.clone()) => {
                 through.push(name.base().to_string());
                 reach.definition(binding, def);
-                if let Some(found) = first_reached(def, top, runs, ctx, seen, through, reach) {
-                    return Some(found);
+                found = first_reached(def, top, runs, ctx, seen, through, reach);
+                if found.is_none() {
+                    through.pop();
                 }
-                through.pop();
             }
             _ => {}
-        }
-    }
-    let mut found = None;
-    expr.walk_children(|child| {
-        if found.is_none() {
-            found = first_reached(child, top, runs, ctx, seen, through, reach);
         }
     });
     found
@@ -1858,7 +1971,7 @@ fn bind_function_of(
     let (params, requires) = match decl.requirements() {
         Some(r) => (r.params.clone(), r.requires.clone()),
         None => (
-            decl.params
+            decl.params()
                 .iter()
                 .map(|p| PolyParam {
                     param: Rc::clone(p),
@@ -2674,14 +2787,16 @@ fn declare_one(def: &AssociatedDef, ctx: &mut LoweringContext) -> Result<(), Low
             ),
         ));
     };
-    if block.is_some() && def.block_params.len() != decl.params.len() {
+    // The declaring module writes every declared parameter, an anonymous one included.
+    let arity = super::stmts::nominal_written_arity(&decl, ctx);
+    if block.is_some() && !arity.contains(&def.block_params.len()) {
         return Err(LoweringError::unsupported(
             owner.span,
             format!(
                 "`{}` takes {} type parameter{}, and `impl {}` names {}",
                 decl.name,
-                decl.params.len(),
-                if decl.params.len() == 1 { "" } else { "s" },
+                arity.end(),
+                if *arity.end() == 1 { "" } else { "s" },
                 decl.name,
                 def.block_params.len()
             ),
@@ -2698,19 +2813,6 @@ fn declare_one(def: &AssociatedDef, ctx: &mut LoweringContext) -> Result<(), Low
         )
         .with_related(first, "first declared here"));
     }
-    if let Some(p) = params
-        .iter()
-        .find(|p| p.annotation.as_ref().is_some_and(is_mut_annotation))
-    {
-        return Err(LoweringError::unsupported(
-            p.name_span,
-            format!(
-                "`{}::{name}` takes a `Mut` parameter `{}`; an associated function with a \
-                 borrowed parameter is not supported yet",
-                decl.name, p.name
-            ),
-        ));
-    }
     if let Some(p) = params.iter().skip(1).find(|p| p.name == "self") {
         return Err(LoweringError::unsupported(
             p.name_span,
@@ -2724,11 +2826,11 @@ fn declare_one(def: &AssociatedDef, ctx: &mut LoweringContext) -> Result<(), Low
     let receiver = params.first().filter(|p| p.name == "self");
     let is_method = receiver.is_some();
     if let Some(annotation) = receiver.and_then(|p| p.annotation.as_ref()) {
-        check_self_annotation(&decl, name, annotation, def)?;
+        check_self_annotation(&decl, &arity, name, annotation, def)?;
     }
     if let Some(first) = receiver
         && first.annotation.is_none()
-        && !decl.params.is_empty()
+        && *arity.end() > 0
         && block.is_none()
     {
         return Err(LoweringError::unsupported(
@@ -2754,18 +2856,33 @@ fn declare_one(def: &AssociatedDef, ctx: &mut LoweringContext) -> Result<(), Low
 /// functions and methods"). `self` is the declaration at type parameters: in an `impl` block the
 /// block's, outside one the function's own, each named once, and for a type without parameters
 /// the type itself. Outside a block a parameterised type's `self` is annotated with that type.
-/// Elsewhere the type is already fixed, so an annotation may only refine it. A refinement's base
-/// is the type `self` has without it, so the refinement is the annotation's whole content.
+/// The receiver's value type may be refined. A `Mut` annotation states a borrowed receiver
+/// and is checked at its content type against the same declaring type. `arity` is the number
+/// of arguments the declaring module writes `decl` with ([`super::stmts::nominal_written_arity`]).
 fn check_self_annotation(
     decl: &NominalDecl,
+    arity: &std::ops::RangeInclusive<usize>,
     name: &str,
     annotation: &TypeAnnotation,
     def: &AssociatedDef,
 ) -> Result<(), LoweringError> {
     let qualified = format!("{}::{name}", decl.name);
-    let (base, refined) = match &annotation.ty.node {
+    let borrowed = is_mut_annotation(annotation);
+    let content = if borrowed {
+        let ChlExpr::Call { args, .. } = &annotation.ty.node else {
+            unreachable!("a Mut annotation is an application");
+        };
+        let Some(content) = args.first() else {
+            // The ordinary parameter annotation checker diagnoses a malformed Mut.
+            return Ok(());
+        };
+        content
+    } else {
+        &annotation.ty
+    };
+    let (base, refined) = match &content.node {
         ChlExpr::BraceRefinement { base, .. } => (&**base, true),
-        _ => (&annotation.ty, false),
+        _ => (content, false),
     };
     let exact = annotation.mode == AnnotationMode::Exact;
     // The parameter names `base` applies the declaration to, `Some([])` for the bare name.
@@ -2783,14 +2900,17 @@ fn check_self_annotation(
             _ => None,
         }
     }
-    if def.block.is_some() || decl.params.is_empty() {
+    if def.block.is_some() || *arity.end() == 0 {
         let params: Vec<&str> = def.block_params.iter().map(|p| p.node.as_str()).collect();
         let ty = if params.is_empty() {
             decl.name.to_string()
         } else {
             format!("{}({})", decl.name, params.join(", "))
         };
-        if refined && exact && applied_to(decl, base).is_some_and(|names| names == params) {
+        if (refined || borrowed)
+            && exact
+            && applied_to(decl, base).is_some_and(|names| names == params)
+        {
             return Ok(());
         }
         let what = if def.block.is_some() {
@@ -2798,31 +2918,37 @@ fn check_self_annotation(
         } else {
             format!("a `{ty}`")
         };
-        return Err(LoweringError::unsupported(
-            annotation.ty.span,
+        let message = if borrowed {
+            format!("`self` of `{qualified}` borrows {what}; write `self: Mut({ty})`")
+        } else {
             format!(
                 "`self` of `{qualified}` is {what}, and an annotation only refines it: \
                  `self: {{{ty} where …}}`"
-            ),
-        ));
+            )
+        };
+        return Err(LoweringError::unsupported(annotation.ty.span, message));
     }
     let own: Vec<&str> = def.type_params.iter().map(|p| p.name.as_str()).collect();
     let at_own_params = applied_to(decl, base).is_some_and(|names| {
-        names.len() == decl.params.len()
+        arity.contains(&names.len())
             && names.iter().all(|n| own.contains(n))
             && names.iter().collect::<HashSet<_>>().len() == names.len()
     });
     if !exact || !at_own_params {
-        let params = decl
-            .params
+        let params = decl.declared_params()[..*arity.end()]
             .iter()
             .map(|p| p.spelling.as_str())
             .collect::<Vec<_>>();
+        let receiver = if borrowed {
+            format!("Mut({}({}))", decl.name, params.join(", "))
+        } else {
+            format!("{}({})", decl.name, params.join(", "))
+        };
         return Err(LoweringError::unsupported(
             annotation.ty.span,
             format!(
                 "`self` of `{qualified}` is `{0}` at type parameters of the function's own, \
-                 each named once: `self: {0}({1})` for `def {0}::{name}({1}, self: …)`, or a \
+                 each named once: `self: {receiver}` for `def {0}::{name}({1}, self: …)`, or a \
                  refinement of it",
                 decl.name,
                 params.join(", ")
@@ -2834,8 +2960,9 @@ fn check_self_annotation(
 
 /// Lower the associated function `def N::name(params)` of `decl` to its binding's name and
 /// value, as a `def` with type parameters is lowered: an `impl` block's parameters come
-/// first, and a method's `self` without an annotation is annotated with the declaration
-/// at those parameters (`docs/chl-spec.md`, "Associated functions and methods").
+/// first. An unannotated `self` takes the declaring type at those parameters as its value
+/// type; ordinary parameter lowering determines its borrow mode
+/// (`docs/chl-spec.md`, "Associated functions and methods").
 pub(super) fn lower_associated_def(
     decl: &Rc<NominalDecl>,
     def: &AssociatedDef,
@@ -2864,10 +2991,9 @@ pub(super) fn lower_associated_def(
         })
         .collect();
     all_type_params.extend(type_params.iter().cloned());
-    let mut params = params.to_vec();
-    if let Some(first) = params.first_mut()
-        && first.name == "self"
-        && first.annotation.is_none()
+    let implicit_receiver = if params
+        .first()
+        .is_some_and(|first| first.name == "self" && first.annotation.is_none())
     {
         let head = Spanned::new(def.owner.span, ChlExpr::Name(decl.name.clone()));
         let ty = if impl_params.is_empty() {
@@ -2885,15 +3011,17 @@ pub(super) fn lower_associated_def(
                 },
             )
         };
-        first.annotation = Some(TypeAnnotation {
-            mode: AnnotationMode::Exact,
-            ty,
-        });
-    }
+        Some(ty)
+    } else {
+        None
+    };
     let (func, annotation) = super::functions::lower_def(
         span,
         &all_type_params,
-        &params,
+        super::functions::ParameterList {
+            written: params,
+            implicit_receiver: implicit_receiver.as_ref(),
+        },
         output,
         requires,
         causes,
@@ -2955,15 +3083,6 @@ pub(super) fn lower_method_call(
     span: Span,
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
-    if let Some(argument) = std::iter::once(receiver)
-        .chain(args)
-        .find(|argument| super::exprs::borrowed_place(argument).is_some())
-    {
-        return Err(LoweringError::unsupported(
-            argument.span,
-            "borrowed method parameters are not implemented; use a function with a borrowed parameter",
-        ));
-    }
     // A position is spelled as digits, which no method's name is.
     if method.node.bytes().all(|b| b.is_ascii_digit()) {
         return Err(LoweringError::unsupported(
@@ -2977,7 +3096,7 @@ pub(super) fn lower_method_call(
     }
     // The receiver lowers first, so an error in it is reported rather than a method no type
     // in reach declares.
-    let receiver = super::lower_expr(receiver, ctx)?;
+    let receiver = super::exprs::lower_call_arg(receiver, ctx)?;
     // A receiver read from a module with errors of its own lowers to an error, which those
     // errors account for, so the call reports nothing more.
     if matches!(receiver.node, TypedExprNode::Error) {
@@ -3054,23 +3173,62 @@ pub(super) fn lower_method_call(
             }
         })
         .collect();
-    let placeholder = ctx.tag_image(
+    let mut placeholder = ctx.tag_image(
         Expr::new(TypedExprNode::Method {
             name: method.node.to_string(),
             args: args.len(),
             candidates,
-            deferred: None,
+            obligation: crate::ccl::expr::CallObligation::default(),
         }),
         method.span,
     );
+    placeholder.site = Some(ctx.places.site(method.span));
     let argument = if args.is_empty() {
         receiver
     } else {
         let mut parts = vec![receiver];
         for a in args {
-            parts.push(super::lower_expr(a, ctx)?);
+            parts.push(super::exprs::lower_call_arg(a, ctx)?);
         }
         ctx.tag_machinery(Expr::arguments(parts), span, "lower.call_tuple")
     };
     Ok(Expr::apply(argument, placeholder))
+}
+
+#[cfg(test)]
+mod anonymous_parameter_tests {
+    use super::*;
+
+    #[test]
+    fn omitted_nominal_arguments_are_distinct_parameters() {
+        let declared = TypeParam::anonymous("_1");
+        let decl = NominalDecl::declared_in(
+            Vec::new(),
+            "Opaque".into(),
+            vec![declared],
+            Span::new(chl_parser::FileId::ROOT, 0, 0),
+            false,
+        );
+        decl.set_anonymous_params(Vec::new());
+        assert!(decl.written_params().is_empty());
+        let application = Type::Nominal(decl, Vec::new());
+        let mut ty = Type::Tuple(vec![application.clone(), application]);
+        let mut introduced = Vec::new();
+        complete_omitted_arguments(&mut ty, &mut |_| {
+            let param = TypeParam::anonymous(format!("_{}", introduced.len() + 1));
+            introduced.push(param.clone());
+            Type::Param(param)
+        });
+        assert_eq!(introduced.len(), 2);
+        assert_ne!(introduced[0].id, introduced[1].id);
+        let Type::Tuple(parts) = ty else {
+            unreachable!()
+        };
+        for (part, expected) in parts.iter().zip(introduced) {
+            let Type::Nominal(_, args) = part else {
+                unreachable!()
+            };
+            assert_eq!(args, &[Type::Param(expected)]);
+        }
+    }
 }

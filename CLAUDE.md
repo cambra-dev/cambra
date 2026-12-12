@@ -11,9 +11,9 @@ cargo fmt        # Run formatter
 cargo build      # Build the project
 cargo clippy --all-targets -- -D warnings            # Lint (debug) — fast inner-loop check, NOT the full gate
 cargo clippy --release --all-targets -- -D warnings  # Lint (release) — CI runs this too; catches debug-only (cfg(debug_assertions)) breakage the debug pass misses
-./ci.sh fast     # Inner-loop gate: fmt + debug clippy (lib/bins) + the `z3` check + tests over every workspace member, plus the frontend's typecheck and vitest. Skips the release clippy pass, doc, shellcheck, doc-refs, formal, the editor grammars, and the vendored-bundle freshness check. ~1/3 the time of the full gate — use this while iterating.
+./ci.sh fast     # Inner-loop gate: fmt + debug clippy (lib/bins) + tests over every workspace member, plus the frontend's typecheck and vitest. Skips the release clippy pass, doc, shellcheck, doc-refs, formal, the editor grammars, and the vendored-bundle freshness check. ~1/3 the time of the full gate — use this while iterating.
 ./ci.sh formal   # The Lean model (formal/): `lake build` — which elaborates every theorem and evaluates every #guard — then the differential oracles. Skips loudly with no `lake` on PATH; fails instead under CI.
-./ci.sh solver   # Checks for `z3` on PATH. Refinement subtyping runs queries against it, so without it the suite is red; this reports it once instead of as dozens of unrelated failures. Runs inside `fast` and the full gate.
+./ci.sh compiler_scaling  # Release compiler peak RSS budgets; see tools/compiler-scaling/README.md.
 ./ci.sh editors  # The editor grammars (`editors/`) against the lexer: the TextMate grammar under Node, the Vim syntax file under headless Neovim, and the inspector's source-pane highlighting (`web/src/cambraSyntax.ts`) under Node, over every `.cambra` file, each editor's indentation against `editors/indent-cases.json`, and the language server through Neovim's client. Skips loudly per editor with no `node` or `nvim` on PATH; fails instead under CI. Part of the full gate, not of `fast`.
 ./ci.sh vscode   # The language server through VS Code's client and the extension in `editors/vscode/`, in a headless VS Code that the first run downloads (about 1 GB). Runs in CI's `editors` job, not in the local full gate. Pins the VS Code version (`CAMBRA_VSCODE_VERSION`, default in `ci_vscode`).
 ./ci.sh --fix    # Authoritative gate: fmt + ALL THREE clippy passes + doc + formal + tests + the frontend, auto-formatting first. Run when asked; GitHub CI runs the same gates on every push.
@@ -21,13 +21,19 @@ cargo test -q --no-fail-fast      # Run all tests
 cargo test <name>  # Run a specific test by name
 ```
 
+`cargo test --lib` builds no `cambra` executable. The tests that run the command line spawn
+`target/<profile>/cambra` (`tests/it/mod.rs`, `cli`), so under `--lib` they run the executable an
+earlier build of that profile left, which can be stale, and fail when there is none. Adding
+`--test cli` builds it.
+
 The local default is `./ci.sh fast` (or a bare `cargo test <name>`), including before pushing. Run the full `./ci.sh` when asked.
 
 GitHub's `test` job runs `./ci.sh test` with debug assertions on, and `test_no_assertions` runs
-the suite with them off; both build at `opt-level=1` with `lto = "off"`. A debug test build checks
-the provenance gate on every compile. Both jobs set `CAMBRA_REFINEMENT_ORDER=random:<seed>` from
-the commit, so each draws a refinement order per compiled program; on a failure, `ci.sh` reruns
-each failing test forward and reversed and reports which order it fails in.
+the suite with them off. Both build at `opt-level=1` with `lto = "off"`, as every local build does:
+`[profile.dev]` in `Cargo.toml` sets both, and the test profiles inherit them. A debug test build
+checks the provenance gate on every compile. Both jobs set `CAMBRA_REFINEMENT_ORDER=random:<seed>`
+from the commit, so each draws a refinement order per compiled program; on a failure, `ci.sh`
+reruns each failing test forward and reversed and reports which order it fails in.
 
 CI lints in **three configurations**, because each one compiles code the others do not. Passing the plain debug `cargo clippy` is **not** sufficient; the full `./ci.sh` and GitHub CI run all three.
 
@@ -264,7 +270,8 @@ Types (from `Display for Type` in `src/ccl/mod.rs`):
 - **Dependent tuple**: `(i : A) × (j : B(i)) × C(i, j)` — `Type::DepTuple`, a telescope whose component reads the components before it by name; born after inference (see `src/ccl/design/type-inference.md`, "4.8 Dependent tuples"). One whose components read no earlier one is the plain tuple `(A, B)`, and a component that is itself a dependent tuple renders in parentheses.
 - **Feed**: `Feed(T)` — a transient deferred-output type inference threads and `channelize` erases.
 - **Mut**: `Mut(value, domain)` — a transient mutable-variable type inference threads and the mutability-elimination phases (`mut_elim`) erase; the domain is an induction extent or `Txn`. Its `HistoryKind` is `Overwrite` (the last-write-wins merge law); the append-law sibling is `Feed`'s `Append` kind.
-- **Txn**: `Txn` — the (nullary) transaction-commit sequencing domain, the second slot of a `Mut(V, Txn)` mutable variable.
+- **Txn**: `Txn(R)` — the commit domain of the histories of realm `R`'s cells; the default realm's
+  (`std::txn::Default`) renders `Txn`.
 
 Do **not** write `Apply { function: ..., argument: ... }`, `Apply(f, x)`, `Compose([f, g])`, or other constructor-style forms — those are AST node names, not the rendering. Do **not** fall back to source syntax when the point is what the *AST* looks like. Only deviate if explicitly asked (e.g. "show me the Debug form", "give me the source").
 

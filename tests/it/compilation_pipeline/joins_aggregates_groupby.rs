@@ -23,7 +23,7 @@ use super::helpers::*;
 // Multi-generator comprehensions / joins
 // ---------------------------------------------------------------------------
 //
-// The join tests check only the `outputs` of the resulting `FunctionBindings`
+// The join tests check only the values of the resulting collection
 // because the input key domain (cross-product indices) is an implementation
 // detail.
 
@@ -32,47 +32,47 @@ use super::helpers::*;
 #[timeout(Duration::from_secs(30))]
 #[case(
     "[x + y for x in ['a', 'b'] for y in ['c', 'd', 'e']]",
-    ColumnValue::strings(&["ac", "ad", "ae", "bc", "bd", "be"])
+    Tile::strings(&["ac", "ad", "ae", "bc", "bd", "be"])
 )]
 #[case(
     "[x + '_' for x in ['a', 'b'] for y in [True, False]]",
-    ColumnValue::strings(&["a_", "a_", "b_", "b_"])
+    Tile::strings(&["a_", "a_", "b_", "b_"])
 )]
 #[case(
     "[x + z + y for x in ['a', 'b'] for y in ['c', 'd'] for z in ['e', 'f']]",
-    ColumnValue::strings(&["aec", "afc", "aed", "afd", "bec", "bfc", "bed", "bfd"])
+    Tile::strings(&["aec", "afc", "aed", "afd", "bec", "bfc", "bed", "bfd"])
 )]
 #[case(
     "[x + y for x in ['a', 'b', 'c'] for y in ['b', 'c', 'e', 'f'] if x == y]",
-    ColumnValue::strings(&["bb", "cc"])
+    Tile::strings(&["bb", "cc"])
 )]
 #[case(
     "[x + y for x in [1, 1] for y in [2, 2, 3] if x + 1 == y]",
-    ColumnValue::Ints(vec![3, 3, 3, 3])
+    Tile::Scalar(ColumnValue::Ints(vec![3, 3, 3, 3]))
 )]
 #[case(
     "[x for x in [y for y in ['a', 'b', 'c', 'd'] if y != 'b'] if x < 'c']",
-    ColumnValue::strings(&["a"])
+    Tile::strings(&["a"])
 )]
 #[case(
     "[x + y for x in ['a', 'b', 'c'] for y in ['b', 'c', 'd'] if x < y]",
-    ColumnValue::strings(&["ab", "ac", "ad", "bc", "bd", "cd"])
+    Tile::strings(&["ab", "ac", "ad", "bc", "bd", "cd"])
 )]
 #[case(
     "[x + y for x in ['a', 'b'] for y in ['c', 'd'] if x == y]",
-    ColumnValue::strings(&[])
+    Tile::strings(&[])
 )]
 #[case(
     "[x + y + z for x in ['a', 'b'] for y in ['b', 'c'] for z in ['b', 'c'] if x != y if y == z]",
-    ColumnValue::strings(&["abb", "acc", "bcc"])
+    Tile::strings(&["abb", "acc", "bcc"])
 )]
 #[case(
     "[x + y for x in ['a', 'b', 'c'] for y in ['a', 'b', 'c'] if x == y if x < 'c']",
-    ColumnValue::strings(&["aa", "bb"])
+    Tile::strings(&["aa", "bb"])
 )]
 #[case(
     "y = 'b'; [x for x in ['a', 'b', 'c'] for z in ['b', 'c'] if x == y]",
-    ColumnValue::strings(&["b", "b"])
+    Tile::strings(&["b", "b"])
 )]
 #[case(
     indoc::indoc! {r#"
@@ -80,15 +80,15 @@ use super::helpers::*;
                 for a in [c + d for c in ['a'] for d in ['b', 'c'] if c < d]
                 for b in [e + f for e in ['d', 'e'] for f in ['f'] if e < f]
             if a != b]"#},
-    ColumnValue::strings(&["abdf", "abef", "acdf", "acef"])
+    Tile::strings(&["abdf", "abef", "acdf", "acef"])
 )]
 #[case(
     "a = [1,2]; b = [10, 20]; [x + y for x in a for y in b]",
-    ColumnValue::Ints(vec![11, 21, 12, 22])
+    Tile::Scalar(ColumnValue::Ints(vec![11, 21, 12, 22]))
 )]
 #[case(
     "a = [1,2]; b = [10, 20]; [x + y for x in a for y in b if x == y // 10]",
-    ColumnValue::Ints(vec![11, 22])
+    Tile::Scalar(ColumnValue::Ints(vec![11, 22]))
 )]
 // Probe for a suspicious `zip`-substitution in the optimizer that
 // `case_27` of `test_new_compile` (above) hinted at: under inference's
@@ -100,15 +100,15 @@ use super::helpers::*;
 // `[(1,1), (3,2)] ▷ filter → [(1,1)] → [2]`.
 #[case(
     "[a + b for a in [1, 3] for b in [1, 2, 3] if a == b]",
-    ColumnValue::Ints(vec![2, 6])
+    Tile::Scalar(ColumnValue::Ints(vec![2, 6]))
 )]
-fn test_joins(#[case] code: &str, #[case] expected: ColumnValue) {
+fn test_joins(#[case] code: &str, #[case] expected: Tile) {
     let result = sort_function_by_domain(run_pipeline(code));
     match result {
         Tile::DataFunction { codomain, .. } => {
             assert_eq!(scalar_tile_to_column_value(*codomain), expected);
         }
-        other => panic!("expected FunctionBindings, got: {other:?}"),
+        other => panic!("expected collection, got: {other:?}"),
     }
 }
 
@@ -167,11 +167,11 @@ fn test_aggregates(#[case] code: &str, #[case] expected: Value) {
 #[timeout(Duration::from_secs(10))]
 #[case(
     "[sum(x) for x in groupby([2,3,4,5], \\x -> x // 2)]",
-    Tile::data_function(ColumnValue::Ints(vec![1, 2]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![5, 9]))), Predicate::True, BitSet::new())
+    Tile::data_function(Tile::Scalar(ColumnValue::Ints(vec![1, 2])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![5, 9]))), Predicate::True, BitSet::new())
 )]
 #[case(
     "[sum(x) for x in groupby([y + 10 for y in [2,3,4,5,6] if y < 6], \\x -> x // 2)]",
-    Tile::data_function(ColumnValue::Ints(vec![6, 7]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![25, 29]))), Predicate::True, BitSet::new())
+    Tile::data_function(Tile::Scalar(ColumnValue::Ints(vec![6, 7])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![25, 29]))), Predicate::True, BitSet::new())
 )]
 // A filter over an **unmapped** source, keyed by the identity. `case_2` above filters too,
 // but its comprehension maps (`y + 10`) and its key computes (`x // 2`), and either is
@@ -181,10 +181,30 @@ fn test_aggregates(#[case] code: &str, #[case] expected: Value) {
 // source at the incomparable kind at the post-planning wall.
 #[case(
     "[sum(x) for x in groupby([x for x in [1,2,3] if x > 1], \\x -> x)]",
-    Tile::data_function(ColumnValue::Ints(vec![2, 3]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![2, 3]))), Predicate::True, BitSet::new())
+    Tile::data_function(Tile::Scalar(ColumnValue::Ints(vec![2, 3])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![2, 3]))), Predicate::True, BitSet::new())
 )]
 fn test_groupby(#[case] code: &str, #[case] expected: Tile) {
     check_tile(code, expected);
+}
+
+/// A key function whose filtered comprehension reads a binding outside the group-by. The
+/// comprehension's type names that binding, so the partition planning builds reads it too.
+/// The fragment can read the name only in a type slot, not in its term.
+#[rstest]
+#[timeout(Duration::from_secs(30))]
+// Keys 5, 3, 0, 0: groups {1}, {2}, {3, 4}.
+#[case::filtered_by_the_element(indoc! {r"
+    ys = [1, 2, 3]
+    sum([max(g) for g in groupby([1, 2, 3, 4], \x -> sum([z for z in ys if z > x]))])
+"}, 7)]
+// Keys 3, 4, 4, 5: groups {1}, {2, 3}, {4}.
+#[case::filtered_by_another_binding(indoc! {r"
+    ys = [1, 2, 3]
+    k = 2
+    sum([max(g) for g in groupby([1, 2, 3, 4], \x -> sum([z for z in ys if z > k]) + x // 2)])
+"}, 8)]
+fn a_group_by_key_filters_a_binding_outside_it(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::Int(expected));
 }
 
 // A group-by whose element type is a singleton refinement (`[1]`, `[1, 1]`) keys the same
@@ -195,15 +215,15 @@ fn test_groupby(#[case] code: &str, #[case] expected: Tile) {
 #[timeout(Duration::from_secs(30))]
 #[case(
     "[sum(x) for x in groupby([1], \\x -> x)]",
-    Tile::data_function(ColumnValue::Ints(vec![1]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![1]))), Predicate::True, BitSet::new())
+    Tile::data_function(Tile::Scalar(ColumnValue::Ints(vec![1])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![1]))), Predicate::True, BitSet::new())
 )]
 #[case(
     "[sum(x) for x in groupby([1, 1], \\x -> x)]",
-    Tile::data_function(ColumnValue::Ints(vec![1]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![2]))), Predicate::True, BitSet::new())
+    Tile::data_function(Tile::Scalar(ColumnValue::Ints(vec![1])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![2]))), Predicate::True, BitSet::new())
 )]
 #[case(
     "[sum(x) for x in groupby([1, 2], \\x -> x)]",
-    Tile::data_function(ColumnValue::Ints(vec![1, 2]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2]))), Predicate::True, BitSet::new())
+    Tile::data_function(Tile::Scalar(ColumnValue::Ints(vec![1, 2])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2]))), Predicate::True, BitSet::new())
 )]
 fn a_groupby_over_a_singleton_element_literal(#[case] code: &str, #[case] expected: Tile) {
     check_tile(code, expected);
@@ -218,23 +238,23 @@ fn a_groupby_over_a_singleton_element_literal(#[case] code: &str, #[case] expect
 // The domain (key) order is hash-nondeterministic and the uniform `Units`
 // codomain isn't normalized by `sort_function_by_domain`, so compare the
 // sorted key column and assert the codomain is `n` units.
-fn check_set_keys(code: &str, sorted_keys: ColumnValue, n: usize) {
+fn check_set_keys(code: &str, sorted_keys: Tile, n: usize) {
     let Tile::DataFunction {
         domain, codomain, ..
     } = run_pipeline(code)
     else {
         panic!("`set` must build a Function");
     };
-    let got = match domain {
-        ColumnValue::Ints(mut v) => {
+    let got = match *domain {
+        Tile::Scalar(ColumnValue::Ints(mut v)) => {
             v.sort_unstable();
-            ColumnValue::Ints(v)
+            Tile::Scalar(ColumnValue::Ints(v))
         }
-        ColumnValue::Strings(mut v) => {
+        Tile::Scalar(ColumnValue::Strings(mut v)) => {
             v.sort_unstable();
-            ColumnValue::Strings(v)
+            Tile::Scalar(ColumnValue::Strings(v))
         }
-        units @ ColumnValue::Units(_) => units,
+        units @ Tile::Scalar(ColumnValue::Units(_)) => units,
         other => panic!("unexpected key column: {other:?}"),
     };
     // Sorted but **not** deduplicated: deduplication is what is under test, so
@@ -250,28 +270,28 @@ fn check_set_keys(code: &str, sorted_keys: ColumnValue, n: usize) {
 
 #[rstest]
 #[timeout(Duration::from_secs(30))]
-#[case("set([1,2,2,3])", ColumnValue::Ints(vec![1, 2, 3]), 3)]
-#[case("set([3,1,2,1,3])", ColumnValue::Ints(vec![1, 2, 3]), 3)]
-#[case("set(['a','b','a'])", ColumnValue::strings(&["a", "b"]), 2)]
+#[case("set([1,2,2,3])", Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3])), 3)]
+#[case("set([3,1,2,1,3])", Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3])), 3)]
+#[case("set(['a','b','a'])", Tile::strings(&["a", "b"]), 2)]
 // A literal whose elements share one singleton type keys like any other
 // ([`a_groupby_over_a_singleton_element_literal`] carries the group-by it is built on).
-#[case("set([1])", ColumnValue::Ints(vec![1]), 1)]
-#[case("set([1, 1])", ColumnValue::Ints(vec![1]), 1)]
+#[case("set([1])", Tile::Scalar(ColumnValue::Ints(vec![1])), 1)]
+#[case("set([1, 1])", Tile::Scalar(ColumnValue::Ints(vec![1])), 1)]
 #[case::over_a_named_collection(indoc! {r#"
     t = [1, 2, 2, 3]
     set(t)
-"#}, ColumnValue::Ints(vec![1, 2, 3]), 3)]
+"#}, Tile::from_ints(vec![1, 2, 3]), 3)]
 // Iterating a set reads its values, which are all `()`, so a set of a set has the one key `()`.
-#[case::nested("set(set([1, 2, 2, 3]))", ColumnValue::Units(1), 1)]
+#[case::nested("set(set([1, 2, 2, 3]))", Tile::Scalar(ColumnValue::Units(1)), 1)]
 #[case::nested_through_a_name(indoc! {r#"
     s = set([1, 2, 2, 3])
     set(s)
-"#}, ColumnValue::Units(1), 1)]
+"#}, Tile::Scalar(ColumnValue::Units(1)), 1)]
 #[case::nested_over_a_named_collection(indoc! {r#"
     t = [1, 2, 2, 3]
     set(set(t))
-"#}, ColumnValue::Units(1), 1)]
-fn test_set(#[case] code: &str, #[case] sorted_keys: ColumnValue, #[case] n: usize) {
+"#}, Tile::Scalar(ColumnValue::Units(1)), 1)]
+fn test_set(#[case] code: &str, #[case] sorted_keys: Tile, #[case] n: usize) {
     check_set_keys(code, sorted_keys, n);
 }
 
@@ -291,7 +311,7 @@ fn check_map_entries(code: &str, mut expected: Vec<(Value, Value)>) {
     else {
         panic!("`map` must build a Function");
     };
-    let Tile::Scalar(values) = *codomain else {
+    let values @ Tile::Scalar(_) = *codomain else {
         panic!("`map`'s codomain must be a scalar column");
     };
     let mut got: Vec<(Value, Value)> = (0..domain.len())
@@ -302,7 +322,7 @@ fn check_map_entries(code: &str, mut expected: Vec<(Value, Value)>) {
     assert_eq!(got, expected, "keyed entries");
 }
 
-// The arrow cases spell with `k -> v` what the parenthesised cases spell with `(k, v)`:
+// The entry cases spell with `k: v` what the parenthesised cases spell with `(k, v)`:
 // the entry pair is the two-tuple (`docs/chl-spec.md`, "2.4 Atoms"), so both reach `map`
 // as the same list and nothing below the parser reads them differently.
 #[rstest]
@@ -311,8 +331,8 @@ fn check_map_entries(code: &str, mut expected: Vec<(Value, Value)>) {
 #[case("map([(3, 30), (1, 10), (2, 20)])", vec![(Value::Int(1), Value::Int(10)), (Value::Int(2), Value::Int(20)), (Value::Int(3), Value::Int(30))])]
 #[case("map([('a', 1), ('b', 2)])", vec![(Value::String("a".into()), Value::Int(1)), (Value::String("b".into()), Value::Int(2))])]
 #[case("map([(1, 10)])", vec![(Value::Int(1), Value::Int(10))])]
-#[case::arrow_literal("map([1 -> 10, 2 -> 20])", vec![(Value::Int(1), Value::Int(10)), (Value::Int(2), Value::Int(20))])]
-#[case::arrow_comprehension("map([k -> k * 10 for k in [1, 2]])", vec![(Value::Int(1), Value::Int(10)), (Value::Int(2), Value::Int(20))])]
+#[case::entry_literal("map([1: 10, 2: 20])", vec![(Value::Int(1), Value::Int(10)), (Value::Int(2), Value::Int(20))])]
+#[case::entry_comprehension("map([k: k * 10 for k in [1, 2]])", vec![(Value::Int(1), Value::Int(10)), (Value::Int(2), Value::Int(20))])]
 fn test_map(#[case] code: &str, #[case] expected: Vec<(Value, Value)>) {
     check_map_entries(code, expected);
 }
@@ -359,18 +379,17 @@ fn a_set_nested_as_a_comprehension_source_is_driven(#[case] code: &str, #[case] 
 // discharge of that binder as the fed value leaves its scope does not reach the unresolved
 // variables in the domain's lambda bodies (`Subst::under_binder` sees no binder behind a
 // variable). They later resolve to types naming the binder, so the feed's type names it outside
-// its scope. A literal's error then panics while its types are respelled. Expected:
-// `[() -> [() -> ()]]` for both.
+// its scope. Expected: `[(): [(): ()]]` for both.
 #[rstest]
 #[timeout(Duration::from_secs(30))]
-#[should_panic(expected = "Barendregt violation")]
+#[should_panic(expected = "Scope violation")]
 fn a_set_of_a_literal_s_set_fed_to_a_sink_does_not_compile_yet() {
     check_sink(
         indoc! {r#"
             out = test_sink()
             out << set(set([1, 2, 2, 3]))
         "#},
-        "[() -> [() -> ()]]",
+        "[(): [(): ()]]",
     );
 }
 
@@ -385,7 +404,7 @@ fn a_set_of_a_named_set_fed_to_a_sink_does_not_compile_yet() {
             t = [1, 2, 2, 3]
             out << set(set(t))
         "#},
-        "[() -> [() -> ()]]",
+        "[(): [(): ()]]",
     );
 }
 
@@ -454,20 +473,20 @@ fn a_bare_groupby_tail_is_driven() {
 #[case(
     "[x for x in [False,True] if x]",
     "iterate ▷ ([false, true] ▷ restrict) ≫ cast([false, true]):({0..2 | __elem ▷ [false, true]} ⤇ Bool)",
-    Tile::data_function(ColumnValue::UInts(vec![1]), Box::new(Tile::Scalar(ColumnValue::Bools(vec![true; 1]))), Predicate::True, BitSet::new()),
+    Tile::data_function(Tile::Scalar(ColumnValue::UInts(vec![1])), Box::new(Tile::Scalar(ColumnValue::Bools(vec![true; 1]))), Predicate::True, BitSet::new()),
 )]
 #[case(
     "[x + 10 for x in [1,2,3] if x == 2]",
     "iterate ▷ (([1, 2, 3] ≫ (id, 2 ▷ const) ▷ zip ≫ eq) ▷ restrict) ≫ cast([1, 2, 3] ≫ (id, 10 ▷ const) ▷ zip ≫ add):({0..3 | __elem ▷ ([1, 2, 3] ≫ (id, 2 ▷ const) ▷ zip ≫ eq)} ⤇ Int)",
-    Tile::data_function(ColumnValue::UInts(vec![1]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![12]))), Predicate::True, BitSet::new()),
+    Tile::data_function(Tile::Scalar(ColumnValue::UInts(vec![1])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![12]))), Predicate::True, BitSet::new()),
 )]
 #[case(
     "[x + y for x in [1,2,3] for y in [10,20]]",
     "iterate ≫ (.0 ≫ [1, 2, 3], .1 ≫ [10, 20]) ▷ zip ≫ add:((0..3, 0..2) ⤇ Int)",
-    Tile::data_function(ColumnValue::Records(HashMap::from([
-            ("_0".into(), ColumnValue::UInts(vec![0, 0, 1, 1, 2, 2])),
-            ("_1".into(), ColumnValue::UInts(vec![0, 1, 0, 1, 0, 1])),
-        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![11, 21, 12, 22, 13, 23]))), Predicate::Record(HashMap::from([
+    Tile::data_function(Tile::record(HashMap::from([
+            ("_0".into(), Tile::Scalar(ColumnValue::UInts(vec![0, 0, 1, 1, 2, 2]))),
+            ("_1".into(), Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1, 0, 1]))),
+        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![11, 21, 12, 22, 13, 23]))), Predicate::record(HashMap::from([
             ("_0".into(), Predicate::True),
             ("_1".into(), Predicate::True),
         ])), BitSet::new())
@@ -475,13 +494,13 @@ fn a_bare_groupby_tail_is_driven() {
 #[case(
     "[(x, y) for x in [1,2,3] for y in [10,20]]",
     "iterate ≫ (.0 ≫ [1, 2, 3], .1 ≫ [10, 20]) ▷ zip:((0..3, 0..2) ⤇ (Int, Int))",
-    Tile::data_function(ColumnValue::Records(HashMap::from([
-            ("_0".into(), ColumnValue::UInts(vec![0, 0, 1, 1, 2, 2])),
-            ("_1".into(), ColumnValue::UInts(vec![0, 1, 0, 1, 0, 1])),
+    Tile::data_function(Tile::record(HashMap::from([
+            ("_0".into(), Tile::Scalar(ColumnValue::UInts(vec![0, 0, 1, 1, 2, 2]))),
+            ("_1".into(), Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1, 0, 1]))),
         ])), Box::new( Tile::record(HashMap::from([
             ("_1".into(), Tile::Scalar(ColumnValue::Ints(vec![10, 20, 10, 20, 10, 20]))),
             ("_0".into(), Tile::Scalar(ColumnValue::Ints(vec![1, 1, 2, 2, 3, 3]))),
-        ]))), Predicate::Record(HashMap::from([
+        ]))), Predicate::record(HashMap::from([
             ("_0".into(), Predicate::True),
             ("_1".into(), Predicate::True),
         ])), BitSet::new())
@@ -489,10 +508,10 @@ fn a_bare_groupby_tail_is_driven() {
 #[case(
     "[x for x in [1,2,3] for y in [10,20]]",
     "iterate ≫ .0 ≫ [1, 2, 3]:((0..3, 0..2) ⤇ Int)",
-    Tile::data_function(ColumnValue::Records(HashMap::from([
-            ("_0".into(), ColumnValue::UInts(vec![0, 0, 1, 1, 2, 2])),
-            ("_1".into(), ColumnValue::UInts(vec![0, 1, 0, 1, 0, 1])),
-        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 1, 2, 2, 3, 3]))), Predicate::Record(HashMap::from([
+    Tile::data_function(Tile::record(HashMap::from([
+            ("_0".into(), Tile::Scalar(ColumnValue::UInts(vec![0, 0, 1, 1, 2, 2]))),
+            ("_1".into(), Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1, 0, 1]))),
+        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 1, 2, 2, 3, 3]))), Predicate::record(HashMap::from([
             ("_0".into(), Predicate::True),
             ("_1".into(), Predicate::True),
         ])), BitSet::new())
@@ -500,10 +519,10 @@ fn a_bare_groupby_tail_is_driven() {
 #[case(
     "[x + y for x in [1,2,3] if x == 2 for y in [10,20] if y == 10]",
     "iterate ▷ ((((.0 ≫ [1, 2, 3], 2 ▷ const) ▷ zip ≫ eq, (.1 ≫ [10, 20], 10 ▷ const) ▷ zip ≫ eq) ▷ zip ≫ and) ▷ restrict) ≫ cast((.0 ≫ [1, 2, 3], .1 ≫ [10, 20]) ▷ zip ≫ add):({(0..3, 0..2) | __elem ▷ (((.0 ≫ [1, 2, 3], 2 ▷ const) ▷ zip ≫ eq, (.1 ≫ [10, 20], 10 ▷ const) ▷ zip ≫ eq) ▷ zip ≫ and)} ⤇ Int)",
-    Tile::data_function(ColumnValue::Records(HashMap::from([
-            ("_0".into(), ColumnValue::UInts(vec![1])),
-            ("_1".into(), ColumnValue::UInts(vec![0])),
-        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![12]))), Predicate::Record(HashMap::from([
+    Tile::data_function(Tile::record(HashMap::from([
+            ("_0".into(), Tile::Scalar(ColumnValue::UInts(vec![1]))),
+            ("_1".into(), Tile::Scalar(ColumnValue::UInts(vec![0]))),
+        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![12]))), Predicate::record(HashMap::from([
             ("_0".into(), Predicate::True),
             ("_1".into(), Predicate::True),
         ])), BitSet::new())
@@ -537,24 +556,24 @@ fn a_bare_groupby_tail_is_driven() {
 #[case(
     "[(x, x) for x in [(x, x) for x in [1,2,3]]]",
     "iterate ≫ [1, 2, 3] ≫ (id, id) ▷ zip ≫ (id, id) ▷ zip:(0..3 ⤇ ((Int, Int), (Int, Int)))",
-    Tile::data_function(ColumnValue::UInts(vec![0, 1, 2]), Box::new(Tile::Scalar(ColumnValue::Records(HashMap::from([
-            ("_1".into(), ColumnValue::Records(HashMap::from([
-                ("_1".into(), ColumnValue::Ints(vec![1, 2, 3])),
-                ("_0".into(), ColumnValue::Ints(vec![1, 2, 3])),
+    Tile::data_function(Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])), Box::new(Tile::record(HashMap::from([
+            ("_1".into(), Tile::record(HashMap::from([
+                ("_1".into(), Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3]))),
+                ("_0".into(), Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3]))),
             ]))),
-            ("_0".into(), ColumnValue::Records(HashMap::from([
-                ("_1".into(), ColumnValue::Ints(vec![1, 2, 3])),
-                ("_0".into(), ColumnValue::Ints(vec![1, 2, 3])),
+            ("_0".into(), Tile::record(HashMap::from([
+                ("_1".into(), Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3]))),
+                ("_0".into(), Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3]))),
             ]))),
-        ])))), Predicate::True, BitSet::new())
+        ]))), Predicate::True, BitSet::new())
 )]
 #[case(
     "[x + y for x in ['a', 'b'] for y in ['c', 'd', 'e']]",
     "iterate ≫ (.0 ≫ [\"a\", \"b\"], .1 ≫ [\"c\", \"d\", \"e\"]) ▷ zip ≫ concat:((0..2, 0..3) ⤇ String)",
-    Tile::data_function(ColumnValue::Records(HashMap::from([
-            ("_0".into(), ColumnValue::UInts(vec![0, 0, 0, 1, 1, 1])),
-            ("_1".into(), ColumnValue::UInts(vec![0, 1, 2, 0, 1, 2])),
-        ])), Box::new(Tile::Scalar(ColumnValue::strings(&["ac", "ad", "ae", "bc", "bd", "be"]))), Predicate::Record(HashMap::from([
+    Tile::data_function(Tile::record(HashMap::from([
+            ("_0".into(), Tile::Scalar(ColumnValue::UInts(vec![0, 0, 0, 1, 1, 1]))),
+            ("_1".into(), Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2, 0, 1, 2]))),
+        ])), Box::new(Tile::strings(&["ac", "ad", "ae", "bc", "bd", "be"])), Predicate::record(HashMap::from([
             ("_0".into(), Predicate::True),
             ("_1".into(), Predicate::True),
         ])), BitSet::new())
@@ -578,14 +597,14 @@ fn a_bare_groupby_tail_is_driven() {
     // morphism inside it stays **pointful** — planning point-frees the predicates it
     // reifies into a `Restrict`, and this one it never reaches.
     "(iterate ≫ [1, 2, 3, 4] ≫ (id, 2 ▷ const) ▷ zip ≫ floor_div) ▷ converse ≫ [1, 2, 3, 4] ▷ map ≫ sum:({Int | __elem ▷ ((λ __iter_record : 0..4 → __iter_record ▷ [1, 2, 3, 4] ▷ (λ y : Int → y // 2)) ▷ collection_contains)} ⤇ Int)",
-    Tile::data_function(ColumnValue::Ints(vec![0, 1, 2]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 5, 4]))), Predicate::True, BitSet::new()))]
+    Tile::data_function(Tile::Scalar(ColumnValue::Ints(vec![0, 1, 2])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 5, 4]))), Predicate::True, BitSet::new()))]
 #[case(
     "[x + y for x in [1,2,3] for y in [2,3,4,5] if x == y]",
     "(iterate ≫ [1, 2, 3] ≫ (iterate ≫ [2, 3, 4, 5]) ▷ converse) ▷ uncurry ▷ map_domain ≫ cast((.0 ≫ [1, 2, 3], .1 ≫ [2, 3, 4, 5]) ▷ zip ≫ add):({(0..3, 0..4) | __elem ▷ ((.0 ≫ [1, 2, 3], .1 ≫ [2, 3, 4, 5]) ▷ zip ≫ eq)} ⤇ Int)",
-    Tile::data_function(ColumnValue::Records(HashMap::from([
-            ("_0".into(), ColumnValue::UInts(vec![1, 2])),
-            ("_1".into(), ColumnValue::UInts(vec![0, 1])),
-        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![4, 6]))), Predicate::Record(HashMap::from([
+    Tile::data_function(Tile::record(HashMap::from([
+            ("_0".into(), Tile::Scalar(ColumnValue::UInts(vec![1, 2]))),
+            ("_1".into(), Tile::Scalar(ColumnValue::UInts(vec![0, 1]))),
+        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![4, 6]))), Predicate::record(HashMap::from([
             ("_0".into(), Predicate::True),
             ("_1".into(), Predicate::True),
         ])), BitSet::new())
@@ -593,10 +612,10 @@ fn a_bare_groupby_tail_is_driven() {
 #[case(
     "[x + y for x in [1,2,3] for y in [2,3,4,5] if y == x]",
     "(iterate ≫ [1, 2, 3] ≫ (iterate ≫ [2, 3, 4, 5]) ▷ converse) ▷ uncurry ▷ map_domain ≫ cast((.0 ≫ [1, 2, 3], .1 ≫ [2, 3, 4, 5]) ▷ zip ≫ add):({(0..3, 0..4) | __elem ▷ ((.1 ≫ [2, 3, 4, 5], .0 ≫ [1, 2, 3]) ▷ zip ≫ eq)} ⤇ Int)",
-    Tile::data_function(ColumnValue::Records(HashMap::from([
-            ("_0".into(), ColumnValue::UInts(vec![1, 2])),
-            ("_1".into(), ColumnValue::UInts(vec![0, 1])),
-        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![4, 6]))), Predicate::Record(HashMap::from([
+    Tile::data_function(Tile::record(HashMap::from([
+            ("_0".into(), Tile::Scalar(ColumnValue::UInts(vec![1, 2]))),
+            ("_1".into(), Tile::Scalar(ColumnValue::UInts(vec![0, 1]))),
+        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![4, 6]))), Predicate::record(HashMap::from([
             ("_0".into(), Predicate::True),
             ("_1".into(), Predicate::True),
         ])), BitSet::new())
@@ -604,10 +623,10 @@ fn a_bare_groupby_tail_is_driven() {
 #[case(
     "[x + y + 1 for x in [1,2,3] for y in [2,3,4,5] if y - 2 == x + 2]",
     "(iterate ≫ ([1, 2, 3], 2 ▷ const) ▷ zip ≫ add ≫ (iterate ≫ ([2, 3, 4, 5], 2 ▷ const) ▷ zip ≫ sub) ▷ converse) ▷ uncurry ▷ map_domain ≫ cast(((.0 ≫ [1, 2, 3], .1 ≫ [2, 3, 4, 5]) ▷ zip ≫ add, 1 ▷ const) ▷ zip ≫ add):({(0..3, 0..4) | __elem ▷ (((.1 ≫ [2, 3, 4, 5], 2 ▷ const) ▷ zip ≫ sub, (.0 ≫ [1, 2, 3], 2 ▷ const) ▷ zip ≫ add) ▷ zip ≫ eq)} ⤇ Int)",
-    Tile::data_function(ColumnValue::Records(HashMap::from([
-            ("_0".into(), ColumnValue::UInts(vec![0])),
-            ("_1".into(), ColumnValue::UInts(vec![3])),
-        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![7]))), Predicate::Record(HashMap::from([
+    Tile::data_function(Tile::record(HashMap::from([
+            ("_0".into(), Tile::Scalar(ColumnValue::UInts(vec![0]))),
+            ("_1".into(), Tile::Scalar(ColumnValue::UInts(vec![3]))),
+        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![7]))), Predicate::record(HashMap::from([
             ("_0".into(), Predicate::True),
             ("_1".into(), Predicate::True),
         ])), BitSet::new())
@@ -615,11 +634,11 @@ fn a_bare_groupby_tail_is_driven() {
 #[case(
     "[x + y + z for x in [1] for y in [1, 2] for z in [1, 2, 3] if x == y and y == z]",
     "(iterate ≫ [1] ≫ ((iterate ≫ [1, 2] ≫ (iterate ≫ [1, 2, 3]) ▷ converse) ▷ uncurry ▷ map_domain ≫ .0 ≫ [1, 2]) ▷ converse) ▷ uncurry ▷ ([1] ▷ flatten_domain) ▷ map_domain ≫ cast(((.0 ≫ [1], .1 ≫ [1, 2]) ▷ zip ≫ add, .2 ≫ [1, 2, 3]) ▷ zip ≫ add):({(0..1, 0..2, 0..3) | __elem ▷ (((.0 ≫ [1], .1 ≫ [1, 2]) ▷ zip ≫ eq, (.1 ≫ [1, 2], .2 ≫ [1, 2, 3]) ▷ zip ≫ eq) ▷ zip ≫ and)} ⤇ Int)",
-    Tile::data_function(ColumnValue::Records(HashMap::from([
-            ("_0".into(), ColumnValue::UInts(vec![0])),
-            ("_1".into(), ColumnValue::UInts(vec![0])),
-            ("_2".into(), ColumnValue::UInts(vec![0])),
-        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![3]))), Predicate::Record(HashMap::from([
+    Tile::data_function(Tile::record(HashMap::from([
+            ("_0".into(), Tile::Scalar(ColumnValue::UInts(vec![0]))),
+            ("_1".into(), Tile::Scalar(ColumnValue::UInts(vec![0]))),
+            ("_2".into(), Tile::Scalar(ColumnValue::UInts(vec![0]))),
+        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![3]))), Predicate::record(HashMap::from([
             ("_0".into(), Predicate::True),
             ("_1".into(), Predicate::True),
             ("_2".into(), Predicate::True),
@@ -630,11 +649,11 @@ fn a_bare_groupby_tail_is_driven() {
 #[case(
     "[x + y + z for x in [1] for y in [1, 2] for z in [1, 2, 3] if x == z and y == z]",
     "(iterate ≫ [1] ≫ ((iterate ≫ [1, 2, 3] ≫ (iterate ≫ [1, 2]) ▷ converse) ▷ uncurry ▷ map_domain ≫ .0 ≫ [1, 2, 3]) ▷ converse) ▷ uncurry ▷ ([1] ▷ flatten_domain) ▷ map_domain ▷ ([0, 2, 1] ▷ permute_domain) ▷ map_domain ≫ cast(((.0 ≫ [1], .1 ≫ [1, 2]) ▷ zip ≫ add, .2 ≫ [1, 2, 3]) ▷ zip ≫ add):({(0..1, 0..2, 0..3) | __elem ▷ (((.0 ≫ [1], .2 ≫ [1, 2, 3]) ▷ zip ≫ eq, (.1 ≫ [1, 2], .2 ≫ [1, 2, 3]) ▷ zip ≫ eq) ▷ zip ≫ and)} ⤇ Int)",
-    Tile::data_function(ColumnValue::Records(HashMap::from([
-            ("_0".into(), ColumnValue::UInts(vec![0])),
-            ("_1".into(), ColumnValue::UInts(vec![0])),
-            ("_2".into(), ColumnValue::UInts(vec![0])),
-        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![3]))), Predicate::Record(HashMap::from([
+    Tile::data_function(Tile::record(HashMap::from([
+            ("_0".into(), Tile::Scalar(ColumnValue::UInts(vec![0]))),
+            ("_1".into(), Tile::Scalar(ColumnValue::UInts(vec![0]))),
+            ("_2".into(), Tile::Scalar(ColumnValue::UInts(vec![0]))),
+        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![3]))), Predicate::record(HashMap::from([
             ("_0".into(), Predicate::True),
             ("_1".into(), Predicate::True),
             ("_2".into(), Predicate::True),
@@ -645,13 +664,13 @@ fn a_bare_groupby_tail_is_driven() {
     indoc::indoc! {r#"
         let __anf : ({(0..2, 0..3) | __elem ▷ ((.0 ≫ [1, 2], .1 ≫ [1, 2, 3]) ▷ zip ≫ eq)} ⤇ Int) = (iterate ≫ [1, 2] ≫ (iterate ≫ [1, 2, 3]) ▷ converse) ▷ uncurry ▷ map_domain ≫ cast((.0 ≫ [1, 2], .1 ≫ [1, 2, 3]) ▷ zip ≫ add)
         in (iterate ≫ [2] ≫ ((iterate ≫ [1, 2] ≫ (iterate ≫ [1, 2, 3]) ▷ converse) ▷ uncurry ▷ map_domain ≫ __anf) ▷ converse) ▷ uncurry ▷ map_domain ≫ cast((.0 ≫ [2], .1 ≫ __anf) ▷ zip ≫ add):({(0..1, {(0..2, 0..3) | __elem ▷ ((.0 ≫ [1, 2], .1 ≫ [1, 2, 3]) ▷ zip ≫ eq)}) | __elem ▷ ((.0 ≫ [2], .1 ≫ cast((.0 ≫ [1, 2], .1 ≫ [1, 2, 3]) ▷ zip ≫ add)) ▷ zip ≫ eq)} ⤇ Int)"#},
-    Tile::data_function(ColumnValue::Records(HashMap::from([
-            ("_0".into(), ColumnValue::UInts(vec![0])),
-            ("_1".into(), ColumnValue::Records(HashMap::from([
-                ("_0".into(), ColumnValue::UInts(vec![0])),
-                ("_1".into(), ColumnValue::UInts(vec![0])),
+    Tile::data_function(Tile::record(HashMap::from([
+            ("_0".into(), Tile::Scalar(ColumnValue::UInts(vec![0]))),
+            ("_1".into(), Tile::record(HashMap::from([
+                ("_0".into(), Tile::Scalar(ColumnValue::UInts(vec![0]))),
+                ("_1".into(), Tile::Scalar(ColumnValue::UInts(vec![0]))),
             ]))),
-        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![4]))), Predicate::Record(HashMap::from([
+        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![4]))), Predicate::record(HashMap::from([
             ("_0".into(), Predicate::True),
             ("_1".into(), Predicate::True),
         ])), BitSet::new())
@@ -659,11 +678,11 @@ fn a_bare_groupby_tail_is_driven() {
 #[case(
     "[x + y + z for x in [1] for y in [1, 2] for z in [1, 2, 3] if x == z and y == z and x + 1 == y]",
     "((iterate ≫ [1] ≫ (iterate ≫ [1, 2, 3]) ▷ converse) ▷ uncurry ▷ map_domain ≫ .1 ≫ [1, 2, 3] ≫ (iterate ≫ [1, 2]) ▷ converse) ▷ uncurry ▷ ([0] ▷ flatten_domain) ▷ map_domain ▷ (((.0 ≫ ([1], 1 ▷ const) ▷ zip ≫ add, .2 ≫ [1, 2]) ▷ zip ≫ eq) ▷ restrict) ▷ ([0, 2, 1] ▷ permute_domain) ▷ map_domain ≫ cast(((.0 ≫ [1], .1 ≫ [1, 2]) ▷ zip ≫ add, .2 ≫ [1, 2, 3]) ▷ zip ≫ add):({(0..1, 0..2, 0..3) | __elem ▷ ((((.0 ≫ [1], .2 ≫ [1, 2, 3]) ▷ zip ≫ eq, (.1 ≫ [1, 2], .2 ≫ [1, 2, 3]) ▷ zip ≫ eq) ▷ zip ≫ and, ((.0 ≫ [1], 1 ▷ const) ▷ zip ≫ add, .1 ≫ [1, 2]) ▷ zip ≫ eq) ▷ zip ≫ and)} ⤇ Int)",
-    Tile::data_function(ColumnValue::Records(HashMap::from([
-            ("_0".into(), ColumnValue::UInts(vec![])),
-            ("_1".into(), ColumnValue::UInts(vec![])),
-            ("_2".into(), ColumnValue::UInts(vec![])),
-        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![]))), Predicate::Record(HashMap::from([
+    Tile::data_function(Tile::record(HashMap::from([
+            ("_0".into(), Tile::Scalar(ColumnValue::UInts(vec![]))),
+            ("_1".into(), Tile::Scalar(ColumnValue::UInts(vec![]))),
+            ("_2".into(), Tile::Scalar(ColumnValue::UInts(vec![]))),
+        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![]))), Predicate::record(HashMap::from([
             ("_0".into(), Predicate::True),
             ("_1".into(), Predicate::True),
             ("_2".into(), Predicate::True),
@@ -672,11 +691,11 @@ fn a_bare_groupby_tail_is_driven() {
 #[case(
     "[x + y + z for x in [1] for y in [1, 2] for z in [1, 2, 3] if x == z and y == z and y < 2]",
     "(iterate ≫ [1] ≫ ((iterate ≫ [1, 2, 3] ≫ (iterate ▷ ((([1, 2], 2 ▷ const) ▷ zip ≫ lt) ▷ restrict) ≫ [1, 2]) ▷ converse) ▷ uncurry ▷ map_domain ≫ .0 ≫ [1, 2, 3]) ▷ converse) ▷ uncurry ▷ ([1] ▷ flatten_domain) ▷ map_domain ▷ ([0, 2, 1] ▷ permute_domain) ▷ map_domain ≫ cast(((.0 ≫ [1], .1 ≫ [1, 2]) ▷ zip ≫ add, .2 ≫ [1, 2, 3]) ▷ zip ≫ add):({(0..1, 0..2, 0..3) | __elem ▷ ((((.0 ≫ [1], .2 ≫ [1, 2, 3]) ▷ zip ≫ eq, (.1 ≫ [1, 2], .2 ≫ [1, 2, 3]) ▷ zip ≫ eq) ▷ zip ≫ and, (.1 ≫ [1, 2], 2 ▷ const) ▷ zip ≫ lt) ▷ zip ≫ and)} ⤇ Int)",
-    Tile::data_function(ColumnValue::Records(HashMap::from([
-            ("_0".into(), ColumnValue::UInts(vec![0])),
-            ("_1".into(), ColumnValue::UInts(vec![0])),
-            ("_2".into(), ColumnValue::UInts(vec![0])),
-        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![3]))), Predicate::Record(HashMap::from([
+    Tile::data_function(Tile::record(HashMap::from([
+            ("_0".into(), Tile::Scalar(ColumnValue::UInts(vec![0]))),
+            ("_1".into(), Tile::Scalar(ColumnValue::UInts(vec![0]))),
+            ("_2".into(), Tile::Scalar(ColumnValue::UInts(vec![0]))),
+        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![3]))), Predicate::record(HashMap::from([
             ("_0".into(), Predicate::True),
             ("_1".into(), Predicate::True),
             ("_2".into(), Predicate::True),
@@ -685,11 +704,11 @@ fn a_bare_groupby_tail_is_driven() {
 #[case(
     "[x + y + z for x in [1] for y in [1, 2] for z in [1, 2, 3] if x == z and y == z and x + y == z + 1]",
     "iterate ▷ (((((.0 ≫ [1], .2 ≫ [1, 2, 3]) ▷ zip ≫ eq, (.1 ≫ [1, 2], .2 ≫ [1, 2, 3]) ▷ zip ≫ eq) ▷ zip ≫ and, ((.0 ≫ [1], .1 ≫ [1, 2]) ▷ zip ≫ add, (.2 ≫ [1, 2, 3], 1 ▷ const) ▷ zip ≫ add) ▷ zip ≫ eq) ▷ zip ≫ and) ▷ restrict) ≫ cast(((.0 ≫ [1], .1 ≫ [1, 2]) ▷ zip ≫ add, .2 ≫ [1, 2, 3]) ▷ zip ≫ add):({(0..1, 0..2, 0..3) | __elem ▷ ((((.0 ≫ [1], .2 ≫ [1, 2, 3]) ▷ zip ≫ eq, (.1 ≫ [1, 2], .2 ≫ [1, 2, 3]) ▷ zip ≫ eq) ▷ zip ≫ and, ((.0 ≫ [1], .1 ≫ [1, 2]) ▷ zip ≫ add, (.2 ≫ [1, 2, 3], 1 ▷ const) ▷ zip ≫ add) ▷ zip ≫ eq) ▷ zip ≫ and)} ⤇ Int)",
-    Tile::data_function(ColumnValue::Records(HashMap::from([
-            ("_0".into(), ColumnValue::UInts(vec![0])),
-            ("_1".into(), ColumnValue::UInts(vec![0])),
-            ("_2".into(), ColumnValue::UInts(vec![0])),
-        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![3]))), Predicate::Record(HashMap::from([
+    Tile::data_function(Tile::record(HashMap::from([
+            ("_0".into(), Tile::Scalar(ColumnValue::UInts(vec![0]))),
+            ("_1".into(), Tile::Scalar(ColumnValue::UInts(vec![0]))),
+            ("_2".into(), Tile::Scalar(ColumnValue::UInts(vec![0]))),
+        ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![3]))), Predicate::record(HashMap::from([
             ("_0".into(), Predicate::True),
             ("_1".into(), Predicate::True),
             ("_2".into(), Predicate::True),
@@ -703,14 +722,14 @@ fn a_bare_groupby_tail_is_driven() {
 #[case(
     "[(x , z) for x in [1,2,3] for y in [(3, 30), (2, 20), (1, 10)] for z in [20, 10, 30] if z == y.1 and y.0 == x]",
     "(iterate ≫ [1, 2, 3] ≫ ((iterate ≫ [(3, 30), (2, 20), (1, 10)] ≫ .1 ≫ (iterate ≫ [20, 10, 30]) ▷ converse) ▷ uncurry ▷ map_domain ≫ .0 ≫ [(3, 30), (2, 20), (1, 10)] ≫ .0) ▷ converse) ▷ uncurry ▷ ([1] ▷ flatten_domain) ▷ map_domain ≫ cast((.0 ≫ [1, 2, 3], .2 ≫ [20, 10, 30]) ▷ zip):({(0..3, 0..3, 0..3) | __elem ▷ (((.2 ≫ [20, 10, 30], .1 ≫ [(3, 30), (2, 20), (1, 10)] ≫ .1) ▷ zip ≫ eq, (.1 ≫ [(3, 30), (2, 20), (1, 10)] ≫ .0, .0 ≫ [1, 2, 3]) ▷ zip ≫ eq) ▷ zip ≫ and)} ⤇ (Int, Int))",
-    Tile::data_function(ColumnValue::Records(HashMap::from([
-            ("_0".into(), ColumnValue::UInts(vec![0, 1, 2])),
-            ("_1".into(), ColumnValue::UInts(vec![2, 1, 0])),
-            ("_2".into(), ColumnValue::UInts(vec![1, 0, 2])),
+    Tile::data_function(Tile::record(HashMap::from([
+            ("_0".into(), Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2]))),
+            ("_1".into(), Tile::Scalar(ColumnValue::UInts(vec![2, 1, 0]))),
+            ("_2".into(), Tile::Scalar(ColumnValue::UInts(vec![1, 0, 2]))),
         ])), Box::new(Tile::record(HashMap::from([
             ("_0".into(), Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3]))),
             ("_1".into(), Tile::Scalar(ColumnValue::Ints(vec![10, 20, 30]))),
-        ]))), Predicate::Record(HashMap::from([
+        ]))), Predicate::record(HashMap::from([
             ("_0".into(), Predicate::True),
             ("_1".into(), Predicate::True),
             ("_2".into(), Predicate::True),
@@ -1476,7 +1495,7 @@ fn a_tuple_of_folds_pairs_at_the_group() {
             [(sum([s.amount for s in g]), sum([s.qty for s in g])) for g in groupby(sales, \r -> r.region)]
         "#},
         Tile::data_function(
-            ColumnValue::strings(&["east", "west"]),
+            Tile::strings(&["east", "west"]),
             Box::new(Tile::record(HashMap::from([
                 ("_0".into(), Tile::Scalar(ColumnValue::Ints(vec![50, 300]))),
                 ("_1".into(), Tile::Scalar(ColumnValue::Ints(vec![1, 6]))),
@@ -1502,13 +1521,13 @@ fn a_tuple_of_a_collection_and_a_fold_over_each_group() {
             [([s.qty for s in g], sum([s.amount for s in g])) for g in groupby(sales, \r -> r.region)]
         "#},
         Tile::data_function(
-            ColumnValue::strings(&["east", "west"]),
+            Tile::strings(&["east", "west"]),
             Box::new(Tile::record(HashMap::from([
                 (
                     "_0".into(),
                     Tile::grouped(
                         vec![0, 1],
-                        ColumnValue::from_uints(vec![1, 0, 2]),
+                        Tile::from_uints(vec![1, 0, 2]),
                         Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 4]))),
                         Predicate::True,
                         BitSet::new(),
@@ -1552,7 +1571,7 @@ fn a_tuple_of_a_fold_and_a_collection_the_filter_empties_for_some_groups(
             [([s.qty for s in g if s.qty > 1], {fold}) for g in groupby(sales, \r -> r.region)]
         "#},
         Tile::data_function(
-            ColumnValue::strings(&["east", "north", "west"]),
+            Tile::strings(&["east", "north", "west"]),
             Box::new(Tile::record(HashMap::from([
                 (
                     "_0".into(),
@@ -1560,7 +1579,7 @@ fn a_tuple_of_a_fold_and_a_collection_the_filter_empties_for_some_groups(
                     // included.
                     Tile::grouped(
                         vec![0, 0, 0],
-                        ColumnValue::from_uints(vec![0, 2]),
+                        Tile::from_uints(vec![0, 2]),
                         Box::new(Tile::Scalar(ColumnValue::Ints(vec![2, 4]))),
                         Predicate::True,
                         BitSet::new(),
@@ -1599,7 +1618,7 @@ fn per_region_program(body: &str) -> String {
 /// A per-region collection over [`per_region_program`]'s keys, `north` then `west`.
 fn per_region(value: Tile) -> Tile {
     Tile::data_function(
-        ColumnValue::strings(&["north", "west"]),
+        Tile::strings(&["north", "west"]),
         Box::new(value),
         Predicate::True,
         BitSet::new(),
@@ -1662,13 +1681,13 @@ fn a_filtered_per_group_aggregate_in_a_product_keeps_its_filter(
 #[rstest]
 #[case::in_a_tuple(
     "(sum([z for z in g if z > 1]), sum(g))",
-    "[() -> [(_0: 5, _1: 6), (_0: 15, _1: 15)]]"
+    "[(): [(_0: 5, _1: 6), (_0: 15, _1: 15)]]"
 )]
-#[case::added_to_the_unfiltered_sum("sum([z for z in g if z > 1]) + sum(g)", "[() -> [11, 30]]")]
-#[case::added_to_the_maximum("sum([z for z in g if z > 1]) + max(g)", "[() -> [8, 21]]")]
+#[case::added_to_the_unfiltered_sum("sum([z for z in g if z > 1]) + sum(g)", "[(): [11, 30]]")]
+#[case::added_to_the_maximum("sum([z for z in g if z > 1]) + max(g)", "[(): [8, 21]]")]
 #[case::a_collection_in_a_tuple(
     "([z for z in g if z > 1], sum(g))",
-    "[() -> [(_0: [1 -> 2, 2 -> 3], _1: 6), (_0: [4, 5, 6], _1: 15)]]"
+    "[(): [(_0: [1: 2, 2: 3], _1: 6), (_0: [4, 5, 6], _1: 15)]]"
 )]
 fn a_filtered_comprehension_beside_another_over_each_row_keeps_its_filter(
     #[case] row: &str,
@@ -1761,43 +1780,43 @@ fn a_group_by_in_a_guard(#[case] program: &str) {
 #[rstest]
 #[case::filtered(
     r"out << [[y for y in g if y > 1] for g in groupby([1, 2, 3, 4, 5, 6, 7, 8], \e -> e // 3)]",
-    "[() -> [[1 -> 2], [2 -> 3, 3 -> 4, 4 -> 5], [5 -> 6, 6 -> 7, 7 -> 8]]]"
+    "[(): [[1: 2], [2: 3, 3: 4, 4: 5], [5: 6, 6: 7, 7: 8]]]"
 )]
 #[case::filtered_beside_the_sum(
     r"out << [([y for y in g if y > 1], sum(g)) for g in groupby([1, 2, 3, 4, 5, 6, 7, 8], \e -> e // 3)]",
-    "[() -> [(_0: [1 -> 2], _1: 3), (_0: [2 -> 3, 3 -> 4, 4 -> 5], _1: 12), (_0: [5 -> 6, 6 -> 7, 7 -> 8], _1: 21)]]"
+    "[(): [(_0: [1: 2], _1: 3), (_0: [2: 3, 3: 4, 4: 5], _1: 12), (_0: [5: 6, 6: 7, 7: 8], _1: 21)]]"
 )]
 #[case::summed_per_element(
     r"out << [[sum([y for y in g]) for x in g] for g in groupby([1, 2, 3, 4, 5, 6, 7, 8], \e -> e // 3)]",
-    "[() -> [[3, 3], [2 -> 12, 3 -> 12, 4 -> 12], [5 -> 21, 6 -> 21, 7 -> 21]]]"
+    "[(): [[3, 3], [2: 12, 3: 12, 4: 12], [5: 21, 6: 21, 7: 21]]]"
 )]
 #[case::summed_per_filtered_element(
     r"out << [[sum([y for y in g]) for x in g if x > 1] for g in groupby([1, 2, 3, 4, 5, 6, 7, 8], \e -> e // 3)]",
-    "[() -> [[1 -> 3], [2 -> 12, 3 -> 12, 4 -> 12], [5 -> 21, 6 -> 21, 7 -> 21]]]"
+    "[(): [[1: 3], [2: 12, 3: 12, 4: 12], [5: 21, 6: 21, 7: 21]]]"
 )]
 #[case::correlated(
     r"out << [[sum([y for y in g if y > x]) for x in g] for g in groupby([1, 2, 3, 4, 5, 6, 7, 8], \e -> e // 3)]",
-    "[() -> [[2, 0], [2 -> 9, 3 -> 5, 4 -> 0], [5 -> 15, 6 -> 8, 7 -> 0]]]"
+    "[(): [[2, 0], [2: 9, 3: 5, 4: 0], [5: 15, 6: 8, 7: 0]]]"
 )]
 #[case::correlated_over_filtered_elements(
     r"out << [[sum([y for y in g if y > x]) for x in g if x > 1] for g in groupby([1, 2, 3, 4, 5, 6, 7, 8], \e -> e // 3)]",
-    "[() -> [[1 -> 0], [2 -> 9, 3 -> 5, 4 -> 0], [5 -> 15, 6 -> 8, 7 -> 0]]]"
+    "[(): [[1: 0], [2: 9, 3: 5, 4: 0], [5: 15, 6: 8, 7: 0]]]"
 )]
 #[case::summed_per_element_of_a_group_filtered_to_empty(
     r"out << [[sum([y for y in g]) for x in g if x > 2] for g in groupby([1, 2, 3, 4, 5, 6, 7, 8], \e -> e // 3)]",
-    "[() -> [[], [2 -> 12, 3 -> 12, 4 -> 12], [5 -> 21, 6 -> 21, 7 -> 21]]]"
+    "[(): [[], [2: 12, 3: 12, 4: 12], [5: 21, 6: 21, 7: 21]]]"
 )]
 #[case::correlated_over_a_group_filtered_to_empty(
     r"out << [[sum([y for y in g if y > x]) for x in g if x > 2] for g in groupby([1, 2, 3, 4, 5, 6, 7, 8], \e -> e // 3)]",
-    "[() -> [[], [2 -> 9, 3 -> 5, 4 -> 0], [5 -> 15, 6 -> 8, 7 -> 0]]]"
+    "[(): [[], [2: 9, 3: 5, 4: 0], [5: 15, 6: 8, 7: 0]]]"
 )]
 #[case::reading_only_the_filtered_element(
     r"out << [[sum([x for y in g]) for x in g if x > 1] for g in groupby([1, 2, 3, 4, 5, 6, 7, 8], \e -> e // 3)]",
-    "[() -> [[1 -> 4], [2 -> 9, 3 -> 12, 4 -> 15], [5 -> 18, 6 -> 21, 7 -> 24]]]"
+    "[(): [[1: 4], [2: 9, 3: 12, 4: 15], [5: 18, 6: 21, 7: 24]]]"
 )]
 #[case::reading_only_the_element_beside_a_record_field(
     r"out << [[sum([x for y in r.g]) for x in [1, 2]] for r in [(g=g, n=1) for g in groupby([1, 2, 3, 4, 5, 6, 7, 8], \e -> e // 3)]]",
-    "[() -> [[2, 4], [3, 6], [3, 6]]]"
+    "[(): [[2, 4], [3, 6], [3, 6]]]"
 )]
 fn a_comprehension_over_each_group_of_a_group_by(#[case] row: &str, #[case] expected: &str) {
     check_sink(
@@ -1822,7 +1841,7 @@ fn a_comprehension_reading_only_the_element_under_a_further_level() {
             out = test_sink()
             out << [[[sum([x for y in g]) for x in g if x > 1] for z in [1]] for g in groupby([1, 2, 3, 4, 5, 6, 7, 8], \e -> e // 3)]
         "},
-        "[() -> [[[1 -> 4]], [[2 -> 9, 3 -> 12, 4 -> 15]], [[5 -> 18, 6 -> 21, 7 -> 24]]]]",
+        "[(): [[[1: 4]], [[2: 9, 3: 12, 4: 15]], [[5: 18, 6: 21, 7: 24]]]]",
     );
 }
 
@@ -1853,20 +1872,20 @@ fn a_group_by_held_twice_is_iterated(#[case] program: &str, #[case] expected: Va
 #[case::a_filter_reading_the_element(indoc! {r#"
     out = test_sink()
     out << sum([sum(g) for g in groupby([1, 1, 2], \e -> sum([z for z in [1, 2, 3] if z > e]))])
-"#}, "[() -> 4]")]
+"#}, "[(): 4]")]
 #[case::a_conditional_on_the_element(indoc! {r#"
     out = test_sink()
     out << sum([sum(g) for g in groupby([1, 1, 2], \e -> (e if e > 1 else 0))])
-"#}, "[() -> 4]")]
+"#}, "[(): 4]")]
 #[case::a_union(indoc! {r#"
     out = test_sink()
     out << sum([sum(g) for g in groupby([1, 1, 2], \e -> sum([1, 2] ++ [3, 4]))])
-"#}, "[() -> 4]")]
+"#}, "[(): 4]")]
 #[case::a_conditional_collection(indoc! {r#"
     c: Bool = True
     out = test_sink()
     out << sum([sum(g) for g in groupby([1, 2, 3, 4], \e -> e // sum(box([1, 2]) if c else box([3, 4, 5])))])
-"#}, "[() -> 10]")]
+"#}, "[(): 10]")]
 #[case::a_filter_in_the_key_reads_the_binder(indoc! {r#"
     out = test_sink()
     for i in [1, 2]:
@@ -2012,7 +2031,6 @@ fn a_nested_for_over_a_groups_rows() {
         .arg(format!("ulimit -v {ADDRESS_SPACE_KIB}; exec \"$0\" \"$1\""))
         .arg(crate::it::cli::executable())
         .arg(&path)
-        .env(crate::it::cli::AS_CLI, "1")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -2060,4 +2078,268 @@ fn a_nested_for_over_a_groups_rows() {
 #[case::nested("sum([1 for u in set([((x ^+ 1, 0), (b=x ^+ 2)) for x in [1, 2, 3]])])")]
 fn a_set_of_key_dependent_elements(#[case] code: &str) {
     check_scalar(code, Value::Int(3));
+}
+
+/// A comprehension over a group that reads an outer value pairs the outer value with the group's
+/// own values, a strength over `.1`, rather than ranging over every source row and finding the
+/// group's rows again by their key (`src/ccl/design/optimization.md`, "A generator over a sum
+/// composes with its source").
+#[test]
+fn a_comprehension_over_a_group_reading_an_outer_value_pairs_the_groups_values() {
+    use cambra::ccl::context::{CompileResultExt, GlobalContext, compile_program};
+    use cambra::ccl::load::LoadedProgram;
+    use cambra::interpreter::Consumer;
+    let code = r"[[sum([x + y for x in g]) for g in groupby([1, 2, 3, 4, 5, 6], \x -> x // 2)] for y in [10, 20]]";
+    check_sink(
+        &format!("out = test_sink()\nout << {code}\n"),
+        "[(): [[11, 25, 29, 16], [21, 45, 49, 26]]]",
+    );
+    let program = LoadedProgram::test(code);
+    let consumer: Box<dyn Consumer> = Box::new(|| {});
+    let compiled = compile_program(&mut GlobalContext::default(), &program, consumer)
+        .unwrap_or_render(&program);
+    let planned = cambra::ccl::symbolic::symbolic(&compiled.ast);
+    // The body reads only `y` of the enclosing value, so the strength pairs that part
+    // (`src/ccl/design/optimization.md`, "A strength pairs only what its body reads").
+    assert!(
+        planned.contains("(.1, .0 ≫ .0) ▷ strength_over"),
+        "{planned}"
+    );
+    assert!(!planned.contains("curry_over"), "{planned}");
+}
+
+/// A generator whose key ranges over a read collection's own domain, narrowed by a binding outside
+/// the refinement, composes with the collection: the values are paired, `▷ strength_over`, rather
+/// than every key of the unfiltered source looked up again. A collection the term builds, as a
+/// filtered comprehension reading the enclosing value, keeps its correlated site
+/// (`src/ccl/design/optimization.md`, "A generator over a sum composes with its source").
+#[rstest]
+#[case::a_filter_over_a_let_bound_list(
+    indoc! {"
+        ys = [1, 2, 3, 4]
+        xs = [z for z in ys if z > 2]"},
+    "[[x + y for x in xs] for y in [10, 20]]",
+    "[(): [[2: 13, 3: 14], [2: 23, 3: 24]]]",
+    "xs ▷ const ▷ strength_over"
+)]
+#[case::a_group_beside_its_own_aggregate(
+    "",
+    r"[[x + sum(g) for x in g] for g in groupby([1, 2, 3, 4, 5], \x -> x // 2)]",
+    "[(): [[2], [1: 7, 2: 8], [3: 13, 4: 14]]]",
+    "id ▷ strength_over"
+)]
+#[case::a_loop_writer_over_a_filtered_list(
+    indoc! {"
+        ys = [1, 2, 3, 4]
+        xs = [z for z in ys if z > 2]
+        acc := 0
+        for i in [1, 2]:
+            acc := acc + sum([x + acc for x in xs])"},
+    "acc",
+    "[(): 28]",
+    "(xs ▷ const, .0) ▷ strength_over"
+)]
+#[case::a_built_collection_its_scope_filters(
+    "ys = [1, 2, 3]",
+    "[sum([x * y + 1 for x in [z for z in [1, 2, 3, 4] if z > y]]) for y in ys]",
+    "[(): [12, 16, 13]]",
+    "▷ curry_over"
+)]
+fn a_generator_over_a_collection_its_scope_narrows(
+    #[case] setup: &str,
+    #[case] result: &str,
+    #[case] expected: &str,
+    #[case] planned_site: &str,
+) {
+    use cambra::ccl::context::{CompileResultExt, GlobalContext, compile_program};
+    use cambra::ccl::load::LoadedProgram;
+    use cambra::interpreter::Consumer;
+    check_sink(
+        &format!("{setup}\nout = test_sink()\nout << {result}\n"),
+        expected,
+    );
+    let program = LoadedProgram::test(format!("{setup}\n{result}"));
+    let consumer: Box<dyn Consumer> = Box::new(|| {});
+    let compiled = compile_program(&mut GlobalContext::default(), &program, consumer)
+        .unwrap_or_render(&program);
+    let planned = cambra::ccl::symbolic::symbolic(&compiled.ast);
+    assert!(planned.contains(planned_site), "{planned}");
+    assert!(!planned.contains("curry_over ▷ strength_over"), "{planned}");
+}
+
+/// A filtered generator over a group splits into the filtered group and the element function, so
+/// the filtered group's values are paired, `▷ filter_values ▷ map` under the strength, rather
+/// than every source row ranged over and found again by its key. A filter reading the enclosing
+/// value, a group bound outside the innermost comprehension, and a generator over a collection
+/// built from the group keep the correlated site (`src/ccl/design/optimization.md`, "A filtered
+/// generator over a group composes with the group").
+#[rstest]
+#[case::a_filter_on_the_group(
+    "[[sum([x + y for x in g if x > 2]) for g in GROUPS] for y in [10, 20]]",
+    "[(): [[0, 13, 29, 16], [0, 23, 49, 26]]]",
+    "▷ filter_values ▷ map",
+    "curry_over"
+)]
+#[case::two_filters_on_the_group(
+    "[[sum([x + y for x in g if x > 1 if x < 6]) for g in GROUPS] for y in [10, 20]]",
+    "[(): [[0, 25, 29, 0], [0, 45, 49, 0]]]",
+    "▷ filter_values ▷ map",
+    "curry_over"
+)]
+#[case::a_filter_reading_the_enclosing_value(
+    "[[sum([x + y for x in g if x > y // 10]) for g in GROUPS] for y in [10, 20]]",
+    "[(): [[0, 25, 29, 16], [0, 23, 49, 26]]]",
+    "▷ curry_over",
+    "curry_over ▷ strength_over"
+)]
+#[case::a_filter_aggregating_the_group(
+    "[[sum([x + y for x in g if x >= max(g)]) for g in GROUPS] for y in [10, 20]]",
+    "[(): [[11, 13, 15, 16], [21, 23, 25, 26]]]",
+    "▷ curry_over",
+    "curry_over ▷ strength_over"
+)]
+#[case::a_filter_reading_a_comprehension_over_the_group(
+    "[[sum([x + y for x in g if x * sum([1 for z in g]) > 4]) for g in GROUPS] for y in [10, 20]]",
+    "[(): [[0, 13, 29, 16], [0, 23, 49, 26]]]",
+    "▷ curry_over",
+    "curry_over ▷ strength_over"
+)]
+#[case::an_element_reading_a_value_bound_inside_the_group_loop(
+    "[[sum([x + z for x in g if x > 2]) for z in [1, 2]] for g in GROUPS]",
+    "[(): [[0, 0], [4, 5], [11, 13], [7, 8]]]",
+    "▷ curry_over",
+    "curry_over ▷ strength_over"
+)]
+#[case::three_levels_with_the_group_between(
+    "[[[sum([x + y + z for x in g if x > 2]) for z in [1, 2]] for g in GROUPS] for y in [10, 20]]",
+    "[(): [[[0, 0], [14, 15], [31, 33], [17, 18]], [[0, 0], [24, 25], [51, 53], [27, 28]]]]",
+    "▷ curry_over",
+    "curry_over ▷ strength_over"
+)]
+#[case::a_generator_over_a_mapped_group(
+    "[[sum([x + y for x in [z * 2 for z in g]]) for g in GROUPS] for y in [10, 20]]",
+    "[(): [[12, 30, 38, 22], [22, 50, 58, 32]]]",
+    "▷ curry_over",
+    "curry_over ▷ strength_over"
+)]
+fn a_filtered_generator_over_a_group_pairs_the_groups_values(
+    #[case] result: &str,
+    #[case] expected: &str,
+    #[case] planned_site: &str,
+    #[case] absent: &str,
+) {
+    use cambra::ccl::context::{CompileResultExt, GlobalContext, compile_program};
+    use cambra::ccl::load::LoadedProgram;
+    use cambra::interpreter::Consumer;
+    let result = result.replace("GROUPS", r"groupby([1, 2, 3, 4, 5, 6], \x -> x // 2)");
+    check_sink(&format!("out = test_sink()\nout << {result}\n"), expected);
+    let program = LoadedProgram::test(&result);
+    let consumer: Box<dyn Consumer> = Box::new(|| {});
+    let compiled = compile_program(&mut GlobalContext::default(), &program, consumer)
+        .unwrap_or_render(&program);
+    let planned = cambra::ccl::symbolic::symbolic(&compiled.ast);
+    assert!(planned.contains(planned_site), "{planned}");
+    assert!(!planned.contains(absent), "{planned}");
+}
+
+/// A filter may read a constant of the program besides its element and the group: the filtered
+/// group then still reads only the group, and is paired as an unfiltered one is. A name bound
+/// inside a comprehension or a loop body may read the enclosing value, so a filter reading one
+/// keeps the correlated site, and so does an element that reads only constants besides the
+/// group (`src/ccl/design/optimization.md`, "A filtered generator over a group composes with the
+/// group").
+#[rstest]
+#[case::a_filter_reading_a_constant(
+    indoc! {r"
+        t = 2
+        out << [[sum([x + y for x in g if x > t]) for g in GROUPS] for y in [10, 20]]"},
+    "[(): [[0, 13, 29, 16], [0, 23, 49, 26]]]",
+    "▷ filter_values ▷ map",
+    "curry_over"
+)]
+#[case::an_element_reading_only_a_constant(
+    indoc! {r"
+        t = 1
+        out << [sum([x + t for x in g if x > 2]) for g in GROUPS]"},
+    "[(): [0, 4, 11, 7]]",
+    "▷ filter_values ▷ map",
+    "strength_over"
+)]
+#[case::a_filter_reading_a_name_a_loop_body_binds(
+    indoc! {r"
+        for y in [10, 20]:
+            t = y // 5
+            out << [sum([x + y for x in g if x > t]) for g in GROUPS]"},
+    "[[0, 13, 29, 16], [0, 0, 25, 26]]",
+    "▷ curry_over",
+    "curry_over ▷ strength_over"
+)]
+#[case::a_filter_reading_a_match_payload(
+    indoc! {r"
+        o = `some(2)
+        r = match o:
+            case `some(t):
+                sum([sum([sum([x + y for x in g if x > t]) for g in GROUPS]) for y in [10, 20]])
+            case `none:
+                0
+        out << r"},
+    "[(): 156]",
+    "▷ curry_over",
+    "curry_over ▷ strength_over"
+)]
+#[case::a_filter_reading_a_let_in_a_match_arm(
+    indoc! {r"
+        o = `some(2)
+        r = match o:
+            case `some(t):
+                u = t + 0
+                sum([sum([sum([x + y for x in g if x > u]) for g in GROUPS]) for y in [10, 20]])
+            case `none:
+                0
+        out << r"},
+    "[(): 156]",
+    "▷ curry_over",
+    "curry_over ▷ strength_over"
+)]
+#[case::a_filter_reading_a_let_of_constants(
+    indoc! {r"
+        s = 1
+        t = s + 1
+        out << [[sum([x + y for x in g if x > t]) for g in GROUPS] for y in [10, 20]]"},
+    "[(): [[0, 13, 29, 16], [0, 23, 49, 26]]]",
+    "▷ filter_values ▷ map",
+    "curry_over"
+)]
+#[case::a_filter_reading_a_loop_carried_variable(
+    indoc! {r"
+        t := 0
+        acc := 0
+        for y in [10, 20]:
+            acc := acc + sum([sum([x + y for x in g if x > t]) for g in GROUPS])
+            t := y // 5
+        out << acc"},
+    "[(): 179]",
+    "▷ curry_over",
+    "curry_over ▷ strength_over"
+)]
+fn a_filtered_generator_reading_a_constant(
+    #[case] code: &str,
+    #[case] expected: &str,
+    #[case] planned_site: &str,
+    #[case] absent: &str,
+) {
+    use cambra::ccl::context::{CompileResultExt, GlobalContext, compile_program};
+    use cambra::ccl::load::LoadedProgram;
+    use cambra::interpreter::Consumer;
+    let code = code.replace("GROUPS", r"groupby([1, 2, 3, 4, 5, 6], \x -> x // 2)");
+    let code = format!("out = test_sink()\n{code}\n");
+    check_sink(&code, expected);
+    let program = LoadedProgram::test(&code);
+    let mut ctx = GlobalContext::default();
+    ctx.register_test_sink("out");
+    let consumer: Box<dyn Consumer> = Box::new(|| {});
+    let compiled = compile_program(&mut ctx, &program, consumer).unwrap_or_render(&program);
+    let planned = cambra::ccl::symbolic::symbolic(&compiled.ast);
+    assert!(planned.contains(planned_site), "{planned}");
+    assert!(!planned.contains(absent), "{planned}");
 }

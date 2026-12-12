@@ -1,3 +1,4 @@
+use crate::interpreter::Tile;
 use bit_set::BitSet;
 use std::sync::PoisonError;
 use std::sync::RwLock;
@@ -5,7 +6,6 @@ use std::{
     collections::HashMap,
     hash::BuildHasher,
     sync::Arc,
-    sync::atomic::{AtomicI64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -209,7 +209,7 @@ impl Extensions {
                     spelled.insert(name.clone(), value);
                 }
                 match partial {
-                    true => (Value::Unit, Some(Predicate::record(parts))),
+                    true => (Value::Unit, Some(Predicate::normalized_record(parts))),
                     false => (Value::Record(spelled), None),
                 }
             }
@@ -288,15 +288,18 @@ fn take(kind: ReadingKind) -> i64 {
     }
 }
 
-/// The later of the system wall clock and the latest reading handed out, in nanoseconds since
-/// the Unix epoch, so readings never decrease within one process (`docs/chl-spec.md`,
-/// "`time::now()`").
+/// The system wall clock, in signed nanoseconds since the Unix epoch, without correction
+/// (`docs/chl-spec.md`, "`time::now()`").
 fn clock() -> i64 {
-    static LATEST: AtomicI64 = AtomicI64::new(i64::MIN);
-    let system = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX));
-    LATEST.fetch_max(system, Ordering::Relaxed).max(system)
+    epoch_nanoseconds(SystemTime::now())
+}
+
+fn epoch_nanoseconds(sample: SystemTime) -> i64 {
+    let nanos = match sample.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_nanos() as i128,
+        Err(e) => -(e.duration().as_nanos() as i128),
+    };
+    i64::try_from(nanos).expect("system clock reading is outside the Int range in nanoseconds")
 }
 
 /// A reading at each of its positions: outside every loop, the one position with no keys; in a
@@ -320,7 +323,7 @@ impl Readings {
     /// The reading at the one position outside every loop.
     pub fn once(source: Arc<RwLock<ReadingSource>>) -> Self {
         Self {
-            base: OperatorBase::new(Tiling::Scalar(Extent::Base(BaseType::Int))),
+            base: OperatorBase::new(Tiling::cells(Extent::Base(BaseType::Int))),
             input: None,
             source,
             level: CurryLevel::OUTERMOST,
@@ -336,7 +339,7 @@ impl Readings {
         let tiling = with_values_at(
             input.tiling(),
             level,
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         Self {
             base: OperatorBase::new(tiling),
@@ -414,12 +417,6 @@ impl TileProducer for ReadingsProducer {
         }
     }
 
-    fn visit_input_producers_mut(&mut self, visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {
-        if let Some(input) = &mut self.input {
-            visit("input", &mut **input);
-        }
-    }
-
     fn get_impl(&self, projection_guard: TileGuard) -> Tile {
         let Some(input) = &self.input else {
             if self.obsolete_guard().is_universal() {
@@ -454,7 +451,7 @@ impl TileProducer for ReadingsProducer {
                 BitSet::new(),
             ),
         };
-        let operands = scalar_tile_to_column_value(output.values_at(self.level).clone());
+        let operands = output.values_at(self.level);
         let mut source = self.source.write().unwrap_or_else(PoisonError::into_inner);
         let readings: Vec<i64> = rows
             .iter()
@@ -501,6 +498,22 @@ impl TileProducer for ReadingsProducer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clock_samples_are_signed_and_uncorrected() {
+        use std::time::Duration;
+        let offset = Duration::from_nanos(123);
+        assert_eq!(epoch_nanoseconds(UNIX_EPOCH + offset), 123);
+        assert_eq!(epoch_nanoseconds(UNIX_EPOCH), 0);
+        assert_eq!(epoch_nanoseconds(UNIX_EPOCH - offset), -123);
+    }
+
+    #[test]
+    #[should_panic(expected = "system clock reading is outside the Int range")]
+    fn clock_samples_outside_int_range_are_rejected() {
+        let offset = std::time::Duration::from_nanos(i64::MAX as u64 + 1);
+        epoch_nanoseconds(UNIX_EPOCH + offset);
+    }
 
     fn exactly(path: &[Value]) -> TileGuard {
         TileGuard::Function(FunctionGuard::Domain(Predicate::exactly(path)))
@@ -553,7 +566,7 @@ mod tests {
         let first = source.at(reader, outer.to_vec(), &[pair(0, 0)]);
         assert_eq!(source.at(reader, outer.to_vec(), &[pair(0, 1)]), first);
         let row = |outer: u64, inner| {
-            Predicate::record(HashMap::from([
+            Predicate::normalized_record(HashMap::from([
                 (
                     crate::interpreter::tuple_field(0),
                     Predicate::point(Value::UInt(outer)),

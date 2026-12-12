@@ -84,6 +84,14 @@ pub(crate) fn operator_kinds_over_source1(code: &str) -> Vec<&'static str> {
 /// Peak held values per operator kind while `source1()` delivers `rows` items one at a time.
 /// Counts are sampled at drained dispatcher boundaries, before source closure.
 pub(crate) fn peak_held_values(code: &str, rows: usize) -> HashMap<String, usize> {
+    peak_held_values_and_result(code, rows).0
+}
+
+/// [`peak_held_values`], with the program's value once `source1()` closes.
+pub(crate) fn peak_held_values_and_result(
+    code: &str,
+    rows: usize,
+) -> (HashMap<String, usize>, Tile) {
     fn held(node: &InspectNode, by_kind: &mut HashMap<String, usize>) {
         if let Some(values) = node.held_values {
             let kind = node.label.split('#').next().unwrap_or(&node.label);
@@ -127,11 +135,12 @@ pub(crate) fn peak_held_values(code: &str, rows: usize) -> HashMap<String, usize
         .write()
         .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::True);
+    let result = runner.run();
     assert!(
-        runner.run().is_terminal(),
+        result.is_terminal(),
         "{code}: completes after source closure"
     );
-    peak
+    (peak, result)
 }
 
 /// Lower `code` through the CCL pipeline (parse → `ccl::lower` → `ccl::infer`
@@ -192,13 +201,9 @@ pub(crate) fn run_program_with_ctx(
 // ---------------------------------------------------------------------------
 
 /// The union column a feed's channel holds: arm `j` keyed by the tag of site `sites[j]`, with
-/// the rows `tags` gives it ([`ColumnValue::positional_union`]).
-pub(crate) fn channel_union(
-    sites: &[&str],
-    tags: &[usize],
-    variants: Vec<ColumnValue>,
-) -> ColumnValue {
-    ColumnValue::tagged_union(site_keys(sites), tags, variants)
+/// the rows `tags` gives it ([`Tile::positional_union`]).
+pub(crate) fn channel_union(sites: &[&str], tags: &[usize], variants: Vec<Tile>) -> Tile {
+    Tile::tagged_union(site_keys(sites), tags, variants)
 }
 
 /// The domain predicate holding every arm of a channel over `sites`.
@@ -246,7 +251,7 @@ pub(crate) fn check_collection_tile(code: &str, expected: Tile) {
 }
 
 /// Scalar variant of [`check_tile`]: unwraps the result via
-/// [`cambra::interpreter::ColumnValue::as_single`] before comparing.
+/// [`cambra::interpreter::Tile::as_single`] before comparing.
 pub(crate) fn check_scalar(code: &str, expected: Value) {
     check_program_scalar(&LoadedProgram::test(code), expected);
 }
@@ -295,7 +300,7 @@ pub fn compile_panic(code: &str) -> String {
 
 pub(crate) fn make_int_list(v: &[i64]) -> Tile {
     Tile::data_function(
-        ColumnValue::uints_from_rows(0..v.len()),
+        Tile::uints_from_rows(0..v.len()),
         Box::new(Tile::Scalar(ColumnValue::Ints(v.into()))),
         Predicate::True,
         BitSet::new(),
@@ -453,7 +458,7 @@ pub(crate) fn make_record(fields: &[(&str, Value)]) -> Value {
 
 /// Extract a single named field from the record values of a collection tile, whether the
 /// records are a tile per field or one column of records.
-pub(crate) fn extract_record_field(tile: Tile, field: &str) -> ColumnValue {
+pub(crate) fn extract_record_field(tile: Tile, field: &str) -> Tile {
     let Tile::DataFunction { codomain, .. } = tile else {
         panic!("expected a collection, got {tile:?}");
     };
@@ -462,10 +467,6 @@ pub(crate) fn extract_record_field(tile: Tile, field: &str) -> ColumnValue {
     match *codomain {
         Tile::Record { mut fields, .. } => match fields.remove(field) {
             Some(tile) => scalar_tile_to_column_value(tile),
-            None => missing(fields.keys().collect()),
-        },
-        Tile::Scalar(ColumnValue::Records(mut fields)) => match fields.remove(field) {
-            Some(column) => column,
             None => missing(fields.keys().collect()),
         },
         other => panic!("expected records, got {other:?}"),

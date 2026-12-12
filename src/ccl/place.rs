@@ -1,7 +1,26 @@
 //! Places hold values; reading a place and borrowing it are distinct operations.
 
-use crate::ccl::provenance::NodeId;
-use crate::ccl::{ProjKey, Type};
+use crate::ccl::{Duplicate, Expr, Ids, Lit, Name, Occurrence, ProjKey, Type, TypedExprNode};
+
+/// The binders of the root cells `expr` declares: its declarations whose storage is
+/// [`crate::ccl::StorageKind::Cell`]. A cell's identity is its α-unique binder, so a local
+/// spelled like one is not one. A borrowed parameter has no storage of its own; on the
+/// inlined tree its writes name the caller's cell instead.
+pub fn root_cells(expr: &Expr) -> std::collections::HashSet<Name> {
+    fn go(expr: &Expr, out: &mut std::collections::HashSet<Name>) {
+        if let TypedExprNode::MutDecl {
+            binding, storage, ..
+        } = &expr.node
+            && storage.is_cell()
+        {
+            out.insert(binding.name.clone());
+        }
+        expr.walk_children(|c| go(c, out));
+    }
+    let mut out = std::collections::HashSet::new();
+    go(expr, &mut out);
+    out
+}
 
 /// How a source parameter receives its argument. Lowering infers a borrow from a parameter
 /// the body writes, feeds or passes on with `&`, or from a place annotation.
@@ -19,8 +38,8 @@ pub enum ParameterMode {
 pub enum PlaceKind {
     /// An induction `Mut(V)`.
     Mutable,
-    /// A transactional `Mut(V, Txn)`.
-    Transactional,
+    /// A root cell.
+    Cell,
     /// A `Feed(T)`.
     Deferred,
 }
@@ -28,14 +47,12 @@ pub enum PlaceKind {
 impl PlaceKind {
     /// Whether one call may hold this place at most once: its writes overwrite.
     pub fn is_exclusive(self) -> bool {
-        matches!(self, Self::Mutable | Self::Transactional)
+        matches!(self, Self::Mutable | Self::Cell)
     }
 
-    /// Whether a function may write this place through a capture: commit time orders
-    /// transactional writes, and contributions to a Feed need no order. An induction
-    /// variable's writes need their position in its history.
+    /// Whether this binding class admits captured writes.
     pub fn allows_captured_writes(self) -> bool {
-        matches!(self, Self::Transactional | Self::Deferred)
+        matches!(self, Self::Cell | Self::Deferred)
     }
 }
 
@@ -46,18 +63,437 @@ pub struct PlaceType<'a> {
     pub value: &'a Type,
 }
 
-/// Declaration identity and projections identify a place independently of local names.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// A region of a place named by a capability. Unlike a `Place`, it carries
+/// neither source occurrences nor mutable inference slots.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Footprint {
+    pub root: Name,
+    pub path: Vec<FootprintStep>,
+}
+
+/// One step in an access region. An unknown index ranges over every entry;
+/// subsequent steps still restrict the region within each entry.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FootprintStep {
+    Field(ProjKey),
+    Index(Option<EvaluatedKey>),
+}
+
+/// An exact entry key: a literal or the name of an immutable value, whether ANF assigned the
+/// name or the program did (a `let` or a parameter). Names identify evaluated values, not the
+/// computations that produced them.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum EvaluatedKey {
+    Literal(Lit),
+    Value(Name),
+}
+
+impl EvaluatedKey {
+    pub(crate) fn mapped_names(&self, map: &impl Fn(&Name) -> Option<Self>) -> Option<Self> {
+        match self {
+            Self::Value(name) => map(name),
+            Self::Literal(_) => Some(self.clone()),
+        }
+    }
+
+    pub(crate) fn of(expr: &Expr) -> Option<Self> {
+        match &expr.node {
+            TypedExprNode::Lit(lit) => Some(Self::Literal(lit.clone())),
+            TypedExprNode::Var(name)
+                if !expr.ty.is_place()
+                    && name.pi_bound_index().is_none()
+                    && name.elem_index().is_none() =>
+            {
+                Some(Self::Value(name.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    fn query_term(
+        &self,
+        solver: &mut crate::ccl::infer::solver::Solver,
+        scope: &crate::ccl::infer::solver::smt::BinderScope,
+    ) -> Option<Expr> {
+        let (node, ty) = match self {
+            Self::Literal(lit) => (TypedExprNode::Lit(lit.clone()), Type::Base(lit.base_type())),
+            Self::Value(name) => {
+                let ty = scope.lexical_type(solver, name)?;
+                if ty.is_place() {
+                    return None;
+                }
+                (TypedExprNode::Var(name.clone()), ty)
+            }
+        };
+        Some(Expr::throwaway(node).with_ty(ty))
+    }
+}
+
+impl From<Name> for Footprint {
+    fn from(root: Name) -> Self {
+        Self {
+            root,
+            path: Vec::new(),
+        }
+    }
+}
+
+impl FootprintStep {
+    fn covers(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Field(a), Self::Field(b)) => same_field(a, b),
+            (Self::Index(None), Self::Index(_)) => true,
+            (Self::Index(Some(a)), Self::Index(Some(b))) => a == b,
+            _ => false,
+        }
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Index(Some(EvaluatedKey::Value(_))), Self::Index(_))
+            | (Self::Index(_), Self::Index(Some(EvaluatedKey::Value(_)))) => true,
+            _ => self.covers(other) || other.covers(self),
+        }
+    }
+
+    pub(crate) fn key_name(&self) -> Option<&Name> {
+        match self {
+            Self::Index(Some(EvaluatedKey::Value(name))) => Some(name),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn map_name(&self, map: &mut dyn FnMut(&Name) -> Name) -> Self {
+        match self.key_name() {
+            Some(name) => Self::Index(Some(EvaluatedKey::Value(map(name)))),
+            None => self.clone(),
+        }
+    }
+}
+
+impl Footprint {
+    /// Every part of `other` lies within this region.
+    pub fn covers(&self, other: &Self) -> bool {
+        self.root == other.root
+            && self.path.len() <= other.path.len()
+            && self.path.iter().zip(&other.path).all(|(a, b)| a.covers(b))
+    }
+
+    /// The regions may reach the same part. Prefixes overlap descendants;
+    /// unrecognized key expressions are never evidence of disjointness.
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.root == other.root
+            && self
+                .path
+                .iter()
+                .zip(&other.path)
+                .all(|(a, b)| a.overlaps(b))
+    }
+
+    /// Whether the regions can overlap under the facts at a call. All their shared exact
+    /// index keys must coincide for an overlap. An unnameable key supplies no equality.
+    pub(crate) fn overlaps_in(
+        &self,
+        other: &Self,
+        scope: &crate::ccl::infer::solver::smt::BinderScope,
+    ) -> bool {
+        use crate::ccl::infer::solver::smt::{WithFacts, refuted};
+        use crate::ccl::{BaseType, BinOpKind, CompareKind};
+        if !self.overlaps(other) {
+            return false;
+        }
+        let mut solver = crate::ccl::infer::solver::Solver::new();
+        let equalities: Vec<_> = self
+            .path
+            .iter()
+            .zip(&other.path)
+            .filter_map(|(a, b)| {
+                let (FootprintStep::Index(Some(a)), FootprintStep::Index(Some(b))) = (a, b) else {
+                    return None;
+                };
+                if a == b {
+                    return None;
+                }
+                Some(
+                    Expr::throwaway(TypedExprNode::BinOp {
+                        left: Box::new(a.query_term(&mut solver, scope)?),
+                        op: BinOpKind::Compare(CompareKind::Equals),
+                        right: Box::new(b.query_term(&mut solver, scope)?),
+                        obligation: Default::default(),
+                    })
+                    .with_ty(Type::Base(BaseType::Bool)),
+                )
+            })
+            .collect();
+        equalities.is_empty()
+            || !refuted(
+                &mut solver,
+                &WithFacts {
+                    inner: scope,
+                    facts: &equalities,
+                },
+            )
+            .proven()
+    }
+
+    /// Restate key names in a destination scope. A name the scope cannot express becomes
+    /// a wildcard; `false` forbids widening an exclusion.
+    pub(crate) fn mapped_key_terms(
+        &self,
+        map: &impl Fn(&EvaluatedKey) -> Option<EvaluatedKey>,
+        widen: bool,
+    ) -> Option<Self> {
+        let mut region = self.clone();
+        for step in &mut region.path {
+            if let FootprintStep::Index(Some(key)) = step {
+                let to = map(key);
+                if to.is_none() && !widen {
+                    return None;
+                }
+                *step = FootprintStep::Index(to);
+            }
+        }
+        Some(region)
+    }
+
+    /// The expressible common region. Distinct symbolic keys may coincide, but without an
+    /// equality the region algebra cannot name their conditional intersection.
+    pub fn intersection(&self, other: &Self) -> Option<Self> {
+        if !self.overlaps(other) {
+            return None;
+        }
+        let path = (0..self.path.len().max(other.path.len()))
+            .map(|i| match (self.path.get(i), other.path.get(i)) {
+                (Some(a), Some(b)) if a.covers(b) => Some(b.clone()),
+                (Some(a), Some(b)) if b.covers(a) => Some(a.clone()),
+                (Some(_), Some(_)) => None,
+                (Some(a), None) | (None, Some(a)) => Some(a.clone()),
+                (None, None) => unreachable!(),
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            root: self.root.clone(),
+            path,
+        })
+    }
+
+    /// A region relative to a parameter, restated at the argument lent to it.
+    pub fn under(&self, prefix: &Self) -> Self {
+        let mut path = prefix.path.clone();
+        path.extend(self.path.iter().cloned());
+        Self {
+            root: prefix.root.clone(),
+            path,
+        }
+    }
+
+    pub(crate) fn map_names(&self, mut map: impl FnMut(&Name) -> Name) -> Self {
+        Self {
+            root: map(&self.root),
+            path: self
+                .path
+                .iter()
+                .map(|step| step.map_name(&mut map))
+                .collect(),
+        }
+    }
+
+    pub fn renamed(&self, root: Name) -> Self {
+        Self {
+            root,
+            path: self.path.clone(),
+        }
+    }
+}
+
+impl std::fmt::Display for Footprint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.root)?;
+        for step in &self.path {
+            match step {
+                FootprintStep::Field(key) => write!(f, ".{key}")?,
+                FootprintStep::Index(Some(EvaluatedKey::Value(key))) => write!(f, "[{key}]")?,
+                FootprintStep::Index(Some(EvaluatedKey::Literal(key))) => match key {
+                    Lit::Int(n) => write!(f, "[{n}]")?,
+                    Lit::String(s) => write!(f, "[{s:?}]")?,
+                    Lit::Bool(b) => write!(f, "[{b}]")?,
+                    Lit::Unit => f.write_str("[unit]")?,
+                },
+                FootprintStep::Index(None) => f.write_str("[*]")?,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A step from a place to one of its parts.
+#[derive(Debug, PartialEq)]
+pub enum Projection {
+    Field {
+        key: ProjKey,
+        occurrence: Occurrence,
+    },
+    Index(Box<Expr>),
+}
+
+/// A place is a declaration and a path from it. An empty path denotes the whole place.
+/// Index terms are ordinary value expressions evaluated in path order.
+#[derive(Debug, PartialEq)]
 pub struct Place {
-    pub root: NodeId,
-    pub path: Vec<ProjKey>,
+    pub root: Name,
+    pub occurrence: Occurrence,
+    pub path: Vec<Projection>,
+    /// Whether the write reads the entry it replaces, as a compound write `p op= v` does.
+    pub reads_entry: bool,
+    /// Type of the root when the loan selects a field or lends a cell's content.
+    pub root_ty: Option<Box<Type>>,
+}
+
+impl Duplicate for Projection {
+    fn copied(&self, ids: Ids) -> Self {
+        match self {
+            Self::Field { key, occurrence } => Self::Field {
+                key: key.clone(),
+                occurrence: occurrence.copied(ids),
+            },
+            Self::Index(key) => Self::Index(key.copied(ids)),
+        }
+    }
+}
+
+impl Duplicate for Place {
+    fn copied(&self, ids: Ids) -> Self {
+        Self {
+            root: self.root.clone(),
+            occurrence: self.occurrence.copied(ids),
+            path: self.path.copied(ids),
+            reads_entry: self.reads_entry,
+            root_ty: self.root_ty.clone(),
+        }
+    }
 }
 
 impl Place {
-    pub fn overlaps(&self, other: &Self) -> bool {
-        self.root == other.root
-            && (self.path.starts_with(&other.path) || other.path.starts_with(&self.path))
+    pub fn whole(root: impl Into<Name>, occurrence: Occurrence) -> Self {
+        Self {
+            root: root.into(),
+            occurrence,
+            path: Vec::new(),
+            reads_entry: false,
+            root_ty: None,
+        }
     }
+
+    /// The region named by the place's evaluated index operands. An operand that is
+    /// neither a literal nor a value name ranges over the collection.
+    pub fn footprint(&self) -> Footprint {
+        Footprint {
+            root: self.root.clone(),
+            path: self
+                .path
+                .iter()
+                .map(|p| match p {
+                    Projection::Field { key, .. } => FootprintStep::Field(key.clone()),
+                    Projection::Index(key) => FootprintStep::Index(EvaluatedKey::of(key)),
+                })
+                .collect(),
+        }
+    }
+
+    pub fn is_whole(&self) -> bool {
+        self.path.is_empty()
+    }
+
+    /// A whole-place loan is a reference to the lent declaration. A projected loan
+    /// is read by applying its projections to the root's current value.
+    pub(crate) fn read_term(&self, ty: &Type, ids: Ids) -> Expr {
+        if self.is_whole() {
+            return Expr::preserve(
+                ids.of_copy(self.occurrence.id()),
+                TypedExprNode::Var(self.root.clone()),
+            )
+            .with_ty(self.root_ty.as_deref().unwrap_or(ty).clone());
+        }
+        let _g = crate::ccl::provenance::enter(
+            self.occurrence.id(),
+            "place.read",
+            crate::ccl::provenance::Nature::Expansion,
+        );
+        let root_ty = self
+            .root_ty
+            .as_deref()
+            .expect("a typed projected loan carries its root type");
+        self.read_path(Expr::var(&self.root).with_ty(root_ty.clone()), |key| {
+            key.copied(ids)
+        })
+    }
+
+    /// Prefix the place lent by the caller to a path from the callee's parameter.
+    pub(crate) fn prefix_with(&mut self, prefix: &Place, ids: Ids) {
+        self.root = prefix.root.clone();
+        self.root_ty = prefix.root_ty.clone();
+        let mut path = prefix.path.copied(ids);
+        path.append(&mut self.path);
+        self.path = path;
+    }
+
+    /// Read the part of `root`, the value of this place's root, that the path selects: each
+    /// step reads from the value the step before it read. `index` gives the term each index
+    /// operand stands for there.
+    pub(crate) fn read_path(&self, root: Expr, mut index: impl FnMut(&Expr) -> Expr) -> Expr {
+        self.path.iter().fold(root, |read, step| match step {
+            Projection::Field { key, .. } => select_field(read, key.clone()),
+            Projection::Index(key) => select_entry(read, index(key)),
+        })
+    }
+
+    pub fn indices(&self) -> impl Iterator<Item = &Expr> {
+        self.path.iter().filter_map(|step| match step {
+            Projection::Index(key) => Some(key.as_ref()),
+            Projection::Field { .. } => None,
+        })
+    }
+
+    pub fn indices_mut(&mut self) -> impl Iterator<Item = &mut Expr> {
+        self.path.iter_mut().filter_map(|step| match step {
+            Projection::Index(key) => Some(key.as_mut()),
+            Projection::Field { .. } => None,
+        })
+    }
+}
+
+/// Whether `a` and `b` project the same component: equal keys, or one tuple position spelled
+/// two ways (`.0` and `._0`).
+pub(crate) fn same_field(a: &ProjKey, b: &ProjKey) -> bool {
+    a == b || matches!((a.tuple_index(), b.tuple_index()), (Some(a), Some(b)) if a == b)
+}
+
+/// Read field `key` of `container`. Before inference a container has no type, and neither
+/// has the read; after it, the read has the field's type.
+pub(crate) fn select_field(container: Expr, key: ProjKey) -> Expr {
+    let projection = Expr::new(TypedExprNode::Proj(key.clone()));
+    if container.ty == Type::Hole {
+        return Expr::apply(container, projection);
+    }
+    let content = container.ty.read_value_type().clone();
+    let (_, field) = content
+        .product_field(&key)
+        .expect("inference checked the projected field");
+    let field = field.clone();
+    let projection = projection.with_ty(Type::fun(content, field.clone()));
+    Expr::apply(container, projection).with_ty(field)
+}
+
+/// Read the entry of `container` at `key`, typed as [`select_field`] is.
+pub(crate) fn select_entry(container: Expr, key: Expr) -> Expr {
+    if container.ty == Type::Hole {
+        return Expr::apply(key, container);
+    }
+    let Type::Fun { codomain, .. } = container.ty.read_value_type().peel_refinements() else {
+        unreachable!("inference checks presence of an indexed key in an explicit domain");
+    };
+    let entry = (**codomain).clone();
+    Expr::apply(key, container).with_ty(entry)
 }
 
 /// Visit every place type in `ty`, with whether it stands where a place may: the whole type of a
@@ -117,8 +553,7 @@ pub fn nested_place_message(ty: &str) -> String {
 
 /// Compiler bindings of borrowed places retain their annotation check, while every use
 /// names the lent place's declaration before read naming and capability inference.
-pub(crate) fn resolve_borrow_bindings(expr: &mut crate::ccl::Expr) {
-    use crate::ccl::TypedExprNode;
+pub(crate) fn resolve_borrow_bindings(expr: &mut Expr) {
     if let TypedExprNode::Let {
         binding,
         bound_expr,
@@ -127,11 +562,12 @@ pub(crate) fn resolve_borrow_bindings(expr: &mut crate::ccl::Expr) {
         && binding.parameter_mode == ParameterMode::Borrow
         && binding.annotation_ty().unwrap_or(&binding.ty).is_place()
     {
-        let place = match &bound_expr.node {
-            TypedExprNode::Borrow(place) => &**place,
-            _ => &**bound_expr,
+        let root = match &bound_expr.node {
+            TypedExprNode::Borrow(place) if place.is_whole() => Some(&place.root),
+            TypedExprNode::Var(root) => Some(root),
+            _ => None,
         };
-        if let TypedExprNode::Var(root) = &place.node {
+        if let Some(root) = root {
             crate::ccl::subst::Subst::rename(binding.name.clone(), root.clone()).rewrite_expr(body);
         }
     }
@@ -141,6 +577,106 @@ pub(crate) fn resolve_borrow_bindings(expr: &mut crate::ccl::Expr) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_tuple_position_and_its_field_label_overlap() {
+        let root = Place::whole("tuple", Occurrence::mint());
+        let with = |key| Place {
+            path: vec![Projection::Field {
+                key,
+                occurrence: Occurrence::mint(),
+            }],
+            ..root.duplicate()
+        };
+        assert!(
+            with(ProjKey::Index(0))
+                .footprint()
+                .overlaps(&with(ProjKey::Field("_0".into())).footprint())
+        );
+        assert!(
+            !with(ProjKey::Index(1))
+                .footprint()
+                .overlaps(&with(ProjKey::Field("_0".into())).footprint())
+        );
+    }
+
+    #[test]
+    fn field_paths_overlap_at_ancestors_but_not_siblings() {
+        let whole = Place::whole("r", Occurrence::mint());
+        let field = |key: &str| Projection::Field {
+            key: ProjKey::Field(key.into()),
+            occurrence: Occurrence::mint(),
+        };
+        let left = Place {
+            path: vec![field("left")],
+            ..whole.duplicate()
+        };
+        let nested = Place {
+            path: vec![field("left"), field("inner")],
+            ..whole.duplicate()
+        };
+        let right = Place {
+            path: vec![field("right")],
+            ..whole.duplicate()
+        };
+        let other = Place::whole("other", Occurrence::mint());
+        assert!(whole.footprint().overlaps(&nested.footprint()));
+        assert!(left.footprint().overlaps(&nested.footprint()));
+        assert!(nested.footprint().overlaps(&left.footprint()));
+        assert!(!left.footprint().overlaps(&right.footprint()));
+        assert!(!left.footprint().overlaps(&other.footprint()));
+    }
+
+    #[test]
+    fn place_root_and_indices_are_uses_in_both_writes_and_borrows() {
+        use crate::ccl::ccl_utils::free_names_in_value;
+        use crate::ccl::subst::Subst;
+        use crate::ccl::symbolic::symbolic;
+
+        let place = Place {
+            path: vec![
+                Projection::Field {
+                    key: ProjKey::Field("items".into()),
+                    occurrence: Occurrence::mint(),
+                },
+                Projection::Index(Box::new(Expr::var("i"))),
+                Projection::Field {
+                    key: ProjKey::Field("counts".into()),
+                    occurrence: Occurrence::mint(),
+                },
+                Projection::Index(Box::new(Expr::var("j"))),
+            ],
+            ..Place::whole("record", Occurrence::mint())
+        };
+        let borrow = Expr::borrow(place.duplicate());
+        let write = Expr::new(TypedExprNode::MutWrite {
+            place,
+            value: Box::new(Expr::var("v")),
+        });
+        assert_eq!(symbolic(&borrow), "&record.items[i].counts[j]");
+        assert_eq!(symbolic(&write), "record.items[i].counts[j] := v");
+        assert_eq!(
+            free_names_in_value(&borrow),
+            ["record", "i", "j"].map(Name::raw).into_iter().collect()
+        );
+        assert_eq!(
+            free_names_in_value(&write),
+            ["record", "i", "j", "v"]
+                .map(Name::raw)
+                .into_iter()
+                .collect()
+        );
+
+        let subst = Subst::rename(Name::raw("record"), Name::raw("other"));
+        assert_eq!(
+            symbolic(&subst.apply_expr(&borrow)),
+            "&other.items[i].counts[j]"
+        );
+        assert_eq!(
+            symbolic(&subst.apply_expr(&write)),
+            "other.items[i].counts[j] := v"
+        );
+    }
+
     #[test]
     fn only_a_parameter_list_can_contain_several_place_parameters() {
         let feed = Type::feed(Type::Hole, Type::Base(crate::ccl::BaseType::Int));

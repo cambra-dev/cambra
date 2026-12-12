@@ -20,10 +20,8 @@ use crate::ccl::capabilities::{
     Capabilities, CapabilityRun, CapabilityState, CapabilityVar, OrderableIfRequiredBy,
     OrderingState,
 };
-use crate::ccl::infer::solver::var::{Recorded, Solved, SolverVar, VarTable};
-use crate::ccl::infer_var::{
-    Barrier, BarrierState, BarrierVar, InferState, InferVar, InferVarId, SuspendedMemberships,
-};
+use crate::ccl::infer::solver::var::{Recorded, Solved, SolverVar, VarState, VarTable};
+use crate::ccl::infer_var::{InferBounds, InferState, InferVar, InferVarId, SuspendedMemberships};
 use crate::ccl::provenance::NodeId;
 use crate::ccl::ty::{FunKind, FunKindState, FunKindVar, RenderCtx};
 
@@ -40,15 +38,14 @@ static SOLVER_COUNTER: AtomicU64 = AtomicU64::new(0);
 ///
 /// Every write to such state goes through an accessor on [`Solver`] that moves its count: a
 /// solver variable's [`Solver::var_state_mut`], through its sort's [`Recorded::note_write`],
-/// [`Solver::funkind_names_mut`] for the binder names a funkind variable settles on, which
-/// [`FunKindVar::resolved`] does not read, and [`Solver::capability_run_mut`]. A cached answer
+/// [`Solver::pin_classes_mut`] for the classes kind edges form, [`Solver::funkind_names_mut`]
+/// for the binder names a funkind variable settles on, and [`Solver::capability_run_mut`]. A cached answer
 /// records the counts of everything it reads ([`Solver::funkind_revision`],
 /// [`Solver::capability_revision`]) and is reused only while they stand, so no write it reads
 /// can outlive it, while a write to state it does not read leaves it standing. Caches live
 /// apart from the facts ([`Stamped`]), since storing an answer records nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct Revisions {
-    barrier: u64,
     infer: u64,
     funkind: u64,
     funkind_names: u64,
@@ -95,7 +92,6 @@ impl<R: PartialEq, T: Clone> Stamped<R, T> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CapabilityRevision {
     infer: u64,
-    barrier: u64,
     capability: u64,
     ordering: u64,
     funkind: u64,
@@ -172,6 +168,99 @@ impl<H: Handle, S: Default> Table<H, S> {
             _ => self.foreign.entry(handle.key()).or_default(),
         }
     }
+
+    /// Where `handle`'s state is held.
+    fn slot(&self, solver: SolverId, handle: &H) -> Slot {
+        match handle.home() {
+            Some(home) if home.solver == solver => Slot::Owned(home.slot),
+            _ => Slot::Foreign(handle.key()),
+        }
+    }
+
+    fn at_slot_mut(&mut self, slot: Slot) -> &mut S {
+        match slot {
+            Slot::Owned(slot) => &mut self.owned[slot as usize],
+            Slot::Foreign(key) => self.foreign.entry(key).or_default(),
+        }
+    }
+}
+
+/// Where a [`Table`] holds a handle's state: an owned slot, or a foreign handle's key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Slot {
+    Owned(u32),
+    Foreign(u32),
+}
+
+/// The bounds each inference variable an edge wrote held before the edge
+/// ([`Solver::set_aside_bounds`]): what a message about the edge reads, where a failed edge
+/// leaves bounds it recorded before failing (`src/ccl/design/type-inference.md`, "An
+/// annotation mismatch shows the type before the edge").
+pub(crate) struct BoundsBefore(HashMap<Slot, SavedBounds>);
+
+struct SavedBounds {
+    bounds: InferBounds,
+    suspension_count: usize,
+}
+
+impl BoundsBefore {
+    /// `read` run with each variable's bounds as they stood before the edge; the bounds recorded
+    /// since are back in place when it returns.
+    pub(crate) fn read<R>(
+        &mut self,
+        solver: &mut Solver,
+        read: impl FnOnce(&mut Solver) -> R,
+    ) -> R {
+        if self.0.is_empty() {
+            return solver.read(read);
+        }
+        // Validate the whole view before changing the first slot.
+        for slot in self.0.keys() {
+            solver.check_infer_write(*slot);
+        }
+        let mut tails = Vec::new();
+        for (&slot, saved) in &mut self.0 {
+            let state = solver.infer.at_slot_mut(slot);
+            std::mem::swap(&mut state.own.bounds, &mut saved.bounds);
+            if state.own.suspensions.len() > saved.suspension_count {
+                tails.push((
+                    slot,
+                    state.own.suspensions.split_off(saved.suspension_count),
+                ));
+            }
+        }
+        #[cfg(debug_assertions)]
+        let outer = {
+            let outer = solver.reading_saved_slots.clone();
+            solver.reading_saved_slots.extend(self.0.keys().copied());
+            outer
+        };
+        solver.revisions.infer += 1;
+        solver.with_cleanup(
+            |solver| {
+                #[cfg(debug_assertions)]
+                {
+                    solver.reading_saved_slots = outer;
+                }
+                for (&slot, saved) in &mut self.0 {
+                    std::mem::swap(
+                        &mut solver.infer.at_slot_mut(slot).own.bounds,
+                        &mut saved.bounds,
+                    );
+                }
+                for (slot, mut tail) in tails {
+                    solver
+                        .infer
+                        .at_slot_mut(slot)
+                        .own
+                        .suspensions
+                        .append(&mut tail);
+                }
+                solver.revisions.infer += 1;
+            },
+            |solver| solver.read(read),
+        )
+    }
 }
 
 /// One typing run's state: every variable's recorded facts, and the facts that belong to the
@@ -186,8 +275,9 @@ pub struct Solver {
     infer_slots: HashMap<InferVarId, usize>,
     /// What is recorded on each funkind variable.
     funkinds: VarTable<FunKind>,
-    /// What is recorded on each barrier variable.
-    barriers: VarTable<Barrier>,
+    /// The funkind variables kind edges relate, as classes, with what each class says the kind
+    /// is ([`crate::ccl::ty::PinClasses`]).
+    pin_classes: crate::ccl::ty::PinClasses,
     /// What is recorded on each capability variable.
     capabilities: VarTable<Capabilities>,
     /// What is recorded on each ordering requirement the run made.
@@ -221,6 +311,14 @@ pub struct Solver {
     /// The predicates the transport application in progress has rewritten
     /// ([`crate::ccl::subst::with_transport_memo`]).
     pub(crate) transport_memo: Option<crate::ccl::subst::TransportMemo>,
+    /// The compactions of the graph the stamp pass reads, shared by every compaction it runs
+    /// ([`crate::ccl::infer::solver::compact::reading_fixed_graph`]). `None` outside that read,
+    /// and while one compaction holds it.
+    pub(crate) fixed_graph: Option<Box<crate::ccl::infer::solver::compact::FixedGraph>>,
+    /// How many inference variables there were when the fixed graph's read began: no write
+    /// reaches one of them until it ends.
+    #[cfg(debug_assertions)]
+    fixed_below: Option<u32>,
     /// Every watch the run has established, the audit trail
     /// [`crate::ccl::infer::solver::traits::verify_narrowing_is_complete`] checks.
     #[cfg(debug_assertions)]
@@ -241,10 +339,14 @@ pub struct Solver {
     /// ([`crate::ccl::infer::solver::traits::Held`]), which
     /// [`crate::ccl::infer::solver::traits::settle_held_answers`] deposits.
     pub(crate) held_answers: Vec<Rc<crate::ccl::infer::solver::traits::TraitObligation>>,
-    /// The compactions shared while a batch reads a fixed graph
-    /// ([`crate::ccl::infer::solver::compact::with_fixed_graph_compactions`]).
+    /// While an edge sets bounds aside ([`Self::set_aside_bounds`]), each variable's bounds as
+    /// they stood before the edge first wrote them.
+    bounds_before: Option<HashMap<Slot, SavedBounds>>,
     #[cfg(debug_assertions)]
-    pub(crate) fixed_compactions: Option<crate::ccl::infer::solver::compact::FixedCompactions>,
+    reading_saved_slots: HashSet<Slot>,
+    /// The state the run's SMT queries share (`smt::with_smt`): `None` until the run's first
+    /// query. Boxed because its s-expression context is about 1KB.
+    pub(crate) smt: Option<Box<crate::ccl::infer::solver::smt::Smt>>,
 }
 
 /// The only code that makes a detached solver, so a rendering is the only reader of one: no
@@ -269,6 +371,9 @@ pub trait Vars {
     fn funkind_state(&self, var: &FunKindVar) -> &FunKindState;
     /// Whether this kind has private state in which its cached answers can live.
     fn funkind_has_state(&self, var: &FunKindVar) -> bool;
+    /// What `var`'s pin class says it is, where the run has recorded on `var`
+    /// ([`crate::ccl::ty::PinClasses`]).
+    fn class_pin(&self, var: &FunKindVar) -> Option<crate::ccl::ty::KindPin>;
     /// [`Solver::funkind_revision`].
     fn funkind_revision(&self) -> u64;
     /// [`Solver::funkind_names_revision`].
@@ -321,6 +426,9 @@ impl Vars for Solver {
     fn funkind_has_state(&self, var: &FunKindVar) -> bool {
         self.funkinds.has_state(self.id, var)
     }
+    fn class_pin(&self, var: &FunKindVar) -> Option<crate::ccl::ty::KindPin> {
+        self.pin_classes.pin_of(var)
+    }
     fn funkind_revision(&self) -> u64 {
         Solver::funkind_revision(self)
     }
@@ -362,6 +470,11 @@ impl Vars for Closed {
     fn funkind_has_state(&self, _: &FunKindVar) -> bool {
         false
     }
+    #[track_caller]
+    fn class_pin(&self, var: &FunKindVar) -> Option<crate::ccl::ty::KindPin> {
+        assert!(var.home().is_none(), "{REACHED_FROM_CLOSED}: {var:?}");
+        None
+    }
     fn funkind_revision(&self) -> u64 {
         0
     }
@@ -394,7 +507,7 @@ impl Solver {
             infer: Table::default(),
             infer_slots: HashMap::new(),
             funkinds: Table::default(),
-            barriers: Table::default(),
+            pin_classes: Default::default(),
             capabilities: Table::default(),
             orderings: Table::default(),
             reading: 0,
@@ -408,6 +521,9 @@ impl Solver {
             reading_sums: Default::default(),
             closed_atoms: HashMap::new(),
             transport_memo: None,
+            fixed_graph: None,
+            #[cfg(debug_assertions)]
+            fixed_below: None,
             #[cfg(debug_assertions)]
             watch_log: Vec::new(),
             #[cfg(debug_assertions)]
@@ -415,13 +531,70 @@ impl Solver {
             #[cfg(debug_assertions)]
             dropped: Default::default(),
             held_answers: Vec::new(),
+            bounds_before: None,
             #[cfg(debug_assertions)]
-            fixed_compactions: None,
+            reading_saved_slots: HashSet::new(),
+            smt: None,
         }
     }
 
-    /// The revision a funkind variable's resolution reads at: the facts recorded on funkind
-    /// variables, the only state it reads.
+    /// Keep each inference variable's bounds as they stand now, for the variables written until
+    /// [`bounds_before`](Self::bounds_before) hands them back.
+    pub(crate) fn set_aside_bounds(&mut self) {
+        assert!(
+            self.bounds_before.replace(HashMap::new()).is_none(),
+            "one edge at a time sets bounds aside"
+        );
+    }
+
+    /// The bounds kept since [`set_aside_bounds`](Self::set_aside_bounds), which stops keeping
+    /// them.
+    pub(crate) fn bounds_before(&mut self) -> BoundsBefore {
+        BoundsBefore(
+            self.bounds_before
+                .take()
+                .expect("bounds are handed back only after they were set aside"),
+        )
+    }
+
+    fn check_infer_write(&self, slot: Slot) {
+        let home = match slot {
+            Slot::Owned(slot) => Some(Home {
+                solver: self.id,
+                slot,
+            }),
+            Slot::Foreign(_) => None,
+        };
+        self.record(home, format_args!("inference slot {slot:?}"));
+        #[cfg(debug_assertions)]
+        if let (Some(below), Slot::Owned(index)) = (self.fixed_below, slot) {
+            assert!(
+                index >= below,
+                "inference slot {index} is recorded on while the stamp pass reads the graph"
+            );
+        }
+    }
+
+    /// Save the first bounds and suspension count the annotation edge writes at this slot.
+    pub(crate) fn note_bounds_write(&mut self, var: &InferVar) {
+        let slot = self.infer.slot(self.id, var);
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            !self.reading_saved_slots.contains(&slot),
+            "a reader wrote to a saved annotation slot"
+        );
+        if let Some(kept) = &mut self.bounds_before {
+            kept.entry(slot).or_insert_with(|| {
+                let state = self.infer.get(self.id, var);
+                SavedBounds {
+                    bounds: state.own.bounds.clone(),
+                    suspension_count: state.own.suspensions.len(),
+                }
+            });
+        }
+    }
+
+    /// The revision of the facts recorded on funkind variables, their pin classes included.
     pub(crate) fn funkind_revision(&self) -> u64 {
         self.revisions.funkind
     }
@@ -442,7 +615,6 @@ impl Solver {
     pub(crate) fn capability_revision(&self) -> CapabilityRevision {
         CapabilityRevision {
             infer: self.revisions.infer,
-            barrier: self.revisions.barrier,
             capability: self.revisions.capability,
             ordering: self.revisions.ordering,
             funkind: self.revisions.funkind,
@@ -461,6 +633,28 @@ impl Solver {
         &mut self.capability_run
     }
 
+    /// Restore a scoped change to this solver when `f` returns or unwinds.
+    pub(super) fn with_cleanup<R>(
+        &mut self,
+        restore: impl FnOnce(&mut Solver),
+        f: impl FnOnce(&mut Solver) -> R,
+    ) -> R {
+        struct Restore<'a, F: FnOnce(&mut Solver)> {
+            solver: &'a mut Solver,
+            action: Option<F>,
+        }
+        impl<F: FnOnce(&mut Solver)> Drop for Restore<'_, F> {
+            fn drop(&mut self) {
+                self.action.take().expect("the guard drops once")(self.solver);
+            }
+        }
+        let guard = Restore {
+            solver: self,
+            action: Some(restore),
+        };
+        f(guard.solver)
+    }
+
     /// Run `f` as a read of the graph: a compaction or a materialization. A read may apply a
     /// substitution to a variable, and so suspend on it ([`crate::ccl::subst::Subst`]'s
     /// `suspended`). A suspension a read mints serves the rest of the outermost read, so a walk
@@ -469,12 +663,46 @@ impl Solver {
     /// a read leaves behind does not depend on which reads came before it.
     pub(crate) fn read<R>(&mut self, f: impl FnOnce(&mut Solver) -> R) -> R {
         self.reading += 1;
-        let out = f(self);
-        self.reading -= 1;
-        if self.reading == 0 {
-            self.read_suspensions.clear();
+        self.with_cleanup(
+            |solver| {
+                solver.reading -= 1;
+                if solver.reading == 0 {
+                    solver.read_suspensions.clear();
+                }
+            },
+            f,
+        )
+    }
+
+    /// Materialize the type of a use during specialization planning. The instantiations in
+    /// its held terms can receive constraints, so their suspensions remain available to writes
+    /// and to the stamp pass.
+    pub(crate) fn read_for_specialization<E>(
+        &mut self,
+        f: impl FnOnce(&mut Solver) -> Result<Type, E>,
+    ) -> Result<Type, E> {
+        assert!(
+            !self.is_reading(),
+            "specialization planning runs in the write pass"
+        );
+        let (result, suspensions) = self.read(|solver| {
+            let result = f(solver);
+            (result, std::mem::take(&mut solver.read_suspensions))
+        });
+        if let Ok(ty) = &result {
+            let mut has_held_terms = false;
+            ty.walk_held_terms(&mut |_| has_held_terms = true);
+            if !has_held_terms {
+                return result;
+            }
+            for (id, suspensions) in suspensions {
+                let var = self
+                    .lookup(&id)
+                    .expect("the solver owns suspended variables");
+                var.suspensions_mut(self).extend(suspensions);
+            }
         }
-        out
+        result
     }
 
     /// Draw an edge even when called by a read. The read's private suspensions are not
@@ -485,15 +713,39 @@ impl Solver {
         }
         let reading = std::mem::take(&mut self.reading);
         let suspensions = std::mem::take(&mut self.read_suspensions);
-        let result = f(self);
-        assert_eq!(self.reading, 0, "nested reads end before their write");
-        assert!(
-            self.read_suspensions.is_empty(),
-            "nested read suspensions are discarded"
-        );
-        self.reading = reading;
-        self.read_suspensions = suspensions;
-        result
+        self.with_cleanup(
+            |solver| {
+                solver.reading = reading;
+                solver.read_suspensions = suspensions;
+            },
+            |solver| {
+                let result = f(solver);
+                assert_eq!(solver.reading, 0, "nested reads end before their write");
+                assert!(
+                    solver.read_suspensions.is_empty(),
+                    "nested read suspensions are discarded"
+                );
+                result
+            },
+        )
+    }
+
+    /// Mark every inference variable minted so far as fixed: until [`Self::unfix_graph`], none
+    /// is recorded on, which debug builds check.
+    pub(crate) fn fix_graph(&mut self) {
+        #[cfg(debug_assertions)]
+        {
+            self.fixed_below =
+                Some(u32::try_from(self.infer.handles.len()).expect("a slot fits in a `u32`"));
+        }
+    }
+
+    /// End [`Self::fix_graph`].
+    pub(crate) fn unfix_graph(&mut self) {
+        #[cfg(debug_assertions)]
+        {
+            self.fixed_below = None;
+        }
     }
 
     /// Whether a read is in progress ([`Self::read`]).
@@ -527,13 +779,13 @@ impl Solver {
 
     /// What has been recorded on the solver variable `var`: nothing, for a foreign handle this
     /// run has not recorded on.
-    pub(crate) fn var_state<V: Recorded>(&self, var: &SolverVar<V>) -> &V::State {
+    pub(crate) fn var_state<V: Recorded>(&self, var: &SolverVar<V>) -> &VarState<V> {
         V::check_read(self, var);
         V::table(self).get(self.id, var)
     }
 
-    /// What has been recorded on the solver variable `var`, for recording more.
-    pub(crate) fn var_state_mut<V: Recorded>(&mut self, var: &SolverVar<V>) -> &mut V::State {
+    /// What has been recorded on the solver variable `var`, for recording more ([`Revisions`]).
+    pub(crate) fn var_state_mut<V: Recorded>(&mut self, var: &SolverVar<V>) -> &mut VarState<V> {
         V::note_write(self, var);
         let id = self.id;
         V::table_mut(self).get_mut(id, var)
@@ -554,38 +806,35 @@ impl Solver {
     /// What has been recorded on `var`: nothing, for a foreign handle this run has not
     /// recorded on.
     pub(crate) fn infer_state(&self, var: &InferVar) -> &InferState {
-        self.var_state(var)
+        &self.var_state(var).own
     }
 
     /// What has been recorded on `var`, for recording more ([`Revisions`]).
+    /// Write bounds and append suspensions through their handle accessors, which save the
+    /// pre-edge state for an annotation diagnostic.
     pub(crate) fn infer_state_mut(&mut self, var: &InferVar) -> &mut InferState {
-        self.var_state_mut(var)
+        &mut self.var_state_mut(var).own
     }
 
-    /// Every barrier variable this solver minted, in minting order.
-    pub(crate) fn barrier_vars(&self) -> &[Rc<BarrierVar>] {
-        &self.barriers.handles
-    }
-
-    /// What has been recorded on the barrier `var`.
-    pub(crate) fn barrier_state(&self, var: &BarrierVar) -> &BarrierState {
-        self.var_state(var)
-    }
-
-    /// What has been recorded on the barrier `var`, for recording more ([`Revisions`]).
-    pub(crate) fn barrier_state_mut(&mut self, var: &BarrierVar) -> &mut BarrierState {
-        self.var_state_mut(var)
+    /// Every barrier variable this solver minted ([`InferVar::opaque`]), in minting order.
+    pub(crate) fn barrier_vars(&self) -> Vec<Rc<InferVar>> {
+        self.infer
+            .handles
+            .iter()
+            .filter(|v| v.is_barrier())
+            .cloned()
+            .collect()
     }
 
     /// What has been recorded on the capability `var`. Only the solver that minted it reads
     /// it: a capability variable never leaves the run that minted it.
     pub(crate) fn capability_state(&self, var: &CapabilityVar) -> &CapabilityState {
-        self.var_state(var)
+        &self.var_state(var).own
     }
 
     /// What has been recorded on the capability `var`, for recording more ([`Revisions`]).
     pub(crate) fn capability_state_mut(&mut self, var: &CapabilityVar) -> &mut CapabilityState {
-        self.var_state_mut(var)
+        &mut self.var_state_mut(var).own
     }
 
     /// The home the ordering requirement this solver makes next gets.
@@ -637,7 +886,7 @@ impl Solver {
     /// What has been recorded on the kind `var`. A kind no solver minted, as lowering mints
     /// one, reads as unrecorded even here: no run's facts are at stake.
     pub(crate) fn funkind_state(&self, var: &FunKindVar) -> &FunKindState {
-        self.var_state(var)
+        &self.var_state(var).own
     }
 
     /// The binder names the kind `var` has settled on, for settling more: a name is no fact
@@ -646,13 +895,21 @@ impl Solver {
         &mut self,
         var: &FunKindVar,
     ) -> &mut Vec<crate::ccl::infer_var::WitnessBinderId> {
+        assert_records_on_a_run_kind(var);
         self.revisions.funkind_names += 1;
-        self.funkinds.get_mut(self.id, var).names_mut()
+        self.funkinds.get_mut(self.id, var).own.names_mut()
     }
 
     /// What has been recorded on the kind `var`, for recording more ([`Revisions`]).
     pub(crate) fn funkind_state_mut(&mut self, var: &FunKindVar) -> &mut FunKindState {
-        self.var_state_mut(var)
+        &mut self.var_state_mut(var).own
+    }
+
+    /// The funkind variables kind edges relate, as classes, with what each class says the kind
+    /// is ([`crate::ccl::ty::PinClasses`]), for recording more ([`Revisions`]).
+    pub(crate) fn pin_classes_mut(&mut self) -> &mut crate::ccl::ty::PinClasses {
+        self.revisions.funkind += 1;
+        &mut self.pin_classes
     }
 }
 
@@ -674,10 +931,15 @@ impl Recorded for Type {
         &mut solver.infer
     }
     fn note_write(solver: &mut Solver, var: &InferVar) {
-        solver.record(var.home(), format_args!("{var:?}"));
+        solver.check_infer_write(solver.infer.slot(solver.id, var));
         solver.revisions.infer += 1;
     }
-    fn adopt(solver: &mut Solver, var: &Rc<InferVar>, state: InferState) {
+    fn lowered(solver: &mut Solver, var: &InferVar, level: crate::ccl::Level) {
+        if var.fun_kind().home().is_some() {
+            var.fun_kind().lower_level(solver, level);
+        }
+    }
+    fn adopt(solver: &mut Solver, var: &Rc<InferVar>, state: VarState<Self>) {
         solver
             .infer_slots
             .insert(var.uid, solver.infer.handles.len());
@@ -696,29 +958,12 @@ impl Recorded for FunKind {
     }
     fn note_write(solver: &mut Solver, var: &FunKindVar) {
         solver.record(var.home(), format_args!("{var:?}"));
+        assert_records_on_a_run_kind(var);
         solver.revisions.funkind += 1;
     }
-    fn adopt(solver: &mut Solver, var: &Rc<FunKindVar>, state: FunKindState) {
+    fn adopt(solver: &mut Solver, var: &Rc<FunKindVar>, state: VarState<Self>) {
         let id = solver.id;
         solver.funkinds.adopt(id, var, state);
-    }
-}
-
-impl Recorded for Barrier {
-    type State = BarrierState;
-    fn table(solver: &Solver) -> &VarTable<Self> {
-        &solver.barriers
-    }
-    fn table_mut(solver: &mut Solver) -> &mut VarTable<Self> {
-        &mut solver.barriers
-    }
-    fn note_write(solver: &mut Solver, var: &BarrierVar) {
-        solver.record(var.home(), format_args!("{var:?}"));
-        solver.revisions.barrier += 1;
-    }
-    fn adopt(solver: &mut Solver, var: &Rc<BarrierVar>, state: BarrierState) {
-        let id = solver.id;
-        solver.barriers.adopt(id, var, state);
     }
 }
 
@@ -738,7 +983,7 @@ impl Recorded for Capabilities {
         own_capability(solver, var);
         solver.revisions.capability += 1;
     }
-    fn adopt(solver: &mut Solver, var: &Rc<CapabilityVar>, state: CapabilityState) {
+    fn adopt(solver: &mut Solver, var: &Rc<CapabilityVar>, state: VarState<Self>) {
         let id = solver.id;
         solver.capabilities.adopt(id, var, state);
     }
@@ -763,6 +1008,16 @@ impl Handle for OrderableIfRequiredBy {
     }
 }
 
+/// A run records only on kinds some run minted: a kind lowering minted is the program's, and
+/// normalization gives the run a kind of its own in its place
+/// (`src/ccl/design/type-inference.md`, "Funkind variables are copied by level").
+fn assert_records_on_a_run_kind(var: &FunKindVar) {
+    assert!(
+        var.home().is_some(),
+        "a run records nothing on {var:?}, a kind lowering minted"
+    );
+}
+
 impl Drop for Solver {
     /// The run has ended: every scope [`crate::ccl::subst::Subst::acting_on`] read has reached
     /// its final size, so an entry it dropped must not act on its variable now. A panicking
@@ -779,13 +1034,55 @@ impl Drop for Solver {
 mod tests {
     use super::*;
 
+    #[test]
+    fn an_annotation_read_restores_bounds_and_suspensions() {
+        use crate::ccl::infer_var::{Bound, Telescope};
+        use crate::ccl::subst::Subst;
+        use crate::ccl::{BaseType, Name};
+
+        let solver = &mut Solver::new();
+        let x = Name::raw("x");
+        let telescope = Telescope::empty().extended(x.clone());
+        let v = InferVar::fresh_in(solver, 0, &telescope);
+        let ty = Type::Infer(Rc::clone(&v));
+        let rename = Subst::rename(x, Name::raw("y"));
+        solver.set_aside_bounds();
+        let held = rename.apply_type_in(solver, &ty);
+        v.bounds_mut(solver)
+            .lower_mut()
+            .push(Bound::conc(Type::Base(BaseType::Int)));
+        let after = solver.capability_revision();
+        let mut before = solver.bounds_before();
+        before.read(solver, |solver| {
+            assert_ne!(solver.capability_revision(), after);
+            assert!(v.bounds(solver).lower().is_empty());
+            assert!(v.suspensions(solver).is_empty());
+            assert_ne!(rename.apply_type_in(solver, &ty), held);
+        });
+        assert_ne!(solver.capability_revision(), after);
+        assert_eq!(v.bounds(solver).lower().len(), 1);
+        assert_eq!(rename.apply_type_in(solver, &ty), held);
+
+        #[cfg(debug_assertions)]
+        {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                before.read(solver, |solver| {
+                    let _ = v.bounds_mut(solver);
+                });
+            }));
+            assert!(result.is_err());
+            assert_eq!(v.bounds(solver).lower().len(), 1);
+            assert_eq!(rename.apply_type_in(solver, &ty), held);
+        }
+    }
+
     /// A write to the run's record of capabilities is counted by its accessor, so a
     /// capability variable's resolution read before it is not served after.
     #[test]
     fn a_write_to_the_run_record_moves_the_capability_revision() {
         let solver = &mut Solver::new();
         let before = solver.capability_revision();
-        crate::ccl::capabilities::exceptions_settled(solver);
+        crate::ccl::capabilities::capability_types_settled(solver);
         assert_ne!(solver.capability_revision(), before);
         let read = solver.capability_revision();
         let _ = solver.capability_run();

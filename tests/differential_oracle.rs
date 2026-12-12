@@ -276,12 +276,14 @@ fn pred_json(e: &TypedExpr, scope: &mut Vec<Name>) -> Option<String> {
         TypedExprNode::Lit(Lit::Bool(b)) => Some(format!(r#"{{"k":"litBool","b":{b}}}"#)),
         TypedExprNode::Lit(Lit::String(s)) => Some(format!(r#"{{"k":"litStr","s":"{s}"}}"#)),
         TypedExprNode::Lit(Lit::Unit) => Some(r#"{"k":"litUnit"}"#.to_string()),
-        TypedExprNode::BinOp { left, op, right } => Some(format!(
+        TypedExprNode::BinOp {
+            left, op, right, ..
+        } => Some(format!(
             r#"{{"k":"binop","op":"{op:?}","a":{},"b":{}}}"#,
             pred_json(left, scope)?,
             pred_json(right, scope)?
         )),
-        TypedExprNode::UnaryOp(op, inner) => Some(format!(
+        TypedExprNode::UnaryOp(op, inner, _) => Some(format!(
             r#"{{"k":"unop","op":"{op:?}","a":{}}}"#,
             pred_json(inner, scope)?
         )),
@@ -381,7 +383,8 @@ fn ty_json(t: &Type) -> Option<String> {
         Type::Base(b) => format!(r#"{{"k":"base","base":"{}"}}"#, base_json(b)),
         Type::UIntRange(n) => format!(r#"{{"k":"uintRange","n":{n}}}"#),
         Type::DataSource(s) => format!(r#"{{"k":"dataSource","name":"{s}"}}"#),
-        Type::Txn => r#"{"k":"txn"}"#.to_string(),
+        // The model's one commit domain is the default realm's.
+        Type::Txn(realm) if realm.is_default_realm() => r#"{"k":"txn"}"#.to_string(),
         Type::Fun {
             binder,
             fun_kind,
@@ -521,13 +524,22 @@ fn atom_json(a: &AtomKey) -> Option<String> {
         AtomKey::Prim(b) => format!(r#"{{"k":"prim","base":"{}"}}"#, base_json(b)),
         AtomKey::UIntRange(n) => format!(r#"{{"k":"uintRange","n":{n}}}"#),
         AtomKey::Source(s) => format!(r#"{{"k":"source","s":"{s}"}}"#),
-        AtomKey::Txn => r#"{"k":"txn"}"#.to_string(),
+        AtomKey::Txn(atom)
+            if atom
+                .ty()
+                .transaction_realm()
+                .is_some_and(Type::is_default_realm) =>
+        {
+            r#"{"k":"txn"}"#.to_string()
+        }
         // A witness reference is a name for whichever domain a Σ picked, and the model
         // has no witness — outside the fragment for the same reason `ChanDom` is. Nor
         // does it have type parameters, which exist only inside a polymorphic
         // definition's body. A witness projection and a family's application name a
         // type through a term, which the model has neither of.
+        // The model's one commit domain is the default realm's, so another realm's is outside.
         AtomKey::ChanDom(..)
+        | AtomKey::Txn(..)
         | AtomKey::Witness(..)
         | AtomKey::Param(..)
         | AtomKey::Projection(..)
@@ -643,7 +655,8 @@ fn gen_bound(solver: &mut Solver, rng: &mut Rng) -> CompactType {
     }
     let ty = gen_ty(rng, 3, Fragment::Modelled);
     let ty = open_some_tuples(rng, ty);
-    compact_type(solver, &maybe_kind_var(rng, ty)).term
+    let ty = maybe_kind_var(rng, solver, ty);
+    compact_type(solver, &ty).term
 }
 
 /// Reopen some of a generated type's non-empty tuples, so the bounds carry open widths too. A

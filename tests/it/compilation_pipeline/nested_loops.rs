@@ -17,7 +17,7 @@
 
 use std::time::Duration;
 
-use cambra::interpreter::Value;
+use cambra::interpreter::{ColumnValue, Tile, Value};
 use indoc::{formatdoc, indoc};
 use rstest_log::rstest;
 
@@ -589,7 +589,7 @@ fn collections_whose_tuple_keys_differ_in_a_component_are_refused(#[case] code: 
 fn a_nested_loop_around_a_transaction_is_refused() {
     check_compile_error(
         indoc! {r"
-            t: Mut(Int, Txn) := 0
+            t: Cell(Int) := 0
             for x in [1, 2]:
                 for y in [10, 20]:
                     with begin():
@@ -607,7 +607,7 @@ fn a_nested_loop_around_a_transaction_is_refused() {
 fn a_flat_loop_around_a_transaction_still_commits() {
     check_scalar(
         indoc! {r"
-            t: Mut(Int, Txn) := 0
+            t: Cell(Int) := 0
             for y in [10, 20]:
                 with begin():
                     t := t + y
@@ -690,7 +690,7 @@ fn a_statement_may_follow_the_inner_loop() {
     );
 }
 
-/// The commit store meeting an induction accumulator inside one nest: the block reads
+/// The commit store meeting an induction accumulator inside one nest: the transaction reads
 /// `cnt`, which advances at the outer level, so the decision needs a cross-domain read
 /// at a position the nest names rather than a single loop's. Refused with the rest of
 /// the transactional nest cases; the value is what it should answer — 100 − (10+20)·1 −
@@ -699,7 +699,7 @@ fn a_statement_may_follow_the_inner_loop() {
 fn a_commit_site_reading_an_outer_accumulator_is_refused() {
     check_compile_error(
         indoc! {r"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             cnt := 0
             for x in [1, 2]:
                 cnt += 1
@@ -1682,7 +1682,7 @@ fn a_feed_only_loop_filters_by_a_match_arm_binder_around_it() {
                         n += 0
                 n += 1
         "},
-        "[(_0: 0, _1: 1) -> 2, (_0: 0, _1: 2) -> 3, (_0: 1, _1: 2) -> 3]",
+        "[(_0: 0, _1: 1): 2, (_0: 0, _1: 2): 3, (_0: 1, _1: 2): 3]",
     );
 }
 
@@ -1745,6 +1745,72 @@ fn a_long_nest_holds_the_same_store_state_at_any_length() {
         short,
         "20 enclosing positions hold more than 5 do"
     );
+}
+
+/// A nest's inner stores hold the same state however many positions its inner loop runs. Each
+/// publication of an inner store widens the release of the slot its per-row final read reads
+/// through to the positions strictly below every row's frontier
+/// (`src/interpreter/design-operators.md`, "Reclaiming the changelog"). Over
+/// `for y in [1, …, 𝑛]` inside 5 enclosing positions, with 𝑛 of 5, 10 and 20, the stores and the
+/// fan-outs over them hold the same number of values at every length, and the total is right at
+/// each. Without that release the fan-outs hold four more values per inner position.
+#[rstest]
+#[timeout(Duration::from_secs(30))]
+fn a_long_inner_loop_holds_the_same_store_state_at_any_length() {
+    let held = |n: usize| {
+        let ys = (1..=n)
+            .map(|y| y.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let code = formatdoc! {"
+                total := 0
+                for x in source1():
+                    for y in [{ys}]:
+                        total += x * y
+                total
+            "};
+        let (peak, result) = peak_held_values_and_result(&code, 5);
+        // `source1()` delivers 1 through 5, so the total is (1 + … + 5) · (1 + … + n).
+        let expected = 15 * (n * (n + 1) / 2) as i64;
+        assert_eq!(
+            result,
+            Tile::Scalar(ColumnValue::Ints(vec![expected])),
+            "the total over {n} inner positions"
+        );
+        let of = |kind: &str| peak.get(kind).copied().unwrap_or_default();
+        (of("InductionStore"), of("FanOut"))
+    };
+    let short = held(5);
+    assert_eq!(held(10), short, "10 inner positions hold more than 5 do");
+    assert_eq!(held(20), short, "20 inner positions hold more than 5 do");
+}
+
+/// A flat loop's stores hold the same state however many positions it runs. Each publication of
+/// the store widens the release of the current slot the trailing read reads through to the
+/// frontier (`src/interpreter/design-operators.md`, "Reclaiming the changelog"). Over 10, 45 and
+/// 90 positions the stores never hold more than 2 values at once.
+#[rstest]
+#[timeout(Duration::from_secs(30))]
+fn a_flat_loop_holds_the_same_store_state_at_any_length() {
+    let held = |n: usize| {
+        let code = indoc! {"
+                total := 0
+                for x in source1():
+                    total += x
+                total
+            "};
+        peak_held_values(code, n)
+            .get("InductionStore")
+            .copied()
+            .expect("the loop has a store")
+    };
+    let short = held(10);
+    assert!(
+        short <= 2,
+        "the stores held {short} values over 10 positions"
+    );
+    assert_eq!(held(45), short, "45 positions hold more than 10 do");
+    assert_eq!(held(90), short, "90 positions hold more than 10 do");
 }
 
 /// The planned tree of a nest. The inner loop is a `transact under` the `(enclosing,
@@ -1839,5 +1905,96 @@ fn a_constant_guard_operand_leaves_the_sum_unchanged(#[case] guard: &str, #[case
             total
         "},
         Value::Int(expected),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// A transaction beneath a branch of an inner loop's body
+// ---------------------------------------------------------------------------
+//
+// Lowering refuses an inner loop whose body holds a `with` block anywhere beneath it, because
+// the nested `Transact` would otherwise drop the inner iteration and answer short. These place
+// the block under a branch or an arm rather than at the body's top level, in a statement or in
+// an `if` or `match` on an assignment's right-hand side.
+
+/// A transaction under a branch or an arm of an inner loop's body is refused as one at the
+/// body's top level is, whether the `if` or `match` is a statement or a value.
+#[rstest]
+#[case::under_an_if(indoc! {r"
+    t: Cell(Int) := 0
+    for x in [1, 2]:
+        for y in [10, 20]:
+            if y > 10:
+                with begin():
+                    t := t + y
+    await_final(t)
+"})]
+#[case::under_a_match_arm(indoc! {r"
+    t: Cell(Int) := 0
+    for x in [1, 2]:
+        for y in [10, 20]:
+            match `some(y):
+                case `some(v):
+                    with begin():
+                        t := t + v
+                case `none:
+                    pass
+    await_final(t)
+"})]
+#[case::under_a_value_position_if(indoc! {r"
+    t: Cell(Int) := 0
+    cnt := 0
+    for x in [1, 2]:
+        for y in [10, 20]:
+            cnt += 1
+            z = if y > 10:
+                    with begin():
+                        t := t + y
+                    1
+                else:
+                    0
+    await_final(t)
+"})]
+#[case::under_a_value_position_match_arm(indoc! {r"
+    t: Cell(Int) := 0
+    cnt := 0
+    for x in [1, 2]:
+        for y in [10, 20]:
+            cnt += 1
+            z = match `some(y):
+                case `some(v):
+                    with begin():
+                        t := t + v
+                    1
+                case `none:
+                    0
+    await_final(t)
+"})]
+fn a_transaction_beneath_a_branch_of_a_nested_loop_is_refused(#[case] program: &str) {
+    check_compile_error(
+        program,
+        "a `with begin():` transaction inside a nested `for` is not supported",
+    );
+}
+
+/// A single loop whose body holds a transaction under a value-position `if` compiles, because the
+/// refusal above covers a nested `for` only. Only `y = 20` passes the guard, so `t` ends at 20.
+#[test]
+fn a_transaction_under_a_value_position_if_of_a_single_loop_runs() {
+    check_scalar(
+        indoc! {r"
+            t: Cell(Int) := 0
+            cnt := 0
+            for y in [10, 20]:
+                cnt += 1
+                z = if y > 10:
+                        with begin():
+                            t := t + y
+                        1
+                    else:
+                        0
+            await_final(t)
+        "},
+        Value::Int(20),
     );
 }

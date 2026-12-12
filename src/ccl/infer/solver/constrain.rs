@@ -14,7 +14,7 @@
 // hazard therefore doesn't apply here.
 #![allow(clippy::mutable_key_type)]
 
-use crate::ccl::capabilities::{Capabilities, Filter, LocatedCapability, Repr};
+use crate::ccl::capabilities::{Capabilities, Filter, KeyTransport, LocatedCapability, Repr};
 use crate::ccl::infer::solver::Solver;
 use crate::ccl::nominal::{Variance, sides};
 use std::collections::HashMap;
@@ -26,12 +26,12 @@ use crate::ccl::infer_var::{GuardedBound, Origin};
 use crate::ccl::subst::Subst;
 use crate::ccl::ty::{FunBinder, FunKind, KindPin, TypeKind};
 use crate::ccl::{
-    BarrierUpper, BarrierVar, BarrierVarId, BaseType, Bound, HistoryKind, InferVar, InferVarId,
-    Level, Name, Refinement, RefinementSet, Type,
+    BarrierUpper, BaseType, Bound, HistoryKind, InferVar, InferVarId, Level, Name, Refinement,
+    RefinementSet, Type,
 };
 
 use super::barrier::EdgeReport;
-use super::smt::{ScopeEnv, SmtError};
+use super::smt::{Entailment, ScopeEnv, Undecided};
 use super::traits::{
     Trait, link_barrier_watches, link_watches, notify_barrier_lower, notify_lower, notify_upper,
 };
@@ -233,10 +233,9 @@ pub enum ConstrainError {
     /// nominal type reached a receiver the first had selected a method for. The error is
     /// the one the call would have raised had the types been known where the call stands.
     MethodCall(Box<crate::ccl::infer::InferError>),
-    /// An attempt to compare two refinement bodies using an SMT
-    /// solver failed, and the bodies could not be semantically
-    /// compared.
-    SmtError {
+    /// The SMT solver answered `unknown` for a refinement edge, so the entailment is
+    /// neither proven nor refuted ([`Entailment::NotProven`]).
+    NotProven {
         /// The supplied type, refinements included.
         lhs: Box<Type>,
         /// The type demanded at the position.
@@ -245,7 +244,7 @@ pub enum ConstrainError {
         /// threshold: `constrain` returns `Result<(), ConstrainError>` on every
         /// edge it walks, so the enum's size is on the hot path and the payload
         /// is not.
-        error: Box<SmtError>,
+        why: Box<Undecided>,
     },
 }
 
@@ -308,9 +307,10 @@ pub struct ConstrainCache {
     /// and read by the caller with [`take_failure`](Self::take_failure).
     failure: Option<(Option<Origin>, Option<Origin>)>,
     /// The barrier variable upper bounds recorded since [`at`](Self::at), each as its
-    /// variable and its index in [`BarrierVar::uppers`], awaiting the report the edge's
+    /// variable and its index among its upper bounds ([`InferVar::barrier_uppers`]), awaiting
+    /// the report the edge's
     /// caller gives them ([`report_recorded`](Self::report_recorded)).
-    unreported: Vec<(Rc<BarrierVar>, usize)>,
+    unreported: Vec<(Rc<InferVar>, usize)>,
     /// The proxies extrusion has made in the current constraint walk, per target level.
     ///
     /// A proxy is linked to its original by a bound, so a bound the original gains later
@@ -430,7 +430,7 @@ impl ConstrainCache {
 
     fn stamp_recorded(&mut self, solver: &mut Solver, report: &Rc<EdgeReport>) {
         for (barrier, index) in self.unreported.drain(..) {
-            barrier.uppers_mut(solver)[index].report = Some(Rc::clone(report));
+            barrier.report_upper(solver, index, Rc::clone(report));
         }
     }
 
@@ -542,12 +542,17 @@ impl ConstrainCache {
 /// (see Parreaux 2020 §3.4).
 #[derive(Debug, Default)]
 pub struct ExtrudeCache {
-    /// Original inference variable → its proxy at the target level.
+    /// Original inference variable → its proxy at the target level, a barrier variable's
+    /// included. Registered before the proxy's bounds are extruded, so a bound reaching the
+    /// original again resolves to the proxy.
     pub vars: HashMap<(InferVarId, bool), Rc<InferVar>>,
-    /// Original barrier variable → its copy at the target level. Registered before the
-    /// copy's bounds are extruded, so a bound reaching the original again resolves to
-    /// the copy.
-    pub barrier_vars: HashMap<(BarrierVarId, bool), Rc<BarrierVar>>,
+    /// Original funkind variable → its proxy at the target level, by direction, as `vars`.
+    pub kinds: HashMap<(crate::ccl::ty::FunKindVarId, bool), Rc<crate::ccl::ty::FunKindVar>>,
+    /// Original capability variable → its proxy at the target level, by direction, as `vars`.
+    pub capabilities: HashMap<
+        (crate::ccl::capabilities::CapabilityVarId, bool),
+        Rc<crate::ccl::capabilities::CapabilityVar>,
+    >,
 }
 
 impl ExtrudeCache {
@@ -675,16 +680,10 @@ pub fn constrain_subtype_discharged_in(
     solver.write(|solver| constrain_go(solver, lhs, rhs, &Subst::id(), rhs_subst, cache, scope))
 }
 
-/// `domain`, the domain of a function binding the parameter list `from`, with its parameters
-/// named as `to` names them: each component's name and each reference to it, so it meets a
-/// domain under `to`'s names component by component. `None` unless both are parameter lists of
-/// one length over a dependent tuple.
-fn onto_parameter_names(
-    solver: &mut Solver,
-    domain: &Type,
-    from: &FunBinder,
-    to: &FunBinder,
-) -> Option<Type> {
+/// Relabel a parameter-list domain's binders to those of another list. Return the
+/// renames separately: the constraint edge must carry them to live variables as well as
+/// to the terms in a parameter's type.
+fn onto_parameter_names(domain: &Type, from: &FunBinder, to: &FunBinder) -> Option<(Type, Subst)> {
     let (FunBinder::Parameters(from), FunBinder::Parameters(to)) = (from, to) else {
         return None;
     };
@@ -703,17 +702,15 @@ fn onto_parameter_names(
             (Some(from), Some(to)) if from != to => s.extended_rename(from, to),
             _ => s,
         });
-    Some(Type::DepTuple(
-        components
-            .iter()
-            .zip(to)
-            .map(|((name, ty), to)| {
-                (
-                    to.clone().or_else(|| name.clone()),
-                    renames.apply_type_in(solver, ty),
-                )
-            })
-            .collect(),
+    Some((
+        Type::DepTuple(
+            components
+                .iter()
+                .zip(to)
+                .map(|((name, ty), to)| (to.clone().or_else(|| name.clone()), ty.clone()))
+                .collect(),
+        ),
+        renames,
     ))
 }
 
@@ -821,11 +818,9 @@ fn witness_instantiation(
     out
 }
 
-/// The substitution a kind edge is recorded under, at the end whose function is read under
-/// `own` across an edge to `far` read under `far_subst`: what the type bound recorded at that
-/// end renders, `Bound::edge(own, far, far_subst)`, so a sum's candidates read across the edge
-/// are read as the bound's content is ([`FunKindVar::record_under`]).
-fn kind_edge_subst(solver: &mut Solver, own: &Subst, far: &Type, far_subst: &Subst) -> Subst {
+/// The substitution from the far side of an edge to the holder's frame, as the type bound
+/// renders it. Function kinds and capability keys use the same correspondence.
+fn edge_subst(solver: &mut Solver, own: &Subst, far: &Type, far_subst: &Subst) -> Subst {
     if own.is_id() && far_subst.is_id() {
         return Subst::id();
     }
@@ -845,6 +840,8 @@ fn constrain_capabilities(
     solver: &mut Solver,
     e0: &Capabilities,
     e1: &Capabilities,
+    sl: &Subst,
+    sr: &Subst,
     cache: &ConstrainCache,
 ) {
     if !cache.relates_capabilities {
@@ -853,20 +850,30 @@ fn constrain_capabilities(
     match (e0.repr(), e1.repr()) {
         // Each label crossing the edge entered at the value's node: an argument passed where
         // a written function type bounds it is where a label beyond the bound is reported.
-        (Repr::Var(v0), Repr::Var(v1)) => v1.flows_from(
-            solver,
-            v0,
-            Filter {
-                at: match cache.origins.0 {
-                    Some(Origin::Node(node)) => Some(node),
-                    _ => None,
+        (Repr::Var(v0), Repr::Var(v1)) => {
+            let keys = KeyTransport::edge(sl, sr, |name| v1.binds_key(name));
+            v1.flows_from(
+                solver,
+                v0,
+                Filter {
+                    at: match cache.origins.0 {
+                        Some(Origin::Node(node)) => Some(node),
+                        _ => None,
+                    },
+                    keys,
+                    ..Filter::default()
                 },
-                ..Filter::default()
-            },
-        ),
+            );
+        }
         (Repr::Known(set), Repr::Var(v1)) => {
+            let filter = Filter {
+                keys: KeyTransport::edge(sl, sr, |name| v1.binds_key(name)),
+                ..Filter::default()
+            };
             for item in set.items() {
-                v1.record(solver, LocatedCapability { item, at: None });
+                if let Some(item) = filter.pass(solver, &LocatedCapability { item, at: None }) {
+                    v1.record(solver, item);
+                }
             }
         }
         // A known set is a type the compiler built or materialized, which bounds nothing: a
@@ -913,18 +920,18 @@ fn constrain_fun_kind(
         // kind"). Recording one side leaves the other reading nothing, so a pin that
         // reaches either end after the edge is drawn never crosses it.
         (FunKind::Var(v0), FunKind::Var(v1)) => {
-            let edge_subst = kind_edge_subst(solver, sl, rhs, sr);
-            v0.record_under(solver, k1.clone(), false, edge_subst);
-            let edge_subst = kind_edge_subst(solver, sr, lhs, sl);
-            v1.record_under(solver, k0.clone(), true, edge_subst);
+            let transport = edge_subst(solver, sl, rhs, sr);
+            v0.record_under(solver, k1.clone(), false, transport);
+            let transport = edge_subst(solver, sr, lhs, sl);
+            v1.record_under(solver, k0.clone(), true, transport);
         }
         (FunKind::Var(v), other) if matches!(k0, FunKind::Var(_)) => {
-            let edge_subst = kind_edge_subst(solver, sl, rhs, sr);
-            v.record_under(solver, other.clone(), false, edge_subst);
+            let transport = edge_subst(solver, sl, rhs, sr);
+            v.record_under(solver, other.clone(), false, transport);
         }
         (other, FunKind::Var(v)) => {
-            let edge_subst = kind_edge_subst(solver, sr, lhs, sl);
-            v.record_under(solver, other.clone(), true, edge_subst);
+            let transport = edge_subst(solver, sr, lhs, sl);
+            v.record_under(solver, other.clone(), true, transport);
         }
         // Both concrete: a compute function is not a collection, a plain collection is not a sum —
         // entering one is a term — and two sums of different width are two types. Nothing
@@ -968,28 +975,29 @@ fn named_domain(solver: &mut Solver, d: &Type) -> bool {
 /// lower and upper **content** sides respectively, yielding the closure edge
 /// `L‹τ_L∘σ_L› <: U‹τ_U∘σ_U›`.
 ///
-/// The bridge moves whichever side is movable — substitution application is
-/// monotone w.r.t. subtyping, so applying one morphism to *both* sides of an
-/// edge preserves it:
+/// The bridge is a common instance of `V‹lo›` and `V‹hi›`: `lo; τ_L` and `hi; τ_U` act alike on
+/// `V`. Substitution application is monotone w.r.t. subtyping, so applying `τ_L` to both sides of
+/// the lower edge and `τ_U` to both sides of the upper one meets them at that instance. Each rule
+/// below reads a common instance off the two directly:
 /// - equal morphisms need no bridge (covers two entries that arrived under
 ///   the *same* discharge);
-/// - a discharge-bearing `lo` meeting an invertible `hi` moves the upper into the lower's
-///   frame, `τ_U = lo ∘ hi⁻¹`, ahead of the correspondence reading below: `V <: U` and
-///   `L <: V‹[x↦k]›` derive `L <: U‹[x↦k]›`, which keeps what `L`'s side knows of `k` (an
-///   argument meeting a parameter that reads an earlier one);
 /// - an invertible `lo` (identity or rename) moves the lower into the upper's
 ///   frame: `τ_L = hi ∘ lo⁻¹` — the common case;
 /// - otherwise an invertible `hi` moves the upper into the lower's frame:
-///   `τ_U = lo ∘ hi⁻¹` (e.g. a discharge-bearing lower meeting an ordinary
-///   upper — a discharge lands on a holder side at every contravariant edge
-///   swap — where `V <: U` and `L <: V‹[x↦0]›` derive `L <: U‹[x↦0]›`);
-/// - two non-invertible morphisms that commute ([`Subst::commutes_with`]) meet in
-///   the frame of their composite: each side takes the other's morphism, so
-///   `τ_L = hi` and `τ_U = lo` (a feed parameter's call-site rename meeting the
-///   join of a binder the feed crosses);
-/// - two *distinct non-invertible* morphisms meeting at one variable are two instances of
-///   it: `L <: V[𝑎]` and `V[𝑏] <: U` say nothing about `L` and `U`, so there is no bridge
-///   (`None`) and the closure draws no edge.
+///   `τ_U = lo ∘ hi⁻¹`. A discharge lands on a holder side at every contravariant edge swap, and
+///   `V <: U` and `L <: V‹[x↦k]›` derive `L <: U‹[x↦k]›`, which keeps what `L`'s side knows of
+///   `k`: an argument meeting a parameter whose type reads an earlier parameter knows the
+///   earlier argument;
+/// - two non-invertible morphisms meet where their discharges do ([`Subst::common_instance`]):
+///   each is its discharges, read back into `V`'s frame, then its renames, and two discharge
+///   parts of disjoint binders meet at the instance where each takes the other's entries. A
+///   feed parameter's call-site rename meets the join of a binder the feed crosses, and a call's
+///   discharge of a definition's parameters meets a body's discharge of a parameter's own
+///   parameter to one of them, through a copy's renames of the definition's binders or not;
+/// - two morphisms with equal discharge parts meet through whichever rename part inverts;
+/// - morphisms with no common instance read off them relate two instances of `V` between which
+///   nothing follows: `L <: V[x ↦ 𝑎]` and `V[x ↦ 𝑏] <: U` say nothing about `L` and `U`, so
+///   there is no bridge (`None`) and the closure draws no edge.
 fn bridge_holder_gap(
     solver: &mut Solver,
     lo: &Subst,
@@ -1007,33 +1015,24 @@ fn bridge_holder_gap(
     {
         return Some((Subst::id(), Subst::id()));
     }
-    // **A discharge to a value on the lower view moves the upper, not the lower.**
-    // `𝐿 <: 𝑉‹[𝑥 ↦ 𝑘]›` and `𝑉 <: 𝑈` derive `𝐿 <: 𝑈‹[𝑥 ↦ 𝑘]›`. Moving `𝐿` into `𝑉`'s frame
-    // instead, by reading a discharge to a variable as a correspondence, loses what the lower
-    // side knows of `𝑘`: an argument meeting a parameter whose type reads an earlier parameter
-    // knows the earlier argument, and the parameter's frame does not (`Typing::apply`). A
-    // handle discharged to a parameter is the parameter, so it keeps the correspondence below.
-    if lo.discharges_a_value()
-        && let Some(hi_inv) = hi.invert()
-    {
-        return Some((Subst::id(), Subst::then(solver, &hi_inv, lo)));
-    }
-    // Reconcile on the LICENSED CORRESPONDENCE VIEWS: Var-target discharges
-    // read as correspondences into the outer scope, under the monomorphic
-    // license documented at `Subst::licensed_correspondence_view` (the only
-    // species override anywhere). Species elsewhere stay caller-declared, so
-    // when the license expires with polymorphic fibers, deleting the view
-    // re-arms the tripwire below for exactly the sites that depended on it.
-    let lo = &lo.licensed_correspondence_view();
-    let hi = &hi.licensed_correspondence_view();
     if let Some(lo_inv) = lo.invert() {
         return Some((Subst::then(solver, &lo_inv, hi), Subst::id()));
     }
+    // **A discharge on the lower view moves the upper, not the lower.** `𝐿 <: 𝑉‹[𝑥 ↦ 𝑘]›` and
+    // `𝑉 <: 𝑈` derive `𝐿 <: 𝑈‹[𝑥 ↦ 𝑘]›`. A discharge has no inverse, so `𝐿` cannot move into
+    // `𝑉`'s frame, and it need not: `𝐿` keeps what it knows of `𝑘`, as an argument meeting a
+    // parameter whose type reads an earlier parameter knows the earlier argument and the
+    // parameter's frame does not (`Typing::apply`).
     if let Some(hi_inv) = hi.invert() {
         return Some((Subst::id(), Subst::then(solver, &hi_inv, lo)));
     }
-    if lo.commutes_with(hi) {
-        return Some((hi.clone(), lo.clone()));
+    // **Two discharges of different binders meet where each takes the other's entries.**
+    // `𝐿 <: 𝑉‹[lo ↦ 0, y ↦ 0]›` from a call and `𝑉‹[𝑎 ↦ y]› <: 𝑈` from the body's `f(y)` meet
+    // at `𝑉‹[lo ↦ 0, y ↦ 0, 𝑎 ↦ 0]›`: `𝐿‹[𝑎 ↦ 0]› <: 𝑈‹[lo ↦ 0, y ↦ 0]›`, a fact at that call.
+    // A view that also renames, as a body's view of a copy of its definition does, meets the
+    // other after its discharge is read back through those renames.
+    if let Some(bridge) = lo.common_instance(solver, hi) {
+        return Some(bridge);
     }
     // Both composites are non-invertible. Factor each into its rename part
     // and its term (discharge) part: when the term parts agree — the common
@@ -1139,8 +1138,32 @@ fn debug_assert_unique_keys<'a, K: Eq + std::fmt::Debug + 'a>(
 /// rather than left to the pointwise fallback because that fallback relates each
 /// collection to the consumer separately, which is the silent narrowing a lossless data
 /// join rules out, and which does not terminate.
-fn distinct_data_domains(solver: &mut Solver, lows: &[Bound]) -> Option<(Type, Type)> {
-    let mut seen: Vec<Type> = Vec::new();
+///
+/// **Two bounds conflict only where they bound one type.** A bound on an instance of the holder
+/// ([`Subst::states_an_instance_of`]) bounds that instance (`src/ccl/design/type-inference.md`,
+/// "An edge through a discharge is a fact about an instance"). Two bounds on the holder, or on one
+/// instance of it, compare as they are. A bound on the holder bounds every instance of it too, so
+/// it compares with a bound on an instance once the instance's substitution has acted on its
+/// domain. Bounds on two different instances bound two types and do not compare.
+fn distinct_data_domains(
+    solver: &mut Solver,
+    holder: &InferVar,
+    lows: &[Bound],
+) -> Option<(Type, Type)> {
+    /// A collection bound's domain in the holder's terms, and the substitution taking the holder
+    /// to the instance it bounds, if it bounds one.
+    struct Seen {
+        instance: Option<Subst>,
+        fun_kind: FunKind,
+        domain: Type,
+    }
+    // A dependent tuple whose components read no earlier one is the plain tuple
+    // (`Type::dep_tuple`), so the two compare as one domain.
+    let normal = |solver: &mut Solver, d: Type| match d {
+        Type::DepTuple(components) => Type::dep_tuple_in(solver, components),
+        d => d,
+    };
+    let mut seen: Vec<Seen> = Vec::new();
     for low in lows {
         let Type::Fun {
             fun_kind: fun_kind @ FunKind::Data(..),
@@ -1161,31 +1184,57 @@ fn distinct_data_domains(solver: &mut Solver, lows: &[Bound]) -> Option<(Type, T
         // Each domain is read in the holder's terms ([`Bound::render_subst`]): two bounds that
         // reached it through applications at different binders name one domain. A joined
         // binder's refinement stays on the domain, as on any data domain, so two rows over keys
-        // that differ by the binder conflict here. A dependent tuple whose components read no
-        // earlier one is the plain tuple (`Type::dep_tuple`), so the two compare as one domain.
-        let d = match low
+        // that differ by the binder conflict here.
+        let d = low
             .render_subst(solver)
-            .apply_domain(solver, fun_kind, domain)
-        {
-            Type::DepTuple(components) => Type::dep_tuple_in(solver, components),
-            d => d,
-        };
+            .apply_domain(solver, fun_kind, domain);
+        let d = normal(solver, d);
         if matches!(d.peel_refinements(), Type::WitnessRef(_))
             || crate::ccl::subst::type_contains_infer(&d)
         {
             continue;
         }
-        // Compaction's rule, so the solver and the merge never answer this differently.
-        let mut disagree = |p: &Type| {
-            let p = super::compact::compact_type(solver, p).term;
-            let d = super::compact::compact_type(solver, &d).term;
-            super::compact::data_domains_disagree(&p, &d)
-        };
-        if let Some(prev) = seen.iter().find(|p| disagree(p)) {
-            return Some((prev.clone(), d));
+        let instance = low
+            .self_subst
+            .states_an_instance_of(solver, holder)
+            .then(|| {
+                low.self_subst
+                    .split_renames()
+                    .1
+                    .acting_on(solver, holder)
+                    .into_owned()
+            });
+        for prev in &seen {
+            // The pair at the type both bound, if they bound one.
+            let (p, q) = match (&prev.instance, &instance) {
+                (None, None) => (prev.domain.clone(), d.clone()),
+                (Some(at), None) => {
+                    let q = at.apply_domain(solver, fun_kind, &d);
+                    (prev.domain.clone(), normal(solver, q))
+                }
+                (None, Some(at)) => {
+                    let p = at.apply_domain(solver, &prev.fun_kind, &prev.domain);
+                    (normal(solver, p), d.clone())
+                }
+                (Some(a), Some(b)) if a.eq_modulo_ty_slots(b) => (prev.domain.clone(), d.clone()),
+                (Some(_), Some(_)) => continue,
+            };
+            // Compaction's rule, so the solver and the merge never answer this differently.
+            let compacted_p = super::compact::compact_type(solver, &p).term;
+            let compacted_q = super::compact::compact_type(solver, &q).term;
+            if super::compact::data_domains_disagree(&compacted_p, &compacted_q) {
+                return Some((p, q));
+            }
         }
-        if !seen.contains(&d) {
-            seen.push(d);
+        if !seen
+            .iter()
+            .any(|prev| prev.domain == d && prev.instance == instance)
+        {
+            seen.push(Seen {
+                instance,
+                fun_kind: fun_kind.clone(),
+                domain: d,
+            });
         }
     }
     None
@@ -1207,6 +1256,44 @@ fn joined_keys(domain: &Type, subst: &Subst) -> Option<ConstrainError> {
         t = base;
     }
     None
+}
+
+/// Hold the first unsupported edge while closing the remaining bounds. A definite failure
+/// takes precedence, including its origins; if none occurs, report the unsupported edge.
+#[derive(Default)]
+struct DeferredNotCompiled {
+    error: Option<ConstrainError>,
+    origins: Option<(Option<Origin>, Option<Origin>)>,
+}
+
+impl DeferredNotCompiled {
+    fn check(
+        &mut self,
+        closed: Result<(), ConstrainError>,
+        cache: &mut ConstrainCache,
+    ) -> Result<(), ConstrainError> {
+        match closed {
+            Err(e @ ConstrainError::NotCompiledYet(_)) => {
+                let origins = cache.failure.take();
+                if self.error.is_none() {
+                    self.error = Some(e);
+                    self.origins = origins;
+                }
+                Ok(())
+            }
+            other => other,
+        }
+    }
+
+    fn finish(self, cache: &mut ConstrainCache) -> Result<(), ConstrainError> {
+        match self.error {
+            Some(error) => {
+                cache.failure = self.origins;
+                Err(error)
+            }
+            None => Ok(()),
+        }
+    }
 }
 
 /// The substitution taking the lower side of the edge `lhs‹sl› <: rhs‹sr›` into the frame `rhs`
@@ -1232,7 +1319,8 @@ fn codomain_binder_gap(
     if cache.codomain_binders.is_empty() {
         return None;
     }
-    let binder = crate::ccl::infer_var::bound_scope_gaps(solver, &holder.telescope, bound)
+    let binder = bound
+        .scope_gaps(solver, holder)
         .into_iter()
         .find(|n| cache.codomain_binders.contains(n))?;
     Some(ConstrainError::NotCompiledYet(
@@ -1249,9 +1337,9 @@ fn codomain_binder_gap(
 }
 
 /// The binders of the functions whose codomain edges the descent is inside that `bound` carries
-/// out of `holder`'s scope ([`Bound::reachable_names`]): the type reads one, or a variable it
-/// holds outside a function type is in one's scope. The holder is one type for every value of each, so a lower bound
-/// reaches it as the join over their values ([`Subst::join`]).
+/// out of the context it is recorded in ([`Bound::reachable_gaps`]): the type reads one, or a
+/// variable it holds outside a function type is in one's scope. The holder is one type for every
+/// value of each, so a lower bound reaches it as the join over their values ([`Subst::join`]).
 fn crossed_codomain_binders(
     solver: &mut Solver,
     holder: &InferVar,
@@ -1261,10 +1349,10 @@ fn crossed_codomain_binders(
     if cache.codomain_binders.is_empty() {
         return Vec::new();
     }
-    let reachable = bound.reachable_names(solver);
+    let gaps = bound.reachable_gaps(solver, holder);
     let mut crossed: Vec<Name> = Vec::new();
     for b in &cache.codomain_binders {
-        if reachable.contains(b) && !holder.telescope.contains(b) && !crossed.contains(b) {
+        if gaps.contains(b) && !crossed.contains(b) {
             crossed.push(b.clone());
         }
     }
@@ -1455,7 +1543,11 @@ fn admits(
     // A check abstains only where the answer reads a part still open: a dense range is decided
     // by the head alone, while equality and subtyping read the whole type. A check runs on a
     // materialized position, predicates included, so what is left open is a variable.
-    let open = mode == Membership::Check && crate::ccl::subst::type_contains_infer(d);
+    let open = mode == Membership::Check
+        && (crate::ccl::subst::type_contains_infer(d)
+            || k.children()
+                .iter()
+                .any(crate::ccl::subst::type_contains_infer));
     match k {
         TypeKind::Family { .. } => {
             unreachable!("a family's kind is a family parameter's, and no witness ranges over it")
@@ -1463,7 +1555,7 @@ fn admits(
         TypeKind::Type => Ok(()),
         // A barrier variable is a head nothing has resolved yet, so it abstains.
         TypeKind::UIntRanges => match d {
-            Type::UIntRange(_) | Type::Hole | Type::SharedHole(_) | Type::BarrierVar(_) => Ok(()),
+            Type::UIntRange(_) | Type::Hole | Type::SharedHole(_) | Type::BarrierHole(_) => Ok(()),
             _ => Err(not_of_kind()),
         },
         TypeKind::SubtypesOf(_) | TypeKind::Enumerated(_) if open => Ok(()),
@@ -1486,7 +1578,9 @@ pub fn admits_resolved(
     let mut cache = ConstrainCache::for_derivation(Derivation::PostPass);
     cache.lctx = cache.lctx.extended(in_scope);
     let id = Subst::id();
-    admits(
+    #[cfg(debug_assertions)]
+    let before = solver.capability_revision();
+    let admitted = admits(
         solver,
         d,
         k,
@@ -1497,6 +1591,41 @@ pub fn admits_resolved(
         &mut cache,
         scope,
         Membership::Check,
+    )
+    .is_ok();
+    #[cfg(debug_assertions)]
+    debug_assert!(
+        solver.capability_revision() == before,
+        "a membership check records nothing on the graph: {d} against {k}"
+    );
+    admitted
+}
+
+/// [`admits`] for a resolved position whose kind is bounded by a type still open, run as
+/// solving: `d <: b` is recorded, which is what determines an unannotated `b`. The write pass
+/// settles these before the stamp pass reads the graph (`src/ccl/design/type-inference.md`,
+/// "Coalescing in two passes"). The caller keeps a refusal for the position that reports it.
+pub fn settle_open_membership(
+    solver: &mut Solver,
+    d: &Type,
+    k: &TypeKind,
+    in_scope: &[crate::ccl::ty::Witness],
+    scope: &dyn ScopeEnv,
+) -> bool {
+    let mut cache = ConstrainCache::for_derivation(Derivation::PostPass);
+    cache.lctx = cache.lctx.extended(in_scope);
+    let id = Subst::id();
+    admits(
+        solver,
+        d,
+        k,
+        &id,
+        &id,
+        d,
+        d,
+        &mut cache,
+        scope,
+        Membership::Solve,
     )
     .is_ok()
 }
@@ -1539,7 +1668,9 @@ pub fn contains_resolved(
     cache.lctx = cache.lctx.extended(in_scope);
     let id = Subst::id();
     let t = Type::Hole;
-    constrain_type_kinds(
+    #[cfg(debug_assertions)]
+    let before = solver.capability_revision();
+    let contained = constrain_type_kinds(
         solver,
         sub,
         k,
@@ -1551,7 +1682,13 @@ pub fn contains_resolved(
         scope,
         Membership::Check,
     )
-    .is_ok()
+    .is_ok();
+    #[cfg(debug_assertions)]
+    debug_assert!(
+        solver.capability_revision() == before,
+        "a containment check records nothing on the graph: {sub} in {k}"
+    );
+    contained
 }
 
 /// Is `t` a witness (a reference or a projection) or an inference variable, refined or not —
@@ -1619,9 +1756,7 @@ fn param_reads_binder(
         return None;
     }
     let chosen = holder.stands_for(solver)?;
-    let binder = crate::ccl::infer_var::bound_scope_gaps(solver, &holder.telescope, bound)
-        .into_iter()
-        .next()?;
+    let binder = bound.scope_gaps(solver, holder).into_iter().next()?;
     Some(ConstrainError::ParamReadsBinder { chosen, binder })
 }
 
@@ -1832,9 +1967,9 @@ fn constrain_go_impl(
                 Err(mismatch(solver, lhs, rhs, sl, sr))
             }
         }
-        // `Txn` is a nullary leaf: reflexively equal to itself, incomparable
-        // to every other type (the catch-all `Mismatch` below).
-        (Type::Txn, Type::Txn) => Ok(()),
+        // A commit domain is equal to its own realm's alone, and incomparable to every other
+        // type (the catch-all `Mismatch` below). Its realm is concrete, so equality decides.
+        (Type::Txn(a), Type::Txn(b)) if a == b => Ok(()),
 
         // Two applications of one nominal type relate argument by argument, as each
         // parameter's variance requires. A contravariant argument flips the way a
@@ -1909,7 +2044,7 @@ fn constrain_go_impl(
             if n0.parameter_count() != n1.parameter_count() {
                 return Err(mismatch(solver, lhs, rhs, sl, sr));
             }
-            constrain_capabilities(solver, e0, e1, cache);
+            constrain_capabilities(solver, e0, e1, sl, sr, cache);
             // **Binders correspond by position across this edge.** A sum's binders are its
             // kind's positions, so position `i` of one side is position `i` of the other,
             // and the edge carries that correspondence in its own substitution — the Σ
@@ -2102,7 +2237,7 @@ fn constrain_go_impl(
                     });
                     // Whichever edge found the two domains unequal, the report is the
                     // inequality and not the sub-comparison that exposed it — except for
-                    // an `SmtError`, which established nothing: relabelling it would claim
+                    // a `NotProven`, which established nothing: relabelling it would claim
                     // a conflict that no comparison decided. See [`super::smt`]. The
                     // sub-comparison rides along as the inequality's `cause`. A `NotOfKind`
                     // is not an inequality either: it says a domain is not of the kind a
@@ -2118,7 +2253,7 @@ fn constrain_go_impl(
                     // carried there by invariance, and that is the conflict a join reports.
                     if let Err(err) = decided {
                         return match err {
-                            ConstrainError::SmtError { .. }
+                            ConstrainError::NotProven { .. }
                             | ConstrainError::NotOfKind { .. }
                             | ConstrainError::ParamReadsBinder { .. }
                             | ConstrainError::NoTraitInstance { .. } => Err(err),
@@ -2144,9 +2279,15 @@ fn constrain_go_impl(
                     // Two parameter lists correspond parameter by parameter, as their results do:
                     // the left's domain is read under the right's names, so a later parameter
                     // reads an earlier one in the frame the right's arguments are discharged in.
-                    let d0_aligned = onto_parameter_names(solver, d0, n0, n1);
-                    let d0 = d0_aligned.as_ref().unwrap_or(&**d0);
-                    cache.swapped(|cache| constrain_go(solver, d1, d0, sr, sl, cache, scope))?;
+                    if let Some((d0_aligned, renames)) = onto_parameter_names(d0, n0, n1) {
+                        let domain_sl = Subst::then(solver, &renames, sl);
+                        cache.swapped(|cache| {
+                            constrain_go(solver, d1, &d0_aligned, sr, &domain_sl, cache, scope)
+                        })?;
+                    } else {
+                        cache
+                            .swapped(|cache| constrain_go(solver, d1, d0, sr, sl, cache, scope))?;
+                    }
                 }
                 let entered = cache.codomain_binders.len();
                 cache
@@ -2415,7 +2556,8 @@ fn constrain_go_impl(
             // Compare IDs after applying the caller's binder correspondence. Equal kinds
             // do not identify independent witnesses. This arm does not inspect either scope,
             // so even a free ID equals itself: post-inference `check_scope_valid` checks
-            // witness scope in every build. `enforce_bound_scope` checks term names only.
+            // witness scope in every build. `enforce_bound_scope` checks a recorded bound's
+            // witnesses only under `debug_assertions`.
             if a == b {
                 Ok(())
             } else {
@@ -2506,10 +2648,13 @@ fn constrain_go_impl(
         // (contravariant), so the values equate; and the domain must equate so a
         // `Mut` param's fresh per-call domain resolves to the argument mutable variable's
         // domain (borrowing — the two-way edge is what carries the
-        // resolution back to the caller). Value/domain edges run under *identity*
-        // like a `Feed` payload: a `Mut`'s value and domain are plain types, not
-        // content in a Pi binder's scope, so discharges accumulated on the way to
-        // the place type do not transport in.
+        // resolution back to the caller). Value/domain edges carry only the renames of the
+        // edge's substitutions, like a `Feed` payload: a `Mut`'s value and domain are plain
+        // types, not content in a Pi binder's scope, so discharges accumulated on the way to
+        // the place type do not transport in. A rename does: it relates two copies of one
+        // definition, each with binders of its own, and the variables in the two value types
+        // stand in their copies' scopes (`src/ccl/design/type-inference.md`, "Every binder is
+        // bound in one place").
         // Two histories of the **same kind** equate invariantly in both value
         // and domain (a mutable param reads *and* writes; a feed place both feeds
         // and is read). A cross-kind pair (a mutable variable demanded as a feed, or vice
@@ -2531,31 +2676,40 @@ fn constrain_go_impl(
                 history_kind: k1,
             },
         ) if k0 == k1 => {
-            constrain_go(solver, w0, w1, &Subst::id(), &Subst::id(), cache, scope)?;
-            cache.swapped(|cache| {
-                constrain_go(solver, w1, w0, &Subst::id(), &Subst::id(), cache, scope)
-            })
+            let (sl, sr) = (sl.split_renames().0, sr.split_renames().0);
+            constrain_go(solver, w0, w1, &sl, &sr, cache, scope)?;
+            cache.swapped(|cache| constrain_go(solver, w1, w0, &sr, &sl, cache, scope))
         }
-        // Record the upper edge in native form (`H‹sl› <: rhs‹sr›`), as the
-        // `(Type::Infer(_), _)` arm below does. It is not closed against the lowers:
+        // A barrier variable's upper edge, recorded in native form (`H‹sl› <: rhs‹sr›`) as
+        // the `(Type::Infer(_), _)` arm below records one, and not closed against the lowers:
         // `solver::barrier::solve_barrier_vars` checks each upper against the variable's
-        // resolution once the lowers have arrived.
-        (Type::BarrierVar(barrier), rhs) if !matches!(rhs, Type::Infer(_)) => {
+        // resolution once the lowers have arrived. An edge to an ordinary variable is that
+        // variable's to record, as a lower bound it closes against its own uppers.
+        (Type::Infer(barrier), rhs)
+            if barrier.is_barrier()
+                && !is_ordinary_var(rhs)
+                && type_level(solver, rhs) <= barrier.level(solver) =>
+        {
             let bound = Bound::edge(solver, sl.clone(), rhs.clone(), sr.clone())
                 .with_origin(cache.origins.1);
-            let uppers = barrier.uppers_mut(solver);
+            crate::ccl::infer_var::enforce_bound_scope(solver, barrier, "upper", &bound);
+            let uppers = barrier.bounds_mut(solver).upper_mut();
             cache.unreported.push((Rc::clone(barrier), uppers.len()));
-            uppers.push(BarrierUpper::unreported(bound));
+            uppers.push(bound);
             Ok(())
         }
-        // Record the lower edge in native form (`lhs‹sl› <: H‹sr›`), as the
-        // `(_, Type::Infer(_))` arm below does, and likewise not closed against the
-        // uppers. The contribution is delivered to the obligations watching a variable
+        // A barrier variable's lower edge (`lhs‹sl› <: H‹sr›`), likewise not closed against
+        // the uppers. The contribution is delivered to the obligations watching a variable
         // this one flows into (see `link_barrier_watches`).
-        (lhs, Type::BarrierVar(barrier)) if !matches!(lhs, Type::Infer(_)) => {
+        (lhs, Type::Infer(barrier))
+            if barrier.is_barrier()
+                && !is_ordinary_var(lhs)
+                && type_level(solver, lhs) <= barrier.level(solver) =>
+        {
             let bound = Bound::edge(solver, sr.clone(), lhs.clone(), sl.clone())
                 .with_origin(cache.origins.0);
-            barrier.lowers_mut(solver).push(bound);
+            crate::ccl::infer_var::enforce_bound_scope(solver, barrier, "lower", &bound);
+            barrier.bounds_mut(solver).lower_mut().push(bound);
             notify_barrier_lower(solver, barrier, lhs, cache)
         }
         // There is deliberately **no deref arm here.** A mutable variable mention that denotes
@@ -2576,8 +2730,9 @@ fn constrain_go_impl(
         // existing lower (`low.ty‹low.ty_subst› <: V‹low.self_subst›`) against
         // the new upper by bridging the holder gap and composing **forward**
         // onto the two content sides.
-        (Type::Infer(lv), _) if type_level(solver, rhs) <= lv.level(solver) => {
-            crate::ccl::capabilities::lower_capability_levels(solver, rhs, lv.level(solver));
+        (Type::Infer(lv), _) if !lv.is_barrier() && type_level(solver, rhs) <= lv.level(solver) => {
+            // The content side keeps what can act on `rhs` (`Subst::acting_on_type`).
+            let sr = &sr.acting_on_type(solver, rhs);
             let lows = {
                 let bound = Bound::edge(solver, sl.clone(), rhs.clone(), sr.clone())
                     .with_origin(cache.origins.1);
@@ -2618,12 +2773,12 @@ fn constrain_go_impl(
                         k
                     };
                     if let FunKind::Var(other) = &k {
-                        let edge_subst = kind_edge_subst(solver, sr, lhs, sl);
-                        other.record_under(solver, mine.clone(), true, edge_subst);
+                        let transport = edge_subst(solver, sr, lhs, sl);
+                        other.record_under(solver, mine.clone(), true, transport);
                     }
                     if let FunKind::Var(v) = &mine {
-                        let edge_subst = kind_edge_subst(solver, sl, rhs, sr);
-                        v.record_under(solver, k, false, edge_subst);
+                        let transport = edge_subst(solver, sl, rhs, sr);
+                        v.record_under(solver, k, false, transport);
                     }
                 }
                 lows
@@ -2642,7 +2797,7 @@ fn constrain_go_impl(
             // consumer's domain would have to lie below both — and the transitive closure
             // does not terminate on it. Now that only sums join, this is the case `box`
             // is there to resolve: box each arm, and the arms join as sums.
-            if let Some(domains) = distinct_data_domains(solver, &lows) {
+            if let Some(domains) = distinct_data_domains(solver, lv, &lows) {
                 return Err(ConstrainError::DomainJoinConflict {
                     domains: vec![domains.0, domains.1],
                 });
@@ -2654,18 +2809,27 @@ fn constrain_go_impl(
                 let into = edge_into_holder(solver, sl, sr);
                 link_watches(solver, lv, rv, &into, cache)?;
             }
+            let mut not_compiled = DeferredNotCompiled::default();
             for low in lows.iter() {
                 let Some((tau_l, tau_u)) = bridge_holder_gap(solver, &low.self_subst, sl, Some(lv))
                 else {
                     continue;
                 };
-                cache.with_origins((low.origin, None), |cache| {
+                // Each half of the bridge acts in its edge's frame: the holder read through that
+                // edge's holder side (`Subst::instance_context`). An entry for a binder outside
+                // the frame names nothing there.
+                let (low_frame, high_frame) =
+                    (low.self_subst.instance_context(lv), sl.instance_context(lv));
+                let tau_l = tau_l.binders_where(|b| low_frame.contains(b));
+                let tau_u = tau_u.binders_where(|b| high_frame.contains(b));
+                let closed = cache.with_origins((low.origin, None), |cache| {
                     let left = Subst::then(solver, &low.ty_subst, &tau_l);
                     let right = Subst::then(solver, sr, &tau_u);
                     constrain_go(solver, &low.ty, rhs, &left, &right, cache, scope)
-                })?;
+                });
+                not_compiled.check(closed, cache)?;
             }
-            Ok(())
+            not_compiled.finish(cache)
         }
 
         // Variable on rhs, lhs has compatible level: record the lower edge in
@@ -2676,8 +2840,9 @@ fn constrain_go_impl(
         // edge's forward morphism was reconstructed by inverting its stored
         // inverse, and a non-invertible discharge degraded to `id` twice over.
         // Here the forward morphism is read directly off the edge.
-        (_, Type::Infer(rv)) if type_level(solver, lhs) <= rv.level(solver) => {
-            crate::ccl::capabilities::lower_capability_levels(solver, lhs, rv.level(solver));
+        (_, Type::Infer(rv)) if !rv.is_barrier() && type_level(solver, lhs) <= rv.level(solver) => {
+            // The content side keeps what can act on `lhs` (`Subst::acting_on_type`).
+            let sl = &sl.acting_on_type(solver, lhs);
             let ups = {
                 let bound = Bound::edge(solver, sr.clone(), lhs.clone(), sl.clone())
                     .with_origin(cache.origins.0);
@@ -2723,12 +2888,12 @@ fn constrain_go_impl(
                         k
                     };
                     if let FunKind::Var(other) = &k {
-                        let edge_subst = kind_edge_subst(solver, sl, rhs, sr);
-                        other.record_under(solver, mine.clone(), false, edge_subst);
+                        let transport = edge_subst(solver, sl, rhs, sr);
+                        other.record_under(solver, mine.clone(), false, transport);
                     }
                     if let FunKind::Var(v) = &mine {
-                        let edge_subst = kind_edge_subst(solver, sr, lhs, sl);
-                        v.record_under(solver, k, true, edge_subst);
+                        let transport = edge_subst(solver, sr, lhs, sl);
+                        v.record_under(solver, k, true, transport);
                     }
                 }
                 ups
@@ -2761,6 +2926,9 @@ fn constrain_go_impl(
                 notify_lower(solver, rv, lhs, cache)?;
             }
             match lhs {
+                Type::Infer(barrier) if barrier.is_barrier() => {
+                    link_barrier_watches(solver, barrier, rv, cache)?
+                }
                 Type::Infer(lv) => {
                     let into = edge_into_holder(solver, sl, sr);
                     link_watches(solver, lv, rv, &into, cache)?
@@ -2777,29 +2945,36 @@ fn constrain_go_impl(
                 // A barrier variable's lowers are not closed against `rv`'s uppers, and
                 // `notify_lower` offers nothing for it, so the watch follows the edge
                 // down as it does for a var-var edge.
-                Type::BarrierVar(barrier) => link_barrier_watches(solver, barrier, rv, cache)?,
                 _ => {}
             }
+            let mut not_compiled = DeferredNotCompiled::default();
             for up in ups.iter() {
                 let Some((tau_l, tau_u)) = bridge_holder_gap(solver, sr, &up.self_subst, Some(rv))
                 else {
                     continue;
                 };
-                cache.with_origins((None, up.origin), |cache| {
+                // Each half of the bridge acts in its edge's frame, as in the arm above.
+                let (low_frame, high_frame) =
+                    (sr.instance_context(rv), up.self_subst.instance_context(rv));
+                let tau_l = tau_l.binders_where(|b| low_frame.contains(b));
+                let tau_u = tau_u.binders_where(|b| high_frame.contains(b));
+                let closed = cache.with_origins((None, up.origin), |cache| {
                     let left = Subst::then(solver, sl, &tau_l);
                     let right = Subst::then(solver, &up.ty_subst, &tau_u);
                     constrain_go(solver, lhs, &up.ty, &left, &right, cache, scope)
-                })?;
+                });
+                not_compiled.check(closed, cache)?;
             }
             let guarded = rv.bounds(solver).guarded_upper.clone();
             if !guarded.is_empty() && cache.checks_guarded {
                 let low = Bound::edge(solver, sr.clone(), lhs.clone(), sl.clone())
                     .with_origin(cache.origins.0);
                 for entry in &guarded {
-                    close_guarded(solver, rv, &low, entry, cache, scope)?;
+                    let closed = close_guarded(solver, rv, &low, entry, cache, scope);
+                    not_compiled.check(closed, cache)?;
                 }
             }
-            Ok(())
+            not_compiled.finish(cache)
         }
 
         // Level mismatch: variable's level is below the other side's.
@@ -2807,7 +2982,7 @@ fn constrain_go_impl(
         // lifted: below its level no use has substituted for it, so carrying one
         // down is the parameter escaping its definition.
         (Type::Infer(lv), _) => {
-            if let Some(param) = escaping_param(rhs, lv.level(solver)) {
+            if let Some(param) = super::levels::escaping_param(solver, rhs, lv.level(solver)) {
                 return Err(ConstrainError::TypeParamEscapes { param });
             }
             let new_rhs = extrude(
@@ -2820,7 +2995,7 @@ fn constrain_go_impl(
             constrain_go(solver, lhs, &new_rhs, sl, sr, cache, scope)
         }
         (_, Type::Infer(rv)) => {
-            if let Some(param) = escaping_param(lhs, rv.level(solver)) {
+            if let Some(param) = super::levels::escaping_param(solver, lhs, rv.level(solver)) {
                 return Err(ConstrainError::TypeParamEscapes { param });
             }
             let new_lhs = extrude(
@@ -3104,33 +3279,33 @@ fn constrain_refined(
         Err(mismatch(solver, lhs, rhs, sl, sr))
     } else if range_demand {
         // Both bases are leaves, so the entailment is the whole edge.
-        let proven = super::smt::smt_sub_at(
+        let answer = super::smt::smt_sub_at(
             solver,
             lbase,
             rbase,
             &lrefs_in_ambient,
             &rrefs_in_ambient,
             scope,
-        )
-        .or_else(|error| smt_undecided_is_mismatch(solver, error, lhs, rhs, sl, sr))?;
-        if proven {
+        );
+        if entailed(solver, answer, lhs, rhs, sl, sr)? {
             Ok(())
         } else {
             Err(mismatch(solver, lhs, rhs, sl, sr))
         }
-    } else if super::smt::smt_sub_guarded(
-        solver,
-        lbase,
-        &lrefs_in_ambient,
-        guard,
-        &rrefs_in_ambient,
-        scope,
-    )
-    .or_else(|error| smt_undecided_is_mismatch(solver, error, lhs, rhs, sl, sr))?
-    {
-        constrain_go(solver, lbase, rbase, sl, sr, cache, scope)
     } else {
-        Err(mismatch(solver, lhs, rhs, sl, sr))
+        let answer = super::smt::smt_sub_guarded(
+            solver,
+            lbase,
+            &lrefs_in_ambient,
+            guard,
+            &rrefs_in_ambient,
+            scope,
+        );
+        if entailed(solver, answer, lhs, rhs, sl, sr)? {
+            constrain_go(solver, lbase, rbase, sl, sr, cache, scope)
+        } else {
+            Err(mismatch(solver, lhs, rhs, sl, sr))
+        }
     }
 }
 
@@ -3155,7 +3330,7 @@ fn record_guarded_upper(
 ) -> Result<(), ConstrainError> {
     // An upper bound sits at or below its holder's level, as the upper-bound arm keeps it.
     let rhs = if type_level(solver, rhs) > lv.level(solver) {
-        if let Some(param) = escaping_param(rhs, lv.level(solver)) {
+        if let Some(param) = super::levels::escaping_param(solver, rhs, lv.level(solver)) {
             return Err(ConstrainError::TypeParamEscapes { param });
         }
         extrude(
@@ -3188,10 +3363,12 @@ fn record_guarded_upper(
         bounds.guarded_upper.push(entry.clone());
         Rc::clone(bounds.lower())
     };
+    let mut not_compiled = DeferredNotCompiled::default();
     for low in lows.iter() {
-        close_guarded(solver, lv, low, &entry, cache, scope)?;
+        let closed = close_guarded(solver, lv, low, &entry, cache, scope);
+        not_compiled.check(closed, cache)?;
     }
-    Ok(())
+    not_compiled.finish(cache)
 }
 
 /// The closure step for a guarded bound: the lower bound `low.ty‹low.ty_subst› <:
@@ -3279,26 +3456,28 @@ fn mismatch(solver: &mut Solver, lhs: &Type, rhs: &Type, sl: &Subst, sr: &Subst)
     }
 }
 
-/// The deficit rule's reading of a solver query that did not answer.
+/// The deficit rule's reading of an entailment query: `Ok(true)` when it is proven.
 ///
-/// A predicate the encoder cannot read leaves the deficit undecided, and undecided is the
-/// answer structural matching already gave: a mismatch. Reporting the encoder's limit instead
-/// would turn an ill-typed program's diagnostic into a note about the encoder. Every other
-/// error is the solver failing, which is reported.
-fn smt_undecided_is_mismatch(
+/// A refuted query is a mismatch. So is one outside the encoded fragment: undecided is the
+/// answer structural matching already gave, and reporting the encoder's limit instead would
+/// turn an ill-typed program's diagnostic into a note about the encoder. An `unknown` is
+/// reported as not proven, with the solver's reason, since only the solver's answer is
+/// missing.
+fn entailed(
     solver: &mut Solver,
-    error: SmtError,
+    answer: Entailment,
     lhs: &Type,
     rhs: &Type,
     sl: &Subst,
     sr: &Subst,
 ) -> Result<bool, ConstrainError> {
-    match error {
-        SmtError::Encoding { .. } => Ok(false),
-        error => Err(ConstrainError::SmtError {
+    match answer {
+        Entailment::Proven => Ok(true),
+        Entailment::Refuted | Entailment::Unreadable => Ok(false),
+        Entailment::NotProven(why) => Err(ConstrainError::NotProven {
             lhs: Box::new(sl.apply_type_in(solver, lhs)),
             rhs: Box::new(sr.apply_type_in(solver, rhs)),
-            error: Box::new(error),
+            why: Box::new(why),
         }),
     }
 }
@@ -3327,25 +3506,10 @@ fn copy_watches(solver: &mut Solver, from: &Rc<InferVar>, to: &Rc<InferVar>) {
     }
 }
 
-/// A type parameter in `ty`'s structure opened above `target_level`, if one is: the
-/// parameter an edge to a variable at `target_level` would carry out of its
-/// definition. Variables are not entered; an edge reaching one records the
-/// parameter on that variable, where the same check meets it.
-fn escaping_param(ty: &Type, target_level: Level) -> Option<Rc<crate::ccl::ty::TypeParam>> {
-    match ty {
-        Type::Param(param) if param.level() > target_level => Some(Rc::clone(param)),
-        Type::FamilyApp(app) if app.param.level() > target_level => Some(Rc::clone(&app.param)),
-        Type::Infer(_) => None,
-        _ => {
-            let mut found = None;
-            ty.walk_children(|child| {
-                if found.is_none() {
-                    found = escaping_param(child, target_level);
-                }
-            });
-            found
-        }
-    }
+/// Whether `ty` is an ordinary inference variable: one that closes its bounds against each
+/// other, unlike a barrier variable ([`InferVar::opaque`]).
+fn is_ordinary_var(ty: &Type) -> bool {
+    matches!(ty, Type::Infer(v) if !v.is_barrier())
 }
 
 /// Lift `ty` so that all its variables live at level ≤ `target_level`.
@@ -3369,49 +3533,44 @@ pub fn extrude(
     cache: &mut ExtrudeCache,
 ) -> Type {
     if type_level(solver, ty) <= target_level {
-        lower_fun_kind_levels(solver, ty, target_level);
-        crate::ccl::capabilities::lower_capability_levels(solver, ty, target_level);
         return ty.clone();
     }
     match ty {
         // Not a type — an annotation-position obligation, erased by
         // `normalize_annotation` before any constraint is emitted (see `Type::BoundedHole`).
-        Type::BoundedHole(_) => {
-            unreachable!(
-                "Type::BoundedHole reached the solver; `normalize_annotation` must erase it"
-            )
+        Type::BoundedHole(_) | Type::BarrierHole(_) => {
+            unreachable!("{ty:?} reached the solver; `normalize_annotation` must erase it")
         }
-        // A fresh barrier variable over the original's bounds, each extruded at `pol`.
-        // Its level is read from its bounds, so extruding them moves it to the target
-        // level. Both lists extrude at the same polarity: a positive extrusion widens
-        // the lowers, so the resolution can only grow, and widens the uppers it is
-        // checked against with it; a negative one narrows both.
+        // A barrier variable's proxy is a barrier variable at the target level over the
+        // original's bounds, each extruded at `pol`, standing where the original does. Both
+        // lists extrude at the same polarity: a positive extrusion widens the lowers, so the
+        // resolution can only grow, and widens the uppers it is checked against with it; a
+        // negative one narrows both. An ordinary proxy would close the original's lowers,
+        // refinements naming its opaque binders included, against what it flows into.
         //
-        // The copy is linked to the original through a fresh variable `?v` at the target
-        // level, as an `Infer` proxy is: `B <: ?v <: B'` at a positive extrusion,
-        // `B' <: ?v <: B` at a negative one. Each edge is recorded on the barrier
-        // variable, not on `?v`: a barrier variable's level is its bounds' maximum, so
-        // `?v` at the target level leaves `B'` there, and `?v` cannot hold `B` as a bound
-        // without sitting above the target level, so `?v` has no bounds of its own. A
-        // bound reaching `B` after a positive extrusion then reaches `B'` through the
+        // The proxy is linked to the original through a fresh variable `?v` at the target
+        // level: `B <: ?v <: B'` at a positive extrusion, `B' <: ?v <: B` at a negative one.
+        // A bound reaching `B` after a positive extrusion then reaches `B'` through the
         // barrier checks: `B`'s resolution is checked against `?v`, which records it as a
-        // lower bound of `?v`, and compacting `B'` reads the lower bounds of `?v`, one of
-        // its own lowers. A negative extrusion mirrors it with `B` and `B'` exchanged.
-        Type::BarrierVar(barrier) => {
-            if let Some(existing) = cache.barrier_vars.get(&(barrier.uid, pol)) {
-                return Type::BarrierVar(Rc::clone(existing));
+        // lower bound of `?v`, and compacting `B'` reads the lower bounds of `?v`, one of its
+        // own lowers. A negative extrusion mirrors it with `B` and `B'` exchanged.
+        Type::Infer(barrier) if barrier.is_barrier() => {
+            if let Some(existing) = cache.vars.get(&(barrier.uid, pol)) {
+                return Type::Infer(Rc::clone(existing));
             }
-            // Registered before the bounds are extruded, as `freshen_above` registers
-            // its copy: a bound reaching `B` through structure resolves to `B'` instead
-            // of extruding `B` again.
-            let fresh =
-                BarrierVar::fresh(solver, Rc::clone(barrier.opaque()), Vec::new(), Vec::new());
-            cache
-                .barrier_vars
-                .insert((barrier.uid, pol), Rc::clone(&fresh));
+            let opaque = Rc::clone(
+                barrier
+                    .opaque()
+                    .expect("a barrier variable has opaque binders"),
+            );
+            // Registered before the bounds are extruded, as `freshen_above` registers its
+            // copy: a bound reaching `B` through structure resolves to `B'` instead of
+            // extruding `B` again.
+            let fresh = InferVar::barrier(solver, target_level, &barrier.telescope, opaque);
+            cache.vars.insert((barrier.uid, pol), Rc::clone(&fresh));
             // Snapshot bounds before recursing, as the `Infer` arm does.
-            let lows = barrier.lowers(solver).to_vec();
-            let ups = barrier.uppers(solver).to_vec();
+            let lows = Rc::clone(barrier.bounds(solver).lower());
+            let ups = barrier.barrier_uppers(solver);
             let mut extrude_bound = |solver: &mut Solver, b: &Bound| Bound {
                 origin: b.origin,
                 self_subst: b.self_subst.clone(),
@@ -3422,34 +3581,36 @@ pub fn extrude(
             let new_lows: Vec<_> = lows.iter().map(|b| extrude_bound(solver, b)).collect();
             let new_ups: Vec<_> = ups
                 .iter()
-                .map(|u| BarrierUpper {
-                    bound: extrude_bound(solver, &u.bound),
-                    report: u.report.clone(),
-                })
+                .map(|u| extrude_bound(solver, &u.bound))
                 .collect();
-            *fresh.lowers_mut(solver) = new_lows;
-            *fresh.uppers_mut(solver) = new_ups;
-            // The bounds above are direct writes, so the copy carries the original's
-            // watches, as `copy_watches` gives a proxy its original's.
-            let watches = barrier.watches(solver).to_vec();
-            fresh.watches_mut(solver).extend(watches);
+            fresh.bounds_mut(solver).set_lower(new_lows);
+            fresh.bounds_mut(solver).set_upper(new_ups);
+            for (i, u) in ups.iter().enumerate() {
+                if let Some(report) = &u.report {
+                    fresh.report_upper(solver, i, Rc::clone(report));
+                }
+            }
+            // The bounds above are direct writes, so the proxy carries the original's
+            // watches, as an ordinary proxy does.
+            copy_watches(solver, barrier, &fresh);
             let link = Type::Infer(InferVar::fresh(solver, target_level));
             let (from, to) = if pol {
                 (barrier, &fresh)
             } else {
                 (&fresh, barrier)
             };
-            from.uppers_mut(solver)
-                .push(BarrierUpper::unreported(Bound::conc(link.clone())));
-            to.lowers_mut(solver).push(Bound::conc(link));
-            Type::BarrierVar(fresh)
+            from.bounds_mut(solver)
+                .upper_mut()
+                .push(Bound::conc(link.clone()));
+            to.bounds_mut(solver).lower_mut().push(Bound::conc(link));
+            Type::Infer(fresh)
         }
         Type::Base(_)
         | Type::UIntRange(_)
         | Type::DataSource(_)
         | Type::Undetermined(_)
         | Type::ChanDom(..)
-        | Type::Txn
+        | Type::Txn(_)
         | Type::Hole
         | Type::SharedHole(_) => ty.clone(),
         // A domain is an index type and extrudes as an invariant argument does; the body at
@@ -3489,15 +3650,9 @@ pub fn extrude(
             codomain: c,
             capabilities,
         } => Type::Fun {
-            // A capability variable crossing to a shallower level is no longer local to the
-            // scope it was minted in, so it moves rather than being copied: an instantiation
-            // of the deeper scope's scheme then shares it.
-            capabilities: {
-                if let Repr::Var(v) = capabilities.repr() {
-                    v.lower_level(solver, target_level);
-                }
-                capabilities.clone()
-            },
+            // A function's capabilities are what calling it does, so they cross at the
+            // function's polarity, through a proxy as a variable does.
+            capabilities: extrude_capabilities(solver, capabilities, &[pol], target_level, cache),
             binder: binder.clone(),
             // A sum's **candidates** are an invariant position, so they cross a level
             // boundary through two-way proxies rather than the polar one-way
@@ -3507,8 +3662,7 @@ pub fn extrude(
             // and silently drops the other, which for a candidate is usually fatal.
             fun_kind: match fun_kind {
                 FunKind::Var(kind) => {
-                    kind.place_at(solver, target_level);
-                    fun_kind.clone()
+                    FunKind::Var(extrude_kind(solver, kind, &[pol], target_level, cache))
                 }
                 FunKind::Data(Some(ws)) => FunKind::Data(Some(Rc::new(
                     ws.iter()
@@ -3597,13 +3751,29 @@ pub fn extrude(
             else {
                 unreachable!("a history's function is an unrefined function, got {function}")
             };
+            let fun_kind = match fun_kind {
+                FunKind::Var(kind) => FunKind::Var(extrude_kind(
+                    solver,
+                    kind,
+                    &[true, false],
+                    target_level,
+                    cache,
+                )),
+                other => other.clone(),
+            };
             Type::history_over(
                 Type::Fun {
                     binder: binder.clone(),
-                    fun_kind: fun_kind.clone(),
+                    fun_kind,
                     domain: Box::new(extrude_invariant(solver, domain, target_level, cache)),
                     codomain: Box::new(extrude_invariant(solver, codomain, target_level, cache)),
-                    capabilities: capabilities.clone(),
+                    capabilities: extrude_capabilities(
+                        solver,
+                        capabilities,
+                        &[true, false],
+                        target_level,
+                        cache,
+                    ),
                 },
                 *history_kind,
             )
@@ -3626,6 +3796,8 @@ pub fn extrude(
                 home: (),
                 // The original's: the bounds copied below close against the same scope.
                 telescope: (),
+                // None: a barrier variable extrudes in its own arm, above.
+                opaque: (),
                 // Linked to the original, and the side the polarity reads copied, below.
                 bounds: (),
                 // Its own funkind variable, related to the original's as the link bound relates
@@ -3643,6 +3815,8 @@ pub fn extrude(
                 stands_for: (),
                 // `inherit_witness_placement`.
                 witness_scopes: (),
+                // None: a barrier variable extrudes in its own arm, above.
+                barrier: (),
             } = tv.fields(solver);
             let nvs = InferVar::fresh_in(solver, target_level, &tv.telescope);
             nvs.inherit_witness_placement(solver, tv);
@@ -3733,23 +3907,285 @@ fn relate_proxy_funkinds(
     directions: &[bool],
 ) {
     for &positive in directions {
-        let (lower, upper) = if positive {
-            (original, proxy)
-        } else {
-            (proxy, original)
-        };
-        upper
-            .fun_kind()
-            .record(solver, FunKind::Var(Rc::clone(lower.fun_kind())), true);
-        lower
-            .fun_kind()
-            .record(solver, FunKind::Var(Rc::clone(upper.fun_kind())), false);
+        relate_proxy_kind(solver, original.fun_kind(), proxy.fun_kind(), positive);
     }
 }
 
+/// Record between the funkind variables `original` and `proxy` the edges a link in the direction
+/// `positive` draws: `original <: proxy` for a positive one, `proxy <: original` for a negative
+/// one, each recorded on both ends.
+fn relate_proxy_kind(
+    solver: &mut Solver,
+    original: &Rc<crate::ccl::ty::FunKindVar>,
+    proxy: &Rc<crate::ccl::ty::FunKindVar>,
+    positive: bool,
+) {
+    let (lower, upper) = if positive {
+        (original, proxy)
+    } else {
+        (proxy, original)
+    };
+    upper.record(solver, FunKind::Var(Rc::clone(lower)), true);
+    lower.record(solver, FunKind::Var(Rc::clone(upper)), false);
+}
+
+/// `kind` as seen from `target_level`: itself where it stands at or below it, and otherwise a
+/// proxy at the target level related to it in each of `directions`, as [`relate_proxy_funkinds`]
+/// relates a proxy variable's funkind variable to its original's. One proxy serves a direction;
+/// a two-way extrusion adds the missing direction to a one-way proxy rather than minting another.
+///
+/// The proxy binds the original's binders ([`crate::ccl::ty::FunKindVar::proxy`]): the parts of
+/// the function type it stands in name them, and so do the telescopes of the variables in those
+/// parts, which a proxy variable inherits.
+fn extrude_kind(
+    solver: &mut Solver,
+    kind: &Rc<crate::ccl::ty::FunKindVar>,
+    directions: &[bool],
+    target_level: Level,
+    cache: &mut ExtrudeCache,
+) -> Rc<crate::ccl::ty::FunKindVar> {
+    if kind.level(solver) <= target_level {
+        return Rc::clone(kind);
+    }
+    let proxy = directions
+        .iter()
+        .find_map(|d| cache.kinds.get(&(kind.uid, *d)).cloned())
+        .unwrap_or_else(|| crate::ccl::ty::FunKindVar::proxy(solver, target_level, kind));
+    for &positive in directions {
+        if cache
+            .kinds
+            .get(&(kind.uid, positive))
+            .is_some_and(|p| Rc::ptr_eq(p, &proxy))
+        {
+            continue;
+        }
+        relate_proxy_kind(solver, kind, &proxy, positive);
+        cache.kinds.insert((kind.uid, positive), Rc::clone(&proxy));
+    }
+    proxy
+}
+
+/// `capabilities` as seen from `target_level`: every capability variable and every type they
+/// hold, rewritten to stand at the target level. That covers a variable, a known or written set,
+/// and each part of a union with its catch types.
+///
+/// A capability variable above the target crosses through a proxy there in each of
+/// `directions`. A positive proxy holds what the original holds (`original → proxy`); a negative
+/// one flows into the original (`proxy → original`). An instantiation that copies the original
+/// keeps the copy's edge to the proxy, which stands outside it
+/// ([`crate::ccl::infer::solver::scheme`]).
+///
+/// A raised type takes the polarity of the position the capabilities stand at, both directions
+/// at an invariant one.
+///
+/// A requirement's arguments, an exclusion's types and a catch's types are invariant: they
+/// extrude in both directions.
+fn extrude_capabilities(
+    solver: &mut Solver,
+    capabilities: &Capabilities,
+    directions: &[bool],
+    target_level: Level,
+    cache: &mut ExtrudeCache,
+) -> Capabilities {
+    match capabilities.repr() {
+        Repr::Var(v) => Capabilities::var(extrude_capability_var(
+            solver,
+            v,
+            directions,
+            target_level,
+            cache,
+        )),
+        Repr::Known(set) => Capabilities::known(extrude_capability_set(
+            solver,
+            set,
+            directions,
+            target_level,
+            cache,
+        )),
+        Repr::Written(written) => {
+            let mut written = written.clone();
+            written.set =
+                extrude_capability_set(solver, &written.set, directions, target_level, cache);
+            Capabilities::written(written)
+        }
+        Repr::Children(_) => capabilities.map_children(|part, catches| {
+            let part = extrude_capabilities(solver, part, directions, target_level, cache);
+            let catches = catches.map(|types| {
+                Rc::from(
+                    types
+                        .iter()
+                        .map(|ty| extrude_invariant(solver, ty, target_level, cache))
+                        .collect::<Vec<_>>(),
+                )
+            });
+            (part, catches)
+        }),
+    }
+}
+
+fn extrude_capability_var(
+    solver: &mut Solver,
+    original: &Rc<crate::ccl::capabilities::CapabilityVar>,
+    directions: &[bool],
+    target_level: Level,
+    cache: &mut ExtrudeCache,
+) -> Rc<crate::ccl::capabilities::CapabilityVar> {
+    if original.level(solver) <= target_level {
+        return Rc::clone(original);
+    }
+    let proxy = directions
+        .iter()
+        .find_map(|d| cache.capabilities.get(&(original.uid, *d)).cloned())
+        .unwrap_or_else(|| {
+            crate::ccl::capabilities::CapabilityVar::fresh(
+                solver,
+                target_level,
+                &original.telescope,
+            )
+        });
+    for &positive in directions {
+        if cache
+            .capabilities
+            .get(&(original.uid, positive))
+            .is_some_and(|p| Rc::ptr_eq(p, &proxy))
+        {
+            continue;
+        }
+        let filter = Filter::default();
+        if positive {
+            proxy.flows_from(solver, original, filter);
+        } else {
+            // What flows into the original at the lower level flows into the proxy: an input
+            // each use supplies to it is supplied to the proxy.
+            let open = original.open_input(solver);
+            proxy.set_open_input(solver, open);
+            original.flows_from(solver, &proxy, filter);
+        }
+        cache
+            .capabilities
+            .insert((original.uid, positive), Rc::clone(&proxy));
+    }
+    proxy
+}
+
+fn extrude_capability_set(
+    solver: &mut Solver,
+    set: &crate::ccl::capabilities::CapabilitySet,
+    directions: &[bool],
+    level: Level,
+    cache: &mut ExtrudeCache,
+) -> crate::ccl::capabilities::CapabilitySet {
+    let mut set = set.clone();
+    set.requires = set
+        .requires
+        .iter()
+        .map(|r| extrude_requirement(solver, r, level, cache))
+        .collect();
+    set.causes = set
+        .causes
+        .iter()
+        .map(|e| extrude_effect(solver, e, directions, level, cache))
+        .collect();
+    set.vars = set
+        .vars
+        .values()
+        .map(|v| {
+            let v = extrude_capability_var(solver, v, directions, level, cache);
+            (v.uid, v)
+        })
+        .collect();
+    set.params = set
+        .params
+        .into_iter()
+        .map(|mut p| {
+            p.except = extrude_exclusions(solver, &p.except, level, cache);
+            p
+        })
+        .collect();
+    set.tops = set
+        .tops
+        .into_iter()
+        .map(|mut top| {
+            top.except = extrude_exclusions(solver, &top.except, level, cache);
+            top
+        })
+        .collect();
+    set
+}
+
+fn extrude_requirement(
+    solver: &mut Solver,
+    requirement: &crate::ccl::capabilities::Requirement,
+    level: Level,
+    cache: &mut ExtrudeCache,
+) -> crate::ccl::capabilities::Requirement {
+    if requirement.ordering().is_some() {
+        return requirement.clone();
+    }
+    requirement.map_types(|ty| extrude_invariant(solver, ty, level, cache))
+}
+
+fn extrude_effect(
+    solver: &mut Solver,
+    effect: &crate::ccl::capabilities::Effect,
+    directions: &[bool],
+    level: Level,
+    cache: &mut ExtrudeCache,
+) -> crate::ccl::capabilities::Effect {
+    use crate::ccl::capabilities::{Effect, Raised};
+    match effect {
+        Effect::Raise(raised) => {
+            let ty = match directions {
+                [positive] => extrude(solver, &raised.ty, *positive, level, cache),
+                _ => extrude_invariant(solver, &raised.ty, level, cache),
+            };
+            Effect::Raise(Raised {
+                ty,
+                ..raised.clone()
+            })
+        }
+        _ => effect.clone(),
+    }
+}
+
+#[expect(
+    clippy::mutable_key_type,
+    reason = "capability ordering does not read solver state"
+)]
+fn extrude_exclusions(
+    solver: &mut Solver,
+    exclusions: &std::collections::BTreeSet<crate::ccl::capabilities::Capability>,
+    level: Level,
+    cache: &mut ExtrudeCache,
+) -> std::collections::BTreeSet<crate::ccl::capabilities::Capability> {
+    use crate::ccl::capabilities::Capability;
+    exclusions
+        .iter()
+        .map(|item| match item {
+            Capability::Requires(r) => {
+                Capability::Requires(extrude_requirement(solver, r, level, cache))
+            }
+            Capability::Causes(e) => {
+                Capability::Causes(extrude_effect(solver, e, &[true, false], level, cache))
+            }
+            Capability::Param(p) => {
+                let mut p = p.clone();
+                p.except = extrude_exclusions(solver, &p.except, level, cache);
+                Capability::Param(p)
+            }
+            Capability::Every(top) => {
+                let mut top = top.clone();
+                top.except = extrude_exclusions(solver, &top.except, level, cache);
+                Capability::Every(top)
+            }
+        })
+        .collect()
+}
+
 /// `ty` as seen from `level`: every variable it reaches above `level` is moved down to
-/// `level`, through its bounds and kinds transitively, and the returned type's channel
-/// names are at `level` too.
+/// `level`, through type variables' bounds and kinds transitively, each function type's
+/// funkind and capability variables included, and the returned type's channel names are at
+/// `level` too.
 ///
 /// A monomorphic binding's right-hand side is emitted one level above the binding,
 /// where a generalized sibling's is, so its variables and its `defer`'s channel would
@@ -3774,53 +4210,57 @@ fn lower_chan_levels(ty: &mut Type, level: Level) {
 }
 
 fn lower_var_levels(solver: &mut Solver, ty: &Type, level: Level) {
-    if type_level(solver, ty) <= level {
-        lower_fun_kind_levels(solver, ty, level);
-        return;
+    use super::held::{Held, HeldVisitor, HoldsSolverState};
+    // Lowering a monomorphic binding also covers the handles in its held terms.
+    #[derive(Default)]
+    struct Handles {
+        pending: Vec<Held>,
+        terms: std::collections::HashSet<*const crate::ccl::TypedExpr>,
     }
-    if let Type::Infer(v) = ty {
-        // Lowered before its bounds are walked, which is what ends a cycle.
-        v.lower_level(solver, level);
-        let bounds = v.bounds(solver);
-        let reached: Vec<Type> = bounds
-            .lower()
-            .iter()
-            .chain(bounds.upper().iter())
-            .chain(bounds.guarded_upper.iter().map(|g| &g.bound))
-            .map(|b| b.ty.clone())
-            .chain(
-                bounds
-                    .type_kinds
-                    .iter()
-                    .flat_map(|k| k.children().iter().cloned()),
-            )
-            .collect();
-        for t in &reached {
-            lower_var_levels(solver, t, level);
+    impl HeldVisitor for Handles {
+        fn held(&mut self, held: Held) {
+            if !matches!(held, Held::Ordering(_) | Held::Obligation(_)) {
+                self.pending.push(held);
+            }
         }
-        return;
+        fn enter_term(&mut self, term: &Rc<crate::ccl::TypedExpr>) -> bool {
+            self.terms.insert(Rc::as_ptr(term))
+        }
+        fn enter_ordering(&mut self, _: &crate::ccl::capabilities::Requirement) -> bool {
+            false
+        }
     }
-    if let Type::Fun {
-        fun_kind: FunKind::Var(kind),
-        ..
-    } = ty
-    {
-        kind.place_at(solver, level);
+    let mut handles = Handles::default();
+    ty.walk_held(&mut handles);
+    while let Some(held) = handles.pending.pop() {
+        if held.level(solver).is_none_or(|at| at <= level) {
+            continue;
+        }
+        match held {
+            Held::Infer(v) => {
+                // Lower before following its bounds, so a cycle returns to a lowered variable.
+                v.lower_level(solver, level);
+                handles.pending.push(Held::FunKind(Rc::clone(v.fun_kind())));
+                let bounds = v.bounds(solver);
+                for b in bounds
+                    .lower()
+                    .iter()
+                    .chain(bounds.upper().iter())
+                    .chain(bounds.guarded_upper.iter().map(|g| &g.bound))
+                {
+                    b.ty.walk_held(&mut handles);
+                }
+                for kind in &bounds.type_kinds {
+                    for ty in kind.children() {
+                        ty.walk_held(&mut handles);
+                    }
+                }
+            }
+            Held::FunKind(k) => k.lower_level(solver, level),
+            Held::Capability(v) => v.lower_level(solver, level),
+            Held::Ordering(_) | Held::Obligation(_) => unreachable!(),
+        }
     }
-    ty.walk_children(|child| lower_var_levels(solver, child, level));
-}
-
-/// Function kinds cross a scope boundary even when their domains and codomains have no type
-/// variable above it. `type_level` omits the kind variable's own level.
-fn lower_fun_kind_levels(solver: &mut Solver, ty: &Type, level: Level) {
-    if let Type::Fun {
-        fun_kind: FunKind::Var(kind),
-        ..
-    } = ty
-    {
-        kind.place_at(solver, level);
-    }
-    ty.walk_children(|child| lower_fun_kind_levels(solver, child, level));
 }
 
 /// Extrusion for an *invariant* position — a [`Type::History`] payload.
@@ -3867,7 +4307,6 @@ fn extrude_invariant(
     cache: &mut ExtrudeCache,
 ) -> Type {
     if type_level(solver, ty) <= target_level {
-        lower_fun_kind_levels(solver, ty, target_level);
         return ty.clone();
     }
     match ty {
@@ -3909,6 +4348,8 @@ fn extrude_invariant(
                 home: (),
                 // The original's: the bounds copied below close against the same scope.
                 telescope: (),
+                // None: a barrier variable extrudes in its own arm, above.
+                opaque: (),
                 // Linked both ways, and both sides copied, below.
                 bounds: (),
                 // Its own funkind variable, related to the original's as the link bound relates
@@ -3926,6 +4367,8 @@ fn extrude_invariant(
                 stands_for: (),
                 // `inherit_witness_placement`.
                 witness_scopes: (),
+                // None: a barrier variable extrudes in its own arm, above.
+                barrier: (),
             } = tv.fields(solver);
             nvs.inherit_witness_placement(solver, tv);
             nvs.inherit_stands_for(solver, tv);
@@ -4005,14 +4448,19 @@ fn extrude_invariant(
         // itself invariant; refinement predicates are not walked (same as
         // the polar extrusion).
         _ => {
-            if let Type::Fun {
-                fun_kind: FunKind::Var(kind),
-                ..
-            } = ty
-            {
-                kind.place_at(solver, target_level);
-            }
             let mut out = ty.clone();
+            if let Type::Fun {
+                fun_kind,
+                capabilities,
+                ..
+            } = &mut out
+            {
+                if let FunKind::Var(kind) = fun_kind {
+                    *kind = extrude_kind(solver, kind, &[true, false], target_level, cache);
+                }
+                *capabilities =
+                    extrude_capabilities(solver, capabilities, &[true, false], target_level, cache);
+            }
             out.walk_children_mut(|t| *t = extrude_invariant(solver, t, target_level, cache));
             out
         }
@@ -4057,6 +4505,83 @@ mod tests {
         BaseType, BinOpKind, CompareKind, Lit, Name, Refinement, Type, TypedExpr, TypedExprNode,
     };
 
+    #[test]
+    fn distinct_instance_domains_do_not_join_their_holder() {
+        let solver = &mut Solver::new();
+        let x = Name::fresh("x");
+        let holder = InferVar::fresh_in(
+            solver,
+            0,
+            &crate::ccl::infer_var::Telescope::empty().extended(x.clone()),
+        );
+        let left = Type::data_fun(Type::UIntRange(2), Type::Base(BaseType::Int));
+        let right = Type::data_fun(Type::UIntRange(3), Type::Base(BaseType::Int));
+        assert!(
+            distinct_data_domains(
+                solver,
+                &holder,
+                &[Bound::conc(left.clone()), Bound::conc(right.clone())]
+            )
+            .is_some()
+        );
+        let a = Bound::edge(
+            solver,
+            Subst::discharge(x.clone(), TypedExpr::lit(Lit::Int(0))),
+            left,
+            Subst::id(),
+        );
+        let b = Bound::edge(
+            solver,
+            Subst::discharge(x, TypedExpr::lit(Lit::Int(1))),
+            right,
+            Subst::id(),
+        );
+        assert!(distinct_data_domains(solver, &holder, &[a, b]).is_none());
+    }
+
+    /// Two collections on one instance of their holder bound one type, so their distinct
+    /// domains conflict.
+    #[test]
+    fn distinct_domains_on_one_instance_conflict() {
+        let solver = &mut Solver::new();
+        let x = Name::fresh("x");
+        let holder = InferVar::fresh_in(
+            solver,
+            0,
+            &crate::ccl::infer_var::Telescope::empty().extended(x.clone()),
+        );
+        let at_zero = || Subst::discharge(x.clone(), TypedExpr::lit(Lit::Int(0)));
+        let left = Type::data_fun(Type::UIntRange(2), Type::Base(BaseType::Int));
+        let right = Type::data_fun(Type::UIntRange(3), Type::Base(BaseType::Int));
+        let a = Bound::edge(solver, at_zero(), left, Subst::id());
+        let b = Bound::edge(solver, at_zero(), right, Subst::id());
+        assert!(distinct_data_domains(solver, &holder, &[a, b]).is_some());
+    }
+
+    /// A collection on the holder bounds each instance of it as well, so its domain conflicts with
+    /// a distinct one on an instance.
+    #[test]
+    fn a_holder_s_domain_conflicts_with_a_distinct_one_on_its_instance() {
+        let solver = &mut Solver::new();
+        let x = Name::fresh("x");
+        let holder = InferVar::fresh_in(
+            solver,
+            0,
+            &crate::ccl::infer_var::Telescope::empty().extended(x.clone()),
+        );
+        let own = Bound::conc(Type::data_fun(
+            Type::UIntRange(2),
+            Type::Base(BaseType::Int),
+        ));
+        let on_instance = Bound::edge(
+            solver,
+            Subst::discharge(x, TypedExpr::lit(Lit::Int(0))),
+            Type::data_fun(Type::UIntRange(3), Type::Base(BaseType::Int)),
+            Subst::id(),
+        );
+        assert!(distinct_data_domains(solver, &holder, &[own, on_instance]).is_some());
+    }
+
     /// A plain tuple and the dependent tuple of the same components, which reads no component,
     /// are two types and one data domain, so collections over them are not distinct.
     #[test]
@@ -4070,14 +4595,14 @@ mod tests {
             Bound::conc(Type::data_fun(plain, Type::Base(BaseType::Int))),
             Bound::conc(Type::data_fun(dependent, Type::Base(BaseType::Int))),
         ];
-        assert!(distinct_data_domains(solver, &lows).is_none());
+        let holder = InferVar::fresh(solver, 0);
+        assert!(distinct_data_domains(solver, &holder, &lows).is_none());
     }
 
     #[test]
     fn monomorphic_functions_keep_their_kind_at_the_bindings_level() {
         let solver = &mut Solver::new();
-        let kind = FunKindVar::fresh(solver);
-        kind.place_at(solver, 2);
+        let kind = FunKindVar::fresh(solver, 2, &crate::ccl::infer_var::Telescope::empty());
         let function = Type::Fun {
             binder: FunBinder::None,
             fun_kind: FunKind::Var(Rc::clone(&kind)),
@@ -4086,18 +4611,20 @@ mod tests {
             capabilities: Capabilities::none(),
         };
         let nested = Type::Tuple(vec![function]);
-        assert_eq!(type_level(solver, &nested), 0);
+        assert_eq!(type_level(solver, &nested), 2);
         lower_levels(solver, &nested, 0);
-        assert_eq!(kind.level(solver), Some(0));
+        assert_eq!(kind.level(solver), 0);
+        assert_eq!(type_level(solver, &nested), 0);
     }
 
+    /// Extrusion gives a function's kind above the target a proxy at the target, which binds the
+    /// original's binders: the parts of the function name them. The original stays where it is.
     #[test]
-    fn extrusion_moves_a_functions_kind_with_its_type() {
+    fn extrusion_proxies_a_functions_kind_binding_its_binders() {
         let solver = &mut Solver::new();
         for has_variable in [false, true] {
             for invariant in [false, true] {
-                let kind = FunKindVar::fresh(solver);
-                kind.place_at(solver, 2);
+                let kind = FunKindVar::fresh(solver, 2, &crate::ccl::infer_var::Telescope::empty());
                 let function = Type::Fun {
                     binder: FunBinder::None,
                     fun_kind: FunKind::Var(Rc::clone(&kind)),
@@ -4115,8 +4642,150 @@ mod tests {
                     extrude(solver, &function, true, 0, &mut ExtrudeCache::new())
                 };
                 assert_eq!(type_level(solver, &extruded), 0);
-                assert_eq!(kind.level(solver), Some(0));
+                assert_eq!(kind.level(solver), 2);
+                let Type::Fun {
+                    fun_kind: FunKind::Var(proxy),
+                    ..
+                } = &extruded
+                else {
+                    panic!("a function extrudes to a function over a kind variable: {extruded}");
+                };
+                assert!(!Rc::ptr_eq(proxy, &kind));
+                assert_eq!(proxy.level(solver), 0);
+                assert_eq!(proxy.binder_id_at(solver, 0), kind.binder_id_at(solver, 0));
             }
+        }
+    }
+
+    #[test]
+    fn capability_exclusions_cross_levels_with_their_types() {
+        use super::super::held::{Held, HoldsSolverState};
+        use super::super::scheme::{FreshenCache, FreshenLevel, freshen_above};
+        use crate::ccl::capabilities::{Capability, CapabilitySet, Effect, Every, Raised};
+        let solver = &mut Solver::new();
+        let raised = InferVar::fresh(solver, 2);
+        let excluded = InferVar::fresh(solver, 3);
+        let function = Type::Fun {
+            binder: FunBinder::None,
+            fun_kind: FunKind::Compute,
+            domain: Box::new(prim(BaseType::Int)),
+            codomain: Box::new(prim(BaseType::Int)),
+            capabilities: Capabilities::known(CapabilitySet {
+                causes: [Effect::Raise(Raised::at(
+                    crate::ccl::provenance::NodeId::fresh(),
+                    Type::Infer(Rc::clone(&raised)),
+                ))]
+                .into(),
+                tops: [Every {
+                    except: [Capability::Causes(Effect::Raise(Raised::at(
+                        crate::ccl::provenance::NodeId::fresh(),
+                        Type::Infer(Rc::clone(&excluded)),
+                    )))]
+                    .into(),
+                    ..Every::of_direction(true)
+                }]
+                .into(),
+                ..Default::default()
+            }),
+        };
+        assert_eq!(type_level(solver, &function), 3);
+        for positive in [true, false] {
+            let cache = &mut ExtrudeCache::new();
+            let copy = extrude(solver, &function, positive, 0, cache);
+            assert_eq!(type_level(solver, &copy), 0);
+            let mut vars = Vec::new();
+            copy.walk_held(&mut |h| {
+                if let Held::Infer(v) = h {
+                    vars.push(v);
+                }
+            });
+            assert_eq!(vars.len(), 2);
+            assert!(
+                vars.iter()
+                    .all(|v| v.uid != raised.uid && v.uid != excluded.uid)
+            );
+            let points_to = |proxy: &Rc<InferVar>| {
+                let uid = proxy.uid;
+                move |b: &Bound| matches!(&b.ty, Type::Infer(v) if v.uid == uid)
+            };
+            // The raised type crosses in its position's direction only: the original flows into
+            // its proxy at a positive position, and the proxy into the original at a negative one.
+            let raised_proxy = &cache.vars[&(raised.uid, positive)];
+            assert!(!cache.vars.contains_key(&(raised.uid, !positive)));
+            let (into_proxy, from_proxy) = (
+                raised
+                    .bounds(solver)
+                    .upper()
+                    .iter()
+                    .any(points_to(raised_proxy)),
+                raised
+                    .bounds(solver)
+                    .lower()
+                    .iter()
+                    .any(points_to(raised_proxy)),
+            );
+            assert_eq!((into_proxy, from_proxy), (positive, !positive));
+            // The excluded type is invariant: one proxy, linked both ways.
+            let excluded_proxy = &cache.vars[&(excluded.uid, true)];
+            assert!(Rc::ptr_eq(
+                excluded_proxy,
+                &cache.vars[&(excluded.uid, false)]
+            ));
+            let links = excluded.bounds(solver);
+            assert!(links.lower().iter().any(points_to(excluded_proxy)));
+            assert!(links.upper().iter().any(points_to(excluded_proxy)));
+        }
+        let copy = freshen_above(
+            solver,
+            0,
+            &function,
+            FreshenLevel::At(1),
+            &mut FreshenCache::new(),
+        );
+        assert_eq!(type_level(solver, &copy), 1);
+        assert_eq!(type_level(solver, &function), 3);
+        let mono = lower_levels(solver, &function, 0);
+        assert_eq!(type_level(solver, &mono), 0);
+    }
+
+    #[rstest::rstest]
+    #[case(&[true][..])]
+    #[case(&[false][..])]
+    #[case(&[true, false][..])]
+    fn capability_extrusion_preserves_each_requested_direction(#[case] directions: &[bool]) {
+        use crate::ccl::capabilities::CapabilityVar;
+        let solver = &mut Solver::new();
+        let original = CapabilityVar::fresh(solver, 2, &crate::ccl::infer_var::Telescope::empty());
+        original.set_open_input(solver, true);
+        let extruded = extrude_capabilities(
+            solver,
+            &Capabilities::var(Rc::clone(&original)),
+            directions,
+            0,
+            &mut ExtrudeCache::new(),
+        );
+        let Repr::Var(proxy) = extruded.repr() else {
+            unreachable!()
+        };
+        assert_ne!(proxy.uid, original.uid);
+        assert_eq!(proxy.level(solver), 0);
+        assert_eq!(original.level(solver), 2);
+        assert_eq!(
+            proxy
+                .incoming(solver)
+                .iter()
+                .any(|(v, _)| v.uid == original.uid),
+            directions.contains(&true),
+        );
+        assert_eq!(
+            original
+                .incoming(solver)
+                .iter()
+                .any(|(v, _)| v.uid == proxy.uid),
+            directions.contains(&false),
+        );
+        if directions.contains(&false) {
+            assert!(proxy.open_input(solver));
         }
     }
 
@@ -4183,7 +4852,7 @@ mod tests {
     }
 
     #[test]
-    fn solver_failures_report_the_substituted_sides() {
+    fn an_unproven_edge_reports_the_substituted_sides() {
         use crate::ccl::ty::{FamilyApp, TypeParam};
         let solver = &mut Solver::new();
         let ty = Type::FamilyApp(FamilyApp::new(
@@ -4192,11 +4861,11 @@ mod tests {
         ));
         let sl = Subst::discharge("n", TypedExpr::lit(Lit::Int(1)));
         let sr = Subst::discharge("n", TypedExpr::lit(Lit::Int(2)));
-        let error =
-            smt_undecided_is_mismatch(solver, SmtError::SolverReportedUnknown, &ty, &ty, &sl, &sr)
-                .expect_err("an unanswered query reports a solver failure");
-        let ConstrainError::SmtError { lhs, rhs, .. } = error else {
-            panic!("expected a solver failure, got {error:?}");
+        let answer = Entailment::NotProven(Undecided::ResourceLimit);
+        let error = entailed(solver, answer, &ty, &ty, &sl, &sr)
+            .expect_err("an unanswered query is not proven");
+        let ConstrainError::NotProven { lhs, rhs, .. } = error else {
+            panic!("expected a not-proven edge, got {error:?}");
         };
         assert_eq!(*lhs, sl.apply_type_in(solver, &ty));
         assert_eq!(*rhs, sr.apply_type_in(solver, &ty));
@@ -4343,23 +5012,30 @@ mod tests {
     fn extruding_a_barrier_reaching_itself_through_its_lower_reuses_the_copy() {
         let solver = &mut Solver::new();
         for pol in [true, false] {
-            let barrier = BarrierVar::fresh(solver, Rc::from([]), Vec::new(), Vec::new());
-            let b = Type::BarrierVar(Rc::clone(&barrier));
+            // At level 1, the level its lower bound's domain stands at.
+            let barrier = InferVar::barrier(
+                solver,
+                1,
+                &crate::ccl::infer_var::Telescope::empty(),
+                Rc::from([]),
+            );
+            let b = Type::Infer(Rc::clone(&barrier));
             let domain = Type::Infer(InferVar::fresh(solver, 1));
             barrier
-                .lowers_mut(solver)
+                .bounds_mut(solver)
+                .lower_mut()
                 .push(Bound::conc(Type::fun(domain, b.clone())));
             let out = extrude(solver, &b, pol, 0, &mut ExtrudeCache::new());
-            let Type::BarrierVar(copy) = out else {
+            let Type::Infer(copy) = out else {
                 panic!("extruding a barrier variable yields one, got {out:?}");
             };
             assert_ne!(copy.uid, barrier.uid, "pol={pol}: the extrusion copies");
-            let lowers = copy.lowers(solver);
+            let lowers = copy.bounds(solver).lower();
             let Some(Type::Fun { codomain, .. }) = lowers.first().map(|b| &b.ty) else {
                 panic!("pol={pol}: the copy keeps the function lower, got {lowers:?}");
             };
             assert!(
-                matches!(&**codomain, Type::BarrierVar(c) if c.uid == copy.uid),
+                matches!(&**codomain, Type::Infer(c) if c.uid == copy.uid),
                 "pol={pol}: the copy's lower reaches the copy, got {codomain:?}"
             );
         }
@@ -5203,7 +5879,7 @@ mod tests {
         let (Type::Infer(a_var), Type::Infer(b_var)) = (&a, &b) else {
             unreachable!("fresh_var yields Type::Infer");
         };
-        let barrier = BarrierVar::fresh(
+        let barrier = crate::ccl::infer_var::test_barrier(
             solver,
             Rc::from(Vec::new()),
             vec![Bound::conc(fun(prim(BaseType::Int), a.clone()))],
@@ -5215,12 +5891,12 @@ mod tests {
         assert_eq!(barrier.level(solver), 1);
         let out = extrude(
             solver,
-            &Type::BarrierVar(Rc::clone(&barrier)),
+            &Type::Infer(Rc::clone(&barrier)),
             true,
             0,
             &mut ExtrudeCache::new(),
         );
-        let Type::BarrierVar(extruded) = &out else {
+        let Type::Infer(extruded) = &out else {
             panic!("extrude changed the constructor: {out}");
         };
         assert_ne!(
@@ -5229,8 +5905,8 @@ mod tests {
         );
         assert_eq!(extruded.level(solver), 0);
         assert_eq!(extruded.opaque(), barrier.opaque());
-        let lows = extruded.lowers(solver);
-        let ups = extruded.uppers(solver);
+        let lows = extruded.bounds(solver).lower();
+        let ups = extruded.barrier_uppers(solver);
         assert_eq!((lows.len(), ups.len()), (2, 1));
 
         let Type::Infer(link) = &lows[1].ty else {
@@ -5242,7 +5918,7 @@ mod tests {
         assert_eq!(link.level(solver), 0);
         assert!(
             barrier
-                .uppers(solver)
+                .barrier_uppers(solver)
                 .iter()
                 .any(|bd| bd.bound.ty == lows[1].ty),
             "`B` should flow into the link that flows into `B'`"
@@ -5302,7 +5978,7 @@ mod tests {
         let (Type::Infer(a_var), Type::Infer(b_var)) = (&a, &b) else {
             unreachable!("fresh_var yields Type::Infer");
         };
-        let barrier = BarrierVar::fresh(
+        let barrier = crate::ccl::infer_var::test_barrier(
             solver,
             Rc::from(Vec::new()),
             vec![Bound::conc(fun(prim(BaseType::Int), a.clone()))],
@@ -5314,12 +5990,12 @@ mod tests {
         assert_eq!(barrier.level(solver), 1);
         let out = extrude(
             solver,
-            &Type::BarrierVar(Rc::clone(&barrier)),
+            &Type::Infer(Rc::clone(&barrier)),
             false,
             0,
             &mut ExtrudeCache::new(),
         );
-        let Type::BarrierVar(extruded) = &out else {
+        let Type::Infer(extruded) = &out else {
             panic!("extrude changed the constructor: {out}");
         };
         assert_ne!(
@@ -5328,8 +6004,8 @@ mod tests {
         );
         assert_eq!(extruded.level(solver), 0);
         assert_eq!(extruded.opaque(), barrier.opaque());
-        let lows = extruded.lowers(solver);
-        let ups = extruded.uppers(solver);
+        let lows = extruded.bounds(solver).lower();
+        let ups = extruded.barrier_uppers(solver);
         assert_eq!((lows.len(), ups.len()), (1, 2));
 
         let Type::Infer(link) = &ups[1].bound.ty else {
@@ -5341,14 +6017,15 @@ mod tests {
         assert_eq!(link.level(solver), 0);
         assert!(
             barrier
-                .lowers(solver)
+                .bounds(solver)
+                .lower()
                 .iter()
                 .any(|bd| bd.ty == ups[1].bound.ty),
             "`B'` should flow into the link that flows into `B`"
         );
         assert!(
             !barrier
-                .uppers(solver)
+                .barrier_uppers(solver)
                 .iter()
                 .any(|bd| bd.bound.ty == ups[1].bound.ty),
             "a negative extrusion links `B` from below only"
@@ -5402,7 +6079,7 @@ mod tests {
         // the extrusion flows out through `B'` as one reaching an extruded `InferVar`
         // flows into its proxy, so the check fails.
         let a = fresh_var(solver, 1);
-        let barrier = BarrierVar::fresh(
+        let barrier = crate::ccl::infer_var::test_barrier(
             solver,
             Rc::from(Vec::new()),
             vec![Bound::conc(fun(prim(BaseType::Int), a))],
@@ -5411,7 +6088,7 @@ mod tests {
         assert_eq!(barrier.level(solver), 1);
         let extruded = extrude(
             solver,
-            &Type::BarrierVar(Rc::clone(&barrier)),
+            &Type::Infer(Rc::clone(&barrier)),
             true,
             0,
             &mut ExtrudeCache::new(),
@@ -5427,7 +6104,7 @@ mod tests {
         constrain_subtype(
             solver,
             &fun(prim(BaseType::Int), prim(BaseType::Bool)),
-            &Type::BarrierVar(Rc::clone(&barrier)),
+            &Type::Infer(Rc::clone(&barrier)),
             &mut cache,
         )
         .expect("the original barrier variable takes the later lower bound");
@@ -5454,7 +6131,7 @@ mod tests {
         // resolution `Int ⇒ (Int ∨ Bool)` would not coalesce, which the barrier check
         // skips rather than reports.
         let b = fresh_var(solver, 1);
-        let barrier = BarrierVar::fresh(
+        let barrier = crate::ccl::infer_var::test_barrier(
             solver,
             Rc::from(Vec::new()),
             Vec::new(),
@@ -5463,7 +6140,7 @@ mod tests {
         assert_eq!(barrier.level(solver), 1);
         let extruded = extrude(
             solver,
-            &Type::BarrierVar(Rc::clone(&barrier)),
+            &Type::Infer(Rc::clone(&barrier)),
             false,
             0,
             &mut ExtrudeCache::new(),
@@ -5478,7 +6155,7 @@ mod tests {
         .expect("the extruded barrier variable takes the outer lower bound");
         constrain_subtype(
             solver,
-            &Type::BarrierVar(Rc::clone(&barrier)),
+            &Type::Infer(Rc::clone(&barrier)),
             &fun(prim(BaseType::Int), prim(BaseType::Int)),
             &mut cache,
         )
@@ -5645,6 +6322,47 @@ mod tests {
             constrain_subtype(solver, &prim(BaseType::Int), &m, &mut cache),
             Err(ConstrainError::Mismatch { .. })
         ));
+    }
+
+    #[test]
+    fn a_definite_closure_failure_takes_precedence_over_an_unsupported_edge() {
+        let first = Some(Origin::Node(crate::ccl::provenance::NodeId::fresh()));
+        let second = Some(Origin::Node(crate::ccl::provenance::NodeId::fresh()));
+        let mut cache = ConstrainCache::new();
+        for mismatch in [false, true] {
+            let mut deferred = DeferredNotCompiled::default();
+            cache.note_failure_with(None, first);
+            deferred
+                .check(
+                    Err(ConstrainError::NotCompiledYet("first".into())),
+                    &mut cache,
+                )
+                .unwrap();
+            if mismatch {
+                cache.note_failure_with(None, second);
+                let err = deferred.check(
+                    Err(ConstrainError::Mismatch {
+                        lhs: Box::new(prim(BaseType::Int)),
+                        rhs: Box::new(prim(BaseType::Bool)),
+                    }),
+                    &mut cache,
+                );
+                assert!(matches!(err, Err(ConstrainError::Mismatch { .. })));
+                assert_eq!(cache.take_failure().1, second);
+            } else {
+                cache.note_failure_with(None, second);
+                deferred
+                    .check(
+                        Err(ConstrainError::NotCompiledYet("second".into())),
+                        &mut cache,
+                    )
+                    .unwrap();
+                assert!(
+                    matches!(deferred.finish(&mut cache), Err(ConstrainError::NotCompiledYet(s)) if s == "first")
+                );
+                assert_eq!(cache.take_failure().1, first);
+            }
+        }
     }
 
     /// A value that is one type for every value of a binder, below a type that reads the binder,
@@ -6155,13 +6873,25 @@ mod tests {
         let cond = conditional(vec![Type::UIntRange(2), Type::UIntRange(3)]);
         let consumer = {
             let fresh = fresh_var(solver, 0);
-            Type::consumer_fun(solver, fresh, prim(BaseType::Int))
+            Type::consumer_fun(
+                solver,
+                0,
+                &crate::ccl::infer_var::Telescope::empty(),
+                fresh,
+                prim(BaseType::Int),
+            )
         };
         assert!(constrain_subtype(solver, &cond, &consumer, &mut ConstrainCache::new()).is_ok());
         // A consumer demanding a *concrete narrower* domain fails: the concrete type
         // meets the witness at every candidate, and `0..3` is not `0..2` — the
         // conditional collection never silently narrows to a single domain.
-        let narrow = Type::consumer_fun(solver, Type::UIntRange(2), prim(BaseType::Int));
+        let narrow = Type::consumer_fun(
+            solver,
+            0,
+            &crate::ccl::infer_var::Telescope::empty(),
+            Type::UIntRange(2),
+            prim(BaseType::Int),
+        );
         assert!(constrain_subtype(solver, &cond, &narrow, &mut ConstrainCache::new()).is_err());
     }
 
@@ -6186,7 +6916,13 @@ mod tests {
             // comprehension). Its domain accumulates the witness.
             let consumer = {
                 let fresh = fresh_var(solver, 0);
-                Type::consumer_fun(solver, fresh, int.clone())
+                Type::consumer_fun(
+                    solver,
+                    0,
+                    &crate::ccl::infer_var::Telescope::empty(),
+                    fresh,
+                    int.clone(),
+                )
             };
             assert!(
                 constrain_subtype(solver, &collection, &consumer, &mut ConstrainCache::new())
@@ -6276,7 +7012,10 @@ mod tests {
         let solver = &mut Solver::new();
         // The edge relates the two kinds, so a pin either side carries is a pin
         // both read — whichever side it was recorded on.
-        let (a, b) = (FunKindVar::fresh(solver), FunKindVar::fresh(solver));
+        let (a, b) = (
+            FunKindVar::fresh(solver, 0, &crate::ccl::infer_var::Telescope::empty()),
+            FunKindVar::fresh(solver, 0, &crate::ccl::infer_var::Telescope::empty()),
+        );
         let mut cache = ConstrainCache::new();
         // Pin `a` to compute, leaving `b` unpinned.
         constrain_subtype(
@@ -6314,7 +7053,10 @@ mod tests {
     #[test]
     fn a_pin_arriving_after_a_var_var_kind_edge_still_crosses_it() {
         let solver = &mut Solver::new();
-        let (a, b) = (FunKindVar::fresh(solver), FunKindVar::fresh(solver));
+        let (a, b) = (
+            FunKindVar::fresh(solver, 0, &crate::ccl::infer_var::Telescope::empty()),
+            FunKindVar::fresh(solver, 0, &crate::ccl::infer_var::Telescope::empty()),
+        );
         // The edge first, both sides unpinned — nothing to carry.
         constrain_subtype(
             solver,
@@ -6350,9 +7092,9 @@ mod tests {
     fn a_pin_crosses_a_chain_of_var_var_kind_edges() {
         let solver = &mut Solver::new();
         let (a, b, c) = (
-            FunKindVar::fresh(solver),
-            FunKindVar::fresh(solver),
-            FunKindVar::fresh(solver),
+            FunKindVar::fresh(solver, 0, &crate::ccl::infer_var::Telescope::empty()),
+            FunKindVar::fresh(solver, 0, &crate::ccl::infer_var::Telescope::empty()),
+            FunKindVar::fresh(solver, 0, &crate::ccl::infer_var::Telescope::empty()),
         );
         for (x, y) in [(&a, &b), (&b, &c)] {
             constrain_subtype(
@@ -6385,7 +7127,7 @@ mod tests {
     #[test]
     fn a_plain_collection_and_a_sum_do_not_merge() {
         let solver = &mut Solver::new();
-        let v = FunKindVar::fresh(solver);
+        let v = FunKindVar::fresh(solver, 0, &crate::ccl::infer_var::Telescope::empty());
         let mut cache = ConstrainCache::new();
         constrain_subtype(
             solver,
@@ -6422,7 +7164,10 @@ mod tests {
         // The pin crosses the edge, so the *second* concrete kind meets a component that
         // already holds the first — and a concrete kind settles the variable it meets, so
         // the contradiction is reported at that edge rather than carried to coalesce.
-        let (a, b) = (FunKindVar::fresh(solver), FunKindVar::fresh(solver));
+        let (a, b) = (
+            FunKindVar::fresh(solver, 0, &crate::ccl::infer_var::Telescope::empty()),
+            FunKindVar::fresh(solver, 0, &crate::ccl::infer_var::Telescope::empty()),
+        );
         constrain_subtype(
             solver,
             &fun_at(FunKind::Var(Rc::clone(&a))),
@@ -6461,7 +7206,10 @@ mod tests {
         // whichever kind of edge that is. A variable between the two ends hides nothing:
         // `resolved` folds the whole component.
         let fun_over = fun_at;
-        let (a, b) = (FunKindVar::fresh(solver), FunKindVar::fresh(solver));
+        let (a, b) = (
+            FunKindVar::fresh(solver, 0, &crate::ccl::infer_var::Telescope::empty()),
+            FunKindVar::fresh(solver, 0, &crate::ccl::infer_var::Telescope::empty()),
+        );
         let mut cache = ConstrainCache::new();
         constrain_subtype(
             solver,
@@ -6500,7 +7248,7 @@ mod tests {
         // A kind var meeting `Data` is *pinned* to it, never an eager rejection,
         // and resolves at coalesce. A compute function meeting the same var would
         // pin it the other way, and holding both points is `KindPin::Conflict`.
-        let v = FunKindVar::fresh(solver);
+        let v = FunKindVar::fresh(solver, 0, &crate::ccl::infer_var::Telescope::empty());
         let var_fun = Type::Fun {
             binder: FunBinder::None,
             fun_kind: FunKind::Var(Rc::clone(&v)),

@@ -48,6 +48,8 @@ mod component_walk;
 pub mod constrain;
 pub(crate) mod containment;
 pub mod display;
+pub mod held;
+mod levels;
 pub mod scheme;
 pub mod simplify_type;
 pub mod smt;
@@ -75,98 +77,9 @@ pub use simplify_type::simplify_type;
 pub use spec_key::{SpecKey, spec_key};
 pub use state::{Closed, Solver, Vars};
 
-/// The level of `ty` — the maximum scope level of any inference variable
-/// occurring inside it. Leaves and `Hole` are level 0; `Refinement` defers
-/// to its inner type (refinements are lattice-blind). Used by `extrude` and by
-/// let-generalization (`infer::context::should_generalize`, which generalizes
-/// a binding when its type's level exceeds the binding level).
+/// The deepest level a bound containing this type must stand at.
 pub fn type_level(solver: &Solver, ty: &Type) -> Level {
-    match ty {
-        Type::Infer(v) => v.level(solver),
-        Type::BarrierVar(barrier) => barrier.level(solver),
-        // A bounded annotation's level is its bound's: the variable it becomes is
-        // minted at the *use* level by `normalize_annotation`, so the bound is all
-        // there is to report here.
-        Type::BoundedHole(t) => type_level(solver, t),
-        Type::Fun {
-            fun_kind,
-            domain: d,
-            codomain: c,
-            ..
-        } => fun_kind
-            .witnesses()
-            .iter()
-            .flat_map(|w| w.types())
-            .map(|t| type_level(solver, t))
-            .max()
-            .unwrap_or(0)
-            .max(type_level(solver, d))
-            .max(type_level(solver, c)),
-        Type::Tuple(ts) | Type::OpenTuple(ts) | Type::Nominal(_, ts) => {
-            ts.iter().map(|t| type_level(solver, t)).max().unwrap_or(0)
-        }
-        Type::Split { input, output } => type_level(solver, input).max(type_level(solver, output)),
-        Type::DepTuple(cs) => cs
-            .iter()
-            .map(|(_, t)| type_level(solver, t))
-            .max()
-            .unwrap_or(0),
-        Type::Family { binders, body } => binders
-            .iter()
-            .map(|(_, t)| type_level(solver, t))
-            .max()
-            .unwrap_or(0)
-            .max(type_level(solver, body)),
-        Type::Record(fs) => fs
-            .iter()
-            .map(|(_, t)| type_level(solver, t))
-            .max()
-            .unwrap_or(0),
-        Type::Variant(tags, _) => tags
-            .iter()
-            .map(|(_, t)| type_level(solver, t))
-            .max()
-            .unwrap_or(0),
-        Type::Refinement(inner, _) => type_level(solver, inner),
-        // Combine both children like `Fun` (domain + codomain): a later
-        // increment's per-call-site domain generalization depends on the
-        // `domain`'s level surfacing here, so a fresh domain var pins the
-        // level of the enclosing `Mut`.
-        Type::History { function, .. } => type_level(solver, function),
-        // A channel domain stores its introduction level, but deliberately
-        // reports 0 here: `type_level` drives extrusion and bound-recording
-        // level scoping, and a rigid atom must flow through bounds to
-        // lower-level consumers *unchanged* — that flow is exactly how a
-        // channel's readers come to reference it. The stored level's one
-        // consumer is `freshen_above`'s `ChanDom` arm (quantification at
-        // instantiation), which reads it directly and is exempted from the
-        // `type_level` short-circuit.
-        Type::ChanDom(..) => 0,
-        // The witness's type children and the body carry the sum's inference
-        // A witness reference is a leaf (level 0) — naming its binder gives it no
-        // solver content.
-        Type::WitnessRef(_) | Type::WitnessProjection(_) => 0,
-        // An application of a family parameter is at its parameter's level, as the parameter
-        // is; a generalized family's is the outermost.
-        Type::FamilyApp(app) => app.param.level(),
-        // Unlike a channel domain, a type parameter reports the level it was opened
-        // at: it must not flow to a lower-level variable, and reporting its level is
-        // what routes such an edge to the escape check
-        // (`src/ccl/design/type-parameters.md`, "Levels").
-        Type::Param(param) => param.level(),
-        Type::Poly(poly) => poly
-            .types()
-            .map(|t| type_level(solver, t))
-            .max()
-            .unwrap_or(0),
-        Type::Base(_)
-        | Type::UIntRange(_)
-        | Type::DataSource(_)
-        | Type::Undetermined(_)
-        | Type::Txn
-        | Type::Hole
-        | Type::SharedHole(_) => 0,
-    }
+    levels::bound_level(solver, ty)
 }
 
 /// Construct a fresh inference variable at the given level, as a [`Type`]

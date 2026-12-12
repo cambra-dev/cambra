@@ -338,8 +338,9 @@ pub struct NominalMember {
 }
 
 impl NominalMember {
-    /// The declaration as `cambra check` prints it: written as its module writes it, with
-    /// the variance of each type parameter, which is part of the type's interface
+    /// The declaration as `cambra check` prints it: written as its module writes it, its
+    /// anonymous parameters after its written ones past a `;`, with the variance of each type
+    /// parameter, which is part of the type's interface
     /// (`docs/chl-spec.md`, "6.8 Nominal types and methods \[Decided\]"), and the type
     /// parameters of its module whose arguments tell its instances apart
     /// (`docs/chl-spec.md`, "Nominal type identity").
@@ -351,7 +352,7 @@ impl NominalMember {
         // A family parameter is written with its kind, `V: K => Type`, and a family over
         // several values with a tuple domain, `V: {A, B} => Type`.
         let params: Vec<String> = decl
-            .params
+            .written_params()
             .iter()
             .enumerate()
             .map(|(i, p)| match decl.family_domains(i) {
@@ -363,12 +364,24 @@ impl NominalMember {
                 }
             })
             .collect();
-        let head = match params.as_slice() {
-            [] => decl.name.to_string(),
-            params => format!("{}({})", decl.name, params.join(", ")),
+        // The anonymous parameters follow the written ones past a `;`, as a nominal type's
+        // anonymous arguments do in the interface's types (`chl_print::chl_type_in`).
+        let anonymous: Vec<&str> = decl.params()[decl.written_params().len()..]
+            .iter()
+            .map(|p| p.spelling.as_str())
+            .collect();
+        let head = match (params.as_slice(), anonymous.as_slice()) {
+            ([], []) => decl.name.to_string(),
+            (params, []) => format!("{}({})", decl.name, params.join(", ")),
+            (params, anonymous) => format!(
+                "{}({}; {})",
+                decl.name,
+                params.join(", "),
+                anonymous.join(", ")
+            ),
         };
         let mut notes: Vec<String> = decl
-            .params
+            .params()
             .iter()
             .zip(&body.variances)
             .map(|(p, v)| {
@@ -1053,7 +1066,7 @@ pub fn top_level_bindings(stmts: &[Spanned<ChlStmt>]) -> Vec<TopLevelBinding> {
                     .flatten()
                     .filter_map(|b| Some((b.node.clone()?, b.span))),
             ),
-            AssignTarget::Subscript { .. } | AssignTarget::Qualified(_) => {}
+            AssignTarget::Projected(_) | AssignTarget::Qualified(_) => {}
         }
     }
     let mut out = Vec::new();
@@ -1200,7 +1213,7 @@ impl Interface {
             if let Some(nominal) = self.nominal.get(name) {
                 if !nominal.public {
                     missing.push(format!("`{name}` is private to module `{module}`"));
-                } else if !nominal.decl.params.is_empty() {
+                } else if !nominal.decl.written_params().is_empty() {
                     missing.push(format!(
                         "`{name}` in module `{module}` takes type arguments, and the entry names \
                          a type"

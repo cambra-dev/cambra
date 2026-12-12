@@ -76,6 +76,7 @@
 
 use crate::ccl::infer::solver::Closed;
 use crate::ccl::infer::solver::Solver;
+use crate::ccl::place::Place;
 use crate::ccl::{
     BindingTransparency, Expr, FunKind, HistoryKind, Lit, Name, ProjKey, Refinement, Type,
     TypedBinding, TypedExprNode,
@@ -89,7 +90,7 @@ use crate::ccl::{
 };
 
 use crate::ccl::Duplicate;
-use crate::ccl::infer::solver::smt::{BinderScope, ScopeEnv, SmtError, smt_sub};
+use crate::ccl::infer::solver::smt::{BinderScope, ScopeEnv, smt_sub};
 use std::collections::HashSet;
 
 // ---------------------------------------------------------------------------
@@ -551,19 +552,21 @@ fn is_mut_written(name: &Name, expr: &Expr) -> bool {
     if expr.capabilities.set().items().any(|c| {
         c.may_include(
             &mut Closed::default(),
-            &Capability::Causes(Effect::Write(name.clone())),
+            &Capability::Causes(Effect::Write(name.clone().into())),
         ) || c.may_include(
             &mut Closed::default(),
-            &Capability::Causes(Effect::WriteTxn(name.clone())),
+            &Capability::Causes(Effect::WriteCell(name.clone().into())),
         )
     }) {
         return true;
     }
     match &expr.node {
-        TypedExprNode::MutWrite { name: target, .. } if target == name => true,
+        TypedExprNode::MutWrite {
+            place: Place { root: target, .. },
+            ..
+        } if target == name => true,
         TypedExprNode::Borrow(place) => {
-            matches!(&place.node, TypedExprNode::Var(target) if target == name)
-                && place.ty.as_place().is_some_and(|ty| ty.kind.is_exclusive())
+            &place.root == name && expr.ty.as_place().is_some_and(|ty| ty.kind.is_exclusive())
         }
         _ => expr.any_child(|e| is_mut_written(name, e)),
     }
@@ -581,7 +584,7 @@ fn writes_a_variable_bound_outside(definiens: &Expr) -> bool {
         .causes
         .iter()
         .filter_map(|e| match e {
-            crate::ccl::capabilities::Effect::Write(x) => Some(x),
+            crate::ccl::capabilities::Effect::Write(x) => Some(&x.root),
             _ => None,
         })
         .collect();
@@ -623,13 +626,13 @@ fn writes_what_the_body_touches(definiens: &Expr, body: &Expr) -> bool {
         .causes
         .iter()
         .filter_map(|e| match e {
-            Effect::Write(x) | Effect::WriteTxn(x) => Some(x),
+            Effect::Write(x) | Effect::WriteCell(x) => Some(&x.root),
             _ => None,
         })
         .collect();
     let writes_any = writes.params.iter().any(|p| p.of_causes)
         || writes.tops.iter().any(|t| {
-            [Family::Write, Family::WriteTxn]
+            [Family::Write, Family::WriteCell]
                 .into_iter()
                 .any(|f| t.overlaps(&Capability::Every(f.top())))
         });
@@ -649,10 +652,7 @@ fn writes_what_the_body_touches(definiens: &Expr, body: &Expr) -> bool {
 /// and no capability states. A copy of `e` does it once more, so `x = with begin(): …` read at
 /// two elements of `[x, x]` would commit twice.
 fn does_something(e: &Expr) -> bool {
-    fn declares_a_channel(e: &Expr) -> bool {
-        matches!(e.node, TypedExprNode::Defer) || e.any_child(declares_a_channel)
-    }
-    !e.capabilities.set().causes_nothing() || declares_a_channel(e)
+    !e.capabilities.set().causes_nothing() || crate::ccl::channelize::holds_defer(e)
 }
 
 /// Move every `Let`-bound definiens read in a list element into that element,
@@ -1498,6 +1498,7 @@ fn inline_and_beta_reduce(
         // that is not a call, such as a function passed as an argument, names no call site,
         // and the sites in its copy are reached where it is called.
         let mut copy = lambda.duplicate();
+        crate::ccl::scope::freshen_bound_names(&mut copy, crate::ccl::Ids::Fresh);
         if let Some(call) = &expr.site {
             reached_through(&mut copy, call);
         }
@@ -1906,6 +1907,52 @@ fn substitute_floating_lets(
         })
 }
 
+/// Rewrite `await_final(p)` where `p` stands for the projected loan `place`, which substitution
+/// has replaced by a read of the path from the root: the final value of the root, then the
+/// path (`await_final(r.a)` is `await_final(r).a`). A read of the path is a value, and
+/// `await_final` takes the place.
+fn await_final_of_the_root(expr: &mut Expr, place: &Place) {
+    expr.walk_children_mut(|child| await_final_of_the_root(child, place));
+    let TypedExprNode::Apply { argument, function } = &expr.node else {
+        return;
+    };
+    if !matches!(
+        function.node,
+        TypedExprNode::Builtin(crate::ccl::Builtin::AwaitFinal)
+    ) {
+        return;
+    }
+    // The argument is the path's read: one application per step, down to the root. Its index
+    // terms are the substituted copies, reused for the read after `await_final`.
+    let mut read = &**argument;
+    let mut keys: Vec<&Expr> = Vec::new();
+    for step in place.path.iter().rev() {
+        let TypedExprNode::Apply { argument, function } = &read.node else {
+            return;
+        };
+        read = match step {
+            crate::ccl::place::Projection::Index(_) => {
+                keys.push(argument);
+                function
+            }
+            crate::ccl::place::Projection::Field { .. } => argument,
+        };
+    }
+    if !matches!(&read.node, TypedExprNode::Var(name) if *name == place.root) {
+        return;
+    }
+    let Some(root_ty) = place.root_ty.as_deref() else {
+        return;
+    };
+    let value_ty = root_ty.read_value_type().clone();
+    let awaited = Expr::builtin(crate::ccl::Builtin::AwaitFinal)
+        .with_ty(Type::fun(root_ty.clone(), value_ty.clone()));
+    let finished =
+        Expr::apply(Expr::var(&place.root).with_ty(root_ty.clone()), awaited).with_ty(value_ty);
+    let mut keys = keys.into_iter().rev().map(Expr::clone_preserving_ids);
+    *expr = place.read_path(finished, |_| keys.next().expect("one key per index"));
+}
+
 /// `body[param := value]`: bound to it where `value` is a computation `body` reads more than
 /// once, and substituted otherwise.
 ///
@@ -1917,7 +1964,17 @@ fn substitute_one(body: Expr, param: TypedBinding, value: Expr, scope: &mut Bind
     // A borrowed place is what the parameter names in the body: its writes and feeds land on
     // the place the caller lent. Inlining consumes the borrow.
     let value = match value.node {
-        TypedExprNode::Borrow(place) => *place,
+        TypedExprNode::Borrow(place) if place.is_whole() => {
+            place.read_term(&value.ty, crate::ccl::Ids::Kept)
+        }
+        TypedExprNode::Borrow(_) => {
+            let TypedExprNode::Borrow(place) = &value.node else {
+                unreachable!("matched a borrow")
+            };
+            let mut reduced = substitute(body, &param.name, &value);
+            await_final_of_the_root(&mut reduced, place);
+            return reduced;
+        }
         node => Expr { node, ..value },
     };
     if matches!(value.node, TypedExprNode::Lambda { .. }) {
@@ -1943,6 +2000,7 @@ fn substitute_function(body: Expr, name: &Name, value: &Expr) -> Expr {
     rename_uses(&mut body, name, &mut uses);
     let body = uses.into_iter().fold(body, |body, (renamed, call)| {
         let mut copy = value.duplicate();
+        crate::ccl::scope::freshen_bound_names(&mut copy, crate::ccl::Ids::Fresh);
         if let Some(call) = call {
             if matches!(copy.node, TypedExprNode::Var(_)) {
                 copy.site = Some(call);
@@ -2090,16 +2148,9 @@ fn refinement_discharged_by(argument: &Expr, param_ty: &Type, scope: &dyn ScopeE
     // The base the query runs over is the argument's value, so the `Mut` stamp comes
     // off here for the reason it does above.
     let base = arg_ty.mut_value_type().unwrap_or(arg_ty).peel_refinements();
-    match smt_sub(&mut Solver::new(), base, &supplied, &demanded, scope) {
-        Ok(entailed) => entailed,
-        // A predicate the encoder cannot read leaves the entailment undecided, which
-        // is the structural answer: the demand is not discharged, and the caller's
-        // assert reports it.
-        Err(SmtError::Encoding { .. }) => false,
-        // A solver that is absent or broken decided nothing about this program, so
-        // reporting an undischarged refinement would name the wrong cause.
-        Err(error) => panic!("{error}"),
-    }
+    // A predicate the encoder cannot read, or a query the solver leaves undecided, leaves
+    // the demand undischarged, and the caller's assert reports it.
+    smt_sub(&mut Solver::new(), base, &supplied, &demanded, scope).proven()
 }
 
 // ---------------------------------------------------------------------------
@@ -2110,6 +2161,19 @@ fn refinement_discharged_by(argument: &Expr, param_ty: &Type, scope: &dyn ScopeE
 mod tests {
     use super::*;
     use crate::ccl::Occurrence;
+
+    /// `actual` is `expected` up to the names of the binders it introduces, at the same type:
+    /// inlining copies a function at each use under fresh binder names
+    /// (`src/ccl/design/type-inference.md`, "Every binder is bound in one place").
+    #[track_caller]
+    fn assert_alpha_eq(actual: &TypedExpr, expected: &TypedExpr, what: &str) {
+        assert!(
+            crate::ccl::ty::eq_term_modulo_ty_slots(actual, expected) && actual.ty == expected.ty,
+            "{what}\n  actual:   {}\n  expected: {}",
+            crate::ccl::symbolic::symbolic_typed(actual),
+            crate::ccl::symbolic::symbolic_typed(expected),
+        );
+    }
     use crate::ccl::ty::FunKind;
     use crate::ccl::{ArithmeticKind, BaseType, BinOpKind, Lit, Type, TypedExpr, TypedExprNode};
 
@@ -2305,6 +2369,7 @@ mod tests {
             left: Box::new(TypedExpr::var("x").with_ty(int.clone())),
             op: BinOpKind::Arithmetic(ArithmeticKind::Add),
             right: Box::new(TypedExpr::lit(Lit::Int(1)).with_ty(int.clone())),
+            obligation: Default::default(),
         })
         .with_ty(int.clone());
         TypedExpr::let_bind("x", Occurrence::mint(), bound, body)
@@ -2607,7 +2672,7 @@ mod tests {
             &mut BinderScope::default(),
             &PredMemo::new(),
         );
-        assert_eq!(result, lambda);
+        assert_alpha_eq(&result, &lambda, "the use is the lambda");
     }
 
     #[test]
@@ -2745,7 +2810,7 @@ mod tests {
 
         let expected =
             TypedExpr::lambda("__iter_record", Occurrence::mint(), range, arg).with_ty(list);
-        assert_eq!(result, expected);
+        assert_alpha_eq(&result, &expected, "the inlined body");
     }
 
     /// A **mutable variable** argument in a value position: the demanded refinement rides the
@@ -2761,7 +2826,7 @@ mod tests {
     fn refined_outer_param_discharged_by_mut_var_argument() {
         let int = Type::Base(BaseType::Int);
         let singleton = crate::ccl::infer::lit_singleton(&Lit::Int(5));
-        let place_ty = Type::mutable(Type::Txn, singleton.clone());
+        let place_ty = Type::mutable(Type::default_txn_for_tests(), singleton.clone());
         let udf_ty = fn_ty(singleton.clone(), int.clone());
 
         let lambda = TypedExpr::lambda(
@@ -2786,7 +2851,10 @@ mod tests {
     fn mut_var_argument_with_other_refinement_still_asserts() {
         let int = Type::Base(BaseType::Int);
         let demanded = crate::ccl::infer::lit_singleton(&Lit::Int(5));
-        let place_ty = Type::mutable(Type::Txn, crate::ccl::infer::lit_singleton(&Lit::Int(7)));
+        let place_ty = Type::mutable(
+            Type::default_txn_for_tests(),
+            crate::ccl::infer::lit_singleton(&Lit::Int(7)),
+        );
         let udf_ty = fn_ty(demanded.clone(), int.clone());
 
         let lambda = TypedExpr::lambda(
@@ -2937,7 +3005,7 @@ mod tests {
         .with_ty(int);
         let expected = TypedExpr::lambda("__iter_record", Occurrence::mint(), range, expected_body)
             .with_ty(list);
-        assert_eq!(result, expected);
+        assert_alpha_eq(&result, &expected, "the inlined body");
     }
 
     #[test]
@@ -3031,7 +3099,7 @@ mod tests {
         .with_ty(int);
         let expected = TypedExpr::lambda("__iter_record", Occurrence::mint(), range, expected_body)
             .with_ty(list);
-        assert_eq!(result, expected);
+        assert_alpha_eq(&result, &expected, "the inlined body");
     }
 
     #[test]
@@ -3096,6 +3164,7 @@ mod tests {
             left: Box::new(pair_proj0),
             op: BinOpKind::Arithmetic(ArithmeticKind::Add),
             right: Box::new(pair_proj1),
+            obligation: Default::default(),
         })
         .with_ty(int.clone());
 
@@ -3125,6 +3194,7 @@ mod tests {
             left: Box::new(lit1),
             op: BinOpKind::Arithmetic(ArithmeticKind::Add),
             right: Box::new(lit2),
+            obligation: Default::default(),
         })
         .with_ty(int);
         assert_eq!(result, expected);
@@ -3188,18 +3258,24 @@ mod tests {
         else {
             panic!("the argument's binding is floated out around the call, got {result:?}");
         };
-        let TypedExprNode::Let { body: inner, .. } = &callee.node else {
+        let TypedExprNode::Let {
+            binding: own,
+            body: inner,
+            ..
+        } = &callee.node
+        else {
             panic!("the callee's own binding stays, got {callee:?}");
         };
         let expected = TypedExpr::binop(
             TypedExpr::var(floated.name.clone()).with_ty(int.clone()),
             BinOpKind::Arithmetic(ArithmeticKind::Add),
-            TypedExpr::var("a").with_ty(int.clone()),
+            TypedExpr::var(own.name.clone()).with_ty(int.clone()),
         )
         .with_ty(int);
-        assert_eq!(
-            **inner, expected,
-            "the component reads the floated binder, not the callee's"
+        assert_alpha_eq(
+            inner,
+            &expected,
+            "the component reads the floated binder, not the callee's",
         );
     }
 }

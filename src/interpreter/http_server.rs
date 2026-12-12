@@ -460,11 +460,11 @@ impl DataSourceDomainExtentImpl for UnopenedRoute {
         unreachable!("`{}` was never opened, so it yields nothing", self.id)
     }
 
-    fn get_elements(&self, _producer: &str) -> ColumnValue {
+    fn get_elements(&self, _producer: &str) -> Tile {
         unreachable!("`{}` was never opened, so it holds no elements", self.id)
     }
 
-    fn get(&self, _keys: ColumnValue) -> ColumnValue {
+    fn get(&self, _keys: Tile) -> Tile {
         unreachable!("`{}` was never opened, so it answers no key", self.id)
     }
 
@@ -763,16 +763,10 @@ fn remove_dot_segments(path: &str) -> String {
 
 /// The normalized path of a request's target ([`route_path`]): the target before its query,
 /// with the scheme and authority of an absolute-form target dropped (RFC 9112, "3.2.2.
-/// absolute-form").
+/// absolute-form"). [`crate::primitive::row::path`] is that path before normalization, and
+/// `std::http::path` answers it, so a handler reads the path as the client sent it.
 fn request_path(target: &str) -> Result<String, String> {
-    let before_query = target.split('?').next().unwrap_or_default();
-    let origin = match before_query.split_once("://") {
-        Some((scheme, rest)) if !scheme.contains('/') => {
-            rest.find('/').map_or("/", |slash| &rest[slash..])
-        }
-        _ => before_query,
-    };
-    route_path(origin)
+    route_path(crate::primitive::row::path(target))
 }
 
 /// The one answer a request gets when no version will compute a reply for it.
@@ -798,17 +792,15 @@ impl DataSink for HttpServerSharedState {
     /// lock, then releases the lock and sends each response outside of it so that
     /// HTTP I/O does not block other threads waiting on the pending map.
     fn process(&self, tile: &Tile) {
+        debug_assert!(!tile.holds_deleted_rows(), "a sink receives only live rows");
         let Tile::DataFunction {
-            domain,
-            codomain,
-            deleted,
-            ..
+            domain, codomain, ..
         } = tile
         else {
             debug!("HttpServerSharedState::process: expected a collection, got {tile:?}");
             return;
         };
-        let ColumnValue::UInts(indices) = domain else {
+        let Tile::Scalar(ColumnValue::UInts(indices)) = &**domain else {
             debug!("HttpServerSharedState::process: expected UInt keys, got {domain:?}");
             return;
         };
@@ -816,10 +808,7 @@ impl DataSink for HttpServerSharedState {
         let ready: Vec<usize> = indices
             .iter()
             .enumerate()
-            .filter_map(|(row, key)| {
-                (!deleted.contains(row) && complete.contains_path(&[Value::UInt(*key)]))
-                    .then_some(row)
-            })
+            .filter_map(|(row, key)| complete.contains_path(&[Value::UInt(*key)]).then_some(row))
             .collect();
         let responses = materialize_collections(codomain.select_rows(&ready));
         assert_eq!(
@@ -977,7 +966,7 @@ impl DataSourceDomainExtentImpl for HttpServerDataSource {
         self.buf.get_yield_predicate()
     }
 
-    fn get_elements(&self, producer: &str) -> ColumnValue {
+    fn get_elements(&self, producer: &str) -> Tile {
         self.buf.get_elements(producer)
     }
 
@@ -985,9 +974,9 @@ impl DataSourceDomainExtentImpl for HttpServerDataSource {
         Extent::Base(BaseType::UInt)
     }
 
-    fn get(&self, key: ColumnValue) -> ColumnValue {
+    fn get(&self, key: Tile) -> Tile {
         match key {
-            ColumnValue::UInts(v) => ColumnValue::from_values(
+            Tile::Scalar(ColumnValue::UInts(v)) => Tile::from_values(
                 v.iter().map(|i| self.buf.get(*i)).cloned().collect(),
                 &request_extent(),
             ),
@@ -1113,7 +1102,7 @@ mod tests {
             ]))
         };
         let tiling = Tiling::from_extent(&response);
-        let replies = ColumnValue::from_values(
+        let replies = Tile::from_values(
             vec![value("slow", headers), value("fast", vec![])],
             &response,
         );
@@ -1123,7 +1112,7 @@ mod tests {
                 Predicate::qualified(closed.clone(), Predicate::True)
             });
             Tile::data_function(
-                ColumnValue::UInts(vec![0, 1]),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
                 Box::new(payload),
                 Predicate::False,
                 Default::default(),
@@ -1139,7 +1128,7 @@ mod tests {
         let (entry, slot) = SinkConsumer::new(sink.clone(), done.pop().unwrap());
         *slot.write().unwrap() = Some(Box::new(source));
         entry.place(PipelineId(1), tiling);
-        let mut breaker = SinkBreaker::new(slot, sink.clone());
+        let breaker = SinkBreaker::new(slot, sink.clone());
         let package = |keys: Predicate| {
             let headers = Projection::of_field(&tuple_field(1), Projection::Everything);
             let region = Projection::within(

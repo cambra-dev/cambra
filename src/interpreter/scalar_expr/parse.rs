@@ -6,13 +6,13 @@ use std::collections::HashMap;
 
 use smol_str::SmolStr;
 
-use super::{Fused, Instr, ScalarProgram, Slot, has_view, value_extent};
-use crate::ccl::{Builtin, Expr, FieldKey, ProjKey, Type, TypedExprNode};
+use super::{Fused, Instr, ScalarProgram, Slot, constructs, has_view, value_extent};
+use crate::ccl::{Builtin, Expr, FieldKey, Name, ProjKey, Type, TypedExprNode};
 use crate::interpreter::binop::compared_fields;
 use crate::interpreter::operator_conversion::expr_to_value;
 use crate::interpreter::{
-    BaseType, BinOpKind as InterpreterBinOp, CompareKind, Extent, LogicKind, UnaryOpKind, Value,
-    binop_output_extent, tuple_field,
+    BaseType, BinOpKind as InterpreterBinOp, CompareKind, Extent, LogicKind, Tile, UnaryOpKind,
+    Value, binop_output_extent, primitive_result_column, tuple_field,
 };
 
 /// A value during recognition. Products retain their fields without emitting record instructions;
@@ -34,7 +34,9 @@ enum Val {
     /// The payload of a variant at `tag`, with the extent of the whole union: what a
     /// `variant_wrap` builds, or a variant constant. Only [`Parser::output`] reads it.
     Wrap(FieldKey, Box<Val>, Extent),
-    /// A `Case` that constructs, with its extent. Only [`Parser::output`] reads it.
+    /// A `Case` that constructs, or a primitive answering a union, with its extent. Only
+    /// [`Parser::output`] reads it, and a `Tag` gate whose conditional is applied to it or to a
+    /// `let` variable holding it.
     Built(Slot, Extent),
 }
 
@@ -74,15 +76,30 @@ struct Parser<'t> {
     /// instruction is one slot: a path read twice, a constant written twice, or an operation on
     /// the same slots computed twice ([`Parser::emit`]).
     slots: HashMap<Instr, Slot>,
-    /// How many operations the chain read so far. The identity and a composition of others count
-    /// as none, a `zip` as two whatever its arity, and every other element as one. A prefix is
-    /// taken only when it reads two or more ([`fuse_prefix`]), so a `zip` alone is taken.
+    /// How many operations the chain read so far. The identity, a composition of others, a `let`
+    /// and a variable count as none, a `zip` as two whatever its arity, and every other element
+    /// as one. A prefix is taken only when it reads two or more ([`fuse_prefix`]), so a `zip`
+    /// alone is taken.
     ops: usize,
     /// How many `Tag` arms the parse opened, which numbers their payload placeholders.
     placeholders: usize,
+    /// The value of each `let` variable in scope, innermost last ([`Parser::step`]).
+    lets: Vec<(Name, Val)>,
 }
 
-impl Parser<'_> {
+impl<'t> Parser<'t> {
+    /// A parser that has read nothing.
+    fn new(extent_of: &'t dyn Fn(&Type) -> Option<Extent>) -> Self {
+        Parser {
+            extent_of,
+            instrs: Vec::new(),
+            slots: HashMap::new(),
+            ops: 0,
+            placeholders: 0,
+            lets: Vec::new(),
+        }
+    }
+
     /// The slot of `instr`: an equal instruction's slot when one was emitted, or a new one. An
     /// instruction's value is a function of its fields and of the slots it reads, so equal
     /// instructions compute equal columns. Constructors are always new, since a later constructor
@@ -236,6 +253,46 @@ impl Parser<'_> {
         }
     }
 
+    /// `op` applied to the pair `cur` holds, as a binary operation's point-free form takes its
+    /// operands.
+    fn pair_operation(&mut self, op: InterpreterBinOp, cur: &Val) -> Option<Val> {
+        let Val::Tuple(items) = cur else { return None };
+        let [a, b] = items.as_slice() else {
+            return None;
+        };
+        let (slot, extent) = self.operation(op, a, b)?;
+        Some(Val::Slot(slot, extent))
+    }
+
+    /// `p` applied to `cur`: the argument for one parameter, and the tuple of the arguments for
+    /// several, as lowering applies it ([`crate::primitive`]). `result` is the extent of its
+    /// declared result type. Lowering checked that type against `p`'s signature. A result whose
+    /// columns are not the ones `p` answers is left to conversion, which refuses it.
+    fn primitive(
+        &mut self,
+        p: crate::primitive::Primitive,
+        result: Extent,
+        cur: &Val,
+    ) -> Option<Val> {
+        if Tile::from_values(Vec::new(), &result) != primitive_result_column(p) {
+            return None;
+        }
+        let args = match (p.arity(), cur) {
+            (1, one) => vec![self.column(one)?.0],
+            (n, Val::Tuple(items)) if items.len() == n => items
+                .iter()
+                .map(|item| Some(self.column(item)?.0))
+                .collect::<Option<Vec<_>>>()?,
+            _ => return None,
+        };
+        let slot = self.emit(Instr::Prim(p, args));
+        Some(if constructs(p) {
+            Val::Built(slot, result)
+        } else {
+            Val::Slot(slot, result)
+        })
+    }
+
     /// `a op b` for a binary operation. `==` and `!=` read as [`Parser::comparison`] reads them. A
     /// comparison decided while parsing computes no column, so it has no program here.
     fn operation(&mut self, op: InterpreterBinOp, a: &Val, b: &Val) -> Option<(Slot, Extent)> {
@@ -328,10 +385,7 @@ impl Parser<'_> {
         let Val::Read(mut path, extent) = v else {
             return None;
         };
-        let name = match key {
-            ProjKey::Index(i) => tuple_field(*i),
-            ProjKey::Field(name) => name.runtime_key(),
-        };
+        let name = key.runtime_key();
         let field = extent.record_fields()?.get(&name)?.clone();
         path.push(name);
         Some(Val::Read(path, field))
@@ -340,7 +394,10 @@ impl Parser<'_> {
     /// Read `e` as a function applied to `cur`.
     fn step(&mut self, e: &Expr, cur: Val) -> Option<Val> {
         self.ops += match &e.node {
-            TypedExprNode::Compose(_) | TypedExprNode::Builtin(Builtin::Id) => 0,
+            TypedExprNode::Compose(_)
+            | TypedExprNode::Builtin(Builtin::Id)
+            | TypedExprNode::Let { .. }
+            | TypedExprNode::Var(_) => 0,
             TypedExprNode::Apply { function, .. }
                 if matches!(function.node, TypedExprNode::Builtin(Builtin::Zip)) =>
             {
@@ -351,14 +408,32 @@ impl Parser<'_> {
         match &e.node {
             TypedExprNode::Compose(elts) => elts.iter().try_fold(cur, |cur, e| self.step(e, cur)),
             TypedExprNode::Builtin(Builtin::Id) => Some(cur),
+            // `let 𝑣 = 𝑒 in 𝑏` reads `𝑒` at the rows the `let` reads, once, and each `𝑣` in `𝑏`
+            // reads that value whatever it is applied to. Conversion compiles the same: it fans
+            // the input to `𝑒` and `𝑏`, and reads the variable off the bound operator
+            // (`compile_let_binding`).
+            TypedExprNode::Let {
+                binding,
+                bound_expr,
+                body,
+            } => {
+                let bound = self.step(bound_expr, cur.clone())?;
+                self.lets.push((binding.name.clone(), bound));
+                let value = self.step(body, cur);
+                self.lets.pop();
+                value
+            }
+            TypedExprNode::Var(name) => self
+                .lets
+                .iter()
+                .rev()
+                .find(|(bound, _)| bound == name)
+                .map(|(_, value)| value.clone()),
             TypedExprNode::Proj(key) => Self::project(cur, key),
-            TypedExprNode::Builtin(Builtin::BinOp(op)) => {
-                let Val::Tuple(items) = &cur else { return None };
-                let [a, b] = items.as_slice() else {
-                    return None;
-                };
-                let (slot, extent) = self.operation((*op).into(), a, b)?;
-                Some(Val::Slot(slot, extent))
+            TypedExprNode::Builtin(Builtin::BinOp(op)) => self.pair_operation((*op).into(), &cur),
+            TypedExprNode::Builtin(Builtin::Primitive(p)) => {
+                let result = (self.extent_of)(&e.ty.codomain()?)?;
+                self.primitive(*p, result, &cur)
             }
             TypedExprNode::Builtin(b @ (Builtin::Neg | Builtin::NotFn | Builtin::IntToUint)) => {
                 let (a, operand) = self.column(&cur)?;
@@ -502,13 +577,7 @@ pub fn fuse_prefix(
     if !is_plain(input) {
         return None;
     }
-    let mut parser = Parser {
-        extent_of,
-        instrs: Vec::new(),
-        slots: HashMap::new(),
-        ops: 0,
-        placeholders: 0,
-    };
+    let mut parser = Parser::new(extent_of);
     let mut cur = Val::Read(Vec::new(), input.clone());
     // The chosen prefix: how many elements it consumes, how many instructions it holds before
     // its output reads the fields of a product, and the value it ends at.
@@ -575,13 +644,7 @@ mod tests {
     #[test]
     fn a_computed_value_in_an_earlier_slot_is_no_result() {
         let no_types = |ty: &Type| panic!("no type is read, read {ty}");
-        let mut parser = Parser {
-            extent_of: &no_types,
-            instrs: Vec::new(),
-            slots: HashMap::new(),
-            ops: 0,
-            placeholders: 0,
-        };
+        let mut parser = Parser::new(&no_types);
         let x = parser.emit(Instr::Input { path: Vec::new() });
         let one = parser.emit(Instr::Const(Value::Int(1)));
         let add = InterpreterBinOp::from(BinOpKind::Arithmetic(ArithmeticKind::Add));

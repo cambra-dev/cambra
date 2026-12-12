@@ -1,5 +1,7 @@
+use crate::interpreter::Tile;
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ReadInPipeline as _;
+use crate::interpreter::tiling::CompleteKeys;
 use bit_set::BitSet;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, PoisonError, RwLock};
@@ -12,7 +14,7 @@ use crate::{
         ColumnValue, Consumer, DataSourceDomainExtentImpl, Extent, Projection, SubscribeContext,
         Value, shared_consumer,
     },
-    pretty_graph::VizOptions,
+    pretty_graph::Inspection,
     pretty_tree::InspectNode,
 };
 
@@ -106,32 +108,10 @@ impl MapResult {
     }
 }
 
-/// The values an application yields, given the function's values and, per output row, the
-/// entries of the function that row's argument matched.
-///
-/// Applying at a key yields that key's values. Where those values are a level, the key's
-/// group becomes a level of the output and several matched entries run together; where they
-/// are a record over the function's own rows, the key names one row of it and there is
-/// nothing to group.
-fn gather_applied(values: &Tile, groups: &[Vec<usize>]) -> Tile {
-    if values.is_data_function() {
-        return values.regroup_rows(groups);
-    }
-    let rows: Vec<usize> = groups.iter().flatten().copied().collect();
-    // `MapResultProducer::get_impl` withholds every argument outside the function's
-    // `domain_predicate` before applying it. An argument inside the predicate that the
-    // function does not hold lies outside its domain, which the argument's type excludes.
-    assert_eq!(
-        rows.len(),
-        groups.len(),
-        "a function whose values are a record answers each argument with exactly one row"
-    );
-    values.select_rows(&rows)
-}
-
-/// The keys an application looks up that the function has not called complete, each with the
-/// complete input paths that look it up. `lookups` pairs each input path with the key it looks
-/// up; `complete` is the input's statement over whole paths.
+/// The keys an application looks up that the function has not settled, each with the complete
+/// input paths that look it up. `lookups` pairs each input path with the key it looks up;
+/// `complete` is the input's statement over whole paths, and `answered` the function's settled
+/// keys.
 ///
 /// Beneath every other complete input path the looked-up key is complete in the function, so
 /// everything gathered beneath it is complete, and [`restate_gathered`] states that with one
@@ -139,58 +119,57 @@ fn gather_applied(values: &Tile, groups: &[Vec<usize>]) -> Tile {
 fn incomplete_lookups(
     lookups: impl Iterator<Item = (Vec<Value>, Value)>,
     complete: &Predicate,
-    f_domain_predicate: &Predicate,
-) -> Vec<(Value, Predicate)> {
+    answered: &CompleteKeys,
+) -> Vec<ValueRead> {
     // Keys in the order they first appear, so the statement is spelled the same way each time.
     let mut by_key: Vec<(Value, Vec<Predicate>)> = Vec::new();
+    let mut slots = HashMap::new();
     for (path, key) in lookups {
-        if !complete.contains_path(&path) || f_domain_predicate.contains(&key) {
+        if !complete.contains_path(&path) || answered.contains(&key) {
             continue;
         }
         let path = Predicate::exactly(&path);
-        match by_key.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, paths)) => paths.push(path),
-            None => by_key.push((key, vec![path])),
-        }
+        let slot = *slots.entry(key).or_insert_with_key(|key| {
+            by_key.push((key.clone(), Vec::new()));
+            by_key.len() - 1
+        });
+        by_key[slot].1.push(path);
     }
     by_key
         .into_iter()
-        .map(|(key, paths)| (key, Predicate::flatten_or(paths)))
+        .map(|(key, paths)| ValueRead {
+            from: vec![key],
+            rows: paths.into_iter().collect(),
+            complete: false,
+        })
         .collect()
 }
 
-/// A level of the function's values, gathered beneath the input's paths, restated over those
-/// paths. `stated` is the level's statement over the function's paths, `depth` levels beneath
-/// the function's key.
-///
-/// A gathered path is complete where the input path above it is complete and the function
-/// calls complete what lies beneath the key that path looks up. Beneath a key the function
-/// calls complete, that is everything; beneath one of `incomplete` (from
-/// [`incomplete_lookups`]), it is the function's own statement within that key
-/// ([`Predicate::within`]), qualified by the paths that look it up.
+/// Restate a gathered level beneath its input paths. `complete` names the input paths
+/// complete for every field. For a lookup still open, only this field's own statement
+/// within the looked-up key applies to the input paths that looked it up.
 fn restate_gathered(
     stated: &Predicate,
     depth: usize,
     complete: &Predicate,
-    incomplete: &[(Value, Predicate)],
+    incomplete: &[ValueRead],
 ) -> Predicate {
-    let looking_up_incomplete = incomplete
-        .iter()
-        .fold(Predicate::False, |all, (_, paths)| all.union(paths));
-    incomplete.iter().fold(
-        Predicate::True.qualified_by(&complete.minus(&looking_up_incomplete), depth),
-        |all, (key, paths)| {
-            all.union(
-                &stated
-                    .within(std::slice::from_ref(key), depth)
-                    .qualified_by(paths, depth),
-            )
-        },
-    )
+    restate_value_reads(stated, depth, incomplete, complete.descend(depth + 1))
+}
+
+/// Keep the enclosing keys aligned with the readable arguments and preserve the input's
+/// completion. A missing operand at an open key can still arrive. At a complete key, as
+/// after a field release, there can be no result for that key.
+fn retain_readable_arguments(input: &mut Tile, level: CurryLevel, keep: &[bool]) {
+    if let Some(keys) = level.enclosing() {
+        input.values_at_mut(keys).retain_keys(keep);
+    } else {
+        input.retain_rows(keep);
+    }
 }
 
 /// Withholds each argument at `level` of `input` that the function has not answered, the
-/// arguments outside `answered`, its `domain_predicate`: the argument's row is dropped, and its
+/// arguments outside `answered`, its settled keys: the argument's row is dropped, and its
 /// key path taken out of every level's statement, since the row arrives later beneath each
 /// prefix of the path and no level may call that prefix complete ([`Tile::withhold`]). An
 /// argument the function answers without holding it in `defined`, its domain, is a key the
@@ -198,15 +177,10 @@ fn restate_gathered(
 fn withhold_unanswered(
     input: &mut Tile,
     level: CurryLevel,
-    answered: &Predicate,
-    defined: &ColumnValue,
+    answered: &CompleteKeys,
+    defined: &Tile,
 ) {
-    let Tile::Scalar(arguments) = input.values_at(level) else {
-        panic!(
-            "MapResult over a function expects a scalar argument column at {level}, got {:?}",
-            input.values_at(level)
-        );
-    };
+    let arguments = input.values_at(level);
     // The arguments stand beneath the keys of the level above them, so their paths are the
     // rows at `level`.
     let innermost = CurryLevel::new(
@@ -307,11 +281,7 @@ impl TileOperator for MapResult {
                     (
                         Tiling::DataFunction { codomain: values, .. },
                         Tiling::DataFunction { domain, .. },
-                    ) if matches!(
-                        &**values,
-                        Tiling::Scalar(values) if values == domain
-                            || (positions(values) && positions(domain))
-                    )
+                    ) if values.extent() == *domain || (positions(&values.extent()) && positions(domain))
                 ),
                 "a lookup at its rows' own keys reads its operand at the values at {at:?}: {:?} \
                  and {:?}",
@@ -382,8 +352,7 @@ impl TileOperator for MapResult {
             self.input
                 .clone()
                 .subscribe(self.input.tiling().universal_guard(), input_consumer, cx);
-        Box::new(MapResultProducer {
-            dropped_rows: Default::default(),
+        forwarding_subscription(MapResultProducer {
             base: ProducerBase::new(
                 MapResultProducer::alloc_id(),
                 self.tiling(),
@@ -416,7 +385,6 @@ impl TileOperator for MapResult {
 }
 
 struct MapResultProducer {
-    dropped_rows: DroppedRows,
     base: ProducerBase,
     input: Box<dyn TileProducer>,
     function: Box<dyn TileProducer>,
@@ -449,9 +417,9 @@ impl MapResultProducer {
     fn apply_beneath(
         &self,
         mut input_tile: Tile,
-        f_domain: &ColumnValue,
+        f_domain: &Tile,
         f_groups: &Tile,
-        f_domain_predicate: &Predicate,
+        answered: &CompleteKeys,
     ) -> Tile {
         let innermost = CurryLevel::new(
             self.level
@@ -463,22 +431,18 @@ impl MapResultProducer {
         for i in 0..f_domain.len() {
             f_index.entry(f_domain.index_at(i)).or_default().push(i);
         }
-        withhold_unanswered(&mut input_tile, self.level, f_domain_predicate, f_domain);
+        withhold_unanswered(&mut input_tile, self.level, answered, f_domain);
         // Every argument left is settled and held. An argument the function settles without
         // holding has had its row dropped by `withhold_unanswered`, so it is absent from the
         // result. `Restrict`'s rejected keys are such arguments, because [`Self::apply`] reads
         // the function without its deleted keys.
-        let Tile::Scalar(held) = input_tile.values_at(self.level) else {
-            unreachable!("`withhold_unanswered` read a scalar argument column")
-        };
+        let held = input_tile.values_at(self.level);
         let groups: Vec<Vec<usize>> = (0..held.len())
             .map(|i| f_index[&held.index_at(i)].clone())
             .collect();
         let complete = input_tile.completion_at(innermost);
         let mut applied = gather_applied(f_groups, &groups);
-        applied.map_level_predicates(&mut |depth, stated| {
-            restate_gathered(stated, depth, &complete, &[])
-        });
+        applied.map_level_predicates(&mut |depth, _| complete.descend(depth + 1));
         *input_tile.values_at_mut(self.level) = applied;
         input_tile
     }
@@ -508,26 +472,28 @@ impl MapResultProducer {
         // yields a domain and codomain of different lengths, which is not a valid
         // tile. `Restrict` upstream produces the same shape. Mapping a filtered row
         // could evaluate the partial expression the filter guards, so the rows are
-        // dropped rather than carried; retain their guard for native release handling.
-        let dropped = input_tile.deleted_keys_guard();
-        input_tile.compact();
-        if let Some(dropped) = dropped {
-            self.dropped_rows.remember(dropped);
-        }
+        // dropped rather than carried ([`compact_answer`]).
+        compact_answer(&mut input_tile, || self.input.withheld_guard());
         // The function's deleted keys are keys it does not hold: `Restrict` marks the keys its
         // predicate rejects deleted rather than dropping them, and an argument at one of them
         // finds nothing. Every path below indexes the function's domain whole, so they go
         // before it is read.
+        let keys = input_tile.values_at(self.level);
+        if f_tiling.is_data_function()
+            && let Some(ready) =
+                crate::interpreter::TileRows::new(keys).whole_value_selection(Tile::has_value_at)
+        {
+            retain_readable_arguments(&mut input_tile, self.level, &ready);
+        }
         let function_guard = match projection {
             Projection::Keys { .. } if self.projection_reaches_function() => {
                 projection.guard(self.function.tiling())
             }
             _ if f_tiling.is_data_function() => {
-                let arguments =
-                    scalar_tile_to_column_value(input_tile.values_at(self.level).clone());
+                let arguments = input_tile.values_at(self.level);
                 Projection::keys_at(
                     CurryLevel::OUTERMOST,
-                    Predicate::from_column_value(&arguments),
+                    Predicate::from_column_value(arguments),
                 )
                 .guard(&f_tiling)
             }
@@ -535,6 +501,14 @@ impl MapResultProducer {
         };
         let mut function_tile = self.function.get(function_guard);
         function_tile.compact();
+        // The keys the function has settled: the keys it states complete, absent ones included,
+        // and the held keys whose values are complete (`Tile::complete_keys`). A held value can
+        // be complete without its key being stated: a held scalar, or a value whose parts
+        // arrived in separate deliveries, none of which states the key.
+        let answered = match &function_tile {
+            Tile::DataFunction { .. } => function_tile.complete_key_set(),
+            _ => CompleteKeys::nothing(),
+        };
 
         // A function whose values are themselves a collection needs special-case handling:
         // the application adds a level, so it rebuilds the tile around it rather than
@@ -545,23 +519,20 @@ impl MapResultProducer {
             && let Tile::DataFunction {
                 domain: f_domain,
                 codomain: f_groups,
-                domain_predicate: f_domain_predicate,
                 ..
             } = function_tile
         {
             // The function's levels below the one this application consumes become further
             // levels of the output, so the operand may be a keyed collection of any depth.
 
-            // A **scalar** input is a single-key lookup — `groupby(c, k)(v)`. It is the walk
-            // below at one key, yielding that key's subtree directly rather than a family of
-            // them keyed by the input's domain.
-            if let Tile::Scalar(key_col) = input_tile {
+            // A scalar argument has no enclosing level. Its result is the group itself.
+            if self.level == CurryLevel::OUTERMOST {
                 // A key absent from a **settled** grouping is a genuinely empty group; one
-                // absent from an unsettled grouping is simply not answered yet. Only
-                // `domain_predicate` separates those, which is the same thing the stream
-                // case's incomplete-domain set records.
-                let key = (key_col.len() == 1).then(|| key_col.index_at(0));
-                let settled = key.as_ref().is_some_and(|k| f_domain_predicate.contains(k));
+                // absent from an unsettled grouping is simply not answered yet. `answered`
+                // separates those, which is the same thing the stream case's incomplete-domain
+                // set records.
+                let key = input_tile.as_single();
+                let settled = key.as_ref().is_some_and(|k| answered.contains(k));
                 let rows: Vec<usize> = match key.filter(|_| settled) {
                     Some(k) => (0..f_domain.len())
                         .filter(|&i| f_domain.index_at(i) == k)
@@ -584,7 +555,7 @@ impl MapResultProducer {
             // levels kept above the groups it gathers.
             if matches!(&input_tile, Tile::DataFunction { codomain, .. } if codomain.is_data_function())
             {
-                return self.apply_beneath(input_tile, &f_domain, &f_groups, &f_domain_predicate);
+                return self.apply_beneath(input_tile, &f_domain, &f_groups, &answered);
             }
 
             let Tile::DataFunction {
@@ -597,10 +568,7 @@ impl MapResultProducer {
                 panic!("Expected a collection tile");
             };
 
-            let codomain_values = match *input_codomain {
-                Tile::Scalar(ref cv) => cv.clone(),
-                _ => panic!("MapResult with Function only supports Scalar codomains"),
-            };
+            let codomain_values = input_codomain.as_ref();
 
             // Sort the domain so the output's outermost level is ordered.
             let mut sort_indices: Vec<usize> = (0..domain.len()).collect();
@@ -627,9 +595,9 @@ impl MapResultProducer {
             // One group per kept row: its value's entries in the function, whose groups run
             // together under it.
             let mut groups: Vec<Vec<usize>> = Vec::new();
-            // Input domain values whose mapping the function has not answered: its
-            // `domain_predicate` is false for the corresponding input codomain value.
-            let mut incomplete_domain = ColumnValue::from_values(Vec::new(), &domain_extent);
+            // Input domain values whose argument the function has not settled: `answered` does
+            // not contain the corresponding input codomain value.
+            let mut incomplete_domain = Tile::from_values(Vec::new(), &domain_extent);
 
             // An unanswered argument keeps the part of its group that has arrived, unlike
             // beneath more levels ([`Self::apply_beneath`]), where it is withheld. Here the
@@ -639,8 +607,8 @@ impl MapResultProducer {
             // row.
             for i in 0..sorted_domain.len() {
                 let codomain_value = sorted_codomain_values.index_at(i);
-                if !f_domain_predicate.contains(&codomain_value) {
-                    incomplete_domain.append(ColumnValue::from_values(
+                if !answered.contains(&codomain_value) {
+                    incomplete_domain.append_column(Tile::from_values(
                         vec![sorted_domain.index_at(i)],
                         &domain_extent,
                     ));
@@ -655,17 +623,13 @@ impl MapResultProducer {
             let new_domain =
                 sorted_domain.select_indices(kept_rows.iter().copied(), kept_rows.len());
 
-            // The output predicate is the input's minus the values the function has not
-            // answered. The obsolete region is excluded: there is not enough here to reason
-            // about a region the consumer has already taken.
             let domain_obsolete = match self.input.obsolete_guard() {
                 g if g.is_universal() => Predicate::True,
                 TileGuard::Function(FunctionGuard::Domain(p)) => p.clone(),
                 _ => Predicate::False,
             };
-            let incomplete_predicate =
-                Predicate::from_column_value(&incomplete_domain).minus(&domain_obsolete);
-            let output_domain_predicate = domain_predicate.minus(&incomplete_predicate);
+            let unanswered = Predicate::from_column_value(&incomplete_domain);
+            let complete = domain_predicate.minus(&unanswered);
             // Each group states its completeness over the function's paths, beneath the
             // function's key. Placed under output row `x`, it is restated over `x`'s paths
             // ([`restate_gathered`]): complete where `x` is complete in the input and the
@@ -680,12 +644,18 @@ impl MapResultProducer {
                     )
                 }),
                 &domain_predicate,
-                &f_domain_predicate,
+                &answered,
             );
             let mut applied = gather_applied(&f_groups, &groups);
             applied.map_level_predicates(&mut |depth, stated| {
-                restate_gathered(stated, depth, &domain_predicate, &incomplete)
+                restate_gathered(stated, depth, &complete, &incomplete)
             });
+            // The outer level also preserves completion for input rows already released.
+            let output_domain_predicate = if domain_obsolete.is_false() {
+                complete
+            } else {
+                domain_predicate.minus(&unanswered.minus(&domain_obsolete))
+            };
             return Tile::data_function(
                 new_domain,
                 Box::new(applied),
@@ -694,31 +664,25 @@ impl MapResultProducer {
             );
         }
 
-        // A data function may be applied before it has answered every key:
-        // `domain_predicate` separates a key the function will never answer from one it has
+        // A data function may be applied before it has answered every key: `answered`
+        // separates a key the function has settled, held or stated absent, from one it has
         // not answered yet. A key whose argument the function has not answered is withheld —
         // dropped from this tile, and subtracted from its predicate — so the consumer pulls
         // again once the function has it. A whole value is withheld whole, as no rows, which
         // is a value not known yet. The nested branch above draws the same distinction
         // through `incomplete_domain`.
-        if let Tile::DataFunction {
-            domain_predicate: f_domain_predicate,
-            ..
-        } = &function_tile
-            && let Tile::Scalar(argument) = &input_tile
-            && argument.len() == 1
-            && !f_domain_predicate.contains(&argument.index_at(0))
+        if let Tile::DataFunction { .. } = &function_tile
+            && self.level == CurryLevel::OUTERMOST
+            && !input_tile
+                .as_single()
+                .is_some_and(|key| answered.contains(&key))
         {
-            input_tile = Tile::Scalar(argument.select_indices(std::iter::empty(), 0));
+            input_tile = input_tile.select_indices(std::iter::empty(), 0);
         }
-        if let Tile::DataFunction {
-            domain: f_keys,
-            domain_predicate: f_domain_predicate,
-            ..
-        } = &function_tile
+        if let Tile::DataFunction { domain: f_keys, .. } = &function_tile
             && input_tile.is_data_function()
         {
-            withhold_unanswered(&mut input_tile, self.level, f_domain_predicate, f_keys);
+            withhold_unanswered(&mut input_tile, self.level, &answered, f_keys);
         }
 
         // A function whose values hold a level under a record cannot be applied through a
@@ -729,17 +693,11 @@ impl MapResultProducer {
         if let Tile::DataFunction {
             domain: f_keys,
             codomain: f_values,
-            domain_predicate: f_domain_predicate,
             ..
         } = &function_tile
             && f_values.holds_a_level()
         {
-            let Tile::Scalar(arguments) = input_tile.values_at(self.level) else {
-                panic!(
-                    "MapResult over a function expects a scalar argument column, got {:?}",
-                    input_tile.values_at(self.level)
-                )
-            };
+            let arguments = input_tile.values_at(self.level);
             let rows: HashMap<Value, usize> =
                 (0..f_keys.len()).map(|i| (f_keys.index_at(i), i)).collect();
             let groups: Vec<Vec<usize>> = (0..arguments.len())
@@ -756,19 +714,10 @@ impl MapResultProducer {
             // the argument's path ([`restate_gathered`]), as the level-valued case above does.
             match self.level.index().checked_sub(1) {
                 Some(innermost) => {
-                    let paths = input_tile.row_paths_at(innermost + 1);
+                    // withhold_unanswered already removed every unsettled argument.
+                    // Each surviving field inherits completion from the same input paths.
                     let complete = input_tile.completion_at(CurryLevel::new(innermost));
-                    let incomplete = incomplete_lookups(
-                        paths
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, path)| (path, arguments.index_at(i))),
-                        &complete,
-                        f_domain_predicate,
-                    );
-                    gathered.map_level_predicates(&mut |depth, stated| {
-                        restate_gathered(stated, depth, &complete, &incomplete)
-                    });
+                    gathered.map_level_predicates(&mut |depth, _| complete.descend(depth + 1));
                 }
                 // A scalar argument is a lookup with no path above it, so each level states
                 // what the function states within the key looked up.
@@ -777,14 +726,13 @@ impl MapResultProducer {
                         .map(|i| arguments.index_at(i))
                         .collect();
                     gathered.map_level_predicates(&mut |depth, stated| {
-                        keys.iter().fold(Predicate::True, |all, key| {
-                            match f_domain_predicate.contains(key) {
+                        keys.iter()
+                            .fold(Predicate::True, |all, key| match answered.contains(key) {
                                 true => all,
                                 false => {
                                     all.intersect(&stated.within(std::slice::from_ref(key), depth))
                                 }
-                            }
-                        })
+                            })
                     });
                 }
             }
@@ -797,6 +745,16 @@ impl MapResultProducer {
         // function that takes one is applied to the tile instead ([`FunctionDef::apply_tile`]
         // — `insert`, whose collection operand reaches it opened).
         let level = self.level;
+        let kernel = match &function_tile {
+            Tile::Scalar(ColumnValue::Variants(functions)) => match functions.as_slice() {
+                [Value::ComputableFunction(f)] => Some(f),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(keep) = kernel.and_then(|f| f.input_selection(input_tile.values_at(level))) {
+            retain_readable_arguments(&mut input_tile, level, &keep);
+        }
         // The rows above `level` the input calls complete, which bound what a computed value
         // beneath them states.
         let complete_rows = level
@@ -804,11 +762,10 @@ impl MapResultProducer {
             .checked_sub(1)
             .map(|innermost| input_tile.completion_at(CurryLevel::new(innermost)));
         input_tile.unfollow_values_at(level);
-        let arguments = std::mem::replace(
-            input_tile.values_at_mut(level),
-            Tile::Scalar(ColumnValue::Units(0)),
-        );
-        *input_tile.values_at_mut(level) = if arguments.rows() == 0 {
+        let arguments = input_tile.values_at_mut(level).take();
+        let selected = arguments.rows();
+        let computable = kernel.is_some();
+        let result = if selected == 0 {
             // **No rows, no application.** The result has a row per argument, so it is the
             // empty one whatever the function is, built from the tiling. Applying instead
             // reads the arguments as a column, and an argument holding a level that no
@@ -816,8 +773,7 @@ impl MapResultProducer {
             // a transaction body's row once a universal release has emptied it.
             self.tiling().values_at(level).empty_at_no_rows()
         } else if arguments.holds_a_level()
-            && let Tile::Scalar(f) = &function_tile
-            && let Some(Value::ComputableFunction(f)) = f.as_single()
+            && let Some(f) = kernel
         {
             let mut applied = f.apply_tile(arguments, f_domain_extent);
             // Each row's value is computed whole, so its levels are complete beneath that row,
@@ -833,9 +789,22 @@ impl MapResultProducer {
         } else {
             // Standard logic for non-Function outputs
             process_tile_result(self.tiling().values_at(level), arguments, move |values| {
-                apply_function_tile(function_tile, values, f_domain_extent, f_codomain_extent)
+                apply_selected_function_tile(
+                    function_tile,
+                    values,
+                    f_domain_extent,
+                    f_codomain_extent,
+                )
             })
         };
+        if computable {
+            assert_eq!(
+                result.rows(),
+                selected,
+                "one kernel result per selected row"
+            );
+        }
+        *input_tile.values_at_mut(level) = result;
         input_tile
     }
 }
@@ -846,11 +815,6 @@ impl TileProducer for MapResultProducer {
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         visit("fn", &*self.function);
         visit("input", &*self.input);
-    }
-
-    fn visit_input_producers_mut(&mut self, visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {
-        visit("fn", &mut *self.function);
-        visit("input", &mut *self.input);
     }
 
     /// It keeps its input's keys above its level and computes the values beneath it.
@@ -880,17 +844,29 @@ impl TileProducer for MapResultProducer {
         // Part of an output value released names no part of the input, so the input keeps
         // the row and the value is recomputed on the next pull (`release_impl`); what the
         // consumer let go is taken back out here.
-        if !self.obsolete_guard().is_empty() {
-            out.remove_guarded(self.obsolete_guard());
-        }
+        self.base.remove_locally_released(&mut out);
         // Mapping keeps the input's keys, so the input already answered the projection; the
         // cut states it for an input that answered more.
         out.restrict_to(&projection, self.tiling());
         out
     }
 
+    fn obsolete_guard(&self) -> TileGuard {
+        if self.level == CurryLevel::OUTERMOST {
+            return self.base.recorded_release();
+        }
+        released_over_keys(self, &*self.input, self.level.index())
+    }
+
+    fn forward_release(&self, guard: TileGuard) {
+        if self.level == CurryLevel::OUTERMOST {
+            accumulate_release(self, guard);
+        } else {
+            release_over_keys(self, guard, self.level.index());
+        }
+    }
+
     fn release_impl(&self, obsolete_guard: TileGuard) {
-        self.dropped_rows.release_to(&*self.input);
         // A guard is shaped by the tiling it is handed to, so the input's is built
         // from the input's tiling — never from the function's, whose tiling is
         // unrelated (a function tiling, against the input's stream).
@@ -898,11 +874,16 @@ impl TileProducer for MapResultProducer {
         // region of the input's; beneath them the output holds the function's values, not the
         // input's arguments. The levels above the arguments are the ones the two sides share.
         let input = self.input.tiling();
-        let upstream_guard = crate::interpreter::tiling::through_shared_levels(
-            obsolete_guard,
-            self.level.index(),
-            input,
-        );
+        let upstream_guard = match obsolete_guard {
+            keys @ TileGuard::Function(FunctionGuard::Domain(_))
+                if self.level != CurryLevel::OUTERMOST =>
+            {
+                keys
+            }
+            other => {
+                crate::interpreter::tiling::through_shared_levels(other, self.level.index(), input)
+            }
+        };
         let done = upstream_guard.is_universal();
         // Where a projection reached the function, the keys a released data region named are
         // the keys it was looked up at, and are looked up no more.
@@ -922,7 +903,12 @@ impl TileProducer for MapResultProducer {
         // pull mapping over an emptied function; never releasing it strands whatever
         // produces it, and a function operand is not always a small `Constant` (a
         // UDF's materialized table lives here too).
-        if done {
+        let retired =
+            done || (self.level != CurryLevel::OUTERMOST && self.obsolete_guard().is_universal());
+        if retired {
+            if !done && self.base.local_release.get().is_some() {
+                self.input.release(input.universal_guard());
+            }
             self.function
                 .release(self.function.tiling().universal_guard());
         }
@@ -1082,7 +1068,6 @@ impl TileOperator for MapResultToConst {
                 .clone()
                 .subscribe(self.input.tiling().universal_guard(), input_consumer, cx);
         Box::new(MapResultToConstProducer {
-            dropped_rows: Default::default(),
             base: ProducerBase::new(
                 MapResultToConstProducer::alloc_id(),
                 self.tiling(),
@@ -1098,7 +1083,6 @@ impl TileOperator for MapResultToConst {
 }
 
 struct MapResultToConstProducer {
-    dropped_rows: DroppedRows,
     base: ProducerBase,
     input: Box<dyn TileProducer>,
     constant: Box<dyn TileProducer>,
@@ -1137,13 +1121,15 @@ impl MapResultToConstProducer {
         out
     }
 
-    /// The path of every live row of `input` at each level above `level`, as one predicate
-    /// per level.
+    /// The path of every row of `input`, which holds no deleted rows, at each level above
+    /// `level`, as one predicate per level.
     fn live_paths(input: &Tile, level: CurryLevel) -> Vec<Predicate> {
-        let mut live = input.clone();
-        live.compact();
+        debug_assert!(
+            !input.holds_deleted_rows(),
+            "the input is compacted before its rows are read: {input:?}"
+        );
         (0..level.index())
-            .map(|depth| live.paths_predicate(CurryLevel::new(depth)))
+            .map(|depth| input.paths_predicate(CurryLevel::new(depth)))
             .collect()
     }
 
@@ -1167,11 +1153,6 @@ impl TileProducer for MapResultToConstProducer {
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         visit("input", &*self.input);
         visit("constant", &*self.constant);
-    }
-
-    fn visit_input_producers_mut(&mut self, visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {
-        visit("input", &mut *self.input);
-        visit("constant", &mut *self.constant);
     }
 
     /// It keeps its input's keys above its level and computes the values beneath it. Beneath
@@ -1212,7 +1193,6 @@ impl TileProducer for MapResultToConstProducer {
     /// every pull, and a row the input gave back could not be rebuilt for what of it is still
     /// held here.
     fn release_impl(&self, obsolete_guard: TileGuard) {
-        self.dropped_rows.release_to(&*self.input);
         let upstream = crate::interpreter::tiling::through_shared_levels(
             obsolete_guard,
             self.level.index(),
@@ -1245,7 +1225,10 @@ impl MapResultToConstProducer {
             true => projection.above(self.level).guard(&i_tiling),
             false => i_tiling.universal_guard(),
         };
-        let input_tile = self.input.get(input_guard);
+        let mut input_tile = self.input.get(input_guard);
+        // The input's deleted rows reach no consumer, and need no release of their own
+        // ([`compact_answer`]).
+        compact_answer(&mut input_tile, || self.input.withheld_guard());
         // **Laziness — do not evaluate an off-path arm.** In the scalar value-`Case`
         // C-form a false first-match gate empties this arm's `Units(1)` driver — the
         // `Restrict` marks the driver row *deleted* rather than dropping it. When
@@ -1256,12 +1239,6 @@ impl MapResultToConstProducer {
         // The data-collection fan-out is lazy the same way (an emptied restrict is never
         // iterated); this brings the scalar form in line.
         if input_tile.is_data_function() && input_tile.is_empty() {
-            // The empty tile below drops the input's deleted rows, which no consumer then
-            // sees, so retain their guard for native release handling.
-            if let Some(dropped) = input_tile.deleted_keys_guard() {
-                self.dropped_rows.remember(dropped);
-            }
-
             return self.empty_beneath_live_rows(&input_tile);
         }
 
@@ -1295,22 +1272,18 @@ impl MapResultToConstProducer {
         // A collection constant repeated down a column states each copy's completeness without
         // knowing which row holds it, so it is qualified by the rows that do
         // (`src/interpreter/design-operators.md`, "The completeness contract").
-        let held = self
-            .level
-            .enclosing()
-            .map(|rows| input_tile.paths_predicate(rows));
         // Stated over tiles rather than columns: `Replace` never reads the values, and the
         // two `Zip` modes pair with them whatever they carry — a level included, which a
         // column has nowhere to put.
         let mut output = input_tile;
         output.unfollow_values_at(self.level);
-        let slot = output.values_at_mut(self.level);
-        let values = std::mem::replace(slot, Tile::Scalar(ColumnValue::Units(0)));
+        let values = output.values_at_mut(self.level).take();
         let mut const_tile = repeat_tile(constant_tile, values.rows());
-        if let Some(held) = &held {
-            const_tile.map_level_predicates(&mut |depth, pred| pred.qualified_by(held, depth));
+        if let Some(level) = self.level.enclosing() {
+            const_tile
+                .qualify_under_rows(&std::cell::LazyCell::new(|| output.paths_predicate(level)));
         }
-        *slot = match mode {
+        *output.values_at_mut(self.level) = match mode {
             MapResultToConstMode::Replace => const_tile,
             MapResultToConstMode::ZipLeft => Tile::tuple(vec![const_tile, values]),
             MapResultToConstMode::ZipRight => Tile::tuple(vec![values, const_tile]),
@@ -1465,6 +1438,13 @@ struct MapResultWithSourceProducer {
     // shared-state-ok: this producer's own state, which `get` and `release` change through `&self`
     // while several workers pull its pipeline; no other operator holds it.
     nested_input: RwLock<Option<HeldBeneathKeys>>,
+    /// Removes this producer's record from the source when the producer is dropped, as an
+    /// `IterateExtent` reading the source does. A record left behind would hold the source's
+    /// agreement at this producer's last release for the life of the process. The map is not
+    /// noted for a handover (`SubscribeContext::note_source_producer`), so a successor's start
+    /// reads its record only through the agreement, where the predecessor has no producer on
+    /// the source (`ProducerReleases::carry_to_new_producers`).
+    _retirement: crate::interpreter::SourceReaderRetirement,
 }
 
 /// The parts of an input a release beneath particular keys is read against, where the source's
@@ -1479,15 +1459,28 @@ struct HeldBeneathKeys {
     rows_stated: Predicate,
     /// The key level's own completeness.
     keys_stated: Predicate,
-    /// Which paths through a key are complete, from any level on the path.
-    complete: Predicate,
-    /// Rows above the key still requiring occurrence-completeness checks.
-    rows: HashSet<Vec<Value>>,
-    /// Unreleased paths through source keys, retained across overlapping or disjoint reads.
+    /// Paths through source keys that are not released.
     key_paths: HashSet<Vec<Value>>,
-    /// Keys remain candidates after their current paths are released, until completeness proves
-    /// that no future occurrence can need their source values.
-    keys: HashSet<Value>,
+}
+
+/// The source key a key of the correlated level holds: the key itself, or the field `remainder`
+/// steps to in a record key.
+///
+/// # Panics
+///
+/// Where `remainder` steps through anything but a record field, which no correlation does
+/// beneath the key level.
+fn source_key_of(key: &Value, remainder: &[TilePathStep]) -> Value {
+    remainder
+        .iter()
+        .fold(key.clone(), |value, step| match (step, value) {
+            (TilePathStep::Record(field), Value::Record(mut fields)) => {
+                fields.remove(field).unwrap_or_else(|| {
+                    panic!("a record key holds the field {field} the correlation names")
+                })
+            }
+            (step, value) => panic!("a correlation steps into {value:?} by {step:?}"),
+        })
 }
 
 impl HeldBeneathKeys {
@@ -1513,79 +1506,64 @@ impl HeldBeneathKeys {
         else {
             return None;
         };
-        let key_paths: HashSet<Vec<Value>> =
-            input.paths_at(CurryLevel::new(depth)).into_iter().collect();
-        let keys = key_paths
-            .iter()
-            .map(|path| path.last().unwrap().clone())
-            .collect();
         Some(HeldBeneathKeys {
             depth,
             rows_stated: input.completion_at(CurryLevel::new(depth - 1)),
             keys_stated: keys_stated.clone(),
-            complete: input.completion_at(CurryLevel::new(depth)),
-            rows: input
-                .paths_at(CurryLevel::new(depth - 1))
-                .into_iter()
-                .collect(),
-            key_paths,
-            keys,
+            key_paths: input.paths_at(CurryLevel::new(depth)).into_iter().collect(),
         })
     }
 
-    fn merge(&mut self, other: Self) {
+    /// Fold in `other`, a later answer, and report whether [`Self::settled`] grew.
+    fn merge(&mut self, other: Self) -> bool {
         debug_assert_eq!(
             self.depth, other.depth,
             "one producer reads its source at one level"
         );
+        let before = self.settled();
         self.rows_stated = self.rows_stated.union(&other.rows_stated);
         self.keys_stated = self.keys_stated.union(&other.keys_stated);
-        self.complete = self.complete.union(&other.complete);
-        self.rows.extend(other.rows);
         self.key_paths.extend(other.key_paths);
-        self.keys.extend(other.keys);
+        !before.subsumes(&self.settled())
     }
 
-    /// The keys `released`, the accumulated release, frees for good: every path held through the
-    /// key is released, and no path through it can still arrive, since the key is complete
-    /// beneath every row above it, or beneath each row that is not itself released.
-    fn releasable(&self, released: &TileGuard) -> Predicate {
-        let everywhere_complete = self.keys_stated.unqualified_arms();
-        self.keys
-            .iter()
-            .filter(|key| {
-                let all_released = self
-                    .key_paths
-                    .iter()
-                    .filter(|path| path.last() == Some(*key))
-                    .all(|path| released.covers_path(path));
-                all_released
-                    && (everywhere_complete.contains(key)
-                        || (self.rows_stated.is_true()
-                            && self.rows.iter().all(|row| {
-                                released.covers_path(row) || {
-                                    let mut path = row.clone();
-                                    path.push((*key).clone());
-                                    self.complete.contains_path(&path)
-                                }
-                            })))
-            })
-            .fold(Predicate::False, |all, key| {
-                all.union(&Predicate::point(key.clone()))
-            })
+    /// The keys no path can still arrive through. If the rows above the key are stated complete,
+    /// that is every key, since completeness closes downward. Otherwise it is the keys the key
+    /// level calls complete beneath every row: the unqualified arms of its statement.
+    fn settled(&self) -> Predicate {
+        match self.rows_stated.is_true() {
+            true => Predicate::True,
+            false => self.keys_stated.unqualified_arms(),
+        }
     }
 
-    fn reclaim(&mut self, released: &TileGuard, freed: &Predicate) {
-        self.key_paths
-            .retain(|path| !released.covers_path(path) && !freed.contains(path.last().unwrap()));
-        let complete = &self.rows_stated;
-        let pending = &self.key_paths;
-        self.rows.retain(|row| {
-            !released.covers_path(row)
-                && (!complete.contains_path(row)
-                    || pending.iter().any(|path| path.starts_with(row)))
-        });
-        self.keys.retain(|key| !freed.contains(key));
+    /// The source keys that the accumulated release `released` frees for good. They are the
+    /// [`settled`](Self::settled) keys less every source key that a path held unreleased reads.
+    /// `remainder` is the correlation's remainder beneath the key level, which picks the source
+    /// key out of a key. A record key holds its source key in a field. The held keys are read
+    /// through `remainder` before they are taken away, so a source key is free only where no
+    /// unreleased key holds it.
+    ///
+    /// Both parts are predicates, read from `released` and what the input answered, so no
+    /// candidate keys are enumerated. The settled keys include keys the source has not delivered
+    /// (`src/interpreter/design-operators.md`, "Materialized source values").
+    fn releasable(&self, released: &TileGuard, remainder: &[TilePathStep]) -> Predicate {
+        let held = Predicate::union_all(
+            self.key_paths
+                .iter()
+                .filter(|path| !released.covers_path(path))
+                .map(|path| {
+                    let key = path.last().expect("a path through a key ends at the key");
+                    Predicate::point(source_key_of(key, remainder))
+                })
+                .collect(),
+        );
+        extract_predicate(&self.settled(), remainder).minus(&held)
+    }
+
+    /// Drop the paths `released` covers.
+    fn reclaim(&mut self, released: &TileGuard) {
+        self.key_paths.retain(|path| !released.covers_path(path));
     }
 }
 
@@ -1597,38 +1575,41 @@ impl MapResultWithSourceProducer {
         fields: Vec<FieldPath>,
         result_correlation: Option<Vec<TilePathStep>>,
     ) -> Self {
-        let result = Self {
+        // Register this producer at the source's registration point
+        // (`ProducerReleases::on_registration`) before execution starts, so the source holds what
+        // it has for this producer, and retire the registration when the producer is dropped.
+        let retirement = source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .register_reader(&producer_name::<Self>(base.id));
+        Self {
             base,
             input,
             source,
             fields,
             result_correlation,
             nested_input: RwLock::new(None),
-        };
-        // Register this producer with the source by calling release with a false predicate.
-        // This way the source knows about all producers that read it before execution starts.
-        // This prevents sources from deleting data that a producer it doesn't know about yet might
-        // need.
-        result
-            .source
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .release(&result.name(), Predicate::False);
-        result
+            _retirement: retirement,
+        }
     }
 }
 
 impl MapResultWithSourceProducer {
-    /// The source keys a release of paths through them, `pred` at the key's level, frees for
-    /// good: those released beneath every row above, since the source row a value reads is read
-    /// wherever that key stands.
+    /// The source keys that a release of paths through them frees for good. `pred` is the
+    /// release at the key's level, and `remainder` the correlation's remainder beneath it. The
+    /// source row a value reads is read wherever its key stands, so a key is freed only once it
+    /// is released beneath every row above.
     ///
     /// An unqualified release already says the same beneath every row. Otherwise a key is free
-    /// once every path this producer holds through it is released — by this release or an
-    /// earlier one, so the accumulated `obsolete_guard` is what is read — and no path through it
-    /// can still arrive ([`HeldBeneathKeys::releasable`]).
-    fn released_beneath_every_key(&self, pred: &Predicate) -> Predicate {
-        let everywhere = pred.unqualified_arms();
+    /// where no path through it can still arrive and every path this producer holds through it is
+    /// released, by this release or an earlier one. The accumulated `obsolete_guard` is therefore
+    /// what is read ([`HeldBeneathKeys::releasable`]).
+    fn released_beneath_every_key(
+        &self,
+        pred: &Predicate,
+        remainder: &[TilePathStep],
+    ) -> Predicate {
+        let everywhere = extract_predicate(&pred.unqualified_arms(), remainder);
         let mut held = self
             .nested_input
             .write()
@@ -1637,17 +1618,43 @@ impl MapResultWithSourceProducer {
             return everywhere;
         };
         let released = &self.obsolete_guard();
-        let freed = everywhere.union(&held.releasable(released));
-        held.reclaim(released, &freed);
+        let freed = everywhere.union(&held.releasable(released, remainder));
+        held.reclaim(released);
         freed
     }
 }
 
 impl MapResultWithSourceProducer {
-    /// The source rows freed by `released`, a release of this producer's output, read through
-    /// `correlation`. Where the source's key stands at the outermost level, an `Or` frees what its
-    /// arms free. Where it stands `depth` levels beneath, the release frees the keys it names
-    /// beneath every row above and the keys the accumulated release frees for good
+    /// The accumulated release in the input's coordinates.
+    fn released_input_region(&self) -> TileGuard {
+        crate::interpreter::tiling::through_shared_levels(
+            self.obsolete_guard(),
+            self.input.tiling().levels(),
+            self.input.tiling(),
+        )
+    }
+
+    /// Release to the source the rows that `released` frees ([`Self::freed`]). `released` is the
+    /// accumulated release in the input's coordinates. Without a correlation only a universal
+    /// release frees any.
+    fn release_source_rows(&self, released: &TileGuard) {
+        let freed = match &self.result_correlation {
+            Some(correlation) => self.freed(released, correlation),
+            None if released.is_universal() => Predicate::True,
+            None => Predicate::False,
+        };
+        if !freed.is_false() {
+            self.source
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .release(&self.name(), freed);
+        }
+    }
+
+    /// The source rows that `released` frees, read through `correlation`. `released` is a release
+    /// in the input's coordinates. Where the source's key stands at the outermost level, an `Or`
+    /// frees what its arms free. Where it stands `depth` levels beneath, the release frees the keys
+    /// it names beneath every row above and the keys the accumulated release frees for good
     /// ([`released_beneath_every_key`](Self::released_beneath_every_key)).
     ///
     /// # Panics
@@ -1663,14 +1670,13 @@ impl MapResultWithSourceProducer {
         }
         if depth > 0 {
             let at_keys = keys_released_at(released, depth);
-            let keys = self.released_beneath_every_key(&at_keys);
-            return extract_predicate(&keys, &correlation[depth..]);
+            return self.released_beneath_every_key(&at_keys, &correlation[depth..]);
         }
         match released {
             TileGuard::Or(arms) => arms
                 .iter()
                 .map(|arm| self.freed(arm, correlation))
-                .fold(Predicate::False, |all, one| all.union(&one)),
+                .collect::<Predicate>(),
             g if g.is_empty() => Predicate::False,
             TileGuard::Function(FunctionGuard::Domain(pred)) => {
                 extract_predicate(pred, correlation)
@@ -1687,11 +1693,7 @@ impl TileProducer for MapResultWithSourceProducer {
         visit("input", &*self.input);
     }
 
-    fn visit_input_producers_mut(&mut self, visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {
-        visit("input", &mut *self.input);
-    }
-
-    fn inspect(&self, opts: &VizOptions) -> InspectNode {
+    fn inspect_in(&self, walk: &mut Inspection<'_>) -> InspectNode {
         InspectNode::new(self.name())
             .annotate(
                 self.source
@@ -1701,7 +1703,7 @@ impl TileProducer for MapResultWithSourceProducer {
                     .to_string(),
             )
             .with_tiling(self.tiling().to_string())
-            .child("input", self.input.inspect(opts))
+            .child("input", self.input.inspect_in(walk))
     }
 
     /// The input and output share keys through the input's value level. Fields opened from
@@ -1737,6 +1739,7 @@ impl TileProducer for MapResultWithSourceProducer {
                 .take_while(|step| **step == TilePathStep::Codomain)
                 .count()
         });
+        let mut settled_grew = false;
         if depth > 0
             && let Some(next) = HeldBeneathKeys::of(&input_tile, depth)
         {
@@ -1744,57 +1747,40 @@ impl TileProducer for MapResultWithSourceProducer {
                 .nested_input
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
-            match &mut *held {
+            settled_grew = match &mut *held {
                 Some(held) => held.merge(next),
-                None => *held = Some(next),
-            }
-            held.as_mut()
-                .unwrap()
-                .reclaim(&self.obsolete_guard(), &Predicate::False);
+                None => {
+                    *held = Some(next);
+                    true
+                }
+            };
+            held.as_mut().unwrap().reclaim(&self.obsolete_guard());
         }
-        let fields = &self.fields;
         let values_at = CurryLevel::values_of(self.input.tiling());
-        let rows = values_at.enclosing().map(|level| {
-            input_tile
-                .paths_at(level)
-                .iter()
-                .fold(Predicate::False, |rows, path| {
-                    rows.union(&Predicate::exactly(path))
-                })
-        });
-        let mut tile = process_tile_result(self.tiling(), input_tile, move |codomain| {
-            source.get_fields(codomain, fields)
-        });
-        if let Some(rows) = rows {
-            tile.values_at_mut(values_at)
-                .map_level_predicates(&mut |depth, pred| pred.qualified_by(&rows, depth));
+        let keys = input_tile.values_at_mut(values_at).take();
+        let mut values = column_value_to_tile(
+            source.get_fields(keys, &self.fields),
+            self.tiling().values_at(values_at),
+        );
+        if let Some(level) = values_at.enclosing() {
+            values.qualify_under_rows(&std::cell::LazyCell::new(|| {
+                input_tile.paths_predicate(level)
+            }));
         }
-        tile
+        *input_tile.values_at_mut(values_at) = values;
+        drop(source);
+        // What the accumulated release frees grows with the keys the input settles, so a pull that
+        // settles more applies the release again, as the next release would. A producer released
+        // before it read anything frees its rows here.
+        if settled_grew && !self.obsolete_guard().is_empty() {
+            self.release_source_rows(&self.released_input_region());
+        }
+        input_tile
     }
 
     fn release_impl(&self, _obsolete_guard: TileGuard) {
-        let obsolete_guard = crate::interpreter::tiling::through_shared_levels(
-            self.obsolete_guard().clone(),
-            self.input.tiling().levels(),
-            self.input.tiling(),
-        );
-        let Some(correlation) = self.result_correlation.clone() else {
-            if obsolete_guard.is_universal() {
-                self.source
-                    .write()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .release(&self.name(), Predicate::True);
-            }
-            self.input.release(obsolete_guard);
-            return;
-        };
-        let freed = self.freed(&obsolete_guard, &correlation);
-        if !freed.is_false() {
-            self.source
-                .write()
-                .unwrap_or_else(PoisonError::into_inner)
-                .release(&self.name(), freed);
-        }
+        let obsolete_guard = self.released_input_region();
+        self.release_source_rows(&obsolete_guard);
         self.input.release(obsolete_guard);
     }
 }
@@ -1851,7 +1837,7 @@ mod nested_projection_tests {
     #[test]
     fn an_outermost_constant_answers_only_the_requested_keys() {
         use crate::interpreter::tile_operators::test_helpers::ints_by_position;
-        let tiling = Tiling::data_function(Extent::uint_range(2), Tiling::Scalar(int()));
+        let tiling = Tiling::data_function(Extent::uint_range(2), Tiling::cells(int()));
         let map = Arc::new(MapResultToConst::new_at(
             Arc::new(Constant::new(Value::Int(1), int())),
             Arc::new(Constant::collection(
@@ -1878,7 +1864,7 @@ mod nested_projection_tests {
     #[test]
     fn a_constant_answers_a_projection_of_the_keys_it_replaces_from_their_rows() {
         use crate::interpreter::tile_operators::test_helpers::ints_by_position;
-        let constant_tiling = Tiling::data_function(Extent::uint_range(2), Tiling::Scalar(int()));
+        let constant_tiling = Tiling::data_function(Extent::uint_range(2), Tiling::cells(int()));
         let map = Arc::new(MapResultToConst::new_at(
             spy(),
             Arc::new(Constant::collection(
@@ -1913,6 +1899,369 @@ mod tests {
 
     use crate::interpreter::{BaseType, ColumnValue, Extent, Value};
 
+    fn read_test_map(
+        input: Tile,
+        input_tiling: Tiling,
+        function: Tile,
+        fn_tiling: Tiling,
+        output: &Tiling,
+        level: usize,
+    ) -> Tile {
+        let mut map = MapResultProducer {
+            base: ProducerBase::unowned(MapResultProducer::alloc_id(), output),
+            input: Box::new(TestTileProducer::new(input, input_tiling)),
+            function: Box::new(ProjectionSpy::new(function, fn_tiling).0),
+            values_are_keys: false,
+            level: CurryLevel::new(level),
+        };
+        map.read_in_pipeline(output.universal_guard())
+    }
+
+    #[test]
+    fn insert_uses_operands_from_one_logical_row_and_keeps_its_key() {
+        use crate::interpreter::{FuncBinding, FunctionDef, tuple_field};
+        let int = Extent::Base(BaseType::Int);
+        let uint = Extent::Base(BaseType::UInt);
+        let map = Extent::Function {
+            domain: Box::new(int.clone()),
+            codomain: Box::new(int.clone()),
+        };
+        let operands = Extent::Record(
+            [
+                (tuple_field(0), map.clone()),
+                (tuple_field(1), int.clone()),
+                (tuple_field(2), int),
+            ]
+            .into(),
+        );
+        for middle in [false, true] {
+            let record = Tile::record(
+                [
+                    (
+                        tuple_field(0),
+                        Tile::Scalar(ColumnValue::Variants(vec![Value::Function(vec![]); 3])),
+                    ),
+                    (tuple_field(1), Tile::from_ints(vec![7, 17, 27])),
+                    (tuple_field(2), Tile::from_ints(vec![44, 55, 66])),
+                ]
+                .into(),
+            );
+            let mut rows = Tile::data_function(
+                Tile::from_uints(vec![8, 9, 10]),
+                Box::new(record),
+                Predicate::True,
+                BitSet::new(),
+            );
+            // Key 8 keeps only its insert key. Key 10 keeps its map and value.
+            let mut release = |key, operand| {
+                let named =
+                    Predicate::qualified(Predicate::point(Value::UInt(key)), Predicate::True);
+                rows.remove_guarded(TileGuard::Function(FunctionGuard::Codomain(Box::new(
+                    TileGuard::Record([(tuple_field(operand), TileGuard::Scalar(named))].into()),
+                ))));
+            };
+            release(8, 0);
+            release(8, 2);
+            release(10, 1);
+            if !middle {
+                release(9, 1);
+            }
+            let output = read_test_map(
+                rows,
+                Tiling::data_function(uint.clone(), Tiling::cells(operands.clone())),
+                Tile::single(Value::ComputableFunction(FunctionDef::Insert)),
+                Tiling::cells(Extent::Function {
+                    domain: Box::new(operands.clone()),
+                    codomain: Box::new(map.clone()),
+                }),
+                &Tiling::data_function(uint.clone(), Tiling::cells(map.clone())),
+                1,
+            );
+            let Tile::DataFunction {
+                domain,
+                codomain,
+                domain_predicate,
+                ..
+            } = output
+            else {
+                panic!("expected keyed insert results")
+            };
+            let pairs: Vec<_> = (0..domain.rows())
+                .map(|i| (domain.index_at(i), codomain.index_at(i)))
+                .collect();
+            let expected = middle.then(|| {
+                (
+                    Value::UInt(9),
+                    Value::Function(vec![FuncBinding {
+                        input: Value::Int(17),
+                        output: Value::Int(55),
+                    }]),
+                )
+            });
+            assert_eq!(pairs, expected.into_iter().collect::<Vec<_>>());
+            assert_eq!(domain_predicate, Predicate::True);
+        }
+    }
+
+    #[test]
+    fn addition_pairs_only_common_logical_rows_and_keeps_their_keys() {
+        use crate::interpreter::{ArithmeticKind, BinOpKind, FunctionDef, tuple_field};
+        let int = Extent::Base(BaseType::Int);
+        let uint = Extent::Base(BaseType::UInt);
+        let operands =
+            Extent::Record([(tuple_field(0), int.clone()), (tuple_field(1), int.clone())].into());
+        let f = FunctionDef::BinOp(BinOpKind::Arithmetic(ArithmeticKind::Add));
+        let ft = Tiling::cells(Extent::Function {
+            domain: Box::new(operands.clone()),
+            codomain: Box::new(int.clone()),
+        });
+        for common in [false, true] {
+            let input = Tile::Record {
+                fields: [
+                    (
+                        tuple_field(0),
+                        Tile::from_ints(if common { vec![20, 30] } else { vec![20] }),
+                    ),
+                    (
+                        tuple_field(1),
+                        Tile::from_ints(if common { vec![3, 4] } else { vec![3] }),
+                    ),
+                ]
+                .into(),
+                absent: [
+                    (tuple_field(0), [0].into_iter().collect()),
+                    (tuple_field(1), [1].into_iter().collect()),
+                ]
+                .into(),
+            };
+            let wanted = Tile::from_ints(if common { vec![34] } else { vec![] });
+            assert_eq!(f.apply(input.clone()), wanted);
+            let keys = if common { vec![8, 9, 10] } else { vec![8, 9] };
+            let rows = Tile::data_function(
+                Tile::from_uints(keys),
+                Box::new(input),
+                Predicate::point(Value::UInt(8)),
+                BitSet::new(),
+            );
+            let out = read_test_map(
+                rows,
+                Tiling::data_function(uint.clone(), Tiling::cells(operands.clone())),
+                Tile::single(Value::ComputableFunction(f.clone())),
+                ft.clone(),
+                &Tiling::data_function(uint.clone(), Tiling::cells(int.clone())),
+                1,
+            );
+            let Tile::DataFunction {
+                domain,
+                codomain,
+                domain_predicate,
+                ..
+            } = out
+            else {
+                panic!("expected keyed sums")
+            };
+            assert_eq!(
+                *domain,
+                Tile::from_uints(if common { vec![10] } else { vec![] })
+            );
+            assert_eq!(*codomain, wanted);
+            // Both rows lack an operand. Only key 8 has been decided.
+            assert!(domain_predicate.contains(&Value::UInt(8)));
+            assert!(!domain_predicate.contains(&Value::UInt(9)));
+        }
+    }
+
+    #[test]
+    fn lookup_of_a_tagged_record_keeps_the_complete_keys_outer_position() {
+        use crate::ccl::{FieldKey, TagMap};
+        use crate::interpreter::UnionArm;
+        let int = Extent::Base(BaseType::Int);
+        let uint = Extent::Base(BaseType::UInt);
+        let tag = FieldKey::Name("Sale".into());
+        let record =
+            Extent::Record([("sku".into(), int.clone()), ("qty".into(), int.clone())].into());
+        let key_extent = Extent::Union(TagMap::from_arms(vec![(tag.clone(), record)]));
+        let tagged = |rows, tile| {
+            Tile::Union(TagMap::from_arms(vec![(
+                tag.clone(),
+                UnionArm::new(rows, tile),
+            )]))
+        };
+        let keys = tagged(
+            vec![0, 1],
+            Tile::Record {
+                fields: [
+                    ("sku".into(), Tile::from_ints(vec![15, 16])),
+                    ("qty".into(), Tile::from_ints(vec![3])),
+                ]
+                .into(),
+                absent: [("qty".into(), [0].into_iter().collect())].into(),
+            },
+        );
+        let held = tagged(
+            vec![0],
+            Tile::record(
+                [
+                    ("sku".into(), Tile::from_ints(vec![16])),
+                    ("qty".into(), Tile::from_ints(vec![3])),
+                ]
+                .into(),
+            ),
+        );
+        let answer = read_test_map(
+            Tile::data_function(
+                Tile::from_uints(vec![8, 9]),
+                Box::new(keys),
+                Predicate::True,
+                BitSet::new(),
+            ),
+            Tiling::data_function(uint.clone(), Tiling::cells(key_extent.clone())),
+            Tile::data_function(
+                held,
+                Box::new(Tile::from_ints(vec![42])),
+                Predicate::True,
+                BitSet::new(),
+            ),
+            Tiling::data_function(key_extent, Tiling::cells(int.clone())),
+            &Tiling::data_function(uint, Tiling::cells(int)),
+            1,
+        );
+        let Tile::DataFunction {
+            domain,
+            codomain,
+            domain_predicate,
+            ..
+        } = answer
+        else {
+            panic!("expected a keyed lookup")
+        };
+        assert_eq!(
+            (*domain, *codomain),
+            (Tile::from_uints(vec![9]), Tile::from_ints(vec![42]))
+        );
+        assert!(domain_predicate.contains(&Value::UInt(8)));
+    }
+
+    #[test]
+    fn a_record_key_lookup_distinguishes_one_key_from_a_one_row_collection() {
+        let int = Extent::Base(BaseType::Int);
+        let uint = Extent::Base(BaseType::UInt);
+        let key_extent = Extent::Record([("k".into(), int.clone())].into());
+        let key = || Tile::record([("k".into(), Tile::from_ints(vec![7]))].into());
+        let group = Tiling::data_function(uint.clone(), Tiling::cells(int));
+        let fn_tiling = Tiling::data_function(key_extent.clone(), group.clone());
+        // An unsettled key's group is open: a group stated complete makes its held key whole,
+        // which settles it (`Tile::complete_keys`).
+        let make_fn = |settled: bool| {
+            Tile::data_function(
+                key(),
+                Box::new(Tile::data_function(
+                    Tile::from_uints(vec![0]),
+                    Box::new(Tile::from_ints(vec![42])),
+                    match settled {
+                        true => Predicate::True,
+                        false => Predicate::False,
+                    },
+                    BitSet::new(),
+                )),
+                if settled {
+                    Predicate::True
+                } else {
+                    Predicate::False
+                },
+                BitSet::new(),
+            )
+        };
+        for settled in [false, true] {
+            let out = read_test_map(
+                key(),
+                Tiling::cells(key_extent.clone()),
+                make_fn(settled),
+                fn_tiling.clone(),
+                &group,
+                0,
+            );
+            let Tile::DataFunction {
+                domain,
+                codomain,
+                domain_predicate,
+                ..
+            } = out
+            else {
+                panic!("expected a group")
+            };
+            assert_eq!(
+                *domain,
+                Tile::from_uints(if settled { vec![0] } else { vec![] })
+            );
+            assert_eq!(
+                *codomain,
+                Tile::from_ints(if settled { vec![42] } else { vec![] })
+            );
+            assert_eq!(
+                domain_predicate,
+                if settled {
+                    Predicate::True
+                } else {
+                    Predicate::False
+                }
+            );
+        }
+        // A flat lookup takes a different application path. A held scalar is final, so the
+        // held key answers the scalar lookup whether or not the function states it.
+        let integer = Tiling::cells(Extent::Base(BaseType::Int));
+        for settled in [false, true] {
+            let function = Tile::data_function(
+                key(),
+                Box::new(Tile::from_ints(vec![42])),
+                if settled {
+                    Predicate::True
+                } else {
+                    Predicate::False
+                },
+                BitSet::new(),
+            );
+            let answer = read_test_map(
+                key(),
+                Tiling::cells(key_extent.clone()),
+                function,
+                Tiling::data_function(key_extent.clone(), integer.clone()),
+                &integer,
+                0,
+            );
+            assert_eq!(answer, Tile::from_ints(vec![42]));
+        }
+        let input = Tile::data_function(
+            Tile::from_uints(vec![99]),
+            Box::new(key()),
+            Predicate::True,
+            BitSet::new(),
+        );
+        let out = read_test_map(
+            input,
+            Tiling::data_function(uint.clone(), Tiling::cells(key_extent)),
+            make_fn(true),
+            fn_tiling,
+            &Tiling::data_function(uint, group),
+            1,
+        );
+        let Tile::DataFunction {
+            domain, codomain, ..
+        } = out
+        else {
+            panic!("expected keyed groups")
+        };
+        assert_eq!(*domain, Tile::from_uints(vec![99]));
+        let Tile::DataFunction {
+            domain, codomain, ..
+        } = *codomain
+        else {
+            panic!("expected inner group")
+        };
+        assert_eq!(*domain, Tile::from_uints(vec![0]));
+        assert_eq!(*codomain, Tile::from_ints(vec![42]));
+    }
+
     /// A lookup that reads its operand at each row's own key at level 1, as a group-by reads its
     /// input's values at the positions its groups hold: operand keys 2 and 3 name those positions
     /// under every group, and a whole or empty region stays what it is.
@@ -1941,21 +2290,21 @@ mod tests {
     fn map_result_with_function_spy() -> (MapResultProducer, Arc<RwLock<Vec<TileGuard>>>, Tiling) {
         let in_tiling = Tiling::data_function(
             Extent::Base(BaseType::UInt),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let fn_tiling = Tiling::data_function(
             Extent::Base(BaseType::UInt),
             Tiling::data_function(
                 Extent::Base(BaseType::UInt),
-                Tiling::Scalar(Extent::Base(BaseType::UInt)),
+                Tiling::cells(Extent::Base(BaseType::UInt)),
             ),
         );
         let (fn_spy, released) = ReleaseSpy::new(
             Tile::data_function(
-                ColumnValue::UInts(vec![0]),
+                Tile::Scalar(ColumnValue::UInts(vec![0])),
                 Box::new(Tile::grouped(
                     vec![0],
-                    ColumnValue::UInts(vec![1]),
+                    Tile::Scalar(ColumnValue::UInts(vec![1])),
                     Box::new(Tile::Scalar(ColumnValue::UInts(vec![1]))),
                     Predicate::False,
                     BitSet::new(),
@@ -1967,7 +2316,7 @@ mod tests {
         );
         let input = TestTileProducer::new(
             Tile::data_function(
-                ColumnValue::from_uints(vec![0]),
+                Tile::from_uints(vec![0]),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![1]))),
                 Predicate::True,
                 BitSet::new(),
@@ -1975,7 +2324,6 @@ mod tests {
             in_tiling.clone(),
         );
         let producer = MapResultProducer {
-            dropped_rows: Default::default(),
             base: ProducerBase::unowned(MapResultProducer::alloc_id(), &in_tiling),
             input: Box::new(input),
             function: Box::new(fn_spy),
@@ -1983,6 +2331,74 @@ mod tests {
             level: CurryLevel::new(1),
         };
         (producer, released, in_tiling)
+    }
+
+    #[test]
+    fn map_result_forwards_rows_but_remembers_items_inside_a_computed_group() {
+        let uint = Extent::Base(BaseType::UInt);
+        let collection = |values| Tiling::data_function(uint.clone(), values);
+        let values = Tiling::cells(uint.clone());
+        // All three argument rows look up the same group at key 3.
+        let arguments = Arc::new(Constant::collection(
+            Tile::data_function(
+                Tile::from_uints(vec![7, 9, 11]),
+                Box::new(Tile::from_uints(vec![3, 3, 3])),
+                Predicate::True,
+                BitSet::new(),
+            ),
+            collection(values.clone()),
+        ));
+        let group = Tile::data_function(
+            Tile::from_uints(vec![2, 4]),
+            Box::new(Tile::from_uints(vec![20, 40])),
+            Predicate::True,
+            BitSet::new(),
+        );
+        let function = Arc::new(Constant::collection(
+            Tile::data_function(
+                Tile::from_uints(vec![3]),
+                Box::new(group),
+                Predicate::True,
+                BitSet::new(),
+            ),
+            collection(collection(values)),
+        ));
+        let map = Arc::new(MapResult::new_at(arguments, function, CurryLevel::new(1)));
+        let whole = map.tiling().universal_guard();
+        let mut reader =
+            map.subscribe(whole.clone(), Box::new(|| {}), &mut SubscribeContext::new());
+        let row = TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::UInt(11))));
+        reader.release(row.clone());
+        assert!(reader.base().local_release.get().is_none());
+        assert!(reader.obsolete_guard().subsumes(&row));
+
+        let item = Projection::of_path(&[Value::UInt(7), Value::UInt(2)]).guard(reader.tiling());
+        reader.release(item);
+        let mut answer = reader.read_in_pipeline(whole);
+        answer.compact();
+        let path = |parent, child| vec![Value::UInt(parent), Value::UInt(child)];
+        assert_eq!(
+            answer.paths_at(CurryLevel::new(1)),
+            [path(7, 4), path(9, 2), path(9, 4)]
+        );
+    }
+
+    #[test]
+    fn map_result_releases_a_shared_function_after_complementary_position_releases() {
+        let (producer, released, _) = map_result_with_function_spy();
+        let first = Predicate::point(Value::UInt(0));
+        for keys in [first.clone(), Predicate::True.minus(&first)] {
+            producer.release(TileGuard::Function(FunctionGuard::Domain(keys)));
+        }
+        assert!(producer.base.local_release.get().is_none());
+        assert!(producer.obsolete_guard().is_universal());
+        assert!(
+            released
+                .read()
+                .unwrap()
+                .last()
+                .is_some_and(TileGuard::is_universal)
+        );
     }
 
     /// The function operand is re-read on **every** pull, so it can only be
@@ -2029,10 +2445,10 @@ mod tests {
 
         // Create a DataFunction tile
         let two_level_fn_tile = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::grouped(
                 vec![0, 2],
-                ColumnValue::UInts(vec![10, 20, 30]),
+                Tile::Scalar(ColumnValue::UInts(vec![10, 20, 30])),
                 Box::new(Tile::Scalar(ColumnValue::UInts(vec![100, 200, 300]))),
                 Predicate::False,
                 BitSet::new(),
@@ -2045,13 +2461,13 @@ mod tests {
             Extent::Base(BaseType::UInt),
             Tiling::data_function(
                 Extent::Base(BaseType::UInt),
-                Tiling::Scalar(Extent::Base(BaseType::UInt)),
+                Tiling::cells(Extent::Base(BaseType::UInt)),
             ),
         );
 
         // Create a DataFunction tile with unsorted domain
         let one_level_fn_tile = Tile::data_function(
-            ColumnValue::UInts(vec![2, 0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![2, 0, 1])),
             Box::new(Tile::Scalar(ColumnValue::UInts(vec![1, 0, 1]))),
             Predicate::True,
             BitSet::new(),
@@ -2059,7 +2475,7 @@ mod tests {
 
         let input_tiling = Tiling::data_function(
             Extent::Base(BaseType::UInt),
-            Tiling::Scalar(Extent::Base(BaseType::UInt)),
+            Tiling::cells(Extent::Base(BaseType::UInt)),
         );
 
         // Create test producers
@@ -2071,12 +2487,11 @@ mod tests {
             Extent::Base(BaseType::UInt),
             Tiling::data_function(
                 Extent::Base(BaseType::UInt),
-                Tiling::Scalar(Extent::Base(BaseType::UInt)),
+                Tiling::cells(Extent::Base(BaseType::UInt)),
             ),
         );
 
         let mut map_result = MapResultProducer {
-            dropped_rows: Default::default(),
             base: ProducerBase::unowned(MapResultProducer::alloc_id(), &output_tiling),
             input: Box::new(input_producer),
             function: Box::new(function_producer),
@@ -2112,7 +2527,7 @@ mod tests {
                 assert_eq!(codomain.len(), 4, "codomain should have 4 elements");
 
                 // Verify domain1 is sorted: [0, 1, 2]
-                if let ColumnValue::UInts(d1) = domain1 {
+                if let Tile::Scalar(ColumnValue::UInts(d1)) = &**domain1 {
                     assert_eq!(*d1, vec![0, 1, 2], "domain1 should be sorted");
                 } else {
                     panic!("domain1 should be UInts");
@@ -2122,7 +2537,7 @@ mod tests {
                 assert_eq!(*offsets, vec![0, 2, 3], "offsets should be [0, 2, 3]");
 
                 // Verify domain2: [10, 20, 30, 30]
-                if let ColumnValue::UInts(d2) = domain2 {
+                if let Tile::Scalar(ColumnValue::UInts(d2)) = &**domain2 {
                     assert_eq!(
                         *d2,
                         vec![10, 20, 30, 30],
@@ -2133,7 +2548,7 @@ mod tests {
                 }
 
                 // Verify codomain: [100, 200, 300, 300]
-                if let ColumnValue::UInts(cod) = codomain {
+                if let Tile::Scalar(ColumnValue::UInts(cod)) = codomain {
                     assert_eq!(
                         cod,
                         vec![100, 200, 300, 300],
@@ -2161,12 +2576,12 @@ mod tests {
     ///   `input` (i.e. {0}), should be true in the output domain_predicate.
     #[test]
     fn map_result_producer_two_levels_domain_predicate() {
-        let f_pred = Predicate::from_column_value(&ColumnValue::UInts(vec![0]));
+        let f_pred = Predicate::from_column_value(&Tile::Scalar(ColumnValue::UInts(vec![0])));
         let two_level_fn_tile = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::grouped(
                 vec![0, 1],
-                ColumnValue::UInts(vec![10, 20]),
+                Tile::Scalar(ColumnValue::UInts(vec![10, 20])),
                 Box::new(Tile::Scalar(ColumnValue::UInts(vec![100, 200]))),
                 Predicate::False,
                 BitSet::new(),
@@ -2178,30 +2593,29 @@ mod tests {
             Extent::Base(BaseType::UInt),
             Tiling::data_function(
                 Extent::Base(BaseType::UInt),
-                Tiling::Scalar(Extent::Base(BaseType::UInt)),
+                Tiling::cells(Extent::Base(BaseType::UInt)),
             ),
         );
 
         let one_level_fn_tile = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1, 2, 3]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2, 3])),
             Box::new(Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2, 3]))),
             Predicate::True,
             BitSet::new(),
         );
         let input_tiling = Tiling::data_function(
             Extent::Base(BaseType::UInt),
-            Tiling::Scalar(Extent::Base(BaseType::UInt)),
+            Tiling::cells(Extent::Base(BaseType::UInt)),
         );
 
         let output_tiling = Tiling::data_function(
             Extent::Base(BaseType::UInt),
             Tiling::data_function(
                 Extent::Base(BaseType::UInt),
-                Tiling::Scalar(Extent::Base(BaseType::UInt)),
+                Tiling::cells(Extent::Base(BaseType::UInt)),
             ),
         );
         let mut map_result = MapResultProducer {
-            dropped_rows: Default::default(),
             base: ProducerBase::unowned(MapResultProducer::alloc_id(), &output_tiling),
             input: Box::new(TestTileProducer::new(one_level_fn_tile, input_tiling)),
             function: Box::new(TestTileProducer::new(two_level_fn_tile, function_tiling)),
@@ -2221,7 +2635,7 @@ mod tests {
         };
 
         // Only x=0 and x=1 have entries in the output (y=2,3 absent from the function).
-        let ColumnValue::UInts(d1_vals) = &domain else {
+        let Tile::Scalar(ColumnValue::UInts(d1_vals)) = &*domain else {
             panic!("domain1 should be UInts");
         };
         assert_eq!(*d1_vals, vec![0, 1], "only x=0,1 should appear in domain1");
@@ -2235,14 +2649,14 @@ mod tests {
         );
     }
 
-    /// When f_domain_predicate is True the output domain_predicate should equal the input's.
+    /// When the function states every key complete, the output states what the input states.
     #[test]
     fn map_result_producer_two_levels_domain_predicate_both_true() {
         let two_level_fn_tile = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::grouped(
                 vec![0, 1],
-                ColumnValue::UInts(vec![10, 20]),
+                Tile::Scalar(ColumnValue::UInts(vec![10, 20])),
                 Box::new(Tile::Scalar(ColumnValue::UInts(vec![100, 200]))),
                 Predicate::False,
                 BitSet::new(),
@@ -2254,28 +2668,27 @@ mod tests {
             Extent::Base(BaseType::UInt),
             Tiling::data_function(
                 Extent::Base(BaseType::UInt),
-                Tiling::Scalar(Extent::Base(BaseType::UInt)),
+                Tiling::cells(Extent::Base(BaseType::UInt)),
             ),
         );
         let one_level_fn_tile = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::Scalar(ColumnValue::UInts(vec![0, 1]))),
             Predicate::True,
             BitSet::new(),
         );
         let input_tiling = Tiling::data_function(
             Extent::Base(BaseType::UInt),
-            Tiling::Scalar(Extent::Base(BaseType::UInt)),
+            Tiling::cells(Extent::Base(BaseType::UInt)),
         );
         let output_tiling = Tiling::data_function(
             Extent::Base(BaseType::UInt),
             Tiling::data_function(
                 Extent::Base(BaseType::UInt),
-                Tiling::Scalar(Extent::Base(BaseType::UInt)),
+                Tiling::cells(Extent::Base(BaseType::UInt)),
             ),
         );
         let mut map_result = MapResultProducer {
-            dropped_rows: Default::default(),
             base: ProducerBase::unowned(MapResultProducer::alloc_id(), &output_tiling),
             input: Box::new(TestTileProducer::new(one_level_fn_tile, input_tiling)),
             function: Box::new(ProjectionSpy::new(two_level_fn_tile, function_tiling).0),
@@ -2297,6 +2710,72 @@ mod tests {
         );
     }
 
+    #[test]
+    fn gathered_fields_share_settled_parents_and_keep_their_own_partial_paths() {
+        let uint = Extent::Base(BaseType::UInt);
+        let collection = |values| Tiling::data_function(uint.clone(), values);
+        let cell = Tiling::cells(uint.clone());
+        let child = collection(cell.clone());
+        let fields =
+            Tiling::Record([("orders".into(), child.clone()), ("returns".into(), child)].into());
+        let result_type = collection(collection(fields));
+        let input = Tile::data_function(
+            Tile::from_uints(vec![6, 7, 8, 9]),
+            Box::new(Tile::from_uints(vec![100, 101, 101, 101])),
+            Predicate::at_or_below(Value::UInt(8)),
+            BitSet::new(),
+        );
+        let field = |key| {
+            Tile::grouped(
+                vec![0, 1],
+                Tile::from_uints(vec![key, key]),
+                Box::new(Tile::from_uints(vec![1, 1])),
+                Predicate::exactly(&[101, 3, key].map(Value::UInt)),
+                BitSet::new(),
+            )
+        };
+        let days = Tile::grouped(
+            vec![0, 1],
+            Tile::from_uints(vec![3, 3]),
+            Box::new(Tile::record(
+                [("orders".into(), field(2)), ("returns".into(), field(4))].into(),
+            )),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let function = Tile::data_function(
+            Tile::from_uints(vec![100, 101]),
+            Box::new(days),
+            Predicate::point(Value::UInt(100)),
+            BitSet::new(),
+        );
+        let out = read_test_map(
+            input,
+            collection(cell),
+            function,
+            result_type.clone(),
+            &result_type,
+            1,
+        );
+        let Tile::Record { fields, .. } = out.values_at(CurryLevel::new(2)) else {
+            panic!("expected gathered fields")
+        };
+        for (name, own, other) in [("orders", 2, 4), ("returns", 4, 2)] {
+            let statement = fields[name].level_statement();
+            let admits = |row, day, key| statement.contains_path(&[row, day, key].map(Value::UInt));
+            assert!(
+                admits(6, 99, 99),
+                "the settled lookup completes both fields"
+            );
+            for row in [7, 8] {
+                assert!(admits(row, 3, own));
+                assert!(!admits(row, 3, other));
+                assert!(!admits(row, 5, own));
+            }
+            assert!(!admits(9, 3, own), "the input row is still open");
+        }
+    }
+
     /// A function whose values are a record holding a collection, applied over a streaming
     /// input: the gathered collection is restated beneath each input row it lands under,
     /// so it states nothing beneath a row the input has not called complete, and the pull that
@@ -2306,25 +2785,25 @@ mod tests {
         use crate::interpreter::tile_operators::test_helpers::ScriptedProducer;
         let uint = || Extent::Base(BaseType::UInt);
         let value_tiling = Tiling::Record(HashMap::from([
-            ("n".into(), Tiling::Scalar(Extent::Base(BaseType::Int))),
+            ("n".into(), Tiling::cells(Extent::Base(BaseType::Int))),
             (
                 "xs".into(),
-                Tiling::data_function(uint(), Tiling::Scalar(uint())),
+                Tiling::data_function(uint(), Tiling::cells(uint())),
             ),
         ]));
         let fn_tiling = Tiling::data_function(uint(), value_tiling.clone());
-        let in_tiling = Tiling::data_function(uint(), Tiling::Scalar(uint()));
+        let in_tiling = Tiling::data_function(uint(), Tiling::cells(uint()));
         let out_tiling = Tiling::data_function(uint(), value_tiling);
         // f = {5 ↦ (n: 1, xs: [7 ↦ 70])}, complete at every level.
         let f = Tile::data_function(
-            ColumnValue::UInts(vec![5]),
+            Tile::Scalar(ColumnValue::UInts(vec![5])),
             Box::new(Tile::record(HashMap::from([
                 ("n".into(), Tile::Scalar(ColumnValue::Ints(vec![1]))),
                 (
                     "xs".into(),
                     Tile::grouped(
                         vec![0],
-                        ColumnValue::UInts(vec![7]),
+                        Tile::Scalar(ColumnValue::UInts(vec![7])),
                         Box::new(Tile::Scalar(ColumnValue::UInts(vec![70]))),
                         Predicate::True,
                         BitSet::new(),
@@ -2338,7 +2817,7 @@ mod tests {
         let input_at = |keys: Vec<u64>, upto: u64| {
             let n = keys.len();
             Tile::data_function(
-                ColumnValue::UInts(keys),
+                Tile::Scalar(ColumnValue::UInts(keys)),
                 Box::new(Tile::Scalar(ColumnValue::UInts(vec![5; n]))),
                 Predicate::at_or_below(Value::UInt(upto)),
                 BitSet::new(),
@@ -2346,7 +2825,6 @@ mod tests {
         };
         let (input, next) = ScriptedProducer::new(input_at(vec![0], 0), in_tiling);
         let mut producer = MapResultProducer {
-            dropped_rows: Default::default(),
             base: ProducerBase::unowned(MapResultProducer::alloc_id(), &out_tiling),
             input: Box::new(input),
             function: Box::new(ProjectionSpy::new(f, fn_tiling).0),
@@ -2380,6 +2858,268 @@ mod tests {
         let _ = producer.read_in_pipeline(producer.tiling().universal_guard());
     }
 
+    /// `input ▷ f` read once, for an input of one complete row 0 holding the argument 5.
+    fn applied_at_five(f: Tile, value_tiling: Tiling) -> Tile {
+        let uint = || Extent::Base(BaseType::UInt);
+        let fn_tiling = Tiling::data_function(uint(), value_tiling.clone());
+        let in_tiling = Tiling::data_function(uint(), Tiling::cells(uint()));
+        let out_tiling = Tiling::data_function(uint(), value_tiling);
+        let input = Tile::data_function(
+            Tile::Scalar(ColumnValue::UInts(vec![0])),
+            Box::new(Tile::Scalar(ColumnValue::UInts(vec![5]))),
+            Predicate::point(Value::UInt(0)),
+            BitSet::new(),
+        );
+        let mut producer = MapResultProducer {
+            base: ProducerBase::unowned(MapResultProducer::alloc_id(), &out_tiling),
+            input: Box::new(TestTileProducer::new(input, in_tiling)),
+            function: Box::new(TestTileProducer::new(f, fn_tiling)),
+            values_are_keys: false,
+            level: CurryLevel::new(1),
+        };
+        producer.read_in_pipeline(producer.tiling().universal_guard())
+    }
+
+    #[test]
+    fn a_lookup_waits_for_the_last_scalar_record_field() {
+        use crate::interpreter::tile_operators::test_helpers::ScriptedProducer;
+
+        let cell = Tiling::cells(Extent::Base(BaseType::Int));
+        let record = Tiling::Record([("a".into(), cell.clone()), ("b".into(), cell)].into());
+        let keys = Extent::Base(BaseType::UInt);
+        let mapping = Tiling::data_function(keys.clone(), record);
+        let function_at = |b: Vec<i64>| {
+            Tile::data_function(
+                Tile::from_uints(vec![5]),
+                Box::new(Tile::record(
+                    [
+                        ("a".into(), Tile::Scalar(ColumnValue::Ints(vec![10]))),
+                        ("b".into(), Tile::Scalar(ColumnValue::Ints(b))),
+                    ]
+                    .into(),
+                )),
+                Predicate::False,
+                BitSet::new(),
+            )
+        };
+        let partial = function_at(vec![]);
+        let whole = function_at(vec![20]);
+        let (function, next) = ScriptedProducer::new(partial.clone(), mapping.clone());
+        let input = Tile::data_function(
+            Tile::from_uints(vec![0]),
+            Box::new(Tile::from_uints(vec![5])),
+            Predicate::point(Value::UInt(0)),
+            BitSet::new(),
+        );
+        let mut map = MapResultProducer {
+            base: ProducerBase::unowned(MapResultProducer::alloc_id(), &mapping),
+            input: Box::new(TestTileProducer::new(
+                input,
+                Tiling::data_function(keys.clone(), Tiling::cells(keys)),
+            )),
+            function: Box::new(function),
+            values_are_keys: false,
+            level: CurryLevel::new(1),
+        };
+        for (f, ready) in [(partial, false), (whole, true)] {
+            let key = Value::UInt(5);
+            assert_eq!(f.to_guard().whole_keys().contains(&key), ready);
+            assert_eq!(f.complete_keys().contains(&key), ready);
+            assert_eq!(f.complete_key_set().contains(&key), ready);
+            *next.write().unwrap_or_else(PoisonError::into_inner) = f;
+            let out = map.read_in_pipeline(mapping.universal_guard());
+            assert_eq!(out.complete_keys().contains(&Value::UInt(0)), ready);
+            let Tile::DataFunction {
+                domain, codomain, ..
+            } = out
+            else {
+                panic!("expected lookup rows")
+            };
+            if ready {
+                assert_eq!(*domain, Tile::from_uints(vec![0]));
+                assert_eq!(
+                    *codomain,
+                    Tile::record(
+                        [
+                            ("a".into(), Tile::Scalar(ColumnValue::Ints(vec![10]))),
+                            ("b".into(), Tile::Scalar(ColumnValue::Ints(vec![20]))),
+                        ]
+                        .into()
+                    )
+                );
+            } else {
+                assert!(domain.is_empty());
+            }
+        }
+    }
+
+    /// A function's held row is answered once it is whole, whether or not the function's level
+    /// states its key: here `xs` is complete beneath 5 and nothing is stated at 5, as when the
+    /// row arrived in two deliveries. The argument's row is gathered and stated complete.
+    #[test]
+    fn a_record_row_whole_in_parts_is_answered() {
+        let uint = || Extent::Base(BaseType::UInt);
+        let value_tiling = Tiling::Record(HashMap::from([
+            ("n".into(), Tiling::cells(Extent::Base(BaseType::Int))),
+            (
+                "xs".into(),
+                Tiling::data_function(uint(), Tiling::cells(uint())),
+            ),
+        ]));
+        // f = {5 ↦ (n: 1, xs: [7 ↦ 70])}
+        let f = Tile::data_function(
+            Tile::Scalar(ColumnValue::UInts(vec![5])),
+            Box::new(Tile::record(HashMap::from([
+                ("n".into(), Tile::Scalar(ColumnValue::Ints(vec![1]))),
+                (
+                    "xs".into(),
+                    Tile::grouped(
+                        vec![0],
+                        Tile::Scalar(ColumnValue::UInts(vec![7])),
+                        Box::new(Tile::Scalar(ColumnValue::UInts(vec![70]))),
+                        Predicate::qualified(Predicate::point(Value::UInt(5)), Predicate::True),
+                        BitSet::new(),
+                    ),
+                ),
+            ]))),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let out = applied_at_five(f, value_tiling);
+        let Tile::DataFunction { domain, .. } = &out else {
+            panic!("expected a collection, got {out:?}")
+        };
+        assert_eq!(domain.len(), 1, "row 0 is gathered, not withheld: {out:?}");
+        assert!(
+            out.complete_keys().contains(&Value::UInt(0)),
+            "row 0 and its value are complete: {out:?}"
+        );
+    }
+
+    /// f = {5 ↦ [0 ↦ 42]}: the group under 5 is stated complete beneath 5, and nothing is stated
+    /// at f's own level.
+    fn group_complete_beneath_five() -> (Tile, Tiling) {
+        let uint = || Extent::Base(BaseType::UInt);
+        let f = Tile::data_function(
+            Tile::Scalar(ColumnValue::UInts(vec![5])),
+            Box::new(Tile::grouped(
+                vec![0],
+                Tile::Scalar(ColumnValue::UInts(vec![0])),
+                Box::new(Tile::Scalar(ColumnValue::Ints(vec![42]))),
+                Predicate::qualified(Predicate::point(Value::UInt(5)), Predicate::True),
+                BitSet::new(),
+            )),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let group = Tiling::data_function(uint(), Tiling::cells(Extent::Base(BaseType::Int)));
+        (f, Tiling::data_function(uint(), group))
+    }
+
+    /// A function whose values are collections answers a key whose group is complete beneath it,
+    /// though its level states nothing: the output row is complete, and so is its group.
+    #[test]
+    fn a_complete_group_answers_its_key_in_a_one_level_input() {
+        let uint = || Extent::Base(BaseType::UInt);
+        let (f, fn_tiling) = group_complete_beneath_five();
+        let group = Tiling::data_function(uint(), Tiling::cells(Extent::Base(BaseType::Int)));
+        let input = Tile::data_function(
+            Tile::Scalar(ColumnValue::UInts(vec![0])),
+            Box::new(Tile::Scalar(ColumnValue::UInts(vec![5]))),
+            Predicate::point(Value::UInt(0)),
+            BitSet::new(),
+        );
+        let out = read_test_map(
+            input,
+            Tiling::data_function(uint(), Tiling::cells(uint())),
+            f,
+            fn_tiling,
+            &Tiling::data_function(uint(), group),
+            1,
+        );
+        assert!(
+            out.level_statement().contains(&Value::UInt(0)),
+            "row 0 is complete: {out:?}"
+        );
+        assert!(
+            out.completion_at(CurryLevel::new(1))
+                .contains_path(&[Value::UInt(0), Value::UInt(0)]),
+            "row 0's group is complete: {out:?}"
+        );
+    }
+
+    /// Beneath two levels of arguments, an argument whose group is complete is gathered, not
+    /// withheld, and its group is complete beneath its complete path.
+    #[test]
+    fn a_complete_group_answers_its_key_beneath_two_levels() {
+        let uint = || Extent::Base(BaseType::UInt);
+        let (f, fn_tiling) = group_complete_beneath_five();
+        let group = Tiling::data_function(uint(), Tiling::cells(Extent::Base(BaseType::Int)));
+        let input = Tile::data_function(
+            Tile::Scalar(ColumnValue::UInts(vec![0])),
+            Box::new(Tile::grouped(
+                vec![0],
+                Tile::Scalar(ColumnValue::UInts(vec![0])),
+                Box::new(Tile::Scalar(ColumnValue::UInts(vec![5]))),
+                Predicate::True,
+                BitSet::new(),
+            )),
+            Predicate::True,
+            BitSet::new(),
+        );
+        let out = read_test_map(
+            input,
+            Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::cells(uint()))),
+            f,
+            fn_tiling,
+            &Tiling::data_function(uint(), Tiling::data_function(uint(), group)),
+            2,
+        );
+        let path = [Value::UInt(0), Value::UInt(0), Value::UInt(0)];
+        assert!(
+            out.completion_at(CurryLevel::new(2)).contains_path(&path),
+            "the gathered group is complete: {out:?}"
+        );
+        assert_eq!(
+            *out.values_at(CurryLevel::new(3)),
+            Tile::Scalar(ColumnValue::Ints(vec![42])),
+            "the argument is gathered: {out:?}"
+        );
+    }
+
+    /// A held scalar is final, so the function answers its key without stating it.
+    #[test]
+    fn a_held_scalar_value_is_answered() {
+        // f = {5 ↦ 50}
+        let f = Tile::data_function(
+            Tile::Scalar(ColumnValue::UInts(vec![5])),
+            Box::new(Tile::Scalar(ColumnValue::Ints(vec![50]))),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let out = applied_at_five(f, Tiling::cells(Extent::Base(BaseType::Int)));
+        let Tile::DataFunction {
+            domain,
+            codomain,
+            domain_predicate,
+            ..
+        } = &out
+        else {
+            panic!("expected a collection, got {out:?}")
+        };
+        assert_eq!(
+            **domain,
+            Tile::Scalar(ColumnValue::UInts(vec![0])),
+            "{out:?}"
+        );
+        assert_eq!(
+            **codomain,
+            Tile::Scalar(ColumnValue::Ints(vec![50])),
+            "{out:?}"
+        );
+        assert!(domain_predicate.contains(&Value::UInt(0)), "{out:?}");
+    }
+
     /// An argument the function has not answered is withheld, and its row arrives later
     /// beneath each prefix of its path, so no level of the output calls that prefix complete.
     #[test]
@@ -2389,26 +3129,26 @@ mod tests {
             Extent::Base(BaseType::UInt),
             Tiling::data_function(
                 Extent::Base(BaseType::UInt),
-                Tiling::Scalar(Extent::Base(BaseType::UInt)),
+                Tiling::cells(Extent::Base(BaseType::UInt)),
             ),
         );
         let fn_tiling = Tiling::data_function(
             Extent::Base(BaseType::UInt),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let out_tiling = Tiling::data_function(
             Extent::Base(BaseType::UInt),
             Tiling::data_function(
                 Extent::Base(BaseType::UInt),
-                Tiling::Scalar(Extent::Base(BaseType::Int)),
+                Tiling::cells(Extent::Base(BaseType::Int)),
             ),
         );
         // Outer row 0 is open; its inner rows 0 and 1 (arguments 5 and 6) are complete.
         let input = Tile::data_function(
-            ColumnValue::UInts(vec![0]),
+            Tile::Scalar(ColumnValue::UInts(vec![0])),
             Box::new(Tile::grouped(
                 vec![0],
-                ColumnValue::UInts(vec![0, 1]),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
                 Box::new(Tile::Scalar(ColumnValue::UInts(vec![5, 6]))),
                 Predicate::qualified(
                     Predicate::point(Value::UInt(0)),
@@ -2421,9 +3161,10 @@ mod tests {
         );
         let f_at = |keys: Vec<u64>| {
             let vals: Vec<i64> = keys.iter().map(|k| *k as i64 * 10).collect();
-            let pred = Predicate::from_column_value(&ColumnValue::UInts(keys.clone()));
+            let pred =
+                Predicate::from_column_value(&Tile::Scalar(ColumnValue::UInts(keys.clone())));
             Tile::data_function(
-                ColumnValue::UInts(keys),
+                Tile::Scalar(ColumnValue::UInts(keys)),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vals))),
                 pred,
                 BitSet::new(),
@@ -2431,7 +3172,6 @@ mod tests {
         };
         let (function, next) = ScriptedProducer::new(f_at(vec![5]), fn_tiling);
         let mut producer = MapResultProducer {
-            dropped_rows: Default::default(),
             base: ProducerBase::unowned(MapResultProducer::alloc_id(), &out_tiling),
             input: Box::new(TestTileProducer::new(input, in_tiling)),
             function: Box::new(function),
@@ -2464,27 +3204,25 @@ mod tests {
     #[test]
     fn a_grouping_applied_beneath_two_levels_gathers_each_argument_s_group() {
         let uint = || Extent::Base(BaseType::UInt);
-        let in_tiling = Tiling::data_function(
-            uint(),
-            Tiling::data_function(uint(), Tiling::Scalar(uint())),
-        );
+        let in_tiling =
+            Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::cells(uint())));
         let fn_tiling = Tiling::data_function(
             uint(),
-            Tiling::data_function(uint(), Tiling::Scalar(Extent::Base(BaseType::Int))),
+            Tiling::data_function(uint(), Tiling::cells(Extent::Base(BaseType::Int))),
         );
         let out_tiling = Tiling::data_function(
             uint(),
             Tiling::data_function(
                 uint(),
-                Tiling::data_function(uint(), Tiling::Scalar(Extent::Base(BaseType::Int))),
+                Tiling::data_function(uint(), Tiling::cells(Extent::Base(BaseType::Int))),
             ),
         );
         // Paths [0, 10] ↦ 0, [0, 11] ↦ 1, [1, 10] ↦ 0, every one complete.
         let input = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::grouped(
                 vec![0, 2],
-                ColumnValue::UInts(vec![10, 11, 10]),
+                Tile::Scalar(ColumnValue::UInts(vec![10, 11, 10])),
                 Box::new(Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0]))),
                 Predicate::True,
                 BitSet::new(),
@@ -2500,7 +3238,6 @@ mod tests {
             function: Box::new(TestTileProducer::new(function, fn_tiling)),
             values_are_keys: false,
             level: CurryLevel::new(2),
-            dropped_rows: Default::default(),
         };
         let out = producer.get(producer.tiling().universal_guard());
         let paths = out.row_paths_at(3);
@@ -2512,7 +3249,7 @@ mod tests {
         );
         assert_eq!(
             scalar_tile_to_column_value(out.deepest_values().clone()),
-            ColumnValue::Ints(vec![7, 7])
+            Tile::Scalar(ColumnValue::Ints(vec![7, 7]))
         );
         let outer = out.completion_at(CurryLevel::new(0));
         assert!(
@@ -2535,15 +3272,15 @@ mod tests {
     /// `[100 ↦ 8]`, whose `domain_predicate` settles the keys `settled`.
     fn two_groups(settled: &[u64]) -> Tile {
         Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::grouped(
                 vec![0, 1],
-                ColumnValue::UInts(vec![100, 100]),
+                Tile::Scalar(ColumnValue::UInts(vec![100, 100])),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![7, 8]))),
                 Predicate::False,
                 BitSet::new(),
             )),
-            Predicate::from_column_value(&ColumnValue::UInts(settled.to_vec())),
+            Predicate::from_column_value(&Tile::Scalar(ColumnValue::UInts(settled.to_vec()))),
             BitSet::new(),
         )
     }
@@ -2554,27 +3291,25 @@ mod tests {
     #[test]
     fn a_grouping_applied_beneath_two_levels_drops_a_row_at_a_settled_absent_key() {
         let uint = || Extent::Base(BaseType::UInt);
-        let in_tiling = Tiling::data_function(
-            uint(),
-            Tiling::data_function(uint(), Tiling::Scalar(uint())),
-        );
+        let in_tiling =
+            Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::cells(uint())));
         let fn_tiling = Tiling::data_function(
             uint(),
-            Tiling::data_function(uint(), Tiling::Scalar(Extent::Base(BaseType::Int))),
+            Tiling::data_function(uint(), Tiling::cells(Extent::Base(BaseType::Int))),
         );
         let out_tiling = Tiling::data_function(
             uint(),
             Tiling::data_function(
                 uint(),
-                Tiling::data_function(uint(), Tiling::Scalar(Extent::Base(BaseType::Int))),
+                Tiling::data_function(uint(), Tiling::cells(Extent::Base(BaseType::Int))),
             ),
         );
         // The path [0, 10] ↦ 2, a key the function settles and does not hold.
         let input = Tile::data_function(
-            ColumnValue::UInts(vec![0]),
+            Tile::Scalar(ColumnValue::UInts(vec![0])),
             Box::new(Tile::grouped(
                 vec![0],
-                ColumnValue::UInts(vec![10]),
+                Tile::Scalar(ColumnValue::UInts(vec![10])),
                 Box::new(Tile::Scalar(ColumnValue::UInts(vec![2]))),
                 Predicate::True,
                 BitSet::new(),
@@ -2590,7 +3325,6 @@ mod tests {
             ),
             values_are_keys: false,
             level: CurryLevel::new(2),
-            dropped_rows: Default::default(),
         };
         let out = producer.get(producer.tiling().universal_guard());
         assert!(
@@ -2607,12 +3341,12 @@ mod tests {
         let uint = || Extent::Base(BaseType::UInt);
         let int = || Extent::Base(BaseType::Int);
         let in_tiling =
-            Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::Scalar(int())));
+            Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::cells(int())));
         let groups = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::grouped(
                 vec![0, 1],
-                ColumnValue::UInts(vec![0, 1, 2]),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3]))),
                 Predicate::True,
                 BitSet::new(),
@@ -2631,12 +3365,11 @@ mod tests {
             &Tiling::data_function(uint(), Tiling::Scalar(int()))
         );
         let mut producer = MapResultToConstProducer {
-            dropped_rows: Default::default(),
             base: ProducerBase::unowned(MapResultToConstProducer::alloc_id(), operator.tiling()),
             input: Box::new(TestTileProducer::new(groups, in_tiling)),
             constant: Box::new(TestTileProducer::new(
                 Tile::Scalar(ColumnValue::Ints(vec![7])),
-                Tiling::Scalar(int()),
+                Tiling::cells(int()),
             )),
             mode: MapResultToConstMode::Replace,
             level: CurryLevel::new(1),
@@ -2646,7 +3379,7 @@ mod tests {
             out,
             // Replacing the groups leaves the outer keys following nothing they hold.
             Tile::data_function(
-                ColumnValue::UInts(vec![0, 1]),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![7, 7]))),
                 Predicate::True,
                 BitSet::new(),
@@ -2666,10 +3399,10 @@ mod tests {
         let uint = || Extent::Base(BaseType::UInt);
         let int = || Extent::Base(BaseType::Int);
         let row = Tiling::Record(HashMap::from([
-            ("a".into(), Tiling::Scalar(int())),
+            ("a".into(), Tiling::cells(int())),
             (
                 "b".into(),
-                Tiling::data_function(uint(), Tiling::Scalar(int())),
+                Tiling::data_function(uint(), Tiling::cells(int())),
             ),
         ]));
         let in_tiling = Tiling::data_function(uint(), row.clone());
@@ -2689,9 +3422,8 @@ mod tests {
             CurryLevel::new(1),
         ));
         let fn_tiling = operator.function.tiling().clone();
-        let fn_tile = Tile::Scalar(ColumnValue::single(Value::Function(Vec::new())));
+        let fn_tile = Tile::single(Value::Function(Vec::new()));
         let mut producer = MapResultProducer {
-            dropped_rows: Default::default(),
             base: ProducerBase::unowned(MapResultProducer::alloc_id(), operator.tiling()),
             input: Box::new(TestTileProducer::new(
                 in_tiling.empty_at_no_rows(),
@@ -2713,14 +3445,14 @@ mod tests {
         use crate::interpreter::tile_operators::test_helpers::ScriptedProducer;
         let in_tiling = Tiling::data_function(
             Extent::Base(BaseType::UInt),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
-        let c_tiling = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let c_tiling = Tiling::cells(Extent::Base(BaseType::Int));
         let out_tiling = in_tiling.clone();
         // Key 0 is filtered out (deleted); every other key is live.
         let input_at = |keys: Vec<u64>, vals: Vec<i64>, upto: u64| {
             Tile::data_function(
-                ColumnValue::UInts(keys),
+                Tile::Scalar(ColumnValue::UInts(keys)),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vals))),
                 Predicate::at_or_below(Value::UInt(upto)),
                 BitSet::from_iter([0usize]),
@@ -2735,7 +3467,6 @@ mod tests {
         // Pull 1: only the filtered key, so the constant is not pulled.
         let (input, next) = ScriptedProducer::new(input_at(vec![0], vec![1], 0), in_tiling);
         let mut producer = MapResultToConstProducer {
-            dropped_rows: Default::default(),
             base: ProducerBase::unowned(MapResultToConstProducer::alloc_id(), &out_tiling),
             input: Box::new(input),
             constant: Box::new(TestTileProducer::new(
@@ -2780,19 +3511,19 @@ mod tests {
         let key_extent = Extent::DataSourceDomain(as_domain.clone());
         let in_tiling = Tiling::data_function(
             Extent::Base(BaseType::UInt),
-            Tiling::data_function(key_extent.clone(), Tiling::Scalar(key_extent.clone())),
+            Tiling::data_function(key_extent.clone(), Tiling::cells(key_extent.clone())),
         );
         let out_tiling = Tiling::data_function(
             Extent::Base(BaseType::UInt),
-            Tiling::data_function(key_extent, Tiling::Scalar(Extent::Base(BaseType::String))),
+            Tiling::data_function(key_extent, Tiling::cells(Extent::Base(BaseType::String))),
         );
         // Both rows hold source key 10. Row 0 also carries a tombstone for key 11, whose
         // source value has already been reclaimed. Only live keys may reach the source.
         let input = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::grouped(
                 vec![0, 2],
-                ColumnValue::UInts(vec![10, 11, 10]),
+                Tile::Scalar(ColumnValue::UInts(vec![10, 11, 10])),
                 Box::new(Tile::Scalar(ColumnValue::UInts(vec![10, 11, 10]))),
                 inner_stated,
                 [1].into_iter().collect(),
@@ -2820,7 +3551,7 @@ mod tests {
         if one_guard {
             producer.release(TileGuard::Function(FunctionGuard::Codomain(Box::new(
                 TileGuard::Function(FunctionGuard::Domain(Predicate::qualified(
-                    Predicate::from_column_value(&ColumnValue::UInts(vec![0, 1])),
+                    Predicate::from_column_value(&Tile::Scalar(ColumnValue::UInts(vec![0, 1]))),
                     Predicate::point(Value::UInt(10)),
                 ))),
             ))));
@@ -2847,9 +3578,20 @@ mod tests {
         agreed
     }
 
-    /// What the source agreed to release after each of `releases`, of the output of a map over
-    /// source key 10 held beneath complete outer rows 0 and 1.
-    fn release_whole_rows_over_one_source_key(releases: Vec<TileGuard>) -> Vec<Predicate> {
+    /// A map over a source holding keys 10, 20 and 99, beneath outer rows 0 and 1, which hold
+    /// source keys `keys` each. `outer` states the outer level and `inner` the key level. The map
+    /// is not read yet. The closure answers what the source has agreed to release so far.
+    fn map_over_source_keys(
+        keys: &[u64],
+        outer: Predicate,
+        inner: Predicate,
+    ) -> (
+        MapResultWithSourceProducer,
+        impl Fn() -> Predicate,
+        Arc<RwLock<Tile>>,
+        Arc<RwLock<crate::interpreter::test_source::TestDataSource>>,
+    ) {
+        use crate::interpreter::tile_operators::test_helpers::ProjectionSpy;
         use crate::interpreter::{DataSourceDomainExtentImpl, test_source::TestDataSource};
         let src = TestDataSource::new(
             "source_key",
@@ -2859,46 +3601,348 @@ mod tests {
         .runtime();
         src.write()
             .unwrap_or_else(PoisonError::into_inner)
-            .add_data(&[(Value::UInt(10), Value::String("x".into()))]);
+            .add_data(&[
+                (Value::UInt(10), Value::String("x".into())),
+                (Value::UInt(20), Value::String("y".into())),
+                (Value::UInt(99), Value::String("z".into())),
+            ]);
         let as_domain: Arc<RwLock<dyn DataSourceDomainExtentImpl>> = src.clone();
         let key_extent = Extent::DataSourceDomain(as_domain.clone());
         let in_tiling = Tiling::data_function(
             Extent::Base(BaseType::UInt),
-            Tiling::data_function(key_extent.clone(), Tiling::Scalar(key_extent.clone())),
+            Tiling::data_function(key_extent.clone(), Tiling::cells(key_extent.clone())),
         );
         let out_tiling = Tiling::data_function(
             Extent::Base(BaseType::UInt),
-            Tiling::data_function(key_extent, Tiling::Scalar(Extent::Base(BaseType::String))),
+            Tiling::data_function(key_extent, Tiling::cells(Extent::Base(BaseType::String))),
         );
-        let input = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
-            Box::new(Tile::grouped(
-                vec![0, 1],
-                ColumnValue::UInts(vec![10, 10]),
-                Box::new(Tile::Scalar(ColumnValue::UInts(vec![10, 10]))),
-                Predicate::True,
-                BitSet::new(),
-            )),
-            Predicate::True,
-            BitSet::new(),
-        );
-        let mut producer = MapResultWithSourceProducer::new(
+        let (input, answer) = ProjectionSpy::scripted(rows_holding(keys, outer, inner), in_tiling);
+        let producer = MapResultWithSourceProducer::new(
             ProducerBase::unowned(MapResultWithSourceProducer::alloc_id(), &out_tiling),
-            Box::new(TestTileProducer::new(input, in_tiling)),
+            Box::new(input),
             as_domain,
             Vec::new(),
             Some(vec![TilePathStep::Codomain]),
         );
+        let handle = src.clone();
+        let agreed = move || {
+            src.read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_released_predicate()
+        };
+        (producer, agreed, answer, handle)
+    }
+
+    /// Outer rows 0 and 1 holding source keys `keys` each, `outer` stating the outer level and
+    /// `inner` the key level.
+    fn rows_holding(keys: &[u64], outer: Predicate, inner: Predicate) -> Tile {
+        let both: Vec<u64> = keys.iter().chain(keys).copied().collect();
+        Tile::data_function(
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
+            Box::new(Tile::grouped(
+                vec![0, keys.len()],
+                Tile::Scalar(ColumnValue::UInts(both.clone())),
+                Box::new(Tile::Scalar(ColumnValue::UInts(both))),
+                inner,
+                BitSet::new(),
+            )),
+            outer,
+            BitSet::new(),
+        )
+    }
+
+    /// What the source agreed to release after each of `releases`, of the output of a map over
+    /// source key 10 held beneath complete outer rows 0 and 1.
+    fn release_whole_rows_over_one_source_key(releases: Vec<TileGuard>) -> Vec<Predicate> {
+        let (mut producer, agreed, _, _) =
+            map_over_source_keys(&[10], Predicate::True, Predicate::True);
         let _ = producer.read_in_pipeline(producer.tiling().universal_guard());
         releases
             .into_iter()
             .map(|release| {
                 producer.release(release);
-                src.read()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .get_released_predicate()
+                agreed()
             })
             .collect()
+    }
+
+    /// Key `key` beneath each outer row `rows` admits.
+    fn beneath_rows(rows: Predicate, key: Predicate) -> TileGuard {
+        TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Function(
+            FunctionGuard::Domain(Predicate::qualified(rows, key)),
+        ))))
+    }
+
+    /// Both outer rows.
+    fn both_rows() -> Predicate {
+        Predicate::at_or_below(Value::UInt(1))
+    }
+
+    /// A release that arrived before the first pull frees its source rows at that pull, with no
+    /// further release, as the same release after the pull would. A later release frees what it
+    /// adds.
+    #[test]
+    fn a_release_before_the_first_pull_frees_at_the_first_pull() {
+        let point = |v: u64| Predicate::point(Value::UInt(v));
+        let (mut producer, agreed, _, _) =
+            map_over_source_keys(&[10, 20], Predicate::True, Predicate::False);
+        producer.release(beneath_rows(both_rows(), point(10)));
+        assert!(!agreed().contains(&Value::UInt(10)), "{:?}", agreed());
+        let _ = producer.read_in_pipeline(producer.tiling().universal_guard());
+        let freed = agreed();
+        assert!(freed.contains(&Value::UInt(10)), "{freed:?}");
+        assert!(
+            !freed.contains(&Value::UInt(20)),
+            "both rows hold 20: {freed:?}"
+        );
+        producer.release(beneath_rows(both_rows(), point(20)));
+        assert!(agreed().contains(&Value::UInt(20)), "{:?}", agreed());
+    }
+
+    /// A pull whose answer states more applies the accumulated release again: once a later
+    /// answer states the outer rows complete, the keys no path holds are freed with no further
+    /// release.
+    #[test]
+    fn a_pull_that_settles_more_keys_frees_them() {
+        let (mut producer, agreed, answer, _) =
+            map_over_source_keys(&[10], Predicate::False, Predicate::False);
+        let _ = producer.read_in_pipeline(producer.tiling().universal_guard());
+        producer.release(beneath_rows(both_rows(), Predicate::point(Value::UInt(10))));
+        assert!(!agreed().contains(&Value::UInt(10)), "{:?}", agreed());
+        *answer.write().unwrap_or_else(PoisonError::into_inner) =
+            rows_holding(&[10], Predicate::True, Predicate::False);
+        let _ = producer.read_in_pipeline(producer.tiling().universal_guard());
+        let freed = agreed();
+        assert!(freed.contains(&Value::UInt(10)), "{freed:?}");
+        assert!(freed.contains(&Value::UInt(99)), "{freed:?}");
+    }
+
+    /// Beneath complete rows the map's release names every source key it does not hold,
+    /// including keys the source has not delivered yet. The source releases a key only where
+    /// every producer reading it has, so a key that arrives later stays for another producer.
+    #[test]
+    fn a_release_beneath_complete_rows_names_undelivered_keys_the_agreement_keeps() {
+        use crate::interpreter::DataSourceDomainExtentImpl;
+        let (mut producer, agreed, _, source) =
+            map_over_source_keys(&[10], Predicate::True, Predicate::True);
+        source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .release("iter", Predicate::False);
+        let _ = producer.read_in_pipeline(producer.tiling().universal_guard());
+        producer.release(whole_row(0));
+        producer.release(whole_row(1));
+        assert!(
+            !agreed().contains(&Value::UInt(30)),
+            "`iter` holds every key back: {:?}",
+            agreed()
+        );
+        source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .add_data(&[(Value::UInt(30), Value::String("w".into()))]);
+        producer.release(whole_row(1));
+        let elements = |reader: &str| {
+            Predicate::from_column_value(
+                &source
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get_elements(reader),
+            )
+        };
+        assert!(
+            !elements(&producer.name()).contains(&Value::UInt(30)),
+            "the map's own record covers 30, which arrived after its release: {:?}",
+            elements(&producer.name())
+        );
+        assert!(
+            elements("iter").contains(&Value::UInt(30)),
+            "the source keeps 30 for `iter`: {:?}",
+            elements("iter")
+        );
+    }
+
+    /// A map's registration with its source is retired when the map is dropped. While the map's
+    /// record stands, it holds the source's agreement at what the map released, here nothing;
+    /// once the map is gone, another reader's release is the agreement.
+    #[test]
+    fn a_dropped_map_leaves_no_record_on_its_source() {
+        use crate::interpreter::DataSourceDomainExtentImpl;
+        let (producer, agreed, _, source) =
+            map_over_source_keys(&[10], Predicate::False, Predicate::False);
+        let iter_releases = |keys: Predicate| {
+            source
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .release("iter", keys)
+        };
+        iter_releases(Predicate::point(Value::UInt(10)));
+        assert!(!agreed().contains(&Value::UInt(10)), "{:?}", agreed());
+        drop(producer);
+        iter_releases(Predicate::point(Value::UInt(10)));
+        assert!(agreed().contains(&Value::UInt(10)), "{:?}", agreed());
+    }
+
+    /// Under an open outer level a release of paths frees nothing beyond what the key level calls
+    /// complete beneath every row, here nothing: a row not yet delivered may hold the key.
+    #[test]
+    fn an_open_outer_level_frees_no_key_its_paths_released() {
+        let (mut producer, agreed, _, _) =
+            map_over_source_keys(&[10], Predicate::False, Predicate::False);
+        let _ = producer.read_in_pipeline(producer.tiling().universal_guard());
+        producer.release(beneath_rows(both_rows(), Predicate::point(Value::UInt(10))));
+        let freed = agreed();
+        assert!(!freed.contains(&Value::UInt(10)), "{freed:?}");
+        assert!(!freed.contains(&Value::UInt(99)), "{freed:?}");
+    }
+
+    /// Under an open outer level, keys the key level calls complete beneath every row are freed,
+    /// less the keys a path still holds.
+    #[test]
+    fn keys_complete_beneath_every_row_are_freed_less_the_held() {
+        let point = |v: u64| Predicate::point(Value::UInt(v));
+        let (mut producer, agreed, _, _) =
+            map_over_source_keys(&[10], Predicate::False, point(10).union(&point(99)));
+        let _ = producer.read_in_pipeline(producer.tiling().universal_guard());
+        producer.release(beneath_rows(point(0), point(10)));
+        let freed = agreed();
+        assert!(freed.contains(&Value::UInt(99)), "{freed:?}");
+        assert!(
+            !freed.contains(&Value::UInt(10)),
+            "row 1 still holds 10: {freed:?}"
+        );
+        producer.release(beneath_rows(point(1), point(10)));
+        assert!(agreed().contains(&Value::UInt(10)), "{:?}", agreed());
+    }
+
+    /// A pull of one outer row reads statements cut to that row, so the rows above are not all
+    /// stated complete, and a release frees no key the pull did not settle.
+    #[test]
+    fn a_pull_of_one_row_keeps_the_rows_above_open() {
+        let point = |v: u64| Predicate::point(Value::UInt(v));
+        let (mut producer, agreed, _, _) =
+            map_over_source_keys(&[10], Predicate::True, Predicate::True);
+        let row_zero = TileGuard::Function(FunctionGuard::Domain(point(0)));
+        let _ = producer.read_in_pipeline(row_zero);
+        producer.release(beneath_rows(point(0), point(10)));
+        let freed = agreed();
+        assert!(!freed.contains(&Value::UInt(10)), "{freed:?}");
+        assert!(!freed.contains(&Value::UInt(99)), "{freed:?}");
+    }
+
+    /// A map over a source holding keys 10 and 99, read through a field of a record-keyed level:
+    /// the level's keys are records `{k, g}` whose field `k` is the source key
+    /// ([`TilePathStep::Record`]). Rows 0 and 1 hold `{k: 10, g: 1}` and `{k: 10, g: 2}`. `outer`
+    /// states the outer level and `inner` the record level. The map has read its input.
+    fn record_keyed_map(
+        outer: Predicate,
+        inner: Predicate,
+    ) -> (MapResultWithSourceProducer, impl Fn() -> Predicate) {
+        use crate::interpreter::tile_operators::test_helpers::ProjectionSpy;
+        use crate::interpreter::{DataSourceDomainExtentImpl, test_source::TestDataSource};
+        let src = TestDataSource::new(
+            "source_key",
+            crate::ccl::Type::Base(BaseType::String),
+            Extent::Base(BaseType::String),
+        )
+        .runtime();
+        src.write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .add_data(&[
+                (Value::UInt(10), Value::String("x".into())),
+                (Value::UInt(99), Value::String("z".into())),
+            ]);
+        let as_domain: Arc<RwLock<dyn DataSourceDomainExtentImpl>> = src.clone();
+        let key_extent = Extent::DataSourceDomain(as_domain.clone());
+        let record_key = Extent::Record(
+            [
+                ("k".into(), key_extent.clone()),
+                ("g".into(), Extent::Base(BaseType::UInt)),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let in_tiling = Tiling::data_function(
+            Extent::Base(BaseType::UInt),
+            Tiling::data_function(record_key.clone(), Tiling::cells(key_extent.clone())),
+        );
+        let out_tiling = Tiling::data_function(
+            Extent::Base(BaseType::UInt),
+            Tiling::data_function(record_key, Tiling::cells(Extent::Base(BaseType::String))),
+        );
+        let input = Tile::data_function(
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
+            Box::new(Tile::grouped(
+                vec![0, 1],
+                record_keys(&[(10, 1), (10, 2)]),
+                Box::new(Tile::Scalar(ColumnValue::UInts(vec![10, 10]))),
+                inner,
+                BitSet::new(),
+            )),
+            outer,
+            BitSet::new(),
+        );
+        let mut producer = MapResultWithSourceProducer::new(
+            ProducerBase::unowned(MapResultWithSourceProducer::alloc_id(), &out_tiling),
+            Box::new(ProjectionSpy::new(input, in_tiling).0),
+            as_domain,
+            Vec::new(),
+            Some(vec![
+                TilePathStep::Codomain,
+                TilePathStep::Record("k".into()),
+            ]),
+        );
+        let _ = producer.read_in_pipeline(producer.tiling().universal_guard());
+        let agreed = move || {
+            src.read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_released_predicate()
+        };
+        (producer, agreed)
+    }
+
+    /// A column of record keys `{k, g}`.
+    fn record_keys(keys: &[(u64, u64)]) -> Tile {
+        Tile::record(HashMap::from([
+            (
+                "k".into(),
+                Tile::Scalar(ColumnValue::UInts(keys.iter().map(|(k, _)| *k).collect())),
+            ),
+            (
+                "g".into(),
+                Tile::Scalar(ColumnValue::UInts(keys.iter().map(|(_, g)| *g).collect())),
+            ),
+        ]))
+    }
+
+    /// Under complete rows a key no record holds is freed, and 10 once no unreleased record
+    /// holds it: the held records are read through the field before they are taken away.
+    #[test]
+    fn a_source_key_read_through_a_record_field_is_freed_by_its_holders() {
+        let (producer, agreed) = record_keyed_map(Predicate::True, Predicate::True);
+        producer.release(whole_row(0));
+        let freed = agreed();
+        assert!(freed.contains(&Value::UInt(99)), "{freed:?}");
+        assert!(
+            !freed.contains(&Value::UInt(10)),
+            "row 1 holds 10: {freed:?}"
+        );
+        producer.release(whole_row(1));
+        assert!(agreed().contains(&Value::UInt(10)), "{:?}", agreed());
+    }
+
+    /// Under an open outer level, a statement of some record keys settles no source key: a row
+    /// still to arrive may hold a record with the same field `k` and another `g`, so every
+    /// source key stays held, and nothing panics reading the statement through the field.
+    #[test]
+    fn record_keys_stated_under_an_open_level_settle_no_source_key() {
+        let stated = Predicate::from_column_value(&record_keys(&[(10, 1), (10, 2), (99, 5)]));
+        let (producer, agreed) = record_keyed_map(Predicate::False, stated);
+        producer.release(whole_row(0));
+        producer.release(whole_row(1));
+        let freed = agreed();
+        assert!(!freed.contains(&Value::UInt(10)), "{freed:?}");
+        assert!(!freed.contains(&Value::UInt(99)), "{freed:?}");
     }
 
     /// Outer row `outer` whole.
@@ -2912,6 +3956,10 @@ mod tests {
     fn a_source_key_is_released_once_every_outer_row_is_released_whole() {
         let agreed = release_whole_rows_over_one_source_key(vec![whole_row(0), whole_row(1)]);
         assert!(!agreed[0].contains(&Value::UInt(10)), "{agreed:?}");
+        assert!(
+            agreed[0].contains(&Value::UInt(99)),
+            "a key no row holds is released once the rows above are complete: {agreed:?}"
+        );
         assert!(agreed[1].contains(&Value::UInt(10)), "{agreed:?}");
     }
 
@@ -2980,7 +4028,7 @@ mod projection_tests {
             ints_by_position(&values, true),
             Tiling::data_function(
                 Extent::uint_range(ROWS),
-                Tiling::Scalar(Extent::Base(BaseType::Int)),
+                Tiling::cells(Extent::Base(BaseType::Int)),
             ),
         )
     }
@@ -2989,14 +4037,14 @@ mod projection_tests {
     fn stream(values: Vec<u64>) -> (Tile, Tiling) {
         (
             Tile::data_function(
-                ColumnValue::UInts((0..values.len() as u64).collect()),
+                Tile::Scalar(ColumnValue::UInts((0..values.len() as u64).collect())),
                 Box::new(Tile::Scalar(ColumnValue::UInts(values))),
                 Predicate::True,
                 BitSet::new(),
             ),
             Tiling::data_function(
                 Extent::uint_range(ROWS),
-                Tiling::Scalar(Extent::Base(BaseType::UInt)),
+                Tiling::cells(Extent::Base(BaseType::UInt)),
             ),
         )
     }
@@ -3004,7 +4052,7 @@ mod projection_tests {
     fn output_tiling() -> Tiling {
         Tiling::data_function(
             Extent::uint_range(ROWS),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         )
     }
 
@@ -3022,7 +4070,7 @@ mod projection_tests {
             let (table_tile, table_tiling) = table();
             let positions = Tiling::data_function(
                 Extent::uint_range(ROWS),
-                Tiling::Scalar(Extent::uint_range(ROWS)),
+                Tiling::cells(Extent::uint_range(ROWS)),
             );
             let (input, input_consumer) =
                 NotifyingOp::new(stream((0..ROWS).collect()).0, positions);
@@ -3061,7 +4109,7 @@ mod projection_tests {
         };
         let positions = Tiling::data_function(
             Extent::uint_range(ROWS),
-            Tiling::Scalar(Extent::uint_range(ROWS)),
+            Tiling::cells(Extent::uint_range(ROWS)),
         );
         let (input, input_consumer) =
             NotifyingOp::new(stream((0..ROWS).collect()).0, positions.clone());
@@ -3105,9 +4153,8 @@ mod projection_tests {
             NotifyingOp, RegionLog, notify_input,
         };
         let (table_tile, table_tiling) = table();
-        let scalar = Tiling::Scalar(Extent::uint_range(ROWS));
-        let (input, input_consumer) =
-            NotifyingOp::new(Tile::Scalar(ColumnValue::single(Value::UInt(3))), scalar);
+        let scalar = Tiling::cells(Extent::uint_range(ROWS));
+        let (input, input_consumer) = NotifyingOp::new(Tile::single(Value::UInt(3)), scalar);
         let (function, _) = NotifyingOp::new(table_tile, table_tiling);
         let map = Arc::new(MapResult::new_at(
             Arc::new(input),
@@ -3127,6 +4174,41 @@ mod projection_tests {
         assert_eq!(
             *regions.write().unwrap_or_else(PoisonError::into_inner),
             [Projection::Everything]
+        );
+    }
+
+    /// A row the input rejected is dropped from what the map reads and stays stated complete,
+    /// so a release of the answer reaches the input there, and a fresh map releases it the same.
+    #[test]
+    fn a_map_releases_a_row_its_input_rejects() {
+        use crate::interpreter::tile_operators::test_helpers::{
+            ReleaseSpy, assert_release_replays,
+        };
+        let released = assert_release_replays(|| {
+            let (mut input, input_tiling) = stream(vec![1, 2, 3]);
+            let Tile::DataFunction {
+                domain_predicate, ..
+            } = &mut input
+            else {
+                unreachable!("a stream is a collection")
+            };
+            *domain_predicate = Predicate::False;
+            input.reject_keys(&[true, false, true]);
+            let (input, input_log) = ReleaseSpy::new(input, input_tiling);
+            let (table, table_tiling) = table();
+            let (function, _, function_log) = ProjectionSpy::new(table, table_tiling);
+            let map: Box<dyn TileProducer> = Box::new(MapResultProducer {
+                base: ProducerBase::unowned(MapResultProducer::alloc_id(), &output_tiling()),
+                input: Box::new(input),
+                function: Box::new(function),
+                values_are_keys: false,
+                level: CurryLevel::new(1),
+            });
+            (map, vec![input_log, function_log])
+        });
+        assert!(
+            released[0].iter().any(|g| g.covers_path(&[Value::UInt(1)])),
+            "the input's row 1 is released: {released:?}"
         );
     }
 
@@ -3151,7 +4233,6 @@ mod projection_tests {
             ProjectionSpy::new(function.0, function.1);
         (
             MapResultProducer {
-                dropped_rows: Default::default(),
                 base: ProducerBase::unowned(MapResultProducer::alloc_id(), &out),
                 input: Box::new(input),
                 function: Box::new(function),
@@ -3323,10 +4404,10 @@ mod projection_tests {
     /// function is one value read whole.
     #[test]
     fn a_scalar_function_is_applied_to_the_projected_stream() {
-        let negate = Tile::Scalar(ColumnValue::single(Value::ComputableFunction(
-            FunctionDef::UnaryOp(UnaryOpKind::Neg),
+        let negate = Tile::single(Value::ComputableFunction(FunctionDef::UnaryOp(
+            UnaryOpKind::Neg,
         )));
-        let negate_tiling = Tiling::Scalar(Extent::Function {
+        let negate_tiling = Tiling::cells(Extent::Function {
             domain: Box::new(Extent::Base(BaseType::Int)),
             codomain: Box::new(Extent::Base(BaseType::Int)),
         });
@@ -3384,10 +4465,10 @@ mod projection_tests {
     fn lookup_over_groups() -> (MapResultProducer, Logs) {
         // Group 1 holds positions 0 and 2, group 2 holds 1, group 3 holds 3.
         let groups = Tile::data_function(
-            ColumnValue::Ints(vec![1, 2, 3]),
+            Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3])),
             Box::new(Tile::grouped(
                 vec![0, 2, 3],
-                ColumnValue::UInts(vec![0, 2, 1, 3]),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 2, 1, 3])),
                 Box::new(Tile::Scalar(ColumnValue::UInts(vec![0, 2, 1, 3]))),
                 Predicate::True,
                 BitSet::new(),
@@ -3399,14 +4480,14 @@ mod projection_tests {
             Extent::Base(BaseType::Int),
             Tiling::data_function(
                 Extent::uint_range(ROWS),
-                Tiling::Scalar(Extent::Base(BaseType::UInt)),
+                Tiling::cells(Extent::Base(BaseType::UInt)),
             ),
         );
         let out = Tiling::data_function(
             Extent::Base(BaseType::Int),
             Tiling::data_function(
                 Extent::uint_range(ROWS),
-                Tiling::Scalar(Extent::Base(BaseType::Int)),
+                Tiling::cells(Extent::Base(BaseType::Int)),
             ),
         );
         map_result(
@@ -3423,10 +4504,10 @@ mod projection_tests {
     #[test]
     fn a_projection_of_a_looked_up_group_reads_the_scalar_key_whole() {
         let groups = Tile::data_function(
-            ColumnValue::Ints(vec![1, 2]),
+            Tile::Scalar(ColumnValue::Ints(vec![1, 2])),
             Box::new(Tile::grouped(
                 vec![0, 2],
-                ColumnValue::UInts(vec![0, 2, 1]),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 2, 1])),
                 Box::new(Tile::Scalar(ColumnValue::UInts(vec![0, 2, 1]))),
                 Predicate::True,
                 BitSet::new(),
@@ -3438,13 +4519,13 @@ mod projection_tests {
             Extent::Base(BaseType::Int),
             Tiling::data_function(
                 Extent::uint_range(ROWS),
-                Tiling::Scalar(Extent::Base(BaseType::UInt)),
+                Tiling::cells(Extent::Base(BaseType::UInt)),
             ),
         );
-        let key = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let key = Tiling::cells(Extent::Base(BaseType::Int));
         let out = Tiling::data_function(
             Extent::uint_range(ROWS),
-            Tiling::Scalar(Extent::Base(BaseType::UInt)),
+            Tiling::cells(Extent::Base(BaseType::UInt)),
         );
         let (mut map, logs) = map_result(
             (Tile::Scalar(ColumnValue::Ints(vec![1])), key.clone()),
@@ -3457,7 +4538,11 @@ mod projection_tests {
         let Tile::DataFunction { domain, .. } = &answer else {
             panic!("a collection, got {answer:?}")
         };
-        assert_eq!(*domain, ColumnValue::UInts(vec![0]), "group 1's key 0 only");
+        assert_eq!(
+            *domain,
+            Box::new(Tile::Scalar(ColumnValue::UInts(vec![0]))),
+            "group 1's key 0 only"
+        );
         assert_eq!(
             *logs
                 .input_pulled
@@ -3482,7 +4567,7 @@ mod projection_tests {
         };
         assert_eq!(
             *domain,
-            ColumnValue::Ints(vec![1, 3]),
+            Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 3]))),
             "groups 1 and 3 only"
         );
         assert_eq!(
@@ -3499,7 +4584,7 @@ mod projection_tests {
                 .unwrap_or_else(PoisonError::into_inner),
             [Projection::keys_at(
                 CurryLevel::OUTERMOST,
-                Predicate::from_column_value(&ColumnValue::UInts(vec![0, 2, 3])),
+                Predicate::from_column_value(&Tile::Scalar(ColumnValue::UInts(vec![0, 2, 3]))),
             )
             .guard(&table().1)]
         );
@@ -3527,12 +4612,12 @@ mod const_projection_tests {
     fn int_stream_tiling() -> Tiling {
         Tiling::data_function(
             Extent::uint_range(ROWS),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         )
     }
 
     fn seven(complete: bool) -> (Tile, Tiling) {
-        let tiling = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let tiling = Tiling::cells(Extent::Base(BaseType::Int));
         match complete {
             true => (Tile::Scalar(ColumnValue::Ints(vec![7])), tiling),
             false => (tiling.empty_tile(), tiling),
@@ -3553,8 +4638,8 @@ mod const_projection_tests {
                 Extent::uint_range(ROWS),
                 Tiling::Record(
                     [
-                        (tuple_field(0), Tiling::Scalar(Extent::Base(BaseType::Int))),
-                        (tuple_field(1), Tiling::Scalar(Extent::Base(BaseType::Int))),
+                        (tuple_field(0), Tiling::cells(Extent::Base(BaseType::Int))),
+                        (tuple_field(1), Tiling::cells(Extent::Base(BaseType::Int))),
                     ]
                     .into_iter()
                     .collect(),
@@ -3563,7 +4648,6 @@ mod const_projection_tests {
         };
         (
             MapResultToConstProducer {
-                dropped_rows: Default::default(),
                 base: ProducerBase::unowned(MapResultToConstProducer::alloc_id(), &out),
                 input: Box::new(input),
                 constant: Box::new(constant),
@@ -3573,6 +4657,49 @@ mod const_projection_tests {
             input_pulled,
             constant_pulled,
         )
+    }
+
+    /// An input whose every row a gate rejected leaves the constant unread, and its rows stay
+    /// stated complete, so a release of the answer reaches the input there, and a fresh
+    /// producer releases it the same.
+    #[test]
+    fn a_wholly_rejected_input_is_released_through_its_statement() {
+        use crate::interpreter::tile_operators::test_helpers::{
+            ReleaseSpy, assert_release_replays,
+        };
+        let released = assert_release_replays(|| {
+            let mut input = ints_by_position(&[0, 3, 6], false);
+            let Tile::DataFunction {
+                domain_predicate, ..
+            } = &mut input
+            else {
+                unreachable!("a stream is a collection")
+            };
+            *domain_predicate = Predicate::False;
+            input.reject_keys(&[false, false, false]);
+            let (input, input_log) = ReleaseSpy::new(input, int_stream_tiling());
+            let (constant, constant_tiling) = seven(true);
+            let (constant, constant_log) = ReleaseSpy::new(constant, constant_tiling);
+            let map: Box<dyn TileProducer> = Box::new(MapResultToConstProducer {
+                base: ProducerBase::unowned(
+                    MapResultToConstProducer::alloc_id(),
+                    &int_stream_tiling(),
+                ),
+                input: Box::new(input),
+                constant: Box::new(constant),
+                mode: MapResultToConstMode::Replace,
+                level: CurryLevel::new(1),
+            });
+            (map, vec![input_log, constant_log])
+        });
+        for row in 0..3 {
+            assert!(
+                released[0]
+                    .iter()
+                    .any(|g| g.covers_path(&[Value::UInt(row)])),
+                "the input's row {row} is released: {released:?}"
+            );
+        }
     }
 
     /// Each worker's morsel of `[7 for x in xs]`: the stream is read at the morsel and the
@@ -3667,18 +4794,18 @@ mod source_projection_tests {
                     .collect::<Vec<_>>(),
             );
         let positions = Tile::data_function(
-            ColumnValue::UInts((0..ROWS).collect()),
+            Tile::Scalar(ColumnValue::UInts((0..ROWS).collect())),
             Box::new(Tile::Scalar(ColumnValue::UInts((0..ROWS).collect()))),
             Predicate::True,
             BitSet::new(),
         );
         let in_tiling = Tiling::data_function(
             Extent::Base(BaseType::UInt),
-            Tiling::Scalar(Extent::Base(BaseType::UInt)),
+            Tiling::cells(Extent::Base(BaseType::UInt)),
         );
         let out = Tiling::data_function(
             Extent::Base(BaseType::UInt),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let (input, pulled, _) = ProjectionSpy::new(positions, in_tiling);
         (
@@ -3689,9 +4816,67 @@ mod source_projection_tests {
                 fields: Vec::new(),
                 result_correlation: None,
                 nested_input: RwLock::new(None),
+                // This read registers nothing with the source, so it has nothing to retire.
+                _retirement: crate::interpreter::SourceReaderRetirement::new(|| {}),
             },
             pulled,
         )
+    }
+
+    #[test]
+    fn an_empty_source_collection_closes_only_beneath_the_fetched_parent() {
+        use crate::ccl::Type;
+        let uint = Extent::Base(BaseType::UInt);
+        let ty = Type::Base(BaseType::UInt);
+        let orders = Extent::Function {
+            domain: Box::new(uint.clone()),
+            codomain: Box::new(uint.clone()),
+        };
+        let source =
+            TestDataSource::new("orders", Type::data_fun(ty.clone(), ty), orders.clone()).runtime();
+        source
+            .write()
+            .unwrap()
+            .add_data(&[(Value::UInt(0), Value::Function(vec![]))]);
+
+        // Both parents refer to source row 0. Only customer 7 is in this read.
+        let positions = Tile::data_function(
+            Tile::from_uints(vec![7, 9]),
+            Box::new(Tile::from_uints(vec![0, 0])),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let (input, _, _) = ProjectionSpy::new(
+            positions,
+            Tiling::data_function(uint.clone(), Tiling::cells(uint.clone())),
+        );
+        let out = Tiling::data_function(uint, Tiling::from_extent(&orders));
+        let mut read = MapResultWithSourceProducer::new(
+            ProducerBase::unowned(MapResultWithSourceProducer::alloc_id(), &out),
+            Box::new(input),
+            source,
+            vec![],
+            None,
+        );
+        let answer = read.read_in_pipeline(keys_between(7, 7));
+        let Tile::DataFunction {
+            domain, codomain, ..
+        } = answer
+        else {
+            panic!("expected customer rows")
+        };
+        assert_eq!(*domain, Tile::from_uints(vec![7]));
+        let Tile::DataFunction {
+            domain,
+            domain_predicate,
+            ..
+        } = *codomain
+        else {
+            panic!("expected orders")
+        };
+        assert!(domain.is_empty());
+        assert!(domain_predicate.within(&[Value::UInt(7)], 0).is_true());
+        assert!(domain_predicate.within(&[Value::UInt(9)], 0).is_false());
     }
 
     #[test]
@@ -3734,7 +4919,7 @@ fn keys_released_at(released: &TileGuard, depth: usize) -> Predicate {
         TileGuard::Or(arms) => arms
             .iter()
             .map(|arm| keys_released_at(arm, depth))
-            .fold(Predicate::False, |all, one| all.union(&one)),
+            .collect(),
         TileGuard::Function(FunctionGuard::Codomain(inner)) if depth > 0 => {
             keys_released_at(inner, depth - 1)
         }

@@ -24,35 +24,14 @@ use crate::{
 /// a lambda's result is read through.
 pub(crate) const OUTPUT_BINDER: &str = "__output";
 
-/// If `param` is annotated `Mut(…)` (a borrowed mutable-variable parameter),
-/// return its mutable type `Mut(V, D)` and whether it is **transactional**
-/// (`Mut(V, Txn)`). Returns `None` for any non-`Mut` annotation (or an
-/// unannotated parameter). Mirrors the `Mut(…)` stamping of an induction
-/// introduction (`lower/stmts.rs :: mut_annotation_parts`).
-///
-/// `Mut(V, Txn)` fixes the sequencing domain to `Txn`. `Mut(V)` leaves it inferred per
-/// call, so one helper can serve induction and transactional variables. The transactional
-/// flag also classifies the body's writes before inference.
-fn mut_param_history_type(
-    param: &Param,
-    ctx: &mut LoweringContext,
-) -> Option<Result<(Type, bool), LoweringError>> {
-    mut_parameter_type(
-        param.name.as_str(),
-        param.name_span,
-        param.annotation.as_ref()?,
-        ctx,
-    )
-}
-
-/// A function or module parameter's mutable type and whether its domain is transactional.
+/// The history type of a parameter annotated `Mut(V)`. Its domain is inferred.
 pub(super) fn mut_parameter_type(
     name: &str,
     at: Span,
     annotation: &TypeAnnotation,
     ctx: &mut LoweringContext,
-) -> Option<Result<(Type, bool), LoweringError>> {
-    match mut_annotation_parts(&annotation.ty, ctx) {
+) -> Option<Result<Type, LoweringError>> {
+    match mut_annotation_value(&annotation.ty, ctx) {
         // A `Mut(…)` annotation is exact wherever it is written, for the reason it is
         // exact at a `:=` introduction: [`Type::History`] is invariant in both
         // payloads, so `<: Mut(V)` admits exactly `Mut(V, D)` and says nothing `:`
@@ -68,10 +47,7 @@ pub(super) fn mut_parameter_type(
                 ),
             )))
         }
-        Some(Ok((value, is_txn))) => Some(Ok((
-            Type::mutable(if is_txn { Type::Txn } else { Type::Hole }, value),
-            is_txn,
-        ))),
+        Some(Ok(value)) => Some(Ok(Type::mutable(Type::Hole, value))),
         Some(Err(e)) => Some(Err(e)),
         None => None,
     }
@@ -83,17 +59,17 @@ fn history_param_type(
     param: &Param,
     ctx: &mut LoweringContext,
 ) -> Option<Result<Type, LoweringError>> {
-    match mut_param_history_type(param, ctx) {
-        Some(res) => Some(res.map(|(mut_ty, _is_txn)| mut_ty)),
-        None => feed_param_history_type(param, ctx),
-    }
+    param
+        .annotation
+        .as_ref()
+        .and_then(|ann| mut_parameter_type(param.name.as_str(), param.name_span, ann, ctx))
+        .or_else(|| feed_param_history_type(param, ctx))
 }
 
 /// Uses of a free parameter determine whether it receives a value or borrows a place.
 #[derive(Default)]
 struct ParameterUses {
     mutable: bool,
-    transactional: bool,
     deferred: bool,
     borrow: bool,
 }
@@ -101,7 +77,7 @@ struct ParameterUses {
 fn parameter_uses(body: &Expr, name: &Name) -> ParameterUses {
     use crate::ccl::scope::{ScopedItem, for_each_scoped_item};
 
-    fn visit(expr: &Expr, name: &Name, uses: &mut ParameterUses, in_transaction: bool) {
+    fn visit(expr: &Expr, name: &Name, uses: &mut ParameterUses) {
         match &expr.node {
             TypedExprNode::Feed { name: target, .. }
             | TypedExprNode::Define { name: target, .. }
@@ -109,34 +85,31 @@ fn parameter_uses(body: &Expr, name: &Name) -> ParameterUses {
             {
                 uses.deferred = true
             }
-            TypedExprNode::MutWrite { name: target, .. } if target == name => {
+            TypedExprNode::MutWrite {
+                place: crate::ccl::place::Place { root: target, .. },
+                ..
+            } if target == name => {
                 uses.mutable = true;
-                uses.transactional |= in_transaction;
             }
-            TypedExprNode::Borrow(place)
-                if crate::ccl::ccl_utils::is_free_in_value(name, place) =>
-            {
-                uses.borrow = true
-            }
+            TypedExprNode::Borrow(place) if &place.root == name => uses.borrow = true,
             _ => {}
         }
-        let in_transaction = in_transaction || matches!(expr.node, TypedExprNode::Begin { .. });
         for_each_scoped_item(expr, &mut |item| {
             if let ScopedItem::Child { expr, binders } = item
                 && !binders.names().any(|bound| bound == name)
             {
-                visit(expr, name, uses, in_transaction);
+                visit(expr, name, uses);
             }
         });
     }
     let mut uses = ParameterUses::default();
-    visit(body, name, &mut uses, false);
+    visit(body, name, &mut uses);
     uses
 }
 /// If `param` is annotated `Feed(T)` (a borrowed deferred output),
 /// return its history type `Feed(T)`.
 ///
-/// The `Append` sibling of [`mut_param_history_type`]: both annotations name a
+/// The `Append` sibling of [`mut_parameter_type`]: both annotations name a
 /// [`Type::History`] carrier rather than an ordinary type, which is why neither
 /// reaches [`lower_type_annotation`] — a `Feed` there is still an unknown type
 /// application, so this recognizes it only at a binder.
@@ -192,6 +165,23 @@ pub(super) fn feed_annotation_type(
     Some(place_value_type(value, ctx).map(|t| Type::feed(Type::Hole, t)))
 }
 
+/// The written parameters and the nominal value type imposed on an unannotated receiver.
+/// The latter does not prescribe its borrow mode.
+#[derive(Clone, Copy)]
+pub(super) struct ParameterList<'a> {
+    pub written: &'a [Param],
+    pub implicit_receiver: Option<&'a Spanned<ChlExpr>>,
+}
+
+impl<'a> ParameterList<'a> {
+    pub fn new(written: &'a [Param]) -> Self {
+        Self {
+            written,
+            implicit_receiver: None,
+        }
+    }
+}
+
 /// Wrap `body_expr` in one lambda over `params`, each a named binder: `(x, y): body` →
 /// `λ (x, y) → body`.
 ///
@@ -203,12 +193,12 @@ pub(super) fn feed_annotation_type(
 /// parameter's annotation may read the earlier parameters, as a dependent tuple's component
 /// reads the components before it.
 pub(super) fn lower_params(
-    params: &[Param],
+    params: ParameterList<'_>,
     body_expr: Expr,
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
     let mut names = HashSet::new();
-    for param in params {
+    for param in params.written {
         if !names.insert(&param.name) {
             return Err(LoweringError::unsupported(
                 param.name_span,
@@ -216,16 +206,15 @@ pub(super) fn lower_params(
             ));
         }
     }
-    let mut bindings = Vec::with_capacity(params.len());
-    for param in params {
+    let mut bindings = Vec::with_capacity(params.written.len());
+    for param in params.written {
         let mut binding = crate::ccl::TypedBinding::new_unannotated(
             param.name.as_str(),
             ctx.occurrence_at(param.name_span),
         );
         // A `Mut(…)` parameter is a borrowed mutable variable: bound at `Mut(V, D)`
         // so body references carry `Mut` (reads deref, writes lower to `MutWrite`), and
-        // inference fills an induction domain from each call's argument; `Mut(V)` given a
-        // transactional variable is refused there. A `Feed(…)` parameter is bound at its
+        // inference fills the sequencing domain from each call's argument. A `Feed(…)` parameter is bound at its
         // feed type the same way. A `Mut(…)`/`Feed(…)` annotation names a history carrier
         // rather than an ordinary type, so it lowers here and not through
         // `lower_type_annotation`.
@@ -234,19 +223,31 @@ pub(super) fn lower_params(
         // makes it a `Mut`, a feed a `Feed`, and a forwarded borrow leaves the kind to
         // inference (`docs/chl-spec.md`, "Places and values").
         let uses = parameter_uses(&body_expr, &Name::raw(param.name.as_str()));
+        let implicit_receiver = params.implicit_receiver.filter(|_| param.name == "self");
+        let receiver_content = implicit_receiver
+            .map(|ty| lower_type_expr(ty, ctx))
+            .transpose()?;
         let stated = history_param_type(param, ctx).transpose()?;
-        let place = stated.clone().or_else(|| {
+        // A receiver the body writes or lends borrows its place at the content's type. Like an
+        // ordinary inferred parameter it declares no carrier: the domain is the call's argument's,
+        // so one method serves an induction variable and a transactional one.
+        let mut borrowed_receiver = None;
+        if let Some(content) = &receiver_content {
+            if uses.deferred {
+                return Err(LoweringError::unsupported(
+                    param.name_span,
+                    "a method's receiver holds a nominal value, not a feed",
+                ));
+            }
+            if stated.is_none() && (uses.mutable || uses.borrow) {
+                borrowed_receiver = Some(Type::mutable(Type::Hole, content.clone()));
+            }
+        }
+        let place = stated.clone().or(borrowed_receiver.clone()).or_else(|| {
             if uses.deferred {
                 Some(Type::feed(Type::Hole, Type::Hole))
             } else if uses.mutable {
-                Some(Type::mutable(
-                    if uses.transactional {
-                        Type::Txn
-                    } else {
-                        Type::Hole
-                    },
-                    Type::Hole,
-                ))
+                Some(Type::mutable(Type::Hole, Type::Hole))
             } else {
                 None
             }
@@ -263,8 +264,16 @@ pub(super) fn lower_params(
             let occurrence = param
                 .annotation
                 .as_ref()
-                .map_or_else(Occurrence::mint, |ann| ctx.occurrence_at(ann.ty.span));
+                .map(|ann| &ann.ty)
+                .or(implicit_receiver)
+                .map_or_else(Occurrence::mint, |ty| ctx.occurrence_at(ty.span));
             binding.declare(Annotation::new(history_ty, occurrence));
+        } else if borrowed_receiver.is_none()
+            && let Some(content) = receiver_content
+        {
+            let receiver =
+                implicit_receiver.expect("the implicit receiver supplies its content type");
+            binding.declare(Annotation::new(content, ctx.occurrence_at(receiver.span)));
         } else if let Some(ann) = &param.annotation {
             // Any *other* annotation (`int`, `List[T]`, …) is a **checking-mode**
             // declaration: attach it so `emit_lambda` binds the param at its declared type
@@ -287,10 +296,13 @@ fn stamp_clauses(func: &mut Expr, written: crate::ccl::capabilities::Written) {
         matches!(func.node, TypedExprNode::Lambda { .. }) && func.user_annotation.is_none(),
         "a `def`'s lambda carries no annotation before its clauses"
     );
-    func.user_annotation = Some(
-        Type::fun(Type::Hole, Type::Hole)
-            .with_capabilities(crate::ccl::capabilities::Capabilities::written(written)),
-    );
+    let TypedExprNode::Lambda { params, .. } = &func.node else {
+        unreachable!()
+    };
+    let binder = crate::ccl::FunBinder::of_parameters(params.iter().map(|p| &p.name));
+    let capabilities =
+        crate::ccl::capabilities::Capabilities::written(written).close_written_keys(&binder);
+    func.user_annotation = Some(Type::fun(Type::Hole, Type::Hole).with_capabilities(capabilities));
 }
 
 /// Lower a CHL lambda expression to an [`Expr::Lambda`] via
@@ -307,14 +319,14 @@ pub(super) fn lower_lambda(
 ) -> Result<Expr, LoweringError> {
     // Mutability of a `Mut(…)`-annotated parameter is its *type* (stamped by
     // `lower_params`), checked post-inference — there is no induction registry
-    // to mask here. But a plain parameter spelled like an outer transactional
-    // mutable variable is a genuine local, so SHADOW every parameter over the body
-    // (popped on exit) to skip the out-of-block read gate for it — mirroring how
+    // to mask here. But a plain parameter spelled like an outer root
+    // cell is a genuine local, so SHADOW every parameter over the body
+    // (popped on exit) to skip the gate on reads outside a transaction for it — mirroring how
     // `uniquify` threads its env stack so a shadowed name reverts to its outer
     // meaning. The shadow set is keyed by pre-uniquify base name.
     let param_names: Vec<String> = params.iter().map(|p| p.name.as_str().to_string()).collect();
     let body_expr = ctx.with_shadowed(param_names, |ctx| lower_expr(body, ctx));
-    let lambda = lower_params(params, body_expr?, ctx)?;
+    let lambda = lower_params(ParameterList::new(params), body_expr?, ctx)?;
     Ok(ctx.tag_image(lambda, lambda_span))
 }
 
@@ -438,14 +450,14 @@ pub(super) enum DefBody<'a> {
 pub(super) fn lower_def(
     fn_span: Span,
     type_params: &[TypeParam],
-    params: &[Param],
+    params: ParameterList<'_>,
     output: Option<&Spanned<ChlExpr>>,
     requires: &Clause<Requirement>,
     causes: &Clause<TraitType>,
     body: DefBody<'_>,
     ctx: &mut LoweringContext,
 ) -> Result<(Expr, Option<Type>), LoweringError> {
-    refuse_kind_on_value_params(params)?;
+    refuse_kind_on_value_params(params.written)?;
     let requires_clause = requires;
     // A clause names the `def`'s type parameters, so its items are classified and lowered
     // with them in scope.
@@ -510,7 +522,7 @@ pub(super) fn lower_def_declared(
     fn_span: Span,
     declared: Vec<crate::ccl::ty::PolyParam>,
     spans: &[Option<Span>],
-    params: &[Param],
+    params: ParameterList<'_>,
     output: Option<&Spanned<ChlExpr>>,
     clauses: Option<crate::ccl::capabilities::Written>,
     requires: Vec<Rc<crate::ccl::ty::TraitRequirement>>,
@@ -624,7 +636,7 @@ fn imply_declaration_requirements(
             unreachable!("collected as an application of a nominal type")
         };
         let passed: Option<Vec<Rc<crate::ccl::ty::TypeParam>>> = decl
-            .params
+            .written_params()
             .iter()
             .zip(args)
             .map(|(p, a)| passed_param(p, a, declared))
@@ -635,13 +647,36 @@ fn imply_declaration_requirements(
         let stated = decl
             .requirements()
             .expect("collected as a declaration with requirements");
-        let mut renames: Renames = decl
+        // The annotation omits the anonymous parameters' arguments, which emission infers. A
+        // clause that names one is checked at that application rather than respelled here.
+        let anonymous: HashSet<_> = decl.params()[decl.written_params().len()..]
+            .iter()
+            .map(|p| p.id)
+            .collect();
+        let reads_anonymous = |ty: &Type| {
+            ty.holds_type(&|t| matches!(t, Type::Param(p) if anonymous.contains(&p.id)))
+        };
+        if stated
             .params
+            .iter()
+            .any(|p| p.kind.children().iter().any(reads_anonymous))
+            || stated.requires.iter().any(|r| {
+                r.args
+                    .iter()
+                    .chain(r.assoc.iter().map(|(_, t)| t))
+                    .chain(r.binders.iter().map(|(_, t)| t))
+                    .any(reads_anonymous)
+            })
+        {
+            continue;
+        }
+        let mut renames: Renames = decl
+            .written_params()
             .iter()
             .zip(&passed)
             .map(|(p, to)| (p.id, Rc::clone(to)))
             .collect();
-        for m in stated.params.iter().skip(decl.params.len()) {
+        for m in stated.params.iter().skip(decl.params().len()) {
             let fresh = if m.param.arity > 0 {
                 crate::ccl::ty::TypeParam::declared_family(m.param.spelling.clone(), m.param.arity)
             } else {
@@ -664,7 +699,7 @@ fn imply_declaration_requirements(
             slot.kind = crate::ccl::ty::TypeKind::family(domains, Some(respell(bound, &renames)));
             slot.bound_at = p.bound_at;
         }
-        for m in stated.params.iter().skip(decl.params.len()) {
+        for m in stated.params.iter().skip(decl.params().len()) {
             declared.push(crate::ccl::ty::PolyParam {
                 param: Rc::clone(&renames[&m.param.id]),
                 kind: m.kind.map_children(|t| respell(t, &renames)),
@@ -765,78 +800,36 @@ fn parameter_annotation_params(func: &Expr) -> HashSet<crate::ccl::ty::TypeParam
 /// generator; otherwise it's a regular function body.
 pub(super) fn lower_function_body(
     fn_span: Span,
-    params: &[Param],
+    params: ParameterList<'_>,
     output: Option<&Spanned<ChlExpr>>,
     clauses: Option<crate::ccl::capabilities::Written>,
     body: DefBody<'_>,
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
-    let outer_bindings: HashSet<String> =
-        params.iter().map(|p| p.name.as_str().to_string()).collect();
-
-    // Scope every parameter's transactional registration to the body (restored
-    // on exit), keyed on the pre-uniquify name a sibling function or outer
-    // binding could reuse.
-    //
-    //  - A `Mut(_, Txn)`-annotated parameter is a borrowed transactional
-    //    mutable variable: register it so a body `x := …` / `x += …` inside a `with
-    //    begin():` block is classified as a commit (the cross-function writer
-    //    `def transfer(src, dst: Mut(_, Txn), …)`), and a bare read of it is gated.
-    //  - An induction `Mut(V)` parameter needs no registry — its mutability is
-    //    its `Type::History` (stamped by `lower_params`), checked post-inference. It
-    //    is recorded here only so it is *not* shadowed below: a mutable variable keeps its
-    //    gate, a plain local does not. A malformed `Mut(…)` annotation surfaces
-    //    its error eagerly (before the body lowers).
-    let snapshot = ctx.snapshot_transactional();
-    let mut mut_param_names: HashSet<String> = HashSet::new();
-    for param in params {
-        if let Some(res) = mut_param_history_type(param, ctx) {
-            let (_, is_txn) = match res {
-                Ok(v) => v,
-                Err(e) => {
-                    ctx.restore_transactional(snapshot);
-                    return Err(e);
-                }
-            };
-            let name = param.name.as_str().to_string();
-            if is_txn {
-                ctx.register_transactional(name.clone());
-            }
-            mut_param_names.insert(name);
-        }
-    }
-
-    // Shadow only the *non*-`Mut` parameters over the body: a plain param
-    // spelled like an outer transactional mutable variable is a genuine local, so the
-    // out-of-block read gate must skip it. A `Mut` param is a mutable variable in its own
-    // right, so it keeps its gate — reading a `Mut(_, Txn)` param outside a `with
-    // begin():` block in the body is still an error.
-    let shadowed_params: Vec<String> = outer_bindings
+    let outer_bindings: HashSet<String> = params
+        .written
         .iter()
-        .filter(|n| !mut_param_names.contains(n.as_str()))
-        .cloned()
+        .map(|p| p.name.as_str().to_string())
         .collect();
 
     // A sink declaration is not permitted inside function bodies.
     let parameter_scope = ctx.unannotated_parameters.clone();
     let body_result = match body {
-        DefBody::Written(body) => ctx.with_shadowed(shadowed_params, |ctx| {
-            for param in params.iter().filter(|p| p.annotation.is_none()) {
-                let name = param.name.to_string();
-                let depth = ctx.shadow_depth[&name];
-                ctx.unannotated_parameters.insert(name, depth);
-            }
-            lower_stmts_inner(body, &outer_bindings, ctx, false)
-        }),
+        DefBody::Written(body) => {
+            ctx.with_shadowed(outer_bindings.iter().cloned().collect::<Vec<_>>(), |ctx| {
+                for param in params.written.iter().filter(|p| p.annotation.is_none()) {
+                    let name = param.name.to_string();
+                    let depth = ctx.shadow_depth[&name];
+                    ctx.unannotated_parameters.insert(name, depth);
+                }
+                lower_stmts_inner(body, &outer_bindings, ctx, false)
+            })
+        }
         // The supplied body stands in the lambda once, under the ids lowering recorded for it.
         DefBody::Supplied(body) => Ok(body.clone_preserving_ids()),
     };
 
-    // Revert the transactional registry — drop every `Mut(_, Txn)` param
-    // registration and any `Mut(_, Txn)` local the body declared, keyed on the
-    // pre-uniquify name a sibling function could reuse.
     ctx.unannotated_parameters = parameter_scope;
-    ctx.restore_transactional(snapshot);
 
     // A `=> T` output annotation checks the body's result against `T`. Wrap the
     // body in an annotated let *inside* the lambda, so the annotation's predicate
@@ -866,9 +859,21 @@ pub(super) fn lower_function_body(
 #[cfg(test)]
 mod tests {
     use super::super::test_helpers::*;
-    use super::super::*;
     use crate::ccl::symbolic::symbolic;
     use rstest::rstest;
+
+    #[test]
+    fn only_the_root_of_a_borrow_infers_a_borrowing_parameter() {
+        use crate::ccl::place::{Place, Projection};
+        use crate::ccl::{Expr, Name, Occurrence};
+        let place = Place {
+            path: vec![Projection::Index(Box::new(Expr::var("key")))],
+            ..Place::whole("items", Occurrence::mint())
+        };
+        let body = Expr::borrow(place);
+        assert!(super::parameter_uses(&body, &Name::raw("items")).borrow);
+        assert!(!super::parameter_uses(&body, &Name::raw("key")).borrow);
+    }
 
     // -----------------------------------------------------------------------
     // Regular function definition tests
@@ -910,7 +915,7 @@ mod tests {
     )]
     fn a_refinement_may_reference_a_binder_outside_the_parameter_list(#[case] code: &str) {
         let stmts = parse_module(code);
-        lower_stmts(&stmts, &mut LoweringContext::default())
+        lower_stmts(&stmts, &mut std_context())
             .into_result()
             .expect("lowering accepts a reference to a binder outside the parameter list");
     }
@@ -938,7 +943,7 @@ mod tests {
     )]
     fn test_lower_function_def(#[case] code: &str, #[case] expected: &str) {
         let stmts = parse_module(code);
-        let ccl = lower_stmts(&stmts, &mut LoweringContext::default())
+        let ccl = lower_stmts(&stmts, &mut std_context())
             .into_result()
             .expect("lowering failed");
         assert_eq!(symbolic(&ccl), expected);

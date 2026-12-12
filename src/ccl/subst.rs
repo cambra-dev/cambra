@@ -118,7 +118,8 @@ pub type Binder = Name;
 pub enum Mapping {
     /// `binder ↦ other binder` — a correspondence between frames. Invertible.
     Rename(Binder),
-    /// `binder ↦ term` — plug a term in for the binder. No inverse.
+    /// `binder ↦ argument` — discharge a binder to a value term or a lent place. No inverse.
+    /// A place argument reads as a value in `Var` positions and prefixes a path in place positions.
     ///
     /// The payload is shared: it is a template, never a tree node, and is cloned afresh at
     /// every read ([`Mapping::as_expr`] / [`as_expr_preserving`](Mapping::as_expr_preserving)),
@@ -278,7 +279,13 @@ impl Mapping {
         let out = match self {
             // A renamed occurrence retains its type, including inside predicates.
             Mapping::Rename(to) => TypedExpr::var(to.clone()).with_ty(occurrence_ty.clone()),
-            Mapping::Discharge(t) => (**t).copied(ids),
+            Mapping::Discharge(t) => placed_copy(
+                match &t.node {
+                    TypedExprNode::Borrow(place) => place.read_term(&t.ty, ids),
+                    _ => (**t).copied(ids),
+                },
+                ids,
+            ),
             Mapping::Join(..) => {
                 unreachable!("a joined binder has no term; its occurrence stays")
             }
@@ -295,7 +302,15 @@ impl Mapping {
             // See [`as_expr`]: the rename keeps the occurrence's type.
             Mapping::Rename(to) => TypedExpr::preserve(node_id, TypedExprNode::Var(to.clone()))
                 .with_ty(occurrence_ty.clone()),
-            Mapping::Discharge(t) => t.copied_at(node_id, ids),
+            Mapping::Discharge(t) => placed_copy(
+                match &t.node {
+                    TypedExprNode::Borrow(place) => {
+                        place.read_term(&t.ty, ids).copied_at(node_id, Ids::Kept)
+                    }
+                    _ => t.copied_at(node_id, ids),
+                },
+                ids,
+            ),
             Mapping::Join(..) => {
                 unreachable!("a joined binder has no term; its occurrence stays")
             }
@@ -303,6 +318,13 @@ impl Mapping {
         assert_preserves_typedness(&out, occurrence_ty);
         out
     }
+}
+
+/// A discharge's term as placed at one occurrence: a copy binding names of its own
+/// (`src/ccl/design/type-inference.md`, "Every binder is bound in one place").
+fn placed_copy(mut copy: TypedExpr, ids: Ids) -> TypedExpr {
+    crate::ccl::scope::freshen_bound_names(&mut copy, ids);
+    copy
 }
 
 /// `domain`, taken from a `Compose`'s head, spelled in the **composition's own**
@@ -726,12 +748,9 @@ impl Subst {
     /// **unconditionally**: the species is the caller's declared intent, even
     /// when `term` happens to be a bare variable reference. `[x ↦ k0]` from a
     /// dependent application `g(k0)` is fiber *selection* — inverting it
-    /// would be fiber→family generalization, an overclaim in general. The one
-    /// consumer permitted to read a Var-target discharge as a correspondence
-    /// is the closure bridge, through the explicitly licensed
-    /// [`Subst::licensed_correspondence_view`]; everywhere else the species
-    /// is honest, and a caller that *means* a frame correspondence
-    /// (relabeling, inversion-safe with no license) must say so with
+    /// would be fiber→family generalization, an overclaim in general, so no
+    /// consumer reads a discharge as a correspondence. A caller that *means*
+    /// a frame correspondence (relabeling, inversion-safe) says so with
     /// [`Subst::rename`].
     ///
     /// `term` is shared where the caller holds it in an `Rc`: a template is read, never
@@ -970,32 +989,12 @@ impl Subst {
         {
             return Type::Infer(Rc::clone(held));
         }
-        let reads: Vec<Name> = self
-            .binders
-            .values()
-            .flat_map(Mapping::image)
-            .chain(
-                self.elims
-                    .iter()
-                    .filter_map(Elim::term)
-                    .flat_map(|t| crate::ccl::ccl_utils::free_names(t)),
-            )
-            .chain(self.witness_mappings().flat_map(|(_, m)| match m {
-                // A discharged witness's domain is a type, and a projection in it holds a
-                // term whose names the suspension's content then reads.
-                WitnessMapping::Discharge(t) => type_free_vars(t).into_iter().collect(),
-                WitnessMapping::Rename(_) => Vec::new(),
-            }))
-            .filter(is_read_name)
-            .collect();
-        let telescope = v
-            .telescope
-            .rescoped(|n| self.binders.contains_key(n), reads);
+        let telescope = self.instance_telescope(v);
         // A substitution leaves what kind of function a type is alone, so the suspension shares
         // `v`'s kind. An elimination is the exception: it reads the sum out, and what is left
         // is a plain collection whatever `v` turns out to be, so it has a data kind of its own.
         let kind = if self.elims.iter().any(|e| matches!(e, Elim::Top(_))) {
-            let k = crate::ccl::ty::FunKindVar::fresh(solver);
+            let k = crate::ccl::ty::FunKindVar::fresh(solver, v.level(solver), &telescope);
             k.stamp_data(solver);
             k
         } else {
@@ -1059,22 +1058,161 @@ impl Subst {
         self.binders.keys()
     }
 
+    /// Whether `v[self]` is an instance of `v` rather than `v` respelled: an entry other than a
+    /// rename acts on `v` ([`Self::acting_on`]). That is a discharge or join of a binder in `v`'s
+    /// telescope, a discharge of a witness `v` may name, or an elimination of the sum `v` may
+    /// resolve to. As the variable side of an edge, such a substitution makes the edge a fact about
+    /// the instance (`src/ccl/design/type-inference.md`, "An edge through a discharge is a fact
+    /// about an instance"). A rename only respells `v`, and the edge's bound is `v`'s own once the
+    /// rename is undone.
+    pub(crate) fn states_an_instance_of(
+        &self,
+        solver: &mut Solver,
+        v: &crate::ccl::infer_var::InferVar,
+    ) -> bool {
+        self.binders
+            .iter()
+            .any(|(k, m)| !matches!(m, Mapping::Rename(_)) && binder_acts_on(k, v))
+            || self.witnesses.iter().any(|(w, m)| {
+                matches!(m, WitnessMapping::Discharge(_)) && v.may_name_witness(solver, w)
+            })
+            || self.elims.iter().any(|e| elim_acts_on(solver, e, v))
+    }
+
+    /// The free names introduced by the substitution's images, including its witness half.
+    fn instance_reads(&self) -> impl Iterator<Item = Name> + '_ {
+        self.binders
+            .values()
+            .flat_map(Mapping::image)
+            .chain(
+                self.elims
+                    .iter()
+                    .filter_map(Elim::term)
+                    .flat_map(|t| crate::ccl::ccl_utils::free_names(t)),
+            )
+            .chain(self.witness_mappings().flat_map(|(_, m)| match m {
+                WitnessMapping::Discharge(t) => type_free_vars(t).into_iter().collect(),
+                WitnessMapping::Rename(_) => Vec::new(),
+            }))
+            .filter(is_read_name)
+    }
+
+    /// The witnesses this substitution's witness half puts where it maps one: a rename's target,
+    /// and the witnesses a discharged witness's type names free.
+    fn instance_witness_reads(&self) -> BTreeSet<crate::ccl::ty::WitnessId> {
+        self.witness_mappings()
+            .flat_map(|(_, m)| match m {
+                WitnessMapping::Rename(to) => vec![*to],
+                WitnessMapping::Discharge(t) => crate::ccl::ty::free_witness_refs(t, &[]),
+            })
+            .collect()
+    }
+
+    /// The context of `v[self]`: the variable's telescope with the substituted binders removed
+    /// and the free names of the substitution's images added.
+    pub(crate) fn instance_telescope(
+        &self,
+        v: &crate::ccl::infer_var::InferVar,
+    ) -> crate::ccl::infer_var::Telescope {
+        v.telescope
+            .rescoped(|n| self.binders.contains_key(n), self.instance_reads())
+    }
+
+    /// The context of `v[self]`, read name by name: [`Self::instance_telescope`] without building
+    /// the telescope, and the witnesses the instance may name.
+    pub(crate) fn instance_context<'a>(
+        &'a self,
+        v: &'a crate::ccl::infer_var::InferVar,
+    ) -> InstanceContext<'a> {
+        InstanceContext {
+            subst: self,
+            holder: v,
+            reads: self.instance_reads().collect(),
+        }
+    }
+
     /// Whether this substitution renames or discharges any of `names`.
     pub fn maps_any(&self, names: &BTreeSet<Binder>) -> bool {
         self.binders.keys().any(|k| names.contains(k))
     }
 
-    /// Whether applying this substitution and `other` in either order gives the same result:
-    /// neither has a witness half, and neither maps a binder the other maps or names in what
-    /// it maps to.
-    pub fn commutes_with(&self, other: &Subst) -> bool {
+    /// The common instance of two instances of one variable, `𝑉[self]` and `𝑉[other]`: the pair
+    /// `(τ_self, τ_other)` with `self; τ_self` and `other; τ_other` the same substitution, where
+    /// one exists that this reads off the two directly.
+    ///
+    /// Each side is first factored into its discharges, read in `𝑉`'s frame, followed by its
+    /// renames ([`Self::discharges_then_renames`]), and the two discharge parts meet
+    /// ([`Self::discharges_meet`]). Each side's renames invert, so its half of the pair undoes them
+    /// before taking its share of the meeting: two copies of one definition rename its binders to
+    /// their own, and their discharges meet in the frame both renamed from.
+    pub fn common_instance(&self, vars: &mut dyn Vars, other: &Subst) -> Option<(Subst, Subst)> {
+        let (mine, my_renames_undone) = self.discharges_then_renames(vars)?;
+        let (theirs, their_renames_undone) = other.discharges_then_renames(vars)?;
+        let (for_mine, for_theirs) = mine.discharges_meet(vars, &theirs)?;
+        Some((
+            Subst::then(vars, &my_renames_undone, &for_mine),
+            Subst::then(vars, &their_renames_undone, &for_theirs),
+        ))
+    }
+
+    /// This substitution as its discharges followed by its renames: `(𝑑, 𝑟⁻¹)` with `self` equal
+    /// to `𝑑; 𝑟`, where `𝑑` maps the binders `self` discharges to their terms read back through
+    /// `𝑟⁻¹`. `None` where the renames do not invert, where the discharges carry a witness half or
+    /// an elimination, or where reading a term back would capture a name: a rename's target is a
+    /// binder this discharges, or a term reads a binder the renames move that is not also a
+    /// rename's target.
+    fn discharges_then_renames(&self, vars: &mut dyn Vars) -> Option<(Subst, Subst)> {
+        let (renames, discharges) = self.split_renames();
+        if discharges.has_witnesses() {
+            return None;
+        }
+        if renames.is_id() {
+            return Some((discharges, Subst::id()));
+        }
+        let undone = renames.invert()?;
+        let discharged: BTreeSet<Binder> = discharges.binders.keys().cloned().collect();
+        let targets: BTreeSet<Binder> = undone.binders.keys().cloned().collect();
+        let captured = |n: &Binder| renames.binders.contains_key(n) && !targets.contains(n);
+        if !targets.is_disjoint(&discharged)
+            || discharges.image_of(&discharged).iter().any(captured)
+        {
+            return None;
+        }
+        let read_back = Subst::then(vars, &discharges, &undone).restricted_to(&discharged);
+        Some((read_back, undone))
+    }
+
+    /// The common instance of two substitutions with no renames, witness half or elimination.
+    ///
+    /// The two must map disjoint binders. Each then takes the other's entries with its own applied
+    /// to their terms: `τ_self` is `other; self` restricted to `other`'s binders, and `τ_other` is
+    /// `self; other` restricted to `self`'s. Both composites map each binder of either to its term
+    /// with the other's entries applied there, which is one substitution as long as at most one
+    /// of the two names the other's binders in its terms. Where neither does, the two commute and
+    /// each takes the other as it is. Where each does, a term of each reads what the other maps,
+    /// and no such pair is read off them (`None`).
+    fn discharges_meet(&self, vars: &mut dyn Vars, other: &Subst) -> Option<(Subst, Subst)> {
         let mine: BTreeSet<Binder> = self.binders.keys().cloned().collect();
         let theirs: BTreeSet<Binder> = other.binders.keys().cloned().collect();
-        !self.has_witnesses()
-            && !other.has_witnesses()
-            && mine.is_disjoint(&theirs)
-            && self.image_of(&mine).is_disjoint(&theirs)
-            && other.image_of(&theirs).is_disjoint(&mine)
+        if !mine.is_disjoint(&theirs) {
+            return None;
+        }
+        let mine_read_theirs = !self.image_of(&mine).is_disjoint(&theirs);
+        let theirs_read_mine = !other.image_of(&theirs).is_disjoint(&mine);
+        if mine_read_theirs && theirs_read_mine {
+            return None;
+        }
+        let for_self = if theirs_read_mine {
+            Subst::then(vars, other, self).restricted_to(&theirs)
+        } else {
+            other.clone()
+        };
+        let for_other = if mine_read_theirs {
+            Subst::then(vars, self, other).restricted_to(&mine)
+        } else {
+            self.clone()
+        };
+        Some((for_self, for_other))
     }
 
     /// Every witness mapping this substitution performs: its own witness half's, then those of
@@ -1156,6 +1294,140 @@ impl Subst {
         }
     }
 
+    /// Every name this substitution mentions: each key, each rename's target, and each name a
+    /// term it carries reads or binds. A captured term is a copy of a subterm, so a binder it
+    /// introduces is a binder of the tree it was copied from.
+    pub(crate) fn mentioned_names(&self) -> BTreeSet<Name> {
+        let mut out: BTreeSet<Name> = self.binders.keys().cloned().collect();
+        let reads = |t: &TypedExpr, out: &mut BTreeSet<Name>| {
+            out.extend(crate::ccl::free_names::names(
+                t,
+                crate::ccl::free_names::EVERY_READ,
+            ));
+            out.extend(crate::ccl::scope::bound_names(t));
+        };
+        for m in self.binders.values() {
+            match m {
+                Mapping::Rename(to) => {
+                    out.insert(to.clone());
+                }
+                Mapping::Discharge(t) | Mapping::Join(Some(t), _) => reads(t, &mut out),
+                Mapping::Join(None, _) => {}
+            }
+        }
+        for e in &self.elims {
+            if let Some(t) = e.term() {
+                reads(t, &mut out);
+            }
+        }
+        out
+    }
+
+    /// This substitution with its keys renamed by `renames` and what it maps them to left as it
+    /// is: the substitution read from a frame `renames` renames into one it leaves alone.
+    pub(crate) fn rename_keys(&self, renames: &crate::ccl::scope::Renames) -> Subst {
+        Subst {
+            binders: self
+                .binders
+                .iter()
+                .map(|(k, m)| {
+                    (
+                        renames.get(k).cloned().unwrap_or_else(|| k.clone()),
+                        m.clone(),
+                    )
+                })
+                .collect(),
+            ..self.clone()
+        }
+    }
+
+    /// This substitution with what it maps each key to renamed by `renames`, its keys left as
+    /// they are: the substitution read from a frame `renames` leaves alone into one it renames.
+    pub(crate) fn rename_images(&self, renames: &crate::ccl::scope::Renames, ids: Ids) -> Subst {
+        let keys: Vec<Binder> = self.binders.keys().cloned().collect();
+        let renamed = self.rename_names(renames, ids);
+        let inverse: crate::ccl::scope::Renames = renames
+            .iter()
+            .map(|(from, to)| (to.clone(), from.clone()))
+            .collect();
+        let restored = renamed.rename_keys(&inverse);
+        debug_assert!(
+            restored
+                .binders
+                .keys()
+                .eq(keys.iter().collect::<BTreeSet<_>>()),
+            "renaming the images keeps the keys"
+        );
+        restored
+    }
+
+    /// This substitution with every binder `renames` maps renamed: a key, a rename's target, and
+    /// each mention in a discharge's term or type. Each binder is bound in one place, so the
+    /// rename is the same at every mention ([`crate::ccl::scope::rename_names_in_type`]). An
+    /// instance of a definition reads its bounds under the binders the instance gives the
+    /// definition's own.
+    pub(crate) fn rename_names(&self, renames: &crate::ccl::scope::Renames, ids: Ids) -> Subst {
+        let name = |n: &Binder| renames.get(n).cloned().unwrap_or_else(|| n.clone());
+        let mut out = Subst {
+            binders: self
+                .binders
+                .iter()
+                .map(|(k, m)| {
+                    let m = match m {
+                        Mapping::Rename(to) => Mapping::Rename(name(to)),
+                        Mapping::Discharge(_) | Mapping::Join(..) => m.clone(),
+                    };
+                    (name(k), m)
+                })
+                .collect(),
+            ..self.clone()
+        };
+        out.for_each_discharge_term_mut(&mut |t| {
+            crate::ccl::scope::rename_names_in_term(t, renames, ids);
+        });
+        out.map_witness_half(
+            |w| *w,
+            Rc::clone,
+            |t| {
+                let mut t = t.clone();
+                crate::ccl::scope::rename_names_in_type(&mut t, renames, ids);
+                t
+            },
+        )
+    }
+
+    /// Each kind an elimination names, as [`Self::map_witness_half`] passes it to `kind`.
+    pub(crate) fn eliminated_kinds(
+        &self,
+    ) -> impl Iterator<Item = &Rc<crate::ccl::ty::FunKindVar>> + '_ {
+        self.elims.iter().filter_map(|e| match e {
+            Elim::Top(_) | Elim::Map(_) => None,
+            Elim::Kind(k, _) | Elim::ReadBack(k, _) | Elim::Onto(k) => Some(k),
+        })
+    }
+
+    /// The binders this substitution's witness half names: each key and each rename's target,
+    /// its own and its eliminations' maps' alike.
+    #[cfg(debug_assertions)]
+    pub(crate) fn witness_ids(&self) -> Vec<crate::ccl::ty::WitnessId> {
+        let mut out = Vec::new();
+        let mut add = |m: &WitnessMap| {
+            for (from, to) in m {
+                out.push(*from);
+                if let WitnessMapping::Rename(to) = to {
+                    out.push(*to);
+                }
+            }
+        };
+        add(&self.witnesses);
+        for e in &self.elims {
+            if let Elim::Map(m) = e {
+                add(m);
+            }
+        }
+        out
+    }
+
     /// This substitution with its witness half rewritten: every binder, a key or a
     /// rename's target, through `binder`, every kind an elimination names through `kind`, and
     /// every discharge's type through `candidate`.
@@ -1205,16 +1477,6 @@ impl Subst {
             elims,
             ids: self.ids,
         }
-    }
-
-    /// Whether this discharges a binder to a value: a term whose type is no place, a mutable
-    /// variable's or feed's. A place lent to a parameter is the parameter, which a closure may
-    /// read as a correspondence; a value is not.
-    pub fn discharges_a_value(&self) -> bool {
-        self.binders.values().any(|m| {
-            matches!(m, Mapping::Discharge(term)
-                if term.ty.peel_refinements().history_parts().is_none() && !term.ty.is_place())
-        })
     }
 
     /// Split into the rename entries and the discharge entries — a variant
@@ -1468,6 +1730,8 @@ impl Subst {
                     None => continue,
                 },
             };
+            #[cfg(debug_assertions)]
+            assert_one_mapping(a, b, &k, &composed);
             // Drop entries that resolve back to the identity on `k` — for
             // either species: `[x ↦ x]` substitutes a variable for itself.
             let is_identity = match &composed {
@@ -1607,56 +1871,6 @@ impl Subst {
         }
     }
 
-    /// The **licensed correspondence view** of this substitution: every
-    /// `Rename` entry kept, and every discharge whose argument is a bare
-    /// variable reference (`[x ↦ k0]`, the dependent application at a
-    /// variable) *read as if* it were a correspondence into the outer scope.
-    /// Non-variable discharges are unchanged.
-    ///
-    /// This view is the **only** place a discharge's species is overridden,
-    /// and it exists for exactly one consumer: the closure bridge, when
-    /// reconciling two holder views of one variable. The reading is a license
-    /// with two terms, both currently held by **monomorphic determinism**
-    /// (every inference variable inhabits one fiber) and both expiring at the
-    /// polymorphism boundary (O1/O4/O2):
-    /// 1. Inverting `[x ↦ k0]` is fiber→family *generalization* — re-stating
-    ///    a fact about the fiber at `k0` over the open binder `x`. Sound only
-    ///    while the family is inhabited at exactly one index.
-    /// 2. `k0` is a program variable, not a globally fresh correspondence
-    ///    binder, so the inverse rewrites *incidental* free occurrences of
-    ///    `k0` along with fiber-index ones; the two roles coincide under the
-    ///    same monomorphic license.
-    ///
-    /// When polymorphic fibers land, delete this view: the bridge then sees
-    /// the honest `Discharge` species and its tripwire reports exactly the
-    /// sites that demanded the no-longer-licensed transport. The retirement
-    /// plan — observability probes first, then γ\[σ\] suspensions-on-uses for
-    /// first-class dependent functions — is tracked in the vault issue
-    /// `type-checker-first-class-dependent-functions`.
-    pub fn licensed_correspondence_view(&self) -> Subst {
-        let m = self
-            .binders
-            .iter()
-            .map(|(k, v)| {
-                let v = match v {
-                    Mapping::Discharge(_) => match v.var_target() {
-                        Some(n) => Mapping::Rename(n),
-                        None => v.clone(),
-                    },
-                    Mapping::Rename(_) | Mapping::Join(..) => v.clone(),
-                };
-                (k.clone(), v)
-            })
-            .collect();
-        // The license reads term discharges only; the witness half is carried as it is.
-        Subst {
-            binders: m,
-            witnesses: self.witnesses.clone(),
-            elims: self.elims.clone(),
-            ids: self.ids,
-        }
-    }
-
     /// Invert a **rename** (every entry a [`Mapping::Rename`], distinct
     /// targets). Returns `None` if any entry is a discharge or the map is not
     /// injective — the discipline that keeps only renames on bidirectional
@@ -1669,9 +1883,10 @@ impl Subst {
     /// discharged binder), but silently destroys the discharge when
     /// *transporting* bounds across an edge — and one lenient helper serving
     /// both roles cannot tell them apart. Rendering applies the fallback
-    /// explicitly at its call sites ([`crate::ccl::Bound::render_subst`]);
-    /// transport never inverts a discharge — the closure bridge panics on the
-    /// unbridgeable corner instead.
+    /// explicitly at its call sites ([`crate::ccl::Bound::render_subst`]).
+    /// Transport never inverts a discharge: where two views of one variable
+    /// have no common instance, the closure bridge draws no edge between them
+    /// ([`Subst::common_instance`]).
     pub fn invert(&self) -> Option<Subst> {
         if !self.elims.is_empty() {
             return None; // an elimination has no inverse
@@ -1863,11 +2078,12 @@ impl Subst {
     /// captured under a Pi binder, and only a binder entry puts a term there. An entry acting
     /// on nothing in `ty` puts nothing there, so it captures nothing there, as
     /// [`Self::under_binder`] states for a term.
-    fn acting_on_type(&self, vars: &mut dyn Vars, ty: &Type) -> Subst {
+    pub(crate) fn acting_on_type(&self, vars: &mut dyn Vars, ty: &Type) -> Subst {
         let free = type_free_vars(ty);
         let mut out = self.clone();
         out.binders.retain(|k, m| {
             free.contains(k)
+                || named_by_a_capability_variable(ty, k)
                 || Subst::of_binders(BTreeMap::from([(k.clone(), m.clone())]))
                     .acts_on_a_var_in_type(vars, ty)
         });
@@ -1880,6 +2096,52 @@ impl Subst {
         self.binders.keys().any(|k| binder_acts_on(k, v))
             || self.witnesses.keys().any(|w| v.may_name_witness(solver, w))
             || self.elims.iter().any(|e| elim_acts_on(solver, e, v))
+    }
+
+    /// Whether this substitution discharges `k`: maps it to a term rather than renaming it.
+    pub(crate) fn discharges(&self, k: &Binder) -> bool {
+        matches!(self.binders.get(k), Some(Mapping::Discharge(_)))
+    }
+
+    /// This substitution without its binder entries for the binders `drop` holds. The witness
+    /// half and the eliminations are kept.
+    pub(crate) fn without_binders(&self, drop: impl Fn(&Binder) -> bool) -> Subst {
+        Subst {
+            binders: self
+                .binders
+                .iter()
+                .filter(|(b, _)| !drop(b))
+                .map(|(b, m)| (b.clone(), m.clone()))
+                .collect(),
+            ..self.clone()
+        }
+    }
+
+    /// This substitution's binder entries for the binders `telescope` holds: the only ones a
+    /// variable standing there can read, so a walk reading that variable carries only them. The
+    /// witness half and the eliminations are kept.
+    pub(crate) fn binders_in(
+        &self,
+        telescope: &crate::ccl::infer_var::Telescope,
+    ) -> Cow<'_, Subst> {
+        self.binders_where(|b| telescope.contains(b))
+    }
+
+    /// This substitution's binder entries for the binders `holds` answers for, as
+    /// [`Self::binders_in`] keeps a telescope's.
+    pub(crate) fn binders_where(&self, holds: impl Fn(&Binder) -> bool) -> Cow<'_, Subst> {
+        if self.binders.keys().all(&holds) {
+            return Cow::Borrowed(self);
+        }
+        Cow::Owned(Subst {
+            binders: self
+                .binders
+                .iter()
+                .filter(|(b, _)| holds(b))
+                .map(|(b, m)| (b.clone(), m.clone()))
+                .collect(),
+            ..self.clone()
+        })
     }
 
     /// The entries of this substitution that can change what `v` resolves to.
@@ -2081,6 +2343,11 @@ impl Subst {
         self.elims.iter().any(|e| matches!(e, Elim::Top(_)))
     }
 
+    /// Whether this maps a binder or a witness: whether it has an entry besides its eliminations.
+    pub(crate) fn maps_a_binder_or_witness(&self) -> bool {
+        !self.binders.is_empty() || !self.witnesses.is_empty()
+    }
+
     /// Whether the witness half maps `w`.
     pub(crate) fn maps_witness(&self, w: &crate::ccl::ty::WitnessId) -> bool {
         self.witness_mappings().any(|(k, _)| k == w)
@@ -2188,21 +2455,11 @@ impl Subst {
             // renamed exactly like a Feed target (a discharge to a
             // non-variable term keeps the stale name for the phase's own
             // residue checks to report).
-            MutWrite {
-                name_occurrence,
-                name,
-                key,
-                value,
-            } => {
-                let key = key.as_ref().map(|k| Box::new(self.apply_expr_in(vars, k)));
-                let (name, value) = self.apply_place_use(vars, name, value);
-                MutWrite {
-                    name_occurrence: name_occurrence.copied(self.ids),
-                    name,
-                    key,
-                    value,
-                }
-            }
+            MutWrite { place, value } => MutWrite {
+                place: self.apply_place_indices(vars, place),
+                value: Box::new(self.apply_expr_in(vars, value)),
+            },
+            Borrow(place) => Borrow(self.apply_place_indices(vars, place)),
 
             Lambda { params, body } => {
                 // Domain refinements ride each param's *type* (a
@@ -2301,6 +2558,10 @@ impl Subst {
                 let mut child = e.copied(self.ids);
                 child.map_children(|c| self.apply_expr_in(vars, &c));
                 self.apply_type_slots(vars, &mut child);
+                // The copy carries `e`'s own capabilities unsubstituted, and the wrapper adds
+                // their substituted form: a key this substitution restates would stay in the
+                // old form beside the new one.
+                child.own_capabilities = crate::ccl::capabilities::Capabilities::none();
                 return child;
             }
         };
@@ -2315,6 +2576,13 @@ impl Subst {
         .with_ty(e.ty.clone());
         out.user_annotation = e.user_annotation.clone();
         self.apply_type_slots(vars, &mut out);
+        match &mut out.node {
+            MutWrite { place, .. } | Borrow(place) => {
+                self.retarget_place(place);
+                out.absorb_children_capabilities_in(vars);
+            }
+            _ => {}
+        }
         out
     }
 
@@ -2334,6 +2602,45 @@ impl Subst {
             if let Some(annotation) = &mut target.user_annotation {
                 annotation.ty = self.under_binders_ty(vars, &binder, &annotation.ty);
             }
+        }
+    }
+
+    fn apply_place_indices(
+        &self,
+        vars: &mut dyn Vars,
+        place: &crate::ccl::place::Place,
+    ) -> crate::ccl::place::Place {
+        use crate::ccl::place::{Place, Projection};
+        Place {
+            root: place.root.clone(),
+            occurrence: place.occurrence.copied(self.ids),
+            root_ty: place.root_ty.clone(),
+            path: place
+                .path
+                .iter()
+                .map(|step| match step {
+                    Projection::Field { key, occurrence } => Projection::Field {
+                        key: key.clone(),
+                        occurrence: occurrence.copied(self.ids),
+                    },
+                    Projection::Index(key) => {
+                        Projection::Index(Box::new(self.apply_expr_in(vars, key)))
+                    }
+                })
+                .collect(),
+            reads_entry: place.reads_entry,
+        }
+    }
+
+    /// Apply the root mapping after rewriting the original path's indices. The
+    /// substituted prefix is already spelled in the destination scope.
+    fn retarget_place(&self, place: &mut crate::ccl::place::Place) {
+        if let Some(Mapping::Discharge(term)) = self.binders.get(&place.root)
+            && let TypedExprNode::Borrow(prefix) = &term.node
+        {
+            place.prefix_with(prefix, self.ids);
+        } else if let Some(to) = self.retarget(&place.root) {
+            place.root = to;
         }
     }
 
@@ -2371,22 +2678,106 @@ impl Subst {
         self.retarget(name).unwrap_or_else(|| name.clone())
     }
 
-    /// `capabilities` under this substitution. A capability names a mutable variable or a feed: one
-    /// mapped to a variable, as a parameter to its argument, is renamed to it, as a `Feed`
-    /// target is; one mapped to a term is replaced by its value, as `mut_elim` replaces an
-    /// induction variable by what it holds, so nothing remains for the capability to name and
-    /// the substitution discharges it.
+    /// `capabilities` under this substitution ([`Self::retarget_capabilities`]), restated in the
+    /// family of a root cell where a parameter is retargeted to one: `Write(p)` becomes
+    /// `WriteCell(c)` and a read of `p` a read of the cell's history.
     fn apply_capabilities(
+        &self,
+        capabilities: &crate::ccl::capabilities::Capabilities,
+    ) -> crate::ccl::capabilities::Capabilities {
+        let retargeted = self.retarget_capabilities(capabilities);
+        let cells: Vec<Name> = self
+            .binders
+            .values()
+            .filter_map(|m| match m {
+                Mapping::Discharge(term) => match &term.node {
+                    TypedExprNode::Var(x)
+                        if term
+                            .ty
+                            .history_parts()
+                            .is_some_and(|(domain, _, _)| domain.is_txn()) =>
+                    {
+                        Some(x.clone())
+                    }
+                    TypedExprNode::Borrow(place)
+                        if place.root_ty.as_deref().is_some_and(|ty| {
+                            ty.history_parts()
+                                .is_some_and(|(domain, _, _)| domain.is_txn())
+                        }) =>
+                    {
+                        Some(place.root.clone())
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        if cells.is_empty() {
+            retargeted
+        } else {
+            retargeted.in_cell_family(&|x| cells.contains(x))
+        }
+    }
+
+    pub(crate) fn footprint_key(&self, name: &Name) -> Option<crate::ccl::place::EvaluatedKey> {
+        use crate::ccl::place::EvaluatedKey;
+        match self.binders.get(name) {
+            None => Some(EvaluatedKey::Value(name.clone())),
+            Some(Mapping::Rename(to)) => Some(EvaluatedKey::Value(to.clone())),
+            Some(Mapping::Discharge(term)) => EvaluatedKey::of(term),
+            Some(Mapping::Join(..)) => None,
+        }
+    }
+
+    /// `key`, stated in the common frame of an edge whose receiving end this substitution
+    /// reads, as that end states it: the formal whose actual `key` is, or `key` itself where this
+    /// substitution leaves its names alone, and otherwise `None`. A value read or a literal may
+    /// be a formal's actual. Two formals with one actual name no single formal, so the key is
+    /// read as itself. Reading an argument's key back as its parameter is sound for capabilities
+    /// only (`src/ccl/design/type-inference.md`, "Transaction footprints").
+    pub(crate) fn read_key_back(
+        &self,
+        key: &crate::ccl::place::EvaluatedKey,
+    ) -> Option<crate::ccl::place::EvaluatedKey> {
+        use crate::ccl::place::EvaluatedKey;
+        let mut formals = self.binders.keys().filter(|formal| {
+            self.footprint_key(formal).as_ref() == Some(key)
+                && *key != EvaluatedKey::Value((*formal).clone())
+        });
+        if let (Some(formal), None) = (formals.next(), formals.next()) {
+            return Some(EvaluatedKey::Value(formal.clone()));
+        }
+        // A name this side substitutes no longer denotes the common-frame value of that name.
+        key.mapped_names(&|name| {
+            let unchanged = EvaluatedKey::Value(name.clone());
+            (self.footprint_key(name).as_ref() == Some(&unchanged)).then_some(unchanged)
+        })
+    }
+
+    /// `capabilities` under this substitution. A capability names a mutable variable or a feed: one
+    /// mapped to a variable or lent path is retargeted to that root. A discharge to a value
+    /// eliminates the capability's place, as when `mut_elim` replaces an induction variable by
+    /// what it holds.
+    fn retarget_capabilities(
         &self,
         capabilities: &crate::ccl::capabilities::Capabilities,
     ) -> crate::ccl::capabilities::Capabilities {
         if !self.binders.keys().any(|k| capabilities.names(k)) {
             return capabilities.clone();
         }
-        capabilities.mapped(&|name: &Name| match self.binders.get(name) {
-            None => Some(name.clone()),
-            Some(mapping) => mapping.var_target(),
-        })
+        capabilities.mapped(
+            &|name: &Name| match self.binders.get(name) {
+                None => Some(name.clone().into()),
+                Some(Mapping::Discharge(term)) if matches!(term.node, TypedExprNode::Borrow(_)) => {
+                    let TypedExprNode::Borrow(place) = &term.node else {
+                        unreachable!()
+                    };
+                    Some(place.footprint())
+                }
+                Some(mapping) => mapping.var_target().map(Into::into),
+            },
+            &|name| self.footprint_key(name),
+        )
     }
 
     /// Apply this substitution to a term **in place** — the pass-level mode
@@ -2543,7 +2934,7 @@ impl Subst {
         if let Some(component) = self.discharged_component(e) {
             *e = Mapping::Discharge(Rc::new(component))
                 .as_expr_preserving(e.node_id, &e.ty, self.ids);
-            e.absorb_children_capabilities();
+            e.absorb_children_capabilities_in(vars);
             return;
         }
         // A mapped `Var` is replaced wholesale (the replacement carries its
@@ -2632,6 +3023,7 @@ impl Subst {
                     *name = to;
                 }
             }
+            ScopedItemMut::PlaceRef(place) => self.retarget_place(place),
             // A mutable variable key is a field label, not a variable occurrence:
             // nothing a term substitution acts on.
             ScopedItemMut::KeyRef(_) => {}
@@ -2680,7 +3072,7 @@ impl Subst {
             | Type::UIntRange(_)
             | Type::DataSource(_)
             | Type::Undetermined(_)
-            | Type::Txn
+            | Type::Txn(_)
             | Type::Hole
             | Type::SharedHole(_)
             // A witness reference is a type-level binder occurrence, never a term
@@ -2689,7 +3081,7 @@ impl Subst {
             // A type parameter names no term binder; its bound is a child of the
             // `Poly` that declares it, reached by the arm below.
             | Type::Param(_)
-            | Type::BarrierVar(_) => {}
+            | Type::BarrierHole(_) => {}
             // A projected sum and a family's arguments are terms the type holds, each rebuilt
             // once per substitution as a predicate is. They bind no element, so the
             // substitution acts on each whole, and as on a collection's domain, which a witness
@@ -3142,11 +3534,11 @@ impl Subst {
             | Type::UIntRange(_)
             | Type::DataSource(_)
             | Type::Undetermined(_)
-            | Type::Txn
+            | Type::Txn(_)
             | Type::Hole
             | Type::SharedHole(_)
             | Type::Param(_)
-            | Type::BarrierVar(_) => ty.clone(),
+            | Type::BarrierHole(_) => ty.clone(),
             Type::Infer(v) => self.suspended(vars.solver_mut(), v),
             Type::Poly(poly) => {
                 Type::Poly(Rc::new(poly.map_types(|t| self.apply_type_inner(vars, t))))
@@ -3436,6 +3828,35 @@ impl Subst {
             .acting_on_type(vars, codomain);
         binder.names().for_each(|b| restricted.assert_no_capture(b));
         restricted.apply_type_in(vars, codomain)
+    }
+}
+
+/// The context of an instance `𝑣[σ]` ([`Subst::instance_context`]): the names and witnesses a
+/// fact about the instance may name. `𝑣`'s telescope loses the binders `σ` maps and gains the names
+/// `σ`'s images read, as [`Subst::instance_telescope`] builds it. The witnesses follow the same
+/// rule: those `𝑣` may name that `σ` leaves alone, and those `σ`'s witness half puts in.
+pub(crate) struct InstanceContext<'a> {
+    subst: &'a Subst,
+    holder: &'a crate::ccl::infer_var::InferVar,
+    reads: BTreeSet<Name>,
+}
+
+impl InstanceContext<'_> {
+    /// Whether the instance may name `name`.
+    pub(crate) fn contains(&self, name: &Name) -> bool {
+        self.reads.contains(name)
+            || (!self.subst.binders.contains_key(name) && self.holder.telescope.contains(name))
+    }
+
+    /// Whether the instance may name the witness `w`.
+    pub(crate) fn may_name_witness(&self, solver: &Solver, w: &crate::ccl::ty::WitnessId) -> bool {
+        (!self.subst.maps_witness(w) && self.holder.may_name_witness(solver, w))
+            || self.subst.instance_witness_reads().contains(w)
+    }
+
+    /// The context as a telescope, for a message.
+    pub(crate) fn telescope(&self) -> crate::ccl::infer_var::Telescope {
+        self.subst.instance_telescope(self.holder)
     }
 }
 
@@ -4604,6 +5025,26 @@ enum PiMode<'a> {
     Shift(i32),
 }
 
+/// Whether a type slot of `e` or of a node below it holds an inference variable, a held
+/// term's slots included. A held term shared by allocation is walked once.
+fn holds_infer_var(e: &TypedExpr) -> bool {
+    holds_infer_var_in(e, &mut HashSet::new())
+}
+
+fn holds_infer_var_in(e: &TypedExpr, seen: &mut HashSet<*const TypedExpr>) -> bool {
+    let mut found = false;
+    e.walk_type_slots(|t| {
+        if found || t.holds_type(&|t| matches!(t, Type::Infer(_))) {
+            found = true;
+            return;
+        }
+        t.walk_held_terms(&mut |q| {
+            found = found || (seen.insert(Rc::as_ptr(q)) && holds_infer_var_in(q, seen));
+        });
+    });
+    found || e.any_child(|c| holds_infer_var_in(c, seen))
+}
+
 /// The shared engine under [`close_pi_binder`] and [`open_pi_binder`]: one
 /// walk over the mixed type/term structure, threading the crossed-codomain
 /// depth. Only a `Fun` codomain crossing deepens; a domain, a refinement
@@ -4654,6 +5095,75 @@ impl<'a> PiWalk<'a> {
         self
     }
 
+    // A key is an atom, so opening a reference to a computation or an unnameable
+    // projection widens it. The reference coordinates are the same as a predicate's.
+    fn key(&self, name: &Name, depth: u32) -> Option<crate::ccl::place::EvaluatedKey> {
+        use crate::ccl::place::EvaluatedKey;
+        match &self.mode {
+            PiMode::Close(enclosing) if !self.shadowed.contains(name) => {
+                if let Some(reference) = enclosing
+                    .iter()
+                    .rev()
+                    .enumerate()
+                    .find_map(|(d, binder)| binder.reference(name, d as u32 + depth))
+                {
+                    return Some(EvaluatedKey::Value(reference));
+                }
+            }
+            PiMode::Shift(by) => {
+                if let Name::PiBound(r) = name
+                    && r.index >= depth
+                {
+                    let index = r
+                        .index
+                        .checked_add_signed(*by)
+                        .filter(|i| *i >= depth)
+                        .expect("shifting a key reference neither captures nor removes its binder");
+                    return Some(EvaluatedKey::Value(Name::PiBound(
+                        crate::ccl::names::PiRef {
+                            index,
+                            component: r.component,
+                            hint: r.hint.clone(),
+                        },
+                    )));
+                }
+            }
+            PiMode::OpenComponents(names) if name.pi_bound_index() == Some(depth) => {
+                return name
+                    .pi_bound_component()
+                    .and_then(|j| names.get(j as usize))
+                    .map(|n| EvaluatedKey::Value(n.clone()));
+            }
+            PiMode::Open(target) if name.pi_bound_index() == Some(depth) => {
+                return match (target, name.pi_bound_component()) {
+                    (Mapping::Rename(n), None) => Some(EvaluatedKey::Value(n.clone())),
+                    (Mapping::Discharge(term), None) => EvaluatedKey::of(term),
+                    (Mapping::Discharge(term), Some(j)) => match &term.node {
+                        TypedExprNode::Tuple(parts) => {
+                            parts.get(j as usize).and_then(EvaluatedKey::of)
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+            }
+            _ => {}
+        }
+        Some(EvaluatedKey::Value(name.clone()))
+    }
+
+    fn capability_keys(
+        &mut self,
+        capabilities: &mut crate::ccl::capabilities::Capabilities,
+        depth: u32,
+    ) {
+        let mapped = capabilities.restate_keys(&|n| self.key(n, depth));
+        if mapped != *capabilities {
+            *capabilities = mapped;
+            self.changed += 1;
+        }
+    }
+
     // `ty` and `expr` recurse into each other through refinement predicates, one frame
     // per nesting level of the type and of every term inside it; grow on demand, as
     // the other pass-level walks do.
@@ -4671,11 +5181,11 @@ impl<'a> PiWalk<'a> {
             | Type::DataSource(_)
             | Type::Undetermined(_)
             | Type::ChanDom(..)
-            | Type::Txn
+            | Type::Txn(_)
             | Type::Hole
             | Type::SharedHole(_)
             | Type::Param(_)
-            | Type::BarrierVar(_)
+            | Type::BarrierHole(_)
             | Type::Infer(_) => {}
             Type::Poly(poly) => Rc::make_mut(poly)
                 .types_mut()
@@ -4686,7 +5196,7 @@ impl<'a> PiWalk<'a> {
                 fun_kind,
                 domain,
                 codomain,
-                ..
+                capabilities,
             } => {
                 // A binder scopes over its codomain only: the domain stays at
                 // the enclosing depth, the codomain is one crossing deeper. A name
@@ -4701,6 +5211,7 @@ impl<'a> PiWalk<'a> {
                 self.ty(vars, domain, depth);
                 let base = self.shadowed.len();
                 self.shadowed.extend(binder.names().cloned());
+                self.capability_keys(capabilities, depth + 1);
                 self.ty(vars, codomain, depth + 1);
                 self.shadowed.truncate(base);
             }
@@ -4842,7 +5353,7 @@ impl<'a> PiWalk<'a> {
         // fresh ids are minted with nothing recording, and surface as dangling
         // parents once a later recorded rewrite names the converted root.
         let r_origin = Rc::clone(r.held());
-        let (pred, before) = {
+        let (mut pred, before) = {
             let _g = crate::ccl::provenance::enter(
                 r.held().node_id(),
                 "predicate.coordinate",
@@ -4856,6 +5367,13 @@ impl<'a> PiWalk<'a> {
         let done = if self.changed > before {
             // Occurrences that shared the original re-share the conversion
             // through the memo.
+            // The converted term is a second binding of every binder it introduces
+            // (`src/ccl/design/type-inference.md`, "Every binder is bound in one place"). A
+            // term holding an inference variable shares it with the original, whose bounds
+            // name the original's binders, so only a term holding none is renamed.
+            if !holds_infer_var(&pred) {
+                crate::ccl::scope::freshen_bound_names(&mut pred, self.ids);
+            }
             let done = Rc::new(pred);
             r.replace_held(Rc::clone(&done));
             done
@@ -4920,16 +5438,11 @@ impl<'a> PiWalk<'a> {
                     // hint: a diagnostic that blames this refinement detached from
                     // its function has none to read a name off.
                     let index = dist as u32 + depth;
-                    e.node = TypedExprNode::Var(match &enclosing[enclosing.len() - 1 - dist] {
-                        FunBinder::Parameters(names) => {
-                            let j = names
-                                .iter()
-                                .position(|c| c.as_ref() == Some(n))
-                                .expect("found as a component's name");
-                            Name::pi_component(index, j as u32, n)
-                        }
-                        _ => Name::pi_bound(index, n),
-                    });
+                    e.node = TypedExprNode::Var(
+                        enclosing[enclosing.len() - 1 - dist]
+                            .reference(n, index)
+                            .expect("the enclosing binder names this parameter"),
+                    );
                     self.changed += 1;
                     // Fall through: the occurrence's type slot may itself
                     // carry references to convert.
@@ -5053,7 +5566,7 @@ impl<'a> PiWalk<'a> {
             // place node's write target, which names a mutable variable. A
             // `KeyRef` names a record field. Neither of the latter two is a Pi
             // binder reference.
-            ScopedItemMut::VarRef(_) | ScopedItemMut::KeyRef(_) => {}
+            ScopedItemMut::VarRef(_) | ScopedItemMut::KeyRef(_) | ScopedItemMut::PlaceRef(_) => {}
         });
         self.shadowed.truncate(base);
     }
@@ -5138,9 +5651,9 @@ pub fn references_binder_within(ty: &Type, within: u32) -> bool {
             | Type::DataSource(_)
             | Type::Undetermined(_)
             | Type::ChanDom(..)
-            | Type::Txn
+            | Type::Txn(_)
             | Type::Hole
-            | Type::BarrierVar(_)
+            | Type::BarrierHole(_)
             | Type::SharedHole(_)
             | Type::Param(_)
             | Type::Infer(_) => false,
@@ -5150,6 +5663,7 @@ pub fn references_binder_within(ty: &Type, within: u32) -> bool {
                 fun_kind,
                 domain,
                 codomain,
+                capabilities,
                 ..
             } => {
                 // A sum's candidates stand where its domain does ([`PiWalk`]).
@@ -5158,6 +5672,12 @@ pub fn references_binder_within(ty: &Type, within: u32) -> bool {
                     .iter()
                     .any(|w| w.types().iter().any(|t| ty_scan(t, depth, within, visited)))
                     || ty_scan(domain, depth, within, visited)
+                    || capabilities.stated_set().is_some_and(|set| {
+                        set.key_names().iter().any(|n| {
+                            n.pi_bound_index()
+                                .is_some_and(|i| i > depth && i - depth - 1 < within)
+                        })
+                    })
                     || ty_scan(codomain, depth + 1, within, visited)
             }
             // Keyed by depth as well as by predicate: the answer depends on
@@ -5363,6 +5883,13 @@ impl RefinementScope {
         out
     }
 
+    pub(crate) fn closed_capabilities(
+        &self,
+        capabilities: &mut crate::ccl::capabilities::Capabilities,
+    ) {
+        PiWalk::new(PiMode::Close(&self.enclosing), Ids::Fresh).capability_keys(capabilities, 1);
+    }
+
     /// `ty`, a type the walk puts at its position whole, closed against the functions entered so
     /// far.
     pub(crate) fn closed_type(&self, solver: &mut Solver, ty: &Type) -> Type {
@@ -5410,9 +5937,217 @@ mod capture_assert_probe {
     }
 }
 
+/// A binder eliminated by the first substitution is absent from the second's frame.
+/// A second mapping of it must agree with the composed mapping. Identity mappings and a
+/// contribution's unkeyed join are the exceptions: the latter leaves the binder in the frame,
+/// where the second substitution's entry acts on what the first's other entries map to it.
+/// See `src/ccl/design/type-inference.md`, "A composition maps each binder one way".
+#[cfg(debug_assertions)]
+fn assert_one_mapping(a: &Subst, b: &Subst, k: &Binder, through: &Mapping) {
+    let (Some(ma), Some(direct)) = (a.binders.get(k), b.binders.get(k)) else {
+        return;
+    };
+    if matches!(direct, Mapping::Rename(to) if to == k)
+        || matches!(ma, Mapping::Rename(to) if to == k)
+    {
+        return;
+    }
+    if matches!(ma, Mapping::Join(None, JoinSite::Contribution)) {
+        return;
+    }
+    let agree = match (through, direct) {
+        _ if through.var_target().is_some() || direct.var_target().is_some() => {
+            through.var_target() == direct.var_target()
+        }
+        (Mapping::Discharge(x), Mapping::Discharge(y)) => {
+            crate::ccl::ty::eq_term_modulo_ty_slots(x, y)
+        }
+        _ => through == direct,
+    };
+    assert!(
+        agree,
+        "a composition maps {k:?} two ways: through the first half to {through:?}, and by the second half's own entry to {direct:?} (see type-inference.md, \"A composition maps each binder one way\")"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `{Int | __elem == 𝑛}`.
+    fn singleton_of(n: &Name) -> Type {
+        Type::refined_one(
+            Type::Base(crate::ccl::BaseType::Int),
+            Refinement::born(Rc::new(TypedExpr::binop(
+                TypedExpr::var(Name::elem()),
+                BinOpKind::Compare(CompareKind::Equals),
+                TypedExpr::var(n.clone()),
+            ))),
+        )
+    }
+
+    /// A call's discharge of a definition's parameters and a body's discharge of a function
+    /// parameter's own parameter to one of them map different binders, and the second's term reads
+    /// a binder the first maps: each takes the other's entries, the second with the first applied
+    /// to its terms, and the two composites agree.
+    #[test]
+    fn instances_at_different_binders_meet_where_each_takes_the_other_s_entries() {
+        let solver = &mut Solver::new();
+        let (lo, y, a) = (Name::raw("lo"), Name::raw("y"), Name::raw("a"));
+        let call = Subst::then(
+            solver,
+            &Subst::discharge(lo.clone(), TypedExpr::lit(Lit::Int(0))),
+            &Subst::discharge(y.clone(), TypedExpr::lit(Lit::Int(1))),
+        );
+        let body = Subst::discharge(a.clone(), TypedExpr::var(y.clone()));
+        let (for_call, for_body) = call
+            .common_instance(solver, &body)
+            .expect("disjoint binders, one reading the other's");
+        let ty = Type::Tuple(vec![singleton_of(&a), singleton_of(&lo), singleton_of(&y)]);
+        let through_call = Subst::then(solver, &call, &for_call).apply_type_in(solver, &ty);
+        let through_body = Subst::then(solver, &body, &for_body).apply_type_in(solver, &ty);
+        assert_eq!(through_call.to_string(), through_body.to_string());
+        assert_eq!(through_call.to_string(), "(Int@1, Int@0, Int@1)");
+    }
+
+    /// Two substitutions that each read a binder the other maps, or that map one binder, have
+    /// no common instance read off them.
+    #[test]
+    fn no_common_instance_is_read_off_crossed_or_shared_binders() {
+        let solver = &mut Solver::new();
+        let (x, z) = (Name::raw("x"), Name::raw("z"));
+        let one = Subst::discharge(x.clone(), TypedExpr::var(z.clone()));
+        let other = Subst::discharge(z, TypedExpr::var(x.clone()));
+        assert!(one.common_instance(solver, &other).is_none());
+        let at_zero = Subst::discharge(x.clone(), TypedExpr::lit(Lit::Int(0)));
+        let at_one = Subst::discharge(x, TypedExpr::lit(Lit::Int(1)));
+        assert!(at_zero.common_instance(solver, &at_one).is_none());
+    }
+
+    /// A copy's view renames a definition's binders to its own beside a discharge of the
+    /// function's parameter, and a call's view discharges the definition's parameters directly:
+    /// the copy's discharge, read back through its renames, meets the call's, and the two
+    /// composites agree.
+    #[test]
+    fn instances_through_renames_meet_where_their_discharges_do() {
+        let solver = &mut Solver::new();
+        let (lo, y, a) = (Name::raw("lo"), Name::raw("y"), Name::raw("a"));
+        let (lo_copy, y_copy) = (Name::raw("lo_copy"), Name::raw("y_copy"));
+        let call = Subst::then(
+            solver,
+            &Subst::discharge(lo.clone(), TypedExpr::lit(Lit::Int(0))),
+            &Subst::discharge(y.clone(), TypedExpr::lit(Lit::Int(1))),
+        );
+        // `[a ↦ y_copy, lo ↦ lo_copy, y ↦ y_copy]`.
+        let copy = Subst::then(
+            solver,
+            &Subst::discharge(a.clone(), TypedExpr::var(y.clone())),
+            &Subst::rename(lo.clone(), lo_copy).extended_rename(y.clone(), y_copy),
+        );
+        let (for_call, for_copy) = call
+            .common_instance(solver, &copy)
+            .expect("the copy's discharge reads back to one at a binder the call leaves");
+        let ty = Type::Tuple(vec![singleton_of(&a), singleton_of(&lo), singleton_of(&y)]);
+        let through_call = Subst::then(solver, &call, &for_call).apply_type_in(solver, &ty);
+        let through_copy = Subst::then(solver, &copy, &for_copy).apply_type_in(solver, &ty);
+        assert_eq!(through_call.to_string(), through_copy.to_string());
+        assert_eq!(through_call.to_string(), "(Int@1, Int@0, Int@1)");
+    }
+
+    #[test]
+    fn an_instance_context_includes_witness_discharge_reads() {
+        let solver = &mut Solver::new();
+        let x = Name::raw("x");
+        let y = Name::raw("y");
+        let w = crate::ccl::ty::WitnessId(crate::ccl::infer_var::fresh_witness_binder_id());
+        let telescope = crate::ccl::infer_var::Telescope::empty().extended(x.clone());
+        let v = crate::ccl::infer_var::InferVar::fresh_in(solver, 0, &telescope);
+        let projection = Type::WitnessProjection(crate::ccl::ty::WitnessProjection::new(
+            Rc::new(TypedExpr::var(y.clone())),
+            0,
+        ));
+        let subst = Subst::discharge(x.clone(), TypedExpr::lit(Lit::Int(1)))
+            .extended_witness_discharge(&w, &projection);
+        let telescope = subst.instance_telescope(&v);
+        assert!(telescope.contains(&y));
+        assert!(!telescope.contains(&x));
+        let context = subst.instance_context(&v);
+        assert!(context.contains(&y));
+        assert!(!context.contains(&x));
+    }
+
+    #[test]
+    fn a_composition_checks_the_discharged_term_after_both_halves() {
+        let solver = &mut Solver::new();
+        let (x, y, z) = (Name::raw("x"), Name::raw("y"), Name::raw("z"));
+        let a = Subst::discharge(x.clone(), TypedExpr::var(y.clone()));
+        let b = Subst::rename(y, z.clone()).extended_rename(x.clone(), z.clone());
+        let combined = Subst::then(solver, &a, &b);
+        assert_eq!(
+            combined.binders.get(&x).and_then(Mapping::var_target),
+            Some(z)
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "a composition maps")]
+    fn a_composition_rejects_two_different_images() {
+        let solver = &mut Solver::new();
+        let (x, y, z) = (Name::raw("x"), Name::raw("y"), Name::raw("z"));
+        let a = Subst::discharge(x.clone(), TypedExpr::var(y));
+        let b = Subst::rename(x, z);
+        Subst::then(solver, &a, &b);
+    }
+
+    #[test]
+    fn identity_and_a_contribution_join_leave_a_binder_available() {
+        let solver = &mut Solver::new();
+        let (x, y) = (Name::raw("x"), Name::raw("y"));
+        let identity = Subst::rename(x.clone(), x.clone());
+        let rename = Subst::rename(x.clone(), y.clone());
+        assert_eq!(Subst::then(solver, &identity, &rename), rename);
+        assert_eq!(Subst::then(solver, &rename, &identity), rename);
+        let join = Subst::join_from(x.clone(), JoinSite::Contribution);
+        let composed = Subst::then(solver, &join, &rename);
+        assert!(matches!(
+            composed.binders.get(&x),
+            Some(Mapping::Join(None, JoinSite::Contribution))
+        ));
+    }
+
+    /// A contribution's join leaves its binder in the frame, so the second half's entry for it
+    /// acts on what the first half's other entries map to it: a term discharge's term and a
+    /// witness discharge's type alike.
+    #[test]
+    fn a_contribution_join_leaves_its_binder_to_the_second_half_s_entry() {
+        let solver = &mut Solver::new();
+        let (x, y, z) = (Name::raw("x"), Name::raw("y"), Name::raw("z"));
+        let w = crate::ccl::ty::WitnessId(crate::ccl::infer_var::fresh_witness_binder_id());
+        let projection = Type::WitnessProjection(crate::ccl::ty::WitnessProjection::new(
+            Rc::new(TypedExpr::var(x.clone())),
+            0,
+        ));
+        let join = Subst::then(
+            solver,
+            &Subst::join_from(x.clone(), JoinSite::Contribution),
+            &Subst::discharge(z.clone(), TypedExpr::var(x.clone())),
+        )
+        .extended_witness_discharge(&w, &projection);
+        let composed = Subst::then(solver, &join, &Subst::rename(x.clone(), y.clone()));
+        assert!(matches!(
+            composed.binders.get(&x),
+            Some(Mapping::Join(None, JoinSite::Contribution))
+        ));
+        assert_eq!(
+            composed.binders.get(&z).and_then(Mapping::var_target),
+            Some(y.clone())
+        );
+        assert!(matches!(
+            composed.witnesses.get(&w),
+            Some(WitnessMapping::Discharge(t)) if type_free_vars(t) == BTreeSet::from([y])
+        ));
+    }
 
     /// A read keeps the suspensions it mints to itself: applying a substitution to a variable
     /// inside a read suspends on it for the rest of the read, and leaves nothing on the
@@ -5422,7 +6157,11 @@ mod tests {
         let solver = &mut Solver::new();
         let x = Name::raw("x");
         let telescope = crate::ccl::infer_var::Telescope::empty().extended(x.clone());
-        let kind = crate::ccl::ty::FunKindVar::fresh(solver);
+        let kind = crate::ccl::ty::FunKindVar::fresh(
+            solver,
+            0,
+            &crate::ccl::infer_var::Telescope::empty(),
+        );
         let v = crate::ccl::infer_var::InferVar::fresh_over(solver, 0, &telescope, kind);
         let sigma = Subst::rename(x, Name::raw("y"));
         let ty = Type::Infer(Rc::clone(&v));
@@ -5445,7 +6184,7 @@ mod tests {
         let solver = &mut Solver::new();
         let x = Name::raw("x");
         let telescope = crate::ccl::infer_var::Telescope::empty().extended(x.clone());
-        let kind = crate::ccl::ty::FunKindVar::fresh(solver);
+        let kind = crate::ccl::ty::FunKindVar::fresh(solver, 0, &telescope);
         let v = crate::ccl::infer_var::InferVar::fresh_over(solver, 0, &telescope, kind);
         let sigma = Subst::rename(x, Name::raw("y"));
         let ty = Type::Infer(Rc::clone(&v));
@@ -5866,7 +6605,7 @@ mod tests {
 
     #[test]
     fn transport_and_rewrite_visit_the_same_type_slots_once() {
-        use crate::ccl::infer::solver::traits::{Assoc, InstanceTable, StdTrait};
+        use crate::ccl::infer::solver::traits::{Assoc, StdTrait};
 
         let row = Type::refined_one(
             Type::Base(crate::ccl::BaseType::Int),
@@ -5889,10 +6628,11 @@ mod tests {
                 parameter: Some(row.clone()),
             }),
             TypedExpr::new(TypedExprNode::TraitFn {
-                trait_: InstanceTable::std().std_trait(StdTrait::Addable),
+                trait_: Rc::new(crate::ccl::lower::std_instances()).std_trait(StdTrait::Addable),
                 function: "add".into(),
                 operands: vec![row.clone()],
                 assoc: vec![(Assoc::output(), row.clone())],
+                obligation: crate::ccl::expr::CallObligation::default(),
             }),
         ];
         // Simultaneous renames expose a slot visited twice: k must become j, not m.
@@ -6189,10 +6929,10 @@ mod tests {
         crate::ccl::ty::WitnessId,
     ) {
         use crate::ccl::ty::{FunKind, FunKindVar};
-        let k = FunKindVar::fresh(solver);
-        let related = FunKindVar::fresh(solver);
+        let k = FunKindVar::fresh(solver, 0, &crate::ccl::infer_var::Telescope::empty());
+        let related = FunKindVar::fresh(solver, 0, &crate::ccl::infer_var::Telescope::empty());
         k.record(solver, FunKind::Var(Rc::clone(&related)), true);
-        let unrelated = FunKindVar::fresh(solver);
+        let unrelated = FunKindVar::fresh(solver, 0, &crate::ccl::infer_var::Telescope::empty());
         let (own, theirs, outside) = (
             k.binder_id_at(solver, 0),
             related.binder_id_at(solver, 0),
@@ -6664,9 +7404,7 @@ mod rewrite_tests {
                 value: Box::new(int(1)),
             }),
             TypedExpr::new(TypedExprNode::MutWrite {
-                name_occurrence: Occurrence::mint(),
-                name: Name::raw("h"),
-                key: None,
+                place: crate::ccl::place::Place::whole(Name::raw("h"), Occurrence::mint()),
                 value: Box::new(int(1)),
             }),
             var("h"),
@@ -7505,4 +8243,19 @@ mod locally_nameless_tests {
         assert_eq!(predicate_of(&kept).node_id(), root);
         assert_ne!(predicate_of(&fresh).node_id(), root);
     }
+}
+
+/// Whether a function type in `ty` has a capability variable whose telescope binds `k`: its
+/// bounds name entry keys by it, which a substitution entry for `k` restates.
+fn named_by_a_capability_variable(ty: &Type, k: &Binder) -> bool {
+    use crate::ccl::capabilities::Repr;
+    if let Type::Fun { capabilities, .. } = ty
+        && let Repr::Var(v) = capabilities.repr()
+        && v.binds_key(k)
+    {
+        return true;
+    }
+    let mut found = false;
+    ty.walk_children(|c| found |= !found && named_by_a_capability_variable(c, k));
+    found
 }

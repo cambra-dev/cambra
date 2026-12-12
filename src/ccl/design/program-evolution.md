@@ -412,15 +412,17 @@ back what the fan-out reclaims and not where the reader starts
 (`a_reload_over_an_iteration_a_lagging_branch_reads_resumes_where_it_stopped`).
 
 **A branch's producers are the ones its version's compile registered and the ones under the
-operators it holds.** A producer registers with a source from `IterateExtent::subscribe`, which
-reports it to the innermost frame `SubscribeContext::begin_source_producers` opened. A fan-out opens
-a frame around subscribing its input and keeps what it collects (`FanOut::source_producers`), so the
-producers under a kept operator are read off the operator. A compile opens a frame around conversion
-and subscription and keeps what it collects (`CompiledProgram::source_producers`), which covers its
-outputs' producers. The carry runs before the reloaded branch's teardown, because the teardown drops
-its outputs' producers, and a producer's release record dies with the producer. A producer that
-registers outside every frame, which only a subscription made outside a compile does, is attributed
-to no branch.
+operators it holds.** An `IterateExtent` producer reports itself from `IterateExtent::subscribe` to
+the innermost frame `SubscribeContext::begin_source_producers` opened. A `MapResultWithSource`
+producer registers with the source it reads values from but reports itself to no frame, so the
+carried start reads its record only through the agreement, where the predecessor has no producer on
+the source. A fan-out opens a frame around subscribing its input and keeps what it collects
+(`FanOut::source_producers`), so the producers under a kept operator are read off the operator. A
+compile opens a frame around conversion and subscription and keeps what it collects
+(`CompiledProgram::source_producers`), which covers its outputs' producers. The carry runs before
+the reloaded branch's teardown, because the teardown drops its outputs' producers, and a producer's
+release record dies with the producer. A producer that registers outside every frame, which only a
+subscription made outside a compile does, is attributed to no branch.
 
 **Every branch pins retention for every other.** A source keeps an element until every branch's
 producer releases it, so a slow branch holds memory for all of them, until it is reloaded or
@@ -666,10 +668,11 @@ subscriber has said so. Reuse, resumption and retirement all follow from that ru
 Compiler source registries retain a `SourceDefinition`: the exact compiler `Type` beside an
 `Arc<RwLock<dyn DataSourceDomainExtentImpl>>`. Lowering and inference use the former; native
 operator conversion receives only the latter. This keeps inference ownership on the coordinator
-while runtime source reads, polling and release can synchronize independently. A producer captures a
-`SourceReaderRetirement` during registration. Its destruction removes the reader from an independent
-release ledger without acquiring the source data lock, including during concurrent reads or teardown
-by an operation already holding that lock.
+while runtime source reads, polling and release can synchronize independently. The producers of
+`IterateExtent` and `MapResultWithSource` register with a source and capture a
+`SourceReaderRetirement` during registration (`DataSourceDomainExtentImpl::register_reader`). Its
+destruction removes the reader from an independent release ledger without acquiring the source data
+lock, including during concurrent reads or teardown by an operation already holding that lock.
 
 The producer holds that handle, so a record lasts exactly as long as the producer that made it. A
 record left behind would hold the agreement where a dead producer stopped for the life of the
@@ -871,7 +874,9 @@ same identity takes the value it held, whether or not anything names it. Identit
 the scope the variable's store stands in, read off the site that names the store
 ([sites.md](sites.md#stores)): the run, each call that reached it and the author-written bindings
 around it, outermost first. Then come the variable's own spelling and the store's position among the
-stores sharing both.
+stores sharing both. A [product cell](mutability.md#product-cell-keys) has one identity for its
+whole value. Its store hands over the record or tuple assembled from the component keys, and the
+successor seeds each component from that value.
 
 **Load** is `@LoadFrom(x)`, which decorates a declaration and binds it to the value the predecessor
 held for `x`, read once when the replacement takes over ([chl-spec, "8.8
@@ -879,12 +884,12 @@ held for `x`, read once when the replacement takes over ([chl-spec, "8.8
 
 ```python
 # v1
-qty: Mut(Map(String, Int), Txn) := Map::empty
+qty: Cell(Map(String, Int)) := Map::empty
 
 # v2
 @LoadFrom(qty)
 held <: Map(String, Int)
-qty_units: Mut(Map(String, Int), Txn) := map([k -> q * 10000 for k -> q in held])
+qty_units: Cell(Map(String, Int)) := map([k: q * 10000 for k, q in held])
 ```
 
 `x` is a name the predecessor declared, so the version being compiled need not declare it. Renaming
@@ -1353,10 +1358,10 @@ weakly.
 - **Fan-out slots.** Each entry in `FanOutShared::slots` holds a weak reference, and the strong
   side lives in the `FanOutProducer` that slot handed out. A dead slot is skipped and renumbered per
   [Guards intersect at a fan-out](#guards-intersect-at-a-fan-out).
-- **Source release records.** `IterateExtent` registers each producer with the sources it reads
-  through an initial empty release and holds the `SourceReaderRetirement` it captures. Dropping the
-  producer drops it, removing its release records so a retired reader no longer constrains the
-  release intersection.
+- **Source release records.** The producers of `IterateExtent` and `MapResultWithSource` register
+  with the sources they read (`DataSourceDomainExtentImpl::register_reader`) and hold the
+  `SourceReaderRetirement` that call returns. Dropping the producer drops it, removing its release
+  records so a retired reader no longer constrains the release intersection.
   `SourceRegistry` keeps strong source handles for inspection and route retirement; it registers
   no notification consumers.
 - **Sink dispatch.** `compile_program` subscribes a sink's operator with a weak handle on the

@@ -17,12 +17,13 @@ rule.
 
 | Python habit | CHL | Diagnostic for the habit |
 | --- | --- | --- |
-| `{"a": 1}` or `{a: 1}` as a record | `(a=1, b="x")`; `{…}` is type syntax only (spec [2.4 Atoms](../../../../docs/chl-spec.md#24-atoms)) | `` `{…}` is type syntax: a record type `{field: T}` or a tuple type `{T, U}`; a map is written `[k -> v]` `` |
+| `{"a": 1}` or `{a: 1}` as a record | `(a=1, b="x")`; `{…}` is type syntax only (spec [2.4 Atoms](../../../../docs/chl-spec.md#24-atoms)) | `` `{…}` is type syntax: a record type `{field: T}` or a tuple type `{T, U}`; a map is constructed with `map([k: v])` `` |
 | `t[0]` on a tuple | `t.0` | `Expected a function, found {…}` with a hint to project |
-| `s[0]` on a string | no string indexing; strings support `==` and `+` only | `Expected a function, found {String where …}` |
+| `s[0]`, `s[1:3]` on a string | no subscript on a string: `string::slice(s, 0, 1)` is the first character, `string::slice(s, 1, 3)` the next two, and `string::slice(s, -2, string::len(s))` the last two | `s[0]`: `Expected a function, found {String where …}`; `s[1:3]`: parse error, `found ':', expected binary operator, comparison operator, boolean operator, postfix operation, 'if', '<<', '->', '=>', '\|=>', '**', ']', '!', or ','` |
 | `true`, `None` | `True`, `False`; absence is `Option::none` of `Option(T)` | `Unbound variable: 'true'` |
-| `7 / 2`, `7 % 2` | `7 // 2`; there are no floats and no `%`; `**` is integer power; `&`, `\|`, `^` are `Bool` operators | `lex error: unrecognized token` |
-| `f"{x}"`, `str(x)` | no formatting or conversion, `Int` to `String` included; concatenate `String`s with `+` | parse error / `Unbound variable: 'str'` |
+| `7 / 2`, `7 % 2` | `7 // 2`; there are no floats and no `%` operator: `math::mod(7, 2)`, after `import std::math`, is Python's `7 % 2`; `**` is integer power; `&`, `\|`, `^` are `Bool` operators | `lex error: unrecognized token` |
+| `abs(x)`, `max(a, b)`, `min(a, b)` | `import std::math`, then `math::abs(x)`, `math::max_of(a, b)` and `math::min_of(a, b)`; `max` and `min` are aggregates over one collection | `Unbound variable: 'abs'` / `aggregate functions require exactly one argument` |
+| `f"{x}"`, `str(x)` | no formatting: `string::from_int(n)` converts an `Int`, and `+` concatenates `String`s | parse error / `Unbound variable: 'str'` |
 | `if x:` on an `Int` | an explicit comparison; there is no truthiness | `Type mismatch for Case guard: expected Bool, found Int` |
 | `y = a if c else b` | the same: the ternary is an expression (spec [3.6 Ternary](../../../../docs/chl-spec.md#36-ternary)) | — |
 | `y = if c: …` with statements in a branch | an `if` block is a statement, not a value. Write a helper whose body is the `if`/`else` and bind its call; `y = with begin(): …` is the only block allowed on the right of `=` | `found 'else', expected statement` |
@@ -30,8 +31,8 @@ rule.
 | `class Bill:` and `Bill(bill_id="42")` | `type Bill = {bill_id: String}`, built with `Bill::new(bill_id="42")` and read with `b.extract().bill_id`; `type Shape:` with one constructor per line for several, each written `circle(Int)` or `rect(Int, Int)` and built `Shape::circle(2)` ([6.8 Nominal types and methods](../../../../docs/chl-spec.md#68-nominal-types-and-methods-decided)) | parse error |
 | `LIMIT = 3` | a capitalized name declares a type alias; name a constant in `snake_case` | `` `LIMIT` is capitalized, so `LIMIT = …` declares a type alias `` |
 | `xs: List[int] = [1, 2]` | `xs: List(Int) = box([1, 2])`; a literal is an `Array` until boxed (spec [7.4 `box`](../../../../docs/chl-spec.md#74-box)) | `Annotation mismatch: annotated as List(Int), but inferred as Array(2, Int)` |
-| `m: dict = {…}` as a `Map` | `box(map([k -> v, …]))`; `map(…)` re-keys a list of pairs, `box` makes it a `Map` | ``(a plain collection reached a sum — a collection becomes a sum only through `box`)`` |
-| `m = {}` as an empty map | `m: Map(String, Int) = empty_map()`, or `counts: Mut(Map(String, Int), Txn) := empty_map()`. The annotation gives the key and value types, which `map([])` has none of | `Nothing determines the type of this expression` |
+| `m: dict = {…}` as a `Map` | `box(map([k: v, …]))`; `map(…)` re-keys a list of pairs, `box` makes it a `Map` | ``(a plain collection reached a sum — a collection becomes a sum only through `box`)`` |
+| `m = {}` as an empty map | `m: Map(String, Int) = empty_map()`, or `counts: Cell(Map(String, Int)) := empty_map()`. The annotation gives the key and value types, which `map([])` has none of | `Nothing determines the type of this expression` |
 | `m.get(k)`, `m.get(k, d)` | `m[k]` is an `Option(V)`: `m[k].unwrap_or(d)` is the value, or `d` where the key is absent, and `match` arms `case Option::some(v):` and `case Option::none:` tell the two apart; on a list, `xs[i]!` unwraps where `i` is a `UInt` proven below the list's length, as in `xs[int_to_uint(1)]!` (spec [3.9 Subscript and attribute access](../../../../docs/chl-spec.md#39-subscript-and-attribute-access)) | ``no type this module declares or reaches has a method `get` `` |
 | `` `some(v) `` as an `Option` | `Option` is a nominal type: build `Option::some(1)`, `Option::none`; the variant `` `some(1) `` is a different type (spec [3.15 Variant constructors](../../../../docs/chl-spec.md#315-variant-constructors)) | `Type mismatch for the matched value: expected Option(…)` with a hint |
 | `m[k]` where `m` is a parameter | bind the collection with `=` in the scope that looks it up, or iterate it | ``Unsupported: checked lookup `c[k]` needs the collection's type at this point…`` |
@@ -58,7 +59,7 @@ rule.
 | --- | --- | --- |
 | `total = 0` then `total = total + x` in a loop | `total := 0` then `total += x` (spec [8.1 Mutation](../../../../docs/chl-spec.md#81-mutation-is-explicit-the--operator)) | ``assignment to `total` is mutation: … `=` binds immutably`` |
 | a variable that should carry across iterations, first assigned inside the loop | declare it before the loop with `:=`. A `:=` inside a loop body introduces a variable that restarts each iteration ([4.6 `for`](../../../../docs/chl-spec.md#46-for--iteration)); main refuses one in a loop that writes no variable declared outside it | `` `acc` is a mutable variable introduced inside a for-loop body, which is not supported `` |
-| `for k, v in m.items()`, `for k -> v in m` | a tuple pattern destructures, `for (a, b) in pairs`, but `for v in m` binds a map's values, so carry the key in the value (spec [4.6 `for`](../../../../docs/chl-spec.md#46-for--iteration), the "[Interim]" note) | `A pattern of 2 positions takes apart a 2-tuple, but the value is Int` |
+| `for k, v in m.items()` | a tuple pattern destructures, `for (a, b) in pairs`, but `for v in m` binds a map's values, so carry the key in the value (spec [4.6 `for`](../../../../docs/chl-spec.md#46-for--iteration), the "[Interim]" note) | `A pattern of 2 positions takes apart a 2-tuple, but the value is Int` |
 | `{k: sum(...) for k, g in groupby(...)}` | `[sum([s.amount for s in g]) for g in groupby(sales, \r -> r.region)]`; the result is a map keyed by the group key (spec [7.2 `groupby`](../../../../docs/chl-spec.md#72-groupby)) | — |
 | `[[x] for x in xs]` | list literal elements are constants; build with a comprehension, e.g. `[(x, 1) for x in xs]` | ``a list element must be a constant, but this one varies with `x` `` |
 | `if k in m`, `x in xs` | `not m[k].is_none()`, or `sum([1 for y in xs if y == x]) > 0` (spec [Membership expressions](../../../../docs/chl-spec.md#membership-expressions-decided) is `[Decided]`) | parse error at `in` |
@@ -71,12 +72,12 @@ rule.
 | Python habit | CHL | Diagnostic for the habit |
 | --- | --- | --- |
 | `out = []` then `out.append(v)` | `out: Feed(_)` then `out << v`; `defer()` is gone (spec [Declaring a feed](../../../../docs/chl-spec.md#declaring-a-feed)) | `` `defer()` no longer introduces a feed `` |
-| a global shared by two handlers | `x: Mut(V, Txn) := init`, read and written only inside `with begin():` or a function it calls | ``this requires `Transaction` outside a `with begin():` block`` |
+| a global shared by two handlers | `x: Cell(V) := init`, read and written only inside `with begin():` or a function it calls | ``this requires `Transaction` outside a `with begin():` block`` |
 | a list or counter passed to a helper that fills it, `emit(out, v)` | lend the place with `&`: `emit(&out, v)`, `bump(&total, n)`. An argument without `&` is a copy of the value ([Places and values](../../../../docs/chl-spec.md#places-and-values)) | `` `out` goes to a parameter that borrows it; pass `&out` `` |
 | a module's global that other files assign, `ledger.balance += n` | a `Mut` or `Feed` declaration is never `pub`. Export a function that writes it, `pub def refund(n: Int): …`, and one that reads it ([9.5 Visibility](../../../../docs/chl-spec.md#95-visibility)) | `a place declaration cannot be public; export a value read or a function instead` |
 | a helper that opens its own transaction, called from another | open the block at the outermost caller; a function called inside a block joins its transaction | ``this commits a transaction inside a `with begin():` block's body, directly or through a call; transactions do not nest`` |
 | a `for` inside `with begin():` | a block holds no loop, so a transaction writes the keys its code names. Loop outside and open a block per iteration, or read a collection with a comprehension inside the block | ``a `with begin():` block supports mutable writes (`x := …`, `x += …`), local bindings`` |
-| importing a module that keeps a counter | `run counter as c`, then call `c::bump(…)` inside a block; a module whose top level writes `Txn` state is run ([9.7 Importing asserts a shareable module](../../../../docs/chl-spec.md#97-importing-asserts-a-shareable-module)) | ``module `counter` is run, since its top level causes `WriteTxn(count)`, so importing it is an error: run it instead`` |
+| importing a module that keeps a counter | `run counter as c`, then call `c::bump(…)` inside a block; a module whose top level writes `Txn` state is run ([9.7 Importing asserts a shareable module](../../../../docs/chl-spec.md#97-importing-asserts-a-shareable-module)) | ``module `counter` is run, since its top level causes `WriteCell(count)`, so importing it is an error: run it instead`` |
 | a name assigned inside `with` and used after | `v = with begin(): …` binds the block's last value; a plain binding inside the block ends with it | `Unbound variable: 'got'` |
 | `with begin(): pass` | a block writes a `Txn` variable or feeds something | ``this `with begin():` block does nothing`` |
 | a mutable field in an object | `Mut` appears only at the top of a declaration or parameter annotation | ``a `Mut(…)` type is written only as the whole type of a declaration or a parameter`` |
@@ -87,13 +88,19 @@ rule.
 
 The builtin functions are `sum`, `max`, `min`, `groupby`, `set`, `map`, `box`, `empty_map`,
 `int_to_uint`, `await_final`, `begin`, `stdin` and `summon`; any other name is unbound. `Option`
-and the operator traits come from `std` and need no import, and `std::http` is the one std module a
-program runs ([9.16 The std root](../../../../docs/chl-spec.md#916-the-std-root)).
+and the operator traits come from `std` and need no import. `std::http` is the one std module a
+program runs, `std::string` holds the string functions, `std::encoding` the encodings, `std::hash`
+the hashes, and `std::math` the integer functions
+([9.16 The std root](../../../../docs/chl-spec.md#916-the-std-root)).
 
 | Python habit | CHL | Diagnostic for the habit |
 | --- | --- | --- |
 | `len(xs)`, `count(xs)` | `sum([1 for x in xs])` | `Unbound variable: 'len'` |
-| `s.split(" ")`, `s.startswith(p)`, `int(s)` | none exist: strings support `==` and `+` only. Compare a whole string against each string expected, or take each value on its own route or input | ``no type this module declares or reaches has a method `split` `` / `Unbound variable: 'int'` |
+| `s.split(" ")`, `s.startswith(p)`, `int(s)` | `import std::string`, then `string::starts_with(s, p)`, and `string::parse_int(s)`, an `Option(Int)`. Nothing splits a string: take each value on its own route or input ([7.7 Strings](../../../../docs/chl-spec.md#77-strings)) | ``no type this module declares or reaches has a method `split` `` / `Unbound variable: 'int'` |
+| `s.find(p)`, `s * n`, `ord(c)`, `chr(n)`, `s.isdigit()` | `string::find(s, p)`, an `Option(Int)` where Python answers `-1`; `string::repeat(s, n)`; `string::code_point(c)` and `string::from_code_point(n)`, each an `Option`; `string::is_digit(s)`, which accepts ASCII digits only | ``no type this module declares or reaches has a method `find` `` / ``No Multipliable instance for `*`: operand 1 is String, …`` / `Unbound variable: 'ord'` |
+| `base64.b64encode(s)`, `urllib.parse.quote(s)`, `html.escape(s)`, `json.dumps(s)` | `import std::encoding`, then `encoding::base64_encode(s)`; `encoding::url_encode(s)`, which encodes `/` too; `encoding::html_escape(s)`; and `encoding::json_quote(s)`, which leaves characters outside ASCII as they are; `encoding::base64_decode(s)` and `encoding::url_decode(s)` are each an `Option(String)` | ``no module `base64`: there is no file `base64.cambra` `` |
+| `hashlib.sha256(s.encode()).hexdigest()`, `hmac.new(key, msg, sha256).hexdigest()`, `hash(s)` | `import std::hash`, then `hash::sha256_hex(s)`, `hash::hmac_sha256(hash::hmac_key_utf8(key), msg)` with `hash::hmac_tag_to_hex` or `hash::hmac_tag_to_base64` for its text, `hash::hmac_verify_hex(key, msg, tag)` or `hash::hmac_verify_base64(key, msg, tag)` in place of `hmac.compare_digest`, and `hash::sha256_int64(s)`, which is the same in every run where Python's `hash` is not. No function answers a digest's bytes, so `base64.b64encode(hashlib.sha256(s).digest())` has no equivalent | ``no type this module declares or reaches has a method `sha256` `` / `Unbound variable: 'hash'` |
+| `urlsplit(target).path`, `parse_qs(urlsplit(target).query)`, `parse_qs(body)` | `import std::http`, then `http::path(r.target())`; `http::query_param(r.target(), "q")` and `http::form_field(r.body(), "q")`, each an `Option(String)` of the first value | `Unbound variable: 'urlsplit'` / `Unbound variable: 'parse_qs'` |
 | `os.environ["API_KEY"]`, a config file | configuration is not supported: there is no environment, file or configuration access. Write the value as a literal | `Unbound variable: 'env'` |
 | `import time`, `import random` | there is no clock and no randomness: `std::time` and `std::random` are not modules of the std root | ``no module `std::time`: the std root has no module `time` `` |
 | `del m[k]` | no deletion | parse error |

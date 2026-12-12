@@ -720,7 +720,7 @@ fn coalesce_compact_go(
         let c = coalesce_compact_go(solver, &cf.codomain, polarity, scope)?;
         // The domain, materialized contravariantly. At a `Data` position the atoms are
         // *alternatives* — one candidate each (see `denoted_domains`) — and a
-        // `DomainConflict` reads them the same way, since naming both is the whole content
+        // `DomainJoinConflict` reads them the same way, since naming both is the whole content
         // of its diagnostic. Everywhere else they are a collision, which
         // `coalesce_compact_go` reports.
         let candidates: Vec<Type> = if (cf.kind.is_data() || cf.domains_disagree)
@@ -741,7 +741,13 @@ fn coalesce_compact_go(
             "an index is only ever assigned pointing at a *named* function, so an \
              unnamed function's codomain cannot reference it",
         );
-        let kept_name = if crate::ccl::subst::binder_reads(&cf.binder, &c) {
+        let kept_name = if crate::ccl::subst::binder_reads(&cf.binder, &c)
+            || cf
+                .capabilities
+                .names()
+                .iter()
+                .any(|n| n.pi_bound_index() == Some(0))
+        {
             cf.binder.clone()
         } else {
             cf.binder.unread()
@@ -926,7 +932,7 @@ fn coalesce_compact_go(
     // into one argument (`nominal::split`).
     for (decl, args) in &ct.nominal {
         let mut sides = args.iter().zip(decl.sided_variances());
-        let mut slots = Vec::with_capacity(decl.params.len());
+        let mut slots = Vec::with_capacity(decl.params().len());
         for v in &decl.body().variances {
             let mut next = || {
                 let (arg, side) = sides.next().expect("one side per sided variance");
@@ -1133,6 +1139,12 @@ pub(crate) struct PendingMembership {
     /// The position, which fails as a [`CoalesceError::KindMismatch`] where `found` is not in
     /// `kind`.
     pub position: FailedPosition,
+}
+
+impl PendingMembership {
+    pub(crate) fn same_membership(&self, other: &Self) -> bool {
+        self.found == other.found && self.kind == other.kind && self.witnesses == other.witnesses
+    }
 }
 
 /// Run `f`, a materialization, collecting the memberships its positions require: one list per
@@ -1642,8 +1654,8 @@ mod tests {
         let solver = &mut Solver::new();
         // A fresh var equated to a refined type (both bounds) must coalesce
         // *carrying* the refinement, not drop it to the bare base. Solver-level
-        // property: equality bounds may still arise (e.g. `bind_annotation`,
-        // `require_eq` on list elements), so refinements must survive them.
+        // property: a refinement survives an equality bound, whichever caller
+        // constrains a variable from both sides.
         let p = 1;
         let v = fresh_var(solver, 0);
         let refined_int = refined(prim(BaseType::Int), p);

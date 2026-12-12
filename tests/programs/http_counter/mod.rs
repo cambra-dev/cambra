@@ -1,5 +1,5 @@
-//! A scalar transactional mutable variable shared *live* across endpoints: `POST /set`
-//! overwrites `latest` (`Mut(String, Txn)`, last-write-wins); `GET /get` reads its
+//! A scalar root cell shared *live* across endpoints: `POST /set`
+//! overwrites `latest` (`Cell(String)`, last-write-wins); `GET /get` reads its
 //! current value cross-endpoint. The GET reads `latest` inside a `with begin():` block that
 //! only reads: a transaction of `latest`'s store, placed in the commit order when the
 //! request arrives, whose reply rides its commit keyed by the request position (which is
@@ -49,7 +49,7 @@ fn http_computed_live_read() {
             run std::http::serve(port="{port}", method="GET", path="/get") as getter
             getter_replies: Feed(http_api::Response)
             get_reqs = [request.body() for request in getter::requests]
-            latest: Mut(String, Txn) := "(none)"
+            latest: Cell(String) := "(none)"
             for msg in set_reqs:
                 with begin():
                     latest := msg
@@ -73,7 +73,7 @@ fn http_computed_live_read() {
 }
 
 /// A *multi-variable* live cross-endpoint read: `GET /get` replies `a + b`,
-/// reading **two** live mutable variables in one block. Snapshot consistency requires both
+/// reading **two** live mutable variables in one transaction. Snapshot consistency requires both
 /// reads to come from one commit snapshot, which the GET block's transaction reads them at. A
 /// `POST /set` writes both mutable variables, so `a + b` reflects the latest committed
 /// values.
@@ -89,8 +89,8 @@ fn http_multi_mut_var_live_read() {
             run std::http::serve(port="{port}", method="GET", path="/get") as getter
             getter_replies: Feed(http_api::Response)
             get_reqs = [request.body() for request in getter::requests]
-            a: Mut(String, Txn) := "a0"
-            b: Mut(String, Txn) := "b0"
+            a: Cell(String) := "a0"
+            b: Cell(String) := "b0"
             for msg in set_reqs:
                 with begin():
                     a := msg

@@ -157,6 +157,10 @@ impl ProducerReleases {
             .retire(producer);
     }
     pub(crate) fn retirement(&self, producer: &str) -> SourceReaderRetirement {
+        debug_assert!(
+            self.of(producer).is_some(),
+            "a retirement is captured only for a producer that has registered: {producer}"
+        );
         let mut releases = self.clone();
         let producer = producer.to_owned();
         SourceReaderRetirement::new(move || releases.retire(&producer))

@@ -612,6 +612,30 @@ fn a_retired_route_answers_a_request_it_had_accepted() {
     );
 }
 
+/// A handler reads a query parameter from a request's target and a field from its form body: the
+/// route matches the path before the query (`docs/chl-spec.md`, "7.3 Sources").
+#[test_log::test]
+fn a_handler_reads_a_query_parameter_and_a_form_field() {
+    let port = reserve_test_port();
+    let code = formatdoc! {r#"
+        import std::http
+        run std::http::serve(port="{port}", method="POST", path="/greet") as server
+        def greeting(r: http::Request) => String:
+            name = http::query_param(r.target(), "name").unwrap_or("nobody")
+            end = http::form_field(r.body(), "end").unwrap_or(".")
+            http::path(r.target()) + ": hello " + name + end
+        server::respond([http::ok_text(greeting(r)) for r in server::requests])
+    "#};
+    assert_eq!(
+        reply_to(&code, move || http_post(
+            port,
+            "/greet?name=Ada+L%2E&x=1",
+            "end=%21"
+        )),
+        "/greet: hello Ada L.!"
+    );
+}
+
 /// Compile `code`, send one request with `request`, and return the reply body, failing after five
 /// seconds without one.
 fn reply_to(code: &str, request: impl FnOnce() -> String + Send + 'static) -> String {
@@ -627,17 +651,17 @@ fn reply_to(code: &str, request: impl FnOnce() -> String + Send + 'static) -> St
     drive_until(&mut program, &rx, Duration::from_secs(5))
 }
 
-/// A reply fed in the loop body, after a block that writes a mutable variable, answers each
+/// A reply fed in the loop body, after a transaction that writes a mutable variable, answers each
 /// request.
 #[test_log::test]
-fn a_reply_after_a_writing_block_answers_the_request() {
+fn a_reply_after_a_writing_transaction_answers_the_request() {
     let port = reserve_test_port();
     let code = formatdoc! {r#"
         import std::http as http_api
         run std::http::serve(port="{port}", method="POST", path="/hit") as http_resps
         http_resps_replies: Feed(http_api::Response)
         reqs = [request.body() for request in http_resps::requests]
-        hits: Mut(Int, Txn) := 0
+        hits: Cell(Int) := 0
         for req in reqs:
             with begin():
                 hits := hits + 1
@@ -650,18 +674,18 @@ fn a_reply_after_a_writing_block_answers_the_request() {
     );
 }
 
-/// A reply fed inside the block that writes a mutable variable answers the request: it rides
+/// A reply fed inside the transaction that writes a mutable variable answers the request: it rides
 /// the transaction's commit and is keyed by the request it answers (`docs/chl-spec.md`, "8.4
 /// Deferred collections").
 #[test_log::test]
-fn a_reply_inside_a_writing_block_answers_the_request() {
+fn a_reply_inside_a_writing_transaction_answers_the_request() {
     let port = reserve_test_port();
     let code = formatdoc! {r#"
         import std::http as http_api
         run std::http::serve(port="{port}", method="POST", path="/hit") as http_resps
         http_resps_replies: Feed(http_api::Response)
         reqs = [request.body() for request in http_resps::requests]
-        hits: Mut(Int, Txn) := 0
+        hits: Cell(Int) := 0
         for req in reqs:
             with begin():
                 hits := hits + 1
@@ -677,14 +701,14 @@ fn a_reply_inside_a_writing_block_answers_the_request() {
 /// Each request is answered with the reply its own transaction fed: the reply is keyed by the
 /// request, and the commit order (here the arrival order) decides what each transaction read.
 #[test_log::test]
-fn a_reply_inside_a_writing_block_answers_each_request_with_its_own_value() {
+fn a_reply_inside_a_writing_transaction_answers_each_request_with_its_own_value() {
     let port = reserve_test_port();
     let code = formatdoc! {r#"
         import std::http as http_api
         run std::http::serve(port="{port}", method="POST", path="/hit") as server
         reqs = [request.body() for request in server::requests]
         resps: Feed(http_api::Response)
-        seen: Mut(String, Txn) := ""
+        seen: Cell(String) := ""
         for req in reqs:
             with begin():
                 seen := seen + req

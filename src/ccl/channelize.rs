@@ -60,8 +60,8 @@
 //! # Vocabulary
 //!
 //! Throughout this module, a **channel** is the expression that
-//! resolves a deferred binding: the value the cluster's let-wrap
-//! ultimately binds to `d_i`.  For a single `<<` feed the channel is
+//! resolves a deferred binding: the value the cluster's letrec group
+//! binds to `d_i`.  For a single `<<` feed the channel is
 //! that feed's value, lifted to `Fun(Unit, T)` at top level whatever `T`
 //! is; for multiple feeds it is their `++`-union; for feeds
 //! inside an iteration scope it is the companion `Apply`/`Compose`/
@@ -81,11 +81,11 @@
 //!    `++` ([`TypedExprNode::Copair`]); lift scalar feeds
 //!    to `Fun(Unit, T)`; emit refined-source channels for filter-feed
 //!    Case shapes.
-//! 3. **Topological emission.**  Emit the cluster's `let d_i =
-//!    <channel_i> in …` bindings at the cluster wrap site in
-//!    topological order — a defer whose channel references another
-//!    cluster defer is bound *after* the one it references
-//!    ([`bind_cluster_at_scope`]).
+//! 3. **Letrec emission.**  Bind the cluster's channels as one
+//!    `Feed`-kind `LetRec` group at the cluster wrap site
+//!    ([`bind_cluster_at_scope`]). Every channel is in scope of the
+//!    others, so the group needs no binding order.
+//!    [`check_letrec_causal`] rejects a reference cycle among them.
 //!
 //! There is deliberately no α-renaming step: uniquification runs before
 //! channelization, so a channel's captured free variable can never be shadowed
@@ -702,10 +702,9 @@ fn is_lift_shape(bound_expr: &Expr) -> bool {
 /// through any `ExprStmt`/`Let` chains).
 ///
 /// Rewrites to: `let y = Defer in body_x[x → y] with Var(y) replaced
-/// by body_y`.  The substitution `x → Var(y)` is done via
-/// [`channelize_substitute`], which also renames the *target* name of
-/// `Feed`/`Define` nodes when the replacement is a `Var` — so
-/// `Feed("x", …)` becomes `Feed("y", …)` automatically.
+/// by body_y`.  The rename `x → y` is done via [`channelize_rename`],
+/// which also renames the target name of `Feed`/`Define` nodes, so
+/// `Feed("x", …)` becomes `Feed("y", …)`.
 ///
 /// Also handles an optional `ExprStmt` prefix on `bound_expr`: the
 /// heads of any leading ExprStmts become a prefix that's prepended to
@@ -906,12 +905,6 @@ fn replace_result_var(expr: Expr, replacement: Expr) -> Expr {
     }
 }
 
-/// Return `true` if `expr` contains a `Defer` node anywhere
-/// (transitively).
-fn contains_defer(expr: &Expr) -> bool {
-    matches!(expr.node, TypedExprNode::Defer) || expr.any_child(contains_defer)
-}
-
 /// What one feed contributes to its channel: the values it feeds, keyed by the positions of
 /// the loops around it, curried one collection level per loop, outermost first. `levels`
 /// counts those loops as the walk crosses them ([`extract_for_defer`]): 0 for a fed value
@@ -1025,21 +1018,12 @@ fn contains_feed_or_define_for(expr: &Expr, name: &Name) -> bool {
     }
 }
 
-/// Substitute every free `Var(name)` in `expr` with `replacement`.
-///
-/// Replace every free occurrence of `Var(name)` with `replacement` during
-/// channelization, renaming `Feed`/`Define` targets along the way: when
-/// `replacement` is a `Var(new_name)`, place uses of `name` become
-/// `new_name` — the α-renaming that makes alias-inlining for feed places
-/// correct.
+/// Rename every free occurrence of `from` in `expr` to `to`: `Var`s,
+/// `Feed`/`Define` targets, and refinement predicates in type slots (`Cast`
+/// targets, annotations). A binder of `from` ends the rename in its scope.
 ///
 /// A thin wrapper over the uniform engine's in-place mode
-/// ([`Subst::rewrite_expr`]). Unlike the pre-port
-/// version, the engine also rewrites type-carried refinement predicates
-/// (`Cast` targets, annotations), so a channelize rename now reaches a
-/// predicate that closes over the renamed binder instead of leaving a stale
-/// reference; and a `Case` pattern binding correctly shadows `name` in its
-/// branch.
+/// ([`Subst::rewrite_expr`]).
 fn channelize_rename(expr: Expr, from: &Name, to: &Name) -> Expr {
     let mut expr = expr;
     // A **rename**, not a discharge of a bare variable. Both rewrite the same
@@ -1441,9 +1425,10 @@ fn check_predicate_defers(
     result
 }
 
-/// Whether `e` binds a `defer` anywhere in its term.
+/// Whether `e` contains a `Defer` node, at `e` or at any descendant expression. Refinement
+/// predicates in type slots are not searched; a caller that needs one passes the predicate itself.
 pub(crate) fn holds_defer(e: &Expr) -> bool {
-    matches!(e.node, TypedExprNode::Defer) || e.fold_children(false, |acc, c| acc || holds_defer(c))
+    matches!(e.node, TypedExprNode::Defer) || e.any_child(holds_defer)
 }
 
 /// Whether one type slot holds a type satisfying `hit`, structure and refinement predicates
@@ -1839,6 +1824,7 @@ fn recursive_values(expr: &Expr) -> HashSet<Name> {
                 binding,
                 init: value,
                 body,
+                ..
             } => {
                 walk(value, out);
                 if holds_a_letrec(value) || reads_any(value, out) {
@@ -2052,9 +2038,8 @@ fn assert_no_defer_residue(expr: &Expr) -> Result<(), Located<DeferError>> {
 
 /// Recursively walk `expr`, looking for `let d = Defer in body` bindings.
 ///
-/// When found, processes the binding via [`channelize_defer`] (feed path) or
-/// inlines the define value directly (define path).  All other nodes are
-/// recursed into structurally.
+/// When found, collects the cluster of consecutive defers and processes it via
+/// [`channelize_cluster`].  All other nodes are recursed into structurally.
 fn channelize_expr(expr: Expr, ctx: &mut ChannelizeCtx) -> Result<Expr, Located<DeferError>> {
     // One stack frame per node over the whole tree; grow on demand, as the other
     // pass-level walks do. A node rebuilt over channelized children does what they do.
@@ -2082,10 +2067,9 @@ fn channelize_inner(expr: Expr, ctx: &mut ChannelizeCtx) -> Result<Expr, Located
             body,
         } if matches!(bound_expr.node, TypedExprNode::Defer) => {
             // Collect the entire cluster of consecutive `let d_i = Defer`
-            // bindings so they can be channelized together with
-            // topological ordering — cross-defer channel references like
-            // `define(x, y)` work in either direction only when the
-            // emitted let-chain orders bindings by their data dependencies.
+            // bindings so their channels bind as one letrec group, each in
+            // scope of the others: cross-defer channel references like
+            // `define(x, y)` then resolve in either direction.
             //
             // Stripping one defer at a time and stacking the bindings in
             // processing order breaks for at least one of `x ≪= y; y ≪=
@@ -2160,7 +2144,7 @@ fn channelize_inner(expr: Expr, ctx: &mut ChannelizeCtx) -> Result<Expr, Located
                 // Read before the lift consumes the binding.
                 let (outer, lvl) = channel_domain(&binding.ty)
                     .unwrap_or_else(|| (binding.name.clone(), crate::ccl::ChanLevel(0)));
-                // The lift *mints*: `channelize_substitute` replaces the inner
+                // The lift *mints*: `replace_result_var` replaces the inner
                 // scope's trailing `Var` with the outer body, and any `ExprStmt`
                 // prefix is rebuilt onto the lifted spine. Those products stand in
                 // for this `let`, which the lift consumes, so the recording names it.
@@ -2217,7 +2201,7 @@ fn channelize_inner(expr: Expr, ctx: &mut ChannelizeCtx) -> Result<Expr, Located
                 body: inner_body,
             } = &bound_expr.node
                 && is_defer_returning(inner_body, &inner_binding.name)
-                && contains_defer(inner_be)
+                && holds_defer(inner_be)
             {
                 // This arm rebuilds: it copies the inner scope out of the
                 // borrowed tree and splices the outer body into its tail, so the
@@ -2330,17 +2314,13 @@ fn place_element(ty: &Type) -> Option<Type> {
 /// Process a cluster of consecutive `let d_i = Defer in …` bindings.
 ///
 /// Walks `body` once per defer to extract its feeds/defines, then emits
-/// the bindings at the body's terminal in *topological order* — a defer
-/// whose channel value references another cluster defer is bound *after*
-/// the referenced defer.  This makes both `x ≪= y; y ≪= [0, 1]` (x
-/// depends on y) and `x ≪= [0, 1]; y ≪= x` (y depends on x) emit a
-/// well-scoped let-chain without requiring letrec or substitution.
+/// the channels as one `Feed`-kind letrec group ([`bind_cluster_at_scope`]),
+/// so both `x ≪= y; y ≪= [0, 1]` and `x ≪= [0, 1]; y ≪= x` are well scoped.
 ///
-/// Each defer's channel is built using the same rules as
-/// [`channelize_defer`]: a single feed passes through, multiple feeds
-/// union via [`TypedExprNode::Copair`], a `Define` value is
-/// used directly, and top-level scalar feeds are lifted to `Fun(Unit,
-/// T)` via the `λ __unused → V` wrap inside `extract_for_defer`.
+/// A single feed is the channel itself; multiple feeds union via
+/// [`TypedExprNode::Copair`]; a `Define` value is used directly; a top-level
+/// scalar feed is lifted to `Fun(Unit, T)` by the `λ __unused → V` wrap
+/// inside `extract_for_defer`.
 fn channelize_cluster(
     defer_names: Vec<(Name, Occurrence)>,
     chan_names: &HashMap<Name, Name>,
@@ -2437,8 +2417,7 @@ fn channelize_cluster(
     assert_no_shadowed_captures(&rewritten, &channels);
     // The cluster becomes a **mutually-scoped `Feed`-kind letrec group** —
     // the model's "feeds are the letrec's outputs" — so binding order inside
-    // the group is immaterial and no topological sort is needed at emission.
-    // What a sort used to reject, the letrec causality rule now rejects:
+    // the group is immaterial. The letrec causality rule rejects a cycle:
     // channels carry no guard, so a reference cycle among them
     // (`x <<= y; y <<= x`) has no well-founded solution — the same law that
     // governs overwrite recursion, applied by the same checker.
@@ -2473,8 +2452,8 @@ fn channelize_cluster(
 /// Debug invariant: channelization relies on **Barendregt uniqueness**
 /// (`uniquify` runs before it), so a channel's captured free variable is never
 /// rebound by a `Let` on the wrap-to-feed spine — a body binder and a captured
-/// outer variable never share a `uid`, so the emitted `let d = channel` can't
-/// be shadow-captured. (A channel legitimately referencing a body-*internal*
+/// outer variable never share a `uid`, so a channel bound in the emitted
+/// letrec group can't be shadow-captured. (A channel legitimately referencing a body-*internal*
 /// binding — e.g. an accumulator — is excluded: such a name is bound in
 /// `body`, hence not free in it, so it never lands in the checked set.) A
 /// violation would mean a duplicate binder `uid` reached channelization (e.g. an
@@ -2517,8 +2496,8 @@ fn assert_no_shadowed_captures(body: &Expr, channels: &HashMap<Name, Expr>) {
 }
 
 /// Walk `expr` through `Let` / `ExprStmt` bodies to the scope where the
-/// cluster's `let d_i = channel_i` bindings belong, then emit them there in
-/// topological order ([`emit_cluster_then`]). The bindings land at the body's
+/// cluster's letrec group belongs, then emit it there
+/// ([`emit_cluster_letrec`]). The bindings land at the body's
 /// terminal, *or* earlier — just above the first `Let` whose bound expression
 /// references a cluster name — so a cross-referencing defer is always bound
 /// before its use (the cross-cluster case in the module docs).
@@ -2750,7 +2729,7 @@ fn collect_feed_target_names(expr: &Expr) -> Vec<Name> {
                 rec(left, bound, out);
                 rec(right, bound, out);
             }
-            TypedExprNode::UnaryOp(_, inner) | TypedExprNode::Aggregate { input: inner, .. } => {
+            TypedExprNode::UnaryOp(_, inner, _) | TypedExprNode::Aggregate { input: inner, .. } => {
                 rec(inner, bound, out);
             }
             TypedExprNode::Tuple(elts)
@@ -2829,8 +2808,8 @@ fn collect_feed_target_names(expr: &Expr) -> Vec<Name> {
                 bound.pop();
                 bound.pop();
             }
-            TypedExprNode::MutWrite { key, value, .. } => {
-                if let Some(key) = key {
+            TypedExprNode::MutWrite { place, value } => {
+                for key in place.indices() {
                     rec(key, bound, out);
                 }
                 rec(value, bound, out);
@@ -3153,7 +3132,7 @@ fn extract_for_defer_impl(
             TypedExprNode::Lit(Lit::Unit)
         }
         // Pass through Feed/Define for *other* defers — they'll be processed
-        // by a different `channelize_defer` call.
+        // by a different `extract_for_defer` call.
         node @ (TypedExprNode::Feed { .. } | TypedExprNode::Define { .. }) => node,
         // Channelization runs *before* lambda elimination (see
         // `design/lowering.md`, "The `channelize` step (feed channelization)"), and
@@ -3335,7 +3314,13 @@ fn extract_for_defer_impl(
             )?),
             target,
         },
-        TypedExprNode::BinOp { left, op, right } => TypedExprNode::BinOp {
+        TypedExprNode::BinOp {
+            left,
+            op,
+            right,
+            obligation,
+        } => TypedExprNode::BinOp {
+            obligation,
             left: Box::new(extract_for_defer(*left, cx, feeds, define, in_inner_scope)?),
             op,
             right: Box::new(extract_for_defer(
@@ -3346,7 +3331,7 @@ fn extract_for_defer_impl(
                 in_inner_scope,
             )?),
         },
-        TypedExprNode::UnaryOp(op, inner) => TypedExprNode::UnaryOp(
+        TypedExprNode::UnaryOp(op, inner, obligation) => TypedExprNode::UnaryOp(
             op,
             Box::new(extract_for_defer(
                 *inner,
@@ -3355,6 +3340,7 @@ fn extract_for_defer_impl(
                 define,
                 in_inner_scope,
             )?),
+            obligation,
         ),
         TypedExprNode::Aggregate { input, kind } => TypedExprNode::Aggregate {
             input: Box::new(extract_for_defer(
@@ -3956,8 +3942,8 @@ fn extract_for_defer_impl(
         },
         // Recognition runs after lambda_elim, so a
         // causal `LetRec` reaches feed extraction. Walk its binding bodies
-        // and continuation generically — the phase hoists every in-loop /
-        // in-block feed to the letrec *body* (`for x in tap: defer << x` ExprStmts),
+        // and continuation generically — the phase hoists every feed inside a loop
+        // or a transaction to the letrec *body* (`for x in tap: defer << x` ExprStmts),
         // so extraction finds them there; binding bodies carry no feeds but
         // are walked for totality. Binder shadowing of `defer_name` is
         // impossible post-uniquify.
@@ -4055,7 +4041,9 @@ mod tests {
         let mut expr = crate::ccl::uniquify::run(expr);
         crate::ccl::infer::infer(
             &mut expr,
-            &mut crate::ccl::infer::TypeInferenceContext::new(),
+            &mut crate::ccl::infer::TypeInferenceContext::with_instances(
+                crate::ccl::lower::std_instances(),
+            ),
         )
         .expect("fixture should type-check");
         expr
@@ -4234,9 +4222,7 @@ mod tests {
     #[should_panic(expected = "a For/MutWrite/Begin reached channelize")]
     fn marker_in_statement_effect_panics() {
         let write = Expr::new(TypedExprNode::MutWrite {
-            name_occurrence: Occurrence::mint(),
-            name: Name::raw("x"),
-            key: None,
+            place: crate::ccl::place::Place::whole(Name::raw("x"), Occurrence::mint()),
             value: Box::new(lit(1)),
         });
         let _ = run(Expr::expr_stmt(write, lit(0)));

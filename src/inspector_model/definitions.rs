@@ -194,10 +194,19 @@ fn collect_uses(
             ..
         }
         | TypedExprNode::MutWrite {
-            name: Name::Unique { uid, base, .. },
-            name_occurrence,
+            place:
+                crate::ccl::place::Place {
+                    root: Name::Unique { uid, base, .. },
+                    occurrence: name_occurrence,
+                    ..
+                },
             ..
-        } => {
+        }
+        | TypedExprNode::Borrow(crate::ccl::place::Place {
+            root: Name::Unique { uid, base, .. },
+            occurrence: name_occurrence,
+            ..
+        }) => {
             if let Some(use_span) = id_span(name_occurrence.id(), projection) {
                 push(use_span, uid, base);
             }

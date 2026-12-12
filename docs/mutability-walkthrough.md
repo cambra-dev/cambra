@@ -140,17 +140,16 @@ mutable variable over that loop's domain, not a degenerate one — Example A bel
 acquiring `0..3`. The degenerate row is what a mutable variable gets when nothing but the
 statement sequence writes it, and it needs no letrec at all.
 
-**`Txn` is the exception to inference.** It is never inferred, always spelled at the
-introduction (`balance: Mut(Int, Txn) := 0`), because sharing state across concurrent
+**A cell is the exception to inference.** Shared state is always spelled at the
+introduction (`balance: Cell(Int) := 0`), because sharing state across concurrent
 writers is a semantic commitment the program has to make rather than acquire.
 
-**The introduction site fixes placement, not the domain.** What it constrains is that the
-mutable variable must be introduced *outside* the context that sequences it. A `:=` inside a
-`for` body or inside a `with begin():` block is rejected: its domain would have to nest
-inside the enclosing one — a fresh iteration extent per iteration, or a fresh commit order
-per transaction — and neither the recurrence nor the commit model has a carrier for that.
-So a transactional mutable variable is introduced at the top level and *written* inside blocks,
-which is the shape of every example in this document.
+**The introduction site fixes placement, not the domain.** What it constrains is that the mutable
+variable must be introduced *outside* the context that sequences it. A `:=` inside a `for` body or
+inside a `with begin():` block is rejected: its domain would have to nest inside the enclosing one —
+a fresh iteration extent per iteration, or a fresh commit order per transaction — and neither the
+recurrence nor the commit model has a carrier for that. So a root cell is introduced at the top
+level and *written* inside transactions, which is the shape of every example in this document.
 
 ### Causality is what makes it well-founded
 
@@ -189,7 +188,7 @@ its history is directly the recurrence:
 cnt : IncrIdx ⤇ Int  =  λ 𝑟 → get_prev_seq(cnt, 𝑟, 0) + 1
 ```
 
-**A transactional variable's domain is *nobody's* writer domain.** Writers iterate
+**A root cell's domain is *nobody's* writer domain.** Writers iterate
 request streams; an oracle assigns each transaction its position in the commit order. So
 the history cannot be written directly — it is defined **indirectly**, through commit
 records:
@@ -207,7 +206,7 @@ records:
 Three consequences fall straight out of this shape, and they are worth naming because
 they are the answers to the three questions people usually ask:
 
-- **Atomicity is representational.** A multi-variable block produces *one* record
+- **Atomicity is representational.** A multi-variable transaction produces *one* record
   `{time, writes: {𝑘₁: 𝑉₁, …}}`, and each variable reads it through a per-key view. A
   partially-visible commit is not prevented — it is **unrepresentable**, because no term
   denotes one.
@@ -221,7 +220,7 @@ they are the answers to the three questions people usually ask:
 
 ```python
 cnt := 0                       # induction accumulator; domain inferred from its loop
-balance: Mut(Int, Txn) := 0    # transactional mutable variable over the commit order
+balance: Cell(Int) := 0    # root cell over the commit order
 
 for req in reqs:
     with begin():
@@ -231,8 +230,8 @@ for req in reqs:
 
 - **`:=` introduces *and* writes** — the annotation does not. `Mut(𝑉)` is optional;
   `+=`/`-=`/… are compound forms of the same operator.
-- **`Txn` is never inferred.** Sharing state across concurrent writers is a semantic
-  commitment, so a transactional mutable variable is always spelled `Mut(𝑉, Txn)`.
+- **Sharing is never inferred.** Sharing state across concurrent writers is a semantic
+  commitment, so a root cell is declared with `Cell(𝑉)`.
 - **A `:=`/`+=` to a name that is not mutable is a type error**, not a silent rebind.
   This is the one rule that makes "declare it with `:=`" a real discipline.
 - **`Mut(𝑉)` is legal as a parameter annotation** — a borrowed parameter, so a callee writes
@@ -242,9 +241,9 @@ for req in reqs:
 
 | Where | What a bare mention means |
 |---|---|
-| inside the writing loop/block | the value at the current position — the previous iteration's, or the just-written one (**read-your-writes**) |
+| inside the writing loop or transaction | the value at the current position — the previous iteration's, or the just-written one (**read-your-writes**) |
 | after a `for` loop | the accumulator's **final** value (the loop has ended, so "latest" is unambiguous) |
-| inside a `with begin():` | a **snapshot-consistent** view — several reads in one block see one snapshot. This is why the block is required |
+| inside a `with begin():` | a **snapshot-consistent** view — several reads in one transaction see one snapshot. This is why the block is required |
 | inside a block that only reads | the same snapshot read: the block is a transaction, so it reads as of its own place in the commit order |
 | `await_final(x)` | the one **terminal** mutable variable read: the value once every writer that can write `x` has drained. It **consumes** `x` — no later read or write may name it, which is what closes the writer set and makes "final" a fixed value |
 
@@ -262,14 +261,14 @@ fires**, **what it is indexed by**, and **what it is allowed to read**. There ar
 placements, and they are not freely interchangeable — moving a `<<` between them is often
 a compile error rather than a change of behaviour.
 
-**1. Inside the block — commit-ordered and commit-gated.** The `<<` rides the
+**1. Inside the transaction — commit-ordered and commit-gated.** The `<<` rides the
 transaction's decision as a tap, committed atomically with its writes. So it is sequenced
 *after* the commit, keyed by the iteration that fed it, and **gated**: a denied transaction
 replies nothing.
 
 ```python
 out: Feed(_)
-pool: Mut(Int, Txn) := 100
+pool: Cell(Int) := 100
 for r in [70, 50]:
     with begin():
         if pool >= r:
@@ -282,12 +281,12 @@ out
 guard `30 >= 50`, so that transaction denies: it takes a tick, writes nothing and sends **no
 reply**. `out` holds one element, not two.
 
-**2. Outside any block, on the loop spine — iteration-indexed and ungated.** It fires
+**2. Outside any transaction, on the loop spine — iteration-indexed and ungated.** It fires
 every iteration regardless of what the transaction decided, riding the loop's own domain:
 
 ```python
 resps: Feed(_)
-store: Mut(Int, Txn) := 0
+store: Cell(Int) := 0
 cnt: Mut(Int) := 0
 for r in [10, 20, 30]:
     with begin():
@@ -299,8 +298,8 @@ resps
 
 `resps` is `[1, 2, 3]` — the induction counter, request-indexed, unrelated to the commit
 clock. Note *what* it replies: `cnt`, not `store`. It could not reply `store`, because a
-`Txn` mutable variable may only be read inside a block — which is what placement 1 is for,
-whether or not the block writes.
+`Txn` mutable variable may only be read inside a transaction — which is what placement 1 is for,
+whether or not the transaction writes.
 
 A block that only reads is placement 1 with no write: it is a transaction, it takes a tick,
 and its reply rides its commit like any other. The cross-endpoint read in the design doc's
@@ -313,12 +312,12 @@ with begin():
 
 | Placement | Fires | Keyed by | May read the mutable variable |
 |---|---|---|---|
-| inside the block | only on commit | the iteration | yes — the block's snapshot, read-your-writes |
-| outside any block | every iteration | the loop's domain | **no** — a bare `Txn` read there is rejected |
+| inside the transaction | only on commit | the iteration | yes — the transaction's snapshot, read-your-writes |
+| outside any transaction | every iteration | the loop's domain | **no** — a bare `Txn` read there is rejected |
 
 So the rule of thumb is directional: **to gate or commit-order a reply, put it in the
-block.** What you get outside is value-correct and request-indexed, and what a block reads is
-as of its own place in the commit order, never a promise about the final value.
+transaction.** What you get outside is value-correct and request-indexed, and what a transaction
+reads is as of its own place in the commit order, never a promise about the final value.
 
 ## 5. Mutability is a type
 
@@ -430,13 +429,13 @@ recursively-defined collections will target.
 
 Two programs, walked phase by phase. They are chosen because between them they exercise
 **every** phase: **Example A** has an induction accumulator and no transaction, **Example
-B** has a transactional mutable variable and a feed. So each phase below gets whichever
+B** has a root cell and a feed. So each phase below gets whichever
 program actually gives it work to do, and the other is simply unchanged by it.
 
 ```python
-# Example A — an induction accumulator  # Example B — a transactional variable
+# Example A — an induction accumulator  # Example B — a root cell
 x := 0                                  out: Feed(_)
-for i in [1, 2, 3]:                     pool: Mut(Int, Txn) := 100
+for i in [1, 2, 3]:                     pool: Cell(Int) := 100
     x += i                              for r in [10, 20, 30]:
 x                                           with begin():
                                                 pool := pool - r
@@ -453,7 +452,7 @@ terminal read at the end. That is what makes the multi-writer merge §3 promised
 commit-gated reply placement of §4, and `await_final` all visible in one program.
 
 It answers **35**, and `out` collects `[95, 85, 65, 35]`. Read those numbers carefully:
-`100 − 5` comes *first*. The standalone block's transaction committed before any of the
+`100 − 5` comes *first*. The standalone transaction committed before any of the
 loop's, which is not a bug and not a scheduling accident to design around — it is §4's
 callout in the concrete. Nothing orders the two sites relative to each other; only the
 commit order the runtime picked, and every write lands exactly once, so the final value is
@@ -476,7 +475,7 @@ would: the singleton `[unit]`, one item and so one transaction.
 
 ```
 let out = defer
-in pool : Mut(Int, Txn) := 100
+in pool : Cell(Int) := 100
 in for r in [10, 20, 30] ▷ Iterable::elements do
      begin { pool := pool - r; feed(out, pool); unit }; unit;
    begin { pool := pool - 5; feed(out, pool); unit };
@@ -497,34 +496,34 @@ in for i in [1, 2, 3] do x := x + i; unit; x
 ### `transact_phase` — the transactional slice
 
 Runs **first**, so the induction slice never meets a transaction loop. Three gates ahead of
-it only *reject* — nested transactions, a block writing only induction variables, a guarded
-induction write inside a block — so nothing downstream has to represent those shapes.
+it only *reject* — nested transactions, a transaction writing only induction variables, a guarded
+induction write inside a transaction — so nothing downstream has to represent those shapes.
 `collect_txn_registers` then yields α-unique names that everything after keys on, rather
 than on syntax. Four steps:
 
 1. **strip** — consume every `Begin`, building one site per block that reads or writes a
-   transactional variable: its read/write footprint, its loop source, and a decision lambda built by
+   root cell: its read/write footprint, its loop source, and a decision lambda built by
    threading read-your-writes, the block's bindings kept as bindings ([Loop-body
-   bindings](../src/ccl/design/mutability.md#loop-body-bindings)). An in-block `<<` becomes a
-   `__to_<defer>` tap on the decision. A block that only reads is a site too, with an empty write
-   set.
+   bindings](../src/ccl/design/mutability.md#loop-body-bindings)). A `<<` inside a transaction
+   becomes a `__to_<defer>` tap on the decision. A block that only reads is a site too, with an
+   empty write set.
 2. **partition** — union-find over those footprints, so a program gets one store per set of
-   variables some block actually relates, rather than one store overall. A block is the only thing
-   that forces two variables together: it reads its keys at one snapshot and commits them at one
-   tick, whether or not it writes. A store may not depend on its own `await_final`, checked here
-   because the rule is store-relative: an await of a key in a *different* store is an ordinary edge
-   between two recurrences.
+   variables some transaction actually relates, rather than one store overall. A transaction is the
+   only thing that forces two variables together: it reads its keys at one snapshot and commits them
+   at one tick, whether or not it writes. A store may not depend on its own `await_final`, checked
+   here because the rule is store-relative: an await of a key in a *different* store is an ordinary
+   edge between two recurrences.
 3. **assemble** — one history binding per key (`λ 𝑡 → get_prev_txn(view, 𝑡, init)`), one
    commit-record binding per site over that site's loop domain, its decision evaluated at
    `begin_<site>(𝑟)`.
 4. **hoist** — each hoisted feed becomes a loop over its tap, `for x in tap: defer << x`. No
-   key is read outside a block, so the code around a store names its keys only through
+   key is read outside a transaction, so the code around a store names its keys only through
    `await_final`.
 
 Awaits resolve across the same phase: `await_final(x)` becomes `final_read(hist_x)`. A key **no
 writer site writes** never gets that far — its write history is statically empty, so the await
-becomes its seed. That covers a variable no block mentions and one some block only reads, which is
-a key of the store all the same.
+becomes its seed. That covers a variable no transaction mentions and one some transaction only
+reads, which is a key of the store all the same.
 
 **Example B** after it. The writing loop is hollowed out to `do unit` and the standalone block is
 gone, both bodies lifted into the letrec below, which is the clearest single picture of what this
@@ -562,16 +561,16 @@ Reading it off — exactly the shape §3 predicted, now with two writers:
   same position. The `pool ↔ __commits` cycle crosses `get_prev_txn` exactly once, so it is
   well-founded.
 - **each `<<` became a tap on its own site's decision** — `to_out_0` beside `writes` in the loop's
-  decision, `to_out_1` in the block's. A denied transaction fires neither, which is placement 1 of
-  §4 in the concrete: a reply is gated on the commit because it *rides* the commit. A tap is keyed
-  by the item its transaction ran for, as the site's records are, so a reply answers the iteration
-  that fed it.
+  decision, `to_out_1` in the standalone block's. A denied transaction fires neither, which is
+  placement 1 of §4 in the concrete: a reply is gated on the commit because it *rides* the commit. A
+  tap is keyed by the item its transaction ran for, as the site's records are, so a reply answers
+  the iteration that fed it.
 - **the trailing read is `final_read`**, which is what `await_final` resolves to: a sample of
   `pool`'s carried value at the position its own writers finish. It takes no seed operand,
   the store carrying its own seed.
 
-*Why that second gate earns its keep:* an out-of-block write that slipped the lowering gate
-would otherwise become a shadowing `let` that quietly discards committed values.
+*Why that second gate earns its keep:* a write outside any transaction that slipped the lowering
+gate would otherwise become a shadowing `let` that quietly discards committed values.
 
 ### `mut_elim` — the induction slice
 
@@ -733,12 +732,12 @@ above with a `→ FanOut#N` where the engine should be. §8 draws what is behind
 ### The mixed program
 
 The design doc's [worked example](../src/ccl/design/mutability.md#worked-example) puts both in one
-program across two HTTP endpoints — a `Mut(Int, Txn)` variable and an induction counter written in
-the same block, replying on one endpoint and reading the variable in a block that only reads on the
-other. It is worth reading once you have these two, because it shows the one thing neither shows
-alone: **the two domains are independent**. The counter advances per request; only `Txn`-domain
-variables join the atomic commit. A program that wants the counter transactionally consistent
-declares it `Mut(Int, Txn)`.
+program across two HTTP endpoints — a `Cell(Int)` variable and an induction counter written in
+the same transaction, replying on one endpoint and reading the variable in a transaction that only
+reads on the other. It is worth reading once you have these two, because it shows the one thing
+neither shows alone: **the two domains are independent**. The counter advances per request; only
+root cells join the atomic commit. A program that wants the counter transactionally consistent
+declares it `Cell(Int)`.
 
 ## 8. Engines
 

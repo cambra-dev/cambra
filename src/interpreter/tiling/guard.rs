@@ -4,6 +4,8 @@
 //! Region algebra and normalization are specified in `src/interpreter/design-operators.md`,
 //! "Guard normalization". These operations preserve regions; they do not approximate releases.
 
+#[cfg(test)]
+use crate::interpreter::Tile;
 use smol_str::SmolStr;
 use std::collections::HashMap;
 
@@ -212,10 +214,13 @@ impl TileGuard {
     pub fn whole_keys(&self) -> Predicate {
         match TileGuard::flatten_or(vec![self.clone()]) {
             TileGuard::Function(FunctionGuard::Domain(pred)) => pred,
-            TileGuard::Or(arms) => arms.iter().fold(Predicate::False, |acc, arm| match arm {
-                TileGuard::Function(FunctionGuard::Domain(pred)) => acc.union(pred),
-                _ => acc,
-            }),
+            TileGuard::Or(arms) => arms
+                .iter()
+                .filter_map(|arm| match arm {
+                    TileGuard::Function(FunctionGuard::Domain(pred)) => Some(pred.clone()),
+                    _ => None,
+                })
+                .collect(),
             g if g.is_universal() => Predicate::True,
             _ => Predicate::False,
         }
@@ -237,9 +242,9 @@ impl TileGuard {
                 (Predicate::False, _) => Predicate::False,
                 (keys, 0) => keys.clone(),
                 (Predicate::Qualified { enclosing, .. }, depth) => outermost(enclosing, depth - 1),
-                (Predicate::Or(arms), depth) => arms.iter().fold(Predicate::False, |acc, arm| {
-                    acc.union(&outermost(arm, depth))
-                }),
+                (Predicate::Or(arms), depth) => {
+                    arms.iter().map(|arm| outermost(arm, depth)).collect()
+                }
                 _ => Predicate::True,
             }
         }
@@ -247,18 +252,12 @@ impl TileGuard {
             match guard {
                 TileGuard::Function(FunctionGuard::Domain(keys)) => outermost(keys, depth),
                 TileGuard::Function(FunctionGuard::Codomain(inner)) => touched(inner, depth + 1),
-                TileGuard::Or(arms) => arms
-                    .iter()
-                    .fold(Predicate::False, |acc, arm| acc.union(&touched(arm, depth))),
+                TileGuard::Or(arms) => arms.iter().map(|arm| touched(arm, depth)).collect(),
                 TileGuard::Record(fields) => {
-                    fields.values().fold(Predicate::False, |acc, field| {
-                        acc.union(&touched(field, depth))
-                    })
+                    fields.values().map(|field| touched(field, depth)).collect()
                 }
                 // A variant's arms stand over the rows of its level, as a record's fields do.
-                TileGuard::Union(arms) => arms
-                    .values()
-                    .fold(Predicate::False, |acc, arm| acc.union(&touched(arm, depth))),
+                TileGuard::Union(arms) => arms.values().map(|arm| touched(arm, depth)).collect(),
                 // A cell beneath a level is named by the paths of that level's rows.
                 TileGuard::Scalar(rows) | TileGuard::Aggregation(rows) => match depth {
                     0 => match rows.is_false() {
@@ -435,9 +434,7 @@ pub(super) fn whole_rows(guard: &TileGuard) -> Predicate {
         TileGuard::Union(arms) => arms
             .values()
             .fold(Predicate::True, |acc, arm| acc.intersect(&whole_rows(arm))),
-        TileGuard::Or(arms) => arms
-            .iter()
-            .fold(Predicate::False, |acc, arm| acc.union(&whole_rows(arm))),
+        TileGuard::Or(arms) => arms.iter().map(whole_rows).collect(),
     }
 }
 
@@ -446,9 +443,7 @@ pub(super) fn whole_rows(guard: &TileGuard) -> Predicate {
 /// some keys, since the keys still to come are not among them.
 fn whole_under(pred: &Predicate) -> Predicate {
     match pred {
-        Predicate::Or(arms) => arms
-            .iter()
-            .fold(Predicate::False, |acc, arm| acc.union(&whole_under(arm))),
+        Predicate::Or(arms) => arms.iter().map(whole_under).collect(),
         p if p.is_true() => Predicate::True,
         Predicate::Qualified { enclosing, here } if here.is_true() => (**enclosing).clone(),
         _ => Predicate::False,
@@ -960,20 +955,36 @@ impl TileGuard {
     /// tags they are the keys under no tag of the union. A guard every arm of
     /// which is dropped is the empty guard. Any other guard is answered as it is.
     pub fn closed_over(self, tiling: &Tiling) -> TileGuard {
-        self.closed_over_tags(tiling).closed_over_levels(tiling)
+        self.closed_over_tags(tiling)
+            .closed_over_levels(tiling, false)
+    }
+
+    /// Close a notification over the receiver's keys while preserving positional row ends.
+    /// Each arm can land independently, including a field update beside a row end.
+    pub(crate) fn closed_keeping_row_ends(self, tiling: &Tiling) -> TileGuard {
+        match self {
+            TileGuard::Or(arms) => TileGuard::flatten_or(
+                arms.into_iter()
+                    .map(|arm| arm.closed_keeping_row_ends(tiling))
+                    .collect(),
+            ),
+            arm => arm
+                .closed_over_tags(tiling)
+                .closed_over_levels(tiling, true),
+        }
     }
 
     /// The arms of this guard that name a key of their level's extent, where the extent is a
     /// finite range of positions beneath the outermost collection
     /// ([`closed_over`](Self::closed_over)).
-    fn closed_over_levels(self, tiling: &Tiling) -> TileGuard {
+    fn closed_over_levels(self, tiling: &Tiling, keep_row_ends: bool) -> TileGuard {
         let arms = match &self {
             TileGuard::Or(arms) => arms.as_slice(),
             single => std::slice::from_ref(single),
         };
         let kept: Vec<TileGuard> = arms
             .iter()
-            .filter(|arm| !names_no_key_of_its_level(arm, tiling, 0))
+            .filter(|arm| !names_no_key_of_its_level(arm, tiling, 0, keep_row_ends))
             .cloned()
             .collect();
         match (kept.len() == arms.len(), kept.is_empty()) {
@@ -1142,14 +1153,21 @@ impl TileGuard {
 /// Whether `arm`, a guard `depth` levels beneath the outermost collection of `tiling`, is a domain
 /// guard beneath it that names no key of its level's extent: no position of a finite range of
 /// positions, or no tag of a union's tags.
-fn names_no_key_of_its_level(arm: &TileGuard, tiling: &Tiling, depth: usize) -> bool {
+fn names_no_key_of_its_level(
+    arm: &TileGuard,
+    tiling: &Tiling,
+    depth: usize,
+    keep_row_ends: bool,
+) -> bool {
     match arm {
-        TileGuard::Function(FunctionGuard::Codomain(inner)) => tiling
-            .codomain()
-            .is_some_and(|codomain| names_no_key_of_its_level(inner, &codomain, depth + 1)),
+        TileGuard::Function(FunctionGuard::Codomain(inner)) => {
+            tiling.codomain().is_some_and(|codomain| {
+                names_no_key_of_its_level(inner, &codomain, depth + 1, keep_row_ends)
+            })
+        }
         TileGuard::Function(FunctionGuard::Domain(keys)) if depth > 0 => {
             match tiling.domain_extent() {
-                Some(Extent::UIntRange(positions)) => keys
+                Some(Extent::UIntRange(positions)) if !keep_row_ends => keys
                     .intersect(&Predicate::intervals(IntervalSet::from_iter(
                         positions.intervals().iter().map(|positions| {
                             let first = positions.lval().copied().unwrap_or(0);
@@ -1359,7 +1377,13 @@ fn subsumes_at(guard: Option<&TileGuard>, other: &TileGuard, above: &[Predicate]
         None => parts.domain.clone(),
     };
     match other {
-        TileGuard::Function(FunctionGuard::Domain(keys)) => whole.subsumes(&beyond(keys, above)),
+        TileGuard::Function(FunctionGuard::Domain(keys)) => {
+            let needed = beyond(keys, above);
+            whole.subsumes(&needed)
+                || matches!(parts.codomain.as_ref(),
+                Some(TileGuard::Function(FunctionGuard::Domain(children)))
+                if children.subsumes(&needed.minus(&whole).descend(1)))
+        }
         TileGuard::Function(FunctionGuard::Codomain(inner)) => {
             let mut deeper = above.to_vec();
             deeper.push(whole);
@@ -1499,7 +1523,7 @@ mod tests {
             Extent::uint_range(8),
             Tiling::Record(HashMap::from([
                 ("s".into(), store),
-                ("b".into(), Tiling::Scalar(Extent::Base(BaseType::Int))),
+                ("b".into(), Tiling::cells(Extent::Base(BaseType::Int))),
             ])),
         );
         let rows = |k| {
@@ -1531,7 +1555,7 @@ mod tests {
     /// whose cell the consumer released, and a recomputed row omits those cells.
     #[test]
     fn released_fields_keep_every_leaf_of_an_or() {
-        let int = || Tiling::Scalar(Extent::Base(BaseType::Int));
+        let int = || Tiling::cells(Extent::Base(BaseType::Int));
         let tiling = Tiling::data_function(
             Extent::uint_range(8),
             Tiling::Record(HashMap::from([("a".into(), int()), ("b".into(), int())])),
@@ -1559,7 +1583,7 @@ mod tests {
     fn keyed_by(arms: TagMap<Extent>) -> Tiling {
         Tiling::data_function(
             Extent::Union(arms),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         )
     }
 
@@ -1629,7 +1653,7 @@ mod tests {
     fn a_guard_of_one_tag_in_part_stays_partial() {
         let int = || Extent::Base(BaseType::Int);
         let tiling = keyed_by(TagMap::from_positional(vec![int(), int()]));
-        let partial = Predicate::from_column_value(&ColumnValue::Ints(vec![1]));
+        let partial = Predicate::from_column_value(&Tile::Scalar(ColumnValue::Ints(vec![1])));
         let guard = keys(vec![(FieldKey::Index(0), partial.clone())], true);
         assert_eq!(guard.clone().closed_over(&tiling), guard);
     }
@@ -1639,10 +1663,10 @@ mod tests {
     fn a_guard_of_another_domain_is_unchanged() {
         let tiling = Tiling::data_function(
             Extent::Base(BaseType::Int),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let guard = TileGuard::Function(FunctionGuard::Domain(Predicate::from_column_value(
-            &ColumnValue::Ints(vec![1]),
+            &Tile::Scalar(ColumnValue::Ints(vec![1])),
         )));
         assert_eq!(guard.clone().closed_over(&tiling), guard);
     }
@@ -1715,6 +1739,19 @@ mod tests {
         fn under(path: &[u64], here: Predicate) -> Predicate {
             let path: Vec<Value> = path.iter().map(|&k| Value::UInt(k)).collect();
             Predicate::qualified(Predicate::exactly(&path), here)
+        }
+
+        #[test]
+        fn complementary_child_ranges_can_cover_a_parent_across_qualified_arms() {
+            let low = Predicate::at_or_below(Value::UInt(2));
+            let high = Predicate::True.minus(&low);
+            let ranges = Predicate::qualified(keys(&[1, 2]), low)
+                .union(&Predicate::qualified(keys(&[1]), high));
+            let guard = TileGuard::Function(FunctionGuard::Codomain(Box::new(
+                TileGuard::Function(FunctionGuard::Domain(ranges)),
+            )));
+            assert!(guard.subsumes(&domain(keys(&[1]))));
+            assert!(!guard.subsumes(&domain(keys(&[2]))));
         }
 
         /// Two domain guards compare as their predicates.
@@ -2141,7 +2178,7 @@ mod tests {
             Extent::Base(BaseType::UInt),
             Tiling::data_function(
                 Extent::Base(BaseType::UInt),
-                Tiling::Scalar(Extent::Base(BaseType::Int)),
+                Tiling::cells(Extent::Base(BaseType::Int)),
             ),
         );
         assert!(met.check_from(&tiling), "{met:?} against {tiling}");
@@ -2325,7 +2362,7 @@ mod tests {
     fn agg_tiling() -> Tiling {
         Tiling::Aggregation {
             kind: AggregateKind::Sum,
-            accumulator: Box::new(Tiling::Scalar(int())),
+            accumulator: Box::new(Tiling::cells(int())),
         }
     }
 
@@ -2416,7 +2453,7 @@ mod tests {
 
     #[test]
     fn check_from_record_matches_record_tiling_with_same_keys() {
-        let tiling = record_tiling(&[("x", Tiling::Scalar(int())), ("y", agg_tiling())]);
+        let tiling = record_tiling(&[("x", Tiling::cells(int())), ("y", agg_tiling())]);
         let guard = TileGuard::Record(
             [
                 ("x".into(), TileGuard::Scalar(Predicate::True)),
@@ -2429,7 +2466,7 @@ mod tests {
 
     #[test]
     fn check_from_record_rejects_missing_key() {
-        let tiling = record_tiling(&[("x", Tiling::Scalar(int())), ("y", Tiling::Scalar(int()))]);
+        let tiling = record_tiling(&[("x", Tiling::cells(int())), ("y", Tiling::cells(int()))]);
         // Guard only has "x", not "y".
         let guard = TileGuard::Record([("x".into(), TileGuard::Scalar(Predicate::True))].into());
         assert!(!guard.check_from(&tiling));
@@ -2437,7 +2474,7 @@ mod tests {
 
     #[test]
     fn check_from_record_rejects_wrong_field_shape() {
-        let tiling = record_tiling(&[("x", Tiling::Scalar(int()))]);
+        let tiling = record_tiling(&[("x", Tiling::cells(int()))]);
         // "x" field guard is Aggregation but tiling says Scalar.
         let guard =
             TileGuard::Record([("x".into(), TileGuard::Aggregation(Predicate::True))].into());
@@ -2446,7 +2483,7 @@ mod tests {
 
     #[test]
     fn check_from_record_rejects_extra_key() {
-        let tiling = record_tiling(&[("x", Tiling::Scalar(int()))]);
+        let tiling = record_tiling(&[("x", Tiling::cells(int()))]);
         let guard = TileGuard::Record(
             [
                 ("x".into(), TileGuard::Scalar(Predicate::True)),
@@ -2459,7 +2496,7 @@ mod tests {
 
     #[test]
     fn check_from_or_all_arms_compatible() {
-        let tiling = Tiling::Scalar(int());
+        let tiling = Tiling::cells(int());
         let guard = TileGuard::Or(vec![
             TileGuard::Scalar(Predicate::True),
             TileGuard::Scalar(Predicate::False),
@@ -2469,7 +2506,7 @@ mod tests {
 
     #[test]
     fn check_from_or_rejects_when_any_arm_incompatible() {
-        let tiling = Tiling::Scalar(int());
+        let tiling = Tiling::cells(int());
         // Second arm is an Aggregation guard, which does not match a Scalar tiling.
         let guard = TileGuard::Or(vec![
             TileGuard::Scalar(Predicate::True),

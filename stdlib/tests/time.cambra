@@ -3,8 +3,8 @@
 import std::time
 
 started = time::now()
-deadlines: Mut(Map(String, time::Instant), Txn) := Map::empty
-elapsed: Mut(Map(String, time::Duration), Txn) := Map::empty
+deadlines: Cell(Map(String, time::Instant)) := empty_map()
+elapsed: Cell(Map(String, time::Duration)) := empty_map()
 
 for line in stdin():
     with begin():

@@ -1,4 +1,6 @@
 #[cfg(test)]
+use crate::interpreter::ColumnValue;
+#[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::Announce as _;
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ConsumeInPipeline as _;
@@ -19,7 +21,7 @@ use crate::{
     interpreter::{
         Consumer, Position, Projection, SubscribeContext, notifications::shared_consumer,
     },
-    pretty_graph::VizOptions,
+    pretty_graph::Inspection,
     pretty_tree::InspectNode,
 };
 
@@ -43,7 +45,7 @@ struct FanOutReentrancy {
     /// **Replace, not merge**: typical inner producers ([`Memo`] in
     /// particular) already return cumulative tiles, so each non-reentrant
     /// pull supplants the previous cache rather than appending to it.
-    cached_tile: Tile,
+    cached_tile: Arc<Tile>,
     /// Re-entrancy guard for the inner subscribe path.  `FanOutSlot::subscribe`
     /// of one slot can transitively trigger `subscribe` on a sibling
     /// (e.g. an induction loop's drive subscribes to its store slot while
@@ -75,6 +77,9 @@ pub(crate) struct FanOutShared {
     /// hold the intersection back at a frontier no one is waiting on. Within one version every
     /// subscription is made before any data flows, so this is the empty guard then.
     released: TileGuard,
+    /// An ordinary input pull may discover more rows inside a previously released group.
+    // shared-state-ok: set by the slot completing a shared input pull, cleared by its release callback.
+    read_since_release: std::sync::atomic::AtomicBool,
     /// The slots a version handover found dead, with the readers they served, so that a
     /// subscriber replacing one starts at that reader's release
     /// ([`FanOutSlot::subscribe`]). They hold the reclamation intersection back until the
@@ -198,6 +203,12 @@ struct RetiredSlot {
 }
 
 impl FanOutShared {
+    fn cached_values(&self) -> usize {
+        self.reentrancy
+            .as_ref()
+            .map_or(0, |re| re.cached_tile.cell_count())
+    }
+
     /// The effective release and reader history a replacement inherits.
     fn release_of(&self, reader: SlotReader) -> Option<(&TileGuard, &ReaderHistory)> {
         self.slots
@@ -467,7 +478,8 @@ pub struct StoreRead {
 #[derive(Clone)]
 pub struct Cycle {
     shared: Weak<RwLock<FanOutShared>>,
-    domain: Option<Extent>,
+    /// The store's tiling, the fan-out's.
+    tiling: Tiling,
 }
 
 impl Cycle {
@@ -487,7 +499,8 @@ impl Cycle {
     }
 
     /// Make `tile` the snapshot a re-entrant pull of the fan-out is answered from, as a
-    /// completed pull of the store does.
+    /// completed pull of the store does, and widen the release of every current-value slot by the
+    /// history its reader no longer needs (`commit_operator::current_values_release`).
     pub(crate) fn publish(&self, tile: &Tile) {
         let shared = self.shared.upgrade().expect(DEAD_RECURRENCE);
         {
@@ -496,17 +509,14 @@ impl Cycle {
                 .reentrancy
                 .as_mut()
                 .expect("a store's fan-out is cyclic")
-                .cached_tile = tile.clone();
+                .cached_tile = Arc::new(tile.clone());
             if state
                 .slots
                 .iter()
                 .any(|slot| slot.live() && slot.current_values)
-                && let Some(frontier) = crate::interpreter::commit_operator::store_frontier(tile)
+                && let Some(prefix) =
+                    crate::interpreter::commit_operator::current_values_release(tile, &self.tiling)
             {
-                let prefix = crate::interpreter::tiling::domain_prefix_over(
-                    vec![frontier.into_value()],
-                    std::slice::from_ref(self.domain.as_ref().expect("a flat store has a domain")),
-                );
                 for slot in state
                     .slots
                     .iter_mut()
@@ -590,11 +600,6 @@ pub struct FanOut {
     /// All mutable shared state.  Created eagerly so that slots produced by
     /// [`FanOut::slot`] always share the same object.
     shared: Arc<RwLock<FanOutShared>>,
-    /// Whether any slots have been created yet.
-    // shared-state-ok: construction-time bookkeeping of the `FanOut` itself, not a
-    // channel between operators — it records that `slot` has been called, and no
-    // value ever passes through it.
-    used: RwLock<bool>,
 }
 
 impl FanOut {
@@ -618,7 +623,7 @@ impl FanOut {
     /// [`recurrence_slot`](Self::recurrence_slot), not a
     /// [`slot`](Self::slot).
     pub fn new_cyclic(input: Arc<dyn TileOperator>) -> Self {
-        let cached_tile = input.tiling().empty_tile();
+        let cached_tile = Arc::new(input.tiling().empty_tile());
         Self::new_with_reentrancy(
             input,
             Some(FanOutReentrancy {
@@ -638,6 +643,7 @@ impl FanOut {
             producer: None,
             slots: Vec::new(),
             released: tiling.empty_guard(),
+            read_since_release: false.into(),
             retired: None,
             reentrancy,
 
@@ -647,7 +653,6 @@ impl FanOut {
             input,
             tiling,
             shared,
-            used: RwLock::new(false),
         }
     }
 
@@ -708,6 +713,31 @@ impl FanOut {
         )
     }
 
+    /// A per-row read of a nested store, for the reader `reader`, that retains each row's current
+    /// value without retaining the row's history. Each publication of the store widens the slot's
+    /// release to the positions below every row's frontier ([`Cycle::publish`]). The slot starts
+    /// at the release of `predecessor`'s slot, as [`Self::slot_read_by`] does.
+    pub(crate) fn current_slot_read_by(
+        &self,
+        reader: SlotReader,
+        predecessor: Option<SlotReader>,
+        version: &Version,
+    ) -> Arc<dyn TileOperator> {
+        assert!(
+            self.tiling.levels() > 0
+                && matches!(self.tiling.deepest_values(), Tiling::Store { .. }),
+            "a per-row current-value read reads a store under rows"
+        );
+        self.slot_holding(
+            FanHold::Reader {
+                shared: self.shared.clone(),
+                input: self.input.clone(),
+            },
+            true,
+            Some((Named::new(reader, version), predecessor)),
+        )
+    }
+
     /// A flat store read that retains each key's current value without retaining its history.
     pub(crate) fn current_slot(&self) -> Arc<dyn TileOperator> {
         assert!(
@@ -730,17 +760,12 @@ impl FanOut {
         current_values: bool,
         reader: Option<(Named, Option<SlotReader>)>,
     ) -> Arc<dyn TileOperator> {
-        let result = FanOutSlot {
+        Arc::new(FanOutSlot {
             hold,
             current_values,
             base: OperatorBase::new(self.tiling.clone()),
-            primary: !std::mem::replace(
-                &mut *self.used.write().unwrap_or_else(PoisonError::into_inner),
-                true,
-            ),
             reader,
-        };
-        Arc::new(result)
+        })
     }
 
     pub fn tiling(&self) -> &Tiling {
@@ -770,7 +795,7 @@ impl FanOut {
             .unwrap_or_else(PoisonError::into_inner)
             .reentrancy
             .as_ref()
-            .map(|r| r.cached_tile.clone())
+            .map(|r| r.cached_tile.as_ref().clone())
     }
 
     /// The id every slot's producer of this fan-out names.
@@ -929,14 +954,11 @@ impl FanOut {
     /// Reopen this fan-out for a fresh set of slots, keeping the inner
     /// producer and everything it has accumulated.
     ///
-    /// For carrying one operator across a program reload. The
-    /// [`inspect`](TileOperator::inspect) bookkeeping resets: which slot renders the input subtree
-    /// and which renders a back-reference. The dead slots retire, and the handover stays open until
+    /// Across a program reload the dead slots retire, and the handover stays open until
     /// [`settle_handover`](Self::settle_handover): until then every slot that served a reader holds
     /// the reclamation intersection back, dead or alive, so a replacement starts at a guard nothing
     /// has reclaimed past. A subscriber the reload carried forward keeps its guard.
     pub fn reopen(&self) {
-        *self.used.write().unwrap_or_else(PoisonError::into_inner) = false;
         let mut shared = self.shared.write().unwrap_or_else(PoisonError::into_inner);
         shared.retired.get_or_insert_default();
         shared.compact();
@@ -1021,9 +1043,6 @@ struct FanOutSlot {
     hold: FanHold,
     /// The tiling is the fan-out's, forwarded to every slot of it.
     base: OperatorBase,
-    /// True for the first handle returned by [`FanOut::slot`], false for subsequent ones.
-    /// The primary renders its input subtree in inspect; copies emit a back-reference.
-    primary: bool,
     /// The reader this slot serves, named by the version that minted it, and the one it
     /// replaces ([`FanOut::slot_read_by`]).
     reader: Option<(Named, Option<SlotReader>)>,
@@ -1048,16 +1067,16 @@ impl TileOperator for FanOutSlot {
         self.hold.with_input(|op| visit(share(op)));
     }
 
-    fn inspect(&self, opts: &VizOptions) -> InspectNode {
+    fn inspect_in(&self, walk: &mut Inspection<'_>) -> InspectNode {
         let id = self
             .shared()
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .id;
-        if self.primary {
+        if walk.first_fanout(id) {
             InspectNode::new(format!("FanOut#{id}"))
                 .with_tiling(self.tiling().to_string())
-                .child("input", self.hold.with_input(|op| op.inspect(opts)))
+                .child("input", self.hold.with_input(|op| op.inspect_in(walk)))
         } else {
             InspectNode::leaf(format!("→ FanOut#{id}"))
         }
@@ -1173,10 +1192,7 @@ impl TileOperator for FanOutSlot {
             if let Some(cell) = cell {
                 cell.write().enter_cycle(Cycle {
                     shared: Arc::downgrade(&shared_rc),
-                    domain: match self.tiling() {
-                        Tiling::Store { domain, .. } => Some(domain.clone()),
-                        _ => None,
-                    },
+                    tiling: self.tiling().clone(),
                 });
             }
             // `_guard` drops here, resetting `subscribing_inner`.
@@ -1195,7 +1211,7 @@ impl TileOperator for FanOutSlot {
             self.clone(),
             cx,
         );
-        base.obsolete_guard = RwLock::new(seed);
+        base.inherit_release(seed);
         Box::new(FanOutProducer {
             base,
             // The producer a subscription hands out holds the fan-out the same
@@ -1233,6 +1249,22 @@ struct FanOutProducer {
 }
 
 impl FanOutProducer {
+    fn slot_withheld(&self, after_input_pull: bool) -> TileGuard {
+        let obsolete = self.obsolete_guard();
+        let shared = self.shared();
+        let shared = shared.read().unwrap_or_else(PoisonError::into_inner);
+        if after_input_pull && !shared.released.is_empty() {
+            shared
+                .read_since_release
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let index = self.index();
+        match shared.slots[index].current_values {
+            true => obsolete.union(&shared.slots[index].release),
+            false => obsolete,
+        }
+    }
+
     /// This producer's current slot number.
     fn index(&self) -> usize {
         self.slot.load(std::sync::atomic::Ordering::Relaxed)
@@ -1248,7 +1280,7 @@ impl TileProducer for FanOutProducer {
 
     /// Record the release as the reader gave it. The release delivered to `release_impl`
     /// can already include the keys this reader inherited.
-    fn release(&self, obsolete_guard: TileGuard) {
+    fn forward_release(&self, obsolete_guard: TileGuard) {
         if !self.named {
             accumulate_release(self, obsolete_guard);
             return;
@@ -1317,7 +1349,7 @@ impl TileProducer for FanOutProducer {
     /// A reader slot visits its fan-out's input. A recurrence slot visits nothing: it sits in a
     /// store's cycle, and the walk reaches the store through a reader slot
     /// (`TileProducer::store_read`).
-    fn visit_input_producers_mut(&mut self, visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {
+    fn visit_chain_inputs(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         let FanHold::Reader { shared, .. } = &self.hold else {
             return;
         };
@@ -1330,12 +1362,13 @@ impl TileProducer for FanOutProducer {
             Some(Inner::Owned(input)) => {
                 visit(
                     "input",
-                    &mut **input.write().unwrap_or_else(PoisonError::into_inner),
+                    &**input.read().unwrap_or_else(PoisonError::into_inner),
                 );
             }
             Some(Inner::Store(cell)) => {
-                if let Ok(mut input) = cell.try_write() {
-                    visit("input", &mut *input);
+                // A walk can reach a store already reserved by this chain.
+                if let Ok(input) = cell.try_write() {
+                    visit("input", &*input);
                 }
             }
             None => {}
@@ -1368,7 +1401,7 @@ impl TileProducer for FanOutProducer {
 
     /// No children: a fan-out's input is one producer however many slots read it, so a
     /// slot does not list it.
-    fn add_inspect_children(&self, node: InspectNode, _opts: &VizOptions) -> InspectNode {
+    fn add_inspect_children(&self, node: InspectNode, _walk: &mut Inspection<'_>) -> InspectNode {
         node
     }
 
@@ -1379,36 +1412,35 @@ impl TileProducer for FanOutProducer {
         }
         let shared = self.shared();
         let shared = shared.read().unwrap_or_else(PoisonError::into_inner);
-        ProducerStateInfo::holding(
-            shared
-                .reentrancy
-                .as_ref()
-                .map_or(0, |re| re.cached_tile.cell_count()),
-        )
+        ProducerStateInfo::holding(shared.cached_values())
     }
 
-    fn inspect(&self, opts: &VizOptions) -> InspectNode {
-        if self.index() == 0 {
+    fn inspect_in(&self, walk: &mut Inspection<'_>) -> InspectNode {
+        if walk.first_fanout(self.producer_id()) {
+            let (held, input) = {
+                let shared = self.shared();
+                let shared = shared.read().unwrap_or_else(PoisonError::into_inner);
+                (
+                    shared.cached_values(),
+                    shared
+                        .producer
+                        .clone()
+                        .expect("an inspected slot is subscribed"),
+                )
+            };
             let node = InspectNode::new(self.name()).with_tiling(self.tiling().to_string());
-            let node = match self.state_info().values {
+            let node = match held {
                 0 => node,
                 held => node.with_held_values(held),
             };
-            let input = self
-                .shared()
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .producer
-                .clone()
-                .expect("an inspected slot is subscribed");
             let input = match input {
                 Inner::Owned(input) => input
                     .read()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .inspect(opts),
+                    .inspect_in(walk),
                 // A store stepping itself has its cell borrowed, and is drawn as a leaf then.
                 Inner::Store(cell) => match cell.try_read() {
-                    Ok(store) => store.inspect(opts),
+                    Ok(store) => store.inspect_in(walk),
                     Err(_) => InspectNode::leaf("store, stepping".to_string()),
                 },
             };
@@ -1427,14 +1459,7 @@ impl TileProducer for FanOutProducer {
     /// [`get_impl`](Self::get_impl) removes from every answer. Any other slot's release guard is
     /// its obsolete guard.
     fn withheld_guard(&self) -> TileGuard {
-        let obsolete = self.obsolete_guard();
-        let shared = self.shared();
-        let shared = shared.read().unwrap_or_else(PoisonError::into_inner);
-        let index = self.index();
-        match shared.slots[index].current_values {
-            true => obsolete.union(&shared.slots[index].release),
-            false => obsolete,
-        }
+        self.slot_withheld(false)
     }
 
     /// A cyclic fan-out reads its input whole ([`get_impl`](Self::get_impl)); any other pulls
@@ -1463,46 +1488,46 @@ impl TileProducer for FanOutProducer {
         // A cyclic store pulls the whole input so its snapshot can answer any sibling. A
         // busy cell may belong to this thread re-entering through the recurrence, the store's
         // own step, or another slot. In all three cases the reader uses the last snapshot.
-        let mut result = match input {
-            Inner::Store(cell) => match cell.try_write() {
-                Ok(producer) => {
-                    let tile = producer.get(self.tiling().universal_guard());
-                    trace!("{} received {tile:?}", self.name());
-                    // Replace, not merge: inner producers like `Memo` already return cumulative
-                    // tiles, so each pull supplants the previous snapshot.
-                    shared_rc
-                        .write()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .reentrancy
-                        .as_mut()
-                        .expect("a fan-out holding a store is cyclic")
-                        .cached_tile = tile.clone();
-                    tile
-                }
-                Err(_) => {
-                    let cached = shared_rc
+        let cell = match input {
+            Inner::Store(cell) => cell,
+            Inner::Owned(input) => {
+                let mut answer = input
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(projection.guard(self.tiling()));
+                answer.remove_guarded(self.slot_withheld(true));
+                answer.restrict_to(&projection, self.tiling());
+                return answer;
+            }
+        };
+        let snapshot = match cell.try_write() {
+            Ok(producer) => {
+                let snapshot = Arc::new(producer.get(self.tiling().universal_guard()));
+                trace!("{} received {snapshot:?}", self.name());
+                shared_rc
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .reentrancy
+                    .as_mut()
+                    .expect("a fan-out holding a store is cyclic")
+                    .cached_tile = Arc::clone(&snapshot);
+                snapshot
+            }
+            Err(_) => {
+                let snapshot = Arc::clone(
+                    &shared_rc
                         .read()
                         .unwrap_or_else(PoisonError::into_inner)
                         .reentrancy
                         .as_ref()
                         .expect("a fan-out holding a store is cyclic")
-                        .cached_tile
-                        .clone();
-                    trace!("{} serving cached (re-entrant): {cached:?}", self.name());
-                    cached
-                }
-            },
-            Inner::Owned(input) => input
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(projection.guard(self.tiling())),
+                        .cached_tile,
+                );
+                trace!("{} serving cached (re-entrant): {snapshot:?}", self.name());
+                snapshot
+            }
         };
-
-        // The slot's own release is visible before shared reclamation acquires its lock.
-        // A current-value slot also withholds the frontier advanced by its store.
-        result.remove_guarded(self.withheld_guard());
-        result.restrict_to(&projection, self.tiling());
-        result
+        snapshot.restricted_after_release(&projection, self.tiling(), self.withheld_guard())
     }
 
     fn release_impl(&self, obsolete_guard: TileGuard) {
@@ -1588,20 +1613,30 @@ fn release_shared(shared_rc: &Arc<RwLock<FanOutShared>>) {
         return;
     };
     let intersection = guards.fold(first.clone(), |guard, other| guard.intersect(other));
-    if intersection == shared.released {
-        return;
-    }
-    shared.released = intersection.clone();
+    let read = *shared.read_since_release.get_mut();
+    *shared.read_since_release.get_mut() = false;
+    let release = if intersection == shared.released {
+        // An ordinary input may have discovered more members of a released group.
+        // An empty callback reclaims them without widening the shared release.
+        // At a recurrence an unchanged guard must stop the release cycle.
+        if !read || shared.reentrancy.is_some() {
+            return;
+        }
+        None
+    } else {
+        shared.released = intersection.clone();
+        Some(intersection)
+    };
     let input = shared.producer.clone();
     drop(shared);
     match input {
         Some(Inner::Owned(producer)) => {
-            producer
-                .write()
-                .unwrap_or_else(PoisonError::into_inner)
-                .release(intersection);
+            let producer = producer.write().unwrap_or_else(PoisonError::into_inner);
+            producer.release(release.unwrap_or_else(|| producer.tiling().empty_guard()));
         }
-        Some(Inner::Store(cell)) => cell.release(intersection),
+        Some(Inner::Store(cell)) => {
+            cell.release(release.expect("an unchanged cyclic release stops at the store"))
+        }
         None => {}
     }
 }
@@ -1701,20 +1736,22 @@ impl MemoProducer {
     /// The cache cut to `projection`: it holds whatever was read, which can be more than the
     /// pull asks for.
     fn answer(&self, projection: &Projection) -> Tile {
-        let mut tile = self
-            .cached_tile
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        tile.restrict_to(projection, self.tiling());
-        tile
+        let mut answer = {
+            let cache = self
+                .cached_tile
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            projection.gather(std::borrow::Cow::Borrowed(&*cache), self.tiling())
+        };
+        projection.finish(&mut answer, self.tiling());
+        answer
     }
 }
 
 /// Where to cut a published memo delta into packages.
 enum MemoCut {
     Single,
-    InputKeys(ColumnValue),
+    InputKeys(Tile),
     Positions,
 }
 
@@ -1821,7 +1858,7 @@ fn flat_answer_keys<'a>(
     input: &'a Tile,
     requested: &TileGuard,
     completed: &TileGuard,
-) -> Option<&'a ColumnValue> {
+) -> Option<&'a Tile> {
     let Tile::DataFunction {
         domain,
         codomain,
@@ -1857,17 +1894,11 @@ impl Breaker for MemoProducer {
         self.consume_input(guard, None);
     }
 
-    fn consume_for_dispatch(
-        &self,
-        _: InputId,
-        guard: TileGuard,
-        pushes: &mut Pushes<'_>,
-    ) -> Option<&dyn BreakingProducer> {
+    fn consume_for_dispatch(&self, _: InputId, guard: TileGuard, pushes: &mut Pushes<'_>) {
         self.consume_input(guard, Some(pushes));
-        None
     }
 
-    fn finish(&mut self, _: InputId, pushes: &mut Pushes<'_>) {
+    fn finish(&self, _: InputId, pushes: &mut Pushes<'_>) {
         // Every input pipeline is closed and every claim is integrated, so the input adds no key
         // and no reader asks for more of a value than the cache took: the cache holds every key
         // complete. A reader of one field of a record leaves the others unconsumed, so the
@@ -1886,7 +1917,7 @@ impl Breaker for MemoProducer {
         pushes.push_final(self);
     }
 
-    fn finish_parallel_input(&mut self) {
+    fn finish_parallel_input(&self) {
         self.input.release(self.input.tiling().universal_guard());
     }
     fn input_tiling(&self, _: InputId) -> Tiling {
@@ -1956,11 +1987,7 @@ impl TileProducer for MemoProducer {
         visit("input", &*self.input);
     }
 
-    fn visit_input_producers_mut(&mut self, visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {
-        visit("input", &mut *self.input);
-    }
-
-    fn as_breaking_mut(&mut self) -> Option<&mut dyn BreakingProducer> {
+    fn as_breaking(&self) -> Option<&dyn BreakingProducer> {
         Some(self)
     }
 
@@ -2034,7 +2061,7 @@ mod nested_projection_tests {
     fn a_memo_reads_each_path_it_is_consumed_at_and_caches_them() {
         let (tile, tiling) = two_levels_of_ints();
         let (input, pulled, _) = ProjectionSpy::new(tile.clone(), tiling.clone());
-        let mut producer = MemoProducer::over(Box::new(input), &tiling);
+        let producer = MemoProducer::over(Box::new(input), &tiling);
         producer.begin_run();
         for (k, j) in [(0, 1), (1, 0)] {
             let mut expected = tile.clone();
@@ -2078,27 +2105,24 @@ mod nested_projection_tests {
         let collection = |n, values| Tiling::data_function(Extent::uint_range(n), values);
         let tiling = collection(
             2,
-            collection(
-                1,
-                collection(2, Tiling::Scalar(Extent::Base(BaseType::Int))),
-            ),
+            collection(1, collection(2, Tiling::cells(Extent::Base(BaseType::Int)))),
         );
         // 0 -> {0 -> {0 -> 7, 1 -> 8}}, 1 -> {}
         let leaves = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![7, 8]))),
             Predicate::True,
             Default::default(),
         );
         let groups = Tile::grouped(
             vec![0, 1],
-            ColumnValue::UInts(vec![0]),
+            Tile::Scalar(ColumnValue::UInts(vec![0])),
             Box::new(leaves),
             Predicate::True,
             Default::default(),
         );
         let tile = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(groups),
             Predicate::True,
             Default::default(),
@@ -2111,10 +2135,7 @@ mod nested_projection_tests {
         let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 1);
         let consume = |claim: Projection, expected: Projection| {
             let mut pushes = dispatcher.pushes(PipelineId(0));
-            assert!(
-                memo.consume_for_dispatch(InputId::ONLY, claim.guard(&tiling), &mut pushes)
-                    .is_none()
-            );
+            memo.consume_for_dispatch(InputId::ONLY, claim.guard(&tiling), &mut pushes);
             dispatcher.land(pushes);
             let mut emitted = Projection::Nothing;
             while let Next::Package(package) = dispatcher.try_claim(Some(PipelineId(1))) {
@@ -2150,7 +2171,7 @@ mod nested_projection_tests {
 
         let tiling = Tiling::data_function(
             Extent::uint_range(4),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let mut tile = int_column(vec![1, 2], Predicate::False);
         tile.remove_guarded(keys_between(2, 2));
@@ -2161,10 +2182,7 @@ mod nested_projection_tests {
         push_to(&mut memo, &[1]);
         let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 4);
         let mut pushes = dispatcher.pushes(PipelineId(0));
-        assert!(
-            memo.consume_for_dispatch(InputId::ONLY, tiling.universal_guard(), &mut pushes)
-                .is_none()
-        );
+        memo.consume_for_dispatch(InputId::ONLY, tiling.universal_guard(), &mut pushes);
         dispatcher.land(pushes);
         assert!(guard_covers(
             &memo.input.obsolete_guard(),
@@ -2190,16 +2208,16 @@ mod nested_projection_tests {
             Extent::uint_range(2),
             Tiling::data_function(
                 Extent::uint_range(3),
-                Tiling::Scalar(Extent::Base(BaseType::Int)),
+                Tiling::cells(Extent::Base(BaseType::Int)),
             ),
         );
         // Each row holds its positions 0 and 1. Row 0 is complete, its position 2 included,
         // and of row 1 the positions 0 and 1 are.
         let tile = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::grouped(
                 vec![0, 2],
-                ColumnValue::UInts(vec![0, 1, 0, 1]),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1])),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![0, 1, 10, 11]))),
                 Predicate::qualified(point(1), point(0).union(&point(1))),
                 BitSet::new(),
@@ -2208,7 +2226,7 @@ mod nested_projection_tests {
             BitSet::new(),
         );
         let (input, _, released) = ProjectionSpy::new(tile, tiling.clone());
-        let mut memo = MemoProducer::over(Box::new(input), &tiling);
+        let memo = MemoProducer::over(Box::new(input), &tiling);
 
         let every = point(0).union(&point(1)).union(&point(2));
         memo.begin_run();
@@ -2279,6 +2297,37 @@ mod tests {
     use crate::interpreter::{BaseType, ColumnValue, Extent, Value};
 
     #[test]
+    fn inspection_expands_the_first_slot_reached_from_its_root() {
+        let extent = Extent::Base(BaseType::Int);
+        let fan = FanOut::new(Arc::new(Constant::new(Value::Int(7), extent)));
+        let first = fan.slot();
+        let second = fan.slot();
+        let third = fan.slot();
+        let options = VizOptions::default();
+        let mut cx = SubscribeContext::new();
+        let _first_reader =
+            first.subscribe(fan.tiling().universal_guard(), Box::new(|| {}), &mut cx);
+        let root = Arc::new(MakeRecord::new_named(vec![
+            ("a".into(), second),
+            ("b".into(), third),
+        ]));
+        let producer =
+            root.clone()
+                .subscribe(root.tiling().universal_guard(), Box::new(|| {}), &mut cx);
+        for _ in 0..2 {
+            for tree in [root.inspect(&options), producer.inspect(&options)] {
+                assert_eq!(tree.children.len(), 2);
+                let expanded = &tree.children[0].1;
+                let reference = &tree.children[1].1;
+                assert_eq!(expanded.children.len(), 1);
+                assert_eq!(expanded.children[0].0, "input");
+                assert_eq!(reference.label, format!("→ {}", expanded.label));
+                assert!(reference.children.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn reopening_a_fan_out_drops_dead_slots_and_renumbers_the_rest() {
         let extent = Extent::Base(BaseType::Int);
         let fan = FanOut::new(std::sync::Arc::new(Constant::new(
@@ -2286,7 +2335,7 @@ mod tests {
             extent.clone(),
         )));
         let mut cx = SubscribeContext::new();
-        let tiling = Tiling::Scalar(extent);
+        let tiling = Tiling::cells(extent);
 
         let first =
             fan.slot()
@@ -2330,7 +2379,7 @@ mod tests {
     fn positions() -> Tiling {
         Tiling::data_function(
             Extent::Base(BaseType::UInt),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         )
     }
 
@@ -2798,7 +2847,7 @@ mod tests {
     /// announced key, and a release of the key ends its announcement.
     #[test]
     fn an_announcement_names_the_keys_a_release_of_cells_leaves_whole() {
-        let int = || Tiling::Scalar(Extent::Base(BaseType::Int));
+        let int = || Tiling::cells(Extent::Base(BaseType::Int));
         let tiling = Tiling::data_function(
             Extent::Base(BaseType::UInt),
             Tiling::Record(HashMap::from([("_0".into(), int()), ("_1".into(), int())])),
@@ -2926,7 +2975,7 @@ mod tests {
                     .map(|name| (tag(name), Extent::Base(BaseType::Unit)))
                     .into(),
             )),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let at = |names: &[&'static str]| {
             Predicate::tagged(
@@ -2998,7 +3047,7 @@ mod tests {
         use crate::interpreter::tile_operators::test_helpers::ConsumeInPipeline as _;
         // The input decided positions 0 through 4, which the first reader then released.
         let decided = Tile::data_function(
-            ColumnValue::UInts((0..=4).collect()),
+            Tile::Scalar(ColumnValue::UInts((0..=4).collect())),
             Box::new(Tile::Scalar(ColumnValue::Ints((0..=4).collect()))),
             Predicate::at_or_below(Value::UInt(4)),
             BitSet::new(),
@@ -3017,7 +3066,7 @@ mod tests {
             guard_covers(&read.obsolete_guard(), &keys_through(4).guard(&positions())),
             "the slot starts at its predecessor's release"
         );
-        let mut memo = MemoProducer::over(read, &positions());
+        let memo = MemoProducer::over(read, &positions());
         memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, keys_through(4).guard(&positions()));
         assert!(
@@ -3109,10 +3158,10 @@ mod tests {
     fn a_release_of_everything_stands_at_the_ranges_last_position(#[case] first: Predicate) {
         let tiling = Tiling::data_function(
             Extent::uint_range(3),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let tile = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1, 2]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3]))),
             Predicate::True,
             BitSet::new(),
@@ -3267,7 +3316,7 @@ mod tests {
             extent.clone(),
         )));
         let mut cx = SubscribeContext::new();
-        let tiling = Tiling::Scalar(extent);
+        let tiling = Tiling::cells(extent);
 
         let first =
             fan.slot()
@@ -3390,7 +3439,11 @@ mod tests {
     impl TileProducer for ScriptedProducer {
         impl_producer_base!();
 
-        fn add_inspect_children(&self, node: InspectNode, _opts: &VizOptions) -> InspectNode {
+        fn add_inspect_children(
+            &self,
+            node: InspectNode,
+            _walk: &mut Inspection<'_>,
+        ) -> InspectNode {
             node
         }
 
@@ -3429,7 +3482,7 @@ mod tests {
                     else {
                         unreachable!("a tile that stated completeness is a collection")
                     };
-                    Tile::grouped(row_starts, domain, codomain, complete.clone(), deleted)
+                    Tile::grouped(row_starts, *domain, codomain, complete.clone(), deleted)
                 }
                 (None, None) => self.tiling().empty_tile(),
             }
@@ -3442,7 +3495,7 @@ mod tests {
     fn partial_tiling() -> Tiling {
         Tiling::data_function(
             Extent::Base(BaseType::UInt),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         )
     }
 
@@ -3450,7 +3503,7 @@ mod tests {
     /// it — so the tile is not the whole function and the input is not drained.
     fn one_row(key: u64, value: i64) -> Tile {
         Tile::data_function(
-            ColumnValue::UInts(vec![key]),
+            Tile::Scalar(ColumnValue::UInts(vec![key])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![value]))),
             Predicate::at_or_below(Value::UInt(key)),
             BitSet::new(),
@@ -3500,10 +3553,10 @@ mod tests {
     /// "one more position", and one value would silently become two, then three.
     #[test]
     fn memo_holds_one_value_across_repeated_pulls() {
-        let tiling = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let tiling = Tiling::cells(Extent::Base(BaseType::Int));
         let (upstream, _released) =
             QuietSpy::new(Tile::Scalar(ColumnValue::Ints(vec![-5])), tiling.clone());
-        let mut memo = MemoProducer::new(
+        let memo = MemoProducer::new(
             ProducerBase::unowned(MemoProducer::alloc_id(), &tiling),
             Box::new(upstream),
         );
@@ -3542,7 +3595,7 @@ mod projection_tests {
     fn ints() -> Tiling {
         Tiling::data_function(
             Extent::uint_range(ROWS),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         )
     }
 
@@ -3614,7 +3667,7 @@ mod projection_tests {
         // before release_impl can acquire the shared fan-out and reclaim the rows.
         *first
             .base()
-            .obsolete_guard
+            .release_record()
             .write()
             .unwrap_or_else(PoisonError::into_inner) = released.clone();
         let mut own = first.read_in_pipeline(ints().universal_guard());
@@ -3726,14 +3779,7 @@ mod projection_tests {
             visit("input", &*self.input);
         }
 
-        fn visit_input_producers_mut(
-            &mut self,
-            visit: &mut dyn FnMut(&str, &mut dyn TileProducer),
-        ) {
-            visit("input", &mut *self.input);
-        }
-
-        fn read_again(&mut self, input: &str) {
+        fn read_again(&self, input: &str) {
             self.read_again
                 .write()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -3759,17 +3805,17 @@ mod projection_tests {
     fn a_walk_toward_a_producer_has_the_producer_above_it_read_again() {
         let address =
             |producer: &dyn TileProducer| std::ptr::from_ref(producer).cast::<()>() as usize;
-        let (mut above, read_again) = Rereading::over(stream());
+        let (above, read_again) = Rereading::over(stream());
         let input = address(&*above.input);
         let is_input = |producer: &dyn TileProducer| (address(producer) == input).then_some(true);
-        assert!(read_again_toward(&mut above, &is_input));
+        assert!(read_again_toward(&above, &is_input));
         assert_eq!(
             *read_again.read().unwrap_or_else(PoisonError::into_inner),
             ["input"]
         );
 
-        let (mut other, read_again) = Rereading::over(stream());
-        assert!(!read_again_toward(&mut other, &is_input));
+        let (other, read_again) = Rereading::over(stream());
+        assert!(!read_again_toward(&other, &is_input));
         assert!(
             read_again
                 .read()
@@ -3785,10 +3831,10 @@ mod projection_tests {
         let address =
             |producer: &dyn TileProducer| std::ptr::from_ref(producer).cast::<()>() as usize;
         let (inner, inner_read_again) = Rereading::over(stream());
-        let (mut outer, read_again) = Rereading::over(Box::new(inner));
+        let (outer, read_again) = Rereading::over(Box::new(inner));
         let inner = address(&*outer.input);
         let stop = |producer: &dyn TileProducer| (address(producer) == inner).then_some(false);
-        assert!(!read_again_toward(&mut outer, &stop));
+        assert!(!read_again_toward(&outer, &stop));
         assert!(
             read_again
                 .read()
@@ -3807,7 +3853,7 @@ mod projection_tests {
     /// input keeps the rest for the next morsel. The answer is the morsel, not the cache.
     #[test]
     fn a_memo_reads_and_releases_one_morsel_at_a_time() {
-        let (mut memo, pulled, released) = memo_over_stream();
+        let (memo, pulled, released) = memo_over_stream();
         memo.begin_run();
 
         memo.consume_in_pipeline(InputId::ONLY, keys_between(0, 3));
@@ -3836,7 +3882,7 @@ mod projection_tests {
     /// region it has not read pulls the input, and the answer joins the cache.
     #[test]
     fn a_memo_answers_a_read_region_from_its_cache_and_reads_a_new_one() {
-        let (mut memo, pulled, _) = memo_over_stream();
+        let (memo, pulled, _) = memo_over_stream();
         memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, keys_between(0, 3));
         memo.release(keys_between(0, 1));
@@ -3868,7 +3914,7 @@ mod projection_tests {
     fn a_consuming_memo_answers_as_its_input_does() {
         let values: Vec<i64> = (0..ROWS as i64).collect();
         let (input, _, _) = ProjectionSpy::new(ints_by_position(&values, true), ints());
-        let (mut consuming, _, _) = memo_over_stream();
+        let (consuming, _, _) = memo_over_stream();
         consuming.begin_run();
         consuming.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
         assert_eq!(consuming.final_guard(), ints().universal_guard());
@@ -3902,7 +3948,7 @@ mod projection_tests {
     /// nothing after it reaches the input.
     #[test]
     fn a_consuming_memo_pulls_the_input_once_and_releases_it_whole() {
-        let (mut memo, pulled, released) = memo_over_stream();
+        let (memo, pulled, released) = memo_over_stream();
         memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
         assert_eq!(
@@ -3929,7 +3975,7 @@ mod projection_tests {
     /// rest: the statement of its cache says which region it answers.
     #[test]
     fn a_memo_consumed_in_part_answers_that_part_and_pulls_no_more() {
-        let (mut memo, pulled, released) = memo_over_stream();
+        let (memo, pulled, released) = memo_over_stream();
         memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, keys_between(0, 3));
         assert_eq!(
@@ -3956,7 +4002,7 @@ mod projection_tests {
     /// input nothing.
     #[test]
     fn a_consuming_memo_pulled_before_its_first_consume_pulls_nothing() {
-        let (mut memo, pulled, _) = memo_over_stream();
+        let (memo, pulled, _) = memo_over_stream();
         memo.begin_run();
         let tile = memo.get(ints().universal_guard());
         assert!(tile.is_empty() && !tile.is_terminal(), "{tile:?}");
@@ -3971,7 +4017,7 @@ mod projection_tests {
     /// A consume of a memo whose input has already drained pulls nothing.
     #[test]
     fn a_memo_whose_input_has_drained_consumes_nothing() {
-        let (mut memo, pulled, _) = memo_over_stream();
+        let (memo, pulled, _) = memo_over_stream();
         memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
         let pulls = pulled.read().unwrap_or_else(PoisonError::into_inner).len();
@@ -3987,11 +4033,11 @@ mod projection_tests {
     /// input, as a package of the whole row does: the release already took the row.
     #[test]
     fn a_field_package_of_a_released_row_reads_nothing() {
-        let int = || Tiling::Scalar(Extent::Base(BaseType::Int));
+        let int = || Tiling::cells(Extent::Base(BaseType::Int));
         let fields = || HashMap::from([(SmolStr::new("a"), int()), (SmolStr::new("b"), int())]);
         let tiling = Tiling::data_function(Extent::uint_range(ROWS), Tiling::Record(fields()));
         let tile = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::record(HashMap::from([
                 (
                     SmolStr::new("a"),
@@ -4006,7 +4052,7 @@ mod projection_tests {
             bit_set::BitSet::new(),
         );
         let (upstream, pulled, _) = ProjectionSpy::new(tile, tiling.clone());
-        let mut memo = MemoProducer::over(Box::new(upstream), &tiling);
+        let memo = MemoProducer::over(Box::new(upstream), &tiling);
         memo.begin_run();
         let row = |k| Predicate::point(Value::UInt(k));
         memo.consume_in_pipeline(
@@ -4054,8 +4100,8 @@ mod projection_tests {
     /// tiling less what the first released, which the second pulls and releases at.
     #[test]
     fn a_memo_consumes_the_final_guard_of_the_memo_before_it() {
-        let (mut first, _, _) = memo_over_stream();
-        let (mut second, pulled, released) = memo_over_stream();
+        let (first, _, _) = memo_over_stream();
+        let (second, pulled, released) = memo_over_stream();
         first.begin_run();
         first.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
         first.release(keys_between(0, 3));
@@ -4082,7 +4128,7 @@ mod projection_tests {
     /// A pull at `Nothing` consumes nothing.
     #[test]
     fn consuming_nothing_pulls_nothing() {
-        let (mut memo, pulled, _) = memo_over_stream();
+        let (memo, pulled, _) = memo_over_stream();
         memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, ints().empty_guard());
         assert!(
@@ -4135,7 +4181,7 @@ mod projection_tests {
         let guard = map.tiling().universal_guard();
         let mut cx = SubscribeContext::new();
         let mut producer = map.clone().subscribe(guard, Box::new(|| {}), &mut cx);
-        consume_breakers(&mut *producer);
+        consume_breakers(&*producer);
 
         let morsel = producer.read_in_pipeline(keys_between(2, 3));
         let Tile::DataFunction { domain, .. } = &morsel else {
@@ -4159,7 +4205,10 @@ mod projection_tests {
         };
         assert_eq!(*row_starts, vec![0, 3]);
         // The members follow the cache's order of positions.
-        assert_eq!(*members, ColumnValue::UInts(vec![0, 2, 6, 1, 3, 7]));
+        assert_eq!(
+            *members,
+            Box::new(Tile::Scalar(ColumnValue::UInts(vec![0, 2, 6, 1, 3, 7])))
+        );
         // The memo pulls the stream once, whole, and both legs read its cache.
         assert_eq!(
             *pulled.read().unwrap_or_else(PoisonError::into_inner),
@@ -4218,7 +4267,7 @@ mod consuming_tests {
     #[test]
     fn a_region_of_keys_is_what_the_memo_consumes() {
         let source = source(0..10);
-        let mut memo = memo_over(&source);
+        let memo = memo_over(&source);
         let region = Keys(2, 5);
 
         memo.begin_run();
@@ -4247,7 +4296,7 @@ mod consuming_tests {
     #[test]
     fn a_second_disjoint_region_joins_the_cache() {
         let source = source(0..10);
-        let mut memo = memo_over(&source);
+        let memo = memo_over(&source);
         for region in [Keys(1, 2), Keys(7, 9)] {
             memo.begin_run();
             memo.consume_in_pipeline(InputId::ONLY, region.guard());
@@ -4277,7 +4326,7 @@ mod consuming_tests {
     #[test]
     fn an_overlapping_region_adds_only_the_keys_the_input_still_holds() {
         let source = source(0..10);
-        let mut memo = memo_over(&source);
+        let memo = memo_over(&source);
         for region in [Keys(2, 5), Keys(4, 8)] {
             memo.begin_run();
             memo.consume_in_pipeline(InputId::ONLY, region.guard());
@@ -4300,7 +4349,7 @@ mod consuming_tests {
     #[test]
     fn everything_notified_and_consumed_has_the_universe_as_final_guard() {
         let source = source(0..10);
-        let mut memo = memo_over(&source);
+        let memo = memo_over(&source);
         memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, All.guard());
         assert_eq!(entries(&memo.cached_tile.read().unwrap()), rows_of(0..10));
@@ -4312,7 +4361,7 @@ mod consuming_tests {
     #[test]
     fn consuming_nothing_reads_nothing() {
         let source = source(0..10);
-        let mut memo = memo_over(&source);
+        let memo = memo_over(&source);
         memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, ints().empty_guard());
         assert!(
@@ -4330,7 +4379,7 @@ mod consuming_tests {
     #[test]
     fn a_key_the_input_withheld_is_merged_by_a_later_consume() {
         let source = growing_source([0, 1, 2, 4, 5]);
-        let mut memo = memo_over(&source);
+        let memo = memo_over(&source);
         memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, Keys(0, 5).guard());
         let first = predicate(
@@ -4366,7 +4415,7 @@ mod consuming_tests {
     /// An offer at a region nothing consumed states nothing complete there.
     #[test]
     fn an_offer_at_a_region_never_consumed_states_nothing() {
-        let mut memo = memo_over(&source(0..10));
+        let memo = memo_over(&source(0..10));
         memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, Keys(0, 3).guard());
         let Tile::DataFunction {
@@ -4383,7 +4432,7 @@ mod consuming_tests {
     #[test]
     fn a_consume_after_a_release_merges_nothing_released() {
         let source = source(0..10);
-        let mut memo = memo_over(&source);
+        let memo = memo_over(&source);
         memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, Keys(0, 3).guard());
         memo.release(Keys(0, 3).guard());
@@ -4396,13 +4445,13 @@ mod consuming_tests {
     /// universe leaves exactly the keys beyond it.
     #[test]
     fn final_guard_after_releasing_everything_or_every_key_is_exact() {
-        let mut memo = memo_over(&source(0..10));
+        let memo = memo_over(&source(0..10));
         memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, All.guard());
         memo.release(All.guard());
         assert_eq!(memo.final_guard(), ints().empty_guard());
 
-        let mut memo = memo_over(&source(0..10));
+        let memo = memo_over(&source(0..10));
         memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, All.guard());
         memo.release(Keys(0, KEYS - 1).guard());
@@ -4415,7 +4464,7 @@ mod consuming_tests {
     /// A release of nothing changes neither the cache nor what `final_guard` returns.
     #[test]
     fn a_release_of_nothing_changes_nothing() {
-        let mut memo = memo_over(&source(0..10));
+        let memo = memo_over(&source(0..10));
         memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, All.guard());
         let before = (
@@ -4440,7 +4489,7 @@ mod consuming_tests {
     #[test]
     fn final_guard_names_everything_consumed() {
         let source = source(0..10);
-        let mut memo = memo_over(&source);
+        let memo = memo_over(&source);
         memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, All.guard());
         assert_eq!(memo.final_guard(), ints().universal_guard());
@@ -4450,7 +4499,7 @@ mod consuming_tests {
     #[test]
     fn final_guard_excludes_what_was_released() {
         let source = source(0..10);
-        let mut memo = memo_over(&source);
+        let memo = memo_over(&source);
         memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, All.guard());
         memo.release(keys_between(2, 3));
@@ -4470,7 +4519,7 @@ mod consuming_tests {
     #[test]
     fn final_guard_includes_rows_added_and_consumed_later_and_still_excludes_released_ones() {
         let source = source(0..6);
-        let mut memo = memo_over(&source);
+        let memo = memo_over(&source);
         memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, keys_between(0, 5));
         memo.release(keys_between(2, 3));
@@ -4496,7 +4545,7 @@ mod consuming_tests {
     #[test]
     fn final_guard_of_a_memo_over_an_empty_input_is_the_universe() {
         let source = source([]);
-        let mut memo = memo_over(&source);
+        let memo = memo_over(&source);
         memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, All.guard());
         assert!(entries(&memo.cached_tile.read().unwrap()).is_empty());
@@ -4520,8 +4569,7 @@ mod consuming_tests {
     #[test]
     fn a_release_beneath_the_groups_of_a_memo_leaves_the_paths_unreleased() {
         use crate::interpreter::tile_operators::growing::{NestedInput, nested_tiling};
-        let mut memo =
-            MemoProducer::over(Box::new(NestedInput::over(&source(0..4))), &nested_tiling());
+        let memo = MemoProducer::over(Box::new(NestedInput::over(&source(0..4))), &nested_tiling());
         memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, nested_tiling().universal_guard());
         let released = TileGuard::Function(FunctionGuard::Codomain(Box::new(Keys(0, 1).guard())));
@@ -4577,15 +4625,15 @@ mod consuming_tests {
             Extent::uint_range(2),
             Tiling::data_function(
                 Extent::uint_range(2),
-                Tiling::Scalar(Extent::Base(BaseType::Int)),
+                Tiling::cells(Extent::Base(BaseType::Int)),
             ),
         );
         // 0 ↦ {0 ↦ 1, 1 ↦ 2}, 1 ↦ {0 ↦ 3, 1 ↦ 4}, every level stated complete.
         let tile = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::grouped(
                 vec![0, 2],
-                ColumnValue::UInts(vec![0, 1, 0, 1]),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1])),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3, 4]))),
                 Predicate::True,
                 BitSet::new(),
@@ -4593,7 +4641,7 @@ mod consuming_tests {
             Predicate::True,
             BitSet::new(),
         );
-        let mut memo = MemoProducer::over(
+        let memo = MemoProducer::over(
             Box::new(TestTileProducer::new(tile, tiling.clone())),
             &tiling,
         );
@@ -4632,14 +4680,14 @@ mod consuming_tests {
         use crate::interpreter::tile_operators::test_helpers::TestTileProducer;
         use crate::interpreter::{BaseType, ColumnValue, Extent};
         use bit_set::BitSet;
-        let int = || Tiling::Scalar(Extent::Base(BaseType::Int));
+        let int = || Tiling::cells(Extent::Base(BaseType::Int));
         let tiling = Tiling::data_function(
             Extent::uint_range(2),
             Tiling::Record(HashMap::from([("_0".into(), int()), ("_1".into(), int())])),
         );
         // 0 ↦ (_0: 1, _1: 3), 1 ↦ (_0: 2, _1: 4).
         let tile = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::Record {
                 fields: HashMap::from([
                     ("_0".into(), Tile::Scalar(ColumnValue::Ints(vec![1, 2]))),
@@ -4650,7 +4698,7 @@ mod consuming_tests {
             Predicate::True,
             BitSet::new(),
         );
-        let mut memo = MemoProducer::over(
+        let memo = MemoProducer::over(
             Box::new(TestTileProducer::new(tile, tiling.clone())),
             &tiling,
         );
@@ -4784,7 +4832,7 @@ mod consuming_tests {
     impl Run {
         fn new(initial: &[u64], trace: String) -> Self {
             let consuming_source = growing_source(initial.iter().copied());
-            let mut consuming = memo_over(&consuming_source);
+            let consuming = memo_over(&consuming_source);
             consuming.begin_run();
             Self {
                 consuming,
@@ -4997,7 +5045,7 @@ mod cycle_tests {
     use crate::interpreter::{BaseType, ColumnValue, Extent};
 
     fn ints() -> Tiling {
-        Tiling::Scalar(Extent::Base(BaseType::Int))
+        Tiling::cells(Extent::Base(BaseType::Int))
     }
 
     fn int(value: i64) -> Tile {

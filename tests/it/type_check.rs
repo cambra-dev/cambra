@@ -20,8 +20,7 @@ use cambra::ccl::{
     chl_print::NOT_PRINTABLE,
     comprehension,
     infer::{
-        InferError, LocatedInferError, PlaceDefect, TypeInferenceContext, check_pre_channelize,
-        infer, lit_singleton,
+        InferError, LocatedInferError, PlaceDefect, TypeInferenceContext, infer, lit_singleton,
     },
     load::LoadedProgram,
     lower::{LoweringContext, modules::lower_program},
@@ -257,7 +256,6 @@ fn infer_program(code: &str) -> Type {
 /// and inference. Each entry is `(source_name, element_type)`.
 fn infer_program_with_sources(code: &str, sources: &[(&str, Type)]) -> Type {
     let mut lctx = LoweringContext::default();
-    let mut ictx = TypeInferenceContext::new();
     for (name, elem_ty) in sources {
         let output_extent = match elem_ty {
             Type::Base(bt) => Extent::Base(bt.clone()),
@@ -265,19 +263,20 @@ fn infer_program_with_sources(code: &str, sources: &[(&str, Type)]) -> Type {
         };
         let stub = TestDataSource::new(name, elem_ty.clone(), output_extent);
         lctx.register_source(*name, stub);
-        // Registered by element type; the data-function type (`DataSource(name)
-        // ⤇ elem_ty`, `Data`) is constructed inside `register_source_type`.
-        ictx.register_source_type(name, elem_ty.clone());
     }
     let mut expr = lower_uniquified(code, &mut lctx);
+    let mut ictx = TypeInferenceContext::with_instances(lctx.take_instances());
+    for (name, elem_ty) in sources {
+        ictx.register_source_type(name, elem_ty.clone());
+    }
     infer(&mut expr, &mut ictx).expect("inference failed")
 }
 
 /// Like [`infer_program`] but expects inference to fail and returns all errors.
 fn infer_program_err(code: &str) -> Vec<InferError> {
     let mut lctx = LoweringContext::default();
-    let mut ictx = TypeInferenceContext::new();
     let mut expr = lower_uniquified(code, &mut lctx);
+    let mut ictx = TypeInferenceContext::with_instances(lctx.take_instances());
     infer(&mut expr, &mut ictx)
         .map_err(LocatedInferError::bare)
         .expect_err("expected inference error")
@@ -286,7 +285,6 @@ fn infer_program_err(code: &str) -> Vec<InferError> {
 /// Like [`infer_program_with_sources`] but expects inference to fail.
 fn infer_program_with_sources_err(code: &str, sources: &[(&str, Type)]) -> Vec<InferError> {
     let mut lctx = LoweringContext::default();
-    let mut ictx = TypeInferenceContext::new();
     for (name, elem_ty) in sources {
         let output_extent = match elem_ty {
             Type::Base(bt) => Extent::Base(bt.clone()),
@@ -294,9 +292,12 @@ fn infer_program_with_sources_err(code: &str, sources: &[(&str, Type)]) -> Vec<I
         };
         let stub = TestDataSource::new(name, elem_ty.clone(), output_extent);
         lctx.register_source(*name, stub);
-        ictx.register_source_type(name, elem_ty.clone());
     }
     let mut expr = lower_uniquified(code, &mut lctx);
+    let mut ictx = TypeInferenceContext::with_instances(lctx.take_instances());
+    for (name, elem_ty) in sources {
+        ictx.register_source_type(name, elem_ty.clone());
+    }
     infer(&mut expr, &mut ictx)
         .map_err(LocatedInferError::bare)
         .expect_err("expected inference error")
@@ -1444,8 +1445,8 @@ fn a_live_use_sharing_a_dead_definitions_specialization_splices_it() {
         g(1)
     "#};
     let mut lctx = LoweringContext::default();
-    let mut ictx = TypeInferenceContext::new();
     let mut expr = lower_uniquified(code, &mut lctx);
+    let mut ictx = TypeInferenceContext::with_instances(lctx.take_instances());
     infer(&mut expr, &mut ictx).expect("inference failed");
     let mut bound = HashSet::new();
     let mut e = &expr;
@@ -3421,12 +3422,26 @@ fn test_filtered_comprehension_has_refinement_on_domain() {
 /// must also survive its own re-run in Check mode.
 fn infer_and_check(code: &str) -> Type {
     let mut lctx = LoweringContext::default();
-    let mut ictx = TypeInferenceContext::new();
     let mut expr = lower_uniquified(code.trim(), &mut lctx);
+    let mut ictx = TypeInferenceContext::with_instances(lctx.take_instances());
     let ty = infer(&mut expr, &mut ictx).expect("inference failed");
-    check_pre_channelize(&expr)
-        .expect("post-inference consistency wall must accept the inferred tree");
+    crate::ccl::infer::check_pre_channelize(
+        &expr,
+        &ictx.instances,
+        crate::ccl::infer::CheckMode::Full,
+    )
+    .expect("post-inference consistency wall must accept the inferred tree");
     ty
+}
+
+#[test]
+fn inference_and_check_use_the_programs_instance_table() {
+    let ty = infer_and_check(indoc! {r#"
+        type Money = Int
+        instance Equatable(Money, Money)
+        Money::new(1) == Money::new(2)
+    "#});
+    assert_eq!(ty.peel_refinements(), &Type::Base(BaseType::Bool));
 }
 
 /// A `Case` whose arms are *collections* survives the consistency wall, and the
@@ -4147,7 +4162,7 @@ fn projection_diagnostics_name_the_shape() {
 /// `src/ccl/design/mutability.md` lands it later).
 mod letrec_typing {
     use cambra::ccl::Occurrence;
-    use cambra::ccl::infer::{TypeInferenceContext, infer, typecheck};
+    use cambra::ccl::infer::{TypeInferenceContext, infer};
     use cambra::ccl::{
         ArithmeticKind, BinOpKind, BindingTransparency, Builtin, Expr, Lit, Type, TypedBinding,
         TypedExprNode,
@@ -4208,12 +4223,14 @@ mod letrec_typing {
             Expr::var("cnt"),
         );
 
-        let ty = infer(&mut expr, &mut TypeInferenceContext::new()).expect("inference succeeds");
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
+        let ty = infer(&mut expr, &mut ctx).expect("inference succeeds");
         assert_eq!(
             ty, cnt_ty,
             "the letrec's type is its body's (a read of cnt)"
         );
-        typecheck(&expr).expect("strict typecheck passes");
+        crate::ccl::infer::typecheck(&expr, &ctx.instances, crate::ccl::infer::CheckMode::Full)
+            .expect("strict typecheck passes");
 
         // The shape is also well-formed by the guardedness check.
         let TypedExprNode::LetRec { bindings, .. } = &expr.node else {
@@ -4234,8 +4251,11 @@ mod letrec_typing {
             )],
             Expr::var("x"),
         );
-        infer(&mut expr, &mut TypeInferenceContext::new())
-            .expect_err("String body against an Int declaration must fail");
+        infer(
+            &mut expr,
+            &mut TypeInferenceContext::with_instances(crate::ccl::lower::std_instances()),
+        )
+        .expect_err("String body against an Int declaration must fail");
     }
 
     /// Mutual scope: binding A's body references B and vice versa — both
@@ -4254,10 +4274,11 @@ mod letrec_typing {
                 Expr::var("b"),
             ),
         );
-        let ty = infer(&mut expr, &mut TypeInferenceContext::new())
-            .expect("mutually referencing bindings resolve");
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
+        let ty = infer(&mut expr, &mut ctx).expect("mutually referencing bindings resolve");
         assert_eq!(ty, int());
-        typecheck(&expr).expect("strict typecheck passes");
+        crate::ccl::infer::typecheck(&expr, &ctx.instances, crate::ccl::infer::CheckMode::Full)
+            .expect("strict typecheck passes");
     }
 }
 
@@ -4381,15 +4402,18 @@ mod binder_slot_records_the_bound_at_type {
         }
         let mut lctx = LoweringContext::default();
         let mut expr = lower_uniquified(code, &mut lctx);
-        infer(&mut expr, &mut TypeInferenceContext::new()).expect("inference failed");
+        infer(
+            &mut expr,
+            &mut TypeInferenceContext::with_instances(lctx.take_instances()),
+        )
+        .expect("inference failed");
         let mut out = None;
         find(&expr, name, &mut out);
         out.unwrap_or_else(|| panic!("no binder named `{name}`"))
     }
 
     /// A mutable variable introduction binds at the **history**, though its initializer
-    /// is a plain value. Reading the initializer's type here is what used to make
-    /// `collect_txn_mut_vars` fall back to the annotation.
+    /// is a plain value.
     #[test]
     fn mut_var_introduction_binds_at_the_history() {
         let b = binder_of(
@@ -4520,7 +4544,11 @@ mod binder_slot_records_the_bound_at_type {
         let mut lctx = LoweringContext::default();
         let mut expr =
             lower_uniquified("[sum(g) for g in groupby([1, 1, 2], \\x -> x)]", &mut lctx);
-        infer(&mut expr, &mut TypeInferenceContext::new()).expect("inference failed");
+        infer(
+            &mut expr,
+            &mut TypeInferenceContext::with_instances(lctx.take_instances()),
+        )
+        .expect("inference failed");
 
         let mut out = Vec::new();
         surviving(&expr, &mut HashSet::new(), &mut out);
@@ -4847,7 +4875,11 @@ mod annotation_kinds {
         fn clones(code: &str) -> usize {
             let mut lctx = LoweringContext::default();
             let mut expr = lower_uniquified(code, &mut lctx);
-            infer(&mut expr, &mut TypeInferenceContext::new()).expect("inference failed");
+            infer(
+                &mut expr,
+                &mut TypeInferenceContext::with_instances(lctx.take_instances()),
+            )
+            .expect("inference failed");
             symbolic(&expr).matches("let __mono").count()
         }
         let body = indoc! {r#"
@@ -6139,7 +6171,6 @@ fn no_sum_quantifies_an_index() {
     }
 
     let mut lctx = LoweringContext::default();
-    let mut ictx = TypeInferenceContext::new();
     let mut expr = lower_uniquified(
         indoc::indoc! {r#"
 
@@ -6151,8 +6182,14 @@ fn no_sum_quantifies_an_index() {
         .trim(),
         &mut lctx,
     );
+    let mut ictx = TypeInferenceContext::with_instances(lctx.take_instances());
     infer(&mut expr, &mut ictx).expect("inference failed");
-    check_pre_channelize(&expr).expect("post-inference consistency wall must accept the tree");
+    crate::ccl::infer::check_pre_channelize(
+        &expr,
+        &ictx.instances,
+        crate::ccl::infer::CheckMode::Full,
+    )
+    .expect("post-inference consistency wall must accept the tree");
 
     let mut offenders = Vec::new();
     walk(&expr, &mut offenders);
@@ -6356,13 +6393,13 @@ fn a_key_dependent_lookup_discharges_the_key_binder() {
     // The group-by's collection is bound to an A-normalization temp, which a diagnostic spells
     // as the term it names, as compilation does.
     let mut lctx = LoweringContext::default();
-    let mut ictx = TypeInferenceContext::new();
     let mut expr = lower_uniquified(
         indoc::indoc! {r#"
             g = groupby([1, 2, 3], \x -> x)
             g[1]"#},
         &mut lctx,
     );
+    let mut ictx = TypeInferenceContext::with_instances(lctx.take_instances());
     let errs = infer(&mut expr, &mut ictx).expect_err("expected inference error");
     let temps = anf::temp_respelling(&expr, cambra::ccl::Ids::Fresh);
     // The run closed what its errors hold, so the respelling reads no variable of it.
@@ -6454,15 +6491,9 @@ fn checked_lookup_on_a_set_is_membership_as_a_value() {
 /// morphism produces — and a group-by's key predicate compares the two, which is the
 /// `Equatable` obligation a product now answers componentwise
 /// ([`products_are_equatable_componentwise`]). Nothing else about a keyed collection reads
-/// the key's shape.
-///
-/// Pinned: with the `map`'s entries bound once (`src/ccl/design/collections.md`, "A group-by's
-/// collection is bound once"), inferring through [`infer_program`] reaches the group predicate
-/// again while resolving its own type slots, and coalescing panics. Expected: `Option(Int)`.
-/// Compiled, the program answers it, under `cambra check` too, and
-/// `joins_aggregates_groupby.rs`'s `a_product_keys_a_collection` runs it.
+/// the key's shape. `joins_aggregates_groupby.rs`'s `a_product_keys_a_collection` runs these
+/// programs.
 #[test]
-#[should_panic(expected = "predicate resolution repeated inside its own type slots")]
 fn a_product_keys_a_collection() {
     assert_eq!(
         infer_program(indoc! {r#"
@@ -6548,7 +6579,7 @@ fn checked_lookup_on_a_map_answers_an_option_of_the_value() {
     0
 "#})]
 #[case::transactional(indoc! {r#"
-    m: Mut(Map(String, Int), Txn) := box(map([("a", 1), ("b", 2)]))
+    m: Cell(Map(String, Int)) := box(map([("a", 1), ("b", 2)]))
     for r in [1, 2, 3]:
         with begin():
             m["c"] := 3
@@ -6567,7 +6598,7 @@ fn a_keyed_write_types_against_the_collection(#[case] code: &str) {
 fn a_keyed_write_checks_key_and_value_separately(#[case] write: &str, #[case] expected: &str) {
     let code = indoc::formatdoc!(
         r#"
-            m: Mut(Map(String, Int), Txn) := box(map([("a", 1), ("b", 2)]))
+            m: Cell(Map(String, Int)) := box(map([("a", 1), ("b", 2)]))
             for r in [1, 2, 3]:
                 with begin():
                     {write}

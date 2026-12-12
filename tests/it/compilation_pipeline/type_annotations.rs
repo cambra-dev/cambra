@@ -6,16 +6,28 @@ use bit_set::BitSet;
 use indoc::indoc;
 use rstest::rstest;
 
-use super::helpers::{check_compile_error, check_scalar, check_sink, check_tile, make_int_list};
+use super::helpers::{
+    check_compile_error, check_scalar, check_sink, check_tile, compile_panic, make_int_list,
+};
 
-use cambra::ccl::infer::{TypeInferenceContext, infer, typecheck};
-use cambra::ccl::lower::{LoweringContext, lower_stmts};
+use cambra::ccl::infer::{TypeInferenceContext, infer};
+use cambra::ccl::lower::LoweringContext;
 use cambra::ccl::{
     ArithmeticKind, BinOpKind, Builtin, CompareKind, Expr, FunKind, Lit, LogicKind, Name,
     Refinement, Type, anf, comprehension, mut_read, opaque_output, uniquify,
 };
-use cambra::chl_parser::{self, FileId};
 use cambra::interpreter::{BaseType, ColumnValue, Predicate, Tile, Value};
+
+#[test]
+fn a_failed_open_key_membership_reports_the_collection_annotation() {
+    check_compile_error(
+        indoc! {r#"
+            g: Map(List(_), _) = box(groupby([1, 2, 3], \x -> x))
+            sum([sum(v) for v in g])
+        "#},
+        "Type mismatch for collection annotation",
+    );
+}
 
 /// A later parameter's annotation reads an earlier one, at the argument the call passes for it:
 /// `f(𝑥, 𝑦)` takes `𝑦` at `{Int where _ >= 𝑥}`, whatever `𝑥`'s type has resolved to when the
@@ -341,29 +353,49 @@ fn function_type_annotation_refined_codomain_neg() {
     )
 }
 
-/// `->` in type position builds a tuple, and the report names both spellings.
-///
-/// Nothing below the parser tells `Int -> Int` from `(Int, Int)` (`docs/chl-spec.md`,
-/// "2.4 Atoms"), so a function type written with the pair arrow arrives at lowering as a
-/// term product, and the message has to name the tuple type and the function type both.
+/// `->` ends a lambda's binders, so in a type it is reported by name, with the function-type
+/// arrow to write instead.
 #[test]
-fn a_pair_arrow_in_type_position_names_both_spellings() {
+fn a_lambda_arrow_in_type_position_names_the_function_type_arrow() {
     check_compile_error(
         indoc! {r#"
             f: (Int -> Int) = \x -> x + 1
             f(4)
         "#},
-        "a function type with `=>`",
+        "`->` only separates a lambda's parameters from its body: write `=>` for a function type",
     )
 }
 
-/// A `def`'s return annotation takes `=>`, and `->` there never reaches the message above.
-///
-/// `def_stmt` wants the arrow, a `requires` clause, or the `:` after the parameter list, so
-/// the commonest miswriting of a function type is a parse error in the statement grammar
-/// rather than a lowering report about the annotation.
+/// A pair written with `->` reports the arrow alone. A `for` statement or comprehension whose
+/// target holds one recovers as a whole, so its body is not lowered with the names unbound.
+#[rstest]
+#[case::entry_list(indoc! {r#"
+    sum([v for (k, v) in [1 -> 10]])
+"#})]
+#[case::for_target(indoc! {r#"
+    m = map([1: 10])
+    total := 0
+    for k -> v in m:
+        total := total + k + v
+    total
+"#})]
+#[case::comprehension_target(indoc! {r#"
+    m = map([1: 10])
+    sum([k + v for k -> v in m])
+"#})]
+fn a_pair_arrow_is_reported_alone(#[case] code: &str) {
+    let msg = compile_panic(code);
+    assert!(
+        msg.contains("`->` only separates a lambda's parameters from its body")
+            && !msg.contains("Unbound")
+            && !msg.contains("invalid"),
+        "expected the arrow's report alone; got: {msg}",
+    );
+}
+
+/// A `def`'s return type follows `=>`, which the arrow's report names.
 #[test]
-fn a_pair_arrow_in_a_def_return_annotation_is_a_parse_error() {
+fn a_lambda_arrow_in_a_def_return_annotation_names_the_return_arrow() {
     check_compile_error(
         indoc! {r#"
             def f(x: Int) -> Int:
@@ -371,7 +403,7 @@ fn a_pair_arrow_in_a_def_return_annotation_is_a_parse_error() {
 
             f(4)
         "#},
-        "found '->', expected 'requires', 'causes', '=>', or ':'",
+        "write `=>` for a function type `T => U` or a `def`'s return type",
     )
 }
 
@@ -727,6 +759,46 @@ fn a_message_names_the_parameters_a_type_reads() {
     second(t)
 "#}, 5)]
 fn a_written_dependent_tuple(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::Int(expected));
+}
+
+/// A function parameter called at a parameter whose type reads an earlier one: the call's
+/// arguments for the definition's parameters and the body's argument for the function's own
+/// parameter discharge different binders of the function's result, and the result at the call is
+/// what the passed function returns there.
+#[rstest]
+#[case::a_constant_result(indoc! {r#"
+    def outer(lo: Int, y: {Int where _ >= lo}, f):
+        f(y)
+    outer(0, 0, \k -> 7)
+"#}, 7)]
+#[case::the_argument_returned(indoc! {r#"
+    def outer(lo: Int, y: {Int where _ >= lo}, f):
+        f(y)
+    outer(0, 0, \k -> k)
+"#}, 0)]
+#[case::called_at_the_earlier_parameter(indoc! {r#"
+    def outer(lo: Int, y: {Int where _ >= lo}, f):
+        f(lo)
+    outer(0, 0, \k -> k)
+"#}, 0)]
+#[case::a_written_function_parameter(indoc! {r#"
+    def outer(lo: Int, y: {Int where _ >= lo}, f: (j: Int) => _):
+        f(y)
+    outer(0, 0, \k -> k)
+"#}, 0)]
+#[case::called_at_a_variable(indoc! {r#"
+    def outer(lo: Int, y: {Int where _ >= lo}, f: (j: Int) => _):
+        f(y)
+    a = 0
+    outer(a, a, \k -> k)
+"#}, 0)]
+#[case::a_curried_function(indoc! {r#"
+    def outer(lo: Int, y: {Int where _ >= lo}, f):
+        f(y)(lo)
+    outer(0, 0, \k -> \m -> k + m)
+"#}, 0)]
+fn a_function_parameter_called_at_a_dependent_parameter(#[case] code: &str, #[case] expected: i64) {
     check_scalar(code, Value::Int(expected));
 }
 
@@ -1615,7 +1687,7 @@ ys = [x ^+ i for i in [1,2,3] if i > 1]
 ys
     "#},
     Tile::data_function(
-        ColumnValue::UInts(vec![1, 2]),
+        Tile::Scalar(ColumnValue::UInts(vec![1, 2])),
         Box::new(Tile::Scalar(ColumnValue::Ints(vec![5, 6]))),
         Predicate::True,
         BitSet::new(),
@@ -1628,9 +1700,9 @@ ys = [[x ^+ j for j in [1,2]] for i in [1,2] if i > 1]
 ys
     "#},
     Tile::data_function(
-        ColumnValue::UInts(vec![1]),
+        Tile::Scalar(ColumnValue::UInts(vec![1])),
         Box::new(Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![4, 5]))),
             Predicate::True,
             BitSet::new(),
@@ -1656,7 +1728,7 @@ ys = [i for i in xs if i > 1]
 ys
         "#},
         Tile::data_function(
-            ColumnValue::UInts(vec![1, 2]),
+            Tile::Scalar(ColumnValue::UInts(vec![1, 2])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![2, 3]))),
             Predicate::True,
             BitSet::new(),
@@ -1675,12 +1747,18 @@ ys = [x ^+ i + j for i in [1,2] for j in [5,6] if i < j]
 ys
         "#},
         Tile::data_function(
-            ColumnValue::Records(HashMap::from([
-                ("_0".into(), ColumnValue::UInts(vec![0, 0, 1, 1])),
-                ("_1".into(), ColumnValue::UInts(vec![0, 1, 0, 1])),
+            Tile::record(HashMap::from([
+                (
+                    "_0".into(),
+                    Tile::Scalar(ColumnValue::UInts(vec![0, 0, 1, 1])),
+                ),
+                (
+                    "_1".into(),
+                    Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1])),
+                ),
             ])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![9, 10, 10, 11]))),
-            Predicate::Record(HashMap::from([
+            Predicate::record(HashMap::from([
                 ("_0".into(), Predicate::True),
                 ("_1".into(), Predicate::True),
             ])),
@@ -1949,7 +2027,7 @@ ys = [[x ^+ i ^+ j for j in [10,20]] for i in [1,2]]
 out = test_sink()
 out << ys
         "#},
-        "[() -> [[14, 24], [15, 25]]]",
+        "[(): [[14, 24], [15, 25]]]",
     )
 }
 
@@ -2011,9 +2089,10 @@ fn check_over_pi_typed_collection(body: Expr) {
         pi_typed_collection(),
         body,
     ));
-    infer(&mut expr, &mut TypeInferenceContext::new())
-        .unwrap_or_else(|errs| panic!("inference must succeed: {errs:?}"));
-    typecheck(&expr).unwrap_or_else(|errs| panic!("the tree must type-check: {errs:?}"));
+    let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
+    infer(&mut expr, &mut ctx).unwrap_or_else(|errs| panic!("inference must succeed: {errs:?}"));
+    crate::ccl::infer::typecheck(&expr, &ctx.instances, crate::ccl::infer::CheckMode::Full)
+        .unwrap_or_else(|errs| panic!("the tree must type-check: {errs:?}"));
 }
 
 /// A parameter whose annotation is a Pi-typed collection, used bare: `λ c : 𝐶 → c`.
@@ -2053,20 +2132,21 @@ fn collection_contains_of_an_inferred_pi_typed_collection() {
         c = [x ^+ 1 for x in xs]
         c
     "#};
-    let module = chl_parser::parse_module(FileId::ROOT, code)
-        .into_result()
-        .expect("the program parses");
     let mut lctx = LoweringContext::default();
-    let program = lower_stmts(&module, &mut lctx)
-        .into_result()
-        .expect("the program lowers");
+    let program = crate::ccl::lower::modules::lower_program(
+        &crate::ccl::load::LoadedProgram::test(code),
+        &mut lctx,
+    )
+    .into_result()
+    .expect("the program lowers");
     let applied = Expr::apply(program, Expr::builtin(Builtin::CollectionContains));
     // The phases `compile_program` runs before inference.
     let expr = mut_read::run(anf::run(uniquify::run(applied)));
     let mut expr = opaque_output::run(comprehension::run(expr, lctx.shared_holes()));
-    infer(&mut expr, &mut TypeInferenceContext::new())
-        .unwrap_or_else(|errs| panic!("inference must succeed: {errs:?}"));
-    typecheck(&expr).unwrap_or_else(|errs| panic!("the tree must type-check: {errs:?}"));
+    let mut ctx = TypeInferenceContext::with_instances(lctx.take_instances());
+    infer(&mut expr, &mut ctx).unwrap_or_else(|errs| panic!("inference must succeed: {errs:?}"));
+    crate::ccl::infer::typecheck(&expr, &ctx.instances, crate::ccl::infer::CheckMode::Full)
+        .unwrap_or_else(|errs| panic!("the tree must type-check: {errs:?}"));
 }
 
 /// A compute function composed with a refining lambda, then applied:
@@ -2103,9 +2183,10 @@ fn dependent_function_composition() {
         ),
     );
     let mut expr = uniquify::run(Expr::let_bind("fc", Occurrence::mint(), fc, call));
-    infer(&mut expr, &mut TypeInferenceContext::new())
-        .unwrap_or_else(|errs| panic!("inference must succeed: {errs:?}"));
-    typecheck(&expr).unwrap_or_else(|errs| panic!("the tree must type-check: {errs:?}"));
+    let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
+    infer(&mut expr, &mut ctx).unwrap_or_else(|errs| panic!("inference must succeed: {errs:?}"));
+    crate::ccl::infer::typecheck(&expr, &ctx.instances, crate::ccl::infer::CheckMode::Full)
+        .unwrap_or_else(|errs| panic!("the tree must type-check: {errs:?}"));
 }
 
 /// TODO: Allow a comprehension over a collection whose elements read a mutable
@@ -2506,7 +2587,95 @@ i = f(1)
     "},
     6
 )]
+// A sum whose filtered arm's domain reads the definition's own names, the parameter and the
+// filter's source, leaves the definition through the hole at its result. Each call reads the
+// domain at its own argument.
+#[case::a_sum_with_a_filtered_arm_through_a_result_hole(
+    indoc! {"
+        c: Bool = True
+        def f(n) => _ |=> Int:
+            box([x for x in [1, 2, 3] if x > n]) if c else box([1, 2, 3])
+        sum(f(1)) + 10 * sum(f(2))
+    "},
+    35
+)]
+// The same sum, its filter reading only the filter's source.
+#[case::a_sum_with_a_filter_reading_its_source_through_a_result_hole(
+    indoc! {"
+        c: Bool = True
+        def f(n) => _ |=> Int:
+            box([x for x in [1, 2, 3] if x > 1]) if c else box([1, 2, 3])
+        sum(f(1)) + 10 * sum(f(2))
+    "},
+    55
+)]
+// The same sum bound at a hole inside the definition.
+#[case::a_sum_with_a_filtered_arm_bound_at_a_hole(
+    indoc! {"
+        c: Bool = True
+        def f(n):
+            xs: _ |=> Int = box([x for x in [1, 2, 3] if x > n]) if c else box([1, 2, 3])
+            xs
+        sum(f(1)) + 10 * sum(f(2))
+    "},
+    35
+)]
+// The same sum in a definition nested in the one each call copies, used twice.
+#[case::a_sum_with_a_filtered_arm_in_a_nested_definition(
+    indoc! {"
+        c: Bool = True
+        def f(n) => Int:
+            def g(m) => _ |=> Int:
+                box([x for x in [1, 2, 3] if x > m]) if c else box([1, 2, 3])
+            sum(g(n)) + 10 * sum(g(n + 1))
+        f(0) + 100 * f(1)
+    "},
+    3556
+)]
+// The same sum three definitions deep.
+#[case::a_sum_with_a_filtered_arm_three_definitions_deep(
+    indoc! {"
+        c: Bool = True
+        def f(n) => _ |=> Int:
+            def g(m) => _ |=> Int:
+                def k(p) => _ |=> Int:
+                    box([x for x in [1, 2, 3] if x > p]) if c else box([1, 2, 3])
+                k(m)
+            g(n)
+        sum(f(1)) + 10 * sum(f(2))
+    "},
+    35
+)]
 fn a_data_function_type_admits_both_collections(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::Int(expected));
+}
+
+/// A definition returning a lambda whose filter reads the lambda's parameter, and the
+/// definition's own where it does. The comprehension's elements carry the filter, which reads
+/// the source `xs`; resolving the type of `xs`'s elements meets that same filter again, so the
+/// resolution reads itself. Each case returns its sum once that resolution stays inside `xs`'s
+/// own type.
+#[rstest]
+#[timeout(std::time::Duration::from_secs(10))]
+#[case::once(indoc! {"
+    def mk(k):
+        \\xs -> [y + k for y in xs if y > k]
+    sum(mk(1)([1, 2, 3]))
+"}, 7)]
+#[case::twice(indoc! {"
+    def mk(k):
+        \\xs -> [y + k for y in xs if y > k]
+    sum(mk(1)([1, 2, 3])) + sum(mk(2)([1, 5]))
+"}, 14)]
+#[case::a_filter_reading_a_constant(indoc! {"
+    def mk(k):
+        \\xs -> [y + k for y in xs if y > 1]
+    sum(mk(1)([1, 2, 3]))
+"}, 7)]
+// Pinned on the failure rather than ignored, so the case reports when the resolution stops
+// reading itself.
+#[should_panic(expected = "predicate resolution repeated inside its own type slots")]
+fn a_returned_lambda_filtering_its_parameter(#[case] code: &str, #[case] expected: i64) {
     check_scalar(code, Value::Int(expected));
 }
 

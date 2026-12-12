@@ -22,9 +22,14 @@ and `src/std.cambra` is `std`, the core module. `tests/` holds the programs that
 | -- | -- | -- | -- |
 | `std` | [src/std.cambra](src/std.cambra) | the prelude | `Option` with its methods `is_none`, `value` and `unwrap_or`, and the traits operators, loops and aggregates require, with their `@Builtin` instances for base types |
 | `std::random` | [src/std/random.cambra](src/std/random.cambra) | `import std::random` | `next()`, a random `Int` read once per position |
-| `std::http` | [src/std/http.cambra](src/std/http.cambra) | `import std::http` | Nominal HTTP values and pure response helpers |
+| `std::http` | [src/std/http.cambra](src/std/http.cambra) | `import std::http` | Nominal HTTP values, pure response helpers, and readers of a request target's path and query parameters and of a form's fields |
 | `std::http::serve` | [src/std/http/serve.cambra](src/std/http/serve.cambra) | `run std::http::serve(…) as server` | A route's request domain, requests, and complete response connection |
+| `std::string` | [src/std/string.cambra](src/std/string.cambra) | `import std::string` | String length, case, whitespace, character classes, searching, substrings, replacement, repetition and padding, and conversions to and from `Int` and code points |
+| `std::encoding` | [src/std/encoding.cambra](src/std/encoding.cambra) | `import std::encoding` | Base64, URL percent-encoding, HTML escaping and JSON string literals |
+| `std::hash` | [src/std/hash.cambra](src/std/hash.cambra) | `import std::hash` | SHA-256 and HMAC-SHA-256 in hexadecimal, and an `Int` from SHA-256 |
+| `std::math` | [src/std/math.cambra](src/std/math.cambra) | `import std::math` | `abs`, `sign`, `max_of`, `min_of`, `clamp` and `mod` on `Int`s |
 | `std::time` | [src/std/time.cambra](src/std/time.cambra) | `import std::time` | `Instant`, `Duration`, `now()`, durations, and conversions to integer counts and Unix time |
+| `std::txn` | [src/std/txn.cambra](src/std/txn.cambra) | `import std::txn` | The `Realm` trait and `Default`, the realm of a cell, block or `Transaction` that names none |
 
 - **A module whose top level requires or causes something is run; every other module is imported.**
   Importing asserts that a module is shareable: its top level reads nothing from outside the program
@@ -36,9 +41,11 @@ and `src/std.cambra` is `std`, the core module. `tests/` holds the programs that
   language's own constructs answer or require, such as `Option` and `Addable`. The prelude imports
   them, so they read bare.
 - **`@Builtin` marks what the compiler implements.** The declaration states the member's type,
-  and the compiler supplies what CHL cannot state: a trait's answers beyond its instances, and an
-  instance's primitives ([9.16 The std root](../docs/chl-spec.md#916-the-std-root)). Only a std
-  module declares one, and only `std` a `@Builtin` trait or instance.
+  and the compiler supplies what CHL cannot state: a trait's answers beyond its instances, an
+  instance's primitives, and a function's reading or primitive
+  ([9.16 The std root](../docs/chl-spec.md#916-the-std-root)). Only a std module declares one, and
+  only `std` a `@Builtin` trait or instance. A new primitive is an entry in the registry in
+  `src/primitive.rs`, found by the path of its `@Builtin def`.
 - **Every other module holds one concept, named by a noun:** `time`, `http`. A module's members
   read qualified, `time::now()`, so a member does not repeat the module's name: `time::seconds`, not
   `time::time_seconds`.
@@ -117,6 +124,8 @@ compiler's std root, which holds only the modules that compile, with the compile
 program, and every std module it reaches, must parse and resolve its module paths. A module that no
 program loads fails the test.
 
-HTTP runtime tests compile and exercise the embedded module. Other proposed modules are only
-loaded. The `[proposed]` lines record what each module waits on. The compiler's tests compile
-`Option` and the compiler traits through the prelude.
+The programs for implemented libraries also compile against the compiler's embedded std root.
+Runtime tests exercise the implemented functions and HTTP serving; `std::random` is compiled in
+`tests/it/compilation_pipeline/readings.rs` and `std::time` in
+`tests/it/compilation_pipeline/std_time.rs`. Proposed modules are loaded but not checked. Their
+`[proposed]` lines name the constructs they require.

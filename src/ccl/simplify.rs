@@ -55,7 +55,7 @@ use crate::ccl::ccl_utils::{
     PredMemo, apply_primitive, count_free, is_builtin, walk_held_terms_mut,
 };
 use crate::ccl::infer::solver::Closed;
-use crate::ccl::lambda_elim::{id, strength_over, typed_tuple, zip_pair};
+use crate::ccl::lambda_elim::{id, strength_over, zip_of, zip_pair};
 use crate::ccl::ty::FunKind;
 use crate::ccl::{Builtin, Expr, Name, ProjKey, Type, TypedExpr, TypedExprNode};
 
@@ -438,50 +438,6 @@ fn into_zip_arms(expr: Expr) -> Vec<Expr> {
     elts
 }
 
-/// `(𝑓₀, …, 𝑓ₙ) ▷ zip` at `fun_kind`: [`zip_pair`] for two arms, which also types a dependent
-/// pair; otherwise over the arms' shared domain, to the tuple of their codomains, under the
-/// first binder an arm names.
-fn zip_of(arms: Vec<Expr>, fun_kind: &FunKind) -> Expr {
-    if let Ok([f, g]) = <[Expr; 2]>::try_from(arms.duplicate()) {
-        return zip_pair(f, g, fun_kind);
-    }
-    let ty = arms
-        .iter()
-        .map(|a| match a.ty.peel_refinements() {
-            Type::Fun {
-                binder,
-                domain,
-                codomain,
-                ..
-            } => Some((
-                binder.whole().cloned(),
-                (**domain).clone(),
-                (**codomain).clone(),
-            )),
-            _ => None,
-        })
-        .collect::<Option<Vec<_>>>()
-        .and_then(|typed| {
-            let domain = typed.first()?.1.clone();
-            let name = typed.iter().find_map(|(n, _, _)| n.clone());
-            let codomain = Type::Tuple(typed.into_iter().map(|(_, _, c)| c).collect());
-            Some(match name {
-                Some(n) => Type::pi_kinded(n, domain, codomain, fun_kind.clone()),
-                None => Type::Fun {
-                    binder: crate::ccl::FunBinder::None,
-                    fun_kind: fun_kind.clone(),
-                    domain: Box::new(domain),
-                    codomain: Box::new(codomain),
-                    capabilities: crate::ccl::capabilities::Capabilities::none(),
-                },
-            })
-        })
-        .unwrap_or(Type::Hole);
-    let tuple = typed_tuple(arms);
-    let zip = Expr::builtin(Builtin::Zip).with_ty(Type::compute_fun_or_hole(&tuple.ty, &ty));
-    Expr::apply(tuple, zip).with_ty(ty)
-}
-
 /// Returns the inner `f` if `expr` is `curry(f)` i.e.
 /// `Apply { argument: f, function: Builtin(Curry) }`.
 fn as_curry(expr: &Expr) -> Option<&Expr> {
@@ -765,8 +721,10 @@ fn try_compose_identity(expr: &mut Expr) -> bool {
 /// to a sum, or one ending in `unbox`, whose collection is over the witness the sum projects
 /// (`σ₁(𝑐)`). The second is read from the term rather than from the projected domain, because a
 /// history over a projected domain has that type too and is not a generator's source. A `map`
-/// after the `unbox`, which a filter on the generator leaves, keeps its keys.
-fn over_a_witness(source: &Expr) -> bool {
+/// after the `unbox`, which a filter on the generator leaves, keeps its keys. A collection whose
+/// domain the enclosing scope refines, as a group's, is the third such source
+/// ([`over_a_refined_domain`]).
+fn a_generator_source(source: &Expr) -> bool {
     let is_map = |e: &Expr| matches!(&e.node, TypedExprNode::Apply { function, .. } if is_builtin(function, Builtin::Map));
     let ends_in_unbox = match &source.node {
         TypedExprNode::Compose(elts) => elts
@@ -776,7 +734,48 @@ fn over_a_witness(source: &Expr) -> bool {
             .is_some_and(|e| is_builtin(e, Builtin::Unbox)),
         _ => is_builtin(source, Builtin::Unbox),
     };
-    ends_in_unbox || source.ty.codomain().is_some_and(|c| c.sum().is_some())
+    ends_in_unbox
+        || source.ty.codomain().is_some_and(|c| c.sum().is_some())
+        || over_a_refined_domain(source)
+}
+
+/// Whether `source` is a collection `compose_sum_generators` composes a generator with where the
+/// generator's key ranges over the source's own domain: one whose domain a refinement reading the
+/// enclosing scope narrows, as a group's is by the group's key, and that the term reads rather
+/// than builds. A variable, a projection, `id`, or a `const` of one is read. A read followed by
+/// `id ▷ map` is a source too: a filter on the generator leaves that `map` after the read, with
+/// the filter on its codomain (`lambda_elim::split_filtered_generator`). A correlated site or any
+/// other combinator builds its collection, and keeps the form planning reads.
+fn over_a_refined_domain(source: &Expr) -> bool {
+    fn read(e: &Expr) -> bool {
+        match &e.node {
+            TypedExprNode::Var(_) | TypedExprNode::Proj(_) => true,
+            TypedExprNode::Builtin(Builtin::Id) => true,
+            TypedExprNode::Compose(elems) => elems.iter().all(read),
+            TypedExprNode::Apply { argument, function } => {
+                is_builtin(function, Builtin::Const) && read(argument)
+            }
+            _ => false,
+        }
+    }
+    let filter_map = |e: &Expr| {
+        matches!(&e.node, TypedExprNode::Apply { argument, function }
+            if is_builtin(function, Builtin::Map) && is_builtin(argument, Builtin::Id))
+    };
+    let read_then_filter = match &source.node {
+        TypedExprNode::Compose(elems) => match elems.split_last() {
+            Some((last, rest)) if filter_map(last) => !rest.is_empty() && rest.iter().all(read),
+            _ => read(source),
+        },
+        _ => read(source),
+    };
+    read_then_filter
+        && source
+            .ty
+            .codomain()
+            .map(|c| crate::ccl::subst::open_codomain(&source.ty, &c))
+            .and_then(|c| c.domain())
+            .is_some_and(|d| crate::ccl::ccl_utils::refinement_reads_its_scope(&d))
 }
 
 /// Composition with a constant function: `⟨𝑆, 𝑓 ▷ const⟩ ≫ compose  ⟹  𝑆 ≫ map(𝑓)`,
@@ -787,7 +786,7 @@ fn over_a_witness(source: &Expr) -> bool {
 /// whose element function reads nothing from the enclosing scope (`compose_sum_generators`).
 /// Both sides keep `𝑆` and `𝑓`, so the rule relocates no iteration source.
 ///
-/// Scoped to a generator's source ([`over_a_witness`]), the shape the generator rewrite
+/// Scoped to a generator's source ([`a_generator_source`]), the shape the generator rewrite
 /// produces, and to `id`, where the collection is the chain's input: lambda elimination leaves
 /// `⟨id, 𝑓 ▷ const⟩` for a body that maps a collection bound by a `let`. Planning's letrec
 /// recognition reads a history through the unrewritten form, so the rule leaves every other `𝑆`
@@ -799,7 +798,7 @@ fn over_a_witness(source: &Expr) -> bool {
 fn try_compose_constant_function(expr: &mut Expr) -> bool {
     fn constant_function(left: &Expr) -> Option<(&Expr, &Expr)> {
         let (source, lifted) = as_zip(left)?;
-        if !over_a_witness(source) && !is_id(source) && as_curry(source).is_none() {
+        if !a_generator_source(source) && !is_id(source) && as_curry(source).is_none() {
             return None;
         }
         Some((source, as_const(lifted)?))
@@ -882,7 +881,7 @@ fn try_compose_constant_function(expr: &mut Expr) -> bool {
 fn try_compose_with_strength(expr: &mut Expr) -> bool {
     fn curried_function(left: &Expr) -> Option<(&Expr, &Expr)> {
         let (source, curried) = as_zip(left)?;
-        if !over_a_witness(source) {
+        if !a_generator_source(source) {
             return None;
         }
         Some((source, as_curry(curried)?))
@@ -1056,6 +1055,7 @@ fn builtin_preserves_domain(builtin: &Builtin) -> bool {
         | Builtin::NotFn
         | Builtin::IntToUint
         | Builtin::IntEqUint
+        | Builtin::Primitive(_)
         | Builtin::CtorIs(_)
         | Builtin::CtorPayload(_)
         | Builtin::VariantWrap(_)

@@ -1,0 +1,65 @@
+//! The region a mutable-variable read requires, from the parts of its value the program uses
+//! (`crate::ccl::mut_read::selections`).
+//!
+//! A mention reading a variable begins a [`Selection`]: the variable's whole value, recorded on
+//! nothing yet. Emission drives the walk [`Selecting`] provides: a node that selects a part of an
+//! operand's value takes the operand's selection as the operand leaves emission, extends it by its
+//! step, and yields it in turn, and a `let` that copies its right-hand side binds that selection
+//! to its binder. Wherever a selection is used any other way it is demanded: its region is
+//! recorded on the mention's own capability variable, since the mention performs the read. A
+//! capability variable resolves through its edges when it is read, so a region recorded after the
+//! mention left emission reaches every variable the mention's reaches.
+
+use std::rc::Rc;
+
+use crate::ccl::{
+    Name,
+    capabilities::{Capability, CapabilityVar, Requirement},
+    mut_read::selections::{Selected, Selecting, Selector, Step},
+    place::{EvaluatedKey, Footprint, FootprintStep},
+};
+
+use super::context::InferCtx;
+
+/// A part of a read's value, which a use records on the read's mention when it takes it whole.
+#[derive(Clone)]
+pub(crate) struct Selection {
+    /// The mention's own capability variable.
+    var: Rc<CapabilityVar>,
+    region: Footprint,
+}
+
+impl Selection {
+    pub(super) fn of_variable(var: Rc<CapabilityVar>, name: &Name) -> Self {
+        Self {
+            var,
+            region: name.clone().into(),
+        }
+    }
+}
+
+impl Selected for Selection {
+    fn select(&mut self, step: &Step<'_>) {
+        self.region.path.push(match step {
+            Step::Same => return,
+            Step::Field(key) => FootprintStep::Field((*key).clone()),
+            Step::Entry(key) | Step::Checked(key) => FootprintStep::Index(EvaluatedKey::of(key)),
+        });
+    }
+}
+
+impl Selecting for InferCtx {
+    type Selection = Selection;
+
+    fn selector(&mut self) -> &mut Selector<Selection> {
+        &mut self.selector
+    }
+
+    /// Record the selection's region on the mention, which performs the read.
+    fn demand(&mut self, selection: Selection) {
+        self.record_capability_on(
+            &selection.var,
+            Capability::Requires(Requirement::read_region(selection.region)),
+        );
+    }
+}

@@ -20,7 +20,7 @@ use std::rc::Rc;
 use smol_str::SmolStr;
 
 use super::{LoweringContext, LoweringError};
-use crate::ccl::constant::{ConstFunction, ConstParam, ConstTerm};
+use crate::ccl::constant::{ConstFunction, ConstParam, ConstPrimitive, ConstTerm};
 use crate::ccl::{ArithmeticKind, BinOpKind, CompareKind, Lit, LogicKind, ProjKey};
 use crate::chl_parser::ast::{
     AssignTarget, BinOp as ChlBinOp, BoolOp, CmpOp, Expr as ChlExpr, Lit as ChlLit,
@@ -416,6 +416,7 @@ impl LoweringContext {
         start: usize,
     ) -> Result<ConstFunction, Refused> {
         let ChlStmt::FunctionDef {
+            name,
             params,
             body,
             builtin,
@@ -424,15 +425,6 @@ impl LoweringContext {
         else {
             unreachable!("a function binding is a `def`");
         };
-        // The compiler supplies a `@Builtin` function's body, which is no constant term.
-        if let Some(at) = builtin {
-            return Err(refused(
-                *at,
-                "this function's body is the compiler's, and a function called in a constant \
-                 has a body of constants",
-            )
-            .into());
-        }
         let mut terms = Vec::new();
         for param in params {
             if let Some(annotation) = &param.annotation
@@ -454,6 +446,52 @@ impl LoweringContext {
                 .locals
                 .push((param.spelling.clone(), ConstTerm::Param(param.clone())));
             terms.push(param);
+        }
+        if let Some(at) = builtin {
+            let primitive = self
+                .module
+                .labels
+                .as_ref()
+                .filter(|module| module.is_std())
+                .and_then(|module| {
+                    crate::primitive::Primitive::supplied_by(&module.to_string(), &name.node)
+                });
+            let Some(primitive) = primitive else {
+                return Err(refused(
+                    *at,
+                    "a function called in a constant reads only its arguments and constants",
+                )
+                .into());
+            };
+            if primitive.arity() != terms.len() {
+                return Err(refused(
+                    *at,
+                    "the primitive's declaration has the wrong parameter count",
+                )
+                .into());
+            }
+            let option = self.module.qualifiers.values().find_map(|qualifier| {
+                qualifier
+                    .reachable()?
+                    .nominal
+                    .values()
+                    .find(|member| member.public && member.decl.is_option())
+                    .map(|member| Rc::clone(&member.decl))
+            });
+            let primitive = ConstPrimitive::new(primitive, option).ok_or_else(|| {
+                refused(
+                    *at,
+                    "a primitive returning Option must reach std's Option declaration",
+                )
+            })?;
+            let body = ConstTerm::Primitive(
+                primitive,
+                terms.iter().cloned().map(ConstTerm::Param).collect(),
+            );
+            return Ok(ConstFunction {
+                params: terms,
+                body,
+            });
         }
         let Some((last, bindings)) = body.split_last() else {
             unreachable!("a `def` has a body");

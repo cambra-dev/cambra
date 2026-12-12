@@ -72,8 +72,7 @@ use cambra::ccl::load::LoadedProgram;
 use cambra::{
     ccl::context::{CompileResultExt, GlobalContext, compile_program},
     interpreter::{
-        ColumnValue, FuncBinding, Tile, Value, bindings_are_list,
-        tile_operators::scalar_tile_to_column_value,
+        FuncBinding, Tile, Value, bindings_are_list, tile_operators::scalar_tile_to_column_value,
     },
 };
 
@@ -93,7 +92,7 @@ use super::panic_message::panic_message;
 /// brief:
 /// - Scalars: `10`, `"hello"`, `true`, `()`.
 /// - Lists (sequential-UInt-domain functions): `Function [ a, b, c ]`.
-/// - GroupBy-style maps: `Function [ k0 -> v0, k1 -> v1 ]`, sorted by key.
+/// - GroupBy-style maps: `Function [ k0: v0, k1: v1 ]`, sorted by key.
 /// - Joins (Record-domain functions): `Function [ r0, r1, … ]`, sorted by
 ///   the codomain record's natural order (alphabetical fields).
 pub fn expect_scalar(source: &str, expected: &str) {
@@ -201,7 +200,7 @@ pub fn expect_scalar_currently_buggy(source: &str, current_buggy_output: &str) {
 /// descriptor.
 ///
 /// `program_name` is the test-programs subdirectory name (e.g.
-/// `"streaming_echo"`).  The command line runs as the test executable
+/// `"streaming_echo"`).  The command line runs as the `cambra` executable
 /// ([`crate::it::cli`]).
 ///
 /// Output verification is substring-based because the binary prints
@@ -289,7 +288,7 @@ fn run_loaded_to_tile(loaded: &LoadedProgram) -> Tile {
 /// - `Tile::DataFunction` with a scalar or record codomain →
 ///   `Function [ … ]`.  The list contents depend on the domain shape:
 ///   - Sequential UInt domain (plain list): `[v0, v1, …]` in domain order.
-///   - Scalar non-sequential domain (GroupBy key column): `[k -> v, …]`
+///   - Scalar non-sequential domain (GroupBy key column): `[k: v, …]`
 ///     sorted by key.  GroupBy emits in HashMap iteration order, which
 ///     varies run-to-run.
 ///   - Record domain (synthetic join cross-product index, opaque to the
@@ -300,7 +299,7 @@ fn run_loaded_to_tile(loaded: &LoadedProgram) -> Tile {
 /// shape.
 pub fn tile_to_canonical(tile: Tile) -> String {
     match tile {
-        Tile::Scalar(cv) => {
+        cv @ Tile::Scalar(_) => {
             let v = cv
                 .as_single()
                 .unwrap_or_else(|| panic!("scalar tile must hold exactly one element, got {cv:?}"));
@@ -326,7 +325,7 @@ pub fn tile_to_canonical(tile: Tile) -> String {
                 })
                 .collect();
 
-            let domain_is_opaque = matches!(domain, ColumnValue::Records(_));
+            let domain_is_opaque = matches!(*domain, Tile::Record { .. });
             if domain_is_opaque {
                 // Join output: drop the synthetic Record key, sort codomain
                 // values for stability, and present as a sequential list.

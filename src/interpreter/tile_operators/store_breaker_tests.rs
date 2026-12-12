@@ -3,8 +3,6 @@
 //! `crate::interpreter::dispatcher::loop_scope`, and a transaction store of two writers, each
 //! writer's source an input of its own.
 
-use std::sync::PoisonError;
-
 use indoc::indoc;
 
 use crate::ccl::context::{CompiledProgram, GlobalContext, compile_program};
@@ -72,7 +70,7 @@ impl Compiled {
         let store = fan.store().expect("the program subscribed its store");
         store
             .write()
-            .as_breaking_mut()
+            .as_breaking()
             .expect("a store breaks a pipeline")
             .begin_run();
         Self {
@@ -84,11 +82,9 @@ impl Compiled {
 
     /// Call `f` with the store as a pipeline breaker, placed in a pipeline as a dispatched run puts
     /// it.
-    fn breaker<R>(&self, f: impl FnOnce(&mut dyn BreakingProducer) -> R) -> R {
-        let mut store = self.store.write();
-        let store = store
-            .as_breaking_mut()
-            .expect("a store is a pipeline breaker");
+    fn breaker<R>(&self, f: impl FnOnce(&dyn BreakingProducer) -> R) -> R {
+        let store = self.store.write();
+        let store = store.as_breaking().expect("a store is a pipeline breaker");
         f(store)
     }
 
@@ -107,8 +103,6 @@ impl Compiled {
         });
         let guard = keys_between(position, position);
         self.drive()
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
             .consume_in_pipeline(InputId::ONLY, guard.clone());
         self.breaker(|store| store.consume_in_pipeline(InputId::ONLY, guard));
     }
@@ -201,7 +195,7 @@ fn a_morsel_whose_positions_have_not_arrived_steps_nothing() {
 /// and then 20, writer 1 takes 5. Consuming writer 0 first commits 10 and 20 before 5.
 const TWO_WRITERS: &str = indoc! {"
     out = test_sink()
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     for r in [10, 20]:
         with begin():
             pool := pool - r

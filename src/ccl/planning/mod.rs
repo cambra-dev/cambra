@@ -30,7 +30,7 @@ use crate::ccl::{
     BaseType, BinOpKind, Builtin, CompareKind, Expr, Lit, LogicKind, Name, ProjKey, Type,
     TypedExprNode,
     ccl_utils::apply_primitive,
-    infer::{CheckMode, InferError, solver::traits::InstanceTable, typecheck_in},
+    infer::{CheckMode, InferError, solver::traits::InstanceTable, typecheck_fragment},
     lambda_elim::{self, compose, id},
     provenance,
     simplify::simplify,
@@ -61,13 +61,6 @@ pub(crate) struct PlanningCtx {
     pub(super) checker: FragmentChecker,
 }
 
-/// The context of a program that declares no instance, before realization.
-impl Default for PlanningCtx {
-    fn default() -> PlanningCtx {
-        PlanningCtx::of(FragmentChecker::default())
-    }
-}
-
 impl PlanningCtx {
     fn of(checker: FragmentChecker) -> PlanningCtx {
         PlanningCtx {
@@ -77,8 +70,9 @@ impl PlanningCtx {
     }
 }
 
-/// The check planning runs on each term it builds: [`typecheck_in`] against the program's
-/// instances, in the mode of the check planning's input answers to.
+/// The check planning runs on each term it builds: [`typecheck_fragment`] against the program's
+/// instances, in the mode of the check planning's input answers to. A term planning builds
+/// stands inside the program, so the binders it reads from around it are in scope.
 #[derive(Clone)]
 pub(super) struct FragmentChecker {
     /// The program's instances: a rewrite's term can state an obligation an instance the
@@ -87,19 +81,21 @@ pub(super) struct FragmentChecker {
     mode: CheckMode,
 }
 
-/// The check of a program that declares no instance, with every refinement kept.
-impl Default for FragmentChecker {
-    fn default() -> FragmentChecker {
-        FragmentChecker {
-            instances: InstanceTable::std(),
-            mode: CheckMode::Full,
-        }
-    }
+/// The check of a program that declares no instance of its own, `std`'s lowered afresh
+/// ([`crate::ccl::lower::std_instances`]), with every refinement kept.
+#[cfg(test)]
+pub(super) fn std_checker() -> FragmentChecker {
+    FragmentChecker::new(Rc::new(crate::ccl::lower::std_instances()), CheckMode::Full)
 }
 
 impl FragmentChecker {
+    /// The check of a program declaring `instances`, in `mode`.
+    pub(super) fn new(instances: Rc<InstanceTable>, mode: CheckMode) -> FragmentChecker {
+        FragmentChecker { instances, mode }
+    }
+
     pub(super) fn check(&self, fragment: &Expr) -> Result<(), Vec<InferError>> {
-        typecheck_in(fragment, &self.instances, self.mode)
+        typecheck_fragment(fragment, &self.instances, self.mode)
     }
 }
 
@@ -158,17 +154,15 @@ pub fn run(expr: Expr, instances: &Rc<InstanceTable>, mode: CheckMode) -> Result
             expr,
             Root::Program,
             &PlanningPhase::ALL,
-            &mut PlanningCtx::of(FragmentChecker {
-                instances: Rc::clone(instances),
-                mode,
-            }),
+            &mut PlanningCtx::of(FragmentChecker::new(Rc::clone(instances), mode)),
         )
     })?;
     // Projection pruning runs on the planned program, after the final `simplify`
     // ([`PlanningPhase::Cleanup`]). Every phase matches a source in the shape it has when the
     // source is read whole, and pruning retypes the source from the record to the leaves its
-    // chain reads. It follows the point-free chain heads planning leaves, so it needs the
-    // identities and nested compositions the last `simplify` removes.
+    // chain reads, and pairs each strength with only what its mapped body reads. It follows the
+    // point-free chain heads planning leaves, so it needs the identities and nested compositions
+    // the last `simplify` removes.
     projection_pruning::run(&mut expr);
     Ok(expr)
 }
@@ -651,7 +645,6 @@ mod tests {
     use crate::ccl::Expr;
     use crate::ccl::Occurrence;
     use crate::ccl::RecordEntry;
-    use crate::ccl::infer::typecheck;
     use crate::ccl::symbolic::symbolic;
     // `super::*` also glob-imports `lambda_elim::compose` into scope; name the
     // test-helper `compose` (`Expr::compose`) explicitly so it wins over the
@@ -717,7 +710,8 @@ mod tests {
         // After replacement, should be identity function
         assert!(matches!(expr.node, TypedExprNode::Builtin(Builtin::Id)));
         assert_eq!(expr.ty, fun_ty(int_ty_val.clone(), int_ty_val));
-        typecheck(&expr).expect("Type checking failed after replacement");
+        crate::ccl::infer::typecheck_against_std(&expr)
+            .expect("Type checking failed after replacement");
     }
 
     #[test]
@@ -738,7 +732,8 @@ mod tests {
         } else {
             panic!("Expected Compose node");
         }
-        typecheck(&expr).expect("Type checking failed after replacement");
+        crate::ccl::infer::typecheck_against_std(&expr)
+            .expect("Type checking failed after replacement");
     }
 
     // Tests for is_constant helper
@@ -811,7 +806,8 @@ mod tests {
 
         // After replacement, should be Apply with zip function
         assert!(matches!(expr.node, TypedExprNode::Apply { .. }));
-        typecheck(&expr).expect("Type checking failed after replacement");
+        crate::ccl::infer::typecheck_against_std(&expr)
+            .expect("Type checking failed after replacement");
     }
 
     // Tests for replace_tuple_project_with_id with Tuple expressions
@@ -848,7 +844,8 @@ mod tests {
         } else {
             panic!("Expected tuple type");
         }
-        typecheck(&expr).expect("Type checking failed after replacement");
+        crate::ccl::infer::typecheck_against_std(&expr)
+            .expect("Type checking failed after replacement");
     }
 
     #[test]
@@ -875,7 +872,8 @@ mod tests {
 
         // After replacement, should still be a Tuple
         assert!(matches!(expr.node, TypedExprNode::Tuple(_)));
-        typecheck(&expr).expect("Type checking failed after replacement");
+        crate::ccl::infer::typecheck_against_std(&expr)
+            .expect("Type checking failed after replacement");
     }
 
     #[test]
@@ -949,7 +947,12 @@ mod tests {
         let mut expr = Expr::let_bind("xs".to_string(), Occurrence::mint(), list_123(), body_chain)
             .with_ty(list_ty);
 
-        insert_iterate_markers(&mut expr, &mut Default::default(), &PredMemo::new()).unwrap();
+        insert_iterate_markers(
+            &mut expr,
+            &mut PlanningCtx::of(std_checker()),
+            &PredMemo::new(),
+        )
+        .unwrap();
 
         let TypedExprNode::Let {
             bound_expr, body, ..
@@ -984,7 +987,12 @@ mod tests {
             fun_ty(fun_ty(Type::UIntRange(3), int.clone()), int.clone()),
             int,
         );
-        insert_iterate_markers(&mut expr, &mut Default::default(), &PredMemo::new()).unwrap();
+        insert_iterate_markers(
+            &mut expr,
+            &mut PlanningCtx::of(std_checker()),
+            &PredMemo::new(),
+        )
+        .unwrap();
         let TypedExprNode::Apply { argument, function } = &expr.node else {
             panic!("expected Apply, got: {}", symbolic(&expr));
         };
@@ -1024,7 +1032,12 @@ mod tests {
             ("n".into(), int),
         ]));
 
-        insert_iterate_markers(&mut expr, &mut Default::default(), &PredMemo::new()).unwrap();
+        insert_iterate_markers(
+            &mut expr,
+            &mut PlanningCtx::of(std_checker()),
+            &PredMemo::new(),
+        )
+        .unwrap();
 
         let TypedExprNode::Record(outs) = &expr.node else {
             panic!("expected a record, got: {}", symbolic(&expr));

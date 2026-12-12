@@ -1,6 +1,6 @@
-use crate::ccl::Label;
 use crate::ccl::RecordEntry;
 use crate::ccl::infer::solver::Closed;
+use crate::ccl::{F_ENTRY_ACCESSES, Label};
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ReadInPipeline as _;
 use bit_set::BitSet;
@@ -10,8 +10,8 @@ use std::sync::PoisonError;
 
 use crate::{
     ccl::{
-        AggregateKind, Builtin, Expr, F_WRITES, FieldKey, Lit, Name, ProjKey, Reading, TagMap,
-        TransactKey, Type, TypedExprNode, WriterSite,
+        AggregateKind, Builtin, Expr, FieldKey, Lit, Name, ProjKey, Reading, TagMap, TransactKey,
+        Type, TypedExprNode, WriterSite,
         ccl_utils::strip_refinements,
         ccl_utils::{free_names, is_trivially_true_predicate},
         content_hash::{ContentHash, content_hash},
@@ -22,7 +22,6 @@ use crate::{
     interpreter::{
         BaseType,
         BinOpKind as InterpreterBinOp,
-        ColumnValue,
         CurryLevel,
         DataSourceDomainExtentImpl,
         Extent,
@@ -375,6 +374,8 @@ struct KeyReadInfo {
     /// record, and an identity has to be unique per program. Assigned by the walk
     /// the guard also reads ([`state_identities`]).
     carried: Option<VarPath>,
+    /// The component this key supplies where the carried variable is a product cell.
+    cell_part: Option<ProjKey>,
     /// The runtime key the variable's value lives under in the commit store map
     /// (`commit` stores only; `Value::Unit` for induction stores).
     runtime_key: Value,
@@ -397,6 +398,46 @@ impl KeyReadInfo {
     }
 }
 
+fn carried_extent(keys: &[&KeyReadInfo]) -> Extent {
+    match keys {
+        [key] if key.cell_part.is_none() => key.value_extent.clone(),
+        parts => Extent::Record(
+            parts
+                .iter()
+                .map(|key| {
+                    (
+                        key.cell_part
+                            .as_ref()
+                            .expect("a split cell has component keys")
+                            .runtime_key(),
+                        key.value_extent.clone(),
+                    )
+                })
+                .collect(),
+        ),
+    }
+}
+
+fn carried_value(tile: &Tile, keys: &[&KeyReadInfo]) -> Option<Value> {
+    match keys {
+        [key] if key.cell_part.is_none() => store_value_now(tile, &key.runtime_key),
+        parts => parts
+            .iter()
+            .map(|key| {
+                let component = key
+                    .cell_part
+                    .as_ref()
+                    .expect("a split cell has component keys");
+                Some((
+                    component.runtime_key(),
+                    store_value_now(tile, &key.runtime_key)?,
+                ))
+            })
+            .collect::<Option<_>>()
+            .map(Value::Record),
+    }
+}
+
 impl StoreReadInfo {
     /// This store's keys that carry state, each with the identity it carries it
     /// under.
@@ -404,6 +445,14 @@ impl StoreReadInfo {
         self.keys
             .values()
             .filter_map(|k| k.carried.as_ref().map(|path| (path, k)))
+    }
+
+    fn carried_variables(&self) -> HashMap<&VarPath, Vec<&KeyReadInfo>> {
+        let mut variables: HashMap<_, Vec<_>> = HashMap::new();
+        for (path, key) in self.carried_keys() {
+            variables.entry(path).or_default().push(key);
+        }
+        variables
     }
 }
 
@@ -680,8 +729,8 @@ impl OperatorMap {
             // its seed where the store has decided nothing. A store that has run no
             // position still holds a value to hand on: its own init, or — for one
             // this version already resumed — the value the version before it left.
-            for (path, key) in info.carried_keys() {
-                if let Some(value) = store_value_now(&tile, &key.runtime_key) {
+            for (path, keys) in info.carried_variables() {
+                if let Some(value) = carried_value(&tile, &keys) {
                     let prior = out.insert(path.clone(), value);
                     debug_assert!(
                         prior.is_none(),
@@ -697,10 +746,10 @@ identities is not distinguishing them",
     /// The extent the graph's store declares for `path`, which is what a value
     /// read off it is.
     fn declared_extent(&self, path: &VarPath) -> Option<Extent> {
-        self.stores()
-            .flat_map(StoreReadInfo::carried_keys)
-            .find(|(p, _)| *p == path)
-            .map(|(_, key)| key.value_extent.clone())
+        self.stores().find_map(|store| {
+            let keys = store.carried_variables();
+            keys.get(path).map(|keys| carried_extent(keys))
+        })
     }
 
     /// Whether the variable at `path` is declared at a type that mentions a nominal type.
@@ -1262,7 +1311,10 @@ records one and the only site a `Transact` reaches"
         if !spent_but_rebuildable {
             self.rebuilt.insert(name.clone());
         }
-        let bound_op = convert_impl(bound_expr, bound_input, self)?;
+        // A definiens is a chain, so it fuses as a chain's prefix does: a conditional the body
+        // matches on is computed in one program even where the arms reading the variable do not
+        // fuse with it.
+        let bound_op = convert_as_chain(bound_expr, bound_input, self)?;
         let fan = Arc::new(FanOut::new(Arc::new(Memo::new(bound_op))));
         // An `Aligned` operator is offered to the next version even though it
         // will not be kept: the offer is keyed by the node, and declining is the
@@ -1434,6 +1486,17 @@ records one and the only site a `Transact` reaches"
         )
     }
 
+    /// A per-row current-value slot of the nested store `fan` for the reader `reader`, which
+    /// starts where [`Self::slot_read_by`] would ([`FanOut::current_slot_read_by`]).
+    fn current_slot_read_by(&self, fan: &FanOut, reader: &Expr) -> Arc<dyn TileOperator> {
+        let node = reader.node_id();
+        fan.current_slot_read_by(
+            SlotReader::new(node),
+            self.correspondence.previous(node).map(SlotReader::new),
+            &self.operator_map.version,
+        )
+    }
+
     /// Record `entry` under `node` as this compilation's.
     fn record(&mut self, node: NodeId, entry: Recorded) {
         self.operator_map.entries.insert(node, entry);
@@ -1581,7 +1644,7 @@ in it has a correspondent",
         }
 
         for info in predecessor.stores() {
-            for (path, key) in info.carried_keys() {
+            for (path, keys) in info.carried_variables() {
                 let Some(decl) = declared.get(path) else {
                     // Declared by the new version or read by a `@LoadFrom`: an *or*,
                     // and doing both is ordinary — that is how a program keeps
@@ -1594,16 +1657,17 @@ in it has a correspondent",
                 // A declared type the conversion context cannot resolve to an
                 // extent is a compile error the real compile will raise with its
                 // own diagnostic; the extent comparison has nothing to add.
-                if key.holds_nominal || decl.ty.mentions_nominal() {
+                if keys.iter().any(|key| key.holds_nominal) || decl.ty.mentions_nominal() {
                     out.push(StateConflict::NominalState { path: path.clone() });
-                } else if let Ok(extent) = self.extent_of(&decl.ty)
-                    && extent != key.value_extent
-                {
-                    out.push(StateConflict::Retyped {
-                        path: path.clone(),
-                        held: key.value_extent.clone(),
-                        declared: extent,
-                    });
+                } else if let Ok(extent) = self.extent_of(&decl.ty) {
+                    let held = carried_extent(&keys);
+                    if extent != held {
+                        out.push(StateConflict::Retyped {
+                            path: path.clone(),
+                            held,
+                            declared: extent,
+                        });
+                    }
                 }
                 if let Some(now) = site_moved(path, info.site, &declared) {
                     out.push(StateConflict::Moved {
@@ -1676,18 +1740,22 @@ in it has a correspondent",
             // into. Only a variable with neither begins empty, so only those can be
             // missing a prefix — counting a loaded one as fresh reported a position that
             // was never lost, and taking it as proof the store restarts hid one that was.
+            let loaded: HashSet<_> = vars
+                .iter()
+                .filter(|v| load_from_derived.contains(&v.key.init.node_id()))
+                .map(|v| &v.path)
+                .collect();
+            let resumes = |path: &VarPath| carried.contains_key(path) || loaded.contains(path);
+            let mut fresh_paths = HashSet::new();
             let fresh: Vec<&VarPath> = vars
                 .iter()
-                .filter(|v| {
-                    !carried.contains_key(&v.path)
-                        && !load_from_derived.contains(&v.key.init.node_id())
-                })
                 .map(|v| &v.path)
+                .filter(|path| !resumes(path) && fresh_paths.insert(*path))
                 .collect();
             if fresh.is_empty() {
                 continue;
             }
-            let continues = fresh.len() < vars.len();
+            let continues = vars.iter().any(|v| resumes(&v.path));
             let Some(writer_sources) = sources.get(&node) else {
                 continue;
             };
@@ -2076,7 +2144,7 @@ the compilation declined outlives it here"
             // `CommitTime`); its positions are minted at runtime, like a data
             // source's. `transact_phase` emits `Mut(V, Txn)` stores, so this is a
             // live path — a transactional store's history domain converts here.
-            Type::Txn => Ok(Extent::Base(BaseType::UInt)),
+            Type::Txn(_) => Ok(Extent::Base(BaseType::UInt)),
             // A **bare witness reference**, rejected by name rather than through the catch-all
             // below. A sum converts through [`Self::witness_domain_extent`], which reads the
             // bound off the binder; reaching here instead means the reference stands at a
@@ -2161,15 +2229,35 @@ fn convert_at(
     converted
 }
 
-/// [`convert_impl`] one level in from the enclosing node: what a node that lifts `expr`
+/// [`convert_as_chain`] one level in from the enclosing node: what a node that lifts `expr`
 /// over the elements of its input's values converts it at.
+///
+/// A lone `zip` of element-wise arms, `(.a, .b ≫ …) ▷ zip ▷ map`, is read as a chain of one, so
+/// where [`fusable_prefix`] accepts it, it is one scalar program over the elements rather than a
+/// fan-out, a map per arm, and a zip.
 fn convert_lifted(
     expr: &Expr,
     input: Option<Arc<dyn TileOperator>>,
     ctx: &mut OpConversionContext,
 ) -> Result<Arc<dyn TileOperator>, ConversionError> {
     let level = CurryLevel::new(ctx.level().index() + 1);
-    convert_at(expr, input, level, ctx)
+    let enclosing = ctx.level.replace(level);
+    let converted = convert_as_chain(expr, input, ctx);
+    ctx.level = enclosing;
+    converted
+}
+
+/// `expr` converted as a chain: a `Compose` through its own arm, any other term as a chain of
+/// one ([`convert_chain`]), so [`fusable_prefix`] reads both.
+fn convert_as_chain(
+    expr: &Expr,
+    input: Option<Arc<dyn TileOperator>>,
+    ctx: &mut OpConversionContext,
+) -> Result<Arc<dyn TileOperator>, ConversionError> {
+    match &expr.node {
+        TypedExprNode::Compose(_) => convert_impl(expr, input, ctx),
+        _ => convert_chain(std::slice::from_ref(expr), input, ctx),
+    }
 }
 
 fn convert_impl_inner(
@@ -2195,8 +2283,6 @@ fn convert_impl_inner(
         TypedExprNode::Compose(elems) => {
             let mut result = input;
             let mut rest = elems.as_slice();
-            // The steps after one that narrows the keys see a subset of the chain's input.
-            let mut narrowed_here = 0;
             // A nested store's read heads the chain as two elements, `__hist ≫ .k` or its
             // zip with the steps on its values, and is the leaf the rest takes.
             if let [head @ .., _] = elems.as_slice()
@@ -2222,45 +2308,7 @@ fn convert_impl_inner(
                     rest = &elems[2..];
                 }
             }
-            while let [elem, after @ ..] = rest {
-                if let Some(fused) = result
-                    .as_deref()
-                    .and_then(|input| fusable_prefix(rest, input.tiling(), ctx))
-                {
-                    let input = result.take().expect("fusable_prefix read an input");
-                    // The map replaces the chain up to its last element, whose result it
-                    // yields, so that element is the expression it belongs to.
-                    let last = &rest[fused.consumed - 1];
-                    debug_assert!(
-                        last.ty
-                            .codomain()
-                            .and_then(|ty| ctx.bound_of(&ty).ok())
-                            .is_some_and(|want| extent_shapes_agree(&fused.codomain, &want)),
-                        "the fused prefix yields {}, where its last element {} has type {}",
-                        fused.codomain,
-                        symbolic(last),
-                        last.ty
-                    );
-                    let _scope = crate::ccl::provenance::converting(last.node_id());
-                    result = Some(apply_scalar_expr(
-                        input,
-                        fused.program,
-                        fused.domain,
-                        fused.codomain,
-                        ctx.level(),
-                    ));
-                    rest = &rest[fused.consumed..];
-                    continue;
-                }
-                result = Some(convert_impl(elem, result.take(), ctx)?);
-                if crate::ccl::simplify::narrows_keys(elem) {
-                    ctx.narrowed += 1;
-                    narrowed_here += 1;
-                }
-                rest = after;
-            }
-            ctx.narrowed -= narrowed_here;
-            Ok(result.unwrap())
+            convert_chain(rest, result, ctx)
         }
 
         TypedExprNode::Lambda { .. } => {
@@ -2306,7 +2354,9 @@ fn convert_impl_inner(
         // When `v` is used 0/1 times in `body`, this materialises the
         // iteration twice instead of inlining — a runtime cost we accept
         // for correctness simplicity.  See the matching comment in
-        // [`crate::ccl::lambda_elim`]'s let-in-lambda rule.
+        // [`crate::ccl::lambda_elim`]'s let-in-lambda rule.  A `let` inside an
+        // element-wise chain is fused into its scalar program instead
+        // (`scalar_expr::fuse_prefix`), which reads the definiens once.
         TypedExprNode::Let {
             binding,
             bound_expr,
@@ -2335,12 +2385,27 @@ fn convert_impl_inner(
         // `𝐹 ▷ strength_over`: each input beside each value of the collection `𝐹` gives for
         // it, under that value's key. The input is fanned to the row side and to `𝐹`, and both
         // feed the product directly: no pair is built between them to be taken apart again.
+        //
+        // With a part, `(𝐹, 𝑝) ▷ strength_over`, the row side is `𝑝` of the input: only the
+        // part the values are paired with.
         TypedExprNode::Apply { argument, function }
             if as_builtin(function) == Some(Builtin::StrengthOver) =>
         {
             let input = expect_input(input, "strength_over")?;
-            strength_over_at(input, ctx, |slot, ctx| {
-                convert_impl(argument, Some(slot), ctx)
+            let (source, part) = match &argument.node {
+                TypedExprNode::Tuple(operands) => match operands.as_slice() {
+                    [source, part] => (source, Some(part)),
+                    _ => {
+                        return Err(ConversionError::Unsupported(format!(
+                            "a `strength_over` with a part takes a source and the part, got `{}`",
+                            symbolic(argument)
+                        )));
+                    }
+                },
+                _ => (argument.as_ref(), None),
+            };
+            strength_over_at(input, part, ctx, |slot, ctx| {
+                convert_impl(source, Some(slot), ctx)
             })
         }
 
@@ -2875,7 +2940,7 @@ fn convert_impl_inner(
             // dependent tuple's second component (`src/ccl/planning/correlated.rs`,
             // `keys_family`), or `const(𝐾)` where every row reads one collection. Each row
             // goes beside its own collection, `𝐹 ▷ strength_over`.
-            let pairs = strength_over_at(outer, ctx, |slot, ctx| {
+            let pairs = strength_over_at(outer, None, ctx, |slot, ctx| {
                 convert_impl(source, Some(slot), ctx)
             })?;
             // The morphism runs once per pair, over the iteration `strength_over` appends.
@@ -3272,6 +3337,19 @@ fn convert_impl_inner(
                         ctx.level(),
                     )))
                 }
+                Builtin::Primitive(p) => {
+                    let codomain = match expr.ty.codomain() {
+                        Some(codomain) => ctx.extent_of(&codomain)?,
+                        None => {
+                            return Err(ConversionError::TypeError(format!(
+                                "{} must have a function type, got {}",
+                                p.spelling(),
+                                expr.ty
+                            )));
+                        }
+                    };
+                    apply_primitive(input, *p, codomain, ctx.level())
+                }
                 b if let Some(op) = builtin_to_binop(b.clone()) => {
                     apply_binop(input, op, ctx.level())
                 }
@@ -3394,7 +3472,7 @@ fn convert_impl_inner(
         // whole `Type::Variant`: the constructed tag names a fixed position, and
         // the payload op feeds that variant column while the others stay empty.
         // Compiles to a `Scalar(Union)` tile via `VariantWrap` — the net-new
-        // runtime construct that mirrors `ColumnValue::Union`, reusing the union
+        // runtime construct that mirrors `Tile::Union`, reusing the union
         // column machinery already built for `iterate`/`++`.
         // A nominal constructor builds the same column: its value is the union row of its
         // type's representation (`Type::structure`).
@@ -3596,7 +3674,7 @@ fn compile_list_fn(
     let domain = Extent::uint_range(uint_of_row(elts.len()));
     let tiling = Tiling::data_function(domain.clone(), values_tiling);
     let tile = Tile::data_function(
-        ColumnValue::from_values((0..elts.len()).map(Value::uint_from_row).collect(), &domain),
+        Tile::from_values((0..elts.len()).map(Value::uint_from_row).collect(), &domain),
         Box::new(values),
         // Every key a literal writes down is present, and no more are coming.
         Predicate::True,
@@ -3662,7 +3740,7 @@ fn list_levels(elts: &[&Expr], elt_extent: &Extent) -> Result<(Tile, Tiling), Co
             Ok((
                 Tile::grouped(
                     row_starts,
-                    ColumnValue::from_values(level, keys),
+                    Tile::from_values(level, keys),
                     Box::new(values_tile),
                     // Every key a literal writes down is present, and no more are coming.
                     Predicate::True,
@@ -3693,8 +3771,8 @@ fn list_levels(elts: &[&Expr], elt_extent: &Extent) -> Result<(Tile, Tiling), Co
                 values.push(expr_to_value(elt)?);
             }
             Ok((
-                Tile::Scalar(ColumnValue::from_values(values, elt_extent)),
-                Tiling::Scalar(elt_extent.clone()),
+                Tile::from_values(values, elt_extent),
+                Tiling::cells(elt_extent.clone()),
             ))
         }
     }
@@ -3851,7 +3929,7 @@ pub(super) fn expr_to_value(expr: &Expr) -> Result<Value, ConversionError> {
         // A variant value is constant exactly when its payload is, so this recurses
         // like the product formers above — `` `some(`none) `` is as constant as `1`.
         // Without it, a list literal of variants (``[`a(1), `b(2)]``) is rejected even
-        // though `ColumnValue::from_values` builds a union column from a `Union`
+        // though `Tile::from_values` builds a union column from a `Union`
         // extent perfectly well.
         TypedExprNode::VariantCtor {
             tag_occurrence: _,
@@ -3932,7 +4010,7 @@ fn build_transact_store(
     paths: &[VarPath],
     ctx: &mut OpConversionContext,
 ) -> Result<StoreReadInfo, ConversionError> {
-    if !matches!(domain, Type::Txn) {
+    if !domain.is_txn() {
         return build_induction_store(keys, writers, domain, value_tys, paths, ctx);
     }
     build_commit_store(keys, writers, value_tys, paths, ctx)
@@ -3959,8 +4037,7 @@ fn body_tap_fields(body_ty: &Type) -> Vec<(Label, Type)> {
     };
     fields
         .iter()
-        // `writes` is the decision core; every other field is a tap.
-        .filter(|(f, _)| f != F_WRITES)
+        .filter(|(f, _)| crate::ccl::ccl_utils::is_decision_tap(f))
         .cloned()
         .collect()
 }
@@ -4113,7 +4190,7 @@ fn build_commit_store(
     // The store-wide per-commit value extent types a *proposal's* read and write set
     // cells (`proposal_stream_tiling`). One cell holds every key the writer touches, so
     // the extent must describe them all: for a heterogeneous multi-key store
-    // (`Mut(String, Txn)` + `Mut(Int, Txn)`) it is the union of the distinct per-key
+    // (`Cell(String)` + `Cell(Int)`) it is the union of the distinct per-key
     // extents, not whichever key was iterated last. A homogeneous store collapses the
     // union to its single extent. The store's own state carries each key's tiling
     // instead (`store_values` below), which is what makes the union unnecessary there.
@@ -4132,7 +4209,15 @@ fn build_commit_store(
         // a transaction decides without discarding what it has committed — the
         // same rule the induction path follows, and the reason state is keyed by
         // variable rather than by store.
-        let carried = ctx.offer.mutable_state.get(&paths[i]);
+        let carried = ctx.offer.mutable_state.get(&paths[i]).map(|value| {
+            let Some((_, component)) = k.name.cell_part() else {
+                return value;
+            };
+            let Value::Record(fields) = value else {
+                unreachable!("state takeover checks the cell's product extent");
+            };
+            &fields[&component.runtime_key()]
+        });
         let seed_op: Arc<dyn TileOperator> = match carried {
             Some(carried) => {
                 trace!("resuming transactional {field} from the retired version's value");
@@ -4147,6 +4232,7 @@ fn build_commit_store(
                 by_item: None,
                 carry_forward: true,
                 carried: Some(paths[i].clone()),
+                cell_part: k.name.cell_part().map(|(_, component)| component.clone()),
                 runtime_key,
                 value_extent: key_value_extent,
                 holds_nominal: value_ty.mentions_nominal(),
@@ -4185,16 +4271,16 @@ fn build_commit_store(
         })
         .collect();
 
-    // The store's state, one field per key, each a scalar of that key's own value extent
-    // (`TODO(store-key-levels)` on `Tile::Store`). The taps are read from the writers'
-    // bodies rather than from `keys_map`, which does not hold them until each writer is
-    // converted below — after the store they read back.
+    // Each field gives the corresponding key's folded value extent. The changelog tiling is
+    // derived from these value extents (`TODO(store-key-levels)` covers the writers, which
+    // still carry a collection whole). The writers' bodies give the tap extents because
+    // conversion adds the taps to `keys_map` after creating the store.
     let mut store_values: HashMap<SmolStr, Tiling> = keys_map
         .iter()
         .map(|(field, info)| {
             (
                 field.runtime_key(),
-                Tiling::Scalar(info.value_extent.clone()),
+                Tiling::cells(info.value_extent.clone()),
             )
         })
         .collect();
@@ -4202,12 +4288,38 @@ fn build_commit_store(
         for (field, tap_ty) in taps {
             store_values.insert(
                 field.runtime_key(),
-                Tiling::Scalar(stored_tap_extent(w, tap_ty, ctx)?),
+                Tiling::cells(stored_tap_extent(w, tap_ty, ctx)?),
             );
         }
     }
 
-    let commit = CommitOperator::with_seed_ops(seed_ops, store_values, writer_write_keys);
+    let mut cells: HashMap<&Name, Vec<Value>> = HashMap::new();
+    let mut roots = HashMap::new();
+    for key in keys {
+        if let Some((root, _)) = key.name.cell_part() {
+            let key = runtime_key(&key.name);
+            cells.entry(root).or_default().push(key.clone());
+            roots.insert(key, root);
+        }
+    }
+    let completion = (!cells.is_empty()).then(|| {
+        writer_write_keys
+            .iter()
+            .map(|writes| {
+                let mut keys = Vec::new();
+                let mut seen = HashSet::new();
+                for k in writes {
+                    let group = roots
+                        .get(k)
+                        .map_or(std::slice::from_ref(k), |root| cells[root].as_slice());
+                    keys.extend(group.iter().filter(|k| seen.insert(*k)).cloned());
+                }
+                keys
+            })
+            .collect()
+    });
+    let commit = CommitOperator::with_seed_ops(seed_ops, store_values, writer_write_keys)
+        .with_completion_keys(completion);
     let setters: Vec<_> = (0..writers.len())
         .map(|k| commit.writer_input_setter(k))
         .collect();
@@ -4341,6 +4453,7 @@ fn build_commit_store(
                     // versions.
                     carry_forward: false,
                     carried: None,
+                    cell_part: None,
                     runtime_key: store_key(&field),
                     value_extent: tap_value_extent,
                     holds_nominal: false,
@@ -4368,6 +4481,14 @@ fn build_commit_store(
             value_extent.clone(),
             item_positions,
         );
+        let entries = match w.body.ty.codomain() {
+            Some(ty) => ty
+                .product_field(&ProjKey::Field(F_ENTRY_ACCESSES))
+                .map(|(_, ty)| ctx.extent_of(ty))
+                .transpose()?,
+            None => None,
+        };
+        let writer = writer.with_entry_accesses(entries);
         set_writer(Arc::new(writer));
     }
 
@@ -4798,6 +4919,7 @@ fn state_identities(expr: &Expr) -> StateIdentities<'_> {
             // is the node, not the key.
             let site = content_hash(e);
             let value_tys = key_value_types(e);
+            let mut cell_paths = HashMap::<&Name, VarPath>::new();
             for k in keys {
                 // A store the source writes is named by its loop's or its declaration's
                 // site. One the compiler introduced, an exception scan's, has no place in the
@@ -4806,20 +4928,31 @@ fn state_identities(expr: &Expr) -> StateIdentities<'_> {
                     Some(store) => scope_segments(store),
                     None => w.chain.clone(),
                 };
-                let name = k.name.field_key().to_string();
-                let index = w.counts.entry((scope.clone(), name.clone())).or_insert(0);
-                w.out.variables.push(MutableVariable {
-                    path: VarPath {
+                let path_for = |name: &Name| {
+                    let name = name.field_key().to_string();
+                    let index = w.counts.entry((scope.clone(), name.clone())).or_insert(0);
+                    let path = VarPath {
                         scope,
                         name,
                         index: *index,
-                    },
+                    };
+                    *index += 1;
+                    path
+                };
+                let path = match k.name.cell_part() {
+                    Some((root, _)) => cell_paths
+                        .entry(root)
+                        .or_insert_with(|| path_for(root))
+                        .clone(),
+                    None => path_for(&k.name),
+                };
+                w.out.variables.push(MutableVariable {
+                    path,
                     key: k,
                     value_ty: value_tys[&k.name.field_key()].clone(),
                     declared_by: e.node_id(),
                     site,
                 });
-                *index += 1;
             }
         }
         if let TypedExprNode::LoadFrom(name) = &e.node {
@@ -4844,6 +4977,7 @@ fn state_identities(expr: &Expr) -> StateIdentities<'_> {
                 binding,
                 init,
                 body,
+                ..
             } => Some((binding, init.as_ref(), body.as_ref())),
             _ => None,
         };
@@ -4911,18 +5045,49 @@ impl<'e> StateIdentities<'e> {
     /// disagreement reads as a variable that is still declared having been
     /// dropped.
     fn declared(&self) -> HashMap<VarPath, DeclaredVariable> {
-        self.variables
-            .iter()
-            .map(|v| {
-                (
+        let mut declared = HashMap::new();
+        let mut products: HashMap<&VarPath, (_, Vec<(&ProjKey, &Type)>)> = HashMap::new();
+        for v in &self.variables {
+            if let Some((_, component)) = v.key.name.cell_part() {
+                products
+                    .entry(&v.path)
+                    .or_insert_with(|| (v.site, Vec::new()))
+                    .1
+                    .push((component, &v.value_ty));
+            } else {
+                declared.insert(
                     v.path.clone(),
                     DeclaredVariable {
                         ty: v.value_ty.clone(),
                         site: v.site,
                     },
-                )
-            })
-            .collect()
+                );
+            }
+        }
+        // A product cell's state is its record or tuple, assembled from its component keys.
+        for (path, (site, mut parts)) in products {
+            let ty = match parts.first().map(|(component, _)| component) {
+                Some(ProjKey::Index(_)) => {
+                    parts.sort_by_key(|(component, _)| *component);
+                    Type::Tuple(parts.into_iter().map(|(_, ty)| ty.clone()).collect())
+                }
+                _ => Type::Record(
+                    parts
+                        .into_iter()
+                        .map(|(component, ty)| {
+                            let ProjKey::Field(label) = component else {
+                                unreachable!(
+                                    "a product cell's components are all fields or all positions"
+                                )
+                            };
+                            (label.clone(), ty.clone())
+                        })
+                        .collect(),
+                ),
+            };
+            declared.insert(path.clone(), DeclaredVariable { ty, site });
+        }
+        declared
     }
 
     /// The value each `@LoadFrom(x)` site this version reads resolves to, given
@@ -5253,6 +5418,7 @@ fn store_parts(
                 by_item: None,
                 carry_forward: false, // a tap fires only at its own position
                 carried: None,
+                cell_part: None,
                 runtime_key,
                 value_extent,
                 holds_nominal: false,
@@ -5273,7 +5439,7 @@ fn store_parts(
         .map(|(field, info)| {
             (
                 field.runtime_key(),
-                Tiling::Scalar(info.value_extent.clone()),
+                Tiling::cells(info.value_extent.clone()),
             )
         })
         .collect();
@@ -5399,9 +5565,6 @@ fn build_nested_induction_store(
         )),
         CurryLevel::new(standing.len()),
     ));
-    // What a nested body takes beside its slots is the **whole pair** `(ᴘ, Pos)`, which is
-    // what elimination gave it and what the seed is a morphism of — not `ᴘ` alone.
-    let enclosing_extent = pairs.tiling().deepest_values().extent();
     let pairs_fan = Arc::new(FanOut::new(Arc::new(Memo::new(pairs))));
     // The driver takes the source **curried**, one inner collection per enclosing position,
     // because that is where per-row completeness is stated: the outer level's
@@ -5443,6 +5606,7 @@ fn build_nested_induction_store(
                 // against.
                 carry_forward: true,
                 carried: None,
+                cell_part: None,
                 runtime_key: rk,
                 value_extent,
                 holds_nominal: false,
@@ -5490,13 +5654,8 @@ fn build_nested_induction_store(
     // The two things a nested drive adds: the enclosing parameter its body takes, and
     // where each accumulator restarts at an enclosing position boundary. The positions it
     // sequences are the inner half of the pair domain.
-    let (nested, positions) = InductionDriver::nested_parts(
-        pairs_fan.slot(),
-        seed_ops,
-        standing,
-        enclosing_extent,
-        &pair_domain,
-    );
+    let (nested, positions) =
+        InductionDriver::nested_parts(pairs_fan.slot(), seed_ops, standing, &pair_domain);
     let driver = InductionDriver::new(
         fan.recurrence_slot(),
         nested_source,
@@ -5587,6 +5746,7 @@ fn build_induction_store_single(
                 // computed-init empty fold.
                 carry_forward: true,
                 carried: Some(paths[i].clone()),
+                cell_part: None,
                 runtime_key: rk,
                 value_extent,
                 holds_nominal: value_ty.mentions_nominal(),
@@ -5705,7 +5865,8 @@ fn as_store_read(e: &Expr, ctx: &OpConversionContext) -> Option<(Name, Label)> {
 ///
 /// Shared by the two terminal reads, which differ in what mints them and not in what
 /// they sample: a surface `await_final` on a `Txn` key, and the trailing read of an
-/// induction accumulator.
+/// induction accumulator. Only a nested induction store reads per row: a commit store's tiling
+/// is a bare store with no levels above it, so `await_final` always reads its current slot.
 fn convert_store_settled_read(
     reader: &Expr,
     store_name: &Name,
@@ -5724,12 +5885,12 @@ fn convert_store_settled_read(
     // the levels standing above the stores are the store tiling's collection levels.
     let levels_above = fan.tiling().levels();
     Ok(Arc::new(StoreFinalRead::per_row_at(
-        // A scalar read takes the store's current value, which the fan-out retains for it, once in
-        // each version, so its slot replaces no reader; a read per row reads the rows its
-        // predecessor left.
+        // Both slots retain the store's current values and release its history as the store
+        // publishes. A scalar read takes the store's current value once in each version, so its
+        // slot replaces no reader; a read per row reads the rows its predecessor left.
         match levels_above {
             0 => fan.current_slot(),
-            _ => ctx.slot_read_by(&fan, reader),
+            _ => ctx.current_slot_read_by(&fan, reader),
         },
         runtime_key,
         value_extent,
@@ -5834,10 +5995,11 @@ fn selects_a_tile(tiling: &Tiling, name: &str) -> bool {
 /// `strength_over` over `input`, one row per position of the level it is converted at: each row
 /// beside each value of the collection `collections` makes from it, under that value's key.
 ///
-/// The row side is `input` itself. `collections` reads it too, so it is fanned to both and the
-/// product takes the two sides directly.
+/// The row side is `input` itself, or `part` of it for a strength with a part. `collections` reads
+/// the input too, so it is fanned to both and the product takes the two sides directly.
 fn strength_over_at(
     input: Arc<dyn TileOperator>,
+    part: Option<&Expr>,
     ctx: &mut OpConversionContext,
     collections: impl FnOnce(
         Arc<dyn TileOperator>,
@@ -5847,8 +6009,12 @@ fn strength_over_at(
     let level = ctx.level();
     let fan_out = Arc::new(FanOut::new(Arc::new(Memo::new(input))));
     let collections = collections(fan_out.slot(), ctx)?;
+    let rows = match part {
+        Some(part) => convert_impl(part, Some(fan_out.slot()), ctx)?,
+        None => fan_out.slot(),
+    };
     Ok(Arc::new(Product::per_row_values_at(
-        fan_out.slot(),
+        rows,
         collections,
         level,
     )))
@@ -5884,7 +6050,7 @@ fn as_curried_builtin(expr: &Expr) -> Option<Builtin> {
 /// permanent shape mismatch reported that way is a lookup that spins instead of erroring.
 fn reject_unanswerable_lookup_collection(tiling: &Tiling) -> Result<(), ConversionError> {
     let answerable = match tiling {
-        Tiling::DataFunction { codomain, .. } => matches!(codomain.as_ref(), Tiling::Scalar(_)),
+        Tiling::DataFunction { codomain, .. } => codomain.is_scalar(),
         Tiling::Scalar(Extent::Function { .. }) => true,
         _ => false,
     };
@@ -5988,6 +6154,58 @@ fn apply_binop(
         Arc::new(Constant::new(fn_value, fn_extent)),
         level,
     )))
+}
+
+/// `chain`'s elements applied in turn to `input`, each prefix that fuses converted to one
+/// [`ScalarProgram`] map ([`fusable_prefix`]) and every other element by [`convert_impl`].
+fn convert_chain(
+    chain: &[Expr],
+    input: Option<Arc<dyn TileOperator>>,
+    ctx: &mut OpConversionContext,
+) -> Result<Arc<dyn TileOperator>, ConversionError> {
+    let mut result = input;
+    let mut rest = chain;
+    // The steps after one that narrows the keys see a subset of the chain's input.
+    let mut narrowed_here = 0;
+    while let [elem, after @ ..] = rest {
+        if let Some(fused) = result
+            .as_deref()
+            .and_then(|input| fusable_prefix(rest, input.tiling(), ctx))
+        {
+            let input = result.take().expect("fusable_prefix read an input");
+            // The map replaces the chain up to its last element, whose result it
+            // yields, so that element is the expression it belongs to.
+            let last = &rest[fused.consumed - 1];
+            debug_assert!(
+                last.ty
+                    .codomain()
+                    .and_then(|ty| ctx.bound_of(&ty).ok())
+                    .is_some_and(|want| extent_shapes_agree(&fused.codomain, &want)),
+                "the fused prefix yields {}, where its last element {} has type {}",
+                fused.codomain,
+                symbolic(last),
+                last.ty
+            );
+            let _scope = crate::ccl::provenance::converting(last.node_id());
+            result = Some(apply_scalar_expr(
+                input,
+                fused.program,
+                fused.domain,
+                fused.codomain,
+                ctx.level(),
+            ));
+            rest = &rest[fused.consumed..];
+            continue;
+        }
+        result = Some(convert_impl(elem, result.take(), ctx)?);
+        if crate::ccl::simplify::narrows_keys(elem) {
+            ctx.narrowed += 1;
+            narrowed_here += 1;
+        }
+        rest = after;
+    }
+    ctx.narrowed -= narrowed_here;
+    Ok(result.expect("a chain with no input has an element"))
 }
 
 /// The pointwise prefix of `chain` that fuses into one [`ScalarProgram`] map over `input`, when
@@ -6196,6 +6414,37 @@ fn union_operand_ops(
             )))
         }
     }
+}
+
+/// Apply a std primitive to `input`, which holds its argument: the one parameter's value, or the
+/// record `{_0, _1, …}` of the arguments' tuple. `codomain` is the extent of the declared result
+/// type, which lowering checked against the primitive's signature, so its columns are the ones the
+/// primitive answers ([`primitive_result_column`](crate::interpreter::primitive_result_column)).
+/// Returns `MapResult(input, Constant(Primitive(p)))`.
+fn apply_primitive(
+    input: Arc<dyn TileOperator>,
+    p: crate::primitive::Primitive,
+    codomain: Extent,
+    level: CurryLevel,
+) -> Result<Arc<dyn TileOperator>, ConversionError> {
+    let answered = crate::interpreter::primitive_result_column(p);
+    if Tile::from_values(Vec::new(), &codomain) != answered {
+        return Err(ConversionError::TypeError(format!(
+            "{} answers the column {answered:?}, but its declared result type's extent is {codomain:?}",
+            p.spelling()
+        )));
+    }
+    let in_extent = value_extent_at(input.tiling(), level);
+    let fn_value = Value::ComputableFunction(FunctionDef::Primitive(p));
+    let fn_extent = Extent::Function {
+        domain: Box::new(in_extent),
+        codomain: Box::new(codomain),
+    };
+    Ok(Arc::new(MapResult::new_at(
+        input,
+        Arc::new(Constant::new(fn_value, fn_extent)),
+        level,
+    )))
 }
 
 /// Apply a built-in unary operation to the input stream.
@@ -6563,7 +6812,7 @@ fn convert_flatten_domain(
 /// Whether `tiling` is a variant's: a union column, or a union of arm tiles where a payload holds
 /// a collection.
 fn is_a_union(tiling: &Tiling) -> bool {
-    matches!(tiling, Tiling::Scalar(Extent::Union(_)) | Tiling::Union(_))
+    matches!(tiling, Tiling::Union(_))
 }
 
 #[cfg(test)]
@@ -6653,7 +6902,7 @@ mod variant_ctor_tests {
     };
     use crate::interpreter::tiling::{Predicate, TileGuard};
     use crate::interpreter::{ColumnValue, Consumer, SubscribeContext, Value};
-    use crate::pretty_graph::VizOptions;
+    use crate::pretty_graph::Inspection;
     use crate::pretty_tree::InspectNode;
     use bit_set::BitSet;
 
@@ -6679,7 +6928,7 @@ mod variant_ctor_tests {
             op.clone()
                 .clone()
                 .subscribe(op.tiling().universal_guard(), Box::new(|| {}), &mut cx);
-        crate::interpreter::tile_operators::test_helpers::consume_breakers(&mut *producer);
+        crate::interpreter::tile_operators::test_helpers::consume_breakers(&*producer);
         producer.read_in_pipeline(producer.tiling().universal_guard())
     }
 
@@ -6702,8 +6951,8 @@ mod variant_ctor_tests {
         let op = convert_to_operators(&vc, &mut ctx).expect("op-conversion");
         let tile = drive(op);
 
-        let Tile::Scalar(cv) = &tile else {
-            panic!("expected Scalar(Union) tile, got {tile:?}");
+        let cv @ Tile::Union(_) = &tile else {
+            panic!("expected a union tile, got {tile:?}");
         };
         assert_eq!(cv.len(), 1);
         assert_eq!(
@@ -6733,8 +6982,8 @@ mod variant_ctor_tests {
         let op = convert_to_operators(&vc, &mut ctx).expect("op-conversion");
         let tile = drive(op);
 
-        let Tile::Scalar(cv) = &tile else {
-            panic!("expected Scalar(Union) tile, got {tile:?}");
+        let cv @ Tile::Union(_) = &tile else {
+            panic!("expected a union tile, got {tile:?}");
         };
         assert_eq!(
             cv.index_at(0),
@@ -6767,8 +7016,8 @@ mod variant_ctor_tests {
         let op = convert_to_operators(&lowered, &mut ctx).expect("op-conversion");
         let tile = drive(op);
 
-        let Tile::Scalar(cv) = &tile else {
-            panic!("expected Scalar(Union) tile, got {tile:?}");
+        let cv @ Tile::Union(_) = &tile else {
+            panic!("expected a union tile, got {tile:?}");
         };
         assert_eq!(
             cv.index_at(0),
@@ -6846,7 +7095,11 @@ mod variant_ctor_tests {
 
     impl TileProducer for FixedStreamProducer {
         impl_producer_base!();
-        fn add_inspect_children(&self, node: InspectNode, _opts: &VizOptions) -> InspectNode {
+        fn add_inspect_children(
+            &self,
+            node: InspectNode,
+            _walk: &mut Inspection<'_>,
+        ) -> InspectNode {
             node
         }
         fn get_impl(&self, _projection_guard: TileGuard) -> Tile {
@@ -6967,23 +7220,23 @@ mod variant_ctor_tests {
             ),
         ]));
         let stream_tile = Tile::data_function(
-            ColumnValue::from_uints(vec![0, 1]),
-            Box::new(Tile::Scalar(ColumnValue::Records(HashMap::from([
-                ("time".into(), ColumnValue::Ints(vec![10, 20])),
+            Tile::from_uints(vec![0, 1]),
+            Box::new(Tile::record(HashMap::from([
+                ("time".into(), Tile::Scalar(ColumnValue::Ints(vec![10, 20]))),
                 (
                     "decision".into(),
                     // Both rows carry `commit`, so the arm owns rows 0 and 1.
-                    ColumnValue::Union(TagMap::from_arms(vec![(
+                    Tile::Union(TagMap::from_arms(vec![(
                         FieldKey::Name("commit".into()),
-                        UnionArm::new(vec![0, 1], ColumnValue::Ints(vec![1, 2])),
+                        UnionArm::new(vec![0, 1], Tile::Scalar(ColumnValue::Ints(vec![1, 2]))),
                     )])),
                 ),
-            ])))),
+            ]))),
             Predicate::True,
             BitSet::new(),
         );
         let stream_tiling =
-            Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::Scalar(stream_extent));
+            Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::cells(stream_extent));
         let stream_op: Arc<dyn TileOperator> = Arc::new(FixedStreamOp {
             tile: stream_tile,
             tiling: stream_tiling,
@@ -7000,16 +7253,19 @@ mod variant_ctor_tests {
         else {
             panic!("expected Function, got {tile:?}");
         };
-        assert_eq!(domain, ColumnValue::from_uints(vec![0, 1]));
+        assert_eq!(domain, Box::new(Tile::from_uints(vec![0, 1])));
         // The arm body's record is element-wise over the zipped pair, so it fuses into one
         // column of records (`src/ccl/design/optimization.md`, "Element-wise chains").
-        let Tile::Scalar(ColumnValue::Records(fields)) = *codomain else {
+        let Tile::Record { fields, .. } = *codomain else {
             panic!("expected a column of records, got {codomain:?}");
         };
         // Each row keeps its own outer `time` (10, 20) paired with its own commit
         // payload (1, 2), so the outer element and the payload co-iterate by key.
-        assert_eq!(fields["out_t"], ColumnValue::Ints(vec![10, 20]));
-        assert_eq!(fields["out_w"], ColumnValue::Ints(vec![1, 2]));
+        assert_eq!(
+            fields["out_t"],
+            Tile::Scalar(ColumnValue::Ints(vec![10, 20]))
+        );
+        assert_eq!(fields["out_w"], Tile::Scalar(ColumnValue::Ints(vec![1, 2])));
     }
 
     /// **In-lambda `VariantCtor` composes** — the writer-decision shape. A
@@ -7034,6 +7290,7 @@ mod variant_ctor_tests {
                 left: Box::new(typed(TypedExprNode::Var("p".into()), int_ty.clone())),
                 op: BinOpKind::Compare(CompareKind::Equals),
                 right: Box::new(typed(TypedExprNode::Lit(Lit::Int(0)), int_ty.clone())),
+                obligation: Default::default(),
             },
             Type::Base(CclBase::Bool),
         );
@@ -7042,6 +7299,7 @@ mod variant_ctor_tests {
                 left: Box::new(typed(TypedExprNode::Var("p".into()), int_ty.clone())),
                 op: BinOpKind::Arithmetic(ArithmeticKind::Add),
                 right: Box::new(typed(TypedExprNode::Lit(Lit::Int(1)), int_ty.clone())),
+                obligation: Default::default(),
             },
             int_ty.clone(),
         );
@@ -7099,14 +7357,14 @@ mod variant_ctor_tests {
         // Drive over the value stream [0, 1] (injected at the op boundary).
         let stream_op: Arc<dyn TileOperator> = Arc::new(FixedStreamOp {
             tile: Tile::data_function(
-                ColumnValue::from_uints(vec![0, 1]),
+                Tile::from_uints(vec![0, 1]),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![0, 1]))),
                 Predicate::True,
                 BitSet::new(),
             ),
             tiling: Tiling::data_function(
                 Extent::Base(BaseType::UInt),
-                Tiling::Scalar(Extent::Base(BaseType::Int)),
+                Tiling::cells(Extent::Base(BaseType::Int)),
             ),
         });
 
@@ -7121,9 +7379,9 @@ mod variant_ctor_tests {
         else {
             panic!("expected Function, got {tile:?}");
         };
-        assert_eq!(domain, ColumnValue::from_uints(vec![0, 1]));
-        let Tile::Scalar(cv) = *codomain else {
-            panic!("expected a Scalar(Union) values, got {codomain:?}");
+        assert_eq!(domain, Box::new(Tile::from_uints(vec![0, 1])));
+        let cv @ Tile::Union(_) = *codomain else {
+            panic!("expected union values, got {codomain:?}");
         };
         // p == 0 → commit(1); p == 1 → abort(unit).
         assert_eq!(

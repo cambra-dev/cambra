@@ -285,21 +285,50 @@ pub(super) fn settle_const_params(
 fn fold(expr: &mut Expr) -> bool {
     let mut changed = false;
     expr.walk_children_mut(|child| changed |= fold(child));
-    if let TypedExprNode::BinOp { left, op, right } = &expr.node
+    if let TypedExprNode::BinOp {
+        left, op, right, ..
+    } = &expr.node
         && let (TypedExprNode::Lit(l), TypedExprNode::Lit(r)) = (&left.node, &right.node)
         && let Some(value) = crate::ccl::constant::fold_binop(*op, l, r)
     {
         expr.node = TypedExprNode::Lit(value);
         changed = true;
     }
+    if let TypedExprNode::Apply { argument, function } = &expr.node
+        && let TypedExprNode::Builtin(crate::ccl::Builtin::Primitive(p)) = &function.node
+    {
+        let args = if p.arity() == 1 {
+            vec![argument.as_ref()]
+        } else if let TypedExprNode::Tuple(items) = &argument.node {
+            items.iter().collect()
+        } else {
+            Vec::new()
+        };
+        let args = args
+            .into_iter()
+            .map(|arg| match &arg.node {
+                TypedExprNode::Lit(lit) => Some(ConstTerm::Lit(lit.clone())),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>();
+        if let Some(args) = args
+            && args.len() == p.arity()
+            && let Some(primitive) = crate::ccl::constant::ConstPrimitive::new(*p, None)
+            && let Ok(ConstTerm::Lit(lit)) = ConstTerm::Primitive(primitive, args).normalized()
+        {
+            expr.node = TypedExprNode::Lit(lit);
+            changed = true;
+        }
+    }
     let negated = match &expr.node {
-        TypedExprNode::UnaryOp(crate::ccl::UnaryOpKind::Neg, operand) => match operand.node {
+        TypedExprNode::UnaryOp(crate::ccl::UnaryOpKind::Neg, operand, _) => match operand.node {
             TypedExprNode::Lit(Lit::Int(n)) => n.checked_neg().map(Lit::Int),
             _ => None,
         },
         TypedExprNode::UnaryOp(
             crate::ccl::UnaryOpKind::Not | crate::ccl::UnaryOpKind::NotRefined,
             operand,
+            _,
         ) => match operand.node {
             TypedExprNode::Lit(Lit::Bool(b)) => Some(Lit::Bool(!b)),
             _ => None,
@@ -430,7 +459,7 @@ fn copy_predicates(expr: &mut Expr, copies: &mut HashMap<PredicateId, (Rc<Expr>,
 }
 
 /// `chain`, a copy of the module that lowered in `scope` at `path`, with each top over a run's
-/// state, `WriteTxn(inv::*)`, holding the run its qualifier reaches in this copy: a run the
+/// state, `WriteCell(inv::*)`, holding the run its qualifier reaches in this copy: a run the
 /// module declares, at its path, or the run a Module-typed parameter takes, among `modules`. A
 /// parameter of the module being checked on its own takes none and stays abstract.
 pub(super) fn resolve_owners(
@@ -816,7 +845,7 @@ fn declared_option(
         .map(|ctor| (ctor.name.as_str(), ctor.params.len()))
         .collect();
     assert!(
-        option.params.len() == 1
+        option.params().len() == 1
             && ctors
                 == [
                     (crate::ccl::V_NONE.name(), 0),
@@ -1256,6 +1285,9 @@ impl<'a> ProgramLowering<'a> {
         if module.segments() == [chl_parser::module_path::STD_ROOT] && lowered.errors.is_empty() {
             ctx.declare_std_traits();
         }
+        if module.segments() == crate::ccl::nominal::REALM_MODULE && lowered.errors.is_empty() {
+            ctx.declare_std_realms();
+        }
         let sinks = std::mem::take(&mut ctx.declared_sinks);
         let run_checks = std::mem::take(&mut ctx.run_type_checks);
         // A recovery placeholder contains every lowering error (`LoweringError::has_stand_in`),
@@ -1421,6 +1453,20 @@ impl<'a> ProgramLowering<'a> {
             if !first {
                 copy_predicates(&mut chain, &mut HashMap::new());
             }
+            // Every binder is bound in one place (`src/ccl/design/type-inference.md`), and each
+            // run is a copy of its module's definitions.
+            crate::ccl::scope::freshen_definitions(&mut chain, crate::ccl::Ids::Fresh);
+            // The copy binds its own copy of each function of the module's instances.
+            let mut copies = HashMap::new();
+            each_instance_binder(&chain, &ctx.instances, &mut |declared| {
+                copies
+                    .entry(declared.clone())
+                    .or_insert_with(|| Name::fresh_like(declared));
+            });
+            for (declared, copy) in &copies {
+                ctx.instances.note_copy(copy.clone(), declared.clone());
+            }
+            crate::ccl::scope::rename_binders(&mut chain, &copies, crate::ccl::Ids::Fresh);
             chain
         };
         let path = place
@@ -2120,6 +2166,20 @@ pub(super) fn use_names(
         }
     }
     names
+}
+
+/// Call `f` on each binder in `e` of a declared instance's function.
+fn each_instance_binder(
+    e: &crate::ccl::TypedExpr,
+    instances: &crate::ccl::infer::solver::traits::InstanceTable,
+    f: &mut dyn FnMut(&Name),
+) {
+    e.walk_binders(|b| {
+        if instances.declared_binding(&b.name) == Some(&b.name) {
+            f(&b.name);
+        }
+    });
+    e.walk_children(|c| each_instance_binder(c, instances, f));
 }
 
 #[cfg(test)]

@@ -303,7 +303,7 @@ fn a_parameter_list_is_not_a_tuple(#[case] code: &str, #[case] expected: Value) 
     f((1, 2))
 "}, "annotated as {Int, Int} => Int, but inferred as (Int, Int) => Int")]
 #[case::a_list_keying_a_collection(indoc! {"
-    m: (Int, Int) |=> Int = [(1, 2) -> 3]
+    m: (Int, Int) |=> Int = [(1, 2): 3]
     1
 "}, "a collection is keyed by one value, not a parameter list")]
 fn a_call_passes_its_function_s_parameter_list(#[case] code: &str, #[case] needle: &str) {
@@ -473,7 +473,7 @@ fn test_polymorphic_udf_calls_differing_only_in_a_literal(
                 if x > n:
                     yield x
         positives([-1, 2, -3, 4])"#},
-    Tile::data_function(ColumnValue::UInts(vec![1, 3]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![2, 4]))), Predicate::True, BitSet::new())
+    Tile::data_function(Tile::Scalar(ColumnValue::UInts(vec![1, 3])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![2, 4]))), Predicate::True, BitSet::new())
 )]
 fn test_generator_function(#[case] code: &str, #[case] expected: Tile) {
     check_tile(code, expected);
@@ -693,10 +693,8 @@ fn an_error_a_shared_specialization_raises_is_reported_at_each_use() {
     assert_eq!(inference_error_sites(code), ["f", "f"]);
 }
 
-// List-producing body chained through a poly wrapper, single concrete use
-// type. The lone `f` use sits inside `g`'s (generalized) definition, so it is
-// only ever reached through `g`'s clone — one concrete use type suffices to
-// exercise the chain.
+// The generalized wrapper's clone reaches the inner definition's variables through multiple
+// paths. FreshenCache::record_copy asserts one copy per original in debug builds.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 fn test_poly_calls_poly_list_body() {
@@ -828,7 +826,7 @@ fn test_filter_udf_through_poly_wrapper() {
     check_tile(
         code,
         Tile::data_function(
-            ColumnValue::UInts(vec![1, 2]),
+            Tile::Scalar(ColumnValue::UInts(vec![1, 2])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![2, 3]))),
             Predicate::True,
             BitSet::new(),
@@ -850,7 +848,7 @@ fn test_predicate_udf_used_inside_poly_wrapper_filter() {
     check_tile(
         code,
         Tile::data_function(
-            ColumnValue::UInts(vec![1, 2]),
+            Tile::Scalar(ColumnValue::UInts(vec![1, 2])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![2, 3]))),
             Predicate::True,
             BitSet::new(),
@@ -909,7 +907,7 @@ fn test_unexercised_generic_definition_is_an_error_not_a_panic() {
             for x in xs:
                 yield x * 2
         doubles(add_one([1, 2, 3]))"#},
-    Tile::data_function(ColumnValue::UInts(vec![0, 1, 2]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![4, 6, 8]))), Predicate::True, BitSet::new())
+    Tile::data_function(Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![4, 6, 8]))), Predicate::True, BitSet::new())
 )]
 // sum(doubles(add_one([1,2,3]))) == 18
 #[case(
@@ -936,14 +934,14 @@ fn test_nested_generator_functions(#[case] code: &str, #[case] expected: Tile) {
             yield hx * 3
     out = test_sink()
     out << sum([x for x in [1, 4, 7] if max(triples([1, 2])) > x + 1])
-"#}, "[() -> 5]")]
+"#}, "[(): 5]")]
 #[case::in_a_key(indoc! {r#"
     def triples(hxs):
         for hx in hxs:
             yield hx * 3
     out = test_sink()
     out << sum([sum(g) for g in groupby([1, 1, 2], \e -> max(triples([1, 2])) // e)])
-"#}, "[() -> 4]")]
+"#}, "[(): 4]")]
 #[case::in_a_key_under_a_loop(indoc! {r#"
     def triples(hxs):
         for hx in hxs:
@@ -982,7 +980,7 @@ fn a_parameter_iterated_as_a_collection_resolves_data() {
             f = \xs -> [x for x in xs if x > 1]
             f([1, 2, 3])"#},
         Tile::data_function(
-            ColumnValue::UInts(vec![1, 2]),
+            Tile::Scalar(ColumnValue::UInts(vec![1, 2])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![2, 3]))),
             Predicate::True,
             BitSet::new(),
@@ -1003,7 +1001,7 @@ fn destructuring_a_collection_does_not_demand_a_compute_function() {
     check_tile(
         "[x for x in [1, 2, 3] if x > 1]",
         Tile::data_function(
-            ColumnValue::UInts(vec![1, 2]),
+            Tile::Scalar(ColumnValue::UInts(vec![1, 2])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![2, 3]))),
             Predicate::True,
             BitSet::new(),
@@ -1173,7 +1171,7 @@ fn a_generalized_sibling_shares_a_monomorphic_binding(#[case] code: &str) {
             [z * 2 for z in g]
     "#},
     r"[big(g) for g in groupby([1, 2, 3, 4, 5, 6, 7, 8], \e -> e // 3)]",
-    "[() -> [[2, 4], [2 -> 6, 3 -> 8, 4 -> 10], [5 -> 12, 6 -> 14, 7 -> 16]]]"
+    "[(): [[2, 4], [2: 6, 3: 8, 4: 10], [5: 12, 6: 14, 7: 16]]]"
 )]
 #[case::filtered(
     indoc! {r#"
@@ -1181,7 +1179,7 @@ fn a_generalized_sibling_shares_a_monomorphic_binding(#[case] code: &str) {
             [z * 2 for z in g if z > 1]
     "#},
     r"[big(g) for g in groupby([1, 2, 3, 4, 5, 6, 7, 8], \e -> e // 3)]",
-    "[() -> [[1 -> 4], [2 -> 6, 3 -> 8, 4 -> 10], [5 -> 12, 6 -> 14, 7 -> 16]]]"
+    "[(): [[1: 4], [2: 6, 3: 8, 4: 10], [5: 12, 6: 14, 7: 16]]]"
 )]
 #[case::through_a_binding(
     indoc! {r#"
@@ -1190,7 +1188,7 @@ fn a_generalized_sibling_shares_a_monomorphic_binding(#[case] code: &str) {
             [sum([y for y in h if y > x]) for x in h]
     "#},
     r"[big(g) for g in groupby([1, 2, 3, 4, 5, 6, 7, 8], \e -> e // 3)]",
-    "[() -> [[1 -> 0], [2 -> 9, 3 -> 5, 4 -> 0], [5 -> 15, 6 -> 8, 7 -> 0]]]"
+    "[(): [[1: 0], [2: 9, 3: 5, 4: 0], [5: 15, 6: 8, 7: 0]]]"
 )]
 #[case::with_a_second_argument(
     indoc! {r#"
@@ -1198,7 +1196,7 @@ fn a_generalized_sibling_shares_a_monomorphic_binding(#[case] code: &str) {
             [z for z in g if z > t]
     "#},
     r"[above(g, 2) for g in groupby([1, 2, 3, 4, 5, 6, 7, 8], \e -> e // 3)]",
-    "[() -> [[], [2 -> 3, 3 -> 4, 4 -> 5], [5 -> 6, 6 -> 7, 7 -> 8]]]"
+    "[(): [[], [2: 3, 3: 4, 4: 5], [5: 6, 6: 7, 7: 8]]]"
 )]
 #[case::calling_another_definition(
     indoc! {r#"
@@ -1208,7 +1206,7 @@ fn a_generalized_sibling_shares_a_monomorphic_binding(#[case] code: &str) {
             sum(small(g))
     "#},
     r"[big(g) for g in groupby([1, 2, 3, 4, 5, 6, 7, 8], \e -> e // 3)]",
-    "[() -> [3, 15, 24]]"
+    "[(): [3, 15, 24]]"
 )]
 #[case::used_twice(
     indoc! {r#"
@@ -1216,7 +1214,7 @@ fn a_generalized_sibling_shares_a_monomorphic_binding(#[case] code: &str) {
             [z * 2 for z in g]
     "#},
     r"[(big(g), big(g)) for g in groupby([1, 2, 3, 4], \e -> e // 3)]",
-    "[() -> [(_0: [2, 4], _1: [2, 4]), (_0: [2 -> 6, 3 -> 8], _1: [2 -> 6, 3 -> 8])]]"
+    "[(): [(_0: [2, 4], _1: [2, 4]), (_0: [2: 6, 3: 8], _1: [2: 6, 3: 8])]]"
 )]
 fn a_definition_applied_to_each_group(
     #[case] definitions: &str,
@@ -1340,5 +1338,20 @@ fn a_definition_specialized_for_an_argument_reading_a_binder_stands_under_it() {
     assert!(
         msg.starts_with("compilation failed:") && msg.contains(expected),
         "expected a compile error containing {expected:?}; got: {msg}"
+    );
+}
+
+/// A returned comprehension whose element and filter read a parameter beside the source,
+/// called at two lengths.
+#[test]
+fn a_returned_comprehension_reading_a_parameter_beside_its_source() {
+    check_scalar(
+        indoc! {"
+            def keep(xs, k):
+                [x + k for x in xs if x + k > 1]
+            y = sum(keep([0, 1, 2], 0)) + sum(keep([0, 1], 3))
+            y
+        "},
+        Value::Int(9),
     );
 }

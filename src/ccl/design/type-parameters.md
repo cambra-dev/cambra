@@ -170,7 +170,9 @@ so a parameter reaching it is caught here too.
 
 A refinement in an annotation binds its element at the refined base with each declared parameter
 replaced by the opened one (`Typing::refinement_domain`), since only an opened parameter reaches
-the solver.
+the solver. A polymorphic annotation's predicates are typed at the right-hand side's
+level, where its parameters were opened. The predicate's monomorphic element reads that opened
+parameter without instantiating it.
 
 `freshen_level` reports the level too, so `freshen_above` does not short-circuit past a type that
 mentions a parameter.
@@ -258,7 +260,7 @@ simplifying it (`refuse_param_joined_with_outer_variable`).
 
 ## Obligations under assumptions
 
-An obligation's candidates are its trait's **instances**, the trait's **product rule** if it has
+An obligation's candidates are its trait's **instances**, the trait's **comparison rule** if it has
 one ([type-inference.md, "A product is answered off the table"](type-inference.md#a-product-is-answered-off-the-table)),
 and its **assumptions**: the requirements of the `requires` clauses in scope where it is minted
 (`TraitObligation::assumptions`). `emit_let` puts a `Poly`'s requirements in scope over its
@@ -275,7 +277,7 @@ assumption's component, and the product matches it
 
 A contribution arriving at a position narrows every kind of candidate:
 
-| Contribution | Instances | Product rule | Assumptions |
+| Contribution | Instances | Comparison rule | Assumptions |
 | --- | --- | --- | --- |
 | a base | keep the rows with that base there | ruled out | keep the rows stating that base there |
 | a type parameter an assumption names there (`narrow_param`) | all dropped | ruled out | keep the rows naming it there |
@@ -314,7 +316,7 @@ So a requirement covering an operator on a bounded parameter answers it before t
 obligation fails when no candidate is left. A failure that leaves only assumptions reports what
 they accept: `operand 2 is Int, but the only type accepted there is T`.
 
-The product rule waits while an assumption states the product (`ProductRule::Pending`), and
+The comparison rule waits while an assumption states the product (`ComparisonRule::Pending`), and
 applies once none does. Applied, it would bound every operand by a product, which an assumption
 relating the product to a type parameter does not state: under `requires Equatable({T, U}, V)`,
 `a == b` with `b: V` is answered by the assumption, and the rule's bound would demand that `V` be
@@ -350,7 +352,7 @@ parameters join its head's variables (`TraitInstance::params`), with their bound
 `TraitInstance::bounds`, which selection checks against the condition's settled associated types.
 `lower_requirements` lowers a clause that names none, an instance function's restated one.
 
-- **Products of one shape** are read through the product rule, the one instance a product
+- **Products of one shape** are read through the comparison rule, the one instance a product
   satisfies the trait by: the requirement states the trait of each field's components, paired by
   field name. `Equatable({T, U}, {V, W})` lowers to `Equatable(T, V)` and `Equatable(U, W)`.
 - **A product against a type parameter** is kept as written, since a use can instantiate the
@@ -471,17 +473,32 @@ definition being checked alone, and `specialize_use` freshens such a clone with
 `FreshenLevel::Raise`, every level raised by the same amount, so the clone stands at the innermost
 of them. The relative levels inside the clone are kept, and it is coalesced at the raised cutoff.
 
-An obligation copy holding an assumption about one of the specialized binding's own parameters
-is reset to its trait's instances and the assumptions it still needs
+An obligation copy holding an assumption about the specialized binding's own parameters alone is
+reset to its trait's instances and the assumptions it still needs
 (`TraitObligation::reset_for_specialization`), and is redelivered its operands' lower bounds once
-the clone is pinned (`redeliver`). An assumption naming only the binding's own parameters is
-dropped. One that also names a nested definition's parameter is the only row answering that
-parameter, so it is kept: its own parameters freshen to the clone's variables, which the pin ties
-to the use's types, and before redelivery each is replaced by the base it resolves to
-(`settle_assumptions`), since an assumption is matched by equality. Freshening writes bounds directly and so does not deliver; the
-redelivery, which reads the bounds transitively, replaces it. That a reset obligation resolves
+the clone is pinned (`redeliver`). That assumption is dropped. One that also names a nested
+definition's parameter is the only row answering that parameter, so it is kept: its own
+parameters freshen to the clone's variables, which the pin ties to the use's types, and before
+redelivery each is replaced by the base it resolves to (`settle_assumptions`), since an
+assumption is matched by equality. A copy whose rows are all kept is not reset: they answer it as
+they answer the definition's own obligation, and redelivering one would deposit the nested
+definition's associated types into the clone's variables, which sit below that definition's
+level. Freshening writes bounds directly and so does not deliver; the redelivery, which reads the
+bounds transitively, replaces it. That a reset obligation resolves
 follows from the use having satisfied every requirement at the same types; one that did not would
 be an error the definition alone does not raise, which is reported at the use.
+
+An instantiation keeps its obligation copies' assumptions. It is a type at the use, not code that
+runs there, so no copy of it has to select an instance: the use's obligation for each requirement of
+the scheme checks the parameter at the use's types ([Instantiation](#instantiation)). A
+specialization clone is code that runs at the use's types, so its copies select their instances
+there, and the reset is what lets them.
+
+Every copy made for a use is also answered under the assumptions in scope at the use
+(`FreshenCache::use_assumptions`): an obligation copy where nothing the definition assumed about its
+trait answers it, and every ordering requirement copy. The use's run records its instantiation's
+ordering copies and checks them once emission ends (`check_loop_orders`).
+Specialization copies are made after that check and decided when settling.
 
 The binding's own parameters are known by identity, the ids of its annotation's parameters
 (`SpecializeFrame::own_params`, carried to freshening as `FreshenCache::own_params`), not by level:
@@ -632,7 +649,7 @@ the joins and meets the notation cannot write recorded beside it. An annotation 
 `Poly` (`InferError::PolyAnnotationMismatch`) uses it for the right-hand side's type, with the
 cutoff at the binding's level, so `pick: forall (T) {T, T} => T = add` reports `add` as
 `forall (A, B) {A, B} => r::Output requires r: Addable(A, B)`, written in CHL by
-`chl_print::chl_inferred_poly`.
+`chl_print::Writer::inferred_poly`.
 
 - **One term.** The type is compacted together with the operands and associated types of every
   obligation watching a variable it reaches, and the positions of each conditional ordering

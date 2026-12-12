@@ -1,0 +1,101 @@
+# Hashes of strings: SHA-256 in hexadecimal, an `Int` from SHA-256, and HMAC-SHA-256 over typed
+# keys and tags.
+#
+# `std::hash` declares no state and opens no source, so a module imports it
+# (docs/chl-spec.md, "9.7 Importing asserts a shareable module").
+#
+# Each function reads its arguments' UTF-8 bytes and is total. A hash is fixed by its algorithm,
+# so it is the same in every run, and a value stored from it stays valid.
+#
+# An HMAC key and tag are not strings. `HmacKey` and `HmacSha256` hold bytes that need not be
+# UTF-8, and a tag has no `==`, so a program verifies a tag with `hmac_verify`, or a received one
+# with `hmac_verify_hex` or `hmac_verify_base64`. Each takes the same time wherever the tag
+# differs and names the encoding of the tag it receives.
+#
+# Example, a webhook body signed with a base64 tag under a base64 secret:
+#
+#     import std::hash
+#
+#     def authentic(secret: String, body: String, header: String) => Bool:
+#         match hash::hmac_key_base64(secret):
+#             case Option::some(key): hash::hmac_verify_base64(key, body, header)
+#             case Option::none: false
+#
+# Example, a stable partition number from `0` through `7` for a string key. Dividing by 2^60 keeps
+# the top three bits of the 63-bit result:
+#
+#     import std::hash
+#
+#     def partition(key: String) => Int:
+#         hash::sha256_int64(key) // 2 ** 60
+#
+# Status: implemented (docs/chl-spec.md, "7.9 Hashing").
+
+import std use Equatable, Option
+
+# Returns the SHA-256 digest of `s` in lowercase hexadecimal, 64 digits:
+# `sha256_hex("abc")` is `"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"`.
+# No function answers a digest's bytes, so a digest cannot be written as base64.
+@Builtin
+pub def sha256_hex(s: String) => String
+
+# A key for HMAC-SHA-256: bytes, held as their lowercase hexadecimal. Only this module builds one.
+#
+# Keys compare with `==` because `Option(HmacKey)`, the answer of `hmac_key_base64`, requires it.
+# Nothing is learned from comparing keys that a program does not already hold.
+pub abstract type HmacKey = String
+
+instance Equatable(HmacKey, HmacKey)
+
+# An HMAC-SHA-256 tag: 32 bytes, held as lowercase hexadecimal. Only this module builds one. It
+# has no `==`, so `hmac_verify` and its variants are how a program checks a received tag.
+pub abstract type HmacSha256 = String
+
+# Returns the key whose bytes are the UTF-8 bytes of `s`.
+@Builtin
+pub def hmac_key_utf8(s: String) => HmacKey
+
+@Builtin
+def __hmac_key_from_base64(s: String) => Option(String)
+
+# Returns `Option::some` of the key whose bytes `s` encodes in base64, as `encoding::base64_encode`
+# writes it (padded, with no line breaks and zero bits after the last byte), and `Option::none`
+# where `s` is not such an encoding. The bytes need not be UTF-8.
+pub def hmac_key_base64(s: String) => Option(HmacKey):
+    match __hmac_key_from_base64(s):
+        case Option::some(hex): Option::some(HmacKey::new(hex))
+        case Option::none: Option::none
+
+# Returns the HMAC-SHA-256 (RFC 2104) of the UTF-8 bytes of `message` under `key`.
+@Builtin
+pub def hmac_sha256(key: HmacKey, message: String) => HmacSha256
+
+# Returns whether `tag` is `hmac_sha256(key, message)`. The comparison takes the same time
+# wherever the two differ.
+@Builtin
+pub def hmac_verify(key: HmacKey, message: String, tag: HmacSha256) => Bool
+
+# Returns whether `tag`, written as 64 hexadecimal digits of either case, is
+# `hmac_sha256(key, message)`, and `false` for any other text. A received tag is checked in its
+# encoding: no value holds it.
+@Builtin
+pub def hmac_verify_hex(key: HmacKey, message: String, tag: String) => Bool
+
+# Returns whether `tag`, written as the base64 of its 32 bytes (padded, as `encoding::base64_encode`
+# writes it), is `hmac_sha256(key, message)`, and `false` for any other text.
+@Builtin
+pub def hmac_verify_base64(key: HmacKey, message: String, tag: String) => Bool
+
+# Returns `tag` in lowercase hexadecimal, 64 digits.
+pub def hmac_tag_to_hex(tag: HmacSha256) => String:
+    HmacSha256::extract(tag)
+
+# Returns `tag` as the base64 of its 32 bytes, with the standard alphabet and `=` padding.
+@Builtin
+pub def hmac_tag_to_base64(tag: HmacSha256) => String
+
+# Returns the first eight bytes of the SHA-256 digest of `s`, read as a big-endian integer with its
+# highest bit cleared, so the result is from `0` through `9223372036854775807`. Among n strings,
+# the probability that two share a `sha256_int64` is at most n^2 / 2^64.
+@Builtin
+pub def sha256_int64(s: String) => {Int where _ >= 0 and _ <= 9223372036854775807}

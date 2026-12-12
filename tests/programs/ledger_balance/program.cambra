@@ -21,8 +21,8 @@ for req in deposit::requests:
     deposit_replies[req.id] = "ok"
 
 for req in balance_route::requests:
-    with txn = begin():
-        deposits = ledger.restrict(\e -> e.time < txn::now())
+    with t = begin():
+        deposits = ledger.restrict(\e -> e.time < t::now())
         balance = sum([e.amount for e in deposits])
     balance_route_replies[req.id] = balance
 deposit::respond(deposit_replies)

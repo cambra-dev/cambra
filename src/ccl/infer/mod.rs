@@ -28,6 +28,7 @@ mod check;
 mod context;
 mod emit;
 mod schemes;
+mod selection;
 pub(crate) mod solve;
 pub mod solver;
 mod typing;
@@ -40,7 +41,9 @@ mod typing;
 #[cfg(debug_assertions)]
 pub use api::debug_assert_no_free_witness;
 pub use api::*;
-pub use check::{CheckMode, check};
+pub use check::CheckMode;
+#[cfg(test)]
+pub(crate) use check::check_against_std;
 pub use schemes::OperatorSchemes;
 
 /// A type parameter of a module checked on its own, and how the check holds it
@@ -79,7 +82,6 @@ use crate::ccl::{BaseType, BinOpKind, CompareKind, Lit, Refinement, Type, TypedE
 use context::InferCtx;
 use emit::emit_node;
 use solve::{coalesce_pass, push_barrier_failures, resolve_var_type};
-use solver::smt::SmtError;
 
 // `Name` is no longer debug-only: `lit_singleton` builds its predicate over the
 // refinement binder in every build.
@@ -158,13 +160,13 @@ fn blame_node_for_place(expr: &Expr, uids: &[crate::ccl::InferVarId]) -> Option<
             Type::Base(_)
             | Type::UIntRange(_)
             | Type::Hole
-            | Type::BarrierVar(_)
+            | Type::BarrierHole(_)
             | Type::SharedHole(_)
             | Type::DataSource(_)
             | Type::Undetermined(_)
             | Type::ChanDom(_, _)
             | Type::Param(_)
-            | Type::Txn => false,
+            | Type::Txn(_) => false,
             Type::Poly(poly) => poly.types().any(|t| mentions(t, uid)),
         }
     }
@@ -365,38 +367,57 @@ fn respell_tuple_binders(solver: &mut Solver, ty: &mut Type) {
 /// predicate: the copy is for a message, so nothing shares it. See
 /// [`coalesce_for_error`] for why a message's types are resolved when it is raised.
 pub(super) fn resolve_predicate_types(solver: &mut Solver, ty: &mut Type) {
-    fn resolve_expr(solver: &mut Solver, e: &mut TypedExpr) {
+    resolve_predicate_types_inside(solver, ty, &mut Vec::new());
+}
+
+/// [`resolve_predicate_types`] inside the held terms `path` holds, outermost first, which a
+/// term must not repeat ([`solve::assert_resolution_not_repeated`]).
+fn resolve_predicate_types_inside(
+    solver: &mut Solver,
+    ty: &mut Type,
+    path: &mut Vec<Rc<TypedExpr>>,
+) {
+    fn resolve_expr(solver: &mut Solver, e: &mut TypedExpr, path: &mut Vec<Rc<TypedExpr>>) {
         // A collection's `elements` call is the identity, which coalescing drops; the message
         // reads the collection as the program spells it.
-        while let Some(collection) = solve::elements_of_a_collection(solver, e) {
+        while let Some(collection) = solve::elements_of_a_collection(e) {
             *e = collection;
         }
         if let Ok(resolved) = resolve_var_type(solver, &e.ty) {
             e.ty = resolved;
         }
-        resolve_predicate_types(solver, &mut e.ty);
-        e.walk_children_mut(|x| resolve_expr(solver, x));
+        resolve_predicate_types_inside(solver, &mut e.ty, path);
+        e.walk_children_mut(|x| resolve_expr(solver, x, path));
+    }
+    // A copy of `term`, its types resolved.
+    fn resolved(
+        solver: &mut Solver,
+        term: &Rc<TypedExpr>,
+        path: &mut Vec<Rc<TypedExpr>>,
+    ) -> Rc<TypedExpr> {
+        solve::assert_resolution_not_repeated(path, term);
+        let _frame = crate::ccl::provenance::copy_frame("infer.error_predicate_types");
+        let mut copy = (**term).duplicate();
+        path.push(Rc::clone(term));
+        resolve_expr(solver, &mut copy, path);
+        path.pop();
+        Rc::new(copy)
     }
     match ty {
         Type::Refinement(_, refinements) => {
             refinements.rewrite_each(|_, r| {
-                let _frame = crate::ccl::provenance::copy_frame("infer.error_predicate_types");
-                let mut predicate = (*r.predicate).duplicate();
-                resolve_expr(solver, &mut predicate);
-                *r = Refinement::born(Rc::new(predicate));
+                *r = Refinement::born(resolved(solver, &r.predicate, path));
             });
         }
         // A projection holds the sum it reads, which a loop source reads through its
         // `elements` call.
         Type::WitnessProjection(p) => {
-            let _frame = crate::ccl::provenance::copy_frame("infer.error_predicate_types");
-            let mut term = (*p.term).duplicate();
-            resolve_expr(solver, &mut term);
-            *p = crate::ccl::ty::WitnessProjection::new(Rc::new(term), p.position);
+            *p =
+                crate::ccl::ty::WitnessProjection::new(resolved(solver, &p.term, path), p.position);
         }
         _ => {}
     }
-    ty.walk_children_mut(|x| resolve_predicate_types(solver, x));
+    ty.walk_children_mut(|x| resolve_predicate_types_inside(solver, x, path));
 }
 
 /// Map a [`ConstrainError`] onto the public [`InferError`] enum.
@@ -585,28 +606,11 @@ pub(super) fn map_constrain_err(
                 .join(" | "),
             origin: ctx_label.to_string(),
         },
-        // TODO(smt-undecided): every arm below aborts the compiler, which is a
-        // prototype tripwire rather than the policy. The policy this wants is the
-        // one `constrain`'s deficit rule already applies to a predicate the
-        // encoder cannot read — an undecided query is a structural mismatch —
-        // extended to `unknown`, which z3 answers for reasons outside this
-        // encoder's control, and to `SolverError`, which the variant's own doc
-        // calls a misencoding on this side and which
-        // `smt::tests::the_solver_will_error_on_type_errors` reaches from a
-        // well-formed query. A solver that will not start stays a hard failure
-        // under any policy: it is a fact about the machine, not about the program.
-        ConstrainError::SmtError { lhs, rhs, error } => match error.as_ref() {
-            // `constrain` decides an unreadable predicate as a mismatch, so the
-            // variant reaches no caller.
-            SmtError::Encoding { .. } => {
-                unreachable!("an Encoding failure is decided at the deficit rule: {error}")
-            }
-            // Names no types: which comparison raised the query says nothing about
-            // a solver that is not there.
-            SmtError::Process { .. } => panic!("{error}"),
-            SmtError::SolverReportedUnknown | SmtError::SolverError { .. } => {
-                panic!("could not compare {lhs} <: {rhs}: {error}")
-            }
+        ConstrainError::NotProven { lhs, rhs, why } => InferError::NotProven {
+            found: Box::new(coalesce_for_error(solver, &lhs)),
+            expected: Box::new(coalesce_for_error(solver, &rhs)),
+            why: *why,
+            ctx: ctx_label.to_string(),
         },
     }
 }
@@ -679,12 +683,7 @@ pub(super) fn map_coalesce_err(err: CoalesceError, ctx_label: &str) -> InferErro
 
 /// Map a literal to its base [`Type`].
 pub(super) fn lit_base(lit: &Lit) -> Type {
-    match lit {
-        Lit::Int(_) => prim(BaseType::Int),
-        Lit::String(_) => prim(BaseType::String),
-        Lit::Bool(_) => prim(BaseType::Bool),
-        Lit::Unit => prim(BaseType::Unit),
-    }
+    prim(lit.base_type())
 }
 
 /// The type of a literal: its base refined by the **singleton** predicate
@@ -758,15 +757,14 @@ pub(crate) fn bool_lit_ty(b: bool) -> Type {
     lit_singleton(&Lit::Bool(b))
 }
 
-/// The type the `Case` rule gives a `Case` built after inference whose arms have the types
-/// `arms`: a fresh result variable with every arm's type as a lower bound, resolved
-/// (`emit_case`). Record width, variant tags, and refinements join as they do for a `Case`
-/// inference types.
+/// Join resolved types using the inference rule for a `Case` result: a fresh variable
+/// with each input as a lower bound. Record width, variant tags and refinements join
+/// as they do during inference.
 ///
 /// Each arm is closed over the bindings local to it, so an arm type reads only names bound
 /// around the `Case`. The variable's telescope is those names, which is the part of the
 /// enclosing scope the bounds can mention.
-pub(crate) fn case_result_ty<'a>(
+pub(crate) fn join_resolved_types<'a>(
     arms: impl IntoIterator<Item = &'a Type>,
 ) -> Result<Type, InferError> {
     // A run of its own: the join is decided by the arms' types alone.
@@ -789,7 +787,7 @@ pub(crate) fn case_result_ty<'a>(
     let mut resolved =
         resolve_var_type(solver, &result).map_err(|e| map_coalesce_err(e, "Case arm"))?;
     // A run of its own closes what it hands back, as every run does.
-    solve::Closer::default().ty(&mut resolved, &crate::ccl::ccl_utils::PredMemo::replacing());
+    solve::Closer::new(&crate::ccl::ccl_utils::PredMemo::replacing()).ty(&mut resolved);
     Ok(resolved)
 }
 
@@ -1058,26 +1056,13 @@ pub(crate) fn run_with_params(
 /// Bindings whose recovered definitions establish no complete contract. An unconstrained
 /// result of an omitted body is a poison for diagnosis, not a polymorphic export.
 fn unavailable_contracts(tree: &Expr) -> HashSet<Name> {
-    fn complete(ty: &Type) -> bool {
-        !ty.holds_type(&|ty| {
-            matches!(
-                ty,
-                Type::Hole
-                    | Type::Infer(_)
-                    | Type::Undetermined(_)
-                    | Type::BarrierVar(_)
-                    | Type::SharedHole(_)
-                    | Type::BoundedHole(_)
-            )
-        })
-    }
     fn declared_reads(expr: &Expr) -> Option<std::collections::BTreeSet<Name>> {
         match &expr.node {
             crate::ccl::TypedExprNode::Lambda { params, body } => {
                 let mut reads = declared_reads(body)?;
                 for param in params {
                     let annotation = param.annotation_ty().unwrap_or(&param.ty);
-                    if !complete(annotation) {
+                    if annotation.holds_type(&Type::is_unresolved) {
                         return None;
                     }
                     reads.extend(crate::ccl::subst::type_free_vars(annotation));
@@ -1090,7 +1075,7 @@ fn unavailable_contracts(tree: &Expr) -> HashSet<Name> {
             _ => match crate::ccl::opaque_output::annotated_result(expr).map(|e| &e.node) {
                 Some(crate::ccl::TypedExprNode::Let { binding, .. }) => binding
                     .annotation_ty()
-                    .filter(|ty| complete(ty))
+                    .filter(|ty| !ty.holds_type(&Type::is_unresolved))
                     .map(crate::ccl::subst::type_free_vars),
                 _ => None,
             },
@@ -1109,7 +1094,7 @@ fn unavailable_contracts(tree: &Expr) -> HashSet<Name> {
         {
             let declared = binding
                 .annotation_ty()
-                .filter(|ty| complete(ty))
+                .filter(|ty| !ty.holds_type(&Type::is_unresolved))
                 .map(crate::ccl::subst::type_free_vars)
                 .or_else(|| declared_reads(bound_expr));
             if holds_stand_in(bound_expr) && declared.is_none() {
@@ -1204,8 +1189,7 @@ fn drop_met_downstream(tree: &Expr, errors: &mut Vec<LocatedInferError>) {
 /// Whether `expr` holds the [`Error`](crate::ccl::TypedExprNode::Error) placeholder of a
 /// statement lowering failed in.
 fn holds_stand_in(expr: &Expr) -> bool {
-    matches!(expr.node, crate::ccl::TypedExprNode::Error)
-        || !expr.all_children(|c| !holds_stand_in(c))
+    matches!(expr.node, crate::ccl::TypedExprNode::Error) || expr.any_child(holds_stand_in)
 }
 
 /// Why one run of inference ([`run_once`]) failed.
@@ -1439,6 +1423,8 @@ fn run_once(
     public: &HashSet<Name>,
     marks: &HashMap<NodeId, crate::ccl::lower::Mark>,
 ) -> Result<Inferred, RunFailure> {
+    #[cfg(debug_assertions)]
+    crate::ccl::scope::assert_binders_unique(expr);
     // Convert source registry once; reuse across all node emissions.
     let mut sub_ctx = {
         // The run's solver: the sources' variables are minted in it, and the context that
@@ -1477,7 +1463,13 @@ fn run_once(
         solve::assert_capabilities_settled(expr);
         let mut seen = HashSet::new();
         let (errors, schemes): (&[LocatedInferError], &[(Name, _)]) = match &result {
-            Ok(inferred) => (&inferred.inert, &inferred.schemes),
+            Ok(inferred) => {
+                solve::assert_settled(&inferred.ty, &mut seen);
+                for capability in &inferred.top_level {
+                    solve::assert_settled(&capability.item, &mut seen);
+                }
+                (&inferred.inert, &inferred.schemes)
+            }
             Err(failure) => (&failure.errors, &[]),
         };
         let mut types = Vec::new();
@@ -1489,10 +1481,17 @@ fn run_once(
         }
         for (_, scheme) in schemes {
             let scheme: &solver::display::InferredPoly = scheme;
-            types.extend(scheme.poly.types().cloned());
+            for ty in scheme.poly.types() {
+                solve::assert_settled(ty, &mut seen);
+            }
+            for join in &scheme.joins {
+                for ty in &join.operands {
+                    solve::assert_settled(ty, &mut seen);
+                }
+            }
         }
         for ty in &types {
-            solve::assert_type_closed(ty, &mut seen);
+            solve::assert_settled(ty, &mut seen);
         }
     }
     result
@@ -1501,9 +1500,7 @@ fn run_once(
 /// Close `term` as a run closes what it hands back ([`solve::Closer`]). Whether it held any
 /// variable to close.
 pub(crate) fn close_term(term: &mut Expr) -> bool {
-    let mut closer = solve::Closer::default();
-    closer.expr(term, &crate::ccl::ccl_utils::PredMemo::replacing());
-    closer.closed_any()
+    solve::Closer::new(&crate::ccl::ccl_utils::PredMemo::replacing()).expr(term)
 }
 
 /// Close what a run hands back as it ends ([`solve::Closer`]): its tree, its errors, and on
@@ -1511,24 +1508,27 @@ pub(crate) fn close_term(term: &mut Expr) -> bool {
 /// variable of the run is read once the run ends.
 fn close_run(expr: &mut Expr, result: &mut Result<Inferred, RunFailure>) {
     let memo = crate::ccl::ccl_utils::PredMemo::replacing();
-    let mut closer = solve::Closer::default();
-    closer.expr(expr, &memo);
+    let mut closer = solve::Closer::new(&memo);
+    closer.expr(expr);
     match result {
         Ok(inferred) => {
-            closer.ty(&mut inferred.ty, &memo);
+            closer.ty(&mut inferred.ty);
             for (_, scheme) in &mut inferred.schemes {
-                scheme.map_types(&mut |ty| closer.ty(ty, &memo));
+                scheme.map_types(&mut |ty| {
+                    closer.ty(ty);
+                });
             }
+            use crate::ccl::infer::solver::held::HoldsSolverState;
             for capability in &mut inferred.top_level {
-                closer.capability(&mut capability.item, &memo);
+                capability.item.rewrite_held(&mut closer);
             }
             for error in &mut inferred.inert {
-                closer.error(error, &memo);
+                closer.error(error);
             }
         }
         Err(failure) => {
             for error in &mut failure.errors {
-                closer.error(error, &memo);
+                closer.error(error);
             }
         }
     }
@@ -1563,7 +1563,10 @@ fn attempt_run(
     // After any error the passes below do not run: the graph holds whatever
     // constraints the failed statements wrote before they failed, and lacks the
     // rest. `run_with_params` starts over without those statements instead.
-    let emitted = emit_node(expr, sub_ctx);
+    let emitted = {
+        let opaque = crate::ccl::infer_var::body_opaque_binders(expr);
+        typing::Typing::under_opaque_binders(sub_ctx, &opaque, |ctx| emit_node(expr, ctx))
+    };
     if emitted.is_err() || typing::Typing::recoveries(&*sub_ctx) != 0 {
         solver::traits::clear_held_answers(&mut sub_ctx.solver);
     }
@@ -1758,11 +1761,13 @@ fn attempt_run(
     // own deposits can determine, so this follows the sweep.
     {
         let mut cache = solver::ConstrainCache::new();
-        if let Err((error, node)) =
-            solver::traits::deliver_resolutions(&mut sub_ctx.solver, &mut cache, |solver, ty| {
-                resolve_var_type(solver, ty).ok()
-            })
-        {
+        let vars = sub_ctx.solver.infer_vars().to_vec();
+        if let Err((error, node)) = solver::traits::deliver_resolutions(
+            &mut sub_ctx.solver,
+            &vars,
+            &mut cache,
+            |solver, ty| resolve_var_type(solver, ty).ok(),
+        ) {
             let failure = cache.take_failure();
             // A loop's positions are the one operand known to reach here
             // (`deliver_resolutions`); anything else is named generically.
@@ -1779,11 +1784,15 @@ fn attempt_run(
             let what = match find_node(expr, node).map(|e| &e.node) {
                 Some(crate::ccl::TypedExprNode::For { .. }) => {
                     "the positions of a loop whose iterations interact, which runs in their order"
+                        .to_owned()
                 }
-                _ => "a value a trait requires",
+                Some(crate::ccl::TypedExprNode::TraitFn {
+                    trait_, function, ..
+                }) => format!("{trait_}::{function}"),
+                _ => "a value a trait requires".to_owned(),
             };
             return Err(failed(vec![
-                LocatedInferError::new(map_constrain_err(&mut sub_ctx.solver, error, what), node)
+                LocatedInferError::new(map_constrain_err(&mut sub_ctx.solver, error, &what), node)
                     .with_failure(failure),
             ]));
         }
@@ -1821,13 +1830,12 @@ fn attempt_run(
     // state, so nothing needs to be kept in sync across them.
     // Each coalesce error arrives blamed on the node whose rule raised it, so
     // this pass's (potentially several) errors need no post-hoc attribution.
-    let mut errors = coalesce_pass(
+    let (mut errors, checked_alone) = coalesce_pass(
         &mut sub_ctx.solver,
         expr,
         std::mem::take(&mut sub_ctx.bound_at_annotation),
         std::mem::take(&mut sub_ctx.definition_telescopes),
         Rc::clone(&sub_ctx.instances),
-        std::mem::take(&mut sub_ctx.use_capabilities),
     );
     let failed = |errors| RunFailure {
         coalesced: true,
@@ -1837,8 +1845,8 @@ fn attempt_run(
     sub_ctx.name_varying_binders(&mut errors);
     sub_ctx.name_other_feed_places(&mut errors);
     // The mutability rules on resolved types read the tree coalesce left, which is
-    // whole past a node coalesce failed at.
-    errors.extend(check_places(expr).err().unwrap_or_default());
+    // whole past a node coalesce failed at, and each definition it checked alone.
+    errors.extend(check_places(expr, &checked_alone).err().unwrap_or_default());
     if !errors.is_empty() {
         return Err(failed(errors));
     }
@@ -1904,25 +1912,42 @@ fn attempt_run(
     }
     // A private feed a public function appends to is appended to by other modules, so it is
     // the run's, as a public feed is.
+    let realm_errors = sub_ctx.transaction_realm_errors();
+    if !realm_errors.is_empty() {
+        return Err(failed(realm_errors));
+    }
     let mut top_level = sub_ctx.top_level_capabilities();
     // Only a `with begin():` block's body supplies a transaction, so one a top level requires,
-    // itself or through `Context`, is supplied by nothing.
-    let transaction = crate::ccl::capabilities::Capability::Requires(
-        crate::ccl::capabilities::Requirement::transaction(),
-    );
+    // itself or through `Context`, is supplied by nothing. A program that lowers no `std::txn`
+    // has no realm, so nothing it does requires a transaction.
+    let transaction = sub_ctx.instances.default_realm().map(|realm| {
+        crate::ccl::capabilities::Capability::Requires(
+            crate::ccl::capabilities::Requirement::transaction_in(realm),
+        )
+    });
     let unsupplied: Vec<LocatedInferError> = top_level
         .iter()
-        .filter(|l| match &l.item {
-            crate::ccl::capabilities::Capability::Every(every) => {
-                every.holds(&mut sub_ctx.solver, &transaction)
-            }
-            item => *item == transaction,
-        })
-        .map(|l| {
+        .filter_map(|l| {
+            let required = match (&l.item, &transaction) {
+                (crate::ccl::capabilities::Capability::Every(every), Some(transaction))
+                    if every.holds(&mut sub_ctx.solver, transaction) =>
+                {
+                    transaction.to_string()
+                }
+                (crate::ccl::capabilities::Capability::Requires(requirement), _)
+                    if requirement.transaction_realm().is_some() =>
+                {
+                    requirement.resolved_types(&mut sub_ctx.solver).to_string()
+                }
+                _ => return None,
+            };
             let at = l
                 .at
                 .expect("a top-level requirement enters at the node that records or carries it");
-            LocatedInferError::new(InferError::TransactionOutsideBlock, at)
+            Some(LocatedInferError::new(
+                InferError::TransactionOutsideBlock { required },
+                at,
+            ))
         })
         .collect();
     if !unsupplied.is_empty() {
@@ -2026,7 +2051,7 @@ pub(crate) mod test_helpers {
     }
 
     pub(crate) fn run_inference(expr: &mut Expr) -> Result<Type, Vec<InferError>> {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         // These tests assert on error payloads, not blame nodes.
         infer(expr, &mut ctx).map_err(LocatedInferError::bare)
     }
@@ -2136,6 +2161,73 @@ mod tests {
         assert!(
             matches!(&error, InferError::TypeMismatch { ctx, .. } if ctx.starts_with("collection domain")),
             "{error:?}"
+        );
+    }
+
+    /// A refinement edge past the solver's resource limit reaches the diagnostic as not
+    /// proven, naming the limit. Nine pigeons in eight holes, as fields of one record, takes
+    /// Z3 far more than the limit to refute.
+    #[test]
+    fn an_edge_past_the_resource_limit_is_refused_as_not_proven() {
+        use crate::ccl::ty::Refinement;
+        use crate::ccl::{BinOpKind, CompareKind, Lit, LogicKind, Name};
+        use std::rc::Rc;
+        let int = || Type::Base(BaseType::Int);
+        let bool_ = || Type::Base(BaseType::Bool);
+        let fields: Vec<String> = (0..9).map(|i| format!("p{i}")).collect();
+        let field = |key: &str| {
+            TypedExpr::apply(TypedExpr::var(Name::elem()), TypedExpr::proj_field(key))
+                .with_ty(int())
+        };
+        let compare = |l: TypedExpr, op, r: TypedExpr| {
+            TypedExpr::binop(l, BinOpKind::Compare(op), r).with_ty(bool_())
+        };
+        let lit = |n| TypedExpr::lit(Lit::Int(n)).with_ty(int());
+        let mut atoms = Vec::new();
+        for (i, a) in fields.iter().enumerate() {
+            atoms.push(compare(lit(1), CompareKind::LessOrEq, field(a)));
+            atoms.push(compare(field(a), CompareKind::LessOrEq, lit(8)));
+            for b in &fields[i + 1..] {
+                atoms.push(compare(field(a), CompareKind::NotEquals, field(b)));
+            }
+        }
+        let pigeons = atoms
+            .into_iter()
+            .reduce(|l, r| {
+                TypedExpr::binop(l, BinOpKind::BoolLogic(LogicKind::And), r).with_ty(bool_())
+            })
+            .expect("nine pigeons make atoms");
+        let holes = Type::Record(
+            fields
+                .iter()
+                .map(|f| (crate::ccl::Label::new(f.as_str()), int()))
+                .collect(),
+        );
+        let refined = |predicate: TypedExpr| {
+            Type::refined_one(holes.clone(), Refinement::born(Rc::new(predicate)))
+        };
+        let lhs = refined(pigeons);
+        let rhs = refined(TypedExpr::lit(Lit::Bool(false)).with_ty(bool_()));
+
+        let solver = &mut Solver::new();
+        let error = solver::constrain::constrain_subtype_in(
+            solver,
+            &lhs,
+            &rhs,
+            &mut solver::constrain::ConstrainCache::new(),
+            &solver::smt::NoScope,
+        )
+        .expect_err("the solver neither proves nor refutes the edge");
+        let error = map_constrain_err(solver, error, "this argument");
+        let InferError::NotProven { why, ctx, .. } = &error else {
+            panic!("expected a not-proven refusal, got {error:?}");
+        };
+        assert_eq!(*why, solver::smt::Undecided::ResourceLimit);
+        assert_eq!(ctx, "this argument");
+        let message = format!("{error:?}");
+        assert!(
+            message.contains(&solver::smt::RLIMIT.to_string()),
+            "the message names the resource limit: {message}"
         );
     }
 

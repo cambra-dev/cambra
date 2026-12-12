@@ -90,8 +90,8 @@
 //!
 //! # Positions this pass does not rewrite
 //!
-//! A borrow's operand and `await_final`'s operand retain their place identity. Ordinary call
-//! arguments read values, including a mutable collection used as a function.
+//! A borrow's root and `await_final`'s operand retain their place identity. Place indices and
+//! ordinary arguments read values, including a mutable collection used as a function.
 //!
 //! **A refined cast's value.** A cast target that refines its domain holds a
 //! copy of the term being cast, and inference dedups the two by structural
@@ -136,7 +136,10 @@
 //! starts fresh, so a read in a `with begin():` body stays inside the
 //! transaction that performs it.
 
+pub(crate) mod selections;
+
 use crate::ccl::Occurrence;
+use crate::ccl::place::Place;
 use std::collections::{HashMap, HashSet};
 
 use crate::ccl::Duplicate;
@@ -144,7 +147,7 @@ use crate::ccl::{
     BindingTransparency, Branch, Expr, Name, Type, TypedBinding, TypedExprNode,
     ccl_utils::{free_names_in_value, spelled_in_a_type},
     lambda_elim::substitute,
-    mut_scope::{Muts, is_mut_var, under_params, with},
+    mut_scope::{Muts, is_mut_var, under_params, with_storage},
     provenance::{self, Nature},
     subst::Subst,
     symbolic::symbolic,
@@ -288,6 +291,7 @@ fn spine(expr: Expr, muts: &Muts, open: &mut Open) -> Expr {
             // The introduction is a spine statement like any other, and its body
             // continues the same block — with one more mutable variable in scope.
             TypedExprNode::MutDecl {
+                storage,
                 binding,
                 init,
                 body,
@@ -295,11 +299,12 @@ fn spine(expr: Expr, muts: &Muts, open: &mut Open) -> Expr {
                 let mut minted = Minted::new();
                 let init = operand(*init, muts, open, &mut minted);
                 close_written(&init, muts, open);
-                let inner = with(muts, &binding);
+                let inner = with_storage(muts, &binding, storage);
                 let body = spine(*body, &inner, open);
                 wrap(
                     minted,
                     rebuild(TypedExprNode::MutDecl {
+                        storage,
                         binding,
                         init: Box::new(init),
                         body: Box::new(body),
@@ -347,7 +352,6 @@ fn place_operand(expr: Expr, muts: &Muts, open: &mut Open, minted: &mut Minted) 
 fn operand(mut expr: Expr, muts: &Muts, open: &mut Open, minted: &mut Minted) -> Expr {
     crate::util::ensure_sufficient_stack(|| {
         match &mut expr.node {
-            TypedExprNode::Borrow(_) => expr,
             // The read. The node keeps its identity: it is the same reference,
             // resolved to a name that denotes the value rather than the variable.
             TypedExprNode::Var(name) if muts.contains(name) => {
@@ -532,15 +536,14 @@ fn writes(expr: &Expr, muts: &Muts, out: &mut HashSet<Name>) {
         out.extend(muts.captured_writers().cloned());
     }
     match &expr.node {
-        TypedExprNode::MutWrite { name, .. } => {
+        TypedExprNode::MutWrite {
+            place: Place { root: name, .. },
+            ..
+        } => {
             out.insert(name.clone());
         }
-        TypedExprNode::Borrow(place) => {
-            if let TypedExprNode::Var(name) = &place.node
-                && muts.contains(name)
-            {
-                out.insert(name.clone());
-            }
+        TypedExprNode::Borrow(place) if muts.contains(&place.root) => {
+            out.insert(place.root.clone());
         }
         _ => {}
     }
@@ -566,7 +569,12 @@ fn close_written(stmt: &Expr, muts: &Muts, open: &mut Open) {
         open.retain(|name, _| !muts.can_be_written_by_capture(name));
     }
     match &stmt.node {
-        TypedExprNode::Var(name) | TypedExprNode::MutWrite { name, .. } => {
+        TypedExprNode::Var(name)
+        | TypedExprNode::Borrow(Place { root: name, .. })
+        | TypedExprNode::MutWrite {
+            place: Place { root: name, .. },
+            ..
+        } => {
             open.remove(name);
         }
         _ => {}
@@ -632,12 +640,13 @@ fn respell(expr: &Expr, muts: &Muts, out: &mut Subst) {
             // own sub-tree: a declaration over its body, a borrowed
             // parameter over the lambda's.
             TypedExprNode::MutDecl {
+                storage,
                 binding,
                 init,
                 body,
             } => {
                 respell(init, muts, out);
-                respell(body, &with(muts, binding), out);
+                respell(body, &with_storage(muts, binding, *storage), out);
                 return;
             }
             TypedExprNode::Lambda { params, body } => {

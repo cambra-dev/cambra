@@ -13,8 +13,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
 
-use crate::ccl::BarrierVar;
-use crate::ccl::infer_var::BarrierVarId;
 use crate::ccl::subst::{JoinSite, RefinementScope, Subst};
 
 use crate::ccl::{
@@ -54,10 +52,10 @@ pub enum AtomKey {
     UIntRange(u64),
     /// Externally-registered data source.
     Source(crate::ccl::SourceName),
-    /// The transaction-commit domain (nullary, like a base type).
-    Txn,
+    /// A realm's commit domain, `Txn(R)`: one atom per realm, matching only itself.
+    Txn(ClosedAtom),
     /// A reference to the nearest enclosing sum's witness — [`Type::WitnessRef`],
-    /// which is nullary and anonymous exactly as [`Txn`](Self::Txn) is.
+    /// which is nullary and anonymous.
     ///
     /// It is an atom because it is a *bound* nullary type: it stands for one candidate
     /// without saying which, so it matches only itself, and the union-merge atoms get is
@@ -108,7 +106,7 @@ pub struct ClosedAtom {
 
 impl ClosedAtom {
     /// The type the atom holds.
-    pub(super) fn ty(&self) -> &Type {
+    pub fn ty(&self) -> &Type {
         &self.ty
     }
 
@@ -190,7 +188,7 @@ impl AtomKey {
             Type::Base(b) => Some(AtomKey::Prim(b.clone())),
             Type::UIntRange(n) => Some(AtomKey::UIntRange(*n)),
             Type::DataSource(n) => Some(AtomKey::Source(n.clone())),
-            Type::Txn => Some(AtomKey::Txn),
+            Type::Txn(_) => Some(AtomKey::Txn(ClosedAtom::new(solver, ty))),
             Type::WitnessRef(b) => Some(AtomKey::Witness(*b)),
             Type::ChanDom(n, l) => Some(AtomKey::ChanDom(n.clone(), *l)),
             Type::Param(p) => Some(AtomKey::Param(Rc::clone(p))),
@@ -205,11 +203,10 @@ impl AtomKey {
             AtomKey::Prim(b) => Type::Base(b.clone()),
             AtomKey::UIntRange(n) => Type::UIntRange(*n),
             AtomKey::Source(n) => Type::DataSource(n.clone()),
-            AtomKey::Txn => Type::Txn,
             AtomKey::Witness(b) => Type::WitnessRef(*b),
             AtomKey::ChanDom(n, l) => Type::ChanDom(n.clone(), *l),
             AtomKey::Param(p) => Type::Param(Rc::clone(p)),
-            AtomKey::Projection(a) | AtomKey::Family(a) => (*a.ty).clone(),
+            AtomKey::Projection(a) | AtomKey::Family(a) | AtomKey::Txn(a) => (*a.ty).clone(),
         }
     }
 }
@@ -491,6 +488,59 @@ pub struct CompactWitness {
     pub type_kind: CompactTypeKind,
 }
 
+/// Whether `b`, a bound recorded on `v`, is a fact about `v` itself.
+///
+/// **A bound on an instance states a fact about the instance.** `𝐿 <: 𝑉‹[𝑘 ↦ 𝑎]›` is a fact
+/// about `𝑉[𝑘 ↦ 𝑎]`, already checked at the edge that recorded it. It is a fact about `𝑉`
+/// exactly where the instance is `𝑉` on this bound: where its content names nothing outside
+/// `𝑉`'s telescope, and where `𝑉`'s own content does not name what the instance replaces
+/// ([`content_mentions`]). Elsewhere it stays out of `𝑉`'s answer, and the variable that stands
+/// for the instance reads it. Every reader of `𝑉`'s bounds asks this, so a compaction and a
+/// specialization key read the same bounds.
+pub(crate) fn bound_is_own(
+    solver: &mut Solver,
+    v: &Rc<crate::ccl::infer_var::InferVar>,
+    b: &crate::ccl::Bound,
+    own_content: &mut ContentWalk,
+) -> bool {
+    if !b.self_subst.states_an_instance_of(solver, v) {
+        return true;
+    }
+    let acting = b
+        .self_subst
+        .split_renames()
+        .1
+        .acting_on(solver, v)
+        .into_owned();
+    // An elimination acts on `𝑉` exactly where `𝑉` is a sum, which its kind says once
+    // the graph is closed: on a plain collection it eliminates nothing.
+    if acting.eliminates_top() && !matches!(v.fun_kind().resolved_in(solver), KindPin::Plain) {
+        return false;
+    }
+    if !acting.maps_a_binder_or_witness() {
+        return !content_mentions(solver, v, &acting, own_content);
+    }
+    // The content's names in `𝑉`'s frame ([`crate::ccl::Bound::rendered_names`]): its own,
+    // and what each variable it holds reads, less the names a function type around that
+    // variable inside the content binds.
+    let mut names = b.rendered_names(solver);
+    let mut held = Vec::new();
+    b.ty.walk_infer_vars_under_binders(&mut |u, bound| held.push((Rc::clone(u), bound.to_vec())));
+    if !held.is_empty() {
+        let render = b.render_subst(solver);
+        for (u, bound) in &held {
+            let reads = own_content.reads_of(solver, u);
+            names.extend(
+                render.names_after(reads.names.iter().filter(|n| !bound.contains(n)).cloned()),
+            );
+        }
+    }
+    if !names.iter().all(|n| v.telescope.contains(n)) {
+        return false;
+    }
+    !content_mentions(solver, v, &acting, own_content)
+}
+
 /// Whether `acting` maps a name or witness `v`'s own content reads ([`ContentWalk::reads_of`]).
 fn content_mentions(
     solver: &mut Solver,
@@ -521,7 +571,7 @@ struct OwnReads {
 /// What [`content_mentions`] has computed in one compaction, whose graph does not change while
 /// it runs.
 #[derive(Default)]
-struct ContentWalk {
+pub(crate) struct ContentWalk {
     /// Each variable's own reads.
     reads: HashMap<InferVarId, Rc<OwnReads>>,
 }
@@ -616,8 +666,7 @@ fn own_bounds(solver: &mut Solver, v: &crate::ccl::infer_var::InferVar) -> Vec<O
     };
     let mut out = Vec::new();
     for b in lower.iter().chain(upper.iter()) {
-        let (_, discharged) = b.self_subst.split_renames();
-        if !discharged.acting_on(solver, v).is_id() {
+        if b.self_subst.states_an_instance_of(solver, v) {
             continue;
         }
         let mut reached = Vec::new();
@@ -872,15 +921,16 @@ fn projects_a_uint_range(solver: &mut Solver, p: &crate::ccl::ty::WitnessProject
     let Type::Infer(v) = p.term.ty.peel_refinements() else {
         return false;
     };
-    // The variables whose sums are being read, so a cycle through them answers no. A
-    // `compact_type` that unwinds leaves its entry behind in a run that is ending.
+    // A projection reached again on the same path cannot establish a dense range.
     if !solver.reading_sums.insert(v.uid) {
         return false;
     }
-    // This query runs while `reading_sums` holds `v`, which answers a cycle through it, so its
-    // result must not enter a fixed-graph batch's memo ([`with_fixed_graph_compactions`]).
-    let term = compact_type_with(solver, &p.term.ty, true, false, false).term;
-    solver.reading_sums.remove(&v.uid);
+    let term = solver.with_cleanup(
+        |solver| {
+            solver.reading_sums.remove(&v.uid);
+        },
+        |solver| compact_type_with(solver, &p.term.ty, true, false, false).term,
+    );
     term.fun
         .and_then(|f| f.binders.get(p.position).map(|w| w.type_kind.clone()))
         .is_some_and(|k| match k {
@@ -1510,20 +1560,8 @@ impl CompactVariant {
     /// no requirement on the tag set, so a closed side meeting it contributes the
     /// requirement and the result is closed. Nothing else could be right at either
     /// polarity — a *producer* is always closed, so a positive merge is closed by
-    /// construction.
-    ///
-    /// The tag *map* still merges by the ordinary rule below. That is an
-    /// approximation when exactly one side is open: an exact meet would keep the
-    /// closed side's tag set whole rather than intersecting the two, so a value tag
-    /// the open demand does not name is dropped and the marker then claims the
-    /// remainder is exhaustive.
-    ///
-    /// The negative merge in [`compact_go`] reaches that case — an open `case _:`
-    /// demand meets the value side, which is a producer and so closed
-    /// (`a_settled_negative_position_closes_an_open_child_demand` pins the reading).
-    /// No program observes it: the narrowed reading is the domain's, and the default
-    /// arm is compiled from the `Case` rather than from that reading
-    /// (`test_default_arm_under_a_record_field`).
+    /// construction. When exactly one side is open, the negative merge keeps the
+    /// closed side's tags whole ([`CompactType::merge_variants`]).
     fn meet_openness(a: Openness, b: Openness) -> Openness {
         match (a, b) {
             (Openness::Open, Openness::Open) => Openness::Open,
@@ -2255,19 +2293,53 @@ impl CompactType {
     /// reliably handles `[B]`). Payload depth at matching tags is
     /// covariant — payloads recurse at the outer polarity `pol`, not
     /// flipped.
+    ///
+    /// At negative polarity an open side names no requirement on the tag set, so
+    /// where exactly one side is open the meet is the closed side's tags, each
+    /// payload met with the open side's payload where it names the tag too. An open
+    /// `case _:` demand meeting a closed value keeps every tag the value carries.
     fn merge_variants(
         solver: &mut Solver,
         pol: bool,
         lhs: CompactVariant,
         rhs: CompactVariant,
     ) -> CompactVariant {
-        // Variants invert the set-op vs records (so `!pol` selects
-        // intersect-vs-union) but keep payload polarity at the outer
-        // `pol` (covariant depth, same as records).
-        CompactVariant {
-            openness: CompactVariant::meet_openness(lhs.openness, rhs.openness),
-            tags: Self::merge_keyed(solver, !pol, pol, lhs.tags, rhs.tags),
-        }
+        let openness = CompactVariant::meet_openness(lhs.openness, rhs.openness);
+        let tags = match (pol, lhs.openness, rhs.openness) {
+            (false, Openness::Closed, Openness::Open) => {
+                Self::meet_into_closed(solver, lhs.tags, &rhs.tags, false)
+            }
+            (false, Openness::Open, Openness::Closed) => {
+                Self::meet_into_closed(solver, rhs.tags, &lhs.tags, true)
+            }
+            // Variants invert the set-op vs records (so `!pol` selects
+            // intersect-vs-union) but keep payload polarity at the outer
+            // `pol` (covariant depth, same as records).
+            _ => Self::merge_keyed(solver, !pol, pol, lhs.tags, rhs.tags),
+        };
+        CompactVariant { openness, tags }
+    }
+
+    /// The closed side's tags of a negative variant meet, each payload met with the
+    /// open side's where `open` names the tag too. `open_first` keeps the operands of
+    /// each payload merge in the order the variants were given.
+    fn meet_into_closed(
+        solver: &mut Solver,
+        closed: BTreeMap<FieldKey, CompactType>,
+        open: &BTreeMap<FieldKey, CompactType>,
+        open_first: bool,
+    ) -> BTreeMap<FieldKey, CompactType> {
+        closed
+            .into_iter()
+            .map(|(k, v)| {
+                let merged = match open.get(&k) {
+                    Some(o) if open_first => Self::merge(solver, false, o.clone(), v),
+                    Some(o) => Self::merge(solver, false, v, o.clone()),
+                    None => v,
+                };
+                (k, merged)
+            })
+            .collect()
     }
 
     /// Merge two record-field maps. At positive polarity fields are
@@ -2399,62 +2471,6 @@ pub enum JoinedPosition {
     Parameter,
 }
 
-/// A root and the immutable views its equality omits. The root keeps the allocations alive
-/// while their addresses distinguish held type slots, settled witness ranges and declarations.
-#[cfg(debug_assertions)]
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub(crate) struct CompactionInput {
-    ty: Type,
-    views: Vec<usize>,
-}
-
-#[cfg(debug_assertions)]
-impl CompactionInput {
-    fn new(ty: &Type) -> Self {
-        fn views(ty: &Type, out: &mut Vec<usize>) {
-            use crate::ccl::ty::FunKind;
-            match ty {
-                Type::Fun {
-                    fun_kind,
-                    capabilities,
-                    ..
-                } => {
-                    if let FunKind::Data(Some(binders)) = fun_kind {
-                        out.push(Rc::as_ptr(binders) as usize);
-                    }
-                    out.push(std::ptr::from_ref(capabilities.repr()) as usize);
-                }
-                Type::Param(param) => out.push(Rc::as_ptr(param) as usize),
-                Type::FamilyApp(app) => out.push(Rc::as_ptr(&app.param) as usize),
-                Type::Nominal(decl, _) => out.push(Rc::as_ptr(decl) as usize),
-                Type::WitnessProjection(_) => {
-                    ty.walk_children(|view| out.push(std::ptr::from_ref(view) as usize));
-                }
-                Type::Refinement(_, refinements) => {
-                    out.extend(
-                        refinements
-                            .iter()
-                            .map(|r| Rc::as_ptr(&r.predicate) as usize),
-                    );
-                }
-                _ => {}
-            }
-            out.extend(ty.held_terms().map(|term| Rc::as_ptr(term) as usize));
-            ty.walk_children(|child| views(child, out));
-        }
-        let mut read_views = Vec::new();
-        views(ty, &mut read_views);
-        Self {
-            ty: ty.clone(),
-            views: read_views,
-        }
-    }
-}
-
-/// The compactions a fixed-graph batch shares ([`with_fixed_graph_compactions`]).
-#[cfg(debug_assertions)]
-pub(crate) type FixedCompactions = HashMap<CompactionInput, CompactGraph>;
-
 /// `a ∪ b`, inserting the smaller set's elements into the larger. A variable's value carries every
 /// variable its bounds reach, so along a chain one side of a merge holds the chain so far and the
 /// other a few new arrivals; inserting the chain into the arrivals instead costs the chain's
@@ -2465,52 +2481,13 @@ fn union_into_larger<T: Ord>(a: BTreeSet<T>, b: BTreeSet<T>) -> BTreeSet<T> {
     larger
 }
 
-/// Share complete compactions while `f` reads a fixed inference graph. The caller must not
-/// add bounds or change scopes during the batch. Each nested batch starts empty, and its
-/// results are discarded on return or unwind. Specialization runs outside these batches.
-#[cfg(debug_assertions)]
-pub(crate) fn with_fixed_graph_compactions<R>(
-    solver: &mut Solver,
-    f: impl FnOnce(&mut Solver) -> R,
-) -> R {
-    struct Batch<'s> {
-        solver: &'s mut Solver,
-        previous: Option<FixedCompactions>,
-    }
-    impl Drop for Batch<'_> {
-        fn drop(&mut self) {
-            self.solver.fixed_compactions = self.previous.take();
-        }
-    }
-    let previous = solver.fixed_compactions.replace(HashMap::new());
-    let batch = Batch { solver, previous };
-    f(batch.solver)
-}
-
 /// Walk a `Type`, transitively expanding variable bounds at the
 /// appropriate polarity, and produce a CompactType.
 ///
 /// The walk's [`Position`] tracks the variables whose bounds it is currently
 /// following, so that spurious cycles (`?a <: ?b` and `?b <: ?a`) — which
 /// don't represent real recursive types — get pruned.
-#[allow(clippy::mutable_key_type)] // A batch keeps each key's graph fixed while its entry is live.
 pub fn compact_type(solver: &mut Solver, ty: &Type) -> CompactGraph {
-    #[cfg(debug_assertions)]
-    if solver.fixed_compactions.is_some() {
-        let input = CompactionInput::new(ty);
-        if let Some(done) = solver
-            .fixed_compactions
-            .as_ref()
-            .and_then(|memo| memo.get(&input))
-        {
-            return done.clone();
-        }
-        let graph = compact_type_with(solver, ty, true, false, false);
-        if let Some(memo) = solver.fixed_compactions.as_mut() {
-            memo.insert(input, graph.clone());
-        }
-        return graph;
-    }
     compact_type_with(solver, ty, true, false, false)
 }
 
@@ -2554,6 +2531,40 @@ fn compact_type_with(
     solver.read(|solver| compact_type_reading(solver, ty, collapse, capability_vars, origins))
 }
 
+/// The walk state every [`compact_type`] in a [`reading_fixed_graph`] shares.
+///
+/// The graph is fixed while that read lasts: no variable it holds is recorded on, and a
+/// substitution reaching one suspends on it once for the whole read ([`Solver::read`]). So a
+/// variable's memoized value is a function of its key, and one compaction serves every later
+/// one that reaches the variable, as it serves the rest of its own walk. A value is shared only
+/// where it is all the walk below produced. A walk that met a recursive type, reported a join
+/// violation, widened a candidate or read a refinement naming a joined binder produced more, or
+/// read where it stands; such a value serves only its own compaction
+/// ([`CompactState::impure`]).
+pub(crate) struct FixedGraph(CompactState);
+
+/// Run `f` as one read of a graph it does not change, every [`compact_type`] in it sharing one
+/// walk state ([`FixedGraph`]): the stamp pass (`src/ccl/design/type-inference.md`,
+/// "Coalescing in two passes"). Debug builds check writes to inference variables minted before
+/// the pass began.
+pub(crate) fn reading_fixed_graph<R>(solver: &mut Solver, f: impl FnOnce(&mut Solver) -> R) -> R {
+    solver.read(|solver| {
+        assert!(
+            solver.fixed_graph.is_none(),
+            "a fixed graph is read by one pass at a time"
+        );
+        solver.fix_graph();
+        solver.fixed_graph = Some(Box::new(FixedGraph(CompactState::new(true))));
+        solver.with_cleanup(
+            |solver| {
+                solver.fixed_graph = None;
+                solver.unfix_graph();
+            },
+            f,
+        )
+    })
+}
+
 /// [`compact_type_with`] inside its read ([`Solver::read`]).
 fn compact_type_reading(
     solver: &mut Solver,
@@ -2562,6 +2573,24 @@ fn compact_type_reading(
     capability_vars: bool,
     origins: bool,
 ) -> CompactGraph {
+    // A compaction that collects nothing beyond the type reads through the shared state. One
+    // run while another holds it walks on its own.
+    if collapse
+        && !capability_vars
+        && !origins
+        // A range projection cuts cycles at the variables on its current path.
+        && solver.reading_sums.is_empty()
+        && let Some(mut fixed) = solver.fixed_graph.take()
+    {
+        let term = compact_walk(solver, ty, &mut fixed.0);
+        let (rec_vars, join_violations) = fixed.0.finish_walk();
+        solver.fixed_graph = Some(fixed);
+        return CompactGraph {
+            term,
+            rec_vars,
+            join_violations,
+        };
+    }
     let mut st = CompactState::new(collapse);
     st.capability_vars = capability_vars;
     st.origins = origins;
@@ -2570,6 +2599,16 @@ fn compact_type_reading(
             solver,
         )));
     }
+    let term = compact_walk(solver, ty, &mut st);
+    CompactGraph {
+        term,
+        rec_vars: st.rec_vars,
+        join_violations: st.join_violations,
+    }
+}
+
+/// One compaction's walk of `ty` from its root.
+fn compact_walk(solver: &mut Solver, ty: &Type, st: &mut CompactState) -> CompactType {
     // One walk forces a shared predicate under one substitution once, however many bounds
     // carry it (`Subst::force_refinement`).
     let term = crate::ccl::subst::with_transport_memo(solver, |solver| {
@@ -2579,7 +2618,7 @@ fn compact_type_reading(
             true,
             &Subst::id(),
             Position::default(),
-            &mut st,
+            st,
         )
     });
     debug_assert!(
@@ -2587,11 +2626,7 @@ fn compact_type_reading(
         "a position carrying content must carry a refinement slot: only a hole and a \
          bare variable leave it absent"
     );
-    CompactGraph {
-        term,
-        rec_vars: st.rec_vars,
-        join_violations: st.join_violations,
-    }
+    term
 }
 
 /// Whether every position in `ct` that carries content also carries a refinement
@@ -2855,7 +2890,7 @@ fn consulted_in(
     ty: &Type,
     pol: bool,
     at: (bool, bool),
-    barriers: &mut HashSet<BarrierVarId>,
+    barriers: &mut HashSet<InferVarId>,
 ) -> Option<ConsultedInputs> {
     let fresh = (true, false);
     match ty {
@@ -2876,6 +2911,7 @@ fn consulted_in(
             fun_kind,
             domain,
             codomain,
+            capabilities,
             ..
         } => {
             if !fun_kind.binder_ids(solver).is_empty() {
@@ -2889,6 +2925,16 @@ fn consulted_in(
                 barriers,
             )?;
             out.extend(consulted_in(solver, codomain, pol, fresh, barriers)?);
+            // The capability graph is fixed for this compaction. Its captured key names
+            // consult the same substitution as the type's refinement predicates.
+            out.reads.names.extend(
+                capabilities
+                    .set_in(solver)
+                    .key_names()
+                    .iter()
+                    .filter(|n| n.pi_bound_index().is_none())
+                    .map(|n| (*n).clone()),
+            );
             out.reads.witnesses = true;
             Some(out)
         }
@@ -2915,20 +2961,11 @@ fn consulted_in(
             }
             Some(out)
         }
-        Type::Infer(state) => Some(ConsultedInputs {
-            edges: vec![ConsultedEdge {
-                var: Rc::clone(state),
-                pol,
-                at,
-                image: NameImage::default(),
-            }],
-            ..Default::default()
-        }),
-        Type::BarrierVar(barrier) => {
+        Type::Infer(barrier) if barrier.is_barrier() => {
             if !barriers.insert(barrier.uid) {
                 return None;
             }
-            let lowers = barrier.lowers(solver).to_vec();
+            let lowers = barrier.bounds(solver).lower().to_vec();
             let out = lowers
                 .iter()
                 .try_fold(ConsultedInputs::default(), |mut out, b| {
@@ -2939,6 +2976,15 @@ fn consulted_in(
             barriers.remove(&barrier.uid);
             out
         }
+        Type::Infer(state) => Some(ConsultedInputs {
+            edges: vec![ConsultedEdge {
+                var: Rc::clone(state),
+                pol,
+                at,
+                image: NameImage::default(),
+            }],
+            ..Default::default()
+        }),
         Type::WitnessRef(_) => Some(ConsultedInputs {
             reads: ConsultedReads {
                 witnesses: true,
@@ -3158,8 +3204,8 @@ impl ConsultedNames {
 /// Maximum propagation rounds before dependency summaries become unknown.
 const CYCLE_CLOSURE_ROUNDS: usize = 64;
 
-/// [`CompactState::memo`]'s key: the variable, the polarity, the enclosing binders, whether
-/// the walk is at the position, and whether the position is invariant.
+/// [`CompactState::memo`]'s key retains the enclosing crossing depths and the binder names
+/// the walk may read, together with the variable, polarity and position flags.
 type MemoKey = (InferVarId, bool, Vec<FunBinder>, bool, bool);
 
 /// A [`CompactState::components`] key: the variable, the polarity, and whether the walk is at
@@ -3176,6 +3222,8 @@ pub(super) const COMPONENT_ROUNDS: usize = 64;
 struct Memoized {
     ty: CompactType,
     index: usize,
+    /// Whether the value is all the walk below produced ([`CompactState::impure`]).
+    pure: bool,
 }
 
 /// [`CompactState::consulted`]'s key: the variable, the polarity, whether the walk is at the
@@ -3201,8 +3249,9 @@ struct CompactState {
     /// `?a <: ?b` copies `?a`'s lower bounds onto `?b`, so `?b` reaches `?a`'s bounds twice,
     /// and each level of a nested type doubles the walk.
     ///
-    /// The result depends on the variable, the polarity, the binders the refinement
-    /// closing runs against, and two facts about the position: whether the walk is at it
+    /// The key retains the names that closing can read. Each other enclosing binder is an
+    /// unnamed crossing. Unknown reads retain all names. The two position flags record
+    /// whether the walk is at the position
     /// ([`fallback_allowed`]) and whether it is invariant. Round a cycle it depends on the
     /// values of the cycle's other variables, which a back edge reads from the component's
     /// last round, so it does not depend on the path either.
@@ -3219,10 +3268,10 @@ struct CompactState {
     recursive: HashMap<(InferVarId, bool), InferVarId>,
     /// Barrier variables whose lower bounds are currently being joined. Keyed on the
     /// barrier alone: its lowers are read at positive polarity whatever the reference's.
-    barriers_in_process: HashSet<BarrierVarId>,
+    barriers_in_process: HashSet<InferVarId>,
     /// Placeholder ids minted for a barrier variable revisited while its lowers are being
     /// joined, which the walk records in `rec_vars` as `recursive`'s are.
-    barrier_recursive: HashMap<BarrierVarId, InferVarId>,
+    barrier_recursive: HashMap<InferVarId, InferVarId>,
     /// Bounds of recursive variables (surfaced as `RecursiveType` errors by
     /// `coalesce_compact`).
     rec_vars: BTreeMap<InferVarId, CompactType>,
@@ -3272,9 +3321,47 @@ struct CompactState {
     /// The graph is fixed during this walk, and eligibility is independent of the incoming
     /// substitution, so revisits reuse the decision without splitting its morphism again.
     own_bounds: HashMap<(InferVarId, bool), Rc<Vec<bool>>>,
+    /// How many times the walk has produced more than a value: a recursive placeholder or its
+    /// bound, a join violation, a widened candidate, a refinement naming a joined binder, or a
+    /// reuse of a value whose walk did. A memoized value whose walk left the count unchanged is
+    /// pure, a function of its key alone, and outlives its walk ([`FixedGraph`]).
+    impure: u64,
+    /// The memo entries this walk made that are not pure, which [`Self::finish_walk`] drops.
+    impure_entries: Vec<(MemoKey, Option<Subst>)>,
 }
 
 impl CompactState {
+    /// End one compaction's walk in a state a later one continues: take what it reported, and
+    /// drop the memoized values only it may read.
+    fn finish_walk(&mut self) -> (BTreeMap<InferVarId, CompactType>, Vec<JoinViolation>) {
+        debug_assert!(
+            self.barriers_in_process.is_empty()
+                && self.candidate_widened.is_none()
+                && self.data_domain_depth == 0
+                && self.join_entries.is_empty()
+                && self.scope.enclosing().is_empty(),
+            "a compaction's walk ends where it began"
+        );
+        for (key, under) in self.impure_entries.drain(..) {
+            match under {
+                None => {
+                    self.memo.remove(&key);
+                }
+                Some(subst) => {
+                    if let Some(entries) = self.memo_under.get_mut(&key) {
+                        entries.retain(|(s, _)| *s != subst);
+                    }
+                }
+            }
+        }
+        self.recursive.clear();
+        self.barrier_recursive.clear();
+        (
+            std::mem::take(&mut self.rec_vars),
+            std::mem::take(&mut self.join_violations),
+        )
+    }
+
     fn own_bound_flags(
         &mut self,
         solver: &mut Solver,
@@ -3321,6 +3408,8 @@ impl CompactState {
             join_violations: Vec::new(),
             own_content: Default::default(),
             own_bounds: HashMap::new(),
+            impure: 0,
+            impure_entries: Vec::new(),
         }
     }
 }
@@ -3333,11 +3422,18 @@ fn capabilities_at(
     solver: &mut Solver,
     capabilities: &crate::ccl::capabilities::Capabilities,
     pol: bool,
+    subst: &Subst,
     st: &CompactState,
 ) -> crate::ccl::capabilities::CapabilitySet {
     // Each exception stands at the type its bounds resolve to, whether or not the walk records
     // variables: a monomorphic function's contract states it too.
-    let mut set = capabilities.set_in(solver).with_raises_resolved(solver);
+    let mut set = capabilities.set_in(solver).with_types_resolved(solver);
+    if !set.key_names().is_empty() {
+        let mut known = crate::ccl::capabilities::Capabilities::known(set)
+            .restate_keys(&|n| subst.footprint_key(n));
+        st.scope.closed_capabilities(&mut known);
+        set = known.set_in(solver);
+    }
     if st.capability_vars
         && let crate::ccl::capabilities::Repr::Var(v) = capabilities.repr()
     {
@@ -3363,11 +3459,12 @@ fn capabilities_at(
 /// and the `Infer` arm treats a cycle through a barrier the same way.
 fn join_barrier_lowers(
     solver: &mut Solver,
-    barrier: &BarrierVar,
+    barrier: &crate::ccl::InferVar,
     subst_acc: &Subst,
     st: &mut CompactState,
 ) -> (CompactType, Vec<Name>) {
     if st.barriers_in_process.contains(&barrier.uid) {
+        st.impure += 1;
         let placeholder = *st
             .barrier_recursive
             .entry(barrier.uid)
@@ -3375,20 +3472,23 @@ fn join_barrier_lowers(
         return (CompactType::from_var(placeholder), Vec::new());
     }
     st.barriers_in_process.insert(barrier.uid);
-    let lowers = barrier.lowers(solver).to_vec();
+    // As [`expand_variable`] reads a variable, in its scope.
+    let subst_acc = &*subst_acc.binders_in(&barrier.telescope);
+    let lowers = barrier.bounds(solver).lower().to_vec();
     let mut joined = CompactType::empty();
     for b in &lowers {
-        let inner_acc = {
-            let rendered = b.render_subst(solver);
-            Subst::then(solver, &rendered, subst_acc)
-        };
+        let inner_acc = b.reading_subst(solver, subst_acc);
         let bc = compact_bound(solver, &b.ty, true, &inner_acc, Position::default(), st);
         joined = CompactType::merge(solver, true, joined, bc);
     }
     let mut escaped = Vec::new();
-    joined.resolve_barrier_refinements(Variance::Covariant, barrier.opaque(), &mut escaped);
+    let opaque = barrier
+        .opaque()
+        .expect("only a barrier variable's lowers are joined as a barrier's");
+    joined.resolve_barrier_refinements(Variance::Covariant, opaque, &mut escaped);
     st.barriers_in_process.remove(&barrier.uid);
     if let Some(rec_uid) = st.barrier_recursive.remove(&barrier.uid) {
+        st.impure += 1;
         st.rec_vars.insert(rec_uid, joined);
         return (CompactType::from_var(rec_uid), escaped);
     }
@@ -3403,7 +3503,7 @@ fn join_barrier_lowers(
 /// recursive type, whose bounds are in `rec_vars`.
 pub(super) fn barrier_resolution(
     solver: &mut Solver,
-    barrier: &BarrierVar,
+    barrier: &crate::ccl::InferVar,
 ) -> (CompactGraph, Vec<Name>) {
     let mut st = CompactState::new(true);
     let (term, escaped) = join_barrier_lowers(solver, barrier, &Subst::id(), &mut st);
@@ -3423,11 +3523,8 @@ pub(super) fn barrier_resolution(
 /// candidate takes. Answering it on [`crate::ccl::ty::FunKindVar`] instead put a second
 /// lattice beside this one, and the two then differ by whatever each did.
 ///
-/// Three relations reach a binder and they are not the same relation:
+/// Two relations reach a binder and they are not the same relation:
 ///
-/// * **Built over** — a comprehension binds one position per position of each generator, so
-///   its arity is their sum and one source *owns* each position. The range is that source's
-///   at its own offset, not a merge of everything at the same numeric position.
 /// * **Below** — a collection that flowed in contributes its own candidates, and several
 ///   arriving is a conditional collection over all of them.
 /// * **Above** — a demand says what the position must satisfy rather than what it ranges
@@ -3452,23 +3549,8 @@ fn var_binder_kind(
         return None;
     }
     seen.push(k.uid);
-    let mut offset = 0;
-    for src in k.built_over(solver) {
-        let n = src.arity(solver).unwrap_or(0);
-        if position < offset + n {
-            return kind_at(
-                solver,
-                &src,
-                position - offset,
-                pol,
-                true,
-                subst_acc,
-                st,
-                seen,
-            );
-        }
-        offset += n;
-    }
+    // The walk reads `k`'s edges in `k`'s scope, so it carries only the entries acting there.
+    let subst_acc = &*subst_acc.binders_in(&k.telescope);
     // **Which list decides the lattice operation, not where the position sits.** Everything
     // in `lower` is below this kind, so combining them is a join at either polarity, and
     // everything in `upper` is above it, so combining those is a meet. Reducing a list at
@@ -3688,62 +3770,42 @@ fn kind_renames(
     // reference already renamed by an outer hop has to be carried on by this one. Inserting
     // leaves the outer entry pointing at a name this hop has since moved, so a chain
     // resolves to its first hop and the walk answers with an intermediate spelling.
-    // A **bound** relates two spellings of one collection, so position *i* is position *i*;
-    // a **source** contributes its positions to a stretch of this kind's, so the offset
-    // walks.
+    // A bound relates two spellings of one collection, so position *i* is position *i*.
     //
     // This kind's own binders, picked once — every rename below targets one of them.
     let mine = k.binder_ids(solver);
     // **Downward without limit, upward one hop.** A spelling reaching this position can be
-    // several relations away: a filter over a conditional whose arms are themselves
-    // comprehensions puts the arm's source three hops below the consumer — built over the
-    // join, which holds the arms, each built over its own source — and a reference to that
-    // source arrives at this position spelled in the source's binder. Every hop downward
-    // says the same thing, that what flowed in is this position's index, so following them
-    // to the end is the same statement repeated rather than a new one.
+    // several relations away, through kinds below kinds below this one, and a reference to the
+    // furthest arrives at this position spelled in that kind's binder. Every hop downward says
+    // the same thing, that what flowed in is this position's index, so following them to the
+    // end is the same statement repeated rather than a new one.
     //
     // Closing over the whole *component* is what does not work, and the direction is why:
     // an edge is recorded on both ends, so expanding upward as well yields `σ_a → σ_b` at
     // one kind and `σ_b → σ_a` at another, and which applies depends on where the walk
-    // stands. `built_over` and `lower` are both directed away from this kind, so their
-    // closure stays a function onto `mine`. A demand above is read and not continued
-    // through, for the reason [`var_binder_kind`] gives under *Above*: the kinds below a
-    // consumer are the other collections reaching it, siblings of this one rather than more
-    // of it.
-    let push_below = |solver: &Solver,
-                      stack: &mut Vec<(crate::ccl::ty::FunKind, usize, bool)>,
-                      k: &Rc<crate::ccl::ty::FunKindVar>,
-                      at: usize| {
-        for l in k.lower(solver) {
-            stack.push((l, at, true));
-        }
-        let mut offset = at;
-        for src in k.built_over(solver) {
-            let n = src.arity(solver).unwrap_or(0);
-            stack.push((src, offset, true));
-            offset += n;
-        }
-    };
-    let mut stack: Vec<(crate::ccl::ty::FunKind, usize, bool)> =
-        k.upper(solver).into_iter().map(|u| (u, 0, false)).collect();
-    push_below(solver, &mut stack, k, 0);
+    // stands. `lower` is directed away from this kind, so its closure stays a function onto
+    // `mine`. A demand above is read and not continued through, for the reason
+    // [`var_binder_kind`] gives under *Above*: the kinds below a consumer are the other
+    // collections reaching it, siblings of this one rather than more of it.
+    let mut stack: Vec<(crate::ccl::ty::FunKind, bool)> =
+        k.upper(solver).into_iter().map(|u| (u, false)).collect();
+    stack.extend(k.lower(solver).into_iter().map(|l| (l, true)));
     let mut seen: Vec<crate::ccl::ty::FunKindVarId> = vec![k.uid];
     let mut hop = Subst::id();
-    while let Some((below, at, expand)) = stack.pop() {
-        if let crate::ccl::ty::FunKind::Var(v) = &below
+    while let Some((related, expand)) = stack.pop() {
+        if let crate::ccl::ty::FunKind::Var(v) = &related
             && expand
             && !seen.contains(&v.uid)
         {
             seen.push(v.uid);
-            push_below(solver, &mut stack, v, at);
+            stack.extend(v.lower(solver).into_iter().map(|l| (l, true)));
         }
-        for (i, id) in below.binder_ids(solver).into_iter().enumerate() {
-            if at + i >= arity {
-                break;
-            }
-            let Some(mine) = mine.get(at + i) else {
-                break;
-            };
+        for (id, mine) in related
+            .binder_ids(solver)
+            .into_iter()
+            .zip(&mine)
+            .take(arity)
+        {
             if id != *mine {
                 hop = hop.extended_witness_rename(&id, mine);
             }
@@ -3863,10 +3925,8 @@ fn compact_go_inner(
     match ty {
         // Not a type — an annotation-position obligation, erased by
         // `normalize_annotation` before any constraint is emitted (see `Type::BoundedHole`).
-        Type::BoundedHole(_) => {
-            unreachable!(
-                "Type::BoundedHole reached the solver; `normalize_annotation` must erase it"
-            )
+        Type::BoundedHole(_) | Type::BarrierHole(_) => {
+            unreachable!("{ty:?} reached the solver; `normalize_annotation` must erase it")
         }
         // Atomic types contribute a single atom. A term substitution never
         // touches an atom, so `subst_acc` is irrelevant here.
@@ -3875,7 +3935,7 @@ fn compact_go_inner(
         | Type::DataSource(_)
         | Type::ChanDom(..)
         | Type::Param(_)
-        | Type::Txn => CompactType::from_atom(AtomKey::from_type(solver, ty).unwrap()),
+        | Type::Txn(_) => CompactType::from_atom(AtomKey::from_type(solver, ty).unwrap()),
         // No bound holds an undetermined type, since `constrain_go` records nothing for one, and
         // a run reads an imported one as a variable (`normalize_annotation`).
         Type::Undetermined(_) => unreachable!("an undetermined type reached compaction: {ty}"),
@@ -4000,6 +4060,9 @@ fn compact_go_inner(
                 // reported; a term at the key does not answer it, since a parameter is not
                 // the key. Data domains and polarity are counted from the bound whose values
                 // are joined ([`CompactState::join_entries`]).
+                if subst_acc.joins_refinement(r) {
+                    st.impure += 1;
+                }
                 let joined = subst_acc.joined_over_in(&r.predicate);
                 let entries = || {
                     joined
@@ -4180,7 +4243,7 @@ fn compact_go_inner(
                         KindPin::Sum(_) => KindPin::Data,
                         other => other,
                     },
-                    capabilities: Rc::new(capabilities_at(solver, capabilities, pol, st)),
+                    capabilities: Rc::new(capabilities_at(solver, capabilities, pol, &cod_acc, st)),
                     binder: binder.clone(),
                     binders,
                     domains_disagree: false,
@@ -4349,30 +4412,55 @@ fn compact_go_inner(
         // position is kept, and `solve_barrier_vars` reports one naming such a binder. The
         // upper bounds are not read here: `solve_barrier_vars` checks them before any
         // compaction, so this walk leaves the graph as it found it.
-        Type::BarrierVar(barrier) => join_barrier_lowers(solver, barrier, subst_acc, st).0,
+        Type::Infer(barrier) if barrier.is_barrier() => {
+            join_barrier_lowers(solver, barrier, subst_acc, st).0
+        }
         Type::Infer(state) => {
             let uid = state.uid;
-            let memo_key: MemoKey = (
-                uid,
-                pol,
-                st.scope.enclosing().to_vec(),
-                fallback_allowed(pos, st),
-                pos.invariant,
-            );
+            let at = (fallback_allowed(pos, st), pos.invariant);
+            let names_enclosing = st
+                .scope
+                .enclosing()
+                .iter()
+                .any(|b| b.names().next().is_some());
             // A substitution that maps no name the walk below can reach leaves the walk as it
             // is under the identity: a refinement it does not act on keeps its predicate
             // (`Subst::force_refinement`). Witness operations are inert only where the
             // dependency summary rules out every shape they can affect.
-            let below = if subst_acc.is_id() {
+            // Display compaction also follows edges held by partner variables. The ordinary
+            // dependency summary covers only the edges this variable holds.
+            let below = if st.held_elsewhere.is_some() || (subst_acc.is_id() && !names_enclosing) {
                 None
             } else {
-                consulted_below(solver, state, pol, (memo_key.3, memo_key.4), st)
+                consulted_below(solver, state, pol, at, st)
                     .filter(|reads| !subst_acc.has_witnesses() || !reads.witnesses)
             };
             let memoizable = subst_acc.is_id()
                 || below
                     .as_ref()
                     .is_some_and(|reads| !subst_acc.maps_any(&reads.names));
+            // The enclosing binders enter the walk only where it closes a refinement or a
+            // held term, which rewrites the references to them (`RefinementScope::close`).
+            // Under a substitution inert below, a binder the walk below cannot read is a
+            // crossing and nothing more, so the key holds it as an unnamed one: the walks
+            // under two functions whose binders nothing below reads are one walk.
+            let reads = below.as_deref().filter(|_| memoizable);
+            let consulted = |name: &Name| reads.is_none_or(|r| r.names.contains(name));
+            let enclosing = st
+                .scope
+                .enclosing()
+                .iter()
+                .map(|binder| match binder {
+                    FunBinder::Whole(name) if consulted(name) => binder.clone(),
+                    FunBinder::Parameters(params) if params.iter().flatten().any(consulted) => {
+                        FunBinder::Parameters(
+                            params.iter().map(|p| p.clone().filter(consulted)).collect(),
+                        )
+                    }
+                    _ => FunBinder::None,
+                })
+                .collect();
+            let memo_key: MemoKey = (uid, pol, enclosing, at.0, at.1);
             // Below this variable the walk reads only the entries for the names it can reach,
             // so it carries only those: the substitution accumulates an entry per binder on
             // the path, and the walk composes it at every bound.
@@ -4408,6 +4496,9 @@ fn compact_go_inner(
             if let Some(done) = memoized
                 && st.components.reuse(done.index)
             {
+                if !done.pure {
+                    st.impure += 1;
+                }
                 return done.ty.clone();
             }
             // A chain that returns to the position it started from meets the variable as one
@@ -4438,6 +4529,7 @@ fn compact_go_inner(
                     .find(|k| st.components.expanding(k))
             {
                 st.components.recursive_edge(&on_path);
+                st.impure += 1;
                 // Real recursive cycle: mint a fresh UID to mark this slot.
                 // We need only the identifier here — the cycle is surfaced
                 // by `coalesce_compact` as a `RecursiveType` error before
@@ -4450,6 +4542,7 @@ fn compact_go_inner(
                     .or_insert_with(fresh_infer_var_id);
                 return CompactType::from_var(placeholder);
             }
+            let impure_before = st.impure;
             let (bound, index, complete) = loop {
                 st.components.enter(key, &context);
                 let bound = expand_variable(solver, state, pol, subst_acc, pos, st);
@@ -4472,14 +4565,23 @@ fn compact_go_inner(
             // variable and emit a reference.
             if let Some(rec_uid) = st.recursive.get(&(uid, pol)) {
                 let rec_uid = *rec_uid;
+                st.impure += 1;
                 st.rec_vars.insert(rec_uid, bound);
                 return CompactType::from_var(rec_uid);
             }
             if complete && (memoizable || memoizable_under) {
+                let pure = st.impure == impure_before;
                 let done = Memoized {
                     ty: bound.clone(),
                     index,
+                    pure,
                 };
+                if !pure {
+                    st.impure_entries.push((
+                        memo_key.clone(),
+                        memoizable_under.then(|| subst_acc.clone()),
+                    ));
+                }
                 if memoizable {
                     st.memo.insert(memo_key, done);
                 } else {
@@ -4518,6 +4620,9 @@ fn expand_variable(
     // puts those binders in correspondence with the position's. Applied on the way
     // in, exactly as a function's own kind is, so every bound below arrives spelled
     // in the position's binders.
+    // The walk reads this variable's bounds in its scope, so it carries only the entries acting
+    // there: an entry for a binder outside the telescope is from a scope the walk has left.
+    let subst_acc = &*subst_acc.binders_in(&state.telescope);
     let mut owned_acc = fun_kind_correspondence(
         solver,
         &crate::ccl::ty::FunKind::Var(Rc::clone(state.fun_kind())),
@@ -4585,32 +4690,12 @@ fn expand_variable(
     // pass)").
     let opposite_bounds = Rc::clone(if pol { s.upper() } else { s.lower() });
     let type_kinds = s.type_kinds.clone();
-    // **A bound under a discharge states a fact about an instance.** `𝐿 <: 𝑉‹[𝑘 ↦ 𝑎]›` is a
-    // fact about `𝑉[𝑘 ↦ 𝑎]`, already checked at the edge that recorded it, and it is a
-    // fact about `𝑉` exactly where the discharge leaves `𝑉`'s content unchanged: where
-    // the binder is outside `𝑉`'s scope, or `𝑉`'s own content does not name it
-    // ([`content_mentions`]). Elsewhere it stays out of `𝑉`'s answer; the variable that
-    // stands for the instance reads it.
     let holder = solver.lookup(&uid);
     let own_content = Rc::clone(&st.own_content);
     let renders_as_own = |solver: &mut Solver, b: &crate::ccl::Bound| -> bool {
-        if b.self_subst.invert().is_some() {
-            return true;
-        }
-        let Some(v) = holder.as_ref() else {
-            return true;
-        };
-        let (_, discharged) = b.self_subst.split_renames();
-        let acting = discharged.acting_on(solver, v);
-        if acting.is_id() {
-            return true;
-        }
-        // An elimination acts on `𝑉` exactly where `𝑉` is a sum, which its kind says once
-        // the graph is closed: on a plain collection it eliminates nothing.
-        if acting.eliminates_top() && !matches!(v.fun_kind().resolved_in(solver), KindPin::Plain) {
-            return false;
-        }
-        !content_mentions(solver, v, &acting, &mut own_content.borrow_mut())
+        holder
+            .as_ref()
+            .is_none_or(|v| bound_is_own(solver, v, b, &mut own_content.borrow_mut()))
     };
     // Walk bounds, transitively expanding, seeded from the variable's own
     // identity: `from_var` is not a value, so it imposes nothing at any
@@ -4636,10 +4721,7 @@ fn expand_variable(
         // descending: a bound reached transitively through `v → w → …`
         // arrives with every edge's morphism composed (design §3.6).
         // Identity edges leave `subst_acc` unchanged (the common case).
-        let inner_acc = {
-            let rendered = b.render_subst(solver);
-            Subst::then(solver, &rendered, subst_acc)
-        };
+        let inner_acc = b.reading_subst(solver, subst_acc);
         let mut bc = compact_bound(solver, &b.ty, pol, &inner_acc, pos.under(&new_parents), st);
         if st.origins && !stands_for_a_variable(&b.ty) {
             bc.origins = ContributionOrigins::born_at(b.origin, &b.ty);
@@ -4821,11 +4903,9 @@ fn expand_variable(
         // refinement set narrows a position exactly as a record's fields do,
         // and the negative merge unions both.
         //
-        // A variant in a child slot meets here too, and that is the one caller
-        // reaching [`CompactVariant::meet_openness`]'s one-side-open case: the
-        // value side of a `case _:` demand is a producer and so closed, and the
-        // meet both closes the marker and intersects away a tag the demand does
-        // not name (`a_settled_negative_position_closes_an_open_child_demand`).
+        // A variant in a child slot meets here too: the value side of a `case _:`
+        // demand is a producer and so closed, and the meet keeps the value's tags
+        // and closes the marker (`a_settled_negative_position_keeps_a_closed_side_s_tags`).
         (Some(recovered), false) => {
             bound = CompactType::merge(solver, pol, bound, recovered);
         }
@@ -4900,6 +4980,111 @@ mod expansions_probe {
 mod tests {
     use super::*;
     #[test]
+    fn a_bound_naming_an_enclosing_binder_keeps_it_in_the_key() {
+        fn rendered(order: &[&str], through_partner: bool) -> String {
+            use crate::ccl::infer_var::{Bound, InferVar, Telescope};
+            use crate::ccl::{BaseType, BinOpKind, CompareKind, Name, Refinement, TypedExpr};
+            let solver = &mut Solver::new();
+            let int = Type::Base(BaseType::Int);
+            let a = Name::raw("a");
+            let tel = Telescope::empty()
+                .extended(a.clone())
+                .extended(Name::raw("b"));
+            let v = InferVar::fresh_in(solver, 0, &tel);
+            let u = InferVar::fresh_in(solver, 0, &tel);
+            let pred = TypedExpr::binop(
+                TypedExpr::var(Name::elem()),
+                BinOpKind::Compare(CompareKind::Equals),
+                TypedExpr::var(a.clone()).with_ty(int.clone()),
+            );
+            u.bounds_mut(solver)
+                .lower_mut()
+                .push(Bound::conc(Type::refined_one(
+                    int.clone(),
+                    Refinement::born(Rc::new(pred)),
+                )));
+            let result = if through_partner {
+                // Display compaction follows this edge from v even though u holds it.
+                u.bounds_mut(solver)
+                    .upper_mut()
+                    .push(Bound::conc(Type::Infer(Rc::clone(&v))));
+                v
+            } else {
+                u
+            };
+            let f = |n: &str| {
+                let mut t = Type::fun(int.clone(), Type::Infer(Rc::clone(&result)));
+                if let Type::Fun { binder, .. } = &mut t {
+                    *binder = FunBinder::Whole(Name::raw(n));
+                }
+                t
+            };
+            // ((f0, f1), (f2,)): f1 and f2 both stand under two crossings.
+            let ty = Type::Tuple(vec![
+                Type::Tuple(vec![f(order[0]), f(order[1])]),
+                Type::Tuple(vec![f(order[2])]),
+            ]);
+            let g = if through_partner {
+                compact_type_for_display(solver, &ty)
+            } else {
+                compact_type(solver, &ty)
+            };
+            coalesce_compact(solver, &g).unwrap().to_string()
+        }
+
+        for through_partner in [false, true] {
+            assert_eq!(
+                rendered(&["x", "a", "b"], through_partner),
+                "(((Int ⇒ {Int | __elem == a}), ((a: Int) ⇒ {Int | __elem == a})), \
+             ((Int ⇒ {Int | __elem == a})))",
+            );
+            assert_eq!(
+                rendered(&["x", "b", "a"], through_partner),
+                "(((Int ⇒ {Int | __elem == a}), (Int ⇒ {Int | __elem == a})), (((a: Int) ⇒ {Int | __elem == a})))",
+            );
+        }
+    }
+
+    #[test]
+    fn unread_enclosing_names_share_a_compaction() {
+        use crate::ccl::infer_var::{Bound, InferVar};
+
+        let solver = &mut Solver::new();
+        let var = InferVar::fresh(solver, 0);
+        var.bounds_mut(solver)
+            .lower_mut()
+            .push(Bound::conc(Type::Base(BaseType::Int)));
+        let ty = Type::Infer(var);
+        let mut state = CompactState::new(true);
+        for binder in [
+            FunBinder::Whole(Name::raw("a")),
+            FunBinder::Whole(Name::raw("b")),
+            FunBinder::Parameters(vec![Some(Name::raw("a")), None]),
+            FunBinder::Parameters(vec![None, None]),
+            FunBinder::None,
+        ] {
+            state.scope.enter(binder);
+            compact_walk(solver, &ty, &mut state);
+            state.scope.exit();
+        }
+        assert_eq!(state.expanded, 1);
+    }
+
+    #[test]
+    fn unwinding_ends_a_fixed_graph_read() {
+        let solver = &mut Solver::new();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            reading_fixed_graph(solver, |solver| {
+                solver.write(|solver| solver.read(|_| panic!("end the nested read")));
+            });
+        }));
+        assert!(unwound.is_err());
+        assert!(!solver.is_reading());
+        assert!(solver.fixed_graph.is_none());
+        reading_fixed_graph(solver, |solver| assert!(solver.fixed_graph.is_some()));
+    }
+
+    #[test]
     fn only_diagnostic_compaction_collects_contribution_origins() {
         use crate::ccl::infer_var::{Bound, InferVar, Origin};
         use crate::ccl::provenance::NodeId;
@@ -4944,24 +5129,30 @@ mod tests {
     }
 
     /// `program` as inference receives it.
-    fn lowered(program: &str) -> crate::ccl::Expr {
+    fn lowered(
+        program: &str,
+    ) -> (
+        crate::ccl::Expr,
+        crate::ccl::infer::solver::traits::InstanceTable,
+    ) {
         let mut lctx = crate::ccl::lower::LoweringContext::default();
-        let module = chl_parser::parse_module(chl_parser::FileId::ROOT, program)
-            .into_result()
-            .expect("the program parses");
-        let lowered = crate::ccl::lower::lower_stmts(&module, &mut lctx)
-            .into_result()
-            .expect("the program lowers");
-        crate::ccl::opaque_output::run(crate::ccl::comprehension::run(
+        let lowered = crate::ccl::lower::modules::lower_program(
+            &crate::ccl::load::LoadedProgram::test(program),
+            &mut lctx,
+        )
+        .into_result()
+        .expect("the program lowers");
+        let expr = crate::ccl::opaque_output::run(crate::ccl::comprehension::run(
             crate::ccl::mut_read::run(crate::ccl::anf::run(crate::ccl::uniquify::run(lowered))),
             lctx.shared_holes(),
-        ))
+        ));
+        (expr, lctx.take_instances())
     }
 
     /// Variables compaction expands inferring `program`.
     fn expansions(program: &str) -> usize {
-        let mut expr = lowered(program);
-        let mut ictx = crate::ccl::infer::TypeInferenceContext::new();
+        let (mut expr, instances) = lowered(program);
+        let mut ictx = crate::ccl::infer::TypeInferenceContext::with_instances(instances);
         let mut typed = false;
         let expanded = expansions_probe::count(|| {
             typed = crate::ccl::infer::infer(&mut expr, &mut ictx).is_ok()
@@ -4988,8 +5179,8 @@ mod tests {
 
     /// Bounds recorded inferring `program`.
     fn bounds_recorded(program: &str) -> usize {
-        let mut expr = lowered(program);
-        let mut ictx = crate::ccl::infer::TypeInferenceContext::new();
+        let (mut expr, instances) = lowered(program);
+        let mut ictx = crate::ccl::infer::TypeInferenceContext::with_instances(instances);
         let mut typed = false;
         let recorded = crate::ccl::infer::solver::constrain::bounds_probe::count(|| {
             typed = crate::ccl::infer::infer(&mut expr, &mut ictx).is_ok()
@@ -5082,17 +5273,18 @@ mod tests {
         }
         program.push_str(&format!("c{DEPTH}{}\n", ".extract()".repeat(DEPTH)));
         let mut lctx = crate::ccl::lower::LoweringContext::default();
-        let module = chl_parser::parse_module(chl_parser::FileId::ROOT, &program)
-            .into_result()
-            .expect("the chain parses");
-        let lowered = crate::ccl::lower::lower_stmts(&module, &mut lctx)
-            .into_result()
-            .expect("the chain lowers");
+        let lowered = crate::ccl::lower::modules::lower_program(
+            &crate::ccl::load::LoadedProgram::test(&program),
+            &mut lctx,
+        )
+        .into_result()
+        .expect("the chain lowers");
         let mut expr = crate::ccl::opaque_output::run(crate::ccl::comprehension::run(
-            crate::ccl::uniquify::run(lowered),
+            crate::ccl::mut_read::run(crate::ccl::anf::run(crate::ccl::uniquify::run(lowered))),
             lctx.shared_holes(),
         ));
-        let mut ictx = crate::ccl::infer::TypeInferenceContext::new();
+        let mut ictx =
+            crate::ccl::infer::TypeInferenceContext::with_instances(lctx.take_instances());
         let mut typed = false;
         let (arrived, carried) =
             carried_probe::count(|| typed = crate::ccl::infer::infer(&mut expr, &mut ictx).is_ok());
@@ -5229,18 +5421,34 @@ mod tests {
         use crate::ccl::infer::solver::test_helpers::dep_pred;
         let solver = &mut Solver::new();
         let int = || Type::Base(BaseType::Int);
-        let barrier = BarrierVar::fresh(solver, Rc::from([]), Vec::new(), Vec::new());
-        let b = Type::BarrierVar(Rc::clone(&barrier));
+        // The barrier stands under `x`, which its lower bound names.
+        let barrier = crate::ccl::InferVar::barrier(
+            solver,
+            0,
+            &crate::ccl::infer_var::Telescope::empty().extended(Name::raw("x")),
+            Rc::from([]),
+        );
+        let b = Type::Infer(Rc::clone(&barrier));
         let lower = Type::fun(
             Type::refined_one(int(), Refinement::born(dep_pred("x"))),
             int(),
         );
         let mut cache = ConstrainCache::new();
         constrain_subtype(solver, &lower, &b, &mut cache).expect("the lower flows in");
-        let v = fresh_var(solver, 0);
+        // `?v` stands under `x` too, which what flows into it names.
+        let v = Type::Infer(crate::ccl::InferVar::fresh_in(
+            solver,
+            0,
+            &crate::ccl::infer_var::Telescope::empty().extended(Name::raw("x")),
+        ));
         constrain_subtype(solver, &b, &v, &mut cache).expect("the barrier flows into ?v");
-        let mut below = |subst: Subst| {
-            let w = fresh_var(solver, 0);
+        // Each `?w` stands under the binder its substitution leaves `?v`'s `x` as.
+        let mut below = |subst: Subst, binder: &str| {
+            let w = Type::Infer(crate::ccl::InferVar::fresh_in(
+                solver,
+                0,
+                &crate::ccl::infer_var::Telescope::empty().extended(Name::raw(binder)),
+            ));
             let Type::Infer(state) = &w else {
                 unreachable!()
             };
@@ -5248,7 +5456,7 @@ mod tests {
             state.bounds_mut(solver).lower_mut().push(bound);
             w
         };
-        let (w1, w2) = (below(Subst::id()), below(Subst::rename("x", "y")));
+        let (w1, w2) = (below(Subst::id(), "x"), below(Subst::rename("x", "y"), "y"));
         let mut read = |ty: &Type| {
             {
                 let c = compact_type(solver, ty);
@@ -5260,215 +5468,6 @@ mod tests {
         let both = read(&Type::Tuple(vec![w1.clone(), w2.clone()]));
         assert_eq!(both, format!("({}, {})", read(&w1), read(&w2)));
         assert!(read(&w2).contains('y'), "{}", read(&w2));
-    }
-
-    #[cfg(debug_assertions)]
-    #[test]
-    fn final_graph_compactions_are_isolated_between_batches_and_modes() {
-        let solver = &mut Solver::new();
-        let variable = fresh_var(solver, 0);
-        let Type::Infer(v) = &variable else {
-            unreachable!()
-        };
-        v.bounds_mut(solver)
-            .lower_mut()
-            .push(crate::ccl::Bound::conc(Type::Base(BaseType::Int)));
-        let mode_slot = fresh_var(solver, 0);
-        let Type::Infer(mode_var) = &mode_slot else {
-            unreachable!()
-        };
-        mode_var
-            .bounds_mut(solver)
-            .upper_mut()
-            .push(crate::ccl::Bound::conc(Type::Base(BaseType::Int)));
-        with_fixed_graph_compactions(solver, |solver| {
-            let mut first = compact_type(solver, &variable);
-            assert_eq!(
-                coalesce_compact(solver, &first).unwrap(),
-                Type::Base(BaseType::Int)
-            );
-            first.term.atoms.clear();
-            assert_eq!(
-                {
-                    let graph = compact_type(solver, &variable);
-                    coalesce_compact(solver, &graph)
-                }
-                .unwrap(),
-                Type::Base(BaseType::Int)
-            );
-            assert_eq!(
-                {
-                    let graph = compact_type(solver, &mode_slot);
-                    coalesce_compact(solver, &graph)
-                }
-                .unwrap(),
-                Type::Base(BaseType::Int)
-            );
-            assert_eq!(
-                {
-                    let graph = compact_type_polarity_only(solver, &mode_slot);
-                    coalesce_compact(solver, &graph)
-                }
-                .unwrap(),
-                mode_slot
-            );
-            with_fixed_graph_compactions(solver, |solver| {
-                assert_eq!(
-                    {
-                        let graph = compact_type(solver, &variable);
-                        coalesce_compact(solver, &graph)
-                    }
-                    .unwrap(),
-                    Type::Base(BaseType::Int)
-                );
-            });
-        });
-        v.bounds_mut(solver)
-            .lower_mut()
-            .push(crate::ccl::Bound::conc(Type::Base(BaseType::Bool)));
-        with_fixed_graph_compactions(solver, |solver| {
-            assert!(matches!(
-                {
-                    let graph = compact_type(solver, &variable);
-                    coalesce_compact(solver, &graph)
-                },
-                Err(CoalesceError::IncompatibleBounds { .. })
-            ));
-        });
-    }
-
-    #[cfg(debug_assertions)]
-    #[test]
-    fn final_graph_compactions_release_their_graph_on_unwind() {
-        let solver = &mut Solver::new();
-        let variable = fresh_var(solver, 0);
-        let Type::Infer(v) = &variable else {
-            unreachable!()
-        };
-        v.bounds_mut(solver)
-            .lower_mut()
-            .push(crate::ccl::Bound::conc(Type::Base(BaseType::Int)));
-        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            with_fixed_graph_compactions(solver, |solver| {
-                assert_eq!(
-                    {
-                        let graph = compact_type(solver, &variable);
-                        coalesce_compact(solver, &graph)
-                    }
-                    .unwrap(),
-                    Type::Base(BaseType::Int)
-                );
-                panic!("end the verification batch");
-            });
-        }));
-        assert!(failed.is_err());
-        v.bounds_mut(solver)
-            .lower_mut()
-            .push(crate::ccl::Bound::conc(Type::Base(BaseType::Bool)));
-        assert!(matches!(
-            {
-                let graph = compact_type(solver, &variable);
-                coalesce_compact(solver, &graph)
-            },
-            Err(CoalesceError::IncompatibleBounds { .. })
-        ));
-    }
-
-    #[cfg(debug_assertions)]
-    #[test]
-    fn final_graph_compactions_preserve_each_held_term() {
-        let solver = &mut Solver::new();
-        let make = || Rc::new(TypedExpr::var("p").with_ty(Type::Base(BaseType::Bool)));
-        let first = make();
-        let second = make();
-        let refined = |predicate: &Rc<TypedExpr>| {
-            Type::refined_one(Type::Base(BaseType::Int), Refinement::sharing(predicate))
-        };
-        let (left, right) = (refined(&first), refined(&second));
-        assert_eq!(
-            left, right,
-            "predicate equality omits its typed view and origin"
-        );
-        with_fixed_graph_compactions(solver, |solver| {
-            for (ty, original) in [(&left, &first), (&right, &second)] {
-                let Type::Refinement(_, refinements) = {
-                    let graph = compact_type(solver, ty);
-                    coalesce_compact(solver, &graph)
-                }
-                .unwrap() else {
-                    panic!("the refinement survives")
-                };
-                assert!(Rc::ptr_eq(&refinements.sole().unwrap().predicate, original));
-            }
-        });
-    }
-
-    #[cfg(debug_assertions)]
-    #[test]
-    fn final_graph_compactions_preserve_settled_witness_ranges() {
-        use crate::ccl::ty::{FunKind, TypeKind, Witness};
-        let solver = &mut Solver::new();
-        let narrow = Type::sum_over(
-            TypeKind::Enumerated(vec![Type::UIntRange(2)]),
-            None,
-            Type::Base(BaseType::Int),
-        );
-        let binder = &narrow.sum().unwrap()[0];
-        let widened = Witness::bound_to(
-            binder.id().bound(),
-            TypeKind::Enumerated(vec![Type::UIntRange(4)]),
-        );
-        let mut wide = narrow.clone();
-        let Type::Fun { fun_kind, .. } = &mut wide else {
-            unreachable!()
-        };
-        *fun_kind = FunKind::Data(Some(Rc::new(vec![widened])));
-        assert_eq!(
-            narrow, wide,
-            "witness equality names the binder, not its range"
-        );
-        with_fixed_graph_compactions(solver, |solver| {
-            for (ty, extent) in [(&narrow, 2), (&wide, 4)] {
-                let resolved = {
-                    let graph = compact_type(solver, ty);
-                    coalesce_compact(solver, &graph)
-                }
-                .unwrap();
-                assert_eq!(
-                    resolved.sum().unwrap()[0].type_kind(),
-                    TypeKind::Enumerated(vec![Type::UIntRange(extent)])
-                );
-            }
-        });
-    }
-
-    #[cfg(debug_assertions)]
-    #[test]
-    fn final_graph_compactions_collect_memberships_on_every_read() {
-        let solver = &mut Solver::new();
-        let variable = fresh_var(solver, 0);
-        let Type::Infer(v) = &variable else {
-            unreachable!()
-        };
-        v.bounds_mut(solver)
-            .lower_mut()
-            .push(crate::ccl::Bound::conc(Type::Base(BaseType::Int)));
-        v.bounds_mut(solver)
-            .type_kinds
-            .push(crate::ccl::ty::TypeKind::Type);
-        with_fixed_graph_compactions(solver, |solver| {
-            for _ in 0..2 {
-                let (resolved, pending) =
-                    super::super::coalesce::collecting_memberships(solver, |solver| {
-                        let graph = compact_type(solver, &variable);
-                        coalesce_compact(solver, &graph)
-                    });
-                assert_eq!(resolved.unwrap(), Type::Base(BaseType::Int));
-                assert_eq!(pending.len(), 1);
-                assert_eq!(pending[0].found, Type::Base(BaseType::Int));
-                assert_eq!(pending[0].kind, crate::ccl::ty::TypeKind::Type);
-            }
-        });
     }
 
     #[test]
@@ -5538,7 +5537,11 @@ mod tests {
     #[test]
     fn a_witness_operation_does_not_repeat_a_scalar_bound_graph() {
         let solver = &mut Solver::new();
-        let kind = crate::ccl::ty::FunKindVar::fresh(solver);
+        let kind = crate::ccl::ty::FunKindVar::fresh(
+            solver,
+            0,
+            &crate::ccl::infer_var::Telescope::empty(),
+        );
         let collection = Rc::new(TypedExpr::var("xs"));
         let edge = Subst::kind_elim(&kind, &collection);
         let (root, nodes) = super::super::test_helpers::diamond_bound_graph(
@@ -5572,7 +5575,11 @@ mod tests {
         let Type::Infer(v) = &shared else {
             unreachable!()
         };
-        let fun_kind = crate::ccl::ty::FunKind::fresh_var(solver);
+        let fun_kind = crate::ccl::ty::FunKind::fresh_var(
+            solver,
+            0,
+            &crate::ccl::infer_var::Telescope::empty(),
+        );
         v.bounds_mut(solver)
             .lower_mut()
             .push(crate::ccl::Bound::conc(Type::Fun {
@@ -5847,21 +5854,16 @@ mod tests {
         );
     }
 
-    /// `CompactVariant::meet_openness`'s one-side-open case, which the negative merge
-    /// reaches: a `case _:` demand is open and the value side is a producer and so
-    /// closed, so the reading closes the marker and intersects the tags.
-    ///
-    /// Both halves are approximations of the exact meet, which would keep the closed
-    /// side's tag set whole — `` `other `` is a tag the position genuinely carries.
-    /// Pinned rather than fixed: no program observes the narrowed reading
-    /// (`test_default_arm_under_a_record_field`), and the exact rule is a change to the
-    /// variant meet itself.
+    /// The negative merge's one-side-open case: a `case _:` demand is open and the
+    /// value side is a producer and so closed, so the reading is the value's tags,
+    /// closed. `` `other `` is a tag the position carries, though the demand does not
+    /// name it.
     ///
     /// The variant sits **under** a record field because that is what makes the outer
     /// position settled. A bare variant demand leaves the position undetermined, which
     /// takes the replacement instead and drops the demand whole.
     #[test]
-    fn a_settled_negative_position_closes_an_open_child_demand() {
+    fn a_settled_negative_position_keeps_a_closed_side_s_tags() {
         let solver = &mut Solver::new();
         let int = || Type::Base(BaseType::Int);
         let arm = |n: &str, t: Type| (FieldKey::Name(n.into()), t);
@@ -5895,8 +5897,11 @@ mod tests {
         );
         assert_eq!(
             variant.tags.keys().collect::<Vec<_>>(),
-            vec![&FieldKey::Name("some".into())],
-            "and the tag the demand does not name is intersected away: {:?}",
+            vec![
+                &FieldKey::Name("other".into()),
+                &FieldKey::Name("some".into())
+            ],
+            "and the value's tag the demand does not name is kept: {:?}",
             variant.tags
         );
     }
@@ -6011,7 +6016,11 @@ mod tests {
     #[test]
     fn a_data_domain_denoting_two_atoms_disagrees_after_merge() {
         let solver = &mut Solver::new();
-        let mut f = compact_type(solver, &Type::data_fun(Type::UIntRange(2), Type::Txn)).term;
+        let mut f = compact_type(
+            solver,
+            &Type::data_fun(Type::UIntRange(2), Type::default_txn_for_tests()),
+        )
+        .term;
         let slot = f.fun.as_mut().expect("a function slot");
         slot.domain.atoms.insert(AtomKey::UIntRange(3));
         let merged = CompactType::merge(solver, true, f.clone(), f);
@@ -6633,21 +6642,22 @@ mod tests {
     /// that records a barrier's lower bound runs no occurs check, so nothing keeps this
     /// graph from forming. Compacting `𝐵` terminates, and coalescing reports the cycle as
     /// a recursive type.
-    fn barrier_with_a_self_reaching_lower(solver: &mut Solver) -> Rc<BarrierVar> {
-        let barrier = BarrierVar::fresh(solver, Rc::from([]), Vec::new(), Vec::new());
-        let b = Type::BarrierVar(Rc::clone(&barrier));
+    fn barrier_with_a_self_reaching_lower(solver: &mut Solver) -> Rc<crate::ccl::InferVar> {
+        let barrier =
+            crate::ccl::infer_var::test_barrier(solver, Rc::from([]), Vec::new(), Vec::new());
+        let b = Type::Infer(Rc::clone(&barrier));
         let lower = Type::fun(Type::Base(BaseType::Int), b.clone());
         constrain_subtype(solver, &lower, &b, &mut ConstrainCache::new())
             .expect("the lower flows in");
         barrier
     }
 
-    /// The `BarrierVar` arm of `compact_go`.
+    /// The barrier arm of `compact_go`.
     #[test]
     fn a_barrier_reaching_itself_through_its_lower_is_a_recursive_type() {
         let solver = &mut Solver::new();
         let barrier = barrier_with_a_self_reaching_lower(solver);
-        let compact = compact_type(solver, &Type::BarrierVar(barrier));
+        let compact = compact_type(solver, &Type::Infer(barrier));
         assert!(
             matches!(
                 coalesce_compact(solver, &compact),
@@ -6831,5 +6841,78 @@ mod refinement_slot_tests {
             ..CompactType::value()
         };
         assert!(!refinement_slot_present(&outer));
+    }
+}
+
+#[cfg(test)]
+mod instance_bound_tests {
+    use super::*;
+    use crate::ccl::infer::solver::coalesce_compact;
+    use crate::ccl::infer::solver::test_helpers::dep_pred;
+    use crate::ccl::infer_var::{Bound, InferVar, Telescope};
+    use crate::ccl::{Lit, Refinement, TypedExpr};
+
+    fn resolve(solver: &mut Solver, v: &Rc<InferVar>) -> String {
+        let graph = compact_type(solver, &Type::Infer(Rc::clone(v)));
+        match coalesce_compact(solver, &graph) {
+            Ok(t) => t.to_string(),
+            Err(e) => format!("coalesce error: {e:?}"),
+        }
+    }
+
+    /// A bound on an instance is its holder's own when its content, read back through the
+    /// holder side's renames, names only the holder's binders: `{Int | __elem == k}` under
+    /// `[j → k, x ↦ 0]` is the holder's `{Int | __elem == j}`.
+    #[test]
+    fn an_instance_bound_under_a_rename_is_the_holder_s_own() {
+        let solver = &mut Solver::new();
+        let (j, k, x) = (Name::raw("j"), Name::raw("k"), Name::raw("x"));
+        let v = InferVar::fresh_in(
+            solver,
+            0,
+            &Telescope::empty().extended(j.clone()).extended(x.clone()),
+        );
+        let holder_side = Subst::then(
+            solver,
+            &Subst::rename(j, k),
+            &Subst::discharge(x, TypedExpr::lit(Lit::Int(0))),
+        );
+        let bound = Bound::edge(
+            solver,
+            holder_side,
+            Type::refined_one(Type::Base(BaseType::Int), Refinement::born(dep_pred("k"))),
+            Subst::id(),
+        );
+        v.bounds_mut(solver).lower_mut().push(bound);
+        let resolved = resolve(solver, &v);
+        assert!(resolved.contains("== j"), "{resolved}");
+    }
+
+    /// A name a function type inside an instance bound binds is not a name the bound reads from
+    /// outside: `(k: Int) ⇒ ?c` with `?c :> {Int | __elem == k}` under `[x ↦ 0]` is the holder's
+    /// own.
+    #[test]
+    fn an_instance_bound_s_dependent_function_is_the_holder_s_own() {
+        let solver = &mut Solver::new();
+        let (k, x) = (Name::raw("k"), Name::raw("x"));
+        let v = InferVar::fresh_in(solver, 0, &Telescope::empty().extended(x.clone()));
+        let codomain = InferVar::fresh_in(solver, 0, &Telescope::empty().extended(k.clone()));
+        codomain
+            .bounds_mut(solver)
+            .lower_mut()
+            .push(Bound::conc(Type::refined_one(
+                Type::Base(BaseType::Int),
+                Refinement::born(dep_pred("k")),
+            )));
+        let f = Type::pi(k, Type::Base(BaseType::Int), Type::Infer(codomain));
+        let bound = Bound::edge(
+            solver,
+            Subst::discharge(x, TypedExpr::lit(Lit::Int(0))),
+            f,
+            Subst::id(),
+        );
+        v.bounds_mut(solver).lower_mut().push(bound);
+        let resolved = resolve(solver, &v);
+        assert!(resolved.contains("__elem =="), "{resolved}");
     }
 }

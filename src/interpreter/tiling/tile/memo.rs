@@ -201,23 +201,34 @@ impl Tile {
     /// Check the physical keys too: an earlier partial delivery may already hold a row.
     fn can_concatenate_finished_rows(&self, incoming: &Tile, projection: &Projection) -> bool {
         let (
-            Self::DataFunction {
-                domain: ColumnValue::UInts(held),
-                ..
-            },
-            Self::DataFunction {
-                domain: ColumnValue::UInts(added),
-                ..
-            },
+            Self::DataFunction { domain: held, .. },
+            Self::DataFunction { domain: added, .. },
             Projection::Keys { level, keys },
         ) = (self, incoming, projection)
         else {
             return false;
         };
-        level.index() == 0
-            && !added.is_empty()
-            && matches!(incoming.to_guard(), TileGuard::Function(FunctionGuard::Domain(ref completed)) if completed == keys)
-            && added.iter().all(|&key| keys.contains(&Value::UInt(key)))
+        let (Tile::Scalar(ColumnValue::UInts(held)), Tile::Scalar(ColumnValue::UInts(added))) =
+            (&**held, &**added)
+        else {
+            return false;
+        };
+        if level.index() != 0
+            || added.is_empty()
+            || !matches!(incoming.to_guard(), TileGuard::Function(FunctionGuard::Domain(ref completed)) if completed == keys)
+        {
+            return false;
+        }
+        // A finished region can include keys absent from the incoming tile.
+        if let Some(range) = keys.as_uint_range() {
+            if range.start() == range.end() {
+                let key = range.start();
+                return added.iter().all(|added| added == key) && !held.contains(key);
+            }
+            return added.iter().all(|key| range.contains(key))
+                && !held.iter().any(|key| range.contains(key));
+        }
+        added.iter().all(|&key| keys.contains(&Value::UInt(key)))
             && held.iter().all(|&key| !keys.contains(&Value::UInt(key)))
     }
 
@@ -546,9 +557,9 @@ impl Tile {
     /// A missing parent leaves both tiles untouched so the caller can align whole rows.
     fn append_item_runs(
         &mut self,
-        parents: &ColumnValue,
+        parents: &Tile,
         addition: &mut Tile,
-        added_parents: &ColumnValue,
+        added_parents: &Tile,
     ) -> Option<()> {
         let Tile::DataFunction {
             domain,
@@ -584,7 +595,7 @@ impl Tile {
             let row = (0..parents.len()).find(|i| parents.index_at(*i) == parent)?;
             if !keys.is_empty() {
                 let end = row_starts.get(row + 1).copied().unwrap_or(domain.len());
-                domain.insert_column(end, keys.clone());
+                domain.insert_column(end, *keys.clone());
                 codomain.insert_plain_rows(end, values);
                 for offset in &mut row_starts[row + 1..] {
                     *offset += keys.len();
@@ -620,7 +631,7 @@ impl Tile {
                 }
                 domain.extend_from(keys);
                 codomain.insert_plain_rows(old_len, values);
-                *domain = domain.select_indices(order.iter().copied(), order.len());
+                **domain = domain.select_indices(order.iter().copied(), order.len());
                 **codomain = codomain.select_rows(&order);
             }
         }
@@ -631,9 +642,9 @@ impl Tile {
     /// Compute the delta of a dense, single-assignment item column before inserting it.
     fn memo_item_delta(
         &self,
-        parents: &ColumnValue,
+        parents: &Tile,
         addition: &Tile,
-        added_parents: &ColumnValue,
+        added_parents: &Tile,
         closed_parents: &Predicate,
     ) -> Option<Predicate> {
         if self.dense_item_runs(parents.len())? != addition.dense_item_runs(added_parents.len())? {
@@ -656,7 +667,7 @@ impl Tile {
         };
         // Items are single-assignment. Only a completion statement can also name
         // previously appended items (including a peer's items awaiting input release).
-        let paths = |column: &ColumnValue| {
+        let paths = |column: &Tile| {
             (0..column.len())
                 .map(|i| vec![column.index_at(i)])
                 .collect::<Vec<_>>()
@@ -675,7 +686,9 @@ impl Tile {
     /// Insert a dense run of plain values in each of its columns at the same offset.
     fn insert_plain_rows(&mut self, at: usize, incoming: &Tile) {
         match (self, incoming) {
-            (Self::Scalar(column), Self::Scalar(added)) => column.insert_column(at, added.clone()),
+            (column @ Self::Scalar(_), added @ Self::Scalar(_)) => {
+                column.insert_column(at, added.clone())
+            }
             (Self::Record { fields, .. }, Self::Record { fields: added, .. }) => {
                 for (name, values) in added {
                     fields
@@ -716,7 +729,7 @@ struct NestedAppend<'a> {
     tiling: &'a Tiling,
     previous: Predicate,
     /// Each level carries its completion statement and the parent paths in this delivery.
-    levels: Vec<(Predicate, Vec<Vec<Value>>)>,
+    levels: Vec<(Predicate, MemoRows)>,
 }
 
 impl<'a> NestedAppend<'a> {
@@ -756,13 +769,17 @@ impl<'a> NestedAppend<'a> {
                 fields.get(name)?,
                 previous.get(name)?,
                 types.get(name)?,
-                (0..domain.len())
-                    .map(|i| vec![domain.index_at(i)])
-                    .collect(),
+                MemoRows::Outer(domain.clone()),
                 cache.level_statement(),
             )
         } else {
-            (input, cache, tiling, vec![Vec::new()], Predicate::False)
+            (
+                input,
+                cache,
+                tiling,
+                MemoRows::Paths(vec![Vec::new()]),
+                Predicate::False,
+            )
         };
         let levels = ty.levels();
         if levels < 2 || !matches!(ty.deepest_values(), Tiling::Scalar(_)) {
@@ -795,12 +812,24 @@ impl<'a> NestedAppend<'a> {
                 {
                     return None;
                 }
-                stated = stated.union(&node.unstated_held_keys(&parents));
+                let held = match &parents {
+                    MemoRows::Outer(keys) => node.unstated_held_keys_by(
+                        keys.len(),
+                        |stated, i| stated.within(&[keys.index_at(i)], 0),
+                        |rows| selected_outer_keys(keys, rows),
+                    ),
+                    MemoRows::Paths(paths) => node.unstated_held_keys(paths),
+                };
+                stated = stated.union(&held);
             }
             let children = if depth < leaf.index() {
-                node.key_paths(&parents)
+                if depth == 0 && field.is_none() {
+                    MemoRows::outer(node)
+                } else {
+                    MemoRows::Paths(node.key_paths(&parents.paths_for_children()))
+                }
             } else {
-                Vec::new()
+                MemoRows::Paths(Vec::new())
             };
             evidence.push((stated, parents));
             parents = children;
@@ -854,7 +883,15 @@ impl<'a> NestedAppend<'a> {
             let mut closed = if depth == 0 && field.is_none() {
                 Predicate::False
             } else {
-                closed_memo_rows(chain, parents, depth, &changed, &stated, ext.as_ref(), rows)
+                closed_memo_rows(
+                    chain,
+                    parents.map(|v| &**v),
+                    depth,
+                    &changed,
+                    &stated,
+                    ext.as_ref(),
+                    rows,
+                )
             };
             let Tile::DataFunction {
                 domain_predicate, ..
@@ -892,28 +929,102 @@ impl<'a> NestedAppend<'a> {
     }
 }
 
+/// Keep the delivery's outer keys across the consuming append. Below that level
+/// the same key can occur under different parents, so keep qualified paths.
+enum MemoRows {
+    Outer(Box<Tile>),
+    Paths(Vec<Vec<Value>>),
+}
+
+impl MemoRows {
+    fn outer(node: &Tile) -> Self {
+        let Tile::DataFunction { domain, .. } = node else {
+            unreachable!()
+        };
+        Self::Outer(domain.clone())
+    }
+
+    fn paths_for_children(&self) -> Cow<'_, [Vec<Value>]> {
+        match self {
+            Self::Outer(keys) => {
+                Cow::Owned((0..keys.len()).map(|i| vec![keys.index_at(i)]).collect())
+            }
+            Self::Paths(paths) => Cow::Borrowed(paths),
+        }
+    }
+
+    fn keys(&self) -> Predicate {
+        match self {
+            Self::Outer(keys) => outer_row_keys(keys),
+            Self::Paths(paths) => {
+                Predicate::union_all(paths.iter().map(|p| Predicate::exactly(p)).collect())
+            }
+        }
+    }
+}
+
+fn outer_row_keys(keys: &Tile) -> Predicate {
+    match keys {
+        Tile::Scalar(ColumnValue::Ints(_) | ColumnValue::UInts(_)) => {
+            Predicate::from_column_value(keys)
+        }
+        _ => Predicate::union_all(
+            (0..keys.len())
+                .map(|i| Predicate::point(keys.index_at(i)))
+                .collect(),
+        ),
+    }
+}
+
+fn selected_outer_keys(keys: &Tile, indices: &[usize]) -> Predicate {
+    // All callers select each input row at most once.
+    if indices.len() == keys.len() {
+        outer_row_keys(keys)
+    } else {
+        outer_row_keys(&keys.select_indices(indices.iter().copied(), indices.len()))
+    }
+}
+
+fn closed_outer_keys(keys: &Tile, closes: impl Fn(&[Value]) -> bool) -> Predicate {
+    let rows: Vec<_> = (0..keys.len())
+        .filter(|&i| closes(&[keys.index_at(i)]))
+        .collect();
+    selected_outer_keys(keys, &rows)
+}
+
 /// Rows whose children now cover their extent. Usually the input identifies all
 /// candidates. A statement of absence may carry no physical rows: look those up
 /// in the cache, following only branches reached by the statement.
 fn closed_memo_rows(
     chain: &Tile,
-    parents: Option<&ColumnValue>,
+    parents: Option<&Tile>,
     depth: usize,
     changed: &Predicate,
     stated: &Predicate,
     extent: Option<&Extent>,
-    supplied: Vec<Vec<Value>>,
+    supplied: MemoRows,
 ) -> Predicate {
     if changed.is_false() {
         return Predicate::False;
     }
     let level = CurryLevel::new(depth + usize::from(parents.is_some()));
     let affected = Projection::keys_at(level, changed.clone()).above(level);
-    let present = Predicate::union_all(supplied.iter().map(|p| Predicate::exactly(p)).collect());
-    let rows = if affected.minus(&Projection::keys_at(level.enclosing().unwrap(), present))
+    let present = supplied.keys();
+    let closes = |path: &[Value]| {
+        !changed.within(path, 0).is_false() && covers_domain(&stated.within(path, 0), extent)
+    };
+    let mut rows = if affected.minus(&Projection::keys_at(level.enclosing().unwrap(), present))
         == Projection::Nothing
     {
-        supplied
+        match supplied {
+            MemoRows::Outer(keys) => return closed_outer_keys(&keys, closes),
+            MemoRows::Paths(paths) => paths,
+        }
+    } else if level == CurryLevel::new(1) {
+        let Tile::DataFunction { domain, .. } = chain else {
+            unreachable!()
+        };
+        return closed_outer_keys(parents.unwrap_or(domain), closes);
     } else {
         let mut selected: Vec<_> = match parents {
             Some(keys) => (0..keys.len())
@@ -944,15 +1055,8 @@ fn closed_memo_rows(
         }
         selected.into_iter().map(|(_, path)| path).collect()
     };
-    Predicate::union_all(
-        rows.iter()
-            .filter(|path| {
-                !changed.within(path, 0).is_false()
-                    && covers_domain(&stated.within(path, 0), extent)
-            })
-            .map(|path| Predicate::exactly(path))
-            .collect(),
-    )
+    rows.retain(|path| closes(path));
+    MemoRows::Paths(rows).keys()
 }
 
 /// The keys a nested answer settled and the parent paths it physically carries.
@@ -960,7 +1064,7 @@ fn closed_memo_rows(
 struct NestedAnswer {
     level: CurryLevel,
     keys: Predicate,
-    rows: Vec<Vec<Value>>,
+    rows: MemoRows,
 }
 
 fn nested_answer(input: &Tile, held: &TileGuard, requested: &Projection) -> Option<NestedAnswer> {
@@ -977,10 +1081,11 @@ fn nested_answer(input: &Tile, held: &TileGuard, requested: &Projection) -> Opti
     if paths.minus(requested) != Projection::Nothing {
         return None;
     }
-    let rows = level
-        .enclosing()
-        .map(|parent| input.paths_at(parent))
-        .unwrap_or_default();
+    let rows = match level.enclosing() {
+        Some(CurryLevel::OUTERMOST) => MemoRows::outer(input),
+        Some(parent) => MemoRows::Paths(input.paths_at(parent)),
+        None => MemoRows::Paths(Vec::new()),
+    };
     Some(NestedAnswer {
         level: *level,
         keys: keys.clone(),
@@ -1028,7 +1133,7 @@ impl NestedAnswer {
                 &arrived,
                 &stated,
                 extent.as_ref(),
-                std::mem::take(&mut rows),
+                std::mem::replace(&mut rows, MemoRows::Paths(Vec::new())),
             )
             .minus(&already_closed);
             if arrived.is_false() {
@@ -1107,7 +1212,7 @@ mod tests {
     }
 
     fn integer() -> Tiling {
-        Tiling::Scalar(Extent::Base(crate::interpreter::BaseType::Int))
+        Tiling::cells(Extent::Base(crate::interpreter::BaseType::Int))
     }
 
     fn customers_tiling(item: Tiling) -> Tiling {
@@ -1137,7 +1242,7 @@ mod tests {
 
     fn ints(keys: &[u64], values: &[i64]) -> Tile {
         Tile::data_function(
-            ColumnValue::UInts(keys.to_vec()),
+            Tile::Scalar(ColumnValue::UInts(keys.to_vec())),
             Box::new(Tile::Scalar(ColumnValue::Ints(values.to_vec()))),
             Predicate::False,
             BitSet::new(),
@@ -1153,7 +1258,7 @@ mod tests {
             let keys = Predicate::point(Value::UInt(key));
             let projection = Projection::keys_at(CurryLevel::OUTERMOST, keys.clone());
             let row = Tile::data_function(
-                ColumnValue::UInts(vec![key]),
+                Tile::Scalar(ColumnValue::UInts(vec![key])),
                 Box::new(ints(&[1, 3], &[11, 33])),
                 keys,
                 BitSet::new(),
@@ -1169,13 +1274,120 @@ mod tests {
     }
 
     #[test]
+    fn bulk_memo_row_keys_agree_with_the_union_of_exact_paths() {
+        let uint = Value::UInt;
+        let int = Value::Int;
+        for paths in [
+            vec![],
+            vec![vec![]],
+            vec![vec![uint(9)]],
+            vec![
+                vec![uint(10)],
+                vec![uint(7)],
+                vec![uint(8)],
+                vec![uint(7)],
+                vec![uint(u64::MAX)],
+            ],
+            vec![
+                vec![int(1)],
+                vec![int(-2)],
+                vec![int(-1)],
+                vec![int(-2)],
+                vec![int(i64::MIN)],
+            ],
+            vec![vec![uint(7), uint(2)], vec![uint(8), uint(4)]],
+        ] {
+            let expected =
+                Predicate::union_all(paths.iter().map(|p| Predicate::exactly(p)).collect());
+            let rows = match paths.first().map(Vec::as_slice) {
+                Some([Value::UInt(_)]) => MemoRows::Outer(Box::new(Tile::from_uints(
+                    paths.iter().map(|p| p[0].as_uint()).collect(),
+                ))),
+                Some([Value::Int(_)]) => MemoRows::Outer(Box::new(Tile::from_ints(
+                    paths.iter().map(|p| p[0].as_int()).collect(),
+                ))),
+                _ => MemoRows::Paths(paths),
+            };
+            assert_eq!(rows.keys(), expected);
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::disjoint(&[12, 7], &[11, 9], &[9, 10, 11], true)]
+    #[case::withheld_middle(&[7, 10], &[11, 9], &[9, 10, 11], false)]
+    #[case::wider_than_single_row(&[7], &[9], &[7, 8, 9], false)]
+    #[case::incoming_outside(&[7], &[9, 12], &[9, 10, 11], false)]
+    #[case::sparse_gap(&[10], &[11, 9], &[9, 11], true)]
+    #[case::left_edge(&[0], &[1], &[0, 1], false)]
+    #[case::right_edge(&[u64::MAX], &[u64::MAX - 1], &[u64::MAX - 1, u64::MAX], false)]
+    fn memo_checks_the_entire_finished_region(
+        #[case] held: &[u64],
+        #[case] incoming: &[u64],
+        #[case] finished: &[u64],
+        #[case] disjoint: bool,
+    ) {
+        let rows = |keys: &[u64], stated| {
+            Tile::data_function(
+                Tile::from_uints(keys.to_vec()),
+                Box::new(Tile::grouped(
+                    (0..keys.len()).collect(),
+                    Tile::from_uints(vec![1; keys.len()]),
+                    Box::new(Tile::Scalar(ColumnValue::Ints(vec![11; keys.len()]))),
+                    Predicate::False,
+                    BitSet::new(),
+                )),
+                stated,
+                BitSet::new(),
+            )
+        };
+        let keys = Predicate::from_column_value(&Tile::from_uints(finished.to_vec()));
+        let cache = rows(held, Predicate::False);
+        let batch = rows(incoming, keys.clone());
+        let projection = Projection::keys_at(CurryLevel::OUTERMOST, keys);
+        assert_eq!(
+            cache.can_concatenate_finished_rows(&batch, &projection),
+            disjoint
+        );
+    }
+
+    #[test]
+    fn finishing_a_partially_cached_row_keeps_its_earlier_item() {
+        let ty = keyed(keyed(integer()));
+        let mut cache = ty.empty_tile();
+        let mut reference = ty.empty_tile();
+        // Interleave distinct deliveries before closing row 7 with its final item.
+        for (outer, item, done) in [(0, 1, true), (7, 3, false), (9, 2, true), (7, 4, true)] {
+            let keys = Predicate::point(Value::UInt(outer));
+            let projection = if done {
+                Projection::keys_at(CurryLevel::OUTERMOST, keys.clone())
+            } else {
+                Projection::Everything
+            };
+            let row = Tile::data_function(
+                Tile::from_uints(vec![outer]),
+                Box::new(ints(&[item], &[item as i64])),
+                if done { keys } else { Predicate::False },
+                BitSet::new(),
+            );
+            let expected = reference.append_unreleased(row.clone(), &Projection::Everything, &ty);
+            let delta = cache.append_unreleased(row, &projection, &ty);
+            assert_eq!(delta, expected);
+            assert_eq!(cache, reference);
+        }
+        let paths = cache.paths_at(CurryLevel::new(1));
+        for item in [3, 4] {
+            assert!(paths.contains(&vec![Value::UInt(7), Value::UInt(item)]));
+        }
+    }
+
+    #[test]
     fn nested_items_append_to_their_existing_parent_runs() {
         let groups = |parents: &[u64], starts: &[usize], keys: &[u64], values: &[i64]| {
             Tile::data_function(
-                ColumnValue::UInts(parents.to_vec()),
+                Tile::Scalar(ColumnValue::UInts(parents.to_vec())),
                 Box::new(Tile::grouped(
                     starts.to_vec(),
-                    ColumnValue::UInts(keys.to_vec()),
+                    Tile::Scalar(ColumnValue::UInts(keys.to_vec())),
                     Box::new(Tile::Scalar(ColumnValue::Ints(values.to_vec()))),
                     Predicate::False,
                     BitSet::new(),
@@ -1229,7 +1441,7 @@ mod tests {
         assert!(!append(&mut cache, close(groups(&[9], &[0], &[5], &[95]), 9)).is_empty());
         assert_eq!(
             cache.level_statement(),
-            Predicate::from_column_value(&ColumnValue::UInts(vec![7, 9]))
+            Predicate::from_column_value(&Tile::Scalar(ColumnValue::UInts(vec![7, 9])))
         );
         check_rows(
             &cache,
@@ -1245,7 +1457,9 @@ mod tests {
     #[test]
     fn a_closure_only_append_excludes_reclaimed_keys_from_its_raw_delta() {
         let ty = keyed(integer());
-        let keys = |keys: &[u64]| Predicate::from_column_value(&ColumnValue::UInts(keys.to_vec()));
+        let keys = |keys: &[u64]| {
+            Predicate::from_column_value(&Tile::Scalar(ColumnValue::UInts(keys.to_vec())))
+        };
         let guard = |keys| TileGuard::Function(FunctionGuard::Domain(keys));
         let mut cache = ty.empty_tile();
         let mut close = ty.empty_tile();
@@ -1293,7 +1507,7 @@ mod tests {
         let Tile::DataFunction { domain, .. } = &mut duplicate else {
             unreachable!()
         };
-        *domain = ColumnValue::UInts(vec![4, 4]);
+        **domain = Tile::Scalar(ColumnValue::UInts(vec![4, 4]));
         rejects_update(
             &mut cache,
             duplicate,
@@ -1324,6 +1538,57 @@ mod tests {
         let next = cache.append_unreleased(absent, &Projection::Everything, &tiling);
         assert_eq!(next, expected);
         assert!(next.intersect(&held).is_empty());
+    }
+
+    #[test]
+    fn parent_key_column_closes_only_finished_rows_across_an_absence_only_delivery() {
+        let ty = keyed(Tiling::data_function(Extent::uint_range(2), integer()));
+        let mut cache = ty.empty_tile();
+        // Customer 9 has both items. Customers 7, 12 and 16 have only item 0.
+        let batch = Tile::data_function(
+            Tile::from_uints(vec![9, 7, 12, 16]),
+            Box::new(Tile::grouped(
+                vec![0, 2, 3, 4],
+                Tile::from_uints(vec![0, 1, 0, 0, 0]),
+                Box::new(Tile::Scalar(ColumnValue::Ints(vec![90, 91, 70, 120, 160]))),
+                Predicate::False,
+                BitSet::new(),
+            )),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let initial = cache.append_unreleased(batch, &Projection::Everything, &ty);
+        let done = cache.level_statement();
+        assert!(done.contains(&Value::UInt(9)));
+        for open in [7, 12, 16] {
+            assert!(!done.contains(&Value::UInt(open)));
+        }
+
+        // Item 1 is absent for 7 and 12. This delivery has no physical parent column entries.
+        let mut absent = ty.empty_tile();
+        let Tile::DataFunction {
+            domain_predicate, ..
+        } = absent.values_at_mut(CurryLevel::new(1))
+        else {
+            unreachable!()
+        };
+        *domain_predicate = Predicate::qualified(
+            Predicate::from_column_value(&Tile::from_uints(vec![7, 12])),
+            Predicate::point(Value::UInt(1)),
+        );
+        let delta = cache.append_unreleased(absent.clone(), &Projection::Everything, &ty);
+        assert!(initial.intersect(&delta).is_empty());
+        assert!(!delta.is_empty());
+        let done = cache.level_statement();
+        for closed in [7, 9, 12] {
+            assert!(done.contains(&Value::UInt(closed)));
+        }
+        assert!(!done.contains(&Value::UInt(16)));
+        assert!(
+            cache
+                .append_unreleased(absent, &Projection::Everything, &ty)
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1401,7 +1666,7 @@ mod tests {
             let tag = crate::ccl::FieldKey::Name("sale".into());
             item = Tile::Union(TagMap::from_arms(vec![(
                 tag.clone(),
-                UnionArmTile {
+                UnionArm {
                     rows: vec![0],
                     tile: item,
                 },
@@ -1422,7 +1687,7 @@ mod tests {
     #[test]
     fn a_key_holding_an_empty_record_is_already_a_complete_value() {
         let delivery = Tile::data_function(
-            ColumnValue::UInts(vec![7]),
+            Tile::Scalar(ColumnValue::UInts(vec![7])),
             Box::new(Tile::record(HashMap::new())),
             Predicate::False,
             BitSet::new(),
@@ -1440,11 +1705,11 @@ mod tests {
     fn a_finished_sum_for_a_key_cannot_be_folded_again_by_the_memo() {
         let total = |amount| {
             Tile::data_function(
-                ColumnValue::UInts(vec![7]),
+                Tile::Scalar(ColumnValue::UInts(vec![7])),
                 Box::new(Tile::Aggregation {
                     kind: AggregateKind::Sum,
                     accumulator: Box::new(Tile::Scalar(ColumnValue::Ints(vec![amount]))),
-                    terminal: ColumnValue::Bools(vec![true]),
+                    terminal: vec![true],
                 }),
                 Predicate::False,
                 BitSet::new(),
@@ -1465,13 +1730,13 @@ mod tests {
     fn customers(parents: &[u64], starts: &[usize], keys: &[u64], amounts: &[i64]) -> Tile {
         let history = Tile::grouped(
             starts.to_vec(),
-            ColumnValue::UInts(keys.to_vec()),
+            Tile::Scalar(ColumnValue::UInts(keys.to_vec())),
             Box::new(Tile::Scalar(ColumnValue::Ints(amounts.to_vec()))),
             Predicate::False,
             BitSet::new(),
         );
         Tile::data_function(
-            ColumnValue::UInts(parents.to_vec()),
+            Tile::Scalar(ColumnValue::UInts(parents.to_vec())),
             Box::new(Tile::record(HashMap::from([("history".into(), history)]))),
             Predicate::False,
             BitSet::new(),
@@ -1599,7 +1864,8 @@ mod tests {
         else {
             unreachable!()
         };
-        *domain_predicate = Predicate::from_column_value(&ColumnValue::UInts(vec![0, 1]));
+        *domain_predicate =
+            Predicate::from_column_value(&Tile::Scalar(ColumnValue::UInts(vec![0, 1])));
         let delta = cache.append_unreleased(absent.clone(), &Projection::Everything, &ty);
         assert!(cache.values_at(leaf).level_statement().is_true());
         assert_eq!(Projection::of(&delta).unwrap(), Projection::Everything);
@@ -1622,7 +1888,7 @@ mod tests {
         let column = |starts, keys, values| {
             Tile::grouped(
                 starts,
-                ColumnValue::UInts(keys),
+                Tile::Scalar(ColumnValue::UInts(keys)),
                 Box::new(values),
                 Predicate::False,
                 Default::default(),
@@ -1753,7 +2019,7 @@ mod tests {
         let Tile::DataFunction { domain, .. } = &mut incoming else {
             unreachable!()
         };
-        *domain = ColumnValue::UInts(vec![7]);
+        **domain = Tile::Scalar(ColumnValue::UInts(vec![7]));
         cache.append_unreleased(
             incoming,
             &Projection::Everything,

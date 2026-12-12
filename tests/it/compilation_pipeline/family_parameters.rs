@@ -15,7 +15,7 @@ fn a_failed_projection_with_a_held_answer_reports_a_type_mismatch() {
     check_compile_error(
         indoc! {r#"
             def add(K, V: K => Type, W: K => Type, left: (k: K) |=> V(k), right: (k: K) |=> W(k)) => Int requires forall (k: K) (V(k) <: Int, W(k) <: Int, a: Addable(V(k), W(k)), a::Output <: Int):
-                sum([x + right[k]! for k -> x in left])
+                sum([x + right[k]! for k, x in left])
             add([1, 2], [3, 4])
         "#},
         "Type mismatch for projection `.0`",
@@ -937,11 +937,8 @@ fn a_functions_family_parameter_errors_name_what_is_wrong() {
     }
 }
 
-/// TODO(peeled-family-join): wrong diagnosis; the error should read `inferred as K |=> K |=> Int`.
-/// This is the bug that
-/// `a_join_of_family_values_does_not_retain_one_keys_type_through_an_annotated_statement` pins.
-/// A-normalization peels the temporaries of `pick`'s body onto the spine ahead of its result
-/// annotation.
+/// A join of two family values at different keys is the family's bound at no key, `K ⤇ K ⤇ Int`,
+/// which does not meet a result type whose values read the outer key.
 #[test]
 fn a_join_of_family_values_does_not_retain_one_keys_type() {
     check_compile_error(
@@ -950,16 +947,30 @@ fn a_join_of_family_values_does_not_retain_one_keys_type() {
                 [[(g1 if c else g2) for g2 in g] for g1 in g]
             pick([1, 2], 1 > 0)
         "},
-        "Unsupported: a value that is one type for every `k`, related to a type that reads `k`, \
-         is not compiled yet",
+        "annotated as (k: K) |=> K |=> V(k), but inferred as K |=> K |=> Int",
     );
 }
 
-/// TODO(peeled-family-join): wrong diagnosis. The join's type is `K ⤇ K ⤇ Int`, which does not
-/// meet `r`'s annotation, and the error should report that as `inferred as K |=> K |=> Int`.
-/// The annotated statement continues past its binder, so A-normalization peels its definiens's
-/// temporaries onto the spine ahead of it. With them peeled, inference reports the annotation as
-/// unsupported instead.
+/// A join of a family parameter's values at two keys, `g(a) if c else g(b)`, moves a fact about
+/// the instance at `a` to the instance at `b`, which `src/ccl/design/type-inference.md`, "An edge
+/// through a discharge is a fact about an instance", rules out; the record-time scope check
+/// panics on it. Without the join, `sum(g(a)) + sum(g(b))` stops at the call, whose `True` is not
+/// proven a key of the collection, and this program should stop there too.
+#[test]
+#[should_panic(expected = "open bound recorded on an instance of")]
+fn a_join_of_a_family_parameter_s_values_at_two_keys() {
+    check_compile_error(
+        indoc! {"
+            def two(K, V: K => Type, g: FullMap(K, V), a: K, b: K, c: Bool) => Int requires forall (k: K) V(k) <: _ |=> Int:
+                sum(g(a) if c else g(b))
+            two(groupby([1, 2, 3], \\x -> x > 1), True, False, 1 > 0)
+        "},
+        "is not known to lie in the collection's domain",
+    );
+}
+
+/// The join of [`a_join_of_family_values_does_not_retain_one_keys_type`] under an annotated
+/// statement, whose definiens's temporaries A-normalization peels onto the spine ahead of it.
 #[test]
 fn a_join_of_family_values_does_not_retain_one_keys_type_through_an_annotated_statement() {
     check_compile_error(
@@ -970,8 +981,7 @@ fn a_join_of_family_values_does_not_retain_one_keys_type_through_an_annotated_st
                 s
             pick([1, 2], 1 > 0)
         "},
-        "Unsupported: a value that is one type for every `k`, related to a type that reads `k`, \
-         is not compiled yet",
+        "annotated as (k: K) |=> K |=> V(k), but inferred as K |=> K |=> Int",
     );
 }
 
@@ -1437,16 +1447,11 @@ fn an_inherited_quantified_requirement_passes_through_two_generic_definitions() 
 
 /// A def relying on its parameter type's family bound, inherited or restated, calls another
 /// twice, and each call specializes the callee at the groups' inner collections.
-///
-/// TODO(peeled-family-specialization): false rejection; the program computes 12. This is the bug
-/// `a_family_bound_passes_through_three_generic_definitions_through_an_annotated_statement` pins.
-/// A-normalization peels the temporaries of `total`'s body onto the spine ahead of its `=> Int`
-/// result annotation.
 #[rstest]
 #[case::inherited("")]
 #[case::restated(" requires forall (k: K) V(k) <: _ |=> Int")]
 fn an_inherited_family_bound_passes_through_two_generic_definitions(#[case] clause: &str) {
-    check_compile_error(
+    check_scalar(
         &formatdoc! {"
             {BOUNDED_GROUPS}
             def total(K, V: K => Type, gs: Groups(K, V)) => Int{clause}:
@@ -1455,22 +1460,19 @@ fn an_inherited_family_bound_passes_through_two_generic_definitions(#[case] clau
                 total(gs) + total(gs)
             twice(Groups::new([box([1, 2]), box([3])]))
         "},
-        "Type mismatch for this use: expected ‹outer keys›, found ‹outer keys›",
+        Value::Int(12),
     );
 }
 
 /// `an_inherited_family_bound_passes_through_two_generic_definitions` with `total`'s result
 /// bound by an annotated statement.
-///
-/// TODO(peeled-family-specialization): false rejection; the program computes 12. This is the bug
-/// `a_family_bound_passes_through_three_generic_definitions_through_an_annotated_statement` pins.
 #[rstest]
 #[case::inherited("")]
 #[case::restated(" requires forall (k: K) V(k) <: _ |=> Int")]
 fn an_inherited_family_bound_passes_through_two_generic_definitions_through_an_annotated_statement(
     #[case] clause: &str,
 ) {
-    check_compile_error(
+    check_scalar(
         &formatdoc! {"
             {BOUNDED_GROUPS}
             def total(K, V: K => Type, gs: Groups(K, V)) => Int{clause}:
@@ -1480,7 +1482,7 @@ fn an_inherited_family_bound_passes_through_two_generic_definitions_through_an_a
                 total(gs) + total(gs)
             twice(Groups::new([box([1, 2]), box([3])]))
         "},
-        "Type mismatch for this use: expected ‹outer keys›, found ‹outer keys›",
+        Value::Int(12),
     );
 }
 
@@ -1527,14 +1529,12 @@ fn a_nominal_type_declaration_refuses_a_context_requirement() {
     );
 }
 
-/// TODO(peeled-family-specialization): false rejection; the program computes 24. This is the bug
-/// `a_family_bound_passes_through_three_generic_definitions_through_an_annotated_statement` pins.
-/// A-normalization peels the temporaries of `total`'s body onto the spine ahead of its `=> Int`
-/// result annotation.
+/// A family's bound passes through three generic definitions, each calling the next twice, and
+/// each call's argument carries its own witness binder.
 #[rstest]
 #[timeout(Duration::from_secs(15))]
 fn a_family_bound_passes_through_three_generic_definitions() {
-    check_compile_error(
+    check_scalar(
         indoc! {"
             def total(K, V: K => Type, g: (k: K) |=> V(k)) => Int requires forall (k: K) V(k) <: _ |=> Int:
                 sum([sum([x for x in grp]) for grp in g])
@@ -1544,20 +1544,17 @@ fn a_family_bound_passes_through_three_generic_definitions() {
                 twice(g) + twice(g)
             four([box([1, 2]), box([3])])
         "},
-        "Type mismatch for this use: expected ‹outer keys›, found ‹outer keys›",
+        Value::Int(24),
     );
 }
 
-/// TODO(peeled-family-specialization): false rejection; the program computes 24. `total`'s
-/// annotated statement continues past its binder, so A-normalization peels its definiens's
-/// temporaries onto the spine ahead of it. Specializing `four` at its call then fails the pin of
-/// the clone below the use (`specialize_use` in `src/ccl/infer/solve.rs`). In `four`'s clone, one
-/// data-domain variable holds a different witness binder from each `twice` call, and the
-/// argument's witness cannot equal both.
+/// [`a_family_bound_passes_through_three_generic_definitions`] with `total`'s sum under an
+/// annotated statement, whose definiens's temporaries A-normalization peels onto the spine ahead of
+/// it.
 #[rstest]
 #[timeout(Duration::from_secs(15))]
 fn a_family_bound_passes_through_three_generic_definitions_through_an_annotated_statement() {
-    check_compile_error(
+    check_scalar(
         indoc! {"
             def total(K, V: K => Type, g: (k: K) |=> V(k)) => Int requires forall (k: K) V(k) <: _ |=> Int:
                 s: Int = sum([sum([x for x in grp]) for grp in g])
@@ -1568,7 +1565,7 @@ fn a_family_bound_passes_through_three_generic_definitions_through_an_annotated_
                 twice(g) + twice(g)
             four([box([1, 2]), box([3])])
         "},
-        "Type mismatch for this use: expected ‹outer keys›, found ‹outer keys›",
+        Value::Int(24),
     );
 }
 

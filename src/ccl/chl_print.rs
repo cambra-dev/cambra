@@ -86,7 +86,9 @@ impl Writer {
         .annotation(ty)
     }
 
-    /// An inferred polymorphic type written in CHL ([`chl_inferred_poly`]).
+    /// An inferred polymorphic type written in CHL: its `Poly`, or its body alone when it
+    /// has no parameters, with each join or meet the notation cannot write written as its
+    /// operands, `A ∨ Int`.
     pub fn inferred_poly(&self, inferred: &InferredPoly) -> String {
         self.inferred_poly_in(inferred, None)
     }
@@ -129,8 +131,8 @@ pub fn chl_predicate(predicate: &Expr) -> String {
     .expr(predicate, Prec::Lowest, &Vec::new())
 }
 
-/// `ty` written in CHL as the module at `home` writes it: its own nominal types by their
-/// names alone.
+/// `ty` written in the interface of the module at `home`: its own nominal types by their names
+/// alone, and each nominal type's anonymous arguments after its written ones, past a `;`.
 pub fn chl_type_in(ty: &Type, home: &[SmolStr]) -> String {
     written_in(ty, Some(home))
 }
@@ -139,14 +141,7 @@ fn written_in(ty: &Type, home: Option<&[SmolStr]>) -> String {
     Writer::default().ty_in(ty, home)
 }
 
-/// An inferred polymorphic type written in CHL: its `Poly`, or its body alone when it
-/// has no parameters, with each join or meet the notation cannot write written as its
-/// operands, `A ∨ Int`.
-pub fn chl_inferred_poly(inferred: &InferredPoly) -> String {
-    chl_inferred_poly_in(inferred, None)
-}
-
-/// [`chl_inferred_poly`], written as the module at `home` writes it when there is one
+/// [`Writer::inferred_poly`], written as the module at `home` writes it when there is one
 /// ([`chl_type_in`]).
 pub fn chl_inferred_poly_in(inferred: &InferredPoly, home: Option<&[SmolStr]>) -> String {
     Writer::default().inferred_poly_in(inferred, home)
@@ -172,10 +167,13 @@ struct Printer<'c, 'r> {
     /// given one that no other name in the text reads as.
     taken: HashSet<String>,
     /// The text of each parameter that stands for a join or meet
-    /// ([`chl_inferred_poly`]).
+    /// ([`Writer::inferred_poly`]).
     joins: Vec<(TypeParamId, String)>,
     /// The path of the module the text is written in, whose own nominal types are written
-    /// by their names alone ([`chl_type_in`]).
+    /// by their names alone ([`chl_type_in`]). A module's interface is written there, and it
+    /// writes each nominal type's anonymous arguments after its written ones, past a `;`
+    /// (`src/ccl/design/nominal-types.md`, "Anonymous parameters"). Elsewhere a nominal type's
+    /// anonymous arguments are left out.
     home: Option<Vec<SmolStr>>,
     /// The variables of the message the text is part of ([`Writer`]).
     variables: Rc<RefCell<Vec<String>>>,
@@ -446,9 +444,10 @@ impl Printer<'_, '_> {
             Type::DataSource(name) => name
                 .spelling()
                 .map_or_else(|| format!("Source({name})"), str::to_string),
-            Type::Txn => "Txn".to_string(),
+            Type::Txn(realm) if realm.is_default_realm() => "Txn".to_string(),
+            Type::Txn(realm) => format!("Txn({})", self.ty(realm)),
             Type::Hole => "_".to_string(),
-            Type::SharedHole(_) | Type::BarrierVar(_) | Type::Infer(_) | Type::Undetermined(_) => {
+            Type::SharedHole(_) | Type::BarrierHole(_) | Type::Infer(_) | Type::Undetermined(_) => {
                 self.variable(ty)
             }
             Type::Param(p) => match self.joins.iter().find(|(id, _)| *id == p.id) {
@@ -547,12 +546,8 @@ impl Printer<'_, '_> {
                 } if crate::ccl::subst::codomain_depends_on(key, codomain) => {
                     NOT_PRINTABLE.to_string()
                 }
-                Type::Fun {
-                    domain, codomain, ..
-                } => match history_kind {
-                    HistoryKind::Overwrite => {
-                        format!("Mut({}, {})", self.ty(codomain), self.ty(domain))
-                    }
+                Type::Fun { codomain, .. } => match history_kind {
+                    HistoryKind::Overwrite => format!("Mut({})", self.ty(codomain)),
                     _ => format!("Feed({})", self.ty(codomain)),
                 },
                 _ => NOT_PRINTABLE.to_string(),
@@ -564,11 +559,19 @@ impl Printer<'_, '_> {
                 } else {
                     decl.spelled()
                 };
-                if args.is_empty() {
+                let (written, anonymous) =
+                    args.split_at(args.len().min(decl.written_params().len()));
+                let written: Vec<String> = written.iter().map(|t| self.component(t)).collect();
+                let mut text = written.join(", ");
+                if self.home.is_some() && !anonymous.is_empty() {
+                    let anonymous: Vec<String> =
+                        anonymous.iter().map(|t| self.component(t)).collect();
+                    text = format!("{text}; {}", anonymous.join(", "));
+                }
+                if text.is_empty() {
                     return name;
                 }
-                let args: Vec<String> = args.iter().map(|t| self.component(t)).collect();
-                format!("{name}({})", args.join(", "))
+                format!("{name}({text})")
             }
             // No program writes one; this names both sides.
             Type::Split { input, output } => {
@@ -916,16 +919,22 @@ impl Printer<'_, '_> {
                 };
                 (Prec::Atom, text)
             }
-            TypedExprNode::BinOp { left, op, right } => {
+            TypedExprNode::BinOp {
+                left, op, right, ..
+            } => {
                 let l = self.expr_inner(left, env);
                 let r = self.expr_inner(right, env);
                 infix(op, l, r)
             }
-            TypedExprNode::UnaryOp(UnaryOpKind::Neg, operand) => (
+            TypedExprNode::UnaryOp(UnaryOpKind::Neg, operand, _) => (
                 Prec::Unary,
                 format!("-{}", self.expr(operand, Prec::Unary, env)),
             ),
-            TypedExprNode::UnaryOp(op @ (UnaryOpKind::Not | UnaryOpKind::NotRefined), operand) => (
+            TypedExprNode::UnaryOp(
+                op @ (UnaryOpKind::Not | UnaryOpKind::NotRefined),
+                operand,
+                _,
+            ) => (
                 Prec::Not,
                 format!("{} {}", unary_text(*op), self.expr(operand, Prec::Not, env)),
             ),
@@ -1183,6 +1192,19 @@ impl Printer<'_, '_> {
             TypedExprNode::Builtin(Builtin::Box) => {
                 let (_, arg) = argument.written();
                 written((Prec::Postfix, format!("box({arg})")))
+            }
+            // A primitive reads as a call of the `@Builtin def` that runs it, its argument the
+            // one parameter or the tuple of the parameters.
+            TypedExprNode::Builtin(Builtin::Primitive(p)) => {
+                let args = match argument {
+                    Val::Tuple(parts) => parts
+                        .into_iter()
+                        .map(|v| v.written().1)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    one @ Val::Written(..) => one.written().1,
+                };
+                written((Prec::Postfix, format!("{}({args})", p.spelling())))
             }
             TypedExprNode::Builtin(_) => None,
             // A trait function that reads a collection as itself, as a loop source's

@@ -61,7 +61,7 @@ fn a_program_of_one_file_loads_it_with_the_prelude() {
     assert!(messages(&program).is_empty());
     assert_eq!(
         names(&program, program.link_order().unwrap()),
-        ["std", "<test>"]
+        ["std", "std::txn", "<test>"]
     );
 }
 
@@ -419,9 +419,12 @@ fn disk_files_resolve_under_the_root_files_directory() {
     let program = dir.read("deploy.cambra").unwrap();
     assert!(messages(&program).is_empty(), "{:?}", messages(&program));
     let order = program.link_order().unwrap();
-    assert_eq!(names(&program, order), ["std", "shop::cart", "deploy"]);
     assert_eq!(
-        program.sources().path(order[1]),
+        names(&program, order),
+        ["std", "std::txn", "shop::cart", "deploy"]
+    );
+    assert_eq!(
+        program.sources().path(order[2]),
         dir.0.join("shop/cart.cambra").display().to_string()
     );
 }

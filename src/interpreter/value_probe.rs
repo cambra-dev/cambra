@@ -28,6 +28,8 @@
 //! answer: empty readings outnumber row-carrying ones by orders of magnitude.
 //! Each probe therefore holds its last row-carrying reading beside its newest.
 
+#[cfg(test)]
+use crate::interpreter::ColumnValue;
 use smol_str::SmolStr;
 use std::{
     collections::{HashMap, hash_map::Entry},
@@ -40,10 +42,7 @@ use std::{
 
 use crate::{
     ccl::provenance::NodeId,
-    interpreter::{
-        tiling::{Tile, TileGuard, running_frontier},
-        types::ColumnValue,
-    },
+    interpreter::tiling::{Tile, TileGuard, running_frontier},
 };
 
 /// Rows kept per reading.
@@ -198,7 +197,7 @@ pub struct Reading {
     /// (`True` once the store is terminal). An aggregation reports whether it
     /// is terminal. `None` for a shape carrying no such region.
     pub completeness: Option<String>,
-    /// The producer's obsolete guard when the call returned, in its `Debug`
+    /// The producer's obsolete guard at the read wrapper's field cleanup, in its `Debug`
     /// form: the region its consumer has released, which the producer never
     /// returns again. `completeness` says how much of the output is final; this
     /// says how much of it the consumer is done with.
@@ -473,8 +472,8 @@ pub fn render_source_window(
     node_ids: Vec<NodeId>,
     name: &str,
     total: usize,
-    keys: &ColumnValue,
-    values: &ColumnValue,
+    keys: &Tile,
+    values: &Tile,
 ) -> SourceWindow {
     debug_assert!(
         keys.len() <= total,
@@ -507,7 +506,7 @@ struct Rendered {
 /// The last `limit` rows of `tile`, rendered.
 fn render(tile: &Tile, limit: usize) -> Rendered {
     match tile {
-        Tile::Scalar(column) => {
+        column @ Tile::Scalar(_) => {
             let total = column.len();
             Rendered {
                 shape: "Scalar",
@@ -591,7 +590,12 @@ fn render(tile: &Tile, limit: usize) -> Rendered {
             terminal,
         } => Rendered {
             shape: "Aggregation",
-            completeness: Some(format!("terminal: {}", cell(terminal, 0))),
+            completeness: Some(format!(
+                "terminal: {}",
+                terminal
+                    .first()
+                    .map_or_else(|| "<absent>".to_owned(), bool::to_string)
+            )),
             note: None,
             rows: vec![ReadingRow {
                 key: Some(format!("{kind:?}")),
@@ -643,7 +647,7 @@ fn tail(total: usize, limit: usize) -> std::ops::Range<usize> {
 }
 
 /// One position of a column, rendered within [`CHARS_PER_CELL`].
-fn cell(column: &ColumnValue, i: usize) -> String {
+fn cell(column: &Tile, i: usize) -> String {
     bounded(|out| write_cell(column, i, out))
 }
 
@@ -704,7 +708,7 @@ impl fmt::Write for Bounded {
     }
 }
 
-fn write_cell(column: &ColumnValue, i: usize, out: &mut Bounded) -> fmt::Result {
+fn write_cell(column: &Tile, i: usize, out: &mut Bounded) -> fmt::Result {
     if i < column.len() {
         write!(out, "{}", column.index_at(i))
     } else {
@@ -720,7 +724,7 @@ fn write_cell(column: &ColumnValue, i: usize, out: &mut Bounded) -> fmt::Result 
 /// cell was given. The budget is what bounds the rendering, not the depth.
 fn write_position(tile: &Tile, i: usize, out: &mut Bounded) -> fmt::Result {
     match tile {
-        Tile::Scalar(column) => write_cell(column, i, out),
+        column @ Tile::Scalar(_) => write_cell(column, i, out),
         Tile::Record { fields, .. } => {
             let mut names: Vec<&SmolStr> = fields.keys().collect();
             names.sort();
@@ -803,15 +807,37 @@ fn sorted_store_keys(store: &Tile) -> Vec<&SmolStr> {
     names
 }
 
-/// Store key `name`'s changelog as `[position ↦ value, …]`.
+/// Store key `name`'s changelog as `[position ↦ change, …]`: a change is the value written, or
+/// for a collection's entry edit its puts and removals, `edit(+k ↦ v, -k)`, as the changelog
+/// holds it and not the collection it folds to.
 fn write_changelog(store: &Tile, name: &str, out: &mut Bounded) -> fmt::Result {
+    use crate::interpreter::store_change::StoreChange;
     let (positions, values) = store
         .store_changelog(name)
         .unwrap_or_else(|| unreachable!("{name} is one of the store's own keys"));
     write_entries(0..positions.len(), out, |j, out| {
         write_cell(positions, j, out)?;
         out.write_str(" ↦ ")?;
-        write_position(values, j, out)
+        let cell = values.index_at(j);
+        if !StoreChange::encoded(&cell) {
+            return write_position(values, j, out);
+        }
+        match StoreChange::from_tile(cell) {
+            StoreChange::Replace(value) => write!(out, "{value}"),
+            StoreChange::Entries(edits) => {
+                out.write_str("edit(")?;
+                for (n, (key, value)) in edits.iter().enumerate() {
+                    if n > 0 {
+                        out.write_str(", ")?;
+                    }
+                    match value {
+                        Some(value) => write!(out, "+{key} ↦ {value}")?,
+                        None => write!(out, "-{key}")?,
+                    }
+                }
+                out.write_str(")")
+            }
+        }
     })
 }
 
@@ -846,7 +872,7 @@ fn write_entries(
 pub(crate) fn one_key_store(
     key: &str,
     positions: Vec<u64>,
-    values: ColumnValue,
+    values: Tile,
     watermark: Option<u64>,
     terminal: bool,
 ) -> Tile {
@@ -861,8 +887,8 @@ pub(crate) fn one_key_store(
         state: Box::new(Tile::record(HashMap::from([(
             SmolStr::from(key),
             Tile::data_function(
-                ColumnValue::UInts(positions),
-                Box::new(Tile::Scalar(values)),
+                Tile::Scalar(ColumnValue::UInts(positions)),
+                Box::new(values),
                 Predicate::False,
                 BitSet::new(),
             ),
@@ -871,10 +897,10 @@ pub(crate) fn one_key_store(
             SmolStr::from(key),
             Tile::Scalar(ColumnValue::Units(0)),
         )]))),
-        decided: Box::new(one_row_decided(ColumnValue::UInts(decided))),
-        frontier: Box::new(one_row_decided(ColumnValue::UInts(
+        decided: Box::new(one_row_decided(Tile::Scalar(ColumnValue::UInts(decided)))),
+        frontier: Box::new(one_row_decided(Tile::Scalar(ColumnValue::UInts(
             watermark.into_iter().collect(),
-        ))),
+        )))),
         closures: crate::interpreter::StoreClosures::uniform(terminal),
     }
 }
@@ -889,18 +915,20 @@ mod tests {
         types::Value,
     };
 
-    fn strings(values: &[&str]) -> ColumnValue {
-        ColumnValue::Strings(values.iter().map(|s| (*s).into()).collect())
+    fn strings(values: &[&str]) -> Tile {
+        Tile::Scalar(ColumnValue::Strings(
+            values.iter().map(|s| (*s).into()).collect(),
+        ))
     }
 
-    fn uints(values: &[u64]) -> ColumnValue {
-        ColumnValue::UInts(values.to_vec())
+    fn uints(values: &[u64]) -> Tile {
+        Tile::Scalar(ColumnValue::UInts(values.to_vec()))
     }
 
     fn collection(domain: &[u64], values: &[&str], deleted: &[usize]) -> Tile {
         Tile::data_function(
             uints(domain),
-            Box::new(Tile::Scalar(strings(values))),
+            Box::new(strings(values)),
             Predicate::True,
             deleted.iter().copied().collect::<BitSet>(),
         )
@@ -1108,20 +1136,8 @@ mod tests {
     fn one_operator_with_two_producers_keeps_them_apart() {
         let node = Some(NodeId::fresh());
         let mut probes = ProbeTable::with_defaults();
-        probes.observe(
-            node,
-            1,
-            "FanOut#1",
-            &Tile::Scalar(strings(&["left"])),
-            &unreleased(),
-        );
-        probes.observe(
-            node,
-            2,
-            "FanOut#1",
-            &Tile::Scalar(strings(&["right"])),
-            &unreleased(),
-        );
+        probes.observe(node, 1, "FanOut#1", &strings(&["left"]), &unreleased());
+        probes.observe(node, 2, "FanOut#1", &strings(&["right"]), &unreleased());
 
         assert_eq!(probes.probe_keys().count(), 2);
         assert_eq!(values(newest(&probes, node, 1)), vec!["\"left\""]);
@@ -1133,8 +1149,8 @@ mod tests {
     #[test]
     fn a_record_codomain_renders_its_fields_in_sorted_order() {
         let mut fields = HashMap::new();
-        fields.insert("text".into(), Tile::Scalar(strings(&["a"])));
-        fields.insert("tagged".into(), Tile::Scalar(strings(&["> a"])));
+        fields.insert("text".into(), strings(&["a"]));
+        fields.insert("tagged".into(), strings(&["> a"]));
         let tile = Tile::data_function(
             uints(&[0]),
             Box::new(Tile::record(fields)),
@@ -1155,7 +1171,7 @@ mod tests {
         let inner = Tile::grouped(
             vec![0, 2],
             uints(&[0, 1, 0]),
-            Box::new(Tile::Scalar(strings(&["a", "b", "c"]))),
+            Box::new(strings(&["a", "b", "c"])),
             Predicate::True,
             BitSet::new(),
         );
@@ -1203,8 +1219,8 @@ mod tests {
         let entries = CHARS_PER_CELL;
         let inner = Tile::grouped(
             vec![0],
-            ColumnValue::uints_from_rows(0..entries),
-            Box::new(Tile::Scalar(strings(&vec!["v"; entries]))),
+            Tile::uints_from_rows(0..entries),
+            Box::new(strings(&vec!["v"; entries])),
             Predicate::True,
             BitSet::new(),
         );
@@ -1239,6 +1255,53 @@ mod tests {
         probes.observe(None, 1, "Sink#1", &tile, &unreleased());
         let reading = newest(&probes, None, 1);
         assert_eq!(values(reading), vec!["(acc: [u0 ↦ \"a\", u2 ↦ \"b\"])"]);
+    }
+
+    /// A collection's changelog shows each change as it is stored: a replacement as the
+    /// collection it writes, an entry edit as its puts and removals, not the map it folds to.
+    #[test]
+    fn a_collection_changelog_renders_its_edits() {
+        use crate::interpreter::store_change::StoreChange;
+        use crate::interpreter::types::{BaseType, Extent};
+        let map = Extent::Function {
+            domain: Box::new(Extent::Base(BaseType::Int)),
+            codomain: Box::new(Extent::Base(BaseType::Int)),
+        };
+        let int_map = |pairs: &[(i64, i64)]| {
+            Value::Function(
+                pairs
+                    .iter()
+                    .map(|(k, v)| crate::interpreter::types::FuncBinding {
+                        input: Value::Int(*k),
+                        output: Value::Int(*v),
+                    })
+                    .collect(),
+            )
+        };
+        let changes = [
+            StoreChange::Replace(int_map(&[(0, 10), (1, 20)])),
+            StoreChange::Entries(vec![
+                (Value::Int(2), Some(Value::Int(30))),
+                (Value::Int(0), None),
+            ]),
+        ];
+        // The changelog's cell tiling, as `Tiling::store_state` derives it.
+        let cells = Tile::from_values(
+            changes.iter().map(|c| c.to_tile(&map)).collect(),
+            &crate::interpreter::tiling::Tiling::cells(StoreChange::extent(&map)).extent(),
+        );
+        let store = one_key_store("m", vec![0, 1], cells, Some(1), false);
+
+        let mut probes = ProbeTable::with_defaults();
+        probes.observe(None, 1, "Commit#1", &store, &unreleased());
+        let reading = newest(&probes, None, 1);
+        assert_eq!(
+            reading.rows[0].value,
+            format!(
+                "[u0 ↦ {}, u1 ↦ edit(+2 ↦ 30, -0)]",
+                int_map(&[(0, 10), (1, 20)])
+            ),
+        );
     }
 
     #[test]
@@ -1314,7 +1377,7 @@ mod tests {
             Vec::new(),
             "stdin",
             0,
-            &ColumnValue::from_uints(Vec::new()),
+            &Tile::from_uints(Vec::new()),
             &strings(&[]),
         );
         assert_eq!(window.total, 0);
@@ -1325,27 +1388,9 @@ mod tests {
     #[test]
     fn a_sequence_number_orders_every_reading() {
         let mut probes = ProbeTable::with_defaults();
-        probes.observe(
-            None,
-            1,
-            "A#1",
-            &Tile::Scalar(strings(&["x"])),
-            &unreleased(),
-        );
-        probes.observe(
-            None,
-            2,
-            "B#1",
-            &Tile::Scalar(strings(&["y"])),
-            &unreleased(),
-        );
-        probes.observe(
-            None,
-            1,
-            "A#1",
-            &Tile::Scalar(strings(&["z"])),
-            &unreleased(),
-        );
+        probes.observe(None, 1, "A#1", &strings(&["x"]), &unreleased());
+        probes.observe(None, 2, "B#1", &strings(&["y"]), &unreleased());
+        probes.observe(None, 1, "A#1", &strings(&["z"]), &unreleased());
 
         let flow = probes.last_flow(None, 1).expect("observed");
         assert_eq!(flow.newest.seq, 2, "the gap is B's reading");

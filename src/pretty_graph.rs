@@ -41,6 +41,25 @@ pub struct VizOptions {
     pub max_depth: Option<usize>,
 }
 
+/// State shared by recursive calls within one graph inspection.
+pub struct Inspection<'a> {
+    pub options: &'a VizOptions,
+    seen_fanouts: std::collections::HashSet<usize>,
+}
+
+impl<'a> Inspection<'a> {
+    pub(crate) fn new(options: &'a VizOptions) -> Self {
+        Self {
+            options,
+            seen_fanouts: Default::default(),
+        }
+    }
+
+    pub(crate) fn first_fanout(&mut self, id: usize) -> bool {
+        self.seen_fanouts.insert(id)
+    }
+}
+
 impl Default for VizOptions {
     fn default() -> Self {
         VizOptions {

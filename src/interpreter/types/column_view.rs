@@ -1,5 +1,6 @@
 //! A borrowed column: the values of one column of a base type as a [`View`] of its element type.
 
+use crate::interpreter::Tile;
 use smol_str::SmolStr;
 
 use crate::view::View;
@@ -7,7 +8,7 @@ use crate::view::View;
 use super::ColumnValue;
 use super::RowIndex;
 
-/// A column of `Int`, `UInt`, `String` or `Bool` values, borrowed from a [`ColumnValue`] or
+/// A column of `Int`, `UInt`, `String` or `Bool` values, borrowed from a [`Tile`] or
 /// built from a literal.
 ///
 /// Kernel dispatch and allocation rules are in `src/interpreter/design-operators.md`,
@@ -36,17 +37,17 @@ impl<'a> ColumnView<'a> {
     }
 
     /// The empty column of this view's element type.
-    pub fn empty_like(&self) -> ColumnValue {
+    pub fn empty_like(&self) -> Tile {
         match self {
-            ColumnView::Ints(_) => ColumnValue::Ints(Vec::new()),
-            ColumnView::UInts(_) => ColumnValue::UInts(Vec::new()),
-            ColumnView::Strings(_) => ColumnValue::Strings(Vec::new()),
-            ColumnView::Bools(_) => ColumnValue::Bools(Vec::new()),
+            ColumnView::Ints(_) => Tile::Scalar(ColumnValue::Ints(Vec::new())),
+            ColumnView::UInts(_) => Tile::Scalar(ColumnValue::UInts(Vec::new())),
+            ColumnView::Strings(_) => Tile::Scalar(ColumnValue::Strings(Vec::new())),
+            ColumnView::Bools(_) => Tile::Scalar(ColumnValue::Bools(Vec::new())),
         }
     }
 
     /// Append the values at `positions`, in that order, to `out`, a column of this view's type.
-    pub(crate) fn gather_into(&self, positions: &[RowIndex], out: &mut ColumnValue) {
+    pub(crate) fn gather_into(&self, positions: &[RowIndex], out: &mut Tile) {
         fn pick<T: Clone>(view: View<'_, T>, positions: &[RowIndex], out: &mut Vec<T>) {
             match view {
                 View::Slice(values) => out.extend(positions.iter().map(|&p| values[p].clone())),
@@ -61,10 +62,16 @@ impl<'a> ColumnView<'a> {
             }
         }
         match (self, out) {
-            (ColumnView::Ints(v), ColumnValue::Ints(out)) => pick(*v, positions, out),
-            (ColumnView::UInts(v), ColumnValue::UInts(out)) => pick(*v, positions, out),
-            (ColumnView::Strings(v), ColumnValue::Strings(out)) => pick(*v, positions, out),
-            (ColumnView::Bools(v), ColumnValue::Bools(out)) => pick(*v, positions, out),
+            (ColumnView::Ints(v), Tile::Scalar(ColumnValue::Ints(out))) => pick(*v, positions, out),
+            (ColumnView::UInts(v), Tile::Scalar(ColumnValue::UInts(out))) => {
+                pick(*v, positions, out)
+            }
+            (ColumnView::Strings(v), Tile::Scalar(ColumnValue::Strings(out))) => {
+                pick(*v, positions, out)
+            }
+            (ColumnView::Bools(v), Tile::Scalar(ColumnValue::Bools(out))) => {
+                pick(*v, positions, out)
+            }
             (view, out) => panic!("cannot gather a view of {view:?} into {out:?}"),
         }
     }
@@ -75,7 +82,7 @@ impl<'a> ColumnView<'a> {
     pub(crate) fn scatter_into(
         parts: &[(ColumnView<'_>, &[RowIndex])],
         len: usize,
-        out: &mut ColumnValue,
+        out: &mut Tile,
     ) {
         debug_assert_eq!(
             parts
@@ -147,10 +154,10 @@ impl<'a> ColumnView<'a> {
             };
         }
         match out {
-            ColumnValue::Ints(out) => scatter!(Ints, out),
-            ColumnValue::UInts(out) => scatter!(UInts, out),
-            ColumnValue::Strings(out) => scatter!(Strings, out),
-            ColumnValue::Bools(out) => scatter!(Bools, out),
+            Tile::Scalar(ColumnValue::Ints(out)) => scatter!(Ints, out),
+            Tile::Scalar(ColumnValue::UInts(out)) => scatter!(UInts, out),
+            Tile::Scalar(ColumnValue::Strings(out)) => scatter!(Strings, out),
+            Tile::Scalar(ColumnValue::Bools(out)) => scatter!(Bools, out),
             other => panic!("a scatter writes a column with a view, got {other:?}"),
         }
     }
@@ -182,15 +189,15 @@ impl<'a> ColumnView<'a> {
     }
 }
 
-impl ColumnValue {
+impl Tile {
     /// Borrow an `Int`, `UInt`, `String`, or `Bool` column. Other variants, including `Units`,
     /// return `None`.
     pub fn view(&self) -> Option<ColumnView<'_>> {
         match self {
-            ColumnValue::Ints(v) => Some(ColumnView::Ints(View::Slice(v))),
-            ColumnValue::UInts(v) => Some(ColumnView::UInts(View::Slice(v))),
-            ColumnValue::Strings(v) => Some(ColumnView::Strings(View::Slice(v))),
-            ColumnValue::Bools(v) => Some(ColumnView::Bools(View::Slice(v))),
+            Tile::Scalar(ColumnValue::Ints(v)) => Some(ColumnView::Ints(View::Slice(v))),
+            Tile::Scalar(ColumnValue::UInts(v)) => Some(ColumnView::UInts(View::Slice(v))),
+            Tile::Scalar(ColumnValue::Strings(v)) => Some(ColumnView::Strings(View::Slice(v))),
+            Tile::Scalar(ColumnValue::Bools(v)) => Some(ColumnView::Bools(View::Slice(v))),
             _ => None,
         }
     }
@@ -198,10 +205,10 @@ impl ColumnValue {
     /// Append the values of `view`, a view of this column's element type.
     pub fn extend_from_view(&mut self, view: ColumnView<'_>) {
         match (self, view) {
-            (ColumnValue::Ints(out), ColumnView::Ints(v)) => extend(out, v),
-            (ColumnValue::UInts(out), ColumnView::UInts(v)) => extend(out, v),
-            (ColumnValue::Strings(out), ColumnView::Strings(v)) => extend(out, v),
-            (ColumnValue::Bools(out), ColumnView::Bools(v)) => extend(out, v),
+            (Tile::Scalar(ColumnValue::Ints(out)), ColumnView::Ints(v)) => extend(out, v),
+            (Tile::Scalar(ColumnValue::UInts(out)), ColumnView::UInts(v)) => extend(out, v),
+            (Tile::Scalar(ColumnValue::Strings(out)), ColumnView::Strings(v)) => extend(out, v),
+            (Tile::Scalar(ColumnValue::Bools(out)), ColumnView::Bools(v)) => extend(out, v),
             (out, view) => panic!("cannot append a view of {view:?} to {out:?}"),
         }
     }
@@ -230,14 +237,14 @@ mod tests {
             values: &stored,
             positions: &positions,
         });
-        let mut appended = ColumnValue::Ints(Vec::new());
+        let mut appended = Tile::Scalar(ColumnValue::Ints(Vec::new()));
         appended.extend_from_view(selected);
-        assert_eq!(appended, ColumnValue::Ints(vec![13, 11]));
-        let mut gathered = ColumnValue::Ints(Vec::new());
+        assert_eq!(appended, Tile::Scalar(ColumnValue::Ints(vec![13, 11])));
+        let mut gathered = Tile::Scalar(ColumnValue::Ints(Vec::new()));
         selected.gather_into(&[1, 0, 1], &mut gathered);
-        assert_eq!(gathered, ColumnValue::Ints(vec![11, 13, 11]));
+        assert_eq!(gathered, Tile::Scalar(ColumnValue::Ints(vec![11, 13, 11])));
         let others = [7_i64];
-        let mut scattered = ColumnValue::Ints(vec![0]);
+        let mut scattered = Tile::Scalar(ColumnValue::Ints(vec![0]));
         ColumnView::scatter_into(
             &[
                 (selected, &[0, 2]),
@@ -246,8 +253,11 @@ mod tests {
             3,
             &mut scattered,
         );
-        assert_eq!(scattered, ColumnValue::Ints(vec![0, 13, 7, 11]));
-        let mut with_repeat = ColumnValue::Ints(Vec::new());
+        assert_eq!(
+            scattered,
+            Tile::Scalar(ColumnValue::Ints(vec![0, 13, 7, 11]))
+        );
+        let mut with_repeat = Tile::Scalar(ColumnValue::Ints(Vec::new()));
         ColumnView::scatter_into(
             &[
                 (ColumnView::Ints(View::repeated(&5, 2)), &[0, 2]),
@@ -256,35 +266,38 @@ mod tests {
             4,
             &mut with_repeat,
         );
-        assert_eq!(with_repeat, ColumnValue::Ints(vec![5, 13, 5, 11]));
+        assert_eq!(
+            with_repeat,
+            Tile::Scalar(ColumnValue::Ints(vec![5, 13, 5, 11]))
+        );
     }
 
     /// A slice and a repeated value append their values, for every element type.
     #[test]
     fn a_view_appends_its_values() {
-        let mut ints = ColumnValue::Ints(vec![1]);
+        let mut ints = Tile::Scalar(ColumnValue::Ints(vec![1]));
         ints.extend_from_view(ColumnView::Ints(View::Slice(&[2, 3])));
         ints.extend_from_view(ColumnView::Ints(View::repeated(&4, 2)));
-        assert_eq!(ints, ColumnValue::Ints(vec![1, 2, 3, 4, 4]));
-        let mut uints = ColumnValue::UInts(Vec::new());
+        assert_eq!(ints, Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3, 4, 4])));
+        let mut uints = Tile::Scalar(ColumnValue::UInts(Vec::new()));
         uints.extend_from_view(ColumnView::UInts(View::repeated(&7, 3)));
-        assert_eq!(uints, ColumnValue::UInts(vec![7; 3]));
+        assert_eq!(uints, Tile::Scalar(ColumnValue::UInts(vec![7; 3])));
         let s = SmolStr::from("s");
-        let mut strings = ColumnValue::Strings(vec!["a".into()]);
+        let mut strings = Tile::Scalar(ColumnValue::Strings(vec!["a".into()]));
         strings.extend_from_view(ColumnView::Strings(View::repeated(&s, 2)));
         assert_eq!(
             strings,
-            ColumnValue::Strings(vec!["a".into(), s.clone(), s])
+            Tile::Scalar(ColumnValue::Strings(vec!["a".into(), s.clone(), s]))
         );
-        let mut bools = ColumnValue::Bools(Vec::new());
+        let mut bools = Tile::Scalar(ColumnValue::Bools(Vec::new()));
         bools.extend_from_view(ColumnView::Bools(View::Slice(&[true, false])));
-        assert_eq!(bools, ColumnValue::Bools(vec![true, false]));
+        assert_eq!(bools, Tile::Scalar(ColumnValue::Bools(vec![true, false])));
     }
 
     #[test]
     #[should_panic(expected = "cannot append a view")]
     fn a_view_of_another_type_is_refused() {
         let one = ColumnView::Bools(View::repeated(&true, 1));
-        ColumnValue::Ints(Vec::new()).extend_from_view(one);
+        Tile::Scalar(ColumnValue::Ints(Vec::new())).extend_from_view(one);
     }
 }

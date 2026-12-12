@@ -38,44 +38,102 @@
 //! along a path through `𝑜.c` carry, and the sort constraint of a constant on it, is assumed
 //! under `𝑜.#tag == 𝑖`. Otherwise an `Option({Int | false})` would make `none` contradictory.
 //!
+//! # Structural variants
+//!
+//! A closed structural variant has the same tag and payload paths as a nominal value.
+//! Each tag has one integer identity within the query, independent of its position in any
+//! variant type. The tag constant belongs to the set of identities admitted by its type.
+//! Equality requires equal tags and equal payloads under each shared tag. Payload membership
+//! and refinements hold only under their tag, as for nominal values.
+//!
 //! # Antecedents outside the fragment
 //!
 //! An antecedent the encoding cannot translate weakens the query rather than defeating it.
 //! Each atom of an lhs refinement, of an assumption and of a fact ([`ScopeEnv::facts`]) that has
 //! no encoding is a fresh `Bool` constant, universally quantified like every other constant: an
 //! entailment that holds for every truth value of the atom holds for its actual one. A goal
-//! that has no encoding is an [`SmtError::Encoding`].
+//! that has no encoding is [`Entailment::Unreadable`].
 //!
-//! `smt_sub` answers `false` for one reason: the solver found a model of
-//! `⋀lhs ∧ ¬⋀rhs`, a value of the base satisfying every lhs predicate and
-//! violating an rhs one. Every other outcome is an [`SmtError`] naming what
-//! happened — a query outside the fragment (a base that is neither a scalar nor a
-//! product, floor division, a product of two unknowns, a predicate mentioning an
-//! application that is neither a projection nor `int_eq_uint`), a solver that will not start or breaks
-//! mid-query, an `unknown`. An `Err` is not a mismatch: nothing decided the
-//! entailment.
+//! Every query answers an [`Entailment`], and this module alone decides what each solver
+//! outcome means. `smt_sub` answers [`Entailment::Refuted`] for one reason: the solver found a
+//! model of `⋀lhs ∧ ¬⋀rhs`, a value of the base satisfying every lhs predicate and violating an
+//! rhs one. A query outside the fragment (a base that is neither a scalar nor a product, floor
+//! division, a product of two unknowns, a predicate mentioning an application that is neither a
+//! projection nor `int_eq_uint`) is [`Entailment::Unreadable`], and an `unknown` is
+//! [`Entailment::NotProven`]. Neither decided the entailment. A script the solver rejects is a
+//! misencoding in this module, and the query panics.
+//!
+//! # The solver
+//!
+//! Z3, linked into the compiler, decides each query in process. A query is one
+//! self-contained SMT-LIB script: the `declare-sort` and `declare-const` commands for what it
+//! reads, its assertions, and one `check-sat`. `easy_smt` builds the script's s-expressions and
+//! renders them as text, which Z3 parses and decides ([`decide`]). No state carries
+//! from one query to the next. The contexts both run in belong to the typing run's [`Solver`]
+//! ([`Smt`]), so they are dropped with the run.
+//!
+//! The scripts use quantifier-free linear integer arithmetic, `Bool`, uninterpreted sorts with
+//! equality, and Z3's built-in `String` sort.
 
 use crate::ccl::infer::solver::Solver;
 use std::collections::{HashMap, HashSet};
-use std::io;
 
-use easy_smt::{Context, ContextBuilder, Response, SExpr};
+use easy_smt::{Context, ContextBuilder, SExpr};
 
 use crate::ccl::Duplicate;
 use crate::ccl::symbolic::symbolic;
 use smol_str::SmolStr;
 
 use crate::ccl::{
-    ArithmeticKind, BaseType, BinOpKind, Builtin, CompareKind, Lit, LogicKind, Name, ProjKey,
-    Refinement, Type, TypedExpr, TypedExprNode, UnaryOpKind,
+    ArithmeticKind, BaseType, BinOpKind, Builtin, CompareKind, FieldKey, Lit, LogicKind, Name,
+    Openness, ProjKey, Refinement, Type, TypedExpr, TypedExprNode, UnaryOpKind,
 };
 
-/// The solver subprocess `easy_smt`'s z3 defaults spawn. Named by every
-/// [`SmtError`] report, so a machine without it on PATH is told what is missing.
-pub const SOLVER_BINARY: &str = "z3";
+/// The answer to an entailment query, the only outcome a caller sees.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Entailment {
+    /// The solver proved the entailment.
+    Proven,
+    /// The solver found a counterexample.
+    Refuted,
+    /// A predicate or base outside the encoded fragment, so the query was not asked.
+    Unreadable,
+    /// The solver answered `unknown`, which is neither a proof nor a counterexample.
+    NotProven(Undecided),
+}
 
+impl Entailment {
+    /// Whether the entailment was proven.
+    pub fn proven(&self) -> bool {
+        *self == Entailment::Proven
+    }
+
+    /// The answer to a query [`check`] decided. A script the solver rejected is a misencoding
+    /// in this module, not a property of the program, so it panics here, once for every caller.
+    fn of(answer: Result<bool, SmtError>) -> Self {
+        match answer {
+            Ok(true) => Entailment::Proven,
+            Ok(false) => Entailment::Refuted,
+            Err(SmtError::Encoding { .. }) => Entailment::Unreadable,
+            Err(SmtError::Unknown(why)) => Entailment::NotProven(why),
+            Err(error @ SmtError::SolverError { .. }) => panic!("{error}"),
+        }
+    }
+}
+
+/// Why the solver answered `unknown`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Undecided {
+    /// The query used up its resource limit, [`RLIMIT`].
+    ResourceLimit,
+    /// The solver gave up for the reason it names (Z3's `:reason-unknown`), such as an
+    /// incomplete theory.
+    Incomplete(String),
+}
+
+/// Why a query went unasked or unanswered, before [`Entailment::of`] reads it.
 #[derive(Debug, Clone)]
-pub enum SmtError {
+enum SmtError {
     /// A type or term outside the encoded fragment. Translation stops at the
     /// first body it cannot read, so a second such body is not reported.
     Encoding {
@@ -84,28 +142,18 @@ pub enum SmtError {
         /// Description of the encoding failure.
         message: String,
     },
-    /// The solver process could not be spawned, or the pipe to it failed.
-    Process {
-        /// A stringified [`io::Error`].
-        message: String,
-    },
     /// The solver answered `unknown`, which is neither an entailment proof nor a
     /// counterexample.
-    SolverReportedUnknown,
-    /// The solver's reply to a command was not one this module expects: an
-    /// `(error …)` reply, which is a misencoding on this side, or no parsable
-    /// reply, which is a solver that stopped answering. `easy_smt` reports both
-    /// as [`io::ErrorKind::Other`], which is the only signal separating them from
-    /// a broken pipe.
+    Unknown(Undecided),
+    /// The solver rejected the query's script: a construct its front end does not
+    /// parse or does not support. That is a misencoding on this side.
     SolverError {
-        /// A stringified [`io::Error`], carrying the solver's reply.
+        /// The solver's report.
         message: String,
     },
 }
 
-/// The report a caller prints for a query that went unasked or unanswered. The
-/// [`SmtError::Process`] wording carries the install step, because a machine
-/// without a solver sees that variant and no other.
+/// The report a caller prints for a query that went unasked or unanswered.
 impl std::fmt::Display for SmtError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -114,17 +162,9 @@ impl std::fmt::Display for SmtError {
                 "the refinement predicate {} is outside the supported SMT encoding ({message})",
                 symbolic(&body.predicate)
             ),
-            SmtError::Process { message } => write!(
-                f,
-                "refinement subtyping runs queries against `{SOLVER_BINARY}`, which could not be \
-                 started: {message}. Install it and put it on PATH — `./ci.sh solver` checks for \
-                 it, and `.github/workflows/ci.yml` pins the release CI installs."
-            ),
-            SmtError::SolverReportedUnknown => {
-                write!(f, "`{SOLVER_BINARY}` answered `unknown`")
-            }
+            SmtError::Unknown(why) => write!(f, "the SMT solver answered `unknown`: {why:?}"),
             SmtError::SolverError { message } => {
-                write!(f, "`{SOLVER_BINARY}` reported an error: {message}")
+                write!(f, "the SMT solver rejected the query: {message}")
             }
         }
     }
@@ -141,36 +181,35 @@ pub enum Sort {
     UInt,
     /// Represented as `Int` where `_ >= 0 && _ < n`.
     UIntRange(u64),
+    /// Represented as an integer belonging to a finite set of tag identities.
+    TagSet(Vec<usize>),
     /// A sort reached by the solver's own spelling for it, carrying no constraint
     /// of its own. `String` is the case: z3's built-in string sort, used here as a
     /// sort name. This reaches a built-in sort; [`Sort::Uninterpreted`] is the one
     /// a query declares.
     Named(String),
     /// The sort of an unsolved inference variable: an uninterpreted sort, one per variable,
-    /// which [`run`] declares with `declare-sort`. A value of it has equality and nothing
+    /// which [`script`] declares with `declare-sort`. A value of it has equality and nothing
     /// else, so a term ordering it, computing with it or using it as a proposition has no
     /// encoding ([`Encode::expr`]).
     Uninterpreted(String),
 }
 
 impl Sort {
-    /// Declare a constant of the given sort, and assert any relevant
-    /// constraint (such as that the constant is `>= 0`, for a
-    /// `UInt`).
-    fn declare(self, sym: String, constrained: bool, ctx: &mut Context) -> Result<(), SmtError> {
-        let sym_atom = ctx.atom(sym.clone());
+    /// The commands declaring a constant of this sort, and asserting its constraint
+    /// ([`Sort::membership`]) when `constrained`.
+    fn declare(self, sym: String, constrained: bool, ctx: &Context) -> Vec<SExpr> {
+        let sym_atom = ctx.atom(sym);
         let constraint = self.membership(sym_atom, ctx).filter(|_| constrained);
         let sort_atom = match self {
             Self::Bool => ctx.bool_sort(),
-            Self::Int | Self::UInt | Self::UIntRange(_) => ctx.int_sort(),
+            Self::Int | Self::UInt | Self::UIntRange(_) | Self::TagSet(_) => ctx.int_sort(),
             Self::Named(s) | Self::Uninterpreted(s) => ctx.atom(s),
         };
-        ctx.declare_const(sym, sort_atom)
-            .map_err(exchange_failure)?;
-        if let Some(c) = constraint {
-            ctx.assert(c).map_err(exchange_failure)?;
-        }
-        Ok(())
+        let atoms = ctx.atoms();
+        let mut commands = vec![ctx.list(vec![atoms.declare_const, sym_atom, sort_atom])];
+        commands.extend(constraint.map(|c| ctx.list(vec![atoms.assert, c])));
+        commands
     }
 
     /// The constraint pinning `x`, a constant of this sort's SMT sort, to the Cambra type
@@ -181,6 +220,13 @@ impl Sort {
             Self::Bool | Self::Int | Self::Named(_) | Self::Uninterpreted(_) => None,
             Self::UInt => Some(non_neg),
             Self::UIntRange(n) => Some(ctx.and(non_neg, ctx.lt(x, ctx.numeral(*n)))),
+            Self::TagSet(tags) => Some(
+                ctx.or_many(
+                    tags.iter()
+                        .map(|tag| ctx.eq(x, ctx.numeral(*tag)))
+                        .chain([ctx.false_()]),
+                ),
+            ),
         }
     }
 }
@@ -268,6 +314,20 @@ impl Frame {
 }
 
 impl BinderScope {
+    /// A binder in the current lexical environment. A key denotes a value in this
+    /// activation; the opaque type facts retained after scope exit do not name that value.
+    pub(crate) fn lexical_type(&self, solver: &mut Solver, name: &Name) -> Option<Type> {
+        self.lexical_frame(name).map(|f| f.assumed(solver)).cloned()
+    }
+
+    pub(crate) fn contains_lexical(&self, name: &Name) -> bool {
+        self.lexical_frame(name).is_some()
+    }
+
+    fn lexical_frame(&self, name: &Name) -> Option<&Frame> {
+        self.frames.iter().rev().find(|f| &f.name == name)
+    }
+
     /// Enter `name`, bound at `ty`.
     pub fn push(&mut self, name: &Name, ty: Type) {
         self.frames.push(Frame {
@@ -367,13 +427,8 @@ impl BinderScope {
 
 impl ScopeEnv for BinderScope {
     fn binder_type(&self, solver: &mut Solver, name: &Name) -> Option<Type> {
-        self.frames
-            .iter()
-            .rev()
-            .find(|f| &f.name == name)
-            .map(|f| f.assumed(solver))
-            .or_else(|| self.opaque_binders.get(name))
-            .cloned()
+        self.lexical_type(solver, name)
+            .or_else(|| self.opaque_binders.get(name).cloned())
     }
     fn facts(&self) -> Vec<TypedExpr> {
         self.facts
@@ -432,6 +487,7 @@ pub fn defined_as(solver: &mut Solver, ty: Type, definition: &TypedExpr) -> Type
         ),
         op: BinOpKind::Compare(CompareKind::Equals),
         right: Box::new(definition),
+        obligation: crate::ccl::expr::CallObligation::default(),
     })
     .with_ty(Type::Base(BaseType::Bool));
     Type::refined_one(ty, Refinement::born(std::rc::Rc::new(predicate)))
@@ -444,7 +500,7 @@ fn in_term_fragment(e: &TypedExpr) -> bool {
     crate::util::ensure_sufficient_stack(|| match &e.node {
         TypedExprNode::Lit(Lit::Int(_) | Lit::Bool(_)) | TypedExprNode::Var(_) => true,
         TypedExprNode::Apply { .. } => Path::of(e).is_some(),
-        TypedExprNode::UnaryOp(_, operand) => in_term_fragment(operand),
+        TypedExprNode::UnaryOp(_, operand, _) => in_term_fragment(operand),
         TypedExprNode::BinOp { left, right, .. } => {
             in_term_fragment(left) && in_term_fragment(right)
         }
@@ -476,6 +532,10 @@ enum Key {
     Tag,
     /// The payload of the named constructor of a nominal value ("Nominal values").
     Payload(SmolStr),
+    /// The payload of a closed structural variant under one tag ("Structural variants"). No
+    /// term reads one yet: only an equality between variants builds the path
+    /// ([`Encode::paths_equal`]).
+    VariantPayload(FieldKey),
 }
 
 impl std::fmt::Display for Key {
@@ -484,6 +544,7 @@ impl std::fmt::Display for Key {
             Key::Proj(key) => write!(f, "{key}"),
             Key::Tag => f.write_str("#tag"),
             Key::Payload(ctor) => f.write_str(ctor),
+            Key::VariantPayload(tag) => write!(f, "{tag}"),
         }
     }
 }
@@ -593,7 +654,7 @@ pub(crate) fn is_term(e: &TypedExpr) -> bool {
         TypedExprNode::Tuple(elems) => elems.iter().all(is_term),
         TypedExprNode::Record(entries) => entries.iter().all(|entry| is_term(&entry.value)),
         TypedExprNode::NominalCtor { payload, .. } => is_term(payload),
-        TypedExprNode::UnaryOp(_, operand) => is_term(operand),
+        TypedExprNode::UnaryOp(_, operand, _) => is_term(operand),
         TypedExprNode::BinOp { left, right, .. } => is_term(left) && is_term(right),
         TypedExprNode::Apply { function, argument } => {
             matches!(
@@ -622,13 +683,14 @@ pub(crate) fn equal_to(term: &TypedExpr) -> Refinement {
         left: Box::new(elem),
         op: BinOpKind::Compare(CompareKind::Equals),
         right: Box::new(term.clone_preserving_ids()),
+        obligation: crate::ccl::expr::CallObligation::default(),
     })
     .with_ty(Type::Base(BaseType::Bool));
     Refinement::born(std::rc::Rc::new(predicate))
 }
 
-/// The type at `key` of a product or a nominal value, or `None` when `ty` carries no such
-/// read. A refinement layer states a fact about the value as a whole and addresses no part
+/// The type at `key` of a product, a nominal value or a closed variant, or `None` when `ty`
+/// carries no such read. A refinement layer states a fact about the value as a whole and addresses no part
 /// of it, so the walk peels through it.
 ///
 /// A constructor's payload is read at the declaration's own payload type, refinements
@@ -644,6 +706,10 @@ fn field_type(solver: &mut Solver, ty: &Type, key: &Key) -> Option<Type> {
         (Type::Nominal(decl, args), Key::Payload(ctor)) => {
             Some(decl.instantiate(solver, &decl.ctor(ctor)?.destructured(), args))
         }
+        (Type::Variant(arms, _), Key::VariantPayload(tag)) => arms
+            .iter()
+            .find(|(key, _)| key == tag)
+            .map(|(_, ty)| ty.clone()),
         _ => None,
     }
 }
@@ -676,8 +742,7 @@ fn ctor_position(ty: &Type, ctor: &str) -> Option<usize> {
 /// compares terms, so a name meaning two different things across the two sides
 /// makes the answer meaningless.
 ///
-/// `Ok(false)` is a counterexample the solver produced; anything that leaves the
-/// query unasked or unanswered is an [`SmtError`].
+/// [`Entailment::Refuted`] is a counterexample the solver produced.
 ///
 /// [`REFINEMENT_BINDER`]: crate::ccl::REFINEMENT_BINDER
 pub fn smt_sub(
@@ -686,8 +751,19 @@ pub fn smt_sub(
     lhs: &[Refinement],
     rhs: &[Refinement],
     scope: &dyn ScopeEnv,
+) -> Entailment {
+    Entailment::of(try_sub(solver, base, lhs, rhs, scope))
+}
+
+/// [`smt_sub`] before [`Entailment::of`] reads it.
+fn try_sub(
+    solver: &mut Solver,
+    base: &Type,
+    lhs: &[Refinement],
+    rhs: &[Refinement],
+    scope: &dyn ScopeEnv,
 ) -> Result<bool, SmtError> {
-    smt_sub_guarded(solver, base, lhs, &[], rhs, scope)
+    try_sub_guarded(solver, base, lhs, &[], rhs, scope)
 }
 
 /// [`smt_sub`] for a guarded bound's check (`src/ccl/design/type-inference.md`, "A variable
@@ -702,11 +778,25 @@ pub fn smt_sub_guarded(
     guard: &[Refinement],
     rhs: &[Refinement],
     scope: &dyn ScopeEnv,
+) -> Entailment {
+    Entailment::of(try_sub_guarded(solver, base, lhs, guard, rhs, scope))
+}
+
+/// [`smt_sub_guarded`] before [`Entailment::of`] reads it.
+fn try_sub_guarded(
+    solver: &mut Solver,
+    base: &Type,
+    lhs: &[Refinement],
+    guard: &[Refinement],
+    rhs: &[Refinement],
+    scope: &dyn ScopeEnv,
 ) -> Result<bool, SmtError> {
     if rhs.is_empty() {
         return Ok(true);
     }
-    with_solver(|ctx| check(solver, ctx, base, None, lhs, guard, rhs, scope))
+    with_smt(solver, |solver, smt| {
+        check(solver, smt, base, None, lhs, guard, rhs, scope)
+    })
 }
 
 /// Whether every value of `base` satisfying all of `lhs` is a value of `target` satisfying
@@ -715,7 +805,7 @@ pub fn smt_sub_guarded(
 /// The subject is declared at `base`'s sort, so `base` is what the antecedent assumes of
 /// it; `target`'s sort constraint ([`Sort::membership`]) is what the goal demands. Both
 /// encode at one SMT sort, so a `target` whose sort differs from `base`'s in its SMT sort
-/// is an [`SmtError::Encoding`]. `{UInt | 𝑝} <: 0..𝑛` is the query this answers: the
+/// is [`Entailment::Unreadable`]. `{UInt | 𝑝} <: 0..𝑛` is the query this answers: the
 /// subject is a `UInt` assumed to satisfy `𝑝` and demanded to be below `𝑛`.
 pub fn smt_sub_at(
     solver: &mut Solver,
@@ -724,24 +814,43 @@ pub fn smt_sub_at(
     lhs: &[Refinement],
     rhs: &[Refinement],
     scope: &dyn ScopeEnv,
+) -> Entailment {
+    Entailment::of(try_sub_at(solver, base, target, lhs, rhs, scope))
+}
+
+/// [`smt_sub_at`] before [`Entailment::of`] reads it.
+fn try_sub_at(
+    solver: &mut Solver,
+    base: &Type,
+    target: &Type,
+    lhs: &[Refinement],
+    rhs: &[Refinement],
+    scope: &dyn ScopeEnv,
 ) -> Result<bool, SmtError> {
-    with_solver(|ctx| check(solver, ctx, base, Some(target), lhs, &[], rhs, scope))
+    with_smt(solver, |solver, smt| {
+        check(solver, smt, base, Some(target), lhs, &[], rhs, scope)
+    })
 }
 
 /// Whether `scope`'s binders and facts are contradictory: whether `Γ` entails `false`.
 ///
-/// `Ok(true)` is the solver's proof that no value reaches a position under `scope`. What `Γ`
-/// holds is demand-driven, as in every query: the facts are translated first, and the types of
-/// the names they read join `Γ` as they are read.
-pub fn refuted(solver: &mut Solver, scope: &dyn ScopeEnv) -> Result<bool, SmtError> {
+/// [`Entailment::Proven`] is the solver's proof that no value reaches a position under `scope`.
+/// What `Γ` holds is demand-driven, as in every query: the facts are translated first, and the
+/// types of the names they read join `Γ` as they are read.
+pub fn refuted(solver: &mut Solver, scope: &dyn ScopeEnv) -> Entailment {
+    Entailment::of(try_refuted(solver, scope))
+}
+
+/// [`refuted`] before [`Entailment::of`] reads it.
+fn try_refuted(solver: &mut Solver, scope: &dyn ScopeEnv) -> Result<bool, SmtError> {
     let goal = TypedExpr::throwaway(TypedExprNode::Lit(Lit::Bool(false)))
         .with_ty(Type::Base(BaseType::Bool));
     let goal = Refinement::born(std::rc::Rc::new(goal));
     let base = Type::Base(BaseType::Bool);
-    with_solver(|ctx| {
+    with_smt(solver, |solver, smt| {
         check(
             solver,
-            ctx,
+            smt,
             &base,
             None,
             &[],
@@ -772,16 +881,15 @@ impl ScopeEnv for WithFacts<'_> {
     }
 }
 
-/// One query: build it, then run it inside a `push`/`pop` scope so the constants
-/// it declares and the formula it asserts leave no trace for the next query.
+/// One query: encode it, render it as a script ("The solver"), and decide the script.
 #[expect(
     clippy::too_many_arguments,
-    reason = "the run's solver, the Z3 context, and the query's base, target and three \
+    reason = "the run's solver, its SMT state, and the query's base, target and three \
               refinement lists"
 )]
 fn check(
     solver: &mut Solver,
-    ctx: &mut Context,
+    smt: &mut Smt,
     base: &Type,
     target: Option<&Type>,
     lhs: &[Refinement],
@@ -789,36 +897,31 @@ fn check(
     rhs: &[Refinement],
     scope: &dyn ScopeEnv,
 ) -> Result<bool, SmtError> {
-    // Encoding is pure and can bail; bailing before the `push` leaves no scope to
-    // unwind.
+    let ctx = &mut smt.sexprs;
     let mut enc = Encode::new(ctx, scope, base);
     let formula = enc.query(solver, target, lhs, assumed, rhs)?;
     let decls = enc.decls;
-
-    ctx.push().map_err(exchange_failure)?;
-    // A failed exchange poisons the slot and drops the context, so the `pop`
-    // balancing this `push` only has to happen on the paths that leave the solver
-    // usable — every path that got an answer, `Unknown` included.
-    let response = run(ctx, decls, formula)?;
-    ctx.pop().map_err(exchange_failure)?;
-
-    match response {
-        Response::Unsat => Ok(true),
-        Response::Sat => Ok(false),
-        Response::Unknown => Err(SmtError::SolverReportedUnknown),
-    }
+    let commands = script(ctx, decls, formula);
+    let text = render(ctx, &commands);
+    log::debug!("check\n{text}");
+    decide(&smt.z3, &text)
 }
 
-/// The whole exchange: declare the query's constants, assert it, ask.
-fn run(ctx: &mut Context, decls: Vec<Decl>, formula: SExpr) -> Result<Response, SmtError> {
+/// The query's commands, without the `check-sat`: one `declare-sort` per uninterpreted sort
+/// the constants use, the constants' declarations, and the assertion of `formula`.
+fn script(ctx: &Context, decls: Vec<Decl>, formula: SExpr) -> Vec<SExpr> {
+    let atoms = ctx.atoms();
+    let mut commands = Vec::new();
     let mut declared_sorts = HashSet::new();
     for decl in &decls {
         if let Sort::Uninterpreted(name) = &decl.sort
             && declared_sorts.insert(name.clone())
         {
-            log::debug!("declare-sort {name}");
-            ctx.declare_sort(name.as_str(), 0)
-                .map_err(exchange_failure)?;
+            commands.push(ctx.list(vec![
+                atoms.declare_sort,
+                ctx.atom(name.as_str()),
+                ctx.numeral(0),
+            ]));
         }
     }
     for Decl {
@@ -827,25 +930,157 @@ fn run(ctx: &mut Context, decls: Vec<Decl>, formula: SExpr) -> Result<Response, 
         constrained,
     } in decls
     {
-        log::debug!("declare {symbol} at {sort:?}");
-        sort.declare(symbol, constrained, ctx)?;
+        commands.extend(sort.declare(symbol, constrained, ctx));
     }
-    log::debug!("check {}", ctx.display(formula));
-    ctx.assert(formula).map_err(exchange_failure)?;
-    ctx.check().map_err(exchange_failure)
+    commands.push(ctx.list(vec![atoms.assert, formula]));
+    commands
 }
 
-/// Classify a failed exchange with a solver that had started.
+/// `commands` as an SMT-LIB script ending in one `check-sat`.
+fn render(ctx: &Context, commands: &[SExpr]) -> String {
+    let mut text = String::new();
+    for command in commands {
+        text.push_str(&ctx.display(*command).to_string());
+        text.push('\n');
+    }
+    text.push_str("(check-sat)\n");
+    text
+}
+
+/// Decide a script [`render`] produced: `Ok(true)` when it is unsatisfiable, which proves the
+/// entailment, and `Ok(false)` when it is satisfiable.
 ///
-/// `easy_smt` reports every reply it cannot use as [`io::ErrorKind::Other`] and
-/// leaves a pipe failure the kind the OS gave it, so the kind is what separates a
-/// solver answering something unusable from a solver that is not there.
-fn exchange_failure(err: io::Error) -> SmtError {
-    let message = err.to_string();
-    if err.kind() == io::ErrorKind::Other {
-        SmtError::SolverError { message }
-    } else {
-        SmtError::Process { message }
+/// The script runs on the run's Z3 context ([`Smt::z3`]) between a `(push)` and a `(pop)`. The
+/// `pop` removes every declaration and assertion the script made (SMT-LIB 2.6, with
+/// `:global-declarations` off), so no query sees another's. The reason for an `unknown` is read
+/// before the `pop`, which clears it. A script Z3 rejects, or answers with anything but one
+/// verdict and its reason, may leave the scope stack anywhere, so the context is `(reset)`
+/// after one.
+fn decide(z3: &Z3Context, script: &str) -> Result<bool, SmtError> {
+    let message = match z3.eval(&format!(
+        "(push)\n{script}(get-info :reason-unknown)\n(pop)\n"
+    )) {
+        Ok(output) => {
+            let mut lines = output.lines().map(str::trim).filter(|l| !l.is_empty());
+            let verdict = lines.next();
+            let reason = lines
+                .next()
+                .and_then(|l| l.strip_prefix("(:reason-unknown \""))
+                .and_then(|l| l.strip_suffix("\")"));
+            match (verdict, reason, lines.next()) {
+                (Some("unsat"), Some(_), None) => return Ok(true),
+                (Some("sat"), Some(_), None) => return Ok(false),
+                // The resource limit is the only cancellation a query has, and Z3 reports
+                // reaching it as `canceled`.
+                (Some("unknown"), Some("canceled"), None) => {
+                    return Err(SmtError::Unknown(Undecided::ResourceLimit));
+                }
+                (Some("unknown"), Some(reason), None) => {
+                    return Err(SmtError::Unknown(Undecided::Incomplete(reason.to_string())));
+                }
+                _ => output,
+            }
+        }
+        Err(message) => message,
+    };
+    z3.reset();
+    Err(SmtError::SolverError { message })
+}
+
+/// The resource limit of one `check-sat`, in Z3's deterministic resource units (`:rlimit`).
+/// The largest query the test suite raised, when this limit was set, used under 500; a query
+/// past the limit answers `unknown`.
+pub(crate) const RLIMIT: u64 = 1_000_000;
+
+/// The state every SMT query of one typing run shares, held by the run's [`Solver`]
+/// ([`with_smt`]) and dropped with it.
+pub(crate) struct Smt {
+    /// The context each query builds its s-expressions in. Its arena interns every atom and
+    /// list once, so later queries of the run reuse what earlier ones built.
+    sexprs: Context,
+    /// The Z3 context that decides each query ([`decide`]).
+    z3: Z3Context,
+}
+
+impl Smt {
+    fn new() -> Self {
+        Smt {
+            sexprs: ContextBuilder::new()
+                .without_solver()
+                .build()
+                .expect("a context without a solver spawns no process, which is all that can fail"),
+            z3: Z3Context::new(),
+        }
+    }
+}
+
+/// Run `f` against `solver`'s SMT state, which the run's first query creates.
+///
+/// The state is taken out of the solver for the call, since `f` needs both mutably. A query
+/// does not raise another query, so no call nests inside `f`.
+fn with_smt<T>(solver: &mut Solver, f: impl FnOnce(&mut Solver, &mut Smt) -> T) -> T {
+    let mut smt = solver.smt.take().unwrap_or_else(|| Box::new(Smt::new()));
+    let out = f(solver, &mut smt);
+    debug_assert!(solver.smt.is_none(), "an SMT query nested inside another");
+    solver.smt = Some(smt);
+    out
+}
+
+/// A Z3 context that evaluates SMT-LIB text (`Z3_eval_smtlib2_string`).
+struct Z3Context(z3_sys::Z3_context);
+
+impl Z3Context {
+    fn new() -> Self {
+        // SAFETY: a fresh config is passed to a fresh context and deleted after; the context
+        // reports errors through its error code once the handler is cleared.
+        unsafe {
+            let config = z3_sys::Z3_mk_config().expect("Z3 allocates a config");
+            let context = z3_sys::Z3_mk_context_rc(config).expect("Z3 allocates a context");
+            z3_sys::Z3_del_config(config);
+            z3_sys::Z3_set_error_handler(context, None);
+            let z3 = Z3Context(context);
+            z3.reset();
+            z3
+        }
+    }
+
+    /// Clear every scope, declaration and assertion, and set the per-query resource limit.
+    fn reset(&self) {
+        self.eval(&format!("(reset)\n(set-option :rlimit {RLIMIT})\n"))
+            .expect("Z3 accepts a reset and a resource limit");
+    }
+
+    /// Z3's output for `script`, or its error message.
+    fn eval(&self, script: &str) -> Result<String, String> {
+        let script = std::ffi::CString::new(script).expect("a rendered script has no NUL");
+        // SAFETY: the context is live and has one owner; the returned string is Z3's
+        // and valid until the next call on the context, so it is copied before returning.
+        unsafe {
+            let output = z3_sys::Z3_eval_smtlib2_string(self.0, script.as_ptr());
+            let code = z3_sys::Z3_get_error_code(self.0);
+            let text = if output.is_null() {
+                String::new()
+            } else {
+                std::ffi::CStr::from_ptr(output)
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            if code != z3_sys::ErrorCode::Ok {
+                let message = std::ffi::CStr::from_ptr(z3_sys::Z3_get_error_msg(self.0, code));
+                return Err(format!("{} {text}", message.to_string_lossy()));
+            }
+            if text.contains("(error") {
+                return Err(text);
+            }
+            Ok(text)
+        }
+    }
+}
+
+impl Drop for Z3Context {
+    fn drop(&mut self) {
+        // SAFETY: the context is deleted once, by its only owner.
+        unsafe { z3_sys::Z3_del_context(self.0) }
     }
 }
 
@@ -862,7 +1097,7 @@ impl SmtSort {
     fn of(sort: &Sort) -> Self {
         match sort {
             Sort::Bool => SmtSort::Bool,
-            Sort::Int | Sort::UInt | Sort::UIntRange(_) => SmtSort::Int,
+            Sort::Int | Sort::UInt | Sort::UIntRange(_) | Sort::TagSet(_) => SmtSort::Int,
             Sort::Named(name) => SmtSort::Named(name.clone()),
             Sort::Uninterpreted(name) => SmtSort::Uninterpreted(name.clone()),
         }
@@ -882,9 +1117,8 @@ struct Decl {
 /// Translation from a refinement predicate to an s-expression, plus the constant
 /// declarations the result depends on.
 ///
-/// `Context` is borrowed immutably: building s-expressions is pure, and deferring
-/// the `declare-const` commands to [`run`] keeps a translation that bails from
-/// having sent anything.
+/// `Context` is borrowed immutably: building s-expressions is pure. The commands
+/// declaring the constants are built afterwards, by [`script`], from `decls`.
 struct Encode<'a> {
     ctx: &'a Context,
     /// The scope consulted for each free name met while translating.
@@ -901,6 +1135,8 @@ struct Encode<'a> {
     /// Leaves encoded so far, keyed by [`Path`] so that one leaf is one SMT
     /// constant across both sides of the query.
     vars: HashMap<Path, SExpr>,
+    /// Identity of a variant tag across all closed variant types in the query.
+    variant_tags: HashMap<FieldKey, usize>,
     /// The paths whose types have already been read for assumptions. Separate
     /// from `vars` because a path with no constant of its own still carries
     /// refinements — a product's own predicate reads its fields — and because a
@@ -926,6 +1162,7 @@ impl<'a> Encode<'a> {
             base,
             subject: None,
             vars: HashMap::new(),
+            variant_tags: HashMap::new(),
             assumed: HashSet::new(),
             decls: Vec::new(),
             constant_sorts: HashMap::new(),
@@ -1003,10 +1240,11 @@ impl<'a> Encode<'a> {
     /// the base rather than from whatever a predicate's occurrence of `__elem`
     /// happens to be typed at.
     ///
-    /// A product or nominal base declares nothing: it has no sort, and a predicate reaches
-    /// its scalars by projection, so each such path is declared where it is read
-    /// ([`Encode::leaf`]). A base that is neither defeats every predicate about it,
-    /// so the first body reports it rather than each one failing on its own mention.
+    /// A product, nominal or closed variant base declares nothing: it has no sort, and a
+    /// predicate reaches its scalars by projection, a nominal value's or a variant's tag among
+    /// them, so each such path is declared where it is read ([`Encode::leaf`]). A base that is
+    /// none of these defeats every predicate about it, so the first body reports it rather than
+    /// each one failing on its own mention.
     fn declare_subject(
         &mut self,
         solver: &mut Solver,
@@ -1020,7 +1258,10 @@ impl<'a> Encode<'a> {
             }
             None if matches!(
                 self.base.peel_refinements(),
-                Type::Record(_) | Type::Tuple(_) | Type::Nominal(..)
+                Type::Record(_)
+                    | Type::Tuple(_)
+                    | Type::Nominal(..)
+                    | Type::Variant(_, Openness::Closed)
             ) =>
             {
                 Ok(())
@@ -1080,29 +1321,49 @@ impl<'a> Encode<'a> {
     fn payload_guard(&mut self, solver: &mut Solver, path: &Path) -> Result<Option<SExpr>, String> {
         let mut guards = Vec::new();
         for (i, key) in path.keys.iter().enumerate() {
-            let Key::Payload(ctor) = key else {
-                continue;
-            };
             let value = Path {
                 root: path.root.clone(),
                 keys: path.keys[..i].to_vec(),
             };
-            let position = self
-                .path_type(solver, &value)
-                .and_then(|ty| ctor_position(&ty, ctor))
-                .ok_or_else(|| format!("{value} has no constructor `{ctor}`"))?;
+            let position = match key {
+                Key::Payload(ctor) => self
+                    .path_type(solver, &value)
+                    .and_then(|ty| ctor_position(&ty, ctor))
+                    .ok_or_else(|| format!("{value} has no constructor `{ctor}`"))?,
+                Key::VariantPayload(tag) => self.variant_tag_id(tag),
+                _ => continue,
+            };
             let tag = self.tag(solver, value)?;
             guards.push(self.ctx.eq(tag, self.ctx.numeral(position)));
         }
         Ok((!guards.is_empty()).then(|| self.ctx.and_many(guards)))
     }
 
-    /// The constant for the constructor tag of the nominal value at `value`.
+    fn variant_tag_id(&mut self, tag: &FieldKey) -> usize {
+        let next = self.variant_tags.len();
+        *self.variant_tags.entry(tag.clone()).or_insert(next)
+    }
+
+    /// The constant for the tag of the nominal or closed variant value at `value`.
     fn tag(&mut self, solver: &mut Solver, value: Path) -> Result<SExpr, String> {
         let tag = value.then(Key::Tag);
+        if let Some(e) = self.vars.get(&tag) {
+            return Ok(*e);
+        }
+        if let Some(ty) = self.path_type(solver, &value)
+            && let Type::Variant(arms, Openness::Closed) = ty.peel_refinements()
+        {
+            let tags = arms
+                .iter()
+                .map(|(tag, _)| self.variant_tag_id(tag))
+                .collect();
+            let leaf = self.declare(solver, tag.clone(), Sort::TagSet(tags));
+            self.assume_along(solver, &tag);
+            return Ok(leaf);
+        }
         let ty = self
             .path_type(solver, &tag)
-            .ok_or_else(|| format!("{value} is not a value of a nominal type"))?;
+            .ok_or_else(|| format!("{value} has no SMT tag encoding"))?;
         self.leaf_at(solver, tag, &ty)
     }
 
@@ -1133,13 +1394,13 @@ impl<'a> Encode<'a> {
     fn claim(&mut self, solver: &mut Solver, e: &TypedExpr) -> SExpr {
         crate::util::ensure_sufficient_stack(|| {
             match &e.node {
-                TypedExprNode::UnaryOp(op, operand) if op.unrefined() == UnaryOpKind::Not => {
+                TypedExprNode::UnaryOp(op, operand, _) if op.unrefined() == UnaryOpKind::Not => {
                     let operand = self.claim(solver, operand);
                     return self.ctx.not(operand);
                 }
-                TypedExprNode::BinOp { left, op, right }
-                    if matches!(op.unrefined(), BinOpKind::BoolLogic(_)) =>
-                {
+                TypedExprNode::BinOp {
+                    left, op, right, ..
+                } if matches!(op.unrefined(), BinOpKind::BoolLogic(_)) => {
                     let (l, r) = (self.claim(solver, left), self.claim(solver, right));
                     return self
                         .binop(*op, left, right, l, r)
@@ -1280,9 +1541,14 @@ impl<'a> Encode<'a> {
                     Some(path) => self.leaf(solver, path, &e.ty),
                     None => Err(unencodable(e)),
                 },
-                TypedExprNode::UnaryOp(op, inner) => {
+                TypedExprNode::UnaryOp(op, inner, _) => {
                     let operand = self.expr(solver, inner)?;
                     self.settled_operand(e, inner, operand)?;
+                    let want = match op.unrefined() {
+                        UnaryOpKind::Neg => SmtSort::Int,
+                        _ => SmtSort::Bool,
+                    };
+                    self.operand_of_sort(e, inner, operand, want)?;
                     // `^not` computes what `not` computes, as a binary `^` sibling does.
                     Ok(match op.unrefined() {
                         UnaryOpKind::Neg => self.ctx.negate(operand),
@@ -1292,7 +1558,9 @@ impl<'a> Encode<'a> {
                         }
                     })
                 }
-                TypedExprNode::BinOp { left, op, right } => {
+                TypedExprNode::BinOp {
+                    left, op, right, ..
+                } => {
                     let (l, r) = (self.expr(solver, left)?, self.expr(solver, right)?);
                     // Equality is the one operation an uninterpreted sort has; the cross-sort
                     // check below rejects comparing it with any other sort.
@@ -1302,6 +1570,22 @@ impl<'a> Encode<'a> {
                     ) {
                         self.settled_operand(e, left, l)?;
                         self.settled_operand(e, right, r)?;
+                    }
+                    // Arithmetic and order are on `Int`, and the connectives on `Bool`.
+                    let want = match op.unrefined() {
+                        BinOpKind::Arithmetic(_)
+                        | BinOpKind::Compare(
+                            CompareKind::Less
+                            | CompareKind::LessOrEq
+                            | CompareKind::Greater
+                            | CompareKind::GreaterOrEq,
+                        ) => Some(SmtSort::Int),
+                        BinOpKind::BoolLogic(_) => Some(SmtSort::Bool),
+                        _ => None,
+                    };
+                    if let Some(want) = want {
+                        self.operand_of_sort(e, left, l, want.clone())?;
+                        self.operand_of_sort(e, right, r, want)?;
                     }
                     if let BinOpKind::Compare(_) = op.unrefined()
                         && let (Some(ls), Some(rs)) =
@@ -1320,14 +1604,17 @@ impl<'a> Encode<'a> {
         })
     }
 
-    /// `𝑙 == 𝑟` or `𝑙 != 𝑟` for two paths to a product or a nominal value, which have no
+    /// `𝑙 == 𝑟` or `𝑙 != 𝑟` for two paths to a product, nominal value or variant, which have no
     /// sort: equal reads at every leaf ([`Encode::paths_equal`]). `None` for any other term.
     fn structural_equality(
         &mut self,
         solver: &mut Solver,
         e: &TypedExpr,
     ) -> Option<Result<SExpr, String>> {
-        let TypedExprNode::BinOp { left, op, right } = &e.node else {
+        let TypedExprNode::BinOp {
+            left, op, right, ..
+        } = &e.node
+        else {
             return None;
         };
         let negated = match op.unrefined() {
@@ -1342,7 +1629,10 @@ impl<'a> Encode<'a> {
             .or_else(|| self.path_type(solver, &r))?;
         if !matches!(
             ty.peel_refinements(),
-            Type::Record(_) | Type::Tuple(_) | Type::Nominal(..)
+            Type::Record(_)
+                | Type::Tuple(_)
+                | Type::Nominal(..)
+                | Type::Variant(_, Openness::Closed)
         ) {
             return None;
         }
@@ -1353,7 +1643,7 @@ impl<'a> Encode<'a> {
     }
 
     /// That the values at the paths `l` and `r`, both of type `ty`, are equal: a product's
-    /// components pairwise, a nominal value's tags and, under each tag, that constructor's
+    /// components pairwise, a nominal or variant value's tags and, under each tag, that constructor's
     /// payloads, and a scalar's constants. Lowering refuses a declaration that reaches itself
     /// through its constructors, so the recursion ends.
     fn paths_equal(
@@ -1388,6 +1678,42 @@ impl<'a> Encode<'a> {
                     conjuncts.push(self.ctx.imp(built, equal));
                 }
                 return Ok(self.ctx.and_many(conjuncts));
+            }
+            Type::Variant(_, _) => {
+                let (Some(left_ty), Some(right_ty)) =
+                    (self.path_type(solver, l), self.path_type(solver, r))
+                else {
+                    return Err(format!("{l} == {r} has an unresolved variant type"));
+                };
+                let (Type::Variant(left, Openness::Closed), Type::Variant(right, Openness::Closed)) =
+                    (left_ty.peel_refinements(), right_ty.peel_refinements())
+                else {
+                    return Err(format!("{l} == {r} compares non-closed variant types"));
+                };
+                let (lt, rt) = (self.tag(solver, l.clone())?, self.tag(solver, r.clone())?);
+                let mut conjuncts = vec![self.ctx.eq(lt, rt)];
+                for (tag, payload) in left {
+                    if !right.iter().any(|(other, _)| other == tag) {
+                        continue;
+                    }
+                    let key = Key::VariantPayload(tag.clone());
+                    let equal =
+                        self.paths_equal(solver, &l.then(key.clone()), &r.then(key), payload)?;
+                    let built = self.ctx.eq(lt, self.ctx.numeral(self.variant_tag_id(tag)));
+                    conjuncts.push(self.ctx.imp(built, equal));
+                }
+                return Ok(self.ctx.and_many(conjuncts));
+            }
+            Type::Base(BaseType::Unit) => {
+                if !self
+                    .path_type(solver, r)
+                    .is_some_and(|ty| ty.peel_refinements() == &Type::Base(BaseType::Unit))
+                {
+                    return Err(format!("{l} == {r} compares a Unit with another type"));
+                }
+                self.assume_along(solver, l);
+                self.assume_along(solver, r);
+                return Ok(self.ctx.true_());
             }
             // Each leaf takes its sort from its own path, so an unsolved variable on one side
             // can sort a leaf whose counterpart is settled.
@@ -1430,12 +1756,36 @@ impl<'a> Encode<'a> {
         }
     }
 
+    /// Whether `operand`, the encoding of an operand of `term`, can be read at `want`: an
+    /// operand whose sort is known and differs has no encoding, rather than a script Z3
+    /// rejects.
+    fn operand_of_sort(
+        &self,
+        term: &TypedExpr,
+        operand: &TypedExpr,
+        encoded: SExpr,
+        want: SmtSort,
+    ) -> Result<(), String> {
+        match self.smt_sort_of(operand, encoded) {
+            Some(sort) if sort != want => Err(format!(
+                "{} reads {} as an SMT {want:?}, and it is an SMT {sort:?}",
+                symbolic(term),
+                symbolic(operand)
+            )),
+            _ => Ok(()),
+        }
+    }
+
     /// [`Encode::expr`] for a term in a proposition's position: a refinement body or an
-    /// operand of a logical connective.
+    /// operand of a logical connective. A term whose sort is known and is not `Bool` is not a
+    /// proposition, and Z3 would reject the script, so it has no encoding.
     fn proposition(&mut self, solver: &mut Solver, e: &TypedExpr) -> Result<SExpr, String> {
         let encoded = self.expr(solver, e)?;
         self.settled_operand(e, e, encoded)?;
-        Ok(encoded)
+        match self.smt_sort_of(e, encoded) {
+            Some(SmtSort::Bool) | None => Ok(encoded),
+            Some(_) => Err(format!("{} is not a proposition", symbolic(e))),
+        }
     }
 
     /// The SMT sort of `encoded`, the encoding of `e`, where it is known: a declared constant's,
@@ -1447,7 +1797,7 @@ impl<'a> Encode<'a> {
         match &e.node {
             TypedExprNode::Lit(Lit::Int(_)) => Some(SmtSort::Int),
             TypedExprNode::Lit(Lit::Bool(_)) => Some(SmtSort::Bool),
-            TypedExprNode::UnaryOp(op, _) => Some(match op.unrefined() {
+            TypedExprNode::UnaryOp(op, _, _) => Some(match op.unrefined() {
                 UnaryOpKind::Neg => SmtSort::Int,
                 _ => SmtSort::Bool,
             }),
@@ -1630,7 +1980,10 @@ impl<'a> Encode<'a> {
     fn declare(&mut self, solver: &mut Solver, path: Path, sort: Sort) -> SExpr {
         let symbol = format!("v!{}", self.decls.len());
         let e = self.ctx.atom(symbol.as_str());
-        let constrained = !path.keys.iter().any(|k| matches!(k, Key::Payload(_)));
+        let constrained = !path
+            .keys
+            .iter()
+            .any(|k| matches!(k, Key::Payload(_) | Key::VariantPayload(_)));
         let membership = sort.membership(e, self.ctx);
         self.decls.push(Decl {
             symbol,
@@ -1662,57 +2015,8 @@ fn unencodable(e: &TypedExpr) -> String {
 fn is_int_literal(e: &TypedExpr) -> bool {
     crate::util::ensure_sufficient_stack(|| match &e.node {
         TypedExprNode::Lit(Lit::Int(_)) => true,
-        TypedExprNode::UnaryOp(UnaryOpKind::Neg, operand) => is_int_literal(operand),
+        TypedExprNode::UnaryOp(UnaryOpKind::Neg, operand, _) => is_int_literal(operand),
         _ => false,
-    })
-}
-
-/// The per-thread solver subprocess.
-enum Slot {
-    /// No query has run on this thread yet.
-    Unstarted,
-    /// Boxed because a `Context` is ~1KB, dwarfing the other variants.
-    Ready(Box<Context>),
-    /// The failure that broke this thread's solver, returned again by every later
-    /// query. Poisoning is permanent: a solver that broke mid-query has an
-    /// assertion stack nothing here can account for, and starting a replacement
-    /// would hide a misencoding behind a retry.
-    Poisoned(SmtError),
-}
-
-thread_local! {
-    static SOLVER: std::cell::RefCell<Slot> = const { std::cell::RefCell::new(Slot::Unstarted) };
-}
-
-/// Run `f` against this thread's solver, starting it on first use.
-///
-/// A solver that will not start, and an exchange that fails inside `f`, poison the
-/// slot: the failure comes back from here and from every later query on the
-/// thread.
-fn with_solver<T>(f: impl FnOnce(&mut Context) -> Result<T, SmtError>) -> Result<T, SmtError> {
-    SOLVER.with_borrow_mut(|slot| {
-        if matches!(slot, Slot::Unstarted) {
-            *slot = match ContextBuilder::new().with_z3_defaults().build() {
-                Ok(ctx) => Slot::Ready(Box::new(ctx)),
-                Err(err) => Slot::Poisoned(SmtError::Process {
-                    message: err.to_string(),
-                }),
-            };
-        }
-        let ctx = match slot {
-            Slot::Ready(ctx) => ctx,
-            Slot::Poisoned(cause) => return Err(cause.clone()),
-            Slot::Unstarted => unreachable!("the block above replaces Unstarted"),
-        };
-        match f(ctx) {
-            // Only a broken exchange poisons: an encoding failure sent nothing,
-            // and an `unknown` came back with the query's scope already popped.
-            Err(cause @ (SmtError::Process { .. } | SmtError::SolverError { .. })) => {
-                *slot = Slot::Poisoned(cause.clone());
-                Err(cause)
-            }
-            result => result,
-        }
     })
 }
 
@@ -1801,8 +2105,8 @@ mod tests {
         for (base, caret, plain) in cases {
             let caret = [equal_to(base.clone(), caret)];
             let plain = [equal_to(base.clone(), plain)];
-            assert!(smt_sub(solver, &base, &caret, &plain, &NoScope).unwrap());
-            assert!(smt_sub(solver, &base, &plain, &caret, &NoScope).unwrap());
+            assert!(try_sub(solver, &base, &caret, &plain, &NoScope).unwrap());
+            assert!(try_sub(solver, &base, &plain, &caret, &NoScope).unwrap());
         }
     }
 
@@ -1816,8 +2120,8 @@ mod tests {
             add(add(lit(1), lit(3)), lit(2)),
         )];
         let rhs = [elem_cmp(CompareKind::Equals, add(lit(1), lit(5)))];
-        assert!(smt_sub(solver, &int(), &lhs, &rhs, &NoScope).unwrap());
-        assert!(smt_sub(solver, &int(), &rhs, &lhs, &NoScope).unwrap());
+        assert!(try_sub(solver, &int(), &lhs, &rhs, &NoScope).unwrap());
+        assert!(try_sub(solver, &int(), &rhs, &lhs, &NoScope).unwrap());
     }
 
     #[test]
@@ -1825,8 +2129,108 @@ mod tests {
         let solver = &mut Solver::new();
         let lhs = [elem_cmp(CompareKind::Equals, add(lit(1), lit(3)))];
         let rhs = [elem_cmp(CompareKind::Equals, add(lit(1), lit(5)))];
-        assert!(!smt_sub(solver, &int(), &lhs, &rhs, &NoScope).unwrap());
-        assert!(!smt_sub(solver, &int(), &rhs, &lhs, &NoScope).unwrap());
+        assert!(!try_sub(solver, &int(), &lhs, &rhs, &NoScope).unwrap());
+        assert!(!try_sub(solver, &int(), &rhs, &lhs, &NoScope).unwrap());
+    }
+
+    /// Whether `x == y` is contradictory with `x: left` and `y: right`.
+    fn equality_refuted(left: Type, right: Type) -> bool {
+        let solver = &mut Solver::new();
+        let mut scope = BinderScope::default();
+        let x = Name::raw("x");
+        let y = Name::raw("y");
+        scope.push(&x, left.clone());
+        scope.push(&y, right.clone());
+        let facts = [TypedExpr::binop(
+            TypedExpr::var(x).with_ty(left),
+            BinOpKind::Compare(CompareKind::Equals),
+            TypedExpr::var(y).with_ty(right),
+        )
+        .with_ty(Type::Base(BaseType::Bool))];
+        try_refuted(
+            solver,
+            &WithFacts {
+                inner: &scope,
+                facts: &facts,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn equality_of_variants_uses_tag_identity_across_types() {
+        let variant = |tags: &[&str]| {
+            Type::variant(
+                tags.iter()
+                    .map(|tag| (FieldKey::Name((*tag).into()), Type::Base(BaseType::Unit)))
+                    .collect(),
+            )
+        };
+        for (left, right, disjoint) in [
+            (variant(&["a"]), variant(&["b"]), true),
+            (variant(&["a", "b"]), variant(&["b", "c"]), false),
+            (variant(&["a"]), variant(&["a", "b"]), false),
+        ] {
+            assert_eq!(equality_refuted(left, right), disjoint);
+        }
+    }
+
+    #[test]
+    fn variant_payload_equality_is_guarded_by_the_shared_tag() {
+        let variant = |n, with_unit| {
+            let mut arms = vec![(FieldKey::Name("a".into()), singleton(n))];
+            if with_unit {
+                arms.push((FieldKey::Name("b".into()), Type::Base(BaseType::Unit)));
+            }
+            Type::variant(arms)
+        };
+        for with_unit in [false, true] {
+            assert_eq!(
+                equality_refuted(variant(1, with_unit), variant(2, with_unit)),
+                !with_unit
+            );
+        }
+    }
+
+    /// A closed variant base declares no constant, and a predicate about it reads its tag:
+    /// `__elem == y` entails `__elem == z` when `y` and `z` both have only the tag `a`, and not
+    /// when `z` may also be `b`.
+    #[test]
+    fn a_closed_variant_base_compares_through_its_tag() {
+        let variant = |tags: &[&str]| {
+            Type::variant(
+                tags.iter()
+                    .map(|tag| (FieldKey::Name((*tag).into()), Type::Base(BaseType::Unit)))
+                    .collect(),
+            )
+        };
+        for (z_ty, entailed) in [(variant(&["a"]), true), (variant(&["a", "b"]), false)] {
+            let solver = &mut Solver::new();
+            let mut scope = BinderScope::default();
+            let (y, z) = (Name::raw("y"), Name::raw("z"));
+            scope.push(&y, variant(&["a"]));
+            scope.push(&z, z_ty.clone());
+            let lhs = [equal_to(&TypedExpr::var(y).with_ty(variant(&["a"])))];
+            let rhs = [equal_to(&TypedExpr::var(z).with_ty(z_ty))];
+            assert_eq!(
+                try_sub(solver, &variant(&["a"]), &lhs, &rhs, &scope).unwrap(),
+                entailed
+            );
+        }
+    }
+
+    /// A `Unit` component is equal on both sides and needs no constant of its own, so a record
+    /// holding one compares by its other fields.
+    #[test]
+    fn a_unit_component_compares_equal() {
+        let record = |n| {
+            Type::Record(vec![
+                ("u".into(), Type::Base(BaseType::Unit)),
+                ("n".into(), singleton(n)),
+            ])
+        };
+        assert!(equality_refuted(record(1), record(2)));
+        assert!(!equality_refuted(record(1), record(1)));
     }
 
     /// A singleton entails every bound it satisfies, and no bound it violates.
@@ -1835,7 +2239,7 @@ mod tests {
         let solver = &mut Solver::new();
         let five = [elem_cmp(CompareKind::Equals, lit(5))];
         assert!(
-            smt_sub(
+            try_sub(
                 solver,
                 &int(),
                 &five,
@@ -1845,7 +2249,7 @@ mod tests {
             .unwrap()
         );
         assert!(
-            smt_sub(
+            try_sub(
                 solver,
                 &int(),
                 &five,
@@ -1855,7 +2259,7 @@ mod tests {
             .unwrap()
         );
         assert!(
-            !smt_sub(
+            !try_sub(
                 solver,
                 &int(),
                 &five,
@@ -1878,8 +2282,8 @@ mod tests {
             elem_cmp(CompareKind::NotEquals, lit(0)),
             elem_cmp(CompareKind::Less, lit(10)),
         ];
-        assert!(smt_sub(solver, &int(), &bounded, &weaker, &NoScope).unwrap());
-        assert!(!smt_sub(solver, &int(), &weaker, &bounded, &NoScope).unwrap());
+        assert!(try_sub(solver, &int(), &bounded, &weaker, &NoScope).unwrap());
+        assert!(!try_sub(solver, &int(), &weaker, &bounded, &NoScope).unwrap());
     }
 
     /// A free name is universally quantified, so a claim that holds only for some
@@ -1892,7 +2296,7 @@ mod tests {
         // `__elem == t + 3` gives `__elem > t`, and gives nothing about `__elem`
         // against a constant.
         assert!(
-            smt_sub(
+            try_sub(
                 solver,
                 &int(),
                 &lhs,
@@ -1902,7 +2306,7 @@ mod tests {
             .unwrap()
         );
         assert!(
-            !smt_sub(
+            !try_sub(
                 solver,
                 &int(),
                 &lhs,
@@ -1919,7 +2323,7 @@ mod tests {
     fn a_comparison_across_sorts_is_not_encoded() {
         let solver = &mut Solver::new();
         let refs = [elem_cmp(CompareKind::Equals, lit(5))];
-        let err = smt_sub(
+        let err = try_sub(
             solver,
             &Type::Base(BaseType::String),
             &refs,
@@ -1954,8 +2358,8 @@ mod tests {
         let scope = scoped("x", var.clone());
         let equal = [unsolved_cmp(&var, CompareKind::Equals)];
         let unequal = [unsolved_cmp(&var, CompareKind::NotEquals)];
-        assert!(smt_sub(solver, &var, &equal, &equal, &scope).unwrap());
-        assert!(!smt_sub(solver, &var, &equal, &unequal, &scope).unwrap());
+        assert!(try_sub(solver, &var, &equal, &equal, &scope).unwrap());
+        assert!(!try_sub(solver, &var, &equal, &unequal, &scope).unwrap());
     }
 
     /// An uninterpreted sort has no order, and no value of it compares with an `Int`.
@@ -1965,7 +2369,7 @@ mod tests {
         let var = Type::Infer(crate::ccl::InferVar::fresh(solver, 1));
         let scope = scoped("x", var.clone());
         let ordered = [unsolved_cmp(&var, CompareKind::Less)];
-        let err = smt_sub(solver, &var, &[], &ordered, &scope).unwrap_err();
+        let err = try_sub(solver, &var, &[], &ordered, &scope).unwrap_err();
         assert!(
             matches!(&err, SmtError::Encoding { .. }),
             "expected an encoding error, got: {err:?}"
@@ -1978,7 +2382,7 @@ mod tests {
             )
             .with_ty(Type::Base(BaseType::Bool)),
         ))];
-        let err = smt_sub(solver, &var, &[], &integer, &scope).unwrap_err();
+        let err = try_sub(solver, &var, &[], &integer, &scope).unwrap_err();
         assert!(
             matches!(&err, SmtError::Encoding { .. }),
             "expected an encoding error, got: {err:?}"
@@ -1995,7 +2399,7 @@ mod tests {
             elem_cmp(CompareKind::GreaterOrEq, lit(1)),
             elem_cmp(CompareKind::Equals, opaque),
         ];
-        match smt_sub(
+        match try_sub(
             solver,
             &int(),
             &[elem_cmp(CompareKind::Equals, lit(5))],
@@ -2019,11 +2423,11 @@ mod tests {
         ];
         let goal = |n| [elem_cmp(CompareKind::GreaterOrEq, lit(n))];
         assert!(matches!(
-            smt_sub(solver, &int(), &lhs, &goal(1), &NoScope),
+            try_sub(solver, &int(), &lhs, &goal(1), &NoScope),
             Ok(true)
         ));
         assert!(matches!(
-            smt_sub(solver, &int(), &lhs, &goal(6), &NoScope),
+            try_sub(solver, &int(), &lhs, &goal(6), &NoScope),
             Ok(false)
         ));
     }
@@ -2039,7 +2443,7 @@ mod tests {
             lit(2),
         )
         .with_ty(int());
-        let err = smt_sub(
+        let err = try_sub(
             solver,
             &int(),
             &[elem_cmp(CompareKind::GreaterOrEq, lit(0))],
@@ -2053,18 +2457,18 @@ mod tests {
         );
     }
 
-    /// An encoding failure sends nothing, so it leaves the thread's solver usable
+    /// An encoding failure sends nothing, so it leaves the run's Z3 context usable
     /// for the next query.
     #[test]
     fn an_encoding_failure_does_not_poison_the_solver() {
         let solver = &mut Solver::new();
         let opaque = TypedExpr::lit(Lit::String("s".into())).with_ty(Type::Base(BaseType::String));
         let unencodable = [elem_cmp(CompareKind::Equals, opaque)];
-        assert!(smt_sub(solver, &int(), &unencodable, &unencodable, &NoScope).is_err());
+        assert!(try_sub(solver, &int(), &unencodable, &unencodable, &NoScope).is_err());
 
         let five = [elem_cmp(CompareKind::Equals, lit(5))];
         assert!(
-            smt_sub(
+            try_sub(
                 solver,
                 &int(),
                 &five,
@@ -2075,11 +2479,106 @@ mod tests {
         );
     }
 
+    /// A query sees nothing an earlier query on the same context declared or asserted: each
+    /// answer below holds only if every earlier step's declarations and assertions are gone.
+    #[test]
+    fn no_declaration_or_assertion_survives_a_query() {
+        let steps = [
+            ("(declare-const x Int)(assert (> x 5))", Ok(false)),
+            // The same name at another sort is legal only once the `Int` one is gone.
+            ("(declare-const x Bool)(assert x)", Ok(false)),
+            // Unsatisfiable if `(> x 5)` survived.
+            ("(declare-const x Int)(assert (< x 3))", Ok(false)),
+            ("(assert false)", Ok(true)),
+            // Unsatisfiable if `false` survived.
+            ("(assert true)", Ok(false)),
+            (
+                "(declare-sort S 0)(declare-const s S)(declare-const t S)(assert (= s t))",
+                Ok(false),
+            ),
+            (
+                "(declare-sort S 0)(declare-const s S)(declare-const t S)(assert (not (= s t)))",
+                Ok(false),
+            ),
+            // `x` was declared by earlier queries and not by this one.
+            ("(assert (> x 0))", Err(())),
+            ("(declare-fun f (Int) Int)(assert (= (f 1) 2))", Ok(false)),
+            ("(declare-fun f (Int Int) Bool)(assert (f 1 2))", Ok(false)),
+        ];
+        let z3 = Z3Context::new();
+        for (body, expected) in steps {
+            let answer = decide(&z3, &format!("{body}\n(check-sat)\n")).map_err(|_| ());
+            assert_eq!(answer, expected, "{body}");
+        }
+    }
+
+    /// A refinement body whose sort is not `Bool` has no encoding, rather than a script Z3
+    /// rejects: `{String | __elem}` is a string where a proposition belongs.
+    #[test]
+    fn a_body_that_is_not_a_proposition_is_not_encoded() {
+        let solver = &mut Solver::new();
+        let string = Type::Base(BaseType::String);
+        let subject = Refinement::born(Rc::new(
+            TypedExpr::var(Name::elem()).with_ty(string.clone()),
+        ));
+        let err = try_sub(solver, &string, &[], &[subject], &NoScope).unwrap_err();
+        assert!(
+            matches!(&err, SmtError::Encoding { message, .. } if message.contains("not a proposition")),
+            "{err}"
+        );
+    }
+
+    /// An operand of a sort its operator does not take has no encoding: `not 0` reads an
+    /// `Int` as a proposition.
+    #[test]
+    fn an_operand_of_another_sort_is_not_encoded() {
+        let solver = &mut Solver::new();
+        let not_zero = Refinement::born(Rc::new(
+            TypedExpr::new(TypedExprNode::UnaryOp(
+                UnaryOpKind::Not,
+                Box::new(lit(0)),
+                Default::default(),
+            ))
+            .with_ty(Type::Base(BaseType::Bool)),
+        ));
+        let err = try_sub(solver, &int(), &[], &[not_zero], &NoScope).unwrap_err();
+        assert!(
+            matches!(&err, SmtError::Encoding { message, .. } if message.contains("as an SMT Bool")),
+            "{err}"
+        );
+    }
+
+    /// A query past the resource limit is `unknown`, and the next query on the context is
+    /// decided under its own limit. Nine pigeons in eight holes takes Z3 about 70M units.
+    #[test]
+    fn a_query_past_the_resource_limit_is_unknown() {
+        let pigeons = (0..9)
+            .map(|i| format!("(declare-const p{i} Int)(assert (<= 1 p{i} 8))"))
+            .collect::<String>();
+        let distinct = (0..9).map(|i| format!(" p{i}")).collect::<String>();
+        let script = format!("{pigeons}(assert (distinct{distinct}))\n(check-sat)\n");
+        let z3 = Z3Context::new();
+        for _ in 0..2 {
+            assert!(matches!(
+                decide(&z3, &script),
+                Err(SmtError::Unknown(Undecided::ResourceLimit))
+            ));
+            assert_eq!(
+                decide(
+                    &z3,
+                    "(declare-const x Int)(assert (= x (* 2 x)))(assert (> x 0))\n(check-sat)\n"
+                )
+                .ok(),
+                Some(true)
+            );
+        }
+    }
+
     /// Nothing demanded is nothing to prove.
     #[test]
     fn an_empty_demand_holds() {
         let solver = &mut Solver::new();
-        assert!(smt_sub(solver, &int(), &[], &[], &NoScope).unwrap());
+        assert!(try_sub(solver, &int(), &[], &[], &NoScope).unwrap());
     }
 
     /// A scope binding exactly one name.
@@ -2141,9 +2640,9 @@ mod tests {
             ("b".into(), singleton(3)),
         ]);
 
-        assert!(smt_sub(solver, &int(), &lhs, &rhs, &scoped("x", rec)).unwrap());
+        assert!(try_sub(solver, &int(), &lhs, &rhs, &scoped("x", rec)).unwrap());
         // The same query with nothing in scope: `x.b` is universally quantified.
-        assert!(!smt_sub(solver, &int(), &lhs, &rhs, &NoScope).unwrap());
+        assert!(!try_sub(solver, &int(), &lhs, &rhs, &NoScope).unwrap());
     }
 
     /// One path is one constant, so a predicate relating two reads of it holds
@@ -2155,7 +2654,7 @@ mod tests {
         let unrefined = Type::Record(vec![("b".into(), int())]);
         let scope = scoped("x", unrefined);
         assert!(
-            smt_sub(
+            try_sub(
                 solver,
                 &int(),
                 &lhs,
@@ -2165,7 +2664,7 @@ mod tests {
             .unwrap()
         );
         assert!(
-            !smt_sub(
+            !try_sub(
                 solver,
                 &int(),
                 &lhs,
@@ -2200,8 +2699,8 @@ mod tests {
             )
             .with_ty(Type::Base(BaseType::Bool)),
         ))];
-        assert!(!smt_sub(solver, &base, &[], &refutes, &NoScope).unwrap());
-        assert!(smt_sub(solver, &base, &[], &holds, &NoScope).unwrap());
+        assert!(!try_sub(solver, &base, &[], &refutes, &NoScope).unwrap());
+        assert!(try_sub(solver, &base, &[], &holds, &NoScope).unwrap());
     }
 
     /// A refinement carried by a product states its predicate about that product,
@@ -2224,7 +2723,7 @@ mod tests {
         );
         let lhs = [elem_cmp(CompareKind::Equals, field("x", "b"))];
         let rhs = [elem_cmp(CompareKind::Equals, lit(3))];
-        assert!(smt_sub(solver, &int(), &lhs, &rhs, &scoped("x", refined_rec)).unwrap());
+        assert!(try_sub(solver, &int(), &lhs, &rhs, &scoped("x", refined_rec)).unwrap());
     }
 
     /// A read no product settles falls back to the slot on the read itself, with
@@ -2236,8 +2735,8 @@ mod tests {
         let lhs = [elem_cmp(CompareKind::Equals, add(field("x", "b"), lit(1)))];
         let rhs = [elem_cmp(CompareKind::Greater, field("x", "b"))];
         // `x` is bound at a scalar, so `.b` addresses no field of it.
-        assert!(smt_sub(solver, &int(), &lhs, &rhs, &scoped("x", int())).unwrap());
-        assert!(smt_sub(solver, &int(), &lhs, &rhs, &NoScope).unwrap());
+        assert!(try_sub(solver, &int(), &lhs, &rhs, &scoped("x", int())).unwrap());
+        assert!(try_sub(solver, &int(), &lhs, &rhs, &NoScope).unwrap());
     }
 
     /// A refinement on the type a name is bound at is an assumption about that
@@ -2250,9 +2749,9 @@ mod tests {
         let rhs = [elem_cmp(CompareKind::Equals, add(var("t"), lit(2)))];
         let two = Type::refined(int(), elem_cmp(CompareKind::Equals, lit(2)).into());
 
-        assert!(smt_sub(solver, &int(), &lhs, &rhs, &scoped("x", two)).unwrap());
+        assert!(try_sub(solver, &int(), &lhs, &rhs, &scoped("x", two)).unwrap());
         // The same query with nothing in scope: `x` is universally quantified.
-        assert!(!smt_sub(solver, &int(), &lhs, &rhs, &NoScope).unwrap());
+        assert!(!try_sub(solver, &int(), &lhs, &rhs, &NoScope).unwrap());
     }
 
     /// A name the scope binds at a type with no sort is declared at the sort of
@@ -2270,7 +2769,7 @@ mod tests {
             codomain: Box::new(int()),
             capabilities: crate::ccl::capabilities::Capabilities::none(),
         };
-        assert!(smt_sub(solver, &int(), &lhs, &rhs, &scoped("f", opaque)).unwrap());
+        assert!(try_sub(solver, &int(), &lhs, &rhs, &scoped("f", opaque)).unwrap());
     }
 
     /// A binder whose predicate is outside the fragment contributes its constant
@@ -2298,7 +2797,7 @@ mod tests {
         let lhs = [elem_cmp(CompareKind::Equals, var("q"))];
         let scope = scoped("q", unencodable);
         assert!(
-            smt_sub(
+            try_sub(
                 solver,
                 &int(),
                 &lhs,
@@ -2308,7 +2807,7 @@ mod tests {
             .unwrap()
         );
         assert!(
-            !smt_sub(
+            !try_sub(
                 solver,
                 &int(),
                 &lhs,
@@ -2327,10 +2826,10 @@ mod tests {
         let uint = Type::Base(BaseType::UInt);
         let range = Type::UIntRange(3);
         let eq = |n| [elem_cmp(CompareKind::Equals, lit(n))];
-        assert!(smt_sub_at(solver, &uint, &range, &eq(1), &[], &NoScope).unwrap());
-        assert!(!smt_sub_at(solver, &uint, &range, &eq(3), &[], &NoScope).unwrap());
+        assert!(try_sub_at(solver, &uint, &range, &eq(1), &[], &NoScope).unwrap());
+        assert!(!try_sub_at(solver, &uint, &range, &eq(3), &[], &NoScope).unwrap());
         assert!(
-            !smt_sub_at(solver, &uint, &range, &eq(1), &eq(2), &NoScope).unwrap(),
+            !try_sub_at(solver, &uint, &range, &eq(1), &eq(2), &NoScope).unwrap(),
             "the rhs refinements are still demanded beside the bound"
         );
     }
@@ -2340,7 +2839,7 @@ mod tests {
     fn a_target_of_another_sort_is_an_encoding_error() {
         let solver = &mut Solver::new();
         let eq = [elem_cmp(CompareKind::Equals, lit(1))];
-        let err = smt_sub_at(
+        let err = try_sub_at(
             solver,
             &Type::Base(BaseType::UInt),
             &Type::Base(BaseType::Bool),

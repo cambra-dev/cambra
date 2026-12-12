@@ -67,22 +67,22 @@ fn test_comprehensions_let_capture(#[case] code: &str, #[case] expected: Tile) {
 #[case("[y.0 for y in [(10, 'a'), (20, 'b')]]", make_int_list(&[10, 20]))]
 #[case(
     "[(y, 100) for y in [(10, 'a'), (20, 'b')]]",
-    Tile::data_function(ColumnValue::UInts(vec![0, 1]), Box::new(Tile::Scalar(ColumnValue::Records(HashMap::from([
+    Tile::data_function(Tile::Scalar(ColumnValue::UInts(vec![0, 1])), Box::new(Tile::record(HashMap::from([
             (
                 tuple_field(0),
-                ColumnValue::Records(HashMap::from([
-                    (tuple_field(0), ColumnValue::Ints(vec![10, 20])),
+                Tile::record(HashMap::from([
+                    (tuple_field(0), Tile::Scalar(ColumnValue::Ints(vec![10, 20]))),
                     (
                         tuple_field(1),
-                        ColumnValue::Strings(vec![
+                        Tile::Scalar(ColumnValue::Strings(vec![
                             "a".into(),
                             "b".into(),
-                        ]),
+                        ])),
                     ),
                 ])),
             ),
-            (tuple_field(1), ColumnValue::Ints(vec![100, 100])),
-        ])))), Predicate::True, BitSet::new())
+            (tuple_field(1), Tile::Scalar(ColumnValue::Ints(vec![100, 100]))),
+        ]))), Predicate::True, BitSet::new())
 )]
 fn test_comprehensions_tuple_body(#[case] code: &str, #[case] expected: Tile) {
     check_tile(code, expected);
@@ -99,11 +99,11 @@ fn test_comprehensions_tuple_body(#[case] code: &str, #[case] expected: Tile) {
 #[case("[x for x in [1, 2, 3] if x > 10]", make_int_list(&[]))]
 #[case(
     "[x for x in [1, 2, 3] if x == 2]",
-    Tile::data_function(ColumnValue::UInts(vec![1]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![2]))), Predicate::True, BitSet::new())
+    Tile::data_function(Tile::Scalar(ColumnValue::UInts(vec![1])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![2]))), Predicate::True, BitSet::new())
 )]
 #[case(
     "[x for x in [1, 2, 3, 4, 5] if x > 1 if x < 5]",
-    Tile::data_function(ColumnValue::UInts(vec![1, 2, 3]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![2, 3, 4]))), Predicate::True, BitSet::new())
+    Tile::data_function(Tile::Scalar(ColumnValue::UInts(vec![1, 2, 3])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![2, 3, 4]))), Predicate::True, BitSet::new())
 )]
 fn test_comprehensions_filtered(#[case] code: &str, #[case] expected: Tile) {
     check_tile(code, expected);
@@ -200,7 +200,7 @@ fn a_filter_aggregating_a_correlated_comprehension() {
         out = test_sink()
         out << sum([x for x in [1, 2, 3] if sum([z for z in [1, 2, 3] if z > x]) > 1])
     "#},
-        "[() -> 3]",
+        "[(): 3]",
     );
 }
 
@@ -290,7 +290,7 @@ fn test_udf_used_inside_filter_predicate() {
     check_tile(
         code,
         Tile::data_function(
-            ColumnValue::UInts(vec![1, 2]),
+            Tile::Scalar(ColumnValue::UInts(vec![1, 2])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![2, 3]))),
             Predicate::True,
             BitSet::new(),
@@ -311,7 +311,7 @@ fn test_udf_containing_filter() {
     check_tile(
         code,
         Tile::data_function(
-            ColumnValue::UInts(vec![1, 2]),
+            Tile::Scalar(ColumnValue::UInts(vec![1, 2])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![2, 3]))),
             Predicate::True,
             BitSet::new(),
@@ -336,7 +336,7 @@ fn test_generator_expressions(#[case] code: &str, #[case] expected: Tile) {
 #[timeout(Duration::from_secs(10))]
 #[case(
     "(x for x in [1, 2, 3, 4, 5] if x > 2)",
-    Tile::data_function(ColumnValue::UInts(vec![2, 3, 4]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![3, 4, 5]))), Predicate::True, BitSet::new())
+    Tile::data_function(Tile::Scalar(ColumnValue::UInts(vec![2, 3, 4])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![3, 4, 5]))), Predicate::True, BitSet::new())
 )]
 fn test_generator_expression_filtered(#[case] code: &str, #[case] expected: Tile) {
     check_tile(code, expected);
@@ -424,8 +424,8 @@ fn a_filtered_inner_comprehension_over_the_outer_row_keeps_its_filter(
 /// filter reads the row only through the projection, so the chain the curry reduces to,
 /// `.xs ≫ map(id)`, states the narrowing on `map` over the row carried through `.xs`, and
 /// planning materializes it as a per-group filter. Inside a `with begin():` block a mutable
-/// variable arrives as a projection of the block's snapshot tuple, so a filtered comprehension over
-/// a map-valued one is the same shape (`mut_var_in_block`).
+/// variable arrives as a projection of the transaction's snapshot tuple, so a filtered
+/// comprehension over a map-valued one is the same shape (`mut_var_in_block`).
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 #[case::bare_element(
@@ -441,8 +441,8 @@ fn a_filtered_inner_comprehension_over_the_outer_row_keeps_its_filter(
     6
 )]
 #[case::mut_var_in_block(indoc! {r"
-    m: Mut(Map(Int, Int), Txn) := box(map([(1, 10)]))
-    n: Mut(Int, Txn) := 0
+    m: Cell(Map(Int, Int)) := box(map([(1, 10)]))
+    n: Cell(Int) := 0
     for r in [1, 2]:
         with begin():
             n := sum([v for v in m if v > 0])
@@ -532,8 +532,8 @@ fn a_value_binder_reads_a_transactional_map(#[case] rows: &str, #[case] total: i
     check_scalar(
         &format!(
             indoc! {r#"
-                m: Mut(Map(String, Int), Txn) := box(map([("a", 1), ("b", 2)]))
-                n: Mut(Int, Txn) := 0
+                m: Cell(Map(String, Int)) := box(map([("a", 1), ("b", 2)]))
+                n: Cell(Int) := 0
                 for r in {}:
                     with begin():
                         n := n + sum([v for v in m])
@@ -545,7 +545,7 @@ fn a_value_binder_reads_a_transactional_map(#[case] rows: &str, #[case] total: i
     );
 }
 
-/// A transactional map read back after a keyed write in the same block: the comprehension's
+/// A transactional map read back after a keyed write in the same transaction: the comprehension's
 /// source is the `insert` result rather than a store read (`src/ccl/design/optimization.md`,
 /// "A generator over a sum composes with its source"). Each transaction writes `b := 10` and
 /// then sums `{a: 1, b: 10}`.
@@ -557,8 +557,8 @@ fn a_transactional_map_reads_back_after_a_keyed_write(#[case] element: &str, #[c
     check_scalar(
         &format!(
             indoc! {r#"
-                m: Mut(Map(String, Int), Txn) := box(map([("a", 1)]))
-                n: Mut(Int, Txn) := 0
+                m: Cell(Map(String, Int)) := box(map([("a", 1)]))
+                n: Cell(Int) := 0
                 for r in [1, 2]:
                     with begin():
                         m["b"] := 10
@@ -580,8 +580,8 @@ fn a_transactional_map_reads_back_after_a_keyed_write(#[case] element: &str, #[c
 // `{a: 1}` summed as `1 + r` for `r` in 1, 2.
 #[case::store_read(
     indoc! {r#"
-        m: Mut(Map(String, Int), Txn) := box(map([("a", 1)]))
-        n: Mut(Int, Txn) := 0
+        m: Cell(Map(String, Int)) := box(map([("a", 1)]))
+        n: Cell(Int) := 0
         for r in [1, 2]:
             with begin():
                 n := n + sum([v + r for v in m])
@@ -592,8 +592,8 @@ fn a_transactional_map_reads_back_after_a_keyed_write(#[case] element: &str, #[c
 // `{a: 1, b: 10}` after the write, summed as `(1 + r) + (10 + r)`.
 #[case::after_a_keyed_write(
     indoc! {r#"
-        m: Mut(Map(String, Int), Txn) := box(map([("a", 1)]))
-        n: Mut(Int, Txn) := 0
+        m: Cell(Map(String, Int)) := box(map([("a", 1)]))
+        n: Cell(Int) := 0
         for r in [1, 2]:
             with begin():
                 m["b"] := 10
@@ -608,8 +608,8 @@ fn a_transactional_map_reads_back_after_a_keyed_write(#[case] element: &str, #[c
 // another total.
 #[case::a_map_each_transaction_changes(
     indoc! {r#"
-        m: Mut(Map(Int, Int), Txn) := box(map([(0, 1)]))
-        n: Mut(Int, Txn) := 0
+        m: Cell(Map(Int, Int)) := box(map([(0, 1)]))
+        n: Cell(Int) := 0
         for r in [1, 2]:
             with begin():
                 m[r] := 10 * r
@@ -621,8 +621,8 @@ fn a_transactional_map_reads_back_after_a_keyed_write(#[case] element: &str, #[c
 // `{x: 1, y: 2}` summed as `(1 + r) + (2 + r)` for `r` in 1, 2, 3.
 #[case::record_field(
     indoc! {r#"
-        s: Mut({a: Int, b: Map(String, Int)}, Txn) := (a=5, b=box(map([("x", 1), ("y", 2)])))
-        n: Mut(Int, Txn) := 0
+        s: Cell({a: Int, b: Map(String, Int)}) := (a=5, b=box(map([("x", 1), ("y", 2)])))
+        n: Cell(Int) := 0
         for r in [1, 2, 3]:
             with begin():
                 n := n + sum([v + r for v in s.b])
@@ -643,8 +643,8 @@ fn a_comprehension_over_a_transactional_map_reads_its_enclosing_scope(
 fn a_value_binder_reads_a_collection_field_of_a_transactional_record() {
     check_scalar(
         indoc! {r#"
-            s: Mut({a: Int, b: Map(String, Int)}, Txn) := (a=5, b=box(map([("x", 1), ("y", 2)])))
-            n: Mut(Int, Txn) := 0
+            s: Cell({a: Int, b: Map(String, Int)}) := (a=5, b=box(map([("x", 1), ("y", 2)])))
+            n: Cell(Int) := 0
             for r in [1, 2, 3]:
                 with begin():
                     n := n + sum([v for v in s.b])
@@ -685,7 +685,7 @@ fn an_aggregate_per_element_keeps_a_row_its_filter_empties() {
             out = test_sink()
             out << [[sum(xs) for xs in r if sum(xs) > 10] for r in [[[1, 2]], [[5, 6]]]]
         "},
-        "[() -> [[], [11]]]",
+        "[(): [[], [11]]]",
     );
 }
 
@@ -814,10 +814,10 @@ fn a_correlated_inner_comprehension_without_an_aggregate() {
     check_tile(
         "[[v * r for v in [1, 2]] for r in [1, 2]]",
         Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::grouped(
                 vec![0, 2],
-                ColumnValue::UInts(vec![0, 1, 0, 1]),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1])),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 2, 4]))),
                 Predicate::False,
                 BitSet::new(),
@@ -834,17 +834,17 @@ fn a_correlated_inner_comprehension_without_an_aggregate() {
 #[case::four_generators(indoc! {r#"
     out = test_sink()
     out << [a + b + c + d for a in [1, 2] for b in [10] for c in [100, 200] for d in [1000]]
-"#}, "[() -> [(_0: 0, _1: 0, _2: 0, _3: 0) -> 1111, (_0: 0, _1: 0, _2: 1, _3: 0) -> 1211, \
-       (_0: 1, _1: 0, _2: 0, _3: 0) -> 1112, (_0: 1, _1: 0, _2: 1, _3: 0) -> 1212]]")]
+"#}, "[(): [(_0: 0, _1: 0, _2: 0, _3: 0): 1111, (_0: 0, _1: 0, _2: 1, _3: 0): 1211, \
+       (_0: 1, _1: 0, _2: 0, _3: 0): 1112, (_0: 1, _1: 0, _2: 1, _3: 0): 1212]]")]
 #[case::filtered_between_generators(indoc! {r#"
     out = test_sink()
     out << [(x, y, z) for x in [1, 2, 3] for y in [1, 2, 3] if x < y for z in [1, 2, 3] if y < z]
-"#}, "[() -> [(_0: 0, _1: 1, _2: 2) -> (_0: 1, _1: 2, _2: 3)]]")]
+"#}, "[(): [(_0: 0, _1: 1, _2: 2): (_0: 1, _1: 2, _2: 3)]]")]
 #[case::over_boxed_sources(indoc! {r#"
     c: Bool = True
     out = test_sink()
     out << [x + y + z for x in (box([1]) if c else box([1, 2])) for y in [10, 20] for z in (box([100]) if c else box([100, 200]))]
-"#}, "[() -> [(_0: 0, _1: 0, _2: 0) -> 111, (_0: 0, _1: 1, _2: 0) -> 121]]")]
+"#}, "[(): [(_0: 0, _1: 0, _2: 0): 111, (_0: 0, _1: 1, _2: 0): 121]]")]
 fn several_generators_key_by_the_tuple_of_positions(#[case] source: &str, #[case] expected: &str) {
     check_sink(source, expected);
 }
@@ -864,7 +864,7 @@ fn a_tuple_annotation_over_a_dependent_tuple_keyed_comprehension(
 ) {
     check_sink(
         &format!("ys: {{_, _}} |=> Int = {comprehension}\nout = test_sink()\nout << sum(ys)\n"),
-        &format!("[() -> {expected}]"),
+        &format!("[(): {expected}]"),
     );
 }
 
@@ -874,67 +874,67 @@ fn a_tuple_annotation_over_a_dependent_tuple_keyed_comprehension(
 #[case::over_boxed_rows(indoc! {r#"
     out = test_sink()
     out << [x for xs in [box([1, 2]), box([3])] for x in xs]
-"#}, "[() -> [(_0: 0, _1: 0) -> 1, (_0: 0, _1: 1) -> 2, (_0: 1, _1: 0) -> 3]]")]
+"#}, "[(): [(_0: 0, _1: 0): 1, (_0: 0, _1: 1): 2, (_0: 1, _1: 0): 3]]")]
 #[case::over_groups(indoc! {r#"
     out = test_sink()
     out << [x for g in groupby([1, 2, 3, 4], \e -> e // 2) for x in g]
-"#}, "[() -> [(_0: 0, _1: 0) -> 1, (_0: 1, _1: 1) -> 2, (_0: 1, _1: 2) -> 3, (_0: 2, _1: 3) -> 4]]")]
+"#}, "[(): [(_0: 0, _1: 0): 1, (_0: 1, _1: 1): 2, (_0: 1, _1: 2): 3, (_0: 2, _1: 3): 4]]")]
 #[case::summed(indoc! {r#"
     out = test_sink()
     out << sum([x for xs in [box([1, 2]), box([3])] for x in xs])
-"#}, "[() -> 6]")]
+"#}, "[(): 6]")]
 #[case::in_a_definition(indoc! {r#"
     def f(xss):
         [x for xs in xss for x in xs]
     out = test_sink()
     out << sum(f([box([1, 2]), box([3])]))
-"#}, "[() -> 6]")]
+"#}, "[(): 6]")]
 #[case::filtered(indoc! {r#"
     out = test_sink()
     out << [x for xs in [box([1, 2, 3]), box([4, 5])] for x in xs if x > 2]
-"#}, "[() -> [(_0: 0, _1: 2) -> 3, (_0: 1, _1: 0) -> 4, (_0: 1, _1: 1) -> 5]]")]
+"#}, "[(): [(_0: 0, _1: 2): 3, (_0: 1, _1: 0): 4, (_0: 1, _1: 1): 5]]")]
 #[case::over_a_field_of_the_row(indoc! {r#"
     rows = [(id=1, tags=box([10, 20])), (id=2, tags=box([30]))]
     out = test_sink()
     out << [t for r in rows for t in r.tags]
-"#}, "[() -> [(_0: 0, _1: 0) -> 10, (_0: 0, _1: 1) -> 20, (_0: 1, _1: 0) -> 30]]")]
+"#}, "[(): [(_0: 0, _1: 0): 10, (_0: 0, _1: 1): 20, (_0: 1, _1: 0): 30]]")]
 #[case::over_a_field_of_the_row_filtered(indoc! {r#"
     rows = [(id=1, tags=box([10, 20])), (id=2, tags=box([30]))]
     out = test_sink()
     out << [r.id + t for r in rows for t in r.tags if t > 10]
-"#}, "[() -> [(_0: 0, _1: 1) -> 21, (_0: 1, _1: 0) -> 32]]")]
+"#}, "[(): [(_0: 0, _1: 1): 21, (_0: 1, _1: 0): 32]]")]
 #[case::three_levels(indoc! {r#"
     out = test_sink()
     out << [x for xss in [box([box([1, 2]), box([3])]), box([box([4])])] for xs in xss for x in xs]
-"#}, "[() -> [(_0: 0, _1: 0, _2: 0) -> 1, (_0: 0, _1: 0, _2: 1) -> 2, (_0: 0, _1: 1, _2: 0) -> 3, \
-       (_0: 1, _1: 0, _2: 0) -> 4]]")]
+"#}, "[(): [(_0: 0, _1: 0, _2: 0): 1, (_0: 0, _1: 0, _2: 1): 2, (_0: 0, _1: 1, _2: 0): 3, \
+       (_0: 1, _1: 0, _2: 0): 4]]")]
 #[case::values_over_the_inner_keys(indoc! {r#"
     out = test_sink()
     out << [[x for x in xs] for xss in [box([box([1, 2]), box([3])]), box([box([4])])] for xs in xss]
-"#}, "[() -> [(_0: 0, _1: 0) -> [1, 2], (_0: 0, _1: 1) -> [3], (_0: 1, _1: 0) -> [4]]]")]
+"#}, "[(): [(_0: 0, _1: 0): [1, 2], (_0: 0, _1: 1): [3], (_0: 1, _1: 0): [4]]]")]
 #[case::beside_an_independent_generator(indoc! {r#"
     out = test_sink()
     out << [x * 10 + i for xs in [box([1, 2]), box([3])] for x in xs for i in [0, 1] if x > i]
-"#}, "[() -> [(_0: 0, _1: 0, _2: 0) -> 10, (_0: 0, _1: 1, _2: 0) -> 20, (_0: 0, _1: 1, _2: 1) -> 21, \
-       (_0: 1, _1: 0, _2: 0) -> 30, (_0: 1, _1: 0, _2: 1) -> 31]]")]
+"#}, "[(): [(_0: 0, _1: 0, _2: 0): 10, (_0: 0, _1: 1, _2: 0): 20, (_0: 0, _1: 1, _2: 1): 21, \
+       (_0: 1, _1: 0, _2: 0): 30, (_0: 1, _1: 0, _2: 1): 31]]")]
 #[case::inside_a_comprehension_over_its_rows(indoc! {r#"
     out = test_sink()
     out << [[x for xs in xss for x in xs] for xss in [box([box([1, 2]), box([3])]), box([box([4])])]]
-"#}, "[() -> [[(_0: 0, _1: 0) -> 1, (_0: 0, _1: 1) -> 2, (_0: 1, _1: 0) -> 3], [(_0: 0, _1: 0) -> 4]]]")]
+"#}, "[(): [[(_0: 0, _1: 0): 1, (_0: 0, _1: 1): 2, (_0: 1, _1: 0): 3], [(_0: 0, _1: 0): 4]]]")]
 #[case::summed_inside_a_comprehension_over_its_rows(indoc! {r#"
     out = test_sink()
     out << [sum([x for xs in xss for x in xs]) for xss in [box([box([1, 2]), box([3])]), box([box([4])])]]
-"#}, "[() -> [6, 4]]")]
+"#}, "[(): [6, 4]]")]
 #[case::in_a_definition_applied_per_row(indoc! {r#"
     def f(xss):
         [x for xs in xss for x in xs]
     out = test_sink()
     out << [f(xss) for xss in [box([box([1, 2]), box([3])]), box([box([4])])]]
-"#}, "[() -> [[(_0: 0, _1: 0) -> 1, (_0: 0, _1: 1) -> 2, (_0: 1, _1: 0) -> 3], [(_0: 0, _1: 0) -> 4]]]")]
+"#}, "[(): [[(_0: 0, _1: 0): 1, (_0: 0, _1: 1): 2, (_0: 1, _1: 0): 3], [(_0: 0, _1: 0): 4]]]")]
 #[case::inside_a_filtered_comprehension_over_its_rows(indoc! {r#"
     out = test_sink()
     out << [[x for xs in xss for x in xs] for xss in [box([box([1, 2]), box([3])]), box([box([4])])] if sum([1 for xs in xss]) > 1]
-"#}, "[() -> [[(_0: 0, _1: 0) -> 1, (_0: 0, _1: 1) -> 2, (_0: 1, _1: 0) -> 3]]]")]
+"#}, "[(): [[(_0: 0, _1: 0): 1, (_0: 0, _1: 1): 2, (_0: 1, _1: 0): 3]]]")]
 fn an_inner_generator_over_the_outer_element_keys_by_a_dependent_tuple(
     #[case] source: &str,
     #[case] expected: &str,
@@ -949,15 +949,15 @@ fn an_inner_generator_over_the_outer_element_keys_by_a_dependent_tuple(
 #[case::under_an_independent_generator(indoc! {r#"
     out = test_sink()
     out << sum([sum([sum([x * 10 + i for x in xs]) for xs in [box([1, 2]), box([3])]]) for i in [0, 1]])
-"#}, "[() -> 123]")]
+"#}, "[(): 123]")]
 #[case::around_a_one_element_list(indoc! {r#"
     out = test_sink()
     out << sum([sum([sum([n + x for x in xs]) for n in [10]]) for xs in [box([1, 2]), box([3])]])
-"#}, "[() -> 36]")]
+"#}, "[(): 36]")]
 #[case::around_a_one_element_list_kept(indoc! {r#"
     out = test_sink()
     out << [[[(n, x) for x in xs] for n in [10]] for xs in [box([1, 2]), box([3])]]
-"#}, "[() -> [[[(_0: 10, _1: 1), (_0: 10, _1: 2)]], [[(_0: 10, _1: 3)]]]]")]
+"#}, "[(): [[[(_0: 10, _1: 1), (_0: 10, _1: 2)]], [[(_0: 10, _1: 3)]]]]")]
 fn comprehensions_over_boxed_rows_beside_a_list_generator(
     #[case] source: &str,
     #[case] expected: &str,
@@ -965,28 +965,30 @@ fn comprehensions_over_boxed_rows_beside_a_list_generator(
     check_sink(source, expected);
 }
 
-/// Dependent comprehensions that do not compile yet: each reads a row of boxed collections at
-/// its key, and the operator for that reading takes rows whose values are one column. Each case
-/// names the value it must answer.
+/// Dependent comprehensions reading a row of boxed collections at its key, where the value read
+/// is itself a collection.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 // 2 + 3 + 4.
 #[case::three_levels_filtered(
-    "sum([x for xss in [box([box([1, 2]), box([3])]), box([box([4])])] for xs in xss for x in xs if x > 1])"
+    "sum([x for xss in [box([box([1, 2]), box([3])]), box([box([4])])] for xs in xss for x in xs if x > 1])",
+    9
 )]
 // (1 + 2 + 3 + 4) * 2 + 4.
 #[case::three_levels_after_an_independent_generator(
-    "sum([x + i for i in [0, 1] for xss in [box([box([1, 2]), box([3])]), box([box([4])])] for xs in xss for x in xs])"
+    "sum([x + i for i in [0, 1] for xss in [box([box([1, 2]), box([3])]), box([box([4])])] for xs in xss for x in xs])",
+    24
 )]
 // 1 + 2 + 3 + 4 + 5.
 #[case::four_levels(
-    "sum([x for xsss in [box([box([box([1, 2]), box([3])]), box([box([4])])]), box([box([box([5])])])] for xss in xsss for xs in xss for x in xs])"
+    "sum([x for xsss in [box([box([box([1, 2]), box([3])]), box([box([4])])]), box([box([box([5])])])] for xss in xsss for xs in xss for x in xs])",
+    15
 )]
-fn a_dependent_comprehension_reading_a_row_of_collections_is_refused(#[case] program: &str) {
-    check_compile_error(
-        program,
-        "`apply` reading a collection whose values are not one column is not supported yet",
-    );
+fn a_dependent_comprehension_reads_a_row_of_collections(
+    #[case] program: &str,
+    #[case] expected: i64,
+) {
+    check_scalar(program, Value::Int(expected));
 }
 
 /// A comprehension keyed by a dependent tuple and one keyed by a plain tuple are collections
@@ -1045,7 +1047,7 @@ fn a_mismatch_between_dependent_tuples_names_no_minted_binder() {
 /// The same flattening inside two comprehensions over its rows does not compile yet: each
 /// `xsss` holds one row, so its sum is erased to the collection over `0..1`, and `unbox` would
 /// narrow the keys a row of collections read at its key tiles as `UInt` to that bound. It must
-/// answer `[[[(_0: 0, _1: 0) -> 1, (_0: 0, _1: 1) -> 2, (_0: 1, _1: 0) -> 3]], [[(_0: 0, _1: 0) -> 4]]]`.
+/// answer `[[[(_0: 0, _1: 0): 1, (_0: 0, _1: 1): 2, (_0: 1, _1: 0): 3]], [[(_0: 0, _1: 0): 4]]]`.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 fn the_flattening_inside_two_comprehensions_over_its_rows_is_refused() {
@@ -1083,7 +1085,7 @@ fn three_generators_under_an_outer_comprehension_flatten_per_row(
             out << {program}
             "#
         ),
-        &format!("[() -> {expected}]"),
+        &format!("[(): {expected}]"),
     );
 }
 
@@ -1093,15 +1095,15 @@ fn three_generators_under_an_outer_comprehension_flatten_per_row(
 #[case::filtered_by_the_outer_binder(indoc! {r#"
     out = test_sink()
     out << [[v for v in [1, 2, 3] if v > r] for r in [1, 2]]
-"#}, "[() -> [[1 -> 2, 2 -> 3], [2 -> 3]]]")]
+"#}, "[(): [[1: 2, 2: 3], [2: 3]]]")]
 #[case::reading_it_in_the_element(indoc! {r#"
     out = test_sink()
     out << [[v * r for v in [1, 2, 3] if v > r] for r in [1, 2]]
-"#}, "[() -> [[1 -> 2, 2 -> 3], [2 -> 6]]]")]
+"#}, "[(): [[1: 2, 2: 3], [2: 6]]]")]
 #[case::filtered_by_a_computation_on_it(indoc! {r#"
     out = test_sink()
     out << [[v for v in [1, 2, 3] if v > r + 1] for r in [1, 2]]
-"#}, "[() -> [[2 -> 3], []]]")]
+"#}, "[(): [[2: 3], []]]")]
 fn correlated_rows_without_an_aggregate(#[case] source: &str, #[case] expected: &str) {
     check_sink(source, expected);
 }
@@ -1121,7 +1123,7 @@ fn a_correlated_comprehension_without_an_aggregate_over_a_collection() {
     let [(_, outer), (_, inner)] = levels.as_slice() else {
         panic!("one level per comprehension, so two here; got {levels:?}")
     };
-    let Tile::Scalar(values) = tile.deepest_values() else {
+    let values @ Tile::Scalar(_) = tile.deepest_values() else {
         panic!(
             "the values are one per innermost entry, got {:?}",
             tile.deepest_values()
@@ -1352,7 +1354,7 @@ fn a_correlated_comprehension_runs_inside_a_transaction(
         &format!(
             indoc! {r#"
                 c = map([("a", 1), ("b", 2)])
-                n: Mut(Int, Txn) := 0
+                n: Cell(Int) := 0
                 for r in [1, 2]:
                     with begin():
                         n := n + {}
@@ -1465,13 +1467,13 @@ fn a_correlated_comprehension_nests_without_an_aggregate() {
     check_tile(
         "[[[v * r * q for v in [1, 2]] for r in [1, 2]] for q in [1, 2]]",
         Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::grouped(
                 vec![0, 2],
-                ColumnValue::UInts(vec![0, 1, 0, 1]),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1])),
                 Box::new(Tile::grouped(
                     vec![0, 2, 4, 6],
-                    ColumnValue::UInts(vec![0, 1, 0, 1, 0, 1, 0, 1]),
+                    Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1, 0, 1, 0, 1])),
                     Box::new(Tile::Scalar(ColumnValue::Ints(vec![
                         1, 2, 2, 4, 2, 4, 4, 8,
                     ]))),
@@ -1502,7 +1504,7 @@ fn a_correlated_comprehension_nests_without_an_aggregate() {
 fn a_correlated_filter_inside_a_transaction() {
     check_scalar(
         indoc! {r"
-            n: Mut(Int, Txn) := 0
+            n: Cell(Int) := 0
             for r in [1, 2]:
                 with begin():
                     n := n + sum([v * r for v in [1, 2, 3] if v > r])
@@ -1576,7 +1578,7 @@ fn an_uncorrelated_body_keeps_an_emptied_row() {
 fn an_uncorrelated_body_filter_runs_inside_a_transaction() {
     check_scalar(
         indoc! {r#"
-            n: Mut(Int, Txn) := 0
+            n: Cell(Int) := 0
             for r in [1, 2]:
                 with begin():
                     n := n + sum([v for v in [1, 2, 3] if v > r])
@@ -1657,6 +1659,45 @@ fn a_product_of_element_wise_arms_compiles_to_one_map(#[case] code: &str) {
             "MapResult"
         ],
     );
+}
+
+/// A record of element-wise arms that `map` lifts over each group's elements is one map, as it is
+/// over a collection's: nothing fans the group out, maps each arm, or zips the arms' columns.
+#[rstest]
+#[case::per_group_record(
+    r"[[(a=x + 1, b=x * 2) for x in g] for g in groupby(source1(), \x -> x // 2)]"
+)]
+#[case::per_group_tuple(r"[[(x, x > 1) for x in g] for g in groupby(source1(), \x -> x // 2)]")]
+fn a_product_of_element_wise_arms_under_map_compiles_to_one_map(#[case] code: &str) {
+    assert_eq!(
+        operator_kinds_over_source1(code),
+        [
+            "IterateExtent",
+            "MapResultWithSource",
+            "Constant",
+            "MapResult",
+            "Converse",
+            "MapResultWithSource",
+            "Constant",
+            "MapResult"
+        ],
+    );
+}
+
+/// A record under `map` fused into one map answers what its arms answer one by one. A lone
+/// operation under `map` is below the two operations `fuse_prefix` fuses at least, and answers
+/// the same values.
+#[rstest]
+#[case::per_group_record(
+    r"[[(a=x + 1, b=x > 2) for x in g] for g in groupby([1, 2, 3, 4], \x -> x // 2)]",
+    "[(): [[(a: 2, b: false)], [1: (a: 3, b: false), 2: (a: 4, b: true)], [3: (a: 5, b: true)]]]"
+)]
+#[case::lone_negation(
+    r"[[-x for x in g] for g in groupby([1, 2, 3, 4], \x -> x // 2)]",
+    "[(): [[-1], [1: -2, 2: -3], [3: -4]]]"
+)]
+fn a_function_under_map_keeps_its_values(#[case] code: &str, #[case] expected: &str) {
+    check_sink(&format!("out = test_sink()\nout << {code}\n"), expected);
 }
 
 /// A comparison of records leaves out a field holding `()`, which is equal at every row, so it is
@@ -1946,16 +1987,16 @@ fn a_conditional_joins_variant_payloads_at_the_declared_width(#[case] program: &
     let Tile::DataFunction { codomain, .. } = sort_function_by_domain(run_pipeline(program)) else {
         panic!("expected a list");
     };
-    let Tile::Scalar(ColumnValue::Union(arms)) = *codomain else {
+    let Tile::Union(arms) = *codomain else {
         panic!("expected a column of variants");
     };
     let arm = arms.values().next().unwrap();
     assert_eq!(arm.rows(), &[0, 1, 2]);
     assert_eq!(
         arm.values(),
-        &ColumnValue::Records(HashMap::from([(
+        &Tile::record(HashMap::from([(
             "a".into(),
-            ColumnValue::Ints(vec![1, 0, 3])
+            Tile::Scalar(ColumnValue::Ints(vec![1, 0, 3]))
         ),]))
     );
 }
@@ -2052,7 +2093,7 @@ fn a_fused_product_holds_each_arms_column(
     for (field, column) in fields {
         assert_eq!(
             extract_record_field(tile.clone(), field),
-            ColumnValue::Ints(column),
+            Tile::Scalar(ColumnValue::Ints(column)),
             "field {field} of {code}"
         );
     }
@@ -2067,13 +2108,13 @@ fn a_fused_nested_record_holds_a_record_column() {
     ));
     assert_eq!(
         extract_record_field(tile.clone(), "a"),
-        ColumnValue::Ints(vec![2, 3, 4, 5])
+        Tile::Scalar(ColumnValue::Ints(vec![2, 3, 4, 5]))
     );
-    let ColumnValue::Records(b) = extract_record_field(tile, "b") else {
+    let Tile::Record { fields: b, .. } = extract_record_field(tile, "b") else {
         panic!("field b is a column of records");
     };
-    assert_eq!(b["c"], ColumnValue::Ints(vec![0, 1, 2, 3]));
-    assert_eq!(b["d"], ColumnValue::Ints(vec![1, 1, 1, 1]));
+    assert_eq!(b["c"], Tile::Scalar(ColumnValue::Ints(vec![0, 1, 2, 3])));
+    assert_eq!(b["d"], Tile::Scalar(ColumnValue::Ints(vec![1, 1, 1, 1])));
 }
 
 /// A fused column of records bound once and read twice is projected field by field downstream.
@@ -2086,4 +2127,36 @@ fn a_bound_fused_product_is_read_by_field() {
         "},
         Tile::Scalar(ColumnValue::Ints(vec![21])),
     );
+}
+
+/// A correlated inner comprehension whose body reads fields of the outer row pairs its values
+/// with those fields alone: the strength takes the path its body reads, or the `zip` of the paths
+/// (`src/ccl/design/optimization.md`, "A strength pairs only what its body reads").
+#[rstest]
+#[case::one_path(
+    "sum([sum([x + r.a.b for x in [10, 20]]) for r in ROWS])",
+    66,
+    ", .a ≫ .b) ▷ strength_over"
+)]
+#[case::two_paths(
+    "sum([sum([x * r.a.b * r.d for x in [10, 20]]) for r in ROWS])",
+    240,
+    ", (.a ≫ .b, .d) ▷ zip) ▷ strength_over"
+)]
+fn a_strength_pairs_the_fields_its_body_reads(
+    #[case] code: &str,
+    #[case] total: i64,
+    #[case] paired: &str,
+) {
+    use cambra::ccl::context::{CompileResultExt, GlobalContext, compile_program};
+    use cambra::ccl::load::LoadedProgram;
+    use cambra::interpreter::Consumer;
+    let code = code.replace("ROWS", "[(a=(b=1, c=5), d=2), (a=(b=2, c=6), d=3)]");
+    check_scalar(&code, Value::Int(total));
+    let program = LoadedProgram::test(&code);
+    let consumer: Box<dyn Consumer> = Box::new(|| {});
+    let compiled = compile_program(&mut GlobalContext::default(), &program, consumer)
+        .unwrap_or_render(&program);
+    let planned = cambra::ccl::symbolic::symbolic(&compiled.ast);
+    assert!(planned.contains(paired), "{code}: {planned}");
 }

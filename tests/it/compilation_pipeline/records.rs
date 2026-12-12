@@ -179,6 +179,18 @@ fn test_record_field_call(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
 
+#[test]
+fn constant_subfields_and_pushed_subfields_of_a_nested_record_both_settle() {
+    check_scalar(
+        indoc! {r#"
+            r = (a=(x=1, y=2), b=3)
+            s = (a=(x=7, y=r.a.y), b=r.b)
+            s.a.x + s.a.y + s.b
+        "#},
+        Value::Int(12),
+    );
+}
+
 /// A `Mut`-parameter function held in a field is refused. A field's call is tupled, and a
 /// `Mut`-parameter `def` is curried so that its parameter stays a named binder, so the call
 /// does not match the function's type. Pinned so a change to either shape surfaces here.
@@ -231,11 +243,11 @@ fn test_comp_with_record_body() {
     let tile = sort_function_by_domain(run_pipeline("[(n=x, doubled=x * 2) for x in [1, 2, 3]]"));
     assert_eq!(
         extract_record_field(tile.clone(), "n"),
-        ColumnValue::Ints(vec![1, 2, 3]),
+        Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3])),
     );
     assert_eq!(
         extract_record_field(tile, "doubled"),
-        ColumnValue::Ints(vec![2, 4, 6]),
+        Tile::Scalar(ColumnValue::Ints(vec![2, 4, 6])),
     );
 }
 
@@ -248,7 +260,7 @@ fn test_comp_with_record_body() {
 )]
 #[case(
     r#"[r.y for r in [(x=1, y="a"), (x=2, y="b"), (x=3, y="c")]]"#,
-    Tile::data_function(ColumnValue::UInts(vec![0, 1, 2]), Box::new(Tile::Scalar(ColumnValue::Strings(vec![
+    Tile::data_function(Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])), Box::new(Tile::Scalar(ColumnValue::Strings(vec![
             "a".into(),
             "b".into(),
             "c".into(),
@@ -270,7 +282,7 @@ fn test_comp_filter_on_record_field() {
     };
     assert_eq!(
         scalar_tile_to_column_value(*codomain),
-        ColumnValue::strings(&["alice", "carol"])
+        Tile::strings(&["alice", "carol"])
     );
 }
 
@@ -295,10 +307,10 @@ fn test_join_with_record_body() {
     let tile = run_pipeline("[(a=x, b=y) for x in [1, 2] for y in [3, 4] if x + y == 5]");
     // (1,4) and (2,3) are the only pairs summing to 5.
     // Output order is determined by join domain — sort both fields together by "a" to compare.
-    let ColumnValue::Ints(a_vals) = extract_record_field(tile.clone(), "a") else {
+    let Tile::Scalar(ColumnValue::Ints(a_vals)) = extract_record_field(tile.clone(), "a") else {
         panic!("expected Ints for field a")
     };
-    let ColumnValue::Ints(b_vals) = extract_record_field(tile, "b") else {
+    let Tile::Scalar(ColumnValue::Ints(b_vals)) = extract_record_field(tile, "b") else {
         panic!("expected Ints for field b")
     };
     let mut pairs: Vec<(i64, i64)> = a_vals.into_iter().zip(b_vals).collect();
@@ -318,11 +330,11 @@ fn test_hash_join_record_body() {
     // matched pairs: (2,2) and (3,3)
     assert_eq!(
         extract_record_field(tile.clone(), "left"),
-        ColumnValue::Ints(vec![2, 3])
+        Tile::Scalar(ColumnValue::Ints(vec![2, 3]))
     );
     assert_eq!(
         extract_record_field(tile, "right"),
-        ColumnValue::Ints(vec![2, 3])
+        Tile::Scalar(ColumnValue::Ints(vec![2, 3]))
     );
 }
 
@@ -406,11 +418,11 @@ fn test_datasource_named_record_join() {
         };
         assert_eq!(
             scalar_tile_to_column_value(fields.remove(&tuple_field(0)).unwrap()),
-            ColumnValue::strings(&["a"]),
+            Tile::strings(&["a"]),
         );
         assert_eq!(
             scalar_tile_to_column_value(fields.remove(&tuple_field(1)).unwrap()),
-            ColumnValue::strings(&["x"]),
+            Tile::strings(&["x"]),
         );
     };
     check(producer.run());
@@ -532,7 +544,7 @@ fn test_list_of_records_holding_collections() {
     check_tile(
         "xs = [(a=1, b=[1, 2]), (a=3, b=[4, 5])]; xs",
         Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::record(
                 [
                     ("a".into(), Tile::Scalar(ColumnValue::Ints(vec![1, 3]))),
@@ -540,7 +552,7 @@ fn test_list_of_records_holding_collections() {
                         "b".into(),
                         Tile::grouped(
                             vec![0, 2],
-                            ColumnValue::UInts(vec![0, 1, 0, 1]),
+                            Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1])),
                             Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 4, 5]))),
                             Predicate::False,
                             BitSet::new(),
@@ -580,7 +592,7 @@ fn test_computed_collection_component(#[case] code: &str, #[case] expected: Valu
 /// collection, so it tiles as two levels, and the component keeps both.
 ///
 /// Held rather than read back: reading a partition's entries takes
-/// `for k -> v in g`, which this version does not lower. What is pinned is that
+/// `for k, v in g`, which this version does not lower. What is pinned is that
 /// holding one compiles and leaves its siblings readable, bound by a `let` or not.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
@@ -615,7 +627,7 @@ fn test_a_filtered_component_keeps_the_domain_it_binds() {
                 (
                     "xs".into(),
                     Tile::data_function(
-                        ColumnValue::UInts(vec![2]),
+                        Tile::Scalar(ColumnValue::UInts(vec![2])),
                         Box::new(Tile::Scalar(ColumnValue::Ints(vec![3]))),
                         Predicate::True,
                         BitSet::new(),

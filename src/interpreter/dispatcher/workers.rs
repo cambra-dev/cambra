@@ -9,28 +9,8 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::thread::{Scope, ScopedJoinHandle};
 
-/// The breaker a worker consumes with: a chain's, which pushes what it produces, or a sink's at
-/// the root of the run, which hands each package's answer to its sink and pushes nothing.
-pub(super) enum WorkerBreaker {
-    Chain(BreakerHandle),
-    // shared-state-ok: as `BreakerHandle`, the workers' handle on a sink breaker they call; no tile
-    // passes between operators through it.
-    Sink(Arc<RwLock<crate::interpreter::tile_operators::SinkBreaker>>),
-}
-
-impl WorkerBreaker {
-    /// `f` on the breaker, held exclusively.
-    fn write<R>(&self, f: impl FnOnce(&mut dyn Breaker) -> R) -> R {
-        match self {
-            WorkerBreaker::Chain(handle) => {
-                f(&mut *handle.write().unwrap_or_else(PoisonError::into_inner))
-            }
-            WorkerBreaker::Sink(sink) => {
-                f(&mut *sink.write().unwrap_or_else(PoisonError::into_inner))
-            }
-        }
-    }
-}
+/// The subscribed chain or sink that consumes the worker's claims.
+pub(super) type WorkerBreaker = Arc<dyn Breaker + Send + Sync>;
 
 /// A breaker the workers can run and whether they may consume its packages concurrently.
 pub(super) struct WorkerTarget {
@@ -340,34 +320,8 @@ impl WorkerPool {
                 pipeline.0,
                 package.guard
             );
-            match &target.handle {
-                WorkerBreaker::Sink(sink) => {
-                    package.consume(
-                        &*sink.read().unwrap_or_else(PoisonError::into_inner),
-                        InputId::ONLY,
-                        &mut pushes,
-                    );
-                }
-                WorkerBreaker::Chain(handle) => {
-                    let needs_snapshot = {
-                        let breaker = handle.read().unwrap_or_else(PoisonError::into_inner);
-                        package
-                            .consume(&*breaker, InputId::ONLY, &mut pushes)
-                            .is_some()
-                    };
-                    if needs_snapshot {
-                        let breaker = handle.write().unwrap_or_else(PoisonError::into_inner);
-                        pushes.push_final(&*breaker);
-                    }
-                }
-            }
-        } else {
-            target.handle.write(|breaker| {
-                if let Some(producer) = package.consume(breaker, InputId::ONLY, &mut pushes) {
-                    pushes.push_final(producer);
-                }
-            });
         }
+        package.consume(&*target.handle, InputId::ONLY, &mut pushes);
         pushes.acknowledge(package);
         self.admit_readers(dispatcher, pipeline);
     }
@@ -395,7 +349,7 @@ impl WorkerPool {
                 reached.0, pipeline.0,
                 "a worker's finish reaches its own breaker"
             );
-            target.handle.write(|breaker| call(breaker, InputId::ONLY))
+            call(&*target.handle, InputId::ONLY)
         };
         if target.concurrent {
             reach(pipeline, &mut |breaker, _| breaker.finish_parallel_input());
@@ -472,6 +426,7 @@ impl WorkerPool {
 
 #[cfg(test)]
 mod tests {
+    use crate::interpreter::ColumnValue;
     use indoc::formatdoc;
 
     use super::super::run_program_with_workers;
@@ -481,14 +436,58 @@ mod tests {
     };
     use crate::interpreter::{Tile, TileGuard, Tiling};
 
+    use crate::interpreter::tile_operators::{ProducerBase, TileProducer};
+    use std::sync::{Mutex, mpsc};
+    use std::time::Duration;
+
     fn evaluate(source: &str, dop: usize) -> super::super::Run {
         let mut context = GlobalContext::default();
         let mut program =
             compile_program(&mut context, &LoadedProgram::test(source), Box::new(|| {})).unwrap();
         run_program_with_workers(&mut program, 8, dop).unwrap()
     }
+    struct PausedInput {
+        inner: Box<dyn TileProducer>,
+        paused: TileGuard,
+        pause_on_release: bool,
+        entered: mpsc::Sender<()>,
+        resume: Mutex<mpsc::Receiver<()>>,
+    }
+    impl PausedInput {
+        fn pause(&self, guard: &TileGuard, releasing: bool) {
+            if releasing == self.pause_on_release && *guard == self.paused {
+                self.entered.send(()).unwrap();
+                self.resume
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(15))
+                    .unwrap();
+            }
+        }
+    }
+    impl TileProducer for PausedInput {
+        fn base(&self) -> &ProducerBase {
+            self.inner.base()
+        }
+        fn base_mut(&mut self) -> &mut ProducerBase {
+            self.inner.base_mut()
+        }
+        fn restates(&self) -> crate::interpreter::Restates {
+            self.inner.restates()
+        }
+        fn get_impl(&self, guard: TileGuard) -> Tile {
+            self.pause(&guard, false);
+            self.inner.get_impl(guard)
+        }
+        fn release_impl(&self, guard: TileGuard) {
+            self.pause(&guard, true);
+            self.inner.release_impl(guard);
+        }
+    }
+
     enum TestBreaker {
         Sink,
+        ScalarAggregate,
         MapAggregate,
         FlatMemo,
         NestedMemo,
@@ -501,6 +500,7 @@ mod tests {
 
     #[rstest_log::rstest]
     #[case::sink(TestBreaker::Sink)]
+    #[case::scalar_aggregate(TestBreaker::ScalarAggregate)]
     #[case::map_aggregate(TestBreaker::MapAggregate)]
     #[case::flat_memo(TestBreaker::FlatMemo)]
     #[case::nested_memo(TestBreaker::NestedMemo)]
@@ -517,7 +517,7 @@ mod tests {
         use crate::interpreter::{
             DataSink, Tile,
             tile_operators::{
-                MemoProducer, ProducerBase, SinkBreaker, TileProducer,
+                MemoProducer, SinkBreaker,
                 growing::{Input, KEYS, NestedInput, source},
                 guard_covers, map_aggregate_over,
                 test_helpers::{
@@ -526,47 +526,6 @@ mod tests {
             },
             types::BaseType,
         };
-        use std::sync::mpsc;
-        use std::time::Duration;
-
-        struct PausedInput {
-            inner: Box<dyn TileProducer>,
-            paused: TileGuard,
-            pause_on_release: bool,
-            entered: mpsc::Sender<()>,
-            resume: Mutex<mpsc::Receiver<()>>,
-        }
-        impl PausedInput {
-            fn pause(&self, guard: &TileGuard, releasing: bool) {
-                if releasing == self.pause_on_release && *guard == self.paused {
-                    self.entered.send(()).unwrap();
-                    self.resume
-                        .lock()
-                        .unwrap()
-                        .recv_timeout(Duration::from_secs(15))
-                        .unwrap();
-                }
-            }
-        }
-        impl TileProducer for PausedInput {
-            fn base(&self) -> &ProducerBase {
-                self.inner.base()
-            }
-            fn base_mut(&mut self) -> &mut ProducerBase {
-                self.inner.base_mut()
-            }
-            fn restates(&self) -> crate::interpreter::Restates {
-                self.inner.restates()
-            }
-            fn get_impl(&self, guard: TileGuard) -> Tile {
-                self.pause(&guard, false);
-                self.inner.get_impl(guard)
-            }
-            fn release_impl(&self, guard: TileGuard) {
-                self.pause(&guard, true);
-                self.inner.release_impl(guard);
-            }
-        }
         struct Sink(mpsc::Sender<Tile>);
         impl DataSink for Sink {
             fn process(&self, tile: &Tile) {
@@ -581,7 +540,7 @@ mod tests {
         let field = |key| if key == 0 { "left" } else { "right" };
         let record_tiling = Tiling::Record(
             [
-                ("left".into(), Tiling::Scalar(Extent::Base(BaseType::Int))),
+                ("left".into(), Tiling::cells(Extent::Base(BaseType::Int))),
                 ("right".into(), two_levels_of_ints().1),
             ]
             .into(),
@@ -629,10 +588,7 @@ mod tests {
                 TestBreaker::RecordMemoReleasing | TestBreaker::RecordMemoDiscarded => {
                     let tile = Tile::record(
                         [
-                            (
-                                "left".into(),
-                                Tile::Scalar(crate::interpreter::ColumnValue::Ints(vec![11])),
-                            ),
+                            ("left".into(), Tile::Scalar(ColumnValue::Ints(vec![11]))),
                             ("right".into(), two_levels_of_ints().0),
                         ]
                         .into(),
@@ -648,7 +604,7 @@ mod tests {
                     };
                     **codomain = Tile::grouped(
                         vec![0, 1],
-                        crate::interpreter::ColumnValue::UInts(vec![0, 0]),
+                        Tile::Scalar(ColumnValue::UInts(vec![0, 0])),
                         codomain.clone(),
                         Predicate::True,
                         Default::default(),
@@ -664,7 +620,9 @@ mod tests {
                     tile.compact();
                     Box::new(ProjectionSpy::new(tile, ty).0)
                 }
-                TestBreaker::FlatMemo => Box::new(Input::over(&source(0..2))),
+                TestBreaker::FlatMemo | TestBreaker::ScalarAggregate => {
+                    Box::new(Input::over(&source(0..2)))
+                }
                 TestBreaker::NestedMemo
                 | TestBreaker::NestedMemoReleasing
                 | TestBreaker::NestedMemoClosingEmpty => {
@@ -686,7 +644,16 @@ mod tests {
         let reader = PipelineId(1);
         let mut memo = None;
         let mut aggregate_sink = None;
-        let handle = match target {
+        let mut scalar = None;
+        let dispatcher = Dispatcher::new(
+            if !matches!(target, TestBreaker::Sink) {
+                vec![vec![], vec![0]]
+            } else {
+                vec![vec![], vec![]]
+            },
+            1,
+        );
+        let handle: WorkerBreaker = match target {
             TestBreaker::FlatMemo
             | TestBreaker::NestedMemo
             | TestBreaker::NestedMemoReleasing
@@ -696,20 +663,32 @@ mod tests {
             | TestBreaker::RecordMemoDiscarded => {
                 let tiling = input.tiling().clone();
                 let mut producer = MemoProducer::over(input, &tiling);
-                producer.base_mut().downstream = Some(Arc::new(Entry::new(reader, tiling)));
-                let chain: BreakerHandle = Arc::new(RwLock::new(producer));
+                producer
+                    .base_mut()
+                    .pushing_to(Arc::new(Entry::new(reader, tiling)));
+                let chain: BreakerHandle = Arc::new(producer);
                 memo = Some(chain.clone());
-                WorkerBreaker::Chain(chain)
+                chain
+            }
+            TestBreaker::ScalarAggregate => {
+                let output = Tiling::Aggregation {
+                    kind: AggregateKind::Sum,
+                    accumulator: Box::new(Tiling::cells(Extent::Base(BaseType::Int))),
+                };
+                let chain =
+                    crate::interpreter::tile_operators::aggregate_over(input, &output, &[reader.0]);
+                scalar = Some(chain.clone());
+                chain
             }
             TestBreaker::MapAggregate => {
                 let output = Tiling::data_function(
                     Extent::uint_range(KEYS),
                     Tiling::Aggregation {
                         kind: AggregateKind::Sum,
-                        accumulator: Box::new(Tiling::Scalar(Extent::Base(BaseType::Int))),
+                        accumulator: Box::new(Tiling::cells(Extent::Base(BaseType::Int))),
                     },
                 );
-                let producer = map_aggregate_over(input, &output, AggregateKind::Sum);
+                let producer = map_aggregate_over(input, &output, AggregateKind::Sum, &[reader.0]);
                 let chain =
                     crate::interpreter::tile_operators::test_helpers::first_breaker(&*producer)
                         .unwrap();
@@ -717,16 +696,14 @@ mod tests {
                     Arc::new(RwLock::new(Some(producer))),
                     Arc::new(Sink(delivered.clone())),
                 ));
-                chain.write().unwrap().base_mut().downstream =
-                    Some(Arc::new(Entry::new(reader, output)));
-                WorkerBreaker::Chain(chain)
+                chain
             }
             TestBreaker::Sink => {
                 let sink = SinkBreaker::new(
                     Arc::new(RwLock::new(Some(input))),
                     Arc::new(Sink(delivered)),
                 );
-                WorkerBreaker::Sink(Arc::new(RwLock::new(sink)))
+                Arc::new(sink)
             }
         };
         let workers = WorkerPool::new(
@@ -739,14 +716,6 @@ mod tests {
                 None,
             ],
             ScopeSteps::default(),
-        );
-        let dispatcher = Dispatcher::new(
-            if !matches!(target, TestBreaker::Sink) {
-                vec![vec![], vec![0]]
-            } else {
-                vec![vec![], vec![]]
-            },
-            1,
         );
         let pipeline = PipelineId(0);
         for key in 0..2 {
@@ -764,7 +733,7 @@ mod tests {
                 panic!("the reader must receive key {key}");
             };
             assert_eq!(package.pipeline, reader);
-            let memo = memo.read().unwrap();
+
             let tile = in_a_run(|| memo.get(package.guard.clone()));
             if record {
                 assert_eq!(package.guard, claim(key));
@@ -773,11 +742,7 @@ mod tests {
                 };
                 assert_eq!(
                     fields[field(key)].deepest_values(),
-                    &Tile::Scalar(crate::interpreter::ColumnValue::Ints(vec![if key == 0 {
-                        11
-                    } else {
-                        12
-                    }])),
+                    &Tile::Scalar(ColumnValue::Ints(vec![if key == 0 { 11 } else { 12 }])),
                 );
                 assert!(fields[field(1 - key)].is_empty());
             } else if nested {
@@ -803,7 +768,7 @@ mod tests {
                 };
                 assert_eq!(
                     tile.deepest_values(),
-                    &Tile::Scalar(crate::interpreter::ColumnValue::Ints(values))
+                    &Tile::Scalar(ColumnValue::Ints(values))
                 );
             } else {
                 assert_eq!(package.guard, claim(key));
@@ -833,12 +798,10 @@ mod tests {
             else {
                 panic!("sum")
             };
-            assert_eq!(terminal, crate::interpreter::ColumnValue::Bools(vec![true]));
+            assert_eq!(terminal, vec![true]);
             assert_eq!(
                 *accumulator,
-                Tile::Scalar(crate::interpreter::ColumnValue::Ints(vec![
-                    30 * key as i64 + 3
-                ]))
+                Tile::Scalar(ColumnValue::Ints(vec![30 * key as i64 + 3]))
             );
         };
         let timeout = Duration::from_secs(5);
@@ -863,15 +826,11 @@ mod tests {
             let waiting = matches!(dispatcher.try_claim(None), Next::Wait(_));
             if discard_output {
                 let memo = memo.as_ref().unwrap();
-                threads.spawn(|| {
-                    memo.read()
-                        .unwrap()
-                        .release(record_tiling.universal_guard())
-                });
+                threads.spawn(|| memo.release(record_tiling.universal_guard()));
                 // The reader can abandon its subscription while the writer releases its
                 // input. Its release promise is recorded before physical reclamation waits.
                 let deadline = std::time::Instant::now() + timeout;
-                while !memo.read().unwrap().obsolete_guard().is_universal() {
+                while !memo.obsolete_guard().is_universal() {
                     assert!(std::time::Instant::now() < deadline);
                     thread::yield_now();
                 }
@@ -892,6 +851,28 @@ mod tests {
             panic!("both packages acknowledged");
         };
         workers.finish(&dispatcher, pipeline, &mut |_, _| unreachable!());
+        if let Some(scalar) = scalar {
+            let package = dispatcher
+                .claim_of(reader)
+                .expect("the final sum was published");
+            let tile = in_a_run(|| scalar.get(package.guard.clone()));
+            let Tile::Aggregation {
+                accumulator,
+                terminal,
+                ..
+            } = tile
+            else {
+                panic!("expected a sum");
+            };
+            assert_eq!(terminal, vec![true]);
+            assert_eq!(*accumulator, Tile::Scalar(ColumnValue::Ints(vec![10])));
+            dispatcher.acknowledge(package);
+            assert_eq!(
+                dispatcher.outstanding(reader),
+                0,
+                "the sum was published once"
+            );
+        }
         if nested {
             while let Next::Package(package) = dispatcher.try_claim(Some(reader)) {
                 assert!(
@@ -917,6 +898,74 @@ mod tests {
         }
     }
 
+    /// The second ordered consume stalls inside its input. The first publication remains
+    /// readable through the subscription while the writer is inside that call.
+    #[test]
+    fn an_ordered_breaker_serves_published_output_during_its_next_pull() {
+        use super::*;
+        use crate::interpreter::tile_operators::{
+            MemoProducer,
+            growing::{Input, source},
+            share_breaker,
+            test_helpers::{int_entries, keys_between},
+        };
+
+        let (source_id, reader_id) = (PipelineId(0), PipelineId(1));
+        let (entered, pulling) = mpsc::channel();
+        let (resume, released) = mpsc::channel();
+        let input = PausedInput {
+            inner: Box::new(Input::over(&source(0..2))),
+            paused: keys_between(1, 1),
+            pause_on_release: false,
+            entered,
+            resume: Mutex::new(released),
+        };
+        let tiling = input.tiling().clone();
+        let mut memo = MemoProducer::over(Box::new(input), &tiling);
+        memo.base_mut()
+            .pushing_to(Arc::new(Entry::new(reader_id, tiling)));
+        let reader = share_breaker(memo);
+        let workers = WorkerPool::new(
+            2,
+            vec![
+                Some(WorkerPipeline::Breaker(WorkerTarget {
+                    handle: reader.shared_breaker().unwrap().clone(),
+                    concurrent: false,
+                })),
+                None,
+            ],
+            ScopeSteps::default(),
+        );
+        let mut dispatcher = Dispatcher::new(vec![vec![], vec![0]], 1);
+        dispatcher.order(source_id);
+        for key in 0..2 {
+            dispatcher.queue_for(source_id, &keys_between(key, key));
+        }
+        let consume = || {
+            let claim = dispatcher.claim_of(source_id).unwrap();
+            workers.consume(&dispatcher, claim, &mut |_, _| unreachable!());
+        };
+        consume();
+        let published = dispatcher.claim_of(reader_id).expect("first key published");
+        let (sent, received) = mpsc::channel();
+        let timeout = Duration::from_secs(5);
+        thread::scope(|threads| {
+            threads.spawn(consume);
+            pulling.recv_timeout(timeout).expect("second pull started");
+            threads.spawn(|| {
+                let tile = in_a_run(|| reader.get(published.guard.clone()));
+                sent.send(int_entries(&tile)).unwrap();
+            });
+            let rows = received.recv_timeout(timeout);
+            resume.send(()).unwrap();
+            assert_eq!(
+                rows.expect("read finished while the second pull was paused"),
+                vec![(0, 0)]
+            );
+        });
+        dispatcher.acknowledge(published);
+    }
+
     /// Both packages read row 7. Pause A during its pull or during release after its merge. B must
     /// publish, reach the sink and release just its field before A can return.
     #[rstest_log::rstest]
@@ -927,7 +976,7 @@ mod tests {
     ) {
         use super::*;
         use crate::interpreter::{ColumnValue, CurryLevel, Tile, types::BaseType};
-        let scalar = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let scalar = Tiling::cells(Extent::Base(BaseType::Int));
         let tiling = Tiling::data_function(
             Extent::uint_range(16),
             Tiling::Record([("a".into(), scalar.clone()), ("b".into(), scalar)].into()),
@@ -940,7 +989,7 @@ mod tests {
             .into(),
         );
         let row = Tile::data_function(
-            ColumnValue::UInts(vec![7]),
+            Tile::Scalar(ColumnValue::UInts(vec![7])),
             Box::new(record),
             Predicate::False,
             Default::default(),
@@ -1068,7 +1117,7 @@ mod tests {
             ccl::AggregateKind,
             interpreter::{ColumnValue, StoreClosures, types::BaseType},
         };
-        let int = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let int = Tiling::cells(Extent::Base(BaseType::Int));
         let store = Tiling::Store {
             domain: Extent::uint_range(16),
             codomain: Box::new(Tiling::Record([("balance".into(), int.clone())].into())),
@@ -1109,7 +1158,7 @@ mod tests {
         );
         let rows = Tile::grouped(
             vec![0],
-            ColumnValue::UInts(vec![7, 8]),
+            Tile::Scalar(ColumnValue::UInts(vec![7, 8])),
             Box::new(Tile::record(
                 [
                     ("account".into(), accounts),
@@ -1118,7 +1167,7 @@ mod tests {
                         Tile::Aggregation {
                             kind: AggregateKind::Sum,
                             accumulator: Box::new(Tile::Scalar(ColumnValue::Ints(totals.into()))),
-                            terminal: ColumnValue::Bools(finished.into()),
+                            terminal: finished.into(),
                         },
                     ),
                     ("id".into(), Tile::Scalar(ColumnValue::Ints(vec![7, 8]))),
@@ -1187,7 +1236,7 @@ mod tests {
         let (ty, rows) = customers_with_state([true, false], [3, 4]);
         let (spy, script) = ProjectionSpy::scripted(rows, ty.clone());
         let releases = spy.released.clone();
-        let mut memo = MemoProducer::over(Box::new(spy), &ty);
+        let memo = MemoProducer::over(Box::new(spy), &ty);
         memo.consume_in_pipeline(InputId::ONLY, ty.universal_guard());
         let sum = state_field(&ty, 8, "total");
         let account = state_field(&ty, 8, "account");
@@ -1229,7 +1278,7 @@ mod tests {
         let group = |starts, keys, values| {
             Tile::grouped(
                 starts,
-                ColumnValue::UInts(keys),
+                Tile::Scalar(ColumnValue::UInts(keys)),
                 Box::new(values),
                 Predicate::False,
                 Default::default(),
@@ -1286,7 +1335,7 @@ mod tests {
         use super::*;
         use crate::interpreter::types::BaseType;
         let collection = |values| Tiling::data_function(Extent::uint_range(16), values);
-        let scalar = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let scalar = Tiling::cells(Extent::Base(BaseType::Int));
         collection(Tiling::Record(
             [
                 ("id".into(), scalar.clone()),
@@ -1425,7 +1474,7 @@ mod tests {
         }
 
         let (spy, _, _) = ProjectionSpy::new(row.clone(), tiling.clone());
-        let mut cache = MemoProducer::over(Box::new(spy), tiling);
+        let cache = MemoProducer::over(Box::new(spy), tiling);
         cache.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
         let (paused, entered) = mpsc::channel();
         let (resume, resume_rx) = mpsc::channel();
@@ -1440,21 +1489,22 @@ mod tests {
         };
         let (source, sink) = (PipelineId(0), PipelineId(1));
         let mut memo = MemoProducer::over(Box::new(input), tiling);
-        memo.base_mut().downstream = Some(Arc::new(Entry::new(sink, tiling.clone())));
+        memo.base_mut()
+            .pushing_to(Arc::new(Entry::new(sink, tiling.clone())));
         let reader = share_breaker(memo);
         let chain = first_breaker(&*reader).unwrap();
         let (sent, tiles) = mpsc::channel();
-        let output = Arc::new(RwLock::new(SinkBreaker::new(
+        let output = Arc::new(SinkBreaker::new(
             Arc::new(RwLock::new(Some(reader))),
             Arc::new(Output(sent)),
-        )));
+        ));
         let mut dispatcher = Dispatcher::new(vec![vec![], vec![0]], 16);
         let execution = plan::Execution::new(&[None, None], &mut dispatcher);
         let workers = execution.worker_pool(&mut dispatcher, 2, |id| {
             Some(if id == source.0 {
-                WorkerBreaker::Chain(chain.clone())
+                chain.clone()
             } else {
-                WorkerBreaker::Sink(output.clone())
+                output.clone()
             })
         });
         for guard in [&paused_field, &ready_field] {
@@ -1477,7 +1527,7 @@ mod tests {
             });
             let first = tiles.recv_timeout(timeout);
             worker_b.join().unwrap();
-            let released = chain.read().unwrap().obsolete_guard();
+            let released = chain.obsolete_guard();
             resume.send(()).unwrap();
             worker_a.join().unwrap();
             let first =
@@ -1491,13 +1541,13 @@ mod tests {
         });
         assert_eq!(dispatcher.outstanding(sink), 0);
         assert!(tiles.try_recv().is_err());
-        let remaining = in_a_run(|| chain.read().unwrap().get(tiling.universal_guard()));
+        let remaining = in_a_run(|| chain.get(tiling.universal_guard()));
         // Check physical reclamation in the original memo too. The other day and
         // customer have the same item key and must retain their cells.
         let mut expected = row.clone();
         expected.remove_guarded(paused_field.union(&ready_field));
         expected.compact();
-        let cached = in_a_run(|| original.read().unwrap().get(tiling.universal_guard()));
+        let cached = in_a_run(|| original.get(tiling.universal_guard()));
         assert_eq!(cached, expected);
         (delivered.0, delivered.1, remaining)
     }
@@ -1518,11 +1568,7 @@ mod tests {
         let requested = keys_between(0, 5);
         let consume = |guard| {
             let mut pushes = dispatcher.pushes(PipelineId(0));
-            let snapshot = memo.consume_for_dispatch(InputId::ONLY, guard, &mut pushes);
-            assert!(
-                snapshot.is_none(),
-                "each package publishes its own completion"
-            );
+            memo.consume_for_dispatch(InputId::ONLY, guard, &mut pushes);
             dispatcher.land(pushes);
             let mut received = Vec::new();
             while let Next::Package(package) = dispatcher.try_claim(Some(PipelineId(1))) {
@@ -1555,8 +1601,8 @@ mod tests {
 
         let source = if transactions {
             indoc::indoc! {"
-                a: Mut(Int, Txn) := 0
-                b: Mut(Int, Txn) := 0
+                a: Cell(Int) := 0
+                b: Cell(Int) := 0
                 for x in [1, 2, 3]:
                     with begin():
                         a := a + x
@@ -1737,7 +1783,7 @@ mod tests {
             initial := 0
             for x in [1, 2, 3, 4]:
                 initial += x
-            total: Mut(Int, Txn) := initial
+            total: Cell(Int) := initial
             for r in [1, 2]:
                 with begin():
                     total := total - r
@@ -1766,7 +1812,7 @@ mod tests {
             .join(",");
         let source = formatdoc! {"
             xs = [{values}]
-            t: Mut(Int, Txn) := 0
+            t: Cell(Int) := 0
             for x in xs:
                 with begin():
                     t := t + max([x * k for k in [1, 2, 3]])

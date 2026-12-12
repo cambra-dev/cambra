@@ -110,7 +110,7 @@ fn dispatched_with(
 /// The pulls of every producer beneath a pipeline breaker in the chains under `roots`: what the
 /// breakers' inputs answered.
 fn pulls_beneath_breakers(roots: &[crate::interpreter::sinks::ProducerSlot]) -> u64 {
-    fn walk(producer: &mut dyn TileProducer, beneath: bool) -> u64 {
+    fn walk(producer: &dyn TileProducer, beneath: bool) -> u64 {
         let own = if beneath {
             producer
                 .base()
@@ -119,9 +119,9 @@ fn pulls_beneath_breakers(roots: &[crate::interpreter::sinks::ProducerSlot]) -> 
         } else {
             0
         };
-        let breaker = beneath || producer.as_breaking_mut().is_some();
+        let breaker = beneath || producer.as_breaking().is_some();
         let mut total = own;
-        producer.visit_input_producers_mut(&mut |_, input| total += walk(input, breaker));
+        producer.visit_chain_inputs(&mut |_, input| total += walk(input, breaker));
         total
     }
     roots
@@ -381,7 +381,7 @@ fn a_union_written_out_whole() {
             xs = [1, 2, 3]
             out << [x * 2 for x in xs] ++ [7, 8]
         "},
-        "Function [ `0(u0) -> 2, `0(u1) -> 4, `0(u2) -> 6, `1(u0) -> 7, `1(u1) -> 8 ]",
+        "Function [ `0(u0): 2, `0(u1): 4, `0(u2): 6, `1(u0): 7, `1(u1): 8 ]",
         &["Memo"],
     );
 }
@@ -1172,7 +1172,7 @@ fn a_map_in_the_first_of_two_inner_loops(#[case] source: &str, #[case] expected:
 #[rstest_log::rstest]
 #[case::a_counter(indoc! {"
     out = test_sink()
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     for r in [10, 20, 30]:
         with begin():
             pool := pool - r
@@ -1181,7 +1181,7 @@ fn a_map_in_the_first_of_two_inner_loops(#[case] source: &str, #[case] expected:
 // The last item is denied: a deny commits nothing and progresses through the source's release.
 #[case::a_grant_then_a_deny(indoc! {"
     out = test_sink()
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     for r in [70, 50]:
         with begin():
             if pool >= r:
@@ -1191,7 +1191,7 @@ fn a_map_in_the_first_of_two_inner_loops(#[case] source: &str, #[case] expected:
 // An item after the denied one, which the deny leaves the store unchanged for.
 #[case::a_deny_then_an_item(indoc! {"
     out = test_sink()
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     for r in [50, 70, 10]:
         with begin():
             if pool >= r:
@@ -1201,7 +1201,7 @@ fn a_map_in_the_first_of_two_inner_loops(#[case] source: &str, #[case] expected:
 // No item reaches the writer.
 #[case::over_no_item(indoc! {"
     out = test_sink()
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     for r in [r for r in [10, 20] if r > 50]:
         with begin():
             pool := pool - r
@@ -1219,7 +1219,7 @@ fn a_transaction(#[case] source: &str, #[case] expected: &str) {
 #[case::a_sum(indoc! {"
     out = test_sink()
     ys = [1, 2]
-    pool: Mut(Int, Txn) := sum(ys)
+    pool: Cell(Int) := sum(ys)
     for r in [1, 2]:
         with begin():
             pool := pool - r
@@ -1227,11 +1227,11 @@ fn a_transaction(#[case] source: &str, #[case] expected: &str) {
 "}, "0")]
 #[case::another_stores_final_value(indoc! {"
     out = test_sink()
-    a: Mut(Int, Txn) := 100
+    a: Cell(Int) := 100
     for r in [1, 2]:
         with begin():
             a := a - r
-    b: Mut(Int, Txn) := await_final(a)
+    b: Cell(Int) := await_final(a)
     for s in [1, 2]:
         with begin():
             b := b + s
@@ -1247,7 +1247,7 @@ fn a_transaction_seeded_from_a_pipeline(#[case] source: &str, #[case] expected: 
 // Both writers contend for one key: the first commits and the second denies.
 #[case::contending(indoc! {"
     out = test_sink()
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     for r in [60]:
         with begin():
             if pool >= r:
@@ -1262,7 +1262,7 @@ fn a_transaction_seeded_from_a_pipeline(#[case] source: &str, #[case] expected: 
 // before its first item commits: the deny stands only once decided again at that pool.
 #[case::a_deny_decided_ahead_of_a_commit(indoc! {"
     out = test_sink()
-    pool: Mut(Int, Txn) := 10
+    pool: Cell(Int) := 10
     for r in [-10, 15]:
         with begin():
             if pool >= r:
@@ -1275,7 +1275,7 @@ fn a_transaction_seeded_from_a_pipeline(#[case] source: &str, #[case] expected: 
 // Three writers contend for one key.
 #[case::three_writers(indoc! {"
     out = test_sink()
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     for r in [30, 30]:
         with begin():
             pool := pool - r
@@ -1292,7 +1292,7 @@ fn a_transaction_seeded_from_a_pipeline(#[case] source: &str, #[case] expected: 
 #[case::a_writer_over_a_pipeline(indoc! {"
     out = test_sink()
     rs = [10, 20]
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     for r in rs:
         with begin():
             pool := pool - r
@@ -1304,8 +1304,8 @@ fn a_transaction_seeded_from_a_pipeline(#[case] source: &str, #[case] expected: 
 // Each writer writes a key of its own.
 #[case::disjoint(indoc! {"
     out = test_sink()
-    a: Mut(Int, Txn) := 0
-    b: Mut(Int, Txn) := 0
+    a: Cell(Int) := 0
+    b: Cell(Int) := 0
     for r in [1, 2, 3]:
         with begin():
             a := a + r
@@ -1316,7 +1316,7 @@ fn a_transaction_seeded_from_a_pipeline(#[case] source: &str, #[case] expected: 
 "}, "36")]
 #[case::seeded_from_a_pipeline(indoc! {"
     out = test_sink()
-    pool: Mut(Int, Txn) := sum([y * 2 for y in [1, 2]]) + 100
+    pool: Cell(Int) := sum([y * 2 for y in [1, 2]]) + 100
     for r in [60]:
         with begin():
             pool := pool - r
@@ -1328,7 +1328,7 @@ fn a_transaction_seeded_from_a_pipeline(#[case] source: &str, #[case] expected: 
 #[case::seeded_from_a_sum(indoc! {"
     out = test_sink()
     ys = [1, 2]
-    pool: Mut(Int, Txn) := sum(ys)
+    pool: Cell(Int) := sum(ys)
     for r in [1]:
         with begin():
             pool := pool - r
@@ -1339,7 +1339,7 @@ fn a_transaction_seeded_from_a_pipeline(#[case] source: &str, #[case] expected: 
 "}, "1")]
 #[case::a_writer_over_a_concatenation(indoc! {"
     out = test_sink()
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     for r in [1, 2] ++ [3]:
         with begin():
             pool := pool - r
@@ -1350,7 +1350,7 @@ fn a_transaction_seeded_from_a_pipeline(#[case] source: &str, #[case] expected: 
 "}, "89")]
 #[case::two_writers_over_concatenations(indoc! {"
     out = test_sink()
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     for r in [1] ++ [2, 3]:
         with begin():
             pool := pool - r
@@ -1363,7 +1363,7 @@ fn a_transaction_store_of_several_writers(#[case] source: &str, #[case] expected
     answers(source, expected, &["Commit", "SinkBreaker"]);
     let (_, planned) = dispatched(source, 1);
     let writers = source.matches("with begin()").count();
-    let stores = source.matches(", Txn) :=").count();
+    let stores = source.matches(": Cell(").count();
     assert_eq!(
         planned
             .iter()
@@ -1434,7 +1434,7 @@ fn several_writers_serialize_ready_proposals(
 ) {
     let source = formatdoc! {"
         out = test_sink()
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         {prelude}
         for r in {first}:
             with begin():
@@ -1484,7 +1484,7 @@ fn two_ready_writers_over_sources_of_different_lengths(#[values(1, 2, usize::MAX
     let source = indoc! {"
         a = test_sink()
         b = test_sink()
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in [10, 20, 30]:
             with begin():
                 pool := pool - r
@@ -1630,7 +1630,7 @@ fn deliveries() -> [(&'static str, Vec<Batch>); 3] {
 #[case::absent_keys_in_a_transaction(
     indoc! {"
         out = test_sink()
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in source1():
             with begin():
                 pool := pool - r
@@ -1642,7 +1642,7 @@ fn deliveries() -> [(&'static str, Vec<Batch>); 3] {
 #[case::absent_keys_in_a_transaction_beside_a_ready_writer(
     indoc! {"
         out = test_sink()
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in [10, 20]:
             with begin():
                 pool := pool - r
@@ -1668,7 +1668,7 @@ fn deliveries() -> [(&'static str, Vec<Batch>); 3] {
 #[case::an_item_ahead_of_its_completion_in_a_transaction(
     indoc! {"
         out = test_sink()
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in source1():
             with begin():
                 pool := pool - r
@@ -1680,7 +1680,7 @@ fn deliveries() -> [(&'static str, Vec<Batch>); 3] {
 #[case::two_items_ahead_of_their_completion_in_a_transaction(
     indoc! {"
         out = test_sink()
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in source1():
             with begin():
                 pool := pool - r
@@ -1740,7 +1740,7 @@ fn a_loop_over_a_let_bound_map_of_a_live_source(
 #[rstest_log::rstest]
 #[case::every_item(indoc! {"
     out = test_sink()
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     for r in source1():
         with begin():
             pool := pool - r
@@ -1748,7 +1748,7 @@ fn a_loop_over_a_let_bound_map_of_a_live_source(
 "}, [85, 45, 85])]
 #[case::with_denies(indoc! {"
     out = test_sink()
-    pool: Mut(Int, Txn) := 10
+    pool: Cell(Int) := 10
     for r in source1():
         with begin():
             if pool >= r:
@@ -1786,7 +1786,7 @@ fn two_writers_over_a_live_source(
 ) {
     let source = indoc! {"
         out = test_sink()
-        pool: Mut(Int, Txn) := 1000
+        pool: Cell(Int) := 1000
         for r in source1():
             with begin():
                 pool := pool - r
@@ -1860,7 +1860,7 @@ fn live_writers_commit_ready_product_rows(
 ) {
     let source = formatdoc! {"
         out = test_sink()
-        pool: Mut(Int, Txn) := 1000
+        pool: Cell(Int) := 1000
         for r in {items}:
             with begin():
                 pool := pool - r
@@ -1926,7 +1926,7 @@ fn a_live_product_writer_beside_an_independent_ready_writer(
     let sink = ctx.register_test_sink("out");
     let text = indoc! {"
         out = test_sink()
-        pool: Mut(Int, Txn) := 1000
+        pool: Cell(Int) := 1000
         for r in [x * y for x in source1() for y in source2()]:
             with begin():
                 pool := pool - r
@@ -2025,7 +2025,7 @@ fn a_ready_writer_commits_beside_an_idle_sibling_and_the_last_to_finish_settles_
     let text = indoc! {"
         out = test_sink()
         settled = test_sink()
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in [10, 20]:
             with begin():
                 pool := pool - r
@@ -2091,7 +2091,7 @@ fn interleaved_live_writers_keep_every_withdrawal(#[values(1, usize::MAX)] rows:
     let text = indoc! {"
         out = test_sink()
         settled = test_sink()
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in source1():
             with begin():
                 pool := pool - r
@@ -2164,7 +2164,7 @@ fn a_writer_over_a_concatenation_beside_one_over_a_live_source(
 ) {
     let source = indoc! {"
         out = test_sink()
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in source1():
             with begin():
                 pool := pool - r
@@ -2199,7 +2199,7 @@ fn a_feed_inside_a_transaction_over_a_live_source(
 ) {
     let source = indoc! {"
         out = test_sink()
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in source1():
             with begin():
                 pool := pool - r
@@ -2293,12 +2293,12 @@ fn a_loop_over_a_let_bound_live_list_steps_before_the_source_ends(
             n := n + x
             out << n
     "};
-    fn decided_by_store(producer: &mut dyn TileProducer) -> Option<crate::interpreter::TileGuard> {
+    fn decided_by_store(producer: &dyn TileProducer) -> Option<crate::interpreter::TileGuard> {
         if producer.name().starts_with("InductionStore") {
-            return producer.as_breaking_mut().map(|store| store.complete());
+            return producer.as_breaking().map(|store| store.complete());
         }
         let mut decided = None;
-        producer.visit_input_producers_mut(&mut |_, input| {
+        producer.visit_chain_inputs(&mut |_, input| {
             decided = decided.take().or_else(|| decided_by_store(input));
         });
         decided
@@ -2327,7 +2327,7 @@ fn a_transaction_over_a_let_bound_list() {
         indoc! {"
             out = test_sink()
             rs = [10, 20, 30]
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in rs:
                 with begin():
                     pool := pool - r
@@ -2748,7 +2748,7 @@ fn a_loop_over_a_source_yielding_out_of_order_fails_the_prefix_check() {
 fn a_transaction_over_a_source_yielding_out_of_order(#[values(1, usize::MAX)] rows: usize) {
     let source = indoc! {"
         out = test_sink()
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for x in source1():
             with begin():
                 pool := pool - x
@@ -2767,7 +2767,7 @@ fn a_transaction_with_replies_over_a_source_yielding_out_of_order(
 ) {
     let source = indoc! {"
         out = test_sink()
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for x in source1():
             with begin():
                 pool := pool - x
@@ -3304,15 +3304,15 @@ fn a_cartesian_product_of_two_live_sources(
             feed.set_yield_predicate(decided);
         }
     };
-    fn product_decided(producer: &mut dyn TileProducer) -> Option<crate::interpreter::TileGuard> {
+    fn product_decided(producer: &dyn TileProducer) -> Option<crate::interpreter::TileGuard> {
         if producer.name().starts_with("IterateExtent#")
             && matches!(producer.tiling().domain_extent(), Some(Extent::Record(_)))
         {
-            assert!(producer.as_breaking_mut().is_none());
+            assert!(producer.as_breaking().is_none());
             return Some(producer.get(producer.tiling().universal_guard()).to_guard());
         }
         let mut found = None;
-        producer.visit_input_producers_mut(&mut |_, input| {
+        producer.visit_chain_inputs(&mut |_, input| {
             if found.is_none() {
                 found = product_decided(input);
             }
@@ -3449,7 +3449,7 @@ fn a_loop_over_two_open_product_dimensions(#[values(1, usize::MAX)] rows: usize)
 #[case::a_live_store(indoc! {"
     out = test_sink()
     ys = [1, 2]
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     for r in source1():
         with begin():
             pool := pool - r
@@ -3611,23 +3611,20 @@ impl crate::interpreter::dispatcher::RunObserver for PauseAtOnce {
 #[rstest_log::rstest]
 #[case::a_map(
     "[x * 10 for x in source1()]",
-    "[u0 -> 10, u1 -> 20, u2 -> 30, u3 -> 40, u4 -> 50]"
+    "[u0: 10, u1: 20, u2: 30, u3: 40, u4: 50]"
 )]
-#[case::a_filter(
-    "[x for x in source1() if x != 2]",
-    "[u0 -> 1, u2 -> 3, u3 -> 4, u4 -> 5]"
-)]
+#[case::a_filter("[x for x in source1() if x != 2]", "[u0: 1, u2: 3, u3: 4, u4: 5]")]
 #[case::a_group_by("sum([sum(g) for g in groupby(source1(), \\x -> x > 2)])", "15")]
 #[case::a_sum("sum(source1())", "15")]
 #[case::a_live_product("sum([x * y for x in source1() for y in source1()])", "225")]
 #[case::a_live_static_product("sum([x * y for x in source1() for y in [10, 20]])", "450")]
 #[case::a_static_read(
     "[x + sum([1, 2]) for x in source1()]",
-    "[u0 -> 4, u1 -> 5, u2 -> 6, u3 -> 7, u4 -> 8]"
+    "[u0: 4, u1: 5, u2: 6, u3: 7, u4: 8]"
 )]
 #[case::a_live_read(
     "[x + sum(source1()) for x in source1()]",
-    "[u0 -> 16, u1 -> 17, u2 -> 18, u3 -> 19, u4 -> 20]"
+    "[u0: 16, u1: 17, u2: 18, u3: 19, u4: 20]"
 )]
 #[case::a_loop(indoc! {"
     total := 0
@@ -3643,7 +3640,7 @@ impl crate::interpreter::dispatcher::RunObserver for PauseAtOnce {
     total
 "}, "15")]
 #[case::a_transaction(indoc! {"
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     for x in source1():
         with begin():
             pool := pool - x
@@ -3656,30 +3653,49 @@ impl crate::interpreter::dispatcher::RunObserver for PauseAtOnce {
             total += x * y
     total
 "}, "45")]
+#[case::a_loop_over_a_list_reading_a_live_sum(indoc! {"
+    total := 0
+    for x in [1, 2]:
+        total += x * sum(source1())
+    total
+"}, "45")]
+#[case::a_loop_over_a_filtered_list_reading_a_live_sum(indoc! {"
+    total := 0
+    for x in [y for y in [1, 2, 3] if y != 2]:
+        total += x * sum(source1())
+    total
+"}, "60")]
+#[case::a_nested_loop_over_lists_reading_a_live_sum(indoc! {"
+    total := 0
+    for x in [1, 2]:
+        for y in [1, 2]:
+            total += x * y * sum(source1())
+    total
+"}, "135")]
 #[case::an_equality_join(
     "[x for x in source1() for y in [2, 4] if x == y]",
-    "[(_0: u1, _1: u0) -> 2, (_0: u3, _1: u1) -> 4]"
+    "[(_0: u1, _1: u0): 2, (_0: u3, _1: u1): 4]"
 )]
 #[case::a_collection_per_row(
     "[[y * x for y in source1()] for x in [1, 2]]",
-    "[u0 -> [u0 -> 1, u1 -> 2, u2 -> 3, u3 -> 4, u4 -> 5], \
-      u1 -> [u0 -> 2, u1 -> 4, u2 -> 6, u3 -> 8, u4 -> 10]]"
+    "[u0: [u0: 1, u1: 2, u2: 3, u3: 4, u4: 5], \
+      u1: [u0: 2, u1: 4, u2: 6, u3: 8, u4: 10]]"
 )]
 #[case::a_record_component(indoc! {"
     r = (n=1, xs=source1())
     r.xs
-"}, "[u0 -> 1, u1 -> 2, u2 -> 3, u3 -> 4, u4 -> 5]")]
+"}, "[u0: 1, u1: 2, u2: 3, u3: 4, u4: 5]")]
 #[case::a_field_of_a_bound_tuple_row(indoc! {"
     xs = [(x, [y * x for y in source1()]) for x in [1, 2]]
     [p.0 for p in xs]
-"}, "[u0 -> 1, u1 -> 2]")]
+"}, "[u0: 1, u1: 2]")]
 #[case::a_bound_tuple_row(indoc! {"
     xs = [(x, [y * x for y in source1()]) for x in [1, 2]]
     [p.1 for p in xs]
-"}, "[u0 -> [u0 -> 1, u1 -> 2, u2 -> 3, u3 -> 4, u4 -> 5], \
-      u1 -> [u0 -> 2, u1 -> 4, u2 -> 6, u3 -> 8, u4 -> 10]]")]
+"}, "[u0: [u0: 1, u1: 2, u2: 3, u3: 4, u4: 5], \
+      u1: [u0: 2, u1: 4, u2: 6, u3: 8, u4: 10]]")]
 #[case::a_transaction_over_a_concatenation(indoc! {"
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     for r in [x for x in source1()] ++ [5]:
         with begin():
             pool := pool - r
@@ -3758,17 +3774,17 @@ fn one_key_batches_then_empty(batches: u64) -> Vec<Batch> {
 
 /// Main-output packages produce the expected values and a terminal completion statement.
 #[rstest_log::rstest]
-#[case::a_map("[x * 10 for x in source1()]", "[u0 -> 10, u1 -> 20, u2 -> 30]")]
-#[case::a_filter_dropping_a_key("[x for x in source1() if x != 2]", "[u0 -> 1, u2 -> 3]")]
+#[case::a_map("[x * 10 for x in source1()]", "[u0: 10, u1: 20, u2: 30]")]
+#[case::a_filter_dropping_a_key("[x for x in source1() if x != 2]", "[u0: 1, u2: 3]")]
 #[case::a_sum("sum(source1())", "6")]
 #[case::a_filter_reading_a_sum(
     "[x for x in source1() if sum([1, 2, 3]) > 5]",
-    "[u0 -> 1, u1 -> 2, u2 -> 3]"
+    "[u0: 1, u1: 2, u2: 3]"
 )]
-#[case::a_map_reading_a_sum("[x + sum([1, 2]) for x in source1()]", "[u0 -> 4, u1 -> 5, u2 -> 6]")]
+#[case::a_map_reading_a_sum("[x + sum([1, 2]) for x in source1()]", "[u0: 4, u1: 5, u2: 6]")]
 #[case::a_filter_reading_a_live_sum(
     "[x for x in source1() if sum(source1()) > 2]",
-    "[u0 -> 1, u1 -> 2, u2 -> 3]"
+    "[u0: 1, u1: 2, u2: 3]"
 )]
 fn the_main_output_delivers_its_complete_value(
     #[case] source: &str,
@@ -4054,7 +4070,7 @@ fn a_sum_over_a_live_source_reading_a_sum_over_it(#[values(1, usize::MAX)] rows:
 #[rstest_log::rstest]
 #[case::a_static_arm_reading_a_sum(
     "[x for x in source1()] ++ [y + sum([10, 20]) for y in [0]]",
-    "[`0(u0) -> 1, `0(u1) -> 2, `0(u2) -> 3, `0(u3) -> 4, `0(u4) -> 5, `1(u0) -> 30]"
+    "[`0(u0): 1, `0(u1): 2, `0(u2): 3, `0(u3): 4, `0(u4): 5, `1(u0): 30]"
 )]
 #[case::a_sum_of_a_static_arm_reading_a_sum(
     "sum([x for x in source1()] ++ [y + sum([10, 20]) for y in [0]])",
@@ -4070,7 +4086,7 @@ fn a_sum_over_a_live_source_reading_a_sum_over_it(#[values(1, usize::MAX)] rows:
         ys = [y * 10 for y in [1, 2]]
         [x for x in source1()] ++ ys
     "},
-    "[`0(u0) -> 1, `0(u1) -> 2, `0(u2) -> 3, `0(u3) -> 4, `0(u4) -> 5, `1(u0) -> 10, `1(u1) -> 20]"
+    "[`0(u0): 1, `0(u1): 2, `0(u2): 3, `0(u3): 4, `0(u4): 5, `1(u0): 10, `1(u1): 20]"
 )]
 #[case::a_field_of_a_let_bound_record(
     indoc! {"
@@ -4100,7 +4116,7 @@ fn rendered_in_key_order(value: &Value) -> String {
             entries.sort();
             let entries: Vec<String> = entries
                 .into_iter()
-                .map(|(key, value)| format!("{key} -> {value}"))
+                .map(|(key, value)| format!("{key}: {value}"))
                 .collect();
             format!("[{}]", entries.join(", "))
         }
@@ -4125,7 +4141,7 @@ fn rendered_in_key_order(value: &Value) -> String {
 #[case::a_transaction_reading_a_sum(indoc! {"
     out = test_sink()
     ys = [1, 2]
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     for x in source1():
         with begin():
             pool := pool - x - sum(ys)
@@ -4140,7 +4156,7 @@ fn rendered_in_key_order(value: &Value) -> String {
 "}, Value::Int(5), &["held"])]
 #[case::a_transaction_seeded_from_a_sum(indoc! {"
     out = test_sink()
-    pool: Mut(Int, Txn) := sum([60, 40])
+    pool: Cell(Int) := sum([60, 40])
     for x in source1():
         with begin():
             pool := pool - x
@@ -4172,7 +4188,7 @@ fn rendered_in_key_order(value: &Value) -> String {
 "}, Value::Int(765), &["held"])]
 #[case::a_transaction_reading_a_sum_of_the_source(indoc! {"
     out = test_sink()
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     for x in source1():
         with begin():
             pool := pool - sum(source1())
@@ -4180,7 +4196,7 @@ fn rendered_in_key_order(value: &Value) -> String {
 "}, Value::Int(25), &["held"])]
 #[case::a_transaction_seeded_from_a_sum_of_the_source(indoc! {"
     out = test_sink()
-    pool: Mut(Int, Txn) := sum(source1())
+    pool: Cell(Int) := sum(source1())
     for x in source1():
         with begin():
             pool := pool - x
@@ -4189,7 +4205,7 @@ fn rendered_in_key_order(value: &Value) -> String {
 #[case::a_loop_seeded_from_a_transaction(indoc! {"
     out = test_sink()
     rs = [10, 20]
-    a: Mut(Int, Txn) := 100
+    a: Cell(Int) := 100
     for r in rs:
         with begin():
             a := a - r
@@ -4200,7 +4216,7 @@ fn rendered_in_key_order(value: &Value) -> String {
 "}, Value::Int(85), &["held"])]
 #[case::two_writers_seeded_from_a_sum_of_the_source(indoc! {"
     out = test_sink()
-    pool: Mut(Int, Txn) := sum(source1())
+    pool: Cell(Int) := sum(source1())
     for x in source1():
         with begin():
             pool := pool - x
@@ -4211,7 +4227,7 @@ fn rendered_in_key_order(value: &Value) -> String {
 "}, Value::Int(-15), &["held", "held"])]
 #[case::a_transaction_over_a_concatenation_seeded_from_a_sum_of_the_source(indoc! {"
     out = test_sink()
-    pool: Mut(Int, Txn) := sum(source1())
+    pool: Cell(Int) := sum(source1())
     for r in [x for x in source1()] ++ [5]:
         with begin():
             pool := pool - r
@@ -4219,7 +4235,7 @@ fn rendered_in_key_order(value: &Value) -> String {
 "}, Value::Int(-5), &["held"])]
 #[case::two_writers_one_reading_a_sum_of_the_source(indoc! {"
     out = test_sink()
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     for x in source1():
         with begin():
             pool := pool - sum(source1())
@@ -4230,7 +4246,7 @@ fn rendered_in_key_order(value: &Value) -> String {
 "}, Value::Int(10), &["held", "held"])]
 #[case::a_writer_over_a_list_seeded_from_a_sum_of_the_source(indoc! {"
     out = test_sink()
-    pool: Mut(Int, Txn) := sum(source1())
+    pool: Cell(Int) := sum(source1())
     for r in [1, 2]:
         with begin():
             pool := pool - r
@@ -4314,7 +4330,7 @@ fn a_writer_reading_a_sum_of_its_live_source_waits_for_the_source(
     let (value, _) = dispatched_live(
         indoc! {"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for x in source1():
                 with begin():
                     pool := pool - sum(source1())
@@ -4345,7 +4361,7 @@ fn a_parked_writer_finishes_while_an_unrelated_live_source_stays_open(
     let source = indoc! {"
         settled = test_sink()
         other = test_sink()
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for x in source1():
             with begin():
                 pool := pool - sum(source1())
@@ -4399,8 +4415,8 @@ fn closing_a_key_without_a_new_commit_notifies_its_readers() {
         final_b = test_sink()
         reply_sum = test_sink()
         replies: Feed(_)
-        a: Mut(Int, Txn) := 0
-        b: Mut(Int, Txn) := 0
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
         for x in source1():
             with begin():
                 a += x
@@ -4466,7 +4482,7 @@ fn a_waiting_attempt_reads_the_store_at_its_snapshot(#[values(1, usize::MAX)] ro
     let (value, _) = dispatched_live(
         indoc! {"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for x in [1, 2, 3, 4, 5]:
                 with begin():
                     pool := pool - sum(source1())
@@ -4517,7 +4533,7 @@ fn a_stale_retry_waits_for_a_dependency_its_first_attempt_did_not_read(
     let settled = ctx.register_test_sink("settled");
     let source = indoc! {"
         settled = test_sink()
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for x in [1]:
             with begin():
                 if pool == 100:
@@ -4602,7 +4618,7 @@ fn a_writer_over_a_concatenation_with_a_live_source(
     let (value, planned) = dispatched_live(
         indoc! {"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [x for x in source1()] ++ [5]:
                 with begin():
                     pool := pool - r
@@ -4640,7 +4656,7 @@ fn a_writer_over_another_concatenation_with_a_live_source(
     let (value, _) = dispatched_live(
         &formatdoc! {"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             {binding}
             for r in {concatenation}:
                 with begin():
@@ -4662,30 +4678,30 @@ fn a_writer_over_another_concatenation_with_a_live_source(
 #[case::the_source_first(
     "[x for x in source1()] ++ [5]",
     &[
-        "[`1(u0) -> 5]",
-        "[`0(u0) -> 1, `0(u1) -> 2, `1(u0) -> 5]",
-        "[`0(u0) -> 1, `0(u1) -> 2, `0(u2) -> 3, `0(u3) -> 4, `1(u0) -> 5]",
-        "[`0(u0) -> 1, `0(u1) -> 2, `0(u2) -> 3, `0(u3) -> 4, `0(u4) -> 5, `1(u0) -> 5]",
+        "[`1(u0): 5]",
+        "[`0(u0): 1, `0(u1): 2, `1(u0): 5]",
+        "[`0(u0): 1, `0(u1): 2, `0(u2): 3, `0(u3): 4, `1(u0): 5]",
+        "[`0(u0): 1, `0(u1): 2, `0(u2): 3, `0(u3): 4, `0(u4): 5, `1(u0): 5]",
     ],
 )]
 #[case::two_live_arms(
     "[x for x in source1()] ++ [x * 10 for x in source1()]",
     &[
         "",
-        "[`0(u0) -> 1, `0(u1) -> 2, `1(u0) -> 10, `1(u1) -> 20]",
-        "[`0(u0) -> 1, `0(u1) -> 2, `0(u2) -> 3, `0(u3) -> 4, `1(u0) -> 10, `1(u1) -> 20, \
-          `1(u2) -> 30, `1(u3) -> 40]",
-        "[`0(u0) -> 1, `0(u1) -> 2, `0(u2) -> 3, `0(u3) -> 4, `0(u4) -> 5, `1(u0) -> 10, \
-          `1(u1) -> 20, `1(u2) -> 30, `1(u3) -> 40, `1(u4) -> 50]",
+        "[`0(u0): 1, `0(u1): 2, `1(u0): 10, `1(u1): 20]",
+        "[`0(u0): 1, `0(u1): 2, `0(u2): 3, `0(u3): 4, `1(u0): 10, `1(u1): 20, \
+          `1(u2): 30, `1(u3): 40]",
+        "[`0(u0): 1, `0(u1): 2, `0(u2): 3, `0(u3): 4, `0(u4): 5, `1(u0): 10, \
+          `1(u1): 20, `1(u2): 30, `1(u3): 40, `1(u4): 50]",
     ],
 )]
 #[case::the_list_first(
     "[5] ++ [x for x in source1()]",
     &[
-        "[`0(u0) -> 5]",
-        "[`0(u0) -> 5, `1(u0) -> 1, `1(u1) -> 2]",
-        "[`0(u0) -> 5, `1(u0) -> 1, `1(u1) -> 2, `1(u2) -> 3, `1(u3) -> 4]",
-        "[`0(u0) -> 5, `1(u0) -> 1, `1(u1) -> 2, `1(u2) -> 3, `1(u3) -> 4, `1(u4) -> 5]",
+        "[`0(u0): 5]",
+        "[`0(u0): 5, `1(u0): 1, `1(u1): 2]",
+        "[`0(u0): 5, `1(u0): 1, `1(u1): 2, `1(u2): 3, `1(u3): 4]",
+        "[`0(u0): 5, `1(u0): 1, `1(u1): 2, `1(u2): 3, `1(u3): 4, `1(u4): 5]",
     ],
 )]
 fn a_writer_over_a_concatenation_replies_each_available_item_before_the_source_closes(
@@ -4695,7 +4711,7 @@ fn a_writer_over_a_concatenation_replies_each_available_item_before_the_source_c
 ) {
     let source = formatdoc! {"
         out = test_sink()
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in {items}:
             with begin():
                 pool := pool - r
@@ -4735,7 +4751,7 @@ fn a_writer_over_a_concatenation_replies_each_available_item_before_the_source_c
 #[case::at_main(indoc! {"
     ys = [y * 10 for y in source1()]
     [x for x in source1()] ++ ys
-"}, "[`0(u0) -> 1, `0(u1) -> 2, `0(u2) -> 3, `0(u3) -> 4, `0(u4) -> 5, `1(u0) -> 10, `1(u1) -> 20, `1(u2) -> 30, `1(u3) -> 40, `1(u4) -> 50]")]
+"}, "[`0(u0): 1, `0(u1): 2, `0(u2): 3, `0(u3): 4, `0(u4): 5, `1(u0): 10, `1(u1): 20, `1(u2): 30, `1(u3): 40, `1(u4): 50]")]
 fn an_arm_of_a_live_concatenation_reading_a_live_map(
     #[case] source: &str,
     #[case] expected: &str,
@@ -4761,7 +4777,7 @@ fn an_arm_of_a_live_concatenation_reading_a_live_map(
 "}, 6 + 3 * 10)]
 #[case::a_transaction(indoc! {"
     out = test_sink()
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     for x in source1():
         with begin():
             pool := pool - x - sum(source2())
@@ -4871,7 +4887,7 @@ fn a_sum_over_a_live_source_at_main(
 fn a_transaction_takes_each_delivery_once_its_seed_is_final(#[values(1, usize::MAX)] rows: usize) {
     let source = indoc! {"
         out = test_sink()
-        pool: Mut(Int, Txn) := sum(source2())
+        pool: Cell(Int) := sum(source2())
         for x in source1():
             with begin():
                 pool := pool + x
@@ -4973,7 +4989,7 @@ fn a_loop_seeded_from_a_static_store_takes_each_delivery(#[values(1, usize::MAX)
     let source = indoc! {"
         out = test_sink()
         rs = [10, 20]
-        a: Mut(Int, Txn) := 100
+        a: Cell(Int) := 100
         for r in rs:
             with begin():
                 a := a - r
@@ -5058,7 +5074,7 @@ fn a_loop_seeded_from_a_static_store_takes_each_delivery(#[values(1, usize::MAX)
 #[case::a_store_s_final_value(indoc! {"
     out = test_sink()
     rs = [10, 20]
-    a: Mut(Int, Txn) := 100
+    a: Cell(Int) := 100
     for r in rs:
         with begin():
             a := a - r
@@ -5218,7 +5234,7 @@ fn small_morsels_preserve_nested_collection_values(
 #[rstest::rstest]
 #[case::accumulator(indoc! {r#"
     out = test_sink()
-    store: Mut(Int, Txn) := 0
+    store: Cell(Int) := 0
     cnt: Mut(Int) := 0
     for r in [10, 20, 30]:
         cnt := cnt + 1
@@ -5229,7 +5245,7 @@ fn small_morsels_preserve_nested_collection_values(
 #[case::carried_read(indoc! {r#"
     out = test_sink()
     cnt := 0
-    a: Mut(Int, Txn) := 0
+    a: Cell(Int) := 0
     for x in [1, 2, 3, 4]:
         if x > 2:
             cnt := cnt + 1
@@ -5240,8 +5256,8 @@ fn small_morsels_preserve_nested_collection_values(
 #[case::second_store(indoc! {r#"
     out = test_sink()
     cnt := 0
-    a: Mut(Int, Txn) := 0
-    b: Mut(Int, Txn) := 0
+    a: Cell(Int) := 0
+    b: Cell(Int) := 0
     for x in [1, 2]:
         cnt := cnt + 1
         with begin():
@@ -5256,7 +5272,7 @@ fn small_morsels_preserve_nested_collection_values(
 #[case::ordered_replies(indoc! {r#"
     out = test_sink()
     resps: Feed(_)
-    store: Mut(Int, Txn) := 0
+    store: Cell(Int) := 0
     cnt: Mut(Int) := 0
     for r in [10, 20, 30]:
         cnt := cnt + 1
@@ -5272,7 +5288,7 @@ fn small_morsels_preserve_nested_collection_values(
 #[case::gated_replies(indoc! {r#"
     out = test_sink()
     resps: Feed(_)
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     cnt: Mut(Int) := 0
     for r in [70, 50, 20]:
         cnt := cnt + 1
@@ -5300,12 +5316,12 @@ fn small_morsels_refresh_transaction_sources(
 #[rstest_log::rstest]
 #[case::rows_of_a_list(
     "xs = [(x, [y * x for y in source1()]) for x in [1, 2]]",
-    "[u0 -> 1, u1 -> 2]",
+    "[u0: 1, u1: 2]",
     true
 )]
 #[case::rows_of_a_live_source(
     "xs = [(x, [y * x for y in [1, 2]]) for x in source1()]",
-    "[u0 -> 1, u1 -> 2, u2 -> 3, u3 -> 4, u4 -> 5]",
+    "[u0: 1, u1: 2, u2: 3, u3: 4, u4: 5]",
     false
 )]
 fn a_plain_field_of_rows_whose_other_field_grows_is_complete_once_held(
@@ -5342,7 +5358,7 @@ fn canonical(value: &Value) -> String {
                 .iter()
                 .map(|binding| {
                     format!(
-                        "{} -> {}",
+                        "{}: {}",
                         canonical(&binding.input),
                         canonical(&binding.output)
                     )
@@ -5372,18 +5388,18 @@ fn canonical(value: &Value) -> String {
 #[case::equality_join(
     "out << [x for x in source1() for y in [2, 4] if x == y]",
     &[
-        "[(_0: u1, _1: u0) -> 2]",
-        "[(_0: u1, _1: u0) -> 2, (_0: u3, _1: u1) -> 4]",
-        "[(_0: u1, _1: u0) -> 2, (_0: u3, _1: u1) -> 4]",
+        "[(_0: u1, _1: u0): 2]",
+        "[(_0: u1, _1: u0): 2, (_0: u3, _1: u1): 4]",
+        "[(_0: u1, _1: u0): 2, (_0: u3, _1: u1): 4]",
     ],
 )]
 #[case::collection_per_row(
     "out << [[y * x for y in source1()] for x in [1, 2]]",
     &[
-        "[u0 -> [u0 -> 1, u1 -> 2], u1 -> [u0 -> 2, u1 -> 4]]",
-        "[u0 -> [u0 -> 1, u1 -> 2, u2 -> 3, u3 -> 4], u1 -> [u0 -> 2, u1 -> 4, u2 -> 6, u3 -> 8]]",
-        "[u0 -> [u0 -> 1, u1 -> 2, u2 -> 3, u3 -> 4, u4 -> 5], \
-          u1 -> [u0 -> 2, u1 -> 4, u2 -> 6, u3 -> 8, u4 -> 10]]",
+        "[u0: [u0: 1, u1: 2], u1: [u0: 2, u1: 4]]",
+        "[u0: [u0: 1, u1: 2, u2: 3, u3: 4], u1: [u0: 2, u1: 4, u2: 6, u3: 8]]",
+        "[u0: [u0: 1, u1: 2, u2: 3, u3: 4, u4: 5], \
+          u1: [u0: 2, u1: 4, u2: 6, u3: 8, u4: 10]]",
     ],
 )]
 #[case::record_component(
@@ -5392,9 +5408,9 @@ fn canonical(value: &Value) -> String {
         out << r.xs
     "},
     &[
-        "[u0 -> 1, u1 -> 2]",
-        "[u0 -> 1, u1 -> 2, u2 -> 3, u3 -> 4]",
-        "[u0 -> 1, u1 -> 2, u2 -> 3, u3 -> 4, u4 -> 5]",
+        "[u0: 1, u1: 2]",
+        "[u0: 1, u1: 2, u2: 3, u3: 4]",
+        "[u0: 1, u1: 2, u2: 3, u3: 4, u4: 5]",
     ],
 )]
 fn a_sink_over_a_widened_live_read_holds_each_delivery_before_the_next(
@@ -5432,7 +5448,7 @@ fn a_sink_over_a_widened_live_read_holds_each_delivery_before_the_next(
 #[rstest_log::rstest]
 #[case::a_concurrent_breaker(
     "out << [sum([y * x for y in source1()]) for x in [1, 2]]",
-    "[u0 -> 15, u1 -> 30]"
+    "[u0: 15, u1: 30]"
 )]
 #[case::an_ordered_store(
     indoc! {"
@@ -5470,31 +5486,31 @@ fn a_live_inner_range_cut_into_morsels_answers_as_a_whole_push(
 #[case::collection_in_a_tuple_row(
     "out << [(x, [y * x for y in source1()]) for x in [1, 2]]",
     &[
-        "[u0 -> (_0: 1, _1: [u0 -> 1, u1 -> 2]), u1 -> (_0: 2, _1: [u0 -> 2, u1 -> 4])]",
-        "[u0 -> (_0: 1, _1: [u0 -> 1, u1 -> 2, u2 -> 3, u3 -> 4]), \
-          u1 -> (_0: 2, _1: [u0 -> 2, u1 -> 4, u2 -> 6, u3 -> 8])]",
+        "[u0: (_0: 1, _1: [u0: 1, u1: 2]), u1: (_0: 2, _1: [u0: 2, u1: 4])]",
+        "[u0: (_0: 1, _1: [u0: 1, u1: 2, u2: 3, u3: 4]), \
+          u1: (_0: 2, _1: [u0: 2, u1: 4, u2: 6, u3: 8])]",
     ],
-    "[u0 -> (_0: 1, _1: [u0 -> 1, u1 -> 2, u2 -> 3, u3 -> 4, u4 -> 5]), \
-      u1 -> (_0: 2, _1: [u0 -> 2, u1 -> 4, u2 -> 6, u3 -> 8, u4 -> 10])]"
+    "[u0: (_0: 1, _1: [u0: 1, u1: 2, u2: 3, u3: 4, u4: 5]), \
+      u1: (_0: 2, _1: [u0: 2, u1: 4, u2: 6, u3: 8, u4: 10])]"
 )]
 #[case::a_bound_tuple_row(
     "xs = [(x, [y * x for y in source1()]) for x in [1, 2]]\nout << xs",
     &[
-        "[u0 -> (_0: 1, _1: [u0 -> 1, u1 -> 2]), u1 -> (_0: 2, _1: [u0 -> 2, u1 -> 4])]",
-        "[u0 -> (_0: 1, _1: [u0 -> 1, u1 -> 2, u2 -> 3, u3 -> 4]), \
-          u1 -> (_0: 2, _1: [u0 -> 2, u1 -> 4, u2 -> 6, u3 -> 8])]",
+        "[u0: (_0: 1, _1: [u0: 1, u1: 2]), u1: (_0: 2, _1: [u0: 2, u1: 4])]",
+        "[u0: (_0: 1, _1: [u0: 1, u1: 2, u2: 3, u3: 4]), \
+          u1: (_0: 2, _1: [u0: 2, u1: 4, u2: 6, u3: 8])]",
     ],
-    "[u0 -> (_0: 1, _1: [u0 -> 1, u1 -> 2, u2 -> 3, u3 -> 4, u4 -> 5]), \
-      u1 -> (_0: 2, _1: [u0 -> 2, u1 -> 4, u2 -> 6, u3 -> 8, u4 -> 10])]"
+    "[u0: (_0: 1, _1: [u0: 1, u1: 2, u2: 3, u3: 4, u4: 5]), \
+      u1: (_0: 2, _1: [u0: 2, u1: 4, u2: 6, u3: 8, u4: 10])]"
 )]
 #[case::the_collection_field_of_a_bound_tuple_row(
     "xs = [(x, [y * x for y in source1()]) for x in [1, 2]]\nout << [p.1 for p in xs]",
     &[
-        "[u0 -> [u0 -> 1, u1 -> 2], u1 -> [u0 -> 2, u1 -> 4]]",
-        "[u0 -> [u0 -> 1, u1 -> 2, u2 -> 3, u3 -> 4], u1 -> [u0 -> 2, u1 -> 4, u2 -> 6, u3 -> 8]]",
+        "[u0: [u0: 1, u1: 2], u1: [u0: 2, u1: 4]]",
+        "[u0: [u0: 1, u1: 2, u2: 3, u3: 4], u1: [u0: 2, u1: 4, u2: 6, u3: 8]]",
     ],
-    "[u0 -> [u0 -> 1, u1 -> 2, u2 -> 3, u3 -> 4, u4 -> 5], \
-      u1 -> [u0 -> 2, u1 -> 4, u2 -> 6, u3 -> 8, u4 -> 10]]"
+    "[u0: [u0: 1, u1: 2, u2: 3, u3: 4, u4: 5], \
+      u1: [u0: 2, u1: 4, u2: 6, u3: 8, u4: 10]]"
 )]
 fn a_sink_over_live_tuple_rows_writes_each_delivery_before_the_source_closes(
     #[case] body: &str,
@@ -5536,7 +5552,7 @@ fn a_fold_over_a_chain_refusing_its_inner_level_answers_at_each_dop() {
     let source = indoc! {r#"
         out = test_sink()
         for i in [1, 2]:
-            for q in map(["a" -> 1, "b" -> 2]):
+            for q in map(["a": 1, "b": 2]):
                 out << q
     "#};
     let written = |workers: usize| {
@@ -5553,7 +5569,7 @@ fn a_fold_over_a_chain_refusing_its_inner_level_answers_at_each_dop() {
     let one = written(1);
     assert_eq!(
         one.to_string(),
-        r#"Function [ {u0, "a"} -> 1, {u0, "b"} -> 2, {u1, "a"} -> 1, {u1, "b"} -> 2 ]"#
+        r#"Function [ {u0, "a"}: 1, {u0, "b"}: 2, {u1, "a"}: 1, {u1, "b"}: 2 ]"#
     );
     for workers in [2, 4] {
         assert_eq!(written(workers), one, "{workers} workers");

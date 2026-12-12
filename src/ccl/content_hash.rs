@@ -48,20 +48,6 @@ pub fn content_hash(e: &TypedExpr) -> ContentHash {
     ))
 }
 
-/// The standalone α-invariant content hash of a type, by the same rules
-/// [`content_hash`] applies to the types inside a term.
-pub fn type_content_hash(ty: &Type) -> u64 {
-    let mut state = DefaultHasher::new();
-    hash_type(
-        ty,
-        &mut Vec::new(),
-        &mut Vec::new(),
-        FreeVars::BySpelling,
-        &mut state,
-    );
-    state.finish()
-}
-
 /// The α-invariant hash of `e` with its free variables resolved **through the
 /// enclosing scope** rather than by spelling — the classification counterpart
 /// to [`content_hash`]. See `src/ccl/design/diffing.md`, "Three hashes, three
@@ -207,6 +193,36 @@ fn hash_name_ref(name: &Name, env: &[&Name], free: FreeVars<'_>, state: &mut Def
     }
 }
 
+fn hash_footprint_path(
+    path: &[crate::ccl::place::FootprintStep],
+    env: &[&Name],
+    free: FreeVars<'_>,
+    state: &mut DefaultHasher,
+) {
+    use crate::ccl::place::{EvaluatedKey, FootprintStep};
+    path.len().hash(state);
+    for step in path {
+        std::mem::discriminant(step).hash(state);
+        match step {
+            FootprintStep::Field(key) => key.hash(state),
+            FootprintStep::Index(Some(EvaluatedKey::Value(name))) => {
+                1u8.hash(state);
+                if name.pi_bound_index().is_some() {
+                    2u8.hash(state);
+                    name.hash(state);
+                } else {
+                    hash_name_ref(name, env, free, state);
+                }
+            }
+            FootprintStep::Index(Some(EvaluatedKey::Literal(lit))) => {
+                2u8.hash(state);
+                lit.hash(state);
+            }
+            FootprintStep::Index(None) => 0u8.hash(state),
+        }
+    }
+}
+
 /// Hash the requirements and effects `capabilities` states, each variable it names by its position
 /// in `env`, as any other name is, so two compilations naming one variable by different ids
 /// hash alike. An unresolved variable contributes only that it is one.
@@ -223,9 +239,15 @@ fn hash_capabilities(
     1u8.hash(state);
     set.requires.len().hash(state);
     for r in &set.requires {
-        r.requirement().trait_.hash(state);
-        for x in &r.requirement().terms {
-            hash_name_ref(x, env, free, state);
+        r.trait_().hash(state);
+        if let Some(region) = r.footprint() {
+            if !region.path.is_empty() {
+                hash_footprint_path(&region.path, env, free, state);
+            }
+            hash_name_ref(&region.root, env, free, state);
+        }
+        if let Some(realm) = r.transaction_realm() {
+            hash_type(realm, &mut env.to_vec(), &mut Vec::new(), free, state);
         }
     }
     set.causes.len().hash(state);
@@ -233,6 +255,11 @@ fn hash_capabilities(
         std::mem::discriminant(e).hash(state);
         if let Some(x) = e.variable() {
             hash_name_ref(x, env, free, state);
+        }
+        if let Some(region) = e.footprint()
+            && !region.path.is_empty()
+        {
+            hash_footprint_path(&region.path, env, free, state);
         }
     }
 }
@@ -309,16 +336,11 @@ fn hash_type<'a>(
         // that differ only in how many holes were minted before this one are
         // the same program here. The discriminant, hashed above, still
         // separates a shared hole from a plain one.
-        T::Txn
-        | T::Hole
-        | T::BarrierVar(_)
-        | T::SharedHole(_)
-        | T::Infer(_)
-        | T::Undetermined(_) => {}
+        T::Hole | T::BarrierHole(_) | T::SharedHole(_) | T::Infer(_) | T::Undetermined(_) => {}
         // A bounded annotation's ceiling is content, not an identity: `x <: Int`
         // and `x <: Str` state different obligations. The discriminant separates
         // it from a plain `Hole`.
-        T::BoundedHole(bound) => hash_type(bound, env, wenv, free, state),
+        T::BoundedHole(bound) | T::Txn(bound) => hash_type(bound, env, wenv, free, state),
         // The kind is content: a data function's domain *is* its data and its
         // joins have to be lossless, so `A ⇒ B` and `A ⤇ B` are not the same
         // computation. A `FunKind::Var`'s `uid` is a per-compilation identity
@@ -553,7 +575,19 @@ fn hash_payload<'a>(
 ) {
     use TypedExprNode as N;
     match &e.node {
-        N::Borrow(_) => {}
+        N::Borrow(place) | N::MutWrite { place, .. } => {
+            use crate::ccl::place::Projection;
+            place.path.len().hash(h);
+            for step in &place.path {
+                match step {
+                    Projection::Field { key, .. } => {
+                        0u8.hash(h);
+                        key.hash(h);
+                    }
+                    Projection::Index(_) => 1u8.hash(h),
+                }
+            }
+        }
         // The shape — how many generators, and how many guards each holds —
         // plus each generator's binder. The sources, guards and element are
         // children, reached by the scoped fold.
@@ -585,7 +619,12 @@ fn hash_payload<'a>(
         // two readings at different sites are two calls, unequal as terms, and a pass that
         // merges equal terms compares them with `==`, never by this hash.
         N::Reading(r) => r.kind.hash(h),
-        N::Begin { commits_on, .. } => commits_on.hash(h),
+        N::Begin {
+            domain, commits_on, ..
+        } => {
+            hash_type(domain, env, wenv, free, h);
+            commits_on.hash(h);
+        }
         N::Proj(ProjKey::Index(i)) => i.hash(h),
         N::Proj(ProjKey::Field(f)) => f.hash(h),
 
@@ -604,8 +643,7 @@ fn hash_payload<'a>(
         | N::DisjointJoin(_)
         | N::Realized { .. }
         | N::Feed { .. }
-        | N::Define { .. }
-        | N::MutWrite { .. } => {}
+        | N::Define { .. } => {}
 
         // The cast's `target` is hashed in full, which includes any
         // domain-refinement predicate — a load-bearing term (a comprehension's
@@ -635,7 +673,7 @@ fn hash_payload<'a>(
             module.hash(h);
         }
         N::BinOp { op, .. } => op.hash(h),
-        N::UnaryOp(kind, _) => kind.hash(h),
+        N::UnaryOp(kind, ..) => kind.hash(h),
         N::Aggregate { kind, .. } => kind.hash(h),
         N::VariantCtor { tag, .. } => tag.hash(h),
         N::NominalCtor { decl, ctor, .. } => {
@@ -679,7 +717,15 @@ fn hash_payload<'a>(
                 hash_binding(b, env, wenv, free, fold, h);
             }
         }
-        N::Let { binding: b, .. } | N::MutDecl { binding: b, .. } | N::For { target: b, .. } => {
+        N::MutDecl {
+            binding: b,
+            storage,
+            ..
+        } => {
+            storage.hash(h);
+            hash_binding(b, env, wenv, free, fold, h)
+        }
+        N::Let { binding: b, .. } | N::For { target: b, .. } => {
             hash_binding(b, env, wenv, free, fold, h)
         }
         N::LetRec { bindings, .. } | N::DefGroup { bindings, .. } => {

@@ -101,7 +101,8 @@ are:
 | `For` | `position` and `target` bind in `body`, and `target`'s type is in `position`'s scope; `iter` is outside their scope. |
 | `Case` | A branch pattern's payload binder binds in that branch's `guard` and `body` only. |
 | `Comprehension` | A generator's `target` binds in its own `guards`, in every later generator, and in `element`; its own `iter` is outside its scope. |
-| `Feed`, `Define`, `MutWrite` | `name` is a use of an enclosing binder. |
+| `Feed`, `Define` | `name` is a use of an enclosing binder. |
+| `Borrow`, `MutWrite` | The place root is a use of an enclosing binder. Each index expression is in the enclosing scope. |
 | `Transact` | Keys and writer footprints are history-record labels, not variable uses; the node binds nothing. |
 
 `Binders` borrows binder slots without allocating a list and implements the `shadows` check for
@@ -265,16 +266,19 @@ source left in place inside the level, out of the domain's scope.
 
 ### `MutDecl` — the mutable variable introduction
 
-`x := init` introduces a mutable variable with `MutDecl { binding, init, body }`. The binder is
-live only in `body`; the seed `init` is evaluated outside its scope. `MutWrite` names an existing
-mutable variable and optionally carries a key for a keyed write. The mutability phases eliminate
-these nodes into a causal `LetRec` or, for sequential positions, shadowing `Let`s.
+`x := init` introduces overwrite storage with `MutDecl { storage, binding, init, body }`.
+The storage kind distinguishes a local induction accumulator from a run-owned cell
+(`x: Cell(V) := init`) before inference chooses or specializes any history domain. The binder is
+live only in `body`; the seed `init` is evaluated outside its scope. `MutWrite { place, value }`
+writes a [place](#borrow--a-place-argument). The mutability phases eliminate these nodes into a
+causal `LetRec` or, for sequential positions, shadowing `Let`s.
 
 `MutDecl` is the node that introduces a mutable variable in an expression body. A `Let` over a
 mutable initializer binds the value read from it; `b = a` does not create a mutable alias. A
-`Lambda` parameter may also bind a mutable history as a borrowed parameter. This distinction
-is structural and remains available after source annotations are cleared by inference. See
-[mutability](mutability.md) for read and write rules.
+`Lambda` parameter may also bind a mutable history as a borrowed parameter; it introduces no
+storage. Lending a cell's content uses the same place argument as an induction accumulator and
+requires a transaction. This distinction is structural and remains available after source
+annotations are cleared by inference. See [mutability](mutability.md) for read and write rules.
 
 ### Type aliases resolve where they are declared
 
@@ -458,15 +462,27 @@ distinct candidates of a sum and are merged under the sum's bound. See
 
 ### `Borrow` — a place argument
 
-`Borrow(place)` denotes a temporary borrow, written `&x` in a source call. `Type::as_place`
-classifies mutable and deferred places and exposes their ordinary read type. `ParameterMode`
-records a source parameter's value or borrow mode independently of the type inferred at a use.
-Unmarked arguments read values. Place types never nest in source values.
+`Borrow(place)` denotes a call-duration borrow, written `&x`. Both `Borrow` and `MutWrite`
+carry a `Place`, consisting of a root name, its source occurrence, and a path of projections.
+An empty path denotes the whole place. A product projection carries its field key; a collection
+projection carries an ordinary index expression. The index expressions are children in path
+order. The root is a reference to a declaration, not an expression that reads its value.
 
-The marker survives inference so later checks distinguish a borrow from a value read of the same
-variable. Dependent application substitutes the underlying place identity; the borrow marker is not
-an ordinary value term. After inference, `check_places` refuses a `&` reaching a value parameter, an exclusive place reached twice among one call's arguments (`exclusive_borrows`), and a function writing an induction variable it captures (`captured_induction_writes`). A borrowed parameter is an ordinary binder of its function, so a function capturing it cannot outlive the call (`InferCtx::escaping_results`). Beta reduction consumes the marker when
-substituting its place into a named parameter. No `Borrow` reaches channelization or planning.
+`Type::as_place` classifies mutable and deferred places and exposes their ordinary read type.
+`ParameterMode` records whether the parameter borrows. Inference checks projected writes and
+loans along the path ([mutability.md](mutability.md#surface-marker-nodes-for-mutwrite-begin-feed)).
+The loan carries the root history's type and has the history type of its selected content.
+Dependent application reads the selected value; the borrow marker is not a value term.
+
+After inference, `check_places` refuses a borrow reaching a value parameter, an exclusive place
+reached twice in one call (`exclusive_borrows`), two unordered parts of one statement sharing a
+place one writes (`unordered_accesses`), and a function writing a captured induction variable
+(`captured_induction_writes`). A borrowed parameter is an ordinary binder of its function, so a
+function capturing it cannot outlive the call (`InferCtx::escaping_results`). Beta reduction
+consumes the marker when substituting the lent place for the parameter. A substitution of a place
+argument composes the actual path with every path from the formal, supplies pure projected reads
+for value occurrences, and retargets root-level capabilities. No `Borrow` reaches channelization or
+planning.
 
 ### The program's outputs are a trailing `Record`
 
@@ -497,11 +513,11 @@ Its decision is the record `{writes: {𝑘: …}, __to_<defer>*}`, each write an
 scheduling belong to the compiled operator, while the node denotes the resulting history record.
 
 `planning::plan_loops` constructs `Transact` from a recognized causal `LetRec` after lambda
-elimination. An induction group has one writer with the accumulator footprint; a transaction
-group can have multiple writers with separate read and write sets. Operator conversion selects
-the position-driven induction store for a concrete iteration domain and the concurrent commit
-store for `Type::Txn`. The node carries the domain so conversion can choose the engine without
-reconstructing it from the writer expressions.
+elimination. An induction group has one writer with the accumulator footprint; a transaction group
+can have multiple writers with separate read and write sets. Operator conversion selects the
+position-driven induction store for a concrete iteration domain and the concurrent commit store for
+a commit domain `Type::Txn(R)`. The node carries the domain so conversion can choose the engine
+without reconstructing it from the writer expressions.
 
 `parameter` is `None` for a top-level `Transact`, whose writers take the snapshot tuple alone. A
 **nested** `Transact`, an inner loop's, sets it to the `(enclosing, position)` pair `lambda_elim`
@@ -748,6 +764,44 @@ then begins with the position's components, and `Readings` asserts it at every r
 drops a position once each reader's releases cover every key of its rows that begins with the
 position's components (`Extensions`), so a position stays while any inner row extending it may
 still be read.
+
+## Primitives
+
+`Builtin::Primitive(p)` is the body of a pure `@Builtin` std function, such as
+`std::string::len` (`docs/chl-spec.md`, "9.16 The std root"). `crate::primitive` holds what each
+primitive computes on one row's values (`primitive::row`) and the types it reads and answers, below
+both CCL and the interpreter. Lowering chooses the primitive by the function's path
+(`builtin_body`). The body applies the primitive to the one parameter, `𝑥 ▷ primitive(𝑝)`, or to the
+tuple of the parameters, `(𝑥₁, …, 𝑥ₙ) ▷ primitive(𝑝)`, as the point-free `Builtin::BinOp` takes its
+operands.
+
+The declaration is the primitive's type. Lowering stamps the declared `𝐴 ⇒ 𝐵`, or
+`(𝐴₁, …, 𝐴ₙ) ⇒ 𝐵`, on the node (`stamp_primitive`). Inference takes it as it takes any builtin's
+stamped type, and types its predicates as a written annotation's. A refinement the declaration
+writes is taken as given, so `len`'s `{Int | __elem >= 0}` is the type of every call's result.
+Lowering refuses a declaration that leaves a parameter's type or the result type unwritten, and one
+whose result type reads a parameter. It also refuses one whose parameter count, or whose types
+under any refinement, differ from the implementation's (`Primitive::signature`): a base type for
+each parameter, and a base type or std's `Option` of one for the result. That check supplies no
+type.
+
+Inlining copies the body to each call, and lambda elimination keeps the primitive point-free. At
+every arity, operator conversion applies it as `FunctionDef::Primitive`, and the scalar-expression
+compiler as `Instr::Prim`, with one operand per parameter. Both run one loop per primitive over
+the operands' columns (`apply_primitive_views`), and answer the column the primitive's result type
+shapes, a union for an `Option` ([design-operators.md, "Pointwise
+functions"](../../interpreter/design-operators.md#pointwise-functions)).
+
+The refinement encoding has no reading of a primitive's application (`smt.rs`, `Path::of`).
+A predicate that still applies a primitive after constant folding proves nothing about the
+application, including its declared result refinement.
+
+The link-time constant evaluator reads a pure primitive as a constant function over its parameters.
+It folds an application at constant values using the primitive's row implementation. An
+application over a module's unresolved constant parameters remains a term until linking supplies
+them. A primitive returning std's `Option` answers a nominal constructor term, identified by its
+declaration, constructor and arguments. Capability checking applies to these calls as to ordinary
+function calls.
 
 ## Exceptions
 

@@ -4,13 +4,13 @@
 //!
 //! A transaction is lowered exactly like an induction mutation loop
 //! (`ExprStmt(For{target, iter, block}, continuation)`); the *only* structural
-//! difference is that its `MutWrite`s target `Mut(V, Txn)` stores, which
+//! difference is that its `MutWrite`s target cells, which
 //! `transact_phase` recognizes (by the mutable variable's registered base name) and routes
 //! to the commit engine rather than the induction store. A standalone
 //! transaction is one commit over a synthesized singleton source. Writes and
 //! reads inside the block run with `in_tx_body = true`, so a bare mutable variable read is
-//! a snapshot (a bare mutable variable read *outside* a block is the rejected out-of-block
-//! read) and an assignment is a write; a nested `with begin():` is rejected. A
+//! a snapshot and an assignment is a write; a bare mutable variable read outside a
+//! transaction is rejected, and so is a nested `with begin():`. A
 //! block that only reads is a transaction too; trailing sibling `<<` feeds are
 //! request-indexed replies (see `lower_transaction_loop`).
 
@@ -43,18 +43,40 @@ fn reject_txn_handle(binding: &Option<SmolStr>, span: Span) -> Result<(), Loweri
     Ok(())
 }
 
-fn validate_begin_context(context: &Spanned<ChlExpr>) -> Result<(), LoweringError> {
+/// The realm `realm` names, a concrete nominal type (`docs/chl-spec.md`, "Named realms").
+pub(super) fn lower_realm(
+    realm: &Spanned<ChlExpr>,
+    ctx: &mut LoweringContext,
+) -> Result<Type, LoweringError> {
+    let ty = lower_type_expr(realm, ctx)?;
+    if !matches!(ty, Type::Nominal(..))
+        || ty.holds_type(&|part| matches!(part, Type::Param(_) | Type::Hole | Type::BoundedHole(_)))
+    {
+        return Err(LoweringError::unsupported(
+            realm.span,
+            "a realm must name a concrete nominal type",
+        ));
+    }
+    Ok(ty)
+}
+
+fn begin_domain(
+    context: &Spanned<ChlExpr>,
+    ctx: &mut LoweringContext,
+) -> Result<Type, LoweringError> {
     if let ChlExpr::Call { func, args } = &context.node
         && let ChlExpr::Name(id) = &func.node
         && SurfaceBuiltin::from_name(id) == Some(SurfaceBuiltin::Begin)
-        && SurfaceBuiltin::Begin.arity().accepts(args.len())
     {
-        return Ok(());
+        match args.as_slice() {
+            [] => return Ok(Type::txn(ctx.default_realm(context.span)?)),
+            [realm] => return Ok(Type::txn(lower_realm(realm, ctx)?)),
+            _ => {}
+        }
     }
     Err(LoweringError::unsupported(
         context.span,
-        "a `with` block's context must be `begin()` (the transaction marker); \
-         write `with begin():` or `with t = begin():`",
+        "a `with` block's context must be `begin()` or `begin(Realm)` (the transaction marker)",
     ))
 }
 
@@ -64,8 +86,8 @@ fn validate_begin_context(context: &Spanned<ChlExpr>) -> Result<(), LoweringErro
 /// [`lower_tx_block`]). The block is lowered with `in_tx_body = true` (bare mutable variable
 /// reads are snapshots).
 ///
-/// The caller wraps the returned chain in `Expr::begin(..)` and places it as one
-/// statement of a loop body (a per-iteration transaction) or of any other statement
+/// The caller places the returned marker as one statement of a loop body
+/// (a per-iteration transaction) or of any other statement
 /// chain (a standalone transaction). `transact_phase` strips each `Begin` into a
 /// commit-record site keyed on the enclosing loop, or on a singleton source outside one.
 pub(super) fn lower_with_block(
@@ -82,8 +104,9 @@ pub(super) fn lower_with_block(
         unreachable!("caller guarantees a With statement")
     };
     reject_txn_handle(binding, with_stmt.span)?;
-    validate_begin_context(context)?;
-    lower_tx_block(body, outer_bindings, with_stmt.span, false, ctx)
+    let domain = begin_domain(context, ctx)?;
+    let block = lower_tx_block(body, outer_bindings, with_stmt.span, false, ctx)?;
+    Ok(ctx.tag_image(Expr::begin(domain, block), with_stmt.span))
 }
 
 /// Lower a `with begin():` block in value position (`x = with begin(): …`) to its
@@ -106,9 +129,9 @@ pub(super) fn lower_valued_with_block(
         unreachable!("caller guarantees a With statement")
     };
     reject_txn_handle(binding, with_stmt.span)?;
-    validate_begin_context(context)?;
+    let domain = begin_domain(context, ctx)?;
     let block = lower_tx_block(body, outer_bindings, with_stmt.span, true, ctx)?;
-    Ok(ctx.tag_image(Expr::begin(block), with_stmt.span))
+    Ok(ctx.tag_image(Expr::begin(domain, block), with_stmt.span))
 }
 
 /// Lower a standalone `with begin(): <block>` (anywhere a statement can appear) to
@@ -120,8 +143,7 @@ pub(super) fn lower_standalone_transaction(
     outer_bindings: &HashSet<String>,
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
-    let block = lower_with_block(with_stmt, outer_bindings, ctx)?;
-    let begin = ctx.tag_image(Expr::begin(block), with_stmt.span);
+    let begin = lower_with_block(with_stmt, outer_bindings, ctx)?;
     Ok(ctx.tag_machinery(
         Expr::expr_stmt(begin, continuation),
         with_stmt.span,
@@ -153,7 +175,7 @@ fn lower_tx_block(
 }
 
 /// Build the block's statement chain right-to-left. Assignments to
-/// transactional mutable variables become `MutWrite` markers (reads stay bare `Var`
+/// root cells become `MutWrite` markers (reads stay bare `Var`
 /// snapshots); `if cond:` guards and `match` dispatch become `Case` (an `if`
 /// without an `else` carries the deny branch); other assignments are
 /// per-iteration `Let`s.
@@ -184,6 +206,7 @@ fn lower_tx_block_scoped(
     valued: bool,
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
+    refuse_nested_cells(stmts)?;
     // Multiple `if` guards, `elif` chains, `else` branches and `match` arms are all
     // supported: `transact_phase`'s path walk scopes each write to its own
     // control-flow path, rejoins each key with a carry-forward `Case`, and commits
@@ -208,22 +231,30 @@ fn lower_tx_block_scoped(
     };
     for (_, stmt) in contributing {
         chain = match &stmt.node {
-            // `balance := value` — the transactional mutable variable write. `:=` is the
+            // `balance := value` — the root cell write. `:=` is the
             // sole variable-write operator; `write_or_let` gates it (a write to a
             // mutable variable commits; a `:=` to anything else is a
             // per-transaction local `let`).
-            // `store[k] := value` — the keyed write, a write to one key of a
-            // transactional collection. Never a local `let`: a subscript binds nothing,
-            // so `write_or_let`'s fallback does not apply and the target must already
+            // A projected write is never a local `let`: the target binds nothing,
+            // so `write_or_let`'s fallback does not apply and the root must already
             // be a mutable variable.
-            ChlStmt::MutAssign { target, value, .. }
-                if matches!(target.node, AssignTarget::Subscript { .. }) =>
-            {
-                let AssignTarget::Subscript { target, index } = &target.node else {
+            ChlStmt::MutAssign {
+                target,
+                value,
+                annotation,
+            } if matches!(target.node, AssignTarget::Projected(_)) => {
+                let AssignTarget::Projected(path) = &target.node else {
                     unreachable!("guarded by the match arm above")
                 };
-                let write =
-                    lower_keyed_write(target, index, value, &[], outer_bindings, stmt.span, ctx)?;
+                let write = lower_projected_write(
+                    path,
+                    annotation.as_ref(),
+                    value,
+                    &[],
+                    outer_bindings,
+                    stmt.span,
+                    ctx,
+                )?;
                 ctx.tag_machinery(Expr::expr_stmt(write, chain), stmt.span, "lower.stmt_seq")
             }
             ChlStmt::MutAssign { target, value, .. } => {
@@ -233,10 +264,15 @@ fn lower_tx_block_scoped(
             }
             // `balance += value` — the compound-write shorthand, likewise a write.
             ChlStmt::AugAssign { target, op, value } => {
-                let name = mut_target_name(target, "augmented assignment", ctx)?;
                 let rhs = lower_assigned_value(value, &[], outer_bindings, ctx)?;
-                let val = lower_aug_binop(&name, *op, rhs, stmt.span, ctx)?;
-                write_or_let(name, target.span, val, chain, stmt.span, ctx)?
+                if let AssignTarget::Projected(path) = &target.node {
+                    let write = lower_projected_aug_write(path, *op, rhs, stmt.span, ctx)?;
+                    ctx.tag_machinery(Expr::expr_stmt(write, chain), stmt.span, "lower.stmt_seq")
+                } else {
+                    let name = mut_target_name(target, "augmented assignment", ctx)?;
+                    let val = lower_aug_binop(&name, *op, rhs, stmt.span, ctx)?;
+                    write_or_let(name, target.span, val, chain, stmt.span, ctx)?
+                }
             }
             ChlStmt::Assign { target, value, .. } if type_alias_decl(target, value).is_some() => {
                 lower_type_alias_decl(target, stmt.span, chain, ctx)
@@ -255,7 +291,7 @@ fn lower_tx_block_scoped(
                 refuse_nested_sink(target, value, stmt.span)?;
                 let assignment = AssignmentBindings::of(target, *transparency, stmt.span, ctx)?;
                 for name in assignment.names() {
-                    if !ctx.is_shadowed(&name) && ctx.is_transactional_mut_var(&name) {
+                    if ctx.is_root_cell(&name) {
                         return Err(LoweringError::unsupported(
                             stmt.span,
                             format!(
@@ -415,7 +451,7 @@ fn lower_tx_tail(
 /// name shadowed by an inner binder is a genuine local → a per-transaction
 /// `Let`). Mutability carries no lowering registry, so the target is *not*
 /// classified here: `transact_phase` reads the `Mut(…)` type and routes each
-/// write — a transactional mutable variable joins the atomic commit decision; an
+/// write — a root cell joins the atomic commit decision; an
 /// induction accumulator is lifted onto the enclosing loop as its own recurrence
 /// (the two run on independent domains). A write to something that is not a
 /// mutable variable is refused where inference emits the write, not here.

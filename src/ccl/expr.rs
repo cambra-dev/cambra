@@ -6,6 +6,7 @@
 use crate::ccl::infer::solver::Closed;
 use crate::ccl::infer::solver::Vars;
 use crate::ccl::module_type::AliasType;
+use crate::ccl::place::Place;
 use crate::ccl::provenance::NodeId;
 use smol_str::SmolStr;
 
@@ -16,6 +17,22 @@ use crate::ccl::{
 use crate::chl_parser::ModulePath;
 use crate::chl_parser::ast::Span;
 
+/// Storage introduced by a mutable declaration, independent of its history domain.
+/// A borrowed parameter introduces no storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StorageKind {
+    /// A local accumulator sequenced by its writing loop or statement spine.
+    Induction,
+    /// A run-owned cell; borrowing it lends its content in the current transaction.
+    Cell,
+}
+
+impl StorageKind {
+    pub fn is_cell(self) -> bool {
+        matches!(self, Self::Cell)
+    }
+}
+
 /// The `writes` field of a [`WriterSite`] decision record — each mutable variable the
 /// writer may write, keyed by the variable (`writes.k` for the key spelled `k`, via
 /// [`Name::field_key`](crate::ccl::Name::field_key)), holding its new value where the
@@ -23,6 +40,11 @@ use crate::chl_parser::ast::Span;
 /// lets a second compilation of one program match a store's contents back to its
 /// declarations.
 pub const F_WRITES: Label = Label::fixed("writes");
+pub(crate) const F_ENTRY_ACCESSES: Label = Label::fixed("entry_accesses");
+/// The fields of the [`F_ENTRY_ACCESSES`] record: the entry keys a block reads, and the entry
+/// keys it writes, each a record from a map's storage key to the tuple of its keys.
+pub(crate) const F_ENTRY_READS: Label = Label::fixed("reads");
+pub(crate) const F_ENTRY_WRITES: Label = Label::fixed("writes");
 // Tags of a **write** and of a **reply tap** on a decision record
 // ([`crate::ccl::ccl_utils::writer_decision`]). Each has a value exactly at the positions
 // it fires, and its type says so: `` {`fired{𝑉} | `idle} ``. A write under one arm of a
@@ -386,6 +408,75 @@ impl TypedBinding {
     }
 }
 
+/// The trait obligation emission placed for a call a trait answers: a trait function's, an
+/// operator's, or a method's whose receiver's type was unknown where it stands. What answers the
+/// call is that obligation's
+/// [`answer`](crate::ccl::infer::solver::traits::TraitObligation::answer), which coalescing carries
+/// out (`src/ccl/design/type-inference.md`, "A call reads its obligation's answer").
+///
+/// A copy of the node holds the same obligation, and a use's copy of a generalized
+/// definition holds that use's copy of it, as its types hold the use's copies of their
+/// variables. It is the solver's record of the call rather than part of the term, so it is
+/// excluded from value equality, as a node's id is.
+#[derive(Clone, Default)]
+pub struct CallObligation(
+    pub Option<std::rc::Rc<crate::ccl::infer::solver::traits::TraitObligation>>,
+);
+
+impl CallObligation {
+    /// The obligation `obligation` placed for a call.
+    pub fn placed(
+        obligation: std::rc::Rc<crate::ccl::infer::solver::traits::TraitObligation>,
+    ) -> Self {
+        CallObligation(Some(obligation))
+    }
+
+    /// The obligation, if emission placed one.
+    pub fn get(&self) -> Option<&std::rc::Rc<crate::ccl::infer::solver::traits::TraitObligation>> {
+        self.0.as_ref()
+    }
+}
+
+impl TypedExprNode {
+    /// The slot holding the obligation of the call this node makes, for a node a trait
+    /// answers: a trait function, an operator, a method.
+    pub fn call_obligation(&self) -> Option<&CallObligation> {
+        match self {
+            TypedExprNode::TraitFn { obligation, .. }
+            | TypedExprNode::BinOp { obligation, .. }
+            | TypedExprNode::UnaryOp(_, _, obligation)
+            | TypedExprNode::Method { obligation, .. } => Some(obligation),
+            _ => None,
+        }
+    }
+
+    /// Mutable analog of [`call_obligation`](Self::call_obligation).
+    pub fn call_obligation_mut(&mut self) -> Option<&mut CallObligation> {
+        match self {
+            TypedExprNode::TraitFn { obligation, .. }
+            | TypedExprNode::BinOp { obligation, .. }
+            | TypedExprNode::UnaryOp(_, _, obligation)
+            | TypedExprNode::Method { obligation, .. } => Some(obligation),
+            _ => None,
+        }
+    }
+}
+
+impl PartialEq for CallObligation {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for CallObligation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            Some(obligation) => write!(f, "{}#{}", obligation.trait_, obligation.uid.0),
+            None => f.write_str("_"),
+        }
+    }
+}
+
 /// The expression kind enum for CCL expressions.
 ///
 /// This is the central type of the CCL AST node hierarchy. Every program is a [`TypedExpr`]
@@ -411,7 +502,7 @@ impl TypedBinding {
 #[derive(Debug, PartialEq)]
 pub enum TypedExprNode {
     /// A call argument that lends a place. Inlining consumes it with its call.
-    Borrow(Box<TypedExpr>),
+    Borrow(Place),
     /// A literal constant.
     Lit(Lit),
 
@@ -513,10 +604,14 @@ pub enum TypedExprNode {
         op: BinOpKind,
         /// The right-hand operand.
         right: Box<TypedExpr>,
+        /// The obligation of the operator's trait that emission placed, for an operator
+        /// that requires one. Empty before emission and after inference.
+        obligation: CallObligation,
     },
 
-    /// A unary operation.
-    UnaryOp(UnaryOpKind, Box<TypedExpr>),
+    /// A unary operation, with the obligation of the operator's trait as
+    /// [`BinOp`](Self::BinOp) holds it.
+    UnaryOp(UnaryOpKind, Box<TypedExpr>, CallObligation),
 
     /// A lambda abstraction over a list of parameters.
     ///
@@ -689,9 +784,9 @@ pub enum TypedExprNode {
         args: usize,
         candidates: Vec<MethodCandidate>,
         /// The obligation of a call emission deferred, its receiver's type unknown where
-        /// the call stands, which selects the candidate once that type arrives. `None`
-        /// before emission.
-        deferred: Option<std::rc::Rc<crate::ccl::infer::solver::traits::TraitObligation>>,
+        /// the call stands, which selects the candidate once that type arrives. Empty
+        /// before emission, and for a call emission resolved where it stands.
+        obligation: CallObligation,
     },
 
     /// A function of an instance not chosen yet: what `summon(Area(_))::area` and `a::area`,
@@ -699,8 +794,9 @@ pub enum TypedExprNode {
     /// functions").
     ///
     /// Typed by the trait's signature at an obligation over `operands`, which stay in the
-    /// node as type slots. Coalescing replaces the node with the function of the instance
-    /// its resolved operand types match, so none survives inference.
+    /// node as type slots. Coalescing replaces the node with what that obligation's answer
+    /// says: the function of the instance answering it, or, for a collection's `elements`, the
+    /// collection. None survives inference.
     TraitFn {
         trait_: crate::ccl::infer::solver::traits::Trait,
         function: SmolStr,
@@ -711,6 +807,8 @@ pub enum TypedExprNode {
         /// The associated types the trait type states, by name, which emission normalizes as
         /// it does `operands`.
         assoc: Vec<(crate::ccl::infer::solver::traits::Assoc, Type)>,
+        /// The obligation emission placed for the call. Empty before emission.
+        obligation: CallObligation,
     },
 
     /// Tagged variant constructor: `` `Tag(payload) ``.
@@ -746,7 +844,7 @@ pub enum TypedExprNode {
         payload: Box<TypedExpr>,
     },
 
-    /// A transactional mutable variable: a set of scalar-variable **keys** sharing one
+    /// A root cell: a set of scalar-variable **keys** sharing one
     /// sequencing domain, driven by concurrent **writers** that read the
     /// shared mutable variables and propose per-position writes.
     ///
@@ -822,9 +920,9 @@ pub enum TypedExprNode {
     /// stream, and feed output into one letrec, and operator conversion
     /// *recognizes patterns* in the group (a `get_prev_seq`-guarded
     /// self-cycle is a fold; a commit-record binding read through
-    /// `get_prev_txn` is a transactional mutable variable) to pick the engine.
+    /// `get_prev_txn` is a root cell) to pick the engine.
     /// The induction `mut_elim` emits it for every mutation loop, and
-    /// `transact_phase` emits it for every `Mut(V, Txn)` transaction block, both
+    /// `transact_phase` emits it for every cell transaction block, both
     /// as causal groups. The group then travels — bodies point-freed — through
     /// `channelize` and `lambda_elim`; `planning::plan_loops` runs *after*
     /// `lambda_elim` on the point-free normal form and lowers every recognized
@@ -917,6 +1015,8 @@ pub enum TypedExprNode {
     /// A `Lambda` param *can* still bind a mutable variable: that is a borrowed parameter,
     /// where the mutable variable genuinely crosses a function boundary.
     MutDecl {
+        /// Fixed by the declaration, not inferred from the history's domain.
+        storage: StorageKind,
         /// The mutable variable's binder. Its `ty` is the history `Mut(V, D)`.
         binding: TypedBinding,
         /// The seed — the mutable variable's value at the first position of its domain.
@@ -939,20 +1039,9 @@ pub enum TypedExprNode {
     /// Same transient class as [`TypedExprNode::For`] — eliminated by the
     /// unified phase, which threads the write through the letrec recurrence.
     MutWrite {
-        /// The mutable variable being written.
-        name: Name,
-        /// The applied occurrence of `name`, where the write names the variable.
-        name_occurrence: Occurrence,
-        /// The key written, for a write to one key of a mutable collection
-        /// (`m[k] := v`); [`None`] for a whole-variable write (`x := v`).
-        ///
-        /// A scalar mutable variable's key is its variable name, which `name` already
-        /// carries, so the two write forms differ in whether a *second* key sits
-        /// below that one — which is what this option says. The store the write
-        /// eliminates to is keyed either way.
-        key: Option<Box<TypedExpr>>,
-        /// The written value. For a whole-variable write it must be a subtype of
-        /// the variable's type; for a keyed write, of the collection's codomain.
+        /// The place written, with an empty path for an overwrite of the whole variable.
+        place: Place,
+        /// The value written to that place.
         value: Box<TypedExpr>,
     },
 
@@ -1022,7 +1111,7 @@ pub enum TypedExprNode {
     /// evaluated once, so it is a constant for the whole life of this version and
     /// carries no dependency on `x` going forward. That is what keeps it out of
     /// the transactional read discipline — a loaded value is not a read of a
-    /// transactional variable, so it needs no `with begin():` block
+    /// root cell, so it needs no `with begin():` block
     /// (`src/ccl/design/program-evolution.md`, "Which variable a load site addresses").
     ///
     /// The name is the source's own spelling. Which variable it addresses is
@@ -1174,7 +1263,7 @@ pub enum TypedExprNode {
     /// none, and inference is the last pass a module's check tree reaches.
     Abstract,
 
-    /// A `with begin():` transaction block. `body` is the per-transaction statement chain
+    /// A transaction block. `domain` is its realm's commit domain. `body` is the statement chain
     /// lowering builds (a `Let`/`MutWrite`/`Case`/`Feed` chain) — the block's atomic writes,
     /// reads, guards, and per-commit feeds — ending in `Unit` in statement position and in the
     /// block's value in value position.
@@ -1194,6 +1283,7 @@ pub enum TypedExprNode {
     /// is what lets one loop body mix a transaction with sibling induction
     /// writes and feeds.
     Begin {
+        domain: Type,
         body: Box<TypedExpr>,
         commits_on: Option<Label>,
     },
@@ -1284,6 +1374,8 @@ pub enum OccurrenceOf<'a> {
     Use(&'a Name),
     /// A record literal's label.
     Label(&'a RecordEntry),
+    /// A field named by a place projection.
+    Projection(&'a ProjKey),
     /// A variant constructor's tag.
     Tag {
         tag: &'a Label,
@@ -1452,12 +1544,18 @@ impl Duplicate for TypedExprNode {
                 generators: generators.copied(ids),
                 element: element.copied(ids),
             },
-            N::BinOp { left, op, right } => N::BinOp {
+            N::BinOp {
+                left,
+                op,
+                right,
+                obligation,
+            } => N::BinOp {
                 left: left.copied(ids),
                 op: *op,
                 right: right.copied(ids),
+                obligation: obligation.clone(),
             },
-            N::UnaryOp(op, e) => N::UnaryOp(*op, e.copied(ids)),
+            N::UnaryOp(op, e, obligation) => N::UnaryOp(*op, e.copied(ids), obligation.clone()),
             N::Lambda { params, body } => N::Lambda {
                 params: params.iter().map(|p| p.copied(ids)).collect(),
                 body: body.copied(ids),
@@ -1520,23 +1618,25 @@ impl Duplicate for TypedExprNode {
                 name,
                 args,
                 candidates,
-                deferred,
+                obligation,
             } => N::Method {
                 name: name.clone(),
                 args: *args,
                 candidates: candidates.copied(ids),
-                deferred: deferred.clone(),
+                obligation: obligation.clone(),
             },
             N::TraitFn {
                 trait_,
                 function,
                 operands,
                 assoc,
+                obligation,
             } => N::TraitFn {
                 trait_: trait_.clone(),
                 function: function.clone(),
                 operands: operands.clone(),
                 assoc: assoc.clone(),
+                obligation: obligation.clone(),
             },
             N::VariantCtor {
                 tag,
@@ -1587,23 +1687,18 @@ impl Duplicate for TypedExprNode {
                 body: body.copied(ids),
             },
             N::MutDecl {
+                storage,
                 binding,
                 init,
                 body,
             } => N::MutDecl {
+                storage: *storage,
                 binding: binding.copied(ids),
                 init: init.copied(ids),
                 body: body.copied(ids),
             },
-            N::MutWrite {
-                name,
-                name_occurrence,
-                key,
-                value,
-            } => N::MutWrite {
-                name: name.clone(),
-                name_occurrence: name_occurrence.copied(ids),
-                key: key.copied(ids),
+            N::MutWrite { place, value } => N::MutWrite {
+                place: place.copied(ids),
                 value: value.copied(ids),
             },
             N::Tuple(es) => N::Tuple(es.copied(ids)),
@@ -1647,9 +1742,14 @@ impl Duplicate for TypedExprNode {
             },
             N::Defer => N::Defer,
             N::Abstract => N::Abstract,
-            N::Begin { body, commits_on } => N::Begin {
+            N::Begin {
+                body,
+                commits_on,
+                domain,
+            } => N::Begin {
                 body: body.copied(ids),
                 commits_on: commits_on.clone(),
+                domain: domain.clone(),
             },
             N::Error => N::Error,
         }
@@ -2033,10 +2133,12 @@ impl TypedExpr {
 
     /// Construct a whole-variable write, `x := value`.
     pub fn mut_write(name: impl Into<Name>, name_occurrence: Occurrence, value: Self) -> Self {
+        Self::mut_write_place(Place::whole(name, name_occurrence), value)
+    }
+
+    pub fn mut_write_place(place: Place, value: Self) -> Self {
         Self::new(TypedExprNode::MutWrite {
-            name: name.into(),
-            name_occurrence,
-            key: None,
+            place,
             value: Box::new(value),
         })
     }
@@ -2048,12 +2150,13 @@ impl TypedExpr {
         key: Self,
         value: Self,
     ) -> Self {
-        Self::new(TypedExprNode::MutWrite {
-            name: name.into(),
-            name_occurrence,
-            key: Some(Box::new(key)),
-            value: Box::new(value),
-        })
+        Self::mut_write_place(
+            Place {
+                path: vec![crate::ccl::place::Projection::Index(Box::new(key))],
+                ..Place::whole(name, name_occurrence)
+            },
+            value,
+        )
     }
 
     pub fn feed(name: impl Into<Name>, name_occurrence: Occurrence, value: Self) -> Self {
@@ -2105,9 +2208,12 @@ impl TypedExpr {
         define
     }
 
-    /// Construct a `with begin():` transaction-block marker over `body`.
-    pub fn begin(body: Self) -> Self {
+    /// Construct the marker of a transaction block over `body`, whose commit domain is `domain`,
+    /// `Txn(R)` for the block's realm `R`.
+    pub fn begin(domain: Type, body: Self) -> Self {
+        debug_assert!(domain.is_txn(), "a block's domain is a commit domain");
         Self::new(TypedExprNode::Begin {
+            domain,
             body: Box::new(body),
             commits_on: None,
         })
@@ -2255,12 +2361,11 @@ impl TypedExpr {
         })
     }
 
-    /// Construct a [`TypedExprNode::MutDecl`] — a mutable variable introduction `x := init`.
+    /// Construct a local mutable variable introduction `x := init`.
+    /// Use [`Self::storage_decl`] for a root cell.
     ///
-    /// `history` is the binder's `Mut(V, D)` type: `V` the declared value type (a
-    /// [`Type::Hole`] when it is to be inferred) and `D` the sequencing domain
-    /// (`Txn` for a transactional mutable variable, a `Hole` for an induction accumulator
-    /// whose domain the unified phase resolves).
+    /// `history` is the internal `Mut(V, D)` history: the content type `V`
+    /// and the local sequencing domain `D`, each a hole when inferred.
     pub fn mut_decl(
         name: impl Into<Name>,
         occurrence: Occurrence,
@@ -2268,7 +2373,28 @@ impl TypedExpr {
         init: Self,
         body: Self,
     ) -> Self {
+        Self::storage_decl(
+            StorageKind::Induction,
+            name,
+            occurrence,
+            history,
+            init,
+            body,
+        )
+    }
+
+    /// Introduce overwrite storage of the given kind, retaining the internal history
+    /// type shared by local accumulators and cells.
+    pub fn storage_decl(
+        storage: StorageKind,
+        name: impl Into<Name>,
+        occurrence: Occurrence,
+        history: Type,
+        init: Self,
+        body: Self,
+    ) -> Self {
         Self::new(TypedExprNode::MutDecl {
+            storage,
             binding: TypedBinding {
                 parameter_mode: Default::default(),
                 name: name.into(),
@@ -2442,11 +2568,15 @@ impl TypedExpr {
 
     /// Construct a unary operation expression.
     pub fn unary(op: UnaryOpKind, operand: Self) -> Self {
-        Self::new(TypedExprNode::UnaryOp(op, Box::new(operand)))
+        Self::new(TypedExprNode::UnaryOp(
+            op,
+            Box::new(operand),
+            CallObligation::default(),
+        ))
     }
 
-    pub fn borrow(place: Self) -> Self {
-        Self::new(TypedExprNode::Borrow(Box::new(place)))
+    pub fn borrow(place: Place) -> Self {
+        Self::new(TypedExprNode::Borrow(place))
     }
 
     /// Construct an n-ary composition expression.
@@ -2510,6 +2640,7 @@ impl TypedExpr {
             left: Box::new(left),
             op,
             right: Box::new(right),
+            obligation: CallObligation::default(),
         })
     }
 
@@ -2665,8 +2796,7 @@ impl TypedExpr {
     /// explicitly rather than relying on this method.
     ///
     /// This is the single immutable child-structure definition —
-    /// [`child_exprs`](Self::child_exprs), [`any_child`](Self::any_child),
-    /// [`all_children`](Self::all_children), and
+    /// [`child_exprs`](Self::child_exprs), [`any_child`](Self::any_child), and
     /// [`fold_children`](Self::fold_children) all route through it, so they
     /// cannot drift out of sync — and it allocates nothing, which is why it is
     /// the form the compile-path walks use.
@@ -2721,7 +2851,8 @@ impl TypedExpr {
                 f(left.as_ref());
                 f(right.as_ref());
             }
-            TypedExprNode::UnaryOp(_, inner) | TypedExprNode::Borrow(inner) => f(inner.as_ref()),
+            TypedExprNode::UnaryOp(_, inner, _) => f(inner.as_ref()),
+            TypedExprNode::Borrow(place) => place.indices().for_each(f),
             TypedExprNode::Lambda { body, .. } => f(body.as_ref()),
             TypedExprNode::Aggregate { input, .. } => f(input.as_ref()),
             TypedExprNode::Let {
@@ -2801,9 +2932,9 @@ impl TypedExpr {
             // The key is a child like the value: it is an ordinary expression the
             // write evaluates, so every walk has to reach it or its nodes go
             // unvisited by uniquify, substitution, and the provenance fold.
-            TypedExprNode::MutWrite { key, value, .. } => {
-                if let Some(k) = key {
-                    f(k.as_ref());
+            TypedExprNode::MutWrite { place, value } => {
+                for key in place.indices() {
+                    f(key);
                 }
                 f(value.as_ref());
             }
@@ -2839,17 +2970,6 @@ impl TypedExpr {
             }
         });
         found
-    }
-
-    /// Return `true` if `f` returns `true` for every direct child Expr.  Vacuously true at leaves.
-    pub fn all_children(&self, mut f: impl FnMut(&TypedExpr) -> bool) -> bool {
-        let mut all = true;
-        self.walk_children(|e| {
-            if all && !f(e) {
-                all = false;
-            }
-        });
-        all
     }
 
     /// Fold `f` left-to-right over the direct child Exprs, starting from `init`.
@@ -2943,7 +3063,8 @@ impl TypedExpr {
                 f(left.as_mut());
                 f(right.as_mut());
             }
-            TypedExprNode::UnaryOp(_, inner) | TypedExprNode::Borrow(inner) => f(inner.as_mut()),
+            TypedExprNode::UnaryOp(_, inner, _) => f(inner.as_mut()),
+            TypedExprNode::Borrow(place) => place.indices_mut().for_each(f),
             TypedExprNode::Lambda { body, .. } => f(body.as_mut()),
             TypedExprNode::Aggregate { input, .. } => f(input.as_mut()),
             TypedExprNode::Let {
@@ -3020,9 +3141,9 @@ impl TypedExpr {
             TypedExprNode::Feed { value, .. } | TypedExprNode::Define { value, .. } => {
                 f(value.as_mut())
             }
-            TypedExprNode::MutWrite { key, value, .. } => {
-                if let Some(k) = key {
-                    f(k.as_mut());
+            TypedExprNode::MutWrite { place, value } => {
+                for key in place.indices_mut() {
+                    f(key);
                 }
                 f(value.as_mut());
             }
@@ -3116,9 +3237,9 @@ impl TypedExpr {
 
     /// Invoke `f` on each [`Occurrence`] this node holds, with what it is the
     /// occurrence of: each binder [`walk_binders`](Self::walk_binders) reaches and its
-    /// annotation, then the name a `Feed`, `Define` or `MutWrite` names, each `Record`
-    /// entry's label, a `VariantCtor`'s tag, and each `Case` arm's head. Does not recurse
-    /// into child expressions.
+    /// annotation, then the name a `Feed` or `Define` names, the root and each field key of
+    /// a `MutWrite`'s or a `Borrow`'s place, each `Record` entry's label, a `VariantCtor`'s
+    /// tag, and each `Case` arm's head. Does not recurse into child expressions.
     ///
     /// Exhaustive with no wildcard arm, for the reason `walk_binders` is: a node that
     /// holds a name and is missing here holds an occurrence no id walk reaches
@@ -3140,12 +3261,15 @@ impl TypedExpr {
                 name,
                 name_occurrence,
                 ..
-            }
-            | TypedExprNode::MutWrite {
-                name,
-                name_occurrence,
-                ..
             } => f(name_occurrence, OccurrenceOf::Use(name)),
+            TypedExprNode::MutWrite { place, .. } | TypedExprNode::Borrow(place) => {
+                f(&place.occurrence, OccurrenceOf::Use(&place.root));
+                for step in &place.path {
+                    if let crate::ccl::place::Projection::Field { key, occurrence } = step {
+                        f(occurrence, OccurrenceOf::Projection(key));
+                    }
+                }
+            }
             TypedExprNode::Record(entries) => {
                 for entry in entries {
                     f(&entry.label_occurrence, OccurrenceOf::Label(entry));
@@ -3180,7 +3304,6 @@ impl TypedExpr {
             | TypedExprNode::Comprehension { .. }
             | TypedExprNode::BinOp { .. }
             | TypedExprNode::UnaryOp(..)
-            | TypedExprNode::Borrow(_)
             | TypedExprNode::Lambda { .. }
             | TypedExprNode::Aggregate { .. }
             | TypedExprNode::Let { .. }
@@ -3363,12 +3486,18 @@ impl TypedExpr {
             f(annotation);
         }
         match &self.node {
+            TypedExprNode::Begin { domain, .. } => f(domain),
             TypedExprNode::Cast { target, .. } | TypedExprNode::Feed { row: target, .. } => {
                 f(target)
             }
             TypedExprNode::LetType { ty, .. } => ty.walk_types(&mut f),
             TypedExprNode::Run { types, .. } => types.iter().for_each(|(_, _, ty)| f(ty)),
             TypedExprNode::Try { handlers, .. } => handlers.iter().for_each(|h| f(&h.catches)),
+            TypedExprNode::Borrow(place) | TypedExprNode::MutWrite { place, .. } => {
+                if let Some(ty) = &place.root_ty {
+                    f(ty);
+                }
+            }
             _ => {}
         }
         if let TypedExprNode::TraitFn {
@@ -3459,6 +3588,7 @@ impl TypedExpr {
             f(annotation);
         }
         match &mut self.node {
+            TypedExprNode::Begin { domain, .. } => f(domain),
             TypedExprNode::Cast { target, .. } | TypedExprNode::Feed { row: target, .. } => {
                 f(target)
             }
@@ -3466,6 +3596,11 @@ impl TypedExpr {
             TypedExprNode::Run { types, .. } => types.iter_mut().for_each(|(_, _, ty)| f(ty)),
             TypedExprNode::Try { handlers, .. } => {
                 handlers.iter_mut().for_each(|h| f(&mut h.catches));
+            }
+            TypedExprNode::Borrow(place) | TypedExprNode::MutWrite { place, .. } => {
+                if let Some(ty) = &mut place.root_ty {
+                    f(ty);
+                }
             }
             _ => {}
         }
@@ -3987,6 +4122,14 @@ mod tests {
         cast.ty = marker("node_ty");
         assert_eq!(reached(&cast), vec!["cast_target", "node_ty"]);
 
+        let mut place = Place::whole("r", Occurrence::mint());
+        place.root_ty = Some(Box::new(marker("loan_root")));
+        let mut loan = TypedExpr::borrow(place);
+        loan.ty = marker("loan_type");
+        assert_eq!(reached(&loan), vec!["loan_root", "loan_type"]);
+        loan.walk_type_slots_mut(|ty| *ty = marker("rewritten"));
+        assert_eq!(reached(&loan), vec!["rewritten", "rewritten"]);
+
         // A `Transact` carries its sequencing domain beyond its own type, and that
         // domain holds the iterated source's refinements — the predicates
         // `planning::compile_refinement_predicates` rewrites through this walk.
@@ -4016,7 +4159,7 @@ mod tests {
         // A `TraitFn` carries its trait's operand types, which coalescing resolves to
         // choose the instance, and the associated types it states.
         let mut trait_fn = TypedExpr::new(TypedExprNode::TraitFn {
-            trait_: crate::ccl::infer::solver::traits::InstanceTable::std()
+            trait_: std::rc::Rc::new(crate::ccl::lower::std_instances())
                 .std_trait(crate::ccl::infer::solver::traits::StdTrait::Addable),
             function: "add".into(),
             operands: vec![marker("operand")],
@@ -4024,6 +4167,7 @@ mod tests {
                 crate::ccl::infer::solver::traits::Assoc::output(),
                 marker("assoc"),
             )],
+            obligation: CallObligation::default(),
         });
         trait_fn.ty = marker("node_ty");
         assert_eq!(reached(&trait_fn), vec!["assoc", "node_ty", "operand"]);

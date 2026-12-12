@@ -79,7 +79,7 @@ mod tests {
     #[test]
     fn innermost_of_is_the_last_collection_level() {
         let int = || Extent::Base(BaseType::Int);
-        let one = Tiling::data_function(int(), Tiling::Scalar(int()));
+        let one = Tiling::data_function(int(), Tiling::cells(int()));
         let three = Tiling::data_function(int(), Tiling::data_function(int(), one.clone()));
         assert_eq!(CurryLevel::innermost_of(&Tiling::Scalar(int())), None);
         assert_eq!(CurryLevel::innermost_of(&one), Some(CurryLevel::OUTERMOST));

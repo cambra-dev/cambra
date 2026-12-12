@@ -55,6 +55,7 @@ import { indentUnit } from "@codemirror/language";
 import { type Diagnostic as CMDiagnostic, setDiagnostics } from "@codemirror/lint";
 
 import { cambraSyntax, highlightNow } from "./cambraSyntax";
+import { scrollDelta } from "./dom";
 import type { Indices } from "./indices";
 import { OffsetMap } from "./offsets";
 import type { EditSession, EditStatus } from "./reload";
@@ -275,6 +276,28 @@ export function statusLine(
   }
   return { text: `${chord} reloads the running program with this text`, kind: "idle" };
 }
+
+/**
+ * Scroll a position into view by moving the editor alone.
+ *
+ * CodeMirror's own scroll moves every scrollable ancestor up to the window, so
+ * on a page that scrolls, a selection made in the graph would carry the page up
+ * to the source. A pane scrolls itself and never the page (`scrollWithin` in
+ * `./dom`).
+ *
+ * CodeMirror calls a handler in the middle of an update, where reading measured
+ * coordinates throws, so the line's extent comes from its height map. Only the
+ * vertical axis moves: lines wrap, so the editor never scrolls sideways.
+ */
+const scrollEditorOnly = EditorView.scrollHandler.of((view, range, { y, yMargin }) => {
+  const line = view.lineBlockAt(range.head);
+  const top = view.documentTop;
+  const scroller = view.scrollDOM;
+  const box = scroller.getBoundingClientRect();
+  const bottom = box.top + scroller.clientHeight;
+  scroller.scrollTop += scrollDelta(y, top + line.top, top + line.bottom, box.top, bottom, yMargin);
+  return true;
+});
 
 export class SourceView {
   readonly view: EditorView;
@@ -501,6 +524,7 @@ export class SourceView {
         this.editability.of(editable(session)),
         ...(session ? [editTracking] : []),
         EditorView.lineWrapping,
+        scrollEditorOnly,
         cambraSyntax,
         highlightField,
         hover,

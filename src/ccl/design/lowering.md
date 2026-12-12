@@ -25,11 +25,11 @@ binder it mints itself, so later passes read a lambda's result through one binde
 (`opaque_output::output_body`).
 
 A parameter the body writes, feeds or passes on with `&` borrows a place, which a `Mut(…)` or
-`Feed(…)` annotation states and the body's uses otherwise infer (`lower_params`); a transactional
-`Mut(…, Txn)` parameter fixes its domain to `Txn`. A mutable write and a feed keep the parameter
+`Feed(…)` annotation states and the body's uses otherwise infer (`lower_params`). A mutable write
+and a feed keep the parameter
 name as their target, and inlining substitutes the place the caller lent for it from the call's
 argument list. A call lowers each argument as a value, except one written `&x`, which lowers to a
-`Borrow` of the place and bypasses the out-of-block read gate a value read takes
+`Borrow` of the place and bypasses the gate on reads outside a transaction that a value read takes
 (`lower_call_arg`).
 
 Parameters with ordinary annotations retain those annotations on their binders. A `def` output
@@ -61,8 +61,11 @@ arity is refused. A call of the `Qualifier`-kind `summon` is refused: the parser
 `summon(T)::f` itself. Any other name, including a builtin of another kind, lowers as a call to a
 registered source when one has that name and as an ordinary application otherwise. An ordinary
 application with no arguments applies the callee to the unit, `f()` → `unit ▷ f`, and a function of
-no parameters binds nothing of the unit (`lower_params`). A `@Builtin` function of a std module's top level
-takes the body the compiler supplies for its path, a `Reading` node (`builtin_body`). The `with`
+no parameters binds nothing of the unit (`lower_params`). A `@Builtin` function of a std module's
+top level takes the body the compiler supplies for its path (`builtin_body`): a `Reading` node for a
+function of no parameters ([ir.md, "Readings"](ir.md#readings)), and a primitive applied to the
+parameters for a function of one or more, typed by the declaration
+([ir.md, "Primitives"](ir.md#primitives)). The `with`
 block recognizes `begin`, and `sink_declaration` recognizes `test_sink`, both through the same
 table. A `@Builtin` type or value of `std::http::serve` takes what the compiler supplies for its
 path (`HttpBuiltin::supplied_by`).
@@ -296,6 +299,8 @@ scrutinee tags to arm tags; surplus arm tags are valid. The fan-out for a `match
 combines restrictions on the same domain with
 `DisjointJoin`, as distinguished from `Copair` in
 [ir.md](ir.md#copair-and-disjointjoin--two-collection-combining-operations-not-one).
+Each restriction reads the scrutinee. With more than one arm, a scrutinee other than the lambda's
+parameter or a variable is first bound to a variable, `let 𝑠 = scrut in …`, so it is computed once.
 
 Pruning against the scrutinee read alone can remove tags still present in the enclosing lambda's
 domain: specialization may narrow the read without narrowing that parameter. The resulting body
@@ -309,6 +314,8 @@ A scalar `match` in value position compiles to a one-shot driver. Each tagged ar
 driver through `variant_project(tag)`, evaluates its body on the surviving payload, and combines
 the arms with `Copair`. `final_or_default` extracts the resulting scalar. The scrutinee enters
 each arm through `const(𝑠)`; it is not the input to the `iterate` driver, which accepts no input.
+With more than one tagged arm, a scrutinee that is not a variable is first bound to one, so the
+arms read one computation of it.
 The corresponding scalar guarded `if` uses guard restrictions and first-match complements instead of
 tag projections. A single tagged arm needs no union. `variant_project` takes its payload extent
 from its own type, which is available even when the scrutinee cannot carry that tag.
@@ -369,9 +376,7 @@ declared"](ir.md#type-aliases-resolve-where-they-are-declared)).
 
 `with_block_type_aliases` snapshots and restores the alias map around nested blocks. Top-level
 recovery declares aliases directly and collects their errors so other statements can still be
-checked; nested block lowering stops at the first alias error. The declaration scan precedes any
-block-entry pass that lowers an annotation, including `pre_register_txn_decls`. This order lets a
-transactional `Mut(Cents, Txn)` declaration resolve `Cents` before transaction registration.
+checked. Nested block lowering stops at the first alias error.
 
 ## Names lowering resolves
 

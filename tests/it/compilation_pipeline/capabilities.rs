@@ -12,10 +12,10 @@ use rstest_log::rstest;
 use super::helpers::check_scalar;
 use super::modules::program;
 
-/// The members the cases below share: a transactional mutable variable, a feed, functions
+/// The members the cases below share: a root cell, a feed, functions
 /// that commit a transaction, and a higher-order function.
 const PRELUDE: &str = indoc! {"
-    stock: Mut(Int, Txn) := 10
+    stock: Cell(Int) := 10
     out: Feed(_)
 
     pub def take(n: Int):
@@ -110,7 +110,7 @@ fn clauses_of(code: &str, member: &str) -> String {
 #[case(
     "",
     "take",
-    "requires ReadTxn(Module::*) causes RunTransaction, WriteTxn(Module::*)"
+    "requires ReadCell(Module::*) causes RunTransaction, WriteCell(Module::*)"
 )]
 // A feed names the feed it appends to.
 #[case(
@@ -129,7 +129,7 @@ fn clauses_of(code: &str, member: &str) -> String {
             take(n)
     "},
     "twice",
-    "requires ReadTxn(Module::*) causes RunTransaction, WriteTxn(Module::*)"
+    "requires ReadCell(Module::*) causes RunTransaction, WriteCell(Module::*)"
 )]
 // A loop body runs where the loop stands, and so does a comprehension's element.
 #[case(
@@ -147,8 +147,8 @@ fn clauses_of(code: &str, member: &str) -> String {
             [take(x) for x in xs]
     "},
     "take_listed",
-    "requires r: Iterable(A), r::Elements <: C |=> D, ReadTxn(Module::*) causes RunTransaction, \
-     WriteTxn(Module::*)"
+    "requires r: Iterable(A), r::Elements <: C |=> D, ReadCell(Module::*) causes RunTransaction, \
+     WriteCell(Module::*)"
 )]
 // Each use of a polymorphic function collects its own capabilities, so a call that passes it a
 // committing function commits and one that passes it a pure function does not.
@@ -158,7 +158,7 @@ fn clauses_of(code: &str, member: &str) -> String {
             apply(take, x)
     "},
     "committing_use",
-    "requires ReadTxn(Module::*) causes RunTransaction, WriteTxn(Module::*)"
+    "requires ReadCell(Module::*) causes RunTransaction, WriteCell(Module::*)"
 )]
 #[case(
     indoc! {"
@@ -210,17 +210,17 @@ fn clauses_of(code: &str, member: &str) -> String {
     "counted",
     "requires r: Iterable(A), r::Elements <: B |=> C, Orderable(B, B)"
 )]
-// …and a transactional variable there, which is.
+// …and a root cell there, which is.
 #[case(
     indoc! {"
-        def bump(x: Mut(Int, Txn)):
-            with begin():
-                x += 1
+        def bump(x: Mut(Int)):
+            x += 1
         pub def bump_stock(n: Int):
-            bump(&stock)
+            with begin():
+                bump(&stock)
     "},
     "bump_stock",
-    "requires ReadTxn(Module::*) causes RunTransaction, WriteTxn(Module::*)"
+    "requires ReadCell(Module::*) causes RunTransaction, WriteCell(Module::*)"
 )]
 // A written clause is a lower bound: the body adds what it does, and a call sees what the
 // clause lists whether or not the body does it.
@@ -243,23 +243,23 @@ fn clauses_of(code: &str, member: &str) -> String {
 // `only` makes the clause an upper bound that the body meets.
 #[case(
     indoc! {"
-        pub def take_only(n: Int) causes only WriteTxn(stock), RunTransaction:
+        pub def take_only(n: Int) causes only WriteCell(stock), RunTransaction:
             take(n)
     "},
     "take_only",
-    "requires ReadTxn(Module::*) causes RunTransaction, WriteTxn(Module::*)"
+    "requires ReadCell(Module::*) causes RunTransaction, WriteCell(Module::*)"
 )]
 // A written function type's clauses are exact, so a function meeting them is passed, and the
 // call does what the type states.
 #[case(
     indoc! {"
-        def call_with(f: (Int => Int requires ReadTxn(stock) causes WriteTxn(stock), RunTransaction), x: Int):
+        def call_with(f: (Int => Int requires ReadCell(stock) causes WriteCell(stock), RunTransaction), x: Int):
             f(x)
         pub def call_taken(n: Int):
             call_with(taken, n)
     "},
     "call_taken",
-    "requires ReadTxn(Module::*) causes RunTransaction, WriteTxn(Module::*)"
+    "requires ReadCell(Module::*) causes RunTransaction, WriteCell(Module::*)"
 )]
 // A parameter's `_` is what each call passes.
 #[case(
@@ -270,7 +270,7 @@ fn clauses_of(code: &str, member: &str) -> String {
             call_with(taken, n)
     "},
     "via_hole",
-    "requires ReadTxn(Module::*) causes RunTransaction, WriteTxn(Module::*)"
+    "requires ReadCell(Module::*) causes RunTransaction, WriteCell(Module::*)"
 )]
 // A declared parameter is what each call passes.
 #[case(
@@ -281,7 +281,7 @@ fn clauses_of(code: &str, member: &str) -> String {
             call_all(taken, n)
     "},
     "via_param",
-    "requires ReadTxn(Module::*) causes RunTransaction, WriteTxn(Module::*)"
+    "requires ReadCell(Module::*) causes RunTransaction, WriteCell(Module::*)"
 )]
 // A `let` annotation's `_` is what its value fills.
 #[case(
@@ -291,7 +291,7 @@ fn clauses_of(code: &str, member: &str) -> String {
             g(n)
     "},
     "via_g",
-    "requires ReadTxn(Module::*) causes RunTransaction, WriteTxn(Module::*)"
+    "requires ReadCell(Module::*) causes RunTransaction, WriteCell(Module::*)"
 )]
 fn a_contract_states_what_the_function_causes(
     #[case] code: &str,
@@ -310,16 +310,16 @@ fn a_contract_states_what_the_function_causes(
             out << n
             take
     "},
-    "pub make: Int => (Int => {} requires ReadTxn(Module::*) causes RunTransaction, \
-     WriteTxn(Module::*)) causes Append(out)"
+    "pub make: Int => (Int => {} requires ReadCell(Module::*) causes RunTransaction, \
+     WriteCell(Module::*)) causes Append(out)"
 )]
 #[case::a_tuple_component(
     indoc! {"
         pub def pair(n: Int):
             (take, n)
     "},
-    "pub pair: Int => {(Int => {} requires ReadTxn(Module::*) causes RunTransaction, \
-     WriteTxn(Module::*)), Int}"
+    "pub pair: Int => {(Int => {} requires ReadCell(Module::*) causes RunTransaction, \
+     WriteCell(Module::*)), Int}"
 )]
 fn a_function_type_with_clauses_is_parenthesized(#[case] code: &str, #[case] line: &str) {
     let interface = interface_of(&format!("{PRELUDE}\n{code}"));
@@ -393,11 +393,11 @@ fn feed_borrows_keep_effects_and_reads_are_values(
 fn a_function_ending_in_a_variable_reads_it(#[case] code: &str) {
     assert_eq!(
         clauses_of(code, "peek"),
-        "requires Transaction, ReadTxn(Module::*)"
+        "requires Transaction, ReadCell(Module::*)"
     );
 }
 
-/// A written type's refinement predicate that reads a transactional variable makes the type one
+/// A written type's refinement predicate that reads a root cell makes the type one
 /// per version, so the function it stands in requires a transaction to supply the version, in
 /// every position and whatever the body holds. The type grants no access, so the function does
 /// not read the variable (`src/ccl/design/type-inference.md`, "Capabilities on every
@@ -437,7 +437,7 @@ fn a_block_supplies_the_version_of_a_parameter_type() {
     "};
     assert_eq!(
         clauses_of(code, "caller"),
-        "causes RunTransaction, WriteTxn(Module::*)"
+        "causes RunTransaction, WriteCell(Module::*)"
     );
 }
 
@@ -480,7 +480,7 @@ fn a_predicate_that_causes_something_is_refused(#[case] code: &str) {
     let errors = errors_of(&format!("{PRELUDE}\n{code}"));
     assert!(
         errors.contains(
-            "this causes `WriteTxn(stock)` inside a refinement predicate, which is part of a type \
+            "this causes `WriteCell(stock)` inside a refinement predicate, which is part of a type \
              and causes nothing"
         ),
         "{errors}"
@@ -540,13 +540,13 @@ fn a_predicate_that_causes_something_is_refused(#[case] code: &str) {
 )]
 #[case::a_requirement_its_block_discharges(
     indoc! {"
-        stock: Mut(Int, Txn) := 10
+        stock: Cell(Int) := 10
         pub def with_txn(R <: Context, f: (Int => Int requires R, Transaction), x: Int) requires only R:
             with begin():
                 stock := f(x)
     "},
     "pub with_txn: forall (R <: Context) ((Int => Int requires Transaction, R), Int) => {} \
-     requires R causes RunTransaction, WriteTxn(Module::*)"
+     requires R causes RunTransaction, WriteCell(Module::*)"
 )]
 #[case::a_declared_requirement_parameter(
     indoc! {"
@@ -633,7 +633,7 @@ fn a_printed_contract_annotates_its_definition() {
                 stock := stock - n
             n
     "},
-    "this has `WriteTxn(stock)`, which the definition's clause"
+    "this has `WriteCell(stock)`, which the definition's clause"
 )]
 #[case::beyond_nothing(
     indoc! {"
@@ -676,7 +676,7 @@ fn a_printed_contract_annotates_its_definition() {
             f(x)
         call_with(taken, 1)
     "},
-    "this has `ReadTxn(stock)`, which the function type it must have does not state"
+    "this has `ReadCell(stock)`, which the function type it must have does not state"
 )]
 #[case::beyond_a_parameter(
     indoc! {"
@@ -742,7 +742,7 @@ fn a_clause_refuses_what_exceeds_it(#[case] code: &str, #[case] needle: &str) {
             x
     "},
     "pub r: ((Int => Int requires Transaction), Int) => Int causes RunTransaction, \
-     WriteTxn(Module::*)"
+     WriteCell(Module::*)"
 )]
 #[case::a_clause_variable(
     indoc! {"
@@ -973,7 +973,7 @@ fn an_unsupported_or_misplaced_clause_is_refused(#[case] code: &str, #[case] nee
         1
     "},
     indoc! {"
-        visits: Mut(Int, Txn) := 0
+        visits: Cell(Int) := 0
         x = 1
         x + 1
     "}
@@ -988,6 +988,29 @@ fn an_unsupported_or_misplaced_clause_is_refused(#[case] code: &str, #[case] nee
             n + 1
             n
     "}
+)]
+// A call of a function the definition builds itself: what it causes is known there, and it
+// causes nothing.
+#[case::calling_a_function_the_definition_builds(
+    indoc! {"
+        def f(c, x):
+            g = (\\y -> y) if c else (\\y -> y + 1)
+            g(x)
+            x
+        f(True, 1)
+    "},
+    ""
+)]
+// A call of a parameter whose `causes _` the definition's own clause bounds to nothing: each use
+// passes a function that causes nothing.
+#[case::calling_an_open_clause_parameter_bounded_to_nothing(
+    indoc! {"
+        def each(f: (Int => Int causes _), x: Int) causes nothing:
+            f(x)
+            x
+        each(\\y -> y + 1, 2)
+    "},
+    ""
 )]
 fn an_expression_statement_that_causes_nothing_is_refused(#[case] root: &str, #[case] lib: &str) {
     let modules: &[(&str, &str)] = if lib.is_empty() { &[] } else { &[("lib", lib)] };
@@ -1017,6 +1040,24 @@ fn a_statement_calling_a_parameter_is_kept() {
         &program(
             indoc! {"
                 def each(f, x):
+                    f(x)
+                    x
+                each(\\y -> y + 1, 2)
+            "},
+            &[],
+        ),
+        Value::Int(2),
+    );
+}
+
+/// A statement calling a parameter whose type writes `causes _` does what each use passes.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+fn a_statement_calling_an_open_clause_parameter_is_kept() {
+    super::helpers::check_program_scalar(
+        &program(
+            indoc! {"
+                def each(f: (Int => Int causes _), x: Int):
                     f(x)
                     x
                 each(\\y -> y + 1, 2)
@@ -1069,25 +1110,23 @@ fn a_public_function_naming_an_induction_variable_is_refused(
     assert!(errors.contains(needle), "{errors}");
 }
 
-/// A trait whose instances write state through an associated effect type, an instance that
-/// writes the transactional variable its call passes, and a polymorphic definition calling the
-/// trait. An instance reaches no variable of its module: the caller's is its argument.
+/// A trait whose instances cause effects through an associated effect type, and a polymorphic
+/// definition calling the trait.
 const TAKE: &str = indoc! {"
-    stock: Mut(Int, Txn) := 10
+    def mark(n: Int) => Int causes AffectWorld:
+        n
     type Box = Int
 
     trait Take(T):
         Writes <: Effect
-        def take(t: T, s: Mut(Int, Txn), n: Int) => Int causes RunTransaction, Writes
+        def take(t: T, n: Int) => Int causes RunTransaction, Writes
 
     instance Take(Box):
-        def take(t, s, n):
-            with begin():
-                s := s - n
-            n
+        def take(t, n):
+            mark(n)
 
-    def generic(T, a: T, s: Mut(Int, Txn), n: Int) requires t: Take(T) causes only RunTransaction, t::Writes:
-        t::take(a, &s, n)
+    def generic(T, a: T, n: Int) requires t: Take(T) causes only RunTransaction, t::Writes:
+        t::take(a, n)
 "};
 
 /// A checked module prints a trait's associated effect types and its functions' clauses, and a
@@ -1099,17 +1138,17 @@ const TAKE: &str = indoc! {"
 #[timeout(Duration::from_secs(10))]
 fn a_checked_module_prints_what_its_traits_cause() {
     let interface = interface_of(indoc! {"
+        def mark(n: Int) => Int causes AffectWorld:
+            n
         pub type Box = Int
         pub trait Take(T):
             Writes <: Effect except RunTransaction
-            def take(t: T, s: Mut(Int, Txn), n: Int) => Int causes RunTransaction, Writes
+            def take(t: T, n: Int) => Int causes RunTransaction, Writes
         instance Take(Box):
-            def take(t, s, n):
-                with begin():
-                    s := s - n
-                n
-        pub def generic(T, a: T, s: Mut(Int, Txn), n: Int) requires t: Take(T):
-            t::take(a, &s, n)
+            def take(t, n):
+                mark(n)
+        pub def generic(T, a: T, n: Int) requires t: Take(T):
+            t::take(a, n)
     "});
     assert_eq!(
         interface,
@@ -1118,8 +1157,8 @@ fn a_checked_module_prints_what_its_traits_cause() {
             pub type Box = Int
             pub trait Take(T):
                 Writes <: Effect except RunTransaction
-                take: (T, Mut(Int, Txn), Int) => Int causes RunTransaction, Writes
-            pub generic: forall (T) (T, Mut(Int, Txn), Int) => Int requires t: Take(T) causes RunTransaction, t::Writes
+                take: (T, Int) => Int causes RunTransaction, Writes
+            pub generic: forall (T) (T, Int) => Int requires t: Take(T) causes RunTransaction, t::Writes
         "}
     );
 }
@@ -1185,32 +1224,32 @@ fn a_checked_module_names_each_unnamed_requirement() {
 #[case::a_call_at_an_instance(
     indoc! {"
         def direct(n: Int) causes only RunTransaction:
-            summon(Take(Box))::take(Box::new(1), &stock, n)
+            summon(Take(Box))::take(Box::new(1), n)
     "},
-    "this has `WriteTxn(stock)`, which the definition's clause"
+    "this has `AffectWorld`, which the definition's clause"
 )]
 #[case::a_call_through_a_requirement(
     indoc! {"
         def through(n: Int) causes only RunTransaction:
-            generic(Box::new(1), &stock, n)
+            generic(Box::new(1), n)
     "},
-    "this has `WriteTxn(stock)`, which the definition's clause"
+    "this has `AffectWorld`, which the definition's clause"
 )]
 // A requirement inference adds to a definition is answered at each use, by the instance the
 // use selects.
 #[case::a_call_through_an_inferred_requirement(
     indoc! {"
-        def inferred(a, s: Mut(Int, Txn), n: Int):
-            summon(Take(_))::take(a, &s, n)
+        def inferred(a, n: Int):
+            summon(Take(_))::take(a, n)
         def through_inferred(n: Int) causes only RunTransaction:
-            inferred(Box::new(1), &stock, n)
+            inferred(Box::new(1), n)
     "},
-    "this has `WriteTxn(stock)`, which the definition's clause"
+    "this has `AffectWorld`, which the definition's clause"
 )]
 #[case::a_requirement_beyond_its_bound(
     indoc! {"
-        def narrow(T, a: T, s: Mut(Int, Txn), n: Int) requires t: Take(T) causes only RunTransaction:
-            t::take(a, &s, n)
+        def narrow(T, a: T, n: Int) requires t: Take(T) causes only RunTransaction:
+            t::take(a, n)
     "},
     "this has `t::Writes`, which the definition's clause"
 )]
@@ -1225,12 +1264,12 @@ const INFERRED_LIB: &str = indoc! {"
     pub type Pure = Int
     pub trait Take(T):
         Writes <: Effect
-        def take(t: T, s: Mut(Int, Txn), n: Int) => Int causes Writes
+        def take(t: T, n: Int) => Int causes Writes
     instance Take(Pure):
-        def take(t, s, n):
+        def take(t, n):
             n
-    pub def inferred(a, s: Mut(Int, Txn), n: Int):
-        summon(Take(_))::take(a, &s, n)
+    pub def inferred(a, n: Int):
+        summon(Take(_))::take(a, n)
 "};
 
 /// A requirement inference adds to a definition states a member for each associated effect type
@@ -1242,8 +1281,7 @@ fn an_inferred_requirement_states_its_associated_effect_types() {
     let interface = interface_of(INFERRED_LIB);
     assert!(
         interface.contains(
-            "pub inferred: forall (A) (A, Mut(Int, Txn), Int) => Int requires r: Take(A) \
-             causes r::Writes"
+            "pub inferred: forall (A) (A, Int) => Int requires r: Take(A) causes r::Writes"
         ),
         "{interface}"
     );
@@ -1251,7 +1289,7 @@ fn an_inferred_requirement_states_its_associated_effect_types() {
 
 /// Each use of a definition with an inferred requirement does what the instance it selects
 /// does, and no other instance's effects: a use selecting the instance that does nothing stays
-/// under `causes only WriteTxn(stock)`, and one selecting the committing instance does not.
+/// under `causes only WriteCell(stock)`, and one selecting the committing instance does not.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 #[case::the_pure_instance("lib::Pure::new(1)", None)]
@@ -1264,17 +1302,16 @@ fn an_inferred_requirement_does_what_each_use_selects(
     #[case] refused: Option<&str>,
 ) {
     let root = format!(
-        "{}    lib::inferred({argument}, &stock, n)\nvia(3)\n",
+        "{}    lib::inferred({argument}, n)\nvia(3)\n",
         indoc! {"
             import lib
-            stock: Mut(Int, Txn) := 10
+            def commit(n: Int) => Int causes RunTransaction:
+                n
             type Box = Int
             instance lib::Take(Box):
-                def take(t, s, n):
-                    with begin():
-                        s := s - n
-                    n
-            def via(n: Int) causes only WriteTxn(stock):
+                def take(t, n):
+                    commit(n)
+            def via(n: Int) causes only WriteCell(*):
         "}
     );
     let loaded = program(&root, &[("lib", INFERRED_LIB)]);
@@ -1287,13 +1324,13 @@ fn an_inferred_requirement_does_what_each_use_selects(
     }
 }
 
-/// A program calling an instance whose function writes state, directly and through a
+/// A program calling an instance whose function causes an associated effect, directly and through a
 /// requirement, compiles and runs.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-#[case::directly("summon(Take(Box))::take(Box::new(1), &stock, 3)")]
-#[case::through_a_requirement("generic(Box::new(1), &stock, 3)")]
-fn a_trait_whose_instance_writes_state_runs(#[case] call: &str) {
+#[case::directly("summon(Take(Box))::take(Box::new(1), 3)")]
+#[case::through_a_requirement("generic(Box::new(1), 3)")]
+fn a_trait_with_an_associated_effect_runs(#[case] call: &str) {
     super::helpers::check_program_scalar(
         &program(&format!("{TAKE}\n{call}\n"), &[]),
         Value::Int(3),
@@ -1306,14 +1343,14 @@ fn a_trait_whose_instance_writes_state_runs(#[case] call: &str) {
 #[timeout(Duration::from_secs(10))]
 #[case::an_instance_beyond_its_signature(
     indoc! {"
+        def commit(n: Int) => Int causes RunTransaction:
+            n
         type Box = Int
         trait Take(T):
-            def take(t: T, s: Mut(Int, Txn), n: Int) => Int
+            def take(t: T, n: Int) => Int causes WriteCell(*)
         instance Take(Box):
-            def take(t, s, n):
-                with begin():
-                    s := s - n
-                n
+            def take(t, n):
+                commit(n)
     "},
     "this has `RunTransaction`, which the trait's signature does not list"
 )]
@@ -1380,7 +1417,7 @@ fn a_trait_declaration_that_cannot_state_effects_is_refused(
 fn a_module_entry_states_the_runs_own_state() {
     super::helpers::check_program_scalar(
         &passing_helper(
-            "Int => Int requires ReadTxn(Module::*) causes WriteTxn(Module::*), RunTransaction",
+            "Int => Int requires ReadCell(Module::*) causes WriteCell(Module::*), RunTransaction",
             "l::use_it(1)",
         ),
         Value::Int(1),
@@ -1411,7 +1448,7 @@ fn a_module_argument_beyond_its_entry_is_refused() {
             (
                 "helper",
                 indoc! {"
-                    stock: Mut(Int, Txn) := 10
+                    stock: Cell(Int) := 10
                     pub def f(x: Int) => Int:
                         with begin():
                             stock := stock - x
@@ -1421,7 +1458,7 @@ fn a_module_argument_beyond_its_entry_is_refused() {
         ],
     ));
     assert!(
-        errors.contains("this has `ReadTxn(h::stock)`, which the function type it must have"),
+        errors.contains("this has `ReadCell(h::stock)`, which the function type it must have"),
         "{errors}"
     );
 }
@@ -1503,7 +1540,7 @@ fn a_returned_closure_over_what_outlives_it_is_kept(#[case] root: &str) {
 
 /// A program whose `in_txn` calls its parameter inside a block.
 const IN_TXN: &str = indoc! {"
-    stock: Mut(Int, Txn) := 10
+    stock: Cell(Int) := 10
     def taken(n: Int) => Int:
         with begin():
             stock := stock - n
@@ -1559,7 +1596,7 @@ fn a_pure_function_through_a_polymorphic_block_runs() {
 fn a_top_holding_a_commit_inside_a_block_is_refused() {
     let errors = super::modules::compile_errors(&program(
         indoc! {"
-            stock: Mut(Int, Txn) := 10
+            stock: Cell(Int) := 10
             def tops(f: (Int => Int causes Effect), x: Int):
                 with begin():
                     stock := stock - f(x)
@@ -1573,47 +1610,46 @@ fn a_top_holding_a_commit_inside_a_block_is_refused() {
     );
 }
 
-/// A transactional variable belongs to the run, so its capabilities name no variable, and it is
+/// A root cell belongs to the run, so its capabilities name no variable, and it is
 /// declared at a module's top level (`docs/chl-spec.md`, "Discharging requirements and
 /// effects").
 #[rstest]
 #[case::in_a_def(
     indoc! {"
         pub def scratch(n: Int) => Int:
-            c: Mut(Int, Txn) := 0
+            c: Cell(Int) := 0
             with begin():
                 c := c + n
             n
     "},
-    "`c` is a transactional mutable variable, which belongs to the run, so it is declared at a \
-     module's top level"
+    "a Cell belongs to the run and must be declared at a module's top level"
 )]
 #[case::in_a_branch(
     indoc! {"
         if True:
-            c: Mut(Int, Txn) := 0
+            c: Cell(Int) := 0
             with begin():
                 c := 1
             await_final(c)
         else:
             0
     "},
-    "`c` is a transactional mutable variable, which belongs to the run"
+    "a Cell belongs to the run and must be declared at a module's top level"
 )]
 #[case::in_a_match_arm(
     indoc! {"
         match `some(1):
             case `some(n):
-                c: Mut(Int, Txn) := 0
+                c: Cell(Int) := 0
                 with begin():
                     c := n
                 await_final(c)
     "},
-    "`c` is a transactional mutable variable, which belongs to the run"
+    "a Cell belongs to the run and must be declared at a module's top level"
 )]
 #[case::named_in_a_clause(
     indoc! {"
-        stock: Mut(Int, Txn) := 10
+        stock: Cell(Int) := 10
         pub def take(n: Int) => Int causes Write(stock):
             n
     "},
@@ -1634,7 +1670,7 @@ fn a_specialization_has_its_uses_effects() {
     use cambra::ccl::context::{Phase, compile_to};
     use cambra::ccl::{Expr, TypedExprNode};
     let code = indoc! {"
-        stock: Mut(Int, Txn) := 10
+        stock: Cell(Int) := 10
 
         def take(n: Int):
             with begin():
@@ -1670,9 +1706,506 @@ fn a_specialization_has_its_uses_effects() {
         calls,
         [
             "",
-            " requires ReadTxn(stock) causes WriteTxn(stock), RunTransaction"
+            " requires ReadCell(stock) causes WriteCell(stock), RunTransaction"
         ]
     );
+}
+
+#[test]
+fn footprint_inference_preserves_writes_and_loans() {
+    use cambra::ccl::context::{Phase, compile_to};
+    use cambra::ccl::{Expr, TypedExprNode};
+    let code = indoc! {r#"
+        stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+        def update(p: Mut(Int)):
+            p := 9
+        with begin():
+            stock.a := 7
+            update(&stock.b)
+        final = await_final(stock)
+        final.a * 10 + final.b
+    "#};
+    fn blocks(e: &Expr, out: &mut Vec<String>) {
+        if matches!(e.node, TypedExprNode::Begin { .. }) {
+            out.push(e.capabilities.to_string());
+        }
+        e.walk_children(|c| blocks(c, out));
+    }
+    let loaded = cambra::ccl::load::LoadedProgram::test(code);
+    let inferred = compile_to(&loaded, Phase::Infer).expect("program typechecks");
+    let mut clauses = Vec::new();
+    blocks(&inferred, &mut clauses);
+    assert_eq!(clauses.len(), 1);
+    assert!(clauses[0].contains("WriteCell(stock.a)"), "{clauses:?}");
+    assert!(clauses[0].contains("WriteCell(stock.b)"), "{clauses:?}");
+    assert!(clauses[0].contains("ReadCell(stock.b)"), "{clauses:?}");
+    assert!(!clauses[0].contains("WriteCell(stock)"), "{clauses:?}");
+}
+
+#[test]
+fn footprint_inference_preserves_keys_and_discharges_formals() {
+    use cambra::ccl::context::{Phase, compile_to};
+    use cambra::ccl::{Expr, TypedExprNode};
+    let code = indoc! {r#"
+        store: Cell(Map(Int, Int)) := box(map([(0, 0)]))
+        def update(k: Int, v: Int):
+            store[k] := v
+        with begin():
+            store[1] := 5
+            update(2, 7)
+        await_final(store)
+    "#};
+    fn writes(e: &Expr, out: &mut Vec<String>) {
+        if matches!(e.node, TypedExprNode::MutWrite { .. }) {
+            out.push(e.own_capabilities.to_string());
+        } else if matches!(e.node, TypedExprNode::Begin { .. }) {
+            out.push(e.capabilities.to_string());
+        }
+        e.walk_children(|c| writes(c, out));
+    }
+    let inferred = compile_to(&cambra::ccl::load::LoadedProgram::test(code), Phase::Infer)
+        .expect("program typechecks");
+    let mut clauses = Vec::new();
+    writes(&inferred, &mut clauses);
+    assert!(
+        clauses.iter().any(|c| c.contains("WriteCell(store[1])")),
+        "{clauses:?}"
+    );
+    assert!(
+        clauses.iter().any(|c| c.contains("WriteCell(store[k])")),
+        "{clauses:?}"
+    );
+    assert!(
+        clauses.iter().any(|c| c.contains("WriteCell(store[2])")),
+        "{clauses:?}"
+    );
+    assert!(
+        clauses.iter().all(|c| !c.contains("WriteCell(store[*])")),
+        "{clauses:?}"
+    );
+}
+
+#[rstest]
+#[case::sibling(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def update(n: Int) causes only WriteCell(stock.a):
+        stock.b := n
+    with begin():
+        update(7)
+    await_final(stock)
+"#}, "WriteCell(stock.b)")]
+#[case::missing_field(indoc! {r#"
+    stock: Cell({a: Int}) := (a=1)
+    def update(n: Int) causes WriteCell(stock.missing):
+        stock.a := n
+    with begin():
+        update(7)
+    await_final(stock)
+"#}, "No field .missing")]
+#[case::wrong_key(indoc! {r#"
+    stock: Cell(Map(Int, Int)) := box(map([(0, 1)]))
+    def update(n: Int) causes WriteCell(stock["no"]):
+        stock[0] := n
+    with begin():
+        update(7)
+    await_final(stock)
+"#}, "written capability key of `stock`")]
+#[case::excluded_field(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def update(n: Int) causes only (WriteCell(*) except WriteCell(stock.b)):
+        stock.b := n
+    with begin():
+        update(7)
+    await_final(stock)
+"#}, "WriteCell(stock.b)")]
+#[case::wrong_formal_key(indoc! {r#"
+    stock: Cell(Map(Int, Int)) := box(map([(0, 1)]))
+    def update(k: String) causes WriteCell(stock[k]):
+        stock[0] := 7
+    with begin():
+        update("no")
+    await_final(stock)
+"#}, "written capability key of `stock`")]
+#[case::missing_key(indoc! {r#"
+    stock: Cell(Map(Int, Int)) := box(map([(0, 1)]))
+    def update(n: Int) causes WriteCell(stock[unknown]):
+        stock[0] := n
+    with begin():
+        update(7)
+    await_final(stock)
+"#}, "Unbound variable: 'unknown'")]
+#[case::non_cell_root(indoc! {r#"
+    stock = (a=1, b=2)
+    def update(n: Int) causes WriteCell(stock.a):
+        n + stock.b
+    update(7)
+"#}, "names no variable in scope of the kind it takes")]
+#[case::mutable_key(indoc! {r#"
+    stock: Cell(Map(Int, Int)) := box(map([(0, 1)]))
+    k: Cell(Int) := 0
+    def update(n: Int) causes WriteCell(stock[k]):
+        stock[0] := n
+    with begin():
+        update(7)
+    await_final(stock)
+"#}, "immutable value")]
+#[case::read_sibling(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def read(n: Int) requires only Transaction, ReadCell(stock.a):
+        stock.b + n
+    with begin():
+        stock.a := read(7)
+    await_final(stock)
+"#}, "ReadCell(stock.b)")]
+#[case::excluded_key(indoc! {r#"
+    stock: Cell(Map(Int, Int)) := box(map([(0, 1)]))
+    def update(k: Int) causes only (WriteCell(*) except WriteCell(stock[k])):
+        stock[k] := 7
+    with begin():
+        update(0)
+    await_final(stock)
+"#}, "WriteCell(stock[k])")]
+#[case::unnameable_key(indoc! {r#"
+    stock: Cell(Map(Int, Int)) := box(map([(0, 1)]))
+    def update(k: Int) causes only WriteCell(stock[k + 1]):
+        stock[k] := 7
+    with begin():
+        update(0)
+    await_final(stock)
+"#}, "written cell capability key")]
+#[case::parameter_list_key_by_position(indoc! {r#"
+    stock: Cell(Map(Int, Int)) := box(map([(0, 1)]))
+    def set_at(k: Int, v: Int) => Int causes only WriteCell(stock[k]):
+        stock[k] := v
+        k
+    def invoke(f: ((j: Int, w: Int) => Int requires Transaction causes WriteCell(stock[w])), k: Int):
+        f(k, 7)
+    with begin():
+        invoke(set_at, 0)
+    await_final(stock)
+"#}, "this has `WriteCell(stock[k])`, which the function type it must have does not state")]
+#[case::tuple_component_key(indoc! {r#"
+    stock: Cell(Map(Int, Int)) := box(map([(0, 1)]))
+    def invoke(f: ({(j: Int), (w: Int)} => Int requires Transaction causes WriteCell(stock[j])), k: Int):
+        f((k, 7))
+    invoke
+"#}, "`j` is a component of the one tuple this function takes")]
+fn footprint_written_clause_is_checked(#[case] code: &str, #[case] needle: &str) {
+    let errors = super::modules::compile_errors(&cambra::ccl::load::LoadedProgram::test(code));
+    assert!(errors.contains(needle), "{errors}");
+}
+
+/// A written function type's clause keys by its own parameter, spelled as the type names it,
+/// which corresponds to the callee's parameter by position.
+#[rstest]
+#[case::one_parameter(indoc! {r#"
+    stock: Cell(Map(Int, Int)) := box(map([(0, 1)]))
+    def set_at(k: Int) => Int causes only WriteCell(stock[k]):
+        stock[k] := 7
+        k
+    def invoke(f: ((j: Int) => Int requires Transaction causes WriteCell(stock[j])), k: Int):
+        f(k)
+    with begin():
+        invoke(set_at, 0)
+    await_final(stock)
+"#})]
+#[case::a_parameter_list(indoc! {r#"
+    stock: Cell(Map(Int, Int)) := box(map([(0, 1)]))
+    def set_at(k: Int, v: Int) => Int causes only WriteCell(stock[k]):
+        stock[k] := v
+        k
+    def invoke(f: ((j: Int, w: Int) => Int requires Transaction causes WriteCell(stock[j])), k: Int):
+        f(k, 7)
+    with begin():
+        invoke(set_at, 0)
+    await_final(stock)
+"#})]
+fn footprint_written_parameter_type_bound(#[case] code: &str) {
+    use cambra::ccl::context::{Phase, compile_to};
+    compile_to(&cambra::ccl::load::LoadedProgram::test(code), Phase::Infer)
+        .expect("the exact callback clause corresponds by parameter position");
+}
+
+#[rstest]
+#[case::captured_key(indoc! {"
+    stock: Cell(Map(Int, Int)) := box(map([(1, 2)]))
+    def invoke(k: Int, f: ((u: Int) => Int requires Transaction causes WriteCell(stock[k]))):
+        f(0)
+    def capture(k: Int):
+        def perform(u: Int) => Int requires Transaction causes only WriteCell(stock[k]):
+            stock[k] := 7
+            7
+        invoke(k, perform)
+    with begin():
+        capture(1)
+    sum(await_final(stock))
+"})]
+#[case::literal_key(indoc! {"
+    stock: Cell(Map(Int, Int)) := box(map([(1, 2)]))
+    def invoke(k: Int, f: ((u: Int) => Int requires Transaction causes WriteCell(stock[k]))):
+        f(0)
+    def perform(u: Int) => Int requires Transaction causes only WriteCell(stock[1]):
+        stock[1] := 7
+        7
+    with begin():
+        invoke(1, perform)
+    sum(await_final(stock))
+"})]
+fn footprint_written_callback_captures_earlier_parameter(#[case] code: &str) {
+    check_scalar(code, Value::Int(7));
+}
+
+#[rstest]
+#[case::different_literal(indoc! {"
+    stock: Cell(Map(Int, Int)) := box(map([(1, 2)]))
+    def invoke(k: Int, f: ((u: Int) => Int requires Transaction causes WriteCell(stock[k]))):
+        f(0)
+    def perform(u: Int) => Int requires Transaction causes only WriteCell(stock[1]):
+        stock[1] := 7
+        7
+    with begin():
+        invoke(2, perform)
+    sum(await_final(stock))
+"}, "this has `WriteCell(stock[1])`, which the function type it must have does not state")]
+#[case::different_value(indoc! {"
+    stock: Cell(Map(Int, Int)) := box(map([(1, 2)]))
+    def invoke(k: Int, f: ((u: Int) => Int requires Transaction causes WriteCell(stock[k]))):
+        f(0)
+    def capture(k: Int):
+        def perform(u: Int) => Int requires Transaction causes only WriteCell(stock[k]):
+            stock[k] := 7
+            7
+        invoke(k + 1, perform)
+    with begin():
+        capture(1)
+    sum(await_final(stock))
+"}, "this has `WriteCell(stock[k])`, which the function type it must have does not state")]
+fn footprint_written_callback_captures_wrong_key(#[case] code: &str, #[case] needle: &str) {
+    super::helpers::check_compile_error(code, needle);
+}
+
+#[test]
+fn footprint_written_callback_hole() {
+    use cambra::ccl::context::{Phase, compile_to};
+    let code = indoc! {r#"
+        stock: Cell(Map(Int, Int)) := box(map([(0, 1)]))
+        def set_at(k: Int) => Int causes only WriteCell(stock[k]):
+            stock[k] := 7
+            k
+        def invoke(f: ((j: Int) => Int requires Transaction causes _), k: Int) causes only WriteCell(stock[k]):
+            f(k)
+        with begin():
+            invoke(set_at, 0)
+        await_final(stock)
+    "#};
+    compile_to(&cambra::ccl::load::LoadedProgram::test(code), Phase::Infer)
+        .expect("the callback bound follows its argument");
+}
+
+/// A callback's bound keeps every source key the edge restates to its key: a literal the bound
+/// states beside the parameter that passes it, and either of two formals one argument fills.
+#[rstest]
+#[case::literal_beside_a_parameter(indoc! {r#"
+    stock: Cell(Map(Int, Int)) := box(map([(1, 2)]))
+    def perform(u: Int) => Int requires Transaction causes only WriteCell(stock[1]):
+        stock[1] := 7
+        7
+    def invoke(f: ((j: Int) => Int requires Transaction causes _)) causes only WriteCell(stock[1]):
+        f(1)
+    with begin():
+        invoke(perform)
+    await_final(stock)
+"#})]
+#[case::first_of_two_formals(indoc! {r#"
+    stock: Cell(Map(Int, Int)) := box(map([(1, 2)]))
+    def perform(u: Int, v: Int) => Int requires Transaction causes only WriteCell(stock[u]):
+        stock[u] := 7
+        7
+    def invoke(k: Int, f: ((a: Int, b: Int) => Int requires Transaction causes _)) causes only WriteCell(stock[k]):
+        f(k, k)
+    with begin():
+        invoke(1, perform)
+    await_final(stock)
+"#})]
+#[case::second_of_two_formals(indoc! {r#"
+    stock: Cell(Map(Int, Int)) := box(map([(1, 2)]))
+    def perform(u: Int, v: Int) => Int requires Transaction causes only WriteCell(stock[v]):
+        stock[v] := 7
+        7
+    def invoke(k: Int, f: ((a: Int, b: Int) => Int requires Transaction causes _)) causes only WriteCell(stock[k]):
+        f(k, k)
+    with begin():
+        invoke(1, perform)
+    await_final(stock)
+"#})]
+fn footprint_written_callback_bound_keeps_every_source_key(#[case] code: &str) {
+    use cambra::ccl::context::{Phase, compile_to};
+    compile_to(&cambra::ccl::load::LoadedProgram::test(code), Phase::Infer)
+        .expect("the callback is bounded by the source keys that restate to the bound's key");
+}
+
+#[rstest]
+#[case::signed_literal(indoc! {r#"
+    stock: Cell(Map(Int, Int)) := box(map([(-1, 1)]))
+    def set_at(n: Int) causes only WriteCell(stock[-1]):
+        stock[-1] := n
+    with begin():
+        set_at(7)
+    await_final(stock)
+"#})]
+#[case::outer_type_binder(indoc! {r#"
+    stock: Cell(Map(Int, Int)) := box(map([(0, 1)]))
+    def factory(k: Int):
+        def set_at(n: Int) => Int:
+            stock[k] := n
+            n
+        set_at
+    def invoke(make: ((j: Int) => (Int => Int requires Transaction causes WriteCell(stock[j]))), k: Int):
+        setter = make(k)
+        setter(7)
+    with begin():
+        invoke(factory, 0)
+    await_final(stock)
+"#})]
+fn footprint_written_key_scopes(#[case] code: &str) {
+    use cambra::ccl::context::{Phase, compile_to};
+    compile_to(&cambra::ccl::load::LoadedProgram::test(code), Phase::Infer)
+        .expect("the written key denotes the same region as the access");
+}
+
+/// A read's capability is its mention's, and names the regions its uses select, through any
+/// `let` copying it. A copy used whole, or a place declared from the read, takes it whole. A stored
+/// function applied at a key reads its entry there, which only a whole write overlaps.
+#[rstest]
+#[case::field(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    with begin():
+        stock.b := stock.a
+    await_final(stock)
+"#}, &["ReadCell(stock.a)"], &["ReadCell(stock)"])]
+#[case::nested_field(indoc! {r#"
+    stock: Cell({a: {x: Int, y: Int}, b: Int}) := (a=(x=1, y=2), b=3)
+    with begin():
+        stock.b := stock.a.x
+    await_final(stock)
+"#}, &["ReadCell(stock.a.x)"], &["ReadCell(stock.a)", "ReadCell(stock)"])]
+#[case::two_regions(indoc! {r#"
+    stock: Cell({a: Int, b: Int, c: Int}) := (a=1, b=2, c=3)
+    with begin():
+        stock.c := stock.a + stock.b
+    await_final(stock)
+"#}, &["ReadCell(stock.a)", "ReadCell(stock.b)"], &["ReadCell(stock)"])]
+#[case::named_copy(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    with begin():
+        snapshot = stock
+        stock.b := snapshot.a
+    await_final(stock)
+"#}, &["ReadCell(stock.a)"], &["ReadCell(stock)"])]
+#[case::copy_of_a_copy(indoc! {r#"
+    stock: Cell({a: Int, b: Int, c: Int}) := (a=1, b=2, c=3)
+    with begin():
+        first = stock.a
+        snapshot = stock
+        again = snapshot
+        stock.c := first + again.b
+    await_final(stock)
+"#}, &["ReadCell(stock.a)", "ReadCell(stock.b)"], &["ReadCell(stock)"])]
+#[case::copy_used_whole(indoc! {r#"
+    def total(p: {a: Int, b: Int}) => Int:
+        p.a + p.b
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    with begin():
+        snapshot = stock
+        stock.b := snapshot.a + total(snapshot)
+    await_final(stock)
+"#}, &["ReadCell(stock)"], &["ReadCell(stock.a)"])]
+#[case::unused_copy(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    with begin():
+        snapshot = stock
+        stock.b := 3
+    await_final(stock)
+"#}, &["ReadCell(stock)"], &[])]
+#[case::copy_named_in_a_type(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def update():
+        snapshot = stock
+        n: {Int where snapshot.a == snapshot.a} = snapshot.b
+        stock.a := n
+    with begin():
+        update()
+    await_final(stock)
+"#}, &["ReadCell(stock)"], &["ReadCell(stock.b)"])]
+#[case::place_declared_from_a_read(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def update():
+        local: Mut({a: Int, b: Int}) := stock
+        stock.b := local.a
+    with begin():
+        update()
+    await_final(stock)
+"#}, &["ReadCell(stock)"], &["ReadCell(stock.a)"])]
+#[case::checked_lookup(indoc! {r#"
+    stock: Cell(Map(Int, Int)) := box(map([(1, 2)]))
+    out: Feed(Option(Int))
+    with begin():
+        out << stock[1]
+    out
+"#}, &["ReadCell(stock[1])"], &["ReadCell(stock)"])]
+#[case::key_read(indoc! {r#"
+    stock: Cell(Map(Int, Int)) := box(map([(1, 2)]))
+    key: Cell(Int) := 1
+    out: Feed(Option(Int))
+    with begin():
+        out << stock[key]
+    out
+"#}, &["ReadCell(stock[*])", "ReadCell(key)"], &["ReadCell(stock)"])]
+#[case::array_lookup(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    with begin():
+        stock[int_to_uint(1)] := stock[int_to_uint(0)]!
+    await_final(stock)
+"#}, &["ReadCell(stock[*])"], &["ReadCell(stock)"])]
+#[case::entry_field(indoc! {r#"
+    stock: Cell(Array(2, {a: Int, b: Int})) := [(a=1, b=2), (a=3, b=4)]
+    out: Feed(Int)
+    with begin():
+        out << stock[int_to_uint(0)]!.b
+    out
+"#}, &["ReadCell(stock[*].b)"], &["ReadCell(stock[*])", "ReadCell(stock)"])]
+#[case::stored_function(indoc! {r#"
+    stock: Cell(Int => Int) := \x -> x + 1
+    out: Feed(Int)
+    with begin():
+        out << stock(2)
+    out
+"#}, &["ReadCell(stock[2])"], &["ReadCell(stock)"])]
+fn footprint_projected_value_reads(
+    #[case] code: &str,
+    #[case] expected: &[&str],
+    #[case] absent: &[&str],
+) {
+    use cambra::ccl::context::{Phase, compile_to};
+    use cambra::ccl::{Expr, TypedExprNode};
+    fn blocks(e: &Expr, out: &mut Vec<String>) {
+        if matches!(e.node, TypedExprNode::Begin { .. }) {
+            out.push(e.capabilities.to_string());
+        }
+        e.walk_children(|c| blocks(c, out));
+    }
+    let inferred = compile_to(&cambra::ccl::load::LoadedProgram::test(code), Phase::Infer)
+        .expect("program typechecks");
+    let mut clauses = Vec::new();
+    blocks(&inferred, &mut clauses);
+    assert_eq!(clauses.len(), 1, "{clauses:?}");
+    let clause = &clauses[0];
+    for required in expected {
+        assert!(clause.contains(required), "expected {required} in {clause}");
+    }
+    for broad in absent {
+        assert!(!clause.contains(broad), "unexpected {broad} in {clause}");
+    }
 }
 
 /// A read of a mutable variable is its mention's own capability, so it stays with the mention
@@ -1683,7 +2216,7 @@ fn a_read_is_its_mentions_effect() {
     use cambra::ccl::context::{Phase, compile_to};
     use cambra::ccl::{Expr, TypedExprNode};
     let code = indoc! {"
-        n: Mut(Int, Txn) := 0
+        n: Cell(Int) := 0
         for r in [1, 2]:
             with begin():
                 n := n + r
@@ -1701,7 +2234,7 @@ fn a_read_is_its_mentions_effect() {
     let expr = compile_to(&loaded, Phase::Infer).expect("the program compiles");
     let mut mentions = Vec::new();
     mentions_of_n(&expr, &mut mentions);
-    assert_eq!(mentions, [" requires Transaction, ReadTxn(n)", ""]);
+    assert_eq!(mentions, [" requires Transaction, ReadCell(n)", ""]);
 }
 
 /// Transactional capabilities are written in a `def`'s clauses naming the variable, and in a
@@ -1711,27 +2244,24 @@ fn a_read_is_its_mentions_effect() {
 // state.
 #[case::a_def(
     indoc! {"
-        stock: Mut(Int, Txn) := 10
-        pub def take(n: Int) => Int requires ReadTxn(stock) causes WriteTxn(stock):
+        stock: Cell(Int) := 10
+        pub def take(n: Int) => Int requires ReadCell(stock) causes WriteCell(stock):
             n
     "},
-    "pub take: Int => Int requires ReadTxn(Module::*) causes WriteTxn(Module::*)"
+    "pub take: Int => Int requires ReadCell(Module::*) causes WriteCell(Module::*)"
 )]
 #[case::a_trait_signature(
     indoc! {"
-        stock: Mut(Int, Txn) := 10
         type Box = Int
         trait Take(T):
-            def take(t: T, s: Mut(Int, Txn), n: Int) => Int requires ReadTxn(*) causes WriteTxn(*), RunTransaction
+            def take(t: T, n: Int) => Int requires ReadCell(*) causes WriteCell(*), RunTransaction
         instance Take(Box):
-            def take(t, s, n):
-                with begin():
-                    s := s - n
+            def take(t, n):
                 n
         pub def run_take(n: Int) => Int:
-            summon(Take(Box))::take(Box::new(1), &stock, n)
+            summon(Take(Box))::take(Box::new(1), n)
     "},
-    "pub run_take: Int => Int requires ReadTxn(*) causes RunTransaction, WriteTxn(*)"
+    "pub run_take: Int => Int requires ReadCell(*) causes RunTransaction, WriteCell(*)"
 )]
 fn transactional_capabilities_are_written(#[case] code: &str, #[case] line: &str) {
     let interface = interface_of(code);
@@ -1758,7 +2288,7 @@ fn passing_helper(entry: &str, root: &str) -> cambra::ccl::load::LoadedProgram {
             (
                 "helper",
                 indoc! {"
-                    stock: Mut(Int, Txn) := 10
+                    stock: Cell(Int) := 10
                     pub def f(x: Int) => Int:
                         with begin():
                             stock := stock - x
@@ -1776,16 +2306,17 @@ fn passing_helper(entry: &str, root: &str) -> cambra::ccl::load::LoadedProgram {
 #[case::the_run_written("h", None)]
 #[case::another_run(
     "l",
-    Some("this has `ReadTxn(h::stock)`, which the definition's clause")
+    Some("this has `ReadCell(h::stock)`, which the definition's clause")
 )]
 fn a_runs_state_bounds_a_clause(#[case] run: &str, #[case] refused: Option<&str>) {
     let root = indoc! {"
-        def g(x: Int) => Int requires only ReadTxn({run}::*) causes only RunTransaction, WriteTxn({run}::*):
+        def g(x: Int) => Int requires only ReadCell({run}::*) causes only RunTransaction, WriteCell({run}::*):
             h::f(x)
         g(1)
     "}
     .replace("{run}", run);
-    let entry = "Int => Int requires ReadTxn(Module::*) causes WriteTxn(Module::*), RunTransaction";
+    let entry =
+        "Int => Int requires ReadCell(Module::*) causes WriteCell(Module::*), RunTransaction";
     match refused {
         None => super::helpers::check_program_scalar(&passing_helper(entry, &root), Value::Int(1)),
         Some(needle) => super::modules::assert_refused(&passing_helper(entry, &root), needle),
@@ -1797,13 +2328,13 @@ fn a_runs_state_bounds_a_clause(#[case] run: &str, #[case] refused: Option<&str>
 #[test]
 fn a_parameters_state_is_written_through_it() {
     let interface = interface_of(indoc! {"
-        param p: Module{f: Int => Int requires ReadTxn(Module::*) causes WriteTxn(Module::*), RunTransaction}
+        param p: Module{f: Int => Int requires ReadCell(Module::*) causes WriteCell(Module::*), RunTransaction}
         pub def use_it(x: Int) => Int:
             p::f(x)
     "});
     assert!(
         interface.lines().any(|l| l
-            == "pub use_it: Int => Int requires ReadTxn(p::*) causes RunTransaction, WriteTxn(p::*)"),
+            == "pub use_it: Int => Int requires ReadCell(p::*) causes RunTransaction, WriteCell(p::*)"),
         "{interface}"
     );
 }
@@ -1813,14 +2344,14 @@ fn a_parameters_state_is_written_through_it() {
 #[timeout(Duration::from_secs(10))]
 #[case::module_outside_a_module_type(
     indoc! {"
-        def f(n: Int) causes WriteTxn(Module::*):
+        def f(n: Int) causes WriteCell(Module::*):
             n
     "},
     "`Module::*` is the state of the module a Module type describes"
 )]
 #[case::a_qualifier_naming_no_module(
     indoc! {"
-        def f(n: Int) causes WriteTxn(q::*):
+        def f(n: Int) causes WriteCell(q::*):
             n
     "},
     "`q` does not name a module here"
@@ -1838,6 +2369,15 @@ fn a_runs_state_is_written_where_it_has_one(#[case] code: &str, #[case] needle: 
 #[case::every_effect(
     "pub def apply(f: (Int => Int causes Effect), x: Int) => Int causes Effect:\n    f(x)\n",
     "pub apply: ((Int => Int causes Effect), Int) => Int causes Effect"
+)]
+#[case::inferred_after_a_value(
+    "pub def apply(x: Int, f):\n    f(x)\n",
+    "pub apply: forall (A, R <: Context, E <: Effect) (Int, (Int => A requires R causes E)) => A \
+     requires R causes E"
+)]
+#[case::every_effect_after_a_value(
+    "pub def apply(x: Int, f: (Int => Int causes Effect)) => Int causes Effect:\n    f(x)\n",
+    "pub apply: (Int, (Int => Int causes Effect)) => Int causes Effect"
 )]
 #[case::every_write(
     "pub def apply(f: (Int => Int causes Write(*)), x: Int) => Int:\n    f(x)\n",
@@ -2094,7 +2634,7 @@ fn a_top_is_written(#[case] code: &str, #[case] line: &str) {
 #[rstest]
 #[case::a_commit_the_type_takes_away(
     indoc! {"
-        stock: Mut(Int, Txn) := 0
+        stock: Cell(Int) := 0
         def commits(x: Int) => Int:
             with begin():
                 stock := x
@@ -2108,7 +2648,7 @@ fn a_top_is_written(#[case] code: &str, #[case] line: &str) {
 )]
 #[case::a_transactional_write_beyond_every_write(
     indoc! {"
-        stock: Mut(Int, Txn) := 0
+        stock: Cell(Int) := 0
         def commits(x: Int) => Int:
             with begin():
                 stock := x
@@ -2118,11 +2658,11 @@ fn a_top_is_written(#[case] code: &str, #[case] line: &str) {
         pub def bad(x: Int) => Int:
             apply(commits, x)
     "},
-    "this has `WriteTxn(stock)`, which the function type it must have does not state"
+    "this has `WriteCell(stock)`, which the function type it must have does not state"
 )]
 #[case::a_transaction_beyond_every_read(
     indoc! {"
-        stock: Mut(Int, Txn) := 0
+        stock: Cell(Int) := 0
         def reads(x: Int) => Int requires Transaction:
             stock + x
         pub def apply(f: (Int => Int requires Read(*)), x: Int) => Int:
@@ -2134,7 +2674,7 @@ fn a_top_is_written(#[case] code: &str, #[case] line: &str) {
 )]
 #[case::a_commit_the_bound_takes_away(
     indoc! {"
-        stock: Mut(Int, Txn) := 0
+        stock: Cell(Int) := 0
         def commits(x: Int) => Int:
             with begin():
                 stock := x
@@ -2173,7 +2713,7 @@ fn a_top_is_written(#[case] code: &str, #[case] line: &str) {
 )]
 #[case::a_function_beyond_a_variable_taking_away(
     indoc! {"
-        stock: Mut(Int, Txn) := 0
+        stock: Cell(Int) := 0
         def commits(x: Int) => Int:
             with begin():
                 stock := x
@@ -2217,7 +2757,7 @@ fn a_top_is_written(#[case] code: &str, #[case] line: &str) {
 )]
 #[case::every_write_in_requires(
     "pub def f(g: (Int => Int requires Write(*)), x: Int) => Int:\n    g(x)\n",
-    "`Read(x)`, the tops `Context`, `ReadTxn(*)` and `Read(*)`, clause variables bounded by \
+    "`Read(x)`, the tops `Context`, `ReadCell(*)` and `Read(*)`, clause variables bounded by \
      `Context`"
 )]
 #[case::a_top_in_parentheses_taking_everything(
@@ -2288,22 +2828,22 @@ fn a_top_is_checked(#[case] code: &str, #[case] needle: &str) {
 /// (`docs/chl-spec.md`, "Writing requirements and effects").
 #[rstest]
 #[case::writes(
-    "causes RunTransaction, WriteTxn(stock, orders)",
-    "causes RunTransaction, WriteTxn(stock), WriteTxn(orders)"
+    "causes RunTransaction, WriteCell(stock, orders)",
+    "causes RunTransaction, WriteCell(stock), WriteCell(orders)"
 )]
 #[case::reads(
-    "requires ReadTxn(stock, orders)",
-    "requires ReadTxn(stock), ReadTxn(orders)"
+    "requires ReadCell(stock, orders)",
+    "requires ReadCell(stock), ReadCell(orders)"
 )]
 #[case::taken_away(
-    "causes Effect except WriteTxn(stock, orders)",
-    "causes Effect except (WriteTxn(stock), WriteTxn(orders))"
+    "causes Effect except WriteCell(stock, orders)",
+    "causes Effect except (WriteCell(stock), WriteCell(orders))"
 )]
 fn a_capability_takes_a_list(#[case] list: &str, #[case] items: &str) {
     let code = |clause: &str| {
         indoc! {"
-            stock: Mut(Int, Txn) := 10
-            orders: Mut(Int, Txn) := 0
+            stock: Cell(Int) := 10
+            orders: Cell(Int) := 0
             pub def apply(f: (Int => Int {clause}), x: Int) => Int:
                 f(x)
         "}
@@ -2317,9 +2857,9 @@ fn a_capability_takes_a_list(#[case] list: &str, #[case] items: &str) {
 #[test]
 fn a_list_bounds_a_clause() {
     interface_of(indoc! {"
-        stock: Mut(Int, Txn) := 10
-        orders: Mut(Int, Txn) := 0
-        pub def take(n: Int) => Int causes only RunTransaction, WriteTxn(stock, orders):
+        stock: Cell(Int) := 10
+        orders: Cell(Int) := 0
+        pub def take(n: Int) => Int causes only RunTransaction, WriteCell(stock, orders):
             with begin():
                 stock := stock - n
                 orders := orders + n
@@ -2335,16 +2875,16 @@ fn a_list_bounds_a_clause() {
     "`_` in a clause is a hole that inference fills, so a top is written with `*`: `Write(*)`"
 )]
 #[case::a_hole_for_a_runs_top(
-    "pub def f(x: Int) => Int requires ReadTxn(h::_):\n    x\n",
-    "a top is written with `*`: `ReadTxn(h::*)`"
+    "pub def f(x: Int) => Int requires ReadCell(h::_):\n    x\n",
+    "a top is written with `*`: `ReadCell(h::*)`"
 )]
 #[case::a_top_beside_what_it_holds(
     indoc! {"
-        stock: Mut(Int, Txn) := 10
-        pub def f(g: (Int => Int causes WriteTxn(*, stock)), x: Int) => Int:
+        stock: Cell(Int) := 10
+        pub def f(g: (Int => Int causes WriteCell(*, stock)), x: Int) => Int:
             g(x)
     "},
-    "`WriteTxn(*)` holds `WriteTxn(stock)`, so this list names it twice"
+    "`WriteCell(*)` holds `WriteCell(stock)`, so this list names it twice"
 )]
 #[case::a_top_twice(
     "pub def f(g: (Int => Int causes Write(*, *)), x: Int) => Int:\n    g(x)\n",

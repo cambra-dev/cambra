@@ -17,7 +17,7 @@ ci_clippy() { cargo clippy -p cambra -p chl-parser -p chl-interp -p cambra-lsp -
 # release, so a `#[cfg(debug_assertions)]`-gated item referenced by ungated code
 # (e.g. a test calling a debug-only fn) only breaks here. `-- -D warnings` is
 # scoped to our crate, not deps.
-ci_clippy_release() { cargo clippy -p cambra -p chl-parser -p chl-interp -p cambra-lsp --release --all-targets -- -D warnings; }
+ci_clippy_release() { cargo clippy -p cambra -p chl-parser -p chl-interp -p cambra-lsp --release --all-targets --features cambra/compiler-scaling -- -D warnings; }
 # The library with `test-helpers` on, and the differential oracle, the one target that turns
 # it on. The passes above compile the library without features, as a consumer builds it, and
 # under `cfg(test)`, as the suite does; neither turns the feature on, and the oracle is
@@ -50,7 +50,7 @@ ci_test() { .github/scripts/order-followup/order_followup.py cargo test -p cambr
 # pinning a `debug_assert!` passes in the build where the assert fires and only
 # there, and a debug-only path that mints a `NodeId` shifts every id after it.
 # Behavior that depends on *optimization* is out of scope: `profile.no-assertions`
-# keeps `dev`'s `opt-level`, and GitHub raises it for speed alone.
+# optimizes as `profile.dev` does.
 ci_test_no_assertions() { .github/scripts/order-followup/order_followup.py cargo test -p cambra -p chl-parser -p chl-interp -p cambra-lsp -q --no-fail-fast --profile no-assertions; }
 # The formal model (`formal/`): building it is what elaborates every theorem,
 # evaluates every `#guard`, and checks every headline result's axiom list
@@ -80,22 +80,6 @@ ci_formal() {
   # that compared nothing is indistinguishable from one that compared
   # everything: the test line reports neither.
   cargo test -q --features test-helpers --test differential_oracle -- --nocapture
-}
-# Refinement subtyping decides a structural deficit by asking `z3`
-# (`src/ccl/infer/solver/smt.rs`), spawned as a subprocess. Without the binary
-# every query fails and the thread's solver slot poisons, which shows up as
-# dozens of unrelated test failures reporting an OS error that never names z3 —
-# so this gate says it once, up front, instead. The `lake` precedent skips;
-# this one cannot, because a missing solver does not make a gate a no-op, it
-# makes the suite red.
-ci_solver() {
-  if ! command -v z3 >/dev/null 2>&1; then
-    echo "ci_solver: no \`z3\` on PATH — refinement subtyping runs queries against it," >&2
-    echo "  so the test suite fails with Process { message: \"No such file or directory\" }." >&2
-    echo "  Install it from https://github.com/Z3Prover/z3/releases and put it on PATH;" >&2
-    echo "  .github/workflows/ci.yml pins the release CI installs." >&2
-    return 1
-  fi
 }
 # The editor grammars (`editors/`) against the lexer: `dump_tokens` prints the
 # lexer's highlight spans over every `.cambra` file under `tests/` and
@@ -306,6 +290,24 @@ ci_shared_state() {
   python3 .github/scripts/shared-state/check_shared_state.py || return 1
 }
 
+# Peak RSS of the ordinary release compiler is independent of the test build's
+# assertions and parallel test load. The release Clippy pass lints the driver.
+ci_compiler_scaling() {
+  if ! python3 tools/compiler-scaling/run.py --check-platform; then
+    if [[ -n "${CI:-}" ]]; then
+      echo "ci_compiler_scaling: unsupported measurement platform under CI" >&2
+      return 1
+    fi
+    echo "ci_compiler_scaling: compiler scaling not checked on this platform" >&2
+    return 0
+  fi
+  python3 -m unittest discover -s tools/compiler-scaling -p 'test_*.py' || return 1
+  cargo build --release --features compiler-scaling --example compiler-scaling || return 1
+  local target="${CARGO_TARGET_DIR:-target}"
+  python3 tools/compiler-scaling/run.py --binary "${target}/release/examples/compiler-scaling" \
+    --output "${target}/compiler-scaling.tsv"
+}
+
 # Fast inner-loop gate for local iteration: format, lint (debug, lib+bins only),
 # the frontend's typecheck and tests, and the Rust suite. Skips the phases whose
 # cost is compile-bound and rarely relevant mid-iteration — the release clippy
@@ -329,10 +331,6 @@ ci_fast() {
   # Lib+bins only (no --all-targets) — see the comment on `ci_clippy`.
   # shellcheck disable=SC2310
   { cargo clippy -p cambra -p chl-parser -p chl-interp -p cambra-lsp -- -D warnings; } || failed=1
-  # Before `ci_test`, so a missing solver reads as one line rather than as the
-  # suite's failures.
-  # shellcheck disable=SC2310
-  ci_solver || failed=1
   # shellcheck disable=SC2310
   ci_test || failed=1
   # After `ci_test`: the frontend's tests dump the gallery programs through the
@@ -372,10 +370,6 @@ ci_all() {
   # shellcheck disable=SC2310
   # intentional: || captures failure without exiting
   ci_doc || failed="${failed} doc"
-  # Before `ci_test`, for the reason `ci_solver`'s own comment gives.
-  # shellcheck disable=SC2310
-  # intentional: || captures failure without exiting
-  ci_solver || failed="${failed} solver"
   # Before `ci_test`, so the oracle binary exists by the time the suite runs:
   # the differential tests skip themselves without it, and a skip in the middle
   # of the gate is the failure mode this step exists to remove.
@@ -388,6 +382,9 @@ ci_all() {
   # shellcheck disable=SC2310
   # intentional: || captures failure without exiting
   ci_test_no_assertions || failed="${failed} test_no_assertions"
+  # shellcheck disable=SC2310
+  # intentional: || captures failure without exiting
+  ci_compiler_scaling || failed="${failed} compiler_scaling"
   # shellcheck disable=SC2310
   # intentional: || captures failure without exiting
   ci_web || failed="${failed} web"

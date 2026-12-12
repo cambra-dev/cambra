@@ -40,10 +40,10 @@ use crate::{
     interpreter::operator_graph::{EdgeKind, InputEdgeSpec},
     interpreter::value_probe::ProbeSlot,
     interpreter::{
-        ColumnValue, Consumer, Extent, Projection, SharedConsumer, SubscribeContext, Value,
-        forwarding_consumer, forwarding_consumer_keeping_keys, validate_tile, widening,
+        Consumer, Extent, Projection, SharedConsumer, SubscribeContext, Value, forwarding_consumer,
+        forwarding_consumer_keeping_keys, validate_tile, widening,
     },
-    pretty_graph::VizOptions,
+    pretty_graph::{Inspection, VizOptions},
     pretty_tree::InspectNode,
 };
 
@@ -92,7 +92,7 @@ pub use reading::*;
 pub use rekey_sorted::*;
 pub use reshape::*;
 pub use scalar::*;
-pub(crate) use sink_breaker::SinkBreaker;
+pub(crate) use sink_breaker::{SinkBreaker, SinkOutput};
 pub use union::*;
 
 /// Static descriptor of a computation node in the tile dataflow graph.
@@ -183,13 +183,15 @@ pub trait TileOperator: Send + Sync {
 
     /// Render this operator and what it holds as an [`InspectNode`].
     ///
-    /// The children are [`visit_inputs`](Self::visit_inputs)' `Value` edges, so
-    /// an operator states what it holds once and this reads the same answer the
-    /// graph walk does. `Share` edges are left out: a fan slot's edge to its
-    /// fan input would draw the shared subtree once per branch, and following
-    /// only `Value` edges is what makes this terminate without a cycle guard —
-    /// they are acyclic, which `assert_graph_invariants` pins.
+    /// The default follows the value edges reported by [`visit_inputs`](Self::visit_inputs).
+    /// Fan-out slots also follow their shared input once per inspection. Later visits
+    /// draw a back-reference, including a recurrence leading back to the same fan-out.
     fn inspect(&self, opts: &VizOptions) -> InspectNode {
+        self.inspect_in(&mut Inspection::new(opts))
+    }
+
+    /// Build this subtree using the current inspection's shared-input history.
+    fn inspect_in(&self, walk: &mut Inspection<'_>) -> InspectNode {
         let mut node = InspectNode::new(self.kind()).with_tiling(self.tiling().to_string());
         if let Some(annotation) = self.inspect_annotation() {
             node = node.annotate(annotation);
@@ -197,7 +199,7 @@ pub trait TileOperator: Send + Sync {
         let mut children = Vec::new();
         self.visit_inputs(&mut |spec| {
             if let EdgeKind::Value { .. } = spec.kind {
-                children.push((spec.role.to_string(), spec.target.inspect(opts)));
+                children.push((spec.role.to_string(), spec.target.inspect_in(walk)));
             }
         });
         children
@@ -238,6 +240,14 @@ pub trait TileOperator: Send + Sync {
 // operator reads anything another operator computed, so the producer graph still
 // describes the whole dataflow.
 static PRODUCER_COUNTERS: OnceLock<Mutex<HashMap<&'static str, usize>>> = OnceLock::new();
+
+/// Capture what a newly built forwarding subscription inherits, in its own coordinates,
+/// before its consumer can deliver its first release.
+fn forwarding_subscription<P: TileProducer + 'static>(p: P) -> Box<dyn TileProducer> {
+    #[cfg(debug_assertions)]
+    p.base().authorize_release(&p.obsolete_guard());
+    Box::new(p)
+}
 
 /// Subscribe `op` at its universal guard with a consumer that forwards to `shared`, the
 /// consumer every input of one operator wakes
@@ -319,6 +329,15 @@ impl BreakerInput {
 /// Every caller wants the same name and each had its own copy:
 /// [`TileOperator::kind`], [`TileProducer::name`], [`TileProducer::alloc_id`]'s
 /// counter key, and the label `OperatorBase::new` records.
+/// The name [`TileProducer::name`] gives a producer of type `T` with id `id`: the type's name
+/// without its `Producer` suffix, then the id. A producer that names itself to a source before it
+/// is built reads its name here.
+pub(crate) fn producer_name<T: ?Sized>(id: usize) -> String {
+    let raw = short_type_name::<T>();
+    let base = raw.strip_suffix("Producer").unwrap_or(raw);
+    format!("{base}#{id}")
+}
+
 pub(crate) fn short_type_name<T: ?Sized>() -> &'static str {
     let full = std::any::type_name::<T>();
     debug_assert!(
@@ -582,7 +601,7 @@ fn completion_view(tile: &Tile) -> (HashMap<NodeKey, CompletionNode>, HashMap<En
                     walk(&arm.tile, &label, level, &arm_rows, above, nodes, entries);
                 }
             }
-            Tile::Scalar(column) => {
+            column @ Tile::Scalar(_) => {
                 for (row, path) in rows.iter().enumerate() {
                     let Some(path) = path else { continue };
                     if row >= column.len() {
@@ -613,7 +632,8 @@ fn completion_view(tile: &Tile) -> (HashMap<NodeKey, CompletionNode>, HashMap<En
                 ..
             } => {
                 use crate::interpreter::commit_operator::{
-                    store_decided_positions, store_frontier, store_seed_value, store_value_at,
+                    fold_changelog_key_ascending, store_decided_positions, store_frontier,
+                    store_seed_value,
                 };
                 use crate::interpreter::operator_conversion::store_key;
                 let part = |name: &str| {
@@ -658,13 +678,16 @@ fn completion_view(tile: &Tile) -> (HashMap<NodeKey, CompletionNode>, HashMap<En
                                 value: EntryValue::Value(seed),
                             },
                         );
-                        for position in &positions {
+                        let values = fold_changelog_key_ascending(
+                            &one,
+                            positions.iter().cloned(),
+                            &key,
+                            true,
+                        );
+                        for (position, value) in positions.iter().zip(values) {
                             let mut at = path.clone();
                             at.push(position.value().clone());
-                            entries.insert(
-                                (part(&name), at),
-                                entry(EntryValue::Value(store_value_at(&one, position, &key))),
-                            );
+                            entries.insert((part(&name), at), entry(EntryValue::Value(value)));
                         }
                     }
                 }
@@ -677,7 +700,31 @@ fn completion_view(tile: &Tile) -> (HashMap<NodeKey, CompletionNode>, HashMap<En
                 };
                 for (name, log) in logs {
                     let label = part(&format!("#changelog.{name}"));
-                    walk(log, &label, level, rows, above, nodes, entries);
+                    let Tile::DataFunction {
+                        row_starts,
+                        domain,
+                        domain_predicate,
+                        deleted,
+                        keys_follow_beneath,
+                        ..
+                    } = log
+                    else {
+                        unreachable!("a changelog is a collection of changes");
+                    };
+                    // The value check uses the fold above. A released entry edit
+                    // can become a replacement that carries the same value.
+                    // Check the changelog's stated positions here.
+                    let positions = Tile::DataFunction {
+                        row_starts: row_starts.clone(),
+                        domain: domain.clone(),
+                        codomain: Box::new(Tile::Scalar(crate::interpreter::ColumnValue::Units(
+                            domain.len(),
+                        ))),
+                        domain_predicate: domain_predicate.clone(),
+                        deleted: deleted.clone(),
+                        keys_follow_beneath: *keys_follow_beneath,
+                    };
+                    walk(&positions, &label, level, rows, above, nodes, entries);
                 }
                 walk(
                     decided,
@@ -776,7 +823,7 @@ fn released_at(guard: &TileGuard, label: &[LabelStep], level: usize) -> Predicat
             TileGuard::Or(arms) => arms
                 .iter()
                 .map(|arm| walk(arm, label, depth, level))
-                .fold(Predicate::False, |all, one| all.union(&one)),
+                .collect::<Predicate>(),
             TileGuard::Record(fields) => match label.split_first() {
                 Some((step, rest)) => record_field(fields, step)
                     .map_or(Predicate::False, |g| walk(g, rest, depth, level)),
@@ -811,7 +858,7 @@ fn released_cells_at(guard: &TileGuard, label: &[LabelStep]) -> Predicate {
         TileGuard::Or(arms) => arms
             .iter()
             .map(|arm| released_cells_at(arm, label))
-            .fold(Predicate::False, |all, one| all.union(&one)),
+            .collect::<Predicate>(),
         TileGuard::Record(fields) => match label.split_first() {
             Some((step, rest)) => {
                 record_field(fields, step).map_or(Predicate::False, |g| released_cells_at(g, rest))
@@ -866,9 +913,18 @@ fn completeness_violation(
     }
     // A root value is released by a release naming it whole, through the record fields that
     // reach it; a path beneath the root by one naming it.
-    let is_released = |label: &Vec<LabelStep>, path: &Vec<Value>| match path.len() {
-        0 => released_whole(released, label),
-        n => released_at(released, label, n - 1).contains_path(path),
+    let is_released = |label: &Vec<LabelStep>, path: &[Value], value: &EntryValue| {
+        if !path.is_empty() {
+            return released_at(released, label, path.len() - 1).contains_path(path);
+        }
+        // A bare union's tag belongs to its active arm. It may disappear
+        // once that entire payload is released, even if other arms stay open.
+        if let EntryValue::Tag(tag) = value {
+            let mut arm = label.clone();
+            arm.push(LabelStep::Arm(tag.clone()));
+            return released_whole(released, &arm);
+        }
+        released_whole(released, label)
     };
     // A release lets a region leave the output, and nothing more: what a producer still
     // holds beneath a complete path, or adds beneath one, is checked whether or not a
@@ -880,7 +936,7 @@ fn completeness_violation(
         }
         match result_entries.get(&(label.clone(), path.clone())) {
             Some(now) if now.value == entry.value => {}
-            None if is_released(label, path) => {}
+            None if is_released(label, path, &entry.value) => {}
             now => {
                 return Some(format!(
                     "{name} changed {label:?} at {path:?}, which it had called complete: {:?} \
@@ -995,9 +1051,6 @@ pub(crate) struct RecordedAnswer {
 pub struct ProducerBase {
     /// Instance-unique ID, allocated by [`TileProducer::alloc_id`].
     pub id: usize,
-    /// The cell owning this breaker subscription. Weak so the producer cannot retain itself.
-    // shared-state-ok: execution ownership metadata; readers still exchange tiles through get.
-    pub(crate) breaker_handle: Option<std::sync::Weak<RwLock<dyn BreakingProducer>>>,
     /// The operator that built this producer. `None` for an unprobed forwarding reader
     /// or a protocol test double built with `ProducerBase::unowned`.
     pub node_id: Option<NodeId>,
@@ -1009,7 +1062,10 @@ pub struct ProducerBase {
     /// Obsolete region of the tiling
     // shared-state-ok: this producer's own release state, which `release` changes through `&self`
     // on any worker thread; no other operator holds it.
-    pub obsolete_guard: RwLock<TileGuard>,
+    local_release: OnceLock<Box<RwLock<TileGuard>>>,
+    #[cfg(debug_assertions)]
+    // shared-state-ok: output-boundary authorization for this subscription's debug release check.
+    authorized_release: RwLock<TileGuard>,
     #[cfg(test)]
     pub(crate) reads: Arc<std::sync::atomic::AtomicU64>,
     /// Completed facts remain binding until an ordered answer covers them or a release
@@ -1032,6 +1088,50 @@ pub struct ProducerBase {
 }
 
 impl ProducerBase {
+    /// Only a subscriber that owns releases allocates their guard and lock.
+    fn release_record(&self) -> &RwLock<TileGuard> {
+        self.local_release
+            .get_or_init(|| Box::new(RwLock::new(self.tiling.empty_guard())))
+    }
+
+    fn recorded_release(&self) -> TileGuard {
+        self.local_release.get().map_or_else(
+            || self.tiling.empty_guard(),
+            |guard| guard.read().unwrap_or_else(PoisonError::into_inner).clone(),
+        )
+    }
+
+    /// Recomputed values can still contain parts that only this operator released.
+    fn remove_locally_released(&self, tile: &mut Tile) {
+        if let Some(record) = self.local_release.get() {
+            let released = record
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            tile.remove_guarded(released);
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn authorize_release(&self, guard: &TileGuard) {
+        if guard.is_empty() {
+            return;
+        }
+        let mut allowed = self
+            .authorized_release
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        *allowed = allowed.union(guard).closed_over(&self.tiling);
+    }
+
+    pub(crate) fn inherit_release(&mut self, seed: TileGuard) {
+        if !seed.is_empty() {
+            #[cfg(debug_assertions)]
+            self.authorize_release(&seed);
+            self.local_release = OnceLock::from(Box::new(RwLock::new(seed)));
+        }
+    }
+
     /// Initialize a producer for `owner`'s operator.
     pub(crate) fn new(
         id: usize,
@@ -1041,11 +1141,12 @@ impl ProducerBase {
     ) -> Self {
         Self {
             id,
-            breaker_handle: None,
             node_id: owner.operator_id(),
             probes: cx.probes().clone(),
             tiling: tiling.clone(),
-            obsolete_guard: RwLock::new(tiling.empty_guard()),
+            local_release: OnceLock::new(),
+            #[cfg(debug_assertions)]
+            authorized_release: RwLock::new(tiling.empty_guard()),
 
             #[cfg(test)]
             reads: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1086,11 +1187,12 @@ impl ProducerBase {
     pub(crate) fn unowned(id: usize, tiling: &Tiling) -> Self {
         Self {
             id,
-            breaker_handle: None,
             node_id: None,
             probes: ProbeSlot::default(),
             tiling: tiling.clone(),
-            obsolete_guard: RwLock::new(tiling.empty_guard()),
+            local_release: OnceLock::new(),
+            #[cfg(debug_assertions)]
+            authorized_release: RwLock::new(tiling.empty_guard()),
 
             #[cfg(test)]
             reads: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1305,19 +1407,19 @@ mod pull_levels {
 ///
 /// It reaches the producers in `producer`'s chain that a notification of `Everything` climbing the
 /// consumers from a picked producer passes. A notification also reaches consumers outside the
-/// chain, and a store whose cell is borrowed is not walked into (`FanOutSlot`'s
-/// `visit_input_producers_mut`). A producer two paths reach is walked once.
+/// chain. The fan-out's `visit_chain_inputs` skips a busy store. A producer two paths reach is
+/// walked once.
 ///
 /// # Panics
 ///
 /// Where the chain reaches a producer from inside itself: a recurrence slot, the one edge that
 /// closes a cycle, visits nothing.
 pub(crate) fn read_again_toward(
-    producer: &mut dyn TileProducer,
+    producer: &dyn TileProducer,
     target: &dyn Fn(&dyn TileProducer) -> Option<bool>,
 ) -> bool {
     fn walk(
-        producer: &mut dyn TileProducer,
+        producer: &dyn TileProducer,
         target: &dyn Fn(&dyn TileProducer) -> Option<bool>,
         walked: &mut HashMap<usize, Option<bool>>,
     ) -> bool {
@@ -1336,7 +1438,7 @@ pub(crate) fn read_again_toward(
             Some(reads) => reads,
             None => {
                 let mut inputs = Vec::new();
-                producer.visit_input_producers_mut(&mut |input, under| {
+                producer.visit_chain_inputs(&mut |input, under| {
                     if walk(under, target, walked) {
                         inputs.push(input.to_owned());
                     }
@@ -1637,25 +1739,6 @@ fn names_whole_keys(guard: &TileGuard) -> bool {
     Projection::of(guard).is_ok_and(|projection| !projection.names_part_of_values())
 }
 
-/// `guard`, a guard of `tiling`, closed over it ([`TileGuard::closed_over`]) one `Or` arm at a
-/// time, keeping each arm whose closure names nothing as it is. Such an arm lies wholly past the
-/// positions `tiling` ranges over: it is a row's remainder, and it states the row's end, which a
-/// push carries to the readers.
-pub(crate) fn closed_keeping_row_ends(guard: TileGuard, tiling: &Tiling) -> TileGuard {
-    if let TileGuard::Or(arms) = guard {
-        return TileGuard::flatten_or(
-            arms.into_iter()
-                .map(|arm| closed_keeping_row_ends(arm, tiling))
-                .collect(),
-        );
-    }
-    let closed = guard.clone().closed_over(tiling);
-    match closed.is_empty() {
-        true => guard,
-        false => closed,
-    }
-}
-
 /// [`BreakingProducer::final_guard`]'s default.
 fn held_final_guard<P: BreakingProducer + ?Sized>(producer: &P) -> TileGuard {
     held_after_release(
@@ -1674,7 +1757,7 @@ fn held_after_release(held: TileGuard, obsolete: &TileGuard, tiling: &Tiling) ->
         },
         false => guard_minus(&held, obsolete),
     };
-    closed_keeping_row_ends(left, tiling)
+    left.closed_keeping_row_ends(tiling)
 }
 
 /// Whether `guard` is spelled of a collection's keys: a domain or a codomain guard, or an `Or` of
@@ -1867,27 +1950,23 @@ pub trait Breaker {
     /// consumed input after dropping the output-state lock.
     fn consume_impl(&self, input: InputId, guard: TileGuard);
 
-    /// Consume a dispatched package and buffer any pushes known from its answer. Return the
-    /// producer when the driver still needs an exclusive snapshot before acknowledging.
-    fn consume_for_dispatch(
-        &self,
-        input: InputId,
-        guard: TileGuard,
-        _pushes: &mut Pushes<'_>,
-    ) -> Option<&dyn BreakingProducer> {
+    /// Consume one package and buffer its incremental publications before acknowledgement.
+    /// A breaker with concurrent, incremental output records completion in its native state.
+    fn consume_for_dispatch(&self, input: InputId, guard: TileGuard, pushes: &mut Pushes<'_>) {
         self.consume_impl(input, guard);
-        self.as_producer()
-            .filter(|producer| producer.pushes_while_consuming())
+        if let Some(producer) = self.as_producer().filter(|p| p.pushes_while_consuming()) {
+            pushes.push_final(producer);
+        }
     }
 
-    fn finish_parallel_input(&mut self) {}
+    fn finish_parallel_input(&self) {}
 
     fn requires_ordered_input(&self) -> bool {
         false
     }
 
     /// Initialize per-run publication and loop control before the first package executes.
-    fn begin_run(&mut self) {}
+    fn begin_run(&self) {}
 
     /// The tiling of input `input`, which `consume_impl` pulls: what a package's guard is a guard of, and
     /// what a source pipeline's first packages cut.
@@ -1922,7 +2001,7 @@ pub trait Breaker {
     /// again at its next pull: a dispatched run calls it once the source yields more, where the
     /// breaker is a transaction store, whose writer's drive caches what it read of its source. A
     /// no-op for every other breaker.
-    fn read_source_again(&mut self, _source: &Arc<RwLock<dyn DataSourceDomainExtentImpl>>) {}
+    fn read_source_again(&self, _source: &Arc<RwLock<dyn DataSourceDomainExtentImpl>>) {}
 
     /// Finish once the pipeline has consumed every package and nothing more can be queued for it,
     /// the breaker's last call. The default pushes what a
@@ -1933,7 +2012,7 @@ pub trait Breaker {
     /// # Panics
     ///
     /// As [`BreakingProducer::final_guard`].
-    fn finish(&mut self, _input: InputId, pushes: &mut Pushes<'_>) {
+    fn finish(&self, _input: InputId, pushes: &mut Pushes<'_>) {
         if let Some(producer) = self.as_producer() {
             pushes.push_final(producer);
         }
@@ -1955,7 +2034,7 @@ pub trait BreakingProducer: TileProducer + Breaker {
     /// The keys under which the producer holds a cell, and the ends of the rows it completed:
     /// [`complete`](Self::complete) less the keys its readers have released whole
     /// ([`keys_released_whole`]), closed over the producer's tiling
-    /// ([`closed_keeping_row_ends`]). A row released through its last position holds no cell, and
+    /// ([`TileGuard::closed_keeping_row_ends`]). A row released through its last position holds no cell, and
     /// its remainder past the positions stays, so a push names the row's end. A key some of whose
     /// cells a reader released, as a selector releases the fields it does not read, is still held,
     /// so a push of the final guard names it. A release of a record, a scalar or an aggregation is
@@ -2026,7 +2105,7 @@ pub(crate) fn accumulate_release<P: TileProducer + ?Sized>(producer: &P, guard: 
     let guard = TileGuard::flatten_or(vec![guard]);
     let mut obsolete = producer
         .base()
-        .obsolete_guard
+        .release_record()
         .write()
         .unwrap_or_else(PoisonError::into_inner);
     let accumulated = obsolete.union(&guard);
@@ -2040,27 +2119,79 @@ pub(crate) fn accumulate_release<P: TileProducer + ?Sized>(producer: &P, guard: 
     producer.release_impl(released);
 }
 
-/// Input rows omitted from an answer, retained until its consumer delivers a release.
-#[derive(Default)]
-pub(crate) struct DroppedRows(RwLock<Option<TileGuard>>);
-impl DroppedRows {
-    pub(crate) fn remember(&self, guard: TileGuard) {
-        let mut retained = self.0.write().unwrap_or_else(PoisonError::into_inner);
-        *retained = Some(match retained.take() {
-            Some(before) => before.union(&guard),
-            None => guard,
-        });
+/// A transform that preserves position keys can forward a release above its
+/// output value. Only a release inside a computed value needs a local record.
+fn release_over_keys(p: &dyn TileProducer, guard: TileGuard, levels: usize) {
+    assert!(
+        guard.check_from(p.tiling()),
+        "{guard:?} vs {:?}",
+        p.tiling()
+    );
+    let guard = TileGuard::flatten_or(vec![guard]);
+    if crate::interpreter::tiling::through_shared_levels(guard.clone(), levels, p.tiling()) == guard
+    {
+        p.release_impl(guard);
+    } else {
+        accumulate_release(p, guard);
     }
-    pub(crate) fn release_to(&self, input: &dyn TileProducer) {
-        let released = self
-            .0
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(guard) = released {
-            input.release(guard);
-        }
+}
+
+fn including_local_release(p: &dyn TileProducer, keys: TileGuard) -> TileGuard {
+    match p.base().local_release.get() {
+        Some(local) => keys
+            .union(&local.read().unwrap_or_else(PoisonError::into_inner))
+            .closed_over(p.tiling()),
+        None => keys.closed_over(p.tiling()),
     }
+}
+
+fn released_over_keys(
+    p: &dyn TileProducer,
+    positions: &dyn TileProducer,
+    levels: usize,
+) -> TileGuard {
+    let keys = crate::interpreter::tiling::through_shared_levels(
+        positions.obsolete_guard(),
+        levels,
+        p.tiling(),
+    );
+    including_local_release(p, keys)
+}
+
+/// Compact `answer`, an input's answer, and return the guard naming the rows it dropped
+/// ([`Tile::deleted_keys_guard`]), or `None` when it dropped none.
+///
+/// A dropped row needs no release of its own. Every deleted row is stated complete or withheld
+/// (`src/interpreter/design-operators.md`, "A deleted row is stated complete or withheld").
+/// `released` is the input's withheld region ([`TileProducer::withheld_guard`]) in the answer's
+/// coordinates. A consumer releases the rows the output states complete ([`Tile::to_guard`]), and
+/// the reader's ordinary translation forwards that release, so a reader keeps no record of what it
+/// dropped and its release is the same for any instance it is replayed onto.
+///
+/// # Panics
+///
+/// When a dropped row is neither stated complete nor in `released`. No release would ever name
+/// such a row.
+///
+/// The check runs only on an answer that holds deleted rows. It computes `released`, which for a
+/// fan-out slot takes the fan-out's shared read lock, one statement guard and one subsumption.
+/// Over the `compilation_pipeline` tests in a release build it took 1.46 ms in all of a 96 s run,
+/// a median of 1.3 µs per call with deletions.
+pub(crate) fn compact_answer(
+    answer: &mut Tile,
+    released: impl FnOnce() -> TileGuard,
+) -> Option<TileGuard> {
+    let dropped = answer.deleted_keys_guard();
+    if let Some(dropped) = &dropped {
+        let stated = answer.statements_guard(0);
+        assert!(
+            released().union(&stated).subsumes(dropped),
+            "an answer drops rows {dropped:?} that it neither states complete ({stated:?}) nor \
+             were released: {answer:?}"
+        );
+    }
+    answer.compact();
+    dropped
 }
 
 /// Live runtime counterpart of a [`TileOperator`].
@@ -2072,6 +2203,11 @@ pub trait TileProducer: Send + Sync {
     /// pushes in its own keys. Unplaced inputs remain read by pull.
     fn input_entry(&self, _input: &str) -> Option<crate::interpreter::dispatcher::Placement> {
         None
+    }
+
+    /// Whether a bare union subscription can retire this region inside one payload.
+    fn accepts_arm_release(&self, _tag: &crate::ccl::FieldKey, _payload: &TileGuard) -> bool {
+        false
     }
 
     /// Return the shared identity/tiling state for this producer.
@@ -2124,9 +2260,7 @@ pub trait TileProducer: Send + Sync {
     /// type name by stripping the `"Producer"` suffix, then appends `#<id>`.
     /// For example, `MapResultProducer` with id 3 → `"MapResult#3"`.
     fn name(&self) -> String {
-        let raw = short_type_name::<Self>();
-        let base = raw.strip_suffix("Producer").unwrap_or(raw);
-        format!("{}#{}", base, self.producer_id())
+        producer_name::<Self>(self.producer_id())
     }
 
     /// Whole keys this subscription inherits as complete, with the reader to announce them to
@@ -2146,11 +2280,7 @@ pub trait TileProducer: Send + Sync {
     /// Returns the current obsolete guard for this producer. The producer will
     /// never return any more data in the guarded region via `get`.
     fn obsolete_guard(&self) -> TileGuard {
-        self.base()
-            .obsolete_guard
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.base().recorded_release()
     }
 
     /// The region [`get`](Self::get) answers nothing in: the
@@ -2229,10 +2359,16 @@ pub trait TileProducer: Send + Sync {
                 .load(std::sync::atomic::Ordering::SeqCst)
         });
         let mut result = read(projection_guard);
-        // Released record fields are removed while their enclosing rows remain open;
-        // see `src/interpreter/design-operators.md`, "The release contract".
-        if let Some(cells) = self.obsolete_guard().released_fields(self.tiling()) {
-            result.remove_guarded(cells);
+        // A forwarded release is already reflected in the input tile. Only local
+        // releases can require removing fields from a newly assembled record here.
+        if let Some(record) = self.base().local_release.get() {
+            let released = record
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(cells) = released.released_fields(self.tiling()) {
+                result.remove_guarded(cells);
+            }
         }
         // A duplicate scalar delivery can append cells without identifying the repeated
         // positions. Check every released region here, not just universal releases.
@@ -2289,10 +2425,8 @@ pub trait TileProducer: Send + Sync {
                 if both == Projection::Nothing {
                     continue;
                 }
-                let mut last = previous.tile.clone();
-                let mut now = result.clone();
-                last.restrict_to(&both, self.tiling());
-                now.restrict_to(&both, self.tiling());
+                let last = both.apply(&previous.tile, self.tiling());
+                let now = both.apply(&result, self.tiling());
                 let violation = if previous.sequence > before {
                     overlapping_violation(
                         &self.name(),
@@ -2338,13 +2472,15 @@ pub trait TileProducer: Send + Sync {
         // producer's inputs, whose own `get` borrows the same probe table, and a
         // read held across that call overlaps the inner one.
         let base = self.base();
-        base.probes.observe_named(
-            base.node_id,
-            base.id,
-            || self.name(),
-            &result,
-            &self.obsolete_guard(),
-        );
+        if base.probes.is_enabled() {
+            base.probes.observe_named(
+                base.node_id,
+                base.id,
+                || self.name(),
+                &result,
+                &self.obsolete_guard(),
+            );
+        }
 
         result
     }
@@ -2387,8 +2523,33 @@ pub trait TileProducer: Send + Sync {
     /// otherwise. Native release callbacks must be idempotent. See
     /// `src/interpreter/design-operators.md`, "The release contract".
     ///
-    /// A producer that overrides this calls [`accumulate_release`], which is this body.
+    /// A producer with its own release record uses [`accumulate_release`]. Forwarding producers
+    /// can instead report the release of their input in output coordinates.
     fn release(&self, guard: TileGuard) {
+        #[cfg(debug_assertions)]
+        if !self.answers_from_state() {
+            self.base().authorize_release(&guard);
+        }
+        self.forward_release(guard);
+        #[cfg(debug_assertions)]
+        if !self.answers_from_state() {
+            // Another worker can authorize a release while this one is forwarding.
+            let reported = self.obsolete_guard();
+            let allowed = self
+                .base()
+                .authorized_release
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            assert!(
+                allowed.subsumes(&reported),
+                "{} reported {reported:?} beyond authorized {allowed:?}",
+                self.name()
+            );
+        }
+    }
+
+    /// Deliver an authorized release in this subscription's coordinates.
+    fn forward_release(&self, guard: TileGuard) {
         accumulate_release(self, guard);
     }
 
@@ -2410,12 +2571,17 @@ pub trait TileProducer: Send + Sync {
     /// Always includes name and tiling, and impls can add children with `add_inspect_children`.
     /// A producer holding state records its [`state_info`](Self::state_info) on the node.
     fn inspect(&self, opts: &VizOptions) -> InspectNode {
+        self.inspect_in(&mut Inspection::new(opts))
+    }
+
+    /// Build this subtree using the current inspection's shared-input history.
+    fn inspect_in(&self, walk: &mut Inspection<'_>) -> InspectNode {
         let node = InspectNode::new(self.name()).with_tiling(self.tiling().to_string());
         let node = match self.state_info().values {
             0 => node,
             held => node.with_held_values(held),
         };
-        self.add_inspect_children(node, opts)
+        self.add_inspect_children(node, walk)
     }
 
     /// Hand `visit` each producer this one pulls, with the role it plays. It is what
@@ -2423,10 +2589,11 @@ pub trait TileProducer: Send + Sync {
     /// no input visits nothing.
     fn visit_input_producers(&self, _visit: &mut dyn FnMut(&str, &dyn TileProducer)) {}
 
-    /// [`visit_input_producers`](Self::visit_input_producers) with each producer mutable: the
-    /// same producers, in the same order, under the same roles. A dispatched run walks it to reach
-    /// the pipeline breakers inside a chain ([`as_breaking_mut`](Self::as_breaking_mut)).
-    fn visit_input_producers_mut(&mut self, _visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {}
+    /// Walk subscribed inputs for execution. A cyclic fan-out stops at its recurrence
+    /// edge and waits for access to an ordinary input.
+    fn visit_chain_inputs(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
+        self.visit_input_producers(visit);
+    }
 
     /// The data sources this producer reads its keys from, where it is a range over a source's
     /// domain: a dispatched run notifies the pipeline above it of what each source yields.
@@ -2435,8 +2602,13 @@ pub trait TileProducer: Send + Sync {
         Vec::new()
     }
 
+    /// The canonical subscription this forwarding reader exposes to the execution plan.
+    fn shared_breaker(&self) -> Option<&crate::interpreter::dispatcher::BreakerHandle> {
+        None
+    }
+
     /// This producer as a pipeline breaker, where it is one.
-    fn as_breaking_mut(&mut self) -> Option<&mut dyn BreakingProducer> {
+    fn as_breaking(&self) -> Option<&dyn BreakingProducer> {
         None
     }
 
@@ -2486,7 +2658,7 @@ pub trait TileProducer: Send + Sync {
     /// names) again at the next pull, where this producer caches what it read of it: a store's
     /// step, or a live source's arrivals, changed what that input answers. A no-op for a producer
     /// that caches nothing.
-    fn read_again(&mut self, _input: &str) {}
+    fn read_again(&self, _input: &str) {}
 
     /// Where this producer is the drive of a loop run in rounds, the path of the position it emits
     /// next, the next its source delivers, from the outermost level down, and `None` once the
@@ -2511,10 +2683,10 @@ pub trait TileProducer: Send + Sync {
 
     /// Hook for adding any children to the InspectNode: by default, each producer
     /// [`visit_input_producers`](Self::visit_input_producers) visits, under its role.
-    fn add_inspect_children(&self, node: InspectNode, opts: &VizOptions) -> InspectNode {
+    fn add_inspect_children(&self, node: InspectNode, walk: &mut Inspection<'_>) -> InspectNode {
         let mut children = Vec::new();
         self.visit_input_producers(&mut |role, input| {
-            children.push((role.to_string(), input.inspect(opts)));
+            children.push((role.to_string(), input.inspect_in(walk)));
         });
         children
             .into_iter()
@@ -2582,7 +2754,7 @@ pub(crate) mod test_helpers {
 
     #[cfg(test)]
     pub(crate) trait ConsumeInPipeline: super::Breaker {
-        fn consume_in_pipeline(&mut self, input: super::InputId, guard: TileGuard) {
+        fn consume_in_pipeline(&self, input: super::InputId, guard: TileGuard) {
             if let Some(producer) = self.as_producer()
                 && let Some(placement) = &producer.base().placement
             {
@@ -2600,8 +2772,8 @@ pub(crate) mod test_helpers {
     pub(crate) fn first_breaker(
         producer: &dyn TileProducer,
     ) -> Option<crate::interpreter::dispatcher::BreakerHandle> {
-        if let Some(handle) = &producer.base().breaker_handle {
-            return handle.upgrade();
+        if let Some(handle) = producer.shared_breaker() {
+            return Some(handle.clone());
         }
         let mut found = None;
         producer.visit_input_producers(&mut |_, input| {
@@ -2629,9 +2801,9 @@ pub(crate) mod test_helpers {
     /// beneath it first, as the pipelines feeding them do before a reader reads them. A breaker
     /// reached through several readers consumes once per reader; a consume after its input is
     /// released whole reads nothing.
-    pub(crate) fn consume_breakers(producer: &mut dyn TileProducer) {
-        producer.visit_input_producers_mut(&mut |_, input| consume_breakers(input));
-        if let Some(breaker) = producer.as_breaking_mut() {
+    pub(crate) fn consume_breakers(producer: &dyn TileProducer) {
+        producer.visit_chain_inputs(&mut |_, input| consume_breakers(input));
+        if let Some(breaker) = producer.as_breaking() {
             let whole = breaker.input_tiling(super::InputId::ONLY).universal_guard();
             breaker.consume_in_pipeline(super::InputId::ONLY, whole);
         }
@@ -2646,7 +2818,7 @@ pub(crate) mod test_helpers {
     impl<C: super::Consumer + ?Sized> Announce for C {}
 
     use super::{
-        InspectNode, ProducerBase, Tile, TileGuard, TileOperator, TileProducer, Tiling, VizOptions,
+        InspectNode, Inspection, ProducerBase, Tile, TileGuard, TileOperator, TileProducer, Tiling,
     };
     use crate::interpreter::{ColumnValue, FunctionGuard, Predicate, Projection, Value};
     use bit_set::BitSet;
@@ -2657,33 +2829,25 @@ pub(crate) mod test_helpers {
     /// each does: the reader's input is the breaker itself, so its tiling is the breaker's.
     pub(crate) fn push_to(breaker: &mut dyn TileProducer, readers: &[usize]) {
         use crate::interpreter::dispatcher::{Entry, PipelineId};
-        let input = breaker.tiling().clone();
+        if readers.is_empty() {
+            return;
+        }
         let entries = readers
             .iter()
-            .map(|&reader| Entry::new(PipelineId(reader), input.clone()))
+            .map(|&reader| Entry::new(PipelineId(reader), breaker.tiling().clone()))
             .collect();
         breaker
             .base_mut()
             .pushing_to(std::sync::Arc::new(Readers(entries)));
     }
 
-    /// Point each breaker's pushes at the pipelines that read it in `reads`, whose breakers read
-    /// it with nothing between ([`push_to`]).
-    pub(crate) fn wire(
-        reads: &[Vec<usize>],
-        breakers: &[crate::interpreter::dispatcher::BreakerHandle],
-    ) {
-        for (pipeline, breaker) in breakers.iter().enumerate() {
-            let readers: Vec<usize> = (0..reads.len())
-                .filter(|reader| reads[*reader].contains(&pipeline))
-                .collect();
-            if !readers.is_empty() {
-                push_to(
-                    &mut *breaker.write().unwrap_or_else(PoisonError::into_inner),
-                    &readers,
-                );
-            }
-        }
+    /// Wire a hand-built breaker before sharing it with the dispatcher and its readers.
+    pub(crate) fn breaker_with_readers(
+        mut breaker: impl super::BreakingProducer + 'static,
+        readers: &[usize],
+    ) -> crate::interpreter::dispatcher::BreakerHandle {
+        push_to(&mut breaker, readers);
+        std::sync::Arc::new(breaker)
     }
 
     /// The entries of the pipelines that read one breaker: a push reaches each.
@@ -2717,7 +2881,7 @@ pub(crate) mod test_helpers {
             (false, n) => Predicate::at_or_below(Value::UInt(n as u64 - 1)),
         };
         Tile::data_function(
-            ColumnValue::UInts((0..values.len() as u64).collect()),
+            Tile::Scalar(ColumnValue::UInts((0..values.len() as u64).collect())),
             Box::new(Tile::Scalar(ColumnValue::Ints(values.to_vec()))),
             domain_predicate,
             BitSet::new(),
@@ -2737,8 +2901,8 @@ pub(crate) mod test_helpers {
         else {
             panic!("a collection, got {tile:?}");
         };
-        let (ColumnValue::UInts(keys), Tile::Scalar(ColumnValue::Ints(values))) =
-            (domain, codomain.as_ref())
+        let (Tile::Scalar(ColumnValue::UInts(keys)), Tile::Scalar(ColumnValue::Ints(values))) =
+            (domain.as_ref(), codomain.as_ref())
         else {
             panic!("positions to integers, got {tile:?}");
         };
@@ -2763,14 +2927,14 @@ pub(crate) mod test_helpers {
             Extent::uint_range(2),
             Tiling::data_function(
                 Extent::uint_range(3),
-                Tiling::Scalar(Extent::Base(BaseType::Int)),
+                Tiling::cells(Extent::Base(BaseType::Int)),
             ),
         );
         let tile = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::grouped(
                 vec![0, 3],
-                ColumnValue::UInts(vec![0, 1, 2, 0, 1, 2]),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2, 0, 1, 2])),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![0, 1, 2, 10, 11, 12]))),
                 Predicate::True,
                 BitSet::new(),
@@ -2823,10 +2987,11 @@ pub(crate) mod test_helpers {
             tile.compact();
             // Pairs and other record keys keep the order the producer gave them.
             match &tile {
-                Tile::DataFunction {
-                    domain: ColumnValue::Records(_),
-                    ..
-                } => tile,
+                Tile::DataFunction { domain, .. }
+                    if matches!(domain.as_ref(), Tile::Record { .. }) =>
+                {
+                    tile
+                }
                 _ => crate::interpreter::sort_function_by_domain(tile),
             }
         };
@@ -2902,7 +3067,11 @@ pub(crate) mod test_helpers {
     impl TileProducer for ProjectionSpy {
         impl_producer_base!();
 
-        fn add_inspect_children(&self, node: InspectNode, _opts: &VizOptions) -> InspectNode {
+        fn add_inspect_children(
+            &self,
+            node: InspectNode,
+            _walk: &mut Inspection<'_>,
+        ) -> InspectNode {
             node
         }
 
@@ -3009,7 +3178,7 @@ pub(crate) mod test_helpers {
     pub(crate) fn int_column(keys: Vec<u64>, decided: Predicate) -> Tile {
         let values = keys.iter().map(|&key| key as i64).collect();
         Tile::data_function(
-            ColumnValue::from_uints(keys),
+            Tile::from_uints(keys),
             Box::new(Tile::Scalar(ColumnValue::Ints(values))),
             decided,
             BitSet::new(),
@@ -3044,7 +3213,11 @@ pub(crate) mod test_helpers {
     impl TileProducer for ScriptedProducer {
         impl_producer_base!();
 
-        fn add_inspect_children(&self, node: InspectNode, _opts: &VizOptions) -> InspectNode {
+        fn add_inspect_children(
+            &self,
+            node: InspectNode,
+            _walk: &mut Inspection<'_>,
+        ) -> InspectNode {
             node
         }
 
@@ -3240,7 +3413,7 @@ pub(crate) mod test_helpers {
         use std::collections::HashMap;
         let tiling = full_store_tiling(
             Extent::Base(BaseType::UInt),
-            HashMap::from([("acc".into(), Tiling::Scalar(Extent::Base(BaseType::Int)))]),
+            HashMap::from([("acc".into(), Tiling::cells(Extent::Base(BaseType::Int)))]),
         );
         let mut engine = CommitEngine::unopened();
         let step = |engine: &mut CommitEngine, p: u64| {
@@ -3290,19 +3463,19 @@ pub(crate) mod test_helpers {
         use crate::interpreter::{ColumnValue, Predicate};
         use bit_set::BitSet;
         use std::collections::HashMap;
-        let with_n = |n: ColumnValue| {
+        let with_n = |n: Tile| {
             // Built directly rather than through `Tile::data_function`, which a tile holding
             // a complete key with an empty field need not pass: this is the check's input.
             Tile::DataFunction {
                 row_starts: vec![0],
-                domain: ColumnValue::UInts(vec![0]),
+                domain: Box::new(Tile::Scalar(ColumnValue::UInts(vec![0]))),
                 codomain: Box::new(Tile::record(HashMap::from([
-                    ("n".into(), Tile::Scalar(n)),
+                    ("n".into(), n),
                     (
                         "xs".into(),
                         Tile::grouped(
                             vec![0],
-                            ColumnValue::UInts(vec![]),
+                            Tile::Scalar(ColumnValue::UInts(vec![])),
                             Box::new(Tile::Scalar(ColumnValue::UInts(vec![]))),
                             Predicate::False,
                             BitSet::new(),
@@ -3314,8 +3487,8 @@ pub(crate) mod test_helpers {
                 keys_follow_beneath: crate::interpreter::tiling::KeysFollow::Unstated,
             }
         };
-        let last = with_n(ColumnValue::Ints(vec![]));
-        let result = with_n(ColumnValue::Ints(vec![5]));
+        let last = with_n(Tile::Scalar(ColumnValue::Ints(vec![])));
+        let result = with_n(Tile::Scalar(ColumnValue::Ints(vec![5])));
         let violation = super::completeness_violation(
             "a_record_field",
             &last,
@@ -3340,7 +3513,7 @@ pub(crate) mod test_helpers {
             )))
         };
         let tile = Tile::data_function(
-            ColumnValue::from_uints((from..=to).collect()),
+            Tile::from_uints((from..=to).collect()),
             Box::new(Tile::Scalar(ColumnValue::Ints(
                 (from..=to).map(|key| key as i64).collect(),
             ))),
@@ -3349,7 +3522,7 @@ pub(crate) mod test_helpers {
         );
         let tiling = Tiling::data_function(
             Extent::uint_range(8),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         (tile, tiling)
     }
@@ -3363,10 +3536,10 @@ pub(crate) mod test_helpers {
         // Outer keys `outer`, each holding one inner key, the inner level complete.
         let groups = |outer: Vec<u64>| Tile::DataFunction {
             row_starts: vec![0],
-            domain: ColumnValue::UInts(outer.clone()),
+            domain: Box::new(Tile::Scalar(ColumnValue::UInts(outer.clone()))),
             codomain: Box::new(Tile::DataFunction {
                 row_starts: (0..outer.len()).collect(),
-                domain: ColumnValue::UInts(outer.clone()),
+                domain: Box::new(Tile::Scalar(ColumnValue::UInts(outer.clone()))),
                 codomain: Box::new(Tile::Scalar(ColumnValue::Ints(
                     outer.iter().map(|&v| v as i64).collect(),
                 ))),
@@ -3442,8 +3615,9 @@ pub(crate) mod test_helpers {
         impl TileProducer for PausedSnapshot {
             impl_producer_base!();
             fn get_impl(&self, guard: TileGuard) -> Tile {
-                let mut tile = self.tile.read().unwrap().clone();
-                tile.restrict_to(&guard.projection_for(self), self.tiling());
+                let tile = guard
+                    .projection_for(self)
+                    .apply(&*self.tile.read().unwrap(), self.tiling());
                 if self.pause_next_read.swap(false, Ordering::SeqCst) {
                     self.entered.send(()).unwrap();
                     self.released
@@ -3463,7 +3637,7 @@ pub(crate) mod test_helpers {
 
         let tiling = Tiling::data_function(
             crate::interpreter::Extent::uint_range(2),
-            Tiling::Scalar(crate::interpreter::Extent::Base(
+            Tiling::cells(crate::interpreter::Extent::Base(
                 crate::interpreter::BaseType::Int,
             )),
         );
@@ -3490,10 +3664,39 @@ pub(crate) mod test_helpers {
             let Tile::DataFunction { domain, .. } = answer else {
                 panic!("a collection snapshot")
             };
-            assert_eq!(domain, ColumnValue::UInts(vec![0]));
+            assert_eq!(domain, Box::new(Tile::Scalar(ColumnValue::UInts(vec![0]))));
         });
         assert!(producer.obsolete_guard().subsumes(&second));
         assert!(!producer.tile.read().unwrap().contains_guarded(&second));
+    }
+
+    /// Assert that a producer's release replays: what its inputs receive is a function of the
+    /// release alone, not of what the producer read. `make` builds the producer over inputs that
+    /// log what they are released, one log per input. One instance reads everything and is
+    /// released what it answered ([`Tile::to_guard`]); a fresh one is released the same guard
+    /// without reading. Both must hand their inputs the same guards. Returns the logs of the
+    /// instance that read, for the caller to assert on.
+    pub(crate) fn assert_release_replays(
+        make: impl Fn() -> (Box<dyn TileProducer>, Vec<GuardLog>),
+    ) -> Vec<Vec<TileGuard>> {
+        let logged = |logs: &[GuardLog]| -> Vec<Vec<TileGuard>> {
+            logs.iter()
+                .map(|log| log.read().unwrap_or_else(PoisonError::into_inner).clone())
+                .collect()
+        };
+        let (mut read, read_logs) = make();
+        let answer = read.read_in_pipeline(read.tiling().universal_guard());
+        let guard = answer.to_guard();
+        read.release(guard.clone());
+        let (fresh, fresh_logs) = make();
+        fresh.release(guard.clone());
+        let read_released = logged(&read_logs);
+        assert_eq!(
+            read_released,
+            logged(&fresh_logs),
+            "a release of {guard:?} reaches the inputs differently after a read of {answer:?}"
+        );
+        read_released
     }
 
     /// A [`TileProducer`] that answers with a fixed tile, less what it has been released, and
@@ -3524,7 +3727,11 @@ pub(crate) mod test_helpers {
     impl TileProducer for ReleaseSpy {
         impl_producer_base!();
 
-        fn add_inspect_children(&self, node: InspectNode, _opts: &VizOptions) -> InspectNode {
+        fn add_inspect_children(
+            &self,
+            node: InspectNode,
+            _walk: &mut Inspection<'_>,
+        ) -> InspectNode {
             node
         }
 
@@ -3543,7 +3750,11 @@ pub(crate) mod test_helpers {
     impl TileProducer for TestTileProducer {
         impl_producer_base!();
 
-        fn add_inspect_children(&self, node: InspectNode, _opts: &VizOptions) -> InspectNode {
+        fn add_inspect_children(
+            &self,
+            node: InspectNode,
+            _walk: &mut Inspection<'_>,
+        ) -> InspectNode {
             node
         }
 
@@ -3588,7 +3799,11 @@ pub(crate) mod test_helpers {
     impl TileProducer for QuietSpy {
         impl_producer_base!();
 
-        fn add_inspect_children(&self, node: InspectNode, _opts: &VizOptions) -> InspectNode {
+        fn add_inspect_children(
+            &self,
+            node: InspectNode,
+            _walk: &mut Inspection<'_>,
+        ) -> InspectNode {
             node
         }
 
@@ -3619,7 +3834,51 @@ mod tests {
     use crate::interpreter::{Extent, types::BaseType, types::ColumnValue};
 
     fn int_tiling() -> Tiling {
-        Tiling::Scalar(Extent::Base(BaseType::Int))
+        Tiling::cells(Extent::Base(BaseType::Int))
+    }
+
+    /// An answer that drops a row it neither states complete nor withholds is refused, in every
+    /// build: no release would ever name the row.
+    #[test]
+    #[should_panic(expected = "neither states complete")]
+    fn compact_answer_refuses_an_unstated_unreleased_deleted_row() {
+        let tiling = Tiling::data_function(
+            Extent::Base(BaseType::UInt),
+            Tiling::cells(Extent::Base(BaseType::Int)),
+        );
+        let mut answer = Tile::data_function(
+            Tile::from_uints(vec![0, 1]),
+            Box::new(Tile::from_ints(vec![10, 11])),
+            crate::interpreter::Predicate::False,
+            bit_set::BitSet::from_iter([1]),
+        );
+        super::compact_answer(&mut answer, || tiling.empty_guard());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "beyond authorized")]
+    fn a_forwarding_override_may_not_report_a_release_its_reader_never_made() {
+        struct Overreport {
+            base: ProducerBase,
+        }
+        impl TileProducer for Overreport {
+            impl_producer_base!();
+            fn get_impl(&self, _: TileGuard) -> Tile {
+                unreachable!()
+            }
+            fn forward_release(&self, _: TileGuard) {}
+            fn obsolete_guard(&self) -> TileGuard {
+                self.tiling().universal_guard()
+            }
+            fn release_impl(&self, _: TileGuard) {
+                unreachable!()
+            }
+        }
+        let reader = Overreport {
+            base: ProducerBase::unowned(0, &int_tiling()),
+        };
+        reader.release(reader.tiling().empty_guard());
     }
 
     #[test]
@@ -3677,7 +3936,7 @@ mod tests {
         };
         fn row(k: u64, value: Tile) -> Tile {
             Tile::data_function(
-                ColumnValue::UInts(vec![k]),
+                Tile::Scalar(ColumnValue::UInts(vec![k])),
                 Box::new(value),
                 Predicate::True,
                 Default::default(),
@@ -3794,7 +4053,7 @@ mod tests {
                     (0..2)
                         .map(|i| {
                             let present = i == tag;
-                            crate::interpreter::UnionArmTile {
+                            crate::interpreter::UnionArm {
                                 rows: if present { vec![0] } else { vec![] },
                                 tile: Tile::Scalar(ColumnValue::Ints(if present {
                                     vec![42]

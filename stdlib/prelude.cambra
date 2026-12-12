@@ -17,3 +17,7 @@ import std use (
     Negatable,
     Iterable,
 )
+
+# `std::txn` declares the default realm, which every cell, `with begin():` block and `Transaction`
+# requirement naming no realm is in. The import binds no name.
+import std::txn

@@ -262,7 +262,7 @@ fn straight_line(#[case] code: &str, #[case] expected: Value) {
     t * 10 + r
 "}, 5)]
 #[case::over_a_map_by_key(indoc! {"
-    m = map([3 -> 30, 1 -> 10, 2 -> 20])
+    m = map([3: 30, 1: 10, 2: 20])
     r = try:
             for v in m:
                 if v > 15:
@@ -273,7 +273,7 @@ fn straight_line(#[case] code: &str, #[case] expected: Value) {
     r
 "}, 20)]
 #[case::over_a_retained_boxed_map(indoc! {"
-    items = box(map([3 -> 30, 1 -> 10, 2 -> 20]))
+    items = box(map([3: 30, 1: 10, 2: 20]))
     r = try:
             for v in items:
                 raise v
@@ -285,7 +285,7 @@ fn straight_line(#[case] code: &str, #[case] expected: Value) {
 #[case::feeding_from_a_boxed_map(indoc! {"
     o: Feed(_)
     r = try:
-            for v in box(map([3 -> 30, 1 -> 10, 2 -> 20])):
+            for v in box(map([3: 30, 1: 10, 2: 20])):
                 o << v
                 if v == 20:
                     raise v
@@ -298,7 +298,7 @@ fn straight_line(#[case] code: &str, #[case] expected: Value) {
     def src(n: Int):
         if n < 0:
             raise n
-        box(map([2 -> 20, 1 -> 10]))
+        box(map([2: 20, 1: 10]))
     r = try:
             for v in src(0):
                 raise v
@@ -381,7 +381,7 @@ fn loops(#[case] code: &str, #[case] expected: i64) {
 "}, 46)]
 #[case::of_pairs(indoc! {"
     y = try:
-            sum([p.1 for p in [x -> f(x) for x in [1, 3, 2]]])
+            sum([p.1 for p in [x: f(x) for x in [1, 3, 2]]])
         except Int as e:
             e
     y
@@ -558,7 +558,7 @@ fn raise_clauses(#[case] code: &str, #[case] expected: i64) {
 )]
 #[case::a_raise_escaping_a_loop_over_positions_with_no_order(
     indoc! {"
-        m = map([(a=1) -> 10, (a=2) -> 20])
+        m = map([(a=1): 10, (a=2): 20])
         r = try:
                 for v in m:
                     if v > 15:
@@ -612,7 +612,7 @@ fn refused(#[case] code: &str, #[case] needle: &str) {
 // block's site cannot carry yet.
 #[case::a_loop_of_blocks_an_exception_escapes(
     indoc! {"
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         out: Feed(_)
         r = try:
                 for x in [1, 2]:
@@ -640,13 +640,13 @@ fn refused_at_its_source(#[case] code: &str, #[case] needle: &str, #[case] sourc
 }
 
 /// A feed after a block an exception escapes, in the same `try` block or in its `except` clause,
-/// runs on the path the block took: the clause's feed where the block aborted.
+/// runs on the path the block took: the clause's feed where its transaction aborted.
 #[test]
 fn a_feed_after_a_block_an_exception_escapes_runs_on_its_path() {
     check_sink(
         indoc! {"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             try:
                 with begin():
                     pool := pool - 5
@@ -656,7 +656,7 @@ fn a_feed_after_a_block_an_exception_escapes_runs_on_its_path() {
             except Int as e:
                 out << e
         "},
-        "[`out<<#1(()) -> 7]",
+        "[`out<<#1(()): 7]",
     );
 }
 
@@ -1019,7 +1019,7 @@ fn caught_inside_a_block(#[case] code: &str, #[case] expected: i64) {
             if v > 15:
                 raise v
             v
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
     "};
     check_scalar(
         &format!("{defs}{code}\nawait_final(pool)"),
@@ -1098,7 +1098,7 @@ fn caught_inside_a_block(#[case] code: &str, #[case] expected: i64) {
 "}, 5)]
 // A block after it in the same `try`, writing the same variable, runs where the first one did
 // not raise: its source is gated on the first block's outcome, which their shared store computes.
-#[case::a_block_after_a_block_that_aborts(indoc! {"
+#[case::a_block_after_one_whose_transaction_aborts(indoc! {"
     for r in [10, 20, 5]:
         try:
             with begin():
@@ -1116,7 +1116,7 @@ fn escaping_a_block(#[case] code: &str, #[case] expected: i64) {
             if v > 15:
                 raise v
             v
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
     "};
     check_scalar(&format!("{defs}{code}"), Value::Int(expected));
 }
@@ -1147,7 +1147,7 @@ fn escaping_a_block(#[case] code: &str, #[case] expected: i64) {
         except Int:
             pass
     await_final(pool) + n
-"}, "undoing such a write when the exception aborts the block is not compiled yet")]
+"}, "undoing such a write when the exception aborts the transaction is not compiled yet")]
 #[case::a_block_mentioning_no_variable_that_feeds(indoc! {"
     out: Feed(_)
     for r in [10, 20, 5]:
@@ -1158,20 +1158,20 @@ fn escaping_a_block(#[case] code: &str, #[case] expected: i64) {
         except Int as e:
             out << 0 - e
     out
-"}, "sends output and mentions no transactional variable is not compiled yet")]
+"}, "sends output and mentions no root cell is not compiled yet")]
 fn escaping_a_block_refused(#[case] code: &str, #[case] needle: &str) {
     let defs = indoc! {"
         def check(v):
             if v > 15:
                 raise v
             v
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
     "};
     check_compile_error(&format!("{defs}{code}"), needle);
 }
 
 /// An exception escaping a block that only reads sends none of its outputs, as a writing
-/// block's abort does: the block is a transaction of `pool`'s store.
+/// transaction's abort does: the block is a transaction of `pool`'s store.
 #[test]
 fn escaping_a_reading_block_sends_no_output() {
     check_sink(
@@ -1180,7 +1180,7 @@ fn escaping_a_reading_block_sends_no_output() {
                 if v > 15:
                     raise v
                 v
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             out = test_sink()
             for r in [10, 20, 5]:
                 got = try:
@@ -1192,14 +1192,14 @@ fn escaping_a_reading_block_sends_no_output() {
                         0 - e
                 out << got
         "},
-        "[`got.d.out<<(0) -> 110, `got.d.out<<(2) -> 105, `out<<(0) -> 10, `out<<(1) -> -20, \
-         `out<<(2) -> 5]",
+        "[`got.d.out<<(0): 110, `got.d.out<<(2): 105, `out<<(0): 10, `out<<(1): -20, \
+         `out<<(2): 5]",
     );
 }
 
 /// An exception escaping a block sends none of the outputs inside it, and the code after the
 /// block reads the outcome: the clause that catches it runs, or the value where none escaped.
-/// The aborted block, at item 1, sends nothing.
+/// The aborted transaction, at item 1, sends nothing.
 #[test]
 fn escaping_a_block_sends_no_output() {
     check_sink(
@@ -1208,7 +1208,7 @@ fn escaping_a_block_sends_no_output() {
                 if v > 15:
                     raise v
                 v
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             out = test_sink()
             for r in [10, 20, 5]:
                 got = try:
@@ -1221,8 +1221,8 @@ fn escaping_a_block_sends_no_output() {
                         0 - e
                 out << got
         "},
-        "[`got.d.out<<(0) -> 90, `got.d.out<<(2) -> 85, `out<<(0) -> 10, `out<<(1) -> -20, \
-         `out<<(2) -> 5]",
+        "[`got.d.out<<(0): 90, `got.d.out<<(2): 85, `out<<(0): 10, `out<<(1): -20, \
+         `out<<(2): 5]",
     );
 }
 
@@ -1238,7 +1238,7 @@ fn escaping_a_block_sends_no_output() {
                 check(r)
         except Int as e:
             out << e
-"}, "[1 -> 20]")]
+"}, "[1: 20]")]
 #[case::a_clause_and_the_value_both_feed(indoc! {"
     for r in [10, 20, 5]:
         try:
@@ -1249,14 +1249,14 @@ fn escaping_a_block_sends_no_output() {
             out << d
         except Int as e:
             out << 0 - e
-"}, "[`out<<(0) -> 90, `out<<(2) -> 85, `out<<#1(1) -> -20]")]
+"}, "[`out<<(0): 90, `out<<(2): 85, `out<<#1(1): -20]")]
 fn a_clause_after_a_block_in_a_loop_feeds(#[case] code: &str, #[case] expected: &str) {
     let defs = indoc! {"
         def check(v):
             if v > 15:
                 raise v
             v
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         out = test_sink()
     "};
     check_sink(&format!("{defs}{code}"), expected);
@@ -1267,7 +1267,7 @@ fn a_clause_after_a_block_in_a_loop_feeds(#[case] code: &str, #[case] expected: 
 fn a_clause_inside_a_block_feeds() {
     check_sink(
         indoc! {"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             out = test_sink()
             for r in [10, 20, 30]:
                 with begin():
@@ -1278,7 +1278,7 @@ fn a_clause_inside_a_block_feeds() {
                     except Int as e:
                         out << e
         "},
-        "[1 -> 40, 2 -> 60]",
+        "[1: 40, 2: 60]",
     );
 }
 
@@ -1292,7 +1292,7 @@ fn a_try_ends_a_block_in_value_position() {
                 if v > 15:
                     raise v
                 v
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             out = test_sink()
             for r in [10, 20, 5]:
                 got = with begin():
@@ -1448,4 +1448,72 @@ fn an_exception_through_a_function_parameter(
         "},
         Value::Int(expected),
     );
+}
+
+#[test]
+fn each_nested_specialization_has_one_exception_per_use() {
+    use cambra::ccl::capabilities::Effect;
+    use cambra::ccl::context::{Phase, compile_to};
+    use cambra::ccl::names::SyntheticKind;
+    use cambra::ccl::{Expr, Name, Type, TypedExprNode};
+
+    let code = indoc! {"
+        def fail(x):
+            if x > 0:
+                raise x
+            x
+        def relay(x):
+            fail(x)
+        y = try:
+                relay(1) + relay(2)
+            except Int as e:
+                e
+        y
+    "};
+
+    fn raises(e: &Expr, out: &mut Vec<(String, Vec<cambra::ccl::capabilities::Raised>)>) {
+        if let TypedExprNode::Let {
+            binding,
+            bound_expr,
+            ..
+        } = &e.node
+            && let Name::Synthetic {
+                kind: SyntheticKind::Mono(src),
+                ..
+            } = &binding.name
+            && matches!(src.base(), "relay" | "fail")
+            && let Type::Fun { capabilities, .. } = bound_expr.ty.peel_refinements()
+        {
+            out.push((
+                src.base().to_string(),
+                capabilities
+                    .set()
+                    .causes
+                    .into_iter()
+                    .filter_map(|effect| match effect {
+                        Effect::Raise(raised) => Some(raised),
+                        _ => None,
+                    })
+                    .collect(),
+            ));
+        }
+        e.walk_children(|c| raises(c, out));
+    }
+
+    let loaded = cambra::ccl::load::LoadedProgram::test(code);
+    let expr = compile_to(&loaded, Phase::Infer).expect("the program compiles");
+    let mut instances = Vec::new();
+    raises(&expr, &mut instances);
+    assert_eq!(instances.len(), 4, "{instances:?}");
+    assert!(instances.iter().all(|(_, r)| r.len() == 1), "{instances:?}");
+    let keys = |name| -> std::collections::BTreeSet<_> {
+        instances
+            .iter()
+            .filter(|(n, _)| n == name)
+            .map(|(_, r)| r[0].key())
+            .collect()
+    };
+    assert_eq!(keys("relay").len(), 2);
+    assert_eq!(keys("relay"), keys("fail"), "{instances:?}");
+    check_scalar(code, Value::Int(1));
 }

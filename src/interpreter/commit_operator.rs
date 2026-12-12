@@ -35,7 +35,7 @@
 //! changelogs, so heterogeneity across ticks needs no encoding of its own.
 //!
 //! A writer's *proposal*, unlike the store, carries its read and write sets as map cells:
-//! each rides a [`map_to_value`] `Value::Function` in a `ColumnValue::Variants` column, so
+//! each rides a [`map_to_value`] `Value::Function` in a `Tile::Variants` column, so
 //! the proposal stream is `step → {snap, reads, writes, pos}` with `reads`/`writes` map-valued.
 //! Their key sets vary from one decision to the next: a write set holds every carry key of
 //! the store consuming it and only the taps that fired, and a read set omits a key the
@@ -52,10 +52,11 @@
 use crate::interpreter::tile_operators::test_helpers::ConsumeInPipeline as _;
 use bit_set::BitSet;
 use smol_str::SmolStr;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound::{Excluded, Unbounded};
 
-use crate::ccl::{F_WRITES, Label};
+use crate::ccl::{F_ENTRY_ACCESSES, F_ENTRY_READS, F_ENTRY_WRITES, F_WRITES, Label};
 use crate::interpreter::{
     BaseType, ColumnValue, Consumer, CurryLevel, Extent, FunctionGuard, Path, Position, Predicate,
     Projection, Restates, SharedConsumer, SubscribeContext, Tile, TileGuard, Tiling, Value,
@@ -70,6 +71,7 @@ use crate::interpreter::{
 
 use crate::interpreter::operator_conversion::{store_key, store_key_name};
 use crate::interpreter::operator_graph::{EdgeRole, InputEdgeSpec, value, value_keyed, value_late};
+use crate::interpreter::store_change::{StoreChange, map_entry};
 use crate::interpreter::tile_operators::InputId;
 use crate::interpreter::tile_operators::{
     OperatorBase, ProducerStateInfo, column_of_rows, impl_operator_base, impl_producer_base,
@@ -116,6 +118,48 @@ pub struct Proposal {
     pub writes: HashMap<Value, Value>,
 }
 
+#[derive(Default)]
+struct EntryAccesses {
+    reads: HashMap<Value, Vec<Value>>,
+    writes: HashMap<Value, Vec<Value>>,
+}
+
+impl EntryAccesses {
+    fn from_value(value: Value) -> Self {
+        fn decode(value: Value) -> HashMap<Value, Vec<Value>> {
+            let Value::Record(maps) = value else {
+                unreachable!("entry regions form a record");
+            };
+            maps.into_iter()
+                .map(|(label, entries)| {
+                    let label = Label::from_runtime_key(&label);
+                    let values = match entries {
+                        Value::Unit => Vec::new(),
+                        Value::Record(mut fields) => (0..fields.len())
+                            .map(|i| fields.remove(&tuple_field(i)).expect("entry key tuple"))
+                            .collect(),
+                        _ => unreachable!("entry keys form a tuple"),
+                    };
+                    (store_key(&label), values)
+                })
+                .collect()
+        }
+        let Value::Record(mut fields) = value else {
+            unreachable!("entry accesses form a record");
+        };
+        let mut take = |label: Label| {
+            fields
+                .remove(&label.runtime_key())
+                .map(decode)
+                .unwrap_or_default()
+        };
+        Self {
+            reads: take(F_ENTRY_READS),
+            writes: take(F_ENTRY_WRITES),
+        }
+    }
+}
+
 /// The outcome of a commit attempt under **allocate-on-validate**: a valid
 /// proposal consumes the next tick and writes; a stale one consumes nothing and
 /// the writer retries by re-reading and re-proposing.
@@ -137,7 +181,7 @@ pub struct CommitEngine {
     /// A key absent here has no value until its first change (a collection-valued
     /// key, whose log starts empty).
     seed: HashMap<Value, Value>,
-    /// Per key, its **changelog**: the positions that wrote it, against the values written.
+    /// Per key, the changelog records each replacement or entry edit at its position.
     /// A position a key's changelog omits is decided-absent for that key, its value holding
     /// from the key's latest earlier change or from [`seed`](Self::seed). A key absent here
     /// has never been written, or has had its changelog reclaimed.
@@ -146,7 +190,7 @@ pub struct CommitEngine {
     /// commit's staleness check, which versions a reclaim keeps — and the rendered store
     /// is one changelog per key too. A write set spanning several keys lands at one
     /// position in each of their changelogs.
-    changes: HashMap<Value, BTreeMap<Position, Value>>,
+    changes: HashMap<Value, BTreeMap<Position, StoreChange>>,
     /// The decided frontier: every position `≤ decided` is decided. `None` before
     /// anything is decided.
     ///
@@ -264,13 +308,21 @@ impl CommitEngine {
                 "an induction write writes at least one key; a position that writes nothing \
                  is a carry, `None`"
             );
-            self.write_at(&position, w);
+            self.write_at(
+                &position,
+                w.into_iter()
+                    .map(|(key, value)| (key, StoreChange::Replace(value))),
+            );
         }
         self.debug_check();
     }
 
     /// Land `writes` at `position`, one entry in each key's changelog.
-    fn write_at(&mut self, position: &Position, writes: HashMap<Value, Value>) {
+    fn write_at(
+        &mut self,
+        position: &Position,
+        writes: impl IntoIterator<Item = (Value, StoreChange)>,
+    ) {
         for (key, value) in writes {
             self.changes
                 .entry(key)
@@ -349,6 +401,14 @@ impl CommitEngine {
     /// consumes no tick and returns [`CommitOutcome::Stale`], leaving the writer
     /// to retry.
     pub fn attempt(&mut self, p: Proposal) -> CommitOutcome {
+        self.attempt_with_entry_accesses(p, None)
+    }
+
+    fn attempt_with_entry_accesses(
+        &mut self,
+        p: Proposal,
+        accesses: Option<&EntryAccesses>,
+    ) -> CommitOutcome {
         debug_assert!(
             p.snapshot <= *self.watermark(),
             "proposal snapshot {} is beyond the watermark {}",
@@ -362,23 +422,77 @@ impl CommitEngine {
             "a proposal read does not match the store at its snapshot"
         );
 
-        // Backward validation: no key the writer read may have been overwritten
-        // by a commit after the snapshot. Disjoint write sets never conflict.
-        let stale = p
-            .reads
-            .keys()
-            .any(|k| self.latest_write(k).is_some_and(|t| *t > p.snapshot));
-        if stale {
+        let changed = |key: &Value| self.latest_write(key).is_some_and(|t| *t > p.snapshot);
+        if accesses.is_some_and(|plan| {
+            plan.reads.iter().any(|(key, entries)| {
+                !entries.is_empty() && !p.reads.contains_key(key) && changed(key)
+            })
+        }) {
+            // The proposal may omit a store key that has no value at its snapshot.
             return CommitOutcome::Stale;
         }
+        for (key, observed) in &p.reads {
+            if !changed(key) {
+                continue;
+            }
+            let read_entries = accesses.and_then(|plan| plan.reads.get(key));
+            let Some(entries) = read_entries else {
+                return CommitOutcome::Stale;
+            };
+            if !self.same_entries(key, observed, entries) {
+                return CommitOutcome::Stale;
+            }
+        }
+        for key in p.writes.keys() {
+            let Some(entries) = accesses.and_then(|plan| plan.writes.get(key)) else {
+                continue;
+            };
+            if !changed(key) {
+                continue;
+            }
+            // A conditional write can carry an unwritten candidate entry from the
+            // snapshot. Validate every candidate before recording its edits.
+            if p.reads
+                .get(key)
+                .is_none_or(|observed| !self.same_entries(key, observed, entries))
+            {
+                return CommitOutcome::Stale;
+            }
+        }
+        let writes = p.writes.into_iter().map(|(key, proposed)| {
+            let change = match (
+                accesses.and_then(|plan| plan.writes.get(&key)),
+                p.reads.get(&key),
+            ) {
+                (Some(entries), Some(observed @ Value::Function(_))) => {
+                    StoreChange::between_entries(observed, proposed, entries)
+                }
+                _ => StoreChange::Replace(proposed),
+            };
+            (key, change)
+        });
         // Allocate-on-validate on a dense clock: the watermark is the last allocated
         // tick, so the next one follows it.
         let c = next_commit_tick(self.watermark());
         self.decided = Some(c.clone());
         self.decided_positions.push(c.clone());
-        self.write_at(&c, p.writes);
+        self.write_at(&c, writes);
         self.debug_check();
         CommitOutcome::Committed { ts: c }
+    }
+
+    fn same_entries(&self, key: &Value, observed: &Value, entries: &[Value]) -> bool {
+        matches!(observed, Value::Function(_))
+            && entries.iter().all(|entry| {
+                let latest = self
+                    .changes
+                    .get(key)
+                    .into_iter()
+                    .flat_map(|log| log.values().rev())
+                    .find_map(|change| change.entry(entry))
+                    .unwrap_or_else(|| self.seed.get(key).and_then(|seed| map_entry(seed, entry)));
+                map_entry(observed, entry) == latest
+            })
     }
 
     /// The value of `key` as of timestamp `t` — the latest write to `key` at a
@@ -389,24 +503,21 @@ impl CommitEngine {
         if self.decided.as_ref().is_none_or(|w| t > w) {
             return None;
         }
-        self.changes
-            .get(key)
-            .and_then(|log| log.range(..=t).next_back())
-            .map(|(_, value)| value.clone())
-            .or_else(|| self.seed.get(key).cloned())
+        let changes = self.changes.get(key).into_iter().flat_map(|log| {
+            log.range(..=t)
+                .rev()
+                .map(|(_, change)| Cow::Borrowed(change))
+        });
+        StoreChange::fold(changes, || self.seed.get(key).cloned())
     }
 
     /// Read-side commit-log GC: reclaim the committed versions at positions `≤ through`,
     /// keeping each key's **carry source** where a position can still fold back to it.
     ///
-    /// A key's carry source is its latest write at or below `through`. It is kept where the
-    /// key has no write above `through`, since every later position reads it, including
-    /// positions not run yet; and where the earliest live position lies below the key's next
-    /// write above `through`. Otherwise every live position reads a write of its own, and the
-    /// entry goes. Keeping the key's latest write overall instead would be wrong: a key
-    /// written at positions 1 and 5 and released through 3 still answers position 4 from the
-    /// write at 1. At most one entry per key survives from the prefix, whichever reason
-    /// keeps it.
+    /// When a live fold needs data from the prefix, its last change becomes a full
+    /// replacement holding the value at that position. Later entry edits use it as
+    /// their base. A replacement at the earliest live position supersedes the prefix.
+    /// At most one entry per key survives from the released positions.
     ///
     /// The decided domain loses the released positions and the frontier stays: see
     /// `src/interpreter/design-operators.md`, "Reclaiming the changelog". Soundness rests
@@ -440,20 +551,25 @@ impl CommitEngine {
         // release leaves alone: it says a position will not be read at again, not that the
         // store never ran it.
         self.decided_positions.retain(|p| p > through);
-        for log in self.changes.values_mut() {
-            // The latest write in the prefix is the carry source of every position below
-            // the key's next write above the boundary. A write of its own supersedes it from
-            // there on, and every position the store has yet to run is above that too, so
-            // only a live position below it still folds back past it. With nothing above
-            // the boundary, the entry is the key's value for the rest of the run.
+        for (key, log) in &mut self.changes {
             let reachable = match log.range((Excluded(through), Unbounded)).next() {
-                Some((next, _)) => earliest_live.as_ref().is_some_and(|live| live < next),
-                None => true,
+                Some((next, StoreChange::Replace(_))) => {
+                    earliest_live.as_ref().is_some_and(|live| live < next)
+                }
+                Some((_, StoreChange::Entries(_))) | None => true,
             };
             let carry_source = reachable
-                .then(|| log.range(..=through).next_back())
-                .flatten()
-                .map(|(p, v)| (p.clone(), v.clone()));
+                .then(|| {
+                    let mut prefix = log.range(..=through).rev().peekable();
+                    let position = prefix.peek()?.0.clone();
+                    let value =
+                        StoreChange::fold(prefix.map(|(_, change)| Cow::Borrowed(change)), || {
+                            self.seed.get(key).cloned()
+                        })
+                        .expect("a committed change has a value");
+                    Some((position, StoreChange::Replace(value)))
+                })
+                .flatten();
             log.retain(|p, _| p > through);
             if let Some((p, v)) = carry_source {
                 log.insert(p, v);
@@ -478,14 +594,9 @@ impl CommitEngine {
             .collect()
     }
 
-    /// Render the full store as a [`Tile::Store`] over `tiling`: one changelog per key,
-    /// holding the ticks at which the engine committed a write to it against the values
-    /// written, with `frontier` the watermark. A consumer reads state by *folding* a
-    /// changelog ([`store_value_at`] / [`store_snapshot_at`], latest tick `≤ t`); a tick
-    /// a changelog omits is decided-absent for that key, its value holding from the
-    /// latest earlier change. This is the multi-key operator's output — the writers read
-    /// it back through the cycle, and it is the step function, not a `DataFunction`, so the
-    /// fold cannot be mistaken for direct indexing.
+    /// Render one changelog per key and the engine's frontier as a [`Tile::Store`].
+    /// Consumers recover a value at a tick by folding the changelog through that tick.
+    /// See [`store_value_at`] and [`store_snapshot_at`].
     ///
     /// The key space comes from `tiling` rather than from the commits, so a key the
     /// engine has never written is present with an empty changelog. That is what a fold
@@ -622,10 +733,10 @@ fn render_engines_level(
             return empty_engines_tile(tiling, complete, terminal);
         };
         return Tile::data_function(
-            ColumnValue::from_values(enclosing_rows, enclosing),
+            Tile::from_values(enclosing_rows, enclosing),
             Box::new(Tile::grouped(
                 starts,
-                below_keys,
+                *below_keys,
                 below_values,
                 below_pred,
                 below_deleted,
@@ -647,20 +758,14 @@ fn render_engines_level(
         })
         .collect();
     Tile::data_function(
-        ColumnValue::from_values(rows.iter().map(|(row, _)| row.clone()).collect(), enclosing),
+        Tile::from_values(rows.iter().map(|(row, _)| row.clone()).collect(), enclosing),
         Box::new(store_tile(&per_row, store_tiling, terminal)),
         level_complete.clone(),
         BitSet::new(),
     )
 }
 
-/// The [`Tile::Store`] a run of engines renders to: one changelog per key, holding the
-/// positions at which an engine committed a write to it against the values written, with
-/// `frontier` the watermark. A consumer reads state by *folding* a changelog
-/// ([`store_value_at`] / [`store_snapshot_at`], latest position `≤ t`); a position a
-/// changelog omits is decided-absent for that key, its value holding from the latest
-/// earlier change. This is not a `DataFunction`, so the fold cannot be mistaken for direct
-/// indexing.
+/// Render the engines as a [`Tile::Store`] with one changelog per key and each row's frontier.
 ///
 /// `engines` are the stores this node stands over — one per row of the level above it, or
 /// the single store of an induction store with no rows above it — each with the path of the row it
@@ -672,6 +777,12 @@ fn render_engines_level(
 /// written is present with an empty changelog. That is what a fold needs to distinguish
 /// "written nothing yet" from "not a key of this store".
 fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal: bool) -> Tile {
+    let Tiling::Store { codomain, .. } = tiling else {
+        unreachable!("a store renders to its store tiling");
+    };
+    let Tiling::Record(value_tilings) = codomain.as_ref() else {
+        unreachable!("a store's codomain names its value tilings");
+    };
     let Tiling::Record(logs) = tiling.store_state() else {
         unreachable!("a store's state tiling is a record of per-key changelogs")
     };
@@ -699,7 +810,7 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
             .map(|(row, engine)| {
                 Predicate::qualified(Predicate::exactly(row), engine.frontier_predicate(&domain))
             })
-            .fold(Predicate::False, |all, one| all.union(&one)),
+            .collect::<Predicate>(),
     };
     let mut seed_fields = HashMap::with_capacity(logs.len());
     let state = logs
@@ -708,6 +819,7 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
             let Tiling::DataFunction { codomain, .. } = log else {
                 unreachable!("a store key's changelog tiling is a collection")
             };
+            let value_extent = value_tilings[&key].extent();
             let runtime = store_key(&Label::from_runtime_key(&key));
             let mut starts = Vec::with_capacity(engines.len());
             let mut positions: Vec<Value> = Vec::new();
@@ -716,7 +828,7 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
                 starts.push(positions.len());
                 for (pos, v) in engine.changes.get(&runtime).into_iter().flatten() {
                     positions.push(pos.value().clone());
-                    written.push(v.clone());
+                    written.push(v.to_tile(&value_extent));
                 }
             }
             // A seed column is read **per row**, so it holds one value per row — or none
@@ -735,17 +847,11 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
                 seeds.len(),
                 engines.len()
             );
-            seed_fields.insert(
-                key.clone(),
-                Tile::Scalar(ColumnValue::from_values(seeds, &codomain.extent())),
-            );
+            seed_fields.insert(key.clone(), Tile::from_values(seeds, &value_extent));
             let tile = Tile::grouped(
                 starts,
-                ColumnValue::from_values(positions, &domain),
-                Box::new(Tile::Scalar(ColumnValue::from_values(
-                    written,
-                    &codomain.extent(),
-                ))),
+                Tile::from_values(positions, &domain),
+                Box::new(Tile::from_values(written, &codomain.extent())),
                 // A changelog holds every write its engine has committed, so it is complete
                 // exactly where that store has decided.
                 decided_through.clone(),
@@ -1001,7 +1107,7 @@ impl Breaker for InductionStoreProducer {
         true
     }
 
-    fn begin_run(&mut self) {
+    fn begin_run(&self) {
         let mut state_guard = self
             .state
             .lock()
@@ -1040,7 +1146,7 @@ impl Breaker for InductionStoreProducer {
 
     /// A planned run finishes after its body and step pipelines, so it only checks terminality
     /// and pushes. An unplanned breaker finishes through [`finish_store`].
-    fn finish(&mut self, _input: InputId, pushes: &mut crate::interpreter::dispatcher::Pushes<'_>) {
+    fn finish(&self, _input: InputId, pushes: &mut crate::interpreter::dispatcher::Pushes<'_>) {
         if self.run.is_some() {
             assert!(
                 self.final_guard().is_universal(),
@@ -1204,7 +1310,7 @@ fn drive_source<R>(
 /// The tiling of a store's seed input: one value, since the store reads every seed whole when it
 /// opens, so a push of any seed names the input whole.
 fn seed_input_tiling() -> Tiling {
-    Tiling::Scalar(Extent::Base(BaseType::Unit))
+    Tiling::cells(Extent::Base(BaseType::Unit))
 }
 
 /// `op`, a store's seed, subscribed in front of `consumer` behind an unplaced entry of the seed
@@ -1253,11 +1359,8 @@ impl CommitProducer {
         if let Some(run) = &self.run {
             // A peer can own the fan-out while it reads the driver. During execution
             // the plan already holds the driver, whose source remains accessible.
-            let driver = run
-                .writer_driver(writer)
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            return drive_source(&*driver, &mut visit)
+            let driver = run.writer_driver(writer);
+            return drive_source(&**driver, &mut visit)
                 .expect("a planned transaction driver has a source");
         }
         drive_source(&*state.writer_producers[writer], &mut visit)
@@ -1323,14 +1426,14 @@ impl Breaker for CommitProducer {
         true
     }
 
-    fn begin_run(&mut self) {
+    fn begin_run(&self) {
         let mut state_guard = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = &mut *state_guard;
 
-        self.pushed_closed.clear();
+        state.pushed_closed.clear();
         state.breaker.last_finishes = 0;
         if state.breaker.snapshot.is_none() && state.seed_producers.is_empty() {
             assert!(self.open_store(state), "constant seeds open without input");
@@ -1368,28 +1471,18 @@ impl Breaker for CommitProducer {
     /// which it does at the commit. For the seed input, all of it once the store has opened, and
     /// nothing before.
     fn input_released(&self, input: InputId) -> TileGuard {
-        let mut state_guard = self
+        let state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = &mut *state_guard;
-
-        match self.writer_of(input) {
-            Some(writer) => {
-                self.writer_source(state, writer, |source| source.obsolete_guard().clone())
-            }
-            None => match state.engine.is_some() {
-                true => seed_input_tiling().universal_guard(),
-                false => seed_input_tiling().empty_guard(),
-            },
-        }
+        self.input_released_in_state(&state, input)
     }
 
     /// The writer's drive, and every producer between it and the range over `source`, read the
     /// source again ([`read_again_toward`]): the drive decodes its source only once told it gained
     /// items.
     fn read_source_again(
-        &mut self,
+        &self,
         source: &std::sync::Arc<
             std::sync::RwLock<dyn crate::interpreter::DataSourceDomainExtentImpl>,
         >,
@@ -1414,7 +1507,7 @@ impl Breaker for CommitProducer {
     }
 
     /// As [`finish_store`].
-    fn finish(&mut self, input: InputId, pushes: &mut crate::interpreter::dispatcher::Pushes<'_>) {
+    fn finish(&self, input: InputId, pushes: &mut crate::interpreter::dispatcher::Pushes<'_>) {
         let mut state_guard = self
             .state
             .lock()
@@ -1555,12 +1648,13 @@ impl BreakingProducer for CommitProducer {
 impl CommitProducer {
     /// A key can close without a commit. Its change stream gains the rest of the clock as
     /// decided absence, while a final-value reader widens that notification to its scalar.
-    pub(crate) fn push_store(&mut self, pushes: &mut crate::interpreter::dispatcher::Pushes<'_>) {
+    pub(crate) fn push_store(&self, pushes: &mut crate::interpreter::dispatcher::Pushes<'_>) {
         pushes.push_final(self);
-        let state = self
+        let mut guard = self
             .state
-            .get_mut()
+            .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = &mut *guard;
         let breaker = &state.breaker;
         let Some(Tile::Store {
             closures, frontier, ..
@@ -1572,7 +1666,7 @@ impl CommitProducer {
         // through push_final, while an individual key closes only its own readers.
         let end = closures.at(0);
         let closed_keys = &end.closed_keys;
-        if end.terminal || closed_keys.len() == self.pushed_closed.len() {
+        if end.terminal || closed_keys.len() == state.pushed_closed.len() {
             return;
         }
         let tail = Projection::admitting(Predicate::True.minus(&running_frontier(frontier)));
@@ -1583,12 +1677,12 @@ impl CommitProducer {
         for reader in cycle.readers() {
             if let Some(key) = reader.as_ref().completion_key()
                 && closed_keys.contains(key)
-                && !self.pushed_closed.contains(key)
+                && !state.pushed_closed.contains(key)
             {
                 pushes.push_to(reader, tail.clone());
             }
         }
-        self.pushed_closed.clone_from(closed_keys);
+        state.pushed_closed.clone_from(closed_keys);
     }
 
     fn complete_in_state(&self, state: &CommitState) -> TileGuard {
@@ -1649,6 +1743,46 @@ pub enum Engines {
 }
 
 impl Engines {
+    /// Reclaim the region `obsolete_guard` names. The guard is a release of the induction store
+    /// these engines back; behind a `FanOut` it is the meet of the slots' releases. Each store
+    /// reclaims its released prefix, and each row the guard names whole leaves the tree.
+    pub fn reclaim_released(&mut self, obsolete_guard: &TileGuard) {
+        // A release names a region of the induction store, one arm per level ([`domain_prefix`]),
+        // so the prefix each store may reclaim is its own: the positions of that store the
+        // guard covers. Asked of the store's own decided positions rather than of the
+        // predicate, because a qualified predicate answers about a **path** and a
+        // watermark is a value — which is why [`Predicate::max_released_position`] declines
+        // one. An induction store with no rows above it is the same walk over one store at the
+        // empty path, where the guard is unqualified and every decided position it covers is a
+        // prefix.
+        let mut at: Vec<Value> = Vec::new();
+        self.for_each_store_mut(&mut |rows, engine| {
+            at.clear();
+            at.extend_from_slice(rows);
+            at.push(Value::Unit);
+            // The reclaimable prefix ends at the first decided position the guard does not
+            // cover: one past it is still read by someone, and so is its carry source, so a
+            // position covered beyond it is not a prefix to reclaim through. The decided
+            // positions ascend, so the walk is in order.
+            let mut through: Option<Position> = None;
+            for decided in &engine.decided_positions {
+                let last = at.len() - 1;
+                at[last] = decided.value().clone();
+                if !obsolete_guard.covers_path(&at) {
+                    break;
+                }
+                through = Some(decided.clone());
+            }
+            if let Some(through) = through {
+                engine.gc_released_prefix(&through);
+            }
+        });
+        // A row the guard names whole is released outright, not reclaimed position by
+        // position: nothing under it can be asked for again, so it leaves the tree and
+        // the render together.
+        self.remove_covered(obsolete_guard);
+    }
+
     /// The values every store in the tree holds ([`CommitEngine::held_values`]).
     pub fn held_values(&self) -> usize {
         match self {
@@ -1854,22 +1988,74 @@ pub fn store_frontier(tile: &Tile) -> Option<Position> {
     }
 }
 
-/// `key`'s value as of position `t`: the latest change at a position `≤ t` whose delta
-/// wrote `key`, folding past positions that wrote only other keys, and the store's seed
-/// where there is none. `None` if `tile` is not a store, or `key` has neither a change at
-/// or below `t` nor a seed (a collection-valued key before its first write). The
+/// The history of `store`, over `tiling`, that a reader of current values no longer needs, or
+/// `None` where no running row has decided a position. A flat store releases through its frontier.
+/// Under rows, each row still running releases its positions strictly below its frontier.
+///
+/// Neither release strands a fold at the frontier, because `CommitEngine::gc_released_prefix`
+/// keeps each key's carry source (`src/interpreter/design-operators.md`, "Reclaiming the
+/// changelog"). A row's release keeps the frontier position: a release that names every position
+/// of a row releases the row whole, and the store then reclaims a row the per-row read has not
+/// yet answered (`groups_read_at_the_keys_of_nested_for_loops`). Nor does it release a completed
+/// row whole: the read answers a row once the row is complete, and the consumer releases the row
+/// whole once it takes it.
+///
+/// A complete row names nothing further. It keeps what the publications while it ran left
+/// unreleased until its consumer releases it whole, and the slot's release, which only grows,
+/// keeps what they released. The frontier is read off the vectorized store per row, so a
+/// publication costs one predicate arm per running row.
+pub(crate) fn current_values_release(store: &Tile, tiling: &Tiling) -> Option<TileGuard> {
+    let levels = path_levels(tiling);
+    assert!(!levels.is_empty(), "a current-value slot reads a store");
+    let above = levels.len() - 1;
+    if above == 0 {
+        return store_frontier(store)
+            .map(|frontier| domain_prefix_over(vec![frontier.into_value()], &levels));
+    }
+    let rows = CurryLevel::new(above - 1);
+    let complete = store.completion_at(rows);
+    let paths = store.paths_at(rows);
+    let Tile::DataFunction {
+        codomain: stores, ..
+    } = store.values_at(rows)
+    else {
+        unreachable!("a store under rows is a collection of stores: {store:?}")
+    };
+    let Tile::Store { frontier, .. } = &**stores else {
+        unreachable!("the values beneath a store's rows are its stores: {store:?}")
+    };
+    debug_assert_eq!(
+        frontier.rows(),
+        paths.len(),
+        "a vectorized store's frontier holds one row per store"
+    );
+    let running: Predicate = paths
+        .iter()
+        .enumerate()
+        .filter(|(_, path)| !complete.contains_path(path))
+        .filter_map(|(k, path)| {
+            Some(Predicate::qualified(
+                Predicate::exactly(path),
+                Predicate::below_in(row_watermark(frontier, k)?, &levels[above]),
+            ))
+        })
+        .collect();
+    (!running.is_false()).then(|| {
+        CurryLevel::new(above).wrap_guard(TileGuard::Function(FunctionGuard::Domain(running)))
+    })
+}
+
+/// `key`'s value as of position `t`, folding its changelog through `t` over the seed.
+/// `None` if `tile` is not a store or the key has no value at that position. The
 /// tile-level analog of [`CommitEngine::read_as_of`] (which folds the engine's
 /// `BTreeMap`); this folds the rendered changelog a consumer holds.
 pub fn store_value_at(tile: &Tile, t: &Position, key: &Value) -> Option<Value> {
     let (written, values) = changelog(tile, key)?;
-    // Scan newest-first: the last position `≤ t` in `key`'s changelog is its value as
-    // of `t` (positions ascending, so once one is `≤ t` every earlier index is too).
-    // With no change at or below `t` the key still stands at the store's seed.
-    (0..written.len())
+    let changes = (0..written.len())
         .rev()
-        .find(|i| Position::new(written.index_at(*i)) <= *t)
-        .map(|i| changelog_value(values, i))
-        .or_else(|| store_seed_value(tile, key))
+        .skip_while(|i| Position::new(written.index_at(*i)) > *t)
+        .map(|i| Cow::Owned(changelog_change(values, i)));
+    StoreChange::fold(changes, || store_seed_value(tile, key))
 }
 
 /// `key`'s value before any change — the store's seed. `None` if `tile` is not a
@@ -1886,9 +2072,11 @@ pub fn store_seed_value(tile: &Tile, key: &Value) -> Option<Value> {
 /// (and the dense read omits it).
 pub fn store_delta_at(tile: &Tile, t: &Position, key: &Value) -> Option<Value> {
     let (written, values) = changelog(tile, key)?;
-    (0..written.len())
-        .find(|i| &written.index_at(*i) == t.value())
-        .map(|i| changelog_value(values, i))
+    let index = (0..written.len()).find(|i| &written.index_at(*i) == t.value())?;
+    match changelog_change(values, index) {
+        StoreChange::Replace(value) => Some(value),
+        StoreChange::Entries(_) => store_value_at(tile, t, key),
+    }
 }
 
 /// A store's decided positions at `row` of its enclosing level, ascending.
@@ -1917,7 +2105,7 @@ fn decided_positions_tile(rows: &[Vec<Position>], domain: &Extent, complete: Pre
     let len = positions.len();
     Tile::grouped(
         starts,
-        ColumnValue::from_values(positions, domain),
+        Tile::from_values(positions, domain),
         Box::new(Tile::Scalar(ColumnValue::Units(len))),
         complete,
         BitSet::new(),
@@ -1925,10 +2113,8 @@ fn decided_positions_tile(rows: &[Vec<Position>], domain: &Extent, complete: Pre
 }
 
 /// Fold `key` over an **ascending** sequence of `query_positions` in a single
-/// O(changes + queries) pass, so a full-stream reader folding every position is
-/// linear, not O(changes × queries) as a per-position [`store_value_at`] or
-/// [`store_delta_at`], each re-scanning the whole log, would be. Both changelog
-/// readers ([`StoreValueStream`], [`StoreDenseRead`]) share it.
+/// pass. Changes are visited once and the carried value is copied for each
+/// answer. Both changelog readers ([`StoreValueStream`], [`StoreDenseRead`]) share it.
 ///
 /// Result element `i` is the fold at `query_positions[i]` under the carry policy: the
 /// latest write ≤ the position (`carry_forward: true`, an accumulator carried across
@@ -1959,11 +2145,10 @@ pub fn fold_changelog_key_ascending(
             if position > t {
                 break;
             }
-            let v = changelog_value(values, idx);
-            if position == t {
-                exact = Some(v.clone());
+            carry = Some(changelog_change(values, idx).apply(carry));
+            if !carry_forward && position == t {
+                exact = carry.clone();
             }
-            carry = Some(v);
             idx += 1;
         }
         out.push(if carry_forward { carry.clone() } else { exact });
@@ -2053,7 +2238,7 @@ pub(crate) fn read_tiling(position: Extent, value_extent: &Extent) -> Tiling {
 /// The tile for [`read_tiling`]: one value per position, opened to match
 /// [`Tiling::from_extent`].
 pub(crate) fn read_tile(
-    positions: ColumnValue,
+    positions: Tile,
     values: Vec<Value>,
     value_extent: &Extent,
     domain_predicate: Predicate,
@@ -2070,7 +2255,7 @@ pub(crate) fn read_tile(
 
 /// Encode a `Key ⇀ Value` map (a read set, write set, or store delta) as a
 /// `Value::Function` — a collection of `key ↦ value` bindings. This is how a map
-/// rides in a single tile cell: a column of these is a `ColumnValue::Variants`
+/// rides in a single tile cell: a column of these is a `Tile::Variants`
 /// (row-wise, heterogeneous), so per-tick write sets and per-proposal read/write
 /// sets can have *different* key sets without a fixed `Record` extent or a
 /// `DataFunction` CSR layout. The multi-key operator and the E4 proposal
@@ -2345,20 +2530,12 @@ pub fn commit_clock_domain() -> Extent {
 /// The changelog of store key `key`: the commit ticks that wrote it, ascending, against
 /// the values written there. `None` for a tile that is not a store, for a value that is
 /// not a store key, and for a key outside this store's key space.
-fn changelog<'a>(tile: &'a Tile, key: &Value) -> Option<(&'a ColumnValue, &'a Tile)> {
+fn changelog<'a>(tile: &'a Tile, key: &Value) -> Option<(&'a Tile, &'a Tile)> {
     tile.store_changelog(&store_key_name(key)?)
 }
 
-/// The value a changelog holds at index `i`.
-///
-/// A store key's value is one whole [`Value`]: the engine folds in values and the writers
-/// propose in them, so a compound accumulator materializes its fields into a single record cell
-/// rather than spreading them over a tile. The changelog's values are therefore a column.
-fn changelog_value(values: &Tile, i: usize) -> Value {
-    match values {
-        Tile::Scalar(column) => column.index_at(i),
-        other => panic!("a store key's changelog holds one value per tick; got {other:?}"),
-    }
+fn changelog_change(values: &Tile, i: usize) -> StoreChange {
+    StoreChange::from_tile(values.index_at(i))
 }
 
 /// Field names of the proposal-stream codomain record. `F_WRITES` is shared with
@@ -2393,11 +2570,11 @@ fn proposal_rows_tiling(
         Tiling::Record(HashMap::from([
             (
                 SmolStr::from(F_SNAP),
-                Tiling::Scalar(Extent::Base(BaseType::UInt)),
+                Tiling::cells(Extent::Base(BaseType::UInt)),
             ),
-            (SmolStr::from(F_READS), Tiling::Scalar(map.clone())),
-            (F_WRITES.runtime_key(), Tiling::Scalar(map)),
-            (SmolStr::from(F_POS), Tiling::Scalar(item_positions.clone())),
+            (SmolStr::from(F_READS), Tiling::cells(map.clone())),
+            (F_WRITES.runtime_key(), Tiling::cells(map)),
+            (SmolStr::from(F_POS), Tiling::cells(item_positions.clone())),
         ])),
     )
 }
@@ -2433,6 +2610,7 @@ pub struct CommitOperator {
     /// every writer does: a key nobody can still write is final even while the
     /// store keeps committing other keys.
     writer_write_keys: Vec<Vec<Value>>,
+    completion_keys: Option<Vec<Vec<Value>>>,
 }
 
 /// Graph edges for a store's per-key tick-0 operators, keyed by the store key.
@@ -2457,12 +2635,13 @@ impl CommitOperator {
                 .map(|_| CycleSlot::new())
                 .collect(),
             writer_write_keys,
+            completion_keys: None,
         }
     }
 
     /// Create a commit operator whose scalar keys' tick-0 values are produced by
     /// `seed_ops`, one stream per key. This is the op-conversion path for
-    /// `Mut(V, Txn)` keys; a literal init is a constant, and a collection key
+    /// cell keys; a literal init is a constant, and a collection key
     /// contributes no entry (its log starts empty). ([`Self::new`] is the
     /// concrete-map constructor used by engine-level tests.)
     pub fn with_seed_ops(
@@ -2479,7 +2658,14 @@ impl CommitOperator {
                 .map(|_| CycleSlot::new())
                 .collect(),
             writer_write_keys,
+            completion_keys: None,
         }
+    }
+
+    /// A cell's fields close together when all writers of the cell finish.
+    pub(crate) fn with_completion_keys(mut self, keys: Option<Vec<Vec<Value>>>) -> Self {
+        self.completion_keys = keys;
+        self
     }
 
     /// Wire writer `k`'s input. Call after the operator is shared, so the writer
@@ -2571,8 +2757,9 @@ impl TileOperator for CommitOperator {
             seed_placements,
             writer_placements: placements.clone(),
             writer_write_keys: self.writer_write_keys.clone(),
-            pushed_closed: Vec::new(),
+            completion_keys: self.completion_keys.clone(),
             state: std::sync::Mutex::new(CommitState {
+                pushed_closed: Vec::new(),
                 stale: vec![None; n],
                 writer_producers,
                 consumed: vec![0; n],
@@ -2589,6 +2776,13 @@ impl TileOperator for CommitOperator {
     }
 }
 
+struct ReadyProposal {
+    step: u64,
+    item: Position,
+    proposal: Proposal,
+    entry_accesses: Option<EntryAccesses>,
+}
+
 #[doc(hidden)]
 pub struct CommitProducer {
     base: ProducerBase,
@@ -2603,12 +2797,13 @@ pub struct CommitProducer {
     /// aligned with [`Self::writer_terminal`]. The two together give per-key
     /// closure: a key is closed once every writer listing it is terminal.
     writer_write_keys: Vec<Vec<Value>>,
-    /// Keys whose completion has already been pushed in this run.
-    pushed_closed: Vec<Value>,
+    completion_keys: Option<Vec<Vec<Value>>>,
     state: std::sync::Mutex<CommitState>,
     pub(crate) run: Option<crate::interpreter::dispatcher::transaction_scope::TransactionRun>,
 }
 struct CommitState {
+    /// Keys whose completion has already been pushed in this run.
+    pushed_closed: Vec<Value>,
     writer_producers: Vec<Box<dyn TileProducer>>,
     /// Per writer, the item of the last decision the store attempted for it, where that decision
     /// went stale. The writer's drive holds one item in flight until its decision commits, so a
@@ -2644,9 +2839,9 @@ struct CommitState {
 /// column, `reads`/`writes` `Variants` map columns, `pos` a column of source
 /// positions): `proposal_stream_tiling` declares it so and the writer renders it to
 /// match, so a missing or non-`Scalar` field is impossible.
-fn record_field<'a>(fields: &'a HashMap<SmolStr, Tile>, name: &str) -> &'a ColumnValue {
+fn record_field<'a>(fields: &'a HashMap<SmolStr, Tile>, name: &str) -> &'a Tile {
     match fields.get(name) {
-        Some(Tile::Scalar(cv)) => cv,
+        Some(cv) if cv.is_complete_column() => cv,
         other => unreachable!(
             "proposal record field {name} is scalar-shaped (the proposal codomain \
              {{snap, reads, writes, pos}} is declared by proposal_stream_tiling); got {other:?}"
@@ -2667,7 +2862,7 @@ impl CommitProducer {
         let source = self.writer_source(state, writer, |source| {
             std::ptr::from_ref(source).cast::<()>()
         });
-        read_again_toward(&mut *state.writer_producers[writer], &|producer| {
+        read_again_toward(&*state.writer_producers[writer], &|producer| {
             (std::ptr::from_ref(producer).cast::<()>() == source).then_some(true)
         });
     }
@@ -2768,18 +2963,11 @@ impl TileProducer for CommitProducer {
     impl_producer_base!();
 
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
-        let mut state_guard = self
+        let state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = &mut *state_guard;
-
-        for writer in &state.writer_producers {
-            visit("writer", &**writer);
-        }
-        for (key, seed) in &state.seed_producers {
-            visit(&format!("seed {key}"), &**seed);
-        }
+        self.visit_inputs_in_state(&state, visit);
     }
 
     fn state_info(&self) -> ProducerStateInfo {
@@ -2811,21 +2999,7 @@ impl TileProducer for CommitProducer {
         state.breaker.offer()
     }
 
-    fn visit_input_producers_mut(&mut self, visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {
-        let state = self
-            .state
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        for writer in &mut state.writer_producers {
-            visit("writer", &mut **writer);
-        }
-        for (key, seed) in &mut state.seed_producers {
-            visit(&format!("seed {key}"), &mut **seed);
-        }
-    }
-
-    fn as_breaking_mut(&mut self) -> Option<&mut dyn BreakingProducer> {
+    fn as_breaking(&self) -> Option<&dyn BreakingProducer> {
         Some(self)
     }
 
@@ -2891,30 +3065,27 @@ impl TileProducer for CommitProducer {
     }
 }
 impl CommitProducer {
-    fn visit_input_producers_mut_in_state(
+    fn visit_inputs_in_state(
         &self,
-        state: &mut CommitState,
-        visit: &mut dyn FnMut(&str, &mut dyn TileProducer),
+        state: &CommitState,
+        visit: &mut dyn FnMut(&str, &dyn TileProducer),
     ) {
-        for writer in &mut state.writer_producers {
-            visit("writer", &mut **writer);
+        for writer in &state.writer_producers {
+            visit("writer", &**writer);
         }
-        for (key, seed) in &mut state.seed_producers {
-            visit(&format!("seed {key}"), &mut **seed);
+        for (key, seed) in &state.seed_producers {
+            visit(&format!("seed {key}"), &**seed);
         }
     }
 }
 
 impl CommitProducer {
-    /// Open the store once every seed key's value is final ([`open_store`](Self::open_store)), and
-    /// answer whether it is open. Before it opens the store has no tick 0 and no frontier, so a
-    /// writer has nothing to build an attempt against.
-    pub(crate) fn open_if_ready(&self) -> bool {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.open_store(&mut state)
+    pub(crate) fn is_open(&mut self) -> bool {
+        self.state
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .engine
+            .is_some()
     }
 
     fn open_store(&self, state: &mut CommitState) -> bool {
@@ -2944,7 +3115,7 @@ impl CommitProducer {
 
     /// Pull writer `k`, and answer the proposals it holds that the store has neither attempted
     /// nor taken, with the step of each and the source position of its item.
-    fn new_proposals(&self, state: &mut CommitState, k: usize) -> Vec<(u64, Position, Proposal)> {
+    fn new_proposals(&self, state: &mut CommitState, k: usize) -> Vec<ReadyProposal> {
         let guard = state.writer_producers[k].tiling().universal_guard();
         let tile = state.writer_producers[k].get(guard);
         let Tile::DataFunction {
@@ -2975,6 +3146,10 @@ impl CommitProducer {
         let reads = record_field(&fields, F_READS);
         let writes = record_field(&fields, &F_WRITES.runtime_key());
         let positions = record_field(&fields, F_POS);
+        let entries_name = F_ENTRY_ACCESSES.runtime_key();
+        let entries = fields
+            .contains_key(&entries_name)
+            .then(|| record_field(&fields, &entries_name));
         // The proposal tile is an offset window: its domain carries the absolute step values
         // (the writer compacts its released prefix), so read the step from the domain column
         // and index the codomain by column position `j`. `consumed[k]` is the absolute count of
@@ -2999,15 +3174,17 @@ impl CommitProducer {
                     "a proposal's snapshot is a commit-clock position, which is a UInt; got \
                      {snapshot}"
                 );
-                Some((
+                Some(ReadyProposal {
                     step,
-                    Position::new(positions.index_at(j)),
-                    Proposal {
+                    item: Position::new(positions.index_at(j)),
+                    proposal: Proposal {
                         snapshot,
                         reads: value_to_map(&reads.index_at(j)),
                         writes: value_to_map(&writes.index_at(j)),
                     },
-                ))
+                    entry_accesses: entries
+                        .map(|column| EntryAccesses::from_value(column.index_at(j))),
+                })
             })
             .collect()
     }
@@ -3061,9 +3238,12 @@ impl CommitProducer {
             // value is fixed. Reported even when the store is terminal, so a
             // consumer never has to check both axes.
             let mut closed: Vec<Value> = Vec::new();
-            for k in self.writer_write_keys.iter().flatten() {
-                let done = self
-                    .writer_write_keys
+            let completion_keys = self
+                .completion_keys
+                .as_ref()
+                .unwrap_or(&self.writer_write_keys);
+            for k in completion_keys.iter().flatten() {
+                let done = completion_keys
                     .iter()
                     .zip(&state.writer_terminal)
                     .all(|(keys, &t)| t || !keys.contains(k));
@@ -3090,19 +3270,18 @@ impl CommitProducer {
     /// its proposal step and its item's position, in step order. Every decision retains its read
     /// set for validation, including an empty write set. The take releases nothing: the writer's
     /// proposal step is released once the decision commits ([`commit_ready`](Self::commit_ready)).
-    fn take(&self, state: &mut CommitState, k: usize) -> Vec<(u64, Position, Proposal)> {
+    fn take(&self, state: &mut CommitState, k: usize) -> Vec<ReadyProposal> {
         self.new_proposals(state, k)
             .into_iter()
-            .map(|(step, item, proposal)| {
+            .inspect(|ready| {
                 debug_assert!(
                     self.open_engine(state)
                         .decided
                         .as_ref()
-                        .is_some_and(|frontier| &proposal.snapshot <= frontier),
+                        .is_some_and(|frontier| &ready.proposal.snapshot <= frontier),
                     "a dispatched proposal reads a published snapshot, never a future frontier"
                 );
-                state.consumed[k] = step + 1;
-                (step, item, proposal)
+                state.consumed[k] = ready.step + 1;
             })
             .collect()
     }
@@ -3118,12 +3297,12 @@ impl CommitProducer {
         &self,
         state: &mut CommitState,
         k: usize,
-        decisions: Vec<(u64, Position, Proposal)>,
+        decisions: Vec<ReadyProposal>,
     ) -> (bool, bool) {
         #[cfg(debug_assertions)]
         {
             let mut items = std::collections::HashSet::new();
-            for (_, item, _) in &decisions {
+            for ReadyProposal { item, .. } in &decisions {
                 debug_assert!(
                     items.insert(item),
                     "writer {k}'s attempt decides each item once: {item} is decided twice"
@@ -3131,7 +3310,13 @@ impl CommitProducer {
             }
         }
         let (mut stale, mut committed) = (false, false);
-        for (step, item, proposal) in decisions {
+        for ReadyProposal {
+            step,
+            item,
+            proposal,
+            entry_accesses,
+        } in decisions
+        {
             // `finish_request` reads `stale[k]` as the item the drive holds in flight, so a later
             // decision of `k` in this batch must not overwrite a stale item. The drive holds one
             // item in flight until its decision commits, so no decision follows a stale one.
@@ -3143,7 +3328,10 @@ impl CommitProducer {
             );
             #[cfg(debug_assertions)]
             let written: Vec<Value> = proposal.writes.keys().cloned().collect();
-            match self.open_engine(state).attempt(proposal) {
+            match self
+                .open_engine(state)
+                .attempt_with_entry_accesses(proposal, entry_accesses.as_ref())
+            {
                 CommitOutcome::Committed { .. } => {
                     #[cfg(debug_assertions)]
                     self.debug_assert_committed(state, k, &written);
@@ -3995,28 +4183,11 @@ impl TileProducer for InductionStoreProducer {
     impl_producer_base!();
 
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
-        let mut state_guard = self
+        let state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = &mut *state_guard;
-
-        visit("body", &*state.body_producer);
-        for (key, seed) in &state.seed_producers {
-            visit(&format!("seed {key}"), &**seed);
-        }
-    }
-
-    fn visit_input_producers_mut(&mut self, visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {
-        let state = self
-            .state
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        visit("body", &mut *state.body_producer);
-        for (key, seed) in &mut state.seed_producers {
-            visit(&format!("seed {key}"), &mut **seed);
-        }
+        self.visit_inputs_in_state(&state, visit);
     }
 
     fn state_info(&self) -> ProducerStateInfo {
@@ -4054,7 +4225,7 @@ impl TileProducer for InductionStoreProducer {
         tile
     }
 
-    fn as_breaking_mut(&mut self) -> Option<&mut dyn BreakingProducer> {
+    fn as_breaking(&self) -> Option<&dyn BreakingProducer> {
         Some(self)
     }
 
@@ -4097,41 +4268,7 @@ impl TileProducer for InductionStoreProducer {
         // back to, including the one the drive folds at the frontier, so the GC never
         // strands the recurrence and a never-terminating loop's changelog stays at
         // O(keys) plus the slowest reader's lag.
-        //
-        // A release names a region of the induction store, one arm per level ([`domain_prefix`]),
-        // so the prefix each store may reclaim is its own: the positions of that store the
-        // guard covers. Asked of the store's own decided positions rather than of the
-        // predicate, because a qualified predicate answers about a **path** and a
-        // watermark is a value — which is why [`Predicate::max_released_position`] declines
-        // one. An induction store with no rows above it is the same walk over one store at the
-        // empty path, where the guard is unqualified and every decided position it covers is a
-        // prefix.
-        let mut at: Vec<Value> = Vec::new();
-        state.engines.for_each_store_mut(&mut |rows, engine| {
-            at.clear();
-            at.extend_from_slice(rows);
-            at.push(Value::Unit);
-            // The reclaimable prefix ends at the first decided position the guard does not
-            // cover: one past it is still read by someone, and so is its carry source, so a
-            // position covered beyond it is not a prefix to reclaim through. The decided
-            // positions ascend, so the walk is in order.
-            let mut through: Option<Position> = None;
-            for decided in &engine.decided_positions {
-                let last = at.len() - 1;
-                at[last] = decided.value().clone();
-                if !obsolete_guard.covers_path(&at) {
-                    break;
-                }
-                through = Some(decided.clone());
-            }
-            if let Some(through) = through {
-                engine.gc_released_prefix(&through);
-            }
-        });
-        // A row the meet names whole is released outright, not reclaimed position by
-        // position: nothing under it can be asked for again, so it leaves the tree and
-        // the render together.
-        state.engines.remove_covered(&obsolete_guard);
+        state.engines.reclaim_released(&obsolete_guard);
     }
 
     fn as_induction_store(&self) -> Option<&InductionStoreProducer> {
@@ -4143,14 +4280,14 @@ impl TileProducer for InductionStoreProducer {
     }
 }
 impl InductionStoreProducer {
-    fn visit_input_producers_mut_in_state(
+    fn visit_inputs_in_state(
         &self,
-        state: &mut InductionState,
-        visit: &mut dyn FnMut(&str, &mut dyn TileProducer),
+        state: &InductionState,
+        visit: &mut dyn FnMut(&str, &dyn TileProducer),
     ) {
-        visit("body", &mut *state.body_producer);
-        for (key, seed) in &mut state.seed_producers {
-            visit(&format!("seed {key}"), &mut **seed);
+        visit("body", &*state.body_producer);
+        for (key, seed) in &state.seed_producers {
+            visit(&format!("seed {key}"), &**seed);
         }
     }
 }
@@ -4169,7 +4306,7 @@ impl InductionStoreProducer {
 ///
 /// Two readers, fixed per key by its registration:
 ///
-/// - the **in-block reply tap** (`out << e` inside a block — `carry_forward:
+/// - the **reply tap inside a transaction** (`out << e` inside a block — `carry_forward:
 ///   false`), holding only the ticks that wrote it and closing as soon as its own
 ///   writers do ([`Tile::Store`]'s `closed_keys`);
 /// - the **read-your-writes mutable variable carry** (`carry_forward: true`, the
@@ -4287,8 +4424,7 @@ impl TileOperator for StoreValueStream {
             self.clone(),
             cx,
         );
-        base.obsolete_guard =
-            std::sync::RwLock::new(inherited_release(&*store_producer, self.tiling()));
+        base.inherit_release(inherited_release(&*store_producer, self.tiling()));
         Box::new(StoreValueStreamProducer {
             base,
             store_producer,
@@ -4313,10 +4449,6 @@ struct StoreValueStreamProducer {
 impl TileProducer for StoreValueStreamProducer {
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         visit("store", &*self.store_producer);
-    }
-
-    fn visit_input_producers_mut(&mut self, visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {
-        visit("store", &mut *self.store_producer);
     }
 
     fn base(&self) -> &ProducerBase {
@@ -4392,7 +4524,8 @@ impl TileProducer for StoreValueStreamProducer {
         // merges what it reads (`Memo`, the reply-tap path) releases it, and the next pull is
         // the rest. The release is exact, so a tick below a released one that the consumer
         // has not taken stays.
-        let released = self.obsolete_guard().whole_keys();
+        let obsolete = self.obsolete_guard();
+        let released = obsolete.whole_keys();
         for (tick, v) in all_ticks.iter().zip(folded) {
             if released.contains(tick.value()) {
                 continue;
@@ -4403,11 +4536,14 @@ impl TileProducer for StoreValueStreamProducer {
             }
         }
         let mut out = read_tile(
-            ColumnValue::from_values(ticks, &Extent::Base(BaseType::UInt)),
+            Tile::from_values(ticks, &Extent::Base(BaseType::UInt)),
             values,
             &self.value_extent,
             domain_predicate.clone(),
         );
+        if !matches!(obsolete, TileGuard::Function(FunctionGuard::Domain(_))) {
+            out.remove_guarded(obsolete);
+        }
         out.restrict_to(&projection_guard.projection_for(self), self.tiling());
         out
     }
@@ -4425,7 +4561,7 @@ impl TileProducer for StoreValueStreamProducer {
 }
 
 /// The **terminal read** of a store key: `key`'s value where the store closes it — where
-/// a transactional variable's own writers finish, or where an induction loop ends — or
+/// a root cell's own writers finish, or where an induction loop ends — or
 /// the store's seed if nothing wrote it.
 ///
 /// A Txn read samples the key's carried value; this one's position is where the key
@@ -4451,6 +4587,13 @@ pub struct StoreFinalRead {
 }
 
 impl StoreFinalRead {
+    /// A flat read of `key` from `store_op`.
+    ///
+    /// The read releases nothing of the store before it retires. The store's history is released
+    /// as it runs only where `store_op` is a current-value slot of the store's fan-out
+    /// (`FanOut::current_slot`), whose release each publication of the store widens through the
+    /// frontier (`Cycle::publish`). Over any other slot the read holds every version of the
+    /// store until it retires.
     pub fn new(
         store_op: std::sync::Arc<dyn TileOperator>,
         key: Value,
@@ -4459,7 +4602,15 @@ impl StoreFinalRead {
         Self::per_row_at(store_op, key, value_extent, 0)
     }
 
-    /// One read per row of the `levels_above` levels standing above the store.
+    /// One read per row of the `levels_above` levels standing above the store. With
+    /// `levels_above` zero this is [`Self::new`], under the same precondition on `store_op`.
+    ///
+    /// Under rows the read releases a row's store whole once its consumer releases the row, and
+    /// nothing of a row before that. A row's history is released as the row runs only where
+    /// `store_op` is a per-row current-value slot (`FanOut::current_slot_read_by`), whose release
+    /// each publication of the store widens to the positions strictly below every row's frontier.
+    /// Over any other slot the read holds every version of a row until its consumer releases the
+    /// row.
     pub fn per_row_at(
         store_op: std::sync::Arc<dyn TileOperator>,
         key: Value,
@@ -4512,7 +4663,6 @@ impl TileOperator for StoreFinalRead {
                 .clone()
                 .subscribe(self.store_op.tiling().universal_guard(), forward, cx);
         Box::new(StoreFinalReadProducer {
-            read_frontier: Default::default(),
             base: ProducerBase::new(
                 StoreFinalReadProducer::alloc_id(),
                 self.tiling(),
@@ -4528,7 +4678,6 @@ impl TileOperator for StoreFinalRead {
 }
 
 struct StoreFinalReadProducer {
-    read_frontier: crate::interpreter::tile_operators::DroppedRows,
     base: ProducerBase,
     store_producer: Box<dyn TileProducer>,
     key: Value,
@@ -4543,10 +4692,6 @@ impl TileProducer for StoreFinalReadProducer {
 
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         visit("store", &*self.store_producer);
-    }
-
-    fn visit_input_producers_mut(&mut self, visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {
-        visit("store", &mut *self.store_producer);
     }
 
     fn base(&self) -> &ProducerBase {
@@ -4571,15 +4716,6 @@ impl TileProducer for StoreFinalReadProducer {
         }
         let sg = self.store_producer.tiling().universal_guard();
         let store = self.store_producer.get(sg);
-        // Record the frontier, which `release_impl` releases when the consumer releases. This
-        // read wants the key's value as the store stands, and `gc_released_prefix` keeps each
-        // key's carry source where nothing above the boundary supersedes it, so the fold below
-        // is never stranded.
-        if let Some(frontier) = store_frontier(&store) {
-            let levels = path_levels(self.store_producer.tiling());
-            self.read_frontier
-                .remember(domain_prefix_over(vec![frontier.into_value()], &levels));
-        }
         let settled = match &store {
             Tile::Store { closures, .. } => {
                 closures.at(0).terminal || closures.at(0).closed_keys.contains(&self.key)
@@ -4603,11 +4739,11 @@ impl TileProducer for StoreFinalReadProducer {
         tile
     }
     fn release_impl(&self, obsolete_guard: TileGuard) {
-        self.read_frontier.release_to(&*self.store_producer);
         // Under rows the output's levels are the store's, so a release of rows names the
         // same rows of the store, whose stores those rows' readers are then done with.
         // Beneath the rows the output holds a value where the store holds a store, so only a
-        // release of a row's whole value reaches its store ([`through_shared_levels`]).
+        // release of a row's whole value reaches its store ([`through_shared_levels`]). A row's
+        // history below its frontier is its slot's to release (`Self::per_row_at`).
         if self.levels_above > 0 {
             let input = self.store_producer.tiling().clone();
             self.store_producer
@@ -4618,6 +4754,9 @@ impl TileProducer for StoreFinalReadProducer {
                 ));
             return;
         }
+        // The slot this read reads through releases the store's history as each publication
+        // widens it (`Self::new`), so this read releases the store only when it retires.
+        //
         // A universal release from the one consumer of a scalar retires this read, and
         // releasing the store slot with it is safe: every other reader of the store
         // holds its own guard through the fan, which the fan intersects, so the store
@@ -4662,21 +4801,12 @@ impl StoreFinalReadProducer {
             .enumerate()
             .filter_map(|(k, v)| v.filter(|_| whole[k]))
             .collect();
-        let answered_rows = (0..n)
-            .filter(|&k| whole[k])
-            .map(|k| Predicate::exactly(&paths[k]))
-            .fold(Predicate::False, |all, one| all.union(&one));
         // The level keeps the rows answered, and the answers take their stores' place.
         let level = out.values_at_mut(rows);
         level.retain_keys(&whole);
-        let Tile::DataFunction { codomain, .. } = level else {
-            unreachable!("retaining keys leaves a collection a collection")
-        };
-        // The values state their levels whole without knowing which rows they stand under, so
-        // they are qualified by the rows answered: a row still running holds no value yet.
         let mut values = stored_value_tile(answered, &self.value_extent);
-        values.map_level_predicates(&mut |depth, pred| pred.qualified_by(&answered_rows, depth));
-        **codomain = values;
+        values.qualify_under_rows(&std::cell::LazyCell::new(|| out.paths_predicate(rows)));
+        *out.values_at_mut(CurryLevel::new(self.levels_above)) = values;
         out
     }
 }
@@ -4797,8 +4927,7 @@ impl TileOperator for StoreDenseRead {
             self.clone(),
             cx,
         );
-        base.obsolete_guard =
-            std::sync::RwLock::new(inherited_release(&*store_producer, self.tiling()));
+        base.inherit_release(inherited_release(&*store_producer, self.tiling()));
         Box::new(StoreDenseReadProducer {
             base,
             store_producer,
@@ -4840,7 +4969,7 @@ impl StoreDenseReadProducer {
         // stores are one collection whose groups belong to different enclosing positions, and
         // folding across a group boundary would carry one row's last write into the
         // next — so each group is read on its own and the level put back together
-        // (`group_at` / `regroup_beneath`).
+        // by the shared group traversal.
         let level = self
             .level
             .unwrap_or_else(|| unreachable!("a per-row read has the store's own rows"));
@@ -4861,12 +4990,8 @@ impl StoreDenseReadProducer {
         {
             *empty_pred = stored.clone();
         }
-        let read = |group: &Tile| self.read_one_level(group);
-        let mut out = store.regroup_beneath(level, empty_level, &mut |row| {
-            let group = store
-                .group_at(level, row)
-                .expect("regroup_beneath enumerates the rows group_at has");
-            read(&group)
+        let mut out = store.map_groups(level, empty_level, &mut |_, group| {
+            self.read_one_level(&group)
         });
         // The read is re-derived from the store on every pull, so what a consumer has
         // released has to come back off each time: the store keeps a position until every
@@ -4929,25 +5054,26 @@ impl StoreDenseReadProducer {
         }
         let inner = Tile::grouped(
             starts,
-            ColumnValue::from_values(positions, &self.domain),
+            Tile::from_values(positions, &self.domain),
             // Opened into the shape `read_tiling` declares, as every store read is.
             Box::new(stored_value_tile(folded_values, &self.value_extent)),
             by_frontier
                 .into_iter()
                 .map(|(frontier, keys)| {
-                    let rows = keys.into_iter().fold(Predicate::False, |all, key| {
-                        all.union(&Predicate::point(key))
-                    });
+                    let rows = keys
+                        .into_iter()
+                        .map(Predicate::point)
+                        .collect::<Predicate>();
                     Predicate::qualified(
                         rows,
                         Predicate::at_or_below_in(frontier.value().clone(), &self.domain),
                     )
                 })
-                .fold(Predicate::False, |all, one| all.union(&one)),
+                .collect::<Predicate>(),
             BitSet::new(),
         );
         let mut tile = Tile::data_function(
-            rows.clone(),
+            *rows.clone(),
             Box::new(inner),
             domain_predicate.clone(),
             BitSet::new(),
@@ -4955,14 +5081,12 @@ impl StoreDenseReadProducer {
         // A stored value arrives whole, so what a collection inside it states holds under the
         // path of the position holding it, which is what `read_tile`'s one-row qualification
         // says for a read with no rows above.
-        let positions = Predicate::union_all(
-            tile.paths_at(CurryLevel::new(1))
-                .iter()
-                .map(|path| Predicate::exactly(path))
-                .collect(),
-        );
-        tile.values_at_mut(CurryLevel::new(2))
-            .map_level_predicates(&mut |depth, stated| stated.qualified_by(&positions, depth));
+        let level = CurryLevel::new(2);
+        let mut values = tile.values_at_mut(level).take();
+        values.qualify_under_rows(&std::cell::LazyCell::new(|| {
+            tile.paths_predicate(CurryLevel::new(1))
+        }));
+        *tile.values_at_mut(level) = values;
         tile
     }
 }
@@ -4970,10 +5094,6 @@ impl StoreDenseReadProducer {
 impl TileProducer for StoreDenseReadProducer {
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         visit("store", &*self.store_producer);
-    }
-
-    fn visit_input_producers_mut(&mut self, visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {
-        visit("store", &mut *self.store_producer);
     }
 
     impl_producer_base!();
@@ -5046,7 +5166,8 @@ impl TileProducer for StoreDenseReadProducer {
         // exact, so a position below a released one that the consumer has not taken stays.
         // A pull at a region of positions is answered there, less what the read released,
         // as every pull is (`Tile::within`).
-        let released = self.obsolete_guard().whole_keys();
+        let obsolete = self.obsolete_guard();
+        let released = obsolete.whole_keys();
         let pulled = match Projection::of(&projection_guard) {
             Ok(Projection::Keys { level, keys }) if level == CurryLevel::OUTERMOST => Some(keys),
             _ => None,
@@ -5066,7 +5187,7 @@ impl TileProducer for StoreDenseReadProducer {
                 values.push(v);
             }
         }
-        let positions = ColumnValue::from_values(
+        let positions = Tile::from_values(
             kept.into_iter().map(|p| p.into_value()).collect(),
             &self.domain,
         );
@@ -5085,6 +5206,9 @@ impl TileProducer for StoreDenseReadProducer {
             None => domain_predicate,
         };
         let mut out = read_tile(positions, values, &self.value_extent, domain_predicate);
+        if !matches!(obsolete, TileGuard::Function(FunctionGuard::Domain(_))) {
+            out.remove_guarded(obsolete);
+        }
         out.restrict_to(&projection, self.tiling());
         out
     }
@@ -5096,18 +5220,24 @@ impl TileProducer for StoreDenseReadProducer {
         // source is not this read's to reclaim: the drive consumes it and releases it as
         // it folds each position in.
         //
-        // Both read modes forward it whole, and so does either shape. A **tap** read
-        // (`carry_forward: false`) reads only each position's own delta, so a released
-        // position is dead outright. A **carry** read (`carry_forward: true`) reads the
-        // latest write at or below each position, and the store keeps that: a live
-        // position's carry source survives the reclaim by
-        // [`CommitEngine::gc_released_prefix`]'s own rule, so the reader has no bound of
-        // its own to compute. Under rows the guard names rows, which the induction store has too
-        // — a row released whole leaves its engine tree and its render together
-        // ([`Engines::remove_covered`]), so the arm means there what it means here.
-        // The released positions come off the render through the accumulated release
-        // ([`TileGuard::whole_keys`]); under rows `remove_guarded` takes the whole region at once.
-        self.store_producer.release(obsolete_guard);
+        // A store may reclaim complete positions. A release inside the rendered value
+        // belongs only to this reader, which reapplies it to each fresh rendering.
+        // A domain guard already names exactly the positions the store can reclaim.
+        if matches!(
+            obsolete_guard,
+            TileGuard::Function(FunctionGuard::Domain(_))
+        ) {
+            self.store_producer.release(obsolete_guard);
+            return;
+        }
+        let store = self.store_producer.tiling();
+        let positions = crate::interpreter::tiling::through_standing_levels(
+            obsolete_guard,
+            store.levels(),
+            store,
+            &mut |value| TileGuard::Function(FunctionGuard::Domain(value.whole_keys())),
+        );
+        self.store_producer.release(positions);
     }
 }
 
@@ -5468,10 +5598,13 @@ impl DriverWindow {
         );
         // The rows this window holds, by path: what a column of values built without its
         // keys ([`stored_value_tile`]) can be stating anything about.
-        let held_rows = self
-            .inner_rows()
-            .map(|r| Predicate::exactly(&r.path()))
-            .fold(Predicate::False, |all, one| all.union(&one));
+        let held_rows = std::cell::LazyCell::new(|| {
+            Predicate::union_all(
+                self.inner_rows()
+                    .map(|r| Predicate::exactly(&r.path()))
+                    .collect(),
+            )
+        });
         let fields = body_input_fields(&self.read_extents, items, |i, ext| {
             // A snapshot value comes from the store, which holds one value per key per
             // tick, so it is opened into the level the body reads it as. The column states
@@ -5481,14 +5614,14 @@ impl DriverWindow {
                 self.inner_rows().map(|r| r.snapshot[i].clone()).collect(),
                 ext,
             );
-            column.map_level_predicates(&mut |depth, pred| pred.qualified_by(&held_rows, depth));
+            column.qualify_under_rows(&held_rows);
             column
         });
         let mut fields = fields;
         if let Some(extent) = &self.item_positions {
             fields.insert(
                 SmolStr::new_static(F_ATTEMPT_SNAPSHOT),
-                Tile::Scalar(ColumnValue::from_values(
+                Tile::from_values(
                     self.inner_rows()
                         .map(|row| {
                             row.snapshot_at
@@ -5499,17 +5632,17 @@ impl DriverWindow {
                         })
                         .collect(),
                     &Extent::Base(BaseType::UInt),
-                )),
+                ),
             );
 
             fields.insert(
                 SmolStr::new_static(F_ITEM_POSITION),
-                Tile::Scalar(ColumnValue::from_values(
+                Tile::from_values(
                     self.inner_rows()
                         .map(|r| r.item_position.value().clone())
                         .collect(),
                     extent,
-                )),
+                ),
             );
         }
         let slots = Tile::record(fields);
@@ -5530,7 +5663,7 @@ impl DriverWindow {
                             });
                             enclosing
                         }),
-                        &Tiling::from_extent(&n.param),
+                        &n.param,
                     ),
                 ),
                 (tuple_field(1), slots),
@@ -5540,7 +5673,7 @@ impl DriverWindow {
             .inner_rows()
             .map(|r| r.position.value().clone())
             .collect();
-        let domain = ColumnValue::from_values(positions, &self.domain);
+        let domain = Tile::from_values(positions, &self.domain);
         // A row is final once it is emitted: it was built from one `(item, frontier)` pair,
         // and a retry at a moved frontier is a fresh position. `push` asserts that by
         // refusing a position at or below the highest already pushed in its row, against a
@@ -5627,7 +5760,7 @@ impl DriverWindow {
             };
             tile = Tile::grouped(
                 std::mem::take(&mut starts[d]),
-                ColumnValue::from_values(std::mem::take(&mut keys[d]), &nested.rows[d]),
+                Tile::from_values(std::mem::take(&mut keys[d]), &nested.rows[d]),
                 Box::new(tile),
                 level_complete,
                 BitSet::new(),
@@ -5897,7 +6030,6 @@ impl InductionDriver {
         pairs_op: std::sync::Arc<dyn TileOperator>,
         reseed_ops: Vec<std::sync::Arc<dyn TileOperator>>,
         standing: Vec<Extent>,
-        enclosing_extent: Extent,
         pair_domain: &Extent,
     ) -> (NestedDrive<std::sync::Arc<dyn TileOperator>>, Extent) {
         let (rows, inner) = split_pair_domain(pair_domain).unwrap_or_else(|| {
@@ -5906,7 +6038,7 @@ impl InductionDriver {
         let nested = NestedDrive {
             body: NestedBody {
                 rows: [standing.as_slice(), std::slice::from_ref(&rows)].concat(),
-                param: enclosing_extent,
+                param: pairs_op.tiling().deepest_values().clone(),
             },
             // Cached until they notify: these are read once per position, and the laps of
             // every enclosing level multiply. Unlike the source, nothing reads their
@@ -6249,24 +6381,8 @@ impl TileProducer for InductionDriverProducer {
         }
     }
 
-    fn visit_input_producers_mut(&mut self, visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {
-        let state = self
-            .state
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        visit("store", &mut *state.store_producer);
-        visit("source", &mut *state.source_producer);
-        if let Some(nested) = &mut state.nested {
-            visit("pairs", &mut *nested.pairs);
-            for reseed in &mut nested.reseeds {
-                visit("reseed", &mut **reseed);
-            }
-        }
-    }
-
     /// The drive reads its source again at its next step; it reads its other inputs at every one.
-    fn read_again(&mut self, input: &str) {
+    fn read_again(&self, input: &str) {
         let mut state_guard = self
             .state
             .lock()
@@ -6288,7 +6404,7 @@ impl TileProducer for InductionDriverProducer {
         ProducerStateInfo::holding(state.window.held_values())
     }
 
-    fn as_breaking_mut(&mut self) -> Option<&mut dyn BreakingProducer> {
+    fn as_breaking(&self) -> Option<&dyn BreakingProducer> {
         Some(self)
     }
 
@@ -6313,10 +6429,11 @@ impl TileProducer for InductionDriverProducer {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = &mut *state_guard;
 
-        let mut tile = state.rendered.clone();
-        tile.remove_guarded(self.obsolete_guard().clone());
-        tile.restrict_to(&guard.projection_for(self), self.tiling());
-        tile
+        state.rendered.restricted_after_release(
+            &guard.projection_for(self),
+            self.tiling(),
+            self.obsolete_guard(),
+        )
     }
 
     fn next_position(&self) -> Option<Option<Vec<Value>>> {
@@ -6593,7 +6710,7 @@ impl InductionDriverProducer {
         // statement read at the paths beneath it, completeness being downward-closed.
         let settled = (0..=levels_above)
             .map(|level| source_complete_at(CurryLevel::new(level)).descend(levels_above - level))
-            .fold(Predicate::False, |all, level| all.union(&level));
+            .collect::<Predicate>();
         // A position is emitted only inside the region `asked` names, keys of the positions' own
         // level read on the position's path. An inline query asks for everything; a loop run in rounds
         // asks for one position per round, and a round at a row of a nested loop emits none.
@@ -7110,9 +7227,8 @@ impl TransactDriverProducer {
                 .source
                 .items
                 .keys()
-                .fold(Predicate::False, |pending, path| {
-                    pending.union(&Predicate::point(path[0].clone()))
-                });
+                .map(|path| Predicate::point(path[0].clone()))
+                .collect::<Predicate>();
             // A terminal tile decides the entire key universe. Until this drive is exhausted,
             // release only its held absent keys: releasing the complement of pending items would
             // become universal on the last ack, before a pull observes exhaustion. Registration
@@ -7122,9 +7238,8 @@ impl TransactDriverProducer {
                     .source
                     .held
                     .iter()
-                    .fold(Predicate::False, |held, path| {
-                        held.union(&Predicate::point(path[0].clone()))
-                    })
+                    .map(|path| Predicate::point(path[0].clone()))
+                    .collect::<Predicate>()
             } else {
                 source_complete
             };
@@ -7317,7 +7432,7 @@ impl TransactDriverProducer {
 impl TileProducer for TransactDriverProducer {
     impl_producer_base!();
 
-    fn as_breaking_mut(&mut self) -> Option<&mut dyn BreakingProducer> {
+    fn as_breaking(&self) -> Option<&dyn BreakingProducer> {
         Some(self)
     }
 
@@ -7344,18 +7459,8 @@ impl TileProducer for TransactDriverProducer {
         visit("source", &*state.source_producer);
     }
 
-    fn visit_input_producers_mut(&mut self, visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {
-        let state = self
-            .state
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        visit("store", &mut *state.store_producer);
-        visit("source", &mut *state.source_producer);
-    }
-
     /// The drive reads its source again at its next pull; it reads its store at every one.
-    fn read_again(&mut self, input: &str) {
+    fn read_again(&self, input: &str) {
         let mut state_guard = self
             .state
             .lock()
@@ -7384,8 +7489,9 @@ impl TileProducer for TransactDriverProducer {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = &mut *state_guard;
 
-        let mut tile = state.rendered.clone();
-        tile.restrict_to(&guard.projection(&self.name()), self.tiling());
+        let mut tile = guard
+            .projection(&self.name())
+            .apply(&state.rendered, self.tiling());
         tile.remove_guarded(self.obsolete_guard().clone());
         tile.compact();
         tile
@@ -7454,12 +7560,12 @@ fn body_input_tiling(
     if let Some(extent) = item_positions {
         fields.insert(
             SmolStr::new_static(F_ATTEMPT_SNAPSHOT),
-            Tiling::Scalar(Extent::Base(BaseType::UInt)),
+            Tiling::cells(Extent::Base(BaseType::UInt)),
         );
 
         fields.insert(
             SmolStr::new_static(F_ITEM_POSITION),
-            Tiling::Scalar(extent.clone()),
+            Tiling::cells(extent.clone()),
         );
     }
     let slots = Tiling::Record(fields);
@@ -7490,7 +7596,7 @@ pub struct NestedBody {
     /// which a nest deeper than two has. Depth lives in this list's length and nowhere in the code that walks it.
     pub rows: Vec<Extent>,
     /// The enclosing parameter `(ᴘ, Pos)` the body takes beside its slots.
-    pub param: Extent,
+    pub param: Tiling,
 }
 
 /// A **nested** writer's body takes `((ᴘ, Pos), slots)` where a top-level one takes
@@ -7498,11 +7604,11 @@ pub struct NestedBody {
 /// parameter elimination gave it keeps the enclosing pair, so nothing is rewritten and
 /// each level's body is exactly what the level above produced. This is that wrap, and
 /// `None` is the top-level case.
-fn wrap_enclosing_tiling(enclosing: Option<&Extent>, slots: Tiling) -> Tiling {
+fn wrap_enclosing_tiling(enclosing: Option<&Tiling>, slots: Tiling) -> Tiling {
     match enclosing {
         None => slots,
-        Some(ext) => Tiling::Record(HashMap::from([
-            (tuple_field(0), Tiling::from_extent(ext)),
+        Some(param) => Tiling::Record(HashMap::from([
+            (tuple_field(0), param.clone()),
             (tuple_field(1), slots),
         ])),
     }
@@ -7571,7 +7677,7 @@ fn driver_field_at(driver_tile: &Tile, pos: &Position, field: &str) -> Value {
     let Tile::Record { fields, .. } = codomain.as_ref() else {
         panic!("a transaction driver's row is a record of its slots")
     };
-    let Some(Tile::Scalar(positions)) = fields.get(field) else {
+    let Some(positions) = fields.get(field) else {
         panic!("a transaction driver's row carries {field}")
     };
     positions.index_at(row)
@@ -7708,18 +7814,18 @@ fn decided_paths(tile: &Tile) -> Vec<(Path, usize)> {
 /// `` {`fired{𝑉} | `idle} ``: one record per position, as one column of records or a record
 /// of columns.
 ///
-/// Returns one entry per `write_keys` key, carry keys then taps: the value the decision
-/// writes there where it fires, and `None` where it is `` `idle ``. A carry key's entry is the
-/// written value, and a tap's is its whole `` `fired `` value, which the store holds tag and
-/// all: the IR reads a tap through ``variant_project(`fired)``, so the stream's restriction to
-/// fired positions happens there, on a value whose type says what it is. `None` where the
-/// body has not decided `pos`.
+/// Returns one entry per `write_keys` key, carry keys then taps, and the decision's entry
+/// accesses. An entry holds the value the decision writes there where it fires, and `None` where
+/// it is `` `idle ``. A carry key's entry is the written value, and a tap's is its whole
+/// `` `fired `` value, which the store holds tag and all: the IR reads a tap through
+/// ``variant_project(`fired)``, so the stream's restriction to fired positions happens there, on
+/// a value whose type says what it is. `None` where the body has not decided `pos`.
 fn body_decision_at(
     tile: &Tile,
     pos: &Position,
     write_keys: &[Value],
     tap_fields: &[SmolStr],
-) -> Option<Vec<Option<Value>>> {
+) -> Option<(Vec<Option<Value>>, Option<Value>)> {
     if !tile.is_data_function() {
         return None;
     }
@@ -7728,20 +7834,14 @@ fn body_decision_at(
         unreachable!("keeping whole decisions leaves a collection a collection")
     };
     let row = (0..keys.len()).find(|&i| &keys.index_at(i) == pos.value())?;
-    decision_at_index(&decisions, row, write_keys, tap_fields)
-}
-
-/// The decisions a body tile holds at its deepest level, as one column of records: a body
-/// whose decision holds only scalars renders them as one, which this borrows, and one
-/// assembled field by field as a record of columns, which this pivots.
-fn decision_column(values: &Tile) -> std::borrow::Cow<'_, ColumnValue> {
-    match values {
-        Tile::Scalar(column) => std::borrow::Cow::Borrowed(column),
-        record @ Tile::Record { .. } => std::borrow::Cow::Owned(
-            crate::interpreter::tile_operators::scalar_tile_to_column_value(record.clone()),
-        ),
-        other => panic!("a writer body's decisions are records, got {other:?}"),
-    }
+    let Value::Record(decision) = decisions.index_at(row) else {
+        return None;
+    };
+    let writes = decision_writes(&decision, write_keys, tap_fields)?;
+    Some((
+        writes,
+        decision.get(&F_ENTRY_ACCESSES.runtime_key()).cloned(),
+    ))
 }
 
 /// The rows of `body_tile` whose decisions are complete, with those
@@ -7751,11 +7851,11 @@ fn decision_column(values: &Tile) -> std::borrow::Cow<'_, ColumnValue> {
 /// payloads grow beneath the decision's fields and variant arms
 /// (`src/interpreter/design-operators.md`, "A variant's payload stays a tile"). Incomplete
 /// decisions stay upstream for a later pull; complete decisions materialize as records.
-fn whole_decisions(body_tile: &Tile) -> Option<(Tile, ColumnValue)> {
+fn whole_decisions(body_tile: &Tile) -> Option<(Tile, Tile)> {
     match body_tile.deepest_values() {
-        Tile::Scalar(column) => Some((body_tile.clone(), column.clone())),
+        column @ Tile::Scalar(_) => Some((body_tile.clone(), column.clone())),
         record @ Tile::Record { .. } if !record.holds_a_level() => {
-            Some((body_tile.clone(), decision_column(record).into_owned()))
+            Some((body_tile.clone(), record.clone()))
         }
         Tile::Record { .. } | Tile::Union(_) => {
             let mut tile = body_tile.clone();
@@ -7779,14 +7879,22 @@ fn whole_decisions(body_tile: &Tile) -> Option<(Tile, ColumnValue)> {
 /// an inner position repeats across enclosing positions, so only the path identifies a
 /// decision.
 fn decision_at_index(
-    decisions: &ColumnValue,
+    decisions: &Tile,
     row: usize,
     write_keys: &[Value],
     tap_fields: &[SmolStr],
 ) -> Option<Vec<Option<Value>>> {
-    let Value::Record(decision) = decisions.index_at(row) else {
+    let Value::Record(decision) = decisions.value_at(row)? else {
         return None;
     };
+    decision_writes(&decision, write_keys, tap_fields)
+}
+
+fn decision_writes(
+    decision: &HashMap<SmolStr, Value>,
+    write_keys: &[Value],
+    tap_fields: &[SmolStr],
+) -> Option<Vec<Option<Value>>> {
     // The write set is keyed by the variable written, so it is read back by name, in
     // `write_keys` order — the order the caller aligns with. A store key is the variable's
     // name as a tag over the data key it holds (`store_key`), so the name is the tag; the
@@ -7880,6 +7988,7 @@ pub struct TransactWriter {
     /// The extent of the transaction source's positions, which each proposal carries its
     /// item's in.
     item_positions: Extent,
+    entry_access_extent: Option<Extent>,
 }
 
 impl TransactWriter {
@@ -7908,7 +8017,29 @@ impl TransactWriter {
             write_keys,
             tap_fields,
             item_positions,
+            entry_access_extent: None,
         }
+    }
+    pub(crate) fn with_entry_accesses(mut self, extent: Option<Extent>) -> Self {
+        if let Some(extent) = &extent {
+            let Tiling::DataFunction { domain, codomain } = self.tiling() else {
+                unreachable!("proposals form a collection");
+            };
+            let Tiling::Record(mut fields) = (**codomain).clone() else {
+                unreachable!("a proposal is a record");
+            };
+            // The shape `Tile::from_values` renders the column in.
+            fields.insert(
+                F_ENTRY_ACCESSES.runtime_key(),
+                Tiling::cells(extent.clone()),
+            );
+            self.base = OperatorBase::new(Tiling::data_function(
+                domain.clone(),
+                Tiling::Record(fields),
+            ));
+        }
+        self.entry_access_extent = extent;
+        self
     }
 }
 
@@ -7969,6 +8100,7 @@ impl TileOperator for TransactWriter {
             write_keys: self.write_keys.clone(),
             tap_fields: self.tap_fields.clone(),
             item_positions: self.item_positions.clone(),
+            entry_access_extent: self.entry_access_extent.clone(),
             state: std::sync::Mutex::new(TransactionWriterState {
                 store_producer,
                 body_producer,
@@ -8004,6 +8136,7 @@ struct InFlightProposal {
     reads: HashMap<Value, Value>,
     /// The multi-key write set, mutable variable writes then fired taps.
     writes: HashMap<Value, Value>,
+    entry_accesses: Option<Value>,
     /// The [`TransactDriver`] position this attempt was decided from. Acking it
     /// is how the driver learns the item is finished.
     attempt: Position,
@@ -8020,6 +8153,7 @@ struct TransactWriterProducer {
     tap_fields: Vec<SmolStr>,
     /// The extent of the transaction source's positions ([`TransactWriter::item_positions`]).
     item_positions: Extent,
+    entry_access_extent: Option<Extent>,
     state: std::sync::Mutex<TransactionWriterState>,
 }
 struct TransactionWriterState {
@@ -8066,44 +8200,58 @@ impl TransactWriterProducer {
         // momentarily drained, so the store (and any reply tap read off it) is
         // not prematurely declared complete.
         let terminal = state.driver_terminal && state.emitted.is_empty();
+        let mut fields = HashMap::from([
+            (
+                SmolStr::from(F_SNAP),
+                Tile::from_values(
+                    state
+                        .emitted
+                        .iter()
+                        .map(|p| p.snapshot.value().clone())
+                        .collect(),
+                    &Extent::Base(BaseType::UInt),
+                ),
+            ),
+            (
+                SmolStr::from(F_READS),
+                Tile::Scalar(ColumnValue::Variants(reads)),
+            ),
+            (
+                F_WRITES.runtime_key(),
+                Tile::Scalar(ColumnValue::Variants(writes)),
+            ),
+            (
+                SmolStr::from(F_POS),
+                Tile::from_values(
+                    state
+                        .emitted
+                        .iter()
+                        .map(|p| p.item.value().clone())
+                        .collect(),
+                    &self.item_positions,
+                ),
+            ),
+        ]);
+        if let Some(extent) = &self.entry_access_extent {
+            fields.insert(
+                F_ENTRY_ACCESSES.runtime_key(),
+                Tile::from_values(
+                    state
+                        .emitted
+                        .iter()
+                        .map(|p| p.entry_accesses.clone().expect("planned entry accesses"))
+                        .collect(),
+                    extent,
+                ),
+            );
+        }
         Tile::data_function(
             // Absolute positions: the live window is `[committed_base, …)`; the
             // released prefix has been compacted away. Positions never renumber.
-            ColumnValue::from_uints(
+            Tile::from_uints(
                 (state.committed_base..state.committed_base + uint_of_row(n)).collect(),
             ),
-            Box::new(Tile::record(HashMap::from([
-                (
-                    SmolStr::from(F_SNAP),
-                    Tile::Scalar(ColumnValue::from_values(
-                        state
-                            .emitted
-                            .iter()
-                            .map(|p| p.snapshot.value().clone())
-                            .collect(),
-                        &Extent::Base(BaseType::UInt),
-                    )),
-                ),
-                (
-                    SmolStr::from(F_READS),
-                    Tile::Scalar(ColumnValue::Variants(reads)),
-                ),
-                (
-                    F_WRITES.runtime_key(),
-                    Tile::Scalar(ColumnValue::Variants(writes)),
-                ),
-                (
-                    SmolStr::from(F_POS),
-                    Tile::Scalar(ColumnValue::from_values(
-                        state
-                            .emitted
-                            .iter()
-                            .map(|p| p.item.value().clone())
-                            .collect(),
-                        &self.item_positions,
-                    )),
-                ),
-            ]))),
+            Box::new(Tile::record(fields)),
             if terminal {
                 Predicate::True
             } else {
@@ -8402,7 +8550,9 @@ impl Breaker for TransactWriterProducer {
             // re-attempted at the moved frontier, where the body may decide otherwise.
             let writes =
                 match body_decision_at(&body_tile, &pos, &self.write_keys, &self.tap_fields) {
-                    Some(writes) => Some(self.proposal_writes(writes, &driver_tile, &pos)),
+                    Some((writes, accesses)) => {
+                        Some((self.proposal_writes(writes, &driver_tile, &pos), accesses))
+                    }
                     None => {
                         // No decision at `pos`. If the body is **terminal**, the
                         // decision-body shape is genuinely unsupported (e.g. a reply
@@ -8425,7 +8575,7 @@ impl Breaker for TransactWriterProducer {
                         None
                     }
                 };
-            if let Some(writes) = writes {
+            if let Some((writes, entry_accesses)) = writes {
                 // The read set omits never-written keys (append → empty read).
                 let reads: HashMap<Value, Value> = self
                     .read_keys
@@ -8445,6 +8595,7 @@ impl Breaker for TransactWriterProducer {
                     snapshot: frontier,
                     reads,
                     writes,
+                    entry_accesses,
                     attempt: pos,
                     item,
                 });
@@ -8492,7 +8643,7 @@ impl TransactWriterProducer {
 impl TileProducer for TransactWriterProducer {
     impl_producer_base!();
 
-    fn as_breaking_mut(&mut self) -> Option<&mut dyn BreakingProducer> {
+    fn as_breaking(&self) -> Option<&dyn BreakingProducer> {
         Some(self)
     }
 
@@ -8506,17 +8657,6 @@ impl TileProducer for TransactWriterProducer {
         visit("store", &*state.store_producer);
         visit("body", &*state.body_producer);
         visit("driver", &*state.driver_producer);
-    }
-
-    fn visit_input_producers_mut(&mut self, visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {
-        let state = self
-            .state
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        visit("store", &mut *state.store_producer);
-        visit("body", &mut *state.body_producer);
-        visit("driver", &mut *state.driver_producer);
     }
 
     fn state_info(&self) -> ProducerStateInfo {
@@ -8659,7 +8799,7 @@ impl InductionStoreProducer {
         state: &mut InductionState,
         target: &dyn Fn(&dyn TileProducer) -> Option<bool>,
     ) {
-        self.visit_input_producers_mut_in_state(state, &mut |_, input| {
+        self.visit_inputs_in_state(state, &mut |_, input| {
             read_again_toward(input, target);
         });
     }
@@ -8678,7 +8818,7 @@ impl CommitProducer {
         state: &mut CommitState,
         target: &dyn Fn(&dyn TileProducer) -> Option<bool>,
     ) {
-        self.visit_input_producers_mut_in_state(state, &mut |_, input| {
+        self.visit_inputs_in_state(state, &mut |_, input| {
             read_again_toward(input, target);
         });
     }
@@ -8775,9 +8915,9 @@ mod tests {
 
     fn consume_input(fan: &Arc<FanOut>, input: usize, guard: TileGuard) {
         let cell = fan.store().expect("the store is subscribed");
-        let mut store = cell.write();
+        let store = cell.write();
         store
-            .as_breaking_mut()
+            .as_breaking()
             .unwrap()
             .consume_in_pipeline(InputId(input), guard);
     }
@@ -8785,7 +8925,7 @@ mod tests {
     /// Consume the breaker `reader` shares at the whole of its input, as the pipeline feeding it
     /// does, then read it: a breaker read inside a run answers from what it has consumed.
     fn consume_and_read(reader: &mut Box<dyn TileProducer>) -> Tile {
-        consume_shared(&mut **reader, &mut |_| {});
+        consume_shared(&**reader, &mut |_| {});
         reader.get(reader.tiling().universal_guard())
     }
 
@@ -8793,8 +8933,8 @@ mod tests {
     /// enclosing parameter and over each reseed, each a breaker of a pipeline of its own, then
     /// the drive. Read it after.
     fn consume_nested_drive_and_read(reader: &mut Box<dyn TileProducer>) -> Tile {
-        consume_shared(&mut **reader, &mut |drive| {
-            drive.visit_input_producers_mut(&mut |role, input| {
+        consume_shared(&**reader, &mut |drive| {
+            drive.visit_chain_inputs(&mut |role, input| {
                 if role == "pairs" || role == "reseed" {
                     consume_shared(input, &mut |_| {});
                 }
@@ -8805,13 +8945,13 @@ mod tests {
 
     /// Consume the breaker `reader` shares at the whole of its input, after `first` has run on
     /// the breaker.
-    fn consume_shared(reader: &mut dyn TileProducer, first: &mut dyn FnMut(&mut dyn TileProducer)) {
+    fn consume_shared(reader: &dyn TileProducer, first: &mut dyn FnMut(&dyn TileProducer)) {
         let mut reached = false;
-        reader.visit_input_producers_mut(&mut |role, breaker| {
+        reader.visit_chain_inputs(&mut |role, breaker| {
             assert_eq!(role, "breaker", "the reader shares a breaker");
-            first(&mut *breaker);
+            first(breaker);
             let breaker = breaker
-                .as_breaking_mut()
+                .as_breaking()
                 .expect("a shared breaker breaks a pipeline");
             let whole = breaker.input_tiling(InputId::ONLY).universal_guard();
             breaker.consume_in_pipeline(InputId::ONLY, whole);
@@ -8834,7 +8974,7 @@ mod tests {
             .store()
             .expect("the store is subscribed")
             .write()
-            .as_breaking_mut()
+            .as_breaking()
             .unwrap()
             .input_tiling(InputId::ONLY)
             .empty_guard();
@@ -8844,10 +8984,7 @@ mod tests {
             let guard = TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::UInt(
                 position,
             ))));
-            drive
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .consume_in_pipeline(InputId::ONLY, guard.clone());
+            drive.consume_in_pipeline(InputId::ONLY, guard.clone());
             consume_input(fan, 0, guard);
         }
     }
@@ -9130,6 +9267,250 @@ mod tests {
 
     // ── Engines ──────────────────────────────────────────────────────────────
 
+    fn int_map(entries: &[(i64, i64)]) -> Value {
+        Value::Function(
+            entries
+                .iter()
+                .map(|&(k, v)| crate::interpreter::FuncBinding {
+                    input: Value::Int(k),
+                    output: Value::Int(v),
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn map_entry_changelog_stores_edits_and_folds_released_changes() {
+        let key = acct("map");
+        let initial = int_map(&[(0, 10), (1, 20)]);
+        let mut engine = CommitEngine::new(HashMap::from([(key.clone(), initial)]));
+        let tiling = full_store_tiling(
+            commit_clock_domain(),
+            HashMap::from([(
+                "map".into(),
+                Tiling::Scalar(Extent::Function {
+                    domain: Box::new(Extent::Base(BaseType::Int)),
+                    codomain: Box::new(Extent::Base(BaseType::Int)),
+                }),
+            )]),
+        );
+        let patch = |engine: &mut CommitEngine, at, written, desired| {
+            let observed = engine.read_as_of(&pos(at), &key).unwrap();
+            let accesses = EntryAccesses {
+                reads: HashMap::from([(key.clone(), Vec::new())]),
+                writes: HashMap::from([(key.clone(), vec![int(written)])]),
+            };
+            assert_eq!(
+                engine.attempt_with_entry_accesses(
+                    Proposal {
+                        snapshot: pos(at),
+                        reads: HashMap::from([(key.clone(), observed)]),
+                        writes: HashMap::from([(key.clone(), int_map(desired))]),
+                    },
+                    Some(&accesses),
+                ),
+                CommitOutcome::Committed { ts: pos(at + 1) },
+            );
+        };
+        patch(&mut engine, 0, 2, &[(0, 10), (1, 20), (2, 30)]);
+        patch(&mut engine, 1, 0, &[(0, 11), (1, 20), (2, 30)]);
+        let tile = engine.render_full_store_tile(&tiling);
+        assert!(tile.check_from(&tiling));
+        let (_, changes) = tile.store_changelog("map").unwrap();
+        for (index, edit) in [(0, (int(2), Some(int(30)))), (1, (int(0), Some(int(11))))] {
+            let StoreChange::Entries(entries) = StoreChange::from_tile(changes.index_at(index))
+            else {
+                panic!("the keyed writes store entry changes");
+            };
+            assert_eq!(entries, [edit]);
+        }
+        assert_eq!(
+            fold_changelog_key_ascending(&tile, [pos(1), pos(2)], &key, true),
+            [
+                Some(int_map(&[(0, 10), (1, 20), (2, 30)])),
+                Some(int_map(&[(0, 11), (1, 20), (2, 30)])),
+            ],
+        );
+        engine.gc_released_prefix(&pos(1));
+        assert!(matches!(
+            engine.changes[&key].get(&pos(1)),
+            Some(StoreChange::Replace(_))
+        ));
+        let tile = engine.render_full_store_tile(&tiling);
+        assert_eq!(
+            store_value_at(&tile, &pos(2), &key),
+            Some(int_map(&[(0, 11), (1, 20), (2, 30)])),
+        );
+
+        engine.attempt(Proposal {
+            snapshot: pos(2),
+            reads: HashMap::new(),
+            writes: HashMap::from([(key.clone(), int_map(&[(3, 40)]))]),
+        });
+        patch(&mut engine, 3, 2, &[(3, 40), (2, 50)]);
+        engine.gc_released_prefix(&pos(2));
+        assert_eq!(engine.changes[&key].len(), 2);
+        let tile = engine.render_full_store_tile(&tiling);
+        assert_eq!(
+            store_delta_at(&tile, &pos(4), &key),
+            Some(int_map(&[(3, 40), (2, 50)]))
+        );
+        for (index, outcome) in [
+            (0, CommitOutcome::Committed { ts: pos(5) }),
+            (2, CommitOutcome::Stale),
+        ] {
+            let accesses = EntryAccesses {
+                reads: HashMap::from([(key.clone(), vec![int(index)])]),
+                writes: HashMap::new(),
+            };
+            assert_eq!(
+                engine.attempt_with_entry_accesses(
+                    Proposal {
+                        snapshot: pos(3),
+                        reads: HashMap::from([(key.clone(), int_map(&[(3, 40)]))]),
+                        writes: HashMap::new(),
+                    },
+                    Some(&accesses),
+                ),
+                outcome,
+            );
+        }
+
+        // A proposal that drops a written entry stores a removal: nothing in CHL produces one
+        // yet, so this is the only case that reaches the removal arms of the changelog.
+        let accesses = EntryAccesses {
+            reads: HashMap::from([(key.clone(), Vec::new())]),
+            writes: HashMap::from([(key.clone(), vec![int(3)])]),
+        };
+        assert_eq!(
+            engine.attempt_with_entry_accesses(
+                Proposal {
+                    snapshot: pos(5),
+                    reads: HashMap::from([(key.clone(), int_map(&[(3, 40), (2, 50)]))]),
+                    writes: HashMap::from([(key.clone(), int_map(&[(2, 50)]))]),
+                },
+                Some(&accesses),
+            ),
+            CommitOutcome::Committed { ts: pos(6) },
+        );
+        let tile = engine.render_full_store_tile(&tiling);
+        assert!(tile.check_from(&tiling));
+        let (_, changes) = tile.store_changelog("map").unwrap();
+        let StoreChange::Entries(removal) =
+            StoreChange::from_tile(changes.index_at(changes.len() - 1))
+        else {
+            panic!("a dropped entry is stored as an entry edit");
+        };
+        assert_eq!(removal, [(int(3), None)]);
+        assert_eq!(
+            store_value_at(&tile, &pos(6), &key),
+            Some(int_map(&[(2, 50)])),
+        );
+        // A reclaim folds the removal into the replacement it keeps.
+        engine.gc_released_prefix(&pos(6));
+        let tile = engine.render_full_store_tile(&tiling);
+        assert!(tile.check_from(&tiling));
+        assert_eq!(
+            store_value_at(&tile, &pos(6), &key),
+            Some(int_map(&[(2, 50)])),
+        );
+    }
+
+    #[test]
+    fn literal_entry_writes_from_the_same_snapshot_compose() {
+        let label = Label::fixed("map");
+        let key = store_key(&label);
+        let initial = int_map(&[(0, 10)]);
+        let mut engine = CommitEngine::new(HashMap::from([(key.clone(), initial.clone())]));
+        for i in [1, 2] {
+            let proposal = Proposal {
+                snapshot: commit_clock_start(),
+                reads: HashMap::from([(key.clone(), initial.clone())]),
+                writes: HashMap::from([(key.clone(), int_map(&[(0, 10), (i, i * 10)]))]),
+            };
+            let accesses = EntryAccesses {
+                reads: HashMap::from([(key.clone(), Vec::new())]),
+                writes: HashMap::from([(key.clone(), vec![Value::Int(i)])]),
+            };
+            assert!(matches!(
+                engine.attempt_with_entry_accesses(proposal, Some(&accesses)),
+                CommitOutcome::Committed { .. }
+            ));
+        }
+        assert_eq!(
+            engine.read_as_of(engine.watermark(), &key),
+            Some(int_map(&[(0, 10), (1, 10), (2, 20)]))
+        );
+    }
+
+    #[test]
+    fn literal_entry_absence_is_validated_against_insertions() {
+        let label = Label::fixed("map");
+        let key = store_key(&label);
+        let initial = int_map(&[]);
+        let observer = Proposal {
+            snapshot: commit_clock_start(),
+            reads: HashMap::from([(key.clone(), initial.clone())]),
+            writes: HashMap::new(),
+        };
+        let accesses = EntryAccesses {
+            reads: HashMap::from([(key.clone(), vec![Value::Int(1)])]),
+            writes: HashMap::new(),
+        };
+        for inserted in [1, 2] {
+            let mut engine = CommitEngine::new(HashMap::from([(key.clone(), initial.clone())]));
+            engine.attempt(Proposal {
+                snapshot: commit_clock_start(),
+                reads: HashMap::new(),
+                writes: HashMap::from([(key.clone(), int_map(&[(inserted, 10)]))]),
+            });
+            let outcome = engine.attempt_with_entry_accesses(observer.clone(), Some(&accesses));
+            assert_eq!(matches!(outcome, CommitOutcome::Stale), inserted == 1);
+        }
+        let mut engine = CommitEngine::new(HashMap::new());
+        engine.attempt(Proposal {
+            snapshot: commit_clock_start(),
+            reads: HashMap::new(),
+            writes: HashMap::from([(key, int_map(&[(1, 10)]))]),
+        });
+        assert_eq!(
+            engine.attempt_with_entry_accesses(
+                Proposal {
+                    reads: HashMap::new(),
+                    ..observer
+                },
+                Some(&accesses),
+            ),
+            CommitOutcome::Stale
+        );
+    }
+
+    #[test]
+    fn literal_entry_conditional_write_validates_carried_candidates() {
+        let label = Label::fixed("map");
+        let key = store_key(&label);
+        let initial = int_map(&[(2, 10)]);
+        let mut engine = CommitEngine::new(HashMap::from([(key.clone(), initial.clone())]));
+        engine.attempt(Proposal {
+            snapshot: commit_clock_start(),
+            reads: HashMap::new(),
+            writes: HashMap::from([(key.clone(), int_map(&[(2, 20)]))]),
+        });
+        let accesses = EntryAccesses {
+            reads: HashMap::from([(key.clone(), Vec::new())]),
+            writes: HashMap::from([(key.clone(), vec![Value::Int(1), Value::Int(2)])]),
+        };
+        let proposal = Proposal {
+            snapshot: commit_clock_start(),
+            reads: HashMap::from([(key.clone(), initial)]),
+            writes: HashMap::from([(key, int_map(&[(2, 10), (1, 7)]))]),
+        };
+        assert_eq!(
+            engine.attempt_with_entry_accesses(proposal, Some(&accesses)),
+            CommitOutcome::Stale
+        );
+    }
+
     /// The row a path names is opened on the way down, so a drive reaching a row needs no
     /// separate announcement: the row exists once one of its positions is decided.
     #[test]
@@ -9173,6 +9554,53 @@ mod tests {
         );
     }
 
+    /// A store under two levels of rows releases, under each running row, the positions
+    /// strictly below that row's frontier, and nothing of a row the store states complete.
+    #[test]
+    fn current_values_release_names_each_running_row_below_its_frontier_at_any_depth() {
+        let uint = || Extent::Base(BaseType::UInt);
+        let tiling = Tiling::data_function(
+            uint(),
+            nested_store_tiling(uint(), uint(), store_values(&["acc"])),
+        );
+        let mut engines = Engines::unopened(&tiling);
+        let seed = &mut || CommitEngine::seeded_at(None, balances(&[("acc", 0)]));
+        // Row (0, 0) decided through position 2, row (0, 1) through 1, row (1, 0) through 0.
+        for (path, through) in [([0, 0], 2), ([0, 1], 1), ([1, 0], 0)] {
+            let path = path.map(Value::UInt);
+            for p in 0..=through {
+                engines
+                    .store_at(&path, seed)
+                    .step(pos(p), Some(balances(&[("acc", p as i64)])));
+            }
+        }
+        let path = |p: [u64; 3]| p.map(Value::UInt);
+        let released = |complete: &[Predicate]| {
+            current_values_release(&render_engines(&engines, &tiling, complete), &tiling)
+                .expect("a running row has decided a position")
+        };
+        let running = released(&[Predicate::False, Predicate::False, Predicate::False]);
+        for (named, p) in [
+            (true, [0, 0, 1]),
+            (false, [0, 0, 2]),
+            (true, [0, 1, 0]),
+            (false, [0, 1, 1]),
+            (false, [1, 0, 0]),
+        ] {
+            assert_eq!(running.covers_path(&path(p)), named, "{p:?} in {running:?}");
+        }
+        // Row (0, 0) complete: its prefix is an earlier publication's, so this one names none
+        // of it.
+        let complete = [
+            Predicate::False,
+            Predicate::exactly(&[Value::UInt(0), Value::UInt(0)]),
+            Predicate::False,
+        ];
+        let one_done = released(&complete);
+        assert!(!one_done.covers_path(&path([0, 0, 0])), "{one_done:?}");
+        assert!(one_done.covers_path(&path([0, 1, 0])), "{one_done:?}");
+    }
+
     /// Depth is not counted anywhere: a second level of rows is the same arm again, which
     /// is what lets a nest three deep reuse the induction store a nest two deep uses.
     #[test]
@@ -9213,11 +9641,8 @@ mod tests {
         let tiling = full_store_tiling(
             commit_clock_domain(),
             HashMap::from([
-                (
-                    "name".into(),
-                    Tiling::Scalar(Extent::Base(BaseType::String)),
-                ),
-                ("count".into(), Tiling::Scalar(value_extent())),
+                ("name".into(), Tiling::cells(Extent::Base(BaseType::String))),
+                ("count".into(), Tiling::cells(value_extent())),
             ]),
         );
         let tile = e.render_full_store_tile(&tiling);
@@ -9226,7 +9651,7 @@ mod tests {
         let (count_ticks, count_values) = tile.store_changelog("count").expect("a key");
         assert!(name_ticks.is_empty(), "nothing wrote `name` after its seed");
         assert_eq!(*name_values, Tile::Scalar(ColumnValue::Strings(Vec::new())));
-        assert_eq!(*count_ticks, ColumnValue::from_uints(vec![1]));
+        assert_eq!(*count_ticks, Tile::from_uints(vec![1]));
         assert_eq!(*count_values, Tile::Scalar(ColumnValue::Ints(vec![1])));
         let Tile::Store { seed, .. } = &tile else {
             panic!("a render is a store: {tile:?}")
@@ -9360,13 +9785,13 @@ mod tests {
     impl ItemSource {
         fn new(items: &[i64]) -> Self {
             let tiling =
-                Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::Scalar(value_extent()));
+                Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::cells(value_extent()));
             let tile = Tile::data_function(
-                ColumnValue::uints_from_rows(0..items.len()),
-                Box::new(Tile::Scalar(ColumnValue::from_values(
+                Tile::uints_from_rows(0..items.len()),
+                Box::new(Tile::from_values(
                     items.iter().map(|n| int(*n)).collect(),
                     &value_extent(),
-                ))),
+                )),
                 Predicate::True,
                 BitSet::new(),
             );
@@ -9405,13 +9830,13 @@ mod tests {
     impl FilteredLiveSource {
         fn new(items: &[i64]) -> Self {
             let tiling =
-                Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::Scalar(value_extent()));
+                Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::cells(value_extent()));
             let tile = Tile::data_function(
-                ColumnValue::uints_from_rows(0..items.len()),
-                Box::new(Tile::Scalar(ColumnValue::from_values(
+                Tile::uints_from_rows(0..items.len()),
+                Box::new(Tile::from_values(
                     items.iter().map(|n| int(*n)).collect(),
                     &value_extent(),
-                ))),
+                )),
                 Predicate::at_or_below(Value::uint_from_row(items.len() - 1)),
                 (0..items.len()).collect(),
             );
@@ -9575,7 +10000,7 @@ mod tests {
             // The decision record, one column of records.
             let tiling = Tiling::data_function(
                 Extent::Base(BaseType::UInt),
-                Tiling::Scalar(decision_extent(key)),
+                Tiling::cells(decision_extent(key)),
             );
             Self {
                 input,
@@ -9622,12 +10047,6 @@ mod tests {
         fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
             visit("input", &*self.input);
         }
-        fn visit_input_producers_mut(
-            &mut self,
-            visit: &mut dyn FnMut(&str, &mut dyn TileProducer),
-        ) {
-            visit("input", &mut *self.input);
-        }
 
         impl_producer_base!();
         fn get_impl(&self, _projection_guard: TileGuard) -> Tile {
@@ -9658,11 +10077,8 @@ mod tests {
                 ));
             }
             Tile::data_function(
-                domain,
-                Box::new(Tile::Scalar(ColumnValue::from_values(
-                    rows,
-                    &decision_extent(&self.key),
-                ))),
+                *domain,
+                Box::new(Tile::from_values(rows, &decision_extent(&self.key))),
                 // A per-position decision map: the decision stream is final
                 // exactly when its input is, as a compiled body's operator chain
                 // propagates it. The store reads this to close its frontier.
@@ -9826,7 +10242,7 @@ mod tests {
         let Tile::DataFunction { codomain, .. } = tile else {
             panic!("dense read is a Function");
         };
-        let Tile::Scalar(col) = *codomain else {
+        let col @ Tile::Scalar(_) = *codomain else {
             panic!("dense read codomain is a scalar column");
         };
         (0..col.len())
@@ -9926,7 +10342,7 @@ mod tests {
             else {
                 panic!("dense read is a Function");
             };
-            let Tile::Scalar(col) = *codomain else {
+            let col @ Tile::Scalar(_) = *codomain else {
                 panic!("dense read values is a scalar column");
             };
             (0..domain.len())
@@ -9954,6 +10370,45 @@ mod tests {
                 "position {p} must still read {v} after releasing position 0; got {after:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_dense_reader_reclaims_whole_positions_in_a_mixed_field_release() {
+        let value = Extent::Record(
+            [
+                ("sku".into(), value_extent()),
+                ("qty".into(), value_extent()),
+            ]
+            .into(),
+        );
+        let store = full_store_tiling(
+            commit_clock_domain(),
+            [("acc".into(), Tiling::cells(value.clone()))].into(),
+        );
+        let (input, _, releases) =
+            crate::interpreter::tile_operators::test_helpers::ProjectionSpyOp::new(
+                store.empty_tile(),
+                store,
+            );
+        let op = Arc::new(StoreDenseRead::new(
+            Arc::new(input),
+            acct("acc"),
+            value,
+            true,
+        ));
+        let whole = op.tiling().universal_guard();
+        let reader = op.subscribe(whole, Box::new(|| {}), &mut SubscribeContext::new());
+        let pos = TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::UInt(2))));
+        let sku = TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Record(
+            [
+                ("sku".into(), TileGuard::Scalar(Predicate::True)),
+                ("qty".into(), TileGuard::Scalar(Predicate::False)),
+            ]
+            .into(),
+        ))));
+        reader.release(pos.union(&sku));
+        assert!(reader.obsolete_guard().subsumes(&sku));
+        assert_eq!(releases.read().unwrap().as_slice(), [pos]);
     }
 
     /// A dense reader's release is exact: releasing position 2 alone leaves positions 0, 1 and
@@ -10514,10 +10969,11 @@ mod tests {
 
     /// A store key's changelog as `(tick, value)` pairs.
     fn changelog_of(tile: &Tile, key: &str) -> Vec<(u64, Value)> {
-        let (ticks, values) = tile.store_changelog(key).expect("a key of this store");
+        let runtime = acct(key);
+        let (ticks, _) = tile.store_changelog(key).expect("a key of this store");
         (0..ticks.len())
             .map(|i| match ticks.index_at(i) {
-                Value::UInt(t) => (t, changelog_value(values, i)),
+                Value::UInt(t) => (t, store_value_at(tile, &pos(t), &runtime).unwrap()),
                 other => panic!("a change tick is a UInt; got {other:?}"),
             })
             .collect()
@@ -10535,7 +10991,7 @@ mod tests {
     fn store_values(accounts: &[&str]) -> HashMap<SmolStr, Tiling> {
         accounts
             .iter()
-            .map(|a| ((*a).into(), Tiling::Scalar(value_extent())))
+            .map(|a| ((*a).into(), Tiling::cells(value_extent())))
             .collect()
     }
 
@@ -10613,7 +11069,7 @@ mod tests {
     fn live_producer_conflict() {
         let tile = DispatchedStore::new(indoc::indoc! {r#"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for cost in [70]:
                 with begin():
                     if pool >= cost:
@@ -10641,8 +11097,8 @@ mod tests {
     fn a_blind_write_serializes_with_concurrent_increments() {
         let mut store = DispatchedStore::new(indoc::indoc! {r#"
             out = test_sink()
-            x: Mut(Int, Txn) := 0
-            item: Mut(Int, Txn) := 0
+            x: Cell(Int) := 0
+            item: Cell(Int) := 0
             for r in [-1, -2, -3, -4, -5]:
                 with begin():
                     x := 0
@@ -10747,7 +11203,7 @@ mod tests {
     fn live_producer_sequential() {
         let tile = DispatchedStore::new(indoc::indoc! {r#"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for value in [30, 20]:
                 with begin():
                     pool := value
@@ -10780,7 +11236,7 @@ mod tests {
     fn single_writer_cycle() {
         let latest = DispatchedStore::new(indoc::indoc! {r#"
             out = test_sink()
-            n: Mut(Int, Txn) := 0
+            n: Cell(Int) := 0
             for i in [1, 2, 3]:
                 with begin():
                     n := n + 1
@@ -10801,7 +11257,7 @@ mod tests {
     fn a_pull_after_an_attempt_begins_answers_what_the_begin_published() {
         let mut store = DispatchedStore::new(indoc::indoc! {r#"
             out = test_sink()
-            n: Mut(Int, Txn) := 0
+            n: Cell(Int) := 0
             for i in [1, 2, 3]:
                 with begin():
                     n := n + 1
@@ -10850,7 +11306,7 @@ mod tests {
     fn finished_counter() -> (DispatchedStore, Box<dyn TileProducer>, TileGuard) {
         let mut store = DispatchedStore::new(indoc::indoc! {r#"
             out = test_sink()
-            n: Mut(Int, Txn) := 0
+            n: Cell(Int) := 0
             for i in [1, 2, 3]:
                 with begin():
                     n := n + 1
@@ -10970,9 +11426,9 @@ mod tests {
         let mut producer = drive
             .clone()
             .subscribe(guard.clone(), Box::new(|| {}), &mut cx);
-        producer.visit_input_producers_mut(&mut |_, input| {
+        producer.visit_chain_inputs(&mut |_, input| {
             let breaker = input
-                .as_breaking_mut()
+                .as_breaking()
                 .expect("the canonical transaction driver");
             let whole = breaker.input_tiling(InputId::ONLY).universal_guard();
             breaker.consume_in_pipeline(InputId::ONLY, whole);
@@ -11010,7 +11466,7 @@ mod tests {
         "};
         let source = indoc::formatdoc! {"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             {writers}out << await_final(pool)
         ", writers = writer.repeat(6)};
         let source = source.as_str();
@@ -11043,19 +11499,19 @@ mod tests {
 
     /// Have `driver` read its inputs and advance, and answer what it emits.
     fn advance_drive(driver: &mut Box<dyn TileProducer>) -> Tile {
-        advance_drive_in_place(&mut **driver)
+        advance_drive_in_place(&**driver)
     }
 
     /// [`advance_drive`] of a drive reached through the producers above it.
-    fn advance_drive_in_place(driver: &mut dyn TileProducer) -> Tile {
-        driver.visit_input_producers_mut(&mut |_, producer| {
+    fn advance_drive_in_place(driver: &dyn TileProducer) -> Tile {
+        driver.visit_chain_inputs(&mut |_, producer| {
             let breaker = producer
-                .as_breaking_mut()
+                .as_breaking()
                 .expect("the canonical transaction driver");
             let whole = breaker.input_tiling(InputId::ONLY).universal_guard();
             breaker.consume_in_pipeline(InputId::ONLY, whole);
         });
-        driver.read_in_pipeline(driver.tiling().universal_guard())
+        crate::interpreter::dispatcher::read_for_test(driver, driver.tiling().universal_guard())
     }
 
     /// An item whose decision goes stale at every frontier is emitted again at each, and the
@@ -11123,12 +11579,12 @@ mod tests {
     /// Run `at` on the drive that `writer` reads through its driver slot.
     fn drive_under_writer(
         writer: &mut Box<dyn TileProducer>,
-        at: &mut dyn FnMut(&mut dyn TileProducer),
+        at: &mut dyn FnMut(&dyn TileProducer),
     ) {
-        writer.visit_input_producers_mut(&mut |_, breaker| {
-            breaker.visit_input_producers_mut(&mut |name, slot| {
+        writer.visit_chain_inputs(&mut |_, breaker| {
+            breaker.visit_chain_inputs(&mut |name, slot| {
                 if name == "driver" {
-                    slot.visit_input_producers_mut(&mut |_, drive| at(drive));
+                    slot.visit_chain_inputs(&mut |_, drive| at(drive));
                 }
             });
         });
@@ -11192,14 +11648,17 @@ mod tests {
                 newest = newest_body_position(&advance_drive_in_place(drive));
             });
             assert_eq!(newest, Some(pos(retry)), "the drive retries the item");
-            writer.visit_input_producers_mut(&mut |_, breaker| {
-                let breaker = breaker.as_breaking_mut().expect("the writer is a breaker");
+            writer.visit_chain_inputs(&mut |_, breaker| {
+                let breaker = breaker.as_breaking().expect("the writer is a breaker");
                 let whole = breaker.input_tiling(InputId::ONLY).universal_guard();
                 breaker.consume_in_pipeline(InputId::ONLY, whole);
             });
             let mut live = Vec::new();
             drive_under_writer(&mut writer, &mut |drive| {
-                live = domain_positions(&drive.read_in_pipeline(drive.tiling().universal_guard()));
+                live = domain_positions(&crate::interpreter::dispatcher::read_for_test(
+                    drive,
+                    drive.tiling().universal_guard(),
+                ));
             });
             assert_eq!(
                 live,
@@ -11256,8 +11715,8 @@ mod tests {
             Some(pos(0)),
             "the drive emits the item's first attempt"
         );
-        writer.visit_input_producers_mut(&mut |_, breaker| {
-            let breaker = breaker.as_breaking_mut().expect("the writer is a breaker");
+        writer.visit_chain_inputs(&mut |_, breaker| {
+            let breaker = breaker.as_breaking().expect("the writer is a breaker");
             let whole = breaker.input_tiling(InputId::ONLY).universal_guard();
             breaker.consume_in_pipeline(InputId::ONLY, whole);
         });
@@ -11355,7 +11814,7 @@ mod tests {
     "#})]
     #[case(indoc::indoc! {r#"
         out = test_sink()
-        acc: Mut(Int, Txn) := 0
+        acc: Cell(Int) := 0
         for i in [1, 2, 3]:
             with begin():
                 acc += i
@@ -11389,7 +11848,7 @@ mod tests {
     fn token_pool_two_writers() {
         let latest = DispatchedStore::new(indoc::indoc! {r#"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for cost in [70]:
                 with begin():
                     if pool >= cost:
@@ -11454,7 +11913,7 @@ mod tests {
     fn token_pool_multi_request() {
         let latest = DispatchedStore::new(indoc::indoc! {r#"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for cost in [70, 40]:
                 with begin():
                     if pool >= cost:
@@ -11497,7 +11956,7 @@ mod tests {
     impl StoreReadAsOf {
         fn new(store_op: Arc<dyn TileOperator>, key: Value, t: u64) -> Self {
             Self {
-                tiling: Tiling::Scalar(value_extent()),
+                tiling: Tiling::cells(value_extent()),
                 store_op,
                 key,
                 t,
@@ -11561,8 +12020,8 @@ mod tests {
                 _ => None,
             };
             match resolved {
-                Some(v) => Tile::Scalar(ColumnValue::from_ints(vec![v])),
-                None => Tile::Scalar(ColumnValue::from_ints(vec![])),
+                Some(v) => Tile::from_ints(vec![v]),
+                None => Tile::from_ints(vec![]),
             }
         }
         fn release_impl(&self, _obsolete_guard: TileGuard) {}
@@ -11582,7 +12041,7 @@ mod tests {
         let mut fixture = DispatchedStore::with(
             indoc::indoc! {r#"
             out = test_sink()
-            n: Mut(Int, Txn) := 0
+            n: Cell(Int) := 0
             for x in source1():
                 with begin():
                     n := n + 1
@@ -11611,7 +12070,7 @@ mod tests {
             .set_yield_predicate(Predicate::at_or_below(Value::UInt(1)));
         fixture.poll();
         let latest = producer.read_in_pipeline(producer.tiling().universal_guard());
-        let Tile::Scalar(cv) = latest else {
+        let cv @ Tile::Scalar(_) = latest else {
             panic!("a scalar as-of read")
         };
         assert_eq!(cv.as_single(), Some(int(2)));
@@ -11649,7 +12108,7 @@ mod tests {
         for (key, value) in &accounts {
             let name = store_key_name(key).expect("a named account");
             source.push_str(&indoc::formatdoc! {r#"
-                {name}: Mut(Int, Txn) := {value}
+                {name}: Cell(Int) := {value}
             "#});
         }
         for (writer, transfers) in [a, b].into_iter().enumerate() {
@@ -11924,7 +12383,7 @@ mod tests {
         let Tile::DataFunction { codomain, .. } = &t else {
             panic!("expected a value stream")
         };
-        let Tile::Scalar(cv) = codomain.as_ref() else {
+        let cv @ Tile::Scalar(_) = codomain.as_ref() else {
             panic!("expected scalar codomain")
         };
         let vals: Vec<Value> = (0..cv.len()).map(|i| cv.index_at(i)).collect();
@@ -11945,8 +12404,8 @@ mod tests {
             true, // carry: hold the committed value forward
         );
         let default = Box::new(FixedSource {
-            tiling: Tiling::Scalar(value_ext.clone()),
-            tile: Tile::Scalar(ColumnValue::single(int(100))),
+            tiling: Tiling::cells(value_ext.clone()),
+            tile: Tile::single(int(100)),
         });
         let extract = Arc::new(crate::interpreter::tile_operators::ExtractFinal::new(
             Arc::new(stream),
@@ -11957,7 +12416,7 @@ mod tests {
             .clone()
             .subscribe(g, Box::new(|| {}), &mut SubscribeContext::new());
         let t = consume_and_read(&mut p);
-        let Tile::Scalar(cv) = &t else { panic!() };
+        let cv @ Tile::Scalar(_) = &t else { panic!() };
         assert_eq!(cv.as_single(), Some(int(60)));
     }
 
@@ -12016,10 +12475,7 @@ mod tests {
     /// read relies on).
     #[test]
     fn store_reads_reject_non_store_and_undecided() {
-        assert_eq!(
-            store_frontier(&Tile::Scalar(ColumnValue::from_ints(vec![1]))),
-            None
-        );
+        assert_eq!(store_frontier(&Tile::from_ints(vec![1])), None);
         // A store nothing has written yet is undecided → no frontier.
         let undecided = store_tiling(&["alice"]).empty_tile();
         assert_eq!(store_frontier(&undecided), None);
@@ -12031,23 +12487,21 @@ mod tests {
     #[test]
     fn seed_value_refuses_a_pull_that_is_not_the_whole_value() {
         // A non-empty scalar is the value.
-        assert!(
-            matches!(seed_value(&Tile::Scalar(ColumnValue::from_ints(vec![7]))), Some(v) if v == int(7))
-        );
+        assert!(matches!(seed_value(&Tile::from_ints(vec![7])), Some(v) if v == int(7)));
         // An empty one has not arrived.
-        assert!(seed_value(&Tile::Scalar(ColumnValue::from_ints(vec![]))).is_none());
+        assert!(seed_value(&Tile::from_ints(vec![])).is_none());
         // A collection is the whole map only once its domain is closed: an open one is a
         // partial map presented as the value before any position.
         let open = Tile::data_function(
-            ColumnValue::from_uints(vec![1]),
-            Box::new(Tile::Scalar(ColumnValue::from_ints(vec![10]))),
+            Tile::from_uints(vec![1]),
+            Box::new(Tile::from_ints(vec![10])),
             Predicate::at_or_below(Value::UInt(1)),
             BitSet::new(),
         );
         assert!(seed_value(&open).is_none());
         let closed = Tile::data_function(
-            ColumnValue::from_uints(vec![1]),
-            Box::new(Tile::Scalar(ColumnValue::from_ints(vec![10]))),
+            Tile::from_uints(vec![1]),
+            Box::new(Tile::from_ints(vec![10])),
             Predicate::True,
             BitSet::new(),
         );
@@ -12057,8 +12511,8 @@ mod tests {
         assert_eq!(bindings.len(), 1);
         // A decided collection with no keys is the empty map, which is a value.
         let empty_map = Tile::data_function(
-            ColumnValue::from_uints(vec![]),
-            Box::new(Tile::Scalar(ColumnValue::from_ints(vec![]))),
+            Tile::from_uints(vec![]),
+            Box::new(Tile::from_ints(vec![])),
             Predicate::True,
             BitSet::new(),
         );
@@ -12068,7 +12522,7 @@ mod tests {
         let record = |n: Vec<i64>| {
             Tile::record(HashMap::from([
                 (SmolStr::new("xs"), closed.clone()),
-                (SmolStr::new("n"), Tile::Scalar(ColumnValue::from_ints(n))),
+                (SmolStr::new("n"), Tile::from_ints(n)),
             ]))
         };
         assert!(seed_value(&record(vec![])).is_none());
@@ -12077,10 +12531,7 @@ mod tests {
             Some(Value::Record(_))
         ));
         let released = Tile::Record {
-            fields: HashMap::from([(
-                SmolStr::new("n"),
-                Tile::Scalar(ColumnValue::from_ints(vec![])),
-            )]),
+            fields: HashMap::from([(SmolStr::new("n"), Tile::from_ints(vec![]))]),
             absent: HashMap::from([(SmolStr::new("n"), BitSet::from_iter([0]))]),
         };
         assert!(seed_value(&released).is_none());
@@ -12091,11 +12542,11 @@ mod tests {
     fn a_final_collection_read_projects_and_releases_its_keys() {
         let value_tiling = Tiling::data_function(
             Extent::Base(BaseType::UInt),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let value = Tile::data_function(
-            ColumnValue::from_uints(vec![0, 1, 2]),
-            Box::new(Tile::Scalar(ColumnValue::from_ints(vec![10, 20, 30]))),
+            Tile::from_uints(vec![0, 1, 2]),
+            Box::new(Tile::from_ints(vec![10, 20, 30])),
             Predicate::True,
             BitSet::new(),
         );
@@ -12107,7 +12558,7 @@ mod tests {
         )]));
         let store_tiling = full_store_tiling(
             commit_clock_domain(),
-            HashMap::from([("xs".into(), Tiling::Scalar(value_extent.clone()))]),
+            HashMap::from([("xs".into(), Tiling::cells(value_extent.clone()))]),
         );
         let mut tile = engine.render_full_store_tile(&store_tiling);
         let Tile::Store { closures, .. } = &mut tile else {
@@ -12137,66 +12588,261 @@ mod tests {
         }
     }
 
-    /// A settled read reclaims the history below the frontier of the store it read, on the
-    /// release its consumer delivers after the read.
+    /// A flat settled read reads through the store fan's current slot. Each publication of the
+    /// store widens that slot's release through the frontier, and the read itself releases the
+    /// store only once it retires.
     ///
-    /// It reads the key's value as the store stands, so it needs the latest write and
-    /// nothing before it. The store's release watermark is the `FanOut` intersection over
-    /// its readers, so a reader that holds its slot until it retires keeps every version
-    /// of every key for the length of the run — measured at 180 retained entries over a
-    /// 90-position loop against 4 with this release.
+    /// The publication's release is the fan's (`Cycle::publish`), which this test pins together
+    /// with a read that adds nothing to it; the same holds of a read that also releases its own
+    /// frontier. The store state a run holds is pinned by
+    /// `a_flat_loop_holds_the_same_store_state_at_any_length`
+    /// (`src/interpreter/design-operators.md`, "Reclaiming the changelog").
     #[test]
-    fn a_settled_read_releases_the_history_below_the_frontier() {
+    fn a_published_store_releases_the_history_below_the_frontier_through_a_current_slot() {
         let mut cx = SubscribeContext::new();
-        let live = store_tile(
+        let mut live = store_tile(
             &["alice"],
             &[("alice", 100)],
             &[(1, &[("alice", 70)]), (2, &[("alice", 40)])],
             Predicate::at_or_below(Value::UInt(2)),
         );
+        // Settled, so the read answers the key's value.
+        let Tile::Store { closures, .. } = &mut live else {
+            unreachable!("a store tile")
+        };
+        *closures = crate::interpreter::StoreClosures::uniform(true);
         let recorder = Arc::new(RwLock::new(Vec::new()));
+        let cycle = Arc::new(RwLock::new(None));
+        let fan = FanOut::new_cyclic(Arc::new(RecordingSource {
+            tiling: store_tiling(&["alice"]),
+            tile: live.clone(),
+            released: recorder.clone(),
+            cycle: cycle.clone(),
+        }));
         let read = Arc::new(StoreFinalRead::new(
-            Arc::new(RecordingSource {
-                tiling: store_tiling(&["alice"]),
-                tile: live,
-                released: recorder.clone(),
-            }),
+            fan.current_slot(),
             acct("alice"),
             value_extent(),
         ));
         let g = read.tiling().universal_guard();
         let mut producer = read.clone().subscribe(g, Box::new(|| {}), &mut cx);
-        let read = producer.read_in_pipeline(producer.tiling().universal_guard());
-        assert!(
+        let released = || {
             recorder
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_empty(),
-            "the read holds the history until its consumer releases"
-        );
-        producer.release(read.to_guard());
+                .clone()
+        };
+        let below_frontier = TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(
+            Value::UInt(2),
+        )));
+        cycle
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .expect("the fan hands its store a cycle")
+            .publish(&live);
         assert_eq!(
-            recorder
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_slice(),
-            [TileGuard::Function(FunctionGuard::Domain(
-                Predicate::at_or_below(Value::UInt(2))
-            ))],
-            "the release after the read releases through the frontier the read folded at"
+            released(),
+            std::slice::from_ref(&below_frontier),
+            "the publication releases through the frontier"
+        );
+        let answer = producer.read_in_pipeline(producer.tiling().universal_guard());
+        assert_eq!(answer, Tile::from_ints(vec![40]));
+        producer.release(producer.tiling().empty_guard());
+        assert_eq!(
+            released(),
+            std::slice::from_ref(&below_frontier),
+            "a read and a release of nothing add nothing to the publication's release"
+        );
+        // A scalar the consumer has read is complete, so what it took is everything.
+        producer.release(answer.to_guard());
+        assert!(
+            released().last().is_some_and(TileGuard::is_universal),
+            "the retired read releases the store: {:?}",
+            released()
         );
     }
 
-    /// A [`FixedSource`] that records what its consumer released.
+    /// A per-row current-value slot that replaces a reader across a reload starts at the
+    /// predecessor's release, publications included: the replacement withholds the prefix a
+    /// publication released for its predecessor, though a complete row names nothing in later
+    /// publications.
+    #[test]
+    fn a_per_row_current_slot_inherits_the_release_its_publications_widened() {
+        let uint = || Extent::Base(BaseType::UInt);
+        let tiling = nested_store_tiling(uint(), uint(), store_values(&["acc"]));
+        let mut engines = Engines::unopened(&tiling);
+        let step = |engines: &mut Engines, p: u64| {
+            engines
+                .store_at(&[Value::UInt(0)], &mut || {
+                    CommitEngine::seeded_at(None, balances(&[("acc", 0)]))
+                })
+                .step(pos(p), Some(balances(&[("acc", p as i64)])));
+        };
+        for p in 0..=2 {
+            step(&mut engines, p);
+        }
+        let running = render_engines(&engines, &tiling, &[Predicate::False, Predicate::False]);
+        let recorder = Arc::new(RwLock::new(Vec::new()));
+        let cycle = Arc::new(RwLock::new(None));
+        let fan = FanOut::new_cyclic(Arc::new(RecordingSource {
+            tiling: tiling.clone(),
+            tile: running.clone(),
+            released: recorder,
+            cycle: cycle.clone(),
+        }));
+        let publish = |tile: &Tile| {
+            cycle
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .expect("the fan hands its store a cycle")
+                .publish(tile);
+        };
+        let version = Version::default();
+        let first = SlotReader::new(NodeId::fresh());
+        let mut cx = SubscribeContext::new();
+        let subscribe = |slot: Arc<dyn TileOperator>, cx: &mut SubscribeContext| {
+            let g = slot.tiling().universal_guard();
+            slot.subscribe(g, Box::new(|| {}), cx)
+        };
+        // A reader that releases nothing keeps the fan from reclaiming anything, so a slot that
+        // replaces no reader starts at nothing.
+        let _holding = subscribe(
+            fan.slot_read_by(SlotReader::new(NodeId::fresh()), None, &version),
+            &mut cx,
+        );
+        let predecessor = subscribe(fan.current_slot_read_by(first, None, &version), &mut cx);
+        publish(&running);
+        let at = |p: u64| [Value::UInt(0), Value::UInt(p)];
+        assert!(predecessor.withheld_guard().covers_path(&at(1)));
+        assert!(!predecessor.withheld_guard().covers_path(&at(2)));
+        drop(predecessor);
+        fan.reopen();
+        let replacement = subscribe(
+            fan.current_slot_read_by(SlotReader::new(NodeId::fresh()), Some(first), &version),
+            &mut cx,
+        );
+        let withheld = replacement.withheld_guard();
+        assert!(
+            withheld.covers_path(&at(1)) && !withheld.covers_path(&at(2)),
+            "the replacement starts at its predecessor's release: {withheld:?}"
+        );
+        // The row runs to position 3 and completes; the publication names nothing of it, and
+        // the replacement keeps what it inherited.
+        step(&mut engines, 3);
+        publish(&render_engines(
+            &engines,
+            &tiling,
+            &[Predicate::point(Value::UInt(0)), Predicate::False],
+        ));
+        let withheld = replacement.withheld_guard();
+        assert!(
+            withheld.covers_path(&at(1)) && !withheld.covers_path(&at(3)),
+            "{withheld:?}"
+        );
+    }
+
+    /// A nested store read through a per-row current-value slot holds the same number of values
+    /// after every publication, however many positions its rows run. Each publication releases the
+    /// positions strictly below each running row's frontier, and the store reclaims them as
+    /// `InductionStoreProducer::release_impl` does. Over two rows of 𝑛 positions, with 𝑛 of 5, 10
+    /// and 20, every publication leaves the same count, and each row still holds its frontier.
+    /// Read through an ordinary slot, which releases nothing while the rows run, the store holds
+    /// every position, so its peak grows with 𝑛.
+    #[test]
+    fn a_per_row_current_slot_bounds_a_running_store_at_every_publication() {
+        let uint = || Extent::Base(BaseType::UInt);
+        let tiling = nested_store_tiling(uint(), uint(), store_values(&["acc"]));
+        let rows = [Value::UInt(0), Value::UInt(1)];
+        // The values the store holds after each publication.
+        let held = |n: u64, current: bool| -> Vec<usize> {
+            let mut engines = Engines::unopened(&tiling);
+            let released = Arc::new(RwLock::new(Vec::new()));
+            let cycle = Arc::new(RwLock::new(None));
+            let fan = FanOut::new_cyclic(Arc::new(RecordingSource {
+                tiling: tiling.clone(),
+                tile: render_engines(&engines, &tiling, &[Predicate::False, Predicate::False]),
+                released: released.clone(),
+                cycle: cycle.clone(),
+            }));
+            let reader = SlotReader::new(NodeId::fresh());
+            let version = Version::default();
+            let slot = if current {
+                fan.current_slot_read_by(reader, None, &version)
+            } else {
+                fan.slot_read_by(reader, None, &version)
+            };
+            let mut cx = SubscribeContext::new();
+            let _read =
+                slot.clone()
+                    .subscribe(slot.tiling().universal_guard(), Box::new(|| {}), &mut cx);
+            let mut held = Vec::new();
+            for p in 0..n {
+                for row in &rows {
+                    engines
+                        .store_at(std::slice::from_ref(row), &mut || {
+                            CommitEngine::seeded_at(None, balances(&[("acc", 0)]))
+                        })
+                        .step(pos(p), Some(balances(&[("acc", p as i64)])));
+                }
+                cycle
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                    .expect("the fan hands its store a cycle")
+                    .publish(&render_engines(
+                        &engines,
+                        &tiling,
+                        &[Predicate::False, Predicate::False],
+                    ));
+                for guard in released
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .drain(..)
+                {
+                    engines.reclaim_released(&guard);
+                }
+                // A release that reached the frontier would release the row whole, and the
+                // store would drop a row the per-row read has not answered.
+                let mut open = 0;
+                engines.for_each_store_mut(&mut |_, engine| {
+                    assert_eq!(engine.decided_positions.last(), Some(&pos(p)));
+                    open += 1;
+                });
+                assert_eq!(open, rows.len(), "every running row stays open at {p}");
+                held.push(engines.held_values());
+            }
+            held
+        };
+        let first = held(5, true)[0];
+        for n in [5, 10, 20] {
+            assert!(
+                held(n, true).iter().all(|&h| h == first),
+                "a publication over {n} positions holds more than the first: {:?}",
+                held(n, true)
+            );
+        }
+        let peak = |n| held(n, false).into_iter().max();
+        assert!(
+            peak(5) < peak(10) && peak(10) < peak(20),
+            "an ordinary slot holds every position of a running row"
+        );
+    }
+
+    /// A [`FixedSource`] that records what its consumer released, and the cycle a cyclic fan-out
+    /// over it hands it.
     struct RecordingSource {
         tiling: Tiling,
         tile: Tile,
         released: Arc<RwLock<Vec<TileGuard>>>,
+        cycle: Arc<RwLock<Option<Cycle>>>,
     }
     struct RecordingProducer {
         base: ProducerBase,
         tile: Tile,
         released: Arc<RwLock<Vec<TileGuard>>>,
+        cycle: Arc<RwLock<Option<Cycle>>>,
     }
     impl TileOperator for RecordingSource {
         fn visit_inputs(&self, _visit: &mut dyn FnMut(InputEdgeSpec<'_>)) {}
@@ -12213,10 +12859,17 @@ mod tests {
                 base: ProducerBase::unowned(RecordingProducer::alloc_id(), &self.tiling),
                 tile: self.tile.clone(),
                 released: self.released.clone(),
+                cycle: self.cycle.clone(),
             })
         }
     }
     impl TileProducer for RecordingProducer {
+        fn enter_cycle(&mut self, cycle: Cycle) {
+            *self
+                .cycle
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cycle);
+        }
         fn base(&self) -> &ProducerBase {
             &self.base
         }
@@ -12235,7 +12888,7 @@ mod tests {
     }
 
     /// A record-valued map's seed reads the same from either representation of
-    /// its codomain: boxed, as a `Tile::Scalar` over `ColumnValue::Records`, or
+    /// its codomain: boxed, as a `Tile::Scalar` over `Tile::Record`, or
     /// struct-of-arrays, as a `Tile::Record`. A value carried whole arrives
     /// boxed and a comprehension over that value arrives struct-of-arrays, so a
     /// drain taking only one of them never settles on the other.
@@ -12243,7 +12896,7 @@ mod tests {
     fn a_record_valued_map_seeds_the_same_either_way() {
         let seed = |codomain: Tile| {
             let tile = Tile::data_function(
-                ColumnValue::from_values(
+                Tile::from_values(
                     vec![Value::String("btc".into()), Value::String("eth".into())],
                     &Extent::Base(BaseType::String),
                 ),
@@ -12258,9 +12911,9 @@ mod tests {
             HashMap::from([("units".into(), t)])
         }
         // A column of record values, and a record of columns over the fields.
-        let units = ColumnValue::from_ints(vec![2, 1]);
-        let boxed = seed(Tile::Scalar(ColumnValue::Records(field(units.clone()))));
-        let struct_of_arrays = seed(Tile::record(field(Tile::Scalar(units))));
+        let units = Tile::from_ints(vec![2, 1]);
+        let boxed = seed(Tile::record(field(units.clone())));
+        let struct_of_arrays = seed(Tile::record(field(units)));
 
         // The seed is a map, so its bindings carry no order; compare the entries.
         let entries = |seed: Value| {
@@ -12315,10 +12968,8 @@ mod tests {
             .into_iter()
             .map(|(account, log)| {
                 let tile = Tile::data_function(
-                    ColumnValue::from_uints(log.iter().map(|(t, _)| *t).collect()),
-                    Box::new(Tile::Scalar(ColumnValue::from_ints(
-                        log.iter().map(|(_, b)| *b).collect(),
-                    ))),
+                    Tile::from_uints(log.iter().map(|(t, _)| *t).collect()),
+                    Box::new(Tile::from_ints(log.iter().map(|(_, b)| *b).collect())),
                     // As `CommitEngine` renders one: complete where the store has decided.
                     frontier.clone(),
                     BitSet::new(),
@@ -12330,10 +12981,10 @@ mod tests {
             .iter()
             .map(|a| {
                 let column = match seed.iter().find(|(k, _)| k == a) {
-                    Some((_, v)) => ColumnValue::from_ints(vec![*v]),
-                    None => ColumnValue::from_ints(vec![]),
+                    Some((_, v)) => Tile::from_ints(vec![*v]),
+                    None => Tile::from_ints(vec![]),
                 };
-                ((*a).into(), Tile::Scalar(column))
+                ((*a).into(), column)
             })
             .collect();
         let tile = Tile::Store {
@@ -12341,12 +12992,12 @@ mod tests {
             seed: Box::new(Tile::record(seed_record)),
             // The domain a hand-built store stands over: its change positions, since
             // these fixtures record no carry.
-            decided: Box::new(one_row_decided(ColumnValue::from_uints(
+            decided: Box::new(one_row_decided(Tile::from_uints(
                 entries.iter().map(|(t, _)| *t).collect(),
             ))),
             frontier: Box::new(one_row_decided(match frontier.as_at_or_below() {
-                Some(Value::UInt(w)) => ColumnValue::from_uints(vec![w]),
-                _ => ColumnValue::from_uints(vec![]),
+                Some(Value::UInt(w)) => Tile::from_uints(vec![w]),
+                _ => Tile::from_uints(vec![]),
             })),
             closures: crate::interpreter::StoreClosures::uniform(false),
         };
@@ -12501,16 +13152,16 @@ mod tests {
         let mut deleted = BitSet::new();
         deleted.insert(1);
         let tile = Tile::data_function(
-            ColumnValue::from_uints(vec![0, 1, 2]),
-            Box::new(Tile::Scalar(ColumnValue::from_ints(vec![10, 20, 30]))),
+            Tile::from_uints(vec![0, 1, 2]),
+            Box::new(Tile::from_ints(vec![10, 20, 30])),
             Predicate::True,
             deleted,
         );
         assert_eq!(
             decode_source_positioned(&tile),
             vec![
-                (pos(0), Tile::Scalar(ColumnValue::from_ints(vec![10]))),
-                (pos(2), Tile::Scalar(ColumnValue::from_ints(vec![30]))),
+                (pos(0), Tile::from_ints(vec![10])),
+                (pos(2), Tile::from_ints(vec![30])),
             ],
         );
     }
@@ -12523,8 +13174,8 @@ mod tests {
         // and sort — otherwise the position-driven driver reads the wrong item at
         // each position.
         let tile = Tile::data_function(
-            ColumnValue::from_uints(vec![2, 0, 1]),
-            Box::new(Tile::Scalar(ColumnValue::from_ints(vec![30, 10, 20]))),
+            Tile::from_uints(vec![2, 0, 1]),
+            Box::new(Tile::from_ints(vec![30, 10, 20])),
             Predicate::True,
             BitSet::new(),
         );
@@ -12533,9 +13184,9 @@ mod tests {
         assert_eq!(
             decode_source_positioned(&tile),
             vec![
-                (pos(0), Tile::Scalar(ColumnValue::from_ints(vec![10]))),
-                (pos(1), Tile::Scalar(ColumnValue::from_ints(vec![20]))),
-                (pos(2), Tile::Scalar(ColumnValue::from_ints(vec![30]))),
+                (pos(0), Tile::from_ints(vec![10])),
+                (pos(1), Tile::from_ints(vec![20])),
+                (pos(2), Tile::from_ints(vec![30])),
             ],
             "items must be paired with their domain position and sorted ascending"
         );
@@ -12582,8 +13233,8 @@ mod tests {
         // changelog cannot be constructed through it.
         let log = |ticks: Vec<u64>, values: Vec<i64>| Tile::DataFunction {
             row_starts: vec![0],
-            domain: ColumnValue::from_uints(ticks),
-            codomain: Box::new(Tile::Scalar(ColumnValue::from_ints(values))),
+            domain: Box::new(Tile::from_uints(ticks)),
+            codomain: Box::new(Tile::from_ints(values)),
             domain_predicate: Predicate::False,
             deleted: BitSet::new(),
             keys_follow_beneath: crate::interpreter::tiling::KeysFollow::Unstated,
@@ -12591,8 +13242,8 @@ mod tests {
         let store = |state: Tile| Tile::Store {
             state: Box::new(state),
             seed: Box::new(Tile::record(HashMap::new())),
-            decided: Box::new(one_row_decided(ColumnValue::from_uints(vec![]))),
-            frontier: Box::new(one_row_decided(ColumnValue::from_uints(vec![]))),
+            decided: Box::new(one_row_decided(Tile::from_uints(vec![]))),
+            frontier: Box::new(one_row_decided(Tile::from_uints(vec![]))),
             closures: crate::interpreter::StoreClosures::uniform(false),
         };
         let one_key = |log: Tile| store(Tile::record(HashMap::from([("a".into(), log)])));
@@ -12601,15 +13252,13 @@ mod tests {
         // More values than ticks to hold them.
         assert!(!validate_tile(&one_key(log(vec![0], vec![1, 2]))));
         // A state that is not a record of changelogs.
-        assert!(!validate_tile(&store(Tile::Scalar(
-            ColumnValue::from_ints(vec![1])
-        ))));
+        assert!(!validate_tile(&store(Tile::from_ints(vec![1]))));
         // A position decided above the frontier, and one decided with no frontier at all.
         let decided_through = |decided: Vec<u64>, frontier: Vec<u64>| Tile::Store {
             state: Box::new(Tile::record(HashMap::new())),
             seed: Box::new(Tile::record(HashMap::new())),
-            decided: Box::new(one_row_decided(ColumnValue::from_uints(decided))),
-            frontier: Box::new(one_row_decided(ColumnValue::from_uints(frontier))),
+            decided: Box::new(one_row_decided(Tile::from_uints(decided))),
+            frontier: Box::new(one_row_decided(Tile::from_uints(frontier))),
             closures: crate::interpreter::StoreClosures::uniform(false),
         };
         assert!(validate_tile(&decided_through(vec![0, 1], vec![1])));
@@ -12677,7 +13326,7 @@ mod tests {
         let Tile::DataFunction { codomain, .. } = tile else {
             panic!("dense read is a Function");
         };
-        let Tile::Scalar(col) = codomain.as_ref() else {
+        let col @ Tile::Scalar(_) = codomain.as_ref() else {
             panic!("dense read codomain is a scalar column");
         };
         (0..col.len())
@@ -12712,7 +13361,7 @@ mod tests {
         let Tile::DataFunction { codomain, .. } = &tile else {
             panic!("dense read is a Function");
         };
-        let Tile::Scalar(col) = codomain.as_ref() else {
+        let col @ Tile::Scalar(_) = codomain.as_ref() else {
             panic!("dense read codomain is a scalar column");
         };
         let got: Vec<i64> = (0..col.len())
@@ -12936,11 +13585,11 @@ mod tests {
             let mut items = items0;
             items.push(10);
             Tile::data_function(
-                ColumnValue::from_uints(vec![0, 1]),
+                Tile::from_uints(vec![0, 1]),
                 Box::new(Tile::grouped(
                     vec![0, n0],
-                    ColumnValue::from_uints(positions),
-                    Box::new(Tile::Scalar(ColumnValue::from_ints(items))),
+                    Tile::from_uints(positions),
+                    Box::new(Tile::from_ints(items)),
                     Predicate::False,
                     BitSet::new(),
                 )),
@@ -12950,19 +13599,19 @@ mod tests {
         };
         let source_tiling = Tiling::data_function(
             uint.clone(),
-            Tiling::data_function(uint.clone(), Tiling::Scalar(value_extent())),
+            Tiling::data_function(uint.clone(), Tiling::cells(value_extent())),
         );
         let source = Arc::new(RwLock::new(source_of(vec![0], vec![1])));
         let pairs_tile = |values: Vec<i64>| {
             Tile::data_function(
-                ColumnValue::from_values(vec![pair(0, 0), pair(0, 1), pair(1, 0)], &pair_extent),
-                Box::new(Tile::Scalar(ColumnValue::from_ints(values))),
+                Tile::from_values(vec![pair(0, 0), pair(0, 1), pair(1, 0)], &pair_extent),
+                Box::new(Tile::from_ints(values)),
                 Predicate::True,
                 BitSet::new(),
             )
         };
         let pairs_tiling =
-            Tiling::data_function(pair_extent.clone(), Tiling::Scalar(value_extent()));
+            Tiling::data_function(pair_extent.clone(), Tiling::cells(value_extent()));
         let store_tiling = nested_store_tiling(uint.clone(), uint.clone(), store_values(&["acc"]));
         let mut engines = Engines::unopened(&store_tiling);
         let render =
@@ -12977,14 +13626,13 @@ mod tests {
             vec![Arc::new(SharedSource {
                 tiling: Tiling::data_function(uint.clone(), Tiling::Scalar(value_extent())),
                 tile: Arc::new(RwLock::new(Tile::data_function(
-                    ColumnValue::from_uints(vec![0, 1]),
-                    Box::new(Tile::Scalar(ColumnValue::from_ints(vec![0, 0]))),
+                    Tile::from_uints(vec![0, 1]),
+                    Box::new(Tile::from_ints(vec![0, 0])),
                     Predicate::True,
                     BitSet::new(),
                 ))),
             })],
             Vec::new(),
-            value_extent(),
             &pair_extent,
         );
         let driver = Arc::new(InductionDriver::new(
@@ -13051,11 +13699,11 @@ mod tests {
         };
         // One row, one position, the row complete.
         let source = Tile::data_function(
-            ColumnValue::from_uints(vec![0]),
+            Tile::from_uints(vec![0]),
             Box::new(Tile::grouped(
                 vec![0],
-                ColumnValue::from_uints(vec![0]),
-                Box::new(Tile::Scalar(ColumnValue::from_ints(vec![10]))),
+                Tile::from_uints(vec![0]),
+                Box::new(Tile::from_ints(vec![10])),
                 Predicate::True,
                 BitSet::new(),
             )),
@@ -13064,13 +13712,13 @@ mod tests {
         );
         let source_tiling = Tiling::data_function(
             uint.clone(),
-            Tiling::data_function(uint.clone(), Tiling::Scalar(value_extent())),
+            Tiling::data_function(uint.clone(), Tiling::cells(value_extent())),
         );
         let pairs_tiling =
-            Tiling::data_function(pair_extent.clone(), Tiling::Scalar(value_extent()));
+            Tiling::data_function(pair_extent.clone(), Tiling::cells(value_extent()));
         let pairs = Tile::data_function(
-            ColumnValue::from_values(vec![pair(0, 0)], &pair_extent),
-            Box::new(Tile::Scalar(ColumnValue::from_ints(vec![100]))),
+            Tile::from_values(vec![pair(0, 0)], &pair_extent),
+            Box::new(Tile::from_ints(vec![100])),
             Predicate::True,
             BitSet::new(),
         );
@@ -13078,14 +13726,14 @@ mod tests {
         // complete, the row's own included, since completeness closes downward.
         let reseed_tiling = Tiling::data_function(
             uint.clone(),
-            Tiling::data_function(uint.clone(), Tiling::Scalar(value_extent())),
+            Tiling::data_function(uint.clone(), Tiling::cells(value_extent())),
         );
         let reseed = Tile::data_function(
-            ColumnValue::from_uints(vec![0]),
+            Tile::from_uints(vec![0]),
             Box::new(Tile::grouped(
                 vec![0],
-                ColumnValue::from_uints(vec![0]),
-                Box::new(Tile::Scalar(ColumnValue::from_ints(vec![1]))),
+                Tile::from_uints(vec![0]),
+                Box::new(Tile::from_ints(vec![1])),
                 Predicate::False,
                 BitSet::new(),
             )),
@@ -13109,7 +13757,6 @@ mod tests {
                 tile: Arc::new(RwLock::new(reseed)),
             })],
             Vec::new(),
-            value_extent(),
             &pair_extent,
         );
         let driver = Arc::new(InductionDriver::new(
@@ -13185,7 +13832,7 @@ mod tests {
             if self.obsolete_guard().is_universal() {
                 return self.tiling().empty_tile();
             }
-            Tile::Scalar(ColumnValue::single(self.value.clone()))
+            Tile::single(self.value.clone())
         }
         fn release_impl(&self, obsolete_guard: TileGuard) {
             self.released
@@ -13202,7 +13849,7 @@ mod tests {
         let released = Arc::new(RwLock::new(Vec::new()));
         (
             CountingSeed {
-                tiling: Tiling::Scalar(value_extent()),
+                tiling: Tiling::cells(value_extent()),
                 value: int(init),
                 gets: gets.clone(),
                 released: released.clone(),
@@ -13281,14 +13928,14 @@ mod tests {
         use crate::interpreter::tiling::KeysFollow;
         let tiling = Tiling::data_function(
             Extent::Base(BaseType::UInt),
-            Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::Scalar(value_extent())),
+            Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::cells(value_extent())),
         );
         let seed = |inner: Predicate, follow: KeysFollow| {
             Tile::data_function(
-                ColumnValue::from_uints(vec![0]),
+                Tile::from_uints(vec![0]),
                 Box::new(Tile::data_function(
-                    ColumnValue::from_uints(vec![0, 1]),
-                    Box::new(Tile::Scalar(ColumnValue::from_ints(vec![10, 20]))),
+                    Tile::from_uints(vec![0, 1]),
+                    Box::new(Tile::from_ints(vec![10, 20])),
                     inner,
                     BitSet::new(),
                 )),
@@ -13312,7 +13959,11 @@ mod tests {
             let store = producer
                 .as_transaction_store_mut()
                 .expect("a transaction store");
-            [store.open_if_ready(), store.open_if_ready()]
+            let mut state = store
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            [store.open_store(&mut state), store.open_store(&mut state)]
         };
         assert_eq!(
             opens(seed(Predicate::True, KeysFollow::Follows)),
@@ -13388,7 +14039,7 @@ mod tests {
         );
         // The drive has released through the frontier; this reader releases 0 and 2.
         producer.release(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::from_column_value(&ColumnValue::from_uints(vec![0, 2])),
+            Predicate::from_column_value(&Tile::from_uints(vec![0, 2])),
         )));
 
         let tile = producer.read_in_pipeline(producer.tiling().universal_guard());
@@ -13442,25 +14093,22 @@ mod tests {
         else {
             panic!("a value stream is a collection over the commit clock, got {tile:?}")
         };
-        assert_eq!(*domain, ColumnValue::from_uints(vec![2]));
-        assert_eq!(**codomain, Tile::Scalar(ColumnValue::from_ints(vec![50])));
+        assert_eq!(*domain, Box::new(Tile::from_uints(vec![2])));
+        assert_eq!(**codomain, Tile::from_ints(vec![50]));
     }
 
     /// A record seed is the whole value only once each of its collection fields is complete.
     #[test]
     fn a_record_seed_waits_for_its_open_collection_field() {
         let open = Tile::data_function(
-            ColumnValue::from_uints(vec![0]),
-            Box::new(Tile::Scalar(ColumnValue::from_ints(vec![10]))),
+            Tile::from_uints(vec![0]),
+            Box::new(Tile::from_ints(vec![10])),
             Predicate::at_or_below(Value::UInt(0)),
             BitSet::new(),
         );
         let seed = Tile::record(HashMap::from([
             (tuple_field(0), open),
-            (
-                tuple_field(1),
-                Tile::Scalar(ColumnValue::from_ints(vec![0])),
-            ),
+            (tuple_field(1), Tile::from_ints(vec![0])),
         ]));
         let got = seed_value(&seed);
         assert!(
@@ -13478,10 +14126,10 @@ mod tests {
         // A seed is keyed by the enclosing position it seeds.
         let seeds = |complete: Predicate| {
             Tile::data_function(
-                ColumnValue::from_uints(vec![0, 1]),
+                Tile::from_uints(vec![0, 1]),
                 Box::new(Tile::grouped(
                     vec![0, 1],
-                    ColumnValue::from_uints(vec![0, 0]),
+                    Tile::from_uints(vec![0, 0]),
                     Box::new(Tile::Scalar(ColumnValue::Ints(vec![7, 8]))),
                     Predicate::False,
                     BitSet::new(),
@@ -13500,7 +14148,7 @@ mod tests {
         };
         let row = |r: u64| Path::from(vec![Value::UInt(r)]);
         assert_eq!(rows(&seeds(Predicate::True)), vec![row(0), row(1)]);
-        let first = Predicate::from_column_value(&ColumnValue::from_uints(vec![0]));
+        let first = Predicate::from_column_value(&Tile::from_uints(vec![0]));
         assert_eq!(rows(&seeds(first)), vec![row(0)]);
         assert_eq!(rows(&seeds(Predicate::False)), Vec::<Path>::new());
     }
@@ -13511,19 +14159,19 @@ mod tests {
     fn a_row_record_seed_waits_for_its_scalar_field() {
         let seeds = |n: Vec<i64>| {
             Tile::data_function(
-                ColumnValue::from_uints(vec![0, 1]),
+                Tile::from_uints(vec![0, 1]),
                 Box::new(Tile::record(HashMap::from([
                     (
                         SmolStr::new("xs"),
                         Tile::grouped(
                             vec![0, 1],
-                            ColumnValue::from_uints(vec![0, 0]),
+                            Tile::from_uints(vec![0, 0]),
                             Box::new(Tile::Scalar(ColumnValue::Ints(vec![7, 8]))),
                             Predicate::True,
                             BitSet::new(),
                         ),
                     ),
-                    (SmolStr::new("n"), Tile::Scalar(ColumnValue::from_ints(n))),
+                    (SmolStr::new("n"), Tile::from_ints(n)),
                 ]))),
                 Predicate::False,
                 BitSet::new(),

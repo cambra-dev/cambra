@@ -25,8 +25,8 @@ use crate::ccl::ccl_utils::{
     apply_primitive, cast_target_refinement, compose_typed_or_hole, count_free,
 };
 use crate::ccl::{
-    Builtin, Expr, FunKind, Name, Refinement, Type, TypedBinding, TypedExpr, TypedExprNode,
-    provenance::NodeId,
+    Builtin, Expr, FunKind, Name, Refinement, RefinementSet, Type, TypedBinding, TypedExpr,
+    TypedExprNode, provenance::NodeId,
 };
 
 /// A fed value together with the row its contribution is stored at. Every operation
@@ -404,7 +404,7 @@ fn nest_as_product(contribution: Expr, generators: Vec<Generator>) -> Expr {
         )
         .with_ty(domains[index].clone())
     };
-    let mut lifted: Vec<Refinement> = Vec::new();
+    let mut lifted = RefinementSet::new();
     for (index, generator) in generators.iter().enumerate() {
         // The keys this loop ranges over: its source's own refinements and, where it filters,
         // the ones its `cast` states, which the keys satisfy together. A present-key
@@ -428,16 +428,10 @@ fn nest_as_product(contribution: Expr, generators: Vec<Generator>) -> Expr {
                     .all(|g| count_free(&g.param.name, &predicate) == 0),
                 "a product nest's filter reads no enclosing loop's variable ([`generator_nest`])"
             );
-            lifted.push(Refinement::born(Rc::new(predicate)));
+            lifted.insert(Refinement::born(Rc::new(predicate)));
         }
     }
-    let keys = if lifted.is_empty() {
-        bare
-    } else {
-        let mut set = crate::ccl::ty::RefinementSet::new();
-        set.extend(lifted);
-        Type::Refinement(Box::new(bare), set)
-    };
+    let keys = Type::refined(bare, lifted);
     let record = Name::fresh("__iter_record");
     let nest_params: Vec<Name> = generators.iter().map(|g| g.param.name.clone()).collect();
     around_lets(contribution, &mut |nest| {
@@ -529,26 +523,9 @@ fn rebuild_let(
     node_id: NodeId,
     body: Expr,
 ) -> Expr {
-    let capabilities =
-        crate::ccl::capabilities::of_parts(&[&bound_expr.capabilities, &body.capabilities]);
     TypedExpr {
-        ty: crate::ccl::ccl_utils::closed_let_type(
-            &mut Closed::default(),
-            &binding,
-            &bound_expr,
-            body.ty.clone(),
-        ),
-        node: TypedExprNode::Let {
-            binding,
-            bound_expr,
-            body: Box::new(body),
-        },
         user_annotation,
-        capabilities,
-        own_capabilities: crate::ccl::capabilities::Capabilities::none(),
-        // TODO(preserve): hand-rolled preserve — fold into `Expr::preserve`.
-        node_id,
-        site: None,
+        ..Expr::let_in_preserving(node_id, binding, *bound_expr, body)
     }
 }
 

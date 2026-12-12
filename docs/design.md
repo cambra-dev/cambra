@@ -59,14 +59,14 @@ def repeat(n: Int, y: String) => String: # return type syntax is [Sketched]
 
 A `Mut(_)` parameter gives a function access to its caller's mutable variable. Mutable variables
 flow into calls but cannot be returned or stored in data structures
-([mutability](../src/ccl/design/mutability.md)). A function may capture a transactional variable and
+([mutability](../src/ccl/design/mutability.md)). A function may capture a root cell and
 write it inside a `with begin():` block, or require the transaction of its caller.
 
 ### Function requirements and effects
 
 A function's type records what a call requires from its context and what it causes besides its
 result. `requires Transaction` permits a function to read or write transactional state in its
-caller's block. `causes WriteTxn(stock)` names a write to `stock`; `Raise(NotFound)` names an
+caller's transaction. `causes WriteCell(stock)` names a write to `stock`; `Raise(NotFound)` names an
 exception. Inference propagates these capabilities through calls and discharges them at the
 construct that supplies the context or handles the effect. They determine transaction footprints,
 whether a module can be imported, and whether loop iterations need an order. The [capability
@@ -139,15 +139,23 @@ Mutability has two forms:
 - **Inductive** mutability is an exclusive mutable variable over a statically-determined time domain. The time domain is all of the writes to that variable.
 - **Transactional** mutability is the _only_ mechanism for shared, mutable state. The time domain is defined by an external oracle (the transaction engine), which establishes an atomic, serializable order of transactions at runtime.
 
+At the CCL boundary, [places](../src/ccl/design/ir.md#borrow--a-place-argument) distinguish
+references to mutable declarations from reads of the values they hold. A write or a call-duration
+borrow carries a declaration root and a path of projections. Ordinary arguments read values.
+
 The implemented surface:
 
 ```python
 cnt := 0                       # mutable by the introducing operator; := writes, += is shorthand
 cnt: Mut(Int) := 0             # optional annotation; value type inferred if omitted
-balance: Mut(Int, Txn) := 0    # transactional variable over the commit order — Txn is never inferred
+balance: Cell(Int) := 0         # transactional storage over the commit order
 ```
 
-`:=` is imperative assignment (in the Algol tradition); plain `=` is an immutable binding and never mutates. Transactions are `with begin():` blocks: writes to `Txn`-domain variables are legal only inside one, all writes in a block commit atomically on exit, and reads inside a block see one snapshot-consistent view. Sharing state across concurrent writers is a semantic commitment the program must spell (`Mut(V, Txn)`). It's never inferred.
+`:=` is imperative assignment (in the Algol tradition); plain `=` is an immutable binding and never
+mutates. Transactions are `with begin():` blocks: writes to root cells are legal only inside one,
+all writes in a transaction commit atomically on exit, and reads inside a transaction see one
+snapshot-consistent view. Sharing state across concurrent writers is a semantic commitment the
+program must spell (`Cell(V)`). It's never inferred.
 
 Mutability is still being implemented. See the [not-yet-implemented list](../src/ccl/design/mutability.md#not-yet-implemented) for the authoritative list.
 
@@ -240,7 +248,7 @@ The connections between the layers above and the capabilities Cambra claims:
 | Streaming sources and sinks (`stdin`, `std::http`) | Implemented |
 | Generator functions | Implemented (single-`for` bodies; general shapes **[Planned]**) |
 | `:=` mutation and loop accumulators (induction histories) | Implemented |
-| Transactions: `with begin():` over `Mut(V, Txn)` variables | Implemented; naming a transaction, `with txn = begin():`, **[Decided]** |
+| Transactions: `with begin():` over `Cell(V)` variables | Implemented; naming a transaction, `with t = begin():`, **[Decided]** |
 | Aggregates | `sum`, `max`, `min` implemented; `count`/`avg`/`len` **[Planned]** |
 | Refinement typing | Machinery implemented (internal); surface syntax **[Decided]** |
 | Feed channels | `Feed(_)` declarations, `Feed(_)` parameters and `std::http` implemented |
@@ -281,6 +289,7 @@ The two arrows are deliberately distinct: `⇒` is the type arrow, `→` is the 
 - [chl-spec.md](chl-spec.md) — the surface language, construct by construct, with the full status-marker discipline.
 - [operational-semantics/summary.md](operational-semantics/summary.md) — the runtime model in two pages; [semantics.md](operational-semantics/semantics.md) for the formal definitions.
 - [demo-programs.md](demo-programs.md) — runnable programs mapped to status: what works, what's blocked, and on what.
+- [configuration.md](configuration.md) — how configuration and secrets reach a program, as keys in a config realm that every version reads and only the control port writes. *[Sketched]*
 - [src/design.md](../src/design.md) — source layout and the index of per-module design docs.
 - [editors/README.md](../editors/README.md) — syntax highlighting for `.cambra` files in VS Code
   and Neovim.

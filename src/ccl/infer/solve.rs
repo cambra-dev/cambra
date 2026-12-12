@@ -1,21 +1,21 @@
 // Coalescing and specialization share a context and recurse into each other:
 // parents need specialized child types before resolving their own type.
-// See `src/ccl/design/type-inference.md`, "Coalesce ordering and read stability".
+// See `src/ccl/design/type-inference.md`, "Coalescing in two passes".
 
 use crate::ccl::Label;
-use crate::ccl::infer::api::RelatedPositions;
 use crate::ccl::infer::solver::Solver;
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 use crate::ccl::ccl_utils::{PredMemo, canonical_cast_types};
+use crate::ccl::expr::CallObligation;
 use crate::ccl::infer::InferError;
 use crate::ccl::infer::emit::read_through;
 use crate::ccl::infer::solver::barrier::EdgeReport;
 use crate::ccl::infer::solver::coalesce::FailedPosition;
 use crate::ccl::infer::solver::traits::{
-    Assoc, Implementation, InstanceBody, InstanceHead, InstanceTable, OperatorCall, Signature,
-    TraitInstance, function_over, replace_params,
+    Answer, Assoc, Implementation, InstanceBody, InstanceHead, InstanceTable, OperatorCall,
+    Signature, TraitInstance, function_over, replace_params,
 };
 use crate::ccl::infer::solver::{
     CoalesceError, ConstrainCache, FreshenCache, FreshenLevel, SpecKey, coalesce_compact,
@@ -44,10 +44,18 @@ use crate::ccl::Duplicate;
 /// failure to resolve a node's type is pushed by [`CoalesceCtx::push_read_error`], which
 /// drops the nodes that only carry a defect already reported.
 fn push_coalesce_err(errors: &mut Vec<LocatedInferError>, new_err: InferError, blame: NodeId) {
+    // An instance binds its own copy of each opaque binder its definition binds, so the copies
+    // of one binder escaping are one defect at one site: the same blamed node, the binders
+    // spelled alike.
+    fn spelled(names: &[Name]) -> Vec<&str> {
+        names.iter().map(Name::base).collect()
+    }
     if let InferError::OpaqueEscape { names, .. } = &new_err
-        && errors.iter().any(
-            |e| matches!(&e.error, InferError::OpaqueEscape { names: seen, .. } if seen == names),
-        )
+        && errors.iter().any(|e| {
+            e.node_id == blame
+                && matches!(&e.error, InferError::OpaqueEscape { names: seen, .. }
+                    if spelled(seen) == spelled(names))
+        })
     {
         return;
     }
@@ -56,12 +64,7 @@ fn push_coalesce_err(errors: &mut Vec<LocatedInferError>, new_err: InferError, b
     {
         return;
     }
-    errors.push(LocatedInferError {
-        error: new_err,
-        node_id: blame,
-        also: Box::default(),
-        related: RelatedPositions::default(),
-    });
+    errors.push(LocatedInferError::new(new_err, blame));
 }
 
 /// State for coalescing and in-walk specialization.
@@ -70,13 +73,23 @@ fn push_coalesce_err(errors: &mut Vec<LocatedInferError>, new_err: InferError, b
 /// The scope holds definition-site frames and shadow markers; the predicate memo
 /// preserves sharing under the walk's rewrite conditions.
 ///
-/// Emission precedes the walk, but the graph remains mutable: specialization pins
-/// can add bounds. Function-before-argument traversal and the debug read-stability
-/// check guard against invalidating types already consumed by a parent. See
-/// `src/ccl/design/type-inference.md`, "Coalesce ordering and read stability".
+/// The walk runs twice over the tree ([`Pass`]): once to pin and specialize, recording on the
+/// graph, and once to stamp every node from the graph that leaves. See
+/// `src/ccl/design/type-inference.md`, "Coalescing in two passes".
 pub(super) struct CoalesceCtx {
-    /// The program's trait instances, which a trait function's call is dispatched to
-    /// ([`matching_instance`]).
+    /// Which of the two passes over the tree is running ([`Pass`]).
+    pass: Pass,
+    /// What the write pass decided, which the stamp pass carries out ([`Plan`]).
+    plan: Plan,
+    /// The errors the write pass raised, by the node raising them, which the stamp pass reports
+    /// when it reaches that node, so they stand among the stamp pass's errors where a single walk
+    /// raised them.
+    replay: HashMap<NodeId, Vec<LocatedInferError>>,
+    /// The predicates the write pass has walked, by allocation: a predicate shared by several
+    /// types is one term, whose uses are specialized once.
+    walked_predicates: HashMap<*const Expr, Rc<Expr>>,
+    /// The program's trait instances: the module a run's instances come from, an instance
+    /// function's specialization arguments, and the associated types an instance states.
     instances: Rc<InstanceTable>,
     /// The bindings declared instances' functions are lowered to, which a call in their own
     /// specializations may reach ([`specialize_use`]).
@@ -129,6 +142,10 @@ pub(super) struct CoalesceCtx {
     /// For each error a walk of a discarded definition kept, the node of the source tree
     /// it was raised at ([`source_node`](Self::source_node)).
     discarded_sources: HashMap<NodeId, NodeId>,
+    /// Each definition the stamp pass checked alone ([`typecheck_discarded_definition`]), as
+    /// that walk resolved it. The tree a run hands back holds only the definitions' clones, so
+    /// the place checks read these beside it ([`super::check_places`]).
+    checked_alone: Vec<Expr>,
     /// Whether a **discarded** subtree is being walked — a dead generalized
     /// definition, resolved for its diagnostics and then dropped
     /// ([`typecheck_discarded_definition`]).
@@ -150,9 +167,6 @@ pub(super) struct CoalesceCtx {
     /// error records them, so an error a use causes inside a clone is reported at the
     /// use that clone serves ([`coalesce_generalized_let`]).
     specializing: Vec<ActiveSpecialization>,
-    /// Each use's copies of its definition's capability variables, which the clone it mints takes
-    /// and is keyed by (`capabilities::UseCapabilities`).
-    use_capabilities: crate::ccl::capabilities::UseCapabilities,
     /// The monomorphic `let`s whose right-hand sides the walk is inside: with
     /// [`specializing`](Self::specializing)'s, the definitions a trait function's call
     /// cannot be answered by, since a definition does not reach itself
@@ -180,19 +194,19 @@ pub(super) struct CoalesceCtx {
     /// Where each variable occurs in other variables' lower bounds, for the pins
     /// ([`position_type`]).
     occurrences: OccurrenceIndex,
-    /// Every read the walk performed, for the end-of-pass ordering-invariant
-    /// check ([`assert_reads_stable`]). Debug builds only.
-    #[cfg(debug_assertions)]
-    reads: Vec<ReadRecord>,
-    /// How many refinement predicates enclose the walk's position within the tree being
-    /// walked. A specialization's clone is a tree of its own and starts at zero. Debug
-    /// builds only: [`specialize_use`] asserts with it that two uses in a tree never share
-    /// instantiation variables.
-    #[cfg(debug_assertions)]
-    in_predicate: usize,
+    /// How many terms a type holds enclose the walk's position within the tree being walked:
+    /// refinement predicates, a witness projection's term, a family's arguments
+    /// ([`HeldTerm`](crate::ccl::ty::HeldTerm)). A specialization's clone is a tree of its own
+    /// and starts at zero. The stamp pass rewrites a held term's nodes as the write pass
+    /// rewrites the tree's ([`rewrites_here`]), and [`specialize_use`] asserts with it that two
+    /// uses in a tree never share instantiation variables.
+    in_held: usize,
     /// Predicate-resolution inputs on the current recursion path, including held type
     /// slots. Equal predicates alone do not identify a resolution input.
     predicates_in_progress: Vec<crate::ccl::Refinement>,
+    /// The held terms [`walk_type_predicates`] is inside, outermost first: the write pass's
+    /// [`Self::predicates_in_progress`] ([`assert_resolution_not_repeated`]).
+    held_on_path: Vec<Rc<Expr>>,
     /// The right-hand sides [`pin_unreached_values`] skipped as generalized, whose
     /// literals only the walk's copies pin. The walk checks that it generalizes each of
     /// them too: one it walked as monomorphic would keep a literal nothing pins. Debug
@@ -299,372 +313,74 @@ impl CoalesceCtx {
     fn is_lambda_param(&self, name: &Name) -> bool {
         self.lambda_params.iter().any(|n| n == name)
     }
-
-    /// Log one read for [`assert_reads_stable`] (debug builds; free in
-    /// release). `unresolved` must be the var-laden type *as resolved* —
-    /// its shared `Rc<InferVar>`s are what let the end-of-pass check
-    /// re-resolve it against the final graph.
-    fn record_read(&mut self, unresolved: &Type, resolved: &Type, label: impl FnOnce() -> String) {
-        self.record_read_for(ReadPurpose::Stamp, unresolved, resolved, label);
-    }
-
-    /// [`record_read`](Self::record_read) for a use's instantiation resolution,
-    /// which is consumed structurally rather than stamped on the tree — see
-    /// [`ReadPurpose::Instantiation`].
-    fn record_read_instantiation(
-        &mut self,
-        unresolved: &Type,
-        resolved: &Type,
-        label: impl FnOnce() -> String,
-    ) {
-        self.record_read_for(ReadPurpose::Instantiation, unresolved, resolved, label);
-    }
-
-    fn record_read_for(
-        &mut self,
-        purpose: ReadPurpose,
-        unresolved: &Type,
-        resolved: &Type,
-        label: impl FnOnce() -> String,
-    ) {
-        #[cfg(debug_assertions)]
-        self.reads.push(ReadRecord {
-            purpose,
-            unresolved: unresolved.clone(),
-            resolved: resolved.clone(),
-            label: label(),
-        });
-        #[cfg(not(debug_assertions))]
-        {
-            let _ = (purpose, unresolved, resolved, label);
-        }
-    }
 }
 
-/// What the walk did with a read's result — which decides how much of it the
-/// ordering-invariant check holds fixed.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ReadPurpose {
-    /// The resolution was **stamped on a node**, so every part of it is
-    /// load-bearing downstream: refinements are compared (by layer
-    /// count — see [`types_agree_modulo_unread`]) along with the base skeleton.
+/// The two passes coalescing makes over a tree.
+///
+/// Everything that records on the inference graph runs in the first: the pins, and each
+/// use's specialization, whose clone is pinned to the use's instantiation. Everything that
+/// reads a node's resolved type runs in the second, over the graph the first leaves, so each
+/// read sees the graph every other read sees (`src/ccl/design/type-inference.md`, "Coalescing in
+/// two passes").
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Pass {
+    /// Specialize every use and pin every variable the walk pins, stamping nothing.
+    Write,
+    /// Stamp every node, carrying out what the write pass decided for each use.
     Stamp,
-    /// A use's instantiation resolution in [`specialize_use`], which is consumed
-    /// *structurally* — it seeds the clone's channel-domain pairings
-    /// (`seed_chan_dom_pairings`) and blames a resolution failure — and is **not**
-    /// what the use node ends up carrying (that is the specialization's own
-    /// coalesced type). It is also not the specialization key: keying on a resolved
-    /// type is exactly the bug [`SpecKey`] replaced.
-    ///
-    /// Refinements are excluded from the comparison here, and the reason is not that
-    /// a bound arrives late — nothing does. An argument's refinement reaches the
-    /// instantiation as a **lower** bound on the domain variable
-    /// (`(8, 0) <: ?dom`, from the emit-time `arg <: domain` edge), and a domain is
-    /// a *negative* position, where coalescing intersects **upper** bounds. So the
-    /// refinement is in the graph before this read and simply not on the side the read
-    /// consults. The pin that immediately follows adds the clone's parameter
-    /// variable as an upper bound of `?dom` and drives the same information into
-    /// it, which is the path that makes the refinement visible — so re-resolving the
-    /// snapshot at end of pass yields it (`pick = \lo, hi -> …` at `pick(8, 0)`:
-    /// `?dom` has `lower=[(8, 0)] upper=[?52]` and resolves to `(Int)`; after the
-    /// pin, `upper=[?52, (?89)]` and it resolves to `(8)`).
-    ///
-    /// That makes the drift a property of *when* the read is taken relative to the
-    /// pin, not of any bound going stale — which is why every [`Stamp`](Self::Stamp)
-    /// read is stable and only this one moves. Excluding refinements is sound because
-    /// this resolution's consumers are refinement-insensitive: `seed_chan_dom_pairings`
-    /// matches positions constructor-wise *through* refinements to find rigid
-    /// `ChanDom` names, and it already tolerates a position where the two sides
-    /// disagree structurally. Nothing about *sharing* rides on this read — that is
-    /// [`SpecKey`]'s job, and it consults both bound lists precisely so it does not
-    /// depend on which polarity a rendering would have picked. The *base skeleton*
-    /// is still held fixed here: a stale skeleton would pair channel domains wrong.
-    Instantiation,
 }
 
-/// One type the walk read (debug builds): the var-laden type exactly as it
-/// was resolved, and what it resolved to. The snapshot shares the live
-/// `Rc<InferVar>`s with the graph, so re-resolving it later observes every
-/// bound added since — which is what [`assert_reads_stable`] exploits.
-#[cfg(debug_assertions)]
-struct ReadRecord {
-    purpose: ReadPurpose,
-    unresolved: Type,
-    resolved: Type,
-    label: String,
+/// What the write pass decided, for the stamp pass ([`CoalesceCtx::plan`]).
+#[derive(Default)]
+struct Plan {
+    /// Memberships refused by the write pass that a check on a still-open bound would skip.
+    refused_memberships: Vec<crate::ccl::infer::solver::coalesce::PendingMembership>,
+    /// Each use the write pass reached, by its node, and what was done for it.
+    uses: HashMap<NodeId, UseDecision>,
+    /// Every specialization the write pass made, indexed by [`Specialization::plan`].
+    specs: Vec<PlannedSpecialization>,
+    /// The nodes whose walk the write pass ended at the node, having reported why: the stamp
+    /// pass ends there too.
+    stopped: std::collections::HashSet<NodeId>,
+    /// The tags each `match` pinned an unreachable payload for, by its node, which the stamp
+    /// pass checks against the scrutinee's resolved type. Debug builds only.
+    #[cfg(debug_assertions)]
+    pinned_tags: HashMap<NodeId, Vec<Label>>,
 }
 
-/// Verify every recorded read against the final graph. Later specialization pins must
-/// preserve the types the coalesce walk has already consumed.
-#[cfg(debug_assertions)]
-fn assert_reads_stable(solver: &mut Solver, reads: &[ReadRecord]) {
-    super::solver::compact::with_fixed_graph_compactions(solver, |solver| {
-        for r in reads {
-            let now = resolve_var_type(solver, &r.unresolved);
-            debug_assert!(
-                matches!(&now, Ok(t) if types_agree_modulo_unread(&r.resolved, t, r.purpose == ReadPurpose::Stamp)),
-                "ordering invariant (specialization may only add bounds to \
-             variables the walk has not yet read) violated: `{}` was read as \
-             {} during the walk, but the final graph resolves it to {:?}",
-                r.label,
-                r.resolved,
-                now,
-            );
-        }
-    });
+/// What the write pass did for one use of a generalized binding ([`Plan::uses`]).
+enum UseDecision {
+    /// The use's instantiation did not resolve, so no specialization serves it.
+    Failed,
+    /// The use raised an error that stops its specialization, which the stamp pass reports.
+    Refused,
+    /// The specialization [`Plan::specs`] holds at this index serves the use.
+    Served { spec: usize },
 }
 
-/// Compare a recorded type's structure with its final-graph resolution.
-///
-/// Bases, ranges, sources, binder names, and function/product/variant structure
-/// must agree. Stamped reads additionally compare refinement-wrapper depth, not
-/// the number of predicates inside each refinement set. The preliminary
-/// [`Instantiation`](ReadPurpose::Instantiation) read omits that depth check.
-///
-/// Underdetermined positions are wildcards: re-resolution mints new `Infer`
-/// placeholders, and error paths can retain `Hole`. Predicate contents are not
-/// compared, since discharge and specialization can rebuild their terms. Scope
-/// validity and post-inference reconciliation check separate obligations; this
-/// function does not prove predicate equivalence.
-#[cfg(debug_assertions)]
-fn types_agree_modulo_unread(read: &Type, now: &Type, refinements: bool) -> bool {
-    // Peel the refinements, counting them. The *base* under the refinements is
-    // what recurses structurally; predicate content is out of scope (above).
-    fn peel<'t>(mut t: &'t Type, layers: &mut usize) -> &'t Type {
-        while let Type::Refinement(inner, _) = t {
-            *layers += 1;
-            t = inner;
-        }
-        t
-    }
-    // **Read through a place type before counting layers.** A place type is
-    // transparent, and the value behind it may itself be refined, so peeling first
-    // would compare a refined value's layer count (`{Int | __elem == 0}`, one layer)
-    // against the place type's own (`Mut({Int | __elem == 0}, d)`, zero) and reject a pair
-    // that is in fact the same type. That is what made a mutable variable with a refined value
-    // look like drift. The test is [`Type::is_place`] rather than a bare `matches!`
-    // for the same reason every other shape test peels: a refined place type is still a
-    // place type, and a *place-versus-its-read-view* pair is exactly the asymmetry this
-    // arm exists to allow.
-    if read.is_place() || now.is_place() {
-        return histories_agree(read, now, refinements);
-    }
-    let (mut read_layers, mut now_layers) = (0, 0);
-    let read = peel(read, &mut read_layers);
-    let now = peel(now, &mut now_layers);
-    if refinements && read_layers != now_layers {
-        return false;
-    }
-    match (read, now) {
-        (Type::Infer(_) | Type::Hole, _) | (_, Type::Infer(_) | Type::Hole) => true,
-        (Type::Base(a), Type::Base(b)) => a == b,
-        (Type::UIntRange(a), Type::UIntRange(b)) => a == b,
-        (Type::DataSource(a), Type::DataSource(b)) => a == b,
-        (Type::Txn, Type::Txn) => true,
-        // Nominal channel domains agree by name (the level is freshening
-        // bookkeeping, not identity - see `ChanLevel`).
-        (Type::ChanDom(a, _), Type::ChanDom(b, _)) => a == b,
-        (Type::Param(a), Type::Param(b)) => a == b,
-        (Type::FamilyApp(a), Type::FamilyApp(b)) => a == b,
-        (Type::Nominal(d1, a1), Type::Nominal(d2, a2)) => {
-            d1 == d2
-                && a1
-                    .iter()
-                    .zip(a2)
-                    .all(|(x, y)| types_agree_modulo_unread(x, y, refinements))
-        }
-        // A bipolar argument read once whole and once split agrees side by side.
-        (Type::Split { .. }, _) | (_, Type::Split { .. }) => {
-            let ((ri, ro), (ni, no)) = (
-                crate::ccl::nominal::sides(read),
-                crate::ccl::nominal::sides(now),
-            );
-            types_agree_modulo_unread(ri, ni, refinements)
-                && types_agree_modulo_unread(ro, no, refinements)
-        }
-        (
-            Type::Fun {
-                binder: n1,
-                fun_kind: k1,
-                domain: d1,
-                codomain: c1,
-                ..
-            },
-            Type::Fun {
-                binder: n2,
-                fun_kind: k2,
-                domain: d2,
-                codomain: c2,
-                ..
-            },
-        ) => {
-            // Two sums agree iff their binders' type kinds agree pairwise, binder by binder
-            // — and one kind agrees with another when it is the same kind and their children
-            // agree in order. A kind's children are ordinary types
-            // ([`crate::ccl::ty::TypeKind::children`]), so this is the same relation the rest
-            // of the walk uses, and the order is a materialization contract.
-            let slots_agree = k1.witnesses().len() == k2.witnesses().len()
-                && k1.witnesses().iter().zip(k2.witnesses()).all(|(a, b)| {
-                    // **Answered, not as written.** A witness ranges over an index
-                    // variable ([`crate::ccl::Type::sum_over`]), so the skeleton a bound
-                    // determines is what the variable resolves to; comparing the variables
-                    // reports two spellings of one kind as a disagreement.
-                    let (x, y) = (a.type_kind(), b.type_kind());
-                    let blank = |k: &crate::ccl::ty::TypeKind| k.map_children(|_| Type::Hole);
-                    blank(&x) == blank(&y)
-                        && x.children().len() == y.children().len()
-                        && x.children()
-                            .iter()
-                            .zip(y.children())
-                            .all(|(p, q)| types_agree_modulo_unread(p, q, refinements))
-                });
-            // Capabilities are not compared. A specialization pin relates no capabilities, since
-            // uses differing only in them share a clone, so a clone's function bound meets a
-            // use's at an input with other capabilities; and nothing after specialization reads
-            // an effect off a materialized type (`src/ccl/design/type-inference.md`,
-            // "Polymorphism and materialization").
-            slots_agree
-                && n1 == n2
-                && types_agree_modulo_unread(d1, d2, refinements)
-                && types_agree_modulo_unread(c1, c2, refinements)
-        }
-        // An open tuple read and a closed one resolved later is a width the walk read
-        // before it was fixed, so the two shapes never agree.
-        (Type::Tuple(xs), Type::Tuple(ys)) | (Type::OpenTuple(xs), Type::OpenTuple(ys)) => {
-            xs.len() == ys.len()
-                && xs
-                    .iter()
-                    .zip(ys)
-                    .all(|(x, y)| types_agree_modulo_unread(x, y, refinements))
-        }
-        // A component's name is a spelling, not part of the type (`src/ccl/design/
-        // type-inference.md`, "Representation"), so components agree by position.
-        (Type::DepTuple(xs), Type::DepTuple(ys)) => {
-            xs.len() == ys.len()
-                && xs
-                    .iter()
-                    .zip(ys)
-                    .all(|((_, x), (_, y))| types_agree_modulo_unread(x, y, refinements))
-        }
-        // A binder's name is a spelling, as a component's is.
-        (
-            Type::Family {
-                binders: xb,
-                body: x,
-            },
-            Type::Family {
-                binders: yb,
-                body: y,
-            },
-        ) => {
-            xb.len() == yb.len()
-                && xb
-                    .iter()
-                    .zip(yb)
-                    .all(|((_, x), (_, y))| types_agree_modulo_unread(x, y, refinements))
-                && types_agree_modulo_unread(x, y, refinements)
-        }
-        (Type::Record(xs), Type::Record(ys)) => {
-            xs.len() == ys.len()
-                && xs.iter().zip(ys).all(|((nx, x), (ny, y))| {
-                    nx == ny && types_agree_modulo_unread(x, y, refinements)
-                })
-        }
-        // Openness is compared, not ignored: two variants differing only in it are
-        // different *demands*. Nothing should reach this check open at all — it runs
-        // on post-phase trees, and a demand is never an expression's own type — but
-        // coalesce does *carry* openness (a diagnostic naming a demand has to render
-        // it), so nothing upstream forces the closure. Comparing it here is what
-        // makes an `Open` that escaped onto a node show up as a disagreement.
-        (Type::Variant(xs, ox), Type::Variant(ys, oy)) => {
-            ox == oy
-                && xs.len() == ys.len()
-                && xs.iter().zip(ys).all(|((kx, x), (ky, y))| {
-                    kx == ky && types_agree_modulo_unread(x, y, refinements)
-                })
-        }
-        // The anonymous type-witness reference agrees with itself, in either
-        // spelling: the stored positional form and the in-flight named form are
-        // one occurrence read at two moments.
-        (Type::WitnessRef(_), Type::WitnessRef(_)) => true,
-        // A projection agrees with one holding an equal term, by normal form.
-        (Type::WitnessProjection(a), Type::WitnessProjection(b)) => a == b,
-        _ => false,
-    }
-}
-
-/// The history half of [`types_agree_modulo_unread`], split out because it must run
-/// **before** the refinement-count comparison (see the call site).
-///
-/// Two histories of *different* kinds never agree — an `Overwrite` and a `Feed` are
-/// distinct places even if their read views coincidentally line up. Rejecting that
-/// explicitly is what keeps the read-through below from binding `kind` from whichever
-/// side matched first, which would compare one side's read view against the other's
-/// raw place type: an asymmetric and potentially-permissive result on a mis-kinded tree.
-///
-/// Otherwise a history reads through transparently (the solver's read-through rule,
-/// mirrored in `provide_function`): a read agrees with the place's read view, and two
-/// places agree iff their read views do. The read view is kind-specific — a `Feed`
-/// reads as its whole channel `domain ⤇ value`, an `Overwrite` derefs to its
-/// scalar `value`. A `Feed` channel domain is the rigid nominal `ChanDom(d)`,
-/// which `channelize` erases to the concrete channel domain by substitution; the
-/// `ChanDom` arm agrees it by name.
-///
-/// A **place type's own** outer refinements are peeled and not counted, unlike
-/// everywhere else in this comparison. They cannot be: the two sides here are legally a
-/// place type and its read view, which sit at different depths, so there is no layer count
-/// to compare. Only the place side is peeled — the read view carries the value's own
-/// refinements, and those are compared by the ordinary rule, layers and all.
-#[cfg(debug_assertions)]
-fn histories_agree(read: &Type, now: &Type, refinements: bool) -> bool {
-    use crate::ccl::HistoryKind;
-    fn peel_place(t: &Type) -> &Type {
-        if t.is_place() {
-            t.peel_refinements()
-        } else {
-            t
-        }
-    }
-    let (read, now) = (peel_place(read), peel_place(now));
-    if let (
-        Type::History {
-            history_kind: k0, ..
-        },
-        Type::History {
-            history_kind: k1, ..
-        },
-    ) = (read, now)
-        && k0 != k1
-    {
-        return false;
-    }
-    let (function, kind, other) = match (read, now) {
-        (
-            Type::History {
-                function,
-                history_kind,
-            },
-            other,
-        )
-        | (
-            other,
-            Type::History {
-                function,
-                history_kind,
-            },
-        ) => (function, history_kind, other),
-        _ => unreachable!("called only when at least one side peels to a History"),
-    };
-    match kind {
-        // A feed reads as its whole collection, the history's data function.
-        HistoryKind::Append => types_agree_modulo_unread(function, other, refinements),
-        HistoryKind::Overwrite => {
-            let Type::Fun { codomain, .. } = function.peel_refinements() else {
-                unreachable!("a history's function is a function")
-            };
-            types_agree_modulo_unread(codomain, other, refinements)
-        }
-    }
+/// A specialization the write pass made, before the stamp pass stamps its clone.
+struct PlannedSpecialization {
+    /// The generalized `let` whose binding it specializes ([`SpecializeFrame::let_node`]).
+    let_node: NodeId,
+    name: Name,
+    key: SpecKey,
+    open: Option<OpenKey>,
+    instantiation: Type,
+    /// The binder it stands under, with the binders its variables entered, when it is placed
+    /// below its definition ([`CoalesceCtx::placed`]).
+    placement: Option<(Name, Vec<Name>)>,
+    /// The clone, pinned and walked by the write pass; taken by the stamp pass when it stamps it.
+    clone: Option<Expr>,
+    /// Each node of the clone paired with the node of the definition it copies.
+    origins: Rc<HashMap<NodeId, NodeId>>,
+    /// The level the clone is walked at.
+    level: Level,
+    arguments: Vec<(smol_str::SmolStr, Type)>,
+    pin_succeeded: bool,
+    #[cfg(debug_assertions)]
+    held: bool,
+    #[cfg(debug_assertions)]
+    instance_call: bool,
 }
 
 /// One entry of the coalesce walk's lexical scope.
@@ -683,6 +399,9 @@ enum ScopeEntry {
 /// being coalesced.
 struct SpecializeFrame {
     name: Name,
+    /// The generalized `let`'s node, which identifies this binding's specializations across
+    /// the two passes ([`PlannedSpecialization::let_node`]).
+    let_node: NodeId,
     /// The generalized binder's occurrence, which each specialization's binder copies.
     occurrence: NodeId,
     /// The uncoalesced definition, cloned (and freshened) once per distinct use
@@ -812,11 +531,9 @@ struct Specialization {
     /// is what makes the comparison self-consistent (see
     /// `src/ccl/design/type-inference.md`, "Keying a specialization").
     key: SpecKey,
-    /// Whether another use with this key may share it: false for a use whose instantiation
-    /// still held a variable, which the clone's pins answered from that use's own join
-    /// (`src/ccl/design/type-inference.md`, "A use the key does not determine shares no
-    /// clone").
-    shareable: bool,
+    /// What the clone's pins read from the use's context, for an instantiation that leaves
+    /// variables to them; `None` for one that leaves none ([`clone_key`]).
+    open: Option<OpenKey>,
     /// The instantiation of the use that minted this specialization, as it stood before the
     /// pin. A use with this same instantiation, the same variables, is a copy of that use (a
     /// refinement predicate holds the term it refines by), so the pins answered its join, and
@@ -835,6 +552,8 @@ struct Specialization {
     /// as provenance and a globally-fresh uid for identity (so it can neither
     /// capture nor be captured).
     name: Name,
+    /// Its index in [`Plan::specs`].
+    plan: usize,
     /// The specialized, fully-coalesced definition. Spliced as a `let`
     /// binding around the generalized `let`'s body once that body's walk
     /// completes — if [`referenced`](Self::referenced).
@@ -978,7 +697,8 @@ fn pin_empty_list_element(solver: &mut Solver, list_ty: &Type, ctx: &mut Coalesc
         return;
     }
     let chosen = payload_pin(solver, codomain, ctx);
-    let pinned = pin_both_ways(solver, &chosen, codomain);
+    let pinned = pin_both_ways(solver, &chosen, codomain)
+        .map(|()| pin_open_components(solver, &chosen, ctx));
     // **Reported, not asserted.** `position_type` takes the first answer, and the premise
     // that every other position still accepts it holds for the unreachable arm payload the
     // rule came from — one position, one demand. An empty literal is ordinary reachable
@@ -988,6 +708,27 @@ fn pin_empty_list_element(solver: &mut Solver, list_ty: &Type, ctx: &mut Coalesc
     if let Err(err) = pinned {
         let label = "this empty collection".to_string();
         ctx.push_error(map_constrain_err(solver, err, &label));
+    }
+}
+
+/// Pin each component of a pinned tuple that no value reaches, as the tuple was: a position
+/// can fix an empty literal's element to a product, `map`'s pair, whose components only
+/// demands reach.
+fn pin_open_components(solver: &mut Solver, chosen: &Type, ctx: &mut CoalesceCtx) {
+    let Type::Tuple(components) = chosen.peel_refinements() else {
+        return;
+    };
+    for component in components {
+        if value_reaches(solver, component) {
+            continue;
+        }
+        let pinned = payload_pin(solver, component, ctx);
+        if let Err(err) = pin_both_ways(solver, &pinned, component) {
+            let label = format!("empty collection literal's component pinned to `{pinned}`");
+            ctx.push_error(map_constrain_err(solver, err, &label));
+            continue;
+        }
+        pin_open_components(solver, &pinned, ctx);
     }
 }
 
@@ -1115,6 +856,16 @@ fn pin_unobservable_ctor_args(solver: &mut Solver, value_ty: &Type, ctx: &mut Co
         }
         let chosen = match resolve_var_type(solver, arg) {
             Ok(Type::Infer(_)) => accepted_position_type(solver, v, ctx),
+            Ok(mut read) if has_open_variant(&read) => {
+                // A constructor with no occurrence of this argument may take any
+                // value type its demands admit. Prefer a closed type supplied by
+                // its position. With none, the arms named by the demand give a
+                // closed candidate, which the pin checks against every bound.
+                accepted_position_type(solver, v, ctx).or_else(|| {
+                    close_variant_demands(&mut read);
+                    Some(read)
+                })
+            }
             // A demand alone determines the argument, and the walk reads it from that demand.
             // The pin makes the reading a value, so a join the argument flows into covers it:
             // `y.unwrap_or(2)` with `y = Option::none` and the result demanded `Int` reads
@@ -1146,25 +897,29 @@ fn payload_pin(solver: &mut Solver, payload: &Type, ctx: &mut CoalesceCtx) -> Ty
     Type::Base(payload_trait_default(solver, v))
 }
 
-/// [`position_type`], when the trait obligations on `v` accept it.
-///
-/// A pin chooses from what the obligations already accept, which is what
-/// `assert_post_emission_narrowing_selects` holds it to. The obligations accept bases only,
-/// so a position that is not a base they accept, a product or a function among them, is a
-/// conflict between the variable's own reads and the type its context gives it; the site's
-/// fallback then stands, and the conflict surfaces where the two meet.
+/// [`position_type`], when every trait obligation on `v` accepts it.
 fn accepted_position_type(
     solver: &mut Solver,
     v: &Rc<crate::ccl::infer_var::InferVar>,
     ctx: &mut CoalesceCtx,
 ) -> Option<Type> {
     let position = position_type(solver, v, &mut ctx.occurrences)?;
-    if let Some(choices) = obligation_choices(solver, v)
-        && !matches!(position.peel_refinements(), Type::Base(b) if choices.contains(b))
-    {
-        return None;
+    let watches = position_obligations(solver, v);
+    watches
+        .iter()
+        .all(|(obligation, pos)| obligation.accepts_pin(solver, *pos, &position))
+        .then_some(position)
+}
+
+fn has_open_variant(ty: &Type) -> bool {
+    ty.holds_type(&|t| matches!(t, Type::Variant(_, openness) if openness.permits_extra_tags()))
+}
+
+fn close_variant_demands(ty: &mut Type) {
+    if let Type::Variant(_, openness) = ty {
+        *openness = crate::ccl::ty::Openness::Closed;
     }
-    Some(position)
+    ty.walk_children_mut(close_variant_demands);
 }
 
 /// Pin `var` to `chosen` in both directions, so every occurrence of the variable reads it.
@@ -1176,6 +931,10 @@ fn pin_both_ways(
     chosen: &Type,
     var: &Type,
 ) -> Result<(), crate::ccl::infer::solver::ConstrainError> {
+    debug_assert!(
+        !has_open_variant(chosen),
+        "a pin must choose a value type, not an open variant demand"
+    );
     let mut cache = ConstrainCache::new().without_guarded_checks();
     constrain_subtype(solver, chosen, var, &mut cache)
         .and_then(|()| constrain_subtype(solver, var, chosen, &mut cache))
@@ -1204,17 +963,34 @@ enum PositionStep {
     Input,
     /// Its output side.
     Output,
+    /// The base of a candidate the sum's witness at this index lists. A variable there is a
+    /// candidate's key type, not a value at a position, and the only answer read there is
+    /// another candidate's base ([`position_answer`]).
+    Candidate(usize),
 }
 
 /// Every [`Type::Infer`] in `ty`, with the position it occupies.
 ///
 /// Kinds and polymorphic types are not entered: a variable there stands for a candidate or
-/// a quantified type, not a value at a position.
+/// a quantified type, not a value at a position. The one exception is the bare base of a
+/// candidate a sum's witness lists, at [`PositionStep::Candidate`].
 fn for_each_positioned_var(
     ty: &Type,
     path: &mut Vec<PositionStep>,
     f: &mut impl FnMut(&Rc<crate::ccl::infer_var::InferVar>, &[PositionStep]),
 ) {
+    for (i, witness) in ty.sum().into_iter().flatten().enumerate() {
+        let crate::ccl::ty::TypeKind::Enumerated(candidates) = witness.type_kind() else {
+            continue;
+        };
+        for candidate in &candidates {
+            if let Type::Infer(base) = candidate.peel_refinements() {
+                path.push(PositionStep::Candidate(i));
+                f(base, path);
+                path.pop();
+            }
+        }
+    }
     let mut step = |child: &Type, s: PositionStep, path: &mut Vec<PositionStep>| {
         path.push(s);
         for_each_positioned_var(child, path, f);
@@ -1276,9 +1052,9 @@ fn for_each_positioned_var(
         | Type::DataSource(_)
         | Type::Undetermined(_)
         | Type::ChanDom(..)
-        | Type::Txn
+        | Type::Txn(_)
         | Type::Hole
-        | Type::BarrierVar(_)
+        | Type::BarrierHole(_)
         | Type::SharedHole(_)
         | Type::Param(_)
         | Type::WitnessRef(_)
@@ -1511,6 +1287,7 @@ fn position_answer(
     fn offer(t: &Type, partial: &mut Option<Type>) -> Option<Type> {
         match t {
             Type::Infer(_) => None,
+            t if has_open_variant(t) => None,
             t if !crate::ccl::subst::type_contains_infer(t) => Some(t.clone()),
             t => {
                 partial.get_or_insert_with(|| t.clone());
@@ -1544,7 +1321,50 @@ fn position_answer(
             return Some(answer);
         }
     }
+    // A recorded membership in `SubtypesOf(𝑈)` is a demand as an upper bound is: the variable
+    // stands for a type below `𝑈`, and `𝑈` is one. One recorded on a suspension of the variable,
+    // where an edge read it through a substitution, is a demand on it too.
+    let mut kinds = v.bounds(solver).type_kinds.clone();
+    kinds.extend(crate::ccl::infer_var::suspended_kinds_over(solver, v));
+    for k in kinds.iter() {
+        if let crate::ccl::ty::TypeKind::SubtypesOf(b) = k
+            && let Ok(resolved) = resolve_var_type(solver, b)
+            && let Some(answer) = offer(&resolved, partial)
+        {
+            return Some(answer);
+        }
+    }
     for Occurrence { holder, position } in index.of(solver, v.uid) {
+        // A candidate's base: the other candidates the same witness lists in the holder's lower
+        // bounds are collections joined with this one, and their key type is a use of its key
+        // type, as a joined value is a use of an empty literal's element
+        // (`src/ccl/design/collections.md`, "The empty collection's key type comes from its
+        // uses").
+        if let Some((PositionStep::Candidate(i), at)) = position.split_last() {
+            let lower = Rc::clone(holder.bounds(solver).lower());
+            for b in lower.iter() {
+                let bound_ty = b.render_subst(solver).apply_type_in(solver, &b.ty);
+                let Some(witness) = read_at(&bound_ty, at)
+                    .and_then(|sum| sum.peel_refinements().sum())
+                    .and_then(|ws| ws.get(*i))
+                else {
+                    continue;
+                };
+                let crate::ccl::ty::TypeKind::Enumerated(candidates) = witness.type_kind() else {
+                    continue;
+                };
+                // The key type, without what a candidate's own elements refine it to: the
+                // candidate's domain states its membership, and the joined one states its own.
+                for candidate in &candidates {
+                    if let Ok(resolved) = resolve_var_type(solver, candidate.peel_refinements())
+                        && let Some(answer) = offer(resolved.peel_refinements(), partial)
+                    {
+                        return Some(answer);
+                    }
+                }
+            }
+            continue;
+        }
         let holder_ty = Type::Infer(Rc::clone(&holder));
         if let Ok(reading) = coalesce_positive(solver, &holder_ty)
             && let Some(at) = read_at(&reading, &position)
@@ -1580,12 +1400,11 @@ fn payload_trait_default(
         .unwrap_or(crate::ccl::BaseType::Unit)
 }
 
-/// The bases every trait obligation on `v` still accepts, in instance-table order, or
-/// `None` when no obligation watches it.
-fn obligation_choices(
+/// The obligations watching a variable or a variable it flows into.
+fn position_obligations(
     solver: &mut Solver,
     v: &crate::ccl::infer_var::InferVar,
-) -> Option<Vec<crate::ccl::BaseType>> {
+) -> Vec<(Rc<crate::ccl::infer::solver::traits::TraitObligation>, u8)> {
     // The obligations watching the payload, or any variable it flows into: an operand
     // variable an operator minted sits above the payload, as does a variable of a
     // generalized definition the payload reaches from an enclosing scope.
@@ -1612,6 +1431,15 @@ fn obligation_choices(
     }
     // An obligation whose candidates take any type at the position restricts nothing there.
     watches.retain(|(obligation, pos)| !obligation.has_variable_at(*pos));
+    watches
+}
+
+/// The bases every watching obligation accepts, in instance-table order.
+fn obligation_choices(
+    solver: &mut Solver,
+    v: &crate::ccl::infer_var::InferVar,
+) -> Option<Vec<crate::ccl::BaseType>> {
+    let watches = position_obligations(solver, v);
     let ((first, pos), rest) = watches.split_first()?;
     // Every requirement on the payload has to hold at once, so the choices are the
     // *intersection* of what each still accepts. No test separates this from taking
@@ -1670,30 +1498,27 @@ pub(super) fn push_barrier_failures(
                     Some(EdgeReport::Labeled(at)) => map_constrain_err(solver, error, at),
                     None => map_constrain_err(solver, error, label),
                 };
-                errors.push(
-                    LocatedInferError {
-                        error,
-                        node_id: node,
-                        also: Box::default(),
-                        related: RelatedPositions::default(),
-                    }
-                    .with_failure(failure),
-                );
+                errors.push(LocatedInferError::new(error, node).with_failure(failure));
             }
         }
     }
 }
 
+/// Coalesce `expr`: its errors, and each definition the walk checked alone
+/// ([`CoalesceCtx::checked_alone`]), settled as `expr` is.
 pub(super) fn coalesce_pass(
     solver: &mut Solver,
     expr: &mut Expr,
     bound_at_annotation: std::collections::HashSet<Name>,
     definition_telescopes: HashMap<Name, crate::ccl::infer_var::Telescope>,
     instances: Rc<InstanceTable>,
-    use_capabilities: crate::ccl::capabilities::UseCapabilities,
-) -> Vec<LocatedInferError> {
+) -> (Vec<LocatedInferError>, Vec<Expr>) {
     let mut ctx = CoalesceCtx {
-        instance_functions: instances.declared_bindings().cloned().collect(),
+        pass: Pass::Write,
+        plan: Plan::default(),
+        replay: HashMap::new(),
+        walked_predicates: HashMap::new(),
+        instance_functions: instances.function_binders().cloned().collect(),
         instances,
         defining: Vec::new(),
         scope: Vec::new(),
@@ -1704,22 +1529,20 @@ pub(super) fn coalesce_pass(
         failed_type_vars: HashMap::new(),
         reported_at: HashMap::new(),
         discarded_sources: HashMap::new(),
+        checked_alone: Vec::new(),
         lambda_params: Vec::new(),
         errors: Vec::new(),
         pred_memo: PredMemo::new(),
         coalesced_by_origin: HashMap::new(),
         discarding: false,
         specializing: Vec::new(),
-        use_capabilities,
         placed: Vec::new(),
         opaque_params_at: Vec::new(),
         assumptions: Vec::new(),
         occurrences: OccurrenceIndex::default(),
-        #[cfg(debug_assertions)]
-        reads: Vec::new(),
-        #[cfg(debug_assertions)]
-        in_predicate: 0,
+        in_held: 0,
         predicates_in_progress: Vec::new(),
+        held_on_path: Vec::new(),
         #[cfg(debug_assertions)]
         skipped_as_generalized: std::collections::HashSet::new(),
     };
@@ -1730,190 +1553,150 @@ pub(super) fn coalesce_pass(
     ctx.occurrences.add_roots(expr);
     pin_unreached_values(solver, expr, 0, &mut ctx);
     coalesce_node(solver, expr, 0, &mut ctx);
+    debug_assert!(
+        ctx.scope.is_empty() && ctx.placed.is_empty() && ctx.specializing.is_empty(),
+        "coalesce scope must be balanced: every frame/shadow pushed during the \
+         walk is popped when its binder's subtree completes"
+    );
+    settle_open_memberships(solver, &mut ctx);
+    // The write pass's errors are reported where the stamp pass reaches their nodes.
+    for error in std::mem::take(&mut ctx.errors) {
+        ctx.replay.entry(error.node_id).or_default().push(error);
+    }
+    ctx.pass = Pass::Stamp;
+    ctx.current_node = expr.node_id();
+    // The stamp pass reads the graph the write pass left, and records nothing on it.
+    crate::ccl::infer::solver::compact::reading_fixed_graph(solver, |solver| {
+        coalesce_node(solver, expr, 0, &mut ctx)
+    });
+    debug_assert!(
+        ctx.plan.specs.iter().all(|spec| spec.clone.is_none()),
+        "the stamp pass left a planned specialization unstamped"
+    );
+    debug_assert!(
+        ctx.replay.is_empty(),
+        "the stamp pass missed errors at nodes {:?}",
+        ctx.replay.keys().collect::<Vec<_>>()
+    );
+    // Preserve the original errors if a release build misses a node carrying one.
+    let mut unreached: Vec<_> = std::mem::take(&mut ctx.replay)
+        .into_values()
+        .flatten()
+        .collect();
+    unreached.sort_by_key(|e| e.node_id);
+    ctx.errors.extend(unreached);
     decide_suspended_memberships(solver, expr.node_id(), &mut ctx);
     debug_assert!(
         ctx.scope.is_empty(),
         "coalesce scope must be balanced: every frame/shadow pushed during the \
          walk is popped when its binder's subtree completes"
     );
-    // With the whole graph in its final state, re-check every read the walk
-    // performed (skipped on the error path — a failed program's reads are
-    // not expected to be stable).
-    #[cfg(debug_assertions)]
-    if ctx.errors.is_empty() {
-        assert_reads_stable(solver, &ctx.reads);
-    }
     // Every node's capabilities are known once inference ends, those of a node the walk
     // resolves no type at included.
     settle_capabilities(solver, expr);
-    ctx.errors
+    for def in &mut ctx.checked_alone {
+        settle_capabilities(solver, def);
+    }
+    (ctx.errors, ctx.checked_alone)
 }
 
-/// Give each node of `expr` whose capabilities are still a variable what the variable resolves
-/// to, and each exception a node raises the type it resolves to: one a node met earlier in the
-/// walk held may have waited on an obligation below it.
-///
-/// The terms a type holds are nodes too, each with capabilities of its own: a refinement's
-/// predicate, a projection's sum, a family's arguments. A held term whose slots change is
-/// copied at the same ids, and every slot holding it is re-pointed at the copy: the copy is
-/// the same nodes with their slots filled ([`crate::ccl::ccl_utils::PredMemo::replacing`]). Each type in a
-/// slot is closed ([`close_type`]), and so is each ordering requirement a node's capabilities
-/// hold ([`close_requirements`]).
+/// Settle `expr` as its run ends ([`Settler`]): every capability value and ordering requirement
+/// it holds, those of the terms its types hold included.
 ///
 /// A run that fails before coalesce settles here too ([`super::run_once`]): the passes after a
 /// failed inference still read the tree.
 pub(super) fn settle_capabilities(solver: &mut Solver, expr: &mut Expr) {
+    use crate::ccl::infer::solver::held::HoldsSolverState;
     // The walk covers the whole tree, so it reaches every occurrence of each held term, which
     // replacing requires.
-    settle_capabilities_in(solver, expr, &PredMemo::replacing());
+    let memo = PredMemo::replacing();
+    expr.rewrite_held(&mut Settler::new(solver, &memo, &mut ReadSets::default()));
 }
 
 /// Panic on anything of the run's left in `expr` once inference has closed it: a node's
-/// capabilities, or a function type's, that still read a variable, or an ordering requirement
-/// the run has not closed ([`settle_capabilities`]), a node of a term a type holds included.
-/// A pass after inference would read the variable when it reads it.
+/// capabilities, or a function type's, that still read a variable, an ordering requirement
+/// the run has not closed, or a call obligation. A term a type holds is included.
+/// A pass after inference would read the run's state when it reads one.
 #[cfg(debug_assertions)]
 pub(super) fn assert_capabilities_settled(expr: &Expr) {
-    let mut seen = std::collections::HashSet::new();
-    assert_expr_closed(expr, &mut seen);
+    assert_settled(expr, &mut std::collections::HashSet::new());
 }
 
-/// [`assert_capabilities_settled`] of one node and what is below it.
+/// Panic on a capability variable, an ordering requirement not closed, or a call obligation that
+/// `value` still holds once the run is closed ([`assert_capabilities_settled`]), inside a closed
+/// requirement included. `seen` holds the held terms already checked, which types share.
 #[cfg(debug_assertions)]
-fn assert_expr_closed(e: &Expr, seen: &mut std::collections::HashSet<*const Expr>) {
-    for c in [&e.capabilities, &e.own_capabilities] {
-        assert_capabilities_closed(c, &|| format!("the node `{}`", symbolic(e)));
-    }
-    e.walk_type_slots(|ty| assert_type_closed(ty, seen));
-    e.walk_children(|child| assert_expr_closed(child, seen));
-}
-
-/// Panic on a function type in `ty`, or a node of a term it holds, still holding anything of
-/// the run's ([`assert_capabilities_settled`]).
-#[cfg(debug_assertions)]
-pub(super) fn assert_type_closed(ty: &Type, seen: &mut std::collections::HashSet<*const Expr>) {
-    if let Type::Fun { capabilities, .. } = ty {
-        assert_capabilities_closed(capabilities, &|| format!("a function type in `{ty}`"));
-    }
-    ty.walk_held_terms(&mut |term| {
-        if seen.insert(Rc::as_ptr(term)) {
-            assert_expr_closed(term, seen);
-        }
-    });
-    ty.walk_children(|child| assert_type_closed(child, seen));
-}
-
-#[cfg(debug_assertions)]
-fn assert_capabilities_closed(c: &crate::ccl::capabilities::Capabilities, at: &dyn Fn() -> String) {
-    assert!(
-        !c.is_pending(),
-        "the capabilities of {} still read a variable once inference has closed them",
-        at()
-    );
-    if let Some(set) = c.known_set() {
-        for r in &set.requires {
-            if let Some(order) = r.ordering() {
-                assert!(
-                    order.decided.is_some(),
-                    "an ordering requirement in the capabilities of {} is not closed once \
-                     inference has closed them",
-                    at()
-                );
+pub(super) fn assert_settled(
+    value: &dyn crate::ccl::infer::solver::held::HoldsSolverState,
+    seen: &mut std::collections::HashSet<*const Expr>,
+) {
+    use crate::ccl::infer::solver::held::{Held, HeldVisitor};
+    struct Settled<'s>(&'s mut std::collections::HashSet<*const Expr>);
+    impl HeldVisitor for Settled<'_> {
+        fn held(&mut self, held: Held) {
+            match held {
+                Held::Capability(var) => panic!(
+                    "the capability variable {var:?} is still held once inference has closed \
+                     capabilities"
+                ),
+                Held::Ordering(r) => assert!(
+                    r.ordering().is_some_and(|order| order.decided.is_some()),
+                    "an ordering requirement is not closed once inference has closed \
+                     capabilities"
+                ),
+                Held::Obligation(_) => {
+                    panic!("a call obligation survived closing its inference run")
+                }
+                Held::Infer(_) | Held::FunKind(_) => {}
             }
         }
+
+        fn enter_term(&mut self, term: &Rc<Expr>) -> bool {
+            self.0.insert(Rc::as_ptr(term))
+        }
     }
-}
-
-/// [`settle_capabilities`] sharing `memo` across the held terms it rewrites. Whether any slot
-/// changed.
-fn settle_capabilities_in(solver: &mut Solver, expr: &mut Expr, memo: &PredMemo) -> bool {
-    settle_capabilities_reading(solver, expr, memo, &mut ReadSets::default())
-}
-
-/// [`settle_capabilities_in`], children first: a node's union of its children's capabilities
-/// reads the values they held before settling, each of which `read` holds by then.
-fn settle_capabilities_reading(
-    solver: &mut Solver,
-    expr: &mut Expr,
-    memo: &PredMemo,
-    read: &mut ReadSets,
-) -> bool {
-    crate::ccl::ccl_utils::walk_nodes_mut(expr, memo, &|_| true, &mut |e| {
-        settle_node(solver, e, memo, read)
-    })
-}
-
-/// Close `expr`'s own function types ([`close_function_capabilities`]) and give its own
-/// slots what they resolve to, reading through `read`. Whether anything changed.
-fn settle_node(solver: &mut Solver, expr: &mut Expr, memo: &PredMemo, read: &mut ReadSets) -> bool {
-    let mut changed = false;
-    expr.walk_type_slots_mut(|ty| changed |= close_function_capabilities(solver, ty, memo, read));
-    for slot in [&mut expr.capabilities, &mut expr.own_capabilities] {
-        let set = slot
-            .set_reading(solver, &mut read.read)
-            .with_raises_resolved(solver);
-        let (set, closed) = close_requirements(solver, set, memo, read);
-        let settled = crate::ccl::capabilities::Capabilities::known(set);
-        changed |= closed || *slot != settled;
-        *slot = settled;
-    }
-    changed
+    value.walk_held(&mut Settled(seen));
 }
 
 /// Close what a run hands back besides its tree, as [`settle_capabilities`] closes the tree:
-/// each type an error holds, each scheme the run records, and each ordering requirement the
-/// run's top level holds. Nothing the run recorded is left in them to be read once it ends.
+/// each type an error holds, each scheme the run records, and each capability the run's top
+/// level holds. Nothing the run recorded is left in them to be read once it ends.
 pub(super) fn close_outputs(
     solver: &mut Solver,
     errors: &mut [LocatedInferError],
     schemes: &mut [(Name, crate::ccl::infer::solver::display::InferredPoly)],
     top_level: &mut [crate::ccl::capabilities::LocatedCapability],
 ) {
+    use crate::ccl::infer::solver::held::HoldsSolverState;
     let memo = PredMemo::replacing();
     let read = &mut ReadSets::default();
+    let mut settler = Settler::new(solver, &memo, read);
     for e in errors {
         e.error.map_types(&mut |ty| {
             let mut ty = ty.clone();
-            close_type(solver, &mut ty, &memo, read);
+            ty.rewrite_held(&mut settler);
             ty
         });
     }
     for (_, scheme) in schemes {
         for ty in scheme.poly.types_mut() {
-            close_type(solver, ty, &memo, read);
+            ty.rewrite_held(&mut settler);
         }
         for join in &mut scheme.joins {
             for ty in &mut join.operands {
-                close_type(solver, ty, &memo, read);
+                ty.rewrite_held(&mut settler);
             }
         }
     }
     for capability in top_level {
-        if let crate::ccl::capabilities::Capability::Requires(r) = &capability.item
-            && r.ordering().is_some()
-        {
-            let set = crate::ccl::capabilities::CapabilitySet {
-                requires: [r.clone()].into(),
-                ..Default::default()
-            };
-            let (set, _) = close_requirements(solver, set, &memo, read);
-            let closed = set
-                .requires
-                .into_iter()
-                .next()
-                .expect("the requirement closed");
-            capability.item = crate::ccl::capabilities::Capability::Requires(closed);
-        }
+        capability.item.rewrite_held(&mut settler);
     }
 }
 
-/// What a closing pass remembers: each pending value it has read, by allocation
+/// What a settling pass remembers: each pending value it has read, by allocation
 /// ([`crate::ccl::capabilities::Capabilities::set_reading`]), and each ordering requirement it
-/// has closed by allocation or is closing by proof identity. Views of one requirement can
-/// carry different operands after substitution. A requirement's capabilities can hold the
-/// requirement itself, a loop's body requiring what the loop does, so one met while it is
-/// being closed is closed with the answer decided for it and no capabilities: rendering a
-/// requirement writes only the effects it reads, and its answer is decided.
+/// has closed by operand allocation or is closing by proof identity. Views of one proof may
+/// carry different operands.
 #[derive(Default)]
 pub(super) struct ReadSets {
     read: crate::ccl::capabilities::ReadValues,
@@ -1924,120 +1707,145 @@ pub(super) struct ReadSets {
             crate::ccl::capabilities::Requirement,
         ),
     >,
-    closing: HashMap<u32, bool>,
+    closing: HashMap<u32, Closing>,
 }
 
-/// Close `ty` as its run ends: each function type's capabilities become the set they resolve
-/// to, its ordering requirements closed ([`close_requirements`]), and the terms it holds are
-/// settled ([`settle_capabilities_reading`]). Whether anything changed.
-fn close_type(solver: &mut Solver, ty: &mut Type, memo: &PredMemo, read: &mut ReadSets) -> bool {
-    let mut changed = close_function_capabilities(solver, ty, memo, read);
-    changed |= crate::ccl::ccl_utils::walk_held_terms_mut(ty, memo, &(), &mut |term, memo| {
-        settle_capabilities_reading(solver, term, memo, read)
-    });
-    changed
+/// An ordering requirement a settling pass is closing: the run's answer for it, and the stand-in
+/// a requirement nested in its own parts is closed to, once made.
+struct Closing {
+    satisfied: bool,
+    nested: Option<crate::ccl::capabilities::Requirement>,
 }
 
-/// The capabilities of each function type in `ty`, closed.
-fn close_function_capabilities(
-    solver: &mut Solver,
-    ty: &mut Type,
-    memo: &PredMemo,
-    read: &mut ReadSets,
-) -> bool {
-    use crate::ccl::capabilities::{Capabilities, Repr};
-    let mut changed = false;
-    if let Type::Fun { capabilities, .. } = ty {
-        let closed = match capabilities.repr() {
-            Repr::Written(_) => None,
-            Repr::Known(set) => {
-                let (set, closed) = close_requirements(solver, set.clone(), memo, read);
-                closed.then(|| Capabilities::known(set))
-            }
-            Repr::Var(_) | Repr::Children(_) => {
-                let set = capabilities
-                    .set_reading(solver, &mut read.read)
-                    .with_raises_resolved(solver);
-                Some(Capabilities::known(
-                    close_requirements(solver, set, memo, read).0,
-                ))
-            }
-        };
-        if let Some(closed) = closed {
-            *capabilities = closed;
-            changed = true;
+/// The rewrite that closes a run's state as the run ends
+/// ([`crate::ccl::infer::solver::held::HoldsSolverState::rewrite_held`]). Each capability value
+/// becomes the set it resolves to, its raised exceptions at their resolved types. Each ordering
+/// requirement the run has not closed is closed ([`crate::ccl::capabilities::Requirement::closed`]):
+/// whether it is satisfied is decided now, while its capabilities can still say whether an
+/// effect input is open, and what it holds is settled by this same rewrite. A requirement a run
+/// closed is entered like any value. A term a type holds is settled where it stands.
+///
+/// A requirement's capabilities can hold the requirement itself, a loop's body requiring what the
+/// loop does. One met inside its own parts is closed to the run's answer with no capabilities:
+/// rendering a requirement writes only the effects it reads, and its answer is decided.
+pub(super) struct Settler<'s> {
+    solver: &'s mut Solver,
+    memo: &'s PredMemo,
+    read: &'s mut ReadSets,
+    /// How many requirements being closed enclose the value being rewritten.
+    closing: usize,
+}
+
+impl<'s> Settler<'s> {
+    pub(super) fn new(solver: &'s mut Solver, memo: &'s PredMemo, read: &'s mut ReadSets) -> Self {
+        Settler {
+            solver,
+            memo,
+            read,
+            closing: 0,
         }
     }
-    ty.walk_children_mut(|child| {
-        changed |= close_function_capabilities(solver, child, memo, read);
-    });
-    changed
+
+    /// Rewrite the parts of `r`, a requirement being closed, resolving the types they hold.
+    fn close_parts(&mut self, r: &mut crate::ccl::capabilities::Requirement) {
+        self.closing += 1;
+        r.rewrite_ordering_parts(self);
+        self.closing -= 1;
+    }
 }
 
-/// `set` with each ordering requirement the run has not closed closed
-/// ([`crate::ccl::capabilities::Requirement::closed`]): its capabilities and positions hold
-/// nothing of the run's, and whether it is satisfied is what the run decides now, while its
-/// capabilities can still say whether an effect input is open. Whether one was closed.
-#[expect(
-    clippy::mutable_key_type,
-    reason = "a `Requirement` reaches a `Type` only through its trait declaration, and a trait \
-              hashes and orders by its module path and name"
-)]
-fn close_requirements(
-    solver: &mut Solver,
-    set: crate::ccl::capabilities::CapabilitySet,
-    memo: &PredMemo,
-    read: &mut ReadSets,
-) -> (crate::ccl::capabilities::CapabilitySet, bool) {
-    let mut closed = false;
-    let requires = set
-        .requires
-        .iter()
-        .map(|r| match r.ordering() {
-            Some(order) if order.decided.is_none() => {
-                closed = true;
-                let key = Rc::as_ptr(order);
-                if let Some((_, done)) = read.closed.get(&key) {
-                    return done.clone();
-                }
-                if let Some(&satisfied) = read.closing.get(&order.id) {
-                    // Met inside its own parts: closed to the answer decided for it,
-                    // with no capabilities, its positions closed as the rest of the run's.
-                    let mut positions = order.positions.clone();
-                    close_type(solver, &mut positions, memo, read);
-                    return r.closed(
-                        solver,
-                        positions,
-                        crate::ccl::capabilities::Capabilities::none(),
-                        satisfied,
-                    );
-                }
-                let satisfied = r.is_satisfied(solver);
-                read.closing.insert(order.id, satisfied);
-                let capabilities = order
-                    .capabilities
-                    .set_reading(solver, &mut read.read)
-                    .with_raises_resolved(solver);
-                let (capabilities, _) = close_requirements(solver, capabilities, memo, read);
-                let mut positions = order.positions.clone();
-                close_type(solver, &mut positions, memo, read);
-                let done = r.closed(
-                    solver,
-                    positions,
-                    crate::ccl::capabilities::Capabilities::known(capabilities),
-                    satisfied,
-                );
-                read.closing.remove(&order.id);
-                read.closed.insert(key, (Rc::clone(order), done.clone()));
-                done
+impl crate::ccl::infer::solver::held::HeldRewriter for Settler<'_> {
+    /// Inside a requirement being closed, a variable resolves as a node's type does: the
+    /// closed requirement reads what is left of the run once the run has ended. Elsewhere it is
+    /// kept: coalesce decides a node's types, and an error's are reported as found.
+    fn type_variable(&mut self, ty: &Type) -> Option<Type> {
+        if self.closing == 0 {
+            return None;
+        }
+        resolve_var_type(self.solver, ty).ok()
+    }
+
+    fn capabilities(
+        &mut self,
+        capabilities: &crate::ccl::capabilities::Capabilities,
+    ) -> Option<crate::ccl::capabilities::Capabilities> {
+        use crate::ccl::capabilities::{Capabilities, Effect, Repr};
+        match capabilities.repr() {
+            Repr::Written(_) => None,
+            Repr::Known(set)
+                if !set.causes.iter().any(|e| matches!(e, Effect::Raise(_)))
+                    && set.requires.iter().all(|r| r.types().is_empty()) =>
+            {
+                None
             }
-            _ => r.clone(),
+            Repr::Known(_) | Repr::Var(_) | Repr::Children(_) => Some(Capabilities::known(
+                capabilities
+                    .set_reading(self.solver, &mut self.read.read)
+                    .with_types_resolved(self.solver),
+            )),
+        }
+    }
+
+    fn ordering(
+        &mut self,
+        r: &crate::ccl::capabilities::Requirement,
+    ) -> Option<crate::ccl::capabilities::Requirement> {
+        use crate::ccl::capabilities::Capabilities;
+        let order = r.ordering().expect("an ordering requirement");
+        if order.decided.is_some() {
+            return None;
+        }
+        let key = Rc::as_ptr(order);
+        if let Some((_, done)) = self.read.closed.get(&key) {
+            return Some(done.clone());
+        }
+        if let Some(closing) = self.read.closing.get_mut(&order.id) {
+            if let Some(nested) = &closing.nested {
+                return Some(nested.clone());
+            }
+            let satisfied = closing.satisfied;
+            let mut nested = r.closed(
+                self.solver,
+                order.positions.clone(),
+                Capabilities::none(),
+                satisfied,
+            );
+            closing.nested = Some(nested.clone());
+            self.close_parts(&mut nested);
+            if let Some(closing) = self.read.closing.get_mut(&order.id) {
+                closing.nested = Some(nested.clone());
+            }
+            return Some(nested);
+        }
+        let satisfied = r.is_satisfied(self.solver);
+        self.read.closing.insert(
+            order.id,
+            Closing {
+                satisfied,
+                nested: None,
+            },
+        );
+        let mut done = r.closed(
+            self.solver,
+            order.positions.clone(),
+            order.capabilities.clone(),
+            satisfied,
+        );
+        self.close_parts(&mut done);
+        self.read.closing.remove(&order.id);
+        self.read
+            .closed
+            .insert(key, (Rc::clone(order), done.clone()));
+        Some(done)
+    }
+
+    fn held_term(&mut self, held: &mut dyn crate::ccl::ty::HeldTerm) -> bool {
+        use crate::ccl::infer::solver::held::HoldsSolverState;
+        let memo = self.memo;
+        crate::ccl::infer::solver::held::rewrite_held_term(memo, held, |term| {
+            term.rewrite_held(self)
         })
-        .collect();
-    (
-        crate::ccl::capabilities::CapabilitySet { requires, ..set },
-        closed,
-    )
+    }
 }
 
 /// What a run closes as it ends (`src/ccl/design/type-inference.md`, "A run closes what it
@@ -2046,224 +1854,91 @@ fn close_requirements(
 /// minted alike ([`crate::ccl::ty::FunKindVar::closed`]), one per variable. Closing reads
 /// nothing recorded on a variable: coalesce has decided every type a node holds, and an
 /// error's types are reported as found.
-#[derive(Default)]
-pub(super) struct Closer {
+///
+/// Closing is a rewrite of held state ([`crate::ccl::infer::solver::held::HeldRewriter`]), so it
+/// reaches every part a walk of held state reports. A held term is rebuilt through `memo` only
+/// where closing changes it, so one that holds no variable of the run keeps its allocation, and no
+/// copy of it with its ids lives beside it.
+pub(super) struct Closer<'m> {
+    memo: &'m PredMemo,
     kinds: HashMap<crate::ccl::ty::FunKindVarId, Rc<crate::ccl::ty::FunKindVar>>,
-    /// The id each barrier variable closes to, minted for it.
-    barriers: HashMap<crate::ccl::BarrierVarId, InferVarId>,
-    /// How many variables this closing has closed.
-    closed: usize,
 }
 
-impl Closer {
-    /// Close `ty` in place, the terms it holds included.
-    pub(super) fn ty(&mut self, ty: &mut Type, memo: &PredMemo) {
-        match ty {
-            Type::Infer(v) => {
-                *ty = Type::Undetermined(v.uid);
-                self.closed += 1;
-                return;
-            }
-            Type::BarrierVar(b) => {
-                let id = *self
-                    .barriers
-                    .entry(b.uid)
-                    .or_insert_with(crate::ccl::infer_var::fresh_infer_var_id);
-                *ty = Type::Undetermined(id);
-                self.closed += 1;
-                return;
-            }
-            Type::Fun {
-                fun_kind,
-                capabilities,
-                ..
-            } => {
-                if let crate::ccl::ty::FunKind::Var(k) = fun_kind {
-                    *fun_kind = crate::ccl::ty::FunKind::Var(self.kind(k));
-                }
-                self.capabilities(capabilities, memo);
-            }
-            // A held term is rebuilt only where closing changes it, so one that holds no
-            // variable of the run keeps its allocation, and no copy of it with its ids lives
-            // beside it.
-            Type::Refinement(_, refinements) => refinements.rewrite_each(|_, refinement| {
-                memo.rebuild(refinement, &(), |pred| {
-                    self.closes(|closer| closer.expr(pred, memo))
-                });
-            }),
-            _ => {
-                for held in ty.held_terms_mut() {
-                    memo.rebuild(held, &(), |term| {
-                        self.closes(|closer| closer.expr(term, memo))
-                    });
-                }
-            }
-        }
-        ty.walk_children_mut(|child| self.ty(child, memo));
-    }
-
-    /// Whether `f` closed any variable.
-    fn closes(&mut self, f: impl FnOnce(&mut Self)) -> bool {
-        let before = self.closed;
-        f(self);
-        self.closed != before
-    }
-
-    /// Whether this closing has closed any variable.
-    pub(super) fn closed_any(&self) -> bool {
-        self.closed > 0
-    }
-
-    /// A funkind variable's closed copy: itself where no run minted it.
-    fn kind(&mut self, k: &Rc<crate::ccl::ty::FunKindVar>) -> Rc<crate::ccl::ty::FunKindVar> {
-        if k.home().is_none() {
-            return Rc::clone(k);
-        }
-        self.closed += 1;
-        Rc::clone(self.kinds.entry(k.uid).or_insert_with(|| k.closed()))
-    }
-
-    /// Close the types a capability holds, including ordering operands and nested sets.
-    pub(super) fn capability(
-        &mut self,
-        item: &mut crate::ccl::capabilities::Capability,
-        memo: &PredMemo,
-    ) {
-        use crate::ccl::capabilities::{Capability, Effect};
-        match item {
-            Capability::Causes(Effect::Raise(raised)) => self.ty(&mut raised.ty, memo),
-            Capability::Requires(requirement) => {
-                let before = self.closed;
-                let mapped = requirement.map_ordering(|order| {
-                    self.ty(&mut order.positions, memo);
-                    if let Some(iter) = &mut order.iter {
-                        self.ty(iter, memo);
-                    }
-                    self.capabilities(&mut order.capabilities, memo);
-                });
-                if self.closed != before {
-                    *requirement = mapped;
-                }
-            }
-            Capability::Every(every) => {
-                every.except = self.capability_items(std::mem::take(&mut every.except), memo);
-            }
-            Capability::Param(param) => {
-                param.except = self.capability_items(std::mem::take(&mut param.except), memo);
-            }
-            _ => {}
+impl<'m> Closer<'m> {
+    pub(super) fn new(memo: &'m PredMemo) -> Self {
+        Closer {
+            memo,
+            kinds: HashMap::new(),
         }
     }
 
-    #[allow(clippy::mutable_key_type)]
-    fn capability_items(
-        &mut self,
-        items: BTreeSet<crate::ccl::capabilities::Capability>,
-        memo: &PredMemo,
-    ) -> BTreeSet<crate::ccl::capabilities::Capability> {
-        items
-            .into_iter()
-            .map(|mut item| {
-                self.capability(&mut item, memo);
-                item
-            })
-            .collect()
+    /// Close `ty` in place, the terms it holds included; whether it held a variable of the run.
+    pub(super) fn ty(&mut self, ty: &mut Type) -> bool {
+        use crate::ccl::infer::solver::held::HoldsSolverState;
+        ty.rewrite_held(self)
     }
 
-    fn capabilities(
-        &mut self,
-        capabilities: &mut crate::ccl::capabilities::Capabilities,
-        memo: &PredMemo,
-    ) {
-        use crate::ccl::capabilities::{Capabilities, Repr};
-        let before = self.closed;
-        match capabilities.repr() {
-            Repr::Known(set) => {
-                let mut set = set.clone();
-                self.capability_set(&mut set, memo);
-                if self.closed != before {
-                    *capabilities = Capabilities::known(set);
-                }
-            }
-            Repr::Written(written) => {
-                let mut written = written.clone();
-                self.capability_set(&mut written.set, memo);
-                if self.closed != before {
-                    *capabilities = Capabilities::written(written);
-                }
-            }
-            // Detached normal forms also close terms during a run, before their node
-            // capabilities are settled. Closing a term reads no pending capability.
-            Repr::Var(_) | Repr::Children(_) => {}
-        }
-    }
-
-    fn capability_set(
-        &mut self,
-        set: &mut crate::ccl::capabilities::CapabilitySet,
-        memo: &PredMemo,
-    ) {
-        use crate::ccl::capabilities::Capability;
-        set.requires = std::mem::take(&mut set.requires)
-            .into_iter()
-            .map(|r| {
-                let mut item = Capability::Requires(r);
-                self.capability(&mut item, memo);
-                let Capability::Requires(r) = item else {
-                    unreachable!()
-                };
-                r
-            })
-            .collect();
-        set.causes = std::mem::take(&mut set.causes)
-            .into_iter()
-            .map(|e| {
-                let mut item = Capability::Causes(e);
-                self.capability(&mut item, memo);
-                let Capability::Causes(e) = item else {
-                    unreachable!()
-                };
-                e
-            })
-            .collect();
-        set.params = std::mem::take(&mut set.params)
-            .into_iter()
-            .map(|mut param| {
-                param.except = self.capability_items(param.except, memo);
-                param
-            })
-            .collect();
-        set.tops = std::mem::take(&mut set.tops)
-            .into_iter()
-            .map(|mut every| {
-                every.except = self.capability_items(every.except, memo);
-                every
-            })
-            .collect();
-    }
-
-    /// Close every type slot and capability slot of `expr` and of each term under it.
-    pub(super) fn expr(&mut self, expr: &mut Expr, memo: &PredMemo) {
-        for slot in [&mut expr.capabilities, &mut expr.own_capabilities] {
-            self.capabilities(slot, memo);
-        }
-        expr.walk_type_slots_mut(|ty| self.ty(ty, memo));
-        expr.walk_children_mut(|child| self.expr(child, memo));
+    /// Close every type slot and capability slot of `expr` and of each term under it; whether
+    /// it held a variable of the run.
+    pub(super) fn expr(&mut self, expr: &mut Expr) -> bool {
+        use crate::ccl::infer::solver::held::HoldsSolverState;
+        expr.rewrite_held(self)
     }
 
     /// Close each type and term `error` holds, its labels' included.
-    pub(super) fn error(&mut self, error: &mut LocatedInferError, memo: &PredMemo) {
+    pub(super) fn error(&mut self, error: &mut LocatedInferError) {
         error.map_types(&mut |ty| {
             let mut ty = ty.clone();
-            self.ty(&mut ty, memo);
+            self.ty(&mut ty);
             ty
         });
         if let InferError::NoJoinOverBinder { predicate, .. } = &mut error.error {
             let mut term = predicate.clone_preserving_ids();
-            if self.closes(|closer| closer.expr(&mut term, memo)) {
+            if self.expr(&mut term) {
                 *predicate = Rc::new(term);
             }
         }
+    }
+
+    /// A funkind variable's closed copy, one per variable.
+    fn kind(&mut self, k: &Rc<crate::ccl::ty::FunKindVar>) -> Rc<crate::ccl::ty::FunKindVar> {
+        if let Some(closed) = self.kinds.get(&k.uid) {
+            return Rc::clone(closed);
+        }
+        // A proxy binds its original's binders, so its copy binds those of the original's copy.
+        let owner = k.binders_of().map(|owner| self.kind(owner));
+        let closed = k.closed(owner);
+        self.kinds.insert(k.uid, Rc::clone(&closed));
+        closed
+    }
+}
+
+impl crate::ccl::infer::solver::held::HeldRewriter for Closer<'_> {
+    fn type_variable(&mut self, ty: &Type) -> Option<Type> {
+        match ty {
+            Type::Infer(v) => Some(Type::Undetermined(v.uid)),
+            _ => None,
+        }
+    }
+
+    /// A funkind variable no run minted is kept: no run recorded on it.
+    fn fun_kind_variable(
+        &mut self,
+        k: &Rc<crate::ccl::ty::FunKindVar>,
+    ) -> Option<Rc<crate::ccl::ty::FunKindVar>> {
+        k.home().is_some().then(|| self.kind(k))
+    }
+
+    fn obligation(&mut self, slot: &mut CallObligation) -> bool {
+        slot.0.take().is_some()
+    }
+
+    fn held_term(&mut self, held: &mut dyn crate::ccl::ty::HeldTerm) -> bool {
+        use crate::ccl::infer::solver::held::HoldsSolverState;
+        let memo = self.memo;
+        crate::ccl::infer::solver::held::rewrite_held_term(memo, held, |term| {
+            term.rewrite_held(self)
+        })
     }
 }
 
@@ -2278,12 +1953,14 @@ pub(super) fn check_scope_valid(
     scope: &BTreeSet<Name>,
     errors: &mut Vec<LocatedInferError>,
 ) {
-    // Opaque and failed definitions have no value to discharge (ScopeExit::Keep), so
-    // their names can occur in types above their lets. A failed definition is present
-    // only in an error-bearing tree; admitting its name does not admit a successful
-    // transparent definition whose name escaped substitution.
+    // A failed definition has no value to discharge (ScopeExit::Keep), so its name can occur
+    // in types above its `let`. It is present only in an error-bearing tree; admitting its name
+    // does not admit a successful transparent definition whose name escaped substitution. An
+    // opaque binder is bound by its function body, or by the tree's top level, as inference
+    // binds it ([`crate::ccl::infer_var::body_opaque_binders`]).
     let mut scope = scope.clone();
     collect_kept_let_binders(expr, &mut scope);
+    scope.extend(crate::ccl::infer_var::body_opaque_binders(expr));
     check_scope_valid_go(expr, &scope, errors)
 }
 
@@ -2298,7 +1975,7 @@ fn collect_kept_let_binders(expr: &Expr, out: &mut BTreeSet<Name>) -> bool {
     {
         let failed = collect_kept_let_binders(bound_expr, out);
         let body_failed = collect_kept_let_binders(body, out);
-        if binding.transparency == BindingTransparency::Opaque || failed {
+        if failed {
             out.insert(binding.name.clone());
         }
         return failed || body_failed;
@@ -2309,6 +1986,17 @@ fn collect_kept_let_binders(expr: &Expr, out: &mut BTreeSet<Name>) -> bool {
 }
 
 fn check_scope_valid_go(expr: &Expr, scope: &BTreeSet<Name>, errors: &mut Vec<LocatedInferError>) {
+    // A function body binds its opaque binders for the whole of itself.
+    let with_body_binders;
+    let scope = match &expr.node {
+        TypedExprNode::Lambda { body, .. } => {
+            let mut s = scope.clone();
+            s.extend(crate::ccl::infer_var::body_opaque_binders(body));
+            with_body_binders = s;
+            &with_body_binders
+        }
+        _ => scope,
+    };
     // The construction boundary holds from the outside too: a coalesced type is
     // stored, so every dependent function in it spells its own binder as an index.
     // The opening tripwires (`subst::open_codomain`, this file's `Fun`/`Fun` arm)
@@ -2326,30 +2014,26 @@ fn check_scope_valid_go(expr: &Expr, scope: &BTreeSet<Name>, errors: &mut Vec<Lo
     // only the witnesses its own sums bind. Checked on the complete tree, after coalescing has
     // settled every type.
     if crate::ccl::ty::has_free_witness_ref(&expr.ty, &[]) {
-        errors.push(LocatedInferError {
-            error: InferError::ScopeViolation {
+        errors.push(LocatedInferError::new(
+            InferError::ScopeViolation {
                 at: symbolic(expr),
                 ty: Box::new(expr.ty.clone()),
                 unbound: vec!["a witness reference free in its node's type".to_string()],
             },
-            node_id: expr.node_id(),
-            also: Box::default(),
-            related: RelatedPositions::default(),
-        });
+            expr.node_id(),
+        ));
     }
 
     let unbound = crate::ccl::subst::scope_gaps(&expr.ty, |n| scope.contains(n));
     if !unbound.is_empty() {
-        errors.push(LocatedInferError {
-            error: InferError::ScopeViolation {
+        errors.push(LocatedInferError::new(
+            InferError::ScopeViolation {
                 at: symbolic(expr),
                 ty: Box::new(expr.ty.clone()),
                 unbound: unbound.iter().map(|n| n.to_string()).collect(),
             },
-            node_id: expr.node_id(),
-            also: Box::default(),
-            related: RelatedPositions::default(),
-        });
+            expr.node_id(),
+        ));
     }
     // The binders are the ones `for_each_scoped_item` states for every node, so a node that
     // introduces one is checked under it without this walk restating which nodes bind. A
@@ -2550,14 +2234,6 @@ fn assert_pinned_tags_are_unreachable(
     }
 }
 
-#[cfg(not(debug_assertions))]
-fn assert_pinned_tags_are_unreachable(
-    _solver: &mut Solver,
-    _scrutinee: Option<&Expr>,
-    _pinned_tags: &[Label],
-) {
-}
-
 /// Whether a **value** has reached `ty` — as opposed to merely something
 /// determining what it must be.
 ///
@@ -2637,6 +2313,12 @@ fn resolve_binder_slot(
     level: Level,
     ctx: &mut CoalesceCtx,
 ) {
+    // The write pass specializes the uses in the slot's predicates; resolving it is the stamp
+    // pass's.
+    if ctx.pass == Pass::Write {
+        walk_type_predicates(solver, slot, level, ctx);
+        return;
+    }
     let source = slot.clone();
     let (resolved, pending) =
         crate::ccl::infer::solver::coalesce::collecting_memberships(solver, |solver| {
@@ -2658,7 +2340,7 @@ fn settle_node_capabilities(solver: &mut Solver, expr: &mut Expr) {
     for slot in [&mut expr.capabilities, &mut expr.own_capabilities] {
         if slot.is_pending() {
             *slot = crate::ccl::capabilities::Capabilities::known(
-                slot.set_in(solver).with_raises_resolved(solver),
+                slot.set_in(solver).with_types_resolved(solver),
             );
         }
     }
@@ -2681,15 +2363,27 @@ fn decide_memberships(
     let mut with_origins: Option<Vec<crate::ccl::infer::solver::coalesce::PendingMembership>> =
         None;
     for (i, mut m) in pending.into_iter().enumerate() {
+        let refused = ctx
+            .plan
+            .refused_memberships
+            .iter()
+            .any(|other| m.same_membership(other));
         coalesce_type_predicates(solver, &mut m.found, level, ctx);
+        let kind = resolved_kind(solver, &m.kind, level, ctx);
         let admitted = crate::ccl::infer::solver::constrain::admits_resolved(
             solver,
             &m.found,
-            &m.kind,
+            &kind,
             &m.witnesses,
             &ResolvingScope(&ctx.binders),
         );
-        if !admitted {
+        if !admitted
+            || (refused
+                && kind
+                    .children()
+                    .iter()
+                    .any(crate::ccl::subst::type_contains_infer))
+        {
             if with_origins.is_none() {
                 let (_, again) =
                     crate::ccl::infer::solver::coalesce::collecting_memberships(solver, |solver| {
@@ -2715,6 +2409,99 @@ fn decide_memberships(
             let label = label(solver);
             ctx.push_position_error(solver, Some(position), map_coalesce_err(err, &label));
         }
+    }
+}
+
+/// `kind` with each type it holds resolved, predicates included, as a membership's found type
+/// is: a membership decided at materialization compares two types. A bound still a variable
+/// would be constrained rather than read, recording on the graph the stamp pass reads; one
+/// that does not resolve stays as it is, and the check abstains on it
+/// ([`admits_resolved`](crate::ccl::infer::solver::constrain::admits_resolved)).
+fn resolved_kind(
+    solver: &mut Solver,
+    kind: &crate::ccl::ty::TypeKind,
+    level: Level,
+    ctx: &mut CoalesceCtx,
+) -> crate::ccl::ty::TypeKind {
+    let mut resolved = Vec::new();
+    for ty in kind.children() {
+        let mut ty = resolve_var_type(solver, ty).unwrap_or_else(|_| ty.clone());
+        coalesce_type_predicates(solver, &mut ty, level, ctx);
+        resolved.push(ty);
+    }
+    let mut resolved = resolved.into_iter();
+    kind.map_children(|_| {
+        resolved
+            .next()
+            .expect("one resolved type per type the kind holds")
+    })
+}
+
+/// Relate each variable to the bound its membership names wherever that bound is still open, so
+/// the stamp pass reads a graph no membership check writes to.
+///
+/// A membership `𝑑 ∈ SubtypesOf(𝐵)` is the edge `𝑑 <: 𝐵`. Solving defers it while `𝑑` is a
+/// variable, and an annotation hole `𝐵` (`g: Map(_, _) = …`) has no other bound. Each variable
+/// carrying such a membership is materialized, and every membership its materialization collects
+/// whose bound still resolves to an open type is recorded
+/// ([`settle_open_membership`](crate::ccl::infer::solver::constrain::settle_open_membership)). A
+/// recording can open another, so the sweep runs until one records nothing. See
+/// `src/ccl/design/type-inference.md`, "Membership is decided at materialization".
+fn settle_open_memberships(solver: &mut Solver, ctx: &mut CoalesceCtx) {
+    let mut settled = Vec::new();
+    loop {
+        let mut recorded = false;
+        for var in solver.infer_vars().to_vec() {
+            let kinds = var.bounds(solver).type_kinds.clone();
+            if !kinds.iter().any(|k| bound_is_open(solver, k)) {
+                continue;
+            }
+            let (resolved, pending) =
+                crate::ccl::infer::solver::coalesce::collecting_memberships(solver, |solver| {
+                    resolve_var_type(solver, &Type::Infer(Rc::clone(&var)))
+                });
+            if resolved.is_err() {
+                continue;
+            }
+            for m in pending {
+                if !bound_is_open(solver, &m.kind)
+                    || settled
+                        .iter()
+                        .chain(&ctx.plan.refused_memberships)
+                        .any(|other| m.same_membership(other))
+                {
+                    continue;
+                }
+                let admitted = crate::ccl::infer::solver::constrain::settle_open_membership(
+                    solver,
+                    &m.found,
+                    &m.kind,
+                    &m.witnesses,
+                    &ResolvingScope(&ctx.binders),
+                );
+                if admitted {
+                    settled.push(m);
+                } else {
+                    ctx.plan.refused_memberships.push(m);
+                }
+                recorded = true;
+            }
+        }
+        if !recorded {
+            break;
+        }
+    }
+}
+
+/// Whether `kind` bounds its members by a type that does not resolve to a closed type.
+fn bound_is_open(solver: &mut Solver, kind: &crate::ccl::ty::TypeKind) -> bool {
+    match kind {
+        crate::ccl::ty::TypeKind::SubtypesOf(b) => {
+            crate::ccl::subst::type_contains_infer(b)
+                && resolve_var_type(solver, b)
+                    .map_or(true, |b| crate::ccl::subst::type_contains_infer(&b))
+        }
+        _ => false,
     }
 }
 
@@ -2796,8 +2583,9 @@ impl crate::ccl::infer::solver::smt::ScopeEnv for ResolvingScope<'_> {
 /// Resolve expression and binder types while specializing generalized uses.
 ///
 /// Children resolve before their parent; applications visit the function before
-/// the argument. Pins may add bounds, but must not invalidate prior reads.
-/// See `src/ccl/design/type-inference.md`, "Coalesce ordering and read stability".
+/// the argument. The write pass pins and specializes, and the stamp pass resolves every
+/// node from the graph that leaves ([`Pass`]). See `src/ccl/design/type-inference.md`,
+/// "Coalescing in two passes".
 ///
 /// Binder slots and predicates require explicit visits beyond expression children.
 /// Let RHSs and mutable initializers retain emission's one-level increment.
@@ -2808,6 +2596,11 @@ fn coalesce_node(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: &mut C
     // for its own extent, so an error is blamed on the node that raised it
     // rather than on an ancestor. Mirrors `emit_node` / `check_node`.
     let prev = std::mem::replace(&mut ctx.current_node, expr.node_id());
+    if ctx.pass == Pass::Stamp
+        && let Some(raised) = ctx.replay.remove(&expr.node_id())
+    {
+        ctx.errors.extend(raised);
+    }
     // One stack frame per node over the whole tree; grow on demand, as the other
     // pass-level walks do.
     crate::util::ensure_sufficient_stack(|| coalesce_node_inner(solver, expr, level, ctx));
@@ -2817,39 +2610,38 @@ fn coalesce_node(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: &mut C
 /// The body of [`coalesce_node`]; see the wrapper for the per-error blame
 /// bookkeeping it is wrapped in.
 fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: &mut CoalesceCtx) {
-    // `c ▷ Iterable::elements` over a structural collection is `c`: the collection rule
-    // answered its obligation, so the collection is its own `Elements` and `elements` the
-    // identity (`src/ccl/design/type-inference.md`, "A collection is answered off the
-    // table"). The call goes before anything reads it, here and in each copy a predicate
-    // holds, so no pass after inference meets it.
-    if !ctx.discarding
-        && let Some(collection) = elements_of_a_collection(solver, expr)
-    {
-        *expr = collection;
-        return coalesce_node_inner(solver, expr, level, ctx);
+    let expr_id = expr.node_id();
+    if ctx.pass == Pass::Stamp && ctx.plan.stopped.contains(&expr_id) {
+        return;
     }
-    if !ctx.discarding {
-        dispatch_operator(solver, expr, ctx);
-    }
-    // A trait function's call answered by an instance whose `def`s implement it becomes a use of
-    // the function the instance's `def` binds, before anything reads the node: the use then
-    // specializes below, as any use of a generalized definition does. A walk whose types are
-    // dropped resolves nothing to choose by: its operands are the definition's own, and
-    // each use's clone chooses at its own types.
+    let rewrites = rewrites_here(ctx);
+    // A call a trait answers becomes what its obligation's answer says, before anything reads
+    // the node, here and in each copy a predicate holds, so no pass after inference meets it
+    // (`src/ccl/design/type-inference.md`, "A call reads its obligation's answer"). A walk
+    // whose types are dropped carries out no answer: the definition's own obligations are
+    // answered by its assumptions, and each use's clone carries out its copies' answers.
     let mut instance_call = false;
-    if matches!(expr.node, TypedExprNode::TraitFn { .. }) && !ctx.discarding {
-        match matching_instance(solver, expr, ctx) {
-            Err(error) => {
-                ctx.push_error(error);
+    if rewrites && !ctx.discarding {
+        // `c ▷ Iterable::elements` whose obligation the collection rule answered is `c`: the
+        // collection is its own `Elements`, and `elements` the identity
+        // (`src/ccl/design/type-inference.md`, "A collection is answered off the table").
+        if let Some(collection) = elements_of_a_collection(expr) {
+            *expr = collection;
+            return coalesce_node_inner(solver, expr, level, ctx);
+        }
+        dispatch_operator(solver, expr, &ctx.instances);
+        // A trait function's call answered by an instance whose `def`s implement it becomes a
+        // use of the function the instance's `def` binds: the use then specializes below, as
+        // any use of a generalized definition does.
+        if let TypedExprNode::TraitFn { obligation, .. } = &expr.node
+            && let Some(Answer::Instance(instance)) = obligation.get().map(|o| o.answer())
+            && instance.binds_functions()
+        {
+            if !use_instance_function(expr, &instance, ctx) {
+                ctx.plan.stopped.insert(expr.node_id());
                 return;
             }
-            Ok(Some(instance)) => {
-                if instance.binds_functions() && !use_instance_function(expr, &instance, ctx) {
-                    return;
-                }
-                instance_call = true;
-            }
-            Ok(None) => {}
+            instance_call = true;
         }
     }
     // A method call emission deferred becomes a use of the method its receiver's type
@@ -2858,13 +2650,15 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
     // refuses one its definition leaves open, and coalescing follows no error.
     if let TypedExprNode::Method {
         candidates,
-        deferred: Some(call),
+        obligation,
         ..
     } = &mut expr.node
+        && let Some(call) = obligation.get()
+        && rewrites
     {
-        let selected = call
-            .selected_instance()
-            .expect("emission refuses a method call nothing resolves");
+        let Answer::Instance(selected) = call.answer() else {
+            panic!("emission refuses a method call nothing resolves, got {call:?}")
+        };
         let [InstanceHead::Nominal(decl)] = selected.heads() else {
             unreachable!("a method's row is headed by the type declaring it")
         };
@@ -2879,7 +2673,10 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
     if let TypedExprNode::Var(name) = &expr.node
         && let Some(frame_idx) = lookup_generalized(&ctx.scope, name)
     {
-        specialize_use(solver, expr, frame_idx, instance_call, ctx);
+        match ctx.pass {
+            Pass::Write => specialize_use(solver, expr, frame_idx, instance_call, ctx),
+            Pass::Stamp => stamp_use(solver, expr, frame_idx, ctx),
+        }
         return;
     }
     // A generalized `let` rebuilds itself around its body's demanded
@@ -2915,16 +2712,15 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
         | TypedExprNode::Reading(_)
         | TypedExprNode::Proj(_) => {}
         TypedExprNode::Apply { function, argument } => {
-            // Specialization can deposit demands on the argument's variables.
-            // Read the argument only after those pins; see
-            // `src/ccl/design/type-inference.md`, "Coalesce ordering and read stability".
             coalesce_node(solver, function, level, ctx);
             coalesce_node(solver, argument, level, ctx);
             // A projection requirement does not determine its input's width.
             // Use the resolved argument; predicates reach this same branch.
             // See `src/ccl/design/type-inference.md`,
             // "Closing the single-sided blind spots (no separate pass)".
-            specialize_projection_domain(function, &argument.ty);
+            if ctx.pass == Pass::Stamp {
+                specialize_projection_domain(function, &argument.ty);
+            }
         }
         // **A cast's predicates are read once, below, after its two slots converge.** The
         // `target` is a type slot the `expr.ty` walk does not reach, so it needs its own
@@ -2943,13 +2739,25 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
             coalesce_node(solver, left, level, ctx);
             coalesce_node(solver, right, level, ctx);
         }
-        TypedExprNode::UnaryOp(_, inner) | TypedExprNode::Borrow(inner) => {
-            coalesce_node(solver, inner, level, ctx)
+        TypedExprNode::UnaryOp(_, inner, _) => coalesce_node(solver, inner, level, ctx),
+        TypedExprNode::Borrow(place) => {
+            for key in place.indices_mut() {
+                coalesce_node(solver, key, level, ctx);
+            }
+            if let Some(root_ty) = &mut place.root_ty {
+                resolve_binder_slot(
+                    solver,
+                    root_ty,
+                    || format!("borrow of `{}`", place.root),
+                    level,
+                    ctx,
+                );
+            }
         }
         TypedExprNode::Lambda { params, body } => {
             // Before the body reads the parameters. In a walk whose types are dropped, an
             // unbounded parameter is the definition's own, and the uses supply it.
-            if !ctx.discarding {
+            if ctx.pass == Pass::Write && !ctx.discarding {
                 pin_unobservable_param(solver, &expr.ty, ctx);
             }
             let names: Vec<Name> = params.iter().map(|p| p.name.clone()).collect();
@@ -3034,6 +2842,7 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
             binding,
             init,
             body,
+            ..
         } => {
             coalesce_node(solver, init, level + 1, ctx);
             let name = binding.name.clone();
@@ -3065,6 +2874,9 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
         TypedExprNode::Compose(elts) => {
             for e in elts.iter_mut() {
                 coalesce_node(solver, e, level, ctx);
+            }
+            if ctx.pass == Pass::Write {
+                return walk_annotation_predicates(solver, expr, level, ctx);
             }
             // A direct projection's requirement can omit untouched input fields.
             // Specialize its domain from the preceding resolved codomain, then
@@ -3178,31 +2990,40 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
             // one recorded on the *variable* to resolve consistently everywhere it
             // appears. The scrutinee is such an occurrence — its type is the
             // variant these payload variables sit inside — so the pin precedes its
-            // walk, not just the branches'. Pinning after it would leave the
-            // scrutinee's reading of the payload stale, which is the ordering
-            // invariant `assert_reads_stable` enforces. The pin reads only the
-            // constraint graph, which emission has already finished building, so
-            // nothing here depends on the scrutinee having been coalesced.
+            // walk, not just the branches': the pins of a scrutinee's own subtree read
+            // the payload variables too. The pin reads only the constraint graph,
+            // which emission has already finished building, so nothing here depends
+            // on the scrutinee having been coalesced.
             //
             // In a walk whose types are dropped — a definition checked alone, or dead
             // code — a scrutinee no value reaches stands for what the uses supply, so
             // an arm with no value at its payload is not unreachable: its payload is
             // a parameter of the definition, and pinning it would decide a type no
             // use chose.
-            let pin = !ctx.discarding
-                || scrutinee
-                    .as_ref()
-                    .is_some_and(|s| value_reaches(solver, &s.ty));
-            let pinned_tags: Vec<Label> = branches
-                .iter()
-                .filter_map(|b| b.pattern.as_ref())
-                .filter(|p| pin && pin_unobservable_arm_payload(solver, p, ctx))
-                .map(|p| p.tag())
-                .collect();
+            if ctx.pass == Pass::Write {
+                let pin = !ctx.discarding
+                    || scrutinee
+                        .as_ref()
+                        .is_some_and(|s| value_reaches(solver, &s.ty));
+                let pinned_tags: Vec<Label> = branches
+                    .iter()
+                    .filter_map(|b| b.pattern.as_ref())
+                    .filter(|p| pin && pin_unobservable_arm_payload(solver, p, ctx))
+                    .map(|p| p.tag())
+                    .collect();
+                #[cfg(debug_assertions)]
+                ctx.plan.pinned_tags.insert(expr_id, pinned_tags);
+                #[cfg(not(debug_assertions))]
+                let _ = pinned_tags;
+            }
             if let Some(s) = scrutinee {
                 coalesce_node(solver, s, level, ctx);
             }
-            assert_pinned_tags_are_unreachable(solver, scrutinee.as_deref(), &pinned_tags);
+            #[cfg(debug_assertions)]
+            if ctx.pass == Pass::Stamp {
+                let pinned_tags = ctx.plan.pinned_tags.remove(&expr_id).unwrap_or_default();
+                assert_pinned_tags_are_unreachable(solver, scrutinee.as_deref(), &pinned_tags);
+            }
             // An arm knows which constructor built the value it matched, and a default arm
             // which ones did not (`src/ccl/design/type-inference.md`, "Arm facts").
             let case_facts = match scrutinee.as_deref() {
@@ -3243,7 +3064,7 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
         TypedExprNode::NominalCtor { payload, .. } => {
             // Before anything reads the value's type. In a walk whose types are dropped, an
             // argument nothing determines is the definition's own, and the uses supply it.
-            if !ctx.discarding {
+            if ctx.pass == Pass::Write && !ctx.discarding {
                 pin_unobservable_ctor_args(solver, &expr.ty, ctx);
             }
             coalesce_node(solver, payload, level, ctx);
@@ -3267,6 +3088,9 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
         // which reports it.
         TypedExprNode::Feed { value, row, .. } => {
             coalesce_node(solver, value, level, ctx);
+            if ctx.pass == Pass::Write {
+                return walk_annotation_predicates(solver, expr, level, ctx);
+            }
             let source = row.clone();
             let (resolved, pending) =
                 crate::ccl::infer::solver::coalesce::collecting_memberships(solver, |solver| {
@@ -3289,8 +3113,8 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
         // survives inference silently: the pre-desugar wall tolerates residual `Infer`
         // (`collect_type_errors`, [`Strictness`]), so it surfaces only once a later phase
         // reads the slot and puts the type somewhere reachable.
-        TypedExprNode::MutWrite { key, value, .. } => {
-            if let Some(key) = key {
+        TypedExprNode::MutWrite { place, value } => {
+            for key in place.indices_mut() {
                 coalesce_node(solver, key, level, ctx);
             }
             coalesce_node(solver, value, level, ctx);
@@ -3397,6 +3221,9 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
     // whose *element* types disagree), the parameter slot fails too and the error surfaces
     // from there instead. Deferring says which position owns the answer, not that there is
     // one.
+    if ctx.pass == Pass::Write {
+        return walk_annotation_predicates(solver, expr, level, ctx);
+    }
     if let TypedExprNode::Var(name) = &expr.node
         && ctx.is_lambda_param(name)
         && matches!(
@@ -3406,11 +3233,10 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
     {
         return;
     }
-    // The node rendered for a message, only where one is written: an error, or a debug read
-    // record. Rendering spells the node's whole subtree, so rendering every node would cost
-    // time quadratic in the tree's depth. The read record and the resolution error below
-    // render the node before the arms after them change it; a failed membership renders it
-    // as coalescing leaves it.
+    // The node rendered for a message, only where one is written. Rendering spells the
+    // node's whole subtree, so rendering every node would cost time quadratic in the tree's
+    // depth. The resolution error below renders the node before the arms after it change it;
+    // a failed membership renders it as coalescing leaves it.
     let label = |solver: &mut Solver, expr: &Expr| {
         crate::ccl::symbolic::symbolic_in(&crate::ccl::ty::RenderCtx::new(solver), expr)
     };
@@ -3452,7 +3278,6 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
                 // may overwrite `expr.ty` afterwards via *structural* recovery
                 // — `specialize_projection_domain`, let-closing — which is not a
                 // graph read and so is not what this guards.)
-                ctx.record_read(&expr.ty, &ty, || label(solver, expr));
                 expr.ty = ty;
                 // The node's capabilities and its own, resolved as its type is (`src/ccl/design/
                 // type-inference.md`, "4.9 Capabilities").
@@ -3583,46 +3408,159 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
     });
 
     // A compiler instance builds its function at the type the call resolved to, so it is
-    // chosen once that type is.
-    if matches!(expr.node, TypedExprNode::TraitFn { .. })
+    // built once that type is.
+    if let TypedExprNode::TraitFn {
+        trait_,
+        function,
+        obligation,
+        ..
+    } = &expr.node
         && !ctx.discarding
-        && let Ok(Some(instance)) = matching_instance(solver, expr, ctx)
     {
-        build_instance_function(solver, expr, &instance);
+        match obligation.get().map(|o| o.answer()) {
+            Some(Answer::Instance(instance)) => build_instance_function(solver, expr, &instance),
+            _ => ctx.push_error(InferError::UnresolvedTraitFunction {
+                trait_: trait_.to_string(),
+                function: function.to_string(),
+            }),
+        }
     }
     if !ctx.discarding {
-        run_instance_primitive(solver, expr, &ctx.instances);
+        run_instance_primitive(expr, &ctx.instances);
     }
+}
+
+/// The write pass at the end of a node: the predicates on the node's types, the slots emission
+/// typed an annotation's predicates on (`emit_annotation_predicates`), each walked as a tree of
+/// its own so that a use of a generalized binding inside one is specialized, and its clone
+/// pinned, before the stamp pass reads anything.
+///
+/// The stamp pass meets these predicates again, and copies of them: resolving a type copies the
+/// predicates it carries, and a substitution acting on one rewrites its terms. A copy's use is
+/// served by the specialization of the use it copies: the same instantiation, or one its key
+/// shares ([`stamp_use`]).
+fn walk_annotation_predicates(
+    solver: &mut Solver,
+    expr: &mut Expr,
+    level: Level,
+    ctx: &mut CoalesceCtx,
+) {
+    let mut slots: Vec<Type> = vec![expr.ty.clone()];
+    slots.extend(expr.user_annotation.clone());
+    let binding = |b: &TypedBinding, slots: &mut Vec<Type>| {
+        slots.push(b.ty.clone());
+        slots.extend(b.user_annotation.as_ref().map(|a| a.ty.clone()));
+    };
+    match &expr.node {
+        TypedExprNode::Cast { target, .. } => slots.push(target.clone()),
+        TypedExprNode::Feed { row, .. } => slots.push(row.clone()),
+        TypedExprNode::Lambda { params, .. } => {
+            for param in params {
+                binding(param, &mut slots);
+            }
+        }
+        TypedExprNode::Let { binding: b, .. } | TypedExprNode::MutDecl { binding: b, .. } => {
+            binding(b, &mut slots)
+        }
+        _ => {}
+    }
+    for slot in &slots {
+        walk_type_predicates(solver, slot, level, ctx);
+    }
+    // Application substitutes its argument into the codomain. A predicate reached
+    // through that result's bounds can contain another instantiation of a generalized
+    // use, so plan the materialized result while pins are still allowed.
+    if matches!(expr.node, TypedExprNode::Apply { .. })
+        && let Ok(ty) = solver.read_for_specialization(|solver| resolve_var_type(solver, &expr.ty))
+    {
+        walk_type_predicates(solver, &ty, level, ctx);
+    }
+}
+
+/// [`walk_annotation_predicates`] for one type: each predicate it carries, once per allocation.
+fn walk_type_predicates(solver: &mut Solver, ty: &Type, level: Level, ctx: &mut CoalesceCtx) {
+    fn collect(ty: &Type, out: &mut Vec<Rc<Expr>>) {
+        use crate::ccl::ty::HeldTerm;
+        match ty {
+            Type::Refinement(_, refinements) => {
+                out.extend(refinements.iter().map(|r| Rc::clone(r.held())))
+            }
+            Type::WitnessProjection(p) => out.push(Rc::clone(p.held())),
+            Type::FamilyApp(app) => out.extend(app.args.iter().map(|a| Rc::clone(a.held()))),
+            _ => {}
+        }
+        ty.walk_children(|child| collect(child, out));
+    }
+    let mut predicates = Vec::new();
+    collect(ty, &mut predicates);
+    for predicate in predicates {
+        let at = Rc::as_ptr(&predicate);
+        if ctx.walked_predicates.contains_key(&at) {
+            continue;
+        }
+        // The stamp pass would refuse the same input; this walk would not reach it.
+        assert_resolution_not_repeated(&ctx.held_on_path, &predicate);
+        ctx.walked_predicates.insert(at, Rc::clone(&predicate));
+        // A copy at the predicate's own ids: what the write pass decides for a use inside it,
+        // the stamp pass finds by that use's node.
+        let mut walked = predicate.clone_preserving_ids();
+        ctx.held_on_path.push(Rc::clone(&predicate));
+        ctx.in_held += 1;
+        coalesce_node(solver, &mut walked, level, ctx);
+        ctx.in_held -= 1;
+        ctx.held_on_path.pop();
+    }
+}
+
+/// Whether the walk rewrites the node it is at before reading it: a trait function's call
+/// into a use of the instance's function, an operator into a call, a collection's `elements`
+/// into the collection. The write pass rewrites the tree, and the stamp pass each predicate,
+/// whose copies the write pass never meets: a type's predicates are made as its types are
+/// read.
+fn rewrites_here(ctx: &CoalesceCtx) -> bool {
+    ctx.pass == Pass::Write || ctx.in_held > 0
 }
 
 /// Replace an arithmetic operator answered by an instance whose `def`s implement it with the call of
 /// the instance's function the operator makes ([`OperatorCall`]): `a + b` is `add` of
-/// `(a, b)`. The walk then reaches the call's `TraitFn` as it reaches any trait function's,
-/// which becomes a use of the instance's function (`src/ccl/design/type-inference.md`, "An
-/// operator's instance"). An operator a `@Builtin` instance answers stays, and runs that
-/// instance's primitive ([`run_instance_primitive`]); a comparison calls no function.
-fn dispatch_operator(solver: &mut Solver, expr: &mut Expr, ctx: &CoalesceCtx) {
-    let (call, operands): (OperatorCall, Vec<&Expr>) = match &expr.node {
-        TypedExprNode::BinOp { left, op, right } => {
-            match OperatorCall::of_binop(*op, &ctx.instances) {
-                Some(call) => (call, vec![&**left, &**right]),
-                None => return,
-            }
-        }
-        TypedExprNode::UnaryOp(op, inner) => match OperatorCall::of_unary(*op, &ctx.instances) {
-            Some(call) => (call, vec![&**inner]),
-            None => return,
-        },
+/// `(a, b)`. The call's `TraitFn` holds the operator's obligation, and the walk reaches it
+/// as it reaches any trait function's, which becomes a use of the instance's function
+/// (`src/ccl/design/type-inference.md`, "An operator's instance"). An operator a `@Builtin`
+/// instance answers stays, and runs that instance's primitive ([`run_instance_primitive`]); a
+/// comparison calls no function.
+fn dispatch_operator(solver: &mut Solver, expr: &mut Expr, instances: &InstanceTable) {
+    let (call, operands, obligation) = match &expr.node {
+        TypedExprNode::BinOp {
+            left,
+            op,
+            right,
+            obligation,
+        } => (
+            OperatorCall::of_binop(*op, instances),
+            vec![&**left, &**right],
+            obligation,
+        ),
+        TypedExprNode::UnaryOp(op, inner, obligation) => (
+            OperatorCall::of_unary(*op, instances),
+            vec![&**inner],
+            obligation,
+        ),
         _ => return,
+    };
+    let Some(call) = call else {
+        return;
     };
     let Some(function) = call.function() else {
         return;
     };
-    // Resolving the operands copies their refinements' predicates, so it waits for an
-    // instance whose `def`s implement it to choose between.
-    if !ctx.instances.binds_functions_of(&call.trait_) {
+    let Some(Answer::Instance(instance)) = obligation.get().map(|o| o.answer()) else {
+        return;
+    };
+    if !instance.binds_functions() {
         return;
     }
+    let obligation = obligation.clone();
+    // The call is typed by its function's signature at the operands' types.
     let Ok(types) = operands
         .iter()
         .map(|e| {
@@ -3633,14 +3571,7 @@ fn dispatch_operator(solver: &mut Solver, expr: &mut Expr, ctx: &CoalesceCtx) {
     else {
         return;
     };
-    let bound = ctx
-        .instances
-        .instances(&call.trait_)
-        .iter()
-        .any(|i| i.binds_functions() && i.matches(solver, &types));
-    if bound {
-        call_instance_function(solver, expr, &call, function, types);
-    }
+    call_instance_function(solver, expr, &call, function, types, obligation);
 }
 
 /// Bind `value` to a fresh name around the term `body` builds from a read of it.
@@ -3653,13 +3584,15 @@ fn bind(value: Expr, body: impl FnOnce(Expr) -> Expr) -> Expr {
 }
 
 /// Rewrite an operator a declared instance answers into the call its [`OperatorCall`]
-/// makes, at the operands' resolved `types`, keeping the node's identity and its type.
+/// makes, at the operands' resolved `types`, keeping the node's identity and its type. The
+/// call holds the operator's `obligation`.
 fn call_instance_function(
     solver: &mut Solver,
     expr: &mut Expr,
     call: &OperatorCall,
     function: &str,
     types: Vec<Type>,
+    obligation: CallObligation,
 ) {
     let id = expr.node_id();
     let ty = expr.ty.clone();
@@ -3670,7 +3603,7 @@ fn call_instance_function(
     );
     let mut operands = match std::mem::replace(&mut expr.node, TypedExprNode::Defer) {
         TypedExprNode::BinOp { left, right, .. } => vec![*left, *right],
-        TypedExprNode::UnaryOp(_, inner) => vec![*inner],
+        TypedExprNode::UnaryOp(_, inner, _) => vec![*inner],
         _ => unreachable!("`dispatch_operator` rewrites an operator"),
     };
     let Signature {
@@ -3701,6 +3634,7 @@ fn call_instance_function(
         function: function.into(),
         operands: types,
         assoc: Vec::new(),
+        obligation,
     })
     .with_ty(replace_params(
         &function_over(inputs, output.clone()),
@@ -3720,9 +3654,16 @@ fn call_instance_function(
 /// Make an operator a compiler instance answers run that instance's primitive: `+` of two
 /// strings is `Concat`. An operator whose primitive is what it already computes keeps its
 /// own kind, so a `^` sibling (`^-` answered by `Sub`) keeps the operation its result type
-/// names.
-fn run_instance_primitive(solver: &mut Solver, expr: &mut Expr, instances: &InstanceTable) {
-    let TypedExprNode::BinOp { left, op, right } = &mut expr.node else {
+/// names. The operator then lets go of its obligation: no node holds solver state past
+/// inference.
+fn run_instance_primitive(expr: &mut Expr, instances: &InstanceTable) {
+    let obligation = match &mut expr.node {
+        TypedExprNode::BinOp { obligation, .. } | TypedExprNode::UnaryOp(_, _, obligation) => {
+            std::mem::take(obligation)
+        }
+        _ => return,
+    };
+    let TypedExprNode::BinOp { op, .. } = &mut expr.node else {
         return;
     };
     let Some(call) = OperatorCall::of_binop(*op, instances) else {
@@ -3731,66 +3672,27 @@ fn run_instance_primitive(solver: &mut Solver, expr: &mut Expr, instances: &Inst
     let Some(function) = call.function() else {
         return;
     };
-    let types = [
-        crate::ccl::ccl_utils::strip_refinements_in(solver, &left.ty),
-        crate::ccl::ccl_utils::strip_refinements_in(solver, &right.ty),
-    ];
-    let primitive = instances
-        .instances(&call.trait_)
-        .iter()
-        .find(|i| i.matches(solver, &types))
-        .and_then(|i| match i.implementation(function) {
-            Some(Implementation::Primitive(InstanceBody::Binary(primitive))) => Some(*primitive),
-            _ => None,
-        });
-    if let Some(primitive) = primitive
-        && primitive != op.unrefined()
+    let Some(Answer::Instance(instance)) = obligation.get().map(|o| o.answer()) else {
+        return;
+    };
+    if let Some(Implementation::Primitive(InstanceBody::Binary(primitive))) =
+        instance.implementation(function)
+        && *primitive != op.unrefined()
     {
-        *op = primitive;
+        *op = *primitive;
     }
 }
 
-/// The collection `expr` walks, when it is `c ▷ Iterable::elements` and `c`'s type resolves to
-/// a structural collection; the call's argument is moved out of it.
-///
-/// `c`'s type is read at the call's operand, or at `c` itself where the operand has not
-/// resolved: a tree whose inference failed has its argument typed and its operand unsettled.
-pub(crate) fn elements_of_a_collection(solver: &mut Solver, expr: &mut Expr) -> Option<Expr> {
-    elements_of_a_collection_reading(solver, expr, &mut |solver, ty| {
-        resolve_var_type(solver, ty).ok()
-    })
-}
-
-/// [`elements_of_a_collection`] in a tree its run has closed, each type read as it stands: the
-/// run resolved what it could, and nothing of it is left to resolve.
-pub(crate) fn elements_of_a_closed_collection(expr: &mut Expr) -> Option<Expr> {
-    elements_of_a_collection_reading(&mut Solver::new(), expr, &mut |_, ty| Some(ty.clone()))
-}
-
-/// [`elements_of_a_collection`], with each type `read` as the caller resolves it.
-fn elements_of_a_collection_reading(
-    solver: &mut Solver,
-    expr: &mut Expr,
-    read: &mut dyn FnMut(&mut Solver, &Type) -> Option<Type>,
-) -> Option<Expr> {
+/// The collection `expr` walks, when it is `c ▷ Iterable::elements` and the collection rule
+/// answers the call's obligation; the call's argument is moved out of it.
+pub(crate) fn elements_of_a_collection(expr: &mut Expr) -> Option<Expr> {
     let TypedExprNode::Apply { argument, function } = &expr.node else {
         return None;
     };
-    let TypedExprNode::TraitFn {
-        trait_, operands, ..
-    } = &function.node
-    else {
+    let TypedExprNode::TraitFn { obligation, .. } = &function.node else {
         return None;
     };
-    if !trait_.reads_collections() {
-        return None;
-    }
-    let mut is_collection = |ty: &Type| {
-        read(solver, ty).is_some_and(|t| {
-            crate::ccl::infer::solver::traits::is_structural_collection(solver, &t)
-        })
-    };
-    if !is_collection(operands.first()?) && !is_collection(&argument.ty) {
+    if !matches!(obligation.get()?.answer(), Answer::Collection) {
         return None;
     }
     debug_assert!(
@@ -3830,69 +3732,6 @@ fn build_instance_function(solver: &mut Solver, expr: &mut Expr, instance: &Trai
     *expr = Expr::preserve(id, node).with_ty(ty);
 }
 
-/// The instance a `TraitFn`'s operand types match (`src/ccl/design/type-inference.md`,
-/// "Trait functions"), or `None` while an operand does not resolve, or resolves to a
-/// variable nothing determines: the node's own type holds the same variable, and what
-/// leaves it unresolved or undetermined is reported there.
-///
-/// The obligation the node's emission placed accepted these operands, so an instance
-/// matches; one that does not is reported as a missing instance.
-fn matching_instance(
-    solver: &mut Solver,
-    expr: &Expr,
-    ctx: &CoalesceCtx,
-) -> Result<Option<Rc<TraitInstance>>, InferError> {
-    let TypedExprNode::TraitFn {
-        trait_,
-        function,
-        operands,
-        ..
-    } = &expr.node
-    else {
-        unreachable!("`matching_instance` is called on a `TraitFn`")
-    };
-    let Ok(resolved) = operands
-        .iter()
-        .map(|x| resolve_var_type(solver, x))
-        .collect::<Result<Vec<Type>, _>>()
-    else {
-        return Ok(None);
-    };
-    if resolved.iter().any(|ty| matches!(ty, Type::Infer(_))) {
-        return Ok(None);
-    }
-    let instances = ctx.instances.instances(trait_);
-    let mut matching = instances.iter().filter(|i| i.matches(solver, &resolved));
-    let Some(instance) = matching.next() else {
-        let position = resolved
-            .iter()
-            .enumerate()
-            .position(|(pos, ty)| !instances.iter().any(|i| i.accepts(pos as u8, ty)))
-            .unwrap_or(0);
-        let mut accepted: Vec<Type> = Vec::new();
-        for t in instances
-            .iter()
-            .filter_map(|i| i.accepted_type(position as u8))
-        {
-            if !accepted.contains(&t) {
-                accepted.push(t);
-            }
-        }
-        return Err(InferError::NoTraitInstance {
-            trait_: trait_.to_string(),
-            position: position as u8,
-            found: Box::new(resolved[position].clone()),
-            accepted,
-            at: format!("{trait_}::{function}"),
-        });
-    };
-    assert!(
-        matching.next().is_none(),
-        "two instances of `{trait_}` match {resolved:?}; lowering refuses overlapping instances"
-    );
-    Ok(Some(Rc::clone(instance)))
-}
-
 /// Replace a `TraitFn` answered by an instance whose `def`s implement it with a use of the function
 /// the instance's `def` binds, keeping the node's identity and its type, which is the
 /// trait's signature at the call's types. Returns whether it did: an instance declared
@@ -3908,11 +3747,17 @@ fn use_instance_function(expr: &mut Expr, instance: &TraitInstance, ctx: &mut Co
         panic!("a declared instance of `{trait_}` binds every function its trait declares")
     };
     let binding = binding.clone();
-    let in_scope = ctx.scope.iter().any(|entry| match entry {
-        ScopeEntry::Generalized(frame) => frame.name == binding,
-        ScopeEntry::Shadow(name) => *name == binding,
+    // Every run or import of the instance's module binds a copy of the function, and the call
+    // takes the innermost copy in scope.
+    let copies = |name: &Name| ctx.instances.declared_binding(name) == Some(&binding);
+    let in_scope = ctx.scope.iter().rev().find_map(|entry| {
+        let name = match entry {
+            ScopeEntry::Generalized(frame) => &frame.name,
+            ScopeEntry::Shadow(name) => name,
+        };
+        copies(name).then(|| name.clone())
     });
-    if !in_scope {
+    let Some(copy) = in_scope else {
         let declared = instance
             .declared
             .as_ref()
@@ -3920,7 +3765,7 @@ fn use_instance_function(expr: &mut Expr, instance: &TraitInstance, ctx: &mut Co
         let function = format!("{trait_}::{function}");
         let instance = declared.head.clone();
         let inside =
-            ctx.defining.contains(&binding) || ctx.specializing.iter().any(|s| s.name == binding);
+            ctx.defining.iter().any(copies) || ctx.specializing.iter().any(|s| copies(&s.name));
         // A definition of another module, specialized here, reaches the instances of the
         // modules its own reaches, not those of a module that imports it
         // (`docs/chl-spec.md`, "Traits and instances across modules [Decided]", **\[Open\]**).
@@ -3949,8 +3794,8 @@ fn use_instance_function(expr: &mut Expr, instance: &TraitInstance, ctx: &mut Co
         };
         ctx.push_error(error);
         return false;
-    }
-    expr.node = TypedExprNode::Var(binding);
+    };
+    expr.node = TypedExprNode::Var(copy);
     true
 }
 
@@ -4013,28 +3858,51 @@ struct PredicateResolution {
 
 impl PredicateResolution {
     fn of(predicate: &crate::ccl::Refinement) -> Self {
-        fn term(
-            e: &Expr,
-            slots: &mut Vec<Type>,
-            seen: &mut std::collections::HashSet<crate::ccl::PredicateId>,
-        ) {
-            e.walk_type_slots(|ty| {
-                slots.push(ty.clone());
-                ty.walk_held_terms(&mut |held| {
-                    if seen.insert(Rc::as_ptr(held)) {
-                        term(held, slots, seen);
-                    }
-                });
-            });
-            e.walk_children(|child| term(child, slots, seen));
-        }
-        let mut slots = Vec::new();
-        term(&predicate.predicate, &mut slots, &mut Default::default());
         Self {
             predicate: predicate.clone(),
-            slots,
+            slots: resolution_slots(&predicate.predicate),
         }
     }
+}
+
+/// What the stamp pass panics with where a predicate resolution repeats ([`PredicateResolution`]).
+const RESOLUTION_REPEATED: &str = "predicate resolution repeated inside its own type slots";
+
+/// Every type slot `term` reads, and every slot of the terms those types hold, without following
+/// inference-variable bounds: with the term, the input of a predicate resolution.
+fn resolution_slots(term: &Expr) -> Vec<Type> {
+    fn go(e: &Expr, slots: &mut Vec<Type>, seen: &mut std::collections::HashSet<*const Expr>) {
+        e.walk_type_slots(|ty| {
+            slots.push(ty.clone());
+            ty.walk_held_terms(&mut |held| {
+                if seen.insert(Rc::as_ptr(held)) {
+                    go(held, slots, seen);
+                }
+            });
+        });
+        e.walk_children(|child| go(child, slots, seen));
+    }
+    let mut slots = Vec::new();
+    go(term, &mut slots, &mut Default::default());
+    slots
+}
+
+/// Panic where a walk resolving the held terms `path` holds, outermost first, meets `term` as
+/// the same input as one of them: an equal term at the same type slots ([`resolution_slots`]).
+/// Resolving a type copies the predicates it carries, so a term whose own type slots carry it
+/// would be met again at every level, each copy a new allocation. A finite chain of equal terms
+/// has different slots at each step, and is walked.
+pub(super) fn assert_resolution_not_repeated(path: &[Rc<Expr>], term: &Expr) {
+    let slots = std::cell::OnceCell::new();
+    let repeats = path.iter().any(|on| {
+        crate::ccl::ty::eq_term_modulo_ty_slots(on, term)
+            && resolution_slots(on) == *slots.get_or_init(|| resolution_slots(term))
+    });
+    assert!(
+        !repeats,
+        "{RESOLUTION_REPEATED}: {} reads itself",
+        symbolic(term),
+    );
 }
 
 /// [`coalesce_type_predicates`] carrying the functions it has descended
@@ -4095,19 +3963,13 @@ fn coalesce_type_predicates_go(
                     });
                     assert!(
                         !repeats,
-                        "predicate resolution repeated inside its own type slots: {} reads itself",
+                        "{RESOLUTION_REPEATED}: {} reads itself",
                         symbolic(&entered),
                     );
                     ctx.predicates_in_progress.push(this.clone());
-                    #[cfg(debug_assertions)]
-                    {
-                        ctx.in_predicate += 1;
-                    }
+                    ctx.in_held += 1;
                     coalesce_node(solver, pred, level, ctx);
-                    #[cfg(debug_assertions)]
-                    {
-                        ctx.in_predicate -= 1;
-                    }
+                    ctx.in_held -= 1;
                     ctx.predicates_in_progress.pop();
                     crate::ccl::ccl_utils::type_element_reads_from_base(pred, &base);
                     true
@@ -4177,7 +4039,9 @@ fn coalesce_type_predicates_go(
             let memo = ctx.pred_memo.clone();
             for arg in &mut app.args {
                 memo.rebuild(arg, &(), |term| {
+                    ctx.in_held += 1;
                     coalesce_node(solver, term, level, ctx);
+                    ctx.in_held -= 1;
                     true
                 });
                 scope.close_held(solver, arg);
@@ -4199,7 +4063,9 @@ fn coalesce_type_predicates_go(
         Type::WitnessProjection(p) => {
             let memo = ctx.pred_memo.clone();
             memo.rebuild(p, &(), |term| {
+                ctx.in_held += 1;
                 coalesce_node(solver, term, level, ctx);
+                ctx.in_held -= 1;
                 true
             });
             // A determined witness is its one candidate, the spelling `ty::unboxed_type` gives.
@@ -4218,14 +4084,14 @@ fn coalesce_type_predicates_go(
         // A barrier var survives coalescing only in a slot whose
         // resolution failed, as an `Infer` does, and
         // `resolve_binder_slot` has already reported that failure.
-        Type::BarrierVar(_)
+        Type::BarrierHole(_)
         | Type::Undetermined(_)
         | Type::Base(_)
         | Type::UIntRange(_)
         | Type::DataSource(_)
         | Type::ChanDom(..)
         | Type::WitnessRef(_)
-        | Type::Txn
+        | Type::Txn(_)
         | Type::Hole
         | Type::SharedHole(_)
         | Type::Param(_)
@@ -4267,23 +4133,11 @@ fn share_with_its_origin(solver: &Solver, ctx: &mut CoalesceCtx, r: &mut crate::
     }
 }
 
-// Specialization runs inside coalescing while each use still exposes its live
-// instantiation graph. Parents consume resolved clones, and the enclosing let
-// retains only referenced specializations. Pins may add bounds during the walk;
-// function-before-argument order and the debug read-stability check guard reads
-// already consumed. See `src/ccl/design/type-inference.md`,
-// "Specialization scope and lifecycle" and "Coalesce ordering and read stability".
-
-/// Whether `ty` holds no inference variable and no type parameter: a type an instance head
-/// can be matched against.
-fn names_no_variable(ty: &Type) -> bool {
-    !ty.holds_type(&|t| {
-        matches!(
-            t,
-            Type::Infer(_) | Type::Param(_) | Type::BarrierVar(_) | Type::Hole
-        )
-    })
-}
+// Specialization runs in the write pass while each use still exposes its live
+// instantiation graph, and the stamp pass stamps each clone where it first serves a
+// use. Parents consume resolved clones, and the enclosing let retains only referenced
+// specializations. See `src/ccl/design/type-inference.md`, "Specialization scope and
+// lifecycle" and "Coalescing in two passes".
 
 /// The names the arguments reaching a use read: each parameter's domain as the values flowing
 /// into it make it, through a curried function's codomains.
@@ -4328,38 +4182,15 @@ pub(super) fn specialize_use(
     #[cfg_attr(not(debug_assertions), allow(unused_variables))] instance_call: bool,
     ctx: &mut CoalesceCtx,
 ) {
-    // Resolve against the current graph, including pins made before this visit.
-    // A use inside another specialization sees that outer clone's pin. Later pins
-    // can still add bounds; assert_reads_stable checks the recorded structure.
-    let resolved = match resolve_var_type(solver, &use_expr.ty) {
-        Ok(t) => t,
-        Err(err) => {
-            let label = crate::ccl::symbolic::symbolic_in(
-                &crate::ccl::ty::RenderCtx::new(solver),
-                use_expr,
-            );
-            let error = map_coalesce_err(err, &label);
-            let carried = reachable_vars(solver, &use_expr.ty);
-            let node = ctx.current_node;
-            let ScopeEntry::Generalized(frame) = &mut ctx.scope[frame_idx] else {
-                unreachable!("lookup_generalized returns indices of Generalized entries only");
-            };
-            frame.failed_uses.push((error.clone(), carried));
-            frame.failed_use_nodes.insert(node);
-            ctx.push_read_error(solver, &use_expr.ty, error);
-            return;
-        }
+    // Resolve against the current graph, including pins made before this visit: a use
+    // inside another specialization sees that outer clone's pin. A use whose
+    // instantiation does not resolve gets no specialization, and the stamp pass reports it.
+    let Ok(resolved) = resolve_var_type(solver, &use_expr.ty) else {
+        ctx.plan
+            .uses
+            .insert(use_expr.node_id(), UseDecision::Failed);
+        return;
     };
-    // Log the use's instantiation read for the ordering-invariant check. The
-    // snapshot keeps the live instantiation vars; the pin below (and any
-    // later specialization) may only *add* bounds to them, so re-resolving at
-    // end-of-pass must still agree on the *skeleton*. Refinements are excluded
-    // because the pin that immediately follows is itself what moves them, and
-    // this resolution's consumers are refinement-insensitive (see
-    // `ReadPurpose::Instantiation`).
-    ctx.record_read_instantiation(&use_expr.ty, &resolved, || {
-        crate::ccl::symbolic::symbolic_in(&crate::ccl::ty::RenderCtx::new(solver), use_expr)
-    });
     // The specialization key: what decides whether this use may share an
     // existing clone. Read off the live graph *before* the pin, exactly as every
     // other use's is, so both sides of the comparison below are one procedure at
@@ -4373,21 +4204,22 @@ pub(super) fn specialize_use(
     // exercises at a concrete type) keys as the canonical empty `SpecKey` rather
     // than on fresh `Infer` placeholder ids. Inference deliberately tolerates the
     // residue (`Type::Infer`'s invariant); the strict post-inference typecheck rejects it.
-    let key = spec_key(solver, &use_expr.ty);
-    // A use whose instantiation leaves a variable for the clone's pins shares no clone: the
-    // pins give that variable what the join around the use supplies, which the key does not
-    // read, so the key does not determine the clone. The test is the pins' own: nothing
-    // reaches the variable, or, at an output, no value does. See
-    // `src/ccl/design/type-inference.md`, "A use the key does not determine shares no clone".
-    let shareable = !crate::ccl::subst::type_contains_infer(&resolved)
-        && !coalesce_positive(solver, &use_expr.ty)
-            .is_ok_and(|values| has_output_variable(&values, true));
+    //
+    // A use whose instantiation leaves variables for the clone's pins also keys on what those
+    // pins read from the use's context ([`clone_key`]).
+    let (key, open) = clone_key(solver, &use_expr.ty, &resolved, ctx);
     // A copy of a use already specialized shares its clone: its instantiation is the same
     // variables, so the clone's pins answered the one join around both. See
-    // `src/ccl/design/type-inference.md`, "A use the key does not determine shares no clone".
+    // `src/ccl/design/type-inference.md`, "A use shares the clone its pins answer alike".
     let instantiation = use_expr.ty.clone();
+    let discarding = ctx.discarding;
+    let by_key = clone_key_can_share(open.as_ref(), discarding);
     let shares = |s: &Specialization| {
-        s.instantiation == instantiation || (shareable && s.shareable && s.key == key)
+        s.instantiation == instantiation
+            || (by_key
+                && s.key == key
+                && s.open == open
+                && clone_key_can_share(s.open.as_ref(), discarding))
     };
     // **A use whose instance reads a binder entered between the definition and the use** —
     // a definition applied to a group, whose type reads the group's key — has a
@@ -4418,42 +4250,26 @@ pub(super) fn specialize_use(
             unreachable!("lookup_generalized returns indices of Generalized entries only");
         };
         let frame_name = frame.name.clone();
-        let survives = surviving_use(ctx, frame_idx);
         if let Some(placed) = ctx
             .placed
-            .iter_mut()
+            .iter()
             .find(|p| p.frame_name == frame_name && p.binder == *binder && shares(&p.spec))
         {
-            placed.spec.referenced |= survives;
-            let (name, ty) = (placed.spec.name.clone(), placed.spec.def.ty.clone());
-            let at_use = use_expr.node_id();
-            let enclosing = ctx.specializing.clone();
-            let shared: Vec<HeldError> = placed
-                .spec
-                .raised
-                .iter()
-                .map(|(origin, error)| HeldError {
-                    at_use,
-                    origin: *origin,
-                    enclosing: enclosing.clone(),
-                    error: error.clone(),
-                })
-                .collect();
-            let ScopeEntry::Generalized(frame) = &mut ctx.scope[frame_idx] else {
-                unreachable!("lookup_generalized returns indices of Generalized entries only");
-            };
-            frame.held.extend(shared);
-            use_expr.node = TypedExprNode::Var(name);
-            use_expr.ty = ty;
+            let spec = placed.spec.plan;
+            if placed.spec.instantiation != instantiation {
+                pin_answered(solver, open.as_ref(), use_expr.node_id(), ctx);
+            }
+            ctx.plan
+                .uses
+                .insert(use_expr.node_id(), UseDecision::Served { spec });
             return;
         }
     }
-    let surviving = surviving_use(ctx, frame_idx);
     let ScopeEntry::Generalized(frame) = &mut ctx.scope[frame_idx] else {
         unreachable!("lookup_generalized returns indices of Generalized entries only");
     };
     if placement.is_none()
-        && let Some(spec) = frame.specs.iter_mut().find(|s| shares(s))
+        && let Some(spec) = frame.specs.iter().find(|s| shares(s))
     {
         // Equal instantiations identify copies of one use only while inference instantiates
         // every use with fresh variables. Two uses in the tree itself are distinct, so where
@@ -4461,23 +4277,24 @@ pub(super) fn specialize_use(
         // a trait function, typed at the operands their call states rather than fresh ones.
         #[cfg(debug_assertions)]
         assert!(
-            (shareable && spec.shareable && spec.key == key)
+            (spec.key == key && spec.open == open)
                 || spec.held
-                || ctx.in_predicate > 0
+                || ctx.in_held > 0
                 || (spec.instance_call && instance_call),
             "two uses of `{}` in the tree share the instantiation {instantiation}: \
              inference instantiates each use with fresh variables, and only a refinement \
              predicate's copy of a use may carry them (`src/ccl/design/type-inference.md`, \
-             \"A use the key does not determine shares no clone\")",
+             \"A use shares the clone its pins answer alike\")",
             spec.name.base(),
         );
-        let (name, ty) = (spec.name.clone(), spec.def.ty.clone());
-        // Sharing is what makes an entry live: an entry minted for a discarded use
-        // is spliced after all once a surviving use adopts it.
-        if surviving {
-            spec.referenced = true;
+        let (spec, by_instantiation) = (spec.plan, spec.instantiation == instantiation);
+        ctx.plan
+            .uses
+            .insert(use_expr.node_id(), UseDecision::Served { spec });
+        if !by_instantiation {
+            pin_answered(solver, open.as_ref(), use_expr.node_id(), ctx);
         }
-        // A hit is *not* re-pinned, and the reason is worth recording because
+        // A hit is *not* re-pinned against its clone, and the reason is worth recording because
         // pinning here looks like the obvious way to make the key's faithfulness
         // checked rather than argued. It is not available: a miss pins a
         // *var-laden* clone, so its pin identifies variables, while a hit's
@@ -4488,21 +4305,6 @@ pub(super) fn specialize_use(
         // have intersected away instead fails `T ⊀ {T | p}` outright). Checking a
         // hit needs a non-recording *subsumption* test rather than a constrain,
         // which the solver has no notion of today.
-        let enclosing = ctx.specializing.clone();
-        let at_use = use_expr.node_id();
-        let shared: Vec<HeldError> = spec
-            .raised
-            .iter()
-            .map(|(origin, error)| HeldError {
-                at_use,
-                origin: *origin,
-                enclosing: enclosing.clone(),
-                error: error.clone(),
-            })
-            .collect();
-        frame.held.extend(shared);
-        use_expr.node = TypedExprNode::Var(name);
-        use_expr.ty = ty;
         return;
     }
     let base_name = frame.name.clone();
@@ -4548,6 +4350,9 @@ pub(super) fn specialize_use(
         };
         if let Some(error) = error {
             ctx.push_error(error);
+            ctx.plan
+                .uses
+                .insert(use_expr.node_id(), UseDecision::Refused);
             return;
         }
         arguments
@@ -4600,16 +4405,15 @@ pub(super) fn specialize_use(
     // A variable minted for one of the binding's own parameters has no original whose scope it
     // could inherit, so it stands where the clone does: where the definition stands, under the
     // binders the placement enters.
-    let param_telescope = frame
-        .telescope
-        .rescoped(|_| false, entered_binders.iter().cloned());
+    let param_telescope = frame.telescope.entered(entered_binders.iter().cloned());
     let mut fresh = FreshenCache {
         own_params: Some(Rc::clone(&frame.own_params)),
+        // The definition owns the same binders wherever the clone is placed.
+        definition_site: Some(frame.telescope.clone()),
         param_telescope: Some(param_telescope),
         entered_binders,
-        // The clone's capability variables are the use's copies (`capabilities::UseCapabilities`).
-        capability_vars: ctx.use_capabilities.copies(use_expr.node_id()),
         use_at: Some(use_expr.node_id()),
+        use_assumptions: ctx.assumptions.clone(),
         ..FreshenCache::new()
     };
     // Quantified channel-domain names must instantiate to the SAME names the
@@ -4635,10 +4439,41 @@ pub(super) fn specialize_use(
     };
     #[cfg(debug_assertions)]
     let before = crate::ccl::infer::solver::scheme::Minted::now();
+    fresh.name_definition_binders(crate::ccl::scope::bound_names(&clone));
     freshen_expr_type_slots(solver, &mut clone, cutoff, target, &mut fresh);
-    // Each use in the clone instantiated through the clone's copies.
-    ctx.use_capabilities
-        .specialize(&origins, &fresh.capability_vars);
+    if !fresh.binders.is_empty() {
+        crate::ccl::infer::solver::scheme::rename_instance_binders(solver, &fresh);
+        let renames: crate::ccl::scope::Renames = fresh
+            .binders
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        crate::ccl::scope::rename_binders(&mut clone, &renames, crate::ccl::Ids::Fresh);
+        // A type slot holding a variable the clone shares with the definition reads it under the
+        // renames, as an instantiation's types do.
+        fn read_shared(solver: &mut Solver, e: &mut Expr, renames: &crate::ccl::scope::Renames) {
+            e.walk_type_slots_mut(|t| {
+                *t = crate::ccl::infer::solver::scheme::instance_type(solver, t, renames);
+            });
+            e.walk_children_mut(|c| read_shared(solver, c, renames));
+        }
+        read_shared(solver, &mut clone, &renames);
+        // What coalescing records of a binding by its name, the clone's binding under its own
+        // name: where a generalized definition stands, whether it is bound at its annotation, and
+        // whether it is an instance's function.
+        for (from, to) in &renames {
+            if let Some(telescope) = ctx.definition_telescopes.get(from).cloned() {
+                let copied = fresh.copied_telescope(&telescope);
+                ctx.definition_telescopes.insert(to.clone(), copied);
+            }
+            if ctx.bound_at_annotation.contains(from) {
+                ctx.bound_at_annotation.insert(to.clone());
+            }
+            if ctx.instance_functions.contains(from) {
+                ctx.instance_functions.insert(to.clone());
+            }
+        }
+    }
     // The clone is this use's own: nothing above the cutoff is shared with the definition.
     #[cfg(debug_assertions)]
     crate::ccl::infer::solver::scheme::assert_copied_apart_from(
@@ -4689,14 +4524,9 @@ pub(super) fn specialize_use(
         unreachable!("lookup_generalized returns indices of Generalized entries only");
     };
     let one_way = frame.bound_at_annotation;
-    let mut cache = ConstrainCache::new().without_capabilities();
+    let mut cache = ConstrainCache::new();
     let use_origin = Some(crate::ccl::infer_var::Origin::Node(use_expr.node_id()));
     cache.at(use_origin, use_origin);
-    for obligation in fresh.obligations.values() {
-        if obligation.assumptions().is_empty() {
-            obligation.assume_more(&ctx.assumptions);
-        }
-    }
     let pinned = constrain_subtype_in(
         solver,
         &clone.ty,
@@ -4802,7 +4632,6 @@ pub(super) fn specialize_use(
                     .ok()
                     .map(|settled| settled.peel_refinements().clone())
             });
-            obligation.assume_more(&ctx.assumptions);
             obligation.redeliver(solver, &mut cache)
         })?;
         crate::ccl::infer::solver::traits::settle_held_answers(solver, None, &mut cache)
@@ -4825,7 +4654,9 @@ pub(super) fn specialize_use(
                 .iter()
                 .map(|a| {
                     let a = freshen_above(solver, cutoff, a, target, &mut fresh);
-                    resolve_var_type(solver, &a).ok().filter(names_no_variable)
+                    resolve_var_type(solver, &a)
+                        .ok()
+                        .filter(Type::names_no_variable)
                 })
                 .collect();
             let Some(at_operands) = at_operands else {
@@ -4842,6 +4673,28 @@ pub(super) fn specialize_use(
         }
         Ok(())
     });
+    // A variable of the clone's that an obligation watches and that no contribution reaches is
+    // offered its resolution, as emission offers the program's (`src/ccl/design/type-inference.md`,
+    // "An operand nothing reaches is judged by its resolution"): the pin can bound it from above
+    // alone, and coalescing reads the obligation's answer.
+    let mut failure_at = (use_expr.node_id(), PIN_LABEL);
+    let pinned = pinned.and_then(|()| {
+        let mut vars: Vec<_> = fresh
+            .copies::<Rc<crate::ccl::infer_var::InferVar>>()
+            .map(|(_, copy)| copy)
+            .collect();
+        vars.sort_unstable_by_key(|v| v.uid);
+        crate::ccl::infer::solver::traits::deliver_resolutions(
+            solver,
+            &vars,
+            &mut cache,
+            |solver, ty| resolve_var_type(solver, ty).ok(),
+        )
+        .map_err(|(error, node)| {
+            failure_at = (node, "a value a trait requires");
+            error
+        })
+    });
     cache.report_recorded(solver, || EdgeReport::Labeled(PIN_LABEL.to_string()));
     // The pin added bounds to the clone's copies of the definition's barrier variables,
     // and the walk below compacts them, so they are checked first.
@@ -4850,52 +4703,29 @@ pub(super) fn specialize_use(
     }
     if let Err(e) = &pinned {
         let e = e.clone();
-        // Blamed on the use site, which is the node whose demanded type the pin
-        // failed to satisfy, and the node this specialization's recording names.
         ctx.errors.push(
-            LocatedInferError {
-                error: map_constrain_err(solver, e, PIN_LABEL),
-                node_id: use_expr.node_id(),
-                also: Box::default(),
-                related: RelatedPositions::default(),
-            }
-            .with_failure(cache.take_failure()),
+            LocatedInferError::new(map_constrain_err(solver, e, failure_at.1), failure_at.0)
+                .with_failure(cache.take_failure()),
         );
     }
 
-    // Coalesce the clone re-entrantly, in the definition site's scope: every
-    // entry above the frame (including the frame itself — CCL `let` is
-    // non-recursive, so the definition cannot reference its own name and a
-    // same-named *outer* binding below the frame must stay visible) was
-    // introduced between the definition and this use and is suspended for the
-    // duration. Nested generalized `let`s inside the clone push their own
-    // frames on the truncated stack and specialize recursively.
+    // Walk the clone re-entrantly, in the definition site's scope: every entry above the
+    // frame (including the frame itself — CCL `let` is non-recursive, so the definition
+    // cannot reference its own name and a same-named *outer* binding below the frame must
+    // stay visible) was introduced between the definition and this use and is suspended
+    // for the duration. Nested generalized `let`s inside the clone push their own frames
+    // on the truncated stack and specialize recursively. The stamp pass walks it again,
+    // in the same scope, to stamp it ([`stamp_use`]).
     let pin_succeeded = pinned.is_ok();
-    let mut kept: Vec<(Option<NodeId>, LocatedInferError)> = Vec::new();
-    let before = ctx.errors.len();
     let origins = Rc::new(origins);
-    //
-    // An instance's function is the exception: a trait function's call in its body may be
-    // answered by the same instance at other types, `Area(Two(T))`'s `area` calling `Area`
-    // at `T`, so its frame stays in scope and that call specializes it again. No source
-    // names the binding, so nothing else reaches it.
-    let kept_to = if ctx.instance_functions.contains(&base_name) {
-        frame_idx + 1
-    } else {
-        frame_idx
-    };
-    let suspended = ctx.scope.split_off(kept_to);
-    // A placed clone stands under the binders its variables entered, so a use inside it whose
-    // instance reads one of them is placed there too.
-    if let Some((_, entered)) = &placement {
-        ctx.scope
-            .extend(entered.iter().cloned().map(ScopeEntry::Shadow));
-    }
+    let level = cutoff + 1 + raise;
+    let at_use = use_expr.node_id();
+    let suspended = suspend_for_clone(ctx, frame_idx, &base_name, placement.as_ref());
     ctx.specializing.push(ActiveSpecialization {
         name: base_name.clone(),
         key: key.clone(),
-        arguments,
-        at_use: use_expr.node_id(),
+        arguments: arguments.clone(),
+        at_use,
         copies: Rc::clone(&origins),
     });
     // The clone is a tree of its own, with variables no earlier walk could register or
@@ -4904,69 +4734,68 @@ pub(super) fn specialize_use(
     // pinned there.
     ctx.occurrences.add_roots(&clone);
     if !ctx.discarding {
-        pin_unreached_values(solver, &clone, cutoff + 1 + raise, ctx);
+        pin_unreached_values(solver, &clone, level, ctx);
     }
-    #[cfg(debug_assertions)]
-    let in_predicate = std::mem::take(&mut ctx.in_predicate);
-    coalesce_node(solver, &mut clone, cutoff + 1 + raise, ctx);
-    #[cfg(debug_assertions)]
-    {
-        ctx.in_predicate = in_predicate;
-    }
+    let in_held = std::mem::take(&mut ctx.in_held);
+    coalesce_node(solver, &mut clone, level, ctx);
+    ctx.in_held = in_held;
     ctx.specializing.pop();
-    ctx.scope.truncate(kept_to);
-    ctx.scope.extend(suspended);
-    if pin_succeeded {
-        let raised = ctx.errors.split_off(before);
-        let ScopeEntry::Generalized(frame) = &mut ctx.scope[frame_idx] else {
-            unreachable!("suspended entries were restored above the frame");
-        };
-        let at_use = use_expr.node_id();
-        let enclosing = ctx.specializing.clone();
-        kept = raised
-            .into_iter()
-            .map(|error| (origins.get(&error.node_id).copied(), error))
-            .collect();
-        frame
-            .held
-            .extend(kept.iter().map(|(origin, error)| HeldError {
-                at_use,
-                origin: *origin,
-                enclosing: enclosing.clone(),
-                error: error.clone(),
-            }));
-    }
-    // (The pin's effect on this use's own resolution — and on every other
-    // read the walk made — is checked in bulk at end-of-pass by
-    // `assert_reads_stable`, which is where the ordering invariant lives.)
+    restore_after_clone(ctx, suspended);
 
-    use_expr.node = TypedExprNode::Var(spec_name.clone());
-    use_expr.ty = clone.ty.clone();
-    let referenced = surviving_use(ctx, frame_idx);
+    let plan = ctx.plan.specs.len();
+    ctx.plan
+        .uses
+        .insert(at_use, UseDecision::Served { spec: plan });
     let ScopeEntry::Generalized(frame) = &mut ctx.scope[frame_idx] else {
         unreachable!("suspended entries were restored above the frame");
     };
+    #[cfg(debug_assertions)]
+    let held = ctx.in_held > 0;
+    ctx.plan.specs.push(PlannedSpecialization {
+        let_node: frame.let_node,
+        name: spec_name.clone(),
+        key: key.clone(),
+        open: open.clone(),
+        instantiation: instantiation.clone(),
+        placement: placement.clone(),
+        clone: Some(clone),
+        origins,
+        level,
+        arguments,
+        pin_succeeded,
+        #[cfg(debug_assertions)]
+        held,
+        #[cfg(debug_assertions)]
+        instance_call,
+    });
+    let spec = Specialization {
+        key,
+        open,
+        instantiation,
+        #[cfg(debug_assertions)]
+        held,
+        #[cfg(debug_assertions)]
+        instance_call,
+        name: spec_name,
+        plan,
+        def: Expr::default(),
+        referenced: false,
+        raised: Vec::new(),
+    };
     if let Some((binder, _)) = placement {
-        let (frame_name, transparency) = (frame.name.clone(), frame.transparency);
+        let (frame_name, occurrence, transparency, parameter_mode) = (
+            frame.name.clone(),
+            frame.occurrence,
+            frame.transparency,
+            frame.parameter_mode,
+        );
         ctx.placed.push(Placed {
             binder,
             frame_name,
-            occurrence: frame.occurrence,
+            occurrence,
             transparency,
-            parameter_mode: frame.parameter_mode,
-            spec: Specialization {
-                key,
-                shareable,
-                instantiation,
-                #[cfg(debug_assertions)]
-                held: ctx.in_predicate > 0,
-                #[cfg(debug_assertions)]
-                instance_call,
-                name: spec_name,
-                def: clone,
-                referenced,
-                raised: kept,
-            },
+            parameter_mode,
+            spec,
         });
         return;
     }
@@ -4976,25 +4805,454 @@ pub(super) fn specialize_use(
     // table write-only (see `src/ccl/design/type-inference.md`,
     // "Keying a specialization").
     debug_assert!(
-        !shareable || frame.specs.iter().all(|s| !s.shareable || s.key != key),
-        "specialization memo invariant (one shareable entry per distinct key) violated: \
-         minting a second specialization of `{}` for key {key} — the lookup and \
+        !by_key
+            || frame
+                .specs
+                .iter()
+                .all(|s| s.key != spec.key || s.open != spec.open),
+        "specialization memo invariant (one entry per distinct key) violated: \
+         minting a second specialization of `{}` for key {} — the lookup and \
          the insert disagree about what identifies a specialization",
         frame.name,
+        spec.key,
     );
-    frame.specs.push(Specialization {
-        key,
-        shareable,
-        instantiation,
-        #[cfg(debug_assertions)]
-        held: ctx.in_predicate > 0,
-        #[cfg(debug_assertions)]
-        instance_call,
-        name: spec_name,
-        def: clone,
-        referenced,
-        raised: kept,
+    frame.specs.push(spec);
+}
+
+/// Suspend the scope entries a clone of the binding at `frame_idx` does not see, and enter the
+/// binders its placement stands under: the scope the definition stands in, where the clone is
+/// walked. Every entry above the frame was introduced between the definition and the use.
+///
+/// An instance's function is the exception: a trait function's call in its body may be
+/// answered by the same instance at other types, `Area(Two(T))`'s `area` calling `Area` at
+/// `T`, so its frame stays in scope and that call specializes it again. No source names the
+/// binding, so nothing else reaches it.
+fn suspend_for_clone(
+    ctx: &mut CoalesceCtx,
+    frame_idx: usize,
+    base_name: &Name,
+    placement: Option<&(Name, Vec<Name>)>,
+) -> (usize, Vec<ScopeEntry>) {
+    let kept_to = if ctx.instance_functions.contains(base_name) {
+        frame_idx + 1
+    } else {
+        frame_idx
+    };
+    let suspended = ctx.scope.split_off(kept_to);
+    // A placed clone stands under the binders its variables entered, so a use inside it whose
+    // instance reads one of them is placed there too.
+    if let Some((_, entered)) = placement {
+        ctx.scope
+            .extend(entered.iter().cloned().map(ScopeEntry::Shadow));
+    }
+    (kept_to, suspended)
+}
+
+/// What decides the clone a use gets, besides an instantiation it shares with a copy of
+/// itself: its [`SpecKey`], and, where its instantiation leaves variables for the clone's
+/// pins, what those pins read from the use's context (`src/ccl/design/type-inference.md`, "A
+/// use shares the clone its pins answer alike").
+///
+/// A variable is left to the pins where nothing reaches it, or, at an output, no value does:
+/// the pins' own test. The second part is then the instantiation as resolved and as the values
+/// reaching it read it, each variable left standing replaced by the type its position gives it
+/// where one is determined ([`accepted_position_type`], the pins' answer), and every other one
+/// numbered in order of occurrence. Two uses with equal parts get clones pinned alike: what
+/// differs between their contexts the pins do not read.
+fn clone_key(
+    solver: &mut Solver,
+    use_ty: &Type,
+    resolved: &Type,
+    ctx: &mut CoalesceCtx,
+) -> (SpecKey, Option<OpenKey>) {
+    let key = spec_key(solver, use_ty);
+    let values = coalesce_positive(solver, use_ty);
+    if !crate::ccl::subst::type_contains_infer(resolved)
+        && !values
+            .as_ref()
+            .is_ok_and(|values| has_output_variable(values, true))
+    {
+        return (key, None);
+    }
+    let mut numbering = OpenNumbering::default();
+    let read = Type::Tuple(vec![
+        numbering.read(solver, resolved, ctx),
+        numbering.read(solver, &values.unwrap_or(Type::Hole), ctx),
+    ]);
+    let open = OpenKey {
+        read,
+        answered: numbering.answered,
+        unanswered: numbering.open,
+    };
+    (key, Some(open))
+}
+
+/// Pin each variable of a use sharing another use's clone that a position determines to that
+/// position's type, as the use's own clone's pins would have: the shared clone was pinned to the
+/// other use's variables, which the key says read alike (`src/ccl/design/type-inference.md`, "A
+/// use shares the clone its pins answer alike").
+fn pin_answered(
+    solver: &mut Solver,
+    open: Option<&OpenKey>,
+    at_use: NodeId,
+    ctx: &mut CoalesceCtx,
+) {
+    let Some(open) = open else {
+        return;
+    };
+    for (var, position) in &open.answered {
+        if let Err(error) = pin_both_ways(solver, position, &Type::Infer(Rc::clone(var))) {
+            ctx.errors.push(LocatedInferError::new(
+                map_constrain_err(solver, error, PIN_LABEL),
+                at_use,
+            ));
+        }
+    }
+}
+
+/// [`clone_key`]'s second part, for a use whose instantiation leaves variables to the clone's
+/// pins.
+#[derive(Clone)]
+struct OpenKey {
+    /// What the pins read from the use's context, the part two uses compare.
+    read: Type,
+    /// Each variable a position determines, with its position's type: a use sharing a clone is
+    /// pinned to these, as its own clone's pins would pin it, so nothing relates it to the use
+    /// the clone was minted for.
+    answered: Vec<(Rc<crate::ccl::infer_var::InferVar>, Type)>,
+    /// Whether some variable no position determines stands in the instantiation. A use with one
+    /// shares a clone only where the walk's types are dropped: elsewhere its own clone would
+    /// leave that variable for the use's later context, which a shared one cannot.
+    unanswered: bool,
+}
+
+/// An unanswered key identifies a clone only in a walk whose types are discarded.
+fn clone_key_can_share(open: Option<&OpenKey>, discarding: bool) -> bool {
+    !open.is_some_and(|o| o.unanswered) || discarding
+}
+
+impl PartialEq for OpenKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.read == other.read
+    }
+}
+
+/// [`clone_key`]'s reading of the variables an instantiation leaves standing: each one's
+/// position type, or its number.
+#[derive(Default)]
+struct OpenNumbering {
+    read: HashMap<InferVarId, Type>,
+    /// Each variable read as its position's type, with that type: what a use sharing the clone
+    /// is pinned to ([`OpenKey::answered`]).
+    answered: Vec<(Rc<crate::ccl::infer_var::InferVar>, Type)>,
+    /// Whether a variable no position determines was numbered.
+    open: bool,
+}
+
+impl OpenNumbering {
+    fn read(&mut self, solver: &mut Solver, ty: &Type, ctx: &mut CoalesceCtx) -> Type {
+        let mut out = ty.clone();
+        self.replace(solver, &mut out, ctx, true);
+        out
+    }
+
+    /// Replace each variable in `ty`: by its position's type where `answer` and one is
+    /// determined, and by its number otherwise. A position type's own variables are numbered,
+    /// not answered, so the reading ends.
+    fn replace(&mut self, solver: &mut Solver, ty: &mut Type, ctx: &mut CoalesceCtx, answer: bool) {
+        if let Type::Infer(v) = ty {
+            let v = Rc::clone(v);
+            if let Some(read) = self.read.get(&v.uid) {
+                *ty = read.clone();
+                return;
+            }
+            let number = Type::SharedHole(
+                u32::try_from(self.read.len()).expect("fewer than 2^32 variables in one key"),
+            );
+            self.read.insert(v.uid, number.clone());
+            let read = match answer
+                .then(|| accepted_position_type(solver, &v, ctx))
+                .flatten()
+            {
+                Some(position) => {
+                    self.answered.push((Rc::clone(&v), position.clone()));
+                    let mut read = position;
+                    self.replace(solver, &mut read, ctx, false);
+                    read
+                }
+                None => {
+                    self.open = true;
+                    number
+                }
+            };
+            self.read.insert(v.uid, read.clone());
+            *ty = read;
+            return;
+        }
+        ty.walk_children_mut(|child| self.replace(solver, child, ctx, answer));
+    }
+}
+
+/// Undo [`suspend_for_clone`].
+fn restore_after_clone(ctx: &mut CoalesceCtx, (kept_to, suspended): (usize, Vec<ScopeEntry>)) {
+    ctx.scope.truncate(kept_to);
+    ctx.scope.extend(suspended);
+}
+
+/// The stamp pass at a use of a generalized binding: what the write pass decided for it
+/// ([`Plan::uses`]), carried out. The graph records nothing more here: the use's
+/// specialization was made, and its clone pinned, by the write pass ([`specialize_use`]).
+fn stamp_use(solver: &mut Solver, use_expr: &mut Expr, frame_idx: usize, ctx: &mut CoalesceCtx) {
+    let spec = match ctx.plan.uses.get(&use_expr.node_id()) {
+        Some(UseDecision::Refused) => return,
+        Some(UseDecision::Served { spec }) => *spec,
+        Some(UseDecision::Failed) => return report_failed_use(solver, use_expr, frame_idx, ctx),
+        None => copied_use_spec(solver, use_expr, frame_idx, ctx),
+    };
+    serve_use(solver, use_expr, frame_idx, spec, ctx);
+}
+
+/// Report a use whose instantiation did not resolve, so that no specialization serves it.
+fn report_failed_use(
+    solver: &mut Solver,
+    use_expr: &mut Expr,
+    frame_idx: usize,
+    ctx: &mut CoalesceCtx,
+) {
+    let err = match resolve_var_type(solver, &use_expr.ty) {
+        Err(err) => err,
+        Ok(resolved) => panic!(
+            "internal error: the use `{}` failed to resolve while uses were specialized, and \
+             resolves to {resolved} once they all are, though specializing records nothing \
+             on a use's own instantiation that would let it resolve",
+            crate::ccl::symbolic::symbolic_in(&crate::ccl::ty::RenderCtx::new(solver), use_expr),
+        ),
+    };
+    let label =
+        crate::ccl::symbolic::symbolic_in(&crate::ccl::ty::RenderCtx::new(solver), use_expr);
+    let error = map_coalesce_err(err, &label);
+    let carried = reachable_vars(solver, &use_expr.ty);
+    let node = ctx.current_node;
+    let ScopeEntry::Generalized(frame) = &mut ctx.scope[frame_idx] else {
+        unreachable!("lookup_generalized returns indices of Generalized entries only");
+    };
+    frame.failed_uses.push((error.clone(), carried));
+    frame.failed_use_nodes.insert(node);
+    ctx.push_read_error(solver, &use_expr.ty, error);
+}
+
+/// The specialization serving a use the write pass never met: a use in a copy of a predicate,
+/// which resolving a type makes. The copy's use shares the specialization of the use it
+/// copies, which has its instantiation, or which its key shares (`src/ccl/design/
+/// type-inference.md`, "A use shares the clone its pins answer alike").
+fn copied_use_spec(
+    solver: &mut Solver,
+    use_expr: &Expr,
+    frame_idx: usize,
+    ctx: &mut CoalesceCtx,
+) -> usize {
+    let ScopeEntry::Generalized(frame) = &ctx.scope[frame_idx] else {
+        unreachable!("lookup_generalized returns indices of Generalized entries only");
+    };
+    assert!(
+        ctx.in_held > 0,
+        "internal error: the write pass reaches every use of `{}` outside a predicate, and \
+         not this one",
+        frame.name,
+    );
+    let (let_node, name) = (frame.let_node, frame.name.clone());
+    if let Some(at) = ctx
+        .plan
+        .specs
+        .iter()
+        .position(|s| s.let_node == let_node && s.instantiation == use_expr.ty)
+    {
+        return at;
+    }
+    let shared = resolve_var_type(solver, &use_expr.ty)
+        .ok()
+        .and_then(|resolved| {
+            let (key, open) = clone_key(solver, &use_expr.ty, &resolved, ctx);
+            shared_predicate_spec(
+                &ctx.plan.specs,
+                let_node,
+                &key,
+                open.as_ref(),
+                ctx.discarding,
+            )
+        });
+    shared.unwrap_or_else(|| {
+        panic!(
+            "internal error: a predicate's copy of a use of `{}` needs a specialization the \
+             use it copies did not make: its instantiation is not that use's, and its key \
+             shares none",
+            name,
+        )
+    })
+}
+
+/// Find a planned clone for a predicate copied during the read-only stamp pass.
+fn shared_predicate_spec(
+    specs: &[PlannedSpecialization],
+    let_node: NodeId,
+    key: &SpecKey,
+    open: Option<&OpenKey>,
+    discarding: bool,
+) -> Option<usize> {
+    if !clone_key_can_share(open, discarding) {
+        return None;
+    }
+    specs.iter().position(|s| {
+        s.let_node == let_node
+            && &s.key == key
+            && s.open.as_ref() == open
+            && clone_key_can_share(s.open.as_ref(), discarding)
+    })
+}
+
+/// Serve `use_expr` by the write pass's specialization at `spec`: stamp its clone where the
+/// stamp pass first meets one of its uses, and point the use at it.
+fn serve_use(
+    solver: &mut Solver,
+    use_expr: &mut Expr,
+    frame_idx: usize,
+    spec: usize,
+    ctx: &mut CoalesceCtx,
+) {
+    let surviving = surviving_use(ctx, frame_idx);
+    let at_use = use_expr.node_id();
+    let Some(mut clone) = ctx.plan.specs[spec].clone.take() else {
+        return share_specialization(use_expr, frame_idx, spec, surviving, ctx);
+    };
+    let planned = &ctx.plan.specs[spec];
+    let (name, key, arguments, origins, level, placement, pin_succeeded) = (
+        planned.name.clone(),
+        planned.key.clone(),
+        planned.arguments.clone(),
+        Rc::clone(&planned.origins),
+        planned.level,
+        planned.placement.clone(),
+        planned.pin_succeeded,
+    );
+    let ScopeEntry::Generalized(frame) = &ctx.scope[frame_idx] else {
+        unreachable!("lookup_generalized returns indices of Generalized entries only");
+    };
+    let base_name = frame.name.clone();
+    let before = ctx.errors.len();
+    let suspended = suspend_for_clone(ctx, frame_idx, &base_name, placement.as_ref());
+    ctx.specializing.push(ActiveSpecialization {
+        name: base_name,
+        key: key.clone(),
+        arguments,
+        at_use,
+        copies: Rc::clone(&origins),
     });
+    let in_held = std::mem::take(&mut ctx.in_held);
+    coalesce_node(solver, &mut clone, level, ctx);
+    ctx.in_held = in_held;
+    ctx.specializing.pop();
+    restore_after_clone(ctx, suspended);
+    let mut kept: Vec<(Option<NodeId>, LocatedInferError)> = Vec::new();
+    if pin_succeeded {
+        let raised = ctx.errors.split_off(before);
+        let enclosing = ctx.specializing.clone();
+        kept = raised
+            .into_iter()
+            .map(|error| (origins.get(&error.node_id).copied(), error))
+            .collect();
+        let ScopeEntry::Generalized(frame) = &mut ctx.scope[frame_idx] else {
+            unreachable!("suspended entries were restored above the frame");
+        };
+        frame
+            .held
+            .extend(kept.iter().map(|(origin, error)| HeldError {
+                at_use,
+                origin: *origin,
+                enclosing: enclosing.clone(),
+                error: error.clone(),
+            }));
+    }
+    use_expr.node = TypedExprNode::Var(name.clone());
+    use_expr.ty = clone.ty.clone();
+    let planned = &ctx.plan.specs[spec];
+    let stamped = Specialization {
+        key,
+        open: planned.open.clone(),
+        instantiation: planned.instantiation.clone(),
+        #[cfg(debug_assertions)]
+        held: planned.held,
+        #[cfg(debug_assertions)]
+        instance_call: planned.instance_call,
+        name,
+        plan: spec,
+        def: clone,
+        referenced: surviving,
+        raised: kept,
+    };
+    let ScopeEntry::Generalized(frame) = &mut ctx.scope[frame_idx] else {
+        unreachable!("suspended entries were restored above the frame");
+    };
+    match placement {
+        Some((binder, _)) => {
+            let (frame_name, occurrence, transparency, parameter_mode) = (
+                frame.name.clone(),
+                frame.occurrence,
+                frame.transparency,
+                frame.parameter_mode,
+            );
+            ctx.placed.push(Placed {
+                binder,
+                frame_name,
+                occurrence,
+                transparency,
+                parameter_mode,
+                spec: stamped,
+            });
+        }
+        None => frame.specs.push(stamped),
+    }
+}
+
+/// Serve `use_expr` by a specialization the stamp pass has already stamped for another use.
+///
+/// The use takes the clone's errors too: its types are the clone's, so they are its own
+/// ([`Specialization::raised`]). Sharing is what makes an entry live: one minted for a
+/// discarded use is spliced after all once a surviving use adopts it.
+fn share_specialization(
+    use_expr: &mut Expr,
+    frame_idx: usize,
+    spec: usize,
+    surviving: bool,
+    ctx: &mut CoalesceCtx,
+) {
+    let enclosing = ctx.specializing.clone();
+    let at_use = use_expr.node_id();
+    let name = &ctx.plan.specs[spec].name;
+    let ScopeEntry::Generalized(frame) = &mut ctx.scope[frame_idx] else {
+        unreachable!("lookup_generalized returns indices of Generalized entries only");
+    };
+    let stamped = match ctx.placed.iter_mut().find(|p| p.spec.name == *name) {
+        Some(placed) => &mut placed.spec,
+        None => frame
+            .specs
+            .iter_mut()
+            .find(|s| s.name == *name)
+            .expect("a stamped specialization stands in its frame or under its binder"),
+    };
+    stamped.referenced |= surviving;
+    let shared: Vec<HeldError> = stamped
+        .raised
+        .iter()
+        .map(|(origin, error)| HeldError {
+            at_use,
+            origin: *origin,
+            enclosing: enclosing.clone(),
+            error: error.clone(),
+        })
+        .collect();
+    use_expr.node = TypedExprNode::Var(stamped.name.clone());
+    use_expr.ty = stamped.def.ty.clone();
+    frame.held.extend(shared);
 }
 
 /// Whether a use being specialized on `frame_idx` will still be in the program
@@ -5040,6 +5298,8 @@ pub(super) fn coalesce_generalized_let(
     else {
         unreachable!("coalesce_generalized_let is only called on a generalized Let");
     };
+    // The write pass leaves the `let` as it found it, for the stamp pass to rebuild.
+    let unchanged = (ctx.pass == Pass::Write).then(|| binding.clone_preserving_ids());
     let mut body = *body;
     // Every specialization is the one binding, split by use type, so each
     // carries its transparency.
@@ -5080,6 +5340,7 @@ pub(super) fn coalesce_generalized_let(
     ctx.scope
         .push(ScopeEntry::Generalized(Box::new(SpecializeFrame {
             occurrence: binding.occurrence.id(),
+            let_node: expr.node_id(),
             name: binding.name,
             def: *bound_expr,
             cutoff: level,
@@ -5100,6 +5361,24 @@ pub(super) fn coalesce_generalized_let(
     let Some(ScopeEntry::Generalized(mut frame)) = ctx.scope.pop() else {
         unreachable!("the binding's frame still tops the scope after a balanced body walk");
     };
+    if let Some(binding) = unchanged {
+        // The definition is walked alone after its last use, as the stamp pass checks it, so
+        // the uses inside it are specialized too.
+        if has_type_params {
+            ctx.opaque_params_at.push(level + 1);
+        }
+        typecheck_discarded_definition(solver, &mut frame.def, level, &requires, ctx);
+        if has_type_params {
+            ctx.opaque_params_at.pop();
+        }
+        expr.node = TypedExprNode::Let {
+            binding,
+            bound_expr: Box::new(frame.def),
+            body: Box::new(body),
+        };
+        expr.user_annotation = saved_annotation;
+        return;
+    }
     // The body walk's reports of a defect a failed use of this binding carries, at a
     // node whose type carries that use's instantiation, set aside until the definition
     // alone says whether the defect is its own.
@@ -5259,7 +5538,9 @@ fn splice_placed(solver: &mut Solver, ctx: &mut CoalesceCtx, binders: &[Name], b
         .into_iter()
         .partition(|p| binders.contains(&p.binder));
     ctx.placed = rest;
-    if here.is_empty() {
+    // The write pass only decides which uses share a placed specialization; the stamp pass
+    // splices them.
+    if here.is_empty() || ctx.pass == Pass::Write {
         return;
     }
     let _chain = crate::ccl::provenance::enter(
@@ -5343,16 +5624,18 @@ fn blamed_use(held: &HeldError, all: &[HeldError]) -> Option<NodeId> {
 }
 
 /// Resolve a generalized definition for its diagnostics alone, returning every error
-/// the walk raised, repeats included: the definition is dropped as soon as this
-/// returns, and only its specializations are spliced.
+/// the walk raised, repeats included. Only the definition's specializations are spliced
+/// into the tree. The stamp pass moves the definition itself out of `def` into
+/// [`CoalesceCtx::checked_alone`] for the place checks.
 ///
 /// A used definition comes here once every use has been specialized: coalescing a
 /// definition in place overwrites the bound-bearing variables its per-use clones
 /// freshen from (see [`coalesce_node`]), which is harmless only after the last
 /// clone. An unused definition has no clone, and the binding goes out of scope here,
 /// so nothing can clone it later. What is left is the under-determination, which
-/// inference tolerates (`Type::Infer`'s invariant) and which no strict check ever
-/// sees, because the resolved types are dropped with the definition.
+/// inference tolerates (`Type::Infer`'s invariant). The place checks read the
+/// definition, and an unresolved position is neither a place nor a function, so no place rule
+/// reads it.
 ///
 /// What the walk is *for* is the class of error only resolution sees. Emission
 /// visits a definition body whether or not it is used, so a demand that conflicts
@@ -5387,6 +5670,10 @@ fn typecheck_discarded_definition(
     coalesce_node(solver, def, level + 1, ctx);
     ctx.assumptions.truncate(depth);
     ctx.discarding = was_discarding;
+    // The write pass's errors are reported, and judged, where the stamp pass raises them.
+    if ctx.pass == Pass::Write {
+        return Vec::new();
+    }
     // A message names the binder an A-normalization temp or a mutable variable's read was
     // given rather than the term or the variable it stands for, and the caller respells it
     // against the tree inference leaves, which this definition is dropped from. Respelled
@@ -5432,6 +5719,9 @@ fn typecheck_discarded_definition(
             i += 1;
         }
     }
+    // The tree keeps only the definition's specializations. The place checks read the
+    // definition itself beside that tree, so it is kept for them.
+    ctx.checked_alone.push(std::mem::take(def));
     raised
 }
 
@@ -5678,6 +5968,7 @@ mod tests {
     fn closing_two_views_of_one_requirement_preserves_their_operands() {
         use crate::ccl::capabilities::{Capabilities, CapabilitySet, Requirement};
         use crate::ccl::ccl_utils::PredMemo;
+        use crate::ccl::infer::solver::held::HoldsSolverState;
         use crate::ccl::provenance::NodeId;
         use crate::ccl::{BaseType, Type};
         let solver = &mut Solver::new();
@@ -5696,14 +5987,13 @@ mod tests {
         let mut read = super::ReadSets::default();
         let memo = PredMemo::replacing();
         for (r, expected) in [(r, int), (other, string)] {
-            let set = CapabilitySet {
+            let mut set = CapabilitySet {
                 requires: [r].into(),
                 ..Default::default()
             };
-            let (closed, _) = super::close_requirements(solver, set, &memo, &mut read);
+            set.rewrite_held(&mut super::Settler::new(solver, &memo, &mut read));
             assert_eq!(
-                closed
-                    .requires
+                set.requires
                     .iter()
                     .next()
                     .unwrap()
@@ -5731,36 +6021,14 @@ mod tests {
             Some(ty),
             Vec::new(),
         ));
-        super::Closer::default().capability(&mut item, &PredMemo::replacing());
+        use crate::ccl::infer::solver::held::HoldsSolverState;
+        item.rewrite_held(&mut super::Closer::new(&PredMemo::replacing()));
         let Capability::Requires(r) = item else {
             unreachable!()
         };
         let order = r.ordering().unwrap();
         assert!(matches!(order.positions, Type::Undetermined(_)));
         assert_eq!(order.iter.as_ref(), Some(&order.positions));
-    }
-
-    #[cfg(debug_assertions)]
-    #[test]
-    #[should_panic(expected = "ordering invariant")]
-    fn final_graph_verification_compares_every_recorded_read() {
-        let solver = &mut Solver::new();
-        let ty = Type::Base(BaseType::Int);
-        let reads = vec![
-            super::ReadRecord {
-                purpose: super::ReadPurpose::Stamp,
-                unresolved: ty.clone(),
-                resolved: ty.clone(),
-                label: "first read".into(),
-            },
-            super::ReadRecord {
-                purpose: super::ReadPurpose::Stamp,
-                unresolved: ty,
-                resolved: Type::Base(BaseType::Bool),
-                label: "second read".into(),
-            },
-        ];
-        super::assert_reads_stable(solver, &reads);
     }
 
     #[test]
@@ -5776,33 +6044,6 @@ mod tests {
         };
         assert_eq!(resolve(&first), resolve(&first));
         assert_ne!(resolve(&first), resolve(&second));
-    }
-
-    #[test]
-    fn closed_barrier_variables_take_ids_of_their_own() {
-        let opaque: std::rc::Rc<[crate::ccl::Name]> = std::rc::Rc::from(Vec::new());
-        let a = crate::ccl::infer_var::BarrierVar::placeholder(std::rc::Rc::clone(&opaque));
-        let b = crate::ccl::infer_var::BarrierVar::placeholder(opaque);
-        let memo = crate::ccl::ccl_utils::PredMemo::new();
-        let mut closer = super::Closer::default();
-        let ids: Vec<_> = [&a, &b, &a]
-            .into_iter()
-            .map(|v| {
-                let mut ty = Type::BarrierVar(std::rc::Rc::clone(v));
-                closer.ty(&mut ty, &memo);
-                let Type::Undetermined(id) = ty else {
-                    panic!("a barrier variable closes to an undetermined type")
-                };
-                id
-            })
-            .collect();
-        assert_eq!(ids[0], ids[2], "one barrier variable closes to one id");
-        assert_ne!(ids[0], ids[1], "two barrier variables close to two ids");
-        let next = crate::ccl::infer_var::fresh_infer_var_id();
-        assert!(
-            !ids.contains(&next),
-            "a variable minted after the closing takes an id no closed one has"
-        );
     }
 
     use super::super::test_helpers::*;
@@ -5830,7 +6071,7 @@ mod tests {
     fn the_projection_monomorphization_reads_through_a_mut_var() {
         use super::specialize_projection_domain;
         use crate::ccl::Refinement;
-        let mut_var = |value: Type| Type::mutable(Type::Txn, value);
+        let mut_var = |value: Type| Type::mutable(Type::default_txn_for_tests(), value);
         // Refinements are built here rather than via `refined_int`, which is
         // `debug_assertions`-only: the rule under test is not.
         let refined = |inner: Type| {
@@ -5843,7 +6084,8 @@ mod tests {
         let place_ty = mut_var(int.clone());
         // The domain starts as a stand-in that no input below equals.
         let specialized_domain = |input: &Type| {
-            let mut proj = TypedExpr::proj_index(0).with_ty(Type::fun(Type::Txn, int.clone()));
+            let mut proj = TypedExpr::proj_index(0)
+                .with_ty(Type::fun(Type::default_txn_for_tests(), int.clone()));
             specialize_projection_domain(&mut proj, input);
             proj.ty
         };
@@ -5856,91 +6098,6 @@ mod tests {
         assert_eq!(specialized_domain(&refined(place_ty.clone())), expected);
         // A non-mutable variable input is untouched.
         assert_eq!(specialized_domain(&int), expected);
-    }
-
-    // ----- ordering-invariant comparison (`types_agree_modulo_unread`) -----
-
-    // A refinement that appears (or vanishes) between a read and the final graph is
-    // a bound that arrived after the read consumed the variable — the staleness
-    // the ordering invariant forbids — so a `Stamp` read rejects it. A use's
-    // `Instantiation` read is the one place refinements are excluded, because the
-    // pin that follows the read is itself what moves them and that read's
-    // consumers (channel-domain pairing, error blame) do not look at refinements.
-    // Sharing does *not* ride on it — that is `SpecKey`'s job.
-    #[cfg(debug_assertions)]
-    #[test]
-    fn refinement_drift_fails_a_stamp_read_and_passes_an_instantiation_read() {
-        use super::types_agree_modulo_unread;
-        let plain = Type::Base(BaseType::Int);
-        let refined = refined_int(TypedExpr::lit(Lit::Int(8)));
-        for (read, now) in [(&plain, &refined), (&refined, &plain)] {
-            assert!(
-                !types_agree_modulo_unread(read, now, true),
-                "a stamp read must not tolerate refinement drift ({read} vs {now})"
-            );
-            assert!(
-                types_agree_modulo_unread(read, now, false),
-                "an instantiation read compares skeletons only ({read} vs {now})"
-            );
-        }
-        // The skeleton *under* the refinements is held fixed either way — a stale
-        // one would pair the clone's channel domains against the wrong positions.
-        assert!(!types_agree_modulo_unread(
-            &plain,
-            &Type::Base(BaseType::String),
-            false
-        ));
-    }
-
-    /// A **place type reads through** before any layer is counted, and the two sides of
-    /// that read are legally at different depths: a mutable variable whose value is refined
-    /// agrees with the refined value itself. Counting first compares one layer against
-    /// the place type's own zero and calls the pair drift — which is what made a mutable variable
-    /// with a refined value look unsound.
-    ///
-    /// A refinement on the place type *itself* is looked through for the same reason every
-    /// other shape test looks through one: a refined mutable variable is still a mutable variable. The
-    /// value behind it is still compared layer for layer, so real drift there is caught.
-    #[cfg(debug_assertions)]
-    #[test]
-    fn a_place_agrees_with_its_read_view_through_refinements() {
-        use super::types_agree_modulo_unread;
-        use crate::ccl::Refinement;
-        let refined = refined_int(TypedExpr::lit(Lit::Int(8)));
-        let mut_var = |value: Type| Type::mutable(Type::Txn, value);
-        let refinement = Refinement::born(std::rc::Rc::new(TypedExpr::lit(Lit::Bool(true))));
-        let on_the_place =
-            |t: Type| Type::refined_one(t, Refinement::sharing(&refinement.predicate));
-
-        for (read, now) in [
-            // place type vs its read view: the refined value sits one layer deeper.
-            (mut_var(refined.clone()), refined.clone()),
-            (refined.clone(), mut_var(refined.clone())),
-            // a claim on the place type is transparent, on either side.
-            (on_the_place(mut_var(refined.clone())), refined.clone()),
-            (
-                on_the_place(mut_var(refined.clone())),
-                mut_var(refined.clone()),
-            ),
-        ] {
-            assert!(
-                types_agree_modulo_unread(&read, &now, true),
-                "a place type is transparent to the read it stands for ({read} vs {now})"
-            );
-        }
-
-        // Drift *behind* the place type is still drift, and the two kinds still never
-        // agree — reading through must not have relaxed either.
-        assert!(!types_agree_modulo_unread(
-            &mut_var(refined.clone()),
-            &mut_var(Type::Base(BaseType::Int)),
-            true
-        ));
-        assert!(!types_agree_modulo_unread(
-            &mut_var(refined.clone()),
-            &Type::feed(Type::Txn, refined),
-            true
-        ));
     }
 
     // Scope validation runs in debug and no-assertions builds.
@@ -6168,20 +6325,66 @@ mod tests {
         assert_eq!(used_names.len(), 2);
     }
 
+    #[test]
+    fn a_closed_term_keeps_no_call_obligation() {
+        use crate::ccl::infer::solver::held::{Held, HoldsSolverState};
+        let mut e = TypedExpr::binop(
+            lit_int(1),
+            BinOpKind::Arithmetic(ArithmeticKind::Add),
+            lit_int(2),
+        );
+        run_inference(&mut e).expect("an arithmetic expression type-checks");
+        e.walk_held(&mut |held| {
+            assert!(!matches!(held, Held::Obligation(_)));
+        });
+    }
+
+    #[test]
+    fn closing_a_shared_held_term_updates_each_capability_set() {
+        use super::Closer;
+        use crate::ccl::capabilities::{Capabilities, CapabilitySet, Effect, Raised};
+        use crate::ccl::ccl_utils::PredMemo;
+        use crate::ccl::infer::solver::held::{Held, HoldsSolverState};
+        use crate::ccl::provenance::NodeId;
+        use crate::ccl::ty::WitnessProjection;
+        let solver = &mut Solver::new();
+        let v = crate::ccl::InferVar::fresh(solver, 0);
+        let projection = Type::WitnessProjection(WitnessProjection::new(
+            std::rc::Rc::new(lit_int(1).with_ty(Type::Infer(v))),
+            0,
+        ));
+        let fun = Type::Fun {
+            binder: crate::ccl::FunBinder::None,
+            fun_kind: crate::ccl::FunKind::Compute,
+            domain: Box::new(Type::Base(BaseType::Int)),
+            codomain: Box::new(Type::Base(BaseType::Int)),
+            capabilities: Capabilities::known(CapabilitySet {
+                causes: [Effect::Raise(Raised::at(NodeId::fresh(), projection))]
+                    .into_iter()
+                    .collect(),
+                ..CapabilitySet::default()
+            }),
+        };
+        let mut both = Type::Tuple(vec![fun.clone(), fun]);
+        assert!(Closer::new(&PredMemo::replacing()).ty(&mut both));
+        both.walk_held(&mut |held| assert!(!matches!(held, Held::Infer(_))));
+    }
+
     /// Clones `infer` makes of generalized definitions in `code`.
     fn inference_clones(code: &str) -> usize {
         let mut lctx = crate::ccl::lower::LoweringContext::default();
-        let module = chl_parser::parse_module(chl_parser::FileId::ROOT, code)
-            .into_result()
-            .expect("parse");
-        let lowered = crate::ccl::lower::lower_stmts(&module, &mut lctx)
-            .into_result()
-            .expect("lower");
+        let lowered = crate::ccl::lower::modules::lower_program(
+            &crate::ccl::load::LoadedProgram::test(code),
+            &mut lctx,
+        )
+        .into_result()
+        .expect("lower");
         let mut expr = crate::ccl::opaque_output::run(crate::ccl::comprehension::run(
             crate::ccl::uniquify::run(lowered),
             lctx.shared_holes(),
         ));
-        let mut ictx = crate::ccl::infer::TypeInferenceContext::new();
+        let mut ictx =
+            crate::ccl::infer::TypeInferenceContext::with_instances(lctx.take_instances());
         let mut typed = false;
         let clones = super::clone_probe::count(|| {
             typed = crate::ccl::infer::infer(&mut expr, &mut ictx).is_ok();
@@ -6222,10 +6425,103 @@ mod tests {
         }
     }
 
+    /// A call graph whose definitions each call the next twice, at the variables the caller
+    /// leaves open, is cloned once per definition: every such use inside a definition checked
+    /// alone reads alike, so its callee's clone is shared (`src/ccl/design/type-inference.md`,
+    /// "A use shares the clone its pins answer alike"). Unshared, each use cloned its callee and
+    /// each clone its own callees, which doubled the clones per level.
+    #[test]
+    fn a_call_graph_used_at_open_variables_clones_once_per_definition() {
+        // `f0 … f{depth}`, each applying its predecessor twice, and a call of the last.
+        let graph = |depth: usize| {
+            let mut s = String::from("f0 = \\x -> x\n");
+            for k in 1..=depth {
+                s.push_str(&format!("f{k} = \\x -> f{p}(f{p}(x))\n", p = k - 1));
+            }
+            s.push_str(&format!("f{depth}(1)\n"));
+            s
+        };
+        // Each level adds the definition's clone at the caller's open variables and its clone
+        // at `Int`.
+        let (shallow, deep) = (inference_clones(&graph(2)), inference_clones(&graph(4)));
+        assert_eq!(
+            deep - shallow,
+            4,
+            "two more levels of the call graph made {} more clones ({shallow} at depth 2, \
+             {deep} at depth 4): uses at open variables are not sharing their callee's clone",
+            deep - shallow,
+        );
+    }
+
+    /// Across separate call sites, one concrete answer to a generalized definition needs
+    /// only one specialization, even when that specialization has its own callees.
+    #[test]
+    fn repeated_concrete_calls_share_the_same_specializations() {
+        let graph = |calls: usize| {
+            let mut s = String::from("f0 = \\x -> x\n");
+            for k in 1..=3 {
+                s.push_str(&format!("f{k} = \\x -> f{p}(f{p}(x))\n", p = k - 1));
+            }
+            s.push_str(&vec!["f3(1)"; calls].join(" + "));
+            s.push('\n');
+            s
+        };
+        let one = inference_clones(&graph(1));
+        let many = inference_clones(&graph(4));
+        assert_eq!(
+            one, many,
+            "identical concrete calls made new specializations"
+        );
+    }
+
+    /// A fully annotated call graph has concrete domains and codomains but inferred
+    /// capabilities. Generalizing those capabilities must not specialize each call path.
+    #[test]
+    fn a_concrete_capability_graph_shares_specializations() {
+        let graph = |depth: usize, calls: usize| {
+            let mut s = String::from(indoc::indoc! {"
+                def f0(x: Int) => Int:
+                    x
+            "});
+            for k in 1..=depth {
+                s.push_str(&format!(
+                    "def f{k}(x: Int) => Int:\n    f{p}(f{p}(x))\n",
+                    p = k - 1
+                ));
+            }
+            let call = format!("f{depth}(1)");
+            s.push_str(&vec![call.as_str(); calls].join(" + "));
+            s.push('\n');
+            s
+        };
+        let shallow = inference_clones(&graph(2, 1));
+        let deep = inference_clones(&graph(4, 1));
+        let repeated = inference_clones(&graph(4, 4));
+        assert_eq!(
+            deep, repeated,
+            "four calls made {repeated} clones where one call made {deep}: the calls are not \
+             sharing their callee's clone",
+        );
+        // Each definition is cloned once, at its written types.
+        assert_eq!(
+            deep - shallow,
+            2,
+            "two more levels of the call graph made {} more clones ({shallow} at depth 2, \
+             {deep} at depth 4): each definition should clone once",
+            deep - shallow,
+        );
+    }
+
     /// `x : history := 10 in λ y → body`, inferred, as the type its lambda has.
     fn lambda_over_a_mutable_variable(history: Type, body: TypedExpr) -> Type {
         let lambda = TypedExpr::lambda("y", crate::ccl::Occurrence::mint(), Type::Hole, body);
-        let mut e = TypedExpr::mut_decl(
+        let storage = if matches!(history.history_parts(), Some((Type::Txn(_), _, _))) {
+            crate::ccl::StorageKind::Cell
+        } else {
+            crate::ccl::StorageKind::Induction
+        };
+        let mut e = TypedExpr::storage_decl(
+            storage,
             "x",
             crate::ccl::Occurrence::mint(),
             history,
@@ -6236,7 +6532,10 @@ mod tests {
     }
 
     fn lambda_over_a_transactional_variable(body: TypedExpr) -> Type {
-        lambda_over_a_mutable_variable(Type::mutable(Type::Txn, Type::Base(BaseType::Int)), body)
+        lambda_over_a_mutable_variable(
+            Type::mutable(Type::default_txn_for_tests(), Type::Base(BaseType::Int)),
+            body,
+        )
     }
 
     /// Reading an induction variable bound outside the function requires a position in its
@@ -6257,7 +6556,7 @@ mod tests {
         assert_eq!(capabilities.to_string(), " requires Read(x)");
     }
 
-    /// Reading a transactional variable requires a transaction and the variable's history, and
+    /// Reading a root cell requires a transaction and the variable's history, and
     /// a `with begin():` body supplies the transaction but not the history, which is the
     /// run's (`src/ccl/design/type-inference.md`, "Capability variables").
     #[test]
@@ -6270,19 +6569,18 @@ mod tests {
             )
         };
         let outside = lambda_over_a_transactional_variable(read());
-        let inside = lambda_over_a_transactional_variable(TypedExpr::begin(TypedExpr::mut_write(
-            "x",
-            crate::ccl::Occurrence::mint(),
-            read(),
-        )));
+        let inside = lambda_over_a_transactional_variable(TypedExpr::begin(
+            Type::default_txn_for_tests(),
+            TypedExpr::mut_write("x", crate::ccl::Occurrence::mint(), read()),
+        ));
         let clauses = |ty: &Type| match ty {
             Type::Fun { capabilities, .. } => capabilities.to_string(),
             other => panic!("a lambda has a function type, got {other}"),
         };
-        assert_eq!(clauses(&outside), " requires Transaction, ReadTxn(x)");
+        assert_eq!(clauses(&outside), " requires Transaction, ReadCell(x)");
         assert_eq!(
             clauses(&inside),
-            " requires ReadTxn(x) causes WriteTxn(x), RunTransaction"
+            " requires ReadCell(x) causes WriteCell(x), RunTransaction"
         );
     }
 
@@ -6610,8 +6908,14 @@ mod tests {
             ),
         );
         run_inference(&mut e).expect("projection-through-identity program type-checks");
+        // `g` generalizes too, its body's capability variable standing above the binding
+        // level, and its clone's domain is `Int`: the assertion is about `f`'s, the tuple.
+        let tuple_domains: Vec<Type> = collect_mono_param_types(&e)
+            .into_iter()
+            .filter(|t| matches!(t, Type::Tuple(_)))
+            .collect();
         assert_eq!(
-            collect_mono_param_types(&e),
+            tuple_domains,
             vec![Type::Tuple(vec![
                 int_lit_ty(0),
                 int_lit_ty(1),
@@ -6719,6 +7023,76 @@ mod tests {
         let (specializations, used_names) = specialization_stats(&e);
         assert_eq!(specializations, 6, "two specializations per chain layer");
         assert_eq!(used_names.len(), 6);
+    }
+
+    #[test]
+    fn copied_predicate_uses_share_only_matching_answered_keys() {
+        use super::{OpenKey, PlannedSpecialization, shared_predicate_spec, spec_key};
+        use crate::ccl::{Name, provenance::NodeId};
+        use std::{collections::HashMap, rc::Rc};
+        let solver = &mut Solver::new();
+        let int = Type::Base(BaseType::Int);
+        let string = Type::Base(BaseType::String);
+        let first = crate::ccl::infer_var::InferVar::fresh(solver, 1);
+        let second = crate::ccl::infer_var::InferVar::fresh(solver, 1);
+        let answer = |v, ty: &Type| OpenKey {
+            read: ty.clone(),
+            answered: vec![(v, ty.clone())],
+            unanswered: false,
+        };
+        let key = spec_key(solver, &int);
+        let let_node = NodeId::fresh();
+        let mut plan = [PlannedSpecialization {
+            let_node,
+            name: Name::raw("predicate"),
+            key: key.clone(),
+            open: Some(answer(Rc::clone(&first), &int)),
+            instantiation: Type::Infer(Rc::clone(&first)),
+            placement: None,
+            clone: None,
+            origins: Rc::new(HashMap::new()),
+            level: 0,
+            arguments: Vec::new(),
+            pin_succeeded: true,
+            #[cfg(debug_assertions)]
+            held: true,
+            #[cfg(debug_assertions)]
+            instance_call: false,
+        }];
+        let copied = answer(Rc::clone(&second), &int);
+        assert_eq!(
+            shared_predicate_spec(&plan, let_node, &key, Some(&copied), false),
+            Some(0),
+        );
+        assert_eq!(
+            shared_predicate_spec(
+                &plan,
+                let_node,
+                &key,
+                Some(&answer(Rc::clone(&second), &string)),
+                false
+            ),
+            None,
+        );
+        let mut unanswered = copied;
+        unanswered.unanswered = true;
+        assert_eq!(
+            shared_predicate_spec(&plan, let_node, &key, Some(&unanswered), false),
+            None
+        );
+        assert_eq!(
+            shared_predicate_spec(&plan, let_node, &key, Some(&unanswered), true),
+            Some(0)
+        );
+        plan[0].open.as_mut().unwrap().unanswered = true;
+        let answered = answer(Rc::clone(&second), &int);
+        assert_eq!(
+            shared_predicate_spec(&plan, let_node, &key, Some(&answered), false),
+            None,
+        );
+        // A stamp lookup does not deposit a pin on the copied use.
+        assert!(second.bounds(solver).lower().is_empty());
+        assert!(second.bounds(solver).upper().is_empty());
     }
 
     #[test]
@@ -6849,7 +7223,7 @@ mod tests {
             TypedExpr::apply(lit_int(1), TypedExpr::var("g")),
             TypedExpr::apply(lit_string("a"), TypedExpr::var("f")),
         ]));
-        let mut e = TypedExpr::let_bind(
+        let e = TypedExpr::let_bind(
             "f",
             crate::ccl::Occurrence::mint(),
             outer_f,
@@ -6860,6 +7234,8 @@ mod tests {
                 TypedExpr::let_bind("f", crate::ccl::Occurrence::mint(), inner_f, uses),
             ),
         );
+        // Lowering uniquifies before inference, which binds every name once.
+        let mut e = crate::ccl::uniquify::run(e);
         let ty = run_inference(&mut e).expect("shadowed generalized bindings type-check");
         assert_eq!(
             ty,
@@ -7070,9 +7446,9 @@ mod predicate_resolution_tests {
                 &mut expr,
                 Default::default(),
                 Default::default(),
-                InstanceTable::std(),
-                Default::default(),
+                Rc::new(crate::ccl::lower::std_instances()),
             )
+            .0
             .is_empty()
         );
     }
@@ -7099,8 +7475,7 @@ mod predicate_resolution_tests {
             &mut expr,
             Default::default(),
             Default::default(),
-            InstanceTable::std(),
-            Default::default(),
+            Rc::new(crate::ccl::lower::std_instances()),
         );
     }
 }

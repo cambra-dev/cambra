@@ -104,11 +104,11 @@ fn lists_and_comprehensions() {
 #[test]
 fn map_literals_and_entry_pairs() {
     for src in &[
-        r#"["a" -> 1, "b" -> 2]"#,
-        "[k -> k * 10 for k in [1, 2]]",
-        "map([1 -> 10, 2 -> 20])",
-        "[k -> v for k in ks for v in vs if k == v]",
-        "counts << word -> 1",
+        r#"["a": 1, "b": 2]"#,
+        "[k: k * 10 for k in [1, 2]]",
+        "map([1: 10, 2: 20])",
+        "[k: v for k in ks for v in vs if k == v]",
+        "counts << (word, 1)",
     ] {
         let _ = must_parse_expr(src);
     }
@@ -119,8 +119,8 @@ fn entry_pair_rollup_from_the_storefront() {
     // The north-star `/stats` rollup: a map comprehension over a `groupby`,
     // iterated by entry, spread over two lines inside its brackets.
     must_parse_module(indoc! {r#"
-        revenue = [key -> sum([o.price for o in g])
-            for key -> g in groupby(paid, \o -> o.sku)]
+        revenue = [key: sum([o.price for o in g])
+            for key, g in groupby(paid, \o -> o.sku)]
         revenue
     "#});
 }
@@ -150,7 +150,7 @@ fn records_and_brace_types() {
     // Bare-ident brace keys → record *type* (`BraceRecord`).
     let rt = must_parse_expr("{x: 1, y: 2}");
     assert!(matches!(rt.node, Expr::BraceRecord(_)));
-    // Expression-key braces are not a valid type — a map is `[k -> v]`.
+    // Expression-key braces are not a valid type — a map is `[k: v]`.
     assert!(
         !parse_mod(r#"{"name": "alice"}"#).errors.is_empty(),
         "expression-key braces should be a parse error"
@@ -906,25 +906,32 @@ fn with_begin_binds_handle() {
 }
 
 #[test]
-fn mut_txn_annotation_parses_as_type_application() {
-    // `Mut(V, Txn)` — the two-argument (value, domain) annotation form —
-    // parses as type application: a call with a `Mut` head and two arguments.
+fn cell_annotation_parses_as_type_application() {
+    // A named-realm cell annotation is a type application with two arguments.
     let m = parse_mod(indoc::indoc! {r#"
-        store: Mut(Int, Txn) = 0
+        store: Cell(Int, Inventory) := 0
         store
         "#})
     .value
     .expect("parses");
-    let Stmt::AnnAssign { annotation, .. } = &m.body[0].node else {
-        panic!("expected an AnnAssign, got {:?}", m.body[0].node);
+    let Stmt::MutAssign {
+        annotation: Some(annotation),
+        ..
+    } = &m.body[0].node
+    else {
+        panic!("expected a MutAssign, got {:?}", m.body[0].node);
     };
     let Expr::Call { func, args } = &annotation.ty.node else {
         panic!("expected a Call annotation, got {:?}", annotation.ty.node);
     };
     assert!(
-        matches!(&func.node, Expr::Name(n) if n == "Mut"),
-        "expected a `Mut` head, got {:?}",
+        matches!(&func.node, Expr::Name(n) if n == "Cell"),
+        "expected a `Cell` head, got {:?}",
         func.node
     );
-    assert_eq!(args.len(), 2, "Mut(Int, Txn) should have two arguments");
+    assert_eq!(
+        args.len(),
+        2,
+        "Cell(Int, Inventory) should have two arguments"
+    );
 }

@@ -11,6 +11,7 @@
 //! The public entry point is [`symbolic`].
 
 use crate::ccl::module_type::AliasType;
+use crate::ccl::place::Place;
 use crate::ccl::ty::RenderCtx;
 use crate::ccl::{
     ArithmeticKind, BinOpKind, BindingTransparency, Branch, Builtin, Expr, Lit, LogicKind, Type,
@@ -200,17 +201,6 @@ pub fn symbolic_in(ctx: &RenderCtx<'_>, expr: &Expr) -> String {
     fmt(expr, Precedence::Lowest, &SymbolicOpts::new(ctx))
 }
 
-/// [`symbolic`], with a statement (`let`, `letrec`, `x := …`, …) rendered without its
-/// continuation: the node a diagnostic blames, not the rest of the program after it.
-pub fn symbolic_head(expr: &Expr) -> String {
-    let ctx = RenderCtx::detached();
-    let opts = SymbolicOpts::new(&ctx);
-    match statement_head(expr, &opts) {
-        Some((head, _)) => head,
-        None => fmt(expr, Precedence::Lowest, &opts),
-    }
-}
-
 /// Render a CCL expression as a symbolic string, with each node's type.
 pub fn symbolic_typed(expr: &Expr) -> String {
     symbolic_typed_in(&RenderCtx::detached(), expr)
@@ -308,18 +298,27 @@ fn statement_head<'e>(expr: &'e Expr, opts: &SymbolicOpts) -> Option<(String, &'
         // `x := init` — the mutable variable introduction, rendered with the operator
         // that produced it so it is distinguishable from a `let` at a glance.
         TypedExprNode::MutDecl {
+            storage,
             binding,
             init,
             body,
-        } => (
-            format!(
-                "{}{} := {}",
-                binding.name,
-                binder_ty(&binding.ty),
-                fmt(init, Precedence::Lowest, opts)
-            ),
-            body,
-        ),
+        } => {
+            let annotation = if *storage == crate::ccl::StorageKind::Cell {
+                let content = binding.ty.mut_value_type().unwrap_or(&Type::Hole);
+                format!(" : Cell({})", ty_at(content, opts))
+            } else {
+                binder_ty(&binding.ty)
+            };
+            (
+                format!(
+                    "{}{} := {}",
+                    binding.name,
+                    annotation,
+                    fmt(init, Precedence::Lowest, opts)
+                ),
+                body,
+            )
+        }
         TypedExprNode::Run {
             name, module, body, ..
         } => (format!("run {name} = {module}"), body),
@@ -387,13 +386,25 @@ fn fmt(expr: &Expr, min_prec: Precedence, opts: &SymbolicOpts) -> String {
     })
 }
 
+/// The root followed by each projection, `.field` or `[index]`.
+fn fmt_place(place: &Place, opts: &SymbolicOpts) -> String {
+    use crate::ccl::place::Projection;
+    let mut target = place.root.to_string();
+    for step in &place.path {
+        match step {
+            Projection::Field { key, .. } => target.push_str(&format!(".{key}")),
+            Projection::Index(key) => {
+                target.push_str(&format!("[{}]", fmt(key, Precedence::Lowest, opts)))
+            }
+        }
+    }
+    target
+}
+
 /// Returns `(self_prec, rendered_text)` without outer parentheses.
 fn fmt_inner(expr: &Expr, opts: &SymbolicOpts) -> (Precedence, String) {
     let res = match &expr.node {
-        TypedExprNode::Borrow(place) => (
-            Precedence::Unary,
-            format!("&{}", fmt(place, Precedence::Atom, opts)),
-        ),
+        TypedExprNode::Borrow(place) => (Precedence::Unary, format!("&{}", fmt_place(place, opts))),
         // Surface form: the element, then each generator followed by its
         // guards, which is CHL's own spelling. The comprehension phase turns
         // this into the `cast`/`λ`/`▷` encoding, so a tree that still carries
@@ -464,12 +475,16 @@ fn fmt_inner(expr: &Expr, opts: &SymbolicOpts) -> (Precedence, String) {
             (Precedence::Atom, format!("reading({})", reading.kind))
         }
 
+        TypedExprNode::Builtin(Builtin::Primitive(p)) => (Precedence::Atom, p.spelling()),
+
         TypedExprNode::Builtin(b) => (Precedence::Atom, b.name().to_string()),
         TypedExprNode::TraitFn {
             trait_, function, ..
         } => (Precedence::Atom, format!("{trait_}::{function}")),
 
-        TypedExprNode::BinOp { left, op, right } => {
+        TypedExprNode::BinOp {
+            left, op, right, ..
+        } => {
             let Binding {
                 own,
                 left: l,
@@ -481,7 +496,7 @@ fn fmt_inner(expr: &Expr, opts: &SymbolicOpts) -> (Precedence, String) {
             (own, format!("{l} {sym} {r}"))
         }
 
-        TypedExprNode::UnaryOp(op, operand) => match op {
+        TypedExprNode::UnaryOp(op, operand, _) => match op {
             UnaryOpKind::Neg => {
                 let s = format!("-{}", fmt(operand, Precedence::Unary, opts));
                 (Precedence::Unary, s)
@@ -791,23 +806,13 @@ fn fmt_inner(expr: &Expr, opts: &SymbolicOpts) -> (Precedence, String) {
 
         // Mutable-variable write: `x := e` — distinct from let-binding `=`
         // (the name references its introduction; it is not a fresh binder).
-        TypedExprNode::MutWrite {
-            name_occurrence: _,
-            name,
-            key,
-            value,
-        } => (
-            Precedence::Lowest,
-            match key {
-                Some(k) => format!(
-                    "{}[{}] := {}",
-                    name,
-                    fmt(k, Precedence::Lowest, opts),
-                    fmt(value, Precedence::Lowest, opts)
-                ),
-                None => format!("{} := {}", name, fmt(value, Precedence::Lowest, opts)),
-            },
-        ),
+        TypedExprNode::MutWrite { place, value } => {
+            let target = fmt_place(place, opts);
+            (
+                Precedence::Lowest,
+                format!("{target} := {}", fmt(value, Precedence::Lowest, opts)),
+            )
+        }
 
         TypedExprNode::Source(name, keys) if keys.is_empty() => {
             (Precedence::Atom, format!("source({name})"))
@@ -876,14 +881,23 @@ fn fmt_inner(expr: &Expr, opts: &SymbolicOpts) -> (Precedence, String) {
         TypedExprNode::Abstract => (Precedence::Atom, "abstract".to_string()),
 
         TypedExprNode::Begin {
-            body, commits_on, ..
+            domain,
+            body,
+            commits_on,
         } => {
             let body_str = fmt(body, Precedence::Lowest, opts);
+            let realm = match domain.transaction_realm() {
+                Some(realm) if !realm.is_default_realm() => format!("({})", ty_at(realm, opts)),
+                _ => String::new(),
+            };
             let on = match commits_on {
                 Some(tag) => format!(" on `{tag}"),
                 None => String::new(),
             };
-            (Precedence::Atom, format!("begin{on} {{ {body_str} }}"))
+            (
+                Precedence::Atom,
+                format!("begin{realm}{on} {{ {body_str} }}"),
+            )
         }
 
         TypedExprNode::Error => (Precedence::Atom, "<error>".to_string()),
