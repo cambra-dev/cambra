@@ -268,7 +268,7 @@ fn a_max_over_a_mapped_list() {
             out << max([x * 2 for x in xs])
         "},
         "8",
-        &["Memo", "Aggregate", "ExtractAggregate"],
+        &["Memo", "Aggregate"],
     );
 }
 
@@ -294,7 +294,7 @@ fn a_sum_inside_an_expression() {
             out << sum([x for x in xs]) + 1
         "},
         "7",
-        &["Aggregate", "ExtractAggregate"],
+        &["Aggregate"],
     );
 }
 

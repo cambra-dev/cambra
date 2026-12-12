@@ -8,7 +8,7 @@ use std::sync::RwLock;
 
 use std::collections::BTreeSet;
 
-use super::aggregate::{aggregate_over, extract_aggregate_over, map_aggregate_over};
+use super::aggregate::{aggregate_over, map_aggregate_over};
 use super::extract_final::extract_final_of;
 use super::fanout::MemoProducer;
 use super::growing::{
@@ -56,10 +56,7 @@ fn memo_reading(read: &BreakerHandle, readers: &[usize]) -> BreakerHandle {
 }
 
 fn sum_tiling() -> Tiling {
-    Tiling::Aggregation {
-        kind: AggregateKind::Sum,
-        accumulator: Box::new(Tiling::cells(Extent::Base(BaseType::Int))),
-    }
+    Tiling::cells(Extent::Base(BaseType::Int))
 }
 
 /// The events of a run of `breakers` over the pipelines `reads` describes, one morsel per guard.
@@ -225,10 +222,10 @@ fn an_aggregate_folds_what_the_memo_below_it_pushed() {
         "the aggregate released what it read"
     );
     let total: i64 = (0..6).map(value).sum();
-    let Tile::Aggregation { accumulator, .. } = sum.get(sum_tiling().universal_guard()) else {
-        panic!("an aggregation")
-    };
-    assert_eq!(*accumulator, Tile::Scalar(ColumnValue::Ints(vec![total])));
+    assert_eq!(
+        sum.get(sum_tiling().universal_guard()),
+        Tile::from_ints(vec![total])
+    );
 }
 
 /// A breaker whose consumer released part of its state pushes only what is left.
@@ -789,17 +786,12 @@ fn every_chain_answers_the_same_at_every_morsel_size() {
 fn an_aggregate_over_a_memo_becomes_terminal_at_every_morsel_size() {
     for rows in [1, 3, UNBOUNDED] {
         let (_, _, sum, _) = run_chain(Top::Sum, rows);
-        let Tile::Aggregation {
-            accumulator,
-            terminal,
-            ..
-        } = sum.get(sum_tiling().universal_guard())
-        else {
-            panic!("an aggregation")
-        };
         let total = SPARSE.iter().copied().map(value).sum();
-        assert_eq!(*accumulator, Tile::Scalar(ColumnValue::Ints(vec![total])));
-        assert_eq!(terminal, vec![true], "at morsels of {rows}");
+        assert_eq!(
+            sum.get(sum_tiling().universal_guard()),
+            Tile::from_ints(vec![total]),
+            "at morsels of {rows}"
+        );
     }
 }
 
@@ -1378,7 +1370,7 @@ fn pushes_dropped_with_morsels_are_refused() {
     drop(pushes);
 }
 
-/// An aggregate read by an extraction pushes its value once, at the consume that makes it final
+/// An aggregate read by a memo pushes its value once, at the consume that makes it final
 /// and before its finish: its accumulator is partial while the memo's morsels arrive one at a
 /// time, and holds nothing until then.
 #[test]
@@ -1386,21 +1378,20 @@ fn an_aggregate_pushes_its_value_once_it_is_final() {
     let memo = memo_over_rows(0..6, &[1]);
     let sum = aggregate_over(Box::new(ReadsBreaker::of(&memo)), &sum_tiling(), &[2]);
     let scalar = Tiling::cells(Extent::Base(BaseType::Int));
-    let extract = extract_aggregate_over(
-        Box::new(ReadsBreaker::of(&sum)),
-        &scalar,
-        AggregateKind::Sum,
+    let result = breaker_with_readers(
+        MemoProducer::over(Box::new(ReadsBreaker::of(&sum)), &scalar),
+        &[],
     );
-    let breakers = [memo, sum, extract.clone()];
+    let breakers = [memo, sum, result.clone()];
     let events = run_cut(vec![vec![], vec![0], vec![1]], &breakers, 1);
     assert_eq!(consumed_by(&events, 2).len(), 1, "one push: {events:?}");
     assert!(
         !read_after_finish(&events, 1, 2),
-        "the extraction consumes before the aggregate finishes: {events:?}"
+        "the memo consumes before the aggregate finishes: {events:?}"
     );
     let total: i64 = (0..6).map(value).sum();
     assert_eq!(
-        extract.get(scalar.universal_guard()),
+        result.get(scalar.universal_guard()),
         Tile::Scalar(ColumnValue::Ints(vec![total]))
     );
 }

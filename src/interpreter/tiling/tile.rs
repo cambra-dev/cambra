@@ -373,7 +373,10 @@ impl Tile {
     /// needs all its cells, including record fields that have yet to arrive.
     fn whole_at_every_key(&self, keys: usize) -> bool {
         match self {
-            Tile::Aggregation { .. } | Tile::Store { .. } => true,
+            Tile::Aggregation { terminal, .. } => {
+                terminal.len() == keys && terminal.iter().all(|&done| done)
+            }
+            Tile::Store { .. } => true,
             _ => self.is_complete_column() && self.rows() == keys,
         }
     }
@@ -3322,6 +3325,16 @@ impl Tile {
                     ))),
                 ])
             }
+            Tile::Aggregation { terminal, .. } => TileGuard::Aggregation(Predicate::union_all(
+                row_paths
+                    .iter()
+                    .zip(terminal)
+                    .filter(|(_, done)| **done)
+                    .map(|(path, _)| {
+                        Predicate::qualified(Predicate::exactly(path), Predicate::True)
+                    })
+                    .collect(),
+            )),
             other => other.to_guard(),
         }
     }
@@ -6884,6 +6897,24 @@ mod tests {
             "an aggregation carries its own completeness, so it answers for what it holds"
         );
     }
+
+    #[test]
+    fn only_a_terminal_keyed_accumulator_is_releasable() {
+        let tile = Tile::data_function(
+            Tile::from_uints(vec![0, 1]),
+            Box::new(Tile::Aggregation {
+                kind: AggregateKind::Sum,
+                accumulator: Box::new(Tile::from_ints(vec![3, 4])),
+                terminal: vec![true, false],
+            }),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let guard = tile.to_guard();
+        assert!(guard.covers_path(&[Value::UInt(0)]));
+        assert!(!guard.covers_path(&[Value::UInt(1)]));
+    }
+
     /// A release names the level it is about, and what it names is physically gone after
     /// a compaction. For a nested collection that level is **below** the top, so
     /// compacting has to reach it — otherwise the key stays present-but-deleted, and the
