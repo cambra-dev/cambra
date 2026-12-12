@@ -2936,13 +2936,19 @@ fn normalized(error: &InferError) -> InferError {
     fn rename(expr: &mut Expr) {
         for_each_scoped_item_mut(expr, &mut |item| match item {
             ScopedItemMut::VarRef(name)
-            | ScopedItemMut::PlaceRef(crate::ccl::place::Place { root: name, .. }) => {
+            | ScopedItemMut::PlaceRef(crate::ccl::place::Place {
+                root: crate::ccl::place::PlaceRoot::Binding(name),
+                ..
+            }) => {
                 if let Name::Unique { base, .. } = name {
                     *name = Name::raw(base.clone());
                 }
             }
             ScopedItemMut::Child(child) => rename(child),
             ScopedItemMut::KeyRef(_) | ScopedItemMut::Scope(_) => {}
+            ScopedItemMut::PlaceRef(_) => {
+                unreachable!("only binding-root places surface as name uses")
+            }
         });
     }
     fn number(ty: &mut Type, vars: &RefCell<Vec<InferVarId>>) {
@@ -3427,7 +3433,7 @@ fn run_passes(
     expr = recorded(capture_provenance, Phase::Inline, || {
         let expr = transact_phase::materialize_root_refs(expr);
         let expr = inline::inline_compute_lambdas(expr);
-        let expr = transact_phase::materialize_ref_reads(expr).map_err(Refused::Unsupported)?;
+        let expr = transact_phase::materialize_ref_accesses(expr).map_err(Refused::Unsupported)?;
         inline::check_parameter_lists_eliminated(&expr).map_err(Refused::Unsupported)?;
         crate::ccl::observe_world::check_filters(&expr)
             .map_err(|m| Refused::Internal("observeWorld", m))?;

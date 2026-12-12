@@ -865,6 +865,7 @@ mod tests {
                             ("label", Some(entry.label.name().to_string()))
                         }
                         OccurrenceOf::Projection(key) => ("projection", Some(key.to_string())),
+                        OccurrenceOf::Dereference => ("dereference", None),
                         OccurrenceOf::Tag { tag, .. } => ("tag", Some(tag.name().to_string())),
                         OccurrenceOf::Head(pattern) => {
                             if i == 0 && lowerings_own(occurrence) {

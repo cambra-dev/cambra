@@ -363,9 +363,11 @@ where
             }
             N::UnaryOp(_, inner, _) => open(f, inner),
             N::Borrow(place) => {
-                f(ScopedItem::VarRef(&place.root));
-                for key in place.indices() {
-                    open(f, key);
+                if let Some(name) = place.binding() {
+                    f(ScopedItem::VarRef(name));
+                }
+                for operand in place.operands() {
+                    open(f, operand);
                 }
             }
             N::Aggregate { input, .. } => open(f, input),
@@ -433,9 +435,11 @@ where
             // As above, plus the key: a keyed write's key is an ordinary expression
             // evaluated in the enclosing scope, so its free variables are uses too.
             N::MutWrite { place, value } => {
-                f(ScopedItem::VarRef(&place.root));
-                for key in place.indices() {
-                    open(f, key);
+                if let Some(name) = place.binding() {
+                    f(ScopedItem::VarRef(name));
+                }
+                for operand in place.operands() {
+                    open(f, operand);
                 }
                 open(f, value);
             }
@@ -617,7 +621,9 @@ where
             f(ScopedItemMut::Child(c));
         });
         match &mut e.node {
-            TypedExprNode::Borrow(place) | TypedExprNode::MutWrite { place, .. } => {
+            TypedExprNode::Borrow(place) | TypedExprNode::MutWrite { place, .. }
+                if place.binding().is_some() =>
+            {
                 f(ScopedItemMut::PlaceRef(place));
             }
             _ => {}
@@ -1002,7 +1008,9 @@ impl Renamer<'_> {
                 changed |= retarget(&self.scoped, n);
             }
             ScopedItemMut::PlaceRef(place) => {
-                changed |= retarget(&self.scoped, &mut place.root);
+                if let crate::ccl::place::PlaceRoot::Binding(n) = &mut place.root {
+                    changed |= retarget(&self.scoped, n);
+                }
             }
             ScopedItemMut::Scope(names) => {
                 for (n, old) in restore.drain(..).rev() {
@@ -1841,7 +1849,9 @@ mod tests {
             let mut e = e;
             for_each_scoped_item_mut(&mut e, &mut |item| match item {
                 ScopedItemMut::VarRef(n) => actual.push(("var", n.clone())),
-                ScopedItemMut::PlaceRef(place) => actual.push(("var", place.root.clone())),
+                ScopedItemMut::PlaceRef(place) => {
+                    actual.push(("var", place.binding_name().clone()))
+                }
                 ScopedItemMut::KeyRef(n) => actual.push(("key", n.clone())),
                 ScopedItemMut::Scope(_) | ScopedItemMut::Child(_) => {}
             });

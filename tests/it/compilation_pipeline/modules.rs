@@ -920,6 +920,36 @@ fn an_imported_function_writes_the_callers_state(
     check_program_scalar(&program(&root, &[("bank", bank)]), Value::Int(60_030));
 }
 
+/// An imported function transacts on the cells its caller passes by reference, by qualified
+/// name and through `use`.
+#[rstest]
+#[case::qualified("import bank\n", "bank::draw", "bank::transfer")]
+#[case::used("import bank use draw, transfer\n", "draw", "transfer")]
+#[timeout(Duration::from_secs(10))]
+fn an_imported_function_transacts_on_the_callers_references(
+    #[case] import: &str,
+    #[case] draw: &str,
+    #[case] transfer: &str,
+) {
+    let bank = indoc! {"
+        pub def draw(p: Ref(Int), amt: Int):
+            with begin():
+                *p := *p - amt
+        pub def transfer(src: Ref(Int), dst: Ref(Int), amt):
+            with begin():
+                *src := *src - amt
+                *dst := *dst + amt
+    "};
+    let root = formatdoc! {"
+        {import}a: Cell(Int) := 100
+        b: Cell(Int) := 0
+        {draw}(ref(a), 10)
+        {transfer}(ref(a), ref(b), 30)
+        await_final(a) * 1000 + await_final(b)
+    "};
+    check_program_scalar(&program(&root, &[("bank", bank)]), Value::Int(60_030));
+}
+
 /// A module's function with a `Feed` parameter takes the curried shape too, and one that feeds
 /// an unannotated parameter the tupled one: a call by qualified name and through `use` feeds the
 /// caller's feed.

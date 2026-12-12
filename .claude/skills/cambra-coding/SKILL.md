@@ -49,8 +49,9 @@ implemented, or syntax copied from a program that does not compile.
   `await_final(x)` is the only read of a final value ([8. Mutability, transactions, and
   feeds](../../../docs/chl-spec.md#8-mutability-transactions-and-feeds)).
 - **`ref(x)` is a value that names the root cell `x`.** It can be stored, passed and compared.
-  Inside a transaction in the cell's realm, `*r` reads the whole cell `r` names and `r->field` reads
-  a field. Writing or borrowing through a reference works only as `*ref(x)` or `ref(x)->field`
+  Inside a transaction in the cell's realm, `*r` is the whole cell `r` names and `r->field` is a
+  field: each is read, written (`*r := v`, `r->field += n`) or borrowed (`&*r`) like a variable.
+  A function that opens its own `with begin():` takes the caller's cell as a `Ref(V)` parameter
   ([References to root cells](../../../docs/chl-spec.md#references-to-root-cells)).
 - **A cell's realm is the commit order its transactions share.** After `import std::txn`, a realm
   is a marker type, declared as the unit type with an instance of `Realm`: `type R = {}` and
