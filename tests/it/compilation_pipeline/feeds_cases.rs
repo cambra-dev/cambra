@@ -1288,13 +1288,13 @@ fn feed_in_a_binding_in_an_accumulator_loop(#[case] code: &str, #[case] expected
 
 /// Multi-arm `if`/`elif` inside a for-loop body, feeding the defer in some
 /// arms and not others. Each feeding arm fans out to its own refined-source
-/// channel — arm `i`'s source restricted to the element predicate
-/// `gᵢ ∧ ¬⋁ⱼ<ᵢ gⱼ` (encoding `Case`'s "first matching guard wins"), the arm's
-/// value composed on top (`refined_source ≫ (λ p → vᵢ)`) — and the channels are
+/// channel: arm `i`'s source is restricted to the element predicate
+/// `gᵢ ∧ ¬⋁ⱼ<ᵢ gⱼ`, which encodes `Case`'s "first matching guard wins", and the arm's
+/// value is composed on top (`refined_source ≫ (λ p → vᵢ)`). The channels are
 /// unioned via `++`. Iterations matching no feeding arm contribute nothing
 /// (no placeholder), so the two-arm `if g: d << v` shape is just the
-/// one-feeding-arm case ([`try_extract_fanout_feed`] /
-/// [`synthesize_arm_predicate`] in `channelize`).
+/// one-feeding-arm case (`step_contributions` and `restricted_contribution` in
+/// `channelize`).
 ///
 /// For the program below: `x == 1` fires arm 0 (`10`), `x == 2` fires arm 1
 /// (`40`), and `x == 3` matches neither, so the channel is `[10, 40]`.
@@ -1453,10 +1453,10 @@ fn a_comprehension_reads_a_feed_channel_fed_outside_a_transaction() {
 }
 
 /// Two deferred collections fed from **complementary arms** of one conditional, in a
-/// loop with no accumulator. The `Case` fans out once per defer: each pass extracts its
-/// own arms into refined-source channels and leaves the sibling's arms standing
-/// (`residual_after_fanout` in `channelize`), so an arm feeding the other defer is a
-/// non-feeding arm for this one.
+/// loop with no accumulator. The `Case` fans out once per defer: each pass builds
+/// refined-source channels from its own defer's feeds and erases only those from the step
+/// (`erase_feeds` in `channelize`), so an arm feeding the other defer is a non-feeding arm
+/// for this one.
 ///
 /// Each channel is read on its own, so the pinned domain is the source restriction the
 /// arm earned — `good` takes index 0 and `bad` index 1 in the `match`, and the reverse
@@ -1666,10 +1666,9 @@ fn more_defers_off_one_conditional(#[case] code: &str, #[case] expected: Value) 
 }
 
 /// A feed, an ordinary statement, a second feed: an interleaved loop body with no
-/// accumulator. Every position lowers through [`lower_for_body_stmt`], so the first
-/// feed is an effect sequenced before the rest rather than a non-terminal statement to
-/// reject. Each program here is a lowering error on the base, in the `<<` spelling and
-/// in the `yield` spelling alike.
+/// accumulator. The body lowers to a chain of statements (`lower_loop_body_chain`), so the
+/// first feed is an effect sequenced before the rest, in the `<<` spelling and in the `yield`
+/// spelling alike.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 // One deferred collection.
@@ -1725,53 +1724,105 @@ fn interleaved_feeds_in_a_loop_body(#[case] code: &str, #[case] expected: Value)
     check_scalar(code, expected);
 }
 
-/// What a for-loop body's non-final position keeps out. A binding and a feed are the
-/// whole of what a non-final statement may be (`docs/chl-spec.md`, "4. Statement
-/// semantics"): an `if`, a `match` and a nested `for` are the body's value and stay
-/// last, and a mutable variable is not introduced inside a body at any spelling.
-///
-/// Without this rejection an `if` and a nested `for` compile past lowering and fail on the
-/// post-channelize typecheck: `channelize`'s fan-out dispatches on a bare `Case` at the
-/// lambda body, and one sequenced under an `ExprStmt` is not one.
+/// A for-loop body is a block of statements, so an `if`, a `match` or a nested `for` may come
+/// before its last statement (`docs/chl-spec.md`, "4. Statement semantics"). Each runs as a
+/// statement, and a feed in it contributes once per position it fires at.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-#[case(
-    indoc! {r#"
-        o: Feed(_)
-        for i in [1, 2, 3]:
-            if i > 1:
-                o << i
-            o << 100
-        sum(o)
-    "#},
-    "only assignments, function definitions, `<<` feeds and `yield`"
-)]
-#[case(
-    indoc! {r#"
-        o: Feed(_)
-        for m in [`a(2), `b(3)]:
-            match m:
-                case `a(n):
-                    o << n
-                case `b(k):
-                    o << k
-            o << 100
-        sum(o)
-    "#},
-    "only assignments, function definitions, `<<` feeds and `yield`"
-)]
-#[case(
-    indoc! {r#"
-        o: Feed(_)
-        for i in [1, 2]:
-            for j in [10, 20]:
-                o << i * j
+#[case::an_if(indoc! {"
+    o: Feed(_)
+    for i in [1, 2, 3]:
+        if i > 1:
             o << i
-        sum(o)
-    "#},
-    "only assignments, function definitions, `<<` feeds and `yield`"
-)]
-// A bare call, and a `return`: neither binds nor feeds.
+        o << 100
+    sum(o)
+"}, Value::Int(305))]
+#[case::a_match(indoc! {"
+    o: Feed(_)
+    for m in [`a(2), `b(3)]:
+        match m:
+            case `a(n):
+                o << n
+            case `b(k):
+                o << k
+        o << 100
+    sum(o)
+"}, Value::Int(205))]
+#[case::a_nested_loop(indoc! {"
+    o: Feed(_)
+    for i in [1, 2]:
+        for j in [10, 20]:
+            o << i * j
+        o << i
+    sum(o)
+"}, Value::Int(93))]
+#[case::two_ifs(indoc! {"
+    o: Feed(_)
+    for x in [0, 1, 2]:
+        if x > 0:
+            o << x * 10
+        if x > 1:
+            o << x * 100
+    sum(o)
+"}, Value::Int(230))]
+#[case::a_nested_loop_under_an_if(indoc! {"
+    o: Feed(_)
+    for x in [0, 1, 2]:
+        if x > 0:
+            for y in [10, 20]:
+                o << y
+        o << 1
+    sum(o)
+"}, Value::Int(63))]
+#[case::a_nested_loop_under_a_match_arm(indoc! {"
+    vs = [`a(1) if x > 0 else `b(2) for x in [0, 1, 0]]
+    o: Feed(_)
+    for v in vs:
+        match v:
+            case `a(_):
+                for y in [10, 20]:
+                    o << y
+            case `b(_):
+                pass
+        o << 1
+    sum(o)
+"}, Value::Int(33))]
+fn a_statement_before_the_end_of_a_loop_body(#[case] code: &str, #[case] expected: Value) {
+    check_scalar(code, expected);
+}
+
+/// A feed keeps the keys of the loops around it wherever it sits in the body: one under an `if`
+/// is keyed by the loop's position, and one in a nested loop by the pair of positions.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::under_an_if(indoc! {"
+    out = test_sink()
+    for i in [1, 2, 3]:
+        if i > 1:
+            out << i
+        out << 100
+"}, "[`out<<(1): 2, `out<<(2): 3, `out<<#1(0): 100, `out<<#1(1): 100, `out<<#1(2): 100]")]
+#[case::in_a_nested_loop(indoc! {"
+    out = test_sink()
+    for i in [1, 2]:
+        for j in [10, 20]:
+            out << i * j
+        out << i
+"}, "[`out<<((_0: 0, _1: 0)): 10, `out<<((_0: 0, _1: 1)): 20, `out<<((_0: 1, _1: 0)): 20, \
+    `out<<((_0: 1, _1: 1)): 40, `out<<#1(0): 1, `out<<#1(1): 2]")]
+fn a_feed_before_the_end_of_a_loop_body_is_keyed_by_its_loops(
+    #[case] code: &str,
+    #[case] expected: &str,
+) {
+    check_sink(code, expected);
+}
+
+/// What a for-loop body refuses in any position: a statement that does nothing, a `return`,
+/// and a mutable variable introduced in a loop that has no recurrence to hold it
+/// (`docs/chl-spec.md`, "4.6 `for` — iteration").
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+// A call whose result is discarded and which writes nothing.
 #[case(
     indoc! {r#"
         def bump(x):
@@ -1782,7 +1833,7 @@ fn interleaved_feeds_in_a_loop_body(#[case] code: &str, #[case] expected: Value)
             o << i
         sum(o)
     "#},
-    "only assignments, function definitions, `<<` feeds and `yield`"
+    "this statement causes nothing and its value is discarded"
 )]
 #[case(
     indoc! {r#"
@@ -1792,12 +1843,21 @@ fn interleaved_feeds_in_a_loop_body(#[case] code: &str, #[case] expected: Value)
             o << i
         sum(o)
     "#},
-    "only assignments, function definitions, `<<` feeds and `yield`"
+    "are supported inside a for-loop body"
 )]
-// A mutable variable introduced in a **generator** body, at both `:=` spellings — one
-// rejection, because whether the introduction carries an annotation says nothing about
-// which construct it is. A mutation loop's body carries one; the yield path lowers its
-// statements without a recurrence, so this one has nothing to sequence it.
+#[case(
+    indoc! {r#"
+        o: Feed(_)
+        for i in [1, 2]:
+            o << i
+            return i
+        sum(o)
+    "#},
+    "are supported inside a for-loop body"
+)]
+// A mutable variable introduced in a loop that only feeds, at both `:=` spellings: one
+// rejection, because an annotation says nothing about which construct the introduction is. A
+// mutation loop's body is a recurrence that sequences one; a loop that only feeds has none.
 #[case(
     indoc! {r#"
         o: Feed(_)
@@ -1830,28 +1890,8 @@ fn interleaved_feeds_in_a_loop_body(#[case] code: &str, #[case] expected: Value)
     "#},
     "use `:=` instead"
 )]
-fn a_non_final_loop_body_statement_is_a_binding_or_a_feed(
-    #[case] code: &str,
-    #[case] needle: &str,
-) {
+fn what_a_loop_body_refuses(#[case] code: &str, #[case] needle: &str) {
     check_compile_error(code, needle);
-}
-
-/// The last statement is the body's value, so the forms that are not one are rejected
-/// there by the terminal's own message. Reached only last: a non-final position admits
-/// a narrower set, which the rejection above names.
-#[test]
-fn a_loop_body_ends_in_a_value() {
-    check_compile_error(
-        indoc! {r#"
-            o: Feed(_)
-            for i in [1, 2]:
-                o << i
-                return i
-            sum(o)
-        "#},
-        "for-loop body must end in a yield, `<<` feed, nested for, if-guard, or match",
-    );
 }
 
 /// `<<=` sets a channel's read view outright, so its RHS must be a collection

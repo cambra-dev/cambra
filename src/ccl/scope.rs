@@ -764,8 +764,9 @@ pub(crate) fn assert_binders_unique(e: &TypedExpr) {
 ///
 /// A term placed at a second position is a second binding of every name it binds, so a copy
 /// renames them (`src/ccl/design/type-inference.md`, "Every binder is bound in one place").
-/// The term's binding sites must already have distinct names. The copy gives each name a fresh
-/// identity.
+/// The copy gives each name a fresh identity. Two copies of one binding site inside the term,
+/// which a term may hold after `uniquify` (`src/ccl/design/ir.md`, "Structured names and
+/// α-uniquification (Barendregt convention)"), take one fresh name, and stay copies of one site.
 ///
 /// A value reference is resolved by scope: it takes the new name of the binder it resolves to,
 /// and a reference to a binder outside `e` is left alone, even where a binder inside `e` spells
@@ -782,7 +783,7 @@ pub(crate) fn assert_binders_unique(e: &TypedExpr) {
 /// introduces in turn.
 pub(crate) fn freshen_bound_names(e: &mut TypedExpr, ids: crate::ccl::Ids) {
     let mut fresh = Renames::new();
-    collect_bound_names(e, &mut fresh);
+    collect_bound_names_by(e, &mut fresh, &Name::fresh_like);
     if fresh.is_empty() {
         return;
     }
@@ -873,32 +874,13 @@ pub(crate) fn bound_names(e: &TypedExpr) -> Vec<Name> {
     renames.into_keys().collect()
 }
 
-/// The binders `e`'s own nodes introduce, each mapped to what `to` gives it. Held terms are
-/// not entered.
+/// The binders `e`'s own nodes introduce, each mapped to what `to` gives it, once for every
+/// site that binds it. Held terms are not entered: each is a binding site of its own.
 fn collect_bound_names_by(e: &TypedExpr, renames: &mut Renames, to: &dyn Fn(&Name) -> Name) {
     each_bound_name(e, |n| {
         renames.entry(n.clone()).or_insert_with(|| to(n));
     });
     e.walk_children(|c| collect_bound_names_by(c, renames, to));
-}
-
-/// The binders `e`'s own nodes introduce, each mapped to a fresh name. Held terms are not
-/// entered: each is a binding site of its own.
-fn collect_bound_names(e: &TypedExpr, renames: &mut Renames) {
-    let mut own = Vec::new();
-    each_bound_name(e, |n| {
-        if !own.contains(n) {
-            own.push(n.clone());
-        }
-    });
-    for n in own {
-        assert!(
-            !renames.contains_key(&n),
-            "freshening a copied term requires one binding site for each name: {n:?}"
-        );
-        renames.insert(n.clone(), Name::fresh_like(&n));
-    }
-    e.walk_children(|child| collect_bound_names(child, renames));
 }
 
 /// Rename `e`: each binder to the name `fresh` gives it, or kept where `fresh` is `None`; each
@@ -1291,9 +1273,10 @@ where
 
 #[cfg(test)]
 mod tests {
+    /// Two copies of one binding site in a copied term take one fresh name, and each copy's
+    /// read follows it.
     #[test]
-    #[should_panic(expected = "freshening a copied term requires one binding site for each name")]
-    fn a_copied_term_must_have_distinct_binding_sites() {
+    fn copies_of_one_binding_site_take_one_fresh_name() {
         let x = Name::fresh("x");
         let lambda = || {
             TypedExpr::lambda(
@@ -1305,6 +1288,24 @@ mod tests {
         };
         let mut e = TypedExpr::tuple(vec![lambda(), lambda()]);
         freshen_bound_names(&mut e, crate::ccl::Ids::Fresh);
+        let N::Tuple(copies) = &e.node else {
+            panic!("the copy is a tuple");
+        };
+        let binders: Vec<(Name, Name)> = copies
+            .iter()
+            .map(|copy| match &copy.node {
+                N::Lambda { params, body } => {
+                    let N::Var(read) = &body.node else {
+                        panic!("each body is the read");
+                    };
+                    (params[0].name.clone(), read.clone())
+                }
+                _ => panic!("each copy is a lambda"),
+            })
+            .collect();
+        assert_ne!(binders[0].0, x);
+        assert_eq!(binders[0], binders[1]);
+        assert_eq!(binders[0].0, binders[0].1);
     }
 
     use super::*;

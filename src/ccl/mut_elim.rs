@@ -113,13 +113,18 @@ impl StmtSite {
         StmtSite { effect, expr_stmt }
     }
 
+    /// The statement's marker: the `Feed` of a feed, the loop of an inner loop's feed.
+    pub(crate) fn effect(self) -> NodeId {
+        self.effect
+    }
+
     /// Open a recording over what this statement became.
     ///
     /// The marker is blamed only when it is a node beside the named one. A site
     /// that fell back to the marker for both (see [`collect_writes_in`]) would
     /// otherwise put one pair in both the ancestry and the blame relation,
     /// which says nothing the ancestry edge does not already say.
-    fn enter(self, label: RewriteLabel, nature: provenance::Nature) -> RecordingGuard {
+    pub(crate) fn enter(self, label: RewriteLabel, nature: provenance::Nature) -> RecordingGuard {
         let g = provenance::enter(self.expr_stmt, label, nature);
         if self.effect != self.expr_stmt {
             g.blame(&[self.effect]);
@@ -131,9 +136,8 @@ impl StmtSite {
     /// nodes ride the blame column, so either answers with the products without
     /// claiming to have produced them.
     ///
-    /// The enclosing construct uses this where it mints nothing of its own —
-    /// [`transform_feed_only_loop`], where every product belongs to a feed and
-    /// the `for` around them would otherwise reach nothing at all.
+    /// A variable's later writes use this: the slot belongs to the variable, and its first
+    /// write's recording names it ([`AccumulatorVariable::enter`]).
     fn blamed_in(self, g: &RecordingGuard) {
         g.blame(&[self.expr_stmt, self.effect]);
     }
@@ -1234,7 +1238,7 @@ fn rewrite(mut expr: Expr, declared: &mut Declared) -> Expr {
             // the loop body's capabilities here to guess what `transform_loop` would decide
             // ~140 lines away.
             let _g = site.enter(LOOP_LABEL, provenance::Nature::Expansion);
-            return transform_loop(site, *position, target, *iter, *loop_body, *body, declared);
+            return transform_loop(*position, target, *iter, *loop_body, *body, declared);
         }
         // A `MutWrite` outside any `For` is a *sequential* mutation — a
         // top-level `cnt += 1`, or an inlined borrowing writer
@@ -2131,17 +2135,17 @@ pub(crate) struct FeedSite {
     pub(crate) value: FeedValue,
     /// The feed statement this tap is recorded against, so the view resolves to
     /// the `<<` the user wrote rather than to the enclosing loop.
-    site: StmtSite,
+    pub(crate) site: StmtSite,
     /// The control-flow path under which this feed fires — `true` for a feed on
     /// the loop spine, the enclosing guards conjoined ([`conjoin_path`]) for a feed
     /// inside an `if`. A conditional feed (`fire != true`) rides the decision as a tap that
     /// is `` `fired `` on its own route and `` `idle `` elsewhere, so the engine
     /// emits the reply only there; its path also joins the commit gate so the
     /// firing position appends a change carrying the tap.
-    fire: Expr,
+    pub(crate) fire: Expr,
     /// How many loop levels `value` already holds, curried outermost first: 0 for a
     /// value fed here, one per loop for an inner loop's whole tap collection.
-    levels: usize,
+    pub(crate) levels: usize,
     /// The site of the feed the values came from ([`crate::ccl::site`]).
     pub(crate) fed_at: Option<Rc<crate::ccl::site::Site>>,
 }
@@ -2380,7 +2384,6 @@ fn feed_each(defer: Name, collection: FeedValue, site: Option<Rc<crate::ccl::sit
 /// feed rides the decision as a `__to_<feed>` field, hoisted as a loop over
 /// `__hist ≫ .__to_<feed>` feeding each value ([`hoist_feeds`]) for `channelize` to route.
 fn transform_loop(
-    loop_site: StmtSite,
     position: Name,
     target: TypedBinding,
     iter: Expr,
@@ -2394,49 +2397,27 @@ fn transform_loop(
     let mut accs: Vec<AccumulatorVariable> = Vec::new();
     collect_writes(&loop_body, declared, &mut accs);
     if accs.is_empty() {
-        // A loop with no accumulator. If its body feeds — a stateless generator,
-        // or an unwrapped `with begin():` block that mentions no root cell
-        // (`for r in iter: with begin(): out << r`) —
-        // it's the design's "plain map" path: each feed in the block becomes an
-        // ordinary map of the loop source. Otherwise the body inlined to neither
-        // a write nor a feed (a `for x: pure_call()` whose call didn't mutate) —
-        // observationally a no-op; drop the loop and keep the continuation.
+        // A loop with no accumulator carries nothing from one iteration to the next: one whose
+        // bare calls inlined to no write, or whose `with begin():` block mentions no root cell
+        // and was unwrapped onto it (`for r in iter: with begin(): out << r`). If its body
+        // feeds, it is the feed-only loop `λ 𝑟 → (𝑟 ▷ iter) ▷ (λ target → body)` at its
+        // position, which `channelize` routes as it routes the one lowering builds. Otherwise
+        // the body does nothing observable, and the loop is dropped for its continuation.
         if feeds(&loop_body) {
-            // A **conditional** feed (`if p: out << e`, a statement-`Case`) is fanned
-            // out by `channelize` into one refined-source channel per feeding arm —
-            // the same path a non-transactional conditional feed takes. The
-            // plain-map hoist below (`transform_feed_only_loop`) only handles
-            // straight-line feeds, so re-emit a conditional-feed loop as the loop
-            // `λ 𝑟 → (𝑟 ▷ iter) ▷ (λ target → body)` at its position for `channelize` to fan out,
-            // rather than flattening it here.
-            if body_has_statement_case(&loop_body) {
-                // Normalize away the block's trailing `; unit` terminals (a
-                // `with begin():` block lowers each arm as `Feed; unit` and the
-                // whole `Case` as `Case; unit`), so the `Case` matches the clean
-                // `{gᵢ → Feed; true → unit}` shape `channelize::try_extract_fanout_feed`
-                // recognizes — the same shape a non-transactional conditional feed
-                // lowers to directly.
-                //
-                // The products stay on the enclosing `letrec.loop`, unlike the two
-                // paths that split per feed. One lambda carries the whole body
-                // here, however many arms feed, so there is no product to hand to
-                // any one feed statement.
-                let body = strip_trailing_unit(loop_body.duplicate());
-                // The lambda's binder stands for the loop's target.
-                let mut lambda = Expr::lambda(
-                    target.name.clone(),
-                    target.occurrence.duplicate(),
-                    target.ty.clone(),
-                    body,
-                );
-                lambda.ty = Type::fun(target.ty.clone(), loop_body.ty.clone());
-                let map = crate::ccl::ccl_utils::indexed_loop(Some(position), iter, lambda);
-                let cont = rewrite(cont, declared);
-                return Expr::expr_stmt(map, cont);
-            }
-            return transform_feed_only_loop(
-                loop_site, &position, target, iter, loop_body, cont, declared,
+            // An inner loop in the body is folded or dropped as one anywhere is.
+            let body = rewrite(loop_body, declared);
+            // The lambda's binder stands for the loop's target.
+            let ty = Type::fun(target.ty.clone(), body.ty.clone());
+            let mut lambda = Expr::lambda(
+                target.name.clone(),
+                target.occurrence.duplicate(),
+                target.ty.clone(),
+                body,
             );
+            lambda.ty = ty;
+            let map = crate::ccl::ccl_utils::indexed_loop(Some(position), iter, lambda);
+            let cont = rewrite(cont, declared);
+            return Expr::expr_stmt(map, cont);
         }
         return rewrite(cont, declared);
     }
@@ -2922,127 +2903,6 @@ pub(crate) fn fold_induction_loop(
     }
 }
 
-/// Rewrite an accumulator-free loop — one whose `with begin():` block mentions no
-/// root cell and was unwrapped onto it (`for target in iter: out << value`) —
-/// to the plain-map form. Each
-/// feed in the block becomes a loop of its own, `iter ≫ (λ target → Feed(defer, value))`,
-/// which `channelize` routes as an ordinary loop's feed: its channel is the loop
-/// source mapped through the fed value at each position. There is no history
-/// binding and no letrec.
-fn transform_feed_only_loop(
-    loop_site: StmtSite,
-    position: &Name,
-    target: TypedBinding,
-    iter: Expr,
-    loop_body: Expr,
-    cont: Expr,
-    declared: &mut Declared,
-) -> Expr {
-    let mut prefix: Vec<Kept> = Vec::new();
-    let mut feeds: Vec<FedAt> = Vec::new();
-    collect_feed_only(loop_body, &mut prefix, &mut feeds);
-    debug_assert!(
-        !feeds.is_empty(),
-        "letrec phase: accumulator-free loop with no feed — lowering rejects an empty \
-         `with begin():` block, so a `For` here always carries a feed"
-    );
-    let mut body_out = rewrite(cont, declared);
-    // Emit in reverse so the first source feed ends up outermost — channelize
-    // collects feeds outermost-first into the channel union, preserving source
-    // order (mirrors the accumulator path's hoist ordering).
-    for (defer, defer_occurrence, value, site, fed_at) in feeds.into_iter().rev() {
-        // The map is what this feed became: one per feed, so each is recorded
-        // against its own statement rather than all of them against the loop.
-        // The enclosing `letrec.loop` mints nothing of its own on this path —
-        // an accumulator-free loop is its feeds — so the `For` rides the blame
-        // column instead: the map iterates, and the loop keyword is what that
-        // is about, without being an ancestor of a node the feed produced.
-        let g = site.enter(FEED_LABEL, provenance::Nature::Expansion);
-        loop_site.blamed_in(&g);
-
-        // The loop with this feed alone in its body,
-        // `λ 𝑟 → (𝑟 ▷ iter) ▷ (λ target → Feed(defer, value))`, which `channelize` routes as
-        // it does any loop's feed. Each binds a position of its own.
-        //
-        // The feed is the source statement's, moved, and the lambda's binder stands for the
-        // loop's target.
-        let unit = Type::Base(BaseType::Unit);
-        let feed = value.into_feed(defer, defer_occurrence, fed_at);
-        let mut lambda = Expr::lambda(
-            target.name.clone(),
-            target.occurrence.duplicate(),
-            target.ty.clone(),
-            feed,
-        );
-        lambda.ty = Type::fun(target.ty.clone(), unit);
-        let own = position.refreshed();
-        let lambda = Subst::rename(position.clone(), own.clone()).apply_expr(&lambda);
-        let each = crate::ccl::ccl_utils::indexed_loop(Some(own), iter.duplicate(), lambda);
-        // As above: `expr_stmt` carries the continuation's type itself.
-        body_out = Expr::expr_stmt(each, body_out);
-    }
-    body_out
-}
-
-/// A feed's target, payload closed over local bindings, statement attribution, and site.
-type FedAt = (
-    Name,
-    Occurrence,
-    FeedValue,
-    StmtSite,
-    Option<Rc<crate::ccl::site::Site>>,
-);
-
-/// Collect an accumulator-free body's feeds, retaining the bindings each payload reads.
-/// Discarded pure results contain no feed or mutable-write markers.
-fn collect_feed_only(expr: Expr, prefix: &mut Vec<Kept>, out: &mut Vec<FedAt>) {
-    let stmt_id = expr.node_id();
-    match expr.node {
-        TypedExprNode::Let {
-            binding,
-            bound_expr,
-            body,
-        } => {
-            prefix.push(Kept::Let(Some(stmt_id), binding, *bound_expr));
-            collect_feed_only(*body, prefix, out);
-        }
-        TypedExprNode::ExprStmt { expr: effect, body } => {
-            let site = StmtSite::new(stmt_id, effect.node_id());
-            match effect.node {
-                TypedExprNode::Feed {
-                    name_occurrence,
-                    name,
-                    value,
-                    row,
-                    site: fed_at,
-                } => {
-                    let mut value = FeedValue::new(*value, row);
-                    close_in_place(&mut value, prefix);
-                    out.push((name, name_occurrence, value, site, fed_at));
-                }
-                other => {
-                    let pure = Expr {
-                        node: other,
-                        ..*effect
-                    };
-                    // An inlined call can leave its discarded result after its out.
-                    assert!(
-                        !contains_marker(&pure) && !feeds(&pure),
-                        "letrec phase: unexpected statement in an unwrapped `with begin():` block: {}",
-                        symbolic(&pure)
-                    );
-                }
-            }
-            collect_feed_only(*body, prefix, out);
-        }
-        TypedExprNode::Lit(Lit::Unit) => {}
-        other => panic!(
-            "letrec phase: unexpected node in an unwrapped `with begin():` block: {}",
-            symbolic(&Expr::throwaway(other).with_ty(expr.ty))
-        ),
-    }
-}
-
 /// Each mutable variable's value type, read off the binder that declares it.
 ///
 /// Inference types that binder at the join of the seed and every write (`emit_mut_decl`), so
@@ -3147,79 +3007,6 @@ fn collect_writes_in(
         return;
     }
     expr.walk_children(|c| collect_writes_in(c, None, declared, introduced, out));
-}
-
-/// Drop the trailing `; unit` terminals a `with begin():` block lowering leaves
-/// on a read-only feed body, recursively: `ExprStmt { effect, unit }` collapses to
-/// the normalized `effect`, a statement-`Case`'s arm bodies are normalized in
-/// place, and so is the body of each `let` ahead of them, such as the bindings of a loop's
-/// item and of the values of its blocks ([`crate::ccl::transact_phase`]). The result is the
-/// clean generator body (`Case { gᵢ → Feed; true → unit }` / a bare `Feed`) under its `let`s
-/// that `channelize`'s feed fan-out recognizes.
-fn strip_trailing_unit(expr: Expr) -> Expr {
-    // The rebuilt `Case` below is the same logical node with stripped branch
-    // bodies, so it carries its original `NodeId`; a pass that minted here would
-    // break the node's link to the source it came from. See
-    // `src/ccl/design/provenance.md`, "Node identity".
-    let node_id = expr.node_id();
-    match expr.node {
-        TypedExprNode::ExprStmt { expr: effect, body }
-            if matches!(body.node, TypedExprNode::Lit(Lit::Unit)) =>
-        {
-            strip_trailing_unit(*effect)
-        }
-        TypedExprNode::Let {
-            binding,
-            bound_expr,
-            body,
-        } => {
-            let mut rebuilt =
-                Expr::let_in_preserving(node_id, binding, *bound_expr, strip_trailing_unit(*body));
-            rebuilt.user_annotation = expr.user_annotation;
-            rebuilt
-        }
-        TypedExprNode::Case {
-            scrutinee,
-            branches,
-            refuted,
-        } => {
-            let branches = branches
-                .into_iter()
-                .map(|b| Branch {
-                    pattern: b.pattern,
-                    guard: b.guard,
-                    body: strip_trailing_unit(b.body),
-                })
-                .collect();
-            let mut rebuilt = Expr::preserve(
-                node_id,
-                TypedExprNode::Case {
-                    scrutinee,
-                    branches,
-                    refuted,
-                },
-            )
-            .with_ty(expr.ty);
-            rebuilt.user_annotation = expr.user_annotation;
-            rebuilt
-        }
-        _ => expr,
-    }
-}
-
-/// Whether a loop body contains a **statement-position** `Case` (`if p: …`, lowered to
-/// `ExprStmt { effect: Case{scrutinee: None}, … }`, or a `match`, whose `Case` has a
-/// scrutinee) — a conditional feed/write. Distinguishes a conditional feed loop (fanned out by
-/// `channelize`, which reads a `match` as the guards it converts to) from a straight-line feed
-/// loop (hoisted by `transform_feed_only_loop`). Ignores *value*-position `Case`s (a ternary in
-/// a feed value is straight-line).
-fn body_has_statement_case(expr: &Expr) -> bool {
-    if let TypedExprNode::ExprStmt { expr: effect, .. } = &expr.node
-        && matches!(&effect.node, TypedExprNode::Case { .. })
-    {
-        return true;
-    }
-    expr.any_child(body_has_statement_case)
 }
 
 /// Replace the terminal `Unit` of a statement chain with `tail` — splicing the
@@ -3589,6 +3376,60 @@ pub(crate) struct WriterWalk<'a> {
     named_at: HashMap<Name, NodeId>,
     /// Each mutable variable's value type, which an inner loop's fold reads.
     declared: &'a Declared,
+    /// What the walk's feeds become.
+    collecting: Collecting,
+}
+
+/// What a [`WriterWalk`] collects its feeds for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Collecting {
+    /// A writer's decision ([`WriterWalk::body`]). It holds an inner feed-only loop's feeds as
+    /// one collection per position of the writer ([`FeedValue::indexed`]), and a branch's
+    /// values that share a binding leave it in one tuple
+    /// ([`merge_as_tuple`](WriterWalk::merge_as_tuple)).
+    Decision,
+    /// The channel contributions of a feed-only loop's step ([`step_feeds`]). An inner loop's
+    /// feeds stay chains over its source, which `channelize` keys by the tuple of the loops'
+    /// positions ([`crate::ccl::feed_nest::key_by_positions`]). Each feed becomes a channel of
+    /// its own, so a branch's bindings are copied into each value that reads them. Every `let`
+    /// of the step is kept, none inlined: a contribution is a function of the loop's element,
+    /// not of a writer's parameter, and a comprehension bound by a `let` keeps the type its
+    /// binder generalized ([`keeps`] says why a decision inlines one).
+    Contributions,
+}
+
+/// The feeds `step`, the body of a feed-only loop, makes, for `channelize` to build its
+/// channels from. Each carries its value and the path it fires on, both closed over the step's
+/// bindings, and the number of loops inside the step that it is fed under. One walk collects
+/// every feed of the step, so a feed under a conditional, in a nested loop or after another
+/// statement takes the same path through it as a writer's feed does.
+///
+/// The step writes no mutable variable: `mut_elim` folds every loop that writes one.
+pub(crate) fn step_feeds(step: Expr) -> Vec<FeedSite> {
+    let declared = Declared(HashMap::new());
+    let mut feed_counter = 0;
+    let mut walk = WriterWalk::new(
+        HashMap::new(),
+        &mut feed_counter,
+        None,
+        Vec::new(),
+        &declared,
+    );
+    walk.collecting = Collecting::Contributions;
+    let mut kept = Vec::new();
+    // The step is a statement of the loop. A step that ends in a feed, as a loop `mut_elim`
+    // hoists does (`feed_each`), makes it the statement before the closing `unit`.
+    walk.walk(Expr::expr_stmt(step, unit_expr()), &mut kept);
+    assert!(
+        walk.written.is_empty(),
+        "a feed-only loop's step writes no mutable variable"
+    );
+    let mut feeds = walk.feeds;
+    for f in &mut feeds {
+        close_in_place(&mut f.value, &kept);
+        f.fire = close_over(std::mem::take(&mut f.fire), &kept);
+    }
+    feeds
 }
 
 impl<'a> WriterWalk<'a> {
@@ -3610,6 +3451,7 @@ impl<'a> WriterWalk<'a> {
             channels: HashSet::new(),
             named_at: HashMap::new(),
             declared,
+            collecting: Collecting::Decision,
         }
     }
 
@@ -3656,7 +3498,9 @@ impl<'a> WriterWalk<'a> {
                 } else {
                     Subst::discharge_env_in_place(*bound_expr, &self.env, crate::ccl::Ids::Fresh)
                 };
-                if binding.transparency == BindingTransparency::Transparent && keeps(&bound) {
+                if self.collecting == Collecting::Contributions
+                    || binding.transparency == BindingTransparency::Transparent && keeps(&bound)
+                {
                     // The binder's type too: a filter reading a snapshot puts the
                     // snapshot's binder in the type of the collection it filters.
                     Subst::discharge_env_in_binder(&mut binding, &self.env);
@@ -3664,6 +3508,26 @@ impl<'a> WriterWalk<'a> {
                 } else {
                     self.env.insert(binding.name, bound);
                 }
+                self.walk_chain(*body, kept)
+            }
+            // The channel group `channelize` made of a feed a loop's step declares, which it
+            // binds before the outer feeds are extracted, or a recurrence group. Its bindings
+            // are mutually recursive, so there is no value to substitute for one: a value
+            // leaving the walk that reads one takes the whole group with it.
+            TypedExprNode::LetRec { bindings, body } => {
+                let bindings = bindings
+                    .into_iter()
+                    .map(|(mut binding, definition)| {
+                        Subst::discharge_env_in_binder(&mut binding, &self.env);
+                        let definition = Subst::discharge_env_in_place(
+                            definition,
+                            &self.env,
+                            crate::ccl::Ids::Fresh,
+                        );
+                        (binding, definition)
+                    })
+                    .collect();
+                kept.push(Kept::Group(bindings));
                 self.walk_chain(*body, kept)
             }
             // A mutable variable the body introduces, scoped to it. Its writes belong to
@@ -3790,6 +3654,21 @@ impl<'a> WriterWalk<'a> {
                             Expr::let_in(binding, *bound_expr, Expr::expr_stmt(*rest, *body));
                         self.walk_chain(spliced, kept)
                     }
+                    // A group heading a statement scopes over the continuation, as a binding
+                    // does.
+                    TypedExprNode::LetRec {
+                        bindings,
+                        body: rest,
+                    } => {
+                        let rest = Expr::expr_stmt(*rest, *body);
+                        let ty = rest.ty.clone();
+                        let spliced = Expr::new(TypedExprNode::LetRec {
+                            bindings,
+                            body: Box::new(rest),
+                        })
+                        .with_ty(ty);
+                        self.walk_chain(spliced, kept)
+                    }
                     // An inner loop that writes no mutable variable outside it, which
                     // lowering builds as it builds a feed-only loop anywhere, indexed by its
                     // position before inference: `λ 𝑟 → (𝑟 ▷ 𝑠) ▷ (λ 𝑥 → body)`. It carries
@@ -3814,6 +3693,10 @@ impl<'a> WriterWalk<'a> {
                             site: fed_at,
                         } in crate::ccl::channelize::loop_contributions(feed_loop)
                         {
+                            let view = match self.collecting {
+                                Collecting::Decision => view.indexed(levels),
+                                Collecting::Contributions => view,
+                            };
                             let value = view.discharge_env(&self.env);
                             self.feed(defer, value, site, levels, fed_at);
                         }
@@ -4122,22 +4005,23 @@ impl<'a> WriterWalk<'a> {
             .into_iter()
             .collect();
         changed.sort();
-        let shared = arms.iter().any(|arm| {
-            let mut leaving: Vec<&Expr> = changed
-                .iter()
-                .filter_map(|name| arm.env.get(name).filter(|v| Some(*v) != before.get(name)))
-                .collect();
-            leaving.extend(arm.written.iter().map(|(_, path)| path));
-            leaving.extend(&arm.end);
-            for f in &self.feeds[arm.feeds.clone()] {
-                if self.leaves_in_a_slot(f, arm) {
-                    // The row names no binding of this arm (leaves_in_a_slot), so only
-                    // the fed value and fire path add captured bindings here.
-                    leaving.extend([&f.value.value, &f.fire]);
+        let shared = self.collecting == Collecting::Decision
+            && arms.iter().any(|arm| {
+                let mut leaving: Vec<&Expr> = changed
+                    .iter()
+                    .filter_map(|name| arm.env.get(name).filter(|v| Some(*v) != before.get(name)))
+                    .collect();
+                leaving.extend(arm.written.iter().map(|(_, path)| path));
+                leaving.extend(&arm.end);
+                for f in &self.feeds[arm.feeds.clone()] {
+                    if self.leaves_in_a_slot(f, arm) {
+                        // The row names no binding of this arm (leaves_in_a_slot), so only
+                        // the fed value and fire path add captured bindings here.
+                        leaving.extend([&f.value.value, &f.fire]);
+                    }
                 }
-            }
-            share_a_binding(&leaving, &arm.kept)
-        });
+                share_a_binding(&leaving, &arm.kept)
+            });
         if shared {
             return self.merge_as_tuple(arms, &before, &changed, kept, value_ty);
         }

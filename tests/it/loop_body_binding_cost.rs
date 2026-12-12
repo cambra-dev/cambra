@@ -345,8 +345,8 @@ fn a_chain_of_declarations_stays_linear() {
 
 #[test]
 fn a_chain_in_a_read_only_transaction_stays_linear() {
-    // The accumulator-free path: each feed leaves the chain for a map of its own
-    // (`transform_feed_only_loop`), taking its bindings with it.
+    // The accumulator-free path: each feed leaves the chain as a channel of its own
+    // (`step_contributions` in `channelize`), taking the bindings it reads with it.
     assert_linear_in_chain_length("read-only `with begin():` block", |d| {
         loop_with_chain(
             d,

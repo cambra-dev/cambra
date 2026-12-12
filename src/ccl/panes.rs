@@ -476,7 +476,9 @@ mod tests {
     /// edge it contributed. See
     /// [`blame_reaches_the_provenance_map_labelled`].
     const RELATING_BOUNDARIES: &[&str] = &[
+        "feed_loop / post-inference → post-channelize",
         "for_accumulator / post-inference → post-channelize",
+        "generator_pipeline / post-inference → post-channelize",
         "inner_join / post-lambda-elim → post-planning",
         "join_then_groupby / post-lambda-elim → post-planning",
         "transaction / post-inference → post-channelize",
@@ -681,23 +683,21 @@ mod tests {
 
     /// **A feed reaches its own products whether or not the loop accumulates,
     /// and the loop it sits in is blamed for them.** An accumulator-free loop
-    /// takes the plain-map path (`mut_elim::transform_feed_only_loop`), which
-    /// mints one mapped source per feed instead of a recurrence. Every product
-    /// there belongs to a feed — the loop mints nothing beyond them, and with
-    /// two feeds it mints two maps — so the split is the whole expansion moving
-    /// to the feed statements, not a slice of it.
+    /// is a map over its source, and `channelize` builds one channel per feed
+    /// from it (`step_contributions`). Every product there belongs to a feed:
+    /// the loop mints nothing beyond them, and with two feeds there are two
+    /// channels.
     ///
     /// That leaves the `for` line answering with nothing of its own, which is
-    /// why the map blames it: the iteration is what the map is about, and blame
-    /// is how a site widens attribution to a node it did not produce. The
-    /// asymmetry with the accumulator path — where the loop keeps its history
-    /// binder and its guard — is the point being pinned, so the loop's empty
+    /// why each channel blames it: the iteration is what the channel is about,
+    /// and blame is how a site widens attribution to a node it did not produce.
+    /// The asymmetry with the accumulator path, where the loop keeps its history
+    /// binder and its guard, is the point being pinned, so the loop's empty
     /// descent is asserted rather than tolerated.
     ///
-    /// A `with begin():` block that mentions no root cell is what
-    /// reaches that path: it is unwrapped onto its loop, while a loop with no block,
-    /// `for n in xs: out << n`, is already a `Compose` by `post-inference`, lowered
-    /// without ever reaching `mut_elim`.
+    /// A `with begin():` block that mentions no root cell is unwrapped onto its
+    /// loop, which `mut_elim` turns into the map; a loop with no block,
+    /// `for n in xs: out << n`, is already one by `post-inference`.
     #[test]
     fn a_feed_in_an_accumulator_free_loop_reaches_its_own_products() {
         let images = statement_images(

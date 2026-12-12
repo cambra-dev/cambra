@@ -601,11 +601,10 @@ pub(super) fn lower_final_stmt(
             // `lower_middle_stmt`'s mutation-loop dispatch here, with `Unit` as
             // the continuation. This subsumes the feed-only accumulator (an
             // HTTP loop whose `<<` reply is not a `yield`, which
-            // `lower_generator_for`'s yield-gated mutation path would miss). (A
-            // *yielding* loop — a generator, with or without loop-carried
-            // mutation — falls through to `lower_generator_for`, whose value is
-            // the collected yields; a bare non-accumulating loop keeps its
-            // existing "must end in a yield/feed" rejection there too.)
+            // `lower_generator_for`'s yield-gated mutation path would miss). A
+            // yielding loop, a generator with or without loop-carried mutation,
+            // falls through to `lower_generator_for`, whose value is the collected
+            // yields.
             if !for_body_has_yield(for_body) {
                 // Any `:=` / `+=` to an outer-scope name is a loop-carried mutable
                 // write (mutability is checked post-inference; a non-mutable write
@@ -636,20 +635,13 @@ pub(super) fn lower_final_stmt(
                 if let Some(name) = first_outer_plain_assign(for_body, &scope) {
                     return Err(outer_binding_write_error(last.span, name));
                 }
-                // A non-yielding, non-feeding loop whose body's terminal
-                // statement is a bare *effect* expression — a call that may hide
-                // a write to a borrowed place (`for x in xs: bump(&cnt)`),
-                // invisible pre-inference — is a valid final statement: the loop
-                // runs and its mutable-variable value is simply unobserved (`Unit`). Mirror
-                // `lower_middle_stmt`'s hidden-writer path (with `Unit` as the
-                // continuation) and let the letrec phase classify it (a call that
-                // beta-reduces to a `MutWrite` → an accumulator; a pure body → a
-                // dropped no-op). Without this it wrongly hit the generator path's
-                // "must end in a yield/feed" rejection. A terminal that reassigns
-                // the loop variable (`x += 1`) or a non-mutable is *not* a bare
-                // effect, so it stays rejected by the generator path below — it is
-                // a likely-mistaken no-op, not a hidden writer.
-                if !for_body_has_feed(for_body) && for_body_terminal_is_bare_effect(for_body) {
+                // A loop that feeds nothing, or whose body holds a bare call, which may write
+                // a mutable variable through a borrowed parameter where lowering cannot see it
+                // (`for x in xs: bump(&cnt)`), is a direct-mirror `For` as well
+                // ([`carries_state`]). `mut_elim` classifies it once the call is inlined: a
+                // call that writes makes it an accumulator loop, and a loop that neither writes
+                // nor feeds is dropped as a no-op.
+                if !for_body_has_feed(for_body) || carries_state(for_body, &[]) {
                     let unit =
                         ctx.tag_machinery(Expr::lit(Lit::Unit), last.span, "lower.loop_unit");
                     let site = ForSite {
@@ -1281,24 +1273,24 @@ pub(super) fn lower_middle_stmt(
             // write — `=` binds immutably, so it would be a per-iteration
             // shadow that silently discards each update (a mistaken
             // accumulator). The hidden-writer path below would accept it as a
-            // no-op `For`, so reject it here and point at `:=`, mirroring the
-            // generator-loop guard in `lower_for_body_stmts`.
+            // no-op `For`, so reject it here and point at `:=`, as a feed-only loop's
+            // body is (`refuse_outer_rebinding`).
             if let Some(name) = first_outer_plain_assign(for_body, &scope) {
                 return Err(outer_binding_write_error(stmt.span, name));
             }
 
-            // A loop with no visible accumulator, no `<<` feed, and no `yield`
-            // still may mutate a `Mut` variable through a *call* — `for x:
-            // bump(cnt)`, where `bump(c: Mut(…))` writes `c`. Lowering runs
-            // before inference, so we can't see the write hidden inside the
-            // call; emit a direct-mirror `For` marker (its body a plain
-            // side-effect statement) and let the post-inline letrec phase
-            // classify it: a call that beta-reduces to a `MutWrite` makes it an
-            // accumulator loop; a genuinely pure body leaves it write-free and
-            // the phase drops it as a no-op. (`Expr::for_loop` builds a
-            // *`Compose`*, a stateless map that cannot thread the accumulator,
-            // so a hidden writer must take the `For` path, not that one.)
-            if !for_body_has_yield(for_body) && !for_body_has_feed(for_body) {
+            // A loop with no visible accumulator may still write a mutable variable through a
+            // *call*: `for x: bump(cnt)`, where `bump(c: Mut(…))` writes `c`. Lowering runs
+            // before inference, so it cannot see the write inside the call. A loop whose body
+            // holds a bare call, or that neither feeds nor yields, is a direct-mirror `For`
+            // ([`carries_state`]), and `mut_elim` classifies it once the call is inlined: a
+            // call that writes makes it an accumulator loop, and a loop that neither writes nor
+            // feeds is dropped as a no-op. (`Expr::for_loop` builds a *`Compose`*, a stateless
+            // map that cannot thread the accumulator, so a hidden writer must take the `For`
+            // path, not that one.)
+            if carries_state(for_body, &[])
+                || (!for_body_has_yield(for_body) && !for_body_has_feed(for_body))
+            {
                 let site = ForSite {
                     target,
                     iter,
@@ -1307,7 +1299,7 @@ pub(super) fn lower_middle_stmt(
                     outer_bindings: &scope,
                     for_span: stmt.span,
                 };
-                return lower_direct_mirror_loop(&site, body, None, ctx);
+                return lower_generator_or_mutation_loop(&site, body, ctx);
             }
 
             // A feed/yield loop with no accumulator is a side-effecting

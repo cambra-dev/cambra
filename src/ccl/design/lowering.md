@@ -78,14 +78,21 @@ Every loop's source `𝑐`, a `for` statement's and a comprehension's `for` clau
 removes it
 ([type-inference.md, "A collection is answered off the table"](type-inference.md#a-collection-is-answered-off-the-table)).
 
-A feed-only or yield-only `for` loop without loop-carried mutation lowers to a composition of its
-source's read and an iteration lambda: `source ▷ unbox ≫ (λ x → body)`. A loop is a generator, so
-it reads its source as a comprehension does, through `unbox`
-([Projecting a sum's witness](collections.md#projecting-a-sums-witness)). The composition carries
-a data-function annotation. The comprehension phase indexes it by its position before inference,
+A `for` loop that feeds or yields and carries nothing from one iteration to the next lowers to a
+composition of its source's read and an iteration lambda: `source ▷ unbox ≫ (λ x → body)`. A loop
+carries state when it writes a mutable variable declared outside it, holds a `with begin():` block,
+raises or catches, or holds a bare call, which may write through a borrow (`carries_state`); such a
+loop is a structured `For` node ([Mutation-accumulation loops](#mutation-accumulation-loops)). The
+body is a chain of the loop body's statements ending in `unit`, built by the same
+`lower_loop_body_chain` that builds a mutation loop's body, so an `if`, a `match` or a nested `for`
+may come before a feed. A loop nested in a feed-only loop is feed-only as well. A loop is a
+generator, so it reads its source as a comprehension does, through `unbox` ([Projecting a sum's
+witness](collections.md#projecting-a-sums-witness)). The composition carries a data-function
+annotation. The comprehension phase indexes it by its position before inference,
 `λ 𝑟 → (𝑟 ▷ (source ▷ unbox)) ▷ (λ x → body)`, the form a comprehension's generator takes, so an
-element whose type reads its position, a group of a group-by, is typed under the loop's binder. A loop that feeds an existing feed place needs no result binding. A loop with `yield`
-creates a result feed place and replaces each `yield 𝑒` with a feed to that place:
+element whose type reads its position, a group of a group-by, is typed under the loop's binder. A
+loop that feeds an existing feed place needs no result binding. A loop with `yield` creates a result
+feed place and replaces each `yield 𝑒` with a feed to that place:
 
 ```text
 def f(xs):
@@ -98,7 +105,7 @@ lowers to the shape:
 ```text
 let f = λ xs →
     let __result_0 = defer
-    in xs ▷ Iterable::elements ▷ unbox ≫ (λ x → feed(__result_0, x * 2)); __result_0
+    in xs ▷ Iterable::elements ▷ unbox ≫ (λ x → feed(__result_0, x * 2); unit); __result_0
 in body
 ```
 
@@ -111,8 +118,8 @@ into the lambda and application encoding, whose shape depends on the number of g
 guards.
 
 A loop without `yield` is a statement, and its value is `unit`. A feed-only loop that ends a block
-lowers to `loop; unit` (`lower_final_stmt`), and so does a feed-only loop that ends a loop body
-(`lower_for_body_stmt`). The collection the composition builds is never the block's value, so two
+lowers to `loop; unit` (`lower_final_stmt`), and so does a feed-only loop in a loop body
+(`lower_loop_body_chain`). The collection the composition builds is never the block's value, so two
 `match` arms whose loops differ in length, or a loop beside `pass`, join at `Unit`.
 
 An ordinary `=` inside a loop body introduces an immutable local when its name belongs to that
@@ -216,14 +223,15 @@ loops, so channelization handles them like feeds from other expressions. It elim
 For each cluster of consecutive defer bindings, channelization extracts its feeds or define from the
 cluster body and builds a channel expression for each feed place. Multiple feeds combine with
 `Copair` (`++`), each contribution under its feed's site's tag ([sites.md](sites.md#channel-tags)).
-Feeds inside iteration retain their iteration context. An extracted feed takes a copy of each
-binding it reads in the scope it leaves: a `let`, or a channel group, which is what a feed declared
-beneath the extracted one, as in a loop body, has become by then. A recurrence group is not copied.
-A multi-arm feeding `Case` inside a loop produces a refined-source channel for each feeding arm. A
-guarded feeding `Case` outside iteration uses a one-shot lift, and a feeding `match` arm there feeds
-through its tag's projection of the scrutinee. The cluster becomes a mutually scoped `Feed`-kind
-`LetRec`. Recognition later orders an acyclic group as `Let` bindings; an unguarded cycle between
-channels is rejected.
+A feed in a loop's step contributes over the loop's source. `channelize` reads the step with
+`mut_elim`'s writer walk (`step_feeds`), which gives each feed the path of conditionals it fires on,
+and a feed on a path restricts the source to the positions where the path holds. An extracted feed
+takes a copy of each binding it reads in the scope it leaves: a `let`, or a channel group, which is
+what a feed declared beneath the extracted one, as in a loop body, has become by then. A recurrence
+group is not copied. A guarded feeding `Case` outside iteration uses a one-shot lift, and a feeding
+`match` arm there feeds through its tag's projection of the scrutinee. The cluster becomes a
+mutually scoped `Feed`-kind `LetRec`. Recognition later orders an acyclic group as `Let` bindings;
+an unguarded cycle between channels is rejected.
 
 `channelize` also lifts defer-returning bindings and substitutes aliases that carry feed places.
 It drops the `ExprStmt` nodes after their feed contributions have been extracted. The
@@ -451,12 +459,6 @@ statement is selected. A value block containing only `pass` is rejected, and a s
 containing only `pass` is `unit`. A feed-only `for` body with no other statement yields `unit`; a
 structured loop body or transaction block retains its manufactured `unit` terminal. A transaction
 with no resulting footprint is rejected by its own block rule.
-
-One pre-filter classification is an exception: `for_body_terminal_is_bare_effect` examines the
-loop body's last statement before `pass` removal. In a final-position loop whose body ends in
-`bump(c)` followed by `pass`, that check misses the effect-call path and lowering rejects the
-loop. Removing the trailing `pass` selects the supported path. This is a lowering limitation,
-not intended `pass` semantics.
 
 ## Module syntax
 

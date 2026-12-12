@@ -336,7 +336,7 @@ the pattern's `PatternHead::Constructor` reaches through its `decl`.
 
 | Where | What the occurrence gets |
 |---|---|
-| Lowering, a name the source writes: a binder, an applied occurrence, a label, a tag, a pattern head or an annotation | A `LoweringStep::Leaf` at the span the source writes it at, labelled `lower.image`, from `LoweringContext::occurrence_at`. `AssignmentBindings` and `PrefixStmt::Bind` carry each binder's span to the site that builds its node. |
+| Lowering, a name the source writes: a binder, an applied occurrence, a label, a tag, a pattern head or an annotation | A `LoweringStep::Leaf` at the span the source writes it at, labelled `lower.image`, from `LoweringContext::occurrence_at`. `AssignmentBindings` carries each binder's span to the site that builds its node. |
 | Lowering, a binder or an annotation the source does not write | The leaf of the tag that records its holding node (`tag_source`, `tag_image`, `tag_machinery`, `tag_predicate`), at that tag's span and label, unless the occurrence is already recorded: `__result_N`, the group-by and set binders, `OUTPUT_BINDER`, a constructor's argument, an absent payload, a `def`'s polymorphic annotation, the members and checks a module's parameters bind, the element a `for` or comprehension pattern binder takes apart, the name `_` binds. |
 | `uniquify` | Nothing new. It renames binders in place, so every occurrence survives, and mints none. |
 | A copy of a subtree | A fresh id and a copy row, from `Occurrence::duplicate`. `subst`'s transport, monomorphization and inlining need no change. |

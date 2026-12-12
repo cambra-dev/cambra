@@ -483,6 +483,22 @@ fn test_multi_arg_param_in_filter_predicate() {
     "#},
     Value::Int(3)
 )]
+// After a borrowing call that ends a loop's body, the loop ending its block: the call's write
+// reaches the loop around it.
+#[case(
+    indoc! {r#"
+        def bump(x: Mut(Int)):
+            x += 1
+        def go(c: Mut(Int)):
+            for i in [1, 2, 3]:
+                bump(&c)
+                pass
+        c := 0
+        go(&c)
+        c
+    "#},
+    Value::Int(3)
+)]
 fn pass_contributes_no_statement(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
