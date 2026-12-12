@@ -32,6 +32,7 @@ mod differential_interp;
 mod dispatch_cli;
 mod editor_grammars;
 mod generated_pairs;
+mod guide;
 mod hot_reload;
 mod http_server;
 mod inference_variants;

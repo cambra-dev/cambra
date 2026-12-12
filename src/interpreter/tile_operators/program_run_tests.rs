@@ -1132,7 +1132,7 @@ fn compiling_a_program_does_not_execute_its_sinks() {
     .unwrap();
     assert!(matches!(
         sink.value(),
-        Err(crate::interpreter::test_sink::SinkReadError::NothingWritten)
+        Err(crate::interpreter::SinkReadError::NothingWritten)
     ));
     run_program(&mut program, 1).unwrap();
     assert!(sink.value().is_ok());
@@ -1886,7 +1886,7 @@ fn live_writers_commit_ready_product_rows(
         let partial = sink.written_so_far();
         let count = match &partial {
             Ok(value) => value.as_function().len(),
-            Err(crate::interpreter::test_sink::SinkReadError::NothingWritten) => 0,
+            Err(crate::interpreter::SinkReadError::NothingWritten) => 0,
             Err(error) => panic!("valid partial feed: {error:?}"),
         };
         assert_eq!(count, partial_counts[idle], "delivery {idle}: {partial:?}");

@@ -1027,8 +1027,10 @@ fn with_smt<T>(solver: &mut Solver, f: impl FnOnce(&mut Solver, &mut Smt) -> T) 
 }
 
 /// A Z3 context that evaluates SMT-LIB text (`Z3_eval_smtlib2_string`).
+#[cfg(not(target_arch = "wasm32"))]
 struct Z3Context(z3_sys::Z3_context);
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Z3Context {
     fn new() -> Self {
         // SAFETY: a fresh config is passed to a fresh context and deleted after; the context
@@ -1052,11 +1054,11 @@ impl Z3Context {
 
     /// Z3's output for `script`, or its error message.
     fn eval(&self, script: &str) -> Result<String, String> {
-        let script = std::ffi::CString::new(script).expect("a rendered script has no NUL");
+        let text = std::ffi::CString::new(script).expect("a rendered script has no NUL");
         // SAFETY: the context is live and has one owner; the returned string is Z3's
         // and valid until the next call on the context, so it is copied before returning.
         unsafe {
-            let output = z3_sys::Z3_eval_smtlib2_string(self.0, script.as_ptr());
+            let output = z3_sys::Z3_eval_smtlib2_string(self.0, text.as_ptr());
             let code = z3_sys::Z3_get_error_code(self.0);
             let text = if output.is_null() {
                 String::new()
@@ -1072,15 +1074,139 @@ impl Z3Context {
             if text.contains("(error") {
                 return Err(text);
             }
+            answers::record(script, &text);
             Ok(text)
         }
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for Z3Context {
     fn drop(&mut self) {
         // SAFETY: the context is deleted once, by its only owner.
         unsafe { z3_sys::Z3_del_context(self.0) }
+    }
+}
+
+/// A Z3 context the embedding host owns (`src/wasm_api.rs`, "The solver").
+///
+/// `wasm32-unknown-unknown` links no C++, so the module imports the solver: the host holds a
+/// Z3 built for WebAssembly and evaluates each script on a context it keeps per handle. The
+/// scripts, and what [`decide`] reads off their output, are the native build's.
+#[cfg(target_arch = "wasm32")]
+struct Z3Context(u32);
+
+#[cfg(target_arch = "wasm32")]
+impl Z3Context {
+    fn new() -> Self {
+        let z3 = Z3Context(crate::wasm_api::z3_new());
+        z3.reset();
+        z3
+    }
+
+    /// Clear every scope, declaration and assertion, and set the per-query resource limit.
+    fn reset(&self) {
+        self.eval(&format!("(reset)\n(set-option :rlimit {RLIMIT})\n"))
+            .expect("Z3 accepts a reset and a resource limit");
+    }
+
+    /// Z3's output for `script`, or its error message.
+    ///
+    /// Handle 0 is a host with no solver. Each `check-sat` there answers `unknown`, which
+    /// [`decide`] reads as [`Undecided::Incomplete`]: the query is not proven, so the host
+    /// accepts no program the native compiler refuses.
+    fn eval(&self, script: &str) -> Result<String, String> {
+        if let Some(recorded) = answers::recorded(script) {
+            return Ok(recorded);
+        }
+        if self.0 == 0 {
+            return Ok(match script.contains("(check-sat)") {
+                true => format!("unknown\n(:reason-unknown \"{NO_SOLVER}\")\n"),
+                false => String::new(),
+            });
+        }
+        let text = crate::wasm_api::z3_eval(self.0, script)?;
+        if text.contains("(error") {
+            return Err(text);
+        }
+        Ok(text)
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for Z3Context {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            crate::wasm_api::z3_drop(self.0);
+        }
+    }
+}
+
+/// The reason a query is undecided in a host that loaded no solver.
+#[cfg(target_arch = "wasm32")]
+const NO_SOLVER: &str = "this host loaded no SMT solver";
+
+/// Z3's recorded answers, which a host without a solver replays.
+///
+/// A query is one self-contained script and Z3 decides it deterministically under its
+/// resource limit ("The solver" above), so Z3's output for a script is a function of the
+/// script's text. A native run records each script's output under the script's SHA-256
+/// ([`record`], inside [`recording`]). The WebAssembly module is handed those records
+/// ([`load`]) and answers a recorded script without a solver ([`recorded`]). A script with no
+/// record goes to the host's solver, and is undecided where the host has none.
+pub mod answers {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+
+    use sha2::{Digest, Sha256};
+
+    thread_local! {
+        static RECORDING: RefCell<Option<BTreeMap<String, String>>> = const { RefCell::new(None) };
+        #[cfg(target_arch = "wasm32")]
+        static RECORDED: RefCell<BTreeMap<String, String>> = const { RefCell::new(BTreeMap::new()) };
+    }
+
+    fn key(script: &str) -> String {
+        Sha256::digest(script.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    /// Run `f`, and answer with it the output of each script Z3 decided on this thread
+    /// meanwhile, keyed by the script's SHA-256 in hex.
+    pub fn recording<T>(f: impl FnOnce() -> T) -> (T, BTreeMap<String, String>) {
+        let outer = RECORDING.with(|r| r.replace(Some(BTreeMap::new())));
+        let out = f();
+        let records = RECORDING
+            .with(|r| r.replace(outer))
+            .expect("the recording this call began");
+        (out, records)
+    }
+
+    /// Keep `output` as Z3's answer to `script`, inside [`recording`]. Only a query is kept: a
+    /// script with no `check-sat` sets up the context, and a live solver has to run it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn record(script: &str, output: &str) {
+        RECORDING.with(|r| {
+            if let Some(records) = r.borrow_mut().as_mut()
+                && script.contains("(check-sat)")
+            {
+                records.insert(key(script), output.to_string());
+            }
+        });
+    }
+
+    /// Add `records`, as [`recording`] answers them, to what [`recorded`] replays.
+    #[cfg(target_arch = "wasm32")]
+    pub fn load(records: BTreeMap<String, String>) {
+        RECORDED.with(|r| r.borrow_mut().extend(records));
+    }
+
+    /// Z3's recorded output for `script`.
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn recorded(script: &str) -> Option<String> {
+        RECORDED.with(|r| r.borrow().get(&key(script)).cloned())
     }
 }
 

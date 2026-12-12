@@ -1,0 +1,59 @@
+name: Guide
+
+# Builds the guide site and publishes it to GitHub Pages. The site is `guide/site/dist`: the
+# chapters under `guide/` as pages, with the compiler as a WebAssembly module beside them.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# One deployment at a time. A newer push waits for the running deployment instead of cancelling
+# it, because a cancelled deployment can leave the site half published.
+concurrency:
+  group: guide-pages
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: ./.github/actions/rust
+        with:
+          cache-key: guide
+
+      # Run in the checkout, so the target lands on the toolchain `rust-toolchain.toml` pins.
+      - name: WebAssembly target
+        run: rustup target add wasm32-unknown-unknown
+
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v4
+        with:
+          node-version: 20
+
+      # Builds the module, plays every chapter through it, and builds the site. A chapter whose
+      # program no longer matches its recorded output fails here, so it is never published.
+      - name: Build and check the guide
+        run: ./ci.sh guide
+
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: guide/site/dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

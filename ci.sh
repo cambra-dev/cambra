@@ -308,6 +308,41 @@ ci_compiler_scaling() {
     --output "${target}/compiler-scaling.tsv"
 }
 
+# The guide (`guide/`) through the build its pages load: the compiler as WebAssembly, under
+# Node, over every chapter, then the site's typecheck, tests and build. `cargo test guide`
+# plays the same chapters natively and is part of `ci_test`. Not part of `ci_all`: the
+# WebAssembly build is a second release build of the compiler. Skips loudly with no `node` or
+# no wasm32 target; fails instead under CI.
+ci_guide() {
+  local missing=""
+  command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1 || missing="${missing} node"
+  local installed
+  installed="$(rustup target list --installed 2>/dev/null)" || installed=""
+  grep -qx wasm32-unknown-unknown <<<"${installed}" || missing="${missing} wasm32-unknown-unknown"
+  if [[ -n "${missing}" ]]; then
+    if [[ -n "${CI:-}" ]]; then
+      echo "ci_guide: missing${missing} under CI" >&2
+      return 1
+    fi
+    echo "ci_guide: missing${missing} — the guide's WebAssembly build not checked" >&2
+    return 0
+  fi
+  # The site's packages come first: they hold Z3 for WebAssembly, which the build copies beside
+  # the module and the Node test loads.
+  (
+    cd guide/site || exit 1
+    [[ -d node_modules/z3-solver ]] || npm ci --prefer-offline --no-audit
+  ) || return 1
+  guide/wasm/build.sh || return 1
+  node guide/wasm/test.mjs || return 1
+  (
+    cd guide/site || exit 1
+    npm run typecheck || exit 1
+    npm test || exit 1
+    npm run build || exit 1
+  )
+}
+
 # Fast inner-loop gate for local iteration: format, lint (debug, lib+bins only),
 # the frontend's typecheck and tests, and the Rust suite. Skips the phases whose
 # cost is compile-bound and rarely relevant mid-iteration — the release clippy

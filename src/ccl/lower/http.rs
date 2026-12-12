@@ -479,12 +479,29 @@ impl LoweringContext {
     /// every route on a port.
     fn bind_port(&mut self, port: u16, span: Span) -> Result<Arc<SharedHttpServer>, LoweringError> {
         if let std::collections::hash_map::Entry::Vacant(e) = self.shared_servers.entry(port) {
-            let server = SharedHttpServer::new(port).map_err(|e| {
-                LoweringError::unsupported(span, format!("failed to bind HTTP port {port}: {e}"))
-            })?;
-            e.insert(Arc::new(server));
+            e.insert(Arc::new(Self::open_port(self.host_served, port, span)?));
         }
         Ok(self.shared_servers[&port].clone())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open_port(
+        host_served: bool,
+        port: u16,
+        span: Span,
+    ) -> Result<SharedHttpServer, LoweringError> {
+        if host_served {
+            return Ok(SharedHttpServer::detached());
+        }
+        SharedHttpServer::new(port).map_err(|e| {
+            LoweringError::unsupported(span, format!("failed to bind HTTP port {port}: {e}"))
+        })
+    }
+
+    /// `wasm32` has no sockets: every port is the embedding host's.
+    #[cfg(target_arch = "wasm32")]
+    fn open_port(_: bool, _: u16, _: Span) -> Result<SharedHttpServer, LoweringError> {
+        Ok(SharedHttpServer::detached())
     }
 
     /// Give the route named `source_name` an [`UnopenedRoute`] as its source, which no listener's

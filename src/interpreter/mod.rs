@@ -24,6 +24,7 @@ mod subscribe_context;
 mod test_sink;
 mod test_source;
 pub mod tile_operators;
+pub(crate) mod tile_read;
 pub mod tiling;
 mod types;
 mod unary_op;
@@ -40,6 +41,8 @@ pub use subscribe_context::*;
 #[cfg(test)]
 pub use test_sink::*;
 pub use test_source::*;
+pub use tile_read::SinkReadError;
+pub(crate) use tile_read::read_rows;
 pub use tiling::*;
 pub use types::*;
 pub use unary_op::*;
