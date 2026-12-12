@@ -2812,12 +2812,12 @@ fn constrain_go_impl(
                     domains: vec![domains.0, domains.1],
                 });
             }
-            // A var-var edge carries the watch downward (see `link_watches`); the
-            // closure below only re-offers `lv`'s lowers to `rhs` when the levels let
-            // this arm run, which is precisely what a `let` RHS breaks.
+            // A var-var edge carries the watch downward (see `link_watches`). The closure
+            // below records `lv`'s lower bounds on `rv`, which delivers them, so `lv` delivers
+            // only its upper bounds to `rv`'s obligations.
             if let Type::Infer(rv) = rhs {
                 let into = edge_into_holder(solver, sl, sr);
-                link_watches(solver, lv, rv, &into, cache)?;
+                link_watches(solver, lv, rv, &into, true, cache)?;
             }
             let mut not_compiled = DeferredNotCompiled::default();
             for low in lows.iter() {
@@ -2941,7 +2941,7 @@ fn constrain_go_impl(
                 }
                 Type::Infer(lv) => {
                     let into = edge_into_holder(solver, sl, sr);
-                    link_watches(solver, lv, rv, &into, cache)?
+                    link_watches(solver, lv, rv, &into, false, cache)?
                 }
                 // A refinement offers what its base does, so the watch follows the edge down to
                 // a refined variable as to a bare one: a map loop's positions are its key
@@ -2949,7 +2949,7 @@ fn constrain_go_impl(
                 Type::Refinement(inner, _) => {
                     if let Type::Infer(lv) = &**inner {
                         let into = edge_into_holder(solver, sl, sr);
-                        link_watches(solver, lv, rv, &into, cache)?;
+                        link_watches(solver, lv, rv, &into, false, cache)?;
                     }
                 }
                 // A barrier variable's lowers are not closed against `rv`'s uppers, and
@@ -3508,8 +3508,10 @@ fn entailed(
 /// does, so each obligation reads it in the original's frame.
 fn copy_watches(solver: &mut Solver, from: &Rc<InferVar>, to: &Rc<InferVar>) {
     let watches = from.watches(solver).to_vec();
-    for (obligation, pos) in &watches {
-        obligation.copy_frame(obligation, *pos, from.uid, to.uid);
+    for watch in &watches {
+        watch
+            .obligation
+            .copy_frame(&watch.obligation, watch.pos, from.uid, to.uid);
     }
     if !watches.is_empty() {
         to.watches_mut(solver).extend(watches);

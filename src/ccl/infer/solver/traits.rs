@@ -1759,6 +1759,9 @@ pub struct TraitObligation {
     /// Whether a contribution has failed it, raising the error the walk reports for it
     /// ([`deliver`]).
     failed: Cell<bool>,
+    /// Every contribution delivered to it, with its position, in delivery order ([`deliver`]).
+    #[cfg(test)]
+    delivered: RefCell<Vec<(u8, Type)>>,
     /// The **argument positions** opened past the trait's operands, each the argument of a
     /// nominal type standing at another position: the parent position, the argument's index
     /// and the type's declaration. Position `arity + i` is the `i`th
@@ -1950,6 +1953,19 @@ struct AssocPosition {
     deposited: Cell<bool>,
 }
 
+/// A trait obligation watching an inference variable at operand position `pos`
+/// ([`InferVar::watches`](crate::ccl::infer_var::InferVar::watches)).
+#[derive(Clone)]
+pub struct Watch {
+    pub obligation: Rc<TraitObligation>,
+    pub pos: u8,
+    /// Whether the variable delivers the lower bounds it records to the obligation
+    /// ([`notify_lower`]). A variable whose path to the operand starts with an edge whose closure
+    /// records its lower bounds on the variable above delivers none, because the variable above
+    /// delivers them ([`link_watches`]).
+    pub lowers: bool,
+}
+
 impl TraitObligation {
     /// Record an instance of `trait_` whose associated names stand at the given type
     /// positions, with every instance `table` holds of it still a candidate.
@@ -2044,6 +2060,8 @@ impl TraitObligation {
             narrowed: Cell::new(false),
             selected: Cell::new(false),
             failed: Cell::new(false),
+            #[cfg(test)]
+            delivered: RefCell::new(Vec::new()),
             arg_slots: RefCell::new(Vec::new()),
             operands: RefCell::new(Vec::new()),
             comparison_rule: RefCell::new(if trait_.is_structural() {
@@ -2101,6 +2119,8 @@ impl TraitObligation {
             narrowed: Cell::new(original.narrowed.get()),
             selected: Cell::new(original.selected.get()),
             failed: Cell::new(original.failed.get()),
+            #[cfg(test)]
+            delivered: RefCell::new(Vec::new()),
             arg_slots: RefCell::new(original.arg_slots.borrow().clone()),
             operands: RefCell::new(Vec::new()),
             comparison_rule: RefCell::new(original.comparison_rule.borrow().clone()),
@@ -2238,8 +2258,16 @@ impl TraitObligation {
             return;
         };
         let watches = v.watches_mut(solver);
-        if !watches.iter().any(|(o, p)| o.uid == self.uid && *p == pos) {
-            watches.push((Rc::clone(self), pos));
+        match watches
+            .iter_mut()
+            .find(|w| w.obligation.uid == self.uid && w.pos == pos)
+        {
+            Some(watch) => watch.lowers = true,
+            None => watches.push(Watch {
+                obligation: Rc::clone(self),
+                pos,
+                lowers: true,
+            }),
         }
         {
             let mut operands = self.operands.borrow_mut();
@@ -2259,6 +2287,7 @@ impl TraitObligation {
         solver: &mut Solver,
         original: &TraitObligation,
         pos: u8,
+        lowers: bool,
         from: InferVarId,
         to: &Rc<InferVar>,
     ) {
@@ -2271,8 +2300,16 @@ impl TraitObligation {
             self.watch(solver, &Type::Infer(Rc::clone(to)), pos);
         } else {
             let watches = to.watches_mut(solver);
-            if !watches.iter().any(|(o, p)| o.uid == self.uid && *p == pos) {
-                watches.push((Rc::clone(self), pos));
+            match watches
+                .iter_mut()
+                .find(|w| w.obligation.uid == self.uid && w.pos == pos)
+            {
+                Some(watch) => watch.lowers |= lowers,
+                None => watches.push(Watch {
+                    obligation: Rc::clone(self),
+                    pos,
+                    lowers,
+                }),
             }
         }
     }
@@ -2694,7 +2731,9 @@ impl TraitObligation {
                             .collect();
                     for (bound, into) in lower {
                         match &bound {
-                            Type::Infer(below) => link_watches(solver, below, var, &into, cache)?,
+                            Type::Infer(below) => {
+                                link_watches(solver, below, var, &into, false, cache)?
+                            }
                             other => deliver(solver, self, slot, other, None, cache)?,
                         }
                     }
@@ -4413,7 +4452,7 @@ pub fn deliver_resolutions<'v>(
     let mut repeated = BTreeMap::new();
     for var in vars {
         deliver_resolution(solver, var, cache, &resolve)?;
-        for (obligation, _) in var.watches(solver) {
+        for Watch { obligation, .. } in var.watches(solver) {
             if obligation
                 .candidates
                 .borrow()
@@ -4451,7 +4490,10 @@ fn deliver_resolution(
     if matches!(offered(&resolved), Offered::Unknown) {
         return Ok(());
     }
-    for (obligation, pos) in watches {
+    for Watch {
+        obligation, pos, ..
+    } in watches
+    {
         deliver(solver, &obligation, pos, &resolved, None, cache)
             .map_err(|e| (e, obligation.operator_node_id))?;
     }
@@ -4552,7 +4594,10 @@ fn places_under(solver: &mut Solver, root: &Rc<InferVar>) -> BTreeMap<StepPath, 
         }
         let entry = out.entry(path.clone()).or_default();
         entry.vars.push(Rc::clone(&var));
-        for (obligation, pos) in var.watches(solver).iter() {
+        for Watch {
+            obligation, pos, ..
+        } in var.watches(solver).iter()
+        {
             // An obligation answered by a product is answered off the table, so its
             // `accepted_at` is the untouched row set and intersecting it would deposit a
             // base at a place holding a product ([`TraitObligation::narrow_product`]).
@@ -5272,50 +5317,44 @@ pub fn offered_head(ty: &Type) -> Option<InstanceHead> {
 ///
 /// `into` takes a type in `lower`'s frame to `upper`'s, the edge's substitution: a family
 /// application `lower` carries reads terms, which the obligation reads where `upper` stands.
+///
+/// Each lower bound reaches an obligation by one path. Where `closed`, the edge is one whose
+/// closure in `constrain_go` records each of `lower`'s lower bounds, present and future, on
+/// `upper`, so `upper` delivers them and `lower` delivers none ([`Watch::lowers`]). `lower`
+/// still delivers its upper bounds to an obligation that reads them ([`notify_upper`]). An edge
+/// from a shallower variable is stored on `upper` as a lower bound and closes nothing, so
+/// `lower` delivers its own lower bounds wherever `upper` delivers its own.
 pub(super) fn link_watches(
     solver: &mut Solver,
     lower: &Rc<InferVar>,
     upper: &Rc<InferVar>,
     into: &crate::ccl::subst::Subst,
+    closed: bool,
     cache: &mut ConstrainCache,
 ) -> Result<(), ConstrainError> {
-    let incoming = {
-        let watches = upper.watches(solver);
-        if watches.is_empty() {
-            return Ok(());
-        }
-        watches.to_vec()
-    };
-    let added: Vec<(Rc<TraitObligation>, u8)> = {
-        let watches = lower.watches_mut(solver);
-        incoming
-            .into_iter()
-            .filter(|(ob, pos)| {
-                let fresh = !watches.iter().any(|(o, p)| o.uid == ob.uid && p == pos);
-                if fresh {
-                    watches.push((Rc::clone(ob), *pos));
-                }
-                fresh
-            })
-            .collect()
-    };
-    if added.is_empty() {
+    let changed = merge_watches(solver, lower, upper, closed);
+    if changed.is_empty() {
         return Ok(());
     }
-    for (obligation, pos) in &added {
-        let frame = crate::ccl::subst::Subst::then(solver, into, &obligation.frame_of(*pos, upper));
-        if !frame.is_id() {
-            obligation
-                .frames
-                .borrow_mut()
-                .insert((*pos, lower.uid), frame);
+    for (watch, _) in &changed {
+        let frame = crate::ccl::subst::Subst::then(
+            solver,
+            into,
+            &watch.obligation.frame_of(watch.pos, upper),
+        );
+        let mut frames = watch.obligation.frames.borrow_mut();
+        if frame.is_id() {
+            frames.remove(&(watch.pos, lower.uid));
+        } else {
+            frames.insert((watch.pos, lower.uid), frame);
         }
     }
 
     // Whatever `lower` already carries is information the obligation has not been
-    // offered — it arrived before the edge existed. Each lower bound that is not a variable
-    // is delivered as `notify_lower` delivers one arriving later, and `offer` decides what
-    // it says to the obligation. A variable below `lower` gains the watch in turn.
+    // offered — it arrived before the edge existed. Where `lower` delivers its lower bounds,
+    // each one that is not a variable is delivered as `notify_lower` delivers one arriving
+    // later, and `offer` decides what it says to the obligation. A variable below `lower`
+    // gains the watch in turn.
     let (contributions, above, below, barriers_below) = {
         let (lowers, uppers) = {
             let bounds = lower.bounds(solver);
@@ -5356,27 +5395,33 @@ pub(super) fn link_watches(
             .collect();
         (contributions, above, below, barriers_below)
     };
-    for (obligation, pos) in &added {
-        for (contribution, origin) in &contributions {
-            deliver_in_frame(
-                solver,
-                obligation,
-                *pos,
-                lower,
-                contribution,
-                *origin,
-                cache,
-            )?;
+    for (watch, fresh) in &changed {
+        if watch.lowers {
+            for (contribution, origin) in &contributions {
+                deliver_in_frame(
+                    solver,
+                    &watch.obligation,
+                    watch.pos,
+                    lower,
+                    contribution,
+                    *origin,
+                    cache,
+                )?;
+            }
         }
-        for (bound, origin) in &above {
-            if reads_upper(solver, obligation, bound) {
-                deliver(solver, obligation, *pos, bound, *origin, cache)?;
+        // An upgraded watch delivered the upper bounds when `lower` gained it.
+        if *fresh {
+            for (bound, origin) in &above {
+                if reads_upper(solver, &watch.obligation, bound) {
+                    deliver(solver, &watch.obligation, watch.pos, bound, *origin, cache)?;
+                }
             }
         }
     }
-    // Transitivity: anything flowing into `lower` flows into `upper` too.
+    // Transitivity: anything flowing into `lower` flows into `upper` too. Each variable below
+    // reaches `lower` by an edge from a shallower variable, which closes nothing.
     for (v, into) in below {
-        link_watches(solver, &v, lower, &into, cache)?;
+        link_watches(solver, &v, lower, &into, false, cache)?;
     }
     for barrier in barriers_below {
         link_barrier_watches(solver, &barrier, lower, cache)?;
@@ -5400,31 +5445,66 @@ pub(super) fn link_barrier_watches(
     upper: &Rc<InferVar>,
     cache: &mut ConstrainCache,
 ) -> Result<(), ConstrainError> {
-    let incoming = upper.watches(solver).to_vec();
-    let added: Vec<(Rc<TraitObligation>, u8)> = {
-        let watches = lower.watches_mut(solver);
-        incoming
-            .into_iter()
-            .filter(|(ob, pos)| {
-                let fresh = !watches.iter().any(|(o, p)| o.uid == ob.uid && p == pos);
-                if fresh {
-                    watches.push((Rc::clone(ob), *pos));
-                }
-                fresh
-            })
-            .collect()
-    };
-    if added.is_empty() {
+    // The barrier variable's lower bounds are not closed against `upper`, so it delivers them
+    // wherever `upper` delivers its own.
+    let changed = merge_watches(solver, lower, upper, false);
+    if changed.is_empty() {
         return Ok(());
     }
     // Snapshot: a delivery re-enters `constrain_go`, which can add a lower bound here.
     let lowers = lower.bounds(solver).lower().to_vec();
-    for (obligation, pos) in &added {
+    for (watch, _) in changed.iter().filter(|(watch, _)| watch.lowers) {
         for bound in &lowers {
-            deliver(solver, obligation, *pos, &bound.ty, bound.origin, cache)?;
+            deliver(
+                solver,
+                &watch.obligation,
+                watch.pos,
+                &bound.ty,
+                bound.origin,
+                cache,
+            )?;
         }
     }
     Ok(())
+}
+
+/// Add `upper`'s watches to `lower`'s across the edge `lower <: upper`, and return each watch
+/// `lower` gained or now delivers its lower bounds to, as `lower` holds it, with whether `lower`
+/// gained it.
+///
+/// `lower` delivers its lower bounds to a watch when `upper` does and the edge is not `closed`
+/// ([`link_watches`]). A watch `lower` already holds without them gains them on such an edge.
+fn merge_watches(
+    solver: &mut Solver,
+    lower: &Rc<InferVar>,
+    upper: &Rc<InferVar>,
+    closed: bool,
+) -> Vec<(Watch, bool)> {
+    let incoming = upper.watches(solver).to_vec();
+    if incoming.is_empty() {
+        return Vec::new();
+    }
+    let watches = lower.watches_mut(solver);
+    let mut changed = Vec::new();
+    for watch in incoming {
+        let lowers = watch.lowers && !closed;
+        match watches
+            .iter_mut()
+            .find(|w| w.obligation.uid == watch.obligation.uid && w.pos == watch.pos)
+        {
+            Some(held) if lowers && !held.lowers => {
+                held.lowers = true;
+                changed.push((held.clone(), false));
+            }
+            Some(_) => {}
+            None => {
+                let watch = Watch { lowers, ..watch };
+                watches.push(watch.clone());
+                changed.push((watch, true));
+            }
+        }
+    }
+    changed
 }
 
 /// Deliver a lower bound of the barrier variable `barrier` to every obligation watching
@@ -5438,13 +5518,21 @@ pub(super) fn notify_barrier_lower(
 ) -> Result<(), ConstrainError> {
     // Snapshot: a deposit re-enters `constrain_go`, which can append watches.
     let watches = barrier.watches(solver).to_vec();
-    for (obligation, pos) in watches {
-        deliver(solver, &obligation, pos, contribution, None, cache)?;
+    for watch in watches.iter().filter(|watch| watch.lowers) {
+        deliver(
+            solver,
+            &watch.obligation,
+            watch.pos,
+            contribution,
+            None,
+            cache,
+        )?;
     }
     Ok(())
 }
 
-/// Deliver a lower bound to every obligation watching `var`.
+/// Deliver a lower bound to every obligation watching `var` that takes `var`'s lower bounds
+/// ([`Watch::lowers`]).
 ///
 /// Called from `constrain_go`'s lower-bound arm, with the contribution exactly as it
 /// was recorded. The two side substitutions are deliberately **not** applied: a
@@ -5459,15 +5547,22 @@ pub(super) fn notify_lower(
     cache: &mut ConstrainCache,
 ) -> Result<(), ConstrainError> {
     // Snapshot: a deposit re-enters `constrain_go`, which can append watches.
-    let watches = {
-        let watches = var.watches(solver);
-        if watches.is_empty() {
-            return Ok(());
-        }
-        watches.to_vec()
-    };
-    for (obligation, pos) in watches {
-        deliver_in_frame(solver, &obligation, pos, var, contribution, None, cache)?;
+    let watches: Vec<Watch> = var
+        .watches(solver)
+        .iter()
+        .filter(|watch| watch.lowers)
+        .cloned()
+        .collect();
+    for watch in watches {
+        deliver_in_frame(
+            solver,
+            &watch.obligation,
+            watch.pos,
+            var,
+            contribution,
+            None,
+            cache,
+        )?;
     }
     Ok(())
 }
@@ -5512,14 +5607,14 @@ pub(super) fn notify_upper(
     bound: &Type,
     cache: &mut ConstrainCache,
 ) -> Result<(), ConstrainError> {
-    let watches: Vec<(Rc<TraitObligation>, u8)> = var
+    let watches: Vec<Watch> = var
         .watches(solver)
         .iter()
-        .filter(|(obligation, _)| reads_upper(solver, obligation, bound))
+        .filter(|watch| reads_upper(solver, &watch.obligation, bound))
         .cloned()
         .collect();
-    for (obligation, pos) in watches {
-        deliver(solver, &obligation, pos, bound, None, cache)?;
+    for watch in watches {
+        deliver(solver, &watch.obligation, watch.pos, bound, None, cache)?;
     }
     Ok(())
 }
@@ -5545,6 +5640,11 @@ fn deliver(
     value: Option<crate::ccl::infer_var::Origin>,
     cache: &mut ConstrainCache,
 ) -> Result<(), ConstrainError> {
+    #[cfg(test)]
+    obligation
+        .delivered
+        .borrow_mut()
+        .push((pos, contribution.clone()));
     let delivered = offer(solver, obligation, pos, contribution, cache);
     // The obligation is the demand a contribution failed: an edge a deposit drew
     // further in, failing first, has already recorded its own.
@@ -5778,6 +5878,53 @@ mod tests {
         };
         assert!(original.upgrade().is_none());
         assert!(copied.upgrade().is_none());
+    }
+
+    /// A lower bound reaches an obligation once, whether it sits on a variable before the edge
+    /// to the operand is drawn or arrives after, over an edge whose closure records it on the
+    /// operand and over one from a shallower variable, which closes nothing ([`link_watches`]).
+    #[rstest::rstest]
+    #[case::same_level_bound_first(0, true)]
+    #[case::same_level_edge_first(0, false)]
+    #[case::shallower_bound_first(1, true)]
+    #[case::shallower_edge_first(1, false)]
+    fn a_lower_bound_reaches_an_obligation_once(
+        #[case] operand_level: crate::ccl::Level,
+        #[case] bound_first: bool,
+    ) {
+        let solver = &mut Solver::new();
+        let node_id = provenance::NodeId::fresh();
+        let out = fresh_var(solver, 0);
+        let instances = Rc::new(crate::ccl::lower::std_instances());
+        let ob = TraitObligation::new(
+            &instances,
+            instances.std_trait(StdTrait::Addable),
+            vec![(Assoc::output(), out)],
+            node_id,
+            crate::ccl::infer_var::Origin::Node(node_id),
+        );
+        let operand = fresh_var(solver, operand_level);
+        ob.watch(solver, &operand, 0);
+        let source = fresh_var(solver, 0);
+        let int = Type::Base(BaseType::Int);
+        let mut cache = ConstrainCache::new();
+        let mut draw = |solver: &mut Solver, lhs: &Type, rhs: &Type| {
+            constrain_subtype(solver, lhs, rhs, &mut cache)
+                .expect("Int flows into an Addable operand");
+        };
+        if bound_first {
+            draw(solver, &int, &source);
+            draw(solver, &source, &operand);
+        } else {
+            draw(solver, &source, &operand);
+            draw(solver, &int, &source);
+        }
+        let delivered = ob.delivered.borrow();
+        let ints = delivered
+            .iter()
+            .filter(|(pos, ty)| *pos == 0 && ty.peel_refinements() == &int)
+            .count();
+        assert_eq!(ints, 1, "{delivered:?}");
     }
 
     /// Both narrowing orders reach the same answer — the property that lets the
@@ -6124,7 +6271,10 @@ mod tests {
                 "field {field}: each operand has its own slot"
             );
             let watched = |s: &Rc<InferVar>| -> Vec<(TraitObligationId, u8)> {
-                s.watches(solver).iter().map(|(o, p)| (o.uid, *p)).collect()
+                s.watches(solver)
+                    .iter()
+                    .map(|w| (w.obligation.uid, w.pos))
+                    .collect()
             };
             let (wa, wb) = (watched(sa), watched(sb));
             let [(ca, 0)] = wa.as_slice() else {
