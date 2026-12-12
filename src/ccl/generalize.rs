@@ -66,6 +66,20 @@ impl Instance {
     }
 }
 
+/// `body` under the quantifier of `like`, if `like` is generalized; `body` itself otherwise.
+pub(crate) fn regeneralized(like: &Type, body: Type) -> Type {
+    match like {
+        Type::Poly(p) if p.is_generalized() => {
+            let mut like = like.clone();
+            if let Type::Poly(p) = &mut like {
+                Rc::make_mut(p).body = body;
+            }
+            like
+        }
+        _ => body,
+    }
+}
+
 /// `body` quantified over those of `params` it reads; `body` itself where it reads none.
 pub(crate) fn requantify(params: &[crate::ccl::ty::PolyParam], body: Type) -> Type {
     let reads = free_params(&body);

@@ -11,8 +11,9 @@
 //!   ([`iterate::insert_iterate_markers`]) and its per-site strategy dispatch.
 //! - [`join`] — the hash/loop-join cluster (the specialised iteration
 //!   strategy folded into the walk).
-//! - [`projection_pruning`] — the last rewrite: a source whose chain reads
+//! - [`projection_pruning`] — a source whose chain reads
 //!   only some fields of its records is asked for those fields.
+//! - [`strength_rewrites`] — rewrite collection strengths after projection pruning.
 //!
 //! Hash-join planning is just one *specialised* strategy folded in at a site,
 //! not the whole job (hence `planning`, not `join_plan`).
@@ -47,6 +48,7 @@ mod loops;
 mod per_group_filter;
 mod predicates;
 mod projection_pruning;
+mod strength_rewrites;
 
 use crate::ccl::Duplicate;
 use conditionals::Witnesses;
@@ -164,6 +166,7 @@ pub fn run(expr: Expr, instances: &Rc<InstanceTable>, mode: CheckMode) -> Result
     // point-free chain heads planning leaves, so it needs the identities and nested compositions
     // the last `simplify` removes.
     projection_pruning::run(&mut expr);
+    strength_rewrites::run(&mut expr);
     Ok(expr)
 }
 
@@ -175,8 +178,8 @@ pub fn run(expr: Expr, instances: &Rc<InstanceTable>, mode: CheckMode) -> Result
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(super) enum PlanningPhase {
     /// Rewrite every collection-valued value-`Case` into its gated union
-    /// ([`conditionals::realize_conditional_collections`]). It runs first, so every later
-    /// phase sees an ordinary collection rather than needing a `Case` case. Top-down: it
+    /// ([`conditionals::realize_conditional_collections`]). Subsequent phases see ordinary
+    /// collections at the realized sites. Top-down: it
     /// descends into the union it builds, so it reaches each leg's gate.
     RealizeConditionals,
     /// The pointful group-by rewrite ([`groupby::recognize_groupby_sites`]). Top-down: it

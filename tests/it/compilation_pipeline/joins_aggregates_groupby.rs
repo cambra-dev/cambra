@@ -2098,7 +2098,7 @@ fn a_set_of_key_dependent_elements(#[case] code: &str) {
     "",
     r"[[x + sum(g) for x in g] for g in groupby([1, 2, 3, 4, 5], \x -> x // 2)]",
     "[(): [[2], [1: 7, 2: 8], [3: 13, 4: 14]]]",
-    "id ▷ strength_over"
+    "(id, sum) ▷ strength_over"
 )]
 #[case::a_group_filter_is_the_only_read_of_the_outer_row(
     r#"rows = [(n=1, ok=True, s="a"), (n=2, ok=False, s="bb"), (n=3, ok=True, s="a"), (n=4, ok=True, s="ccc")]"#,
@@ -2341,10 +2341,112 @@ fn a_filtered_generator_reading_a_constant(
     "▷ map) ▷ const ▷ strength_over",
     1
 )]
+#[case::aggregates_from_both_sides_of_strength(
+    "[[sum([x + 1 for x in g]) - max(h) for h in GROUPS] for g in GROUPS]",
+    "[(): [[1, -1, -3, -4], [6, 4, 2, 1], [10, 8, 6, 5], [6, 4, 2, 1]]]",
+    "≫ max) ▷ const, ((id, 1 ▷ const) ▷ zip ≫ add) ▷ map ≫ sum) ▷ strength_over ≫ ((.0, .1) ▷ zip ≫ sub) ▷ map",
+    2
+)]
+#[case::correlated_inner_source_reads_the_original_outer_group(
+    "[[sum(g) - x for x in g] for g in GROUPS]",
+    "[(): [[0], [1: 3, 2: 2], [3: 5, 4: 4], [5: 0]]]",
+    "(id, sum) ▷ strength_over ≫ ((.0, .1) ▷ zip ≫ sub) ▷ map",
+    1
+)]
 #[case::each_group_s_sum_beside_the_outer_value(
     "[[sum(g) + y for g in GROUPS] for y in [10, 20]]",
     "[(): [[11, 15, 19, 16], [21, 25, 29, 26]]]",
-    "▷ map) ▷ const ▷ strength_over ≫ ((.1 ≫ sum, .0) ▷ zip ≫ add) ▷ map",
+    "▷ map ≫ sum) ▷ const ▷ strength_over ≫ ((.1, .0) ▷ zip ≫ add) ▷ map",
+    1
+)]
+#[case::map_the_group_before_its_sum(
+    "[[sum([x + 1 for x in g]) + y for g in GROUPS] for y in [10, 20]]",
+    "[(): [[12, 17, 21, 17], [22, 27, 31, 27]]]",
+    "add) ▷ map ≫ sum) ▷ const ▷ strength_over",
+    1
+)]
+#[case::a_direct_fold_and_a_mapped_fold_keep_their_own_values(
+    "[[(sum([x + 1 for x in g]) + y) - sum(g) for g in GROUPS] for y in [10, 20]]",
+    "[(): [[11, 12, 12, 11], [21, 22, 22, 21]]]",
+    "add) ▷ map ≫ sum, sum) ▷ zip) ▷ const ▷ strength_over",
+    1
+)]
+#[case::distinct_maps_feeding_the_same_fold(
+    "[[(sum([x + 1 for x in g]) + y) - sum([x * 2 for x in g]) for g in GROUPS] for y in [10, 20]]",
+    "[(): [[10, 7, 3, 5], [20, 17, 13, 15]]]",
+    "mul) ▷ map ≫ sum) ▷ zip) ▷ const ▷ strength_over",
+    1
+)]
+#[case::a_group_filter_before_the_map_and_fold(
+    "[[sum([x + 1 for x in g if x > 2]) + y for g in GROUPS] for y in [10, 20]]",
+    "[(): [[10, 14, 21, 17], [20, 24, 31, 27]]]",
+    "add) ▷ map ≫ sum) ▷ const ▷ strength_over",
+    1
+)]
+#[case::same_map_and_fold_shared_in_two_arms(
+    "[[(sum([x + 1 for x in g]) + y) - sum([x + 1 for x in g]) for g in GROUPS] for y in [10, 20]]",
+    "[(): [[10, 10, 10, 10], [20, 20, 20, 20]]]",
+    "add) ▷ map ≫ sum) ▷ const ▷ strength_over",
+    1
+)]
+#[case::different_group_filters_keep_distinct_sums(
+    "[[(sum([x + 1 for x in g if x > 2]) + y) - sum([x + 1 for x in g if x > 4]) for g in GROUPS] for y in [10, 20]]",
+    "[(): [[10, 14, 15, 10], [20, 24, 25, 20]]]",
+    "sum) ▷ zip) ▷ const ▷ strength_over",
+    1
+)]
+#[case::empty_outer_rows_allow_a_shared_group_sum(
+    "[[sum([x + 1 for x in g]) + y for g in GROUPS] for y in [1, 2] if y < 0]",
+    "[(): []]",
+    "add) ▷ map ≫ sum) ▷ const ▷ strength_over",
+    1
+)]
+#[case::a_division_by_the_row_value_stays_in_its_nonzero_branch(
+    "[[sum([x // y for x in g]) if y != 0 else 0 for g in GROUPS] for y in [0, 2]]",
+    "[(): [[0, 0, 0, 0], [0, 2, 4, 3]]]",
+    "▷ map) ▷ const ▷ strength_over",
+    1
+)]
+#[case::filtered_outer_rows_get_the_mapped_group_sums(
+    "[[sum([x + 1 for x in g]) + y for g in GROUPS] for y in [10, 20] if y > 10]",
+    "[(): [1: [22, 27, 31, 27]]]",
+    "add) ▷ map ≫ sum) ▷ const ▷ strength_over",
+    1
+)]
+#[case::a_conditional_mapped_fold_keeps_its_guard(
+    "[[sum([x + 1 for x in g]) + y if y > 0 else 0 for g in GROUPS] for y in [0, 1]]",
+    "[(): [[0, 0, 0, 0], [3, 8, 12, 8]]]",
+    "▷ map) ▷ const ▷ strength_over",
+    1
+)]
+#[case::a_row_dependent_inner_filter_keeps_the_fold_with_its_row(
+    "[[sum([x + 1 for x in g if x > y]) + y for g in GROUPS] for y in [2, 4]]",
+    "[(): [[2, 6, 13, 9], [4, 4, 10, 11]]]",
+    "▷ map) ▷ const ▷ strength_over",
+    1
+)]
+#[case::two_scalar_reads_of_the_group(
+    "[[(sum(g) + y) - max(g) for g in GROUPS] for y in [10, 20]]",
+    "[(): [[10, 12, 14, 10], [20, 22, 24, 20]]]",
+    "(sum, max) ▷ zip) ▷ const ▷ strength_over",
+    1
+)]
+#[case::repeated_reads_share_one_group_sum(
+    "[[(sum(g) + y) * (sum(g) - y) for g in GROUPS] for y in [1, 2]]",
+    "[(): [[0, 24, 80, 35], [-3, 21, 77, 32]]]",
+    "≫ sum) ▷ const ▷ strength_over ≫ (((.1, .0) ▷ zip ≫ add, (.1, .0) ▷ zip ≫ sub) ▷ zip ≫ mul) ▷ map",
+    1
+)]
+#[case::a_conditional_group_sum_keeps_its_gate(
+    "[[sum(g) + y if y > 0 else 0 for g in GROUPS] for y in [0, 1]]",
+    "[(): [[0, 0, 0, 0], [2, 6, 10, 7]]]",
+    "▷ map) ▷ const ▷ strength_over",
+    1
+)]
+#[case::an_empty_outer_iteration_keeps_its_broadcast_guard(
+    "[[sum(g) + y for g in GROUPS] for y in [1, 2] if y < 0]",
+    "[(): []]",
+    "≫ sum) ▷ const ▷ strength_over",
     1
 )]
 #[case::a_filter_reading_the_outer_value(
@@ -2380,13 +2482,13 @@ fn a_filtered_generator_reading_a_constant(
 #[case::each_group_s_sum_beside_a_field_of_the_enclosing_record(
     "[[sum(g) + r.a for g in GROUPS] for r in [(a=1, b=2), (a=3, b=4)]]",
     "[(): [[2, 6, 10, 7], [4, 8, 12, 9]]]",
-    ", .a) ▷ strength_over ≫ ((.1 ≫ sum, .0) ▷ zip ≫ add) ▷ map",
+    "≫ sum) ▷ const, .a) ▷ strength_over ≫ ((.1, .0) ▷ zip ≫ add) ▷ map",
     1
 )]
 #[case::each_collection_s_sum_beside_a_field_of_the_enclosing_record(
     "[[sum(g) + r.a for g in [[z for z in [1, 2, 3, 4, 5, 6] if z > k] for k in [1, 2, 3]]] for r in [(a=1, b=2), (a=3, b=4)]]",
     "[(): [[21, 19, 16], [23, 21, 18]]]",
-    ", .a) ▷ strength_over ≫ ((.1 ≫ sum, .0) ▷ zip ≫ add) ▷ map",
+    "≫ sum) ▷ const, .a) ▷ strength_over ≫ ((.1, .0) ▷ zip ≫ add) ▷ map",
     0
 )]
 fn a_generator_over_a_dependent_collection_composes_with_it(
@@ -2407,6 +2509,81 @@ fn a_generator_over_a_dependent_collection_composes_with_it(
     let planned = cambra::ccl::symbolic::symbolic(&compiled.ast);
     assert!(planned.contains(planned_site), "{planned}");
     assert_eq!(planned.matches("converse").count(), converses, "{planned}");
+}
+
+/// Both sides project an amount from their group elements before pairing the sums.
+#[rstest]
+#[case::record("", "(amount=1)", "(amount=2)", "(amount=3)", "p.amount")]
+#[case::nominal(
+    "type Price = {amount: Int}",
+    "Price::new(amount=1)",
+    "Price::new(amount=2)",
+    "Price::new(amount=3)",
+    "p.extract().amount"
+)]
+fn field_sums_move_before_strength(
+    #[case] decl: &str,
+    #[case] first: &str,
+    #[case] second: &str,
+    #[case] third: &str,
+    #[case] amount: &str,
+) {
+    use cambra::ccl::context::{CompileResultExt, compile_program};
+    use cambra::ccl::load::LoadedProgram;
+    let setup = format!(
+        "{decl}\nprices = [{first}, {second}, {third}]\ngroups = groupby(prices, \\p -> {amount} // 2)"
+    );
+    let result = format!(
+        "[[sum([{amount} for p in g]) - sum([{amount} for p in h]) for h in groups] for g in groups]"
+    );
+    check_sink(
+        &format!("{setup}\nout = test_sink()\nout << {result}\n"),
+        "[(): [[0, -4], [4, 0]]]",
+    );
+    let program = LoadedProgram::test(format!("{setup}\n{result}"));
+    let compiled = compile_program(&mut GlobalContext::default(), &program, Box::new(|| {}))
+        .unwrap_or_render(&program);
+    let planned = cambra::ccl::symbolic::symbolic(&compiled.ast);
+    let projection = if decl.is_empty() {
+        ".amount"
+    } else {
+        "(variant_project(`new) ≫ .amount)"
+    };
+    let fold = format!("{projection} ▷ map ≫ sum");
+    assert!(
+        planned.contains(&format!("{fold}) ▷ const, {fold}) ▷ strength_over")),
+        "{planned}"
+    );
+}
+
+#[rstest]
+#[case::record(
+    "boxes = [(values=[1, 2]), (values=[4, 5])]",
+    "b.values",
+    ".values ≫ sum) ▷ strength_over"
+)]
+#[case::nominal(
+    "type Boxed = {values: Array(2, Int)}\nboxes = [Boxed::new(values=[1, 2]), Boxed::new(values=[4, 5])]",
+    "b.extract().values",
+    "variant_project(`new) ≫ .values ≫ sum) ▷ strength_over"
+)]
+fn sum_of_a_collection_field_moves_before_strength(
+    #[case] setup: &str,
+    #[case] values: &str,
+    #[case] site: &str,
+) {
+    use cambra::ccl::context::{CompileResultExt, compile_program};
+    use cambra::ccl::load::LoadedProgram;
+    let result = format!("[[sum({values}) + y for y in [10, 20]] for b in boxes]");
+    check_sink(
+        &format!("{setup}\nout = test_sink()\nout << {result}\n"),
+        "[(): [[13, 23], [19, 29]]]",
+    );
+    let program = LoadedProgram::test(format!("{setup}\n{result}"));
+    let compiled = compile_program(&mut GlobalContext::default(), &program, Box::new(|| {}))
+        .unwrap_or_render(&program);
+    let planned = cambra::ccl::symbolic::symbolic(&compiled.ast);
+    assert!(planned.contains(site), "{planned}");
 }
 
 /// Nested generators over one dependent source, read as a variable or as a projection, compose
@@ -2483,5 +2660,33 @@ fn each_group_s_sum_beside_a_loop_binder_accumulates() {
             out << acc
         "},
         "[(): 54]",
+    );
+}
+
+/// The pushed group sum is shared across two outer rows. The rows read the balance on
+/// opposite sides of its write; weighting the first read distinguishes their order.
+#[test]
+fn strength_pushdown_preserves_reads_before_and_after_a_write() {
+    let code = indoc! {r"
+        balance: Mut(Int, Txn) := 3
+        results: Feed(Int)
+        with begin():
+            before = balance
+            balance := balance + 2
+            after = balance
+            ys = [10 * before if k == 0 else after for k in [0, 1]]
+            groups = groupby([1, 2, 3], \x -> x // 2)
+            results << sum([sum([sum(g) + y for g in groups]) for y in ys])
+        sum(results)
+    "};
+    let (plan, tile) = run_pipeline_with_ctx(&mut GlobalContext::default(), code);
+    let planned = cambra::ccl::symbolic::symbolic(&plan);
+    assert!(
+        planned.contains("≫ sum) ▷ const ▷ strength_over"),
+        "{planned}"
+    );
+    assert_eq!(
+        scalar_tile_to_column_value(tile).as_single().unwrap(),
+        Value::Int(82)
     );
 }

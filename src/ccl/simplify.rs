@@ -982,9 +982,22 @@ fn try_compose_with_strength(expr: &mut Expr) -> bool {
 fn narrows_domain_irrecoverably(expr: &Expr) -> bool {
     match &expr.node {
         TypedExprNode::Apply { function, .. } => is_builtin(function, Builtin::FilterValues),
-        TypedExprNode::Builtin(Builtin::VariantProject(_)) => true,
+        TypedExprNode::Builtin(Builtin::VariantProject(_)) => !projects_only_constructor(expr),
         _ => false,
     }
+}
+
+/// Extracting the payload of the only possible constructor preserves every input key.
+pub(crate) fn projects_only_constructor(expr: &Expr) -> bool {
+    let TypedExprNode::Builtin(Builtin::VariantProject(crate::ccl::FieldKey::Name(tag))) =
+        &expr.node
+    else {
+        return false;
+    };
+    expr.ty.domain().is_some_and(|domain| {
+        matches!(domain.peel_refinements(), Type::Nominal(decl, _)
+            if decl.ctor_count() == 1 && decl.ctor(tag.name()).is_some())
+    })
 }
 
 /// Whether `expr`'s domain is one whose keys only a collection holds: a projected witness,
@@ -2171,8 +2184,8 @@ fn restate_behind(f: &mut Expr, curry_ty: &Type) -> Restated {
 /// Flatten a [`TypedExprNode::Compose`] whose elements contain nested
 /// `Compose` nodes, expanding them into a single flat list.
 ///
-/// Called bottom-up by [`flatten_all`] after CCC simplification. The CCC
-/// rules produce new two-element `Compose` nodes via [`compose`]; if any of
+/// Used by the bottom-up simplification rules. The CCC rules produce new
+/// two-element `Compose` nodes via [`compose`]. If any of
 /// their arguments were already `Compose` nodes, the result is a nested
 /// `Compose` that this function normalizes. A morphism's type names no binder of another
 /// (`src/ccl/design/ir.md`, "Every stored type is well-scoped"), so splicing a chain in
