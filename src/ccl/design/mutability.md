@@ -317,6 +317,13 @@ Two surface facts are load-bearing for the realization and worth restating here:
 > inter-transaction ordering to "fix" the early-read case; the unordering is the intended model, and
 > `await_final` is where determinism comes from when a program needs it.
 
+> **Direction [Decided].** Under
+> [chl-proposal-sequencing.md](../../../docs/chl-proposal-sequencing.md#transactions),
+> `with begin():` is spelled `with txn::begin():`. Two transactions juxtaposed in a sequential
+> context commit in written order, and two juxtaposed in a concurrent context stay unordered. A
+> transaction also requires `Temporal`, so a block at a module's top level, such as the trailing
+> block above, is an error.
+
 ### Named realms
 
 Every realm `R` has commit domain `Type::Txn(R)`, where `R` is the concrete nominal type that

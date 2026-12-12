@@ -698,6 +698,13 @@ a finite function from `0..n` to values, so `xs[i]` is well-defined
 **[Decided]** — refusing an ordered loop over a feed fed from more than one `<<`. The rest of this
 section is implemented.
 
+> **Direction [Decided] — loops are ordered only in a sequential context.** Under
+> [chl-proposal-sequencing.md](chl-proposal-sequencing.md#loops), a loop's iterations are juxtaposed
+> under the context in which the loop is written. They run in order in a sequential context, and
+> concurrently in a concurrent one. A body that writes a `Mut` declared outside the loop, or that
+> lets an exception escape, is an error in a concurrent context rather than an ordered loop. No loop
+> has a header that sets its order.
+
 A loop is **ordered** when its iterations interact: its body causes `Write(x)` for an induction
 variable `x` bound outside the loop, an accumulator update made directly or by a call (§4.6), or a
 `Raise(E)` that escapes the body ([Exceptions](#exceptions)). A body that may cause a top holding
@@ -4038,6 +4045,14 @@ footprints and `await_final` dependencies even when the body makes no assignment
 
 #### Inputs from outside the program
 
+> **Direction [Decided] — the top level is not temporal.** Under
+> [chl-proposal-sequencing.md](chl-proposal-sequencing.md#anchors), a reading, an external call and
+> a transaction require `Temporal`, which holds only where an event anchors the computation. Using
+> an anchored element, such as an element of a source's stream, discharges it, because the element's
+> temporality propagates to the computation that uses it. No event anchors a module's top level, so
+> `t = time::now()` there is an error. A program that acts at startup iterates a source of startup
+> events.
+
 `ObserveWorld` is the requirement of every input from outside the program:
 
 - **Opening a source requires `ObserveWorld`** ([7.3 Sources](#73-sources)). The source's elements
@@ -4089,6 +4104,12 @@ No construct discharges `AffectWorld`. An output inside a `with begin():` block 
 transaction commits ([8.4 Deferred collections](#84-deferred-collections)).
 
 #### Exceptions
+
+> **Direction [Decided] — `try` at a call.** A call to a function that can raise is written
+> `try f(x)`, as in Swift
+> ([chl-proposal-sequencing.md](chl-proposal-sequencing.md#marking-a-call-that-can-raise)).
+> **[Tentative]** The marker coexists with the `try:` block below, since a `:` after `try` opens
+> the block.
 
 ```ebnf
 raise_stmt  ::= "raise" expression
@@ -5922,6 +5943,21 @@ observable:
   commit-order a reply, put it inside the transaction.**
 
 ### 8.5 Ordering and concurrency
+
+> **Direction [Decided] — sequential and concurrent contexts.**
+> [chl-proposal-sequencing.md](chl-proposal-sequencing.md) revises the dependency-edge model in this
+> section. Every context holds a `Concurrency` capability, which is `sequential` or `concurrent`.
+> Statements written one after another run as if in written order where it is `sequential`, with
+> every call to the world in written order, and concurrently where it is `concurrent`. A module's
+> top level is `concurrent`. A function body is `sequential`. A function that requires
+> `Concurrency` takes its caller's value only inside a `with 𝑐:` block.
+> `with concurrency::sequential():` and `with concurrency::unlimited():` set it for their bodies.
+> Data dependencies still order effects, and a sequential context also orders effects that share no
+> data. `with begin():` is spelled `with txn::begin():` and sets `sequential`, so two transactions
+> juxtaposed in a sequential context commit in written order. Program start is not an event, but a
+> source can give an event at each start. An external call, a reading or a transaction requires
+> `Temporal`, which holds only where an event, such as a request reaching a source, anchors the
+> computation.
 
 A mutable program's meaning is an *ordering story* — which effect happens
 before which. CHL states that story as a single principle:
