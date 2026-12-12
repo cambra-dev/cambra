@@ -1,0 +1,23 @@
+[package]
+name = "cambra-guide-check"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Checks the Cambra language guide's chapters against the compiler"
+repository = "https://github.com/cambra-dev/cambra"
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+cambra = { path = "../.." }
+
+# The export `guide/wasm/test.mjs` calls (`src/wasm.rs`) answers in JSON.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+indoc = "1.0"
+serde_json = "1"

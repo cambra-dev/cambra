@@ -909,6 +909,10 @@ pub struct SourceSinkRegistry {
     http_routes: HashMap<String, HttpRoute>,
     /// One listener per bound TCP port.
     shared_servers: HashMap<u16, Arc<SharedHttpServer>>,
+    /// The embedding host's standard output ([`GlobalContext::hosted`]), where the program has a
+    /// host. Each port is then a detached server the host delivers requests to. Every lowering
+    /// pass seeded from here opens ports and binds standard output the same way.
+    host_stdout: Option<Arc<dyn DataSink>>,
     /// Test sinks a test holds a handle on, by binding name.
     ///
     /// Registry state rather than per-pass state because a sink outlives a version, as a
@@ -1035,6 +1039,9 @@ impl SourceSinkRegistry {
     fn seed_lowering_context(&self) -> LoweringContext {
         let mut lowering = LoweringContext::default();
         lowering.program_output = self.program_output;
+        if let Some(stdout) = &self.host_stdout {
+            lowering.serve_through_host(stdout.clone());
+        }
         lowering.adopt_sources_and_sinks(
             self.sources.iter().map(|(n, s)| (n.clone(), s.clone())),
             self.named_sources.iter().cloned(),
@@ -1147,6 +1154,43 @@ impl GlobalContext {
             subscribe: SubscribeContext::new(),
             sources_and_sinks,
         }
+    }
+
+    /// A context for a program an embedding host serves (`src/embed.rs`): no thread reads the
+    /// process's stdin, nothing is written to its stdout, and no port binds a socket. Standard
+    /// input yields what the host sends on the returned channel, standard output's rows go to
+    /// `stdout`, and each port is a detached server the host delivers requests to
+    /// ([`Self::servers`]).
+    pub(crate) fn hosted(
+        stdout: Arc<dyn DataSink>,
+    ) -> (
+        Self,
+        std::sync::mpsc::Sender<crate::interpreter::StdinMessage>,
+    ) {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut result = Self {
+            lowering: LoweringContext::default(),
+            inference: TypeInferenceContext::for_program(),
+            conversion: OpConversionContext::new(),
+            subscribe: SubscribeContext::new(),
+            sources_and_sinks: SourceSinkRegistry {
+                host_stdout: Some(stdout.clone()),
+                ..SourceSinkRegistry::default()
+            },
+        };
+        result.lowering.serve_through_host(stdout);
+        result.register_source(Arc::new(std::sync::RwLock::new(
+            crate::interpreter::StdinDataSource::reading(receiver),
+        )));
+        (result, sender)
+    }
+
+    /// Every port the program holds open, with its server.
+    pub(crate) fn servers(&self) -> impl Iterator<Item = (u16, &Arc<SharedHttpServer>)> {
+        self.sources_and_sinks
+            .shared_servers
+            .iter()
+            .map(|(port, server)| (*port, server))
     }
 
     /// A context around an already-seeded lowering registry, with every other

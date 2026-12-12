@@ -9592,3 +9592,136 @@ fn an_array_cell_commits_whole() {
         [(0, 7), (1, 9)]
     );
 }
+
+/// BUG: an `unwrap_or` result bound outside a block and read inside it panics after the
+/// transaction pass. `unwrap_or` is a `match`, and its result type states what the arms compute
+/// by naming the matched value (`src/ccl/design/type-inference.md`, "Arm facts"). The transaction
+/// pass moves that value out of the scope of the type that names it. The same program over a
+/// literal list compiles, and so does one with the `unwrap_or` written inside the block.
+/// A build without debug assertions has no scope check there, and panics at the consistency
+/// check after the same pass.
+/// Remove both `should_panic`s when fixed; the program then compiles.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    should_panic(expected = "is read by a type that nothing around it binds")
+)]
+#[cfg_attr(
+    not(debug_assertions),
+    should_panic(expected = "post-transact produced an invalid tree")
+)]
+fn bug_unwrap_or_of_a_live_value_read_in_a_block() {
+    let program = LoadedProgram::test(indoc! {r#"
+        import std::io::stdin
+        import std::string
+
+        c: Cell(Int) := 3
+        for line in stdin::lines():
+            qty = string::parse_int(line).unwrap_or(0)
+            with begin():
+                c := c + qty
+        await_final(c)
+    "#});
+    let _compiled =
+        compile_program(&mut GlobalContext::default(), &program).unwrap_or_render(&program);
+}
+
+/// BUG: a block whose value is the `unwrap_or` of a keyed cell read panics as
+/// `bug_unwrap_or_of_a_live_value_read_in_a_block` does. The block reads `0` under `"ink"`,
+/// writes `5` and answers the `0`. A build without debug assertions panics later, in inference.
+/// Remove both `should_panic`s when fixed; the assertion then checks the language result.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    should_panic(expected = "is read by a type that nothing around it binds")
+)]
+#[cfg_attr(
+    not(debug_assertions),
+    should_panic(expected = "open bound recorded on")
+)]
+fn bug_a_block_answers_the_unwrap_or_of_a_keyed_read() {
+    check_scalar(
+        indoc! {r#"
+            stock: Cell(Map(String, Int)) := box(map(["ink": 0]))
+            r = with begin():
+                before = stock["ink"].unwrap_or(-1)
+                stock["ink"] := before + 5
+                before
+            r
+        "#},
+        Value::int(0),
+    );
+}
+
+/// BUG, a wrong answer: a `match` arm's payload, answered as the block's value after a write to
+/// the matched entry, reads the written value. `n` is bound to `2` before the write, and the
+/// program answers `7`. Binding `total = n + 5` before the write and answering `total` is
+/// correct, and so is the same shape over a `Cell(Int)`.
+/// Remove `should_panic` when fixed.
+#[test]
+#[should_panic(expected = "the payload bound before the write")]
+fn bug_a_match_payload_reads_a_later_write_to_the_matched_entry() {
+    let result = run_pipeline(indoc! {r#"
+        stock: Cell(Map(String, Int)) := box(map(["ink": 2]))
+        r = with begin():
+            match stock["ink"]:
+                case Option::some(n):
+                    stock["ink"] := n + 5
+                    n
+                case Option::none:
+                    -1
+        r
+    "#});
+    assert_eq!(
+        cambra::interpreter::tile_operators::scalar_tile_to_column_value(result)
+            .as_single()
+            .unwrap(),
+        Value::int(2),
+        "the payload bound before the write"
+    );
+}
+
+/// BUG: matching a `Cell(Option(Int))` and writing the cell in an arm panics after the
+/// transaction pass. The block reads `Option::some(0)`, writes `Option::some(5)` and answers `0`.
+/// Remove `should_panic` when fixed; the assertion then checks the language result.
+#[test]
+#[should_panic(expected = "expected Mut(Option(Int)), found Option(Int)")]
+fn bug_a_match_on_an_option_cell_writes_the_cell_in_an_arm() {
+    check_scalar(
+        indoc! {r#"
+            c: Cell(Option(Int)) := Option::some(0)
+            r = with begin():
+                match c:
+                    case Option::some(n):
+                        c := Option::some(n + 5)
+                        n
+                    case Option::none:
+                        -1
+            r
+        "#},
+        Value::int(0),
+    );
+}
+
+/// BUG: `cambra check` accepts a value-position `with begin():` block in a function that a
+/// comprehension calls, and compiling the same program to run refuses it. A check and a run
+/// accept the same programs, so one of the two is wrong; this pin expects the run to compile.
+/// Remove `should_panic` when the two agree, and assert the agreed result.
+#[test]
+#[should_panic(expected = "is not compiled yet in a function that a loop calls")]
+fn bug_check_accepts_a_value_block_that_a_run_refuses() {
+    let code = indoc! {r#"
+        c: Cell(Int) := 3
+
+        def status() => Int:
+            n = with begin():
+                c
+            n + 1
+
+        sum([status() for x in [1, 2]])
+    "#};
+    let module = super::modules::program(code, &[]);
+    cambra::ccl::context::check_program(&mut GlobalContext::default(), &module)
+        .unwrap_or_else(|failed| panic!("the check refuses it too: {:?}", failed.errors));
+    check_scalar(code, Value::int(8));
+}

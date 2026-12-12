@@ -368,6 +368,7 @@ fn strongly_connected(successors: &[Vec<usize>]) -> Vec<Vec<usize>> {
 /// rather than the port asked for: they differ under port `0`, where the OS
 /// picks a free port, and printing `0` would leave nothing able to reach the
 /// server.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn bound_port(server: &tiny_http::Server, requested: u16) -> u16 {
     server
         .server_addr()
