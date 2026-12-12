@@ -3823,7 +3823,8 @@ for that clause, so a function of type `Int => Int requires Context causes Effec
 cause anything. A family's **top** is the clause of every capability of the family: `Write(*)` of
 every write to an induction variable, `WriteCell(*)` of every write to a transactional one,
 `Append(*)` of every append, `Read(*)` and `ReadCell(*)` of every read of an induction and a
-root cell, and `Raise(*)` of every exception. A **run's top** is the clause of every
+root cell, `Transaction(*)` of every realm's transaction, and `Raise(*)` of every exception. A
+**run's top** is the clause of every
 read, `ReadCell(inv::*)`, or every write, `WriteCell(inv::*)`, of a root cell of the run
 `inv` or of a run it declares ([Transactional state belongs to the
 run](#discharging-requirements-and-effects)). `Effect` and `Context` are tops too, and a top stands
@@ -3849,7 +3850,8 @@ requires_item   ::= requirement | "(" requirement except_requires ")"
 causes_item     ::= effect | "(" effect except_causes ")"
 except_requires ::= "except" ( requirement | "(" requirement ( "," requirement )* ")" )
 except_causes   ::= "except" ( effect | "(" effect ( "," effect )* ")" )
-requirement     ::= … | [ ident ":" ] "Transaction" | "ObserveWorld" | "ReadCell" "(" states ")"
+requirement     ::= … | [ ident ":" ] "Transaction" | "Transaction" "(" realm ")"
+                 |  "ObserveWorld" | "ReadCell" "(" states ")"
                  |  "Read" "(" variables ")" | "Context" | Ident | "_"
 effect          ::= "Write" "(" variables ")" | "WriteCell" "(" states ")"
                  |  "Append" "(" variables ")" | "RunTransaction" | "AffectWorld"
@@ -3858,6 +3860,7 @@ variables       ::= ( variable | "*" ) ( "," ( variable | "*" ) )*
 states          ::= state ( "," state )*
 state           ::= variable | "*" | ident "::" "*" | "Module" "::" "*"
 raised          ::= expression | "*"
+realm           ::= expression | "*"
 variable        ::= ( ident "::" )* ident
 ```
 
@@ -3943,10 +3946,10 @@ is an error, as an `except` item that takes nothing away is.
   if `E` does, and `causes (E except Raise(Int)), F` raises `Int` only if `F` does.
 - **A monomorphic function type requires only context requirements.** A function value's trait
   requirements are resolved where it is made, so its type's `requires` names only `Transaction`,
-  `ObserveWorld`, `ReadCell(x)`, `Read(x)`, the tops `Context`, `ReadCell(*)`, `ReadCell(inv::*)`
-  and `Read(*)`, and clause variables bounded by `Context`. A polymorphic type has one clause after
-  its function type's codomain, holding its trait requirements and its context requirements together
-  ([Polymorphic type annotations](#polymorphic-type-annotations)).
+  `ObserveWorld`, `ReadCell(x)`, `Read(x)`, the tops `Context`, `Transaction(*)`, `ReadCell(*)`,
+  `ReadCell(inv::*)` and `Read(*)`, and clause variables bounded by `Context`. A polymorphic type
+  has one clause after its function type's codomain, holding its trait requirements and its context
+  requirements together ([Polymorphic type annotations](#polymorphic-type-annotations)).
 - **An arrow takes the clauses written after its codomain.** `=>` groups to the right, so in
   `A => B => C causes E` the clause is `B => C`'s, and `A => (B => C) causes E` gives it to the
   outer arrow.
@@ -4059,7 +4062,10 @@ footprints and `await_final` dependencies even when the body makes no assignment
   causes `RunTransaction`, or a top holding it, is a nested transaction
   ([8.2 Transactions: `with begin():`](#82-transactions-with-begin)).
 - **A construct discharges from `Context` and `Effect` what it discharges from its items.** A
-  `with begin():` block around a call requiring `Context` requires `Context except Transaction`.
+  `with begin():` block discharges every transaction from a top, since a context supplies one: a
+  transaction requirement its body reaches names the block's realm or is a type mismatch there
+  ([Inferred realms](#inferred-realms)). A block of any realm around a call requiring `Context`
+  requires `Context except Transaction(*)`.
 - **A function value's requirements are supplied at each call.** A lambda that requires
   `Transaction` reads the transaction of the block it is called in, not the block it was made in.
 
@@ -4340,7 +4346,9 @@ first("a", "b")   # T = String
   requirement whose other positions are determined
   ([Trait requirements](#trait-requirements)). Any other type parameter is an
   error at the definition. In `def stamp(B, T <: {at: B}, a: T) => {B, T}`, `a` determines `T`
-  and `T`'s bound determines `B`.
+  and `T`'s bound determines `B`. A type in an annotation's clause appears in the annotation: in
+  `def call(E, g: (Int => Int causes Raise(E)), n: Int)`, the function a call passes for `g`
+  determines `E`.
 
   > **Direction [Decided] — determined by the use.** A type parameter may instead appear only in
   > the result, and each use determines it from the type the use requires. `Map::empty` has type
@@ -5764,7 +5772,9 @@ realm `R`. The body of `with begin(R):` supplies
 `Transaction(R)`. A function that reads, writes or borrows a cell in that realm
 requires `Transaction(R)`, which its definition may state explicitly. A function may
 name a type parameter constrained by `std::txn::Realm` in `Transaction(R)`. `Transaction`
-without an argument always names the default realm.
+without an argument always names the default realm, and `Transaction(*)` names every realm's
+transaction. So `Context except Transaction` still holds every other realm's, which only a block
+supplies.
 
 ```python
 import std::txn
@@ -5790,12 +5800,24 @@ its cell.
 
 #### Inferred realms
 
-**[Decided]** — the rules of this section.
+A context supplies one transaction, so the transaction requirements of what one context runs name
+one realm. This covers the requirements a definition's body reaches, the items of one clause, and a
+block's body together with the block's own `Transaction(R)`. Two requirements naming different
+realms are a type mismatch, as two annotations requiring one value to have two types are. A value
+choosing between two functions, such as `a if c else b`, requires what each requires, so functions
+whose transactions are in different realms have no common type, whether or not the value is called.
 
-A sole written `Transaction(_)` infers the realm from the transaction requirements of the
-definition or of the function supplied at a written function type. The accesses must agree on one
-realm. A type parameter that appears only in a `Transaction(R)` clause of a parameter's function
-type is fixed by the function supplied there.
+A written `Transaction(_)` is a realm the definition infers: the one its transaction requirements
+name. Where nothing in the definition fixes it, the definition is generic in its realm, and each
+block calling it fixes it. A type parameter that appears only in a `Transaction(R)` clause of a
+parameter's function type is fixed by the function supplied there.
+
+```python
+def bump(n: Int) requires Transaction(_):
+    stock += n          # the realm of `stock`
+def plus(n: Int) => Int requires Transaction(_):
+    n + 1               # the realm of each block calling it
+```
 
 #### A block is also the value it computes
 

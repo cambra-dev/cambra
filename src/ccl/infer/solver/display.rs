@@ -612,8 +612,9 @@ fn name_members(
     ty.walk_children_mut(|child| name_members(child, members));
 }
 
-/// What a type reaches through variable bounds: each variable's level, and the
-/// obligations watching a variable above the cutoff.
+/// What a type reaches through variable bounds and the operands its functions' capabilities
+/// hold: each variable's level, and the obligations watching a variable above the cutoff. A
+/// realm `Transaction(_)` infers stands only in a capability, and `Realm` is required of it.
 struct Reach {
     levels: HashMap<InferVarId, Level>,
     obligations: Vec<Rc<TraitObligation>>,
@@ -645,6 +646,7 @@ impl Reach {
                 ty.walk_children(|c| collect(solver, c, requirements));
             }
             collect(solver, &ty, &mut reach.ordering);
+            pending.extend(capability_operands(solver, &ty).into_iter().map(|(_, t)| t));
             ty.walk_infer_vars(&mut |v| {
                 if reach.levels.insert(v.uid, v.level(solver)).is_some()
                     || v.level(solver) <= cutoff

@@ -1238,14 +1238,26 @@ impl Copied for Capabilities {
             .map(|source| freshen_handle(solver, lim, &source, target, cache))
             .collect();
         // What the original carries for the deeper variables reading it, copied with it, is the
-        // copy's, at the copy's types ([`CapabilityVar::carried`]). The relations already made are
-        // bounds of the types copied with them.
+        // copy's, at the copy's types ([`CapabilityVar::carried`], [`CapabilityVar::agreed`]).
+        // The relations already made are bounds of the types copied with them.
         let carried: Vec<_> = original
             .carried(solver)
             .into_iter()
             .map(|upper| freshen_upper_items(solver, lim, upper, target, cache))
             .collect();
-        copy.carry_copied(solver, incoming, out, pushed_from, pushed, carried);
+        let agreed: Vec<_> = original
+            .agreed(solver)
+            .into_iter()
+            .map(
+                |capability| match copied_capability(solver, lim, capability, target, cache) {
+                    CopiedCapability::Ready(capability) => capability,
+                    CopiedCapability::Dropped | CopiedCapability::Waits(..) => {
+                        unreachable!("a requirement over types is copied as it is")
+                    }
+                },
+            )
+            .collect();
+        copy.carry_copied(solver, incoming, out, pushed_from, pushed, carried, agreed);
         // A shared target does not get a copy that can register the other end.
         // It already received the definition's capabilities along the original edge.
         for sink in shared_targets {
@@ -1341,6 +1353,7 @@ fn record_waiting(
                     Vec::new(),
                     Vec::new(),
                     vec![crate::ccl::capabilities::Pushed::Item(capability, guard)],
+                    Vec::new(),
                     Vec::new(),
                 );
             }

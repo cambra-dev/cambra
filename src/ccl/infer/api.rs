@@ -268,9 +268,18 @@ pub enum InferError {
     /// A requirement of `Transaction`, by a read or a write of a root cell
     /// made here or by a call, that no `with begin():` block's body encloses, so nothing
     /// supplies it (`docs/chl-spec.md`, "8.2 Transactions: `with begin():`").
-    TransactionOutsideBlock { required: String },
-    /// A block's transaction and a capability its body requires name different realms.
-    WrongTransactionRealm { active: String, required: String },
+    TransactionOutsideBlock {
+        /// The realm of the transaction required, a variable where nothing decides it. Boxed to
+        /// keep `InferError` under the `result_large_err` budget.
+        realm: Box<Type>,
+    },
+    /// A top that no `with begin():` block's body encloses and that holds a transaction of a
+    /// realm other than the default, which it takes away: `Context except Transaction` holds
+    /// every other realm's (`docs/chl-spec.md`, "Writing requirements and effects").
+    TopTransactionOutsideBlock {
+        /// The top, as a clause writes it.
+        top: String,
+    },
     /// A `with begin():` block whose body writes no root cell and feeds
     /// nothing, directly or through a call, so it does nothing (`docs/chl-spec.md`, "8.2
     /// Transactions: `with begin():`").
@@ -1123,6 +1132,7 @@ impl InferError {
                 within.iter_mut().for_each(|(_, t)| each(t));
             }
             InferError::UnresolvedMethod { receiver, .. } => receiver.iter_mut().for_each(each),
+            InferError::TransactionOutsideBlock { realm } => each(realm),
             // No type to render: these carry a name, an id, a rendered label, or (the
             // binder join) a term `respell` rewrites.
             InferError::UnboundVariable(_)
@@ -1142,9 +1152,8 @@ impl InferError {
             | InferError::ExceptAroundEveryRaise { .. }
             | InferError::ExceptTakesPart { .. }
             | InferError::ExceptionHoldsAFunction { .. }
-            | InferError::TransactionOutsideBlock { .. }
-            | InferError::WrongTransactionRealm { .. }
             | InferError::EmptyTransaction
+            | InferError::TopTransactionOutsideBlock { .. }
             | InferError::EscapesItsVariable { .. }
             | InferError::HandsOutItsVariable { .. }
             | InferError::HandsOutAWriter { .. }
@@ -1681,15 +1690,25 @@ impl std::fmt::Debug for InferError {
                 "this `with begin():` block does nothing: it writes no cell \
                  and feeds nothing (`out << …`), directly or through a call"
             ),
-            InferError::TransactionOutsideBlock { required } => write!(
+            InferError::TransactionOutsideBlock { realm } => write!(
                 f,
-                "this requires `{required}` outside a `with begin():` block, whose body is what \
-                 supplies one: it reads or writes a root cell, or calls a function \
-                 that does; `await_final(x)` reads `x`'s final committed value outside a block"
+                "this requires `Transaction{}` outside a `with begin():` block, whose body is \
+                 what supplies one: it reads or writes a root cell, or calls a function \
+                 that does; `await_final(x)` reads `x`'s final committed value outside a block",
+                match &**realm {
+                    realm if realm.is_default_realm() => String::new(),
+                    // A realm nothing decides renders as a clause writes it: a variable while its
+                    // run is live, closed once the run ends.
+                    Type::Infer(_) | Type::Undetermined(_) => "(_)".to_string(),
+                    realm => format!("({})", w.ty(realm)),
+                }
             ),
-            InferError::WrongTransactionRealm { active, required } => write!(
+            InferError::TopTransactionOutsideBlock { top } => write!(
                 f,
-                "this requires `{required}`, but the enclosing block supplies `{active}`"
+                "this requires `{top}` outside a `with begin():` block, and it holds the \
+                 transaction of every realm it does not take away, which only a block's body \
+                 supplies; take away every transaction with `except Transaction(*)`, or call it \
+                 inside a block"
             ),
             InferError::EscapesItsVariable { item, every: false } => write!(
                 f,
