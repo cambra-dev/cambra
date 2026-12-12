@@ -41,6 +41,7 @@
 
 use crate::ccl::Duplicate;
 use crate::ccl::ccl_utils::{apply_primitive, is_builtin};
+use crate::ccl::generalize::regeneralized;
 use crate::ccl::infer::solver::Closed;
 use crate::ccl::lambda_elim::{id, strength_over_part};
 use crate::ccl::planning::{replace_constant_domain_type, set_domain_ty};
@@ -413,20 +414,6 @@ fn component(ty: &Type, key: &ProjKey) -> Option<Type> {
             .find(|(label, _)| label == name)
             .map(|(_, ty)| ty.clone()),
         _ => None,
-    }
-}
-
-/// `body` under the quantifier of `like`, if `like` is generalized; `body` itself otherwise.
-fn regeneralized(like: &Type, body: Type) -> Type {
-    match like {
-        Type::Poly(p) if p.is_generalized() => {
-            let mut like = like.clone();
-            if let Type::Poly(p) = &mut like {
-                std::rc::Rc::make_mut(p).body = body;
-            }
-            like
-        }
-        _ => body,
     }
 }
 
