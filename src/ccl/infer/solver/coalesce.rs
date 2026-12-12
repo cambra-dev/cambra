@@ -706,6 +706,20 @@ fn coalesce_compact_go(
     }
     if let Some(cf) = &ct.fun {
         use crate::ccl::ty::KindPin;
+        // Two functions whose transactions are in different realms have no join, as two
+        // applications at different arguments of an invariant parameter have none: a context
+        // supplies one transaction (`docs/chl-spec.md`, "Inferred realms").
+        if let Some((a, b)) = crate::ccl::capabilities::disagreeing_supplied_once(&cf.capabilities)
+        {
+            return Err(CoalesceError::IncompatibleBounds {
+                polarity,
+                position: FailedPosition::of(ct),
+                details: format!(
+                    "functions requiring `{a}` and `{b}`, where a context supplies one \
+                     transaction"
+                ),
+            });
+        }
         // **The binders settle before the parts materialize**, so the domain and codomain
         // come back naming them and there is nothing to rewrite afterwards.
         let binders = cf

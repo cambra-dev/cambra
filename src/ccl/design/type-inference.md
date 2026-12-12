@@ -627,6 +627,7 @@ polymorphic scheme.
 | One compatible shape | The corresponding concrete type, with materialized children |
 | `UInt` and ranges `0..𝑛` | The greatest at a positive position and the least at a negative one, since `0..𝑚 <: 0..𝑛 <: UInt` for `𝑚 ≤ 𝑛` |
 | Distinct incompatible shapes, such as `Int` and `String` | `IncompatibleBounds` |
+| Functions whose transaction requirements name different realms, each holding no variable | `IncompatibleBounds`, since a context supplies one transaction (`disagreeing_supplied_once`) |
 | A tagged variant shape | `Type::Variant`, retaining its tags rather than treating them as an untagged collision |
 
 Product materialization in `materialize_record` additionally distinguishes field keys:
@@ -5921,10 +5922,10 @@ What is pushed only grows: each step makes its decision as it is crossed, and wh
 the path it took (`Pushed`). A decision waiting on a fact still open rides along instead, as the
 step making it, in the entry's guard, and is made where the capability is read (`Step::waits`): an
 edge waiting on a kind not yet settled, an exception whose type a bound, a `try` or a stated clause
-decides, a requirement whose answer is open, a transaction requirement whose realm a block's
-discharge or a bound compares before it resolves, and every step leaving a hole, whose bounds its
-definition sets when its body closes. An exception's current resolved type can change as a use
-adds bounds, so a filter deciding it is deferred. A guard on an individual capability is a
+decides, an ordering requirement whose answer is open, a transaction requirement whose realm is open
+where a bound admits it through one of several items or a top, and every step leaving a hole, whose
+bounds its definition sets when its body closes. An exception's current resolved type can change as
+a use adds bounds, so a filter deciding it is deferred. A guard on an individual capability is a
 conjunction of tests (`Guard::Tests`). A top or clause parameter can also have items subtracted
 from it. Once a step on one is deferred, each subsequent step that subtracts joins the guard, as
 does each step after one that subtracts and checks the result. The guard is then an ordered
@@ -5958,6 +5959,39 @@ recorded. A copy carries these entries, freshened, beside the edges it carries. 
 made are bounds of the types the copy freshens. A copy freshens every capability it holds, states
 or takes away by one walk, the capability transport over the copy's types
 (`freshen_capability`).
+
+**A context supplies one transaction.** A requirement over types that a context supplies is
+supplied once, so the items of its head that one variable holds name the same types
+(`supplied_once`; `Transaction` is the one such trait). An item arriving at a variable is related to
+each item of its head held there before it is held (`CapabilityVar::agree_with_held`). The relation
+constrains the type arguments equal, as a bound stating one item does. A relation that fails is a
+type mismatch, reported where the arriving item entered beside the held one (`Blame::Agrees`). The
+item that disagrees is not held, as a failed constraint records no bound, so nothing reading the
+variable holds the pair, a copy of its scheme included. A variable reading a shallower one is noted
+on it as a reader (`CapabilityVar::read_from`). What arrives at the shallower variable later crosses
+the steps between and is related at the reader as it arrives (`CapabilityVar::agree`), and a copy
+carries those items and its original's reader links. A clause's own items are related when its
+definition records the clause (`InferCtx::written_realms_agree`). A step from a written type's
+variable does not hold an item supplied once while its types are open (`Step::waits`), since the
+block it reaches fixes them by relation and a held item crosses the block's step unrelated. The
+written bound admits the item by the types it has as it crosses. Its check once inference is done
+reads the decided types (`exceeded_uppers`), as for an exception whose type is still open.
+
+A block's discharge relates each item of its head that crosses it to the transaction the block
+supplies (`Step::relate_discharged`). A relation that fails is a type mismatch reported where the
+item entered, inside the block (`Blame::Supply`). The discharge drops an item its transaction
+implies and one whose relation failed, so a requirement in another realm stops at the block once
+reported (`Filter::admits`). An item held behind a deferred step crosses unrelated, so it passes the
+block and is reported where it is unsupplied. A relation failing while a node is emitted fails that
+node, as a failed constraint does (`emit_node_reading`), so statement recovery ends what depends on
+it. One failing later is reported before the trait requirements are resolved
+(`push_relation_failures`).
+
+A written `Transaction(_)` lowers to one shared hole, so each of its occurrences is the same type
+variable (`fresh_shared_hole`). The definition's level holds it. `Realm` is required of it as of any
+written realm, and a realm nothing in the definition fixes is generalized with the definition's
+other type variables, so each block calling the definition fixes it. A contract writes `Realm` among
+the requirements of the type parameter (`Reach`).
 
 The checks that read the graph's shape read markers pushed beside the capabilities: an open input
 (`Pushed::Open`, with the steps an ordering input waits on) and a hole with what the edges crossed

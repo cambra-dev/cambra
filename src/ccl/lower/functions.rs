@@ -763,11 +763,24 @@ pub(super) fn collect_params(ty: &Type, out: &mut HashSet<crate::ccl::ty::TypePa
         }
         _ => {}
     }
-    // A parameter standing for a clause appears in the clauses of a function type.
+    // A parameter standing for a clause appears in the clauses of a function type, and so does
+    // one a clause item's type operand names: the item of the function supplied there fixes it,
+    // as a bound relates what meets it (`src/ccl/design/type-inference.md`, "Capabilities cross
+    // levels by push").
     if let Type::Fun { capabilities, .. } = ty
         && let crate::ccl::capabilities::Repr::Written(written) = capabilities.repr()
     {
         out.extend(written.set.params.iter().map(|p| p.param.id));
+        for r in &written.set.requires {
+            for operand in r.types() {
+                collect_params(operand, out);
+            }
+        }
+        for e in &written.set.causes {
+            if let crate::ccl::capabilities::Effect::Raise(raised) = e {
+                collect_params(&raised.ty, out);
+            }
+        }
     }
     ty.walk_children(|child| collect_params(child, out));
 }

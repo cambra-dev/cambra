@@ -53,7 +53,10 @@ implemented, or syntax copied from a program that does not compile.
   `instance txn::Realm(R)`. `Cell(V, R)` places a cell in it, and `with begin(R):` opens a block
   that supplies `Transaction(R)`. A block touches only cells of its own realm. `Cell(V)`,
   `begin()` and `Transaction` name the default realm
-  ([Named realms](../../../docs/chl-spec.md#named-realms)).
+  ([Named realms](../../../docs/chl-spec.md#named-realms)). `requires Transaction(_)` takes the
+  realm of the cells the function reads and writes, which must all be in one realm. A function
+  reaching no cell is generic in its realm, and each block calling it fixes the realm
+  ([Inferred realms](../../../docs/chl-spec.md#inferred-realms)).
 - **Output is a feed.** `out: Feed(_)` then `out << v`. A bare `out` is the feed's final collection,
   so `saved = out` copies it and `saved << v` is refused. A `<<` inside a block is sent only if its
   transaction commits ([3.7 Feed operator](../../../docs/chl-spec.md#37-feed-operator-)).

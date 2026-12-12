@@ -77,7 +77,17 @@ pub(super) fn emit_node_reading(
     let outer = ctx.selection.take();
     // One stack frame per node over the whole tree; grow on demand, as the other
     // pass-level walks do.
-    let result = crate::util::ensure_sufficient_stack(|| emit_node_inner(expr, reads, ctx));
+    let result = crate::util::ensure_sufficient_stack(|| emit_node_inner(expr, reads, ctx))
+        .and_then(|ty| {
+            // A relation of a capability's type operands that failed while this node was emitted
+            // is a type mismatch, and fails the node as a failed constraint does, so its
+            // statement reports one error and what reads its bindings reports none.
+            let node = ctx.current_node();
+            ctx.take_relation_failures(node)
+                .into_iter()
+                .next()
+                .map_or(Ok(ty), Err)
+        });
     let taken = operand.and_then(|_| ctx.selection_taken());
     let began = std::mem::replace(&mut ctx.selection, outer);
     if result.is_ok() {
@@ -3880,7 +3890,7 @@ pub(super) fn emit_begin<C: Typing>(
     })?;
     ctx.record_capability(Capability::Causes(Effect::RunTransaction));
     let valued = !ends_in_unit(body);
-    ctx.transaction_body(domain, valued, |ctx| {
+    ctx.transaction_body(valued, |ctx| {
         ctx.in_transaction(|ctx| emit_value_read(body, ctx))
     })
 }

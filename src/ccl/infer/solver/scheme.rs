@@ -1252,7 +1252,21 @@ impl Copied for Capabilities {
                 )
             })
             .collect();
-        copy.carry_copied(solver, incoming, out, pushed_from, pushed, reached);
+        // What the original reads from a shallower variable that a context supplies once is
+        // the copy's, at the copy's types ([`CapabilityVar::agreed`]).
+        let agreed: Vec<_> = original
+            .agreed(solver)
+            .into_iter()
+            .map(
+                |capability| match copied_capability(solver, lim, capability, target, cache) {
+                    CopiedCapability::Ready(capability) => capability,
+                    CopiedCapability::Dropped | CopiedCapability::Waits(..) => {
+                        unreachable!("a requirement over types is copied as it is")
+                    }
+                },
+            )
+            .collect();
+        copy.carry_copied(solver, incoming, out, pushed_from, pushed, reached, agreed);
         // A shared target does not get a copy that can register the other end.
         // It already received the definition's capabilities along the original edge.
         for sink in shared_targets {
@@ -1348,6 +1362,7 @@ fn record_waiting(
                     Vec::new(),
                     Vec::new(),
                     vec![crate::ccl::capabilities::Pushed::Item(capability, guard)],
+                    Vec::new(),
                     Vec::new(),
                 );
             }

@@ -20,7 +20,9 @@ use std::time::Duration;
 
 use bit_set::BitSet;
 use cambra::ccl::Type;
-use cambra::ccl::context::{CompileResultExt, GlobalContext, compile_program, render_errors};
+use cambra::ccl::context::{
+    CompileResultExt, GlobalContext, check_program, compile_program, render_errors,
+};
 use cambra::ccl::load::LoadedProgram;
 use cambra::interpreter::{
     BaseType, ColumnValue, Consumer, Extent, Predicate, TestDataSource, Tile, Value,
@@ -34,18 +36,22 @@ use indoc::{formatdoc, indoc};
 /// Assert `code` fails to compile with an error whose rendering contains
 /// `needle` (pins the specific failure).
 fn check_compile_error(code: &str, needle: &str) {
-    let mut ctx = GlobalContext::default();
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
-    let loaded = LoadedProgram::from_text("<transactional-test>", code);
-    let err = match compile_program(&mut ctx, &loaded, consumer) {
-        Ok(_) => panic!("expected a compile error containing {needle:?}; program compiled"),
-        Err(e) => e,
-    };
-    let rendered = render_errors(&err, loaded.sources());
+    let rendered = compile_errors(code);
     assert!(
         rendered.contains(needle),
         "expected compile error to contain {needle:?}; got:\n{rendered}"
     );
+}
+
+/// The errors compiling `code` reports, rendered; panics if it compiles.
+fn compile_errors(code: &str) -> String {
+    let mut ctx = GlobalContext::default();
+    let consumer: Box<dyn Consumer> = Box::new(|| {});
+    let loaded = LoadedProgram::from_text("<transactional-test>", code);
+    match compile_program(&mut ctx, &loaded, consumer) {
+        Ok(_) => panic!("expected a compile error; program compiled"),
+        Err(e) => render_errors(&e, loaded.sources()),
+    }
 }
 
 // NOTE — **`await_final` pins when these reads happen, not the order the commits
@@ -3770,6 +3776,143 @@ fn named_realm_cells_compile_and_run() {
         count(Audit::new(()), 3)
     a * 10 + b
 "}, 34)]
+// `docs/chl-spec.md`, "Inferred realms": `Transaction(_)` is the realm the transaction
+// requirements reaching the clause name.
+#[case::inferred(indoc! {"
+    import std::txn
+    type Billing = {}
+    instance txn::Realm(Billing)
+    stock: Cell(Int, Billing) := 1
+    def bump(n: Int) requires Transaction(_):
+        stock += n
+    with begin(Billing):
+        bump(2)
+    await_final(stock)
+"}, 3)]
+#[case::inferred_through_a_call(indoc! {"
+    import std::txn
+    type Billing = {}
+    instance txn::Realm(Billing)
+    stock: Cell(Int, Billing) := 1
+    def add(n: Int) requires Transaction(Billing):
+        stock += n
+    def bump(n: Int) requires Transaction(_):
+        add(n)
+    with begin(Billing):
+        bump(2)
+    await_final(stock)
+"}, 3)]
+#[case::inferred_in_a_nested_definition(indoc! {"
+    import std::txn
+    type Billing = {}
+    instance txn::Realm(Billing)
+    stock: Cell(Int, Billing) := 0
+    def add(n: Int) requires Transaction(Billing):
+        stock += n
+    def outer(n: Int) requires Transaction(_):
+        def inner(m: Int) requires Transaction(_):
+            add(m)
+        inner(n)
+    with begin(Billing):
+        outer(2)
+    await_final(stock)
+"}, 2)]
+#[case::inferred_under_only(indoc! {"
+    import std::txn
+    type Billing = {}
+    instance txn::Realm(Billing)
+    stock: Cell(Int, Billing) := 1
+    def peek() => Int requires only Transaction(_), ReadCell(*):
+        stock
+    v = with begin(Billing):
+        peek()
+    v
+"}, 1)]
+// A type parameter only a parameter's `Transaction(R)` clause names is fixed by the function
+// supplied there.
+#[case::fixed_by_the_function_supplied(indoc! {"
+    import std::txn
+    type Billing = {}
+    instance txn::Realm(Billing)
+    stock: Cell(Int, Billing) := 1
+    def add() => Int requires Transaction(Billing):
+        stock += 1
+        stock
+    def apply(R, g: (() => Int requires Transaction(R), ReadCell(*) causes WriteCell(*))) => Int requires txn::Realm(R), Transaction(R):
+        g()
+    v = with begin(Billing):
+        apply(add)
+    v + await_final(stock)
+"}, 4)]
+#[case::fixed_through_a_nested_definition(indoc! {"
+    import std::txn
+    type Billing = {}
+    instance txn::Realm(Billing)
+    stock: Cell(Int, Billing) := 1
+    def add(n: Int) => Int requires Transaction(Billing):
+        stock += n
+        stock
+    def apply(R, g: (Int => Int requires Transaction(R), ReadCell(*) causes WriteCell(*)), n: Int) => Int requires txn::Realm(R), Transaction(R):
+        def inner(m: Int) => Int:
+            g(m)
+        inner(n)
+    v = with begin(Billing):
+        apply(add, 2)
+    v + await_final(stock)
+"}, 6)]
+// A `Transaction(_)` nothing in the definition fixes is generic: each block calling it fixes it.
+#[case::unfixed_by_the_definition(indoc! {"
+    import std::txn
+    type Billing = {}
+    type Audit = {}
+    instance txn::Realm(Billing)
+    instance txn::Realm(Audit)
+    def plus(n: Int) => Int requires Transaction(_):
+        n + 1
+    a = with begin(Billing):
+        plus(1)
+    b = with begin(Audit):
+        plus(2)
+    a * 10 + b
+"}, 23)]
+#[case::inferred_beside_the_realm_it_infers(indoc! {"
+    import std::txn
+    type Billing = {}
+    instance txn::Realm(Billing)
+    stock: Cell(Int, Billing) := 1
+    def bump(n: Int) requires Transaction(_), Transaction(Billing):
+        stock += n
+    with begin(Billing):
+        bump(2)
+    await_final(stock)
+"}, 3)]
+// A written bound admits a requirement whose realm is open by the realm it has as it crosses, so
+// the block it reaches still fixes the realm, and the bound is checked against the fixed one.
+#[case::passed_through_a_bound_taking_away_another_realm(indoc! {"
+    import std::txn
+    type Billing = {}
+    type Audit = {}
+    instance txn::Realm(Billing)
+    instance txn::Realm(Audit)
+    def plus(n: Int) => Int requires Transaction(_):
+        n + 1
+    def run_it(g: (Int => Int requires Context except (Transaction, Transaction(Audit)))) => Int requires Context except Transaction causes RunTransaction:
+        v = with begin(Billing):
+            g(1)
+        v
+    run_it(plus)
+"}, 2)]
+#[case::passed_through_a_written_hole(indoc! {"
+    import std::txn
+    type Billing = {}
+    instance txn::Realm(Billing)
+    def plus(n: Int) => Int requires Transaction(_):
+        n + 1
+    h: (Int => Int requires _) = plus
+    v = with begin(Billing):
+        h(1)
+    v
+"}, 2)]
 fn generic_transaction_realms(#[case] code: &str, #[case] expected: i64) {
     check_scalar(code, Value::Int(expected));
 }
@@ -3785,48 +3928,301 @@ fn generic_transaction_realms(#[case] code: &str, #[case] expected: i64) {
         n + 1
     with begin(Audit):
         count(Billing::new(()), 2)
-"}, "requires `Transaction(Billing)`")]
+"}, "expected Audit, found Billing")]
 #[case::generic_realm_without_instance(indoc! {"
     def count(R, realm: R, n: Int) => Int requires Transaction(R):
         n + 1
     0
 "}, "No requirement states that `R` is Realm, which a `Transaction(R)` clause needs")]
-// `docs/chl-spec.md`, "Inferred realms": not built yet.
-#[case::inferred_realm_not_built(indoc! {"
-    stock: Cell(Int) := 1
+#[case::inferred_realm_in_another_block(indoc! {"
+    import std::txn
+    type Billing = {}
+    type Audit = {}
+    instance txn::Realm(Billing)
+    instance txn::Realm(Audit)
+    stock: Cell(Int, Billing) := 1
     def bump(n: Int) requires Transaction(_):
         stock += n
+    with begin(Audit):
+        bump(2)
     0
-"}, "inferring a written realm, `Transaction(_)`, is not built yet")]
+"}, "Type mismatch for the realm the enclosing block supplies: expected Audit, found Billing")]
+#[case::unfixed_realm_outside_a_block(indoc! {"
+    import std::txn
+    def plain(n: Int) => Int requires Transaction(_):
+        n + 1
+    plain(1)
+"}, "this requires `Transaction(‹?1›)` outside a `with begin():` block")]
+#[case::passed_through_a_bound_taking_its_realm_away(indoc! {"
+    import std::txn
+    type Billing = {}
+    type Audit = {}
+    instance txn::Realm(Billing)
+    instance txn::Realm(Audit)
+    def plus(n: Int) => Int requires Transaction(_):
+        n + 1
+    def run_it(g: (Int => Int requires Context except (Transaction, Transaction(Billing)))) => Int requires Context except Transaction causes RunTransaction:
+        v = with begin(Billing):
+            g(1)
+        v
+    run_it(plus)
+"}, "this has `Transaction(Billing)`, which the function type it must have does not state")]
 fn generic_transaction_realm_diagnostics(#[case] code: &str, #[case] needle: &str) {
     check_compile_error(code, needle);
 }
 
+/// A context supplies one transaction, so the transaction requirements of what one context runs
+/// name one realm, and two that differ are a type mismatch, reported once, where the second
+/// meets the first (`docs/chl-spec.md`, "Inferred realms").
 #[rstest]
-#[case::write("with begin(Audit):\n    stock := 1\n0")]
-#[case::loan("with begin(Audit):\n    bump(&stock)\n0")]
-#[case::valued("with begin(Audit):\n    stock")]
-#[case::declared("with begin(Audit):\n    charge()\n0")]
-#[case::default_block("with begin():\n    stock := 1\n0")]
-#[case::outside_block("charge()\n0")]
-fn named_realm_requires_matching_transaction(#[case] use_cell: &str) {
-    let prefix = indoc! {"
+#[case::in_a_definition_stating_none(
+    indoc! {"
+        def both(n: Int):
+            stock += n
+            log += n
+        with begin(Billing):
+            both(1)
+        0
+    "},
+    "expected Billing, found Audit"
+)]
+#[case::in_a_definition_inferring_its_realm(
+    indoc! {"
+        def both(n: Int) requires Transaction(_):
+            stock += n
+            log += n
+        0
+    "},
+    "expected Billing, found Audit"
+)]
+#[case::in_a_join_of_functions(
+    indoc! {"
+        c = 1
+        f = add if c == 1 else note
+        v = with begin(Billing):
+            f(1)
+        v
+    "},
+    "expected Billing, found Audit"
+)]
+#[case::from_two_functions_an_enclosing_definition_receives(
+    indoc! {"
+        def outer(g, h):
+            def inner(n: Int) => Int:
+                x = g(n)
+                h(x)
+            inner
+        k = outer(add, note)
+        v = with begin(Billing):
+            k(1)
+        v
+    "},
+    "expected Billing, found Audit"
+)]
+#[case::of_two_declared_realms(
+    indoc! {"
+        def both(R, S, g: (Int => Int requires Transaction(R)), h: (Int => Int requires Transaction(S))) => Int requires txn::Realm(R), txn::Realm(S), Transaction(R):
+            x = g(1)
+            h(x)
+        0
+    "},
+    "expected R, found S"
+)]
+fn transaction_requirements_agree_on_one_realm(#[case] code: &str, #[case] found: &str) {
+    let rendered = compile_errors(&format!("{TWO_REALMS}{code}"));
+    let needle = format!(
+        "Type mismatch for the realm of the one transaction a context supplies, which another \
+         access requires: {found}"
+    );
+    assert_eq!(rendered.matches("Type mismatch").count(), 1, "{rendered}");
+    assert!(rendered.contains(&needle), "{rendered}");
+}
+
+/// A clause stating two transactions disagrees with itself, reported once at the clause, whose
+/// items start at line 6, column 34.
+#[test]
+fn a_clause_states_one_transaction() {
+    let rendered = compile_errors(indoc! {"
         import std::txn
         type Billing = {}
         type Audit = {}
         instance txn::Realm(Billing)
         instance txn::Realm(Audit)
-        stock: Cell(Int, Billing) := 0
-        def bump(p: Mut(Int)):
-            p += 1
-        def charge() requires Transaction(Billing):
-            stock := 1
-    "};
-    check_compile_error(
-        &format!("{prefix}{use_cell}\n"),
-        "requires `Transaction(Billing)`",
+        def both(n: Int) => Int requires Transaction(Billing), Transaction(Audit):
+            n
+        0
+    "});
+    assert_eq!(rendered.matches("Type mismatch").count(), 1, "{rendered}");
+    assert!(
+        rendered.contains(
+            "Type mismatch for the realm of the one transaction a context supplies, which a clause \
+             states: expected Audit, found Billing"
+        ),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("[<transactional-test>:6:34]"),
+        "{rendered}"
     );
 }
+
+/// Functions requiring transactions in two realms have no common type, since a context supplies
+/// one transaction, so their join is an error where it is formed, called or not
+/// (`docs/chl-spec.md`, "Inferred realms").
+#[test]
+fn a_join_of_functions_in_two_realms_has_no_common_type() {
+    let conflict = "functions requiring `Transaction(Audit)` and `Transaction(Billing)`, where a \
+                    context supplies one transaction";
+    let rendered = compile_errors(&format!(
+        "{TWO_REALMS}c = 1\nf = add if c == 1 else note\n0\n"
+    ));
+    assert!(
+        rendered.contains("The values that meet here have no common type"),
+        "{rendered}"
+    );
+    assert!(rendered.contains(conflict), "{rendered}");
+    let errors = check_program(
+        &mut GlobalContext::default(),
+        &super::modules::program(
+            &format!("{TWO_REALMS}pub def pick(c: Int):\n    add if c == 1 else note\n"),
+            &[],
+        ),
+    )
+    .expect_err("a contract joining two realms' functions is refused");
+    let errors = format!("{errors:?}");
+    assert!(
+        errors.contains(
+            "functions requiring `Transaction(main::Audit)` and `Transaction(main::Billing)`"
+        ),
+        "{errors}"
+    );
+}
+
+/// Functions requiring the same realm's transaction join, and the contract names the realm.
+#[test]
+fn a_join_of_functions_in_one_realm() {
+    let add2 = "def add2(n: Int) => Int requires Transaction(Billing):\n    stock += n\n    n\n";
+    check_scalar(
+        &format!("{TWO_REALMS}{add2}c = 1\nf = add if c == 1 else add2\n0\n"),
+        Value::Int(0),
+    );
+    let interface = check_program(
+        &mut GlobalContext::default(),
+        &super::modules::program(
+            &format!("{TWO_REALMS}{add2}pub def pick(c: Int):\n    add if c == 1 else add2\n"),
+            &[],
+        ),
+    )
+    .unwrap_or_else(|errors| panic!("{errors:?}"));
+    assert!(
+        interface.lines().any(|l| l
+            == "pub pick: Int => Int => Int requires Transaction(main::Billing), \
+                ReadCell(Module::*) causes WriteCell(Module::*)"),
+        "{interface}"
+    );
+}
+
+const TWO_REALMS: &str = indoc! {"
+    import std::txn
+    type Billing = {}
+    type Audit = {}
+    instance txn::Realm(Billing)
+    instance txn::Realm(Audit)
+    stock: Cell(Int, Billing) := 1
+    log: Cell(Int, Audit) := 0
+    def add(n: Int) => Int requires Transaction(Billing):
+        stock += n
+        n
+    def note(n: Int) => Int requires Transaction(Audit):
+        log += n
+        n
+    "};
+
+/// A clause's `Transaction(_)` in a contract: the realm the definition fixes, or a type parameter
+/// `Realm` is required of (`docs/chl-spec.md`, "Inferred realms").
+#[rstest]
+#[case::fixed_by_a_cell(
+    indoc! {"
+        stock: Cell(Int, Billing) := 1
+        pub def bump(n: Int) requires Transaction(_):
+            stock += n
+    "},
+    "pub bump: Int => {} requires Transaction(main::Billing), ReadCell(Module::*) causes \
+     WriteCell(Module::*)"
+)]
+#[case::unfixed(
+    indoc! {"
+        pub def plus(n: Int) => Int requires Transaction(_):
+            n + 1
+    "},
+    "pub plus: forall (A) Int => Int requires Realm(A), Transaction(A)"
+)]
+#[case::agreeing_with_a_written_parameter_type(
+    indoc! {"
+        pub def apply(g: (Int => Int requires Transaction(_)), n: Int) => Int requires Transaction(_):
+            g(n)
+    "},
+    "pub apply: forall (A) ((Int => Int requires Transaction(A)), Int) => Int requires Realm(A), \
+     Transaction(A)"
+)]
+fn an_inferred_realm_in_a_contract(#[case] code: &str, #[case] line: &str) {
+    let prefix = indoc! {"
+        import std::txn
+        type Billing = {}
+        instance txn::Realm(Billing)
+    "};
+    let interface = check_program(
+        &mut GlobalContext::default(),
+        &super::modules::program(&format!("{prefix}{code}"), &[]),
+    )
+    .unwrap_or_else(|errors| panic!("{errors:?}"));
+    assert!(interface.lines().any(|l| l == line), "{interface}");
+}
+
+/// A block supplies one transaction, so what its body requires names the block's realm, and a
+/// different one is a type mismatch (`docs/chl-spec.md`, "Inferred realms").
+#[rstest]
+#[case::write(
+    "with begin(Audit):\n    stock := 1\n0",
+    "expected Audit, found Billing"
+)]
+#[case::loan(
+    "with begin(Audit):\n    bump(&stock)\n0",
+    "expected Audit, found Billing"
+)]
+#[case::valued("with begin(Audit):\n    stock", "expected Audit, found Billing")]
+#[case::declared("with begin(Audit):\n    charge()\n0", "expected Audit, found Billing")]
+#[case::default_block(
+    "with begin():\n    stock := 1\n0",
+    "expected std::txn::Default, found Billing"
+)]
+fn named_realm_requires_matching_transaction(#[case] use_cell: &str, #[case] found: &str) {
+    check_compile_error(
+        &format!("{NAMED_REALM_PREFIX}{use_cell}\n"),
+        &format!("Type mismatch for the realm the enclosing block supplies: {found}"),
+    );
+}
+
+#[test]
+fn a_named_realm_outside_a_block_is_supplied_by_nothing() {
+    check_compile_error(
+        &format!("{NAMED_REALM_PREFIX}charge()\n0\n"),
+        "this requires `Transaction(Billing)` outside a `with begin():` block",
+    );
+}
+
+const NAMED_REALM_PREFIX: &str = indoc! {"
+    import std::txn
+    type Billing = {}
+    type Audit = {}
+    instance txn::Realm(Billing)
+    instance txn::Realm(Audit)
+    stock: Cell(Int, Billing) := 0
+    def bump(p: Mut(Int)):
+        p += 1
+    def charge() requires Transaction(Billing):
+        stock += 1
+    "};
 
 /// The default realm is `std::txn::Default`: naming it is the same realm as naming none, so a
 /// cell declared in it commits through both a `begin(txn::Default)` block and a bare `begin()`.

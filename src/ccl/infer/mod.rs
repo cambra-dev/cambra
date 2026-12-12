@@ -826,39 +826,27 @@ pub(crate) fn run(
 
 /// An error for each capability variable's upper bound that its capabilities exceed, at the node where
 /// the first capability beyond it entered, with the clause or the written type as the secondary
-/// label.
+/// label, after each relation that failed ([`push_relation_failures`]).
 /// `beyond_clause` spells a capability a clause does not list ([`InferCtx::item_beyond_clause`]).
 fn push_capability_failures(errors: &mut Vec<LocatedInferError>, expr: &Expr, ctx: &mut InferCtx) {
     use crate::ccl::capabilities::Blame;
     use crate::ccl::infer_var::Origin;
-    // A capability whose type operands failed to relate to the item of its head a bound states
-    // is a type mismatch, where it entered, beside what states the item. The check of the bound
-    // leaves it to this ([`crate::ccl::capabilities::FailedRelation`]). Each use's copy fails as
-    // the definition does, so one failure is reported once.
-    let mut mismatched = HashSet::new();
-    for failure in crate::ccl::capabilities::failed_relations(&ctx.solver) {
-        let subject = relation_subject(&failure);
-        let error = map_constrain_err(&mut ctx.solver, failure.error, &subject);
-        let node = failure.capability.at.unwrap_or_else(|| expr.node_id());
-        if !mismatched.insert((node, format!("{error:?}"))) {
-            continue;
-        }
-        let stated = match failure.blame {
-            Blame::Clause(at) | Blame::Written(at) | Blame::Bound(at) => Some(Origin::Written(at)),
-            Blame::Signature(at) => at.map(Origin::Written),
-            Blame::NestedTransaction { .. } | Blame::Predicate(_) => {
-                unreachable!("a block's commit bound and a predicate's state no item with operands")
-            }
-        };
-        errors.push(LocatedInferError::new(error, node).with_failure((None, stated)));
-    }
+    push_relation_failures(errors, expr, ctx);
     // Each use of a polymorphic definition checks its own copy of the definition's bounds,
     // and the copies name the definition's nodes, so one failure is reported once.
     let mut reported = HashSet::new();
     for failure in crate::ccl::capabilities::exceeded_uppers(&mut ctx.solver) {
-        let item = match failure.blame {
-            Blame::Clause(at) => ctx.item_beyond_clause(&failure.capability.item, at),
-            _ => failure.capability.item.rendered(&mut ctx.solver),
+        let item = match (&failure.blame, &failure.capability.item) {
+            (Blame::Clause(at), item) => ctx.item_beyond_clause(item, *at),
+            // The check read the decided realm ([`Requirement::implied_by`]), so the error
+            // names it.
+            (_, crate::ccl::capabilities::Capability::Requires(r))
+                if r.transaction_realm().is_some() =>
+            {
+                crate::ccl::capabilities::Capability::Requires(r.resolved_types(&mut ctx.solver))
+                    .rendered(&mut ctx.solver)
+            }
+            (_, item) => item.rendered(&mut ctx.solver),
         };
         if !reported.insert((failure.capability.at, item.clone(), failure.blame)) {
             continue;
@@ -914,6 +902,9 @@ fn push_capability_failures(errors: &mut Vec<LocatedInferError>, expr: &Expr, ct
                 ));
                 continue;
             }
+            Blame::Supply(_) | Blame::Agrees(_) => {
+                unreachable!("a supply and an agreement relate operands and bound no variable")
+            }
         };
         errors.push(
             LocatedInferError {
@@ -927,6 +918,49 @@ fn push_capability_failures(errors: &mut Vec<LocatedInferError>, expr: &Expr, ct
     }
 }
 
+/// An error for each relation of a capability's type operands that failed, a type mismatch
+/// where the capability entered, beside what states the item it met. The check of a bound
+/// leaves such a capability to this ([`crate::ccl::capabilities::FailedRelation`]).
+///
+/// One conflict fails at each variable holding both sides, in each use's copy too, and each
+/// side can arrive second, so a node is reported once, and so is a pair of items that disagree.
+fn push_relation_failures(errors: &mut Vec<LocatedInferError>, expr: &Expr, ctx: &mut InferCtx) {
+    errors.extend(ctx.take_relation_failures(expr.node_id()));
+}
+
+/// The type mismatch a failed relation is, at `node`, where the capability entered, beside what
+/// states the item it met ([`crate::ccl::capabilities::FailedRelation`]).
+pub(super) fn relation_error(
+    solver: &mut Solver,
+    failure: crate::ccl::capabilities::FailedRelation,
+    node: NodeId,
+) -> LocatedInferError {
+    use crate::ccl::capabilities::Blame;
+    use crate::ccl::infer_var::Origin;
+    let subject = relation_subject(&failure);
+    let error = map_constrain_err(solver, failure.error, &subject);
+    let stated = match failure.blame {
+        Blame::Clause(at) | Blame::Written(at) | Blame::Bound(at) => Some(Origin::Written(at)),
+        Blame::Signature(at) => at.map(Origin::Written),
+        Blame::Agrees(at) => at.map(Origin::Node),
+        // The block supplying the transaction is where the requirement stands, not a demand.
+        Blame::Supply(block) => {
+            let mut error = LocatedInferError::new(error, node);
+            if let Some(block) = block {
+                error.related.set(Related {
+                    origin: Origin::Node(block),
+                    role: RelatedRole::Block,
+                });
+            }
+            return error;
+        }
+        Blame::NestedTransaction { .. } | Blame::Predicate(_) => {
+            unreachable!("a block's commit bound and a predicate's state no item with operands")
+        }
+    };
+    LocatedInferError::new(error, node).with_failure((None, stated))
+}
+
 /// What a failed relation's type mismatch is for: the exception type or the realm the bound
 /// states ([`crate::ccl::capabilities::FailedRelation`]).
 fn relation_subject(failure: &crate::ccl::capabilities::FailedRelation) -> String {
@@ -936,6 +970,17 @@ fn relation_subject(failure: &crate::ccl::capabilities::FailedRelation) -> Strin
         Blame::Written(_) => "the written function type",
         Blame::Bound(_) => "the clause variable's bound",
         Blame::Signature(_) => "the trait's signature",
+        // `docs/chl-spec.md`, "Inferred realms": a context supplies one transaction.
+        Blame::Supply(_) => return "the realm the enclosing block supplies".to_string(),
+        Blame::Agrees(Some(_)) => {
+            return "the realm of the one transaction a context supplies, which another \
+                    access requires"
+                .to_string();
+        }
+        Blame::Agrees(None) => {
+            return "the realm of the one transaction a context supplies, which a clause states"
+                .to_string();
+        }
         Blame::NestedTransaction { .. } | Blame::Predicate(_) => {
             unreachable!("a block's commit bound and a predicate's state no item with operands")
         }
@@ -1694,6 +1739,10 @@ fn attempt_run(
             }),
     );
     errors.extend(sub_ctx.escaping_results());
+    // A relation that failed is a type mismatch, and the bounds it wrote before failing stay, as a
+    // failed constraint's do. The trait sweep below judges every bound, so it reads none of a
+    // rejected relation's.
+    push_relation_failures(&mut errors, expr, sub_ctx);
     if !errors.is_empty() {
         return Err(sub_ctx.failure(errors));
     }
@@ -1956,32 +2005,28 @@ fn attempt_run(
     }
     // A private feed a public function appends to is appended to by other modules, so it is
     // the run's, as a public feed is.
-    let realm_errors = sub_ctx.transaction_realm_errors();
-    if !realm_errors.is_empty() {
-        return Err(failed(realm_errors));
-    }
     let mut top_level = sub_ctx.top_level_capabilities();
     // Only a `with begin():` block's body supplies a transaction, so one a top level requires,
     // itself or through `Context`, is supplied by nothing. A program that lowers no `std::txn`
     // has no realm, so nothing it does requires a transaction.
-    let transaction = sub_ctx.instances.default_realm().map(|realm| {
-        crate::ccl::capabilities::Capability::Requires(
-            crate::ccl::capabilities::Requirement::transaction_in(realm),
-        )
-    });
+    let default_realm = sub_ctx.instances.default_realm().cloned();
     let unsupplied: Vec<LocatedInferError> = top_level
         .iter()
         .filter_map(|l| {
-            let required = match (&l.item, &transaction) {
-                (crate::ccl::capabilities::Capability::Every(every), Some(transaction))
-                    if every.holds(&mut sub_ctx.solver, transaction) =>
+            let realm = match (&l.item, &default_realm) {
+                (crate::ccl::capabilities::Capability::Every(every), Some(realm))
+                    if every.holds(
+                        &mut sub_ctx.solver,
+                        &crate::ccl::capabilities::Capability::Requires(
+                            crate::ccl::capabilities::Requirement::transaction_in(realm),
+                        ),
+                    ) =>
                 {
-                    transaction.to_string()
+                    realm.clone()
                 }
-                (crate::ccl::capabilities::Capability::Requires(requirement), _)
-                    if requirement.transaction_realm().is_some() =>
-                {
-                    requirement.resolved_types(&mut sub_ctx.solver).to_string()
+                (crate::ccl::capabilities::Capability::Requires(requirement), _) => {
+                    let realm = requirement.transaction_realm()?;
+                    coalesce_for_error(&mut sub_ctx.solver, realm)
                 }
                 _ => return None,
             };
@@ -1989,7 +2034,9 @@ fn attempt_run(
                 .at
                 .expect("a top-level requirement enters at the node that records or carries it");
             Some(LocatedInferError::new(
-                InferError::TransactionOutsideBlock { required },
+                InferError::TransactionOutsideBlock {
+                    realm: Box::new(realm),
+                },
                 at,
             ))
         })
