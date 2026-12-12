@@ -546,7 +546,7 @@ pub enum Builtin {
     /// correlated `curry(𝑔)` to `const(𝐾) ▷ strength_over ≫ map(𝑔)`
     /// (`src/ccl/planning/correlated.rs`). Each stamps its own type, which the post-inference
     /// check holds to the rule above (`check_strength_over` in `src/ccl/infer/check.rs`).
-    /// Compiles to `Product::per_row_values_at` over the input and `𝐹` applied to it, with no
+    /// Compiles to `Product::values_at` over the input and `𝐹` applied to it, with no
     /// pair built between them.
     ///
     /// **With a part**, `strength_over : (𝐴 ⇒ Σ (𝐷 : 𝐾). 𝐷 ⤇ 𝑉, 𝐴 ⇒ 𝐵) ⇒

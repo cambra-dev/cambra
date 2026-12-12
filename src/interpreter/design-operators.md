@@ -771,7 +771,7 @@ Each operator answers a projection as its row of this table states.
 | `Restrict` | The predicate is pulled at the projection, since the restricted domain is the predicate's keys that pass. |
 | `MapDomain` | The input is pulled at the projection, since every level's keys stand. |
 | `Uncurry` | Above the pairs the input is pulled at the projection. At and beneath them a pair is its outer key with its inner key on the next input level, so the input is pulled one level deeper, at the paths the pairs spell; pairs named by their first component alone are pulled at the outer keys. |
-| `Product` | Both sides are pulled at the projection, since they are aligned row for row. The outer side has no paired level, so a projection at or beneath it pulls both sides at the rows its paths run through (`Projection::above`), and the pairs are cut. |
+| `Product` | The outer and any per-row inner input are pulled at the rows the projection passes through. A broadcast inner input is pulled whole once per pull with live rows. The product cuts the pairs to the projection. |
 | `Converse` | Every level is restated (`Restates::Every`). A projection of the input's keys one level beneath the inverted one under every value pulls the input at those keys ([Converse](#converse)). Otherwise, beneath standing levels the input is pulled at the standing keys the projection names (`Projection::above`), and inverting the outermost collection reads the whole input; the groups are cut to the projection, and the rows of a group the projection does not name stay unreleased at the input. |
 | `FanOutSlot` | Pulls the shared input at its own projection and cuts its answer to it. A producer states completeness only for the region it returns, so slots at different regions each pull the one input at their own and a pull of one region retracts nothing it said of another (the debug check compares the last output inside the region pulled). A cyclic fan-out reads its input whole, because a sibling that re-enters mid-pull is answered from the cache of the last completed pull, which has to cover whatever region that sibling asks for. A projection beneath the outermost keys is read and cut as one of the outermost keys is. |
 | `Memo` | Reads its input at the projection and caches what it read; a pull over a region it has read answers from the cache cut to the projection, and a region it has not read reaches the input however quiet the input has been. The regions it has read and must read again are projections at any level, so a projection beneath the outermost keys is read and cached as one of the outermost keys is. |
@@ -1073,7 +1073,8 @@ pulls.
 | `SelectField` | the input | keeps for a stream of records, and for a product of collections keeps the selected field's part of a region and drops a region naming none of it (`notifications::selecting_field`) | A region of another field says nothing of the selected one. |
 | `VariantWrap` | the payload | keeps where the result is a collection (applied at level 1 or beyond), widens at level 0 | The values at the level become one union column, which has no keys of its own at level 0. |
 | `VariantProject`, `VariantIs` | the input | keeps for a stream, widens for a bare union | A bare union has no keys of its own. |
-| `Zip`, `Product` | every arm, both sides | keeps | Pulled at the projection and aligned row for row. |
+| `Zip` | every arm | keeps | The arms share row keys. |
+| `Product` | both sides | restates | A delivery names the pairs it forms with delivered partners. A broadcast key pairs with every delivered row. A partial inner value names its part of field `_1` at the innermost paired level. |
 | `MakeRecord` | every field | restates a field's region as that part of the record (`notifications::fielding`) | A record of values has no keys, so a region of it names it field by field. |
 | `Filter` | the predicate, the input | keeps for a side that is a collection, else widens | A collection side shares the mask's keys; the other is read whole. |
 | `Uncurry` | the input | restates | A region at or beneath the paired level names the pairs it heads, a region of outer keys every pair whose first field they are. |
@@ -2183,26 +2184,23 @@ stream, where `𝑔` takes the pair of the outer value and the inner element. Th
 carries the correlation: an inner comprehension whose body and filter both read nothing outer
 never forms one, leaving a `const` that is computed once and broadcast.
 
-Compiling it is the pairing. The inner source does not mention the outer binder, so every row
-iterates the same collection 𝐾, and planning writes the site as `const(𝐾) ▷ strength_over ≫ map(𝑔)`
-(`src/ccl/planning/correlated.rs`). `const` puts 𝐾 beside each row (`MapResultToConst`), and
-`strength_over` gives each row a group holding 𝐾's values, one level deeper than the outer
-collection. `𝑔` then compiles over the pairs like any other morphism over a stream, its result
-inheriting the grouping. While 𝐾 is still arriving, each row holds what has arrived and is left
-open: no row is complete until 𝐾 is, since every row can gain its next element. Every row reads the
-whole of 𝐾, so `MapResultToConst` releases it only when everything is.
+When the inner source is independent of the row, planning emits
+`const(𝐾) ▷ strength_over ≫ map(𝑔)` (`src/ccl/planning/correlated.rs`).
+A constant source, optionally followed by projections or maps of projections, compiles to a
+broadcast `Product`. Computations such as a mapped aggregate after `const` stay per row so
+an empty outer input skips their evaluation. A pull with live
+projected rows reads the collection once and pairs its values with those rows. A pair is complete
+where its outer value is whole and the shared collection states the key complete. A live row stays
+open while the collection can gain keys. A release reaches the shared collection once it covers all
+rows.
 
-`𝐹 ▷ strength_over` compiles to `Product::per_row_values_at`, which pairs each row with the values
-of its own collection and keeps that collection's keys as the paired level; `Product::per_row_at`
-pairs a row with the keys instead. The input is fanned to the row side and to `𝐹`, and the product
-takes the two directly, so no pair is built between them. A collection whose values are collections
-pairs with whole at depth one. At depth `𝑛`, `strength_over(𝑛)`, the row pairs with each value `𝑛`
-levels down, every level's keys kept, and a release of a pair reaches the inner side through all
-`𝑛` levels. `simplify` emits the same `strength_over` for a generator over a sum whose element
-function reads the enclosing scope, where each row's collection is its own
-(`src/ccl/design/optimization.md`, "A generator over a sum composes with its source"). A per-row
-collection that arrives as a value rather than being selected by the binder has the same output
-shape ([Where a collection is materialized](#where-a-collection-is-materialized)).
+For a per-row source 𝐹, `𝐹 ▷ strength_over` fans the input to the row side and to 𝐹.
+`Product::values_at` pairs each row with the values of its own collection. Both input kinds
+keep the inner keys as the paired level. At depth 𝑛, `strength_over(𝑛)` pairs the row with each
+value 𝑛 levels down and preserves all 𝑛 levels. A partial release reaches a per-row collection
+through those levels. `Product::per_row_at` pairs each row with the keys of its collection.
+`simplify` emits a strength for a generator over a sum whose element function reads the enclosing
+scope (`src/ccl/design/optimization.md`, "A generator over a sum composes with its source").
 
 Nothing downstream of the pairing is required. `MapAggregate` consumes the grouping where the
 comprehension is aggregated, and a comprehension that yields a collection per row leaves the

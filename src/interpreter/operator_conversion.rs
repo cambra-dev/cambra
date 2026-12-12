@@ -46,12 +46,12 @@ use crate::{
         scalar_expr,
         tile_operators::{
             Aggregate, CheckedLookup, Constant, Converse, ExtractAggregate, ExtractFinal, FanOut,
-            Filter, FlattenTupleDomain, IterateExtent, KeyOrder, Lookup, MakeRecord, MapAggregate,
-            MapDomain, MapExtractAggregate, MapResult, MapResultToConst, MapResultToConstMode,
-            MapResultWithSource, Memo, PermuteRecordDomain, Product, ReadingSource, Readings,
-            RekeySorted, Restrict, SelectField, SlotReader, TileOperator, Tiling, Uncurry,
-            UnionOperator, VariantIs, VariantProject, VariantWrap, Version, zip_arms_at,
-            zip_arms_named_at,
+            Filter, FlattenTupleDomain, InnerSide, IterateExtent, KeyOrder, Lookup, MakeRecord,
+            MapAggregate, MapDomain, MapExtractAggregate, MapResult, MapResultToConst,
+            MapResultToConstMode, MapResultWithSource, Memo, PermuteRecordDomain, Product,
+            ReadingSource, Readings, RekeySorted, Restrict, SelectField, SlotReader, TileOperator,
+            Tiling, Uncurry, UnionOperator, VariantIs, VariantProject, VariantWrap, Version,
+            zip_arms_at, zip_arms_named_at,
         },
         tuple_field,
         uint_of_row,
@@ -2383,8 +2383,7 @@ fn convert_impl_inner(
         }
 
         // `𝐹 ▷ strength_over`: each input beside each value of the collection `𝐹` gives for
-        // it, under that value's key. The input is fanned to the row side and to `𝐹`, and both
-        // feed the product directly: no pair is built between them to be taken apart again.
+        // it, under that value's key.
         //
         // With a part, `(𝐹, 𝑝) ▷ strength_over`, the row side is `𝑝` of the input: only the
         // part the values are paired with.
@@ -2410,9 +2409,7 @@ fn convert_impl_inner(
                 },
                 _ => (argument.as_ref(), None),
             };
-            strength_over_at(input, part, depth, ctx, |slot, ctx| {
-                convert_impl(source, Some(slot), ctx)
-            })
+            strength_over_at(input, source, part, depth, ctx)
         }
 
         // zip(f, g, ...): fan-out — apply each morphism to the same input.
@@ -2946,9 +2943,7 @@ fn convert_impl_inner(
             // dependent tuple's second component (`src/ccl/planning/correlated.rs`,
             // `keys_family`), or `const(𝐾)` where every row reads one collection. Each row
             // goes beside its own collection, `𝐹 ▷ strength_over`.
-            let pairs = strength_over_at(outer, None, 1, ctx, |slot, ctx| {
-                convert_impl(source, Some(slot), ctx)
-            })?;
+            let pairs = strength_over_at(outer, source, None, 1, ctx)?;
             // The morphism runs once per pair, over the iteration `strength_over` appends.
             convert_lifted(morphism, Some(pairs), ctx)
         }
@@ -5998,33 +5993,63 @@ fn selects_a_tile(tiling: &Tiling, name: &str) -> bool {
     }
 }
 
-/// `strength_over` over `input`, one row per position of the level it is converted at: each row
-/// beside each value of the collection `collections` makes from it, under that value's key.
-///
-/// The row side is `input` itself, or `part` of it for a strength with a part. `collections` reads
-/// the input too, so it is fanned to both and the product takes the two sides directly.
+/// A projection or a map of projections can read the shared input directly. Computing
+/// other tails there can start a pipeline even when the product has no outer rows.
+fn projects_shared_input(step: &Expr) -> bool {
+    match &step.node {
+        TypedExprNode::Proj(_) | TypedExprNode::Builtin(Builtin::Id) => true,
+        TypedExprNode::Compose(steps) => steps.iter().all(projects_shared_input),
+        TypedExprNode::Apply { argument, function }
+            if as_builtin(function) == Some(Builtin::Map) =>
+        {
+            projects_shared_input(argument)
+        }
+        _ => false,
+    }
+}
+
+/// A strength pairs the input or its selected part with the source's values at `depth`.
+/// A leading `const` makes the source independent of the row. A per-row source shares
+/// the row input through a fan-out.
 fn strength_over_at(
     input: Arc<dyn TileOperator>,
+    source: &Expr,
     part: Option<&Expr>,
     depth: usize,
     ctx: &mut OpConversionContext,
-    collections: impl FnOnce(
-        Arc<dyn TileOperator>,
-        &mut OpConversionContext,
-    ) -> Result<Arc<dyn TileOperator>, ConversionError>,
 ) -> Result<Arc<dyn TileOperator>, ConversionError> {
     let level = ctx.level();
-    let fan_out = Arc::new(FanOut::new(Arc::new(Memo::new(input))));
-    let collections = collections(fan_out.slot(), ctx)?;
-    let rows = match part {
-        Some(part) => convert_impl(part, Some(fan_out.slot()), ctx)?,
-        None => fan_out.slot(),
+    let steps = match &source.node {
+        TypedExprNode::Compose(steps) => steps.as_slice(),
+        _ => std::slice::from_ref(source),
     };
-    Ok(Arc::new(Product::per_row_values_at(
+    let (row_input, collections, side) = if let [head, tail @ ..] = steps
+        && let TypedExprNode::Apply { argument, function } = &head.node
+        && as_builtin(function) == Some(Builtin::Const)
+        && tail.iter().all(projects_shared_input)
+    {
+        let collection = convert_impl(argument, None, ctx)?;
+        // The tail acts on the shared value as a whole. Its first map enters that
+        // collection at level one.
+        let enclosing = ctx.level.replace(CurryLevel::OUTERMOST);
+        let collections = convert_chain(tail, Some(collection), ctx);
+        ctx.level = enclosing;
+        (input, collections?, InnerSide::Broadcast)
+    } else {
+        let fan_out = Arc::new(FanOut::new(Arc::new(Memo::new(input))));
+        let collections = convert_impl(source, Some(fan_out.slot()), ctx)?;
+        (fan_out.slot(), collections, InnerSide::PerRow)
+    };
+    let rows = match part {
+        Some(part) => convert_impl(part, Some(row_input), ctx)?,
+        None => row_input,
+    };
+    Ok(Arc::new(Product::values_at(
         rows,
         collections,
         level,
         depth,
+        side,
     )))
 }
 
