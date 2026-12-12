@@ -1560,20 +1560,8 @@ impl CompactVariant {
     /// no requirement on the tag set, so a closed side meeting it contributes the
     /// requirement and the result is closed. Nothing else could be right at either
     /// polarity — a *producer* is always closed, so a positive merge is closed by
-    /// construction.
-    ///
-    /// The tag *map* still merges by the ordinary rule below. That is an
-    /// approximation when exactly one side is open: an exact meet would keep the
-    /// closed side's tag set whole rather than intersecting the two, so a value tag
-    /// the open demand does not name is dropped and the marker then claims the
-    /// remainder is exhaustive.
-    ///
-    /// The negative merge in [`compact_go`] reaches that case — an open `case _:`
-    /// demand meets the value side, which is a producer and so closed
-    /// (`a_settled_negative_position_closes_an_open_child_demand` pins the reading).
-    /// No program observes it: the narrowed reading is the domain's, and the default
-    /// arm is compiled from the `Case` rather than from that reading
-    /// (`test_default_arm_under_a_record_field`).
+    /// construction. When exactly one side is open, the negative merge keeps the
+    /// closed side's tags whole ([`CompactType::merge_variants`]).
     fn meet_openness(a: Openness, b: Openness) -> Openness {
         match (a, b) {
             (Openness::Open, Openness::Open) => Openness::Open,
@@ -2305,19 +2293,53 @@ impl CompactType {
     /// reliably handles `[B]`). Payload depth at matching tags is
     /// covariant — payloads recurse at the outer polarity `pol`, not
     /// flipped.
+    ///
+    /// At negative polarity an open side names no requirement on the tag set, so
+    /// where exactly one side is open the meet is the closed side's tags, each
+    /// payload met with the open side's payload where it names the tag too. An open
+    /// `case _:` demand meeting a closed value keeps every tag the value carries.
     fn merge_variants(
         solver: &mut Solver,
         pol: bool,
         lhs: CompactVariant,
         rhs: CompactVariant,
     ) -> CompactVariant {
-        // Variants invert the set-op vs records (so `!pol` selects
-        // intersect-vs-union) but keep payload polarity at the outer
-        // `pol` (covariant depth, same as records).
-        CompactVariant {
-            openness: CompactVariant::meet_openness(lhs.openness, rhs.openness),
-            tags: Self::merge_keyed(solver, !pol, pol, lhs.tags, rhs.tags),
-        }
+        let openness = CompactVariant::meet_openness(lhs.openness, rhs.openness);
+        let tags = match (pol, lhs.openness, rhs.openness) {
+            (false, Openness::Closed, Openness::Open) => {
+                Self::meet_into_closed(solver, lhs.tags, &rhs.tags, false)
+            }
+            (false, Openness::Open, Openness::Closed) => {
+                Self::meet_into_closed(solver, rhs.tags, &lhs.tags, true)
+            }
+            // Variants invert the set-op vs records (so `!pol` selects
+            // intersect-vs-union) but keep payload polarity at the outer
+            // `pol` (covariant depth, same as records).
+            _ => Self::merge_keyed(solver, !pol, pol, lhs.tags, rhs.tags),
+        };
+        CompactVariant { openness, tags }
+    }
+
+    /// The closed side's tags of a negative variant meet, each payload met with the
+    /// open side's where `open` names the tag too. `open_first` keeps the operands of
+    /// each payload merge in the order the variants were given.
+    fn meet_into_closed(
+        solver: &mut Solver,
+        closed: BTreeMap<FieldKey, CompactType>,
+        open: &BTreeMap<FieldKey, CompactType>,
+        open_first: bool,
+    ) -> BTreeMap<FieldKey, CompactType> {
+        closed
+            .into_iter()
+            .map(|(k, v)| {
+                let merged = match open.get(&k) {
+                    Some(o) if open_first => Self::merge(solver, false, o.clone(), v),
+                    Some(o) => Self::merge(solver, false, v, o.clone()),
+                    None => v,
+                };
+                (k, merged)
+            })
+            .collect()
     }
 
     /// Merge two record-field maps. At positive polarity fields are
@@ -4881,11 +4903,9 @@ fn expand_variable(
         // refinement set narrows a position exactly as a record's fields do,
         // and the negative merge unions both.
         //
-        // A variant in a child slot meets here too, and that is the one caller
-        // reaching [`CompactVariant::meet_openness`]'s one-side-open case: the
-        // value side of a `case _:` demand is a producer and so closed, and the
-        // meet both closes the marker and intersects away a tag the demand does
-        // not name (`a_settled_negative_position_closes_an_open_child_demand`).
+        // A variant in a child slot meets here too: the value side of a `case _:`
+        // demand is a producer and so closed, and the meet keeps the value's tags
+        // and closes the marker (`a_settled_negative_position_keeps_a_closed_side_s_tags`).
         (Some(recovered), false) => {
             bound = CompactType::merge(solver, pol, bound, recovered);
         }
@@ -5834,21 +5854,16 @@ mod tests {
         );
     }
 
-    /// `CompactVariant::meet_openness`'s one-side-open case, which the negative merge
-    /// reaches: a `case _:` demand is open and the value side is a producer and so
-    /// closed, so the reading closes the marker and intersects the tags.
-    ///
-    /// Both halves are approximations of the exact meet, which would keep the closed
-    /// side's tag set whole — `` `other `` is a tag the position genuinely carries.
-    /// Pinned rather than fixed: no program observes the narrowed reading
-    /// (`test_default_arm_under_a_record_field`), and the exact rule is a change to the
-    /// variant meet itself.
+    /// The negative merge's one-side-open case: a `case _:` demand is open and the
+    /// value side is a producer and so closed, so the reading is the value's tags,
+    /// closed. `` `other `` is a tag the position carries, though the demand does not
+    /// name it.
     ///
     /// The variant sits **under** a record field because that is what makes the outer
     /// position settled. A bare variant demand leaves the position undetermined, which
     /// takes the replacement instead and drops the demand whole.
     #[test]
-    fn a_settled_negative_position_closes_an_open_child_demand() {
+    fn a_settled_negative_position_keeps_a_closed_side_s_tags() {
         let solver = &mut Solver::new();
         let int = || Type::Base(BaseType::Int);
         let arm = |n: &str, t: Type| (FieldKey::Name(n.into()), t);
@@ -5882,8 +5897,11 @@ mod tests {
         );
         assert_eq!(
             variant.tags.keys().collect::<Vec<_>>(),
-            vec![&FieldKey::Name("some".into())],
-            "and the tag the demand does not name is intersected away: {:?}",
+            vec![
+                &FieldKey::Name("other".into()),
+                &FieldKey::Name("some".into())
+            ],
+            "and the value's tag the demand does not name is kept: {:?}",
             variant.tags
         );
     }

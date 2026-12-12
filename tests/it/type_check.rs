@@ -6491,15 +6491,9 @@ fn checked_lookup_on_a_set_is_membership_as_a_value() {
 /// morphism produces — and a group-by's key predicate compares the two, which is the
 /// `Equatable` obligation a product now answers componentwise
 /// ([`products_are_equatable_componentwise`]). Nothing else about a keyed collection reads
-/// the key's shape.
-///
-/// Pinned: with the `map`'s entries bound once (`src/ccl/design/collections.md`, "A group-by's
-/// collection is bound once"), inferring through [`infer_program`] reaches the group predicate
-/// again while resolving its own type slots, and coalescing panics. Expected: `Option(Int)`.
-/// Compiled, the program answers it, under `cambra check` too, and
-/// `joins_aggregates_groupby.rs`'s `a_product_keys_a_collection` runs it.
+/// the key's shape. `joins_aggregates_groupby.rs`'s `a_product_keys_a_collection` runs these
+/// programs.
 #[test]
-#[should_panic(expected = "predicate resolution repeated inside its own type slots")]
 fn a_product_keys_a_collection() {
     assert_eq!(
         infer_program(indoc! {r#"

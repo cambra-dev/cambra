@@ -274,10 +274,22 @@ impl CheckCtx {
             && let [one, other] = operand_types
             && let Type::Nominal(..) = strip_refinements_in(&mut self.solver, one)
         {
-            if strip_refinements_in(&mut self.solver, one)
-                == strip_refinements_in(&mut self.solver, other)
-                && compares_by_value(&mut self.solver, &trait_, one, &[], &self.instances)
+            let one_base = strip_refinements_in(&mut self.solver, one);
+            let other_base = strip_refinements_in(&mut self.solver, other);
+            // Inference compares at the common nominal instance. Covariant arguments
+            // can carry different subtypes at the two operands.
+            let common = if one_base == other_base {
+                Some(one_base)
+            } else if !crate::ccl::subst::type_contains_infer(&one_base)
+                && !crate::ccl::subst::type_contains_infer(&other_base)
             {
+                super::join_resolved_types([&one_base, &other_base]).ok()
+            } else {
+                None
+            };
+            if common.is_some_and(|ty| {
+                compares_by_value(&mut self.solver, &trait_, &ty, &[], &self.instances)
+            }) {
                 return Ok(None);
             }
             let located = self.raise(InferError::NoTraitInstance {
@@ -309,6 +321,15 @@ impl CheckCtx {
         let heads: Option<Vec<InstanceHead>> =
             operand_types.iter().map(|t| offered_head(t)).collect();
         let Some(heads) = heads else {
+            if trait_.admits_variant()
+                && let [a, b] = operand_types
+                && let Some(pairs) = crate::ccl::infer::solver::traits::variant_payload_pairs(a, b)
+            {
+                for pair in pairs {
+                    self.require_trait(trait_.clone(), _operator_node_id, &pair, None, at)?;
+                }
+                return Ok(assoc.map(|_| self.fresh()));
+            }
             // **A product is determined, so it is not residue.** A structural trait is
             // answered componentwise, so the operands' components pair and each pair has to
             // answer the trait in turn. Checked here rather than excused: this rule is what

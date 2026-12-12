@@ -920,10 +920,9 @@ fn test_function_parameter_beside_a_compound_argument(#[case] code: &str, #[case
 ///
 /// The parameter's domain is a negative position, so its reading is the meet of both
 /// sides (`src/ccl/design/type-inference.md`, "The collapse happens at the position"),
-/// and that meet closes an open demand's marker and intersects its tags
-/// (`a_settled_negative_position_closes_an_open_child_demand`). The default arm fires
-/// regardless, being compiled from the `Case` — `final_or_default`'s default, as above —
-/// rather than from the domain's reading.
+/// and that meet keeps the value's tags and closes the open demand's marker
+/// (`a_settled_negative_position_keeps_a_closed_side_s_tags`). The default arm is
+/// compiled from the `Case`, `final_or_default`'s default, as above.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 #[case(
@@ -938,7 +937,7 @@ fn test_function_parameter_beside_a_compound_argument(#[case] code: &str, #[case
     "#},
     Value::Int(0)
 )]
-// The named arm still matches, so the narrowed reading does not cost the tag it keeps.
+// The named arm still matches.
 #[case(
     indoc! {r#"
         def pick(r):
@@ -2299,4 +2298,98 @@ fn a_collection_payload_match_under_two_loops(
         "},
         Value::Int(expected),
     );
+}
+
+#[test]
+fn structural_variants_compare_by_tag_and_payload() {
+    check_scalar(
+        indoc! {r#"
+            def select(flag: Bool):
+                `first(1) if flag else `second("b")
+            a = select(True)
+            b = select(False)
+            a == `first(1) and a != `first(2) and b == `second("b") and a != b
+        "#},
+        Value::Bool(true),
+    );
+}
+
+#[test]
+fn structural_variants_compare_inside_covariant_nominal_types() {
+    check_scalar(
+        indoc! {"
+            type Box(T):
+                new(T)
+            instance forall (T) Equatable(Box(T), Box(T)) requires Equatable(T, T)
+            Box::new(`a(1)) == Box::new(`a(1)) and Box::new(`a(1)) != Box::new(`b(1))
+        "},
+        Value::Bool(true),
+    );
+}
+
+/// A variant whose tags differ from value to value as a set, map or `groupby` key: the
+/// key's parameter reads the meet of the closed values and the open equality demand,
+/// which keeps every tag a value carries.
+#[rstest]
+#[case::set_key(r#"sum([1 for v in set([`a(1), `b("s"), `a(1)])])"#, 2)]
+#[case::map_key(
+    indoc! {"
+        match map([(`a(1), 10), (`b(2), 20)])[`b(2)]:
+            case Option::some(v):
+                v
+            case Option::none:
+                0
+    "},
+    20
+)]
+#[case::groupby_key(
+    r"sum([sum(g) * sum(g) for g in groupby([1, 2, 3, 4, 5], \x -> `even if (x // 2) * 2 == x else `odd(x // 3))])",
+    101
+)]
+#[timeout(Duration::from_secs(10))]
+fn structural_variants_key_collections(#[case] source: &str, #[case] expected: i64) {
+    check_scalar(source, Value::Int(expected));
+}
+
+/// Not compiled yet: a comparison joining two variant collections whose tag sets differ.
+/// The answer is 2. The hash join types its key at the build side's key type
+/// (`join_plan_to_expr` in `planning/join.rs`), and the probe side's variant is not a
+/// subtype of it, so the plan fails to type.
+#[test]
+#[should_panic(expected = "Bad probe expr")]
+fn a_join_on_variants_with_different_tag_sets_panics_in_planning() {
+    check_scalar(
+        indoc! {r#"
+            xs = [`a(1), `b("s"), `a(3)]
+            ys = [`a(1), `c(2), `a(3)]
+            sum([1 for x in xs for y in ys if x == y])
+        "#},
+        Value::Int(2),
+    );
+}
+
+/// Not compiled yet: a variant comparison in a written refinement. The answer is 1.
+/// Inference refuses the call, and its message prints the predicate's variant as a
+/// placeholder.
+#[test]
+fn a_variant_comparison_in_a_refinement_is_refused() {
+    check_compile_error(
+        indoc! {r#"
+            def g(x: {{`a{Int} | `b{String}} where _ != `a(1)}) => Int:
+                1
+            g(`b("s"))
+        "#},
+        "Type mismatch for this call",
+    );
+}
+
+#[rstest]
+#[case::function_payload(r#"`a(\x -> x) == `b(1)"#, "Equatable")]
+#[case::different_payload_types(r#"`a(1) == `a("s")"#, "Equatable")]
+#[case::unordered("`a(1) < `b(1)", "Orderable")]
+fn structural_variant_comparison_refuses_invalid_payloads(
+    #[case] source: &str,
+    #[case] diagnostic: &str,
+) {
+    check_compile_error(source, diagnostic);
 }

@@ -733,13 +733,10 @@ the invariant data domain. Tests include `a_negative_position_meets_both_sides` 
 This resolves one position. Relating two spellings of an invariant domain is a separate constraint;
 see [A shared hole naming a domain states an equation](#a-shared-hole-naming-a-domain-states-an-equation).
 
-For an open variant demand nested under a structural child, the negative merge intersects tags and
-combines openness through `CompactVariant::meet_openness`. A closed producer can therefore close
-the demand's marker while unnamed producer tags are removed from this materialized view. This is
-the documented approximation, not an exact representation of open-variant intersection.
-`a_settled_negative_position_closes_an_open_child_demand` checks the reading.
-`test_default_arm_under_a_record_field` checks the default-arm execution, which is compiled from
-the `Case` rather than inferred from that narrowed view.
+For an open variant demand nested under a structural child, the negative merge keeps the closed
+producer's tags, meets each payload with the demand's where the demand names the tag, and closes
+the marker (`CompactType::merge_variants`). An open arm set requires nothing of the tag set, so this
+is the exact meet. `a_settled_negative_position_keeps_a_closed_side_s_tags` checks the reading.
 
 `compact_type_polarity_only` disables both opposite-side rules. It answers which information
 arrived along the selected bound direction, without resolving an uninhabited position from its
@@ -1823,7 +1820,7 @@ flag with revision changes during that callback.
 
 Each inference run owns a `Solver` (`infer/solver/state.rs`), which holds what the run records on
 its variables. `run_once` creates the run's solver. A typing run of its own creates another:
-`case_result_ty`, and each check in `infer/check.rs`.
+`join_resolved_types`, and each check in `infer/check.rs`.
 
 An inference, funkind or capability variable is a handle: `InferVar`, `FunKindVar`,
 `CapabilityVar`, each a solver variable of its sort ([One solver variable](#one-solver-variable)).
@@ -1901,7 +1898,7 @@ ambiguous-type error, `UnresolvedInfer`. A later run that reads an undetermined 
 imposing nothing: a check of the typed tree or planning relates it to anything
 (`constrain_go`), and a run that imports one through a module's interface reads it as "infer this",
 one variable for each id (`normalize_annotation`). A small run after inference, the join of a
-`Case` built after it (`case_result_ty`) or a check of the typed tree (`infer::check`), closes
+`Case` built after it (`join_resolved_types`) or a check of the typed tree (`infer::check`), closes
 what it hands back as every run does.
 
 A comparison of two predicates during a run reduces each as its run would close it
@@ -4975,9 +4972,9 @@ termination proofs for logic programs (Bezem's recurrent programs; De Schreye an
 
 `Equatable` holds of two tuples or records of the same shape when each field's components are
 `Equatable` in turn: `{𝑎₁ … 𝑎ₙ}` and `{𝑏₁ … 𝑏ₙ}` when each pair `𝑎ᵢ`, `𝑏ᵢ` is. No row states it,
-since a row accepts bases, so it is a **product rule**: a candidate beside the rows, whose state
-an obligation records (`ProductRule`). A base contribution rules the rule out; the first product
-contribution leaves it the one candidate and applies it (`apply_product_rule`), and a product
+since a row accepts bases, so it is a **comparison rule**: a candidate beside the rows, whose state
+an obligation records (`ComparisonRule`). A base contribution rules the rule out; the first product
+contribution leaves it the one candidate and applies it (`apply_comparison_rule`), and a product
 arriving afterwards has to have the same shape. Applying it records:
 
 - One condition per field: an obligation of the same trait over a fresh variable per operand
@@ -5000,10 +4997,22 @@ arriving afterwards has to have the same shape. Applying it records:
 - **Once applied, the rows have no part.** The requirement sweep skips the obligation, and a
   base arriving afterwards contradicts the product rather than narrowing the rows.
 
-The comparisons have a product rule (`Trait::is_structural`): `Equatable` on any product, and
+Only the comparisons have the rule (`Trait::is_structural`): `Equatable` on any product, and
 `Orderable` on a tuple only, lexicographically (`Trait::admits_product`). A record's fields carry
 no order, so a record reaching an `Orderable` position is rejected; arithmetic has no product
 reading at all.
+
+Variants use the comparison rule for equality only. A tag arriving on either operand adds
+one payload condition. Each operand is bounded above by an open variant naming that tag over a
+fresh payload variable. An operand that does not have the tag contributes nothing at that payload;
+an operand that acquires it later contributes its type to the condition. The rule compares the
+union of the operands' tags, not the intersection. Every payload must be equatable. The same tag
+on both operands must have a common equatable payload type.
+
+For a nominal comparison, a parameter can have different subtypes in covariant argument
+positions. The instance applies at their common nominal supertype. Inference's check of a repeated
+head parameter (`check_repeated_parameters`) and the post-inference check both recover that type
+from concrete operands with the join a `case`'s arms take (`join_resolved_types`).
 
 ### A collection is answered off the table
 
@@ -5019,7 +5028,7 @@ one.
   contributions reach `Elements` along that edge. A contribution is delivered without the edge
   substitutions it was recorded under, so a copy of it would name a dependent source's discharged
   binder free: a group-by's group names its key binder.
-- **A base or a nominal type rules it out**, as it rules out the product rule. A collection
+- **A base or a nominal type rules it out**, as it rules out the comparison rule. A collection
   arriving after either is rejected, and a base or a nominal type arriving after a collection is
   rejected.
 - **An upper bound decides it as a lower bound does.** Only a collection is below a collection. A
@@ -5031,7 +5040,7 @@ one.
   program with one `Iterable` instance would deposit that instance's `Elements` on every loop
   before the loop's source arrives.
 - **The requirement sweep skips the obligation** while the rule may answer, as it skips one the
-  product rule answered: the rule accepts every collection, which an intersection of bases cannot
+  comparison rule answered: the rule accepts every collection, which an intersection of bases cannot
   state.
 - **Coalescing removes the call.** `𝑐 ▷ Iterable::elements` whose obligation the rule answers is
   replaced by `𝑐` before any other rule reads it, in the tree and in each predicate copy
@@ -5267,7 +5276,7 @@ The answer is one of these:
   answers the obligation. A compiler row over bases states everything at its operands and is never
   selected. An assumption at types naming neither, which a specialization settles, is answered by
   the row its types match;
-- **the product rule** or **the collection rule**
+- **the comparison rule** or **the collection rule**
   ([A product is answered off the table](#a-product-is-answered-off-the-table),
   [A collection is answered off the table](#a-collection-is-answered-off-the-table));
 - **an assumption** in scope, which each use of the definition stating it answers in turn;

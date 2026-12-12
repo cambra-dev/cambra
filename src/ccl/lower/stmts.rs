@@ -3854,7 +3854,7 @@ fn expand_requirement(
             return Err(unsatisfiable(&args));
         }
         use crate::ccl::infer::solver::traits::{product_fields, product_shape};
-        // The trait's product rule is the one instance a product satisfies it by, so a
+        // The trait's comparison rule is the one instance a product satisfies it by, so a
         // requirement between products of one shape states it of each field's components,
         // paired by field.
         if args.iter().all(is_product) {
@@ -3887,7 +3887,7 @@ fn expand_requirement(
         // A product against a type parameter: satisfiable by any use instantiating the
         // parameter at a product of that shape, unless the parameter occurs inside the
         // product, which no finite type satisfies. It is kept as written, an assumption
-        // the product rule defers to (`src/ccl/design/type-parameters.md`, "Obligations
+        // the comparison rule defers to (`src/ccl/design/type-parameters.md`, "Obligations
         // under assumptions").
         let whole: Vec<_> = args
             .iter()
