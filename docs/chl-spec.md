@@ -3977,7 +3977,8 @@ footprints and `await_final` dependencies even when the body makes no assignment
   be a literal or the name of an immutable value, including a named function parameter.
   Each path is checked in the scope of the signature. These regions can occur in clauses
   on definitions, in exact function types, and in exclusions from a capability top.
-  The commit store still uses whole roots.
+  The commit planner uses separate keys for the fields of a record cell and the positions of a
+  tuple cell. A whole-cell read or write uses a single transaction snapshot or commit across them.
 - **A top reaches the variables in scope where it stands.** The direction, not yet implemented, is
   that effect tops are capture-avoiding. When a type moves under a binder that declares a place,
   by weakening or by substitution, that place's effects leave the top as an explicit `except`
