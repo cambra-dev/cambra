@@ -32,6 +32,7 @@ use crate::ccl::infer::solver::traits::{
     Assoc, MethodRow, MethodTarget, Signature, StdTrait, Trait, function_over, replace_params,
 };
 use crate::ccl::infer_var::Origin;
+use crate::ccl::mut_read::selections::Selecting;
 use crate::ccl::ty::TraitRequirement;
 use std::collections::HashMap;
 
@@ -72,16 +73,12 @@ pub(super) fn emit_node_reading(
     ctx.enter_node_capabilities(&expr.node);
     // A read's region is what its uses select (`super::selection`): a type naming a copy of one
     // takes it whole, and a node selecting from an operand takes the operand's selection.
-    ctx.demand_copies_in_types(expr);
-    let operand = crate::ccl::mut_read::selections::selects(expr).map(|(o, _)| o.node_id());
-    if let Some(operand) = operand {
-        ctx.taking.take_from(operand);
-    }
+    let operand = ctx.enter_selecting(expr);
     let outer = ctx.selection.take();
     // One stack frame per node over the whole tree; grow on demand, as the other
     // pass-level walks do.
     let result = crate::util::ensure_sufficient_stack(|| emit_node_inner(expr, reads, ctx));
-    let taken = operand.and_then(|_| ctx.taking.taken());
+    let taken = operand.and_then(|_| ctx.selection_taken());
     let began = std::mem::replace(&mut ctx.selection, outer);
     if result.is_ok() {
         ctx.yield_selection(expr, began, taken);
@@ -5432,7 +5429,7 @@ pub(super) fn writer_tap_histories(
         |argument: Expr, function: Expr, t: Type| Expr::apply(argument, function).with_ty(t);
     fields
         .iter()
-        .filter(|(f, _)| f != crate::ccl::F_WRITES)
+        .filter(|(f, _)| crate::ccl::ccl_utils::is_decision_tap(f))
         .map(|(f, t)| {
             let item_domain;
             let domain = if domain.is_txn() {

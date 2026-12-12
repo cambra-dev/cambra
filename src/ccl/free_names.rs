@@ -260,8 +260,11 @@ impl<'m> Walk<'m> {
             e.walk_ambient_type_slots(|ty| self.ty(ty));
         }
         // A `VarRef` is a `Var`'s name, a write's target or a borrow's root. Reads mode counts
-        // only a `Var`'s.
-        let counts = self.reads.writes || matches!(e.node, TypedExprNode::Var(_));
+        // only a `Var`'s, and a projected write's target, which reads the containing value to
+        // retain its other parts.
+        let counts = self.reads.writes
+            || matches!(e.node, TypedExprNode::Var(_))
+            || matches!(&e.node, TypedExprNode::MutWrite { place, .. } if !place.is_whole());
         for_each_scoped_item(e, &mut |item| match item {
             ScopedItem::VarRef(n) => {
                 if counts {
