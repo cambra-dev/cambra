@@ -2232,9 +2232,19 @@ path through `𝑜.c`, and the sort constraint of a constant on such a path, is 
 `𝑜.#tag == 𝑖`. An unguarded assumption would make `Option::none` contradictory at
 `Option({Int where False})`.
 
-`𝑙 == 𝑟` for two paths to a product or a nominal value encodes structurally: a product's
-components pairwise, and a nominal value's tags and, under each tag, that constructor's payloads.
-Lowering refuses a declaration that reaches itself through its constructors, so the expansion ends.
+A value of a closed structural variant is reached the same way. `𝑜.#tag` is an integer constant
+holding a tag's identity. Each tag has one identity across the query, whatever its position in any
+variant type, so a tag two variant types share reads as one value in both
+(`Encode::variant_tag_id`). The constant belongs to the identities its type admits
+(`Sort::TagSet`). `𝑜.𝑡` is the payload under the tag `𝑡`, and what its type states is assumed under
+`𝑜.#tag == 𝑖` for `𝑡`'s identity `𝑖`, as a constructor's payload is. No term reads a variant
+payload yet, so only an equality builds such a path. An open variant has no encoding.
+
+`𝑙 == 𝑟` for two paths to a product, a nominal value or a closed variant encodes structurally: a
+product's components pairwise, a nominal value's tags and, under each tag, that constructor's
+payloads, and two variants' tags and, under each tag both admit, the payloads at it. Two `Unit`
+components are equal and take no constant. Lowering refuses a declaration that reaches itself
+through its constructors, so the expansion ends.
 
 A path reads through a tuple or record literal: `(𝑎, 𝑏).0` is the path `𝑎`. Inlining writes an
 argument tuple where a function read its parameter, so a path in a type stays a path after the
