@@ -88,6 +88,49 @@ fn a_declared_trait_dispatches_by_type(#[case] call: &str, #[case] expected: i64
     check_scalar(&format!("{SHAPES}\n{call}"), Value::int(expected));
 }
 
+/// Two types of different heads meeting at an operand have no join, so a value that is a `Circle`
+/// or a `Square` is refused as that join where `Area` reads it, though each has an instance, as it
+/// is where nothing reads it (`src/ccl/design/type-inference.md`, "Resolution is incremental").
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::nothing_reads_it(indoc! {"
+    v = Circle::new(2) if c == 1 else Square::new(3)
+    0
+"})]
+#[case::a_summoned_function("summon(Area(_))::area(Circle::new(2) if c == 1 else Square::new(3))")]
+#[case::a_requirement(indoc! {"
+    def total(S, s: S) => Int requires Area(S):
+        summon(Area(S))::area(s)
+    total(Circle::new(2) if c == 1 else Square::new(3))
+"})]
+fn two_types_meeting_at_an_operand_have_no_common_type(#[case] code: &str) {
+    let errors = super::modules::compile_errors(&cambra::ccl::load::LoadedProgram::test(format!(
+        "{SHAPES}\nc = 1\n{code}\n"
+    )));
+    assert!(
+        errors.contains("The values that meet here have no common type")
+            && errors.contains("Conflicting Types: Circle | Square")
+            && !errors.contains("No Area instance"),
+        "{errors}"
+    );
+}
+
+/// A type no instance takes alone is a missing instance, beside the types the trait accepts.
+#[test]
+fn a_type_without_an_instance_is_a_missing_instance() {
+    let code = indoc! {"
+        type Blob = Int
+        def total(S, s: S) => Int requires Area(S):
+            summon(Area(S))::area(s)
+        total(Blob::new(1))
+    "};
+    check_compile_error(
+        &format!("{SHAPES}\n{code}"),
+        "No Area instance for this call: operand 1 is Blob, but the only type accepted there is \
+         Circle or Square",
+    );
+}
+
 /// A definition generic over a declared trait, with its requirement stated, named or
 /// inferred, is specialized per use, and each use's call runs that use's instance.
 #[rstest]

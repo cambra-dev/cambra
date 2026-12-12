@@ -1243,27 +1243,41 @@ fn drop_met_downstream(tree: &Expr, errors: &mut Vec<LocatedInferError>) {
         e.walk_children(|child| collect(child, out));
     }
 
-    let mut joined: HashSet<NodeId> = HashSet::new();
-    for error in errors.iter() {
-        if let InferError::IncompatibleBounds { polarity: true, .. } = error.error
-            && let Some(join) = find(tree, error.node_id)
-        {
-            collect(join, &mut joined);
-        }
-    }
-    if joined.is_empty() {
-        return;
-    }
-    errors.retain(|error| {
+    let is_join = |error: &LocatedInferError| {
         matches!(
             error.error,
             InferError::IncompatibleBounds { polarity: true, .. }
-        ) || !error.related.iter().any(|related| {
+        )
+    };
+    let joins: Vec<HashSet<NodeId>> = errors
+        .iter()
+        .filter(|error| is_join(error))
+        .filter_map(|error| find(tree, error.node_id))
+        .map(|join| {
+            let mut joined = HashSet::new();
+            collect(join, &mut joined);
+            joined
+        })
+        .collect();
+    if joins.is_empty() {
+        return;
+    }
+    // A join's own values come from inside it, as do the values of a join nested in it. So a
+    // join's error is dropped only for a join that does not contain its node. `x + 1`'s operand
+    // meeting the elements of `[1, "a"]` is that list's defect met downstream. A conditional
+    // around `[1, "a"]` does not drop the list's report.
+    errors.retain(|error| {
+        !error.related.iter().any(|related| {
             related.role == RelatedRole::Value
                 && matches!(related.origin, crate::ccl::infer_var::Origin::Node(node)
-                        if joined.contains(&node))
+                        if joins.iter().any(|joined| joined.contains(&node)
+                            && !(is_join(error) && joined.contains(&error.node_id))))
         })
     });
+    assert!(
+        !errors.is_empty(),
+        "dropping the joins' defects met downstream keeps the join each chain starts at"
+    );
 }
 
 /// Whether `expr` holds the [`Error`](crate::ccl::TypedExprNode::Error) placeholder of a

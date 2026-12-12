@@ -627,6 +627,19 @@ fn type_binop_mismatch() {
     )
 }
 
+/// An operand that is an `Int` or a `String` has no type, so `+` reading it is refused as that
+/// join rather than as a missing `Addable` instance.
+#[test]
+fn type_binop_operand_without_a_join() {
+    check_compile_error(
+        indoc::indoc! {r#"
+            c = 1
+            (1 if c == 1 else "a") + 1
+            "#},
+        "Conflicting Types: Int | String",
+    )
+}
+
 /// A parameter's annotation reads the parameters before it and none after it, nor the
 /// parameter itself (`docs/chl-spec.md`, "4.1 `def` — function definition"). A reference to a
 /// later parameter or to its own resolves outward, and with nothing outside to resolve to it is

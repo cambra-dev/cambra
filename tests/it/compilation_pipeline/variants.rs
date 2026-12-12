@@ -2385,7 +2385,7 @@ fn a_variant_comparison_in_a_refinement_is_refused() {
 
 #[rstest]
 #[case::function_payload(r#"`a(\x -> x) == `b(1)"#, "Equatable")]
-#[case::different_payload_types(r#"`a(1) == `a("s")"#, "Equatable")]
+#[case::different_payload_types(r#"`a(1) == `a("s")"#, "Conflicting Types: Int | String")]
 #[case::unordered("`a(1) < `b(1)", "Orderable")]
 fn structural_variant_comparison_refuses_invalid_payloads(
     #[case] source: &str,

@@ -5165,6 +5165,11 @@ downstream would object either.
 
 A position that stays in the second row for the whole program — nothing ever determines it — is not a rejection either. Its obligation simply never narrows, and the variable is reported as unresolved rather than as a missing instance.
 
+Two types of different heads at one position have no join. A second head that leaves no candidate
+is reported as that missing join (`ConstrainError::NoJoin`, which coalesce reports as
+`IncompatibleBounds`), not as a missing instance, whether or not an instance takes it alone. The
+obligation records the first type that narrowed each position (`TraitObligation::arrived`).
+
 ### What an obligation determines
 
 A deposit records what every surviving instance agrees on. It reaches both kinds of position, at opposite polarities:

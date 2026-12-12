@@ -1814,6 +1814,10 @@ pub struct TraitObligation {
     /// What applications of a bounded family it has been offered, where a quantified
     /// assumption answers them ([`narrow_family`](Self::narrow_family)).
     held: RefCell<BTreeMap<u8, Held>>,
+    /// The first type with a head that narrowed each position, an operand's
+    /// ([`narrow`](Self::narrow)) or an argument slot's ([`narrow_arg`](Self::narrow_arg)). A type
+    /// of another head arriving there and leaving no candidate has no join with it.
+    arrived: RefCell<BTreeMap<u8, Type>>,
 }
 
 /// An obligation's answer from a quantified assumption about a bounded family, held until
@@ -2066,6 +2070,7 @@ impl TraitObligation {
             method,
             frames: RefCell::new(HashMap::new()),
             held: RefCell::new(BTreeMap::new()),
+            arrived: RefCell::new(BTreeMap::new()),
             trait_,
             effects: RefCell::default(),
         })
@@ -2122,6 +2127,7 @@ impl TraitObligation {
             effects: RefCell::default(),
             frames: RefCell::new(HashMap::new()),
             held: RefCell::new(original.held.borrow().clone()),
+            arrived: RefCell::new(original.arrived.borrow().clone()),
         });
         if copy
             .held
@@ -2444,6 +2450,7 @@ impl TraitObligation {
             position.deposited.set(false);
         }
         self.held.borrow_mut().clear();
+        self.arrived.borrow_mut().clear();
         true
     }
 
@@ -2641,6 +2648,14 @@ impl TraitObligation {
         });
         self.narrowed.set(true);
         if self.exhausted() {
+            if let Some(first) = head
+                .as_ref()
+                .and_then(|h| self.arrived_of_another_head(pos, h))
+            {
+                return Err(ConstrainError::NoJoin {
+                    types: vec![self.operand_around(pos, &first).1, around],
+                });
+            }
             return Err(ConstrainError::NoTraitInstance {
                 trait_: self.trait_.clone(),
                 position: operand,
@@ -2648,6 +2663,9 @@ impl TraitObligation {
                 accepted,
                 operator: self.operator_node_id,
             });
+        }
+        if head.is_some() {
+            self.arrive(pos, stated);
         }
         if let Type::Nominal(decl, args) = contribution.peel_refinements() {
             self.expand(solver, pos, decl, args, cache)?;
@@ -3172,6 +3190,11 @@ impl TraitObligation {
             drop(candidates);
             self.narrowed.set(true);
             if self.exhausted() {
+                if let Some(first) = self.arrived_of_another_head(pos, head) {
+                    return Err(ConstrainError::NoJoin {
+                        types: vec![first, head.as_type()],
+                    });
+                }
                 return Err(ConstrainError::NoTraitInstance {
                     trait_: self.trait_.clone(),
                     position: pos,
@@ -3181,7 +3204,30 @@ impl TraitObligation {
                 });
             }
         }
+        self.arrive(pos, head.as_type());
         self.try_deposit(solver, cache)
+    }
+
+    /// Record `ty`, which has a head, as having narrowed position `pos`, unless a type did
+    /// before it ([`Self::arrived`](TraitObligation)).
+    fn arrive(&self, pos: u8, ty: Type) {
+        debug_assert!(
+            offered_head(&ty).is_some(),
+            "a position records only a type that narrows it by its head, not {ty}"
+        );
+        self.arrived.borrow_mut().entry(pos).or_insert(ty);
+    }
+
+    /// The type that first narrowed position `pos`, where its head is not `head`. That type and
+    /// one of head `head` have no join, so a failure to narrow by the second is the join's
+    /// failure rather than an instance's, whether or not an instance takes the second alone
+    /// (`src/ccl/design/type-inference.md`, "Resolution is incremental").
+    fn arrived_of_another_head(&self, pos: u8, head: &InstanceHead) -> Option<Type> {
+        self.arrived
+            .borrow()
+            .get(&pos)
+            .filter(|first| offered_head(first).as_ref() != Some(head))
+            .cloned()
     }
 
     /// Answer a **product** contribution at `pos`: by an assumption stating that product
@@ -5551,10 +5597,13 @@ fn deliver(
 ) -> Result<(), ConstrainError> {
     let delivered = offer(solver, obligation, pos, contribution, cache);
     // The obligation is the demand a contribution failed: an edge a deposit drew
-    // further in, failing first, has already recorded its own.
-    if delivered.is_err() {
+    // further in, failing first, has already recorded its own. A missing join is the
+    // operand's own failure, which no requirement demands.
+    if let Err(error) = &delivered {
         obligation.failed.set(true);
-        cache.note_failure_with(value, Some(obligation.required_at()));
+        let demand =
+            (!matches!(error, ConstrainError::NoJoin { .. })).then(|| obligation.required_at());
+        cache.note_failure_with(value, demand);
     }
     delivered
 }
