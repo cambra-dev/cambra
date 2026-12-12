@@ -6,6 +6,7 @@
 //!
 //! - [`predicates`] — refinement-predicate compilation (the lambda-elim →
 //!   simplify sub-pipeline run on each predicate).
+//! - [`aggregate_pushdown`] — aggregate collection values before strength.
 //! - [`groupby`] — the pointful group-by recognizer/rewrite.
 //! - [`iterate`] — the iteration-site materialisation walk
 //!   ([`iterate::insert_iterate_markers`]) and its per-site strategy dispatch.
@@ -37,6 +38,7 @@ use crate::ccl::{
     symbolic::{symbolic, symbolic_typed},
 };
 
+mod aggregate_pushdown;
 mod conditionals;
 mod const_fold;
 mod correlated;
@@ -182,9 +184,12 @@ pub fn run(expr: Expr, instances: &Rc<InstanceTable>, mode: CheckMode) -> Result
 /// lifted (`src/ccl/design/optimization.md`, "Planning a lifted term").
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(super) enum PlanningPhase {
+    /// Factor aggregates of collection values out of a strength's mapped body while its collection
+    /// still has the point-free form lambda elimination produced.
+    AggregatePushdown,
     /// Rewrite every collection-valued value-`Case` into its gated union
-    /// ([`conditionals::realize_conditional_collections`]). It runs first, so every later
-    /// phase sees an ordinary collection rather than needing a `Case` case. Top-down: it
+    /// ([`conditionals::realize_conditional_collections`]). Subsequent phases see ordinary
+    /// collections at the realized sites. Top-down: it
     /// descends into the union it builds, so it reaches each leg's gate.
     RealizeConditionals,
     /// The pointful group-by rewrite ([`groupby::recognize_groupby_sites`]). Top-down: it
@@ -239,7 +244,8 @@ pub(super) enum PlanningPhase {
 }
 
 impl PlanningPhase {
-    const ALL: [PlanningPhase; 10] = [
+    const ALL: [PlanningPhase; 11] = [
+        PlanningPhase::AggregatePushdown,
         PlanningPhase::RealizeConditionals,
         PlanningPhase::RecognizeGroupBy,
         PlanningPhase::EmitCorrelatedFilters,
@@ -266,7 +272,8 @@ impl PlanningPhase {
             | PlanningPhase::EmitCorrelatedFilters
             | PlanningPhase::PairCorrelatedSites => true,
             PlanningPhase::MarkIterationSites | PlanningPhase::InsertPerGroupFilters => false,
-            PlanningPhase::Simplify
+            PlanningPhase::AggregatePushdown
+            | PlanningPhase::Simplify
             | PlanningPhase::FoldConstants
             | PlanningPhase::CompilePredicates
             | PlanningPhase::Cleanup => unreachable!("planning's `{self:?}` lifts no term"),
@@ -321,6 +328,7 @@ fn run_phases(
     let memo = PredMemo::new();
     for phase in phases {
         match phase {
+            PlanningPhase::AggregatePushdown => aggregate_pushdown::run(&mut term),
             PlanningPhase::RealizeConditionals => {
                 conditionals::realize_conditional_collections(&mut term, &mut ctx.witnesses);
                 if root == Root::Lifted {

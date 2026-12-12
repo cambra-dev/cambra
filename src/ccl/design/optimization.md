@@ -661,7 +661,7 @@ carries, it is compiled to point-free form and stays a statement: it holds no pl
 types stating one predicate compare equal. Where planning lifts it into the tree to run, it is a
 term like any other.
 
-Planning runs one list of phases, `PlanningPhase`: conditional realization, group-by recognition,
+Planning runs one list of phases, `PlanningPhase`: aggregate pushdown, conditional realization, group-by recognition,
 correlated filters, `simplify`, correlated pairing, constant folding, the iteration walk, predicate
 compilation (`compile_refinement_predicates`), per-group filters, and a last `simplify`. The
 program runs every phase (`run`). A term lifted into the tree during one of them runs, where it is
@@ -795,6 +795,48 @@ whose leaf type mentions a type parameter, as a group does, is not paired under 
 its parameter would be the source's where the body names its own. A composition over a dependent
 source makes the bodies of the strengths over its values generalized ([A generator over a dependent
 source composes with its source](#a-generator-over-a-dependent-source-composes-with-its-source)).
+
+### Aggregate pushdown
+
+After loop recognition, aggregate pushdown moves a total aggregate of each collection value before
+the strength that pairs it with the enclosing row. Group-by recognition then plans the grouping
+inside the resulting producer. Correlated pairing applies the same rule to a strength it creates.
+If the body factors as `𝑏(𝑥, 𝑣) = ℎ(𝑥, 𝑞(𝑣))`, planning maps
+`𝑞` over the values of `𝐹(𝑥)` under their original keys and maps `ℎ` over the new pairs.
+For `sum([x + 1 for x in g]) + y`, `𝑞` maps the increment over the group and sums it,
+and `ℎ` adds the resulting scalar to the enclosing value. A constant collection shares the mapped fold across enclosing
+rows, including when a filter on the enclosing generator selects no rows. A filter on
+group elements travels with their map and fold. A predicate that reads the enclosing
+row needs the paired input, and a fold used inside a conditional stays in that branch.
+
+The same rule applies to the enclosing row. If the body reads each side only through
+`𝑝(𝑥)` and `𝑞(𝑣)`, the strength pairs those two results. It computes `𝑝` on its row
+input and maps `𝑞` over the values of `𝐹(𝑥)`. The source `𝐹` still receives the
+original row, so a generator over the members of `g` can enumerate them while the
+row side computes `sum(g)`. If strength already projects a part of the row, the
+outer aggregate follows that projection.
+
+By planning, transaction and mutation lowering have encoded ordered reads and writes in the
+dataflow, and channelization has routed feeds ([Discharging capabilities](type-inference.md#discharging-capabilities)).
+The moved builtin consumes the group as data under its original keys. Its producer stays in its
+original scope, so a positional input reading keeps its position and a transaction read keeps
+its dependency on the writer. Independent folds may run in either order.
+
+```text
+𝐶 ▷ const ▷ strength_over ≫ ((.1 ≫ sum, .0) ▷ zip ≫ add) ▷ map
+    ⟹  (𝐶 ≫ sum) ▷ const ▷ strength_over ≫ ((.1, .0) ▷ zip ≫ add) ▷ map
+```
+
+`aggregate_pushdown` reads the head of compositions and the arms of eager zips. For a side to move, each
+read of its pair field (`.0` or `.1`) must reach an aggregate with a bounded scalar result and an identity on
+empty input. The prefix can compose group-local projections, scalar primitives, eager zips,
+maps and filters. Identical typed prefixes share a result. Different element maps or filter
+predicates give distinct results even when they end in the same fold. Operations following
+the aggregate stay in the mapped body. A plain field read, a conditional read, or a
+narrowing in the body keeps the original plan.
+Each collection keeps its key binder and function kind. The strength builtin's input and
+result share its quantifier, and each retargeted body node keeps its own. An inner source whose result
+type depends on the enclosing row keeps its original collection type.
 
 ---
 
