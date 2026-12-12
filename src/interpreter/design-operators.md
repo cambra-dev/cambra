@@ -104,8 +104,10 @@ the run. Equal adjacent offsets represent an empty group. The codomain has one r
 and a nested collection introduces another set of grouped runs. Records may occur between levels.
 
 `domain_predicate` states which key paths are complete, including all values below them.
-`is_terminal()` reads universal completion for a collection, the completion flag for a store,
-and the single-row completion flag for an aggregate. A scalar is terminal when its column is
+For a collection, `is_terminal()` uses the same coverage rule as `rows_complete`. A statement
+can cover some keys while held complete values cover the rest. On a Boolean domain, holding
+complete values at both keys suffices. For a store, `is_terminal()` reads the completion flag,
+and for an aggregate it reads the single-row completion flag. A scalar is terminal when its column is
 nonempty; a record requires every field to be terminal. Terminality does not prevent release
 of data already consumed.
 
@@ -1013,12 +1015,21 @@ of a record field, has not arrived. The selector states only the rows it holds: 
 arrives is the input's statement of its keys, so over an outer live source the selected collection
 stays open until that source's rows are complete.
 
-A level's statement need not name every complete key it holds. A held key is also complete where
-`Tile::to_guard` names its value whole (`TileGuard::whole_keys`): a held scalar, a collection value
-whose own level states it complete beneath the key, or a record row whose fields completed in
-separate deliveries, none of which states the row. `Tile::complete_keys` reads both sources, and
-`Tile::complete_key_set` answers the same question one key at a time. An operator deciding whether
-a held key is complete reads one of them, not `domain_predicate`.
+A level's statement need not name every complete path it holds. A held path is also complete where
+its value is complete (`Tile::rows_complete`), whether or not any statement names it. A scalar is
+complete once held, an accumulator once terminal, and a store once its domain is closed. A record
+row is complete once every field has arrived and is complete, including fields that completed in
+separate deliveries. A collection value is complete once its level states every key beneath the
+path, apart from held keys whose values are complete. Unless its keys follow the level beneath
+([Keys that follow the level beneath](#keys-that-follow-the-level-beneath)), a statement at a deeper
+level does not complete it: the collection can still gain a key whose group is empty. The release
+guard does not decide completeness. It names a value whole once everything beneath it is
+releasable ([Guard normalization](#guard-normalization)), and a releasable value can still grow.
+`Tile::complete_paths_at` reads both sources at a level: the paths `completion_at` states, and the
+held paths whose values are complete. `Tile::complete_keys` is its answer at the outermost level,
+and `Tile::complete_key_set` answers the same question there one key at a time. An operator
+deciding whether a held key is complete reads one of the two rather than the statement alone, as
+`MapResult` does through `complete_key_set` to settle an argument.
 
 ## The notification contract
 
