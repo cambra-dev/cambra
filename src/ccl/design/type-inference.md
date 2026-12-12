@@ -5919,7 +5919,8 @@ What is pushed only grows: each step makes its decision as it is crossed, and wh
 the path it took (`Pushed`). A decision waiting on a fact still open rides along instead, as the
 step making it, in the entry's guard, and is made where the capability is read (`Step::waits`): an
 edge waiting on a kind not yet settled, an exception whose type a bound, a `try` or a stated clause
-decides, a requirement whose answer is open, and every step leaving a hole, whose bounds its
+decides, a requirement whose answer is open, a transaction requirement whose realm a block's
+discharge or a bound compares before it resolves, and every step leaving a hole, whose bounds its
 definition sets when its body closes. An exception's current resolved type can change as a use
 adds bounds, so a filter deciding it is deferred. A guard on an individual capability is a
 conjunction of tests (`Guard::Tests`). A top or clause parameter can also have items subtracted
