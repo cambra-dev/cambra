@@ -481,6 +481,15 @@ pub(super) struct TypeParamScope {
 /// caller should call [`take_sources`](Self::take_sources) and
 /// [`take_sink_bindings`](Self::take_sink_bindings) to drain both maps and
 /// register each entry with the appropriate downstream contexts.
+/// The compiler-supplied `Ref` declaration, one per compilation ([`NominalDecl::reference`]).
+pub(super) struct RefDecl(pub(super) Rc<NominalDecl>);
+
+impl Default for RefDecl {
+    fn default() -> Self {
+        Self(NominalDecl::reference())
+    }
+}
+
 #[derive(Default)]
 pub struct LoweringContext {
     /// The names the prelude binds that some module of the program declares itself
@@ -707,6 +716,8 @@ pub struct LoweringContext {
     /// `c[k]` answers, which [`exprs::lower_subscript`] stamps on the lookup it builds
     /// (`docs/chl-spec.md`, "9.16 The std root").
     pub(super) std_option: Option<Rc<NominalDecl>>,
+    /// The compiler-supplied `Ref`, which `Ref(V)` and `ref(x)` name.
+    pub(super) ref_decl: RefDecl,
 
     /// Shadow-depth counter keyed by surface spelling: how many enclosing local
     /// binders — loop targets, comprehension generators, lambda/`def` params —

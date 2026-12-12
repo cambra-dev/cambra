@@ -4189,6 +4189,10 @@ fn lower_type_expr_inner(
                         ctx.resolved_nominal(annotation.span, id, &decl);
                         nominal_application(annotation.span, decl, &[], ctx)
                     }
+                    None if id.as_str() == crate::ccl::nominal::REF => {
+                        let decl = Rc::clone(&ctx.ref_decl.0);
+                        nominal_application(annotation.span, decl, &[], ctx)
+                    }
                     None => Err(LoweringError::unsupported(
                         annotation.span,
                         format!("unknown type annotation: {id}"),
@@ -5015,6 +5019,7 @@ pub const RESERVED_TYPE_NAMES: &[&str] = &[
     "Map",
     "Mut",
     "Cell",
+    "Ref",
     "Set",
 ];
 
@@ -5396,11 +5401,15 @@ pub(super) fn qualified_nominal(
 
 /// How many arguments an application of `decl` written in the current module supplies. The
 /// declaring module writes every declared parameter, and another module writes `decl`'s written
-/// parameters ([`NominalDecl::written_params`]).
+/// parameters ([`NominalDecl::written_params`]). No module declares the compiler's `Ref`, and an
+/// application of it may leave out its realm, `Ref(V)`.
 pub(super) fn nominal_written_arity(
     decl: &NominalDecl,
     ctx: &LoweringContext,
 ) -> std::ops::RangeInclusive<usize> {
+    if decl.is_reference() {
+        return 1..=decl.written_params().len();
+    }
     let own_module = ctx.module.labels.as_ref().map_or(&[][..], |m| m.segments());
     let written_arity = if own_module == decl.module.as_slice() {
         decl.declared_params().len()
@@ -6071,6 +6080,11 @@ fn lower_type_application(
         )
     };
     match head {
+        // The compiler-supplied `Ref(V, R)` ([`NominalDecl::reference`]).
+        crate::ccl::nominal::REF => {
+            let decl = Rc::clone(&ctx.ref_decl.0);
+            nominal_application(span, decl, args, ctx)
+        }
         "Feed" => {
             let [value] = args else {
                 return Err(arity_err("one value type"));

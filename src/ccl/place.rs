@@ -2,24 +2,49 @@
 
 use crate::ccl::{Duplicate, Expr, Ids, Lit, Name, Occurrence, ProjKey, Type, TypedExprNode};
 
-/// The binders of the root cells `expr` declares: its declarations whose storage is
+/// The declaration of a root cell.
+pub struct RootCell {
+    /// The tag of the cell's allocation site, which its references' address carries
+    /// ([`address_type`]). `None` for a cell no source declaration writes.
+    pub site: Option<crate::ccl::Label>,
+}
+
+/// The root cells `expr` declares, by binder: its declarations whose storage is
 /// [`crate::ccl::StorageKind::Cell`]. A cell's identity is its α-unique binder, so a local
 /// spelled like one is not one. A borrowed parameter has no storage of its own; on the
 /// inlined tree its writes name the caller's cell instead.
-pub fn root_cells(expr: &Expr) -> std::collections::HashSet<Name> {
-    fn go(expr: &Expr, out: &mut std::collections::HashSet<Name>) {
+pub fn root_cells(expr: &Expr) -> std::collections::HashMap<Name, RootCell> {
+    fn go(expr: &Expr, out: &mut std::collections::HashMap<Name, RootCell>) {
         if let TypedExprNode::MutDecl {
             binding, storage, ..
         } = &expr.node
             && storage.is_cell()
         {
-            out.insert(binding.name.clone());
+            let site = binding
+                .site
+                .as_ref()
+                .map(|site| crate::ccl::Label::new(site.tag()));
+            out.insert(binding.name.clone(), RootCell { site });
         }
         expr.walk_children(|c| go(c, out));
     }
-    let mut out = std::collections::HashSet::new();
+    let mut out = std::collections::HashMap::new();
     go(expr, &mut out);
     out
+}
+
+/// The allocation-site tag of every root cell declared by a program.
+pub(crate) fn root_cell_sites(expr: &Expr) -> std::collections::HashMap<Name, crate::ccl::Label> {
+    root_cells(expr)
+        .into_iter()
+        .filter_map(|(name, cell)| Some((name, cell.site?)))
+        .collect()
+}
+
+/// An address at one allocation site. Root declarations use the singleton Unit key;
+/// allocated cells use the site's own address type.
+pub(crate) fn address_type(site: &crate::ccl::Label, key: Type) -> Type {
+    Type::variant(vec![(crate::ccl::FieldKey::Name(site.clone()), key)])
 }
 
 /// How a source parameter receives its argument. Lowering infers a borrow from a parameter

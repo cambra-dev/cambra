@@ -258,12 +258,13 @@ feature on this crate that only one of its consumers enables.
 ### Rows that differ from the spec
 
 [chl-spec.md, "7. Built-in functions and sources"](../docs/chl-spec.md#7-built-in-functions-and-sources)
-is the specification for most rows. Six rows are specified in other sections:
+is the specification for most rows. These rows are specified in other sections.
 
 - `set`, `map`, and `empty_map` in
   [chl-spec.md, "3.11 List, tuple, record literals"](../docs/chl-spec.md#311-list-tuple-record-literals).
 - `begin` and `await_final` in
   [chl-spec.md, "8. Mutability, transactions, and feeds"](../docs/chl-spec.md#8-mutability-transactions-and-feeds).
+- `ref` in [chl-spec.md, "References to root cells"](../docs/chl-spec.md#references-to-root-cells).
 - `summon` in [chl-spec.md, "Summoning an instance"](../docs/chl-spec.md#summoning-an-instance).
 
 These rows and the spec disagree:

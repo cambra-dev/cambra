@@ -173,7 +173,12 @@ A keyless leaf predicate is `True` for every enclosing path, `False` for none, o
 `Qualified { enclosing, here: True }` for the selected paths. It selects whole cells, not
 portions of a scalar value.
 
-`intersect` and `union` combine regions. Record guards combine field by field.
+`intersect` and `union` combine regions. Record guards combine field by field, and union guards
+tag by tag. A union guard may name fewer tags than its tiling: a producer typed at a narrower
+variant than its consumer, as one cell's reference is where a reference to either of two cells is
+expected, releases only the tags its values can carry. A tag a guard does not name holds nothing
+there, so `union` keeps each arm either guard names and `intersect` keeps the arms both name
+(`union_arms`, `intersect_arms`).
 `is_universal` and `is_empty` test the extremes; there are no separate universal/empty
 guard variants. An empty guard annihilates intersection.
 
