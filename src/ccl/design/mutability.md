@@ -334,8 +334,10 @@ solver, the default realm's included.
 
 The `Transaction` requirement carries the realm type `R`, not the commit domain, so a use of a
 function whose clause names a realm type parameter instantiates the realm with the use's other
-types. A block discharges a requirement whose resolved realm is its own (`Requirement::implied_by`),
-and reports one whose resolved realm is not by the same test (`InferCtx::transaction_realm_errors`).
+types. A block discharges a requirement whose resolved realm is its own (`Requirement::implied_by`).
+A requirement crossing the block is related to its realm first (`Step::relate_discharged`), and one
+whose relation failed is reported there and discharged. One held behind a deferred step crosses
+unrelated, passes the block, and is reported where it is unsupplied (`Filter::admits`).
 A realm instantiated at a use resolves as emission constrains the use's types, so a resolution
 computed before then may not yet discharge the requirement. Settlement invalidates cached
 capability resolutions (`capability_types_settled`), and the block's filter decides again by the

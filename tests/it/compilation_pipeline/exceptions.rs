@@ -583,7 +583,7 @@ fn raise_clauses(#[case] code: &str, #[case] expected: i64) {
                 e
         y
     "},
-    "does not list"
+    "Type mismatch for the exception type the definition's clause lists: expected String, found Int"
 )]
 fn refused(#[case] code: &str, #[case] needle: &str) {
     check_compile_error(code, needle);
@@ -1447,6 +1447,26 @@ fn an_exception_through_a_function_parameter(
             {call}
         "},
         Value::Int(expected),
+    );
+}
+
+/// A type parameter only a parameter's `Raise(E)` clause names is fixed by the function each use
+/// passes there (`docs/chl-spec.md`, "Type parameters").
+#[test]
+fn a_raise_parameter_only_a_clause_names_is_fixed_by_the_argument() {
+    check_scalar(
+        indoc! {r#"
+            def boom(n: Int) => Int:
+                raise "bad"
+            def call(E, g: (Int => Int causes Raise(E)), n: Int) => Int causes Raise(E):
+                g(n)
+            y = try:
+                    call(boom, 1)
+                except String as e:
+                    7
+            y
+        "#},
+        Value::Int(7),
     );
 }
 

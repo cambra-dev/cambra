@@ -95,6 +95,11 @@ pub(super) fn lower_clauses(
         for (span, lowered) in context_requirements(item, ctx)? {
             match lowered {
                 Lowered::Capability(r) => {
+                    if r.transaction_realm()
+                        .is_some_and(|realm| matches!(realm, crate::ccl::Type::SharedHole(_)))
+                    {
+                        refuse_hole_in_signature(span, ctx)?;
+                    }
                     set.requires.insert(r);
                 }
                 Lowered::Param(p) => {
@@ -679,11 +684,11 @@ fn context_requirement(
                 crate::ccl::Type::Nominal(..) | crate::ccl::Type::Param(_) => {
                     Ok(Lowered::Capability(Requirement::transaction_in(&ty)))
                 }
-                // `docs/chl-spec.md`, "Inferred realms".
-                crate::ccl::Type::Hole => Err(LoweringError::internal(
-                    realm.span,
-                    "inferring a written realm, `Transaction(_)`, is not built yet",
-                )),
+                // A `_` realm is inferred as any `_` type is, one variable wherever inference
+                // reads the clause (`docs/chl-spec.md`, "Inferred realms").
+                crate::ccl::Type::Hole => Ok(Lowered::Capability(Requirement::transaction_in(
+                    &ctx.fresh_shared_hole(),
+                ))),
                 _ => Err(LoweringError::unsupported(
                     realm.span,
                     "a transaction requirement takes a realm type",

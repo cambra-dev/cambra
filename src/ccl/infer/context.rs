@@ -179,6 +179,11 @@ pub(super) struct InferCtx {
     ordered_loops: Vec<OrderedLoop>,
     /// The transaction blocks emitted and their body capabilities.
     capability_transactions: Vec<TransactionBody>,
+    /// How many of the run's failed relations have been taken as errors, and the nodes and the
+    /// pairs of disagreeing items reported ([`Self::take_relation_failures`]).
+    relations_taken: usize,
+    relation_nodes: HashSet<NodeId>,
+    relation_pairs: HashSet<(NodeId, NodeId)>,
     /// Each `try` emitted, innermost first: a `try` is recorded once its body is emitted.
     capability_tries: Vec<TryFrame>,
     /// Each `raise`'s node and the type of what it raises, which must be one the compiler carries
@@ -666,7 +671,6 @@ struct TryFrame {
 struct TransactionBody {
     node: NodeId,
     var: Rc<CapabilityVar>,
-    domain: Type,
     valued: bool,
 }
 
@@ -997,6 +1001,9 @@ impl InferCtx {
             effect_loops: Vec::new(),
             ordered_loops: Vec::new(),
             capability_transactions: Vec::new(),
+            relations_taken: 0,
+            relation_nodes: HashSet::new(),
+            relation_pairs: HashSet::new(),
             capability_tries: Vec::new(),
             effect_raises: Vec::new(),
             marks: HashMap::new(),
@@ -1772,33 +1779,6 @@ impl InferCtx {
         kept
     }
 
-    pub(super) fn transaction_realm_errors(&mut self) -> Vec<LocatedInferError> {
-        let mut errors = Vec::new();
-        for body in &self.capability_transactions {
-            let active = Requirement::transaction_of_domain(&body.domain);
-            for located in body.var.resolved(&mut self.solver) {
-                let Capability::Requires(requirement) = &located.item else {
-                    continue;
-                };
-                // The block's filter discharges what `implied_by` accepts; this reports by the
-                // same test, so a body's transaction requirement is either discharged or reported.
-                if requirement.transaction_realm().is_none()
-                    || requirement.implied_by(&mut self.solver, &active)
-                {
-                    continue;
-                }
-                errors.push(LocatedInferError::new(
-                    InferError::WrongTransactionRealm {
-                        active: active.to_string(),
-                        required: requirement.resolved_types(&mut self.solver).to_string(),
-                    },
-                    located.at.unwrap_or(body.node),
-                ));
-            }
-        }
-        errors
-    }
-
     /// What was emitted that causes nothing and so does nothing: each `with begin():` block in
     /// statement position whose body writes and feeds nothing (`docs/chl-spec.md`, "8.2
     /// Transactions: `with begin():`"), then each expression statement outside those blocks
@@ -1897,9 +1877,17 @@ impl InferCtx {
         }
     }
 
-    /// `item` as a capability a written clause states, bound where the variable it names binds.
+    /// `item` as a capability a written clause states, bound where the variable it names binds,
+    /// its type operands normalized as annotations are.
     fn stated_capability(&mut self, item: Capability) -> LocatedCapability {
         let item = match item {
+            Capability::Causes(Effect::Raise(raised)) => {
+                let ty = self.normalize_annotation(&raised.ty);
+                Capability::Causes(Effect::Raise(crate::ccl::capabilities::Raised {
+                    ty,
+                    ..raised
+                }))
+            }
             Capability::Requires(r) if r.transaction_realm().is_some() => {
                 let realm = self.normalize_annotation(r.transaction_realm().unwrap());
                 Capability::Requires(Requirement::transaction_in(&realm))
@@ -1928,6 +1916,41 @@ impl InferCtx {
             other => other,
         };
         LocatedCapability { item, at: None }
+    }
+
+    /// Relate the realms of the transaction requirements a `def`'s clause states, `written`
+    /// normalized: a context supplies one transaction, so they name one realm
+    /// (`docs/chl-spec.md`, "Inferred realms"). The clause's items entered nowhere, so where two
+    /// disagree the error is reported at the clause, before the clause bounds anything.
+    fn written_realms_agree(
+        &mut self,
+        written: &crate::ccl::capabilities::Written,
+    ) -> Result<(), LocatedInferError> {
+        let realms: Vec<Type> = written
+            .set
+            .requires
+            .iter()
+            .filter_map(Requirement::transaction_realm)
+            .cloned()
+            .collect();
+        let at = || {
+            "the realm of the one transaction a context supplies, which a clause states".to_string()
+        };
+        // The clause is what disagrees, and no node of its own stands for it.
+        let in_clause = |mut located: LocatedInferError| {
+            located.error = InferError::WrittenClause {
+                error: Box::new(located.error),
+                at: written.at,
+            };
+            located
+        };
+        if let Some((first, rest)) = realms.split_first() {
+            for realm in rest {
+                self.require_sub(realm, first, &at).map_err(in_clause)?;
+                self.require_sub(first, realm, &at).map_err(in_clause)?;
+            }
+        }
+        Ok(())
     }
 
     /// The capability variable each parameter `set` names opened to.
@@ -2280,6 +2303,17 @@ impl InferCtx {
                 },
             )
             .collect();
+        written.set.causes = written
+            .set
+            .causes
+            .into_iter()
+            .map(
+                |e| match self.stated_capability(Capability::Causes(e)).item {
+                    Capability::Causes(e) => e,
+                    _ => unreachable!("normalizing an effect preserves its direction"),
+                },
+            )
+            .collect();
         written
     }
 
@@ -2573,6 +2607,34 @@ impl InferCtx {
         if self.scopes.lookup(name).is_some_and(|b| b.poisoned) {
             self.poisoned_reads += 1;
         }
+    }
+
+    /// The type mismatch of each relation of a capability's type operands that failed since the
+    /// last were taken, at the node the capability entered, or at `fallback` where it entered at
+    /// none ([`crate::ccl::capabilities::FailedRelation`]). One conflict fails at each variable
+    /// holding both sides, in each use's copy too, and each side can arrive second, so a node is
+    /// reported once, and so is a pair of items that disagree.
+    pub(super) fn take_relation_failures(&mut self, fallback: NodeId) -> Vec<LocatedInferError> {
+        let failures = crate::ccl::capabilities::failed_relations(&self.solver);
+        let new = failures[self.relations_taken..].to_vec();
+        self.relations_taken = failures.len();
+        let mut errors = Vec::new();
+        for failure in new {
+            let node = failure.capability.at.unwrap_or(fallback);
+            if self.relation_nodes.contains(&node) {
+                continue;
+            }
+            if let Blame::Agrees(Some(other)) = failure.blame
+                && !self
+                    .relation_pairs
+                    .insert((node.min(other), node.max(other)))
+            {
+                continue;
+            }
+            self.relation_nodes.insert(node);
+            errors.push(super::relation_error(&mut self.solver, failure, node));
+        }
+        errors
     }
 
     /// Enter `node`'s rule, returning the previous node for the caller to
@@ -4712,6 +4774,7 @@ impl Typing for InferCtx {
             && let Repr::Written(written) = capabilities.repr()
         {
             let written = self.normalize_written(written);
+            self.written_realms_agree(&written)?;
             // A parameter the clause names is what the body passes on, so it flows in; at an
             // instance's function it is the instance's associated effect type, which the body
             // defines beyond what the signature lists, so the body flows out to it instead,
@@ -5245,12 +5308,7 @@ impl Typing for InferCtx {
         self.bind_capability_name(name, ty, true, storage);
     }
 
-    fn transaction_body<R>(
-        &mut self,
-        domain: &Type,
-        valued: bool,
-        f: impl FnOnce(&mut Self) -> R,
-    ) -> R {
+    fn transaction_body<R>(&mut self, valued: bool, f: impl FnOnce(&mut Self) -> R) -> R {
         // The body collects on a variable of its own, which no commit may reach, directly or
         // through a call: transactions do not nest (`docs/chl-spec.md`, "8.2 Transactions:
         // `with begin():`"). The bound is copied with the variable at each instantiation, so
@@ -5294,12 +5352,8 @@ impl Typing for InferCtx {
             .map(Rc::clone)
             .expect("a block's body holds its variable from the start");
         self.leave_node_capabilities();
-        self.capability_transactions.push(TransactionBody {
-            node,
-            var,
-            domain: domain.clone(),
-            valued,
-        });
+        self.capability_transactions
+            .push(TransactionBody { node, var, valued });
         r
     }
 

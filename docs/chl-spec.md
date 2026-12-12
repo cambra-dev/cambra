@@ -4296,7 +4296,9 @@ first("a", "b")   # T = String
   requirement whose other positions are determined
   ([Trait requirements](#trait-requirements)). Any other type parameter is an
   error at the definition. In `def stamp(B, T <: {at: B}, a: T) => {B, T}`, `a` determines `T`
-  and `T`'s bound determines `B`.
+  and `T`'s bound determines `B`. A type in an annotation's clause appears in the annotation: in
+  `def call(E, g: (Int => Int causes Raise(E)), n: Int)`, the function a call passes for `g`
+  determines `E`.
 
   > **Direction [Decided] — determined by the use.** A type parameter may instead appear only in
   > the result, and each use determines it from the type the use requires. `Map::empty` has type
@@ -5732,12 +5734,24 @@ its cell.
 
 #### Inferred realms
 
-**[Decided]** — the rules of this section.
+A context supplies one transaction, so the transaction requirements of what one context runs name
+one realm. This covers the requirements a definition's body reaches, the items of one clause, and a
+block's body together with the block's own `Transaction(R)`. Two requirements naming different
+realms are a type mismatch, as two annotations requiring one value to have two types are. A value
+choosing between two functions, such as `a if c else b`, requires what each requires, so functions
+whose transactions are in different realms have no common type, whether or not the value is called.
 
-A sole written `Transaction(_)` infers the realm from the transaction requirements of the
-definition or of the function supplied at a written function type. The accesses must agree on one
-realm. A type parameter that appears only in a `Transaction(R)` clause of a parameter's function
-type is fixed by the function supplied there.
+A written `Transaction(_)` is a realm the definition infers: the one its transaction requirements
+name. Where nothing in the definition fixes it, the definition is generic in its realm, and each
+block calling it fixes it. A type parameter that appears only in a `Transaction(R)` clause of a
+parameter's function type is fixed by the function supplied there.
+
+```python
+def bump(n: Int) requires Transaction(_):
+    stock += n          # the realm of `stock`
+def plus(n: Int) => Int requires Transaction(_):
+    n + 1               # the realm of each block calling it
+```
 
 #### A block is also the value it computes
 
