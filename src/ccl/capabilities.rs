@@ -3405,8 +3405,9 @@ impl Pushed {
 
 impl Step {
     /// Whether this step's decision on `capability` waits on a fact still open: an edge waiting on
-    /// a kind not yet settled, or an exception whose type, or an ordering requirement whose answer,
-    /// is still open where a bound, a catch or a stated clause decides it.
+    /// a kind not yet settled, an exception whose type, or an ordering requirement whose answer,
+    /// is still open where a bound, a catch or a stated clause decides it, or a transaction
+    /// requirement whose realm is still open where a block's discharge or a bound decides it.
     fn waits(&self, solver: &mut Solver, capability: &LocatedCapability) -> bool {
         if let Some(kind) = &self.filter.when_data
             && matches!(kind.resolved_in(solver), crate::ccl::ty::KindPin::Unpinned)
@@ -3429,7 +3430,16 @@ impl Step {
                 filters || (written && raised.decided_type(solver).is_none())
             }
             Capability::Requires(r) => {
-                (r.ordering().is_some() && (written || filters)) || !self.filter.stated.is_empty()
+                (r.ordering().is_some() && (written || filters))
+                    || !self.filter.stated.is_empty()
+                    || (r.transaction_realm().is_some()
+                        && (written
+                            || self
+                                .filter
+                                .discharges
+                                .iter()
+                                .any(|d| d.transaction_realm().is_some()))
+                        && !realm_resolved(solver, r))
             }
             _ => false,
         }
@@ -3480,6 +3490,15 @@ impl Step {
         };
         holds && self.source.uppers(solver).is_empty() && self.source.state(solver).hole.is_none()
     }
+}
+
+/// Whether transaction requirement `r`'s realm resolves to a type holding no variable. A block's
+/// discharge and a written bound compare realms by resolved type ([`Requirement::implied_by`]), so
+/// one still holding a variable is decided where the requirement is read.
+fn realm_resolved(solver: &mut Solver, r: &Requirement) -> bool {
+    r.resolved_types(solver)
+        .transaction_realm()
+        .is_some_and(|realm| !crate::ccl::subst::type_contains_infer(realm))
 }
 
 /// Whether a filter can change this capability by subtracting items from it.
