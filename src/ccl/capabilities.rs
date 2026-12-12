@@ -8,6 +8,7 @@
 use crate::ccl::infer::solver::Closed;
 use crate::ccl::infer::solver::Solver;
 use crate::ccl::infer::solver::Vars;
+use crate::ccl::infer::solver::constrain::ConstrainError;
 use crate::ccl::infer::solver::state::Home as SolverHome;
 use crate::ccl::infer::solver::var::{Solved, SolverVar};
 use crate::ccl::place::{EvaluatedKey, Footprint, FootprintStep};
@@ -2857,6 +2858,8 @@ pub(crate) struct CapabilityRun {
     try_edges: Vec<TryEdge>,
     /// Whether the capability operand types are settled ([`capability_types_settled`]).
     settled: bool,
+    /// Each relation of a capability's type operands that failed ([`FailedRelation`]).
+    failed_relations: Vec<FailedRelation>,
 }
 
 /// Each `try` clause of the run taking part of the type of an exception its body
@@ -3145,6 +3148,9 @@ pub(crate) struct CapabilityState {
     /// The sets this variable may not exceed, checked once emission is complete
     /// ([`exceeded_uppers`]).
     uppers: Vec<Upper>,
+    /// The bounds of deeper variables this one flows into, each with the steps between and
+    /// extruded at this variable's level: what arrives here is related to them ([`reach`]).
+    reached: Vec<Reached>,
     /// Where the written function type this variable stands for is written, when a clause
     /// of it ends in `_`, which a bounded clause it reaches then bounds
     /// ([`CapabilityVar::bound_holes_reaching`]).
@@ -3199,8 +3205,9 @@ pub(crate) type Chain = Rc<[Step]>;
 /// and whether a step admits an exception whose type, or a requirement whose answer, is still open.
 /// For an individual capability these steps keep or drop the item. For a top or clause
 /// parameter, a step can subtract capabilities. Once a decision on either is deferred, each
-/// remaining step that subtracts or checks what was subtracted is held in order, so that it reads
-/// the preceding step's result ([`Step::order_free`]).
+/// remaining step that subtracts is held in order behind it, and so is each step after it that
+/// checks what was subtracted, so that it reads the preceding step's result
+/// ([`Step::transforms`], [`Step::order_free`]).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Pushed {
     Item(LocatedCapability, Guard),
@@ -3362,7 +3369,11 @@ impl Pushed {
                         && !guard.is_empty()
                         && (capability.item.footprint().is_some()
                             || capability.item.any_key(&|_| true)
-                            || !step.order_free(solver)
+                            || step.transforms(&capability.item)
+                            || (!step.order_free(solver)
+                                && guard
+                                    .iter()
+                                    .any(|earlier| earlier.transforms(&capability.item)))
                             || guard.iter().any(|earlier| {
                                 earlier.filter.keys.is_some()
                                     || earlier
@@ -3442,6 +3453,26 @@ impl Step {
                         && !realm_resolved(solver, r))
             }
             _ => false,
+        }
+    }
+
+    /// Whether passing this step can change `item`, a top or a clause parameter held behind a
+    /// deferred step, rather than only keep or stop it: its `except` subtracts from either, what
+    /// it discharges from a top, and its keys restate a top's. An item it does not change reaches
+    /// the next step as it was pushed, so behind deferred steps that change nothing, every check
+    /// reads the item the entry holds, and a step that does not wait is decided as it is crossed.
+    fn transforms(&self, item: &Capability) -> bool {
+        match item {
+            Capability::Param(p) => {
+                !self.filter.except.is_empty() || p.except.iter().any(|i| i.footprint().is_some())
+            }
+            Capability::Every(t) => {
+                !self.filter.except.is_empty()
+                    || !self.filter.discharges.is_empty()
+                    || self.filter.keys.is_some()
+                    || t.except.iter().any(|i| i.footprint().is_some())
+            }
+            _ => item.footprint().is_some(),
         }
     }
 
@@ -3588,6 +3619,104 @@ pub(crate) fn relate(
             for (after, next) in target.out_edges(solver) {
                 work.push((Rc::clone(&source), after, then(&chain, &next)));
             }
+            // `target` reads `source` and never receives a push from it, so each bound it, or a
+            // deeper variable it flows into, states is related at `source` instead.
+            for upper in target.uppers(solver) {
+                reach(solver, &source, Rc::clone(&chain), &target, &upper);
+            }
+            for reached in target.reached(solver) {
+                reach(
+                    solver,
+                    &source,
+                    then(&chain, &reached.chain),
+                    &reached.target,
+                    &reached.upper,
+                );
+            }
+        }
+    }
+}
+
+/// One of `target`'s bounds as a shallower variable flowing into `target` relates what arrives
+/// at it, across `chain`, the steps between ([`CapabilityVar::arrived`]).
+#[derive(Debug, Clone)]
+pub(crate) struct Reached {
+    chain: Chain,
+    target: Rc<CapabilityVar>,
+    /// The bound, extruded at the level of the variable holding this.
+    upper: Upper,
+}
+
+impl PartialEq for Reached {
+    fn eq(&self, other: &Self) -> bool {
+        self.target.uid == other.target.uid
+            && self.chain == other.chain
+            && self.upper == other.upper
+    }
+}
+
+impl Reached {
+    /// The parts of this entry, for a copy to freshen.
+    pub(crate) fn parts(&self) -> (Chain, Rc<CapabilityVar>, Upper) {
+        (
+            Rc::clone(&self.chain),
+            Rc::clone(&self.target),
+            self.upper.clone(),
+        )
+    }
+
+    pub(crate) fn of_parts(chain: Chain, target: Rc<CapabilityVar>, upper: Upper) -> Self {
+        Reached {
+            chain,
+            target,
+            upper,
+        }
+    }
+}
+
+/// Relate what `source` holds, now and as it arrives, to `upper`, a bound of `target`, which reads
+/// `source` across `chain`: `upper` is extruded at `source`'s level, as a deeper type variable's
+/// upper bound is where a shallower one flows into it, and stored on `source` ([`Reached`]). Each
+/// shallower variable `source` reads takes it in turn.
+fn reach(
+    solver: &mut Solver,
+    source: &Rc<CapabilityVar>,
+    chain: Chain,
+    target: &Rc<CapabilityVar>,
+    upper: &Upper,
+) {
+    let mut work = vec![(Rc::clone(source), chain)];
+    while let Some((source, chain)) = work.pop() {
+        // A chain already passing through `source` past its first step is a cycle.
+        if chain
+            .iter()
+            .skip(1)
+            .any(|step| step.source.uid == source.uid)
+        {
+            continue;
+        }
+        let level = source.level(solver);
+        let reached = Reached {
+            chain: Rc::clone(&chain),
+            target: Rc::clone(target),
+            upper: upper.extruded(solver, level),
+        };
+        if source.state(solver).reached.contains(&reached) {
+            continue;
+        }
+        source.state_mut(solver).reached.push(reached.clone());
+        for entry in source.contents(solver) {
+            if !matches!(&entry, Pushed::Item(c, _) if carries_operands(&c.item)) {
+                continue;
+            }
+            if let Some(Pushed::Item(arrived, guard)) = entry.across(solver, &chain, target)
+                && guard.is_empty()
+            {
+                reached.upper.relate_operands(solver, &arrived);
+            }
+        }
+        for (shallower, before) in source.incoming_chains(solver) {
+            work.push((shallower, then(&before, &chain)));
         }
     }
 }
@@ -3617,6 +3746,11 @@ fn push_into(solver: &mut Solver, target: &Rc<CapabilityVar>, entry: Pushed) {
     while let Some((target, entry)) = work.pop() {
         if !target.state_mut(solver).record_pushed(entry.clone()) {
             continue;
+        }
+        if let Pushed::Item(capability, guard) = &entry
+            && guard.is_empty()
+        {
+            target.arrived(solver, capability);
         }
         for (after, chain) in target.out_edges(solver) {
             if let Some(arrived) = entry.across(solver, &chain, &after) {
@@ -3726,35 +3860,230 @@ impl Upper {
     }
 
     /// Whether `item` raises an exception whose type is a subtype of one this bound's
-    /// `Raise(T)` states: `Raise` is covariant (`docs/chl-spec.md`, "Exceptions"). Read once
-    /// inference is done, when the types resolve.
+    /// `Raise(T)` states: `Raise` is covariant (`docs/chl-spec.md`, "Exceptions"). An exception
+    /// whose type is still open is within the bound for now: where the bound states one `Raise`,
+    /// the type was bounded by its type as it arrived ([`Self::relate_operands`]), and the check
+    /// once inference is done reads every type decided ([`Raised::decided_type`]). It bounds
+    /// nothing: a read of a bound records no fact.
     fn states_a_wider_raise(&self, vars: &mut dyn Vars, item: &Capability) -> bool {
         let Capability::Causes(Effect::Raise(raised)) = item else {
             return false;
         };
-        let resolve = |vars: &mut dyn Vars, ty: &crate::ccl::Type| {
-            vars.solving(|solver| crate::ccl::infer::solve::resolve_var_type(solver, ty))
-                .unwrap_or_else(|_| ty.clone())
+        let Some(raised) = raised.decided_type(vars) else {
+            return true;
         };
-        let raised = resolve(vars, &raised.ty);
         self.set.causes.iter().any(|e| {
             let Effect::Raise(stated) = e else {
                 return false;
             };
-            let stated = resolve(vars, &stated.ty);
-            vars.solving(|solver| {
-                crate::ccl::infer::solver::constrain::constrain_subtype_in(
-                    solver,
-                    &raised,
-                    &stated,
-                    &mut crate::ccl::infer::solver::constrain::ConstrainCache::new()
-                        .without_capabilities(),
-                    &crate::ccl::infer::solver::smt::NoScope,
-                )
-            })
-            .is_ok()
+            let stated = vars
+                .solving(|solver| crate::ccl::infer::solve::resolve_var_type(solver, &stated.ty))
+                .unwrap_or_else(|_| stated.ty.clone());
+            subtype_without_bounding(vars, &raised, &stated)
         })
     }
+
+    /// Relate `item`'s type operands to those of the one item with `item`'s head that this bound
+    /// states, by the head's variance ([`relate_by_variance`]): the variables in them then stand
+    /// for what meets the bound, as a type variable meeting an upper bound is bounded by it. Only
+    /// a bound deciding `item`'s direction relates it. A bound stating several items with the
+    /// head, or a top holding `item`, admits it through any of them, so it stays a check. A
+    /// relation that fails is the error reported for `capability` ([`FailedRelation`]).
+    fn relate_operands(&self, solver: &mut Solver, capability: &LocatedCapability) {
+        let item = &capability.item;
+        let bounded = if item.of_causes() {
+            self.of_causes
+        } else {
+            self.of_requires
+        };
+        if !bounded {
+            return;
+        }
+        let mut same = self
+            .set
+            .requires
+            .iter()
+            .cloned()
+            .map(Capability::Requires)
+            .chain(self.set.causes.iter().cloned().map(Capability::Causes))
+            .filter(|stated| same_head(item, stated));
+        let (Some(stated), None) = (same.next(), same.next()) else {
+            return;
+        };
+        if self.set.tops.iter().any(|top| top.holds(solver, item)) {
+            return;
+        }
+        relate_to(solver, capability, &stated, self.blame);
+    }
+
+    /// This bound as a variable at `level` reads it: each type it states extruded there on the
+    /// bound's side, as a type variable's upper bound is where a shallower variable flows into it
+    /// (`crate::ccl::infer::solver::constrain::extrude`).
+    fn extruded(&self, solver: &mut Solver, level: Level) -> Upper {
+        use crate::ccl::infer::solver::constrain::Extruding;
+        use crate::ccl::infer::solver::transport::{Side, transport_capability};
+        let extrude = |solver: &mut Solver, item: Capability| {
+            transport_capability(solver, &item, Side::Neg, &mut Extruding { level })
+        };
+        let mut set = self.set.clone();
+        set.requires = std::mem::take(&mut set.requires)
+            .into_iter()
+            .map(|r| match extrude(solver, Capability::Requires(r)) {
+                Capability::Requires(r) => r,
+                _ => unreachable!("extruding a requirement keeps it a requirement"),
+            })
+            .collect();
+        set.causes = std::mem::take(&mut set.causes)
+            .into_iter()
+            .map(|e| match extrude(solver, Capability::Causes(e)) {
+                Capability::Causes(e) => e,
+                _ => unreachable!("extruding an effect keeps it an effect"),
+            })
+            .collect();
+        set.tops = std::mem::take(&mut set.tops)
+            .into_iter()
+            .map(|top| match extrude(solver, Capability::Every(top)) {
+                Capability::Every(top) => top,
+                _ => unreachable!("extruding a top keeps it a top"),
+            })
+            .collect();
+        Upper {
+            set,
+            ..self.clone()
+        }
+    }
+}
+
+/// Whether `item` carries type operands that a bound can relate ([`relate_by_variance`]): an
+/// exception, or a requirement over types.
+fn carries_operands(item: &Capability) -> bool {
+    match item {
+        Capability::Causes(Effect::Raise(_)) => true,
+        Capability::Requires(r) => !r.types().is_empty(),
+        _ => false,
+    }
+}
+
+/// Whether `a` and `b` are items of one head carrying type operands: two exceptions, or two
+/// requirements of one trait over types.
+fn same_head(a: &Capability, b: &Capability) -> bool {
+    match (a, b) {
+        (Capability::Causes(Effect::Raise(_)), Capability::Causes(Effect::Raise(_))) => true,
+        (Capability::Requires(a), Capability::Requires(b)) => {
+            a.trait_ == b.trait_ && !a.types().is_empty() && a.types().len() == b.types().len()
+        }
+        _ => false,
+    }
+}
+
+/// Relate `item`'s type operands to `stated`'s, an item of its head, by the head's variance: an
+/// exception's type below the stated one, since `Raise` is covariant (`docs/chl-spec.md`,
+/// "Exceptions"), and each type argument of a requirement equal to the stated one's, since a
+/// requirement's arguments are invariant. The first constraint that fails is the relation's
+/// failure.
+fn relate_by_variance(
+    solver: &mut Solver,
+    item: &Capability,
+    stated: &Capability,
+) -> Result<(), ConstrainError> {
+    let pairs: Vec<(crate::ccl::Type, crate::ccl::Type, bool)> = match (item, stated) {
+        (Capability::Causes(Effect::Raise(a)), Capability::Causes(Effect::Raise(b))) => {
+            vec![(a.ty.clone(), b.ty.clone(), true)]
+        }
+        (Capability::Requires(a), Capability::Requires(b)) => a
+            .types()
+            .iter()
+            .zip(b.types())
+            .map(|(x, y)| (x.clone(), y.clone(), false))
+            .collect(),
+        _ => return Ok(()),
+    };
+    for (a, b, covariant) in pairs {
+        constrain_operand(solver, &a, &b)?;
+        if !covariant {
+            constrain_operand(solver, &b, &a)?;
+        }
+    }
+    Ok(())
+}
+
+/// A relation of a capability's type operands that failed ([`relate_by_variance`]): the
+/// capability, where it entered, the item of its head it met, the bound or supply stating that
+/// item, and the constraint that failed. The failure is the error reported for the capability,
+/// a type mismatch, and the check of the bound leaves the capability to it
+/// ([`exceeded_uppers`]).
+#[derive(Debug, Clone)]
+pub(crate) struct FailedRelation {
+    pub capability: LocatedCapability,
+    pub stated: Capability,
+    pub blame: Blame,
+    pub error: ConstrainError,
+}
+
+/// Each relation of the run that failed, in the order they failed ([`FailedRelation`]).
+pub(crate) fn failed_relations(solver: &Solver) -> Vec<FailedRelation> {
+    solver.capability_run().failed_relations.clone()
+}
+
+/// Relate `capability` to `stated`, an item of its head that `blame` states, recording the
+/// relation if it fails.
+fn relate_to(
+    solver: &mut Solver,
+    capability: &LocatedCapability,
+    stated: &Capability,
+    blame: Blame,
+) {
+    if let Err(error) = relate_by_variance(solver, &capability.item, stated) {
+        solver
+            .capability_run_mut()
+            .failed_relations
+            .push(FailedRelation {
+                capability: capability.clone(),
+                stated: stated.clone(),
+                blame,
+                error,
+            });
+    }
+}
+
+/// Whether a failed relation of `capability` to the bound `blame` names is the error reported
+/// for it ([`FailedRelation`]).
+fn failed_against(solver: &Solver, capability: &Capability, blame: Blame) -> bool {
+    solver
+        .capability_run()
+        .failed_relations
+        .iter()
+        .any(|f| f.blame == blame && f.capability.item == *capability)
+}
+
+/// Constrain `sub <: sup`, two operands of capabilities, carrying no capability of their own.
+fn constrain_operand(
+    solver: &mut Solver,
+    sub: &crate::ccl::Type,
+    sup: &crate::ccl::Type,
+) -> Result<(), ConstrainError> {
+    crate::ccl::infer::solver::constrain::constrain_subtype_in(
+        solver,
+        sub,
+        sup,
+        &mut crate::ccl::infer::solver::constrain::ConstrainCache::new().without_capabilities(),
+        &crate::ccl::infer::solver::smt::NoScope,
+    )
+}
+
+/// Whether `sub <: sup`, recording no bound: a type holding a variable is below only itself, as
+/// a type parameter is, and two types holding none are compared by constraining, which bounds no
+/// variable since neither holds one.
+fn subtype_without_bounding(
+    vars: &mut dyn Vars,
+    sub: &crate::ccl::Type,
+    sup: &crate::ccl::Type,
+) -> bool {
+    use crate::ccl::subst::type_contains_infer;
+    if type_contains_infer(sub) || type_contains_infer(sup) {
+        return sub == sup;
+    }
+    vars.solving(|solver| constrain_operand(solver, sub, sup).is_ok())
 }
 
 /// Where a failed [`Upper`] is written. The first capability beyond it is reported at the node
@@ -3808,7 +4137,10 @@ pub(crate) fn exceeded_uppers(solver: &mut Solver) -> Vec<Exceeded> {
     for var in vars {
         let capabilities = var.resolved_unstopped(solver);
         for upper in var.uppers(solver).iter() {
-            if let Some(capability) = capabilities.iter().find(|l| !upper.admits(solver, &l.item)) {
+            // A capability whose relation to the bound failed is reported by that failure.
+            if let Some(capability) = capabilities.iter().find(|l| {
+                !upper.admits(solver, &l.item) && !failed_against(solver, &l.item, upper.blame)
+            }) {
                 out.push(Exceeded {
                     capability: capability.clone(),
                     blame: upper.blame,
@@ -4075,7 +4407,20 @@ impl CapabilityVar {
         if first {
             solver.capability_run_mut().bounded.push(Rc::clone(self));
         }
-        self.state_mut(solver).uppers.push(upper);
+        self.state_mut(solver).uppers.push(upper.clone());
+        // What is here already meets the bound as what arrives later does, and each shallower
+        // variable this one reads takes the bound too ([`reach`]).
+        for entry in self.contents(solver) {
+            if let Pushed::Item(capability, guard) = entry
+                && guard.is_empty()
+                && carries_operands(&capability.item)
+            {
+                upper.relate_operands(solver, &capability);
+            }
+        }
+        for (source, chain) in self.incoming_chains(solver) {
+            reach(solver, &source, chain, self, &upper);
+        }
     }
 
     /// The sets bounding this variable.
@@ -4128,9 +4473,40 @@ impl CapabilityVar {
             "a capability enters only a variable whose telescope binds its named place"
         );
         if self.state_mut(solver).own.insert(capability.clone()) {
+            self.arrived(solver, &capability);
             let guard = Guard::for_item(&capability.item);
             self.push_own(solver, Pushed::Item(capability, guard));
         }
+    }
+
+    /// `capability`, arrived here with every decision on its way made, related to each bound of
+    /// this variable and to each bound of a deeper variable reading this one, across the steps
+    /// between ([`Upper::relate_operands`]). A bound arriving later relates what is here then
+    /// ([`Self::bound_above`]).
+    fn arrived(self: &Rc<Self>, solver: &mut Solver, capability: &LocatedCapability) {
+        let state = self.state(solver);
+        if !carries_operands(&capability.item)
+            || (state.uppers.is_empty() && state.reached.is_empty())
+        {
+            return;
+        }
+        for upper in self.uppers(solver) {
+            upper.relate_operands(solver, capability);
+        }
+        for reached in self.reached(solver) {
+            let entry = Pushed::Item(capability.clone(), Guard::for_item(&capability.item));
+            if let Some(Pushed::Item(arrived, guard)) =
+                entry.across(solver, &reached.chain, &reached.target)
+                && guard.is_empty()
+            {
+                reached.upper.relate_operands(solver, &arrived);
+            }
+        }
+    }
+
+    /// The bounds of deeper variables this one flows into ([`reach`]).
+    pub(crate) fn reached(&self, solver: &Solver) -> Vec<Reached> {
+        self.state(solver).reached.clone()
     }
 
     /// Record that what `source` holds, through `filter`, is held here too ([`relate`]).
@@ -4390,9 +4766,10 @@ impl CapabilityVar {
     }
 
     /// Carry to this copy the edges its original stores, the variables pushing into the original
-    /// and what they pushed, each already freshened: a copy carries its original's stored state,
-    /// as a type variable's copy carries its bounds, so nothing is pushed again and nothing is
-    /// recorded on the variable at an edge's other end (`crate::ccl::infer::solver::scheme`).
+    /// and what they pushed, and the bounds of deeper variables it relates, each already
+    /// freshened: a copy carries its original's stored state, as a type variable's copy carries
+    /// its bounds, so nothing is pushed again and nothing is recorded on the variable at an edge's
+    /// other end (`crate::ccl::infer::solver::scheme`).
     pub(crate) fn carry_copied(
         &self,
         solver: &mut Solver,
@@ -4400,6 +4777,7 @@ impl CapabilityVar {
         out: Vec<(Rc<CapabilityVar>, Chain)>,
         pushed_from: Vec<Rc<CapabilityVar>>,
         pushed: Vec<Pushed>,
+        reached: Vec<Reached>,
     ) {
         for (_, chain) in incoming.iter().chain(out.iter()) {
             note_try_steps(solver, chain);
@@ -4428,6 +4806,11 @@ impl CapabilityVar {
         }
         for entry in pushed {
             state.record_pushed(entry);
+        }
+        for entry in reached {
+            if !state.reached.contains(&entry) {
+                state.reached.push(entry);
+            }
         }
     }
 
@@ -5663,6 +6046,105 @@ mod tests {
         let exceeded = exceeded_uppers(solver);
         assert_eq!(exceeded.len(), 1);
         assert_eq!(exceeded[0].capability, appended);
+    }
+
+    /// A bound stating one `Raise(Int)`, the clause a `def`'s `causes only Raise(Int)` writes.
+    fn raise_bound(int: &crate::ccl::Type) -> Upper {
+        Upper {
+            set: CapabilitySet {
+                causes: [Effect::Raise(Raised::at(NodeId::fresh(), int.clone()))].into(),
+                ..CapabilitySet::default()
+            },
+            of_requires: false,
+            of_causes: true,
+            forbidden: BTreeSet::new(),
+            blame: Blame::Clause(chl_parser::ast::Span::new(chl_parser::FileId::ROOT, 0, 0)),
+        }
+    }
+
+    /// Whether the inference variable `ty` is bounded above by `bound`.
+    fn bounded_by(solver: &Solver, ty: &crate::ccl::Type, bound: &crate::ccl::Type) -> bool {
+        let crate::ccl::Type::Infer(v) = ty else {
+            panic!("an inference variable")
+        };
+        v.bounds(solver).upper().iter().any(|b| b.ty == *bound)
+    }
+
+    /// An exception meeting a bound that states one `Raise` is bounded by the stated type as it
+    /// arrives, so its type is decided before anything generalizes it.
+    #[test]
+    fn a_raise_meeting_a_bound_is_bounded_by_the_stated_type() {
+        use crate::ccl::{BaseType, InferVar, Type};
+        let solver = &mut Solver::new();
+        let int = Type::Base(BaseType::Int);
+        let bounded = CapabilityVar::fresh(solver, 1, &Telescope::empty());
+        bounded.bound_above(solver, raise_bound(&int));
+        let ty = Type::Infer(InferVar::fresh(solver, 1));
+        bounded.record(
+            solver,
+            LocatedCapability {
+                item: Capability::Causes(Effect::Raise(Raised::at(NodeId::fresh(), ty.clone()))),
+                at: None,
+            },
+        );
+        assert!(bounded_by(solver, &ty, &int));
+        assert!(exceeded_uppers(solver).is_empty());
+    }
+
+    /// An exception whose type is not below the one a bound states fails its relation, and that
+    /// failure is the error reported for it: the check of the bound leaves it.
+    #[test]
+    fn a_raise_failing_its_relation_is_reported_by_the_failure() {
+        use crate::ccl::{BaseType, Type};
+        let solver = &mut Solver::new();
+        let int = Type::Base(BaseType::Int);
+        let bounded = CapabilityVar::fresh(solver, 1, &Telescope::empty());
+        bounded.bound_above(solver, raise_bound(&int));
+        let raised = LocatedCapability {
+            item: Capability::Causes(Effect::Raise(Raised::at(
+                NodeId::fresh(),
+                Type::Base(BaseType::String),
+            ))),
+            at: None,
+        };
+        bounded.record(solver, raised.clone());
+        let failed = failed_relations(solver);
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].capability, raised);
+        assert!(matches!(failed[0].error, ConstrainError::Mismatch { .. }));
+        assert!(exceeded_uppers(solver).is_empty());
+    }
+
+    /// A deeper variable reads a shallower one and receives no push from it, so its bound is
+    /// related at the shallower one: to what the shallower one holds when the edge is drawn, and
+    /// to what arrives there after.
+    #[test]
+    fn a_bound_relates_what_reaches_a_shallower_variable_it_reads() {
+        use crate::ccl::{BaseType, InferVar, Type};
+        let solver = &mut Solver::new();
+        let int = Type::Base(BaseType::Int);
+        let shallower = CapabilityVar::fresh(solver, 0, &Telescope::empty());
+        let deeper = CapabilityVar::fresh(solver, 1, &Telescope::empty());
+        deeper.bound_above(solver, raise_bound(&int));
+        let raise = |solver: &mut Solver, ty: &Type| {
+            shallower.record(
+                solver,
+                LocatedCapability {
+                    item: Capability::Causes(Effect::Raise(Raised::at(
+                        NodeId::fresh(),
+                        ty.clone(),
+                    ))),
+                    at: None,
+                },
+            );
+        };
+        let before = Type::Infer(InferVar::fresh(solver, 0));
+        raise(solver, &before);
+        deeper.flows_from(solver, &shallower, Filter::default());
+        assert!(bounded_by(solver, &before, &int));
+        let after = Type::Infer(InferVar::fresh(solver, 0));
+        raise(solver, &after);
+        assert!(bounded_by(solver, &after, &int));
     }
 
     /// Opening a variable's input unsettles an ordering requirement over it, so a union of a

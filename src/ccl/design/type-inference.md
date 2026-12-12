@@ -5632,8 +5632,10 @@ written too, with no item and neither clause open, since a written type's clause
 `normalize_annotation` turns written clauses into a fresh variable holding the items, with an upper
 bound of the items over each clause without a hole (`InferCtx::normalize_capabilities`). A stated
 `Raise(𝑇)` bounds by subtyping, since `Raise` is covariant: an upper bound admits a `Raise(𝑆)` with
-𝑆 a subtype of a 𝑇 it states (`Upper::admits`), checked once inference is done and the types
-resolve. `uniquify` resolves the variables a clause names in the scope the clause is written in, and
+𝑆 a subtype of a 𝑇 it states (`Upper::admits`). What meets a bound relates its type operands to the
+bound's ([Capabilities cross levels by push](#capabilities-cross-levels-by-push)), so a variable in
+𝑆 is bounded by 𝑇 as the exception arrives, and the check reads the types once inference is done.
+`uniquify` resolves the variables a clause names in the scope the clause is written in, and
 `Typing::check_written` refuses one that names no variable of the kind its item takes
 (`InferError::ClauseNamesNoVariable`). The Check mode reads no capabilities, and normalizes a
 written clause to none.
@@ -5924,10 +5926,38 @@ discharge or a bound compares before it resolves, and every step leaving a hole,
 definition sets when its body closes. An exception's current resolved type can change as a use
 adds bounds, so a filter deciding it is deferred. A guard on an individual capability is a
 conjunction of tests (`Guard::Tests`). A top or clause parameter can also have items subtracted
-from it. Once a step on one is deferred, subsequent steps that subtract or read the result of a
-subtraction form an ordered composition (`Guard::Transformations`). A step that subtracts nothing
-and checks nothing a subtraction changes is decided as it is crossed (`Step::order_free`). A written bound
-precedes any outgoing edge from its variable, except on holes (`CapabilityVar::bound_above`).
+from it. Once a step on one is deferred, each subsequent step that subtracts joins the guard, as
+does each step after one that subtracts and checks the result. The guard is then an ordered
+composition (`Guard::Transformations`). Behind deferred steps that subtract nothing, every check
+reads the item the entry holds, so a step that does not wait and subtracts nothing is decided as it
+is crossed (`Step::transforms`). So is a step that subtracts nothing and checks nothing a
+subtraction changes, wherever it stands (`Step::order_free`). A written bound precedes any outgoing
+edge from its variable, except on holes (`CapabilityVar::bound_above`).
+
+**What meets a bound relates its operands.** A capability arriving at a variable, recorded there or
+pushed there with every decision on its way made, relates its type operands to each bound of the
+variable that decides its direction (`Upper::relate_operands`). Where the bound states exactly one
+item of the capability's head and no top holding it, a `Raise(𝑆)` meeting `Raise(𝑇)` constrains
+`𝑆 <: 𝑇`, since `Raise` is covariant, and a requirement's type arguments are constrained equal to
+the stated ones, since they are invariant. A type variable meeting an upper bound is bounded by it
+the same way. Where the relation applies, it is the judgment: a relation that fails is a type
+mismatch, reported where the capability entered beside the clause stating the item
+(`FailedRelation`), and the check of the bound leaves that capability to it (`exceeded_uppers`). A
+bound stating several items of the head admits the capability through any of them, so it stays a
+check. A bound recorded later relates what the variable holds then (`CapabilityVar::bound_above`).
+The check reads the types without bounding them (`Upper::states_a_wider_raise`). A capability
+still waiting on a step's decision relates to nothing, since the step may drop it, so the check
+decides it once inference is done.
+
+A variable never receives a push from a shallower variable it reads. So each of its bounds, and each
+bound it relates for a deeper variable reading it, is extruded at the shallower variable's level, as
+a deeper type variable's upper bound is where a shallower one flows into it, and stored there with
+the steps between (`Reached`, `reach`). What arrives at the shallower variable crosses those steps
+and relates to the extruded bound, and so does what it holds when the bound or the edge is
+recorded. A copy carries these entries, freshened, beside the edges it carries. The relations they
+made are bounds of the types the copy freshens. A copy freshens every capability it holds, states
+or takes away by one walk, the capability transport over the copy's types
+(`freshen_capability`).
 
 The checks that read the graph's shape read markers pushed beside the capabilities: an open input
 (`Pushed::Open`, with the steps an ordering input waits on) and a hole with what the edges crossed

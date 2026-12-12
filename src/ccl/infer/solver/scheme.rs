@@ -884,17 +884,6 @@ fn freshen_fun_kind(
     }
 }
 
-/// `r` as this freshening copies it ([`super::transport::transport_requirement`]).
-fn freshen_requirement(
-    solver: &mut Solver,
-    lim: Level,
-    r: &crate::ccl::capabilities::Requirement,
-    target: FreshenLevel,
-    cache: &mut FreshenCache,
-) -> crate::ccl::capabilities::Requirement {
-    super::transport::transport_requirement(solver, r, &mut Copying::new(lim, target, cache))
-}
-
 /// A new copy of `r`, an ordering requirement, over its positions, source and capabilities
 /// as this freshening copies them ([`freshen_held`]).
 fn copy_ordering(
@@ -975,24 +964,18 @@ fn freshen_filter(
     }
     filter.stated = filter
         .stated
-        .into_iter()
-        .map(|item| freshen_filter_item(solver, lim, item, target, cache))
+        .iter()
+        .map(|item| freshen_capability(solver, lim, item, target, cache))
         .collect();
     filter.except = filter
         .except
-        .into_iter()
-        .map(|item| freshen_filter_item(solver, lim, item, target, cache))
+        .iter()
+        .map(|item| freshen_capability(solver, lim, item, target, cache))
         .collect();
     filter.discharges = filter
         .discharges
         .into_iter()
-        .map(|r| {
-            let r = freshen_requirement(solver, lim, &r, target, cache);
-            let Capability::Requires(r) = cache.renamed_capability(&Capability::Requires(r)) else {
-                unreachable!("renaming a discharged requirement keeps it a requirement")
-            };
-            r
-        })
+        .map(|r| freshen_requirement_item(solver, lim, r, target, cache))
         .collect();
     // A function body's keys, restated at the function's parameters, name the binders of the
     // body the copy renames: the copy's capabilities name the copy's.
@@ -1025,41 +1008,71 @@ fn freshen_filter(
     filter
 }
 
-/// A capability a copied edge states or takes away, at the instance's names and types.
-fn freshen_filter_item(
+/// The items `upper` states, at the instance's names and types ([`freshen_capability`]): the
+/// bound a copy checks or relates what reaches it to. A clause parameter it names is left to the
+/// caller, which answers it at the use.
+fn freshen_upper_items(
     solver: &mut Solver,
     lim: Level,
-    item: Capability,
+    mut upper: crate::ccl::capabilities::Upper,
+    target: FreshenLevel,
+    cache: &mut FreshenCache,
+) -> crate::ccl::capabilities::Upper {
+    upper.set.requires = std::mem::take(&mut upper.set.requires)
+        .into_iter()
+        .map(|r| freshen_requirement_item(solver, lim, r, target, cache))
+        .collect();
+    upper.set.causes = std::mem::take(&mut upper.set.causes)
+        .into_iter()
+        .map(
+            |e| match freshen_capability(solver, lim, &Capability::Causes(e), target, cache) {
+                Capability::Causes(e) => e,
+                _ => unreachable!("freshening an effect keeps it an effect"),
+            },
+        )
+        .collect();
+    upper.set.tops = std::mem::take(&mut upper.set.tops)
+        .into_iter()
+        .map(
+            |top| match freshen_capability(solver, lim, &Capability::Every(top), target, cache) {
+                Capability::Every(top) => top,
+                _ => unreachable!("freshening a top keeps it a top"),
+            },
+        )
+        .collect();
+    upper
+}
+
+/// `item`, which a variable this freshening copies holds, states or takes away, at the
+/// instance's types ([`super::transport::transport_capability`]) and names
+/// ([`FreshenCache::renamed_capability`]).
+fn freshen_capability(
+    solver: &mut Solver,
+    lim: Level,
+    item: &Capability,
     target: FreshenLevel,
     cache: &mut FreshenCache,
 ) -> Capability {
-    use crate::ccl::capabilities::Effect;
-    match item {
-        Capability::Requires(r) => {
-            let copy = freshen_requirement(solver, lim, &r, target, cache);
-            cache.renamed_capability(&Capability::Requires(copy))
-        }
-        Capability::Causes(Effect::Raise(raised)) => {
-            let ty = freshen_above(solver, lim, &raised.ty, target, cache);
-            Capability::Causes(Effect::Raise(raised.instantiated(ty, cache.use_at)))
-        }
-        Capability::Every(mut top) => {
-            top.except = top
-                .except
-                .into_iter()
-                .map(|item| freshen_filter_item(solver, lim, item, target, cache))
-                .collect();
-            Capability::Every(top)
-        }
-        Capability::Param(mut param) => {
-            param.except = param
-                .except
-                .into_iter()
-                .map(|item| freshen_filter_item(solver, lim, item, target, cache))
-                .collect();
-            Capability::Param(param)
-        }
-        item => cache.renamed_capability(&item),
+    let copy = super::transport::transport_capability(
+        solver,
+        item,
+        Side::Both,
+        &mut Copying::new(lim, target, cache),
+    );
+    cache.renamed_capability(&copy)
+}
+
+/// `r` as [`freshen_capability`] copies it.
+fn freshen_requirement_item(
+    solver: &mut Solver,
+    lim: Level,
+    r: crate::ccl::capabilities::Requirement,
+    target: FreshenLevel,
+    cache: &mut FreshenCache,
+) -> crate::ccl::capabilities::Requirement {
+    match freshen_capability(solver, lim, &Capability::Requires(r), target, cache) {
+        Capability::Requires(r) => r,
+        _ => unreachable!("freshening a requirement keeps it a requirement"),
     }
 }
 
@@ -1138,27 +1151,9 @@ impl Copied for Capabilities {
             {
                 *used_at = None;
             }
-            // The bound states the definition's own binders in its keys, which the copy names
-            // afresh.
-            upper.set.requires = upper
-                .set
-                .requires
-                .into_iter()
-                .map(|r| {
-                    let r = freshen_requirement(solver, lim, &r, target, cache);
-                    match cache.renamed_capability(&Capability::Requires(r)) {
-                        Capability::Requires(r) => r,
-                        _ => unreachable!("renaming a requirement keeps it a requirement"),
-                    }
-                })
-                .collect();
-            upper.set.causes = std::mem::take(&mut upper.set.causes)
-                .into_iter()
-                .map(|e| match cache.renamed_capability(&Capability::Causes(e)) {
-                    Capability::Causes(e) => e,
-                    _ => unreachable!("renaming an effect keeps it an effect"),
-                })
-                .collect();
+            // The bound states the definition's own binders in its keys and its types, which the
+            // copy names afresh.
+            let mut upper = freshen_upper_items(solver, lim, upper, target, cache);
             for param in std::mem::take(&mut upper.set.params) {
                 if !param.except.is_empty() {
                     let every = crate::ccl::capabilities::Every::of_direction(param.of_causes)
@@ -1242,7 +1237,22 @@ impl Copied for Capabilities {
             .into_iter()
             .map(|source| freshen_handle(solver, lim, &source, target, cache))
             .collect();
-        copy.carry_copied(solver, incoming, out, pushed_from, pushed);
+        // A deeper variable reading the original is copied with it, and relates what reaches the
+        // copy to its own copy of the bound. The relations already made are bounds of the types
+        // copied with them.
+        let reached: Vec<_> = original
+            .reached(solver)
+            .into_iter()
+            .map(|reached| {
+                let (chain, reader, upper) = reached.parts();
+                crate::ccl::capabilities::Reached::of_parts(
+                    freshen_chain(solver, lim, &chain, target, cache),
+                    freshen_handle(solver, lim, &reader, target, cache),
+                    freshen_upper_items(solver, lim, upper, target, cache),
+                )
+            })
+            .collect();
+        copy.carry_copied(solver, incoming, out, pushed_from, pushed, reached);
         // A shared target does not get a copy that can register the other end.
         // It already received the definition's capabilities along the original edge.
         for sink in shared_targets {
@@ -1268,40 +1278,25 @@ fn copied_capability(
     target: FreshenLevel,
     cache: &mut FreshenCache,
 ) -> CopiedCapability {
-    use crate::ccl::capabilities::{Effect, LocatedCapability};
+    use crate::ccl::capabilities::LocatedCapability;
     if let Capability::Requires(r) = &capability.item
         && r.ordering().is_some()
         && cache.orderings_building.contains(&r.held_key())
     {
         return CopiedCapability::Waits(r.held_key(), capability);
     }
-    CopiedCapability::Ready(match &capability.item {
-        // A capability naming a parameter that stands for a clause is the definition's rigid
-        // stand-in for what each use passes (`InferCtx::open_poly`), as an opened type parameter
-        // stands for itself. A copy above the cutoff is the use's variable for the parameter, as a
-        // copied type parameter is a fresh variable, so it holds what the use's arguments bring
-        // instead.
-        Capability::Param(_) => return CopiedCapability::Dropped,
-        // A use raises the exception at its own instance of the definition's types, and as an
-        // exception of its own: two uses are two exceptions.
-        Capability::Causes(Effect::Raise(raised)) => {
-            let ty = freshen_above(solver, lim, &raised.ty, target, cache);
-            let raised = raised.instantiated(ty, cache.use_at);
-            LocatedCapability {
-                item: Capability::Causes(Effect::Raise(raised)),
-                ..capability.clone()
-            }
-        }
-        Capability::Requires(r) => {
-            let requirement = freshen_requirement(solver, lim, r, target, cache);
-            let item = cache.renamed_capability(&Capability::Requires(requirement));
-            LocatedCapability { item, ..capability }
-        }
-        _ => {
-            let item = cache.renamed_capability(&capability.item);
-            LocatedCapability { item, ..capability }
-        }
-    })
+    // A capability naming a parameter that stands for a clause is the definition's rigid
+    // stand-in for what each use passes (`InferCtx::open_poly`), as an opened type parameter
+    // stands for itself. A copy above the cutoff is the use's variable for the parameter, as a
+    // copied type parameter is a fresh variable, so it holds what the use's arguments bring
+    // instead.
+    if let Capability::Param(_) = &capability.item {
+        return CopiedCapability::Dropped;
+    }
+    // A use raises an exception at its own instance of the definition's types, and as an
+    // exception of its own: two uses are two exceptions ([`Copying::raised`]).
+    let item = freshen_capability(solver, lim, &capability.item, target, cache);
+    CopiedCapability::Ready(LocatedCapability { item, ..capability })
 }
 
 /// What a copy holds for a capability its original holds ([`copied_capability`]).
@@ -1353,6 +1348,7 @@ fn record_waiting(
                     Vec::new(),
                     Vec::new(),
                     vec![crate::ccl::capabilities::Pushed::Item(capability, guard)],
+                    Vec::new(),
                 );
             }
         }
