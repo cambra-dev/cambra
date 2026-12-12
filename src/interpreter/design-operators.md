@@ -1564,15 +1564,21 @@ covers its path, and the output holds only the final values of those groups. Com
 at any enclosing level can complete the group; the whole outer collection need not be complete.
 Output levels retain their respective input completion predicates. Paths are sorted
 lexicographically to rebuild contiguous child runs, and incomparable keys at the same level cause a
-panic. An extremum group without an identity is omitted until it receives an element; completion of
-such an empty group panics. A key above the groups' level with nothing beneath it holds an empty
-collection of groups, so no accumulator's path reaches it; the output keeps it by path as a key with
-nothing beneath.
+panic. A closed group whose fold has no identity and no element panics: an extremum before its first
+element, or a `Sole` group with no member. A key above the groups' level with nothing beneath it
+holds an empty collection of groups, so no accumulator's path reaches it; the output keeps it by
+path as a key with nothing beneath.
 
-A release removes every accumulator whose complete path it covers. Unreleased ancestor keys remain
-in the output even when they no longer contain an accumulator. Input release is restated through
-the unchanged enclosing levels with `through_shared_levels`, since an output accumulator replaces
-an input collection. A universal release clears the accumulators and retained ancestor keys and
+A release removes every accumulator whose complete path it covers. An unreleased ancestor key stays
+in the output with nothing beneath once no accumulator remains beneath it. A key whose remaining
+groups all still fold is held back, as a key whose only groups fold is.
+Each held group contributes one to the count at each ancestor. Releasing its last descendant
+leaves a zero count until the ancestor itself is released. Pulls, completion, and morsel cuts use the same output paths. Completion
+combines the enclosing level statements with the closed groups' paths. A closed group covers its
+whole final value, including a collection returned by `Sole`. A pull copies only groups under the
+outermost keys it touches. Input release is restated through the
+unchanged enclosing levels with `through_shared_levels`, since an output accumulator replaces an
+input collection. A universal release clears the accumulators and retained ancestor keys and
 releases the input universally.
 
 ### Final-value extraction
