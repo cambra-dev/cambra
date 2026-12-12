@@ -6,14 +6,14 @@
 //!
 //! - [`predicates`] — refinement-predicate compilation (the lambda-elim →
 //!   simplify sub-pipeline run on each predicate).
-//! - [`aggregate_pushdown`] — aggregate collection values before strength.
 //! - [`groupby`] — the pointful group-by recognizer/rewrite.
 //! - [`iterate`] — the iteration-site materialisation walk
 //!   ([`iterate::insert_iterate_markers`]) and its per-site strategy dispatch.
 //! - [`join`] — the hash/loop-join cluster (the specialised iteration
 //!   strategy folded into the walk).
-//! - [`projection_pruning`] — the last rewrite: a source whose chain reads
+//! - [`projection_pruning`] — a source whose chain reads
 //!   only some fields of its records is asked for those fields.
+//! - [`strength_rewrites`] — rewrite collection strengths after projection pruning.
 //!
 //! Hash-join planning is just one *specialised* strategy folded in at a site,
 //! not the whole job (hence `planning`, not `join_plan`).
@@ -38,7 +38,6 @@ use crate::ccl::{
     symbolic::{symbolic, symbolic_typed},
 };
 
-mod aggregate_pushdown;
 mod conditionals;
 mod const_fold;
 mod correlated;
@@ -49,6 +48,7 @@ mod loops;
 mod per_group_filter;
 mod predicates;
 mod projection_pruning;
+mod strength_rewrites;
 
 use crate::ccl::Duplicate;
 use conditionals::Witnesses;
@@ -174,6 +174,7 @@ pub fn run(expr: Expr, instances: &Rc<InstanceTable>, mode: CheckMode) -> Result
     // point-free chain heads planning leaves, so it needs the identities and nested compositions
     // the last `simplify` removes.
     projection_pruning::run(&mut expr);
+    strength_rewrites::run(&mut expr);
     Ok(expr)
 }
 
@@ -184,9 +185,6 @@ pub fn run(expr: Expr, instances: &Rc<InstanceTable>, mode: CheckMode) -> Result
 /// lifted (`src/ccl/design/optimization.md`, "Planning a lifted term").
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(super) enum PlanningPhase {
-    /// Factor aggregates of collection values out of a strength's mapped body while its collection
-    /// still has the point-free form lambda elimination produced.
-    AggregatePushdown,
     /// Rewrite every collection-valued value-`Case` into its gated union
     /// ([`conditionals::realize_conditional_collections`]). Subsequent phases see ordinary
     /// collections at the realized sites. Top-down: it
@@ -244,8 +242,7 @@ pub(super) enum PlanningPhase {
 }
 
 impl PlanningPhase {
-    const ALL: [PlanningPhase; 11] = [
-        PlanningPhase::AggregatePushdown,
+    const ALL: [PlanningPhase; 10] = [
         PlanningPhase::RealizeConditionals,
         PlanningPhase::RecognizeGroupBy,
         PlanningPhase::EmitCorrelatedFilters,
@@ -272,8 +269,7 @@ impl PlanningPhase {
             | PlanningPhase::EmitCorrelatedFilters
             | PlanningPhase::PairCorrelatedSites => true,
             PlanningPhase::MarkIterationSites | PlanningPhase::InsertPerGroupFilters => false,
-            PlanningPhase::AggregatePushdown
-            | PlanningPhase::Simplify
+            PlanningPhase::Simplify
             | PlanningPhase::FoldConstants
             | PlanningPhase::CompilePredicates
             | PlanningPhase::Cleanup => unreachable!("planning's `{self:?}` lifts no term"),
@@ -328,7 +324,6 @@ fn run_phases(
     let memo = PredMemo::new();
     for phase in phases {
         match phase {
-            PlanningPhase::AggregatePushdown => aggregate_pushdown::run(&mut term),
             PlanningPhase::RealizeConditionals => {
                 conditionals::realize_conditional_collections(&mut term, &mut ctx.witnesses);
                 if root == Root::Lifted {

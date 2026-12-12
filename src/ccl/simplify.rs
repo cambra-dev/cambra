@@ -2228,8 +2228,8 @@ fn restate_behind(f: &mut Expr, curry_ty: &Type) -> Restated {
 /// Flatten a [`TypedExprNode::Compose`] whose elements contain nested
 /// `Compose` nodes, expanding them into a single flat list.
 ///
-/// Called bottom-up by [`flatten_all`] after CCC simplification. The CCC
-/// rules produce new two-element `Compose` nodes via [`compose`]; if any of
+/// Used by the bottom-up simplification rules. The CCC rules produce new
+/// two-element `Compose` nodes via [`compose`]. If any of
 /// their arguments were already `Compose` nodes, the result is a nested
 /// `Compose` that this function normalizes. A morphism's type names no binder of another
 /// (`src/ccl/design/ir.md`, "Every stored type is well-scoped"), so splicing a chain in

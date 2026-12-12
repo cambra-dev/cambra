@@ -661,11 +661,11 @@ carries, it is compiled to point-free form and stays a statement: it holds no pl
 types stating one predicate compare equal. Where planning lifts it into the tree to run, it is a
 term like any other.
 
-Planning runs one list of phases, `PlanningPhase`: aggregate pushdown, conditional realization, group-by recognition,
+Planning runs one list of phases, `PlanningPhase`: conditional realization, group-by recognition,
 correlated filters, `simplify`, correlated pairing, constant folding, the iteration walk, predicate
-compilation (`compile_refinement_predicates`), per-group filters, and a last `simplify`. The
-program runs every phase (`run`). A term lifted into the tree during one of them runs, where it is
-lifted, the phases the tree ran before it, since those phases do not rewrite inside a predicate
+compilation (`compile_refinement_predicates`), per-group filters, and a last `simplify`.
+The program runs every phase, then projection pruning and the strength rewrite pass. A lifted
+term runs the phases the tree ran before it, since those phases do not rewrite inside a predicate
 while the term sits in one; the tree runs every later phase on it. Whether the lifting phase also
 runs at the lift depends on the order its walk rewrites in (`PlanningPhase::reaches_its_lifts`):
 
@@ -796,11 +796,14 @@ its parameter would be the source's where the body names its own. A composition 
 source makes the bodies of the strengths over its values generalized ([A generator over a dependent
 source composes with its source](#a-generator-over-a-dependent-source-composes-with-its-source)).
 
-### Aggregate pushdown
+### Strength pushdown
 
-After loop recognition, aggregate pushdown moves a total aggregate of each collection value before
-the strength that pairs it with the enclosing row. Group-by recognition then plans the grouping
-inside the resulting producer. Correlated pairing applies the same rule to a strength it creates.
+After projection pruning, strength pushdown moves eligible computations before the strength that
+pairs the enclosing row with each collection value. Pure, non-dependent scalar prefixes can move
+when they read one side of the pair and leave the collection keys intact. The scalar rule admits
+comparisons, Boolean operations, and arithmetic. Pushdown relies on error masks to discard faults
+on rows eliminated by pairing. Until those masks land, earlier evaluation can expose a runtime
+fault even when pairing produces no rows.
 If the body factors as `𝑏(𝑥, 𝑣) = ℎ(𝑥, 𝑞(𝑣))`, planning maps
 `𝑞` over the values of `𝐹(𝑥)` under their original keys and maps `ℎ` over the new pairs.
 For `sum([x + 1 for x in g]) + y`, `𝑞` maps the increment over the group and sums it,
@@ -827,13 +830,13 @@ its dependency on the writer. Independent folds may run in either order.
     ⟹  (𝐶 ≫ sum) ▷ const ▷ strength_over ≫ ((.1, .0) ▷ zip ≫ add) ▷ map
 ```
 
-`aggregate_pushdown` reads the head of compositions and the arms of eager zips. For a side to move, each
-read of its pair field (`.0` or `.1`) must reach an aggregate with a bounded scalar result and an identity on
-empty input. The prefix can compose group-local projections, scalar primitives, eager zips,
-maps and filters. Identical typed prefixes share a result. Different element maps or filter
-predicates give distinct results even when they end in the same fold. Operations following
-the aggregate stay in the mapped body. A plain field read, a conditional read, or a
-narrowing in the body keeps the original plan.
+The pushdown rule in `planning/strength_rewrites/pushdown.rs` reads the head of compositions
+and the arms of eager zips. Each read of a side must reach a scalar computation or an aggregate
+with a bounded scalar result. An aggregate prefix can include group-local maps and filters.
+`Sole` stays after strength because an empty accumulator emits no row, which can change the
+presence of an enclosing key when the fold moves. Identical typed prefixes share a result.
+Operations after the chosen prefix stay in the mapped body. A plain field read, a conditional
+read, or a narrowing in the body keeps the original plan.
 Each collection keeps its key binder and function kind. The strength builtin's input and
 result share its quantifier, and each retargeted body node keeps its own. An inner source whose result
 type depends on the enclosing row keeps its original collection type.

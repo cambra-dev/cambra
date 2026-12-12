@@ -2667,7 +2667,7 @@ fn each_group_s_sum_beside_a_loop_binder_accumulates() {
 /// The pushed group sum is shared across two outer rows. The rows read the balance on
 /// opposite sides of its write; weighting the first read distinguishes their order.
 #[test]
-fn aggregate_pushdown_preserves_reads_before_and_after_a_write() {
+fn strength_pushdown_preserves_reads_before_and_after_a_write() {
     let code = indoc! {r"
         balance: Mut(Int, Txn) := 3
         results: Feed(Int)
