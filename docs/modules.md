@@ -484,7 +484,10 @@ type parameter and `const` parameter it reaches joins the type's identity.
 `cambra check` prints each public type as its module declares it, with each type parameter's
 variance and the module's type parameters whose arguments tell its instances apart, and each
 public associated function with its contract (`NominalMember::written`). A contract writes the
-module's own nominal types by name and another module's qualified by it (`chl_type_in`).
+module's own nominal types by name and another module's qualified by it (`chl_type_in`). A nominal
+type's anonymous arguments follow its written ones past a `;`, and a type's head writes its
+anonymous parameters the same way
+([Anonymous parameters](../src/ccl/design/nominal-types.md#anonymous-parameters)).
 
 ### Traits and instances across modules
 

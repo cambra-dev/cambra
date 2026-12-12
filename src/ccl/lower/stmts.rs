@@ -128,7 +128,11 @@ fn declare_module_instances(
     ctx.instances_declared = true;
     let before = errors.len();
     let applications = std::mem::take(&mut ctx.pending_nominal_applications);
-    for (span, decl, args) in applications {
+    for (span, decl, mut args) in applications {
+        for arg in &mut args {
+            nominal::complete_omitted_arguments(arg, &mut |_| Type::Hole);
+        }
+        args.resize(decl.params().len(), Type::Hole);
         if let Err(error) = application_may_satisfy(span, &decl, &args, ctx) {
             errors.push(error);
         }
@@ -170,15 +174,18 @@ fn declare_top_level_types(
         errors.extend(declared);
         return false;
     }
+    ctx.declaring_nominal_types = true;
     errors.extend(pre_declare_module_types(stmts, ctx));
     // A constructor's refinement reads the terms of the constants it names, and the
     // interface records which public members are constants.
     ctx.settle_constants();
     let defined = nominal::define_nominal_types(stmts, ctx);
+    ctx.declaring_nominal_types = false;
     if !defined.is_empty() {
         errors.extend(defined);
         return false;
     }
+    ctx.complete_omitted_parameter_types();
     // A trait's signatures name the module's types, and an instance names a trait and
     // shares its type's namespace with the type's own functions, so traits are declared
     // after the types and instances after the associated functions.
@@ -2817,9 +2824,9 @@ pub(super) fn lower_named_requirements(
                 collect_params(ty, &mut used);
             }
         }
-        // A written member bound replaces its trait's default bound. Its anonymous
+        // A written member bound replaces its trait's default bound. Its bound-hole
         // parameters have no source spelling and disappear when that bound no longer uses them.
-        members.retain(|p| !p.param.anonymous || used.contains(&p.param.id));
+        members.retain(|p| !p.param.bound_hole || used.contains(&p.param.id));
         if ctx.instances_declared {
             check_bounds_satisfiable(&named, members, &ctx.instances)?;
         }
@@ -3669,7 +3676,7 @@ fn holes_to_params(
         }
         if matches!(ty, Type::Hole) {
             let spelling = format!("_{} of {bounded}", fresh.len() + 1);
-            let param = crate::ccl::ty::TypeParam::anonymous(spelling.as_str());
+            let param = crate::ccl::ty::TypeParam::bound_hole(spelling.as_str());
             fresh.push(crate::ccl::ty::PolyParam {
                 param: Rc::clone(&param),
                 kind: crate::ccl::ty::TypeKind::Type,
@@ -4078,7 +4085,13 @@ pub(super) fn lower_type_expr_or_poly(
     ctx.type_depth += 1;
     let lowered = lower_type_expr_inner(annotation, ctx);
     ctx.type_depth -= 1;
-    let ty = lowered?;
+    let mut ty = lowered?;
+    if !ctx.declaring_nominal_types
+        && (ctx.type_depth == 0
+            || matches!(annotation.node, ChlExpr::Name(_) | ChlExpr::Qualified(_)))
+    {
+        nominal::complete_omitted_arguments(&mut ty, &mut |_| Type::Hole);
+    }
     if ctx.type_depth == 0 {
         refuse_misplaced_place(&ty, true, annotation.span)?;
     }
@@ -5381,6 +5394,22 @@ pub(super) fn qualified_nominal(
     Ok(nominal::resolve_type(&path, ctx)?.map(|named| named.decl))
 }
 
+/// How many arguments an application of `decl` written in the current module supplies. The
+/// declaring module writes every declared parameter, and another module writes `decl`'s written
+/// parameters ([`NominalDecl::written_params`]).
+pub(super) fn nominal_written_arity(
+    decl: &NominalDecl,
+    ctx: &LoweringContext,
+) -> std::ops::RangeInclusive<usize> {
+    let own_module = ctx.module.labels.as_ref().map_or(&[][..], |m| m.segments());
+    let written_arity = if own_module == decl.module.as_slice() {
+        decl.declared_params().len()
+    } else {
+        decl.written_params().len()
+    };
+    written_arity..=written_arity
+}
+
 /// A nominal type applied to its arguments, one per type parameter.
 fn nominal_application(
     span: Span,
@@ -5388,14 +5417,16 @@ fn nominal_application(
     args: &[Spanned<ChlExpr>],
     ctx: &mut LoweringContext,
 ) -> Result<Type, LoweringError> {
-    if args.len() != decl.params.len() {
+    let arity = nominal_written_arity(&decl, ctx);
+    let written_arity = *arity.end();
+    if !arity.contains(&args.len()) {
         return Err(LoweringError::unsupported(
             span,
             format!(
                 "`{}` takes {} type argument{}, got {}",
                 decl.name,
-                decl.params.len(),
-                if decl.params.len() == 1 { "" } else { "s" },
+                written_arity,
+                if written_arity == 1 { "" } else { "s" },
                 args.len()
             ),
         ));
@@ -5403,7 +5434,9 @@ fn nominal_application(
     // A family parameter's argument is lowered after the others, whose arguments its index
     // types read.
     let mut lowered: Vec<Option<Type>> = Vec::with_capacity(args.len());
-    for (a, p) in args.iter().zip(&decl.params) {
+    // The written arguments are the declared parameters', which settle only once every
+    // declaration's constructors are lowered.
+    for (a, p) in args.iter().zip(decl.declared_params()) {
         lowered.push(if p.arity == 0 {
             Some(lower_type_expr(a, ctx)?)
         } else {
@@ -5414,7 +5447,7 @@ fn nominal_application(
         .iter()
         .map(|t| t.clone().unwrap_or(Type::Hole))
         .collect();
-    for (i, (a, p)) in args.iter().zip(&decl.params).enumerate() {
+    for (i, (a, p)) in args.iter().zip(decl.declared_params()).enumerate() {
         if p.arity == 0 {
             continue;
         }
@@ -5427,7 +5460,7 @@ fn nominal_application(
         };
         for (declared, (_, written)) in decl.family_domains(i).iter().zip(binders) {
             if let Type::Param(q) = declared
-                && let Some(j) = decl.params.iter().position(|r| r.id == q.id)
+                && let Some(j) = decl.declared_params().iter().position(|r| r.id == q.id)
                 && matches!(plain[j], Type::Hole)
             {
                 plain[j] = written.clone();
@@ -5436,10 +5469,13 @@ fn nominal_application(
         }
         lowered[i] = Some(family);
     }
-    let args: Vec<Type> = lowered
+    let mut args: Vec<Type> = lowered
         .into_iter()
         .map(|t| t.expect("every argument lowered"))
         .collect();
+    if !ctx.declaring_nominal_types {
+        args.resize(decl.params().len(), Type::Hole);
+    }
     for (i, arg) in args.iter().enumerate() {
         if let Type::Family { binders, .. } = arg {
             debug_assert!(
@@ -5498,13 +5534,13 @@ fn application_may_satisfy(
         fn go(ty: &Type, decl: &NominalDecl, args: &[Type]) -> Type {
             match ty {
                 Type::Param(p) => {
-                    return match decl.params.iter().position(|q| q.id == p.id) {
+                    return match decl.params().iter().position(|q| q.id == p.id) {
                         Some(i) => args[i].clone(),
                         None => Type::Hole,
                     };
                 }
                 Type::FamilyApp(app) => {
-                    return match decl.params.iter().position(|q| q.id == app.param.id) {
+                    return match decl.params().iter().position(|q| q.id == app.param.id) {
                         Some(i) => match &args[i] {
                             Type::Family { body, .. } => (**body).clone(),
                             constant => constant.clone(),
@@ -6823,18 +6859,22 @@ mod tests {
         assert_eq!(out, holes, "{code}");
     }
 
-    /// Each hole in a written bound becomes an anonymous parameter, which a written member bound
-    /// replacing that bound drops where nothing uses it. Anonymity is the parameter's own, so a
+    /// Each hole in a written bound becomes a bound-hole parameter, which a written member bound
+    /// replacing that bound drops where nothing uses it. The mark is the parameter's own, so a
     /// declared parameter is never dropped that way, whatever its spelling.
     #[test]
-    fn a_hole_in_a_bound_is_an_anonymous_parameter() {
+    fn a_hole_in_a_bound_is_a_bound_hole_parameter() {
         let member = crate::ccl::ty::TypeParam::declared("r::Elements");
         let mut params = Vec::new();
         super::holes_to_params(&lower_type("{_, Int} => _"), &member, &mut params, 0);
         let spellings: Vec<&str> = params.iter().map(|p| p.param.spelling.as_str()).collect();
         assert_eq!(spellings, ["_1 of r::Elements", "_2 of r::Elements"]);
-        assert!(params.iter().all(|p| p.param.anonymous));
-        assert!(!crate::ccl::ty::TypeParam::declared("_1 of r::Elements").anonymous);
+        assert!(
+            params
+                .iter()
+                .all(|p| p.param.bound_hole && !p.param.anonymous)
+        );
+        assert!(!crate::ccl::ty::TypeParam::declared("_1 of r::Elements").bound_hole);
     }
 
     // -----------------------------------------------------------------------

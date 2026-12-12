@@ -2181,7 +2181,10 @@ pub struct TypeParam {
     /// `E <: Effect except RunTransaction` (`docs/chl-spec.md`, "Kinds and bounds").
     pub clause_except: std::collections::BTreeSet<crate::ccl::capabilities::Capability>,
     /// Whether lowering made the parameter for a `_` in a written bound, so no source spells it
-    /// ([`TypeParam::anonymous`]).
+    /// ([`TypeParam::bound_hole`]).
+    pub bound_hole: bool,
+    /// Whether the parameter is an anonymous parameter of a nominal declaration, whose argument
+    /// an application outside the declaring module omits ([`TypeParam::anonymous`]).
     pub anonymous: bool,
 }
 
@@ -2193,6 +2196,17 @@ impl TypeParam {
 
     /// A declared parameter lowering makes for a `_` in a written bound: `spelling` names it in
     /// diagnostics, and no source writes it.
+    pub fn bound_hole(spelling: impl Into<SmolStr>) -> Rc<TypeParam> {
+        let mut param = TypeParam::declared(spelling);
+        Rc::get_mut(&mut param)
+            .expect("a parameter just made has one owner")
+            .bound_hole = true;
+        param
+    }
+
+    /// An anonymous parameter, which lowering introduces for an omitted nominal argument
+    /// (`src/ccl/design/nominal-types.md`, "Anonymous parameters"). `spelling` names it in
+    /// diagnostics.
     pub fn anonymous(spelling: impl Into<SmolStr>) -> Rc<TypeParam> {
         let mut param = TypeParam::declared(spelling);
         Rc::get_mut(&mut param)
@@ -2222,6 +2236,7 @@ impl TypeParam {
             generalized: false,
             arity: 0,
             clause_except: except,
+            bound_hole: false,
             anonymous: false,
         })
     }
@@ -2249,6 +2264,7 @@ impl TypeParam {
             generalized: true,
             arity,
             clause_except: Default::default(),
+            bound_hole: false,
             anonymous: false,
         })
     }
@@ -2265,6 +2281,7 @@ impl TypeParam {
             generalized: false,
             arity,
             clause_except: Default::default(),
+            bound_hole: false,
             anonymous: false,
         })
     }
@@ -2297,6 +2314,7 @@ impl TypeParam {
             generalized: false,
             arity,
             clause_except: Default::default(),
+            bound_hole: false,
             anonymous: false,
         })
     }
@@ -2320,6 +2338,7 @@ impl TypeParam {
             generalized: self.generalized,
             arity: self.arity,
             clause_except: except,
+            bound_hole: self.bound_hole,
             anonymous: self.anonymous,
         })
     }

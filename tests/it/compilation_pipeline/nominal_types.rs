@@ -847,6 +847,17 @@ fn declaration_errors_name_what_is_wrong() {
             "#},
             "type parameter `T` of `Box` appears in no constructor",
         ),
+        // An abstract type's representation is hidden from other modules, but its variance is
+        // still read off its constructors.
+        (
+            indoc! {r#"
+                pub abstract type Tag(T):
+                    tag(Int)
+
+                1
+            "#},
+            "type parameter `T` of `Tag` appears in no constructor",
+        ),
         // A declaration naming one that failed reports the first failure alone.
         (
             indoc! {r#"

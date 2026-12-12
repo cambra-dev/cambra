@@ -146,7 +146,36 @@ refused where `lower_middle_stmt` meets it. At the top level it binds no value a
 nothing.
 
 A type name resolves after the base types and the aliases in scope. `N` and `N(𝐴…)` lower to
-`Type::Nominal`, and the number of arguments must match the declaration's parameters.
+`Type::Nominal`, and their written arguments match the declaration's written parameters.
+
+### Anonymous parameters
+
+An omitted argument of a nominal application in a constructor type introduces an ordinary
+anonymous type parameter of the containing declaration. Each occurrence of an omission binds
+a different parameter, even when the occurrence comes through a type alias. Neither inference
+nor variance has a separate rule for anonymous parameters.
+
+`NominalDecl::declared_params` holds the parameters from the declaration head.
+`NominalDecl::params` adds the anonymous suffix. It settles no later than the declaration's
+definition (`NominalDecl::define_in`), and reading it earlier panics. Lowering reads the declared
+parameters before that: the written arity (`written_params`), the arguments a written application
+supplies, and family index types, which name only declared parameters. A module's interface writes
+a nominal type's anonymous arguments after its written ones, past a `;`, and a declaration's head
+its anonymous parameters the same way (`chl_print::chl_type_in`, `NominalMember::written`).
+
+An application lowered while the declarations are being defined carries only its supplied
+arguments. After the dependencies of a declaration are defined, `complete_omitted_arguments`
+fills the missing arguments in its constructors with fresh `TypeParam::anonymous` parameters,
+then `define` computes their variances. This also handles an application of a nominal declaration
+that itself gained anonymous parameters. Type aliases retain the omitted suffix for use at
+another declaration. In ordinary type annotations the missing arguments become inference holes.
+The declaration does not generalize explicit holes. Family index types have no omitted nominal
+arguments; an index type can instead be a named parameter of the declaration.
+
+An instance head fills omitted nominal arguments with anonymous instance variables. A comparison
+head names one type twice and shares its variables between the two operands. The comparison
+checker collects the conditions on these variables as it checks constructor payloads
+(`compares_by_value_given`). Named variables require written conditions.
 
 ### Constructors
 

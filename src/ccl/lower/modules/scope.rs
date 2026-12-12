@@ -704,7 +704,7 @@ impl Qualifier {
         if interface.nominal.contains_key(member)
             && let Some(nominal) = self.reach_nominal(name, member, span)?
         {
-            if !nominal.decl.params.is_empty() {
+            if !nominal.decl.written_params().is_empty() {
                 return Err(LoweringError::unsupported(
                     span,
                     format!(

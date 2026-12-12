@@ -131,8 +131,8 @@ pub fn chl_predicate(predicate: &Expr) -> String {
     .expr(predicate, Prec::Lowest, &Vec::new())
 }
 
-/// `ty` written in CHL as the module at `home` writes it: its own nominal types by their
-/// names alone.
+/// `ty` written in the interface of the module at `home`: its own nominal types by their names
+/// alone, and each nominal type's anonymous arguments after its written ones, past a `;`.
 pub fn chl_type_in(ty: &Type, home: &[SmolStr]) -> String {
     written_in(ty, Some(home))
 }
@@ -170,7 +170,10 @@ struct Printer<'c, 'r> {
     /// ([`Writer::inferred_poly`]).
     joins: Vec<(TypeParamId, String)>,
     /// The path of the module the text is written in, whose own nominal types are written
-    /// by their names alone ([`chl_type_in`]).
+    /// by their names alone ([`chl_type_in`]). A module's interface is written there, and it
+    /// writes each nominal type's anonymous arguments after its written ones, past a `;`
+    /// (`src/ccl/design/nominal-types.md`, "Anonymous parameters"). Elsewhere a nominal type's
+    /// anonymous arguments are left out.
     home: Option<Vec<SmolStr>>,
     /// The variables of the message the text is part of ([`Writer`]).
     variables: Rc<RefCell<Vec<String>>>,
@@ -556,11 +559,19 @@ impl Printer<'_, '_> {
                 } else {
                     decl.spelled()
                 };
-                if args.is_empty() {
+                let (written, anonymous) =
+                    args.split_at(args.len().min(decl.written_params().len()));
+                let written: Vec<String> = written.iter().map(|t| self.component(t)).collect();
+                let mut text = written.join(", ");
+                if self.home.is_some() && !anonymous.is_empty() {
+                    let anonymous: Vec<String> =
+                        anonymous.iter().map(|t| self.component(t)).collect();
+                    text = format!("{text}; {}", anonymous.join(", "));
+                }
+                if text.is_empty() {
                     return name;
                 }
-                let args: Vec<String> = args.iter().map(|t| self.component(t)).collect();
-                format!("{name}({})", args.join(", "))
+                format!("{name}({text})")
             }
             // No program writes one; this names both sides.
             Type::Split { input, output } => {
