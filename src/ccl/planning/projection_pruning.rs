@@ -211,13 +211,17 @@ fn pair_strength_part(strength: &mut Expr, map: &mut Expr) {
         return;
     };
     let opened = crate::ccl::generalize::opened(&body.ty);
+    // A generalized body, `∀ 𝐷. …`, is read through its opened type, and every type built below
+    // is put back under the quantifier of the type it replaces.
+    let generalized = matches!(&body.ty, Type::Poly(p) if p.is_generalized());
+    // A body whose type is refined but not generalized is not pruned.
     if !is_builtin(function, Builtin::Map)
-        || !std::ptr::eq(opened, &body.ty)
+        || (!generalized && !std::ptr::eq(opened, &body.ty))
         || crate::ccl::subst::is_dependent(opened)
     {
         return;
     }
-    let Some(Type::Tuple(pair)) = body.ty.domain().map(|d| d.peel_refinements().clone()) else {
+    let Some(Type::Tuple(pair)) = opened.domain().map(|d| d.peel_refinements().clone()) else {
         return;
     };
     let [enclosing, value] = pair.as_slice() else {
@@ -230,9 +234,28 @@ fn pair_strength_part(strength: &mut Expr, map: &mut Expr) {
     let Some(plan) = Plan::serving(&reads) else {
         return;
     };
-    let Some(map_codomain) = map.ty.codomain() else {
+    let Some(map_codomain) = crate::ccl::generalize::opened(&map.ty).codomain() else {
         return;
     };
+    let part_enclosing = match generalized {
+        true => match crate::ccl::generalize::opened(&source.ty).domain() {
+            Some(domain) => domain,
+            None => return,
+        },
+        false => enclosing.clone(),
+    };
+    // Under a generalized body every kept path must project in the source's frame.
+    if generalized
+        && !plan.paths.iter().all(|kept| {
+            let mut domain = Some(part_enclosing.clone());
+            kept.iter().all(|key| {
+                domain = domain.as_ref().and_then(|d| component(d, key));
+                domain.is_some()
+            })
+        })
+    {
+        return;
+    }
     // Each kept path as projections of the enclosing value, typed by the steps of a read it
     // serves.
     let path_of = |kept: &[ProjKey]| {
@@ -241,20 +264,26 @@ fn pair_strength_part(strength: &mut Expr, map: &mut Expr) {
             .iter()
             .find(|read| keys_of(read) == kept)
             .expect("a kept path is a path some read reads");
-        let mut domain = enclosing.clone();
+        // Typed in the source's frame: under a generalized body, the body's type parameters
+        // are not the source's, so the part reads the source's own domain.
+        let mut domain = part_enclosing.clone();
         let projections: Vec<Expr> = steps[..kept.len()]
             .iter()
             .map(|(key, yields)| {
+                let yields = match generalized {
+                    true => component(&domain, key).expect("checked above: the path projects"),
+                    false => yields.clone(),
+                };
                 let projection = Expr::new(TypedExprNode::Proj(key.clone()))
                     .with_ty(Type::fun(domain.clone(), yields.clone()));
-                domain = yields.clone();
+                domain = yields;
                 projection
             })
             .collect();
         match <[Expr; 1]>::try_from(projections) {
             Ok([only]) => only,
             Err(projections) => {
-                Expr::compose(projections).with_ty(Type::fun(enclosing.clone(), domain))
+                Expr::compose(projections).with_ty(Type::fun(part_enclosing.clone(), domain))
             }
         }
     };
@@ -263,28 +292,92 @@ fn pair_strength_part(strength: &mut Expr, map: &mut Expr) {
         kept => {
             let parts: Vec<Expr> = kept.iter().map(|path| path_of(path)).collect();
             let parts_ty = Type::Tuple(parts.iter().map(|part| part.ty.clone()).collect());
+            let yields = Type::Tuple(
+                parts
+                    .iter()
+                    .map(|part| part.ty.codomain().expect("a part is a function"))
+                    .collect(),
+            );
             apply_primitive(
                 Expr::tuple(parts).with_ty(parts_ty),
                 Builtin::Zip,
-                Type::fun(enclosing.clone(), plan.value.clone()),
+                Type::fun(part_enclosing.clone(), yields),
             )
         }
     };
-    let fun_kind = strength.ty.fun_kind().cloned().unwrap_or(FunKind::Compute);
-    let paired = strength_over_part(source.as_ref().duplicate(), part, &fun_kind);
-    let Some(collection) = paired.ty.codomain() else {
+    // The part is typed in the source's frame. A leaf whose type mentions a type parameter, as
+    // a group's domain does, names the source's parameter where the body names its own, so
+    // such a part is not paired under a generalized body.
+    if generalized
+        && part
+            .ty
+            .codomain()
+            .is_none_or(|leaf| mentions_a_param(&leaf))
+    {
         return;
-    };
-    let Some(row) = collection
-        .codomain()
-        .map(|row| row.peel_refinements().clone())
+    }
+    let fun_kind = strength.ty.fun_kind().cloned().unwrap_or(FunKind::Compute);
+    let opened_strength = crate::ccl::generalize::opened(&strength.ty);
+    let (Some(strength_input), Some(strength_collection)) =
+        (opened_strength.domain(), opened_strength.codomain())
     else {
         return;
     };
+    let Some(map_collection) = crate::ccl::generalize::opened(&map.ty).domain() else {
+        return;
+    };
+    let source_ty = crate::ccl::generalize::opened(&source.ty).clone();
+    // The strength takes the source's input and ranges over the source's collection's domain,
+    // so those two types name the source's parameters where the strength names its own.
+    let (Some(source_input), Some(source_keys), Some(strength_keys)) = (
+        source_ty.domain(),
+        source_ty.codomain().and_then(|c| c.domain()),
+        strength_collection.domain(),
+    ) else {
+        return;
+    };
+    let in_source = Type::Tuple(vec![source_input, source_keys]);
+    let in_strength = Type::Tuple(vec![strength_input, strength_keys]);
+    let mut opened_source = source.as_ref().duplicate();
+    opened_source.ty = source_ty.clone();
+    let mut paired = strength_over_part(opened_source, part, &fun_kind);
+    // Each node of a generalized term quantifies its own copies of the type parameters. The
+    // paired type is built in the source's frame and read in the strength's, and the collection
+    // it yields is read in the map's.
+    let opened_paired =
+        crate::ccl::generalize::renamed_by_match(&paired.ty, &in_source, &in_strength);
+    paired.ty = regeneralized(&strength.ty, opened_paired.clone());
     debug_assert!(
-        matches!(&row, Type::Tuple(parts) if parts.len() == 2
-            && parts[0] == plan.value && parts[1] == *value),
-        "a strength with a part pairs what the part yields with each value: {row}"
+        match &strength.ty {
+            Type::Poly(p) if generalized => !opened_paired.holds_type(&|ty| {
+                matches!(ty, Type::Param(q) if q.generalized
+                    && !p.params.iter().any(|bound| bound.param.id == q.id))
+            }),
+            _ => true,
+        },
+        "a strength with a part names only the parameters its own quantifier binds: {opened_paired}"
+    );
+    let Some(collection) = opened_paired.codomain() else {
+        return;
+    };
+    // The row in the body's frame: the part's leaf mentions no type parameter, and the value is
+    // the one the body already takes.
+    let row = Type::Tuple(vec![plan.value.clone(), value.clone()]);
+    debug_assert!(
+        !generalized
+            || collection.codomain().is_some_and(|paired_row| matches!(
+                paired_row.peel_refinements(),
+                Type::Tuple(parts) if parts.len() == 2
+                    && parts[0].peel_refinements() == plan.value.peel_refinements()
+            )),
+        "a part typed in the source's frame yields the leaf the body reads: {collection}"
+    );
+    debug_assert!(
+        generalized
+            || collection
+                .codomain()
+                .is_some_and(|paired_row| *paired_row.peel_refinements() == row),
+        "a strength with a part pairs what the part yields with each value: {collection}"
     );
     let mut body = body.as_ref().duplicate();
     retarget(&mut body, &plan, Reach::First, &row);
@@ -293,9 +386,48 @@ fn pair_strength_part(strength: &mut Expr, map: &mut Expr) {
         Some(&row),
         "a retargeted body takes the row the strength now pairs"
     );
-    let strengthened = open_codomain(&paired.ty, &collection);
-    *map = apply_primitive(body, Builtin::Map, Type::fun(strengthened, map_codomain));
+    let strengthened = crate::ccl::generalize::renamed_by_match(
+        &open_codomain(&opened_paired, &collection),
+        &strength_collection,
+        &map_collection,
+    );
+    *map = apply_primitive(
+        body,
+        Builtin::Map,
+        regeneralized(&map.ty, Type::fun(strengthened, map_codomain)),
+    );
     *strength = paired;
+}
+
+/// Whether `ty` mentions a type parameter anywhere in its structure, directly or as a family's.
+fn mentions_a_param(ty: &Type) -> bool {
+    ty.holds_type(&|ty| matches!(ty, Type::Param(_) | Type::FamilyApp(_)))
+}
+
+/// The type `key` projects from `ty`: a tuple's component or a record's field.
+fn component(ty: &Type, key: &ProjKey) -> Option<Type> {
+    match (ty.peel_refinements(), key) {
+        (Type::Tuple(tys), ProjKey::Index(i)) => tys.get(*i).cloned(),
+        (Type::Record(fields), ProjKey::Field(name)) => fields
+            .iter()
+            .find(|(label, _)| label == name)
+            .map(|(_, ty)| ty.clone()),
+        _ => None,
+    }
+}
+
+/// `body` under the quantifier of `like`, if `like` is generalized; `body` itself otherwise.
+fn regeneralized(like: &Type, body: Type) -> Type {
+    match like {
+        Type::Poly(p) if p.is_generalized() => {
+            let mut like = like.clone();
+            if let Type::Poly(p) = &mut like {
+                std::rc::Rc::make_mut(p).body = body;
+            }
+            like
+        }
+        _ => body,
+    }
 }
 
 /// Does the projection `proj` read a tuple, a record or a dependent tuple, the only values a
@@ -390,19 +522,19 @@ fn retarget(e: &mut Expr, plan: &Plan, reach: Reach, input: &Type) {
                         matches!(path[0].0, ProjKey::Index(1)),
                         "collect_reads admits a lone projection of the pair only at `.1`"
                     );
-                    set_domain_ty(&mut e.ty, input);
+                    set_retargeted_domain(&mut e.ty, reach, input, plan);
                 }
             }
         }
         TypedExprNode::Compose(elts) => {
-            set_domain_ty(&mut e.ty, input);
+            set_retargeted_domain(&mut e.ty, reach, input, plan);
             let path = leading_path(elts);
             let (head, read) = match reach {
                 Reach::Whole => (0, path.as_slice()),
                 Reach::First => match path.first() {
                     Some((ProjKey::Index(0), _)) => (1, &path[1..]),
                     Some((ProjKey::Index(1), _)) => {
-                        set_domain_ty(&mut elts[0].ty, input);
+                        set_retargeted_domain(&mut elts[0].ty, reach, input, plan);
                         return;
                     }
                     _ => (0, &path[..0]),
@@ -425,7 +557,7 @@ fn retarget(e: &mut Expr, plan: &Plan, reach: Reach, input: &Type) {
                 Reach::First => {
                     let first = Expr::proj_index(0).with_ty(Type::fun_like(
                         &elts[0].ty,
-                        input.clone(),
+                        retargeted_domain(&elts[0].ty, reach, input, plan),
                         plan.value.clone(),
                     ));
                     match plan.paths.len() {
@@ -449,7 +581,8 @@ fn retarget(e: &mut Expr, plan: &Plan, reach: Reach, input: &Type) {
             }
         }
         TypedExprNode::Apply { function, .. } if is_builtin(function, Builtin::Const) => {
-            replace_constant_domain_type(e, input);
+            let domain = retargeted_domain(&e.ty, reach, input, plan);
+            replace_constant_domain_type(e, &domain);
         }
         TypedExprNode::Apply { function, argument } => {
             debug_assert!(
@@ -457,7 +590,7 @@ fn retarget(e: &mut Expr, plan: &Plan, reach: Reach, input: &Type) {
                 "collect_reads admitted a zip"
             );
             let mut output = e.ty.clone();
-            set_domain_ty(&mut output, input);
+            set_retargeted_domain(&mut output, reach, input, plan);
             retarget(argument, plan, reach, input);
             *e = apply_primitive(argument.as_ref().duplicate(), Builtin::Zip, output);
         }
@@ -467,7 +600,7 @@ fn retarget(e: &mut Expr, plan: &Plan, reach: Reach, input: &Type) {
                     .iter_mut()
                     .filter(|ty| matches!(crate::ccl::generalize::opened(ty), Type::Fun { .. }))
                 {
-                    set_domain_ty(ty, input);
+                    set_retargeted_domain(ty, reach, input, plan);
                 }
             }
             for elt in elts {
@@ -479,7 +612,7 @@ fn retarget(e: &mut Expr, plan: &Plan, reach: Reach, input: &Type) {
                 for (_, ty) in tys.iter_mut().filter(|(_, ty)| {
                     matches!(crate::ccl::generalize::opened(ty), Type::Fun { .. })
                 }) {
-                    set_domain_ty(ty, input);
+                    set_retargeted_domain(ty, reach, input, plan);
                 }
             }
             for entry in entries {
@@ -488,6 +621,38 @@ fn retarget(e: &mut Expr, plan: &Plan, reach: Reach, input: &Type) {
         }
         other => unreachable!("collect_reads admitted {other:?}"),
     }
+}
+
+/// The domain a retargeted function `fun_ty` takes. Under `Reach::Whole` it takes `input`. Under
+/// `Reach::First` the function keeps the second component of its own domain and takes what the
+/// part yields as the first: each node of a generalized body quantifies its own copies of the type
+/// parameters, so the value is typed in each node's frame, and only the part's leaf, which
+/// mentions none, is shared.
+fn retargeted_domain(fun_ty: &Type, reach: Reach, input: &Type, plan: &Plan) -> Type {
+    match reach {
+        Reach::Whole => input.clone(),
+        Reach::First => {
+            let domain = crate::ccl::generalize::opened(fun_ty).domain();
+            match domain.as_ref().map(Type::peel_refinements) {
+                Some(Type::Tuple(pair)) if pair.len() == 2 => {
+                    Type::Tuple(vec![plan.value.clone(), pair[1].clone()])
+                }
+                _ => {
+                    debug_assert!(
+                        false,
+                        "a function reading the pair's first component takes the pair: {fun_ty}"
+                    );
+                    input.clone()
+                }
+            }
+        }
+    }
+}
+
+/// [`set_domain_ty`] to the [`retargeted_domain`].
+fn set_retargeted_domain(fun_ty: &mut Type, reach: Reach, input: &Type, plan: &Plan) {
+    let domain = retargeted_domain(fun_ty, reach, input, plan);
+    set_domain_ty(fun_ty, &domain);
 }
 
 fn keys_of(path: &[Step]) -> Vec<ProjKey> {

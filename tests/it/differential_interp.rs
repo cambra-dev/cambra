@@ -697,6 +697,27 @@ fn a_group_by_whose_key_reads_the_loop_binder(#[case] source: &str) {
     agree(source);
 }
 
+/// A generator over a group-by whose element holds a group-by reading an enclosing binder. The
+/// inner generator keeps its correlated site, so the generator around it does not compose with
+/// its source (`src/ccl/design/optimization.md`, "A generator over a dependent source composes
+/// with its source").
+#[rstest]
+#[case::keys_reading_the_outermost_binder(indoc! {r#"
+    out = test_sink()
+    out << [[[sum(g4) for g4 in groupby([1, 2, 3], \x -> x + y)] for g2 in groupby([1, 2, 3, 4, 5, 6], \x -> x // 2)] for y in [1, 2]]
+"#})]
+#[case::a_group_by_of_the_outermost_group(indoc! {r#"
+    out = test_sink()
+    out << [[[1 for g4 in groupby(g1, \x -> x // 3)] for g2 in groupby([3, 1, 4, 1, 5, 9, 2, 6], \x -> x // 3)] for g1 in groupby([1, 2, 3, 4, 5, 6], \x -> x // 2)]
+"#})]
+#[case::groups_of_groups_keyed_by_the_outermost_binder(indoc! {r#"
+    out = test_sink()
+    out << [[[sum([sum(h) + y for h in groupby(g4, \x -> x // 2)]) for g4 in groupby([2, 4, 6, 8], \x -> x // y)] for g3 in groupby([1, 2, 3, 4, 5, 6], \x -> x // 2)] for y in [1, 2]]
+"#})]
+fn a_group_by_around_a_correlated_group_by(#[case] source: &str) {
+    agree(source);
+}
+
 /// A two-clause comprehension whose value reads neither binder.
 #[test]
 fn a_constant_two_clause_comprehension() {
