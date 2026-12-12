@@ -5789,7 +5789,10 @@ holds ([Solver state a value holds](#solver-state-a-value-holds)): a bound's lev
 type slots of the terms a type holds, channel levels and ordering requirements, and a copy's level
 counts them, since each use copies them (`levels::bound_level`, `levels::copy_level`). A raised
 type extrudes with the polarity of its position. A requirement's arguments, an exclusion's types
-and a catch's types are invariant.
+and a catch's types are invariant. The types on transaction requirements are instantiated through
+the same freshening cache as the function type. Settlement resolves these types and invalidates
+cached capability resolutions, including the result of filtering a requirement against the block
+that supplies it.
 
 **A clone takes its use's capabilities.** A clone's capability variables are its use's copies, and
 uses whose functions resolve to different capabilities get separate clones ([Capabilities on every

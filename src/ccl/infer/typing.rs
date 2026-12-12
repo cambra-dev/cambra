@@ -222,8 +222,14 @@ pub(super) trait Typing: crate::ccl::infer_var::TelescopeWalk + Sized {
     fn std_trait(&self, named: StdTrait) -> Trait;
 
     /// Require `std::txn::Realm(realm)` of a cell's or a block's realm, the default realm's
-    /// included. Check reads the realm inference already established.
-    fn require_realm(&mut self, _realm: &Type, _node: NodeId) -> Result<(), LocatedInferError> {
+    /// included. `at` names the cell or the block, the subject of a failed obligation's message.
+    /// Check reads the realm inference already established.
+    fn require_realm(
+        &mut self,
+        _realm: &Type,
+        _node: NodeId,
+        _at: &dyn Fn() -> String,
+    ) -> Result<(), LocatedInferError> {
         Ok(())
     }
 

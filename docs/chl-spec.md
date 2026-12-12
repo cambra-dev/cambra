@@ -5699,7 +5699,9 @@ A realm is a nominal type declared as the unit type, `type R = {}`, with an inst
 instance of `Realm` for any other type is an error. The annotation `Cell(V, R)` places a cell in
 realm `R`. The body of `with begin(R):` supplies
 `Transaction(R)`. A function that reads, writes or borrows a cell in that realm
-requires `Transaction(R)`, which its definition may state explicitly.
+requires `Transaction(R)`, which its definition may state explicitly. A function may
+name a type parameter constrained by `std::txn::Realm` in `Transaction(R)`. `Transaction`
+without an argument always names the default realm.
 
 ```python
 import std::txn
@@ -5722,6 +5724,15 @@ forms `Cell(V)`, `begin()` and `Transaction` select the default realm, `std::txn
 `std::txn` declares with its instance of `Realm`. `Cell(V)` and `Cell(V, txn::Default)` are one
 type. Each realm has its own commit order where cells interact. `await_final` uses the realm of
 its cell.
+
+#### Inferred realms
+
+**[Decided]** — the rules of this section.
+
+A sole written `Transaction(_)` infers the realm from the transaction requirements of the
+definition or of the function supplied at a written function type. The accesses must agree on one
+realm. A type parameter that appears only in a `Transaction(R)` clause of a parameter's function
+type is fixed by the function supplied there.
 
 #### A block is also the value it computes
 

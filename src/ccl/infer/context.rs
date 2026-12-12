@@ -1055,7 +1055,7 @@ impl InferCtx {
     /// a `try` stops. The `try`s are taken innermost first, because what reaches an outer one's
     /// body is what its inner ones let through.
     pub(super) fn settle_catches(&mut self) -> Vec<LocatedInferError> {
-        crate::ccl::capabilities::exceptions_settled(&mut self.solver);
+        crate::ccl::capabilities::capability_types_settled(&mut self.solver);
         // A call of a function no value of the definition's own flows into, such as a
         // parameter's, causes what each use passes (`CapabilityVar::supplied_only_by_uses`). A
         // `try` reaching one may catch at any use, so none of its clauses is dead at the
@@ -1773,30 +1773,30 @@ impl InferCtx {
     }
 
     pub(super) fn transaction_realm_errors(&mut self) -> Vec<LocatedInferError> {
-        self.capability_transactions
-            .iter()
-            .flat_map(|body| {
-                body.var
-                    .resolved(&mut self.solver)
-                    .into_iter()
-                    .filter_map(move |located| {
-                        let Capability::Requires(requirement) = &located.item else {
-                            return None;
-                        };
-                        let required = requirement.transaction_realm()?;
-                        (body.domain.transaction_realm() != Some(required)).then(|| {
-                            LocatedInferError::new(
-                                InferError::WrongTransactionRealm {
-                                    active: Requirement::transaction_of_domain(&body.domain)
-                                        .to_string(),
-                                    required: requirement.to_string(),
-                                },
-                                located.at.unwrap_or(body.node),
-                            )
-                        })
-                    })
-            })
-            .collect()
+        let mut errors = Vec::new();
+        for body in &self.capability_transactions {
+            let active = Requirement::transaction_of_domain(&body.domain);
+            for located in body.var.resolved(&mut self.solver) {
+                let Capability::Requires(requirement) = &located.item else {
+                    continue;
+                };
+                // The block's filter discharges what `implied_by` accepts; this reports by the
+                // same test, so a body's transaction requirement is either discharged or reported.
+                if requirement.transaction_realm().is_none()
+                    || requirement.implied_by(&mut self.solver, &active)
+                {
+                    continue;
+                }
+                errors.push(LocatedInferError::new(
+                    InferError::WrongTransactionRealm {
+                        active: active.to_string(),
+                        required: requirement.resolved_types(&mut self.solver).to_string(),
+                    },
+                    located.at.unwrap_or(body.node),
+                ));
+            }
+        }
+        errors
     }
 
     /// What was emitted that causes nothing and so does nothing: each `with begin():` block in
@@ -1901,6 +1901,10 @@ impl InferCtx {
     /// `item` as a capability a written clause states, bound where the variable it names binds.
     fn stated_capability(&mut self, item: Capability) -> LocatedCapability {
         let item = match item {
+            Capability::Requires(r) if r.transaction_realm().is_some() => {
+                let realm = self.normalize_annotation(r.transaction_realm().unwrap());
+                Capability::Requires(Requirement::transaction_in(&realm))
+            }
             Capability::Requires(r) if r.ordering().is_some() => {
                 let order = r.ordering().unwrap();
                 if matches!(order.capabilities.repr(), Repr::Written(_)) {
@@ -2236,6 +2240,23 @@ impl InferCtx {
                 blame,
             },
         );
+    }
+
+    /// Require `std::txn::Realm` of `realm` at `node`. `at` names what needs it, the subject of a
+    /// failed obligation's "…, which {at} needs".
+    fn require_realm_marker(
+        &mut self,
+        realm: &Type,
+        node: NodeId,
+        at: &dyn Fn() -> String,
+    ) -> Result<(), LocatedInferError> {
+        let trait_ = self.instances.realm_trait().ok_or_else(|| {
+            self.raise(InferError::Unsupported(format!(
+                "realm `{realm}` requires an instance of `std::txn::Realm`"
+            )))
+        })?;
+        self.require_trait(trait_, node, &[realm], None, at)?;
+        Ok(())
     }
 
     /// Normalize the operands of built-in requirements before recording and bounding a clause.
@@ -4038,7 +4059,12 @@ impl InferCtx {
 }
 
 impl Typing for InferCtx {
-    fn require_realm(&mut self, realm: &Type, node: NodeId) -> Result<(), LocatedInferError> {
+    fn require_realm(
+        &mut self,
+        realm: &Type,
+        node: NodeId,
+        at: &dyn Fn() -> String,
+    ) -> Result<(), LocatedInferError> {
         fn open(ty: &Type) -> bool {
             match ty {
                 Type::Param(_)
@@ -4062,13 +4088,7 @@ impl Typing for InferCtx {
                 "a realm must name a concrete nominal type".into(),
             )));
         }
-        let hint = || format!("realm `{realm}` requires an instance of `std::txn::Realm`");
-        let trait_ = self
-            .instances
-            .realm_trait()
-            .ok_or_else(|| self.raise(InferError::Unsupported(hint())))?;
-        self.require_trait(trait_, node, &[realm], None, &hint)?;
-        Ok(())
+        self.require_realm_marker(realm, node, at)
     }
 
     fn std_trait(&self, named: StdTrait) -> Trait {
@@ -4888,7 +4908,11 @@ impl Typing for InferCtx {
             if let Capability::Requires(requirement) = &item
                 && let Some(realm) = requirement.transaction_realm()
             {
-                self.require_realm(realm, self.current_node_id)?;
+                let realm = self.normalize_annotation(realm);
+                // A clause's realm may be a type parameter, which a failed obligation reports as
+                // "No requirement states that `R` is Realm, which a `Transaction(R)` clause needs".
+                let at = || format!("a `Transaction({realm})` clause");
+                self.require_realm_marker(&realm, self.current_node_id, &at)?;
             }
             if let Capability::Causes(Effect::Raise(raised)) = &item
                 && crate::ccl::capabilities::uncompiled_exception_part(&raised.ty).is_some()

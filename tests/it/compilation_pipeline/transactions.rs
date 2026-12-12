@@ -3673,7 +3673,12 @@ fn a_cell_loan_is_not_the_cells_history() {
     type Other = Int
     store: Cell(Int, Other) := 0
     0
-"#}, "std::txn::Realm")]
+"#}, "No Realm instance for a cell in realm `")]
+#[case::unmarked_block_realm(indoc! {r#"
+    type Other = {}
+    with begin(Other):
+        0
+"#}, "No Realm instance for a `begin(")]
 #[case::realm_with_values(indoc! {r#"
     import std::txn
     type Other = Int
@@ -3724,6 +3729,53 @@ fn named_realm_cells_compile_and_run() {
         "},
         Value::Int(43),
     );
+}
+
+#[rstest]
+#[case::generic(indoc! {"
+    import std::txn
+    type Billing = {}
+    type Audit = {}
+    instance txn::Realm(Billing)
+    instance txn::Realm(Audit)
+    def count(R, realm: R, n: Int) => Int requires txn::Realm(R), Transaction(R):
+        n + 1
+    a = with begin(Billing):
+        count(Billing::new(()), 2)
+    b = with begin(Audit):
+        count(Audit::new(()), 3)
+    a * 10 + b
+"}, 34)]
+fn generic_transaction_realms(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::Int(expected));
+}
+
+#[rstest]
+#[case::generic_wrong_realm(indoc! {"
+    import std::txn
+    type Billing = {}
+    type Audit = {}
+    instance txn::Realm(Billing)
+    instance txn::Realm(Audit)
+    def count(R, realm: R, n: Int) => Int requires txn::Realm(R), Transaction(R):
+        n + 1
+    with begin(Audit):
+        count(Billing::new(()), 2)
+"}, "requires `Transaction(Billing)`")]
+#[case::generic_realm_without_instance(indoc! {"
+    def count(R, realm: R, n: Int) => Int requires Transaction(R):
+        n + 1
+    0
+"}, "No requirement states that `R` is Realm, which a `Transaction(R)` clause needs")]
+// `docs/chl-spec.md`, "Inferred realms": not built yet.
+#[case::inferred_realm_not_built(indoc! {"
+    stock: Cell(Int) := 1
+    def bump(n: Int) requires Transaction(_):
+        stock += n
+    0
+"}, "inferring a written realm, `Transaction(_)`, is not built yet")]
+fn generic_transaction_realm_diagnostics(#[case] code: &str, #[case] needle: &str) {
+    check_compile_error(code, needle);
 }
 
 #[rstest]
