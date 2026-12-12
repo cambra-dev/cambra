@@ -848,6 +848,46 @@ Each collection keeps its key binder and function kind. The strength builtin's i
 result share its quantifier, and each retargeted body node keeps its own. An inner source whose result
 type depends on the enclosing row keeps its original collection type.
 
+### A strength over a collection of collections pairs in one step
+
+The late strength pass tries pushdown before folding nested strengths. Projection pruning gives
+each strength its part. `planning/strength_rewrites/folding.rs` merges a strength whose mapped
+body starts with a strength over the row's value into one strength of the summed depth:
+
+```text
+(S, p) ▷ strength_over(d) ≫ ((.1 ≫ q, s) ▷ strength_over(e) ≫ r) ▷ mapᵈ
+    ⟹  (S ≫ q ▷ mapᵈ, s[.0 ↦ p]) ▷ strength_over(d + e) ≫ r ▷ mapᵈ
+```
+
+The outer strength pairs each row `𝑝(𝑎)` with each value `𝑔` of `𝑆(𝑎)`. The body pairs `𝑠` of
+that row with each value of `𝑞(𝑔)`. Both pair the same row with the values of one collection of
+collections, `𝑆` with `𝑞` mapped over its values, so the merged strength builds no pairs
+`(𝑝(𝑎), 𝑔)`. `strength_over(𝑛)` pairs the values `𝑛` levels down and keeps every level's keys
+(`Product::per_row_values_at` at depth `𝑛`). The rewrite runs bottom-up, so a nest of any depth
+becomes one strength.
+
+The rewrite applies when the inner strength has a part and its source is `.1` or `.1 ≫ 𝑞`. Its
+part can read `.0` through a projection or a pure scalar computation, zip such reads, or use a
+literal constant. As in [strength pushdown](#strength-pushdown), moving arithmetic relies on error
+masks to discard a fault when pairing eliminates its row. A part leaf naming a type parameter of a
+generalized body is refused, as in the strength-part rewrite above. `𝑞` and `𝑟` were typed inside
+the body, whose binders no longer enclose them, so each refinement that reads a name nothing in the
+type binds is dropped. The post-planning
+check is refinement-blind, and op-conversion reads a type's extent without its refinements, so
+neither reads a dropped refinement. Each refinement of a type parameter, `{𝐷 | 𝑝}`, is dropped in
+the types matched across frames, because binding `𝐷` to a refinement of itself makes the
+substitution into the terms `𝑝` holds run forever.
+
+```text
+[[sum([x + y for x in g]) for g in groupby(S, k)] for y in Y]
+    (K ≫ S ▷ map) ▷ const ▷ strength_over(2) ≫ (((.1, .0) ▷ zip ≫ add) ▷ map ≫ sum) ▷ map
+```
+
+A position beneath a paired row holds the row's value whole when that value is a scalar, so it is
+complete where the inner collection calls it complete under a paired row. A value holding a level is whole only where
+the enclosing level calls its row complete, so no position beneath it is stated complete, and
+completion comes from the enclosing level.
+
 ---
 
 ## Compilation

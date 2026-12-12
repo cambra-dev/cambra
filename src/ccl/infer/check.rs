@@ -1151,8 +1151,8 @@ fn check_node_rule(expr: &mut Expr, ctx: &mut CheckCtx) -> Result<Type, LocatedI
         // `strength_over` is minted after inference with a type stamped by hand
         // (`simplify::try_compose_with_strength`), so nothing resolved it: its rule is
         // checked rather than trusted.
-        TypedExprNode::Builtin(Builtin::StrengthOver) => {
-            check_strength_over(&expr.ty, &label, ctx);
+        TypedExprNode::Builtin(Builtin::StrengthOver(depth)) => {
+            check_strength_over(&expr.ty, *depth, &label, ctx);
             expr.ty.clone()
         }
         // `unbox` is minted after inference with a type stamped by hand
@@ -1615,9 +1615,14 @@ fn check_slot_predicates(expr: &Expr, ctx: &mut CheckCtx) {
 
 /// The rule for [`Builtin::StrengthOver`]: `(𝐴 ⇒ 𝐶) ⇒ (𝐴 ⇒ 𝐶′)`, where `𝐶′` is `𝐶` over the same
 /// keys, and the same witness for a sum, holding `(𝑎, 𝑣)` for each value `𝑣` of `𝐶`. With a part,
-/// `(𝐴 ⇒ 𝐶, 𝐴 ⇒ 𝐵) ⇒ (𝐴 ⇒ 𝐶′)` holds `(𝑏, 𝑣)` instead. Recorded into `ctx.errors`, as
-/// `require_sub` records.
-fn check_strength_over(ty: &Type, label: &str, ctx: &mut CheckCtx) {
+/// `(𝐴 ⇒ 𝐶, 𝐴 ⇒ 𝐵) ⇒ (𝐴 ⇒ 𝐶′)` holds `(𝑏, 𝑣)` instead. At depth `𝑛`, `𝐶` is a collection of
+/// collections `𝑛` levels deep, and `𝐶′` keeps every level and pairs the values of the deepest.
+/// Recorded into `ctx.errors`, as `require_sub` records.
+fn check_strength_over(ty: &Type, depth: usize, label: &str, ctx: &mut CheckCtx) {
+    debug_assert!(
+        depth >= 1,
+        "a strength pairs the values at least one level down"
+    );
     let expected = (|| {
         let operand = ty.domain()?;
         // The operands of a strength with a part are the collection's function and the part of
@@ -1632,13 +1637,9 @@ fn check_strength_over(ty: &Type, label: &str, ctx: &mut CheckCtx) {
             }
             _ => (operand.domain()?, operand.codomain()?, None),
         };
-        let (keys, values) = (collection.domain()?, collection.codomain()?);
-        let expected = Type::fun_like_in(
-            ctx.solver(),
-            &collection,
-            keys,
-            Type::Tuple(vec![row, values]),
-        );
+        let expected = collection.with_values_beneath_in(ctx.solver(), depth, &mut |values| {
+            Type::Tuple(vec![row.clone(), values])
+        })?;
         let recorded = ty.codomain()?.codomain()?;
         Some((expected, recorded, inputs))
     })();
@@ -2152,7 +2153,7 @@ mod tests {
         );
         let operand = Type::fun(int.clone(), collection.clone());
         let errors_for = |result: Type| {
-            let mut node = Expr::builtin(Builtin::StrengthOver)
+            let mut node = Expr::builtin(Builtin::StrengthOver(1))
                 .with_ty(Type::fun(operand.clone(), Type::fun(int.clone(), result)));
             let mut ctx = CheckCtx::new(
                 Solver::new(),
@@ -2174,6 +2175,45 @@ mod tests {
         );
     }
 
+    /// At depth two a `strength_over` pairs each value of each inner collection, and keeps both
+    /// levels. A result pairing the inner collections whole is reported.
+    #[test]
+    fn a_strength_over_at_depth_two_pairs_the_inner_values() {
+        let int = Type::Base(BaseType::Int);
+        let inner = |values: Type| Type::data_fun(Type::UIntRange(3), values);
+        let collection = Type::data_fun(Type::UIntRange(2), inner(int.clone()));
+        let operand = Type::fun(int.clone(), collection.clone());
+        let errors_for = |result: Type| {
+            let mut node = Expr::builtin(Builtin::StrengthOver(2))
+                .with_ty(Type::fun(operand.clone(), Type::fun(int.clone(), result)));
+            let mut ctx = CheckCtx::new(
+                Solver::new(),
+                node.node_id(),
+                InstanceTable::std(),
+                CheckMode::Full,
+            );
+            let _ = check_node(&mut node, &mut ctx);
+            ctx.errors
+        };
+        let pairs = Type::data_fun(
+            Type::UIntRange(2),
+            inner(Type::Tuple(vec![int.clone(), int.clone()])),
+        );
+        let right = errors_for(pairs);
+        assert!(
+            right.is_empty(),
+            "the stamped type is the rule's: {right:?}"
+        );
+        let one_level = Type::data_fun(
+            Type::UIntRange(2),
+            Type::Tuple(vec![int.clone(), inner(int.clone())]),
+        );
+        assert!(
+            !errors_for(one_level).is_empty(),
+            "a result pairing the inner collections whole is reported"
+        );
+    }
+
     /// A `strength_over` with a part, `(𝐹, 𝑝)`, pairs each value with `𝑝`'s result, and both
     /// operands read the strength's own input. A result pairing the input whole, or a part
     /// reading another input, is reported.
@@ -2189,7 +2229,7 @@ mod tests {
         };
         let errors_for = |part: Type, result: Type| {
             let operands = Type::Tuple(vec![source.clone(), part]);
-            let mut node = Expr::builtin(Builtin::StrengthOver)
+            let mut node = Expr::builtin(Builtin::StrengthOver(1))
                 .with_ty(Type::fun(operands, Type::fun(input.clone(), result)));
             let mut ctx = CheckCtx::new(
                 Solver::new(),

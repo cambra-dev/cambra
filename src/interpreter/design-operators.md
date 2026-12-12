@@ -2196,7 +2196,9 @@ whole of 𝐾, so `MapResultToConst` releases it only when everything is.
 of its own collection and keeps that collection's keys as the paired level; `Product::per_row_at`
 pairs a row with the keys instead. The input is fanned to the row side and to `𝐹`, and the product
 takes the two directly, so no pair is built between them. A collection whose values are collections
-pairs with whole. `simplify` emits the same `strength_over` for a generator over a sum whose element
+pairs with whole at depth one. At depth `𝑛`, `strength_over(𝑛)`, the row pairs with each value `𝑛`
+levels down, every level's keys kept, and a release of a pair reaches the inner side through all
+`𝑛` levels. `simplify` emits the same `strength_over` for a generator over a sum whose element
 function reads the enclosing scope, where each row's collection is its own
 (`src/ccl/design/optimization.md`, "A generator over a sum composes with its source"). A per-row
 collection that arrives as a value rather than being selected by the binder has the same output
