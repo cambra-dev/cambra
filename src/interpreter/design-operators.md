@@ -34,18 +34,19 @@ Runtime filtering uses `Filter` operators, not a populated `Restriction` handle;
 
 ### Cartesian iteration
 
-A static record extent enumerates each field in key order. A nested broadcast `Product` adds
+A record extent enumerates each field in key order. A nested broadcast `Product` adds
 one collection level per subsequent dimension. `Uncurry` packs those levels into the declared
 field names and returns each record key as its own value. A projection or release of record
 keys maps back to paths through the dimensions. Tuple fields follow position order and named
-fields follow name order. An empty dimension makes the product empty before any earlier
-dimensions are paired.
+fields follow name order. In a static extent, an empty dimension makes the product empty before any
+earlier dimensions are paired.
 
-`IterateExtentProducer` owns the retained keys and decided regions of a live record extent.
-It remains a leaf producer. Its source consumer ingests each dimension on an actual source
-notification, before forwarding progress downstream. Keys already retained or released are
-excluded before merging new information. Reads and planning probes observe this retained state
-without ingesting arrivals. The output is the identity over record keys.
+A live record is one scheduling range. On a source delivery its `Uncurry` consumer asks each live
+dimension to retain the keys its source supplies and records the region the fields have decided
+together. The consumer then forwards the delivery. Reads and planning probes observe the last
+delivery. A live record with three or more fields pairs the first field with a flat product of the
+remaining fields, so an empty later dimension never expands a product of earlier keys. The products
+read the retained dimensions and the output maps each record key to itself.
 
 The dispatcher polls every physical source in a live range's extent once per pass. The extent's
 decided region is the conjunction of record fields or the tagged regions of a union. Each range
@@ -54,16 +55,16 @@ The iterator introduces no breaker or pipeline. A loop receives compound arrival
 when all dimensions after the first are static and the first yields an ordered prefix. Other
 compound loop sources are read whole once their sources close.
 
-The retained tiles include each field's decided predicate, including keys that hold no value.
-Each output projection is cut from the product of the retained keys, with the accumulated output
-release removed. Releasing one pair retains either input key that a future partner can still need.
-A field's keys are reclaimed where the released region covers every other field without
-restriction. A universal output release releases every dimension.
+The retained tiles include each field's decided predicate, including keys that hold no value. Each
+output projection is cut from the product of the retained keys, with the accumulated output release
+removed. Releasing one pair retains either input key that a future partner can still need. A
+field's keys are reclaimed where the released region covers every other field without restriction.
+A universal output release releases every dimension.
 
 Each dimension registers separately with every source it reads, so releasing one dimension cannot
-reclaim values another dimension still needs. These registrations keep source values
-available to downstream lookups. Source values under a compound field are retained until that
-field is released whole.
+reclaim values another dimension still needs. These registrations keep source values available to
+downstream lookups. A slice of a nested record reaches its component dimensions by the same rule. A
+union field retains its source values until the whole field is released.
 
 ### Tiling
 
@@ -762,7 +763,7 @@ Each operator answers a projection as its row of this table states.
 
 | Operator | Projection |
 | --- | --- |
-| `IterateExtent` | A finite range is cut to the admitted interval before it is rendered. Live record extents form the requested product from retained dimension keys. Static record extents use the products described in [Cartesian iteration](#cartesian-iteration). Other extents rendered by this operator are cut after enumeration. |
+| `IterateExtent` | A finite range is cut to the admitted interval before it is rendered. Record extents use the products described in [Cartesian iteration](#cartesian-iteration). Other extents rendered by this operator are cut after enumeration. |
 | `Constant` | A collection constant answers the admitted keys at any level (`Restates::Every`), since it holds its whole tile. A scalar constant answers the whole value or nothing. |
 | `MapResult` | A keyed input is pulled at the projection; a scalar input is read whole. A collection function is read at the outermost keys named by the actual arguments, including arguments beneath nested input levels. Where the input's values are its keys and the arguments stand at the first level, the projection reaches the function directly and those keys are released with the input's. Other lookups retain function keys because later input rows may reference them again. A scalar function is read whole. Beneath the outermost keys the input projection must be above the level the function applies at (`Restates::Above`). |
 | `MapResultToConst` | A collection input is pulled at the projection where the constant applies one level in or deeper. At the outermost level the constant replaces the whole input, so the input is read whole. The constant is read whole, since every row reads all of it. A projection beneath the outermost keys is answered above the constant's level (`Restates::Above`), and one at or beneath it panics. |
@@ -778,7 +779,7 @@ Each operator answers a projection as its row of this table states.
 | `Restrict` | The predicate is pulled at the projection, since the restricted domain is the predicate's keys that pass. |
 | `MapDomain` | The input is pulled at the projection, since every level's keys stand. |
 | `Uncurry` | Above the pairs the input is pulled at the projection. At and beneath them a pair is its outer key with its inner key on the next input level, so the input is pulled one level deeper, at the paths the pairs spell; pairs named by their first component alone are pulled at the outer keys. |
-| `Product` | The outer and any per-row inner input are pulled at the rows the projection passes through. A broadcast inner input is pulled whole once per pull with live rows. The product cuts the pairs to the projection. |
+| `Product` | The outer and any per-row inner input are pulled at the rows the projection passes through. A broadcast key input is pulled at the admitted inner keys and a broadcast value input is pulled whole, once per pull with live rows. The product cuts the pairs to the projection. |
 | `Converse` | Every level is restated (`Restates::Every`). A projection of the input's keys one level beneath the inverted one under every value pulls the input at those keys ([Converse](#converse)). Otherwise, beneath standing levels the input is pulled at the standing keys the projection names (`Projection::above`), and inverting the outermost collection reads the whole input; the groups are cut to the projection, and the rows of a group the projection does not name stay unreleased at the input. |
 | `FanOutSlot` | Pulls the shared input at its own projection and cuts its answer to it. A producer states completeness only for the region it returns, so slots at different regions each pull the one input at their own and a pull of one region retracts nothing it said of another (the debug check compares the last output inside the region pulled). A cyclic fan-out reads its input whole, because a sibling that re-enters mid-pull is answered from the cache of the last completed pull, which has to cover whatever region that sibling asks for. A projection beneath the outermost keys is read and cut as one of the outermost keys is. |
 | `Memo` | Reads its input at the projection and caches what it read; a pull over a region it has read answers from the cache cut to the projection, and a region it has not read reaches the input however quiet the input has been. The regions it has read and must read again are projections at any level, so a projection beneath the outermost keys is read and cached as one of the outermost keys is. |
@@ -1527,7 +1528,7 @@ would release given the same accumulated release and the same answers.
 | Operator | Input Tiling(s) | Output Tiling | Description |
 |---|---|---|---|
 | `Constant` | None | `Scalar` from `Constant::new`, `DataFunction(domain → Scalar(codomain))` from `Constant::from_bindings`, any tiling from `Constant::collection` | Produces a fixed tile. Which of the two a bindings table is cannot be read off the value: in function position it is one value the consumer applies (a list literal's table), and as a collection it is what a map iterates. Every operator below derives its tiling from its input's, so the choice decides whether a map transforms the table or each of its outputs — and the call site states it. |
-| `IterateExtent` | None | `DataFunction(extent → Scalar(extent))` | Enumerates all values in an `Extent`, producing an identity-mapping function (domain = codomain = extent). A live record extent retains each field ([Cartesian iteration](#cartesian-iteration)). Static record extents compile to nested products and `Uncurry`. Other extents enumerate directly and register a wake-up against each source they reach (`Extent::for_each_source`). |
+| `IterateExtent` | None | `DataFunction(extent → Scalar(extent))` | Enumerates all values in an `Extent`, producing an identity-mapping function (domain = codomain = extent). Record extents compile to nested products and `Uncurry`; each live dimension retains its delivered keys ([Cartesian iteration](#cartesian-iteration)). Other extents enumerate directly and register a wake-up against each source they reach (`Extent::for_each_source`). |
 | `MapResultWithSource` | `DataFunction(DataSourceDomain → Scalar(DataSourceDomain))` | `DataFunction(DataSourceDomain → Tiling::from_extent(output))` | Looks up each key of a data-source domain via `DataSourceDomainExtentImpl::get` to produce a function from keys to their output values.  Built with paths (`MapResultWithSource::projecting`, from `Source(name, paths)`: an empty list reads the whole value), it returns the leaf at the one path, or the tuple of the leaves in the order named, and its output extent is that of the leaf or tuple. |
 | `Zip` | `N` inputs of `DataFunction(shared_extent → *)` tilings |  `DataFunction(shared_domain → Record(_0, … _N))` | Merges N function operators that share a domain into one function whose codomain is a Record Tiling of all their codomains. Prefer the free `zip_arms_at` factory at op-conversion call sites: it dispatches to `Zip` (function-tiled arms) or `MakeRecord` (scalar arms) based on the compiled arms' tilings, since the same CCL-level `zip` maps to either tile shape depending on upstream `input`. A row stands where every arm holds it, and a level beneath the pair is complete only beneath the rows the pair holds or calls complete: an arm may call its own collection under a row complete before another arm reaches that row ([qualified predicates](#qualified-predicates)). |
 | `MakeRecord` | `N` inputs at any tilings | `Record(name: input's own tiling, …)` | Builds a product value ([A product value is a record of tiles](#a-product-value-is-a-record-of-tiles)). Pulls each operand at its field's part of the projection, and forwards each field's release to that field's operand. |
@@ -2055,7 +2056,7 @@ After planning, the only ways op-conversion learns about an iteration are via
 
 - **`Apply(predicate, Iterate)`** — requires `input=None`; the chain-head
   iteration source.  Construct the source with `IterateExtent::over(extent_of(predicate.domain))`, which
-  compiles static record extents as described in [Cartesian iteration](#cartesian-iteration);
+  compiles record extents as described in [Cartesian iteration](#cartesian-iteration);
   when `predicate` is the trivially-true `Apply(Lit::Bool(true), Const)`
   (recognised via `is_trivially_true_predicate`), return that iteration source
   directly.  Otherwise compile `predicate` with the iteration as its input and

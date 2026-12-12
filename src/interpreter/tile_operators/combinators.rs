@@ -726,8 +726,8 @@ pub struct Uncurry {
     input: Arc<dyn TileOperator>,
     /// The level the pair is formed at — see [`Uncurry::new_at`].
     level: CurryLevel,
-    /// The ordered dimension names when flattening a static record extent's identity.
-    record_fields: Option<Arc<[SmolStr]>>,
+    /// The ordered dimension names when flattening a record extent's identity.
+    record_fields: Option<Arc<[Vec<SmolStr>]>>,
 }
 
 impl Uncurry {
@@ -2087,7 +2087,7 @@ impl ProductProducer {
         tile
     }
 
-    fn pair_broadcast(&self, mut outer: Tile) -> Tile {
+    fn pair_broadcast(&self, mut outer: Tile, projection: &Projection) -> Tile {
         let paired = CurryLevel::new(self.level.index() + 1);
         outer.unfollow_values_at(paired);
         // An empty driver may guard a partial expression on the inner side.
@@ -2095,7 +2095,12 @@ impl ProductProducer {
             *outer.values_at_mut(paired) = self.tiling().values_at(paired).empty_at_no_rows();
             return outer;
         }
-        let mut inner = self.inner.get(self.inner.tiling().universal_guard());
+        let guard = match self.second {
+            Paired::Key => Projection::admitting(broadcast_keys(projection, paired, false))
+                .guard(self.inner.tiling()),
+            Paired::Value { .. } => self.inner.tiling().universal_guard(),
+        };
+        let mut inner = self.inner.get(guard);
         inner.compact();
         let held = outer.paths_predicate(self.level);
         let Tile::DataFunction { domain, .. } = outer.values_at(self.level) else {
@@ -2204,10 +2209,12 @@ impl TileProducer for ProductProducer {
     }
 
     /// Row-aligned inputs are pulled at the rows a projection passes through.
-    /// The shared collection is read whole.
+    /// A shared key input can be cut to the admitted inner keys.
     fn input_level(&self, role: &str, level: CurryLevel) -> Option<CurryLevel> {
-        (!(role == "inner" && matches!(self.side, InnerSide::Broadcast)))
-            .then(|| CurryLevel::new(level.index().min(self.level.index())))
+        if role == "inner" && matches!(self.side, InnerSide::Broadcast) {
+            return matches!(self.second, Paired::Key).then_some(CurryLevel::OUTERMOST);
+        }
+        Some(CurryLevel::new(level.index().min(self.level.index())))
     }
 
     fn get_impl(&self, projection_guard: TileGuard) -> Tile {
@@ -2221,7 +2228,7 @@ impl TileProducer for ProductProducer {
         outer_tile.compact();
         let mut tile = match self.side {
             InnerSide::PerRow => self.pair_per_row(outer_tile, &pulled),
-            InnerSide::Broadcast => self.pair_broadcast(outer_tile),
+            InnerSide::Broadcast => self.pair_broadcast(outer_tile, &projection),
         };
         tile.remove_guarded(self.obsolete_guard().clone());
         // The completeness intersected above is each side's, which a side states over the region
@@ -2236,6 +2243,14 @@ impl TileProducer for ProductProducer {
     fn release_impl(&self, guard: TileGuard) {
         use crate::interpreter::tiling::through_shared_levels;
         let shared = self.level.index() + 1;
+        let guard = if matches!(
+            (self.side, self.second),
+            (InnerSide::Broadcast, Paired::Key)
+        ) {
+            self.obsolete_guard()
+        } else {
+            guard
+        };
         let outer = through_shared_levels(guard.clone(), shared, self.outer.tiling());
         match self.side {
             InnerSide::PerRow => {
@@ -2252,9 +2267,43 @@ impl TileProducer for ProductProducer {
             InnerSide::Broadcast if outer.is_universal() => {
                 self.inner.release(self.inner.tiling().universal_guard());
             }
+            InnerSide::Broadcast if matches!(self.second, Paired::Key) => {
+                let level = CurryLevel::new(shared);
+                let keys = broadcast_keys(&guard.projection_for(self), level, true);
+                if !keys.is_false() {
+                    self.inner
+                        .release(Projection::admitting(keys).guard(self.inner.tiling()));
+                }
+            }
             InnerSide::Broadcast => {}
         }
         self.outer.release(outer);
+    }
+}
+
+/// A pull needs inner keys under any admitted row. A release frees them only under every row.
+fn broadcast_keys(region: &Projection, paired: CurryLevel, release: bool) -> Predicate {
+    match region {
+        Projection::Or(arms) => arms
+            .iter()
+            .map(|arm| broadcast_keys(arm, paired, release))
+            .collect(),
+        Projection::Keys { level, keys } if *level == paired => {
+            if release {
+                keys.unqualified_arms()
+            } else {
+                fn inner_keys(keys: &Predicate) -> Predicate {
+                    match keys {
+                        Predicate::Or(arms) => arms.iter().map(inner_keys).collect(),
+                        _ => keys.split_qualification().1.clone(),
+                    }
+                }
+                inner_keys(keys)
+            }
+        }
+        Projection::Nothing => Predicate::False,
+        _ if release => Predicate::False,
+        _ => Predicate::True,
     }
 }
 
@@ -4530,6 +4579,73 @@ mod tests {
                     .contains(&Value::UInt(1))
             );
         }
+    }
+
+    #[test]
+    fn a_broadcast_key_projection_reads_only_the_requested_inner_keys() {
+        use crate::interpreter::tile_operators::test_helpers::{ProjectionSpyOp, ints_by_position};
+        let tiling = Tiling::data_function(
+            Extent::uint_range(3),
+            Tiling::cells(Extent::Base(BaseType::Int)),
+        );
+        let (outer, _, _) = ProjectionSpyOp::new(ints_by_position(&[5, 6], true), tiling.clone());
+        let (inner, pulls, _) =
+            ProjectionSpyOp::new(ints_by_position(&[7, 8, 9], true), tiling.clone());
+        let paired = CurryLevel::new(1);
+        let op = Arc::new(Product::keys_at(
+            Arc::new(outer),
+            Arc::new(inner),
+            paired,
+            InnerSide::Broadcast,
+        ));
+        let p = op.clone().subscribe(
+            op.tiling().universal_guard(),
+            Box::new(|| {}),
+            &mut SubscribeContext::new(),
+        );
+        let key = Predicate::point(Value::UInt(1));
+        let rows = p.get(Projection::keys_at(paired, key.clone()).guard(op.tiling()));
+        assert_eq!(rows.row_paths_at(2).len(), 2);
+        assert_eq!(
+            *pulls.read().unwrap(),
+            [Projection::admitting(key).guard(&tiling)]
+        );
+    }
+
+    #[test]
+    fn separate_outer_releases_free_a_shared_key_in_a_direct_product() {
+        use crate::interpreter::tile_operators::test_helpers::{ProjectionSpyOp, ints_by_position};
+        let tiling = Tiling::data_function(
+            Extent::Base(BaseType::UInt),
+            Tiling::cells(Extent::Base(BaseType::Int)),
+        );
+        let (outer, _, _) = ProjectionSpyOp::new(ints_by_position(&[5, 6], true), tiling.clone());
+        let (inner, _, releases) =
+            ProjectionSpyOp::new(ints_by_position(&[7, 8, 9], true), tiling.clone());
+        let paired = CurryLevel::new(1);
+        let op = Arc::new(Product::keys_at(
+            Arc::new(outer),
+            Arc::new(inner),
+            paired,
+            InnerSide::Broadcast,
+        ));
+        let p = op.clone().subscribe(
+            op.tiling().universal_guard(),
+            Box::new(|| {}),
+            &mut SubscribeContext::new(),
+        );
+        let first = Predicate::at_or_below(Value::UInt(0));
+        let key = Predicate::point(Value::UInt(1));
+        for rows in [first.clone(), Predicate::True.minus(&first)] {
+            p.release(
+                Projection::keys_at(paired, Predicate::qualified(rows, key.clone()))
+                    .guard(op.tiling()),
+            );
+        }
+        assert_eq!(
+            *releases.read().unwrap(),
+            [Projection::admitting(key).guard(&tiling)]
+        );
     }
 
     #[test]
