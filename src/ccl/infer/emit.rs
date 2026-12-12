@@ -1203,12 +1203,10 @@ pub(super) fn emit_lambda<C: Typing>(
     // states where there is one, as `emit_node` applies to this result.
     let signature = FunBinder::of_parameters(params.iter().map(|p| &p.name));
     let ((domain, body_ty), capabilities) =
-        ctx.function_body(stamped.unwrap_or(recorded), &signature, |ctx| {
+        ctx.function_body(stamped.unwrap_or(recorded), &signature, |ctx, capabilities| {
             let mut domain = Vec::with_capacity(params.len());
-            let written = match stamped.unwrap_or(recorded) {
-                Type::Fun { capabilities, .. } if matches!(capabilities.repr(), crate::ccl::capabilities::Repr::Written(w) if w.of_def) => Some((capabilities, &signature)),
-                _ => None,
-            };
+            let written = matches!(capabilities.repr(), crate::ccl::capabilities::Repr::Written(w) if w.of_def)
+                .then_some((capabilities, &signature));
             let body_ty = emit_under_params(params, first, group.as_ref(), &mut domain, body, written, ctx)?;
             Ok::<_, LocatedInferError>((domain, body_ty))
         })?;
@@ -1283,7 +1281,7 @@ fn emit_under_params<C: Typing>(
     group: Option<&Name>,
     domain: &mut Vec<Type>,
     body: &mut Expr,
-    written: Option<(&crate::ccl::capabilities::Capabilities, &FunBinder)>,
+    written: Option<(&mut crate::ccl::capabilities::Capabilities, &FunBinder)>,
     ctx: &mut C,
 ) -> Result<Type, LocatedInferError> {
     let Some((param, rest)) = params.split_first_mut() else {
@@ -1475,9 +1473,13 @@ fn emit_reference<C: Typing>(
     ctx: &mut C,
 ) -> Result<Type, LocatedInferError> {
     let actual = emit_value_read(operand, ctx)?;
-    let args = match actual.peel_refinements() {
-        Type::Nominal(found, args) if found == decl => args.clone(),
-        Type::Infer(_) if projected => {
+    let known = gathered_reference(ctx.solver(), &actual);
+    let args = match (
+        known.as_ref().map(Type::peel_refinements),
+        actual.peel_refinements(),
+    ) {
+        (Some(Type::Nominal(found, args)), _) if found == decl => args.clone(),
+        (_, Type::Infer(_)) if projected => {
             // A writable path needs the content shape where it is typed. The
             // invariant content and realm may be known even while the address
             // set is still inferred. Pinning them through the ordinary Ref edge
@@ -1491,17 +1493,18 @@ fn emit_reference<C: Typing>(
                     let [value, realm, _] = args.as_slice() else {
                         return None;
                     };
-                    if found != decl
-                        || [value, realm].iter().any(|ty| {
-                            ty.holds_type(&|t| matches!(t, Type::Undetermined(_) | Type::Infer(_)))
-                        })
-                    {
+                    let unsettled = |ty: &Type| {
+                        ty.holds_type(&|t| matches!(t, Type::Undetermined(_) | Type::Infer(_)))
+                    };
+                    if found != decl || unsettled(value) {
                         return None;
                     }
-                    Some((value.clone(), realm.clone()))
+                    Some((value.clone(), (!unsettled(realm)).then(|| realm.clone())))
                 });
             match known {
-                Some((value, realm)) => vec![value, realm, ctx.fresh()],
+                Some((value, realm)) => {
+                    vec![value, realm.unwrap_or_else(|| ctx.fresh()), ctx.fresh()]
+                }
                 None => vec![ctx.fresh(), ctx.fresh(), ctx.fresh()],
             }
         }
@@ -1574,7 +1577,7 @@ pub(super) fn emit_apply<C: Typing>(
         let [value, realm, addresses] = args.as_slice() else {
             unreachable!("Ref carries a content, realm and address type")
         };
-        let key = crate::ccl::place::EvaluatedKey::of(argument);
+        let key = crate::ccl::place::FootprintKey::of(argument);
         ctx.record_reference_read(
             crate::ccl::place::Footprint::reference(addresses.clone(), key),
             realm,
@@ -5076,6 +5079,29 @@ enum Head {
         std::rc::Rc<crate::ccl::nominal::NominalDecl>,
         std::rc::Rc<crate::ccl::nominal::NominalDecl>,
     ),
+}
+
+/// A reference type stated by all gathered nominal bounds, preserving its inferred
+/// arguments. A join of distinct address types has no single such bound.
+pub(crate) fn gathered_reference(solver: &mut Solver, ty: &Type) -> Option<Type> {
+    use std::ops::ControlFlow;
+    match ty.peel_refinements() {
+        Type::Nominal(decl, _) if decl.is_reference() => Some(ty.peel_refinements().clone()),
+        Type::Infer(var) => {
+            let mut found = None;
+            let conflict = for_each_gathered_bound(solver, var, |bound| {
+                if !matches!(bound, Type::Nominal(decl, _) if decl.is_reference())
+                    || found.as_ref().is_some_and(|other| other != bound)
+                {
+                    return ControlFlow::Break(());
+                }
+                found = Some(bound.clone());
+                ControlFlow::Continue(())
+            });
+            conflict.is_none().then_some(found).flatten()
+        }
+        _ => None,
+    }
 }
 
 /// The nominal type `ty` names: directly, or through the bounds its variable has
