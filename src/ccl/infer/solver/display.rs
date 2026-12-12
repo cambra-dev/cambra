@@ -157,11 +157,24 @@ pub fn poly_for_display(solver: &mut Solver, ty: &Type, cutoff: Level) -> Option
     if !positions.is_empty() {
         parts.push(Type::fun(Type::Tuple(positions), unit()));
     }
-    // What the function raises is an output, so its types stand at a positive position, the
-    // last part, where their variables take the names the rest of the type gives them.
-    let raised = raised_types(solver, ty);
-    if !raised.is_empty() {
-        parts.push(Type::Tuple(raised.iter().map(|(_, t)| t.clone()).collect()));
+    // The types the functions' capabilities hold ([`capability_operands`]). A requirement's
+    // operands are invariant, so they stand at both polarities, as an ordered loop's positions
+    // do. An exception's type is an output, so it stands at a positive position, the last part,
+    // where its variables take the names the rest of the type gives them.
+    let operands = capability_operands(solver, ty);
+    let (invariant, positive): (Vec<_>, Vec<_>) = operands
+        .iter()
+        .cloned()
+        .partition(|(slot, _)| matches!(slot, OperandSlot::Required(_)));
+    let invariant_types: Vec<Type> = invariant.iter().map(|(_, t)| t.clone()).collect();
+    if !invariant_types.is_empty() {
+        parts.push(Type::Tuple(invariant_types.clone()));
+        parts.push(Type::fun(Type::Tuple(invariant_types), unit()));
+    }
+    if !positive.is_empty() {
+        parts.push(Type::Tuple(
+            positive.iter().map(|(_, t)| t.clone()).collect(),
+        ));
     }
     let mut pinned: BTreeSet<InferVarId> = BTreeSet::new();
     let mut compacted = compact_type_for_display(solver, &Type::Tuple(parts));
@@ -260,19 +273,27 @@ pub fn poly_for_display(solver: &mut Solver, ty: &Type, cutoff: Level) -> Option
         ty.walk_children_mut(|c| name_ordering(solver, c, positions));
     }
     name_ordering(solver, &mut body, &ordered_positions);
-    let raised_named: Vec<((NodeId, ExceptionInstance), Type)> = if raised.is_empty() {
-        Vec::new()
-    } else {
-        let Some(Type::Tuple(named)) = parts.last() else {
-            unreachable!("the raised types are compacted as the last part, a tuple");
+    // The invariant operands are the tuple after the positions, and the exceptions' types the
+    // last part.
+    let invariant_at =
+        requirements.len() + reach.ordering.len() + usize::from(!reach.ordering.is_empty());
+    let named_part = |at: usize, slots: &[(OperandSlot, Type)]| -> Vec<(OperandSlot, Type)> {
+        if slots.is_empty() {
+            return Vec::new();
+        }
+        let Some(Type::Tuple(named)) = parts.get(at) else {
+            unreachable!("a group of capability operands is compacted as one tuple part");
         };
-        let named: Vec<((NodeId, ExceptionInstance), Type)> = raised
+        slots
             .iter()
-            .map(|(k, _)| k.clone())
+            .map(|(slot, _)| slot.clone())
             .zip(named.iter().map(|t| names.rename(t)))
-            .collect();
-        named
+            .collect()
     };
+    let mut operands_named = named_part(invariant_at, &invariant);
+    if let Some(last) = parts.len().checked_sub(1) {
+        operands_named.extend(named_part(last, &positive));
+    }
     // The variables standing for a carried requirement's associated effect types, as the
     // requirement's members: `r::Writes` ([`TraitObligation::effects`]).
     let mut members: HashMap<CapabilityVarId, crate::ccl::capabilities::ClauseParam> =
@@ -346,7 +367,7 @@ pub fn poly_for_display(solver: &mut Solver, ty: &Type, cutoff: Level) -> Option
     }
     name_members(&mut body, &members);
     params.extend(name_capability_vars(solver, &mut body, cutoff, &params));
-    name_raises(solver, &mut body, &raised_named);
+    name_capability_operands(solver, &mut body, &operands_named);
     Some(InferredPoly {
         poly: PolyType {
             params,
@@ -666,17 +687,44 @@ impl Reach {
 }
 
 /// The polarities each variable occurs at in `ct`.
-/// Each exception a function in `ty` may raise whose type still holds an inference variable, by
-/// the `raise` and the instance raising it, once each, in the order the walk meets them.
-fn raised_types(solver: &mut Solver, ty: &Type) -> Vec<((NodeId, ExceptionInstance), Type)> {
-    fn go(solver: &mut Solver, ty: &Type, out: &mut Vec<((NodeId, ExceptionInstance), Type)>) {
+/// A type a function's capability holds, which a contract names with the rest of its type: an
+/// exception's type, found by the `raise` and the instance raising it, since materializing the
+/// type mints a fresh variable for one still open; or a requirement's operand, as the requirement
+/// holds it.
+#[derive(Clone, PartialEq)]
+enum OperandSlot {
+    Raised((NodeId, ExceptionInstance)),
+    Required(Type),
+}
+
+/// Each type the capabilities of a function in `ty` hold that a contract names, once each, in the
+/// order the walk meets them: an exception's type that holds an inference variable, and a
+/// requirement's operand that still holds one once resolved. An operand resolved to a type
+/// holding none is that type, which [`name_capability_operands`] writes in its place.
+fn capability_operands(solver: &mut Solver, ty: &Type) -> Vec<(OperandSlot, Type)> {
+    fn go(solver: &mut Solver, ty: &Type, out: &mut Vec<(OperandSlot, Type)>) {
+        use crate::ccl::subst::type_contains_infer;
         if let Type::Fun { capabilities, .. } = ty {
-            for effect in capabilities.set_in(solver).causes {
+            let set = capabilities.set_in(solver);
+            for requirement in &set.requires {
+                for operand in requirement.types() {
+                    let slot = OperandSlot::Required(operand.clone());
+                    let open = crate::ccl::infer::solve::resolve_var_type(solver, operand)
+                        .map_or(true, |t| type_contains_infer(&t));
+                    if type_contains_infer(operand) && open && !out.iter().any(|(s, _)| *s == slot)
+                    {
+                        out.push((slot, operand.clone()));
+                    }
+                }
+            }
+            for effect in &set.causes {
                 if let crate::ccl::capabilities::Effect::Raise(raised) = effect
-                    && crate::ccl::subst::type_contains_infer(&raised.ty)
-                    && !out.iter().any(|(k, _)| *k == raised.key())
+                    && type_contains_infer(&raised.ty)
                 {
-                    out.push((raised.key(), raised.ty.clone()));
+                    let slot = OperandSlot::Raised(raised.key());
+                    if !out.iter().any(|(s, _)| *s == slot) {
+                        out.push((slot, raised.ty.clone()));
+                    }
                 }
             }
         }
@@ -687,40 +735,53 @@ fn raised_types(solver: &mut Solver, ty: &Type) -> Vec<((NodeId, ExceptionInstan
     out
 }
 
-/// `ty` with the type of each exception its functions may raise that `named` holds, by the
-/// `raise` and the instance raising it, replaced by the type `named` gives it. Materializing the
-/// type mints a fresh variable for one still open, so the exception is found by where it is
-/// raised, not by its type.
-fn name_raises(solver: &mut Solver, ty: &mut Type, named: &[((NodeId, ExceptionInstance), Type)]) {
+/// `ty` with each type its functions' capabilities hold that `named` holds replaced by the type
+/// `named` gives it, and each requirement operand resolved to a type holding no variable replaced
+/// by that type ([`capability_operands`]).
+fn name_capability_operands(solver: &mut Solver, ty: &mut Type, named: &[(OperandSlot, Type)]) {
     use crate::ccl::capabilities::{Capabilities, Effect, Raised};
-    let named_at = |r: &Raised| {
-        named
-            .iter()
-            .find(|(k, _)| *k == r.key())
-            .map(|(_, t)| t.clone())
-    };
+    let named_as = |slot: &OperandSlot| named.iter().find(|(s, _)| s == slot).map(|(_, t)| t);
     if let Type::Fun { capabilities, .. } = ty {
         let mut set = capabilities.set_in(solver);
-        if set
-            .causes
-            .iter()
-            .any(|e| matches!(e, Effect::Raise(r) if named_at(r).is_some()))
-        {
-            set.causes = set
-                .causes
-                .into_iter()
-                .map(|e| match e {
-                    Effect::Raise(r) => match named_at(&r) {
-                        Some(to) => Effect::Raise(Raised { ty: to, ..r }),
-                        None => Effect::Raise(r),
-                    },
-                    other => other,
+        // An exception compares by where it is raised, not by its type, so a change is noted as
+        // it is made rather than read off the sets.
+        let mut changed = false;
+        set.requires = std::mem::take(&mut set.requires)
+            .into_iter()
+            .map(|r| {
+                r.map_types(|t| {
+                    let to = match named_as(&OperandSlot::Required(t.clone())) {
+                        Some(to) => Some(to.clone()),
+                        None => crate::ccl::infer::solve::resolve_var_type(solver, t)
+                            .ok()
+                            .filter(|r| *r != *t && !crate::ccl::subst::type_contains_infer(r)),
+                    };
+                    changed |= to.is_some();
+                    to.unwrap_or_else(|| t.clone())
                 })
-                .collect();
+            })
+            .collect();
+        set.causes = std::mem::take(&mut set.causes)
+            .into_iter()
+            .map(|e| match e {
+                Effect::Raise(r) => match named_as(&OperandSlot::Raised(r.key())) {
+                    Some(to) => {
+                        changed = true;
+                        Effect::Raise(Raised {
+                            ty: to.clone(),
+                            ..r
+                        })
+                    }
+                    None => Effect::Raise(r),
+                },
+                other => other,
+            })
+            .collect();
+        if changed {
             *capabilities = Capabilities::known(set);
         }
     }
-    ty.walk_children_mut(|c| name_raises(solver, c, named));
+    ty.walk_children_mut(|c| name_capability_operands(solver, c, named));
 }
 
 /// The variables standing for a requirement's associated type and nothing else, each with the
