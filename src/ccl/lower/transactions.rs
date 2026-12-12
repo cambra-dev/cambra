@@ -312,7 +312,7 @@ fn lower_tx_block_scoped(
                 else_body,
             } => {
                 let case = lower_tx_if(branches, else_body.as_deref(), outer_bindings, false, ctx)?;
-                ctx.tag_machinery(Expr::expr_stmt(case, chain), stmt.span, "lower.stmt_seq")
+                ctx.statement_before(case, chain, stmt.span)
             }
             // `out << e` inside the block — a per-commit feed. Its value reads
             // the read-your-writes snapshot at this point (a bare mutable variable read
@@ -343,7 +343,7 @@ fn lower_tx_block_scoped(
                     ctx,
                     |body, scope, ctx| lower_tx_block_inner(body, scope, stmt.span, false, ctx),
                 )?;
-                ctx.tag_machinery(Expr::expr_stmt(case, chain), stmt.span, "lower.stmt_seq")
+                ctx.statement_before(case, chain, stmt.span)
             }
             // `raise e` — the rest of the block runs only where it does not raise, which
             // exception elimination decides.
@@ -368,7 +368,7 @@ fn lower_tx_block_scoped(
                     ctx,
                     |body, scope, ctx| lower_tx_block_inner(body, scope, stmt.span, false, ctx),
                 )?;
-                ctx.tag_machinery(Expr::expr_stmt(attempt, chain), stmt.span, "lower.stmt_seq")
+                ctx.statement_before(attempt, chain, stmt.span)
             }
             ChlStmt::With { .. } => {
                 return Err(LoweringError::unsupported(

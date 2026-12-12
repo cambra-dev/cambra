@@ -910,10 +910,11 @@ fn lower_nested_loop(
     }
     // A nested loop is folded as a recurrence over what it writes of the loops around it,
     // so one that writes none of their mutable variables has nothing to fold. One that feeds
-    // is a feed-only loop; one whose body only binds or writes variables of its own is not
-    // realized yet. A bare call may write through a borrow (`bump(y)`), which lowering
-    // runs too early to see, so a body holding one and no feed is left for `mut_elim` to
-    // classify, as a flat loop's is: it drops one whose calls turn out to write nothing.
+    // is a feed-only loop. So is one whose body only binds or writes variables of its own: it
+    // causes nothing, and inference refuses it as inert (`docs/chl-spec.md`, "4.9 Expression
+    // statement"). One that raises or catches besides is not realized yet. A bare call may
+    // write through a borrow (`bump(y)`), which lowering runs too early to see, so a body
+    // holding one and no feed is left for `mut_elim` to classify, as a flat loop's is.
     let mut writes = Vec::new();
     collect_mutation_loop_vars(
         body_stmts,
@@ -929,19 +930,22 @@ fn lower_nested_loop(
         enclosing.folded || !carries_state(body_stmts, &writes),
         "a loop nested in a feed-only loop carries no state"
     );
-    if enclosing.folded && writes.is_empty() && !feeds && !body_has_bare_call(body_stmts) {
+    if for_body_has_exceptions(body_stmts)
+        && writes.is_empty()
+        && !feeds
+        && !body_has_bare_call(body_stmts)
+    {
         return Err(LoweringError::unsupported(
             for_span,
-            "a nested `for` loop must write a mutable variable declared outside it or \
-             feed: one whose body only binds values or writes variables of its own is not \
-             supported yet.",
+            "a nested `for` loop that raises or catches must write a mutable variable \
+             declared outside it or feed: one that does neither is not supported yet.",
         ));
     }
     let iter_var = extract_name_target(target, "for-loop target")?;
     let source = lower_loop_source(iter, ctx)?;
-    // A loop that carries nothing from one iteration to the next is a feed-only loop. The
-    // refusal above leaves only one that feeds or one nested in a feed-only loop. A `yield` in
-    // it feeds the enclosing generator.
+    // A loop that carries nothing from one iteration to the next is a feed-only loop: one that
+    // feeds, one that causes nothing, or one nested in a feed-only loop. A `yield` in it feeds
+    // the enclosing generator.
     if !carries_state(body_stmts, &writes) {
         let for_body = lower_feed_only_body(
             &iter_var,
@@ -1110,11 +1114,7 @@ pub(super) fn lower_direct_mirror_loop(
         }),
         for_span,
     );
-    Ok(ctx.tag_machinery(
-        Expr::expr_stmt(for_node, continuation),
-        for_span,
-        "lower.stmt_seq",
-    ))
+    Ok(ctx.statement_before(for_node, continuation, for_span))
 }
 
 /// The loop whose body a statement chain is ([`lower_loop_body_chain`]).
@@ -1395,7 +1395,7 @@ fn lower_loop_body_chain_scoped(
                         lower_loop_body_chain(body, acc_names, enclosing, scope, stmt.span, ctx)
                     },
                 )?;
-                ctx.tag_machinery(Expr::expr_stmt(case, chain), stmt.span, "lower.stmt_seq")
+                ctx.statement_before(case, chain, stmt.span)
             }
             // `raise e` — the rest of the iteration runs only where it does not raise, which
             // exception elimination decides; here it is one statement of the chain.
@@ -1422,7 +1422,7 @@ fn lower_loop_body_chain_scoped(
                         lower_loop_body_chain(body, acc_names, enclosing, scope, stmt.span, ctx)
                     },
                 )?;
-                ctx.tag_machinery(Expr::expr_stmt(attempt, chain), stmt.span, "lower.stmt_seq")
+                ctx.statement_before(attempt, chain, stmt.span)
             }
             // `if p: … [else: …]` — a conditional write path. Lowered to a
             // statement-position filter-`Case` (`[gᵢ → branchᵢ; true → else|unit]`).
@@ -1443,7 +1443,7 @@ fn lower_loop_body_chain_scoped(
                     stmt.span,
                     ctx,
                 )?;
-                ctx.tag_machinery(Expr::expr_stmt(case, chain), stmt.span, "lower.stmt_seq")
+                ctx.statement_before(case, chain, stmt.span)
             }
             // A bare expression statement — the `Feed`/`Yield` guards above
             // did not match, so this is an ordinary side-effect (e.g. a call
@@ -1498,7 +1498,7 @@ fn lower_loop_body_chain_scoped(
                     for_span: stmt.span,
                 };
                 let inner = lower_nested_loop(&site, enclosing, ctx)?;
-                ctx.tag_machinery(Expr::expr_stmt(inner, chain), stmt.span, "lower.stmt_seq")
+                ctx.statement_before(inner, chain, stmt.span)
             }
             // `def f(…): …` — a function local to one iteration, bound over the rest of it.
             ChlStmt::FunctionDef {

@@ -303,7 +303,8 @@ fn test_multi_arg_param_in_filter_predicate() {
 // any position, and each block is left with the one question its own shape answers: what
 // a block that contributes nothing is. A value block rejects it, a statement-position
 // branch and a `for`-loop body are `unit`, and a `with begin():` block has no footprint for
-// the transaction rule.
+// the transaction rule. A statement whose blocks are left with nothing causes nothing, and is
+// refused as inert (`a_statement_that_causes_nothing_is_refused` in `capabilities.rs`).
 // ---------------------------------------------------------------------------
 
 #[rstest]
@@ -358,19 +359,8 @@ fn test_multi_arg_param_in_filter_predicate() {
     "#},
     Value::Int(2)
 )]
-// As a statement-position branch, which has no value: an `if` with no `else`, an `else`
-// beside a feeding branch, a `match` arm, and an `except` clause, at the top level, and an
-// `if` branch in a function body.
-#[case(
-    indoc! {r#"
-        out: Feed(_)
-        if 1 > 0:
-            pass
-        out << 1
-        sum(out)
-    "#},
-    Value::Int(1)
-)]
+// As a statement-position branch, which has no value: an `else` beside a feeding branch, a
+// `match` arm, and an `except` clause, at the top level, and an `if` branch in a function body.
 #[case(
     indoc! {r#"
         out: Feed(_)
@@ -424,15 +414,6 @@ fn test_multi_arg_param_in_filter_predicate() {
     "#},
     Value::Int(197)
 )]
-// As a loop body's whole content: the loop runs, and its body has no effect.
-#[case(
-    indoc! {r#"
-        for i in [1, 2]:
-            pass
-        sum([1, 2])
-    "#},
-    Value::Int(3)
-)]
 // Before an accumulator write, so the drop leaves the write as the body.
 #[case(
     indoc! {r#"
@@ -469,19 +450,6 @@ fn test_multi_arg_param_in_filter_predicate() {
         await_final(b)
     "#},
     Value::Int(2)
-)]
-// And as the body of an `if` in one, beside a spine write that commits every iteration.
-#[case(
-    indoc! {r#"
-        b: Cell(Int) := 0
-        for i in [1, 2]:
-            with begin():
-                b := b + i
-                if i > 1:
-                    pass
-        await_final(b)
-    "#},
-    Value::Int(3)
 )]
 // After a borrowing call that ends a loop's body, the loop ending its block: the call's write
 // reaches the loop around it.

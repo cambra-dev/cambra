@@ -639,8 +639,8 @@ pub(super) fn lower_final_stmt(
                 // a mutable variable through a borrowed parameter where lowering cannot see it
                 // (`for x in xs: bump(&cnt)`), is a direct-mirror `For` as well
                 // ([`carries_state`]). `mut_elim` classifies it once the call is inlined: a
-                // call that writes makes it an accumulator loop, and a loop that neither writes
-                // nor feeds is dropped as a no-op.
+                // call that writes makes it an accumulator loop. Inference refuses a loop that
+                // causes nothing first (`docs/chl-spec.md`, "4.9 Expression statement").
                 if !for_body_has_feed(for_body) || carries_state(for_body, &[]) {
                     let unit =
                         ctx.tag_machinery(Expr::lit(Lit::Unit), last.span, "lower.loop_unit");
@@ -663,7 +663,7 @@ pub(super) fn lower_final_stmt(
             // collection its composition builds (`src/ccl/design/lowering.md`, "Generator
             // functions and feed-only loops").
             let unit = ctx.tag_machinery(Expr::lit(Lit::Unit), last.span, "lower.loop_unit");
-            Ok(ctx.tag_machinery(Expr::expr_stmt(for_expr, unit), last.span, "lower.stmt_seq"))
+            Ok(ctx.statement_before(for_expr, unit, last.span))
         }
         // A `+=` as the final statement is a mutable write — a borrowing
         // writer body (`def bump(c): c += 1`) or a program ending in a mutable-variable
@@ -1284,10 +1284,10 @@ pub(super) fn lower_middle_stmt(
             // before inference, so it cannot see the write inside the call. A loop whose body
             // holds a bare call, or that neither feeds nor yields, is a direct-mirror `For`
             // ([`carries_state`]), and `mut_elim` classifies it once the call is inlined: a
-            // call that writes makes it an accumulator loop, and a loop that neither writes nor
-            // feeds is dropped as a no-op. (`Expr::for_loop` builds a *`Compose`*, a stateless
-            // map that cannot thread the accumulator, so a hidden writer must take the `For`
-            // path, not that one.)
+            // call that writes makes it an accumulator loop. Inference refuses a loop that
+            // causes nothing first (`docs/chl-spec.md`, "4.9 Expression statement").
+            // (`Expr::for_loop` builds a *`Compose`*, a stateless map that cannot thread the
+            // accumulator, so a hidden writer must take the `For` path, not that one.)
             if carries_state(for_body, &[])
                 || (!for_body_has_yield(for_body) && !for_body_has_feed(for_body))
             {
@@ -1305,7 +1305,7 @@ pub(super) fn lower_middle_stmt(
             // A feed/yield loop with no accumulator is a side-effecting
             // `Compose` (channelize routes its feeds).
             let for_expr = lower_generator_for(target, iter, for_body, &scope, stmt.span, ctx)?;
-            Ok(ctx.tag_machinery(Expr::expr_stmt(for_expr, body), stmt.span, "lower.stmt_seq"))
+            Ok(ctx.statement_before(for_expr, body, stmt.span))
         }
         // A statement-position `if`, `match` or `try` produces no value. Each of its branches is
         // a statement block ([`lower_statement_block`]). An `if` needs no `else`: where no
@@ -1339,12 +1339,12 @@ pub(super) fn lower_middle_stmt(
                 )?,
                 _ => unreachable!("guarded by the match arm above"),
             };
-            Ok(ctx.tag_machinery(Expr::expr_stmt(effect, body), stmt.span, "lower.stmt_seq"))
+            Ok(ctx.statement_before(effect, body, stmt.span))
         }
         ChlStmt::Expr { .. } | ChlStmt::Raise(_) => {
             let effect = lower_final_stmt(stmt, preceding, outer_bindings, ctx)?;
             let label = match stmt.node {
-                ChlStmt::Expr { .. } if ctx.root_value != Some(stmt.span) => EXPRESSION_STATEMENT,
+                ChlStmt::Expr { .. } => ctx.statement_label(stmt.span),
                 _ => "lower.stmt_seq",
             };
             Ok(ctx.tag_machinery(Expr::expr_stmt(effect, body), stmt.span, label))

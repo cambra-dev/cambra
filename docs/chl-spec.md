@@ -2036,7 +2036,8 @@ branch's value. The [ternary expression](#36-ternary) provides the one-line form
 
 In any other position an `if` chain is a statement, and its value is `Unit`. It needs no `else`.
 Its branches do not require a result value: a branch may end in any statement or contain only
-`pass`.
+`pass`. A chain that causes nothing is inert and is rejected
+([4.9 Expression statement](#49-expression-statement)).
 
 ### 4.6 `for` — iteration
 
@@ -2091,12 +2092,10 @@ argument's own instance. An ordered loop requires `Orderable` of its source's po
 loop-carried accumulator (below), or an exception escaping the body, sequences them in the
 source's position order ([Ordered loops](#ordered-loops)).
 
-A bare `for` loop in a non-generator context is an **effect
-statement**: its purpose is to feed values into feeds as it
-iterates. The body must contain at least one `<<` feed expression;
-otherwise the loop would be inert (produces no value, has no effects)
-and is rejected. The canonical effect-for-loop is the `http_greeter`
-request handler:
+A bare `for` loop in a non-generator context is a statement, evaluated only for what its
+iterations cause: feeds, writes of mutable variables declared outside it, and the other effects
+[4.9 Expression statement](#49-expression-statement) lists. A loop that causes nothing is inert and
+is rejected. The canonical effect-for-loop is the `http_greeter` request handler:
 
 ```python
 for req in greet_reqs:
@@ -2255,9 +2254,10 @@ A value-producing block uses its last remaining statement. A function body conta
 `pass` is therefore rejected: it has no result.
 
 Loop bodies, transaction bodies and statement-position branches do not require a result value. A
-loop containing only `pass` has no body effect and still iterates over its source. A transaction
-containing only `pass` is rejected because a transaction must write or feed
-([8.2 Transactions: `with begin():`](#82-transactions-with-begin)).
+loop containing only `pass` causes nothing, so it is inert and is rejected
+([4.9 Expression statement](#49-expression-statement)). So is an `if` whose only branch contains
+only `pass`. A transaction containing only `pass` is rejected because a transaction must write or
+feed ([8.2 Transactions: `with begin():`](#82-transactions-with-begin)).
 
 ### 4.8 `return`
 
@@ -2289,12 +2289,14 @@ Generator functions have a separate rule for bare `return`, specified under
 
 A value-producing block's final expression statement supplies the block's value. Every other
 expression statement, the last one of a statement-position branch included, is evaluated only for
-what it causes ([6.9 Capabilities](#69-capabilities)), so one that causes nothing is inert and is
-rejected. A statement that writes a variable, appends to a feed, commits a transaction, causes
-`AffectWorld` or may raise an exception is not inert. What it requires does not count: a call that
-only reads the clock is inert. In a polymorphic `def`, a statement calling a function parameter
-causes whatever that function does, which each use decides, so the definition does not reject it.
-See [Mutability, transactions, and feeds](#8-mutability-transactions-and-feeds).
+what it causes ([6.9 Capabilities](#69-capabilities)). So is every `for` loop, and every `if`,
+`match` or `try` outside value position. One that causes nothing is inert and is rejected:
+`x + 1` before its block's last statement, `for x in xs: pass`, and `if c: y = 1` are inert. A
+statement that writes a variable declared outside it, appends to a feed, commits a transaction,
+causes `AffectWorld` or may raise an exception past it is not inert. What it requires does not
+count: a call that only reads the clock is inert. In a polymorphic `def`, a statement calling a
+function parameter causes whatever that function does, which each use decides, so the definition
+does not reject it. See [Mutability, transactions, and feeds](#8-mutability-transactions-and-feeds).
 
 ---
 

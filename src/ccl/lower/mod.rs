@@ -1535,12 +1535,11 @@ impl LoweringContext {
     }
 }
 
-/// The rewrite label of the `ExprStmt` an expression statement lowers to, one the program
-/// writes before its block's last statement, which inference refuses when it causes nothing
-/// (`docs/chl-spec.md`, "4.9 Expression statement"). A statement lowering builds for a loop,
-/// an `if` or a `match` is not one. Every copy of the statement keeps its label, so the
-/// statements of each run and shared import of a module are found by it
-/// ([`marked_nodes`]).
+/// The rewrite label of the `ExprStmt` a statement that binds nothing lowers to: an expression
+/// statement, a `for` loop, or an `if`, a `match` or a `try` in statement position. Inference
+/// refuses such a statement when it causes nothing (`docs/chl-spec.md`, "4.9 Expression
+/// statement"). Every copy of the statement keeps its label, so the statements of each run and
+/// shared import of a module are found by it ([`marked_nodes`]).
 pub(crate) const EXPRESSION_STATEMENT: RewriteLabel = "lower.expression_statement";
 
 /// The rewrite label of the `Defer` a sink binding lowers to, `out = test_sink()` or the
@@ -1573,6 +1572,24 @@ pub(crate) fn marked_nodes(
 }
 
 impl LoweringContext {
+    /// The label of the `ExprStmt` that sequences the statement at `span`, one that binds
+    /// nothing, before the rest of its block: [`EXPRESSION_STATEMENT`], unless the statement is
+    /// the root's last, the program's value.
+    pub(super) fn statement_label(&self, span: Span) -> RewriteLabel {
+        if self.root_value == Some(span) {
+            "lower.stmt_seq"
+        } else {
+            EXPRESSION_STATEMENT
+        }
+    }
+
+    /// `statement`, the statement at `span`, which binds nothing, before `rest`, labelled
+    /// [`Self::statement_label`].
+    pub(super) fn statement_before(&mut self, statement: Expr, rest: Expr, span: Span) -> Expr {
+        let label = self.statement_label(span);
+        self.tag_machinery(Expr::expr_stmt(statement, rest), span, label)
+    }
+
     /// How a diagnostic names the deferred binding `name`: the call a minted channel stands
     /// for, or the binding the program wrote, `deferred binding 'out'`.
     pub fn deferred_subject(&self, name: &Name) -> String {

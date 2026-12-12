@@ -1939,8 +1939,7 @@ fn test_feed_inside_a_match_arm_fans_out_per_arm(#[case] code: &str, #[case] exp
                 for y in [10, 20]:
                     out << y
             case `b(_):
-                for _ in [0, 0]:
-                    pass
+                pass
     sum(out)"}, Value::Int(0))]
 #[case::some_positions_carry_the_tag(indoc! {"
     vs = [`a(1) if x > 0 else `b(2) for x in [0, 1, 2, 0]]
@@ -1951,8 +1950,7 @@ fn test_feed_inside_a_match_arm_fans_out_per_arm(#[case] code: &str, #[case] exp
                 for y in [10, 20]:
                     out << y
             case `b(_):
-                for _ in [0, 0]:
-                    pass
+                pass
     sum(out)"}, Value::Int(60))]
 #[case::a_nest_of_two_inner_loops(indoc! {"
     vs = [`a(1) if x > 0 else `b(2) for x in [0, 1, 0]]
@@ -1964,9 +1962,7 @@ fn test_feed_inside_a_match_arm_fans_out_per_arm(#[case] code: &str, #[case] exp
                     for z in [1, 2, 3]:
                         out << y * z
             case `b(_):
-                for _ in [0, 0]:
-                    for _ in [0, 0, 0]:
-                        pass
+                pass
     sum(out)"}, Value::Int(180))]
 fn test_an_arm_s_constant_inner_loop_runs_at_its_tag_only(
     #[case] code: &str,

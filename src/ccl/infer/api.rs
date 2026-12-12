@@ -262,7 +262,7 @@ impl StatedRequirement {
 pub enum InferError {
     /// A variable was referenced but not bound in the current scope.
     UnboundVariable(String),
-    /// A statement whose value is discarded and which causes nothing, so it does nothing
+    /// A statement outside value position that causes nothing, so it does nothing
     /// (`docs/chl-spec.md`, "4.9 Expression statement").
     InertStatement,
     /// A requirement of `Transaction`, by a read or a write of a root cell
@@ -1653,8 +1653,7 @@ impl std::fmt::Debug for InferError {
             InferError::UnboundVariable(name) => write!(f, "Unbound variable: '{}'", name),
             InferError::InertStatement => write!(
                 f,
-                "this statement causes nothing and its value is discarded, so it does nothing: \
-                 remove it, or write `_ = …` to compute it and keep nothing"
+                "this statement causes nothing, so it does nothing: remove it"
             ),
             InferError::CapabilityNotStated { item } => write!(
                 f,

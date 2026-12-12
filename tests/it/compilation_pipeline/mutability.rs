@@ -1461,31 +1461,51 @@ fn an_introduction_in_a_loop_carrying_only_transactional_writes_is_rejected() {
 }
 
 /// A `for` nested in a mutation loop that neither feeds nor writes a mutable variable declared
-/// outside it has no recurrence to fold and contributes nothing, and is refused at lowering.
-/// One that feeds is a feed-only loop (`tests/it/differential_interp.rs`).
+/// outside it has no recurrence to fold, and is a feed-only loop that causes nothing: one that
+/// only binds is refused as inert (`docs/chl-spec.md`, "4.9 Expression statement"), and one
+/// that introduces a mutable variable is refused as a feed-only loop's body is. One that raises
+/// is not supported yet. One that feeds is a feed-only loop (`tests/it/differential_interp.rs`).
 #[rstest]
-#[case::binds_only(indoc! {r#"
-    t := 0
-    for i in [1, 2]:
-        t += i
-        for j in [10, 20]:
-            k = j
-    t
-"#})]
-#[case::writes_its_own(indoc! {r#"
-    t := 0
-    for i in [1, 2]:
-        t += i
-        for j in [10, 20]:
-            z := j
-            z += 1
-    t
-"#})]
-fn a_nested_loop_neither_feeding_nor_writing_outside_it_is_rejected(#[case] code: &str) {
-    expect_compile_error(
-        code,
-        "a nested `for` loop must write a mutable variable declared outside it",
-    );
+#[case::binds_only(
+    indoc! {r#"
+        t := 0
+        for i in [1, 2]:
+            t += i
+            for j in [10, 20]:
+                k = j
+        t
+    "#},
+    "this statement causes nothing"
+)]
+#[case::writes_its_own(
+    indoc! {r#"
+        t := 0
+        for i in [1, 2]:
+            t += i
+            for j in [10, 20]:
+                z := j
+                z += 1
+        t
+    "#},
+    "`z` is a mutable variable introduced inside a for-loop body"
+)]
+#[case::raises(
+    indoc! {r#"
+        t := 0
+        for i in [1, 2]:
+            t += i
+            for j in [10, 20]:
+                if j > 15:
+                    raise j
+        t
+    "#},
+    "a nested `for` loop that raises or catches must write a mutable variable declared outside it"
+)]
+fn a_nested_loop_neither_feeding_nor_writing_outside_it_is_rejected(
+    #[case] code: &str,
+    #[case] needle: &str,
+) {
+    expect_compile_error(code, needle);
 }
 
 /// An annotation on a `:=` binder is **exact** and is a **`Mut(…)`**. Both halves
@@ -2888,7 +2908,7 @@ fn test_statement_if_accumulates() {
             0
     t"})]
 #[case(indoc! {"
-    acc := 0
+    out: Feed(_)
     for j in [1]:
         t = if True:
                 s := 0
@@ -2897,8 +2917,8 @@ fn test_statement_if_accumulates() {
                 s
             else:
                 0
-        yield t
-    3"})]
+        out << t
+    sum(out)"})]
 fn test_block_right_hand_side_writes_its_own_mutable(#[case] code: &str) {
     check_scalar(code, Value::Int(3));
 }
