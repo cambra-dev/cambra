@@ -3427,6 +3427,7 @@ fn run_passes(
     expr = recorded(capture_provenance, Phase::Inline, || {
         let expr = transact_phase::materialize_root_refs(expr);
         let expr = inline::inline_compute_lambdas(expr);
+        let expr = transact_phase::materialize_ref_reads(expr).map_err(Refused::Unsupported)?;
         inline::check_parameter_lists_eliminated(&expr).map_err(Refused::Unsupported)?;
         crate::ccl::observe_world::check_filters(&expr)
             .map_err(|m| Refused::Internal("observeWorld", m))?;
@@ -4207,7 +4208,7 @@ Error: parse error
    │      │ │
    │      ╰──── while parsing expression
    │        │
-   │        ╰── found 'newline', expected expression, '-', or '&'
+   │        ╰── found 'newline', expected expression, '-', '*', or '&'
 ───╯
 Error: lowering error
    ╭─[<test>:2:5]

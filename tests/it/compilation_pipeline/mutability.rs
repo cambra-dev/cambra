@@ -445,6 +445,19 @@ fn an_index_spells_its_presence_by_the_statement(#[case] program: &str, #[case] 
         stock[a]! += set_at(b)
     await_final(stock)
 "#})]
+#[case::read_through_a_selected_reference_beside_a_write(indoc! {r#"
+    stock: Cell(Int) := 1
+    reserve: Cell(Int) := 2
+    def bump() => Int:
+        stock += 10
+        1
+    def select(flag: Bool) => Ref(Int):
+        ref(stock) if flag else ref(reserve)
+    r = select(False)
+    current = with begin():
+        *r + bump()
+    current
+"#})]
 fn unordered_parts_of_a_statement_cannot_share_a_written_place(#[case] program: &str) {
     expect_place_error(program, "nothing orders them");
 }

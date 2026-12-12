@@ -1807,7 +1807,7 @@ fn a_rejected_run_reports_nothing_from_its_nonbinding_statements(
 #[case::exact("pub broken: Int = absent::value", r#"lib::broken + "t""#)]
 #[case::bounded("pub broken <: Int = absent::value", r#"lib::broken + "t""#)]
 #[case::partial("pub broken: {Int, _} = absent::value", r#"lib::broken.0 + "t""#)]
-#[case::parse("pub broken: Int = 1 +* 2", r#"lib::broken + "t""#)]
+#[case::parse("pub broken: Int = 1 +// 2", r#"lib::broken + "t""#)]
 #[case::function(indoc! {"
     pub def broken(a: Int) => String:
         absent::value
@@ -1840,7 +1840,7 @@ fn a_partial_module_preserves_usable_exports_and_declarations(
 #[test]
 fn a_partial_module_preserves_visibility_of_known_members() {
     let library = indoc! {"
-        pub broken = 1 +* 2
+        pub broken = 1 +// 2
         hidden = 1
     "};
     let root = indoc! {"
@@ -1866,8 +1866,8 @@ fn a_partial_interface_keeps_unknown_use_members_unavailable(#[case] statement: 
         v = [1, "a"]
         (s, v)
     "#};
-    let errors = compile_errors(&program(&root, &[("lib", "pub broken = 1 +* 2")]));
-    assert!(errors.contains("found '*'"), "{errors}");
+    let errors = compile_errors(&program(&root, &[("lib", "pub broken = 1 +// 2")]));
+    assert!(errors.contains("found '//'"), "{errors}");
     assert!(
         errors.contains("The values that meet here have no common type"),
         "{errors}"
@@ -1904,7 +1904,7 @@ fn a_partial_interface_keeps_known_use_members_authoritative(
     #[case] expected: &str,
 ) {
     let library = formatdoc! {"
-        pub broken = 1 +* 2
+        pub broken = 1 +// 2
         {declaration}
     "};
     let root = formatdoc! {"
@@ -1912,7 +1912,7 @@ fn a_partial_interface_keeps_known_use_members_authoritative(
         {use_}
     "};
     let errors = compile_errors(&program(&root, &[("lib", &library)]));
-    assert!(errors.contains("found '*'"), "{errors}");
+    assert!(errors.contains("found '//'"), "{errors}");
     assert!(errors.contains(expected), "{errors}");
     assert_eq!(report_count(&errors), 2, "{errors}");
 }
@@ -1954,7 +1954,7 @@ fn a_partial_module_argument_keeps_known_entries_and_stands_in_for_unknown_ones(
     #[case] module_type: &str,
 ) {
     let library = indoc! {"
-        pub broken = 1 +* 2
+        pub broken = 1 +// 2
         pub healthy = 2
     "};
     let client = formatdoc! {"
