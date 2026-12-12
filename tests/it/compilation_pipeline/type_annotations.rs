@@ -1418,7 +1418,7 @@ fn a_borrowed_writer_returns_the_refinement_of_its_unchanged_argument() {
             result: {Int where _ > 0} = update(&stock, 3)
             result + stock
         "#},
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
