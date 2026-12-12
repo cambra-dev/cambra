@@ -831,6 +831,27 @@ pub(crate) fn run(
 fn push_capability_failures(errors: &mut Vec<LocatedInferError>, expr: &Expr, ctx: &mut InferCtx) {
     use crate::ccl::capabilities::Blame;
     use crate::ccl::infer_var::Origin;
+    // A capability whose type operands failed to relate to the item of its head a bound states
+    // is a type mismatch, where it entered, beside what states the item. The check of the bound
+    // leaves it to this ([`crate::ccl::capabilities::FailedRelation`]). Each use's copy fails as
+    // the definition does, so one failure is reported once.
+    let mut mismatched = HashSet::new();
+    for failure in crate::ccl::capabilities::failed_relations(&ctx.solver) {
+        let subject = relation_subject(&failure);
+        let error = map_constrain_err(&mut ctx.solver, failure.error, &subject);
+        let node = failure.capability.at.unwrap_or_else(|| expr.node_id());
+        if !mismatched.insert((node, format!("{error:?}"))) {
+            continue;
+        }
+        let stated = match failure.blame {
+            Blame::Clause(at) | Blame::Written(at) | Blame::Bound(at) => Some(Origin::Written(at)),
+            Blame::Signature(at) => at.map(Origin::Written),
+            Blame::NestedTransaction { .. } | Blame::Predicate(_) => {
+                unreachable!("a block's commit bound and a predicate's state no item with operands")
+            }
+        };
+        errors.push(LocatedInferError::new(error, node).with_failure((None, stated)));
+    }
     // Each use of a polymorphic definition checks its own copy of the definition's bounds,
     // and the copies name the definition's nodes, so one failure is reported once.
     let mut reported = HashSet::new();
@@ -903,6 +924,28 @@ fn push_capability_failures(errors: &mut Vec<LocatedInferError>, expr: &Expr, ct
             }
             .with_failure((None, written.map(Origin::Written))),
         );
+    }
+}
+
+/// What a failed relation's type mismatch is for: the exception type or the realm the bound
+/// states ([`crate::ccl::capabilities::FailedRelation`]).
+fn relation_subject(failure: &crate::ccl::capabilities::FailedRelation) -> String {
+    use crate::ccl::capabilities::{Blame, Capability, Effect};
+    let stater = match failure.blame {
+        Blame::Clause(_) => "the definition's clause",
+        Blame::Written(_) => "the written function type",
+        Blame::Bound(_) => "the clause variable's bound",
+        Blame::Signature(_) => "the trait's signature",
+        Blame::NestedTransaction { .. } | Blame::Predicate(_) => {
+            unreachable!("a block's commit bound and a predicate's state no item with operands")
+        }
+    };
+    match &failure.stated {
+        Capability::Causes(Effect::Raise(_)) => format!("the exception type {stater} lists"),
+        Capability::Requires(r) if r.transaction_realm().is_some() => {
+            format!("the realm {stater} states")
+        }
+        _ => unreachable!("only an exception and a transaction requirement carry operands"),
     }
 }
 

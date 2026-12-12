@@ -3977,8 +3977,9 @@ impl Proxied for Rc<crate::ccl::capabilities::CapabilityVar> {
 
     fn link(solver: &mut Solver, original: &Self, proxy: &Self, positive: bool, _level: Level) {
         // The edge itself carries what crosses: an edge out of the deeper original pushes what
-        // it holds, now and as it arrives, and one into it is read where it is resolved
-        // ([`crate::ccl::capabilities::relate`]).
+        // it holds, now and as it arrives, and one into it is read where it is resolved and
+        // gives the proxy what the original demands of what arrives, as a type variable's
+        // negative link gives its upper bounds ([`crate::ccl::capabilities::relate`]).
         let filter = Filter::default();
         if positive {
             proxy.flows_from(solver, original, filter);
