@@ -139,7 +139,7 @@ fn clauses_of(code: &str, member: &str) -> String {
                 out << x
     "},
     "report_all",
-    "requires r: Iterable(A), r::Elements <: C |=> D causes Append(out)"
+    "requires r: Iterable(A), r::Elements <: B |=> C causes Append(out)"
 )]
 #[case(
     indoc! {"
@@ -988,6 +988,18 @@ fn an_unsupported_or_misplaced_clause_is_refused(#[case] code: &str, #[case] nee
             n + 1
             n
     "}
+)]
+// The last statement of a statement-position branch, whose value nothing reads.
+#[case::ending_a_statement_position_branch(
+    indoc! {"
+        out: Feed(_)
+        if 1 > 0:
+            out << 1
+            2
+        out << 1
+        sum(out)
+    "},
+    ""
 )]
 // A call of a function the definition builds itself: what it causes is known there, and it
 // causes nothing.

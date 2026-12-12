@@ -1975,6 +1975,78 @@ fn test_an_arm_s_constant_inner_loop_runs_at_its_tag_only(
     check_scalar(code, expected);
 }
 
+// A loop without `yield` is a statement, and its value is `Unit` wherever it stands. An arm
+// that runs one joins an arm that does nothing or runs a loop of another length: in a loop
+// body under a `match` or an `if`, at the top level, and as a function body's value
+// (`src/ccl/design/lowering.md`, "Generator functions and feed-only loops").
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::beside_a_pass_arm(indoc! {"
+    vs = [`a(1) if x > 0 else `b(2) for x in [0, 1, 0]]
+    out: Feed(_)
+    for v in vs:
+        match v:
+            case `a(_):
+                for y in [10, 20]:
+                    out << y
+            case `b(_):
+                pass
+    sum(out)"}, Value::Int(30))]
+#[case::beside_a_loop_of_another_length(indoc! {"
+    vs = [`a(1) if x > 0 else `b(2) for x in [0, 1, 0]]
+    out: Feed(_)
+    for v in vs:
+        match v:
+            case `a(_):
+                for y in [10, 20]:
+                    out << y
+            case `b(_):
+                for y in [1, 2, 3]:
+                    out << y
+    sum(out)"}, Value::Int(42))]
+#[case::under_an_if_with_no_else(indoc! {"
+    out: Feed(_)
+    for x in [0, 1, 0]:
+        if x > 0:
+            for y in [10, 20]:
+                out << y
+    sum(out)"}, Value::Int(30))]
+#[case::under_an_if_with_a_pass_else(indoc! {"
+    out: Feed(_)
+    for x in [0, 1, 0]:
+        if x > 0:
+            for y in [10, 20]:
+                out << y
+        else:
+            pass
+    sum(out)"}, Value::Int(30))]
+#[case::in_a_top_level_match(indoc! {"
+    v = `a(1) if 1 > 0 else `b(2)
+    out: Feed(_)
+    match v:
+        case `a(_):
+            for y in [10, 20]:
+                out << y
+        case `b(_):
+            pass
+    sum(out)"}, Value::Int(30))]
+#[case::as_a_function_body_s_value(indoc! {"
+    def f(o: Feed(Int), v):
+        match v:
+            case `a(_):
+                for y in [10, 20]:
+                    o << y
+            case `b(_):
+                for y in [1, 2, 3]:
+                    o << y
+    out: Feed(Int)
+    f(&out, `a(1))
+    f(&out, `b(2))
+    sum(out)"}, Value::Int(36))]
+fn test_a_loop_without_yield_is_a_unit_statement(#[case] code: &str, #[case] expected: Value) {
+    check_scalar(code, expected);
+}
+
 // A feed and an accumulator in the same `match`. The accumulator makes the loop a
 // single writer and the feed becomes a `__to_<defer>` tap on its decision record,
 // gated by the arm's own `variant_is` test — so the tap fires on its arm's

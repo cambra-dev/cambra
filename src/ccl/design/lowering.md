@@ -110,6 +110,11 @@ generator per `for` clause, each with the guards that follow it; `ccl/comprehens
 into the lambda and application encoding, whose shape depends on the number of generators and
 guards.
 
+A loop without `yield` is a statement, and its value is `unit`. A feed-only loop that ends a block
+lowers to `loop; unit` (`lower_final_stmt`), and so does a feed-only loop that ends a loop body
+(`lower_for_body_stmt`). The collection the composition builds is never the block's value, so two
+`match` arms whose loops differ in length, or a loop beside `pass`, join at `Unit`.
+
 An ordinary `=` inside a loop body introduces an immutable local when its name belongs to that
 body or is fresh there. Assignment to an enclosing name is rejected with a diagnostic directing
 the writer to `:=` for mutable state. Function definitions inside the loop follow the same scope
@@ -253,6 +258,17 @@ A `with begin():` block used as an assigned value lowers to a `Begin` whose body
 value of the block's last statement rather than in `unit` (`lower_valued_with_block`), and the
 assignment binds it, `let x = Begin{…} in rest`. The last statement is an expression, or an `if`,
 `match` or `try` whose blocks each end in one (`lower_tx_tail`).
+
+## `if`, `match` and `try` in statement position
+
+An `if`, `match` or `try` that is not its block's last contributing statement is a statement
+(`lower_middle_stmt`). Each of its blocks lowers as a statement block (`lower_statement_block`):
+every contributing statement lowers as a nonterminal one, over a manufactured `unit`. A block of
+only `pass` is that `unit`, and a missing `else` is `unit` too. The conditional's `Case` or `Try`
+is sequenced before the rest of its block by an `ExprStmt`.
+
+Loop bodies and `with begin():` blocks lower their conditionals with their own statement-chain
+policies, passed to `lower_match_over` and `lower_try_over`.
 
 ## `raise` and `try`
 
@@ -431,10 +447,10 @@ and a rename.
 ## `pass` statements
 
 `contributing_stmts` removes `pass` at each block entry, before the last value-producing
-statement is selected. A value block containing only `pass` is rejected. A feed-only `for` body
-with no other statement yields `unit`; a structured loop body or transaction block retains its
-manufactured `unit` terminal. A transaction with no resulting footprint is rejected by its own
-block rule.
+statement is selected. A value block containing only `pass` is rejected, and a statement block
+containing only `pass` is `unit`. A feed-only `for` body with no other statement yields `unit`; a
+structured loop body or transaction block retains its manufactured `unit` terminal. A transaction
+with no resulting footprint is rejected by its own block rule.
 
 One pre-filter classification is an exception: `for_body_terminal_is_bare_effect` examines the
 loop body's last statement before `pass` removal. In a final-position loop whose body ends in
