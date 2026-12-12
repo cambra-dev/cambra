@@ -4031,13 +4031,12 @@ impl InductionStoreProducer {
         // once a complete source has been fully emitted, and that rides the body chain down to
         // here.
         for level in 0..state.complete_rows.len() {
-            let Tile::DataFunction {
-                domain_predicate, ..
-            } = body_tile.values_at(CurryLevel::new(level))
-            else {
+            let level_at = CurryLevel::new(level);
+            if !matches!(body_tile.values_at(level_at), Tile::DataFunction { .. }) {
                 continue;
-            };
-            state.complete_rows[level] = state.complete_rows[level].union(domain_predicate);
+            }
+            state.complete_rows[level] =
+                state.complete_rows[level].union(&body_tile.completion_at(level_at));
         }
         // A row whose keys the level beneath states complete in full is complete: the body states
         // a row's last position, and the level beneath it whole, before the level above learns
@@ -6581,11 +6580,12 @@ impl InductionDriverProducer {
             // The rows of one level the source will gain no more items beneath — one of the
             // two halves of a row being answerable as a whole, `rows_folded_at` below being
             // the other. Read at the level itself: a standing level's rows are not the level
-            // beneath's, and each level's completion is its own statement.
+            // beneath's. The level is read through the levels above it (`Tile::completion_at`),
+            // because a merge drops a statement beneath a path an enclosing level states.
             for level in 0..state.source_producer.tiling().levels() {
-                let at = src.values_at(CurryLevel::new(level));
-                if let Tile::DataFunction { .. } = at {
-                    let complete = at.level_statement();
+                let level_at = CurryLevel::new(level);
+                if let Tile::DataFunction { .. } = src.values_at(level_at) {
+                    let complete = src.completion_at(level_at);
                     match state.source_complete.get_mut(level) {
                         Some(known) => *known = known.union(&complete),
                         None => state.source_complete.push(complete),

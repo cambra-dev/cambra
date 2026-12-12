@@ -46,7 +46,7 @@ impl Tile {
     /// collection levels, a record delivery carries all its unreleased scalar siblings or none.
     pub(crate) fn append(
         &mut self,
-        incoming: Tile,
+        mut incoming: Tile,
         projection: &Projection,
         tiling: &Tiling,
         released: &TileGuard,
@@ -55,6 +55,8 @@ impl Tile {
         let before = self.to_guard().union(released);
         #[cfg(test)]
         let snapshots = CacheSnapshotCheck::enter(self);
+        // A direct insertion bypasses Tile::merge. Record only this delivery's evidence.
+        incoming.state_held_complete();
         let delta = self.append_direct(incoming, projection, tiling, released);
         #[cfg(test)]
         {
@@ -147,7 +149,7 @@ impl Tile {
         let arrived = incoming.to_guard();
         let known = self.memo_coverage_for(&arrived, tiling).union(released);
         let nested = nested_answer(&incoming, &arrived, projection);
-        self.merge(incoming);
+        self.merge_stated_part(incoming);
         if let Some(nested) = nested {
             nested.merge_into(self, tiling);
         }
@@ -1174,12 +1176,23 @@ fn position_closure(tile: &Tile, tiling: &Tiling) -> Option<Predicate> {
     if domain_predicate.is_true() {
         return None;
     }
-    let beneath_whole = matches!(
-        codomain.as_ref(),
-        Tile::DataFunction { domain_predicate, .. } if domain_predicate.is_true()
-    );
-    let whole_rows =
-        beneath_whole.then(|| domain_predicate.union(&Predicate::from_column_value(domain)));
+    // A held row is whole where the levels down to the one beneath state its group whole: the
+    // level beneath states nothing of a row its own level states once a merge dropped it
+    // (`Tile::drop_covered_completion`), so it is read through `Tile::completion_at`.
+    let whole_held: Vec<usize> = match codomain.as_ref() {
+        Tile::DataFunction { .. } => {
+            let beneath = tile.completion_at(CurryLevel::new(1));
+            (0..domain.len())
+                .filter(|&row| beneath.within(&[domain.index_at(row)], 0).is_true())
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    let whole_rows = (!whole_held.is_empty()).then(|| {
+        domain_predicate.union(&Predicate::from_column_value(
+            &domain.select_indices(whole_held.iter().copied(), whole_held.len()),
+        ))
+    });
     if covers_domain(
         whole_rows.as_ref().unwrap_or(domain_predicate),
         tiling.domain_extent().as_ref(),
@@ -1247,6 +1260,94 @@ mod tests {
             Predicate::False,
             BitSet::new(),
         )
+    }
+
+    /// A record row whose collection completes through a later read of that field alone is
+    /// stated complete at the outermost level, as the row delivered whole is: whether that read
+    /// brings the last item, or only the statement that no item follows.
+    #[rstest::rstest]
+    fn a_record_row_completed_in_parts_is_stated_at_its_key(
+        #[values(false, true)] statement_only: bool,
+    ) {
+        let ty = keyed(Tiling::Record(
+            [("k".into(), integer()), ("items".into(), keyed(integer()))].into(),
+        ));
+        let row = |items: &[u64], items_stated: Predicate, row_stated: Predicate| {
+            let record = Tile::record(
+                [
+                    ("k".into(), Tile::Scalar(ColumnValue::Ints(vec![0]))),
+                    (
+                        "items".into(),
+                        Tile::grouped(
+                            vec![0],
+                            Tile::from_uints(items.to_vec()),
+                            Box::new(Tile::Scalar(ColumnValue::Ints(
+                                items.iter().map(|&i| i as i64).collect(),
+                            ))),
+                            Predicate::qualified(Predicate::point(Value::UInt(0)), items_stated),
+                            BitSet::new(),
+                        ),
+                    ),
+                ]
+                .into(),
+            );
+            Tile::data_function(
+                Tile::from_uints(vec![0]),
+                Box::new(record),
+                row_stated,
+                BitSet::new(),
+            )
+        };
+        let key = Predicate::point(Value::UInt(0));
+        let whole_row = Projection::keys_at(CurryLevel::OUTERMOST, key.clone());
+        let first = Predicate::from_column_value(&Tile::from_uints(vec![0, 1, 2, 3]));
+        let rest = Predicate::True.minus(&Predicate::below(Value::UInt(4)));
+        let items_from_four = Projection::within(
+            CurryLevel::OUTERMOST,
+            key.clone(),
+            Projection::of_field("items", Projection::admitting(rest.clone())),
+        );
+
+        let mut parts = ty.empty_tile();
+        let (held, late) = match statement_only {
+            false => {
+                let mut late = row(&[4], rest, Predicate::False);
+                late.restrict_to(&items_from_four, &ty);
+                (vec![0, 1, 2, 3], late)
+            }
+            // No row reaches the cache: the read finds the items held and states the rest.
+            true => {
+                let mut late = ty.empty_tile();
+                let Tile::Record { fields, .. } = late.deepest_values_mut() else {
+                    unreachable!("the values are records")
+                };
+                let Some(Tile::DataFunction {
+                    domain_predicate, ..
+                }) = fields.get_mut("items")
+                else {
+                    unreachable!("items is a collection")
+                };
+                *domain_predicate = Predicate::qualified(key.clone(), rest);
+                (vec![0, 1, 2, 3, 4], late)
+            }
+        };
+        parts.append_unreleased(row(&held, first, Predicate::False), &whole_row, &ty);
+        parts.append_unreleased(late, &items_from_four, &ty);
+        let mut whole = ty.empty_tile();
+        whole.append_unreleased(row(&[0, 1, 2, 3, 4], Predicate::True, key), &whole_row, &ty);
+        assert_eq!(parts.complete_keys(), whole.complete_keys());
+        let release = TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Record(
+            [("k".into(), TileGuard::Scalar(Predicate::True))].into(),
+        ))));
+        parts.remove_guarded(release.clone());
+        whole.remove_guarded(release);
+        assert!(parts.level_statement().contains(&Value::UInt(0)));
+        assert_eq!(parts.level_statement(), whole.level_statement());
+        let (parts_guard, whole_guard) = (parts.to_guard(), whole.to_guard());
+        assert!(
+            parts_guard.subsumes(&whole_guard) && whole_guard.subsumes(&parts_guard),
+            "the parts release what the whole row does: {parts_guard:?} and {whole_guard:?}"
+        );
     }
 
     #[test]
@@ -1814,7 +1915,8 @@ mod tests {
         // in the opposite order. Row 8 has no delivery.
         let mut batch = customers(&[9, 7], &[0, 2], &[4, 2, 4], &[94, 92, 74]);
         let mut reference = cache.clone();
-        reference.merge(batch.clone());
+        // Compare the placement step directly. Both inputs carry the same statements.
+        reference.merge_stated_part(batch.clone());
         assert!(
             cache
                 .insert_memo_items(&mut batch, &histories(), &customers_tiling(integer()))
@@ -1843,13 +1945,37 @@ mod tests {
             unreachable!()
         };
         *domain_predicate = Predicate::qualified(Predicate::point(Value::UInt(9)), Predicate::True);
-        reference.merge(close.clone());
+        reference.merge_stated_part(close.clone());
         assert!(
             cache
                 .insert_memo_items(&mut close, &histories(), &customers_tiling(integer()))
                 .is_some()
         );
         assert_eq!(cache, reference);
+    }
+
+    /// A collection over a finite range closes once every position is stated or holds a group
+    /// the levels down to its own state whole, although the level beneath states only some
+    /// rows' groups on its own: a merge drops a statement beneath a key its level states.
+    #[test]
+    fn a_range_whose_rows_are_whole_through_either_level_closes() {
+        let tiling = Tiling::data_function(
+            Extent::uint_range(2),
+            Tiling::data_function(Extent::uint_range(3), integer()),
+        );
+        let tile = Tile::data_function(
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
+            Box::new(Tile::grouped(
+                vec![0, 1],
+                Tile::Scalar(ColumnValue::UInts(vec![0, 0])),
+                Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 11]))),
+                Predicate::qualified(Predicate::point(Value::UInt(1)), Predicate::True),
+                Default::default(),
+            )),
+            Predicate::point(Value::UInt(0)),
+            Default::default(),
+        );
+        assert_eq!(position_closure(&tile, &tiling), Some(Predicate::True));
     }
 
     #[test]

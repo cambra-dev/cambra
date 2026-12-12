@@ -443,6 +443,8 @@ impl MapResultProducer {
         let complete = input_tile.completion_at(innermost);
         let mut applied = gather_applied(f_groups, &groups);
         applied.map_level_predicates(&mut |depth, _| complete.descend(depth + 1));
+        // A plain assignment, not `Tile::replace_values_at`: the applied values state the
+        // input's completion, so a key they complete is one the input states already.
         *input_tile.values_at_mut(self.level) = applied;
         input_tile
     }
@@ -502,9 +504,8 @@ impl MapResultProducer {
         let mut function_tile = self.function.get(function_guard);
         function_tile.compact();
         // The keys the function has settled: the keys it states complete, absent ones included,
-        // and the held keys whose values are complete (`Tile::complete_keys`). A held value can
-        // be complete without its key being stated: a held scalar, or a value whose parts
-        // arrived in separate deliveries, none of which states the key.
+        // and the held keys whose values are complete by their own shape (`Tile::complete_keys`).
+        // The value can complete a key even when no statement names it.
         let answered = match &function_tile {
             Tile::DataFunction { .. } => function_tile.complete_key_set(),
             _ => CompleteKeys::nothing(),
@@ -737,6 +738,8 @@ impl MapResultProducer {
                 }
             }
             input_tile.unfollow_values_at(self.level);
+            // A plain assignment, not `Tile::replace_values_at`: the gathered values state no
+            // more than the input's completion.
             *input_tile.values_at_mut(self.level) = gathered;
             return input_tile;
         }
@@ -804,6 +807,8 @@ impl MapResultProducer {
                 "one kernel result per selected row"
             );
         }
+        // A plain assignment, not `Tile::replace_values_at`: the kernel's statements are cut
+        // to the rows the input states complete.
         *input_tile.values_at_mut(level) = result;
         input_tile
     }
@@ -1139,11 +1144,7 @@ impl MapResultToConstProducer {
     /// collection constant adds levels of its own beneath those, and nothing in the input
     /// names them.
     fn open_live_rows(&self, live: &[Predicate], out: &mut Tile) {
-        for (depth, held) in live.iter().enumerate() {
-            if *held != Predicate::False {
-                out.unstate_at(CurryLevel::new(depth), held);
-            }
-        }
+        out.unstate_down(live);
     }
 }
 
@@ -1283,14 +1284,20 @@ impl MapResultToConstProducer {
             const_tile
                 .qualify_under_rows(&std::cell::LazyCell::new(|| output.paths_predicate(level)));
         }
-        *output.values_at_mut(self.level) = match mode {
-            MapResultToConstMode::Replace => const_tile,
-            MapResultToConstMode::ZipLeft => Tile::tuple(vec![const_tile, values]),
-            MapResultToConstMode::ZipRight => Tile::tuple(vec![values, const_tile]),
-        };
+        // Opening the live rows rewrites only the levels above the values, so it runs before
+        // the values are placed: placing them states each row whose new value is complete,
+        // which a later opening would take back.
         if let Some(live) = &growing {
             self.open_live_rows(live, &mut output);
         }
+        output.replace_values_at(
+            self.level,
+            match mode {
+                MapResultToConstMode::Replace => const_tile,
+                MapResultToConstMode::ZipLeft => Tile::tuple(vec![const_tile, values]),
+                MapResultToConstMode::ZipRight => Tile::tuple(vec![values, const_tile]),
+            },
+        );
         // Each row is rebuilt from the input and the constant on every pull, so what a
         // consumer has released beneath a row still open comes back unless it is left out.
         output.remove_guarded(self.obsolete_guard().clone());
@@ -1767,7 +1774,7 @@ impl TileProducer for MapResultWithSourceProducer {
                 input_tile.paths_predicate(level)
             }));
         }
-        *input_tile.values_at_mut(values_at) = values;
+        input_tile.replace_values_at(values_at, values);
         drop(source);
         // What the accumulated release frees grows with the keys the input settles, so a pull that
         // settles more applies the release again, as the next release would. A producer released
@@ -3435,6 +3442,93 @@ mod tests {
         };
         let out = producer.read_in_pipeline(producer.tiling().universal_guard());
         assert!(out.is_empty(), "no argument, no result: {out:?}");
+    }
+
+    /// A complete collection constant beneath a held key the input leaves unstated completes
+    /// the key, and the answer states it.
+    #[test]
+    fn a_complete_collection_constant_states_the_keys_it_replaces_beneath() {
+        let uint = Extent::Base(BaseType::UInt);
+        let in_tiling =
+            Tiling::data_function(uint.clone(), Tiling::cells(Extent::Base(BaseType::Int)));
+        let c_tiling =
+            Tiling::data_function(uint.clone(), Tiling::cells(Extent::Base(BaseType::Int)));
+        let out_tiling = Tiling::data_function(uint, c_tiling.clone());
+        let input = Tile::data_function(
+            Tile::from_uints(vec![0, 1]),
+            Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2]))),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let constant = Tile::data_function(
+            Tile::from_uints(vec![5]),
+            Box::new(Tile::Scalar(ColumnValue::Ints(vec![3]))),
+            Predicate::True,
+            BitSet::new(),
+        );
+        let mut producer = MapResultToConstProducer {
+            base: ProducerBase::unowned(MapResultToConstProducer::alloc_id(), &out_tiling),
+            input: Box::new(TestTileProducer::new(input, in_tiling)),
+            constant: Box::new(TestTileProducer::new(constant, c_tiling)),
+            mode: MapResultToConstMode::Replace,
+            level: CurryLevel::new(1),
+        };
+        let out = producer.read_in_pipeline(producer.tiling().universal_guard());
+        let stated = out.completion_at(CurryLevel::OUTERMOST);
+        for key in [0, 1] {
+            assert!(
+                stated.contains_path(&[Value::UInt(key)]),
+                "key {key} holds the complete constant: {out:?}"
+            );
+        }
+    }
+
+    /// Each row receiving the Boolean-keyed constant is complete once both keys hold values.
+    #[rstest::rstest]
+    fn a_bool_constant_states_its_rows_once_its_keys_cover_the_domain(
+        #[values(false, true)] both_keys: bool,
+    ) {
+        let uint = Extent::Base(BaseType::UInt);
+        let boolean = Extent::Base(BaseType::Bool);
+        let in_tiling =
+            Tiling::data_function(uint.clone(), Tiling::cells(Extent::Base(BaseType::Int)));
+        let c_tiling = Tiling::data_function(boolean, Tiling::cells(Extent::Base(BaseType::Int)));
+        let out_tiling = Tiling::data_function(uint, c_tiling.clone());
+        let input = Tile::data_function(
+            Tile::from_uints(vec![0, 1]),
+            Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2]))),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let keys = if both_keys {
+            vec![true, false]
+        } else {
+            vec![true]
+        };
+        let values = Tile::from_ints(vec![1; keys.len()]);
+        let constant = Tile::data_function(
+            Tile::Scalar(ColumnValue::Bools(keys)),
+            Box::new(values),
+            Predicate::point(Value::Bool(true)),
+            BitSet::new(),
+        );
+        assert_eq!(constant.is_terminal(), both_keys, "{constant:?}");
+        let mut producer = MapResultToConstProducer {
+            base: ProducerBase::unowned(MapResultToConstProducer::alloc_id(), &out_tiling),
+            input: Box::new(TestTileProducer::new(input, in_tiling)),
+            constant: Box::new(TestTileProducer::new(constant, c_tiling)),
+            mode: MapResultToConstMode::Replace,
+            level: CurryLevel::new(1),
+        };
+        let out = producer.read_in_pipeline(producer.tiling().universal_guard());
+        let stated = out.completion_at(CurryLevel::OUTERMOST);
+        for key in [0, 1] {
+            assert_eq!(
+                stated.contains_path(&[Value::UInt(key)]),
+                both_keys,
+                "row {key}: {out:?}"
+            );
+        }
     }
 
     /// While its constant is not terminal, `MapResultToConst` emits no rows and states what

@@ -442,9 +442,12 @@ fn flat_merge(tiles: Vec<Tile>, domain_extent: &Extent, codomain_tiling: &Tiling
     // any other; materializing each row into a value could not carry one.
     let mut pairs: Vec<(Value, usize)> = Vec::new();
     let mut codomains: Option<Tile> = None;
-    // A key comes from whichever arm holds it, so it is complete once every arm calls it
-    // complete: an arm finished with a key it never held says nothing about its siblings.
+    // A key no arm holds is complete once every arm calls it complete: an arm finished with a
+    // key it never held says nothing about its siblings. A key one arm holds live is that
+    // arm's alone, since the arms are disjoint (checked below), so the arm's statement of it
+    // is the merged one.
     let mut domain_predicate = Predicate::True;
+    let mut owned = Vec::new();
     let mut offset = 0usize;
     for tile in tiles {
         let Tile::DataFunction {
@@ -460,6 +463,11 @@ fn flat_merge(tiles: Vec<Tile>, domain_extent: &Extent, codomain_tiling: &Tiling
         domain_predicate = domain_predicate.intersect(&dp);
         let pairs_before = pairs.len();
         let live: Vec<usize> = live_keys(&domain, &deleted).map(|(row, _)| row).collect();
+        if !live.is_empty() && !dp.is_false() {
+            owned.push(dp.intersect(&Predicate::from_column_value(
+                &domain.select_indices(live.iter().copied(), live.len()),
+            )));
+        }
         for &row in &live {
             pairs.push((domain.index_at(row), offset + row));
         }
@@ -527,6 +535,7 @@ fn flat_merge(tiles: Vec<Tile>, domain_extent: &Extent, codomain_tiling: &Tiling
             w[0].0
         );
     }
+    let domain_predicate = domain_predicate.union(&Predicate::union_all(owned));
     let keys: Vec<Value> = pairs.iter().map(|(k, _)| k.clone()).collect();
     let picked: Vec<usize> = pairs.iter().map(|(_, row)| *row).collect();
     let codomain = match codomains {
@@ -645,6 +654,7 @@ impl UnionProducer {
             .iter()
             .map(|tile| tile.per_group(self.tiling(), self.level, &mut |_| empty_group.clone()))
             .reduce(|mut all, one| {
+                // The meet below accounts for every arm's share of a standing row.
                 all.merge(one);
                 all
             })
@@ -653,15 +663,13 @@ impl UnionProducer {
         // own share of what lies beneath: the statements meet, as `flat_merge` meets them at
         // the level it merges. An arm released whole states `True` and constrains nothing.
         for depth in (0..self.level.index()).map(CurryLevel::new) {
+            // Each arm's completion at the depth counts what the levels above it state: a merge
+            // drops a statement beneath a path an enclosing level states.
             let met = tiles
                 .iter()
-                .filter_map(|tile| match tile.values_at(depth) {
-                    Tile::DataFunction {
-                        domain_predicate, ..
-                    } => Some(domain_predicate),
-                    _ => None,
-                })
-                .fold(Predicate::True, |all, one| all.intersect(one));
+                .filter(|tile| matches!(tile.values_at(depth), Tile::DataFunction { .. }))
+                .map(|tile| tile.complete_paths_at(depth))
+                .fold(Predicate::True, |all, one| all.intersect(&one));
             if let Tile::DataFunction {
                 domain_predicate, ..
             } = standing.values_at_mut(depth)
@@ -675,7 +683,7 @@ impl UnionProducer {
                 (
                     tile.values_at(self.level),
                     tile.rows_by_path(enclosing),
-                    tile.completion_at(enclosing),
+                    tile.complete_paths_at(enclosing),
                 )
             })
             .collect();
@@ -2259,6 +2267,52 @@ mod tests {
         );
     }
 
+    /// A key one arm holds and states is complete in the merge, with every path beneath it,
+    /// while a sibling arm is open: the arms are disjoint, so no sibling can add to it. The arm's
+    /// level beneath states nothing of its own (a merge drops a statement beneath a path an
+    /// enclosing level states).
+    #[test]
+    fn flat_merge_keeps_the_paths_beneath_a_key_its_arm_states() {
+        use bit_set::BitSet;
+        let uint = || Extent::Base(BaseType::UInt);
+        let arm = |key: u64, inner: u64, outer: Predicate| {
+            Tile::data_function(
+                Tile::Scalar(ColumnValue::UInts(vec![key])),
+                Box::new(Tile::grouped(
+                    vec![0],
+                    Tile::Scalar(ColumnValue::UInts(vec![inner])),
+                    Box::new(Tile::Scalar(ColumnValue::UInts(vec![inner]))),
+                    Predicate::False,
+                    BitSet::new(),
+                )),
+                outer,
+                BitSet::new(),
+            )
+        };
+        let a = arm(0, 7, Predicate::point(Value::UInt(0)));
+        let b = arm(1, 8, Predicate::False);
+        let merged = flat_merge(
+            vec![a, b],
+            &uint(),
+            &Tiling::data_function(uint(), Tiling::cells(uint())),
+        );
+        assert!(
+            merged.level_statement().contains(&Value::UInt(0)),
+            "key 0 is arm A's alone, so A's statement of it is the merged one: {merged:?}"
+        );
+        assert_eq!(merged.unstated_complete_paths(), None, "{merged:?}");
+        let beneath = merged.completion_at(CurryLevel::new(1));
+        assert!(
+            beneath.contains_path(&[Value::UInt(0), Value::UInt(7)])
+                && beneath.contains_path(&[Value::UInt(0), Value::UInt(9)]),
+            "arm A states key 0, so its held and absent paths stay complete: {merged:?}"
+        );
+        assert!(
+            !beneath.contains_path(&[Value::UInt(1), Value::UInt(8)]),
+            "arm B's key 1 is open: {merged:?}"
+        );
+    }
+
     #[test]
     fn a_tagged_union_restates_nested_completion_under_its_site_tag() {
         use crate::interpreter::tile_operators::test_helpers::TestTileProducer;
@@ -2356,6 +2410,77 @@ mod tests {
         assert_eq!(values.union_arm_at(0).map(|(tag, _, _)| tag), Some(&none));
         assert_eq!(values.union_arm_at(1).map(|(tag, _, _)| tag), Some(&some));
         assert!(output.is_terminal());
+    }
+
+    /// The merge of the arms' standing rows can state row 0 whole on one arm's share alone, but
+    /// row 0 is complete only once every arm calls it complete: the meet over the arms replaces
+    /// what the merge stated.
+    #[test]
+    fn a_standing_row_one_arm_completes_stays_open_until_every_arm_does() {
+        use crate::interpreter::tile_operators::test_helpers::TestTileProducer;
+        let uint = || Extent::Base(BaseType::UInt);
+        let tiling = Tiling::data_function(
+            uint(),
+            Tiling::data_function(
+                uint(),
+                Tiling::data_function(uint(), Tiling::cells(Extent::Base(BaseType::Int))),
+            ),
+        );
+        // Row 0 holds J key 0 with L key `l` beneath it. A closed arm states that row 0 gains no
+        // other J key and that (0, 0) gains no other L key; an open arm states nothing.
+        let arm = |l: u64, closed: bool| {
+            let (row, cell) = match closed {
+                true => (
+                    Predicate::qualified(Predicate::point(Value::UInt(0)), Predicate::True),
+                    Predicate::qualified(
+                        Predicate::exactly(&[Value::UInt(0), Value::UInt(0)]),
+                        Predicate::True,
+                    ),
+                ),
+                false => (Predicate::False, Predicate::False),
+            };
+            Tile::data_function(
+                Tile::from_uints(vec![0]),
+                Box::new(Tile::grouped(
+                    vec![0],
+                    Tile::from_uints(vec![0]),
+                    Box::new(Tile::grouped(
+                        vec![0],
+                        Tile::from_uints(vec![l]),
+                        Box::new(Tile::Scalar(ColumnValue::Ints(vec![1]))),
+                        cell,
+                        BitSet::new(),
+                    )),
+                    row,
+                    BitSet::new(),
+                )),
+                Predicate::False,
+                BitSet::new(),
+            )
+        };
+        let union_of = |second_closed: bool| {
+            let mut producer = UnionProducer {
+                base: ProducerBase::unowned(UnionProducer::alloc_id(), &tiling),
+                level: CurryLevel::new(2),
+                inputs: vec![
+                    Box::new(TestTileProducer::new(arm(7, true), tiling.clone())),
+                    Box::new(TestTileProducer::new(arm(8, second_closed), tiling.clone())),
+                ],
+                tags: positional(2),
+                flat: true,
+            };
+            producer.read_in_pipeline(tiling.universal_guard())
+        };
+        let one = union_of(false);
+        assert!(
+            !one.complete_keys().contains(&Value::UInt(0)),
+            "the second arm can still add to row 0: {one:?}"
+        );
+        let both = union_of(true);
+        assert!(
+            both.complete_keys().contains(&Value::UInt(0)),
+            "both arms close row 0: {both:?}"
+        );
     }
 
     #[test]
@@ -2556,8 +2681,8 @@ mod projection_tests {
     }
 
     /// One pull of `0..=7` while the odd arm has decided only `0..=3`. The merge answers what
-    /// both arms hold and states completeness for `0..=3` alone, so the consumer can tell that
-    /// `4..=7` is still open. The odd arm then grows over the rest, and the same ask answers the
+    /// both arms hold and states completeness for `0..=3` and the even arm's `4` and `6`, so the
+    /// consumer can tell that `5` and `7` are still open. The odd arm then grows over the rest, and the same ask answers the
     /// whole range: the rows the arm held back appear in the second answer.
     #[test]
     fn an_arm_that_grows_after_the_ask_is_merged_on_the_next_pull() {
@@ -2589,9 +2714,14 @@ mod projection_tests {
         else {
             panic!("a collection, got {first:?}")
         };
+        // The odd arm's decided prefix, and the keys the even arm holds: the arms are disjoint,
+        // so the odd arm can add nothing at an even key. `5` and `7` stay open.
         assert_eq!(
-            *domain_predicate, through_3,
-            "only the odd arm's decided prefix is complete"
+            *domain_predicate,
+            through_3
+                .union(&Predicate::point(Value::UInt(4)))
+                .union(&Predicate::point(Value::UInt(6))),
+            "the odd arm's decided prefix, and the keys the even arm holds"
         );
 
         *odd_cell.write().unwrap_or_else(PoisonError::into_inner) =

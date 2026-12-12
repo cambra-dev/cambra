@@ -693,13 +693,8 @@ impl ZipProducer {
                 };
                 let intersect_pred = tiles
                     .iter()
-                    .map(|tile| {
-                        if tile.values_at(CurryLevel::new(1)).holds_a_level() {
-                            tile.complete_keys()
-                        } else {
-                            tile.level_statement()
-                        }
-                    })
+                    // Forward the promises all arms can repeat after releasing their values.
+                    .map(Tile::level_statement)
                     .reduce(|a, b| a.intersect(&b))
                     .expect("Zip has inputs");
 
@@ -714,7 +709,9 @@ impl ZipProducer {
                 let mut standing: Vec<Predicate> = Vec::new();
                 for (arm, mut filtered) in tiles.into_iter().enumerate() {
                     for depth in 1..self.level.index() {
-                        let stated = filtered.values_at(CurryLevel::new(depth)).level_statement();
+                        // What the levels above state counts too: a merge drops a statement
+                        // beneath a path an enclosing level states.
+                        let stated = filtered.completion_at(CurryLevel::new(depth));
                         match standing.get_mut(depth - 1) {
                             Some(meet) => *meet = meet.intersect(&stated),
                             None => standing.push(stated),
@@ -901,13 +898,7 @@ impl ZipProducer {
                     .iter()
                     .any(|i| i.tiling().values_at(self.level).holds_a_level())
                 {
-                    let Tile::DataFunction {
-                        domain_predicate, ..
-                    } = out.values_at(rows_level)
-                    else {
-                        unreachable!("the pair stands beneath a collection")
-                    };
-                    let vouched = paired.union(domain_predicate);
+                    let vouched = paired.union(&out.completion_at(rows_level));
                     qualify_beneath(out.values_at_mut(self.level), &vouched);
                 }
                 out
