@@ -815,6 +815,31 @@ fn a_nested_loop_answers(#[case] source: &str, #[case] expected: &str) {
     answers(source, expected, &["InductionDriver", "SinkBreaker"]);
 }
 
+/// Both decisions in the first inner row are idle. Its final read must still
+/// supply the seed to the next outer iteration when the branches run concurrently.
+#[test]
+fn a_guarded_inner_loop_closes_an_idle_row_with_parallel_workers() {
+    let source = indoc! {"
+        out = test_sink()
+        total := 0
+        for x in [1, 2, 3]:
+            for y in [1, 2]:
+                if x > y:
+                    total += x * y
+        out << total
+    "};
+    for rows in [1, 3, usize::MAX] {
+        let mut ctx = GlobalContext::default();
+        let sink = ctx.register_test_sink("out");
+        let mut program =
+            compile_program(&mut ctx, &LoadedProgram::test(source), Box::new(|| {})).unwrap();
+        let _operators = ctx.take_operator_map();
+        crate::interpreter::dispatcher::run_program_with_workers(&mut program, rows, 4).unwrap();
+        let value = sink.value().unwrap();
+        assert_eq!(value.as_function().as_slice()[0].output.to_string(), "11");
+    }
+}
+
 /// A loop nested twice over nested collections: each inner loop iterates the element of the loop
 /// around it. The middle loop's store closes a row once the innermost store states that row
 /// complete, which it does once its body states every position beneath the row complete.

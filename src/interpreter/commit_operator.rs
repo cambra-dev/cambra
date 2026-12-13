@@ -2996,10 +2996,8 @@ struct InductionState {
     /// Per accumulator key, the per-row seed stream. An induction store with no rows above it has
     /// one row, the empty path, so its seed arrives there.
     seed_producers: Vec<(Value, Box<dyn TileProducer>)>,
-    /// What the body says is complete, one predicate per level of its decision stream,
-    /// outermost first: the row levels above the stores, then the positions within one. The
-    /// drive is what knows, from its source; the store carries it to the read. An induction store
-    /// with no rows above it has the one entry — its positions.
+    /// Completion at each level of the decision stream, outermost first. Nested stores
+    /// retain the positions they stepped alongside the completion reported by the body.
     complete_rows: Vec<Predicate>,
     /// One engine per store, nested one level per collection level above it. An induction store
     /// with no rows above it is [`Engines::Store`]; a nested one is [`Engines::Rows`],
@@ -3290,6 +3288,16 @@ impl InductionStoreProducer {
                 Some(&inner),
                 "a step at position {inner} advances the row's watermark to it"
             );
+            // A guarded body can deliver an idle decision before all branches report
+            // the position complete. Once released, the position can disappear from the
+            // next pull. Keep it so the rest of the inner domain can close this row.
+            if !row.is_empty() {
+                let positions = state
+                    .complete_rows
+                    .last_mut()
+                    .expect("a store has positions");
+                *positions = positions.union(&Predicate::exactly(&path));
+            }
         }
         // Reclaim the decisions just consumed. This release travels back through
         // the body to the driver, which compacts its emitted window and releases
