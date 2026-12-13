@@ -1161,7 +1161,7 @@ impl TileOperator for Filter {
         // side that is not is read whole. An entry exists once both sides have delivered it
         // (`AlignedInputs`).
         use crate::interpreter::notifications::{AlignedInputs, InputRows};
-        let aligned = AlignedInputs::new(self.level, [&self.input, &self.predicate]);
+        let aligned = AlignedInputs::new(self.level, 2);
         let side = |arm: usize, op: &Arc<dyn TileOperator>, cx: &mut SubscribeContext| {
             let rows = match op.tiling().is_data_function() {
                 true => InputRows::Keys,
@@ -1896,10 +1896,7 @@ impl TileOperator for Product {
         use crate::interpreter::notifications::{
             PairingSide, Partners, nothing_delivered, pairing,
         };
-        let delivered = nothing_delivered(
-            self.outer.keys_arrive_by_push(),
-            self.inner.keys_arrive_by_push(),
-        );
+        let delivered = nothing_delivered();
         let paired = CurryLevel::new(level.index() + 1);
         let outer = self.outer.clone().subscribe(
             self.outer.tiling().universal_guard(),

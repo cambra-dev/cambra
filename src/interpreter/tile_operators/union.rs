@@ -585,7 +585,7 @@ impl UnionOperator {
         // Absence at a flat key needs every arm. A present row from one disjoint arm
         // is sufficient to wake a reader that checks for a materialized value.
         let aligned = (self.flat && !present).then(|| {
-            crate::interpreter::notifications::AlignedInputs::new(self.level, &self.inputs)
+            crate::interpreter::notifications::AlignedInputs::new(self.level, self.inputs.len())
         });
         let input_producers = self
             .inputs

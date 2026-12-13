@@ -2118,11 +2118,6 @@ impl CommitOperator {
 }
 
 impl TileOperator for CommitOperator {
-    /// A breaker: its pipeline pushes its output to the pipelines that read it.
-    fn keys_arrive_by_push(&self) -> bool {
-        true
-    }
-
     impl_operator_base!();
 
     fn visit_inputs(&self, visit: &mut dyn FnMut(InputEdgeSpec<'_>)) {
@@ -2879,11 +2874,6 @@ impl InductionStore {
 }
 
 impl TileOperator for InductionStore {
-    /// A breaker: its pipeline pushes its output to the pipelines that read it.
-    fn keys_arrive_by_push(&self) -> bool {
-        true
-    }
-
     impl_operator_base!();
 
     fn visit_inputs(&self, visit: &mut dyn FnMut(InputEdgeSpec<'_>)) {
@@ -5293,11 +5283,6 @@ impl InductionDriver {
 }
 
 impl TileOperator for InductionDriver {
-    /// The driver publishes positions as their predecessors are decided.
-    fn keys_arrive_by_push(&self) -> bool {
-        true
-    }
-
     impl_operator_base!();
 
     fn visit_inputs(&self, visit: &mut dyn FnMut(InputEdgeSpec<'_>)) {
@@ -6188,11 +6173,6 @@ impl TransactDriver {
 }
 
 impl TileOperator for TransactDriver {
-    /// The driver publishes positions as their predecessors are decided.
-    fn keys_arrive_by_push(&self) -> bool {
-        true
-    }
-
     impl_operator_base!();
 
     fn visit_inputs(&self, visit: &mut dyn FnMut(InputEdgeSpec<'_>)) {
@@ -7118,11 +7098,6 @@ impl TransactWriter {
 }
 
 impl TileOperator for TransactWriter {
-    /// A breaker: its pipeline pushes its output to the pipelines that read it.
-    fn keys_arrive_by_push(&self) -> bool {
-        true
-    }
-
     impl_operator_base!();
 
     fn visit_inputs(&self, visit: &mut dyn FnMut(InputEdgeSpec<'_>)) {

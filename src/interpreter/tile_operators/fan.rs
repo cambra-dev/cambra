@@ -337,7 +337,8 @@ impl TileOperator for Zip {
             .enclosing()
             .filter(|_| beneath_rows)
             .unwrap_or(CurryLevel::OUTERMOST);
-        let aligned = crate::interpreter::notifications::AlignedInputs::new(rows, &self.inputs);
+        let aligned =
+            crate::interpreter::notifications::AlignedInputs::new(rows, self.inputs.len());
         let keys = crate::interpreter::notifications::InputRows::Keys;
         let inputs = self
             .inputs
@@ -1347,14 +1348,8 @@ impl TileOperator for MakeRecord {
         }
     }
 
-    fn fields_arrive_by_push(&self) -> Option<Vec<(SmolStr, bool)>> {
-        Some(
-            self.names
-                .iter()
-                .zip(&self.inputs)
-                .map(|(name, input)| (name.clone(), input.keys_arrive_by_push()))
-                .collect(),
-        )
+    fn independent_fields(&self) -> Option<&[SmolStr]> {
+        Some(&self.names)
     }
 
     fn subscribe(
@@ -1847,12 +1842,10 @@ mod tests {
         };
         let name_ty = keyed(int.clone());
         let orders_ty = keyed(keyed(int));
-        let (mut name, name_push, name_value, name_reads) =
+        let (name, name_push, name_value, name_reads) =
             NotifyingOp::scripted(name_ty.empty_tile(), name_ty.clone());
-        let (mut history, history_push, history_value, history_reads) =
+        let (history, history_push, history_value, history_reads) =
             NotifyingOp::scripted(orders_ty.empty_tile(), orders_ty.clone());
-        name.pushed_keys = true;
-        history.pushed_keys = true;
         let zip = Arc::new(Zip::new_at(
             vec!["name".into(), "history".into()],
             vec![Arc::new(name), Arc::new(history)],

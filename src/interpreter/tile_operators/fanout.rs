@@ -1627,11 +1627,6 @@ impl Memo {
 }
 
 impl TileOperator for Memo {
-    /// A breaker: its pipeline pushes its output to the pipelines that read it.
-    fn keys_arrive_by_push(&self) -> bool {
-        true
-    }
-
     impl_operator_base!();
 
     /// A memo's record fields equal what its input's do.

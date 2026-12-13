@@ -114,28 +114,9 @@ pub trait TileOperator: Send + Sync {
         self.tiling().extent()
     }
 
-    /// Whether keys of this operator's output reach its readers by a push during a run: an
-    /// iteration, a constant, a breaker or an operator with such an input. An output reached by no
-    /// push holds all its keys from the start, which a pairing reads as delivered
-    /// (`notifications::Delivered`). A deferred input closes a recurrence and is not read.
-    fn keys_arrive_by_push(&self) -> bool {
-        let mut arrives = false;
-        self.visit_inputs(&mut |edge| {
-            if !matches!(edge.kind, EdgeKind::Value { deferred: true }) {
-                arrives |= edge.target.keys_arrive_by_push();
-            }
-        });
-        arrives
-    }
-
-    /// Per field of the record this operator builds from operands of its own, the field's name
-    /// and whether its value reaches readers by a push ([`keys_arrive_by_push`]); `None` for an
-    /// operator that builds no record from operands. Such a record's fields arrive
-    /// independently, so a reader of the whole record waits for all of them
-    /// (`notifications::whole_once_complete`).
-    ///
-    /// [`keys_arrive_by_push`]: Self::keys_arrive_by_push
-    fn fields_arrive_by_push(&self) -> Option<Vec<(SmolStr, bool)>> {
+    /// Fields supplied by independent operands. A reader of the whole record
+    /// waits for each of these fields to announce its value.
+    fn independent_fields(&self) -> Option<&[SmolStr]> {
         None
     }
 
@@ -3273,7 +3254,6 @@ pub(crate) mod test_helpers {
     /// An operator over a fixed tile that keeps the consumer it is subscribed with, so a test
     /// notifies an operator above it from where the operator's input would.
     pub(crate) struct NotifyingOp {
-        pub(crate) pushed_keys: bool,
         pub(crate) after_snapshot: Option<SnapshotHook>,
         tile: Tile,
         tiling: Tiling,
@@ -3287,7 +3267,6 @@ pub(crate) mod test_helpers {
             let consumer = InputConsumer::default();
             (
                 Self {
-                    pushed_keys: false,
                     after_snapshot: None,
                     tile,
                     tiling,
@@ -3325,10 +3304,6 @@ pub(crate) mod test_helpers {
 
         fn tiling(&self) -> &Tiling {
             &self.tiling
-        }
-
-        fn keys_arrive_by_push(&self) -> bool {
-            self.pushed_keys
         }
 
         fn subscribe(

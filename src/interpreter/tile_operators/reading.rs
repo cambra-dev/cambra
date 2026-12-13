@@ -351,12 +351,6 @@ impl Readings {
 }
 
 impl TileOperator for Readings {
-    fn keys_arrive_by_push(&self) -> bool {
-        self.input
-            .as_ref()
-            .is_none_or(|input| input.keys_arrive_by_push())
-    }
-
     impl_operator_base!();
 
     fn visit_inputs(&self, visit: &mut dyn FnMut(InputEdgeSpec<'_>)) {
