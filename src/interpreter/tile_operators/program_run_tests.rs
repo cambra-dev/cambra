@@ -3794,6 +3794,20 @@ fn dispatched_live_main(source: &str, rows: usize, batches: Vec<Batch>) -> LiveM
     }
 }
 
+#[test]
+fn a_preloaded_source_mapped_to_a_constant_keeps_its_morsels() {
+    let entries = (0..3)
+        .map(|key| (Value::UInt(key), Value::Int(1)))
+        .collect();
+    let run = dispatched_live_main(
+        "[7 for x in source1()]",
+        1,
+        vec![(entries, crate::interpreter::Predicate::True)],
+    );
+    let morsels = run.printed.iter().filter(|tile| !tile.is_empty()).count();
+    assert_eq!(morsels, 3, "{:?}", run.printed);
+}
+
 /// A run's observer that ends the run at its first drained boundary.
 struct PauseAtOnce;
 
@@ -4050,7 +4064,7 @@ fn a_map_over_a_live_source_at_main(
 
 /// An aggregate per row over a live source at the `main` output hands the first delivery's rows
 /// before the second arrives: `MapAggregate` pushes only what `push_held` asks of it, which each
-/// pass of a live run does once its claims run out (`drive_live`).
+/// pass of a live run does once its claims run out (`drive`).
 #[rstest_log::rstest]
 fn an_aggregate_per_row_over_a_live_source_at_main(#[values(1, usize::MAX)] rows: usize) {
     let LiveMain { value, handed, .. } = dispatched_live_main(
@@ -5623,7 +5637,7 @@ fn a_sink_over_a_widened_live_read_holds_each_delivery_before_the_next(
 
 /// A live source read beneath the outermost keys, as a nest's inner range is, answers at morsels of
 /// `rows` keys as at one whole push, with one worker or four. A sink's concurrent breaker takes
-/// the inner range cut into morsels (`LivePipeline::poll`). The pieces of an inner loop's range do
+/// the inner range cut into morsels (`Leaf::poll`). The pieces of an inner loop's range do
 /// not land as disjoint regions of its scope's input (`lands_as_morsels`), so the scope takes each
 /// arrival whole.
 #[rstest_log::rstest]

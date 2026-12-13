@@ -50,24 +50,20 @@ chains preserve subscriptions across reload.
 
 Consumer routes describe how input regions reach a pipeline. A route can preserve or restate keys,
 or widen a change to the whole input. A widened change supplies no claim that output is complete.
-The planner records both the dependencies and the part of the input each dependency can decide.
+The planner records which dependencies can push to each reader.
 Operators without their own pipeline read their inputs inside a scheduled pipeline's chain.
 
 A route is what `Consumer::notify` does to a push. The planner walks a pushing consumer with a
 routing landing (`Landing::route`) over the regions `pushes_of` builds from the pusher's output: at
 each collection level the path of one key per level, and beneath the outermost level one key under
-every key above it (`routes_to`). The walk records each entry a push reaches. The planner reads the
-routes for two decisions. A pipeline that no route reaches takes no push of that read, so it is
-queued its whole input once every source yields everything. A probe landing (`Landing::probe`)
-records the input region a notification reaches during planning.
+every key above it (`routes_to`). The walk records each entry a push reaches. A live range with no
+route to a reader is read by pull when that reader's ranges have all closed. A probe landing
+(`Landing::probe`) records the input region a notification reaches during planning.
 
 The dispatcher records, per reader, whether the walk of each pipeline it reads reached it
 (`Dispatcher::plan_route`). A push from a pipeline whose walk did not reach the reader fails the run
 where it is queued (`a_push_along_a_route_its_planner_did_not_walk_fails_the_run`): the planner
-reads that pipeline by pull, and a reader that takes no arrivals is queued its whole input at the
-start, so the push would deliver its rows twice. The ids are a graph's own, and appending a graph
-offsets them with its other pipeline ids. A walk that reaches a reader that no push then reaches is
-not checked.
+recorded a pull-only dependency.
 
 A breaker publishes only rows whose whole value it has decided, at any level of keys: a package
 names keys, never part of a value (`spelled_part`). A record decides its
@@ -88,16 +84,19 @@ a shared producer without the required fan-out, and a live source whose arrivals
 pipeline as supported regions. The store restrictions are specified in
 [A store as a breaker](design-operators.md#a-store-as-a-breaker).
 
-A static source starts with its unreleased input, cut over the positions left, so a source released
-whole closes with nothing queued (`Dispatcher::start_source`). A live source announces its complete
-extent, including previously yielded regions when a run starts. The pipeline queues only what its
-breaker's input has not released. Subsequent polls announce additional progress. Several appearances
-of one source do not turn one delivered position into several loop requests.
+Once the planner has placed every entry, the coordinator polls the subscriptions before any
+worker can claim a package. Constants and static ranges announce `Projection::Everything`.
+Live ranges announce their current yield, including keys already decided before placement.
+A region states which keys are decided, including absent keys. An empty constant therefore
+announces the same region as a nonempty one. Each leaf sends the difference from its previous
+announcement through its consumer. A pipeline closes its arrivals once all its leaves have
+announced everything.
 
-A record of values is read field by field, so a pipeline whose input is one is queued, at the
-start, each field that no push, arrival or range names (`unnamed_fields`). The rule descends through
-nested products. If a push names `.a.y`, the unmentioned field `.a.x` still needs a start.
-Within a collection, the arrival's region determines its positions; the rule adds none.
+The first poll also publishes each breaker's retained output through its consumer. A transaction
+store with concrete seeds constructs its opening snapshot when subscribed and installs it when
+the fan-out attaches its cycle. A store with seed inputs opens when their deliveries settle.
+A new plan has fresh publication records. Its leaf deliveries exclude released work and its
+fan-out slots announce inherited completion even where the rows have been reclaimed.
 
 A route that preserves source positions can admit them as they arrive. A route that widens them
 names every row of the input ([A widened push](#a-widened-push)). A loop or transaction whose source
@@ -187,7 +186,7 @@ A `PipelineId` names a position in one plan, and every plan numbers its pipeline
 pipeline's queue, `pushed` region and completeness are discarded with the plan, including for a
 pipeline whose operators a reload keeps, and run cleanup clears the placements the plan set.
 
-Control waits for one pass. `drive_live` polls each live source once, then claims until a
+Control waits for one pass. `drive` polls each live source once, then claims until a
 `Next::Wait` with no active worker. During a
 dispatched run the binary reads the control port only in its observer's `drained`
 (`Driver::drained` in `src/main.rs`). Everything the poll admitted, what it causes downstream, and
@@ -215,8 +214,8 @@ breaker's final push (`Pushes::push_final`, through `BreakingProducer::morsels`)
 source's arrivals alike. Each morsel is a package of its own, so the pipeline that reads it takes
 them in parallel, or one at a time in key order where it is ordered.
 
-A live pipeline's poll cuts the keys each of its own ranges newly yielded at the keys the range's
-source holds (`DataSourceDomainExtentImpl::morsels`, `LivePipeline::poll`), pushes each piece
+The coordinator cuts each range's newly decided region at the keys its
+source holds (`DataSourceDomainExtentImpl::morsels`, `Leaf::poll`), pushes each piece
 through the range's consumer, and queues each landing as one package. Only the test source
 (`TestDataSource`) cuts; the HTTP and stdin sources queue each arrival as one package. A range
 beneath the pipeline's outermost keys, as a nest's inner range is, is cut too: its pieces land as
@@ -347,12 +346,9 @@ A nested driver also subscribes to its enclosing parameters. The store subscribe
 and the body's decisions. The planner registers the store before walking its inputs so the
 driver's recurrence slot resolves to the same store pipeline.
 
-In the root graph, the dispatcher queues one initial poll for the induction driver. Its source
-may already hold positions or be complete and empty without a notification or a planned start
-region. The first read lets the driver emit a position or publish completion for an empty source.
-The dispatcher also polls the induction store. A flat store opens at its seed as soon as the
-seed is available, even while the first body decision waits for input. A seed already available
-at startup may produce no notification.
+The source subscription announces preexisting positions and completion, including completion
+of an empty source. A flat store opens on delivery of its seed, even while the first body
+decision waits for input.
 
 On a delivery the driver considers the smallest available position beyond its cursor.
 It can emit that position when every earlier path is decided by the source, the previous
@@ -539,7 +535,7 @@ No two threads wait on each other through these rules:
 
 - Readers and workers call the same subscription through an `Arc`. Each operator synchronizes
   access to its retained state. The worker leaves the breaker call before landing its buffered
-  pushes, including during startup replay.
+  pushes, including on the first poll.
 - `visit_chain_inputs` holds a commit or induction store's state mutex while visiting its
   inputs. Nested visits acquire locks from the consumer toward its upstream producers. A
   recurrence slot ends the walk at the edge back to its store. An ordinary fan-out reader

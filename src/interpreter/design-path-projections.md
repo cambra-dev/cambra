@@ -161,6 +161,6 @@ can restate (`Projection::restated_by`) and cuts its answer to the requested pat
 (`TileProducer::get`).
 
 A live source's arrivals are notified as the region they restate at the entry of the pipeline that
-stands for the range, at any level (`LivePipeline::poll`). A feed of a collection read from a live
+stands for the range, at any level (`Leaf::poll`). A feed of a collection read from a live
 source is keyed by the sink's one row, so its arrivals reach the pipeline above the source widened,
 as every key of its input.

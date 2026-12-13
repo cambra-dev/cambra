@@ -351,6 +351,12 @@ impl Readings {
 }
 
 impl TileOperator for Readings {
+    fn keys_arrive_by_push(&self) -> bool {
+        self.input
+            .as_ref()
+            .is_none_or(|input| input.keys_arrive_by_push())
+    }
+
     impl_operator_base!();
 
     fn visit_inputs(&self, visit: &mut dyn FnMut(InputEdgeSpec<'_>)) {
@@ -370,18 +376,26 @@ impl TileOperator for Readings {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .join();
-        let input = self.input.as_ref().map(|input| {
-            input
-                .clone()
-                .subscribe(input.tiling().universal_guard(), consumer, cx)
-        });
-        Box::new(ReadingsProducer {
-            base: ProducerBase::new(
-                ReadingsProducer::alloc_id(),
-                self.tiling(),
-                self.clone(),
+        let mut base = ProducerBase::new(
+            ReadingsProducer::alloc_id(),
+            self.tiling(),
+            self.clone(),
+            cx,
+        );
+        let input = match &self.input {
+            Some(input) => Some(input.clone().subscribe(
+                input.tiling().universal_guard(),
+                consumer,
                 cx,
-            ),
+            )),
+            None => {
+                // A reading outside a loop has one position, available on subscription.
+                base = base.leaf(crate::interpreter::notifications::shared_consumer(consumer));
+                None
+            }
+        };
+        Box::new(ReadingsProducer {
+            base,
             input,
             source: Arc::clone(&self.source),
             reader,

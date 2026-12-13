@@ -38,16 +38,9 @@ use crate::interpreter::{BaseType, DataSink, DataSourceDomainExtentImpl, Extent}
 ///
 /// [`SinkBreaker`]: crate::interpreter::tile_operators::SinkBreaker
 ///
-/// Every pipeline that reads another takes the rows its pushes and its start bring, and reads each
-/// row once. A push
-/// brings the rows it names at the reader's entry, restated by the consumers between the two, a
-/// widening one's as every row. The
-/// region a push names comes from a probe: the pushing breaker pushes `Everything` through its
-/// consumer, as a push in the run would climb it, and the planner looks at what reaches the
-/// reader's entry ([`Landing::probe`]). So is each range under a reader of pushes (an
-/// `IterateExtent`) probed, such as a literal's positions, the one producer with no input that
-/// keeps its consumer (`ProducerBase::leaf`). What the ranges bring that no push can name is
-/// queued for the reader at the start of the run as one region.
+/// After placement each leaf announces its decided region through its consumer. The first
+/// poll also delivers retained output and inherited completion. Each pipeline queues the
+/// unreleased rows its subscriptions name and closes its arrivals once its leaves finish.
 ///
 /// # Errors
 ///
@@ -456,15 +449,6 @@ fn run_targets(
             TargetEntry::Main(placement) => placement.set(Some(local)),
         }
     }
-    let kinds: Vec<_> = planner
-        .located
-        .iter()
-        .map(|located| match located {
-            Located::Store { .. } => Consumes::InOrder,
-            _ => Consumes::Pushes,
-        })
-        .collect();
-
     let mut reach = |pipeline: PipelineId, call: &mut Call<'_>| match &planner.located[pipeline.0] {
         Located::Sink(sink) => call(&*sink_breakers[*sink], InputId::ONLY),
         Located::Store { store, .. } => call(
@@ -476,140 +460,88 @@ fn run_targets(
         ),
         Located::Chain(handle) => call(&**handle, InputId::ONLY),
     };
-    let arrivals: Vec<_> = planner
-        .live
-        .iter()
-        .zip(&planner.reads)
-        .map(|(live, reads)| !live.is_empty() && !reads.is_empty())
-        .collect();
-    let (mut dispatcher, mut planned, mut start_regions) = plan_edges(
-        &planner.reads,
-        &planner.names,
-        &planner.leaves,
-        &arrivals,
-        &kinds,
-        morsel_rows,
-        &mut reach,
-    );
-    let mut live = Vec::new();
-    for (pipeline, leaves) in planner.live.iter().enumerate() {
-        if leaves.is_empty() {
-            continue;
+    let mut dispatcher = Dispatcher::new(planner.reads.clone(), morsel_rows);
+    let mut planned = Vec::new();
+    let mut sources: Vec<Leaf> = Vec::new();
+    let mut registered = HashMap::new();
+    for (id, leaves) in planner.leaves.iter_mut().enumerate() {
+        let pipeline = PipelineId(id);
+        if matches!(planner.located[id], Located::Store { .. }) {
+            dispatcher.order(pipeline);
         }
-        let mut input = None;
-        reach(PipelineId(pipeline), &mut |breaker, at| {
-            input = Some(breaker.input_tiling(at))
+        let held = !planner.reads[id].is_empty();
+        let live = leaves.iter().any(|(_, extent)| extent.is_some());
+        if held && !leaves.is_empty() {
+            dispatcher.take_arrivals(pipeline);
+        }
+        reach(pipeline, &mut |breaker, at| {
+            dispatcher.consumes_input(pipeline, breaker.input_tiling(at));
         });
-        let input = input.expect("a reach calls the breaker it reaches");
-        let mut starts: Vec<TileGuard> = Vec::new();
-        let mut at_close: Vec<TileGuard> = Vec::new();
-        let mut constants: Vec<SharedConsumer> = Vec::new();
-        for leaf in leaves {
-            let one = leaf.probe_region();
-            let routes = routes_to(&leaf.consumer, std::slice::from_ref(&one), pipeline);
-            // A source whose arrivals reach no entry of the pipeline, as a loop's drive
-            // reads a source nested in its own, brings it no row as it arrives, so the
-            // pipeline is queued every row of its input once every source yields
-            // everything.
-            if routes.is_empty() {
-                at_close.push(input.universal_guard());
+        for &read in &planner.reads[id] {
+            let (pusher, one) = pushing_end(&mut reach, PipelineId(read));
+            let reached = !routes_to(&pusher, &one, id).is_empty();
+            dispatcher.plan_route(pipeline, PipelineId(read), reached);
+        }
+        for (consumer, extent) in leaves.drain(..) {
+            // A fan-out exposes the same subscription along each of its reader paths.
+            let index = *registered.entry(Arc::as_ptr(&consumer)).or_insert_with(|| {
+                sources.push(Leaf {
+                    consumer,
+                    extent,
+                    notified: Projection::Nothing,
+                    readers: Vec::new(),
+                });
+                sources.len() - 1
+            });
+            let leaf = &mut sources[index];
+            if leaf.readers.iter().any(|(reader, _)| *reader == id) {
                 continue;
             }
-            let arrived = probe(&leaf.consumer, PipelineId(pipeline), &one, pipeline);
-            if !arrived
-                .iter()
-                .all(|arrival| Projection::of(&arrival.guard).is_ok())
+            let one = leaf.probe_region();
+            let pull_only = leaf.extent.is_some()
+                && routes_to(&leaf.consumer, std::slice::from_ref(&one), id).is_empty();
+            leaf.readers.push((id, pull_only));
+            if leaf.extent.is_some()
+                && !pull_only
+                && probe(&leaf.consumer, pipeline, &one, id)
+                    .iter()
+                    .any(|a| Projection::of(&a.guard).is_err())
             {
                 unplace(&planner.placements, targets);
                 return Err(Refused(format!(
-                    "a live source's arrivals reach {} as a region that is no \
-                             projection of its keys, which no package names",
-                    planner.names[pipeline]
+                    "a live source's arrivals reach {} as a region that is no projection of its keys, which no package names",
+                    planner.names[id]
                 )));
             }
         }
-        // An IterateExtent of the pipeline's own over a domain no source holds pushes its
-        // whole domain with the first poll ([`LivePipeline::poll`]).
-        for (leaf, _) in &planner.leaves[pipeline] {
-            constants.push(leaf.clone());
-        }
-        // A pipeline notified of arrivals takes no package but theirs and its ranges', so
-        // a pipeline it reads whose pushes arrive as its own keys brings rows no arrival
-        // names.
-        {
-            let everything = Projection::Everything;
-            // The region of the pipeline's input its live ranges bring.
-            let arrived_region = leaves
-                .iter()
-                .flat_map(|leaf| probe(&leaf.consumer, PipelineId(pipeline), &everything, pipeline))
-                .fold(input.empty_guard(), |region, arrival| {
-                    region.union(&rows_named_in(&input, &arrival.guard))
-                });
-            // What the arrivals, the pushes of the pipelines it reads and its constant
-            // domains name.
-            let mut named = constants
-                .iter()
-                .flat_map(|leaf| probe(leaf, PipelineId(pipeline), &everything, pipeline))
-                .fold(arrived_region.clone(), |named, arrival| {
-                    named.union(&rows_named_in(&input, &arrival.guard))
-                });
-            for &read in &planner.reads[pipeline] {
-                let (pusher, _, _) = pushing_end(&mut reach, PipelineId(read));
-                named = probe(&pusher, PipelineId(read), &everything, pipeline)
-                    .into_iter()
-                    .fold(named, |named, arrival| {
-                        named.union(&rows_named_in(&input, &arrival.guard))
-                    });
-            }
-            // A record of values is read field by field, so a field nothing above names,
-            // whose values its own chain computes as a constant's are, is read once at the
-            // start.
-            let named = starts.iter().fold(named, |named, start| named.union(start));
-            let unnamed = unnamed_fields(&input, named);
-            if !unnamed.is_empty() {
-                starts.push(unnamed);
-            }
-        }
-        planned[pipeline].live = true;
-        live.push(LivePipeline::new(
-            PipelineId(pipeline),
-            leaves.clone(),
-            constants,
-            input,
-            starts,
-            at_close,
-        ));
+        planned.push(Planned {
+            #[cfg(test)]
+            worker_claims: 0,
+            #[cfg(test)]
+            workers_used: 0,
+            #[cfg(test)]
+            incremental_claims: 0,
+            name: planner.names[id].clone(),
+            follows: Vec::new(),
+            started: false,
+            live,
+            held,
+        });
     }
+    drop(registered);
+    // An aligned reader waits for every arm. Announce static operands first so
+    // each live morsel can pass through separately, even on a terminal first poll.
+    sources.sort_by_key(|leaf| leaf.extent.is_some());
     // Over a live source a `main` output hands each package's answer as it consumes it, since
     // the run finishes it only once every source yields everything. A run with no live source
     // finishes it once its input is whole, so it merges its packages' answers until then and
     // hands one terminal answer.
-    if !live.is_empty() {
+    if planned.iter().any(|p| p.live) {
         for ((_, _, entry), breaker) in targets.iter().zip(&sink_breakers) {
             if let TargetEntry::Main(_) = entry {
                 breaker.hand_each_package();
             }
         }
-    }
-    // Initialize every planned breaker before any package executes.
-    for pipeline in 0..planner.names.len() {
-        reach(PipelineId(pipeline), &mut |breaker, _| breaker.begin_run());
-    }
-    for (id, plan) in planned.iter_mut().enumerate() {
-        reach(PipelineId(id), &mut |breaker, at| {
-            if breaker.poll_at_start() {
-                plan.started = true;
-                start_regions.remove(&id);
-                dispatcher.queue_for(PipelineId(id), &breaker.input_tiling(at).universal_guard());
-            }
-        });
-    }
-    let inherited = Landing::inherited_arrivals(&dispatcher, &planner.inherited)
-        .into_iter()
-        // A finite source starts with its whole input when the dispatcher starts it.
-        .filter(|a| !dispatcher.is_source(a.pipeline) || planned[a.pipeline.0].live);
-    for (pipeline, guard) in startup_packages(&dispatcher, &start_regions, inherited) {
-        dispatcher.queue_for(pipeline, &guard);
     }
     order_inputs_of_ordered_breakers(&mut dispatcher, &mut reach);
     let workers = worker_pool(&mut dispatcher, workers, |p| match &planner.located[p] {
@@ -617,11 +549,19 @@ fn run_targets(
         Located::Sink(sink) => worker_breaker(sink_breakers[*sink].clone()),
         Located::Store { store, .. } => WorkerPipeline::Store(store.clone(), InputId::ONLY),
     });
-    if !live.is_empty() {
-        in_a_run(|| replay_retained(&dispatcher, &mut reach));
-    }
     #[cfg(test)]
     observer.configure_dispatcher(&mut dispatcher);
+    // Finish the first poll before a worker can release any of the opening snapshots.
+    let changed = in_a_run(|| {
+        poll_sources(
+            &dispatcher,
+            &mut reach,
+            &mut sources,
+            observer,
+            Some(&mut planned),
+            &planner.inherited,
+        )
+    });
     let done = thread::scope(|scope| {
         let threads = workers.start(scope, &dispatcher);
         // Caught so a worker's panic, which failed the run first, is the one resumed: the
@@ -629,12 +569,15 @@ fn run_targets(
         let coordinator = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // A panic here fails the run, so the workers stop rather than wait for the coordinator.
             let _coordinator = dispatcher.worker();
-            in_a_run(|| match live.is_empty() {
-                true => {
-                    drive(&dispatcher, &mut reach, &workers);
-                    true
-                }
-                false => drive_live(&dispatcher, &mut reach, &workers, &mut live, observer),
+            in_a_run(|| {
+                drive(
+                    &dispatcher,
+                    &mut reach,
+                    &workers,
+                    &mut sources,
+                    observer,
+                    changed,
+                )
             })
         }));
         // A run that ends at a drained boundary has no claim in flight and none a worker can take,
@@ -663,23 +606,6 @@ fn run_targets(
     })
 }
 
-/// Publish retained output to a live run's readers before any pipeline can claim work.
-fn replay_retained(dispatcher: &Dispatcher, reach: &mut Reach<'_>) {
-    for id in 0..dispatcher.infos.len() {
-        if dispatcher.infos[id].readers.is_empty() {
-            continue;
-        }
-        let pipeline = PipelineId(id);
-        let mut pushes = dispatcher.pushes(pipeline);
-        reach(pipeline, &mut |breaker, _| {
-            if let Some(producer) = breaker.as_producer() {
-                pushes.push_final(producer);
-            }
-        });
-        dispatcher.land(pushes);
-    }
-}
-
 pub(super) fn worker_breaker(handle: WorkerBreaker) -> WorkerPipeline {
     let concurrent = consumes_at_once(&*handle);
     WorkerPipeline::Breaker(WorkerTarget { handle, concurrent })
@@ -699,30 +625,10 @@ pub(super) fn worker_pool(
     workers
 }
 
-fn drive(dispatcher: &Dispatcher, reach: &mut Reach<'_>, workers: &WorkerPool) {
-    for pipeline in 0..dispatcher.infos.len() {
-        if dispatcher.is_source(PipelineId(pipeline)) {
-            let mut input = None;
-            reach(PipelineId(pipeline), &mut |breaker, at| {
-                input = Some(breaker.input_tiling(at))
-            });
-            let input = input.expect("a planned source has a breaker input");
-            dispatcher.start_source(PipelineId(pipeline), &input, &input.empty_guard());
-        }
-    }
-    match claim_until_quiescent(dispatcher, reach, workers) {
-        Claimed::Done | Claimed::Failed => {}
-        Claimed::Quiescent => {
-            panic!("a finite run reached quiescence with unfinished pipelines")
-        }
-    }
-}
-
 /// Consume and finish what the dispatcher hands out, on the coordinator or through the
 /// `workers`, until every pipeline has finished, the run has failed, or the run is
 /// quiescent. A quiet pass has no claimable work, active handlers or pending publication, and
-/// its generation still matches the claim. [`drive`] runs this once for a batch
-/// and [`drive_live`] runs it between polls.
+/// its generation still matches the claim.
 fn claim_until_quiescent(
     dispatcher: &Dispatcher,
     reach: &mut Reach<'_>,
@@ -817,214 +723,6 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
-/// How a pipeline takes its packages, which [`plan_edges`] plans its edges by.
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Consumes {
-    /// What the pipelines it reads push, as its edges' probes plan.
-    Pushes,
-    /// What the pipelines it reads push, as for [`Pushes`](Self::Pushes), one package at a time in
-    /// queue order. Stores decide their positions in order.
-    InOrder,
-}
-
-/// The dispatcher over the pipelines `reads` describes, with every pipeline that reads another
-/// queued for the rows its pushes bring, reading its input whole where a pipeline it reads reaches
-/// it along no route, and the regions no push names,
-/// which the caller queues at the start ([`startup_packages`]) once no pipeline is still to take
-/// arrivals: [`Dispatcher::take_arrivals`] requires that no queue holds a package
-/// ([`run_program`] says how). `arrivals` says whether a
-/// pipeline takes a live source's arrivals beside the pipelines it reads
-/// ([`Dispatcher::take_arrivals`]). `kinds` describes how each pipeline consumes packages.
-pub(super) fn plan_edges(
-    reads: &[Vec<usize>],
-    names: &[String],
-    leaves: &[Vec<RangeLeaf>],
-    arrivals: &[bool],
-    kinds: &[Consumes],
-    morsel_rows: usize,
-    reach: &mut Reach<'_>,
-) -> (Dispatcher, Vec<Planned>, Starts) {
-    let mut dispatcher = Dispatcher::new(reads.to_vec(), morsel_rows);
-    // A store decides its positions in order; its commits are serial.
-    for (pipeline, kind) in kinds.iter().enumerate() {
-        if matches!(kind, Consumes::InOrder) {
-            dispatcher.order(PipelineId(pipeline));
-        }
-    }
-    let mut planned: Vec<Planned> = names
-        .iter()
-        .map(|name| Planned {
-            #[cfg(test)]
-            worker_claims: 0,
-            #[cfg(test)]
-            workers_used: 0,
-            #[cfg(test)]
-            incremental_claims: 0,
-            name: name.clone(),
-            follows: Vec::new(),
-            started: false,
-            live: false,
-            held: false,
-        })
-        .collect();
-    let mut starts = Starts::new();
-    for (reader, read) in reads.iter().enumerate() {
-        if read.is_empty() {
-            continue;
-        }
-        if arrivals[reader] {
-            dispatcher.take_arrivals(PipelineId(reader));
-            planned[reader].held = true;
-        }
-        let mut input = None;
-        reach(PipelineId(reader), &mut |breaker, at| {
-            input = Some(breaker.input_tiling(at))
-        });
-        let input = input.expect("a reach calls the breaker it reaches");
-        dispatcher.consumes_input(PipelineId(reader), input.clone());
-        // An arrival is a region of the entry it reaches, which may stand for another of the
-        // breaker's inputs, as a loop's seed does, or beneath a chain that reshapes this one; it
-        // names these rows (`rows_named_in`).
-        let changed = |arrival: Arrival| Some(rows_named_in(&input, &arrival.guard));
-        // What the pushes of the pipelines it reads name of its input, `None` before any.
-        let mut pushed: Option<TileGuard> = None;
-        // Whether a pipeline it reads pushes along no route to it, so it reads that one by pull.
-        let mut unreached = false;
-        for &read in read {
-            let (pusher, _, one) = pushing_end(reach, PipelineId(read));
-            let reached = !routes_to(&pusher, &one, reader).is_empty();
-
-            dispatcher.plan_route(PipelineId(reader), PipelineId(read), reached);
-            if !reached {
-                unreached = true;
-                continue;
-            }
-            let named = probe(&pusher, PipelineId(read), &Projection::Everything, reader)
-                .into_iter()
-                .filter_map(changed)
-                .fold(input.empty_guard(), |names, rows| names.union(&rows));
-            pushed = Some(match pushed {
-                Some(before) => before.union(&named),
-                None => named,
-            });
-        }
-        // What the ranges beneath it bring that no push names, which the run queues it at the
-        // start.
-        let left = leaves[reader]
-            .iter()
-            .flat_map(|(leaf, _)| probe(leaf, PipelineId(read[0]), &Projection::Everything, reader))
-            .filter_map(changed)
-            .fold(input.empty_guard(), |left, rows| {
-                left.union(&match &pushed {
-                    Some(pushed) => guard_minus(&rows, pushed),
-                    None => rows,
-                })
-            });
-        // A record of values is read field by field, so a field no push and no range names, whose
-        // values its own chain computes as a constant's are, is read once at the start.
-        let left = left.union(&unnamed_fields(
-            &input,
-            leaves[reader]
-                .iter()
-                .flat_map(|(leaf, _)| {
-                    probe(leaf, PipelineId(read[0]), &Projection::Everything, reader)
-                })
-                .filter_map(changed)
-                .fold(
-                    pushed.clone().unwrap_or_else(|| input.empty_guard()),
-                    |named, rows| named.union(&rows),
-                ),
-        ));
-        // A pipeline it reads by pull brings no row of its own, and neither does a reader nothing
-        // pushes to and no range reaches, so such a reader is queued every row of its input at
-        // the start.
-        let left = match !arrivals[reader] && (unreached || (pushed.is_none() && left.is_empty())) {
-            true => input.universal_guard(),
-            false => left,
-        };
-        // Every reader takes the rows its pushes and its start bring, and reads each row once. A
-        // pipeline that takes arrivals is queued its rows as its sources yield them, and any other
-        // is queued at the start the rows no push brings, one package per morsel as a source's
-        // input is ([`seed_within`]): a breaker that steps once per package, as a transaction's
-        // drive emits one item per step, takes one step per morsel.
-        if !planned[reader].held {
-            planned[reader].held = true;
-        }
-        if !arrivals[reader] && !left.is_empty() {
-            planned[reader].started = true;
-            starts.insert(reader, left);
-        }
-    }
-    (dispatcher, planned, starts)
-}
-
-/// The fields of a record of values that no push, arrival or range names. Recurse through nested
-/// products: an arrival naming one subfield does not supply the constant-valued siblings.
-/// Within a collection, the named region determines which positions arrive; this rule adds
-/// no positions to it.
-fn unnamed_fields(input: &Tiling, named: TileGuard) -> TileGuard {
-    fn remaining(tiling: &Tiling, named: &Projection) -> Projection {
-        let Tiling::Record(fields) = tiling else {
-            return Projection::Nothing;
-        };
-        let fields = fields
-            .iter()
-            .map(|(name, field)| {
-                let named = named.field(name);
-                let projection = if named == Projection::Nothing {
-                    Projection::Everything
-                } else {
-                    remaining(field, &named)
-                };
-                (name.clone(), projection)
-            })
-            .collect();
-        Projection::fields(fields, Projection::Nothing)
-    }
-    if !matches!(input, Tiling::Record(_)) {
-        return input.empty_guard();
-    }
-    let named = Projection::of(&named)
-        .unwrap_or_else(|why| panic!("what reaches a record's entry is a projection: {why}"));
-    remaining(input, &named).guard(input)
-}
-
-/// The regular start region of each reader, before cutting it into morsels.
-type Starts = std::collections::BTreeMap<usize, TileGuard>;
-
-/// Each root reader takes its inherited completion once, followed by its regular start morsels.
-/// Scope bodies supply only regular starts here. Their external arrivals go through their intake.
-fn startup_packages<'a>(
-    dispatcher: &'a Dispatcher,
-    starts: &'a Starts,
-    arrivals: impl IntoIterator<Item = Arrival>,
-) -> impl Iterator<Item = (PipelineId, TileGuard)> + 'a {
-    let mut inherited = Starts::new();
-    for Arrival { pipeline, guard } in arrivals {
-        let rows = dispatcher.rows_named(pipeline.0, &guard);
-        inherited
-            .entry(pipeline.0)
-            .and_modify(|g| *g = g.union(&rows))
-            .or_insert(rows);
-    }
-    let uncovered = inherited.into_iter().filter_map(|(id, rows)| {
-        let rows = match starts.get(&id) {
-            Some(start) => guard_minus(&rows, start),
-            None => rows,
-        };
-        (!rows.is_empty()).then_some((PipelineId(id), rows))
-    });
-    uncovered.chain(starts.iter().flat_map(|(&id, start)| {
-        let input = dispatcher.infos[id]
-            .input
-            .as_ref()
-            .expect("a planned start has a breaker input");
-        seed_within(input, start, dispatcher.morsel_rows)
-            .into_iter()
-            .map(move |guard| (PipelineId(id), guard))
-    }))
-}
-
 /// Order every pipeline a breaker that requires ordered input reads, directly or through the
 /// pipelines it reads ([`Breaker::requires_ordered_input`]): checked arithmetic and
 /// order-sensitive control consume their input in dependency order, whatever the number of workers.
@@ -1066,7 +764,7 @@ enum TargetEntry {
 }
 
 /// What [`run_program`] planned for one pipeline.
-#[cfg_attr(test, derive(Debug))]
+#[cfg_attr(test, derive(Debug, Default))]
 pub struct Planned {
     /// Claims the worker pool consumed, for the pool's tests.
     #[cfg(test)]
@@ -1081,8 +779,7 @@ pub struct Planned {
     pub name: String,
     /// Pipelines whose completion this pipeline follows ([`Dispatcher::follow`]).
     pub follows: Vec<usize>,
-    /// Whether the run queued it a region at the start: what the ranges under it (`IterateExtent`)
-    /// bring, less what the pushes of the pipelines it reads name.
+    /// Whether a leaf delivered a region to this pipeline on the first poll.
     pub started: bool,
     /// Whether the run notifies it of what a live source yields.
     pub live: bool,
@@ -1090,12 +787,8 @@ pub struct Planned {
     pub held: bool,
 }
 
-/// The consumer `pipeline`'s breaker pushes to, and whether its output has keys of its own, which
-/// an operator on a path to a reader can widen: a push of one value is `Everything`.
-fn pushing_end(
-    reach: &mut Reach<'_>,
-    pipeline: PipelineId,
-) -> (SharedConsumer, bool, Vec<Projection>) {
+/// A breaker's downstream consumer and representative regions for walking its routes.
+fn pushing_end(reach: &mut Reach<'_>, pipeline: PipelineId) -> (SharedConsumer, Vec<Projection>) {
     let mut end = None;
     reach(pipeline, &mut |breaker, _| {
         let producer = breaker.as_producer().unwrap_or_else(|| {
@@ -1104,25 +797,19 @@ fn pushing_end(
                 pipeline.0
             )
         });
-        // A store is keyed by its positions, which a transaction store pushes as it decides them.
-        let keyed = matches!(
-            producer.tiling(),
-            Tiling::DataFunction { .. } | Tiling::Store { .. }
-        );
         end = Some((
             producer.base().downstream.clone(),
-            keyed,
             pushes_of(producer.tiling()),
         ));
     });
-    let (downstream, keyed, pushed) = end.expect("a reach calls the breaker it reaches");
+    let (downstream, pushed) = end.expect("a reach calls the breaker it reaches");
     let downstream = downstream.unwrap_or_else(|| {
         panic!(
             "pipeline {} is read, so its breaker pushes to a consumer",
             pipeline.0
         )
     });
-    (downstream, keyed, pushed)
+    (downstream, pushed)
 }
 
 /// The pushes a route walk of `output`, a breaker's output, stands for ([`routes_to`]), since a
@@ -1252,20 +939,6 @@ pub(super) fn probe(
         .collect()
 }
 
-/// Push `region` of an IterateExtent's domain, held in `pipeline`'s chain, through `consumer`, the
-/// IterateExtent's consumer ([`Landing::push`]), and return the region of `pipeline`'s own input
-/// it reaches.
-fn push_region(
-    dispatcher: &Dispatcher,
-    consumer: &SharedConsumer,
-    pipeline: PipelineId,
-    region: &Projection,
-) -> Vec<TileGuard> {
-    let mut landing = Landing::push(dispatcher, pipeline);
-    crate::interpreter::notifications::notify_shared(consumer, region, &mut landing);
-    landing.own_arrivals()
-}
-
 /// Where [`run_program`] finds a pipeline's breaker.
 enum Located {
     /// The shared cell owning a breaker subscription.
@@ -1288,11 +961,8 @@ pub(super) struct Planner {
     reads: Vec<Vec<usize>>,
     located: Vec<Located>,
     names: Vec<String>,
-    /// Per pipeline, the ranges in its chain (`ProducerBase::leaf`), above every breaker beneath
-    /// it.
-    leaves: Vec<Vec<RangeLeaf>>,
-    /// Per pipeline, the ranges over a live source in its chain, above every breaker beneath it.
-    live: Vec<Vec<LiveLeaf>>,
+    /// Leaf consumers in each chain and the extent to poll where it reads external sources.
+    leaves: Vec<Vec<(SharedConsumer, Option<Extent>)>>,
     /// Per pipeline, the placement of its breaker's entry, where the breaker is in a chain.
     placements: Vec<Vec<Placement>>,
     /// The edges `(read, reader)` whose reader's breaker reads the breaker of `read` directly.
@@ -1321,27 +991,23 @@ struct Beneath {
     /// The pipelines of the nearest breakers, each once, and whether that breaker is the producer
     /// itself rather than beneath it.
     pipelines: Vec<(usize, bool)>,
-    /// The ranges above those breakers (`ProducerBase::leaf`).
-    leaves: Vec<RangeLeaf>,
+    /// The leaves above those breakers (`ProducerBase::leaf`).
+    leaves: Vec<(SharedConsumer, Option<Extent>)>,
     /// The constant collections above those breakers that are no function operand: producers
     /// with no input and keys of their own that keep no consumer, so no probe names their keys.
     unprobed: Vec<String>,
-    /// The ranges over a live source above those breakers.
-    live: Vec<LiveLeaf>,
 }
 
-/// A range over a static extent (`ProducerBase::leaf`): its consumer, and the pushes a route walk
-/// of it stands for ([`pushes_of`] of its output), so a widening on its way reads as one.
-pub(super) type RangeLeaf = (SharedConsumer, Vec<Projection>);
-
-/// A live iteration range: its consumer and the full extent whose complete region is announced.
-#[derive(Clone)]
-pub(super) struct LiveLeaf {
-    pub(super) consumer: SharedConsumer,
-    pub(super) extent: Extent,
+/// A leaf subscription. Only a domain backed by external sources can advance after opening.
+struct Leaf {
+    consumer: SharedConsumer,
+    extent: Option<Extent>,
+    notified: Projection,
+    /// Reader pipeline and whether it can only pull this leaf.
+    readers: Vec<(usize, bool)>,
 }
 
-impl LiveLeaf {
+impl Leaf {
     /// One position of this range for tracing its notification route during planning.
     fn probe_region(&self) -> Projection {
         fn probe(extent: &Extent) -> Predicate {
@@ -1359,7 +1025,11 @@ impl LiveLeaf {
                 _ => Predicate::True,
             }
         }
-        Projection::admitting(probe(&self.extent))
+        self.extent
+            .as_ref()
+            .map_or(Projection::Everything, |extent| {
+                Projection::admitting(probe(extent))
+            })
     }
 }
 
@@ -1450,7 +1120,6 @@ impl Planner {
             below.read_once(under.pipelines);
             below.leaves.extend(under.leaves);
             below.unprobed.extend(under.unprobed);
-            below.live.extend(under.live);
         });
         let leaf = (inputs == 0)
             .then(|| producer.base().downstream.clone())
@@ -1476,17 +1145,12 @@ impl Planner {
             ));
             return Beneath::default();
         }
-        let (leaf, live) = match (leaf, extent) {
-            (Some(consumer), Some(extent)) if !sources.is_empty() => {
-                (None, Some(LiveLeaf { consumer, extent }))
-            }
-            (leaf, _) => (leaf, None),
-        };
-        below.live.extend(live);
         let Some(_) = producer.as_breaking() else {
-            below
-                .leaves
-                .extend(leaf.map(|consumer| (consumer, pushes_of(producer.tiling()))));
+            if let Some(consumer) = leaf {
+                below
+                    .leaves
+                    .push((consumer, extent.filter(|_| !sources.is_empty())));
+            }
             for (_, direct) in &mut below.pipelines {
                 *direct = false;
             }
@@ -1547,7 +1211,6 @@ impl Planner {
             let found = self.pipelines_under(input, role, None);
             below.read_once(found.pipelines);
             below.leaves.extend(found.leaves);
-            below.live.extend(found.live);
         });
         for &(dep, direct) in &below.pipelines {
             if direct {
@@ -1556,7 +1219,6 @@ impl Planner {
         }
         self.reads[id] = below.pipelines.into_iter().map(|(dep, _)| dep).collect();
         self.leaves[id] = below.leaves;
-        self.live[id] = below.live;
         let breaker = store
             .as_breaking()
             .expect("a planned store consumes decisions");
@@ -1591,7 +1253,6 @@ impl Planner {
         self.reads
             .push(below.pipelines.iter().map(|(read, _)| *read).collect());
         self.leaves.push(below.leaves);
-        self.live.push(below.live);
         pipeline
     }
 
@@ -1661,225 +1322,240 @@ fn consumes_at_once(breaker: &dyn Breaker) -> bool {
             .is_some_and(|keys| crate::interpreter::tile_operators::keys_have_order(&keys))
 }
 
-/// Arrivals delivered to one pipeline between dispatcher drains.
-struct LivePipeline {
-    pipeline: PipelineId,
-    /// Each range and the keys it has already delivered.
-    leaves: Vec<(LiveLeaf, Predicate)>,
-    /// The consumers of the pipeline's own IterateExtents over domains no source holds, each of
-    /// which pushes its whole domain with the first poll, and none after.
-    constants: Vec<SharedConsumer>,
-
-    /// The pipeline's breaker's input, which a notification is a guard of.
-    input: Tiling,
-    /// The regions the pipeline's own ranges bring, which no live source yields and no arrival
-    /// names: notified with the first poll, and empty after.
-    starts: Vec<TileGuard>,
-    /// The regions a source brings whose arrivals reach no entry of the pipeline, as a loop's
-    /// drive reads a source nested in its own: nothing tells the pipeline of them as they arrive,
-    /// so they are notified once every source yields everything.
-    at_close: Vec<TileGuard>,
-    closed: bool,
-}
-
-impl LivePipeline {
-    fn new(
-        pipeline: PipelineId,
-        leaves: Vec<LiveLeaf>,
-        constants: Vec<SharedConsumer>,
-
-        input: Tiling,
-        starts: Vec<TileGuard>,
-        at_close: Vec<TileGuard>,
-    ) -> Self {
-        Self {
-            at_close,
-            pipeline,
-            leaves: leaves
-                .into_iter()
-                .map(|leaf| (leaf, Predicate::False))
-                .collect(),
-            constants,
-
-            input,
-            starts,
-            closed: false,
-        }
-    }
-
-    /// Notify `dispatcher`'s pipeline of what each range's sources yield beyond what it was
-    /// notified of, as [`Notifies`] says, and close it once every source yields everything.
-    /// `reach` reaches the pipeline's breaker. Answers whether a source yielded more or the
-    /// pipeline closed.
-    fn poll(&mut self, dispatcher: &Dispatcher, reach: &mut Reach<'_>) -> bool {
-        if self.closed {
+impl Leaf {
+    /// Deliver the newly decided region, including keys now known to be absent.
+    fn poll(&mut self, dispatcher: &Dispatcher, arrivals: &mut [Deliveries]) -> bool {
+        let available = self
+            .extent
+            .as_ref()
+            .map_or(Projection::Everything, |extent| {
+                Projection::admitting(extent.complete_region())
+            });
+        debug_assert_eq!(self.notified.minus(&available), Projection::Nothing);
+        let fresh = available.minus(&self.notified);
+        if fresh == Projection::Nothing {
             return false;
         }
-        let mut changed = !self.starts.is_empty() || !self.constants.is_empty();
-        let mut arrivals = self.input.empty_guard();
-        for start in std::mem::take(&mut self.starts) {
-            arrivals = arrivals.union(&start);
-        }
-        for constant in std::mem::take(&mut self.constants) {
-            for guard in push_region(
-                dispatcher,
-                &constant,
-                self.pipeline,
-                &Projection::Everything,
-            ) {
-                arrivals = arrivals.union(&guard.closed_over(&self.input));
+        self.notified = available;
+        let mut deliver = |piece: &Projection| {
+            let mut landing = Landing::subscription(dispatcher);
+            crate::interpreter::notifications::notify_shared(&self.consumer, piece, &mut landing);
+            let mut landed = std::collections::BTreeMap::<usize, TileGuard>::new();
+            for arrival in landing.arrivals() {
+                let id = arrival.pipeline.0;
+                let rows = dispatcher.rows_named(id, &arrival.guard);
+                landed
+                    .entry(id)
+                    .and_modify(|g| *g = g.union(&rows))
+                    .or_insert(rows);
             }
-        }
-        let mut complete = true;
-        // What the pipeline's own ranges newly yielded, one guard per morsel its source cut.
-        let mut morsels: Vec<TileGuard> = Vec::new();
-        for (leaf, notified) in &mut self.leaves {
-            let yielded = leaf.extent.complete_region();
-            debug_assert!(
-                notified.minus(&yielded).is_false(),
-                "a source's yield only grows: it yields {yielded:?}, short of {notified:?}"
-            );
-            complete &= yielded.is_true();
-            let fresh = yielded.minus(notified);
-            if fresh.is_false() {
-                continue;
+            for (id, rows) in landed {
+                if !rows.is_empty() {
+                    arrivals[id].morsels.push(rows);
+                }
             }
-            changed = true;
-            // The pipeline's own range takes the fresh keys in the morsels its source cuts them
-            // into, each pushed on its own, so the pipeline's packages are those morsels.
-            let pieces = leaf.extent.morsels(&fresh, dispatcher.morsel_rows);
-            // Pieces that land on one region of the pipeline's input would run one at a time, each
-            // releasing what the others still read, so such a range's keys are pushed whole.
-            let pieces = match !lands_as_morsels(&leaf.consumer, self.pipeline, &pieces) {
-                true => vec![fresh.clone()],
-                false => pieces,
+        };
+        if let Some(extent) = &self.extent {
+            let keys = match &fresh {
+                Projection::Everything => &Predicate::True,
+                Projection::Keys { keys, .. } => keys,
+                _ => unreachable!("a range yields outermost keys"),
             };
-            // The fresh keys are pushed through the range's consumer whatever the pipeline takes of
-            // them, so an operator that pairs them with another input's rows records them.
-            // Only the pipeline's own entry lands guards of its input, so only those are collected.
-            let delivered: Vec<TileGuard> = pieces
+            let pieces = extent.morsels(keys, dispatcher.morsel_rows);
+            if self
+                .readers
                 .iter()
-                .map(|piece| {
-                    let landed = push_region(
-                        dispatcher,
-                        &leaf.consumer,
-                        self.pipeline,
-                        &Projection::admitting(piece.clone()),
-                    );
-                    landed
-                        .iter()
-                        .fold(self.input.empty_guard(), |morsel, guard| {
-                            morsel.union(guard)
-                        })
-                })
-                .collect();
-            morsels.extend(delivered.into_iter().filter(|morsel| !morsel.is_empty()));
-            *notified = yielded;
-        }
-        if complete {
-            for region in std::mem::take(&mut self.at_close) {
-                arrivals = arrivals.union(&region);
+                .all(|&(id, _)| lands_as_morsels(&self.consumer, PipelineId(id), &pieces))
+            {
+                for piece in pieces {
+                    deliver(&Projection::admitting(piece));
+                }
+                return true;
             }
         }
-        // Each poll announces what its ranges newly yielded, morsel by morsel, and the first poll
-        // also what its constants and starts bring.
-        if !arrivals.is_empty() {
-            notify_unreleased(dispatcher, reach, self.pipeline, &arrivals);
-        }
-        // Two ranges of one pipeline, as the two sides of a join are, can deliver the same rows,
-        // and two packages naming a row read it twice when they run at once. Each morsel is
-        // queued less what the poll queued before it.
-        let mut queued = arrivals;
-        let morsels: Vec<TileGuard> = morsels
-            .into_iter()
-            .filter_map(|morsel| {
-                let fresh = guard_minus(&morsel, &queued);
-                queued = queued.union(&morsel);
-                (!fresh.is_empty()).then_some(fresh)
-            })
-            .collect();
-        for morsel in &morsels {
-            notify_unreleased(dispatcher, reach, self.pipeline, morsel);
-        }
-        if complete {
-            dispatcher.close(self.pipeline);
-            self.closed = true;
-            changed = true;
-        }
-        changed
+        deliver(&fresh);
+        true
     }
 }
 
-/// Queue the part of the announced region the pipeline still reads.
-fn notify_unreleased(
+/// What reached one reader during this poll. Several paths can name the same rows.
+#[derive(Default)]
+struct Deliveries {
+    morsels: Vec<TileGuard>,
+    inherited: Option<TileGuard>,
+    has_leaf: bool,
+    live: bool,
+    open: bool,
+    pull_only: bool,
+}
+
+impl Deliveries {
+    fn inherit(&mut self, rows: TileGuard) {
+        self.inherited = Some(match self.inherited.take() {
+            Some(known) => known.union(&rows),
+            None => rows,
+        });
+    }
+
+    /// Keep a live source's cuts. Static regions are cut in the reader's coordinates.
+    /// Inherited completion covers reclaimed keys, even when the input released those keys.
+    fn packages(
+        &mut self,
+        input: &Tiling,
+        released: &TileGuard,
+        rows: usize,
+    ) -> (Vec<TileGuard>, Option<TileGuard>) {
+        let mut queued = input.empty_guard();
+        let mut packages = Vec::new();
+        if self.live {
+            for region in &self.morsels {
+                let fresh = guard_minus(region, &queued);
+                if let Some(pending) = unreleased(&fresh, released, input) {
+                    queued = queued.union(&pending);
+                    packages.push(pending);
+                }
+            }
+        } else {
+            let all = self
+                .morsels
+                .iter()
+                .fold(input.empty_guard(), |all, g| all.union(g));
+            if let Some(pending) = unreleased(&all, released, input) {
+                packages = seed_within(input, &pending, rows);
+                queued = queued.union(&pending);
+            }
+        }
+        let inherited = self
+            .inherited
+            .as_ref()
+            .and_then(|g| nonempty(guard_minus(g, &queued)));
+        (packages, inherited)
+    }
+}
+
+/// Poll each external source once, then deliver through the placed subscriptions.
+fn poll_sources(
     dispatcher: &Dispatcher,
     reach: &mut Reach<'_>,
-    pipeline: PipelineId,
-    announced: &TileGuard,
-) {
-    let mut pending = None;
-    reach(pipeline, &mut |breaker, input| {
-        pending = unreleased(
-            announced,
-            &breaker.input_released(input),
-            &breaker.input_tiling(input),
-        );
-    });
-    if let Some(pending) = pending {
-        dispatcher.notify(pipeline, &pending);
+    leaves: &mut Vec<Leaf>,
+    observer: &mut dyn RunObserver,
+    mut opening: Option<&mut [Planned]>,
+    pending: &[(SharedConsumer, Projection)],
+) -> bool {
+    let mut sources: Vec<LiveSource> = Vec::new();
+    for extent in leaves
+        .iter()
+        .filter(|leaf| leaf.notified != Projection::Everything)
+        .filter_map(|leaf| leaf.extent.as_ref())
+    {
+        extent.for_each_source(&mut |source| {
+            if !sources.iter().any(|seen| Arc::ptr_eq(seen, source)) {
+                sources.push(source.clone());
+            }
+        });
     }
+    for source in &sources {
+        source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .check_for_new_data();
+    }
+    if !sources.is_empty() {
+        observer.polled();
+    }
+    let mut changed = false;
+    // A resumed pairing must see what its breaker already holds before a fresh leaf
+    // can complete a pair. Publish while preparing the readers, before polling leaves.
+    let mut arrivals = Vec::with_capacity(dispatcher.infos.len());
+    for (id, info) in dispatcher.infos.iter().enumerate() {
+        arrivals.push(Deliveries::default());
+        let pipeline = PipelineId(id);
+        if opening.is_some() && !info.readers.is_empty() {
+            let mut pushes = dispatcher.pushes(pipeline);
+            reach(pipeline, &mut |breaker, _| {
+                if let Some(producer) = breaker.as_producer() {
+                    producer.push_output(&mut pushes);
+                    dispatcher.states[id].retire_if_complete(breaker);
+                }
+            });
+            dispatcher.land(pushes);
+        }
+    }
+    for leaf in leaves.iter_mut() {
+        if leaf.notified != Projection::Everything {
+            changed |= leaf.poll(dispatcher, &mut arrivals);
+        }
+        for &(id, pull_only) in &leaf.readers {
+            let at = &mut arrivals[id];
+            at.has_leaf = true;
+            at.open |= leaf.notified != Projection::Everything;
+            at.live |= leaf.extent.is_some();
+            at.pull_only |= pull_only;
+        }
+    }
+    // An inherited region can reach an aligned reader only once its other inputs have
+    // arrived. It still needs acknowledgement even if a leaf released the same keys.
+    for arrival in Landing::inherited_arrivals(dispatcher, pending) {
+        let id = arrival.pipeline.0;
+        arrivals[id].inherit(dispatcher.rows_named(id, &arrival.guard));
+    }
+    // A pull-only input is read once all the reader's ranges have closed.
+    leaves.retain_mut(|leaf| {
+        if leaf.notified == Projection::Everything {
+            leaf.readers
+                .retain(|&(id, pull_only)| pull_only && arrivals[id].open);
+        }
+        !leaf.readers.is_empty()
+    });
+    for (id, mut at) in arrivals.into_iter().enumerate() {
+        let pipeline = PipelineId(id);
+        let info = &dispatcher.infos[id];
+        if !at.has_leaf && opening.is_none() {
+            continue;
+        }
+        let input = info.input.as_ref().expect("a placed pipeline has an input");
+        if !at.open && at.pull_only {
+            at.morsels.push(input.universal_guard());
+        }
+        if let Some(plans) = &mut opening {
+            plans[id].started = !at.morsels.is_empty();
+        }
+        if !at.morsels.is_empty() || at.inherited.is_some() {
+            let mut released = None;
+            reach(pipeline, &mut |breaker, input| {
+                released = Some(breaker.input_released(input))
+            });
+            let (pending, inherited) =
+                at.packages(input, &released.unwrap(), dispatcher.morsel_rows);
+            if let Some(guard) = inherited {
+                dispatcher.queue_for(pipeline, &guard);
+            }
+            for piece in pending {
+                dispatcher.notify(pipeline, &piece);
+            }
+        }
+        if !at.open && dispatcher.takes_arrivals(id) {
+            dispatcher.close(pipeline);
+            changed = true;
+        }
+    }
+    changed
 }
 
-/// [`drive`] over a run with source pipelines over live sources (`live`). The other sources
-/// start whole. Each pass polls the live sources
-/// (`DataSourceDomainExtentImpl::check_for_new_data`), notifies each live pipeline of what they
-/// yield ([`LivePipeline::poll`]), and runs until nothing is claimable, then tells `observer`
-/// (`RunObserver::drained`). Answers `false` where the observer ended the run, and `true` once
-/// every pipeline has finished.
-fn drive_live(
+fn drive(
     dispatcher: &Dispatcher,
     reach: &mut Reach<'_>,
     workers: &WorkerPool,
-    live: &mut [LivePipeline],
+    leaves: &mut Vec<Leaf>,
     observer: &mut dyn RunObserver,
+    mut changed: bool,
 ) -> bool {
-    for (pipeline, info) in dispatcher.infos.iter().enumerate() {
-        if info.reads.is_empty() && !live.iter().any(|at| at.pipeline.0 == pipeline) {
-            let mut input = None;
-            reach(PipelineId(pipeline), &mut |breaker, at| {
-                input = Some((breaker.input_tiling(at), breaker.input_released(at)));
-            });
-            let (input, released) = input.expect("a reach calls the breaker it reaches");
-            dispatcher.start_source(PipelineId(pipeline), &input, &released);
-        }
-    }
     loop {
-        let mut sources: Vec<LiveSource> = Vec::new();
-        for (leaf, _) in live.iter().flat_map(|at| &at.leaves) {
-            leaf.extent.for_each_source(&mut |source| {
-                if !sources.iter().any(|seen| Arc::ptr_eq(seen, source)) {
-                    sources.push(source.clone());
-                }
-            });
-        }
-        for source in &sources {
-            source
-                .write()
-                .unwrap_or_else(PoisonError::into_inner)
-                .check_for_new_data();
-        }
-        observer.polled();
-        let mut changed = false;
-        for at in live.iter_mut() {
-            if at.poll(dispatcher, reach) {
-                changed = true;
-            }
-        }
         match claim_until_quiescent(dispatcher, reach, workers) {
             Claimed::Done => return true,
             Claimed::Failed => return false,
             Claimed::Quiescent => assert!(
-                live.iter().any(|at| !at.closed),
+                !leaves.is_empty(),
                 "a run whose live pipelines have all closed has a pipeline that may finish"
             ),
         }
@@ -1893,6 +1569,7 @@ fn drive_live(
         if observer.drained(changed).is_break() {
             return false;
         }
+        changed = poll_sources(dispatcher, reach, leaves, observer, None, &[]);
     }
 }
 
@@ -1976,7 +1653,54 @@ mod tests {
     }
 
     #[test]
-    fn startup_names_the_unreached_fields_inside_a_nested_product() {
+    fn static_subscriptions_announce_everything_once_after_placement() {
+        use crate::interpreter::{
+            SubscribeContext,
+            tile_operators::{Constant, IterateExtent, TileOperator, test_helpers::RegionLog},
+        };
+        let int = Extent::Base(BaseType::Int);
+        let empty = Tiling::data_function(Extent::uint_range(0), Tiling::cells(int.clone()));
+        let operators: [Arc<dyn TileOperator>; 3] = [
+            Arc::new(Constant::new(Value::Int(42), int)),
+            Arc::new(Constant::collection(
+                Tile::data_function(
+                    Tile::from_uints(vec![]),
+                    Box::new(Tile::from_ints(vec![])),
+                    Predicate::True,
+                    Default::default(),
+                ),
+                empty,
+            )),
+            Arc::new(IterateExtent::new(Extent::uint_range(1))),
+        ];
+        for op in operators {
+            assert!(op.keys_arrive_by_push());
+            let (consumer, log) = RegionLog::new();
+            let guard = op.tiling().universal_guard();
+            let producer = op.subscribe(guard, Box::new(consumer), &mut SubscribeContext::new());
+            assert!(log.read().unwrap().is_empty());
+            let mut planner = Planner::default();
+            let mut under = planner.pipelines_under(&*producer, "sink", None);
+            let (consumer, extent) = under
+                .leaves
+                .pop()
+                .expect("a static leaf keeps its consumer");
+            let mut leaf = Leaf {
+                consumer,
+                extent,
+                notified: Projection::Nothing,
+                readers: vec![(0, false)],
+            };
+            let dispatcher = Dispatcher::new(vec![vec![]], 1);
+            let mut arrivals = [Deliveries::default()];
+            assert!(leaf.poll(&dispatcher, &mut arrivals));
+            assert!(!leaf.poll(&dispatcher, &mut arrivals));
+            assert_eq!(log.read().unwrap().as_slice(), &[Projection::Everything]);
+        }
+    }
+
+    #[test]
+    fn a_constant_announces_its_nested_field_once() {
         let scalar = Tiling::Scalar(Extent::Base(BaseType::Int));
         let inner = Tiling::Record(
             [("x".into(), scalar.clone()), ("y".into(), scalar.clone())]
@@ -1988,13 +1712,23 @@ mod tests {
                 .into_iter()
                 .collect(),
         );
-        let pushed = Projection::of_field("a", Projection::of_field("y", Projection::Everything))
-            .union(&Projection::of_field("b", Projection::Everything));
+        let mut dispatcher = Dispatcher::new(vec![vec![]], 1);
+        dispatcher.consumes_input(PipelineId(0), input.clone());
+        let mut arrivals = [Deliveries::default()];
         let expected = Projection::of_field("a", Projection::of_field("x", Projection::Everything));
-        assert_eq!(
-            unnamed_fields(&input, pushed.guard(&input)),
-            expected.guard(&input)
+        let consumer = crate::interpreter::notifications::restating(
+            Box::new(|r| Projection::of_field("a", Projection::of_field("x", r.clone()))),
+            Box::new(Entry::new(PipelineId(0), input.clone())),
         );
+        let mut leaf = Leaf {
+            consumer: Arc::from(consumer),
+            extent: None,
+            notified: Projection::Nothing,
+            readers: vec![(0, false)],
+        };
+        assert!(leaf.poll(&dispatcher, &mut arrivals));
+        assert!(!leaf.poll(&dispatcher, &mut arrivals));
+        assert_eq!(arrivals[0].morsels, [expected.guard(&input)]);
     }
 
     #[test]
@@ -2012,22 +1746,18 @@ mod tests {
                 }),
             ))
         };
-        let mut dispatcher = Dispatcher::new(vec![vec![], vec![0], vec![0]], 2);
-        dispatcher.consumes_input(PipelineId(1), input.clone());
-        dispatcher.consumes_input(PipelineId(2), input);
-        let starts = Starts::from([(1, keys(&[1, 2, 3, 4])), (2, keys(&[5]))]);
-        let arrival = |id, values: &[u64]| Arrival {
-            pipeline: PipelineId(id),
-            guard: keys(values),
-        };
-        let arrivals = [
-            arrival(1, &[0, 2, 5]),
-            arrival(2, &[5]),
-            arrival(1, &[3, 5, 6]),
-        ];
-        let packages: Vec<_> = startup_packages(&dispatcher, &starts, arrivals)
-            .map(|(reader, guard)| (reader.0, guard))
-            .collect();
+        let mut first = Deliveries::default();
+        first.morsels.push(keys(&[1, 2, 3, 4]));
+        first.inherit(keys(&[0, 2, 5]));
+        first.inherit(keys(&[3, 5, 6]));
+        let mut second = Deliveries::default();
+        second.morsels.push(keys(&[5]));
+        second.inherit(keys(&[5]));
+        let mut packages = Vec::new();
+        for (reader, mut delivery) in [(1, first), (2, second)] {
+            let (regular, inherited) = delivery.packages(&input, &input.empty_guard(), 2);
+            packages.extend(inherited.into_iter().chain(regular).map(|g| (reader, g)));
+        }
         assert_eq!(
             packages,
             [
@@ -2117,15 +1847,21 @@ mod tests {
             }
         };
         // An exhausted input brings no new regions and closes on the first poll.
-        let mut live = [LivePipeline::new(
-            source,
-            vec![],
-            vec![],
-            tiling,
-            vec![],
-            vec![],
-        )];
-        in_a_run(|| replay_retained(&dispatcher, &mut reach));
+        dispatcher.consumes_input(source, tiling.clone());
+        dispatcher.consumes_input(sink, tiling);
+        let mut leaves = vec![];
+        let mut plans: Vec<_> = (0..2).map(|_| Planned::default()).collect();
+        let mut observer = Idle(&mut || panic!("an exhausted source finishes on its first poll"));
+        let changed = in_a_run(|| {
+            poll_sources(
+                &dispatcher,
+                &mut reach,
+                &mut leaves,
+                &mut observer,
+                Some(&mut plans),
+                &[],
+            )
+        });
         assert_eq!(
             dispatcher.states[sink.0].queue.reserved(),
             1,
@@ -2134,16 +1870,17 @@ mod tests {
         thread::scope(|threads| {
             let handles = workers.start(threads, &dispatcher);
             let _coordinator = dispatcher.worker();
-            assert!(in_a_run(|| drive_live(
+            assert!(in_a_run(|| drive(
                 &dispatcher,
                 &mut reach,
                 &workers,
-                &mut live,
-                &mut Idle(&mut || panic!("an exhausted source finishes on its first poll"))
+                &mut leaves,
+                &mut observer,
+                changed
             )));
             WorkerPool::join(handles);
         });
-        assert!(live[0].closed);
+        assert!(leaves.is_empty());
         assert_eq!(received.try_recv().unwrap(), tile);
         assert!(dispatcher.states[sink.0].phase.load() == Phase::Finished);
         assert!(
