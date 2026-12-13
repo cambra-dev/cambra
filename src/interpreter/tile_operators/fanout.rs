@@ -1940,7 +1940,9 @@ impl BreakingProducer for MemoProducer {
         };
         stated.union(&released)
     }
+}
 
+impl TileProducer for MemoProducer {
     /// Cut at the cached keys.
     fn morsels(&self, guard: &TileGuard, rows: usize) -> Vec<TileGuard> {
         let cache = self
@@ -1950,9 +1952,7 @@ impl BreakingProducer for MemoProducer {
         let keys = cache.live_keys().into_iter().flatten();
         cut_at_keys(guard, keys.map(|(_, key)| key), rows, self.tiling())
     }
-}
 
-impl TileProducer for MemoProducer {
     fn state_info(&self) -> ProducerStateInfo {
         ProducerStateInfo::holding(
             self.cached_tile

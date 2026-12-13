@@ -855,7 +855,7 @@ impl Dispatcher {
 
     /// Queue a source pipeline's input and close the source: `input`, the
     /// tiling its breaker's input answers, less `released`, what the breaker's input has already
-    /// released, as one package per morsel ([`seed_within`]). A run's first start passes nothing
+    /// released, as one package per morsel ([`cut_range`]). A run's first start passes nothing
     /// released; a run after a pause or a reload starts over a breaker that consumed, and queues
     /// it nothing it has finished with. The cut visits only the positions left, so a source
     /// released whole is closed with nothing queued. It queues as [`notify`](Self::notify) would,
@@ -887,7 +887,7 @@ impl Dispatcher {
         let left = guard_minus(&input.universal_guard(), released).closed_over(input);
         let morsels = match left.is_empty() {
             true => Vec::new(),
-            false => seed_within(input, &left, self.morsel_rows),
+            false => cut_range(input, &left, self.morsel_rows),
         };
         debug_assert!(
             partition_gap(&left, &morsels).is_none(),
@@ -913,11 +913,24 @@ impl Dispatcher {
     /// When `pipeline` takes no arrivals ([`take_arrivals`](Self::take_arrivals))
     /// or is closed; in a debug build, when `guard` meets a region queued for a source before.
     pub fn notify(&self, pipeline: PipelineId, guard: &TileGuard) -> Admission {
+        self.wait_for_admission(|| self.try_notify(pipeline, guard))
+    }
+
+    /// Keep a producer's cut intact in the reader's coordinates.
+    fn admit(&self, pipeline: PipelineId, piece: &TileGuard) -> Admission {
+        self.wait_for_admission(|| {
+            self.try_admit(pipeline, piece, || {
+                self.append_to_source(pipeline, std::slice::from_ref(piece));
+            })
+        })
+    }
+
+    fn wait_for_admission(&self, attempt: impl Fn() -> Admission) -> Admission {
         loop {
             // Read before the check: an acknowledgement or a stop the check misses advances the
             // generation past this one, so the wait returns at once.
             let generation = self.signal.generation.load(Ordering::SeqCst);
-            match self.try_notify(pipeline, guard) {
+            match attempt() {
                 Admission::Full => self.wait(Generation(generation)),
                 admitted => return admitted,
             }
@@ -933,6 +946,23 @@ impl Dispatcher {
     ///
     /// As [`notify`](Self::notify).
     pub fn try_notify(&self, pipeline: PipelineId, guard: &TileGuard) -> Admission {
+        self.try_admit(pipeline, guard, || {
+            let morsels = cut_positions(guard, self.morsel_rows, None);
+            debug_assert!(
+                partition_gap(guard, &morsels).is_none(),
+                "the morsels of a notified guard partition it: {}",
+                partition_gap(guard, &morsels).unwrap_or_default()
+            );
+            self.append_to_source(pipeline, &morsels);
+        })
+    }
+
+    fn try_admit(
+        &self,
+        pipeline: PipelineId,
+        guard: &TileGuard,
+        publish: impl FnOnce(),
+    ) -> Admission {
         let _publisher = self.publisher();
         if self.has_failed() {
             return Admission::Stopped;
@@ -949,13 +979,7 @@ impl Dispatcher {
         if info.limit != usize::MAX && self.state(pipeline).outstanding() >= info.limit {
             return Admission::Full;
         }
-        let morsels = cut_positions(guard, self.morsel_rows, None);
-        debug_assert!(
-            partition_gap(guard, &morsels).is_none(),
-            "the morsels of a notified guard partition it: {}",
-            partition_gap(guard, &morsels).unwrap_or_default()
-        );
-        self.append_to_source(pipeline, &morsels);
+        publish();
         Admission::Queued
     }
 
@@ -2176,24 +2200,30 @@ pub(crate) fn pushed_guard(region: &Projection, input: &Tiling) -> Option<TileGu
     }
 }
 
-/// `input`'s universal guard cut as [`seed_within`] cuts a region: every `rows` keys where the
+/// `input`'s universal guard cut as [`cut_range`] cuts a region: every `rows` keys where the
 /// input's tiling states a finite range of positions for its outermost keys, and one morsel
 /// otherwise.
 #[cfg(test)]
 fn seed(input: &Tiling, rows: usize) -> Vec<TileGuard> {
-    seed_within(input, &input.universal_guard(), rows)
+    cut_range(input, &input.universal_guard(), rows)
 }
 
 /// `region`, a guard of `input`, cut into morsels: every `rows` of the
 /// positions both the range and `region` hold, where `input` states a finite range of positions
 /// and `region` names runs of them, and whole otherwise. Only the positions `region` holds are
 /// counted, so a region of a few positions of a large range is cut in as many steps.
-fn seed_within(input: &Tiling, region: &TileGuard, rows: usize) -> Vec<TileGuard> {
+fn cut_range(input: &Tiling, region: &TileGuard, rows: usize) -> Vec<TileGuard> {
     let Some(domain) = input.domain_extent() else {
         return vec![region.clone()];
     };
+    cut_extent(&domain, region, rows)
+}
+
+/// Count held positions when choosing cuts. The pieces still cover the whole
+/// announced region, including gaps and the tail beyond the final held key.
+pub(super) fn cut_extent(domain: &Extent, region: &TileGuard, rows: usize) -> Vec<TileGuard> {
     let (Extent::UIntRange(positions), TileGuard::Function(FunctionGuard::Domain(keys))) =
-        (&domain, region)
+        (domain, region)
     else {
         return vec![region.clone()];
     };
@@ -2212,7 +2242,7 @@ fn seed_within(input: &Tiling, region: &TileGuard, rows: usize) -> Vec<TileGuard
         }
         _ => return vec![region.clone()],
     };
-    let morsels = cut_before(keys, &cuts_every(runs, rows as u128), &domain);
+    let morsels = cut_before(keys, &cuts_every(runs, rows as u128), domain);
     #[cfg(test)]
     MORSELS_SEEDED.with(|seeded| seeded.set(seeded.get() + morsels.len()));
     morsels
@@ -2345,7 +2375,7 @@ pub(crate) enum Event {
 }
 
 /// Run every pipeline to its end on the calling thread. A source pipeline, one that reads no
-/// pipeline, starts with its breaker's input whole, as one package per morsel ([`seed_within`]),
+/// pipeline, starts with its breaker's input whole, as one package per morsel ([`cut_range`]),
 /// and is closed. The driver consumes the package of the lowest pipeline that has one; when no
 /// pipeline has one, it finishes the lowest pipeline that may finish. It stops when every pipeline
 /// has finished. Every breaker initializes its per-run state before the first package.
@@ -2464,7 +2494,7 @@ fn drive(dispatcher: &Dispatcher, reach: &mut Reach<'_>) {
     }
 }
 
-/// Queue each source pipeline's input whole, as one package per morsel ([`seed_within`]), and
+/// Queue each source pipeline's input whole, as one package per morsel ([`cut_range`]), and
 /// close it. [`run`] starts here.
 fn start_with(dispatcher: &Dispatcher, reach: &mut Reach<'_>) {
     for (pipeline, info) in dispatcher.infos.iter().enumerate() {
@@ -2915,6 +2945,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_full_source_defers_cutting_until_admission() {
+        use crate::interpreter::tile_operators::test_helpers::keys_between;
+        let mut dispatcher = Dispatcher::new(vec![vec![]], 1).unrecorded();
+        let source = PipelineId(0);
+        dispatcher.limit(source, 1);
+        assert!(matches!(
+            dispatcher.notify(source, &keys_between(0, 0)),
+            Admission::Queued
+        ));
+        let admission = dispatcher.try_admit(source, &keys_between(1, 9), || {
+            panic!("a full source must not construct packages")
+        });
+        assert!(matches!(admission, Admission::Full));
+    }
+
     /// A notify after the run's claims stop queues nothing: no claim will take it.
     #[test]
     fn a_notify_after_claims_stop_queues_nothing() {
@@ -3122,7 +3168,7 @@ mod tests {
 
     /// A region of several runs is cut every `rows` of the positions it and the range both hold.
     #[test]
-    fn a_seed_within_a_region_counts_only_its_positions() {
+    fn a_range_cut_counts_only_positions_in_the_region() {
         let input = Tiling::data_function(
             Extent::UIntRange(IntervalSet::from(Interval::closed(0, 9))),
             Tiling::cells(Extent::Base(BaseType::Int)),
@@ -3133,7 +3179,7 @@ mod tests {
                 Interval::closed(Value::UInt(8), Value::UInt(20)),
             ]),
         )));
-        let morsels = seed_within(&input, &region, 2);
+        let morsels = cut_range(&input, &region, 2);
         assert_eq!(partition_gap(&region, &morsels), None);
         let held: Vec<Vec<u64>> = morsels
             .iter()

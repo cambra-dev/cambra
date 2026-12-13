@@ -411,7 +411,7 @@ fn run_targets(
     observer: &mut dyn RunObserver,
 ) -> Result<Ended, Refused> {
     let _sinks = SinksUnplacedOnUnwind(targets);
-    let mut planner = Planner::default();
+    let mut planner = Planner::new(morsel_rows);
     let mut sink_breakers = Vec::new();
     let mut sink_pipelines = Vec::new();
     for (at, (root, sink, entry)) in targets.iter().enumerate() {
@@ -470,7 +470,7 @@ fn run_targets(
             dispatcher.order(pipeline);
         }
         let held = !planner.reads[id].is_empty();
-        let live = leaves.iter().any(|(_, extent)| extent.is_some());
+        let live = leaves.iter().any(|(_, input)| input.live().is_some());
         if held && !leaves.is_empty() {
             dispatcher.take_arrivals(pipeline);
         }
@@ -482,12 +482,12 @@ fn run_targets(
             let reached = !routes_to(&pusher, &one, id).is_empty();
             dispatcher.plan_route(pipeline, PipelineId(read), reached);
         }
-        for (consumer, extent) in leaves.drain(..) {
+        for (consumer, input) in leaves.drain(..) {
             // A fan-out exposes the same subscription along each of its reader paths.
             let index = *registered.entry(Arc::as_ptr(&consumer)).or_insert_with(|| {
                 sources.push(Leaf {
                     consumer,
-                    extent,
+                    input,
                     notified: Projection::Nothing,
                     readers: Vec::new(),
                 });
@@ -498,10 +498,10 @@ fn run_targets(
                 continue;
             }
             let one = leaf.probe_region();
-            let pull_only = leaf.extent.is_some()
+            let pull_only = leaf.input.live().is_some()
                 && routes_to(&leaf.consumer, std::slice::from_ref(&one), id).is_empty();
             leaf.readers.push((id, pull_only));
-            if leaf.extent.is_some()
+            if leaf.input.live().is_some()
                 && !pull_only
                 && probe(&leaf.consumer, pipeline, &one, id)
                     .iter()
@@ -531,7 +531,7 @@ fn run_targets(
     drop(registered);
     // An aligned reader waits for every arm. Announce static operands first so
     // each live morsel can pass through separately, even on a terminal first poll.
-    sources.sort_by_key(|leaf| leaf.extent.is_some());
+    sources.sort_by_key(|leaf| leaf.input.live().is_some());
     // Over a live source a `main` output hands each package's answer as it consumes it, since
     // the run finishes it only once every source yields everything. A run with no live source
     // finishes it once its input is whole, so it merges its packages' answers until then and
@@ -955,6 +955,7 @@ enum Located {
 /// Pipelines discovered beneath the outputs. Their indices are dispatcher pipeline IDs.
 #[derive(Default)]
 pub(super) struct Planner {
+    morsel_rows: usize,
     /// Outstanding reader statements from a previous version, taken before any worker starts.
     inherited: Vec<(SharedConsumer, Projection)>,
     /// Per discovered pipeline, its dependencies in the dispatcher graph.
@@ -962,7 +963,7 @@ pub(super) struct Planner {
     located: Vec<Located>,
     names: Vec<String>,
     /// Leaf consumers in each chain and the extent to poll where it reads external sources.
-    leaves: Vec<Vec<(SharedConsumer, Option<Extent>)>>,
+    leaves: Vec<Vec<(SharedConsumer, LeafInput)>>,
     /// Per pipeline, the placement of its breaker's entry, where the breaker is in a chain.
     placements: Vec<Vec<Placement>>,
     /// The edges `(read, reader)` whose reader's breaker reads the breaker of `read` directly.
@@ -992,16 +993,65 @@ struct Beneath {
     /// itself rather than beneath it.
     pipelines: Vec<(usize, bool)>,
     /// The leaves above those breakers (`ProducerBase::leaf`).
-    leaves: Vec<(SharedConsumer, Option<Extent>)>,
+    leaves: Vec<(SharedConsumer, LeafInput)>,
     /// The constant collections above those breakers that are no function operand: producers
     /// with no input and keys of their own that keep no consumer, so no probe names their keys.
     unprobed: Vec<String>,
 }
 
+/// A static producer supplies its cuts while the planner visits it. A live range
+/// supplies them on each poll, when its newly decided keys are known.
+enum LeafInput {
+    Static(Vec<Projection>),
+    Live(Extent),
+}
+
+impl LeafInput {
+    fn opening(
+        producer: &dyn crate::interpreter::tile_operators::TileProducer,
+        rows: usize,
+    ) -> Self {
+        let whole = producer.tiling().universal_guard();
+        let pieces = producer.morsels(&whole, rows);
+        debug_assert!(partition_gap(&whole, &pieces).is_none());
+        Self::Static(
+            pieces
+                .iter()
+                .map(|piece| Projection::of(piece).expect("a leaf pushes projections"))
+                .collect(),
+        )
+    }
+
+    fn morsels(&mut self, fresh: &Projection, rows: usize) -> Vec<Projection> {
+        match self {
+            LeafInput::Static(pieces) => std::mem::take(pieces),
+            LeafInput::Live(extent) => {
+                let keys = match fresh {
+                    Projection::Everything => &Predicate::True,
+                    Projection::Keys { keys, .. } => keys,
+                    _ => unreachable!("a range yields outermost keys"),
+                };
+                extent
+                    .morsels(keys, rows)
+                    .into_iter()
+                    .map(Projection::admitting)
+                    .collect()
+            }
+        }
+    }
+
+    fn live(&self) -> Option<&Extent> {
+        match self {
+            Self::Static(_) => None,
+            Self::Live(extent) => Some(extent),
+        }
+    }
+}
+
 /// A leaf subscription. Only a domain backed by external sources can advance after opening.
 struct Leaf {
     consumer: SharedConsumer,
-    extent: Option<Extent>,
+    input: LeafInput,
     notified: Projection,
     /// Reader pipeline and whether it can only pull this leaf.
     readers: Vec<(usize, bool)>,
@@ -1025,11 +1075,9 @@ impl Leaf {
                 _ => Predicate::True,
             }
         }
-        self.extent
-            .as_ref()
-            .map_or(Projection::Everything, |extent| {
-                Projection::admitting(probe(extent))
-            })
+        self.input.live().map_or(Projection::Everything, |extent| {
+            Projection::admitting(probe(extent))
+        })
     }
 }
 
@@ -1049,6 +1097,12 @@ impl Beneath {
 }
 
 impl Planner {
+    fn new(morsel_rows: usize) -> Self {
+        let mut planner = Self::default();
+        planner.morsel_rows = morsel_rows;
+        planner
+    }
+
     /// Refuse the program for `why`, where nothing refused it before.
     fn refuse(&mut self, why: String) {
         self.refused.get_or_insert(Refused(why));
@@ -1147,9 +1201,11 @@ impl Planner {
         }
         let Some(_) = producer.as_breaking() else {
             if let Some(consumer) = leaf {
-                below
-                    .leaves
-                    .push((consumer, extent.filter(|_| !sources.is_empty())));
+                let input = match extent.filter(|_| !sources.is_empty()) {
+                    Some(extent) => LeafInput::Live(extent),
+                    None => LeafInput::opening(producer, self.morsel_rows),
+                };
+                below.leaves.push((consumer, input));
             }
             for (_, direct) in &mut below.pipelines {
                 *direct = false;
@@ -1279,14 +1335,14 @@ impl Planner {
     }
 }
 
-fn lands_as_morsels(consumer: &SharedConsumer, pipeline: PipelineId, pieces: &[Predicate]) -> bool {
-    let landed = |piece: &Predicate| -> Option<TileGuard> {
+fn lands_as_morsels(
+    consumer: &SharedConsumer,
+    pipeline: PipelineId,
+    pieces: &[Projection],
+) -> bool {
+    let landed = |piece: &Projection| -> Option<TileGuard> {
         let mut landing = Landing::probe(pipeline);
-        crate::interpreter::notifications::notify_shared(
-            consumer,
-            &Projection::admitting(piece.clone()),
-            &mut landing,
-        );
+        crate::interpreter::notifications::notify_shared(consumer, piece, &mut landing);
         let guards: Vec<TileGuard> = landing
             .arrivals()
             .into_iter()
@@ -1303,7 +1359,12 @@ fn lands_as_morsels(consumer: &SharedConsumer, pipeline: PipelineId, pieces: &[P
         return true;
     };
     match (landed(first), landed(second)) {
-        (Some(first), Some(second)) => first.intersect(&second).is_empty(),
+        // Disjoint inner keys can still read and release the same enclosing
+        // group. Only forward separate packages for independent outer rows.
+        (Some(first), Some(second)) => first
+            .touched_keys()
+            .intersect(&second.touched_keys())
+            .is_false(),
         _ => false,
     }
 }
@@ -1325,12 +1386,9 @@ fn consumes_at_once(breaker: &dyn Breaker) -> bool {
 impl Leaf {
     /// Deliver the newly decided region, including keys now known to be absent.
     fn poll(&mut self, dispatcher: &Dispatcher, arrivals: &mut [Deliveries]) -> bool {
-        let available = self
-            .extent
-            .as_ref()
-            .map_or(Projection::Everything, |extent| {
-                Projection::admitting(extent.complete_region())
-            });
+        let available = self.input.live().map_or(Projection::Everything, |extent| {
+            Projection::admitting(extent.complete_region())
+        });
         debug_assert_eq!(self.notified.minus(&available), Projection::Nothing);
         let fresh = available.minus(&self.notified);
         if fresh == Projection::Nothing {
@@ -1355,25 +1413,18 @@ impl Leaf {
                 }
             }
         };
-        if let Some(extent) = &self.extent {
-            let keys = match &fresh {
-                Projection::Everything => &Predicate::True,
-                Projection::Keys { keys, .. } => keys,
-                _ => unreachable!("a range yields outermost keys"),
-            };
-            let pieces = extent.morsels(keys, dispatcher.morsel_rows);
-            if self
-                .readers
-                .iter()
-                .all(|&(id, _)| lands_as_morsels(&self.consumer, PipelineId(id), &pieces))
-            {
-                for piece in pieces {
-                    deliver(&Projection::admitting(piece));
-                }
-                return true;
+        let pieces = self.input.morsels(&fresh, dispatcher.morsel_rows);
+        if self
+            .readers
+            .iter()
+            .all(|&(id, _)| lands_as_morsels(&self.consumer, PipelineId(id), &pieces))
+        {
+            for piece in &pieces {
+                deliver(piece);
             }
+        } else {
+            deliver(&fresh);
         }
-        deliver(&fresh);
         true
     }
 }
@@ -1384,7 +1435,6 @@ struct Deliveries {
     morsels: Vec<TileGuard>,
     inherited: Option<TileGuard>,
     has_leaf: bool,
-    live: bool,
     open: bool,
     pull_only: bool,
 }
@@ -1397,32 +1447,20 @@ impl Deliveries {
         });
     }
 
-    /// Keep a live source's cuts. Static regions are cut in the reader's coordinates.
+    /// Preserve each producer's cuts, excluding overlaps and work already released.
     /// Inherited completion covers reclaimed keys, even when the input released those keys.
     fn packages(
-        &mut self,
+        &self,
         input: &Tiling,
         released: &TileGuard,
-        rows: usize,
     ) -> (Vec<TileGuard>, Option<TileGuard>) {
         let mut queued = input.empty_guard();
         let mut packages = Vec::new();
-        if self.live {
-            for region in &self.morsels {
-                let fresh = guard_minus(region, &queued);
-                if let Some(pending) = unreleased(&fresh, released, input) {
-                    queued = queued.union(&pending);
-                    packages.push(pending);
-                }
-            }
-        } else {
-            let all = self
-                .morsels
-                .iter()
-                .fold(input.empty_guard(), |all, g| all.union(g));
-            if let Some(pending) = unreleased(&all, released, input) {
-                packages = seed_within(input, &pending, rows);
+        for region in &self.morsels {
+            let fresh = guard_minus(region, &queued);
+            if let Some(pending) = unreleased(&fresh, released, input) {
                 queued = queued.union(&pending);
+                packages.push(pending);
             }
         }
         let inherited = self
@@ -1446,7 +1484,7 @@ fn poll_sources(
     for extent in leaves
         .iter()
         .filter(|leaf| leaf.notified != Projection::Everything)
-        .filter_map(|leaf| leaf.extent.as_ref())
+        .filter_map(|leaf| leaf.input.live())
     {
         extent.for_each_source(&mut |source| {
             if !sources.iter().any(|seen| Arc::ptr_eq(seen, source)) {
@@ -1489,7 +1527,6 @@ fn poll_sources(
             let at = &mut arrivals[id];
             at.has_leaf = true;
             at.open |= leaf.notified != Projection::Everything;
-            at.live |= leaf.extent.is_some();
             at.pull_only |= pull_only;
         }
     }
@@ -1525,13 +1562,12 @@ fn poll_sources(
             reach(pipeline, &mut |breaker, input| {
                 released = Some(breaker.input_released(input))
             });
-            let (pending, inherited) =
-                at.packages(input, &released.unwrap(), dispatcher.morsel_rows);
+            let (pending, inherited) = at.packages(input, &released.unwrap());
             if let Some(guard) = inherited {
                 dispatcher.queue_for(pipeline, &guard);
             }
             for piece in pending {
-                dispatcher.notify(pipeline, &piece);
+                dispatcher.admit(pipeline, &piece);
             }
         }
         if !at.open && dispatcher.takes_arrivals(id) {
@@ -1679,15 +1715,15 @@ mod tests {
             let guard = op.tiling().universal_guard();
             let producer = op.subscribe(guard, Box::new(consumer), &mut SubscribeContext::new());
             assert!(log.read().unwrap().is_empty());
-            let mut planner = Planner::default();
+            let mut planner = Planner::new(1);
             let mut under = planner.pipelines_under(&*producer, "sink", None);
-            let (consumer, extent) = under
+            let (consumer, input) = under
                 .leaves
                 .pop()
                 .expect("a static leaf keeps its consumer");
             let mut leaf = Leaf {
                 consumer,
-                extent,
+                input,
                 notified: Projection::Nothing,
                 readers: vec![(0, false)],
             };
@@ -1697,6 +1733,88 @@ mod tests {
             assert!(!leaf.poll(&dispatcher, &mut arrivals));
             assert_eq!(log.read().unwrap().as_slice(), &[Projection::Everything]);
         }
+    }
+
+    #[test]
+    fn static_producers_cut_before_delivery_and_widen_only_once() {
+        use crate::interpreter::{
+            SubscribeContext,
+            notifications::widening,
+            tile_operators::{Constant, IterateExtent, TileOperator},
+        };
+        let sparse = Arc::new(Constant::collection(
+            Tile::data_function(
+                Tile::from_uints(vec![1, 2, 20, 21, 60]),
+                Box::new(Tile::from_ints(vec![1, 2, 3, 4, 5])),
+                Predicate::True,
+                Default::default(),
+            ),
+            Tiling::data_function(
+                Extent::uint_range(100),
+                Tiling::cells(Extent::Base(BaseType::Int)),
+            ),
+        ));
+        let range = Arc::new(IterateExtent::new(Extent::uint_range(5)));
+        let cases: [(Arc<dyn TileOperator>, [u64; 2]); 2] = [(sparse, [20, 60]), (range, [2, 4])];
+        for (op, cuts) in cases {
+            for widen in [false, true] {
+                let input = op.tiling().clone();
+                let id = PipelineId(0);
+                let entry = Box::new(Entry::new(id, input.clone()));
+                let producer = op.clone().subscribe(
+                    input.universal_guard(),
+                    if widen { widening(entry) } else { entry },
+                    &mut SubscribeContext::new(),
+                );
+                let mut planner = Planner::new(2);
+                let (consumer, source) = planner
+                    .pipelines_under(&*producer, "sink", None)
+                    .leaves
+                    .pop()
+                    .unwrap();
+                let mut leaf = Leaf {
+                    consumer,
+                    input: source,
+                    notified: Projection::Nothing,
+                    readers: vec![(0, false)],
+                };
+                let mut dispatcher = Dispatcher::new(vec![vec![]], 2);
+                dispatcher.consumes_input(id, input.clone());
+                let mut arrivals = [Deliveries::default()];
+                assert!(leaf.poll(&dispatcher, &mut arrivals));
+                let expected = if widen {
+                    vec![input.universal_guard()]
+                } else {
+                    cut_before(
+                        &Predicate::True,
+                        &cuts.map(Value::UInt),
+                        &input.domain_extent().unwrap(),
+                    )
+                };
+                assert_eq!(arrivals[0].morsels, expected);
+                let (packages, _) = arrivals[0].packages(&input, &input.empty_guard());
+                for piece in packages {
+                    dispatcher.admit(id, &piece);
+                }
+                assert_eq!(dispatcher.outstanding(id), expected.len());
+            }
+        }
+    }
+
+    #[test]
+    fn cuts_inside_the_same_group_land_together() {
+        let input = Tiling::data_function(
+            Extent::Base(BaseType::Bool),
+            Tiling::data_function(
+                Extent::uint_range(2),
+                Tiling::cells(Extent::Base(BaseType::Int)),
+            ),
+        );
+        let id = PipelineId(0);
+        let consumer: SharedConsumer = Arc::new(Entry::new(id, input));
+        let pieces = [0, 1]
+            .map(|key| Projection::keys_at(CurryLevel::new(1), Predicate::point(Value::UInt(key))));
+        assert!(!lands_as_morsels(&consumer, id, &pieces));
     }
 
     #[test]
@@ -1722,7 +1840,7 @@ mod tests {
         );
         let mut leaf = Leaf {
             consumer: Arc::from(consumer),
-            extent: None,
+            input: LeafInput::Static(vec![Projection::Everything]),
             notified: Projection::Nothing,
             readers: vec![(0, false)],
         };
@@ -1747,15 +1865,16 @@ mod tests {
             ))
         };
         let mut first = Deliveries::default();
-        first.morsels.push(keys(&[1, 2, 3, 4]));
+        first.morsels.push(keys(&[1, 2]));
+        first.morsels.push(keys(&[2, 3, 4]));
         first.inherit(keys(&[0, 2, 5]));
         first.inherit(keys(&[3, 5, 6]));
         let mut second = Deliveries::default();
         second.morsels.push(keys(&[5]));
         second.inherit(keys(&[5]));
         let mut packages = Vec::new();
-        for (reader, mut delivery) in [(1, first), (2, second)] {
-            let (regular, inherited) = delivery.packages(&input, &input.empty_guard(), 2);
+        for (reader, delivery) in [(1, first), (2, second)] {
+            let (regular, inherited) = delivery.packages(&input, &input.empty_guard());
             packages.extend(inherited.into_iter().chain(regular).map(|g| (reader, g)));
         }
         assert_eq!(
@@ -2023,7 +2142,7 @@ mod tests {
             placement
         };
         let (kept, cleared) = (placed(), placed());
-        let mut planner = Planner::default();
+        let mut planner = Planner::new(1);
         planner.placements.push(vec![kept.clone()]);
         drop(planner);
         assert_eq!(
@@ -2032,7 +2151,7 @@ mod tests {
             "a planner that returns keeps them"
         );
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut planner = Planner::default();
+            let mut planner = Planner::new(1);
             planner
                 .placements
                 .extend([vec![cleared.clone()], Vec::new()]);
@@ -2069,7 +2188,7 @@ mod tests {
             .expect("one store");
         let store = fan.store().expect("one subscribed store");
         {
-            let mut planner = Planner::default();
+            let mut planner = Planner::new(1);
             let ids = planner.store_pipeline(crate::interpreter::tile_operators::StoreRead {
                 fan: fan.id(),
                 store: store.clone(),

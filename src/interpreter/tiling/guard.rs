@@ -946,8 +946,8 @@ impl TileGuard {
     /// names every tag of the domain whole or names none of it ([`Predicate::over_every_tag`]).
     /// `Predicate::as_bool` answers `None` for `rest: false` with every named tag `True`, because
     /// the predicate does not know the domain's tags; the tiling supplies them, so one guard per
-    /// arm adds up to the universal guard. An arm whose payload is itself union-keyed is whole
-    /// only where its payload predicate is `True`.
+    /// arm adds up to the universal guard. Nested unions close from the inside out, so an
+    /// arm can become whole while another is still partial.
     ///
     /// An arm naming keys beneath the outermost collection is dropped where it names no key of
     /// its level's extent. Over a finite range of positions those are the paths of a row past its
@@ -994,28 +994,46 @@ impl TileGuard {
         }
     }
 
-    pub(crate) fn closed_over_tags(self, tiling: &Tiling) -> TileGuard {
-        let TileGuard::Function(FunctionGuard::Domain(keys @ Predicate::Union { .. })) = &self
-        else {
-            return self;
-        };
-        let Some(Extent::Union(arms)) = tiling.domain_extent() else {
-            return self;
-        };
-        let tags = arms
-            .keys()
-            .map(|tag| {
-                let under = keys
-                    .under_tag(tag)
-                    .unwrap_or_else(|| unreachable!("matched as a union predicate"));
-                (tag.clone(), under)
-            })
-            .collect();
-        match Predicate::over_every_tag(tags) {
-            closed @ (Predicate::True | Predicate::False) => {
-                TileGuard::Function(FunctionGuard::Domain(closed))
+    pub(crate) fn closed_over_tags(mut self, tiling: &Tiling) -> TileGuard {
+        self.close_tags(tiling);
+        self
+    }
+
+    fn close_tags(&mut self, tiling: &Tiling) {
+        // Each union producer closes over its own tags. When siblings arrive in
+        // separate morsels, an inner union can be whole before the outer one is.
+        fn close(keys: &mut Predicate, arms: &TagMap<Extent>) {
+            let Predicate::Union { tags, rest } = keys else {
+                return;
+            };
+            for (tag, under) in tags.iter_mut() {
+                if let Some(Extent::Union(inner)) = arms.get(tag) {
+                    close(under, inner);
+                }
             }
-            _ => self,
+            if arms
+                .keys()
+                .all(|tag| tags.get(tag).map_or(*rest, Predicate::is_true))
+            {
+                *keys = Predicate::True;
+            } else if arms
+                .keys()
+                .all(|tag| tags.get(tag).map_or(!*rest, Predicate::is_false))
+            {
+                *keys = Predicate::False;
+            }
+        }
+        // A record's fields forward releases to independent producers. Close
+        // each field over the same tags its producer sees.
+        if let (TileGuard::Record(fields), Tiling::Record(types)) = (&mut *self, tiling) {
+            for (name, field) in fields {
+                field.close_tags(&types[name]);
+            }
+        }
+        if let TileGuard::Function(FunctionGuard::Domain(keys @ Predicate::Union { .. })) = self
+            && let Some(Extent::Union(arms)) = tiling.domain_extent()
+        {
+            close(keys, &arms);
         }
     }
 
@@ -1639,13 +1657,39 @@ mod tests {
             false,
         );
         assert!(!whole.is_universal(), "{whole:?}");
-        assert!(whole.closed_over(&tiling).is_universal());
+        assert!(whole.clone().closed_over(&tiling).is_universal());
+        let record = Tiling::Record(HashMap::from([("xs".into(), tiling.clone())]));
+        let guard = TileGuard::Record(HashMap::from([("xs".into(), whole)]));
+        assert!(guard.closed_over(&record).is_universal());
         let nothing = keys(
             vec![(name("a"), Predicate::False), (name("b"), Predicate::False)],
             true,
         );
         assert!(!nothing.is_empty(), "{nothing:?}");
         assert!(nothing.closed_over(&tiling).is_empty());
+    }
+
+    #[test]
+    fn a_complete_inner_union_closes_before_its_sibling() {
+        let int = Extent::Base(BaseType::Int);
+        let inner = TagMap::from_arms(vec![(name("x"), int.clone()), (name("y"), int.clone())]);
+        let tiling = keyed_by(TagMap::from_arms(vec![
+            (name("a"), Extent::Union(inner)),
+            (name("b"), int),
+        ]));
+        let arm = |tag| {
+            keys(
+                vec![(
+                    name("a"),
+                    Predicate::tagged(TagMap::from_arms(vec![(name(tag), Predicate::True)]), false),
+                )],
+                false,
+            )
+        };
+        assert_eq!(
+            arm("x").union(&arm("y")).closed_over(&tiling),
+            keys(vec![(name("a"), Predicate::True)], false)
+        );
     }
 
     /// A guard with one tag named in part is answered as it is.

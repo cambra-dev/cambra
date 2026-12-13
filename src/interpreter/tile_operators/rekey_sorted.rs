@@ -165,6 +165,23 @@ struct RekeyState {
 }
 
 impl TileProducer for RekeySortedProducer {
+    fn morsels(&self, guard: &TileGuard, rows: usize) -> Vec<TileGuard> {
+        let mut state_guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = &mut *state_guard;
+
+        cut_at_keys(
+            guard,
+            state
+                .output
+                .live_keys()
+                .into_iter()
+                .flatten()
+                .map(|(_, key)| key),
+            rows,
+            self.tiling(),
+        )
+    }
+
     impl_producer_base!();
 
     /// Output keys name different positions; the input is read whole.
@@ -469,23 +486,6 @@ impl BreakingProducer for RekeySortedProducer {
         let state = &mut *state_guard;
 
         state.output.to_guard()
-    }
-
-    fn morsels(&self, guard: &TileGuard, rows: usize) -> Vec<TileGuard> {
-        let mut state_guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let state = &mut *state_guard;
-
-        cut_at_keys(
-            guard,
-            state
-                .output
-                .live_keys()
-                .into_iter()
-                .flatten()
-                .map(|(_, key)| key),
-            rows,
-            self.tiling(),
-        )
     }
 }
 
