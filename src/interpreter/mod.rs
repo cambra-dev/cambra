@@ -50,6 +50,47 @@ use std::sync::{Arc, Weak};
 // Consumer Protocol
 // ============================================================================
 
+/// Which deliveries can wake the reader on a subscription.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Readiness {
+    /// Each region reaches the reader as the operator decides it.
+    Region,
+    /// A reader of a product needs a delivery from each field before the first wakeup.
+    Whole,
+    /// A materialized row suffices even while another disjoint arm could still deliver.
+    Present,
+}
+
+impl Readiness {
+    /// Attach the reader's requirement to this edge of the subscription graph.
+    pub(crate) fn consumer(self, consumer: Box<dyn Consumer>) -> Box<dyn Consumer> {
+        match self {
+            Self::Region => consumer,
+            _ => Box::new(Reader(self, consumer)),
+        }
+    }
+
+    /// A row-preserving operator can pass a request for present rows to its inputs.
+    pub(crate) fn rows(self) -> Self {
+        match self {
+            Self::Present => Self::Present,
+            _ => Self::Region,
+        }
+    }
+}
+
+struct Reader(Readiness, Box<dyn Consumer>);
+
+impl Consumer for Reader {
+    fn readiness(&self) -> Readiness {
+        self.0
+    }
+
+    fn notify(&self, region: &Projection, landing: &mut dispatcher::Landing<'_>) {
+        self.1.notify(region, landing);
+    }
+}
+
 /// Receives decided regions from a producer and passes each toward its dispatcher entries.
 /// Regions carry no tile data. See `src/interpreter/design-operators.md`,
 /// "The notification contract".
@@ -60,6 +101,11 @@ use std::sync::{Arc, Weak};
 /// is not walked. A delivery that reaches a reader the walk of its pipeline did not reach fails
 /// the run (`src/interpreter/design-dispatcher.md`, "Running a compiled program").
 pub trait Consumer: Send + Sync {
+    /// The delivery this reader needs from its direct producer.
+    fn readiness(&self) -> Readiness {
+        Readiness::Region
+    }
+
     /// The writer whose attempt decisions this direct store subscription reads, if any.
     fn attempt_writer(&self) -> Option<usize> {
         None
@@ -80,6 +126,10 @@ pub trait Consumer: Send + Sync {
 
 /// A shared consumer is one. Each notification passes the re-entry check ([`notify_shared`]).
 impl<C: Consumer + ?Sized> Consumer for Arc<C> {
+    fn readiness(&self) -> Readiness {
+        (**self).readiness()
+    }
+
     fn notify(&self, region: &Projection, landing: &mut dispatcher::Landing<'_>) {
         notify_shared(self, region, landing)
     }
@@ -99,6 +149,10 @@ impl<C: Consumer + ?Sized> Consumer for Weak<C> {
 
 /// A boxed consumer is one, so it can be shared as a [`SharedConsumer`].
 impl Consumer for Box<dyn Consumer> {
+    fn readiness(&self) -> Readiness {
+        (**self).readiness()
+    }
+
     fn completion_key(&self) -> Option<&Value> {
         (**self).completion_key()
     }

@@ -561,30 +561,11 @@ impl TileOperator for UnionOperator {
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
-        self.subscribe_arms(consumer, cx, false)
-    }
-
-    fn subscribe_present(
-        self: Arc<Self>,
-        _: TileGuard,
-        consumer: Box<dyn Consumer>,
-        cx: &mut SubscribeContext,
-    ) -> Box<dyn TileProducer> {
-        self.subscribe_arms(consumer, cx, true)
-    }
-}
-
-impl UnionOperator {
-    fn subscribe_arms(
-        self: Arc<Self>,
-        consumer: Box<dyn Consumer>,
-        cx: &mut SubscribeContext,
-        present: bool,
-    ) -> Box<dyn TileProducer> {
+        let readiness = consumer.readiness().rows();
         let shared = shared_consumer(consumer);
         // Absence at a flat key needs every arm. A present row from one disjoint arm
         // is sufficient to wake a reader that checks for a materialized value.
-        let aligned = (self.flat && !present).then(|| {
+        let aligned = (self.flat && readiness != Readiness::Present).then(|| {
             crate::interpreter::notifications::AlignedInputs::new(self.level, self.inputs.len())
         });
         let input_producers = self
@@ -605,11 +586,8 @@ impl UnionOperator {
                     crate::interpreter::forwarding_consumer_tagging(&shared, tag.clone())
                 };
                 let guard = op.tiling().universal_guard();
-                if present {
-                    op.clone().subscribe_present(guard, consumer, cx)
-                } else {
-                    op.clone().subscribe(guard, consumer, cx)
-                }
+                op.clone()
+                    .subscribe(guard, readiness.consumer(consumer), cx)
             })
             .collect();
         forwarding_subscription(UnionProducer {

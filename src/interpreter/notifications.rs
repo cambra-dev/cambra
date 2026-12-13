@@ -307,21 +307,6 @@ mod tests {
     use super::*;
     use crate::interpreter::tile_operators::test_helpers::{RegionLog, keys_between};
 
-    #[test]
-    fn a_whole_record_waits_for_each_distinct_field_then_forwards_updates() {
-        use crate::interpreter::dispatcher::notify_for_test;
-        let (log, seen) = RegionLog::new();
-        let reader = whole_once_complete(&["x".into(), "y".into()], Box::new(log));
-        let x = Projection::of_field("x", Projection::Everything);
-        let y = Projection::of_field("y", Projection::Everything);
-        notify_for_test(&*reader, &x);
-        notify_for_test(&*reader, &x);
-        assert!(seen.read().unwrap().is_empty());
-        notify_for_test(&*reader, &y);
-        notify_for_test(&*reader, &x);
-        assert_eq!(*seen.read().unwrap(), [y, x]);
-    }
-
     /// A row's items leave the arm's record once the arm delivers the row whole, and a later
     /// delivery for another row keeps the record a region of keys.
     #[test]
@@ -875,52 +860,6 @@ impl Consumer for Aligned {
             return;
         }
         self.consumer.notify(&restated, landing);
-    }
-}
-
-/// `consumer` behind a consumer that passes on a region of a record of values, whose fields arrive
-/// independently, only once every field has delivered: from the delivery that completes the
-/// record on. A reader that computes from the whole record has nothing to read before then, and a
-/// delivery of one field is otherwise passed on once per field.
-/// Each field starts pending and advances only on a delivery ([`Landing::is_delivery`]).
-pub(crate) fn whole_once_complete(
-    fields: &[smol_str::SmolStr],
-    consumer: Box<dyn Consumer>,
-) -> Box<dyn Consumer> {
-    Box::new(WholeOnceComplete {
-        names: fields.to_vec(),
-        delivered: Mutex::new(vec![false; fields.len()]),
-        consumer,
-    })
-}
-
-struct WholeOnceComplete {
-    names: Vec<smol_str::SmolStr>,
-    // shared-state-ok: which of the record's fields have delivered, set by each field's
-    // notification on any worker thread; what crosses it is one flag per field, never a tile.
-    delivered: Mutex<Vec<bool>>,
-    consumer: Box<dyn Consumer>,
-}
-
-impl Consumer for WholeOnceComplete {
-    fn notify(&self, region: &Projection, landing: &mut Landing<'_>) {
-        if !landing.is_delivery() {
-            self.consumer.notify(region, landing);
-            return;
-        }
-        let complete = {
-            let mut delivered = self
-                .delivered
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            for (name, field) in self.names.iter().zip(delivered.iter_mut()) {
-                *field |= region.field(name) != Projection::Nothing;
-            }
-            delivered.iter().all(|field| *field)
-        };
-        if complete {
-            self.consumer.notify(region, landing);
-        }
     }
 }
 

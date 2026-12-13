@@ -197,30 +197,11 @@ impl TileOperator for RecordWrap {
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
-        self.subscribe_input(consumer, cx, TileOperator::subscribe)
-    }
-    fn subscribe_present(
-        self: Arc<Self>,
-        _intent_guard: TileGuard,
-        consumer: Box<dyn Consumer>,
-        cx: &mut SubscribeContext,
-    ) -> Box<dyn TileProducer> {
-        self.subscribe_input(consumer, cx, TileOperator::subscribe_present)
-    }
-}
-
-impl RecordWrap {
-    fn subscribe_input(
-        self: Arc<Self>,
-        consumer: Box<dyn Consumer>,
-        cx: &mut SubscribeContext,
-        read: SubscribeInput,
-    ) -> Box<dyn TileProducer> {
+        let readiness = consumer.readiness().rows();
         let consumer = crate::interpreter::notifications::through_values(self.level, consumer);
-        let input = read(
-            self.input.clone(),
+        let input = self.input.clone().subscribe(
             self.input.tiling().universal_guard(),
-            consumer,
+            readiness.consumer(consumer),
             cx,
         );
         forwarding_subscription(RecordWrapProducer {
@@ -1348,16 +1329,15 @@ impl TileOperator for MakeRecord {
         }
     }
 
-    fn independent_fields(&self) -> Option<&[SmolStr]> {
-        Some(&self.names)
-    }
-
     fn subscribe(
         self: Arc<Self>,
         _intent_guard: TileGuard,
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
+        use crate::interpreter::notifications::{AlignedInputs, InputRows};
+        let aligned = (consumer.readiness() == Readiness::Whole)
+            .then(|| AlignedInputs::new(CurryLevel::OUTERMOST, self.inputs.len()));
         let shared = shared_consumer(consumer);
         forwarding_subscription(MakeRecordProducer {
             base: ProducerBase::new(
@@ -1372,13 +1352,19 @@ impl TileOperator for MakeRecord {
                 .names
                 .iter()
                 .zip(&self.inputs)
-                .map(|(name, input)| {
+                .enumerate()
+                .map(|(arm, (name, input))| {
+                    let downstream = forwarding_consumer_keeping_keys(&shared);
+                    let reader = match &aligned {
+                        Some(aligned) => aligned.consumer(arm, InputRows::Whole, downstream),
+                        None => downstream,
+                    };
                     input.clone().subscribe(
                         input.tiling().universal_guard(),
                         crate::interpreter::notifications::fielding(
                             name.clone(),
                             self.names.clone(),
-                            forwarding_consumer_keeping_keys(&shared),
+                            reader,
                         ),
                         cx,
                     )
@@ -2322,6 +2308,28 @@ mod tests {
                 .all(TileGuard::is_empty),
             "the other operand is not, got {:?}",
             logs[1].read().unwrap_or_else(PoisonError::into_inner),
+        );
+    }
+
+    #[test]
+    fn a_record_announces_one_field_while_its_sibling_is_pending() {
+        use crate::interpreter::tile_operators::test_helpers::{
+            NotifyingOp, RegionLog, notify_input,
+        };
+        let int = Tiling::cells(Extent::Base(BaseType::Int));
+        let (x, push) = NotifyingOp::new(Tile::from_ints(vec![1]), int.clone());
+        let (y, _) = NotifyingOp::new(int.empty_tile(), int);
+        let record = Arc::new(MakeRecord::new_named(vec![
+            ("x".into(), Arc::new(x)),
+            ("y".into(), Arc::new(y)),
+        ]));
+        let (log, seen) = RegionLog::new();
+        let guard = record.tiling().universal_guard();
+        let _reader = record.subscribe(guard, Box::new(log), &mut SubscribeContext::new());
+        notify_input(&push, &Projection::Everything);
+        assert_eq!(
+            *seen.read().unwrap(),
+            [Projection::of_field("x", Projection::Everything)]
         );
     }
 

@@ -329,21 +329,11 @@ impl TileOperator for MapResult {
                 InputRows::Keys,
                 forwarding_consumer_keeping_keys(&shared),
             )),
-            false => {
-                let whole = aligned.consumer(
-                    0,
-                    InputRows::Whole,
-                    forwarding_consumer_keeping_keys(&shared),
-                );
-                // A record of values is read whole, and its fields arrive independently, so the
-                // input has delivered once every field has (`whole_once_complete`).
-                match self.input.independent_fields() {
-                    Some(fields) => {
-                        crate::interpreter::notifications::whole_once_complete(fields, whole)
-                    }
-                    None => whole,
-                }
-            }
+            false => Readiness::Whole.consumer(aligned.consumer(
+                0,
+                InputRows::Whole,
+                forwarding_consumer_keeping_keys(&shared),
+            )),
         };
         let input_producer =
             self.input
@@ -2321,6 +2311,39 @@ mod tests {
             level: CurryLevel::new(1),
         };
         (producer, released, in_tiling)
+    }
+
+    #[test]
+    fn a_whole_record_waits_for_each_distinct_field_then_forwards_updates() {
+        use crate::interpreter::tile_operators::test_helpers::{
+            NotifyingOp, RegionLog, notify_input,
+        };
+        let int = Extent::Base(BaseType::Int);
+        let operand = || NotifyingOp::new(Tile::from_ints(vec![1]), Tiling::cells(int.clone()));
+        let (x, x_push) = operand();
+        let (y, y_push) = operand();
+        let args = Arc::new(MakeRecord::new(vec![Arc::new(x), Arc::new(y)]));
+        let function = Tiling::cells(Extent::Function {
+            domain: Box::new(args.extent()),
+            codomain: Box::new(int),
+        });
+        let (f, f_push) = NotifyingOp::new(function.empty_tile(), function);
+        let map = Arc::new(MapResult::new_at(args, Arc::new(f), CurryLevel::OUTERMOST));
+        let (log, seen) = RegionLog::new();
+        let guard = map.tiling().universal_guard();
+        let _reader = map.subscribe(guard, Box::new(log), &mut SubscribeContext::new());
+        notify_input(&f_push, &Projection::Everything);
+        notify_input(&x_push, &Projection::Everything);
+        notify_input(&x_push, &Projection::Everything);
+        notify_input(&y_push, &Projection::Nothing);
+        assert!(seen.read().unwrap().is_empty());
+        notify_input(&y_push, &Projection::Everything);
+        assert_eq!(*seen.read().unwrap(), [Projection::Everything]);
+        notify_input(&x_push, &Projection::Everything);
+        assert_eq!(
+            *seen.read().unwrap(),
+            [Projection::Everything, Projection::Everything]
+        );
     }
 
     #[test]
