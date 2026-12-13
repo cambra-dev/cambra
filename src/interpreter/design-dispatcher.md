@@ -30,8 +30,8 @@ remain covered, and keys released whole are excluded. A reader reached along sev
 each region once, even when several inputs of a reader use the same source.
 
 An ordered pipeline consumes one package at a time in queue order. A source's optional outstanding
-package limit delays admission while the limit is reached. One admitted notification can contain
-several morsels, so the limit bounds admission rather than the size of that notification.
+package limit delays admission while the limit is reached. Each nonempty admission queues one
+producer morsel. An empty guard consumes no credit.
 
 ## Running a compiled program
 
@@ -419,7 +419,7 @@ returns a limited source's credit, or completes a queue (`Dispatcher::acknowledg
 claimant also wakes the others once its claim ends (`Dispatcher::wake_claimants`), so a claimant
 that waits on the pool's busy count sees the claim end. A worker failure wakes waiters and stops
 further claims, and so
-does a panic in a thread that publishes (`notify`, `start_source`, `close`, `land`, `finish`,
+does a panic in a thread that publishes (`admit`, `close`, `land`, `finish`,
 queueing a reader), worker or not.
 
 These guarantees concern scheduling. Which thread claims which package, and how a breaker shared by

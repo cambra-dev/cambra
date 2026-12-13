@@ -123,11 +123,11 @@ impl Script {
 
     fn start(&self, dispatcher: &Dispatcher) {
         for pipeline in (0..self.count()).filter(|p| self.reads[*p].is_empty()) {
-            dispatcher.start_source(
-                PipelineId(pipeline),
-                &keys_tiling(self.positions[pipeline]),
-                &keys_tiling(self.positions[pipeline]).empty_guard(),
-            );
+            let input = keys_tiling(self.positions[pipeline]);
+            for piece in morsels::range_morsels(&input, &input.universal_guard(), self.rows) {
+                dispatcher.admit(PipelineId(pipeline), &piece);
+            }
+            dispatcher.close(PipelineId(pipeline));
         }
     }
 
@@ -1227,7 +1227,8 @@ fn a_source_notified_while_workers_claim() {
 }
 
 fn notified_while_claimed(seed: u64, threads: usize) {
-    let mut dispatcher = Dispatcher::new(vec![vec![], vec![0]], 1 + (seed % 3) as usize);
+    let rows = 1 + (seed % 3) as usize;
+    let mut dispatcher = Dispatcher::new(vec![vec![], vec![0]], rows);
     if seed.is_multiple_of(2) {
         dispatcher.order(PipelineId(0));
     }
@@ -1243,7 +1244,9 @@ fn notified_while_claimed(seed: u64, threads: usize) {
             let mut key = 0;
             while key < UNIVERSE {
                 let last = (key + rng.below(6)).min(UNIVERSE - 1);
-                dispatcher.notify(PipelineId(0), &keys_between(key, last));
+                for piece in cut(&keys_between(key, last), rows) {
+                    dispatcher.admit(PipelineId(0), &piece);
+                }
                 key = last + 1;
                 jitter(&mut rng);
             }
@@ -1318,7 +1321,8 @@ fn a_source_notified_from_two_threads() {
 }
 
 fn notified_from_two(seed: u64, threads: usize) {
-    let dispatcher = Dispatcher::new(vec![vec![]], 1 + (seed % 3) as usize);
+    let rows = 1 + (seed % 3) as usize;
+    let dispatcher = Dispatcher::new(vec![vec![]], rows);
     let consumed = AtomicU64::new(0);
     let finishes = Mutex::new(Vec::new());
     let notified = AtomicUsize::new(0);
@@ -1332,7 +1336,9 @@ fn notified_from_two(seed: u64, threads: usize) {
                 let mut key = half * UNIVERSE / 2;
                 while key < end {
                     let last = (key + rng.below(6)).min(end - 1);
-                    dispatcher.notify(PipelineId(0), &keys_between(key, last));
+                    for piece in cut(&keys_between(key, last), rows) {
+                        dispatcher.admit(PipelineId(0), &piece);
+                    }
                     key = last + 1;
                     jitter(&mut rng);
                 }
@@ -1397,7 +1403,7 @@ fn limited(seed: u64, threads: usize) {
         let (dispatcher, consumed) = (&dispatcher, &consumed);
         scope.spawn(move || {
             for key in 0..UNIVERSE {
-                dispatcher.notify(PipelineId(0), &keys_between(key, key));
+                dispatcher.admit(PipelineId(0), &keys_between(key, key));
                 let outstanding = dispatcher.outstanding(PipelineId(0));
                 assert!(
                     outstanding <= limit,
@@ -1438,11 +1444,10 @@ fn a_notify_at_its_limit_returns_once_the_run_fails() {
     within("a waiting notify".to_string(), || {
         let mut dispatcher = Dispatcher::new(vec![vec![]], 1);
         dispatcher.limit(PipelineId(0), 1);
-        dispatcher.notify(PipelineId(0), &keys_between(0, 0));
+        dispatcher.admit(PipelineId(0), &keys_between(0, 0));
         thread::scope(|scope| {
             let dispatcher = &dispatcher;
-            let waiting =
-                scope.spawn(move || dispatcher.notify(PipelineId(0), &keys_between(1, 1)));
+            let waiting = scope.spawn(move || dispatcher.admit(PipelineId(0), &keys_between(1, 1)));
             while dispatcher.waiting() == 0 {
                 thread::yield_now();
             }
@@ -1525,7 +1530,8 @@ fn pushes_of_one_pipeline_from_several_threads_push_each_key_once() {
 }
 
 fn pushed_from_several_threads(seed: u64, threads: usize) {
-    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 1 + (seed % 3) as usize);
+    let rows = 1 + (seed % 3) as usize;
+    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], rows);
     let held = Arc::new(AtomicU64::new(0));
     let read = AtomicU64::new(0);
     thread::scope(|scope| {
@@ -1535,7 +1541,9 @@ fn pushed_from_several_threads(seed: u64, threads: usize) {
             let mut key = 0;
             while key < UNIVERSE {
                 let last = (key + rng.below(6)).min(UNIVERSE - 1);
-                dispatcher.notify(PipelineId(0), &keys_between(key, last));
+                for piece in cut(&keys_between(key, last), rows) {
+                    dispatcher.admit(PipelineId(0), &piece);
+                }
                 key = last + 1;
                 jitter(&mut rng);
             }
@@ -1606,7 +1614,7 @@ fn read_from_two(seed: u64, threads: usize) {
         scope.spawn(move || {
             let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
             for key in 0..UNIVERSE {
-                dispatcher.notify(PipelineId((key % 2) as usize), &keys_between(key, key));
+                dispatcher.admit(PipelineId((key % 2) as usize), &keys_between(key, key));
                 jitter(&mut rng);
             }
             dispatcher.close(PipelineId(0));
@@ -1684,7 +1692,8 @@ fn pushes_landed_while_workers_claim() {
 }
 
 fn landed_while_claimed(seed: u64, threads: usize) {
-    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 1 + (seed % 3) as usize);
+    let rows = 1 + (seed % 3) as usize;
+    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], rows);
     let consumed = [AtomicU64::new(0), AtomicU64::new(0)];
     // The keys each landing pushed, logged before it lands, and the keys each claim of the
     // reader took, logged after the claim returns: (whether it is a landing, the keys).
@@ -1696,7 +1705,9 @@ fn landed_while_claimed(seed: u64, threads: usize) {
             let mut key = 0;
             while key < UNIVERSE {
                 let last = (key + rng.below(6)).min(UNIVERSE - 1);
-                dispatcher.notify(PipelineId(0), &keys_between(key, last));
+                for piece in cut(&keys_between(key, last), rows) {
+                    dispatcher.admit(PipelineId(0), &piece);
+                }
                 key = last + 1;
                 jitter(&mut rng);
             }
@@ -1781,7 +1792,7 @@ fn stepped_in_rounds(seed: u64, threads: usize) {
     let bodied = AtomicU64::new(0);
     let stepped = Mutex::new(Vec::new());
     let position = |p: u64| keys_between(p, p);
-    dispatcher.notify(PipelineId(0), &position(0));
+    dispatcher.admit(PipelineId(0), &position(0));
     dispatcher.queue_for(PipelineId(2), &position(0));
     thread::scope(|scope| {
         let (dispatcher, bodied, stepped) = (&dispatcher, &bodied, &stepped);
@@ -1815,7 +1826,7 @@ fn stepped_in_rounds(seed: u64, threads: usize) {
                                     stepped.lock().expect("no worker panics").push(p);
                                     match p + 1 < ROUNDS {
                                         true => {
-                                            dispatcher.notify(PipelineId(0), &position(p + 1));
+                                            dispatcher.admit(PipelineId(0), &position(p + 1));
                                             dispatcher.queue_for(PipelineId(2), &position(p + 1));
                                         }
                                         false => dispatcher.close(PipelineId(0)),
@@ -1868,7 +1879,9 @@ fn row_rounds(seed: u64, threads: usize) {
     dispatcher.order(PipelineId(0));
     dispatcher.order(PipelineId(3));
     dispatcher.follow(PipelineId(3), PipelineId(2));
-    dispatcher.notify(PipelineId(0), &keys_between(0, ROWS - 1));
+    for key in 0..ROWS {
+        dispatcher.admit(PipelineId(0), &keys_between(key, key));
+    }
     dispatcher.close(PipelineId(0));
     let request = Mutex::new(None);
     let consumed = AtomicU64::new(0);
@@ -1897,7 +1910,7 @@ fn row_rounds(seed: u64, threads: usize) {
                                     drop(pending);
                                     let guard =
                                         keys_between(position * POSITIONS, position * POSITIONS);
-                                    dispatcher.notify(PipelineId(1), &guard);
+                                    dispatcher.admit(PipelineId(1), &guard);
                                     dispatcher.queue_for(PipelineId(3), &guard);
                                 }
                                 1 => {
@@ -1930,7 +1943,7 @@ fn row_rounds(seed: u64, threads: usize) {
                                         dispatcher.acknowledge(parent);
                                     } else {
                                         let guard = keys_between(position + 1, position + 1);
-                                        dispatcher.notify(PipelineId(1), &guard);
+                                        dispatcher.admit(PipelineId(1), &guard);
                                         dispatcher.queue_for(PipelineId(3), &guard);
                                     }
                                     dispatcher.acknowledge(package);

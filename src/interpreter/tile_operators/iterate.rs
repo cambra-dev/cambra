@@ -300,7 +300,7 @@ impl Source for Extent {
             _ => unreachable!("a range yields outermost keys"),
         };
         let cuts = match self {
-            Extent::UIntRange(_) => crate::interpreter::dispatcher::cut_extent(self, keys, rows),
+            Extent::UIntRange(_) => morsels::cut_extent(self, keys, rows),
             Extent::DataSourceDomain(source) => source
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)

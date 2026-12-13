@@ -2814,7 +2814,7 @@ mod variant_projection_tests {
         let reader = PipelineId(0);
         let dispatcher = Dispatcher::new(vec![vec![]], 1);
         for key in [7, 6] {
-            dispatcher.notify(reader, &keys_between(key, key));
+            dispatcher.admit(reader, &keys_between(key, key));
         }
         let consume = || {
             let package = dispatcher

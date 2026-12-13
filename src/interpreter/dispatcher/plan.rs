@@ -1784,7 +1784,7 @@ mod tests {
                 let expected = if widen {
                     vec![input.universal_guard()]
                 } else {
-                    cut_before(
+                    crate::interpreter::tile_operators::cut_before(
                         &Predicate::True,
                         &cuts.map(Value::UInt),
                         &input.domain_extent().unwrap(),

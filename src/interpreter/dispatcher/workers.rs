@@ -1336,13 +1336,9 @@ mod tests {
         let two = customer_history_item(&tiling, 2);
         let four = customer_history_item(&tiling, 4);
         let queue = Queue::new();
-        queue.append(&[
-            two.clone(),
-            four.clone(),
-            whole.clone(),
-            whole.clone(),
-            two.clone(),
-        ]);
+        for guard in [&two, &four, &whole, &whole, &two] {
+            queue.append(guard);
+        }
         let claim = || {
             queue
                 .claim(0, false, || Some(()))

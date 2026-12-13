@@ -1820,9 +1820,7 @@ impl MemoProducer {
             ),
             // The interval width may far exceed the live row count. Bound speculative cuts
             // without reacquiring the cache to enumerate keys another worker may be appending.
-            MemoCut::Positions => {
-                crate::interpreter::dispatcher::cut_positions(new, rows, Some(64))
-            }
+            MemoCut::Positions => morsels::cut_positions(new, rows, 64),
             MemoCut::Single => vec![new.clone()],
         });
     }

@@ -67,6 +67,7 @@ mod helpers;
 mod iterate;
 mod lookup;
 mod map;
+pub(crate) mod morsels;
 #[cfg(test)]
 mod program_run_tests;
 mod reading;
