@@ -2616,8 +2616,10 @@ mod tests {
         let pipeline = PipelineId(0);
         place.set(Some(pipeline));
         let announce = |plan: &Dispatcher| {
-            let pending: Vec<_> = reader.inherited_completion().into_iter().collect();
-            Landing::inherited_arrivals(plan, &pending)
+            let (to, region) = reader.inherited_completion().unwrap();
+            crate::interpreter::dispatcher::in_a_run(|| {
+                Landing::subscription_arrivals(plan, [(&to, &region)])
+            })
         };
         {
             let plan = Dispatcher::new(vec![vec![]], 1);

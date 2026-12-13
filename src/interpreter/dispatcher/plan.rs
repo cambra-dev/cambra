@@ -38,9 +38,9 @@ use crate::interpreter::{BaseType, DataSink, Extent};
 ///
 /// [`SinkBreaker`]: crate::interpreter::tile_operators::SinkBreaker
 ///
-/// After placement each leaf announces its decided region through its consumer. The first
-/// poll also delivers retained output and inherited completion. Each pipeline queues the
-/// unreleased rows its subscriptions name and closes its arrivals once its leaves finish.
+/// After placement the run publishes retained output, announces the leaves and delivers
+/// inherited completion before workers start. Later polls announce only fresh leaf regions.
+/// Each pipeline closes its arrivals once its leaves finish.
 ///
 /// # Errors
 ///
@@ -559,17 +559,18 @@ fn run_targets(
     });
     #[cfg(test)]
     observer.configure_dispatcher(&mut dispatcher);
-    // Finish the first poll before a worker can release any of the opening snapshots.
+    // Open every subscription before workers can release any of the snapshots.
     let changed = in_a_run(|| {
-        poll_sources(
+        poll_sources(&external, observer);
+        open_subscriptions(
             &dispatcher,
             &mut reach,
             &mut sources,
-            observer,
-            Some(&mut planned),
+            &mut planned,
             &planner.inherited,
         )
     });
+    drop(external);
     let done = thread::scope(|scope| {
         let threads = workers.start(scope, &dispatcher);
         // Caught so a worker's panic, which failed the run first, is the one resumed: the
@@ -1324,10 +1325,8 @@ impl Leaf {
     }
 
     fn deliver(&self, piece: &Projection, dispatcher: &Dispatcher, arrivals: &mut [Deliveries]) {
-        let mut landing = Landing::subscription(dispatcher);
-        crate::interpreter::notifications::notify_shared(&self.consumer, piece, &mut landing);
         let mut landed = std::collections::BTreeMap::<usize, TileGuard>::new();
-        for arrival in landing.arrivals() {
+        for arrival in Landing::subscription_arrivals(dispatcher, [(&self.consumer, piece)]) {
             let id = arrival.pipeline.0;
             let rows = dispatcher.rows_named(id, &arrival.guard);
             landed
@@ -1426,17 +1425,9 @@ fn external_sources(leaves: &[Leaf]) -> Vec<ExternalSource> {
     sources
 }
 
-/// Poll each external source once, then deliver through the placed subscriptions.
-fn poll_sources(
-    dispatcher: &Dispatcher,
-    reach: &mut Reach<'_>,
-    leaves: &mut Vec<Leaf>,
-    observer: &mut dyn RunObserver,
-    mut opening: Option<&mut [Planned]>,
-    pending: &[(SharedConsumer, Projection)],
-) -> bool {
-    let sources = external_sources(leaves);
-    for source in &sources {
+/// Poll each external handle once, before notifying any reader.
+fn poll_sources(sources: &[ExternalSource], observer: &mut dyn RunObserver) {
+    for source in sources {
         source
             .write()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1445,24 +1436,59 @@ fn poll_sources(
     if !sources.is_empty() {
         observer.polled();
     }
-    // A resumed pairing must see what its breaker already holds before a fresh leaf
-    // can complete a pair. Publish while preparing the readers, before polling leaves.
-    let mut arrivals = Vec::with_capacity(dispatcher.infos.len());
+}
+
+/// Publish retained output before fresh leaves so a resumed pairing sees its existing
+/// partners. Deliver inherited completion after the leaves have reached aligned readers.
+fn open_subscriptions(
+    dispatcher: &Dispatcher,
+    reach: &mut Reach<'_>,
+    leaves: &mut Vec<Leaf>,
+    planned: &mut [Planned],
+    inherited: &[(SharedConsumer, Projection)],
+) -> bool {
     for (id, info) in dispatcher.infos.iter().enumerate() {
-        arrivals.push(Deliveries::default());
-        let pipeline = PipelineId(id);
-        if opening.is_some() && !info.readers.is_empty() {
-            let mut pushes = dispatcher.pushes(pipeline);
-            reach(pipeline, &mut |breaker, _| {
-                if let Some(producer) = breaker.as_producer() {
-                    producer.push_output(&mut pushes);
-                    dispatcher.states[id].retire_if_complete(breaker);
-                }
-            });
-            dispatcher.land(pushes);
+        if info.readers.is_empty() {
+            continue;
         }
+        let pipeline = PipelineId(id);
+        let mut pushes = dispatcher.pushes(pipeline);
+        reach(pipeline, &mut |breaker, _| {
+            if let Some(producer) = breaker.as_producer() {
+                producer.push_output(&mut pushes);
+                dispatcher.states[id].retire_if_complete(breaker);
+            }
+        });
+        dispatcher.land(pushes);
     }
-    let mut changed = announce(leaves, dispatcher, &mut arrivals);
+
+    let (mut changed, mut arrivals) = leaf_deliveries(dispatcher, leaves);
+    // The other operands must have delivered before an aligned reader can acknowledge
+    // inherited keys. These keys still need acknowledgement after their rows were released.
+    for arrival in Landing::subscription_arrivals(
+        dispatcher,
+        inherited.iter().map(|(to, region)| (to, region)),
+    ) {
+        let id = arrival.pipeline.0;
+        arrivals[id].inherit(dispatcher.rows_named(id, &arrival.guard));
+    }
+
+    // A pipeline without leaves can receive inherited completion or need its feed closed.
+    for (id, mut at) in arrivals.into_iter().enumerate() {
+        changed |= at.admit(PipelineId(id), dispatcher, reach);
+        planned[id].started = !at.morsels.is_empty();
+    }
+    changed
+}
+
+/// Announce fresh regions and keep only the leaf subscriptions needed by a later poll.
+fn leaf_deliveries(dispatcher: &Dispatcher, leaves: &mut Vec<Leaf>) -> (bool, Vec<Deliveries>) {
+    let mut arrivals: Vec<_> = dispatcher
+        .infos
+        .iter()
+        .map(|_| Deliveries::default())
+        .collect();
+    let changed = announce(leaves, dispatcher, &mut arrivals);
     for leaf in leaves.iter() {
         for &(id, pull_only) in &leaf.readers {
             let at = &mut arrivals[id];
@@ -1470,12 +1496,6 @@ fn poll_sources(
             at.open |= leaf.notified != Projection::Everything;
             at.pull_only |= pull_only;
         }
-    }
-    // An inherited region can reach an aligned reader only once its other inputs have
-    // arrived. It still needs acknowledgement even if a leaf released the same keys.
-    for arrival in Landing::inherited_arrivals(dispatcher, pending) {
-        let id = arrival.pipeline.0;
-        arrivals[id].inherit(dispatcher.rows_named(id, &arrival.guard));
     }
     // A pull-only input is read once all the reader's ranges have closed.
     leaves.retain_mut(|leaf| {
@@ -1485,25 +1505,30 @@ fn poll_sources(
         }
         !leaf.readers.is_empty()
     });
-    for (id, mut at) in arrivals.into_iter().enumerate() {
-        let pipeline = PipelineId(id);
-        let info = &dispatcher.infos[id];
-        if !at.has_leaf && opening.is_none() {
-            continue;
+    (changed, arrivals)
+}
+
+impl Deliveries {
+    /// Queue the reader's work and report whether this delivery closed its feed.
+    fn admit(
+        &mut self,
+        pipeline: PipelineId,
+        dispatcher: &Dispatcher,
+        reach: &mut Reach<'_>,
+    ) -> bool {
+        let input = dispatcher.infos[pipeline.0]
+            .input
+            .as_ref()
+            .expect("a placed pipeline has an input");
+        if !self.open && self.pull_only {
+            self.morsels.push(input.universal_guard());
         }
-        let input = info.input.as_ref().expect("a placed pipeline has an input");
-        if !at.open && at.pull_only {
-            at.morsels.push(input.universal_guard());
-        }
-        if let Some(plans) = &mut opening {
-            plans[id].started = !at.morsels.is_empty();
-        }
-        if !at.morsels.is_empty() || at.inherited.is_some() {
+        if !self.morsels.is_empty() || self.inherited.is_some() {
             let mut released = None;
             reach(pipeline, &mut |breaker, input| {
                 released = Some(breaker.input_released(input))
             });
-            let (pending, inherited) = at.pending_morsels(input, &released.unwrap());
+            let (pending, inherited) = self.pending_morsels(input, &released.unwrap());
             if let Some(guard) = inherited {
                 dispatcher.queue_for(pipeline, &guard);
             }
@@ -1511,12 +1536,12 @@ fn poll_sources(
                 dispatcher.admit(pipeline, &piece);
             }
         }
-        if !at.open && dispatcher.takes_arrivals(id) {
+        if !self.open && dispatcher.takes_arrivals(pipeline.0) {
             dispatcher.close(pipeline);
-            changed = true;
+            return true;
         }
+        false
     }
-    changed
 }
 
 fn drive(
@@ -1546,7 +1571,14 @@ fn drive(
         if observer.drained(changed).is_break() {
             return false;
         }
-        changed = poll_sources(dispatcher, reach, leaves, observer, None, &[]);
+        poll_sources(&external_sources(leaves), observer);
+        let (announced, arrivals) = leaf_deliveries(dispatcher, leaves);
+        changed = announced;
+        for (id, mut at) in arrivals.into_iter().enumerate() {
+            if at.has_leaf {
+                changed |= at.admit(PipelineId(id), dispatcher, reach);
+            }
+        }
     }
 }
 
@@ -1895,6 +1927,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn released_leaf_rows_still_need_inherited_completion() {
+        use crate::interpreter::tile_operators::test_helpers::keys_between;
+        let input = Tiling::data_function(
+            Extent::uint_range(4),
+            Tiling::cells(Extent::Base(BaseType::Int)),
+        );
+        let mut delivery = Deliveries::default();
+        delivery.morsels.push(keys_between(0, 3));
+        delivery.inherit(keys_between(0, 2));
+        let (regular, inherited) = delivery.pending_morsels(&input, &keys_between(0, 1));
+        assert_eq!(regular, [keys_between(2, 3)]);
+        assert_eq!(inherited, Some(keys_between(0, 1)));
+    }
+
     fn two_writer_fan() -> Arc<crate::interpreter::tile_operators::FanOut> {
         use crate::ccl::context::{GlobalContext, compile_program};
         use crate::ccl::load::LoadedProgram;
@@ -1978,16 +2025,8 @@ mod tests {
         let mut leaves = vec![];
         let mut plans: Vec<_> = (0..2).map(|_| Planned::default()).collect();
         let mut observer = Idle(&mut || panic!("an exhausted source finishes on its first poll"));
-        let changed = in_a_run(|| {
-            poll_sources(
-                &dispatcher,
-                &mut reach,
-                &mut leaves,
-                &mut observer,
-                Some(&mut plans),
-                &[],
-            )
-        });
+        let changed =
+            in_a_run(|| open_subscriptions(&dispatcher, &mut reach, &mut leaves, &mut plans, &[]));
         assert_eq!(
             dispatcher.states[sink.0].queue.reserved(),
             1,

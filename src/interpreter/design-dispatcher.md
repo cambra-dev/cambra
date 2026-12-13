@@ -85,20 +85,25 @@ a shared producer without the required fan-out, and a subscription whose arrival
 pipeline as supported regions. The store restrictions are specified in
 [A store as a breaker](design-operators.md#a-store-as-a-breaker).
 
-Once the planner has placed every entry, the coordinator polls the subscriptions before any
-worker can claim a morsel. Constants and static ranges announce `Projection::Everything` across
-their morsels. Live ranges announce their current yield, including keys already decided
-before placement.
-A region states which keys are decided, including absent keys. An empty constant therefore
-announces the same region as a nonempty one. Each leaf sends the difference from its previous
-announcement through its consumer. A pipeline closes its arrivals once all its leaves have
-announced everything.
+Once the planner has placed every entry, the coordinator polls each external source once.
+Before workers start, `open_subscriptions` delivers three kinds of opening notification in order.
 
-The first poll also publishes each breaker's retained output through its consumer. A transaction
-store with concrete seeds constructs its opening snapshot when subscribed and installs it when
-the fan-out attaches its cycle. A store with seed inputs opens when their deliveries settle.
-A new plan has fresh publication records. Its leaf deliveries exclude released work and its
-fan-out slots announce inherited completion even where the rows have been reclaimed.
+1. Breakers publish their retained output so a resumed pairing sees its existing partners
+   before fresh input arrives.
+2. Leaves announce the regions they have decided. Constants and static ranges cover
+   `Projection::Everything` across their morsels. Live ranges include keys decided before
+   placement. Even an empty constant states that every key is decided.
+3. Rebuilt fan-out slots announce the completion their readers inherited. By now an aligned
+   reader has heard from its other available operands. A reader must acknowledge inherited
+   keys even if their rows have been reclaimed. A key covered by an ordinary morsel needs
+   only that morsel.
+
+Later polls announce only the difference from each leaf's previous announcement. A pipeline
+closes its arrivals once all its leaves have announced everything.
+
+A transaction store with concrete seeds constructs its opening snapshot when subscribed and
+installs it when the fan-out attaches its cycle. A store with seed inputs opens when their
+deliveries settle. A new plan has fresh publication records.
 
 A route that preserves source positions can admit them as they arrive. A route that widens them
 names every row of the input ([A widened push](#a-widened-push)). A loop or transaction whose source

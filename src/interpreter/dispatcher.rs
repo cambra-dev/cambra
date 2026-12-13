@@ -1797,22 +1797,16 @@ impl<'d> Landing<'d> {
         Landing::new(Target::Probe(Vec::new()), from.0)
     }
 
-    /// Deliver pending subscription statements after placement, before workers start.
-    pub(crate) fn inherited_arrivals(
+    /// One landing for the subscriptions whose regions are readable together. Paths
+    /// that reconverge announce their common region once within this landing.
+    pub(crate) fn subscription_arrivals<'a>(
         dispatcher: &Dispatcher,
-        pending: &[(SharedConsumer, Projection)],
+        deliveries: impl IntoIterator<Item = (&'a SharedConsumer, &'a Projection)>,
     ) -> Vec<Arrival> {
-        if pending.is_empty() {
-            return Vec::new();
-        }
-        // All inherited regions are already readable before this delivery. Paths that
-        // reconverge can announce their common region once, as in a single fan-out push.
         let mut landing = Landing::subscription(dispatcher);
-        in_a_run(|| {
-            for (reader, region) in pending {
-                crate::interpreter::notifications::notify_shared(reader, region, &mut landing);
-            }
-        });
+        for (reader, region) in deliveries {
+            crate::interpreter::notifications::notify_shared(reader, region, &mut landing);
+        }
         landing.arrivals()
     }
 
