@@ -438,7 +438,7 @@ impl RekeySortedProducer {
 }
 
 impl Breaker for RekeySortedProducer {
-    /// The keys complete with the consumed prefix of its input, which packages extend in order.
+    /// The keys complete with the consumed prefix of its input, which morsels extend in order.
     fn consumes_concurrently(&self) -> bool {
         false
     }

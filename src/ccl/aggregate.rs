@@ -219,7 +219,7 @@ impl AggregateKind {
             start += 1;
         }
         match (self, accumulator, values) {
-            // Workers fold disjoint packages into one accumulator in any order. A wrapping add
+            // Workers fold disjoint morsels into one accumulator in any order. A wrapping add
             // makes the sum independent of that order and the same in every build profile, as a
             // release build's `+` already is.
             (

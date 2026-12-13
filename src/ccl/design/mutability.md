@@ -1461,7 +1461,7 @@ read, `𝑛′` declared around the loop, and the read renamed to `𝑛′`. `�
 nowhere else, so its view holds the value at the read, before the loop's later writes, between two
 of them, or after them all.
 
-The writer pipeline waits for the pipelines that produce the broadcast value. Dispatcher packages
+The writer pipeline waits for the pipelines that produce the broadcast value. Dispatcher morsels
 advance the sibling loop and publish its final value before the transaction body reads it. A live
 sibling source leaves the dependent work pending until that source decides the required region.
 No read advances the sibling store, and no deferred wakeup schedules another attempt.

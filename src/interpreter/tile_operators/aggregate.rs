@@ -1675,19 +1675,19 @@ mod tests {
         let mut pushes = dispatcher.pushes(source);
         sums.consume_for_dispatch(InputId::ONLY, input_tiling.universal_guard(), &mut pushes);
         dispatcher.land(pushes);
-        let package = dispatcher
-            .claim_of(reader)
+        let morsel = dispatcher
+            .claim_morsel(reader)
             .expect("the inner group was published");
         let group = |g: u64| [Value::UInt(0), Value::UInt(g)];
-        for held in [&sums.complete(), &package.guard] {
+        for held in [&sums.complete(), &morsel.guard] {
             assert!(held.covers_path(&group(0)), "group 0 is settled: {held:?}");
             assert!(
                 !held.covers_path(&group(1)),
                 "group 1 is still folding: {held:?}"
             );
         }
-        dispatcher.acknowledge(package);
-        assert!(dispatcher.claim_of(reader).is_none());
+        dispatcher.acknowledge(morsel);
+        assert!(dispatcher.claim_morsel(reader).is_none());
     }
 
     /// A group whose elements two answers state complete in parts is complete once the parts
@@ -1738,30 +1738,27 @@ mod tests {
         let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 32);
         let consume = |region| {
             dispatcher.queue_for(source, &paths_guard(Predicate::qualified(point(0), region)));
-            let package = dispatcher.claim_of(source).expect("input package");
+            let morsel = dispatcher.claim_morsel(source).expect("input morsel");
             crate::interpreter::dispatcher::consume(
                 &dispatcher,
                 std::slice::from_ref(&chain),
-                package,
+                morsel,
             );
         };
         consume(through_two.clone());
         assert!(
-            dispatcher.claim_of(reader).is_none(),
+            dispatcher.claim_morsel(reader).is_none(),
             "the partial sum stays private"
         );
         consume(Predicate::True.minus(&through_two));
-        let package = dispatcher
-            .claim_of(reader)
+        let morsel = dispatcher
+            .claim_morsel(reader)
             .expect("the last claim publishes group 0");
-        assert_eq!(
-            package.guard,
-            Projection::admitting(point(0)).guard(&output)
-        );
-        let answer = chain.get(package.guard.clone());
-        dispatcher.acknowledge(package);
+        assert_eq!(morsel.guard, Projection::admitting(point(0)).guard(&output));
+        let answer = chain.get(morsel.guard.clone());
+        dispatcher.acknowledge(morsel);
         assert!(
-            dispatcher.claim_of(reader).is_none(),
+            dispatcher.claim_morsel(reader).is_none(),
             "one announcement for group 0"
         );
         let Tile::DataFunction {
@@ -3571,8 +3568,10 @@ mod aggregate_consuming_tests {
         let pipeline = PipelineId(0);
         let deliver = |guard: &TileGuard| {
             dispatcher.admit(pipeline, guard);
-            let package = dispatcher.claim_of(pipeline).expect("the delivered morsel");
-            consume(&dispatcher, &breakers, package);
+            let morsel = dispatcher
+                .claim_morsel(pipeline)
+                .expect("the delivered morsel");
+            consume(&dispatcher, &breakers, morsel);
         };
 
         let lower = keys_between(0, 4);
@@ -3678,7 +3677,7 @@ mod aggregate_consuming_tests {
             aggregate.finish(InputId::ONLY, pushes)
         });
         assert!(
-            dispatcher.pop().is_none(),
+            dispatcher.claim_any_morsel().is_none(),
             "a released output pushes nothing"
         );
     }
@@ -3709,7 +3708,7 @@ mod aggregate_consuming_tests {
 
     /// A breaker placed in a pipeline answers a pull before its first consume with the fold of
     /// nothing, not terminal, and pulls its input nothing, as in a dispatched run before its first
-    /// package.
+    /// morsel.
     #[test]
     fn a_consuming_aggregate_pulled_before_its_first_consume_pulls_nothing() {
         let source = source(0..10);

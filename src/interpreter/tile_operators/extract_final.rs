@@ -395,7 +395,7 @@ impl ExtractFinalProducer {
     /// the source has been released whole the value is extracted, or the default read when the
     /// source held nothing.
     ///
-    /// The source is pulled with no lock held, so packages of disjoint keys pull at once. The
+    /// The source is pulled with no lock held, so morsels of disjoint keys pull at once. The
     /// merge, the release and the extraction run under the state's lock, so the consume that
     /// sees the source released whole has merged every row another consume released.
     fn consume_input(&self, guard: TileGuard) -> bool {
@@ -1377,7 +1377,7 @@ mod consuming_tests {
         dispatcher.finish_by_hand(PipelineId(0), |pushes| {
             extract.finish(InputId::ONLY, pushes)
         });
-        assert!(dispatcher.pop().is_none());
+        assert!(dispatcher.claim_any_morsel().is_none());
     }
 
     /// A total source that is empty is an invariant violation, as queried inside a pipeline.

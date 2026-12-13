@@ -402,7 +402,7 @@ impl Tile {
     /// every collection reached through collections, records and variant arms. Keys with no order
     /// between them keep their order, and an aggregation or a store is left as it is. A
     /// collection's key order states nothing, and with more than one worker a collection's rows
-    /// arrive in the order their packages land.
+    /// arrive in the order their morsels land.
     pub fn in_key_order(&self) -> Tile {
         let mut tile = self.clone();
         match &mut tile {

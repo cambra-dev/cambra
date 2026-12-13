@@ -1708,7 +1708,7 @@ impl MemoProducer {
     }
 }
 
-/// Where to cut a published memo delta into packages.
+/// Where to cut a published memo delta into morsels.
 enum MemoCut {
     Single,
     InputKeys(Tile),
@@ -1720,9 +1720,9 @@ impl MemoProducer {
     fn consume_input(&self, guard: TileGuard, pushes: Option<&mut Pushes<'_>>) {
         assert!(guard.check_from(self.input.tiling()));
         let projection = guard.projection_for(self);
-        // On either path, the memo skips a package its input has released only where `complete()`
+        // On either path, the memo skips a morsel its input has released only where `complete()`
         // covers it. A memo rebuilt over a slot that inherited its predecessor's release has
-        // stated none of that release, so it reads such a package: the slot answers its keys with
+        // stated none of that release, so it reads such a morsel: the slot answers its keys with
         // no rows and states them complete.
         if projection == Projection::Nothing
             || (guard_covers(&self.input.obsolete_guard(), &guard)
@@ -1862,7 +1862,7 @@ impl Breaker for MemoProducer {
     /// Reads the input at `guard` whether or not the cache holds the region, since the caller asks
     /// for the pipeline to run, unless the input has released the region and the memo states it
     /// complete. It wakes no consumer: a consuming memo's only reader is the pipeline the
-    /// dispatcher pushes to, and what the consume merged reaches it through the packages pushed
+    /// dispatcher pushes to, and what the consume merged reaches it through the morsels pushed
     /// after the consume.
     fn consume_impl(&self, _: InputId, guard: TileGuard) {
         self.consume_input(guard, None);
@@ -2111,11 +2111,11 @@ mod nested_projection_tests {
             memo.consume_for_dispatch(InputId::ONLY, claim.guard(&tiling), &mut pushes);
             dispatcher.land(pushes);
             let mut emitted = Projection::Nothing;
-            while let Next::Package(package) = dispatcher.try_claim(Some(PipelineId(1))) {
-                let part = Projection::of(&package.guard).unwrap();
+            while let Next::Morsel(morsel) = dispatcher.try_claim(Some(PipelineId(1))) {
+                let part = Projection::of(&morsel.guard).unwrap();
                 assert_eq!(emitted.intersect(&part), Projection::Nothing);
                 emitted = emitted.union(&part);
-                dispatcher.acknowledge(package);
+                dispatcher.acknowledge(morsel);
             }
             assert_eq!(emitted.minus(&expected), Projection::Nothing);
             assert_eq!(expected.minus(&emitted), Projection::Nothing);
@@ -2161,11 +2161,11 @@ mod nested_projection_tests {
             &memo.input.obsolete_guard(),
             &keys_between(1, 2)
         ));
-        let Next::Package(package) = dispatcher.try_claim(Some(PipelineId(1))) else {
+        let Next::Morsel(morsel) = dispatcher.try_claim(Some(PipelineId(1))) else {
             panic!("the surviving row is ready")
         };
-        assert_eq!(package.guard, keys_between(1, 1));
-        dispatcher.acknowledge(package);
+        assert_eq!(morsel.guard, keys_between(1, 1));
+        dispatcher.acknowledge(morsel);
         assert_eq!(dispatcher.outstanding(PipelineId(1)), 0);
     }
 
@@ -2625,7 +2625,7 @@ mod tests {
             assert_eq!(arrivals.len(), 1);
             plan.queue_for(pipeline, &arrivals[0].guard);
             assert_eq!(plan.outstanding(pipeline), 1);
-            // Pause at a drained boundary with the package still unclaimed.
+            // Pause at a drained boundary with the morsel still unclaimed.
         }
 
         let plan = Dispatcher::new(vec![vec![]], 1);
@@ -3017,11 +3017,11 @@ mod tests {
     }
 
     /// A memo rebuilt over a slot that inherited a release states the inherited keys complete when
-    /// a package names them and nothing else. Its input has released those keys, but the memo has
-    /// read none of them, so it reads the package: the slot answers the keys with no rows and
+    /// a morsel names them and nothing else. Its input has released those keys, but the memo has
+    /// read none of them, so it reads the morsel: the slot answers the keys with no rows and
     /// states them complete.
     #[test]
-    fn a_rebuilt_memo_states_an_inherited_only_package_complete() {
+    fn a_rebuilt_memo_states_an_inherited_only_morsel_complete() {
         use crate::interpreter::tile_operators::test_helpers::ConsumeInPipeline as _;
         // The input decided positions 0 through 4, which the first reader then released.
         let decided = Tile::data_function(
@@ -3901,10 +3901,10 @@ mod projection_tests {
         );
     }
 
-    /// A package of one field of a row the memo's input has released whole reads nothing of the
-    /// input, as a package of the whole row does: the release already took the row.
+    /// A morsel of one field of a row the memo's input has released whole reads nothing of the
+    /// input, as a morsel of the whole row does: the release already took the row.
     #[test]
-    fn a_field_package_of_a_released_row_reads_nothing() {
+    fn a_field_morsel_of_a_released_row_reads_nothing() {
         let int = || Tiling::cells(Extent::Base(BaseType::Int));
         let fields = || HashMap::from([(SmolStr::new("a"), int()), (SmolStr::new("b"), int())]);
         let tiling = Tiling::data_function(Extent::uint_range(ROWS), Tiling::Record(fields()));
@@ -3949,7 +3949,7 @@ mod projection_tests {
         assert_eq!(
             pulled.read().unwrap_or_else(PoisonError::into_inner).len(),
             pulls,
-            "a field package of a released row pulls the input"
+            "a field morsel of a released row pulls the input"
         );
     }
 
@@ -3963,7 +3963,10 @@ mod projection_tests {
         push_to(&mut memo, &[1]);
         let dispatcher = Dispatcher::new(vec![vec![], vec![0]], usize::MAX);
         dispatcher.finish_by_hand(PipelineId(0), |pushes| memo.finish(InputId::ONLY, pushes));
-        assert!(dispatcher.pop().is_some(), "finish pushed a package");
+        assert!(
+            dispatcher.claim_any_morsel().is_some(),
+            "finish pushed a morsel"
+        );
     }
 
     /// The final guard of one memo is the guard the memo that reads it consumes: the whole
@@ -4452,15 +4455,15 @@ mod consuming_tests {
         ))));
         let dispatcher = Dispatcher::new(vec![vec![], vec![0]], usize::MAX);
         dispatcher.finish_by_hand(PipelineId(0), |pushes| pushes.push_final(&memo));
-        let crate::interpreter::dispatcher::Next::Package(package) =
+        let crate::interpreter::dispatcher::Next::Morsel(morsel) =
             dispatcher.try_claim(Some(PipelineId(1)))
         else {
             panic!("the reader is queued the push")
         };
-        let level = Projection::of(&package.guard)
+        let level = Projection::of(&morsel.guard)
             .expect("a push names a projection")
             .level();
-        assert_eq!(level, Some(CurryLevel::new(1)), "{:?}", package.guard);
+        assert_eq!(level, Some(CurryLevel::new(1)), "{:?}", morsel.guard);
     }
 
     /// A memo released position by position through the last position of a row, over a finite
@@ -4580,10 +4583,10 @@ mod consuming_tests {
     // Wakes
     // ------------------------------------------------------------------------------------
 
-    /// Notifications reach the consumer once; consuming and finishing publish packages without
+    /// Notifications reach the consumer once; consuming and finishing publish morsels without
     /// sending another notification.
     #[test]
-    fn notification_is_delivered_once_and_consumption_publishes_packages() {
+    fn notification_is_delivered_once_and_consumption_publishes_morsels() {
         use crate::interpreter::notifications::forwarding_consumer_keeping_keys;
 
         let woken = Arc::new(Cell::new(0));
@@ -4613,12 +4616,15 @@ mod consuming_tests {
         push_to(&mut memo, &[1]);
         let dispatcher = Dispatcher::new(vec![vec![], vec![0]], usize::MAX);
         dispatcher.finish_by_hand(PipelineId(0), |pushes| memo.finish(InputId::ONLY, pushes));
-        assert!(dispatcher.pop().is_some(), "finish pushed a package");
+        assert!(
+            dispatcher.claim_any_morsel().is_some(),
+            "finish pushed a morsel"
+        );
     }
 
     /// A consumer woken by the input's notification pulls a consuming memo before the driver
     /// consumes the keys notified: it is answered from the rows consumed so far, and the consume
-    /// that merges the new rows wakes it no more. The package `finish` pushes announces them.
+    /// that merges the new rows wakes it no more. The morsel `finish` pushes announces them.
     #[test]
     fn a_consume_wakes_no_consumer_that_pulled_since_the_notification() {
         use crate::interpreter::notifications::forwarding_consumer_keeping_keys;

@@ -1,5 +1,5 @@
 //! The dispatcher of `crate::interpreter::dispatcher` shared by worker threads that run scripted
-//! work: each worker claims packages and finishes, and records what it did in plain data. No
+//! work: each worker claims morsels and finishes, and records what it did in plain data. No
 //! breaker runs on a worker; the single-threaded run the results are compared with drives
 //! breakers that follow the same script.
 //!
@@ -16,7 +16,7 @@ use super::growing::{Rng, predicate, same_region};
 use super::test_helpers::{breaker_with_readers, keys_between, push_to};
 use super::*;
 use crate::interpreter::dispatcher::{
-    BreakerHandle, Dispatcher, Event, Next, PipelineId, WorkPackage, run,
+    BreakerHandle, Dispatcher, Event, Morsel, Next, PipelineId, run,
 };
 use crate::interpreter::{BaseType, Extent};
 
@@ -206,19 +206,19 @@ impl Script {
 
 /// What the workers observe while they run, shared by them all.
 struct Observed {
-    /// Per pipeline, the keys of the packages consumed so far.
+    /// Per pipeline, the keys of the morsels consumed so far.
     consumed: Vec<AtomicU64>,
     /// Per pipeline, the keys queued for it: every key for a source, and what the pipeline it
     /// reads pushed.
     queued: Vec<AtomicU64>,
     finishes: Vec<AtomicUsize>,
     finished: Vec<AtomicBool>,
-    /// Per ordered pipeline, whether a worker is consuming one of its packages.
+    /// Per ordered pipeline, whether a worker is consuming one of its morsels.
     busy: Vec<AtomicBool>,
     /// Per ordered pipeline, one past the highest key it has consumed.
     next_key: Vec<AtomicU64>,
-    /// How many packages have been consumed, across pipelines.
-    packages: AtomicUsize,
+    /// How many morsels have been consumed, across pipelines.
+    morsels: AtomicUsize,
 }
 
 impl Observed {
@@ -235,7 +235,7 @@ impl Observed {
             finished: (0..count).map(|_| AtomicBool::new(false)).collect(),
             busy: (0..count).map(|_| AtomicBool::new(false)).collect(),
             next_key: (0..count).map(|_| AtomicU64::new(0)).collect(),
-            packages: AtomicUsize::new(0),
+            morsels: AtomicUsize::new(0),
         }
     }
 }
@@ -248,15 +248,15 @@ struct Plan {
     /// Whether it blocks in `claim` rather than calling `try_claim` and `wait` itself, with a
     /// pause between the two.
     blocking: bool,
-    /// The most packages and finishes it takes before it stops.
+    /// The most morsels and finishes it takes before it stops.
     budget: usize,
-    /// It panics while consuming the package with this index across all workers.
+    /// It panics while consuming the morsel with this index across all workers.
     panics_at: Option<usize>,
 }
 
 /// What a worker did.
 enum Record {
-    Consumed(WorkPackage),
+    Consumed(Morsel),
     Finished {
         pipeline: usize,
         held: TileGuard,
@@ -288,10 +288,10 @@ fn work(
             false => dispatcher.try_claim(worker.preferred),
         };
         match next {
-            Next::Package(package) => {
-                consume(script, observed, &package, &mut rng, worker.panics_at);
-                records.push(Record::Consumed(package.clone()));
-                dispatcher.acknowledge(package);
+            Next::Morsel(morsel) => {
+                consume(script, observed, &morsel, &mut rng, worker.panics_at);
+                records.push(Record::Consumed(morsel.clone()));
+                dispatcher.acknowledge(morsel);
             }
             Next::Finish { pipeline } => {
                 jitter(&mut rng);
@@ -310,26 +310,26 @@ fn work(
 fn consume(
     script: &Script,
     observed: &Observed,
-    package: &WorkPackage,
+    morsel: &Morsel,
     rng: &mut Rng,
     panics_at: Option<usize>,
 ) {
-    let p = package.pipeline.0;
-    let mask = mask_of(&package.guard);
+    let p = morsel.pipeline.0;
+    let mask = mask_of(&morsel.guard);
     let ordered = script.ordered[p];
     if ordered {
         assert!(
             !observed.busy[p].swap(true, SeqCst),
-            "ordered pipeline {p} has one package in flight"
+            "ordered pipeline {p} has one morsel in flight"
         );
         assert!(
             mask == 0 || u64::from(mask.trailing_zeros()) >= observed.next_key[p].load(SeqCst),
-            "ordered pipeline {p} consumes its packages in queue order"
+            "ordered pipeline {p} consumes its morsels in queue order"
         );
     }
     jitter(rng);
-    if panics_at == Some(observed.packages.fetch_add(1, SeqCst)) {
-        panic!("a scripted worker panics while it consumes a package");
+    if panics_at == Some(observed.morsels.fetch_add(1, SeqCst)) {
+        panic!("a scripted worker panics while it consumes a morsel");
     }
     let before = observed.consumed[p].fetch_or(mask, SeqCst);
     assert_eq!(before & mask, 0, "pipeline {p} consumes each key once");
@@ -512,7 +512,7 @@ fn outcome_of(script: &Script, records: impl IntoIterator<Item = Record>) -> Out
     let mut held = vec![None; script.count()];
     for record in records {
         match record {
-            Record::Consumed(package) => consumed[package.pipeline.0].push(package.guard),
+            Record::Consumed(morsel) => consumed[morsel.pipeline.0].push(morsel.guard),
             Record::Finished {
                 pipeline,
                 held: guard,
@@ -559,10 +559,10 @@ fn assert_same_outcome(threaded: &Outcome, single: &Outcome) {
     }
 }
 
-/// The order of the dispatcher's events: every pipeline finishes once, after every package it
+/// The order of the dispatcher's events: every pipeline finishes once, after every morsel it
 /// consumed and after the pipeline it reads finished; a reader consumes only after the pipeline
 /// it reads finished, exactly the morsels that pipeline pushed; an ordered pipeline consumes its
-/// packages in ascending key order.
+/// morsels in ascending key order.
 fn assert_ordered_events(script: &Script, events: &[Event], records: &[Record]) {
     let finished: Vec<usize> = (0..script.count())
         .map(|p| {
@@ -683,7 +683,7 @@ fn the_dispatcher_is_sync() {
     sync::<Dispatcher>();
 }
 
-/// Random forests of chains, at every thread count: every package is consumed exactly once,
+/// Random forests of chains, at every thread count: every morsel is consumed exactly once,
 /// each pipeline finishes once after its preconditions, and the run consumes and holds what the
 /// single-threaded run does.
 #[test]
@@ -699,7 +699,7 @@ fn random_scripts_match_the_single_threaded_run() {
 }
 
 /// Random forests of chains with the event log off, so no test-only lock orders the
-/// acknowledgements: each worker still checks every package is consumed once and every finish's
+/// acknowledgements: each worker still checks every morsel is consumed once and every finish's
 /// preconditions, and the run consumes and holds what the single-threaded run does.
 #[test]
 fn random_scripts_without_the_event_log_match_the_single_threaded_run() {
@@ -722,27 +722,27 @@ fn random_scripts_without_the_event_log_match_the_single_threaded_run() {
     }
 }
 
-/// Threads that acknowledge one package at once: exactly one acknowledgement is recorded, and
+/// Threads that acknowledge one morsel at once: exactly one acknowledgement is recorded, and
 /// the run fails, so a later claim answers `Failed`.
 #[test]
-fn one_package_acknowledged_on_many_threads_at_once_is_recorded_once() {
+fn one_morsel_acknowledged_on_many_threads_at_once_is_recorded_once() {
     for iteration in 1..=200 {
         within(format!("iteration {iteration}"), move || {
             let script = Script::chains(&[1], 64, 4);
             let dispatcher = script.dispatcher();
             script.start(&dispatcher);
-            let Next::Package(package) = dispatcher.try_claim(None) else {
-                panic!("the source's one package");
+            let Next::Morsel(morsel) = dispatcher.try_claim(None) else {
+                panic!("the source's one morsel");
             };
             let start = std::sync::Barrier::new(8);
             let panicked = thread::scope(|scope| {
                 let handles: Vec<_> = (0..8)
                     .map(|_| {
-                        let package = package.clone();
+                        let morsel = morsel.clone();
                         let (dispatcher, start) = (&dispatcher, &start);
                         scope.spawn(move || {
                             start.wait();
-                            dispatcher.acknowledge(package);
+                            dispatcher.acknowledge(morsel);
                         })
                     })
                     .collect();
@@ -776,10 +776,10 @@ fn one_pipeline_finished_on_two_threads_at_once_finishes_once() {
             let script = Script::chains(&[1], 64, 4);
             let dispatcher = script.dispatcher();
             script.start(&dispatcher);
-            let Next::Package(package) = dispatcher.try_claim(None) else {
-                panic!("the source's one package");
+            let Next::Morsel(morsel) = dispatcher.try_claim(None) else {
+                panic!("the source's one morsel");
             };
-            dispatcher.acknowledge(package);
+            dispatcher.acknowledge(morsel);
             let Next::Finish { pipeline, .. } = dispatcher.try_claim(None) else {
                 panic!("the source finishes");
             };
@@ -850,9 +850,9 @@ fn a_pipeline_read_by_six_runs_on_many_threads() {
     }
 }
 
-/// Many packages over many threads: no package is lost or consumed twice.
+/// Many morsels over many threads: no morsel is lost or consumed twice.
 #[test]
-fn every_package_is_consumed_exactly_once() {
+fn every_morsel_is_consumed_exactly_once() {
     for threads in THREADS {
         let script = Script::chains(&[1; 6], 1, 40);
         let workers = workers(threads, 7, script.count(), false);
@@ -877,7 +877,7 @@ fn chains_finish_in_dependency_order() {
 }
 
 /// Eight chains of two at morsels of one row: a source's finish pushes while other threads
-/// claim and consume the packages of the other chains.
+/// claim and consume the morsels of the other chains.
 #[test]
 fn pushes_from_a_finish_race_claims_on_other_threads() {
     for seed in 1..=10 {
@@ -890,10 +890,10 @@ fn pushes_from_a_finish_race_claims_on_other_threads() {
     }
 }
 
-/// An ordered pipeline that every worker prefers has one package in flight at a time and
-/// consumes its packages in queue order; so does its ordered reader.
+/// An ordered pipeline that every worker prefers has one morsel in flight at a time and
+/// consumes its morsels in queue order; so does its ordered reader.
 #[test]
-fn an_ordered_pipeline_has_one_package_in_flight_in_queue_order() {
+fn an_ordered_pipeline_has_one_morsel_in_flight_in_queue_order() {
     for seed in 1..=10 {
         for threads in THREADS {
             let mut script = Script::chains(&[2, 1], 1, 40);
@@ -908,7 +908,7 @@ fn an_ordered_pipeline_has_one_package_in_flight_in_queue_order() {
     }
 }
 
-/// Workers that take one package or finish each and then stop: every step of the run is
+/// Workers that take one morsel or finish each and then stop: every step of the run is
 /// taken by a worker woken from a wait by the step before it, with a pause between a claim that
 /// answered `Wait` and the wait, so a change made in that pause is not missed.
 #[test]
@@ -929,8 +929,8 @@ fn a_waiting_worker_is_woken_by_every_change() {
     }
 }
 
-/// A worker that panics while it consumes a package ends the run: every other worker stops
-/// without waiting for the package it claimed, and a later claim answers `Failed`.
+/// A worker that panics while it consumes a morsel ends the run: every other worker stops
+/// without waiting for the morsel it claimed, and a later claim answers `Failed`.
 #[test]
 fn a_panicking_worker_ends_the_run_for_every_other() {
     for seed in 1..=20u64 {
@@ -961,14 +961,14 @@ fn a_panicking_worker_ends_the_run_for_every_other() {
 }
 
 /// What `claim` answers on each of `threads - 1` threads, asleep in it while the source of a
-/// chain of two has its one package in flight. `then` gets that package once every one of them
+/// chain of two has its one morsel in flight. `then` gets that morsel once every one of them
 /// sleeps inside `wait`.
-fn with_sleepers(threads: usize, then: impl FnOnce(&Dispatcher, WorkPackage)) -> Vec<Next> {
+fn with_sleepers(threads: usize, then: impl FnOnce(&Dispatcher, Morsel)) -> Vec<Next> {
     let script = Script::chains(&[2], 64, 4);
     let dispatcher = script.dispatcher();
     script.start(&dispatcher);
-    let Next::Package(package) = dispatcher.try_claim(None) else {
-        panic!("the source's one package");
+    let Next::Morsel(morsel) = dispatcher.try_claim(None) else {
+        panic!("the source's one morsel");
     };
     thread::scope(|scope| {
         let sleepers: Vec<_> = (1..threads)
@@ -977,7 +977,7 @@ fn with_sleepers(threads: usize, then: impl FnOnce(&Dispatcher, WorkPackage)) ->
         while dispatcher.waiting() < threads - 1 {
             thread::yield_now();
         }
-        then(&dispatcher, package);
+        then(&dispatcher, morsel);
         sleepers
             .into_iter()
             .map(|sleeper| sleeper.join().expect("a sleeper returns"))
@@ -985,19 +985,19 @@ fn with_sleepers(threads: usize, then: impl FnOnce(&Dispatcher, WorkPackage)) ->
     })
 }
 
-/// Threads asleep in `wait` for the one package a worker holds wake when that worker panics,
+/// Threads asleep in `wait` for the one morsel a worker holds wake when that worker panics,
 /// and answer `Failed`.
 #[test]
 fn a_failure_wakes_every_waiting_worker() {
     for threads in [2, 4, 8, 16] {
         within(format!("{threads} threads"), move || {
-            let woken = with_sleepers(threads, |dispatcher, package| {
+            let woken = with_sleepers(threads, |dispatcher, morsel| {
                 let holder = thread::scope(|scope| {
                     scope
                         .spawn(|| {
                             let _worker = dispatcher.worker();
-                            drop(package);
-                            panic!("a scripted worker panics while it holds the only package");
+                            drop(morsel);
+                            panic!("a scripted worker panics while it holds the only morsel");
                         })
                         .join()
                 });
@@ -1008,49 +1008,49 @@ fn a_failure_wakes_every_waiting_worker() {
     }
 }
 
-/// A worker that acknowledges a package no claim handed out wakes every thread asleep in `wait`,
+/// A worker that acknowledges a morsel no claim handed out wakes every thread asleep in `wait`,
 /// and they answer `Failed`.
 #[test]
 fn a_refused_acknowledgement_wakes_every_waiting_worker() {
     for threads in [2, 4, 8, 16] {
         within(format!("{threads} threads"), move || {
-            let woken = with_sleepers(threads, |dispatcher, package| {
+            let woken = with_sleepers(threads, |dispatcher, morsel| {
                 let misuse = thread::scope(|scope| {
                     scope
                         .spawn(|| {
                             let _worker = dispatcher.worker();
-                            dispatcher.acknowledge(WorkPackage {
+                            dispatcher.acknowledge(Morsel {
                                 pipeline: PipelineId(1),
-                                ..package
+                                ..morsel
                             });
                         })
                         .join()
                 });
-                assert!(misuse.is_err(), "pipeline 1 claimed no package");
+                assert!(misuse.is_err(), "pipeline 1 claimed no morsel");
             });
             assert!(woken.iter().all(|next| matches!(next, Next::Failed)));
         });
     }
 }
 
-/// A thread without a worker handle that acknowledges a package no claim handed out fails the
+/// A thread without a worker handle that acknowledges a morsel no claim handed out fails the
 /// run as well: every thread asleep in `wait` wakes, and a later claim answers `Failed`.
 #[test]
 fn a_refusal_without_a_worker_handle_fails_the_run() {
     for threads in [2, 4, 8] {
         within(format!("{threads} threads"), move || {
-            let woken = with_sleepers(threads, |dispatcher, package| {
+            let woken = with_sleepers(threads, |dispatcher, morsel| {
                 let misuse = thread::scope(|scope| {
                     scope
                         .spawn(|| {
-                            dispatcher.acknowledge(WorkPackage {
+                            dispatcher.acknowledge(Morsel {
                                 pipeline: PipelineId(1),
-                                ..package
+                                ..morsel
                             });
                         })
                         .join()
                 });
-                assert!(misuse.is_err(), "pipeline 1 claimed no package");
+                assert!(misuse.is_err(), "pipeline 1 claimed no morsel");
                 assert!(matches!(dispatcher.try_claim(None), Next::Failed));
             });
             assert!(woken.iter().all(|next| matches!(next, Next::Failed)));
@@ -1059,7 +1059,7 @@ fn a_refusal_without_a_worker_handle_fails_the_run() {
 }
 
 /// A claim before a source has started finishes nothing: it waits, and the workers spawned
-/// before the sources start consume every package once they do.
+/// before the sources start consume every morsel once they do.
 #[test]
 fn workers_spawned_before_the_sources_start_wait_for_them() {
     let script = Script::chains(&[2], 64, 4);
@@ -1091,7 +1091,7 @@ fn workers_spawned_before_the_sources_start_wait_for_them() {
 }
 
 /// A source that pushes nothing, because it holds nothing or keeps no key: its reader consumes
-/// no package and still finishes.
+/// no morsel and still finishes.
 #[test]
 fn a_reader_of_a_source_that_pushes_nothing_still_finishes() {
     for threads in THREADS {
@@ -1150,13 +1150,13 @@ fn a_wait_after_a_change_returns_at_once() {
         let script = Script::chains(&[2], 64, 4);
         let dispatcher = script.dispatcher();
         script.start(&dispatcher);
-        let Next::Package(package) = dispatcher.try_claim(None) else {
-            panic!("the source's one package");
+        let Next::Morsel(morsel) = dispatcher.try_claim(None) else {
+            panic!("the source's one morsel");
         };
         let Next::Wait(generation) = dispatcher.try_claim(None) else {
-            panic!("nothing to claim while the package is in flight");
+            panic!("nothing to claim while the morsel is in flight");
         };
-        dispatcher.acknowledge(package);
+        dispatcher.acknowledge(morsel);
         dispatcher.wait(generation);
         assert!(matches!(
             dispatcher.try_claim(None),
@@ -1174,10 +1174,10 @@ fn a_finish_is_handed_out_once() {
     let script = Script::chains(&[1], 64, 4);
     let dispatcher = script.dispatcher();
     script.start(&dispatcher);
-    let Next::Package(package) = dispatcher.try_claim(None) else {
-        panic!("the source's one package");
+    let Next::Morsel(morsel) = dispatcher.try_claim(None) else {
+        panic!("the source's one morsel");
     };
-    dispatcher.acknowledge(package);
+    dispatcher.acknowledge(morsel);
     let Next::Finish { pipeline, .. } = dispatcher.try_claim(None) else {
         panic!("the source finishes");
     };
@@ -1186,7 +1186,7 @@ fn a_finish_is_handed_out_once() {
     assert!(matches!(dispatcher.try_claim(None), Next::Done));
 }
 
-/// A claim takes the preferred pipeline's package where it has one, and the lowest pipeline's
+/// A claim takes the preferred pipeline's morsel where it has one, and the lowest pipeline's
 /// otherwise.
 #[test]
 fn a_claim_prefers_the_pipeline_it_is_given() {
@@ -1194,15 +1194,15 @@ fn a_claim_prefers_the_pipeline_it_is_given() {
     let dispatcher = script.dispatcher();
     script.start(&dispatcher);
     let claimed = |preferred| match dispatcher.try_claim(preferred) {
-        Next::Package(package) => package.pipeline,
-        other => panic!("a package, got {other:?}"),
+        Next::Morsel(morsel) => morsel.pipeline,
+        other => panic!("a morsel, got {other:?}"),
     };
     assert_eq!(claimed(Some(PipelineId(2))), PipelineId(2));
     assert_eq!(claimed(Some(PipelineId(2))), PipelineId(0));
     assert_eq!(claimed(None), PipelineId(1));
 }
 
-/// After a failure every claim answers `Failed`, packages queued or not.
+/// After a failure every claim answers `Failed`, morsels queued or not.
 #[test]
 fn a_claim_after_a_failure_answers_failed() {
     let script = Script::chains(&[1], 1, 4);
@@ -1215,7 +1215,7 @@ fn a_claim_after_a_failure_answers_failed() {
 
 /// A notifying thread queues a source's input in runs while workers claim. The source's finish
 /// pushes what it consumed to the reader. Every key is consumed once by each, every pipeline
-/// finishes once, and the reader claims a package only after the source finished.
+/// finishes once, and the reader claims a morsel only after the source finished.
 #[test]
 fn a_source_notified_while_workers_claim() {
     for iteration in 1..=60u64 {
@@ -1234,7 +1234,7 @@ fn notified_while_claimed(seed: u64, threads: usize) {
     }
     let consumed = [AtomicU64::new(0), AtomicU64::new(0)];
     let finishes = Mutex::new(Vec::new());
-    // Each claim of a package, logged after the claim returns, and each finish, logged before
+    // Each claim of a morsel, logged after the claim returns, and each finish, logged before
     // the finish lets a reader claim: (pipeline, whether it is a finish).
     let log = Mutex::new(Vec::new());
     thread::scope(|scope| {
@@ -1258,14 +1258,14 @@ fn notified_while_claimed(seed: u64, threads: usize) {
                 let mut rng = Rng(seed ^ (at as u64 + 1) << 32);
                 loop {
                     match dispatcher.claim(None) {
-                        Next::Package(package) => {
-                            let p = package.pipeline.0;
+                        Next::Morsel(morsel) => {
+                            let p = morsel.pipeline.0;
                             log.lock().expect("no worker panics").push((p, false));
-                            let mask = mask_of(&package.guard);
+                            let mask = mask_of(&morsel.guard);
                             jitter(&mut rng);
                             let before = consumed[p].fetch_or(mask, SeqCst);
                             assert_eq!(before & mask, 0, "pipeline {p} consumes each key once");
-                            dispatcher.acknowledge(package);
+                            dispatcher.acknowledge(morsel);
                         }
                         Next::Finish { pipeline } => {
                             let mask = consumed[pipeline.0].load(SeqCst);
@@ -1300,7 +1300,7 @@ fn notified_while_claimed(seed: u64, threads: usize) {
         if p == 1 && !finish {
             assert!(
                 log[..at].contains(&(0, true)),
-                "the reader claims a package after the source finished"
+                "the reader claims a morsel after the source finished"
             );
         }
     }
@@ -1358,12 +1358,12 @@ fn notified_from_two(seed: u64, threads: usize) {
                 let mut rng = Rng(seed ^ (at as u64 + 1) << 32);
                 loop {
                     match dispatcher.claim(None) {
-                        Next::Package(package) => {
-                            let mask = mask_of(&package.guard);
+                        Next::Morsel(morsel) => {
+                            let mask = mask_of(&morsel.guard);
                             jitter(&mut rng);
                             let before = consumed.fetch_or(mask, SeqCst);
                             assert_eq!(before & mask, 0, "the source consumes each key once");
-                            dispatcher.acknowledge(package);
+                            dispatcher.acknowledge(morsel);
                         }
                         Next::Finish { pipeline, .. } => {
                             finishes.lock().expect("no worker panics").push(pipeline.0);
@@ -1383,7 +1383,7 @@ fn notified_from_two(seed: u64, threads: usize) {
 }
 
 /// A notifying thread of a limited source waits for the workers: after each of its notifies of
-/// one key, at most `limit` packages are outstanding, and every key is consumed once.
+/// one key, at most `limit` morsels are outstanding, and every key is consumed once.
 #[test]
 fn a_limited_source_holds_its_notifying_thread_back() {
     for iteration in 1..=40u64 {
@@ -1418,11 +1418,11 @@ fn limited(seed: u64, threads: usize) {
                 let mut rng = Rng(seed ^ (at as u64 + 1) << 32);
                 loop {
                     match dispatcher.claim(None) {
-                        Next::Package(package) => {
+                        Next::Morsel(morsel) => {
                             jitter(&mut rng);
-                            let mask = mask_of(&package.guard);
+                            let mask = mask_of(&morsel.guard);
                             assert_eq!(consumed.fetch_or(mask, SeqCst) & mask, 0);
-                            dispatcher.acknowledge(package);
+                            dispatcher.acknowledge(morsel);
                         }
                         Next::Finish { pipeline, .. } => {
                             dispatcher.finish(dispatcher.pushes(pipeline))
@@ -1557,18 +1557,18 @@ fn pushed_from_several_threads(seed: u64, threads: usize) {
                 let mut rng = Rng(seed ^ (at as u64 + 1) << 32);
                 loop {
                     match dispatcher.claim(None) {
-                        Next::Package(package) if package.pipeline == PipelineId(0) => {
-                            breaker.consume_impl(InputId::ONLY, package.guard.clone());
+                        Next::Morsel(morsel) if morsel.pipeline == PipelineId(0) => {
+                            breaker.consume_impl(InputId::ONLY, morsel.guard.clone());
                             jitter(&mut rng);
-                            let mut pushes = dispatcher.pushes(package.pipeline);
+                            let mut pushes = dispatcher.pushes(morsel.pipeline);
                             pushes.push_final(&breaker);
                             dispatcher.land(pushes);
-                            dispatcher.acknowledge(package);
+                            dispatcher.acknowledge(morsel);
                         }
-                        Next::Package(package) => {
-                            let mask = mask_of(&package.guard);
+                        Next::Morsel(morsel) => {
+                            let mask = mask_of(&morsel.guard);
                             assert_eq!(read.fetch_or(mask, SeqCst) & mask, 0, "read once");
-                            dispatcher.acknowledge(package);
+                            dispatcher.acknowledge(morsel);
                         }
                         Next::Finish { pipeline, .. } => {
                             let mut pushes = dispatcher.pushes(pipeline);
@@ -1590,7 +1590,7 @@ fn pushed_from_several_threads(seed: u64, threads: usize) {
 }
 
 /// Two sources, one of the even keys and one of the odd, notified by one thread while workers
-/// claim, read by one pipeline: the reader takes a source's packages once that source finished
+/// claim, read by one pipeline: the reader takes a source's morsels once that source finished
 /// and pushed them, and consumes each key once.
 #[test]
 fn a_reader_of_two_sources() {
@@ -1606,8 +1606,8 @@ fn read_from_two(seed: u64, threads: usize) {
     let dispatcher = Dispatcher::new(vec![vec![], vec![], vec![0, 1]], 1 + (seed % 4) as usize);
     let consumed = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
     let finishes = Mutex::new(Vec::new());
-    // Each claim of a package, logged after the claim returns, and each finish, logged before
-    // the finish lets a reader claim: (pipeline, whether it is a finish, the package's keys).
+    // Each claim of a morsel, logged after the claim returns, and each finish, logged before
+    // the finish lets a reader claim: (pipeline, whether it is a finish, the morsel's keys).
     let log = Mutex::new(Vec::new());
     thread::scope(|scope| {
         let (dispatcher, consumed, finishes, log) = (&dispatcher, &consumed, &finishes, &log);
@@ -1626,14 +1626,14 @@ fn read_from_two(seed: u64, threads: usize) {
                 let mut rng = Rng(seed ^ (at as u64 + 1) << 32);
                 loop {
                     match dispatcher.claim(None) {
-                        Next::Package(package) => {
-                            let p = package.pipeline.0;
-                            let mask = mask_of(&package.guard);
+                        Next::Morsel(morsel) => {
+                            let p = morsel.pipeline.0;
+                            let mask = mask_of(&morsel.guard);
                             log.lock().expect("no worker panics").push((p, false, mask));
                             jitter(&mut rng);
                             let before = consumed[p].fetch_or(mask, SeqCst);
                             assert_eq!(before & mask, 0, "pipeline {p} consumes each key once");
-                            dispatcher.acknowledge(package);
+                            dispatcher.acknowledge(morsel);
                         }
                         Next::Finish { pipeline } => {
                             let mask = consumed[pipeline.0].load(SeqCst);
@@ -1672,15 +1672,15 @@ fn read_from_two(seed: u64, threads: usize) {
             let source = usize::from(mask & EVEN == 0);
             assert!(
                 log[..at].contains(&(source, true, 0)),
-                "the reader claims a package after source {source}, which pushed it, finished"
+                "the reader claims a morsel after source {source}, which pushed it, finished"
             );
         }
     }
 }
 
-/// A source whose workers land a push of each package they consume, before acknowledging it, while
-/// one thread notifies, and other workers claim the reader's packages from its open queue. The
-/// reader consumes each key once, and claims a package only after the push that landed it.
+/// A source whose workers land a push of each morsel they consume, before acknowledging it, while
+/// one thread notifies, and other workers claim the reader's morsels from its open queue. The
+/// reader consumes each key once, and claims a morsel only after the push that landed it.
 #[test]
 fn pushes_landed_while_workers_claim() {
     for iteration in 1..=60u64 {
@@ -1719,9 +1719,9 @@ fn landed_while_claimed(seed: u64, threads: usize) {
                 let mut rng = Rng(seed ^ (at as u64 + 1) << 32);
                 loop {
                     match dispatcher.claim(None) {
-                        Next::Package(package) => {
-                            let p = package.pipeline.0;
-                            let mask = mask_of(&package.guard);
+                        Next::Morsel(morsel) => {
+                            let p = morsel.pipeline.0;
+                            let mask = mask_of(&morsel.guard);
                             if p == 1 {
                                 log.lock().expect("no worker panics").push((false, mask));
                             }
@@ -1729,12 +1729,12 @@ fn landed_while_claimed(seed: u64, threads: usize) {
                             let before = consumed[p].fetch_or(mask, SeqCst);
                             assert_eq!(before & mask, 0, "pipeline {p} consumes each key once");
                             if p == 0 {
-                                let mut pushes = dispatcher.pushes(package.pipeline);
-                                pushes.push(&package.guard, cut);
+                                let mut pushes = dispatcher.pushes(morsel.pipeline);
+                                pushes.push(&morsel.guard, cut);
                                 log.lock().expect("no worker panics").push((true, mask));
                                 dispatcher.land(pushes);
                             }
-                            dispatcher.acknowledge(package);
+                            dispatcher.acknowledge(morsel);
                         }
                         Next::Finish { pipeline, .. } => {
                             dispatcher.finish(dispatcher.pushes(pipeline))
@@ -1768,7 +1768,7 @@ fn landed_while_claimed(seed: u64, threads: usize) {
 /// A loop's rounds in one dispatcher shared by workers, with no scope of its own: pipeline 0 is
 /// the drive, a source notified of one position per round; pipeline 1 is the body, which reads the
 /// drive's pushes; pipeline 2 is the store's step, ordered, which reads the body, follows it and
-/// takes no push of it. A step's package is one position, queued with the round's notify. Its
+/// takes no push of it. A step's morsel is one position, queued with the round's notify. Its
 /// consume opens the next round: it notifies the drive of the next position and queues the step
 /// of it, and the last step closes the drive. The store steps at each position after the body has
 /// consumed it, one position at a time and in order. A claim race lets the step run ahead of the
@@ -1802,15 +1802,15 @@ fn stepped_in_rounds(seed: u64, threads: usize) {
                 let mut rng = Rng(seed ^ (at as u64 + 1) << 32);
                 loop {
                     match dispatcher.claim(None) {
-                        Next::Package(package) => {
-                            let mask = mask_of(&package.guard);
-                            assert_eq!(mask.count_ones(), 1, "a round's package is one position");
+                        Next::Morsel(morsel) => {
+                            let mask = mask_of(&morsel.guard);
+                            assert_eq!(mask.count_ones(), 1, "a round's morsel is one position");
                             let p = u64::from(mask.trailing_zeros());
                             jitter(&mut rng);
-                            match package.pipeline.0 {
+                            match morsel.pipeline.0 {
                                 0 => {
-                                    let mut pushes = dispatcher.pushes(package.pipeline);
-                                    pushes.push(&package.guard, cut);
+                                    let mut pushes = dispatcher.pushes(morsel.pipeline);
+                                    pushes.push(&morsel.guard, cut);
                                     dispatcher.land(pushes);
                                 }
                                 1 => {
@@ -1833,7 +1833,7 @@ fn stepped_in_rounds(seed: u64, threads: usize) {
                                     }
                                 }
                             }
-                            dispatcher.acknowledge(package);
+                            dispatcher.acknowledge(morsel);
                         }
                         Next::Finish { pipeline, .. } => {
                             dispatcher.finish(dispatcher.pushes(pipeline))
@@ -1896,17 +1896,17 @@ fn row_rounds(seed: u64, threads: usize) {
                 let mut rng = Rng(seed ^ (at as u64 + 1) << 32);
                 loop {
                     match dispatcher.claim(None) {
-                        Next::Package(package) => {
+                        Next::Morsel(morsel) => {
                             jitter(&mut rng);
-                            let mask = mask_of(&package.guard);
+                            let mask = mask_of(&morsel.guard);
                             assert_eq!(mask.count_ones(), 1);
                             let position = u64::from(mask.trailing_zeros());
-                            match package.pipeline.0 {
+                            match morsel.pipeline.0 {
                                 0 => {
                                     assert_eq!(completed.load(SeqCst), (1 << position) - 1);
                                     let mut pending = request.lock().expect("no worker panics");
                                     assert!(pending.is_none(), "one row request is in flight");
-                                    *pending = Some(package);
+                                    *pending = Some(morsel);
                                     drop(pending);
                                     let guard =
                                         keys_between(position * POSITIONS, position * POSITIONS);
@@ -1914,14 +1914,14 @@ fn row_rounds(seed: u64, threads: usize) {
                                     dispatcher.queue_for(PipelineId(3), &guard);
                                 }
                                 1 => {
-                                    let mut pushes = dispatcher.pushes(package.pipeline);
-                                    pushes.push(&package.guard, cut);
+                                    let mut pushes = dispatcher.pushes(morsel.pipeline);
+                                    pushes.push(&morsel.guard, cut);
                                     dispatcher.land(pushes);
-                                    dispatcher.acknowledge(package);
+                                    dispatcher.acknowledge(morsel);
                                 }
                                 2 => {
                                     assert_eq!(consumed.fetch_or(mask, SeqCst) & mask, 0);
-                                    dispatcher.acknowledge(package);
+                                    dispatcher.acknowledge(morsel);
                                 }
                                 _ => {
                                     assert_ne!(consumed.load(SeqCst) & mask, 0);
@@ -1946,7 +1946,7 @@ fn row_rounds(seed: u64, threads: usize) {
                                         dispatcher.admit(PipelineId(1), &guard);
                                         dispatcher.queue_for(PipelineId(3), &guard);
                                     }
-                                    dispatcher.acknowledge(package);
+                                    dispatcher.acknowledge(morsel);
                                 }
                             }
                         }

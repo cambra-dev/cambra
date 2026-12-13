@@ -1,6 +1,6 @@
 //! Compiled programs run end to end through `crate::interpreter::dispatcher::run_program`: the
 //! dispatcher drives every pipeline breaker in the sink's producer chain on one thread, and the
-//! sink's own pipeline pulls its producer one package at a time. Each answer is checked against
+//! sink's own pipeline pulls its producer one morsel at a time. Each answer is checked against
 //! a fixed expected value.
 
 use crate::interpreter::TestDataSource;
@@ -2626,7 +2626,7 @@ fn with_absent_keys() -> Vec<Batch> {
 
 /// Three deliveries of `source1`, one key each: key 0 with it complete; key 2 with only keys
 /// through 1 complete, so key 1 never arrives and the drive holds key 2 past the delivery's
-/// package; then key 3 and the rest. Each valued one more than the key.
+/// morsel; then key 3 and the rest. Each valued one more than the key.
 /// Keys 1 and 2 delivered while only key 0 is complete, then the rest: two items ahead of their
 /// completion, which a transaction's drive finishes one after the other.
 fn with_two_items_ahead_of_their_completion() -> Vec<Batch> {
@@ -3989,7 +3989,7 @@ fn one_key_batches_then_empty(batches: u64) -> Vec<Batch> {
     all
 }
 
-/// Main-output packages produce the expected values and a terminal completion statement.
+/// Main-output morsels produce the expected values and a terminal completion statement.
 #[rstest_log::rstest]
 #[case::a_map("[x * 10 for x in source1()]", "[u0: 10, u1: 20, u2: 30]")]
 #[case::a_filter_dropping_a_key("[x for x in source1() if x != 2]", "[u0: 1, u2: 3]")]
@@ -5744,7 +5744,7 @@ fn a_sink_over_live_tuple_rows_writes_each_delivery_before_the_source_closes(
 }
 
 /// A loop over a map literal inside another loop: the inner loop's `MapAggregate` reads a
-/// `MapResult` chain whose inner `MapResult` restates the outermost keys only. Its packages
+/// `MapResult` chain whose inner `MapResult` restates the outermost keys only. Its morsels
 /// name the inner level, and a pull of the chain there pulls that `MapResult` at its outermost
 /// keys and cuts the answer (`TileProducer::get`), so each number of workers answers what one
 /// worker answers.

@@ -1807,7 +1807,7 @@ pub(crate) fn projection_of_one_value(name: &str, what: &str, guard: &TileGuard)
     }
 }
 
-/// Which of a breaker's inputs a work package, a tiling or a release is of, by its index from 0. A
+/// Which of a breaker's inputs a morsel, a tiling or a release is of, by its index from 0. A
 /// breaker of one input has only [`InputId::ONLY`].
 #[derive(Clone, Copy)]
 pub struct InputId(pub usize);
@@ -1817,7 +1817,7 @@ impl InputId {
     pub const ONLY: InputId = InputId(0);
 }
 
-/// The end of a pipeline, as the dispatcher drives it: it consumes the pipeline's work packages.
+/// The end of a pipeline, as the dispatcher drives it: it consumes the pipeline's morsels.
 /// [`consume_impl`] pulls the breaker's input at a guard, merges the answer, and releases the
 /// input at what the answer stated once it has taken delivery of it, so the driver handles no
 /// tile. A breaker that also answers pulls from that state is a [`BreakingProducer`], which pushes
@@ -1827,10 +1827,10 @@ impl InputId {
 ///
 /// [`consume_impl`]: Self::consume_impl
 pub trait Breaker {
-    /// Whether packages naming disjoint regions of the input may run this breaker's consume at
-    /// once. The dispatcher runs a package beside others only where the input is also keyed by
+    /// Whether morsels naming disjoint regions of the input may run this breaker's consume at
+    /// once. The dispatcher runs a morsel beside others only where the input is also keyed by
     /// ordered keys (`src/interpreter/design-dispatcher.md`, "Shared native pipeline execution").
-    /// A breaker whose consume depends on the order of its packages answers `false`.
+    /// A breaker whose consume depends on the order of its morsels answers `false`.
     fn consumes_concurrently(&self) -> bool {
         true
     }
@@ -1839,7 +1839,7 @@ pub trait Breaker {
     /// consumed input after dropping the output-state lock.
     fn consume_impl(&self, input: InputId, guard: TileGuard);
 
-    /// Consume one package and buffer its incremental publications before acknowledgement.
+    /// Consume one morsel and buffer its incremental publications before acknowledgement.
     /// A breaker with concurrent, incremental output records completion in its native state.
     fn consume_for_dispatch(&self, input: InputId, guard: TileGuard, pushes: &mut Pushes<'_>) {
         self.consume_impl(input, guard);
@@ -1854,13 +1854,13 @@ pub trait Breaker {
         false
     }
 
-    /// The tiling of input `input`, which `consume_impl` pulls: what a package's guard is a guard of, and
-    /// what a source pipeline's first packages cut.
+    /// The tiling of input `input`, which `consume_impl` pulls: what a morsel's guard is a guard of, and
+    /// what a source pipeline's first morsels cut.
     fn input_tiling(&self, input: InputId) -> Tiling;
 
     /// The guard this breaker has released of input `input`. Before the breaker's
     /// [`finish`](Self::finish), a debug build checks that it covers the union of the guards of
-    /// every package the pipeline acknowledged, closed over the input's positions
+    /// every morsel the pipeline acknowledged, closed over the input's positions
     /// (`crate::interpreter::dispatcher::finish_pipeline`). A breaker releases what its input
     /// stated complete, so a region acknowledged and not released holds cells that never arrived,
     /// and a finish would push what rests on them.
@@ -1871,10 +1871,10 @@ pub trait Breaker {
     /// that answers `None` pushes nothing, after a consume or at a finish.
     fn as_producer(&self) -> Option<&dyn BreakingProducer>;
 
-    /// Finish once the pipeline has consumed every package and nothing more can be queued for it,
+    /// Finish once the pipeline has consumed every morsel and nothing more can be queued for it,
     /// the breaker's last call. The default pushes what a
     /// producer's [`final_guard`](BreakingProducer::final_guard) names and no push named before,
-    /// as one morsel per work package ([`morsels`](TileProducer::morsels)); an empty guard
+    /// in morsels ([`morsels`](TileProducer::morsels)); an empty guard
     /// pushes nothing. It wakes no one.
     ///
     /// # Panics
@@ -1891,7 +1891,7 @@ pub trait Breaker {
 /// `complete` states which output is immutable. After each consume, the driver publishes
 /// progress where [`pushes_while_consuming`](Self::pushes_while_consuming) permits it; otherwise
 /// it publishes in a later pass. The dispatcher calls [`Breaker::finish`] after the queue closes
-/// and every package is acknowledged.
+/// and every morsel is acknowledged.
 /// A placed producer's [`get_impl`](TileProducer::get_impl) reads state without pulling its input.
 pub trait BreakingProducer: TileProducer + Breaker {
     /// Announce readable output to the current plan, on subscription and as the output advances.
@@ -2244,7 +2244,7 @@ pub trait TileProducer: Send + Sync {
         };
         let asked = cfg!(debug_assertions).then(|| projection_guard.clone());
         // What the producer released before the pull began, which the answer must not hold. A
-        // release that lands while the pull runs comes from another package's thread; the answer
+        // release that lands while the pull runs comes from another morsel's thread; the answer
         // can predate it.
         let released_before = cfg!(debug_assertions).then(|| self.withheld_guard());
         // Read only where the history check runs, which a release build skips.

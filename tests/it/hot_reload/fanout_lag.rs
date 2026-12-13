@@ -104,7 +104,7 @@ fn a_stdin_feed_resumes_after_the_cut_when_its_other_writer_is_edited() {
                 .flatten()
         })
         .collect();
-    // A `main` output hands each package's answer as the package finishes, in no order, so the
+    // A `main` output hands each morsel's answer as the morsel finishes, in no order, so the
     // values are compared sorted. Sorted, each value extends the one before it, as the
     // accumulation built them.
     printed.sort_unstable();
@@ -121,7 +121,7 @@ fn a_stdin_feed_resumes_after_the_cut_when_its_other_writer_is_edited() {
 
 /// The values a feed of [`DELIVERED`] over a live `source1()` emits when the items arrive one at
 /// a time and a reload that edits the second writer comes before each batch named in `cuts`,
-/// each run to a drained boundary at `morsel_rows` rows to a work package.
+/// each run to a drained boundary at `morsel_rows` rows to a morsel.
 fn feed_across_reloads(reads_n: bool, cuts: &[usize], morsel_rows: usize) -> Vec<String> {
     let mut feed = LiveFeed::start(reads_n);
     let mut emitted = Vec::new();
@@ -207,7 +207,7 @@ impl LiveFeed {
             .expect("only the second writer changed");
     }
 
-    /// Run `branch` to a drained boundary at `morsel_rows` rows to a work package, and return
+    /// Run `branch` to a drained boundary at `morsel_rows` rows to a morsel, and return
     /// what its `main` emitted.
     fn run(&mut self, branch: &str, morsel_rows: usize) -> Vec<String> {
         struct Pause;
@@ -540,7 +540,7 @@ fn rebuilt_readers_state_the_prefix_their_predecessors_released_complete() {
 
 /// Readers rebuilt by a reload that no later row reaches state the positions their predecessors
 /// released complete. The run after the reload adds no row, and the source then closes with no new
-/// row, so every package the rebuilt readers take names only inherited positions and the source's
+/// row, so every morsel the rebuilt readers take names only inherited positions and the source's
 /// end. Each sink holds each position once, written by the version that decided it.
 #[rstest::rstest]
 #[case::drained_before_the_close(true)]
@@ -578,11 +578,11 @@ fn rebuilt_readers_with_no_later_row_state_the_inherited_prefix_complete(
 }
 
 /// A reader rebuilt to read the feed directly states the positions its predecessor released
-/// complete, though its first package names nothing else. Version 1 writes `v * 2` to `a`, and
+/// complete, though its first morsel names nothing else. Version 1 writes `v * 2` to `a`, and
 /// `b` waits on `hold_b`, so the fan-out still holds positions 0 through 3 when version 2 makes
 /// `a` read `v` itself. The memo version 2 builds over `a`'s slot starts where its predecessor
 /// released, and the fan-out pushes the positions it holds, all of which that release covers. The
-/// memo has stated none of them, so it reads the package, and the run finishes with each position
+/// memo has stated none of them, so it reads the morsel, and the run finishes with each position
 /// written once, by the version that decided it.
 #[test]
 fn a_rebuilt_direct_reader_states_positions_its_sibling_still_holds() {

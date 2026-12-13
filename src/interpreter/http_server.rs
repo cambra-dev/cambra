@@ -1129,7 +1129,7 @@ mod tests {
         *slot.write().unwrap() = Some(Box::new(source));
         entry.place(PipelineId(1), tiling);
         let breaker = SinkBreaker::new(slot, sink.clone());
-        let package = |keys: Predicate| {
+        let morsel = |keys: Predicate| {
             let headers = Projection::of_field(&tuple_field(1), Projection::Everything);
             let region = Projection::within(
                 CurryLevel::OUTERMOST,
@@ -1145,7 +1145,7 @@ mod tests {
             );
             arrival.guard
         };
-        breaker.consume_in_pipeline(InputId::ONLY, package(key(0).union(&key(1))));
+        breaker.consume_in_pipeline(InputId::ONLY, morsel(key(0).union(&key(1))));
         let mut wire = String::new();
         fast.read_to_string(&mut wire).unwrap();
         assert!(wire.ends_with("fast"), "{wire}");
@@ -1153,7 +1153,7 @@ mod tests {
         assert_eq!(breaker.input_released(InputId::ONLY).whole_keys(), key(1));
 
         *held.write().unwrap() = rows(payload, key(0).union(&key(1)));
-        breaker.consume_in_pipeline(InputId::ONLY, package(key(0)));
+        breaker.consume_in_pipeline(InputId::ONLY, morsel(key(0)));
         wire.clear();
         slow.read_to_string(&mut wire).unwrap();
         assert!(

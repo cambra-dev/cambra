@@ -26,7 +26,7 @@ use crate::interpreter::{BaseType, DataSink, Extent};
 /// breaker's input is placed in the pipeline: the [`Entry`] there for a breaker in a chain, the
 /// sink's consumer for a sink, and the entry before the driver's consumer for the `main` output
 /// (`CompiledOutput::main_entry`). A pipeline pulls only its breaker's input, and a sink's pipeline
-/// pulls the sink's producer, so a sink receives its producer's answer one package at a time, and
+/// pulls the sink's producer, so a sink receives its producer's answer one morsel at a time, and
 /// the `main` output its answers merged at its finish ([`run_program_into`]). A sink is done once
 /// its producer is released whole; the run ends with one pull of each sink, which signals
 /// `CompiledProgram::done` once every sink is. It answers what it planned for each pipeline, in
@@ -137,9 +137,9 @@ fn collect_run(
 }
 
 /// [`run_program_polling`] handing `main` the answers of the `main` output (`SinkBreaker::main`):
-/// with no live source, one answer at the output pipeline's finish, its packages' answers merged
+/// with no live source, one answer at the output pipeline's finish, its morsels' answers merged
 /// with what the producer states complete; over a live
-/// source, each package's answer as it is consumed, and at the finish the answer that states the
+/// source, each morsel's answer as it is consumed, and at the finish the answer that states the
 /// output complete. The answers add up to a terminal one. The driver of a program that reads a live
 /// source prints each delivery's part of the `main` output as it arrives. It answers what it
 /// planned for each pipeline, in pipeline order.
@@ -152,7 +152,7 @@ fn collect_run(
 ///
 /// Where [`run`] panics. In a debug build, where a run that returns has not released the `main`
 /// output's producer whole, where the pull at the output's finish answers a key or a value no
-/// package consumed, and where the answers do not add up to a terminal one.
+/// morsel consumed, and where the answers do not add up to a terminal one.
 pub fn run_program_into(
     program: &mut CompiledProgram,
     morsel_rows: usize,
@@ -266,7 +266,7 @@ pub trait RunObserver {
 
     /// The pass has polled its live sources and notified no pipeline yet.
     fn polled(&mut self) {}
-    /// No package or finish is claimed and incomplete, and none is claimable. `changed` says
+    /// No morsel or finish is claimed and incomplete, and none is claimable. `changed` says
     /// whether the pass notified a pipeline or closed one. `Break` ends the run here.
     fn drained(&mut self, changed: bool) -> ControlFlow<()>;
 }
@@ -510,7 +510,7 @@ fn run_targets(
             {
                 unplace(&planner.placements, targets);
                 return Err(Refused(format!(
-                    "a source's arrivals reach {} as a region that is no projection of its keys, which no package names",
+                    "a source's arrivals reach {} as a region that is no projection of its keys, which no morsel names",
                     planner.names[id]
                 )));
             }
@@ -547,7 +547,7 @@ fn run_targets(
     if !external.is_empty() {
         for ((_, _, entry), breaker) in targets.iter().zip(&sink_breakers) {
             if let TargetEntry::Main(_) = entry {
-                breaker.hand_each_package();
+                breaker.hand_each_morsel();
             }
         }
     }
@@ -652,12 +652,12 @@ fn claim_until_quiescent(
             }
         };
         match next {
-            Next::Package(package) => {
-                let pipeline = package.pipeline;
+            Next::Morsel(morsel) => {
+                let pipeline = morsel.pipeline;
                 if workers.admits(pipeline) {
-                    workers.consume_on_coordinator(dispatcher, package, &mut claim_reach);
+                    workers.consume_on_coordinator(dispatcher, morsel, &mut claim_reach);
                 } else {
-                    consume_with(dispatcher, &mut claim_reach, package);
+                    consume_with(dispatcher, &mut claim_reach, morsel);
                 }
             }
             Next::Finish { pipeline } => {
@@ -704,7 +704,7 @@ impl Drop for SinksUnplacedOnUnwind<'_> {
 }
 
 /// Unplace every entry `placements` holds and every sink consumer of `targets`: a refused run
-/// runs nothing and leaves nothing placed. An entry left placed takes a delivery as a package of a
+/// runs nothing and leaves nothing placed. An entry left placed takes a delivery as a morsel of a
 /// pipeline that no dispatcher holds instead of passing it to its inline reader
 /// (`Entry::notify`).
 fn unplace(placements: &[Vec<Placement>], targets: &[RunTarget]) {
@@ -1268,7 +1268,7 @@ fn lands_as_morsels(
     };
     match (landed(first), landed(second)) {
         // Disjoint inner keys can still read and release the same enclosing
-        // group. Only forward separate packages for independent outer rows.
+        // group. Only forward separate morsels for independent outer rows.
         (Some(first), Some(second)) => first
             .touched_keys()
             .intersect(&second.touched_keys())
@@ -1277,9 +1277,9 @@ fn lands_as_morsels(
     }
 }
 
-/// Whether packages of `breaker`'s pipeline run beside each other: the breaker consumes
+/// Whether morsels of `breaker`'s pipeline run beside each other: the breaker consumes
 /// concurrently ([`Breaker::consumes_concurrently`]) and its input is keyed by ordered keys. A
-/// package names keys at any level of the input, since every producer answers a projection at every
+/// morsel names keys at any level of the input, since every producer answers a projection at every
 /// level, widening a pull at keys it does not restate and cutting the answer after
 /// (`TileProducer::get`).
 fn consumes_at_once(breaker: &dyn Breaker) -> bool {
@@ -1388,25 +1388,25 @@ impl Deliveries {
 
     /// Preserve each producer's cuts, excluding overlaps and work already released.
     /// Inherited completion covers reclaimed keys, even when the input released those keys.
-    fn packages(
+    fn pending_morsels(
         &self,
         input: &Tiling,
         released: &TileGuard,
     ) -> (Vec<TileGuard>, Option<TileGuard>) {
         let mut queued = input.empty_guard();
-        let mut packages = Vec::new();
+        let mut morsels = Vec::new();
         for region in &self.morsels {
             let fresh = guard_minus(region, &queued);
             if let Some(pending) = unreleased(&fresh, released, input) {
                 queued = queued.union(&pending);
-                packages.push(pending);
+                morsels.push(pending);
             }
         }
         let inherited = self
             .inherited
             .as_ref()
             .and_then(|g| nonempty(guard_minus(g, &queued)));
-        (packages, inherited)
+        (morsels, inherited)
     }
 }
 
@@ -1503,7 +1503,7 @@ fn poll_sources(
             reach(pipeline, &mut |breaker, input| {
                 released = Some(breaker.input_released(input))
             });
-            let (pending, inherited) = at.packages(input, &released.unwrap());
+            let (pending, inherited) = at.pending_morsels(input, &released.unwrap());
             if let Some(guard) = inherited {
                 dispatcher.queue_for(pipeline, &guard);
             }
@@ -1791,8 +1791,8 @@ mod tests {
                     )
                 };
                 assert_eq!(arrivals[0].morsels, expected);
-                let (packages, _) = arrivals[0].packages(&input, &input.empty_guard());
-                for piece in packages {
+                let (morsels, _) = arrivals[0].pending_morsels(&input, &input.empty_guard());
+                for piece in morsels {
                     dispatcher.admit(id, &piece);
                 }
                 assert_eq!(dispatcher.outstanding(id), expected.len());
@@ -1879,13 +1879,13 @@ mod tests {
         let mut second = Deliveries::default();
         second.morsels.push(keys(&[5]));
         second.inherit(keys(&[5]));
-        let mut packages = Vec::new();
+        let mut morsels = Vec::new();
         for (reader, delivery) in [(1, first), (2, second)] {
-            let (regular, inherited) = delivery.packages(&input, &input.empty_guard());
-            packages.extend(inherited.into_iter().chain(regular).map(|g| (reader, g)));
+            let (regular, inherited) = delivery.pending_morsels(&input, &input.empty_guard());
+            morsels.extend(inherited.into_iter().chain(regular).map(|g| (reader, g)));
         }
         assert_eq!(
-            packages,
+            morsels,
             [
                 (1, keys(&[0, 5, 6])),
                 (1, keys(&[1, 2])),
@@ -2076,20 +2076,20 @@ mod tests {
         };
         let transition = store.write();
         let (Next::Finish { pipeline }, Some(peer_claim)) = next() else {
-            panic!("a busy seed package leaves the peer finish claimable");
+            panic!("a busy seed morsel leaves the peer finish claimable");
         };
         assert_eq!(pipeline, peer);
         drop(peer_claim);
         dispatcher.finish(dispatcher.pushes(peer));
         drop(transition);
 
-        let (Next::Package(package), Some(claim)) = next() else {
-            panic!("the seed package becomes eligible")
+        let (Next::Morsel(morsel), Some(claim)) = next() else {
+            panic!("the seed morsel becomes eligible")
         };
-        assert_eq!(package.pipeline, seed);
+        assert_eq!(morsel.pipeline, seed);
         assert!(store.try_write().is_err());
         drop(claim);
-        dispatcher.acknowledge(package);
+        dispatcher.acknowledge(morsel);
 
         let transition = store.write();
         assert!(
