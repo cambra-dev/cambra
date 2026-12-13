@@ -154,25 +154,30 @@ struct ConstantProducer {
     operator: Arc<Constant>,
 }
 
-impl TileProducer for ConstantProducer {
-    fn morsels(&self, guard: &TileGuard, rows: usize) -> Vec<TileGuard> {
-        let Tile::DataFunction { domain, .. } = &self.operator.tile else {
-            return vec![guard.clone()];
+impl Source for Constant {
+    fn morsels(&self, fresh: &Projection, rows: usize) -> Vec<Projection> {
+        debug_assert_eq!(fresh, &Projection::Everything);
+        let Tile::DataFunction { domain, .. } = &self.tile else {
+            return vec![fresh.clone()];
         };
-        if domain.len() <= rows
-            || !self
-                .tiling()
-                .domain_extent()
-                .is_some_and(|extent| keys_have_order(&extent))
-        {
-            return vec![guard.clone()];
+        let extent = self
+            .tiling()
+            .domain_extent()
+            .expect("a collection has a domain");
+        if domain.len() <= rows || !keys_have_order(&extent) {
+            return vec![fresh.clone()];
         }
-        let keys = self
-            .operator
-            .tile
-            .live_keys()
-            .expect("a collection holds keys");
-        cut_at_keys(guard, keys.map(|(_, key)| key), rows, self.tiling())
+        let keys = self.tile.live_keys().expect("a collection holds keys");
+        cut_region_at_keys(&Predicate::True, keys.map(|(_, key)| key), rows, &extent)
+            .into_iter()
+            .map(Projection::admitting)
+            .collect()
+    }
+}
+
+impl TileProducer for ConstantProducer {
+    fn source(&self) -> Arc<dyn Source> {
+        self.operator.clone()
     }
 
     fn state_info(&self) -> ProducerStateInfo {

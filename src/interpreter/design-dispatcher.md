@@ -80,7 +80,7 @@ consumed input (`rows_named_in`). The planner records each pipeline's consumed i
 
 Compilation builds the subscribed graph without executing its outputs. A planning refusal occurs
 before execution consumes anything. Refusals include an unsupported store shape,
-a shared producer without the required fan-out, and a live source whose arrivals cannot reach its
+a shared producer without the required fan-out, and a subscription whose arrivals cannot reach its
 pipeline as supported regions. The store restrictions are specified in
 [A store as a breaker](design-operators.md#a-store-as-a-breaker).
 
@@ -211,20 +211,21 @@ its dependencies. Once the decision is available, the writer publishes a proposa
 ## Morsels from producers
 
 The producer chooses cuts in its own keys before a notification passes through the subscription.
-A breaker cuts its newly published output. A static leaf supplies its opening cuts during planning.
-Both use `TileProducer::morsels`. A constant collection counts its held keys in order, and a
-static range counts its remaining positions. Gaps and the tail after the last key travel with
-the cuts, so the pieces together announce the whole domain. A scalar or an empty collection
-announces everything in one piece.
+A breaker cuts its newly published output with `TileProducer::morsels`. For each leaf the
+planner keeps the source returned by `TileProducer::source` and its consumer. On every poll,
+`Leaf::poll` takes the difference between `Source::available` and the previous announcement.
+It asks `Source::morsels` to partition that difference.
 
-A live leaf asks its source for cuts when it learns which keys are newly decided
-(`DataSourceDomainExtentImpl::morsels`). The test source cuts at held keys. HTTP and stdin
-sources supply each arrival whole. Static operands announce first so an aligned reader can
-forward each live morsel when the first poll already decides the whole range.
+A constant collection counts its held keys in order, and a range counts its remaining
+positions. Gaps and the tail after the last key travel with the cuts. A scalar or an empty
+collection announces everything in one piece. An external range asks its data source for
+cuts. The test source cuts at held keys. HTTP and stdin supply each arrival whole.
 
-`Leaf::poll` sends the pieces through the same consumer for all readers. A leaf delivers
-the region whole when the first two cuts touch the same outer row at any reader
-(`lands_as_morsels`). Independent inner keys can still read and release the same group.
+A leaf delivers the region whole when the first two cuts touch the same outer row at any
+reader (`lands_as_morsels`). Independent inner keys can still read and release the same group.
+`announce` sends single-piece whole operands first so an aligned reader can forward each
+morsel of a range even when its first poll already decides every key.
+
 `Deliveries::packages` subtracts work already queued by another path and work already released.
 The dispatcher admits each remaining piece as one package, even when the reader's keys are
 spaced differently from the producer's.

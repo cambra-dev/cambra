@@ -18,8 +18,8 @@ use std::{collections::HashMap, sync::Arc};
 use super::*;
 use crate::ccl::TagMap;
 use crate::interpreter::{
-    BaseType, ColumnValue, Consumer, DataSourceDomainExtentImpl, Extent, Projection,
-    SubscribeContext, UnionArm, Value, notifications::shared_consumer,
+    BaseType, ColumnValue, Consumer, Extent, Projection, SubscribeContext, UnionArm, Value,
+    notifications::shared_consumer,
 };
 
 /// Produces a function tile whose domain and codomain both equal `extent`.
@@ -292,13 +292,66 @@ fn iterate_record(fields: &HashMap<SmolStr, Extent>, producer: &str) -> Tile {
     Tile::cartesian_product(data)
 }
 
-impl TileProducer for IterateExtentProducer {
-    fn morsels(&self, guard: &TileGuard, rows: usize) -> Vec<TileGuard> {
-        let Iteration::Direct(remaining) = &self.iteration else {
-            return vec![guard.clone()];
+impl Source for Extent {
+    fn available(&self) -> Projection {
+        Projection::admitting(self.complete_region())
+    }
+
+    fn morsels(&self, fresh: &Projection, rows: usize) -> Vec<Projection> {
+        let keys = match fresh {
+            Projection::Everything => &Predicate::True,
+            Projection::Keys { keys, .. } => keys,
+            _ => unreachable!("a range yields outermost keys"),
         };
-        let extent = remaining.read().unwrap_or_else(PoisonError::into_inner);
-        crate::interpreter::dispatcher::cut_extent(&extent, guard, rows)
+        let cuts = match self {
+            Extent::UIntRange(_) => crate::interpreter::dispatcher::cut_extent(self, keys, rows),
+            Extent::DataSourceDomain(source) => source
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .morsels(keys, rows),
+            _ => return vec![fresh.clone()],
+        };
+        cuts.into_iter().map(Projection::admitting).collect()
+    }
+
+    fn probe_region(&self) -> Projection {
+        fn probe(extent: &Extent) -> Predicate {
+            match extent {
+                Extent::Record(fields) => Predicate::record(
+                    fields
+                        .iter()
+                        .map(|(name, extent)| (name.clone(), probe(extent)))
+                        .collect(),
+                ),
+                Extent::Union(arms) => {
+                    Predicate::over_every_tag(arms.map(|_, extent| probe(extent)))
+                }
+                Extent::DataSourceDomain(_) => Predicate::point(Value::UInt(0)),
+                _ => Predicate::True,
+            }
+        }
+        Projection::admitting(probe(self))
+    }
+
+    fn visit_sources(&self, visit: &mut dyn FnMut(&ExternalSource)) {
+        self.for_each_source(&mut |source| visit(source));
+    }
+}
+
+impl TileProducer for IterateExtentProducer {
+    fn source(&self) -> Arc<dyn Source> {
+        // Snapshot the remaining positions after a release. External handles in
+        // the extent continue to report progress after placement.
+        Arc::new(match &self.iteration {
+            Iteration::Direct(remaining) => remaining
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+            Iteration::Cartesian(_) => self
+                .tiling()
+                .domain_extent()
+                .expect("an iterator has a domain"),
+        })
     }
 
     impl_producer_base!();
@@ -311,15 +364,6 @@ impl TileProducer for IterateExtentProducer {
                 .unwrap_or_else(PoisonError::into_inner)
                 .state_info(),
         }
-    }
-
-    fn data_sources(&self) -> Vec<Arc<RwLock<dyn DataSourceDomainExtentImpl>>> {
-        let mut sources = Vec::new();
-        self.tiling()
-            .domain_extent()
-            .expect("an iterator has a domain")
-            .for_each_source(&mut |source| sources.push(source.clone()));
-        sources
     }
 
     fn get_impl(&self, projection_guard: TileGuard) -> Tile {

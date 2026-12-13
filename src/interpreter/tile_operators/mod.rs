@@ -1766,13 +1766,7 @@ pub(crate) fn cut_region_at_keys(
     });
     keys.dedup();
     let cuts: Vec<Value> = keys.into_iter().skip(rows).step_by(rows).collect();
-    cut_before(region, &cuts, domain)
-        .into_iter()
-        .map(|morsel| match morsel {
-            TileGuard::Function(FunctionGuard::Domain(keys)) => keys,
-            _ => unreachable!("a cut of keys is a region of keys"),
-        })
-        .collect()
+    split_before(region, &cuts, domain)
 }
 
 /// Whether `key` has an order among the keys of its type: every value but a function, as
@@ -1790,7 +1784,7 @@ fn has_order(key: &Value) -> bool {
 /// which ascend: the keys below the first cut, then from each cut up to the next, then from the
 /// last cut up. Every cut lies in `region`, so each morsel is non-empty but the first, which is
 /// non-empty when `region` names a key below the first cut.
-pub(crate) fn cut_before(region: &Predicate, cuts: &[Value], domain: &Extent) -> Vec<TileGuard> {
+pub(crate) fn split_before(region: &Predicate, cuts: &[Value], domain: &Extent) -> Vec<Predicate> {
     let mut morsels = Vec::with_capacity(cuts.len() + 1);
     let mut below_last = Predicate::False;
     for cut in cuts {
@@ -1800,6 +1794,11 @@ pub(crate) fn cut_before(region: &Predicate, cuts: &[Value], domain: &Extent) ->
     }
     morsels.push(region.minus(&below_last));
     morsels
+}
+
+/// The same cuts as [`split_before`], as guards for a collection.
+pub(crate) fn cut_before(region: &Predicate, cuts: &[Value], domain: &Extent) -> Vec<TileGuard> {
+    split_before(region, cuts, domain)
         .into_iter()
         .map(|morsel| TileGuard::Function(FunctionGuard::Domain(morsel)))
         .collect()
@@ -2105,6 +2104,32 @@ pub(crate) fn compact_answer(
     answer.compact();
     dropped
 }
+
+/// An external handle the run coordinator polls once per pass.
+pub type ExternalSource = Arc<RwLock<dyn DataSourceDomainExtentImpl>>;
+
+/// A leaf's side of a subscription. The coordinator keeps this handle after it
+/// releases the producer chain. A leaf without external inputs is ready in full.
+pub trait Source: Send + Sync {
+    fn available(&self) -> Projection {
+        Projection::Everything
+    }
+
+    /// Partition the newly decided region, including keys known to be absent.
+    fn morsels(&self, fresh: &Projection, _rows: usize) -> Vec<Projection> {
+        vec![fresh.clone()]
+    }
+
+    /// A representative announcement for tracing the subscription before polling.
+    fn probe_region(&self) -> Projection {
+        Projection::Everything
+    }
+
+    fn visit_sources(&self, _visit: &mut dyn FnMut(&ExternalSource)) {}
+}
+
+struct Whole;
+impl Source for Whole {}
 
 /// Live runtime counterpart of a [`TileOperator`].
 ///
@@ -2523,11 +2548,9 @@ pub trait TileProducer: Send + Sync {
         self.visit_input_producers(visit);
     }
 
-    /// The data sources this producer reads its keys from, where it is a range over a source's
-    /// domain: a dispatched run notifies the pipeline above it of what each source yields.
-    /// Empty for every other producer.
-    fn data_sources(&self) -> Vec<Arc<RwLock<dyn DataSourceDomainExtentImpl>>> {
-        Vec::new()
+    /// The source to poll when this producer is a leaf of the chain.
+    fn source(&self) -> Arc<dyn Source> {
+        Arc::new(Whole)
     }
 
     /// The canonical subscription this forwarding reader exposes to the execution plan.

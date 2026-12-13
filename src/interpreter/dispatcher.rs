@@ -2216,19 +2216,23 @@ fn cut_range(input: &Tiling, region: &TileGuard, rows: usize) -> Vec<TileGuard> 
     let Some(domain) = input.domain_extent() else {
         return vec![region.clone()];
     };
-    cut_extent(&domain, region, rows)
+    let TileGuard::Function(FunctionGuard::Domain(keys)) = region else {
+        return vec![region.clone()];
+    };
+    cut_extent(&domain, keys, rows)
+        .into_iter()
+        .map(|keys| TileGuard::Function(FunctionGuard::Domain(keys)))
+        .collect()
 }
 
 /// Count held positions when choosing cuts. The pieces still cover the whole
 /// announced region, including gaps and the tail beyond the final held key.
-pub(super) fn cut_extent(domain: &Extent, region: &TileGuard, rows: usize) -> Vec<TileGuard> {
-    let (Extent::UIntRange(positions), TileGuard::Function(FunctionGuard::Domain(keys))) =
-        (domain, region)
-    else {
-        return vec![region.clone()];
+pub(super) fn cut_extent(domain: &Extent, keys: &Predicate, rows: usize) -> Vec<Predicate> {
+    let Extent::UIntRange(positions) = domain else {
+        return vec![keys.clone()];
     };
     let Some(range) = closed_runs(positions, |at| Some(u128::from(*at)), None) else {
-        return vec![region.clone()];
+        return vec![keys.clone()];
     };
     let runs = match keys {
         Predicate::True => range,
@@ -2236,13 +2240,17 @@ pub(super) fn cut_extent(domain: &Extent, region: &TileGuard, rows: usize) -> Ve
             // An unbounded end of a run of keys is the first or last `u64`.
             let Some(held) = closed_runs(held, uint_position, Some((0, u128::from(u64::MAX))))
             else {
-                return vec![region.clone()];
+                return vec![keys.clone()];
             };
             intersect_runs(&range, &held)
         }
-        _ => return vec![region.clone()],
+        _ => return vec![keys.clone()],
     };
-    let morsels = cut_before(keys, &cuts_every(runs, rows as u128), domain);
+    let morsels = crate::interpreter::tile_operators::split_before(
+        keys,
+        &cuts_every(runs, rows as u128),
+        domain,
+    );
     #[cfg(test)]
     MORSELS_SEEDED.with(|seeded| seeded.set(seeded.get() + morsels.len()));
     morsels

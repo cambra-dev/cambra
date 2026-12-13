@@ -1597,7 +1597,7 @@ fn a_loop_over_a_live_source(
         let (value, planned) = dispatched_live(source, rows, batches);
         assert_eq!(value, Value::Int(expected), "over {delivery}");
         assert!(
-            planned.iter().any(|plan| plan.live),
+            planned.iter().any(|plan| plan.external_inputs > 0),
             "the graph has a pipeline observing the live input over {delivery}: {planned:?}"
         );
     }
@@ -1739,7 +1739,7 @@ fn a_loop_over_a_let_bound_map_of_a_live_source(
     assert!(
         planned
             .iter()
-            .any(|plan| plan.live && plan.name.starts_with("Memo")),
+            .any(|plan| plan.external_inputs > 0 && plan.name.starts_with("Memo")),
         "the map's `Memo` is a live pipeline: {planned:?}"
     );
     assert!(
@@ -1782,7 +1782,7 @@ fn a_transaction_over_a_live_source(
         assert!(
             planned
                 .iter()
-                .any(|plan| plan.live && plan.name.starts_with("TransactDriver")),
+                .any(|plan| plan.external_inputs > 0 && plan.name.starts_with("TransactDriver")),
             "the transaction store is the live source pipeline over {delivery}: {planned:?}"
         );
     }
@@ -1816,7 +1816,7 @@ fn two_writers_over_a_live_source(
     assert_eq!(
         planned
             .iter()
-            .filter(|plan| plan.live && plan.name.starts_with("TransactDriver"))
+            .filter(|plan| plan.external_inputs > 0 && plan.name.starts_with("TransactDriver"))
             .count(),
         2,
         "each writer's pipeline is a live source pipeline: {planned:?}"
@@ -2817,7 +2817,7 @@ fn a_loop_over_a_source_completed_in_one_delivery(#[values(1, usize::MAX)] rows:
     assert!(
         planned
             .iter()
-            .any(|plan| plan.live && plan.name.starts_with("InductionDriver")),
+            .any(|plan| plan.external_inputs > 0 && plan.name.starts_with("InductionDriver")),
         "the driver runs on live source arrivals: {planned:?}"
     );
 }
@@ -2851,7 +2851,7 @@ fn a_sum_over_a_live_source(#[values(1, 2, usize::MAX)] rows: usize) {
     );
     assert_eq!(value, Value::Int(15));
     assert!(
-        planned.iter().any(|plan| plan.live),
+        planned.iter().any(|plan| plan.external_inputs > 0),
         "a source pipeline over the live source: {planned:?}"
     );
 }
@@ -2975,13 +2975,13 @@ fn a_let_bound_map_over_a_live_source(#[values(1, usize::MAX)] rows: usize) {
     assert!(
         planned
             .iter()
-            .any(|plan| plan.live && plan.name.starts_with("Memo")),
+            .any(|plan| plan.external_inputs > 0 && plan.name.starts_with("Memo")),
         "the map's `Memo` is the live source pipeline: {planned:?}"
     );
     assert!(
         planned
             .iter()
-            .any(|plan| !plan.live && plan.held && plan.name.starts_with("Memo")),
+            .any(|plan| plan.external_inputs == 0 && plan.held && plan.name.starts_with("Memo")),
         "the feed's `Memo` holds its rows until their inputs complete: {planned:?}"
     );
 }
@@ -3211,7 +3211,10 @@ fn two_sums_over_one_live_source() {
     );
     assert_eq!(value, Value::Int(45));
     assert_eq!(
-        planned.iter().filter(|plan| plan.live).count(),
+        planned
+            .iter()
+            .filter(|plan| plan.external_inputs > 0)
+            .count(),
         2,
         "two live source pipelines: {planned:?}"
     );
@@ -3686,7 +3689,9 @@ fn a_reader_of_a_live_source_and_a_pipeline(#[values(1, usize::MAX)] rows: usize
     );
     assert_eq!(value, Value::Int(30));
     assert!(
-        planned.iter().any(|plan| plan.live && plan.held),
+        planned
+            .iter()
+            .any(|plan| plan.external_inputs > 0 && plan.held),
         "the pipeline over the source holds its rows until their inputs complete: {planned:?}"
     );
 }
@@ -4057,7 +4062,7 @@ fn a_map_over_a_live_source_at_main(
     assert!(
         planned
             .iter()
-            .any(|plan| plan.live && plan.name.starts_with("SinkBreaker")),
+            .any(|plan| plan.external_inputs > 0 && plan.name.starts_with("SinkBreaker")),
         "the `main` output's pipeline is notified of each delivery: {planned:?}"
     );
 }
@@ -4113,9 +4118,9 @@ fn a_filter_over_a_live_source_reading_a_sum(
         "the `main` output is handed the first delivery's rows once the sum is final"
     );
     assert!(
-        planned
-            .iter()
-            .any(|plan| plan.live && plan.held && plan.name.starts_with("SinkBreaker")),
+        planned.iter().any(|plan| plan.external_inputs > 0
+            && plan.held
+            && plan.name.starts_with("SinkBreaker")),
         "the `main` output's pipeline takes arrivals and holds them until their inputs complete: {planned:?}"
     );
 }
@@ -4224,7 +4229,7 @@ fn a_sum_over_live_rows_carrying_a_constant(
     assert!(
         planned
             .iter()
-            .any(|plan| plan.live && plan.name.starts_with("Memo")),
+            .any(|plan| plan.external_inputs > 0 && plan.name.starts_with("Memo")),
         "the source's `Memo` is the live pipeline: {planned:?}"
     );
 }
@@ -4255,7 +4260,9 @@ fn a_filter_over_a_live_source_reading_a_sum_into_a_sink(#[values(1, usize::MAX)
     assert_eq!(written_before_next_delivery, vec![through(1), through(3)]);
     assert_eq!(keyed_ints(&single_value(&value)), through(4));
     assert!(
-        planned.iter().any(|plan| plan.live && plan.held),
+        planned
+            .iter()
+            .any(|plan| plan.external_inputs > 0 && plan.held),
         "a pipeline over the source holds its rows until their inputs complete: {planned:?}"
     );
 }
@@ -4475,7 +4482,7 @@ fn a_store_over_a_live_source_reading_a_pipeline(
     let following: Vec<_> = planned
         .iter()
         .filter(|plan| {
-            plan.live
+            plan.external_inputs > 0
                 && (plan.name.starts_with("TransactDriver")
                     || plan.name.starts_with("InductionDriver"))
         })
@@ -4826,7 +4833,7 @@ fn a_writer_over_a_concatenation_with_a_live_source(
     assert!(
         planned
             .iter()
-            .any(|plan| plan.live && plan.name.starts_with("TransactDriver")),
+            .any(|plan| plan.external_inputs > 0 && plan.name.starts_with("TransactDriver")),
         "the store's pipeline takes the live source's deliveries: {planned:?}"
     );
 }
@@ -5069,7 +5076,7 @@ fn a_sum_over_a_live_source_at_main(
     assert!(
         planned
             .iter()
-            .all(|plan| plan.live == plan.name.starts_with(live)),
+            .all(|plan| (plan.external_inputs > 0) == plan.name.starts_with(live)),
         "the live source pipeline is the {live}'s alone: {planned:?}"
     );
 }
