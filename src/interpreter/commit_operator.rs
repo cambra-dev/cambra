@@ -350,13 +350,6 @@ impl CommitEngine {
             p.snapshot,
             self.watermark()
         );
-        debug_assert!(
-            p.reads
-                .iter()
-                .all(|(k, v)| self.read_as_of(&p.snapshot, k).as_ref() == Some(v)),
-            "a proposal read does not match the store at its snapshot"
-        );
-
         // Backward validation: no key the writer read may have been overwritten
         // by a commit after the snapshot. Disjoint write sets never conflict.
         let stale = p
@@ -366,6 +359,19 @@ impl CommitEngine {
         if stale {
             return CommitOutcome::Stale;
         }
+        // A stale proposal can outlive its historical version. For a
+        // successful validation every read is still the current value.
+        debug_assert!(
+            p.reads.iter().all(
+                |(k, v)| self.read_as_of(&p.snapshot, k).is_some_and(|held| {
+                    // The driver opens collection slots in key order. Store
+                    // bindings may still be in delivery order at any depth.
+                    held == *v || held.in_key_order() == v.clone().in_key_order()
+                })
+            ),
+            "a proposal read does not match the store at its snapshot"
+        );
+
         // Allocate-on-validate on a dense clock: the watermark is the last allocated
         // tick, so the next one follows it.
         let c = next_commit_tick(self.watermark());
@@ -997,68 +1003,154 @@ impl Breaker for CommitProducer {
     fn consume_impl(&self, _: InputId, guard: TileGuard) {
         self.validate_ready(&guard);
     }
+}
 
-    fn consume_for_dispatch(
+/// The clock, an attempt stream and an individual key have different ends.
+/// Only their notification routes are separate. All pull the same store tile.
+#[derive(Clone, PartialEq, Eq)]
+enum StoreOutput {
+    Decisions(usize),
+    Final(Value),
+    Changes(Value),
+}
+
+#[derive(Default)]
+pub struct StoreOutputs(std::sync::Mutex<Vec<Observed>>);
+struct Observed {
+    signal: StoreOutput,
+    readers: Vec<std::sync::Weak<dyn Consumer>>,
+}
+
+struct Recipients(Vec<std::sync::Weak<dyn Consumer>>);
+impl Consumer for Recipients {
+    fn notify(
         &self,
-        _: InputId,
-        guard: TileGuard,
-        pushes: &mut crate::interpreter::dispatcher::Pushes<'_>,
+        region: &Projection,
+        landing: &mut crate::interpreter::dispatcher::Landing<'_>,
     ) {
-        let writers = self.validate_ready(&guard);
-        self.push_output(pushes);
-        // A commit region already wakes every driver with a published outcome.
-        if !writers.is_false() && !pushes.has_completion_push() {
-            pushes.push_store_change(
-                self,
-                crate::interpreter::dispatcher::StoreReaders::Attempts(writers),
-                Projection::Everything,
-            );
+        for reader in &self.0 {
+            reader.notify(region, landing);
         }
     }
 }
 
+// The returned producer owns the live reader. A dead fan-out slot can
+// remain in the store's release bookkeeping until the next handover.
+impl StoreOutput {
+    fn subscribe(
+        self,
+        store: &std::sync::Arc<dyn TileOperator>,
+        reader: Box<dyn Consumer>,
+    ) -> (Box<dyn Consumer>, Option<SharedConsumer>) {
+        let Some(outputs) = store.store_outputs() else {
+            return (reader, None);
+        };
+        let reader = shared_consumer(reader);
+        let mut observed = outputs.0.lock().unwrap();
+        let weak = std::sync::Arc::downgrade(&reader);
+        if let Some(output) = observed.iter_mut().find(|o| o.signal == self) {
+            output.readers.push(weak);
+        } else {
+            observed.push(Observed {
+                signal: self,
+                readers: vec![weak],
+            });
+        }
+        (Box::new(|| {}), Some(reader))
+    }
+
+    fn tiling(&self, clock: &Tiling) -> Tiling {
+        match self {
+            Self::Final(_) => seed_input_tiling(),
+            Self::Decisions(_) | Self::Changes(_) => clock.clone(),
+        }
+    }
+
+    fn complete(&self, store: &CommitProducer, state: &CommitState) -> TileGuard {
+        let tiling = self.tiling(store.tiling());
+        let Some(Tile::Store {
+            closures, attempts, ..
+        }) = &state.breaker.snapshot
+        else {
+            return tiling.empty_guard();
+        };
+        let end = closures.at(0);
+        match self {
+            Self::Decisions(writer) if !end.terminal && !state.writer_terminal[*writer] => {
+                // Zero makes the initial snapshot available. Each proposal step
+                // advances this prefix once, including retries with no commit tick.
+                let last = attempts[*writer].as_ref().map_or(0, |a| {
+                    a.step.checked_add(1).expect("a proposal has a successor")
+                });
+                TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(Value::UInt(
+                    last,
+                ))))
+            }
+            Self::Final(key) if !end.terminal && !end.closed_keys.contains(key) => {
+                tiling.empty_guard()
+            }
+            Self::Changes(key) if !end.terminal && !end.closed_keys.contains(key) => {
+                store.complete_in_state(state)
+            }
+            _ => tiling.universal_guard(),
+        }
+    }
+}
+
+impl StoreOutputs {
+    fn plan(&self, clock: &Tiling) -> Vec<crate::interpreter::dispatcher::Output> {
+        let mut observed = self.0.lock().unwrap();
+        // A store has a fixed set of keys and writers. Assign each observed
+        // signal a permanent index. A new plan may discard dead subscriptions
+        // but cannot renumber an older plan's outstanding reservations.
+        for o in &mut *observed {
+            o.readers.retain(|r| r.strong_count() != 0);
+        }
+        observed
+            .iter()
+            .map(|o| crate::interpreter::dispatcher::Output {
+                tiling: o.signal.tiling(clock),
+                downstream: std::sync::Arc::new(Recipients(o.readers.clone())),
+            })
+            .collect()
+    }
+}
+
 impl BreakingProducer for CommitProducer {
+    fn outputs(&self) -> Vec<crate::interpreter::dispatcher::Output> {
+        crate::interpreter::dispatcher::Output::from_producer(self)
+            .into_iter()
+            .chain(self.signals.plan(self.tiling()))
+            .collect()
+    }
+
     /// A key can close without a commit. Its change stream gains the rest of the clock as
     /// decided absence, while a final-value reader widens that notification to its scalar.
     fn push_output(&self, pushes: &mut crate::interpreter::dispatcher::Pushes<'_>) {
         // Every open store publishes tick zero. The first publication in a new plan also
         // announces keys closed before its readers were placed.
-        let opening = !pushes.has_published();
         pushes.push_final(self);
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = &mut *guard;
-        let breaker = &state.breaker;
-        let Some(Tile::Store {
-            closures, frontier, ..
-        }) = &breaker.snapshot
-        else {
+        if !pushes.has_readers() {
             return;
+        }
+        let first = usize::from(self.base().downstream.is_some());
+        let regions: Vec<_> = {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.signals
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .take(pushes.output_count() - first)
+                .map(|o| o.signal.complete(self, &state))
+                .collect()
         };
-        // A flat commit store has one row. Whole-store completion reaches every reader
-        // through push_final, while an individual key closes only its own readers.
-        let end = closures.at(0);
-        let closed_keys = &end.closed_keys;
-        if opening {
-            state.pushed_closed.clear();
+        for (port, region) in regions.iter().enumerate() {
+            pushes.publish(first + port, region, |delta, _| vec![delta.clone()]);
         }
-        if end.terminal || closed_keys.len() == state.pushed_closed.len() {
-            return;
-        }
-        let tail = Projection::admitting(Predicate::True.minus(&running_frontier(frontier)));
-        let newly_closed = closed_keys
-            .iter()
-            .filter(|key| !state.pushed_closed.contains(key))
-            .cloned()
-            .collect();
-        pushes.push_store_change(
-            self,
-            crate::interpreter::dispatcher::StoreReaders::ClosedKeys(newly_closed),
-            tail,
-        );
-        state.pushed_closed.clone_from(closed_keys);
     }
 
     /// The commit ticks the store has decided, through its watermark, and everything once it is
@@ -1083,14 +1175,16 @@ impl BreakingProducer for CommitProducer {
     }
 
     /// What the store holds, whatever its readers released.
-    fn final_guard(&self) -> TileGuard {
+    fn publication(&self) -> (TileGuard, bool) {
         let mut state_guard = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = &mut *state_guard;
 
-        self.complete_in_state(state)
+        let guard = self.complete_in_state(state);
+        let terminal = guard.is_universal();
+        (guard, terminal)
     }
 
     /// The store pushes the ticks each consume decides.
@@ -1108,13 +1202,11 @@ impl BreakingProducer for CommitProducer {
 }
 impl CommitProducer {
     /// Validate each new proposal once, against the snapshot its writer actually read.
-    /// Return the writers whose published outcomes changed.
-    fn validate_ready(&self, guard: &TileGuard) -> Predicate {
+    fn validate_ready(&self, guard: &TileGuard) {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut validated = Predicate::False;
         if self.open_store(&mut state) {
             let TileGuard::Function(FunctionGuard::Domain(keys)) = guard else {
                 unreachable!("the store's input guard names writer indices")
@@ -1130,14 +1222,11 @@ impl CommitProducer {
                 let decisions = self.take(&mut state, writer);
                 if !decisions.is_empty() {
                     self.commit_ready(&mut state, writer, decisions);
-                    validated =
-                        validated.union(&Predicate::point(Value::UInt(uint_of_row(writer))));
                 }
             }
             let tile = self.render_store(&mut state);
             state.breaker.publish(tile);
         }
-        validated
     }
 
     fn complete_in_state(&self, state: &CommitState) -> TileGuard {
@@ -2040,6 +2129,7 @@ fn proposal_rows_tiling(
 /// proposals; a stale proposal consumes no tick and is retried against the current snapshot.
 /// Reads return the published snapshot without advancing a writer.
 pub struct CommitOperator {
+    signals: std::sync::Arc<StoreOutputs>,
     /// The concrete part of the tick-0 store state (the [`Self::new`] seed, used
     /// by engine-level tests). Computed scalar keys are layered on top from
     /// `seed_ops`.
@@ -2075,6 +2165,7 @@ impl CommitOperator {
     ) -> Self {
         let output_tiling = full_store_tiling(commit_clock_domain(), values);
         Self {
+            signals: Default::default(),
             seed: init,
             seed_ops: Vec::new(),
             base: OperatorBase::new(output_tiling),
@@ -2097,6 +2188,7 @@ impl CommitOperator {
     ) -> Self {
         let output_tiling = full_store_tiling(commit_clock_domain(), values);
         Self {
+            signals: Default::default(),
             seed: HashMap::new(),
             seed_ops,
             base: OperatorBase::new(output_tiling),
@@ -2118,6 +2210,10 @@ impl CommitOperator {
 }
 
 impl TileOperator for CommitOperator {
+    fn store_outputs(&self) -> Option<std::sync::Arc<StoreOutputs>> {
+        Some(self.signals.clone())
+    }
+
     impl_operator_base!();
 
     fn visit_inputs(&self, visit: &mut dyn FnMut(InputEdgeSpec<'_>)) {
@@ -2193,12 +2289,12 @@ impl TileOperator for CommitOperator {
             None => base.leaf(consumer),
         };
         let producer = CommitProducer {
+            signals: self.signals.clone(),
             base,
             seed_placements,
             writer_placements: placements,
             writer_write_keys: self.writer_write_keys.clone(),
             state: std::sync::Mutex::new(CommitState {
-                pushed_closed: Vec::new(),
                 writer_producers,
                 consumed: vec![0; n],
                 writer_terminal: vec![false; n],
@@ -2229,6 +2325,7 @@ impl TileOperator for CommitOperator {
 
 #[doc(hidden)]
 pub struct CommitProducer {
+    signals: std::sync::Arc<StoreOutputs>,
     base: ProducerBase,
     /// Entry placements of the seed and proposal subscriptions.
     seed_placements: Vec<crate::interpreter::dispatcher::Placement>,
@@ -2240,8 +2337,6 @@ pub struct CommitProducer {
     state: std::sync::Mutex<CommitState>,
 }
 struct CommitState {
-    /// Keys whose completion has already been pushed in this run.
-    pushed_closed: Vec<Value>,
     writer_producers: Vec<Box<dyn TileProducer>>,
     /// Per writer, how many proposal-stream steps have already been processed.
     consumed: Vec<u64>,
@@ -2553,6 +2648,10 @@ impl CommitProducer {
         // A store with **no** writers is trivially terminal (no commit can ever
         // happen) — `all()` over the empty writer set is `true`, which is what we
         // want, so there is no `is_empty()` guard.
+        let keys = store
+            .store_keys()
+            .map(|name| store_key(&Label::from_runtime_key(name)))
+            .collect::<Vec<_>>();
         if let Tile::Store {
             closures, attempts, ..
         } = &mut store
@@ -2567,7 +2666,7 @@ impl CommitProducer {
             // value is fixed. Reported even when the store is terminal, so a
             // consumer never has to check both axes.
             let mut closed: Vec<Value> = Vec::new();
-            for k in self.writer_write_keys.iter().flatten() {
+            for k in self.writer_write_keys.iter().flatten().chain(&keys) {
                 let done = self
                     .writer_write_keys
                     .iter()
@@ -3649,26 +3748,6 @@ fn inherited_release(store_producer: &dyn TileProducer, output: &Tiling) -> Tile
     inherited.clone()
 }
 
-/// A direct subscription to a store whose output also becomes complete when this key closes.
-struct KeyCompletion {
-    key: Value,
-    downstream: Box<dyn Consumer>,
-}
-
-impl Consumer for KeyCompletion {
-    fn completion_key(&self) -> Option<&Value> {
-        Some(&self.key)
-    }
-
-    fn notify(
-        &self,
-        region: &Projection,
-        landing: &mut crate::interpreter::dispatcher::Landing<'_>,
-    ) {
-        self.downstream.notify(region, landing);
-    }
-}
-
 impl TileOperator for StoreValueStream {
     impl_operator_base!();
 
@@ -3685,13 +3764,12 @@ impl TileOperator for StoreValueStream {
 
         // The stream is keyed by the store's commit ticks, so a region of ticks the store
         // decided names the stream's keys as it is.
-        let mut forward = forwarding_consumer_keeping_keys(&consumer);
-        if !self.carry_forward {
-            forward = Box::new(KeyCompletion {
-                key: self.key.clone(),
-                downstream: forward,
-            });
-        }
+        let forward = forwarding_consumer_keeping_keys(&consumer);
+        let (forward, route) = if self.carry_forward {
+            (forward, None)
+        } else {
+            StoreOutput::Changes(self.key.clone()).subscribe(&self.store_op, forward)
+        };
         let store_producer =
             self.store_op
                 .clone()
@@ -3704,6 +3782,7 @@ impl TileOperator for StoreValueStream {
         );
         base.inherit_release(inherited_release(&*store_producer, self.tiling()));
         Box::new(StoreValueStreamProducer {
+            _route: route,
             base,
             store_producer,
             key: self.key.clone(),
@@ -3714,6 +3793,7 @@ impl TileOperator for StoreValueStream {
 }
 
 struct StoreValueStreamProducer {
+    _route: Option<SharedConsumer>,
     base: ProducerBase,
     store_producer: Box<dyn TileProducer>,
     key: Value,
@@ -3925,15 +4005,16 @@ impl TileOperator for StoreFinalRead {
         let consumer = shared_consumer(consumer);
 
         let forward = forwarding_consumer_keeping_keys(&consumer);
-        let forward: Box<dyn Consumer> = if self.levels_above == 0 {
-            Box::new(KeyCompletion {
-                key: self.key.clone(),
-                downstream: crate::interpreter::widening(forward),
-            })
+        let (forward, route) = if self.levels_above == 0 {
+            StoreOutput::Final(self.key.clone())
+                .subscribe(&self.store_op, crate::interpreter::widening(forward))
         } else {
-            crate::interpreter::notifications::through_values(
-                CurryLevel::new(self.levels_above),
-                forward,
+            (
+                crate::interpreter::notifications::through_values(
+                    CurryLevel::new(self.levels_above),
+                    forward,
+                ),
+                None,
             )
         };
         let store_producer =
@@ -3941,6 +4022,7 @@ impl TileOperator for StoreFinalRead {
                 .clone()
                 .subscribe(self.store_op.tiling().universal_guard(), forward, cx);
         Box::new(StoreFinalReadProducer {
+            _route: route,
             base: ProducerBase::new(
                 StoreFinalReadProducer::alloc_id(),
                 self.tiling(),
@@ -3956,6 +4038,7 @@ impl TileOperator for StoreFinalRead {
 }
 
 struct StoreFinalReadProducer {
+    _route: Option<SharedConsumer>,
     base: ProducerBase,
     store_producer: Box<dyn TileProducer>,
     key: Value,
@@ -4528,6 +4611,9 @@ impl TileProducer for StoreDenseReadProducer {
 /// `position` there — a retried item occupies several attempt positions — and equal
 /// to it on the induction side, where a row's position *is* its source position.
 struct DriverRow {
+    /// An absent transaction read has a placeholder in the body but no
+    /// entry in the validation read set. Induction uses no placeholders.
+    absent_reads: Vec<usize>,
     /// The store frontier a transaction attempt's decision reads at ([`F_ATTEMPT_SNAPSHOT`]);
     /// `None` for an induction row, which reads its slots alone.
     snapshot_at: Option<Position>,
@@ -4728,6 +4814,7 @@ impl DriverWindow {
         );
         let group = self.groups.last_mut().expect("a group was just ensured");
         group.inner_rows.push(DriverRow {
+            absent_reads: Vec::new(),
             snapshot_at,
             snapshot,
             item,
@@ -4891,6 +4978,16 @@ impl DriverWindow {
         });
         let mut fields = fields;
         if let Some(extent) = &self.item_positions {
+            for i in 0..self.read_extents.len() {
+                fields.insert(
+                    read_present(i),
+                    Tile::Scalar(ColumnValue::Bools(
+                        self.inner_rows()
+                            .map(|row| !row.absent_reads.contains(&i))
+                            .collect(),
+                    )),
+                );
+            }
             fields.insert(
                 SmolStr::new_static(F_ATTEMPT_SNAPSHOT),
                 Tile::from_values(
@@ -5044,6 +5141,7 @@ impl DriverWindow {
 
 /// Store and source subscriptions that wake a transaction driver.
 struct TransactionDriverInputs {
+    route: Option<SharedConsumer>,
     consumer: SharedConsumer,
     /// Source deliveries land on the driver's pipeline.
     placement: crate::interpreter::dispatcher::Placement,
@@ -5074,36 +5172,20 @@ fn subscribe_transaction_driver_inputs(
     );
     let store_entry =
         crate::interpreter::dispatcher::Entry::at(placement.clone(), source_op.tiling().clone());
-    let store_producer = store_op.clone().subscribe(
-        store_op.tiling().universal_guard(),
-        Box::new(AttemptReader {
-            writer,
-            downstream: store_entry,
-        }),
-        cx,
+    let (wake, route) = StoreOutput::Decisions(writer).subscribe(
+        store_op,
+        crate::interpreter::widening(Box::new(store_entry)),
     );
+    let store_producer = store_op
+        .clone()
+        .subscribe(store_op.tiling().universal_guard(), wake, cx);
     TransactionDriverInputs {
         consumer,
-
+        route,
         placement,
         store_producer,
         source_producer,
         source_news,
-    }
-}
-
-struct AttemptReader {
-    writer: usize,
-    downstream: crate::interpreter::dispatcher::Entry,
-}
-
-impl Consumer for AttemptReader {
-    fn attempt_writer(&self) -> Option<usize> {
-        Some(self.writer)
-    }
-
-    fn notify(&self, _: &Projection, landing: &mut crate::interpreter::dispatcher::Landing<'_>) {
-        self.downstream.notify(&Projection::Everything, landing);
     }
 }
 
@@ -6204,6 +6286,7 @@ impl TileOperator for TransactDriver {
                 .release(TileGuard::Function(FunctionGuard::Domain(released.clone())));
         }
         crate::interpreter::tile_operators::share_breaker(TransactDriverProducer {
+            _route: inputs.route,
             base: ProducerBase::new(
                 TransactDriverProducer::alloc_id(),
                 self.tiling(),
@@ -6236,6 +6319,7 @@ impl TileOperator for TransactDriver {
 }
 
 struct TransactDriverProducer {
+    _route: Option<SharedConsumer>,
     writer: usize,
     base: ProducerBase,
     /// Keys captured in each attempt row, in body parameter order.
@@ -6359,13 +6443,6 @@ impl TransactDriverProducer {
             };
             self.release_source_region(state, complete.minus(&pending));
         }
-        // The source is *complete* only when its tile is terminal. A batch source
-        // (a list) is terminal on the first pull; a live source (an HTTP request
-        // stream) never is, so a momentarily drained one must not read as done. A source
-        // released whole is complete for this drive as well: a drive that replaces one that
-        // finished starts at its release, promises to read nothing more, and pulls nothing.
-        let source_complete =
-            state.source.terminal || state.source_producer.obsolete_guard().is_universal();
         let store = state
             .store_producer
             .get(state.store_producer.tiling().universal_guard());
@@ -6394,6 +6471,8 @@ impl TransactDriverProducer {
             && let Some(Some(outcome)) = attempts.get(self.writer)
             && &outcome.item == item
             && &outcome.snapshot == snapshot
+            && outcome.step.checked_add(1) == Some(state.window.attempts)
+            && (outcome.committed || frontier.as_ref().is_some_and(|at| at > snapshot))
         {
             let item = item.clone();
             state.pending_attempt = None;
@@ -6444,20 +6523,36 @@ impl TransactDriverProducer {
             // takes a fresh one, which is why a row's source position and its own
             // position are separate here.
             let attempt = state.window.next_attempt();
-            state.window.push(
-                snap_in,
-                item,
-                None,
-                None,
-                pos.clone(),
-                attempt,
-                Some(frontier.clone()),
-            );
+            state
+                .window
+                .push(
+                    snap_in,
+                    item,
+                    None,
+                    None,
+                    pos.clone(),
+                    attempt,
+                    Some(frontier.clone()),
+                )
+                .absent_reads = olds
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| v.is_none().then_some(i))
+                .collect();
 
             state.pending_attempt = Some((pos, frontier));
         }
         self.debug_assert_window_invariants(state);
         // Exhaustion requires every source item to have committed and the source to have closed.
+        // Acknowledging the last tagged item can itself make the release
+        // universal. No further store or source notification need follow.
+        // The source is *complete* only when its tile is terminal. A batch source
+        // (a list) is terminal on the first pull; a live source (an HTTP request
+        // stream) never is, so a momentarily drained one must not read as done. A source
+        // released whole is complete for this drive as well: a drive that replaces one that
+        // finished starts at its release, promises to read nothing more, and pulls nothing.
+        let source_complete =
+            state.source.terminal || state.source_producer.obsolete_guard().is_universal();
         let exhausted = source_complete && next_item.is_none() && state.pending_attempt.is_none();
         debug_assert!(
             !exhausted || state.window.inner_row_count() == 0,
@@ -6539,14 +6634,16 @@ impl BreakingProducer for TransactDriverProducer {
         state.rendered.to_guard()
     }
 
-    fn final_guard(&self) -> TileGuard {
+    fn publication(&self) -> (TileGuard, bool) {
         let mut state_guard = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = &mut *state_guard;
 
-        self.complete_in_state(state)
+        let guard = self.complete_in_state(state);
+        let terminal = guard.is_universal();
+        (guard, terminal)
     }
 }
 impl TransactDriverProducer {
@@ -6651,6 +6748,9 @@ fn body_input_tiling(
 ) -> Tiling {
     let mut fields = body_input_fields(read_extents, item, |_, ext| Tiling::from_extent(ext));
     if let Some(extent) = item_positions {
+        for i in 0..read_extents.len() {
+            fields.insert(read_present(i), Tiling::cells(Extent::Base(BaseType::Bool)));
+        }
         fields.insert(
             SmolStr::new_static(F_ATTEMPT_SNAPSHOT),
             Tiling::cells(Extent::Base(BaseType::UInt)),
@@ -6757,7 +6857,36 @@ fn item_position_at(driver_tile: &Tile, pos: &Position) -> Value {
     driver_field_at(driver_tile, pos, F_ITEM_POSITION)
 }
 
+fn read_present(i: usize) -> SmolStr {
+    format!("attempt_read_{i}_present").into()
+}
+
+/// Validation sees exactly what the body saw, even when another writer
+/// has already advanced the clock and reclaimed that version.
+fn attempt_reads(tile: &Tile, pos: &Position, keys: &[Value]) -> HashMap<Value, Value> {
+    let (row, fields) = driver_row(tile, pos);
+    keys.iter()
+        .enumerate()
+        .filter_map(|(i, key)| {
+            let Value::Bool(present) = fields[&read_present(i)].index_at(row) else {
+                unreachable!("read presence is boolean")
+            };
+            present.then(|| {
+                (
+                    key.clone(),
+                    materialized_row(fields[&tuple_field(i)].select_rows(&[row])),
+                )
+            })
+        })
+        .collect()
+}
+
 fn driver_field_at(driver_tile: &Tile, pos: &Position, field: &str) -> Value {
+    let (row, fields) = driver_row(driver_tile, pos);
+    fields[field].index_at(row)
+}
+
+fn driver_row<'a>(driver_tile: &'a Tile, pos: &Position) -> (usize, &'a HashMap<SmolStr, Tile>) {
     let Tile::DataFunction {
         domain, codomain, ..
     } = driver_tile
@@ -6770,10 +6899,7 @@ fn driver_field_at(driver_tile: &Tile, pos: &Position, field: &str) -> Value {
     let Tile::Record { fields, .. } = codomain.as_ref() else {
         panic!("a transaction driver's row is a record of its slots")
     };
-    let Some(positions) = fields.get(field) else {
-        panic!("a transaction driver's row carries {field}")
-    };
-    positions.index_at(row)
+    (row, fields)
 }
 
 #[cfg(test)]
@@ -7039,7 +7165,6 @@ fn decision_at_index(
 /// the next item. A rejection makes the driver emit a new attempt at the current frontier.
 pub struct TransactWriter {
     base: OperatorBase,
-    store_op: std::sync::Arc<dyn TileOperator>,
     body_op: std::sync::Arc<dyn TileOperator>,
     /// The writer’s own slot of the [`TransactDriver`]. The writer pulls it to identify the
     /// current attempt and holds the row until validation. A body that fans its input through
@@ -7070,7 +7195,6 @@ pub struct TransactWriter {
 impl TransactWriter {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        store_op: std::sync::Arc<dyn TileOperator>,
         body_op: std::sync::Arc<dyn TileOperator>,
         driver_op: std::sync::Arc<dyn TileOperator>,
         read_keys: Vec<Value>,
@@ -7086,7 +7210,6 @@ impl TransactWriter {
                 &value_extent,
                 &item_positions,
             )),
-            store_op,
             body_op,
             driver_op,
             read_keys,
@@ -7101,7 +7224,6 @@ impl TileOperator for TransactWriter {
     impl_operator_base!();
 
     fn visit_inputs(&self, visit: &mut dyn FnMut(InputEdgeSpec<'_>)) {
-        visit(value("store_op", &*self.store_op));
         visit(value("body_op", &*self.body_op));
         visit(value("driver_op", &*self.driver_op));
     }
@@ -7111,11 +7233,7 @@ impl TileOperator for TransactWriter {
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
-        // The attempt row carries its snapshot. The writer reads the store at that
-        // snapshot when either the driver or the body delivers a row.
         let consumer = shared_consumer(consumer);
-        let sg = self.store_op.tiling().universal_guard();
-        let store_producer = self.store_op.clone().subscribe(sg, Box::new(|| {}), cx);
         let body_tiling = self.body_op.tiling().clone();
         let (entry, body_entry) =
             crate::interpreter::dispatcher::Entry::unplaced(body_tiling.clone());
@@ -7150,7 +7268,6 @@ impl TileOperator for TransactWriter {
             tap_fields: self.tap_fields.clone(),
             item_positions: self.item_positions.clone(),
             state: std::sync::Mutex::new(TransactionWriterState {
-                store_producer,
                 body_producer,
                 driver_producer,
                 last_decided_pos: None,
@@ -7194,7 +7311,6 @@ struct TransactWriterProducer {
     state: std::sync::Mutex<TransactionWriterState>,
 }
 struct TransactionWriterState {
-    store_producer: Box<dyn TileProducer>,
     body_producer: Box<dyn TileProducer>,
     /// The driver slot this writer acks on (see [`TransactWriter::driver_op`]).
     driver_producer: Box<dyn TileProducer>,
@@ -7423,59 +7539,6 @@ impl Breaker for TransactWriterProducer {
         let snapshot = newest.as_ref().map(|position| {
             Position::new(driver_field_at(&driver_tile, position, F_ATTEMPT_SNAPSHOT))
         });
-        // An attempt can arrive while a different writer commits. Read the store after
-        // selecting the attempt so its changelog includes that attempt's snapshot.
-        let store_tile = state
-            .store_producer
-            .get(state.store_producer.tiling().universal_guard());
-        // The store's decided frontier (watermark), which bounds this writer's store-slot release
-        // below.
-        let frontier = store_frontier(&store_tile);
-        // Whether some read key has a value at the frontier: a key with no value yet (an append
-        // onto an empty collection store) is read as nothing, the empty-store bootstrap that lets
-        // the first `<<` commit.
-        let reads_a_value = self
-            .read_keys
-            .iter()
-            .any(|k| store_current(&store_tile, k).is_some());
-        let olds: Vec<Option<Value>> = self
-            .read_keys
-            .iter()
-            .map(|key| {
-                snapshot
-                    .as_ref()
-                    .and_then(|at| store_value_at(&store_tile, at, key))
-            })
-            .collect();
-        // Store-slot GC release. The store reclaims a committed version only once every consumer
-        // slot has released it (the cyclic `FanOut` intersects the release guards;
-        // `gc_released_prefix` then drops the released prefix, keeping the carry source a live
-        // position reads). Two writer shapes release here:
-        //
-        //  - Empty read set (a collection-append or overwrite writer, e.g. `<<` or
-        //    `latest = msg`): it reads no version, only the frontier, so it releases the whole
-        //    decided prefix.
-        //  - Non-empty read set (a carry drawdown, e.g. `pool = pool - r`): it releases strictly
-        //    below the older of the frontier and the newest attempt's snapshot, so it never
-        //    releases a version the attempt it decides reads. Its proposal reads at that snapshot
-        //    (`olds` above), which another writer's commit can leave behind the frontier.
-        //
-        // The intersected release preserves snapshots still needed by other slots. The bound
-        // protects this attempt's read snapshot until its proposal can be validated.
-        if self.read_keys.is_empty() {
-            if let Some(through) = &frontier {
-                release_store_through(&mut *state.store_producer, through);
-            }
-        } else if reads_a_value
-            && let Some(bound) = match (&frontier, &snapshot) {
-                (Some(frontier), Some(snapshot)) => Some(frontier.min(snapshot)),
-                _ => None,
-            }
-        {
-            let bound = bound.clone();
-            release_store_below(&mut *state.store_producer, &store_tile, &bound);
-        }
-
         // A newer attempt makes earlier driver rows reclaimable even if a body slot still
         // holds them.
         debug_assert!(
@@ -7532,13 +7595,7 @@ impl Breaker for TransactWriterProducer {
                     }
                 };
             if let Some(writes) = writes {
-                // The read set omits never-written keys (append → empty read).
-                let reads: HashMap<Value, Value> = self
-                    .read_keys
-                    .iter()
-                    .zip(&olds)
-                    .filter_map(|(k, o)| o.clone().map(|v| (k.clone(), v)))
-                    .collect();
+                let reads = attempt_reads(&driver_tile, &pos, &self.read_keys);
                 // The store releases the preceding proposal before publishing its outcome.
                 debug_assert!(
                     state.emitted.is_empty(),
@@ -7582,14 +7639,16 @@ impl BreakingProducer for TransactWriterProducer {
         self.render(state).to_guard()
     }
 
-    fn final_guard(&self) -> TileGuard {
+    fn publication(&self) -> (TileGuard, bool) {
         let mut state_guard = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = &mut *state_guard;
 
-        self.complete_in_state(state)
+        let guard = self.complete_in_state(state);
+        let terminal = guard.is_universal();
+        (guard, terminal)
     }
 }
 impl TransactWriterProducer {
@@ -7604,7 +7663,6 @@ impl TransactWriterProducer {
         state: &TransactionWriterState,
         visit: &mut dyn FnMut(&str, &dyn TileProducer),
     ) {
-        visit("store", &*state.store_producer);
         visit("body", &*state.body_producer);
         visit("driver", &*state.driver_producer);
     }
@@ -10010,8 +10068,7 @@ mod tests {
         producer.release(TileGuard::Function(FunctionGuard::Domain(
             Predicate::at_or_below(Value::UInt(2)),
         )));
-        let validated = cell
-            .write()
+        cell.write()
             .as_transaction_store()
             .unwrap()
             .validate_ready(&proposal_input_tiling(1).universal_guard());
@@ -10021,46 +10078,127 @@ mod tests {
             ticks(&begun),
             "the release reclaims a tick during the attempt"
         );
-        assert!(validated.is_false(), "reclamation validates no proposal");
         assert_eq!(store_frontier(&completed), store_frontier(&begun));
     }
 
     #[test]
+    fn closing_a_key_without_a_write_completes_only_its_observers() {
+        let (store, _reader, _) = finished_counter();
+        let cell = store.fan.store().unwrap();
+        let producer = cell.write();
+        let producer = producer.as_transaction_store().unwrap();
+        let mut state = producer.state.lock().unwrap();
+        let mut tile = state.breaker.offer();
+        let before = store_frontier(&tile);
+        let key = acct("n");
+        let scalar = StoreOutput::Final(key.clone());
+        let changes = StoreOutput::Changes(key.clone());
+        let Tile::Store { closures, .. } = &mut tile else {
+            panic!("a store tile")
+        };
+        *closures = crate::interpreter::StoreClosures::Uniform(crate::interpreter::StoreClosure {
+            terminal: false,
+            closed_keys: vec![],
+        });
+        state.breaker.snapshot = Some(tile.clone());
+        assert!(scalar.complete(producer, &state).is_empty());
+        assert_eq!(
+            changes.complete(producer, &state),
+            producer.complete_in_state(&state)
+        );
+        let Tile::Store { closures, .. } = &mut tile else {
+            unreachable!()
+        };
+        *closures = crate::interpreter::StoreClosures::Uniform(crate::interpreter::StoreClosure {
+            terminal: false,
+            closed_keys: vec![key],
+        });
+        state.breaker.snapshot = Some(tile);
+        assert!(scalar.complete(producer, &state).is_universal());
+        assert!(changes.complete(producer, &state).is_universal());
+        assert!(
+            StoreOutput::Final(acct("other"))
+                .complete(producer, &state)
+                .is_empty()
+        );
+        assert!(!producer.complete_in_state(&state).is_universal());
+        assert_eq!(
+            store_frontier(&state.breaker.offer()),
+            before,
+            "key closure consumes no tick"
+        );
+    }
+
+    #[test]
+    fn dropping_a_reader_before_replanning_preserves_the_other_ports() {
+        use crate::interpreter::dispatcher::{Dispatcher, Entry, Landing, Next, PipelineId};
+        let store: Arc<dyn TileOperator> = Arc::new(CommitOperator::new(
+            HashMap::new(),
+            HashMap::new(),
+            vec![vec![]],
+        ));
+        let tiling = store.tiling().clone();
+        let dispatcher = Dispatcher::new(vec![vec![], vec![0], vec![0]], 1);
+        let subscribe = |signal: StoreOutput, id| {
+            signal.subscribe(&store, Box::new(Entry::new(PipelineId(id), tiling.clone())))
+        };
+        let (_slot, reader) = subscribe(StoreOutput::Final(acct("n")), 1);
+        let _driver = subscribe(StoreOutput::Decisions(0), 2);
+        let signals = store.store_outputs().unwrap();
+        let earlier = signals.plan(&tiling);
+        drop(reader);
+        let _added = subscribe(StoreOutput::Changes(acct("n")), 1);
+        let later = signals.plan(&tiling);
+        assert_eq!((earlier.len(), later.len()), (2, 3));
+        for plan in [earlier, later] {
+            for port in &plan[..2] {
+                crate::interpreter::notifications::notify_shared(
+                    &port.downstream,
+                    &Projection::Everything,
+                    &mut Landing::push(&dispatcher, PipelineId(0)),
+                );
+            }
+            let Next::Morsel(m) = dispatcher.try_claim(None) else {
+                panic!("the decision reaches its driver")
+            };
+            assert_eq!(m.pipeline, PipelineId(2));
+            dispatcher.acknowledge(m);
+            assert!(
+                matches!(dispatcher.try_claim(None), Next::Wait(_)),
+                "an abandoned slot cannot notify a reader"
+            );
+        }
+    }
+
+    #[test]
     fn an_outcome_notification_reaches_only_its_writer_subscription() {
-        use crate::interpreter::dispatcher::{
-            Dispatcher, Entry, Landing, Next, PipelineId, StoreReaders,
-        };
-        use crate::interpreter::tile_operators::test_helpers::{NotifyingOp, subscribed};
-
-        let tiling = store_tiling(&["n"]);
-        let (input, downstream) = NotifyingOp::new(tiling.empty_tile(), tiling.clone());
-        let fan = FanOut::new(Arc::new(input));
+        use crate::interpreter::dispatcher::{Dispatcher, Entry, Landing, Next, PipelineId};
+        let store: Arc<dyn TileOperator> = Arc::new(CommitOperator::new(
+            HashMap::new(),
+            HashMap::new(),
+            vec![vec![], vec![]],
+        ));
+        let tiling = store.tiling().clone();
         let dispatcher = Dispatcher::new(vec![vec![], vec![0], vec![0], vec![0]], 1);
-        let mut cx = SubscribeContext::new();
-        let subscribe = |consumer: Box<dyn Consumer>, cx: &mut SubscribeContext| {
-            fan.slot().subscribe(tiling.universal_guard(), consumer, cx)
-        };
-        let _first = subscribe(
-            Box::new(AttemptReader {
-                writer: 0,
-                downstream: Entry::new(PipelineId(1), tiling.clone()),
-            }),
-            &mut cx,
-        );
-        let _second = subscribe(
-            Box::new(AttemptReader {
-                writer: 1,
-                downstream: Entry::new(PipelineId(2), tiling.clone()),
-            }),
-            &mut cx,
-        );
-        let _value = subscribe(Box::new(Entry::new(PipelineId(3), tiling.clone())), &mut cx);
-
-        let readers = StoreReaders::Attempts(Predicate::point(Value::UInt(1)));
+        let _slots = [
+            StoreOutput::Decisions(0),
+            StoreOutput::Decisions(1),
+            StoreOutput::Final(Value::UInt(0)),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, signal)| {
+            signal.subscribe(
+                &store,
+                Box::new(Entry::new(PipelineId(i + 1), tiling.clone())),
+            )
+        })
+        .collect::<Vec<_>>();
+        let outputs = store.store_outputs().unwrap().plan(&tiling);
         crate::interpreter::notifications::notify_shared(
-            &subscribed(&downstream),
+            &outputs[1].downstream,
             &Projection::Everything,
-            &mut Landing::store_change(&dispatcher, PipelineId(0), &readers),
+            &mut Landing::push(&dispatcher, PipelineId(0)),
         );
 
         let Next::Morsel(morsel) = dispatcher.try_claim(None) else {
@@ -10115,11 +10253,8 @@ mod tests {
             producer.open_engine(&mut state).watermark().clone()
         };
         let proposals = proposal_input_tiling(1).universal_guard();
-        assert_eq!(
-            producer.validate_ready(&proposals),
-            Predicate::point(Value::UInt(0))
-        );
-        assert!(producer.validate_ready(&proposals).is_false());
+        producer.validate_ready(&proposals);
+        producer.validate_ready(&proposals);
         let tile = producer.state.lock().unwrap().breaker.offer();
         assert_eq!(store_frontier(&tile), Some(before));
         let Tile::Store { attempts, .. } = tile else {
@@ -10251,6 +10386,100 @@ mod tests {
         crate::interpreter::dispatcher::read_for_test(driver, driver.tiling().universal_guard())
     }
 
+    #[test]
+    fn validation_accepts_an_unordered_map_of_records_captured_by_the_driver() {
+        use crate::interpreter::tile_operators::test_helpers::NotifyingOp;
+        let key = acct("xs");
+        let value = Tile::data_function(
+            Tile::from_uints(vec![2, 1]),
+            Box::new(Tile::record(HashMap::from([(
+                Label::new("x").runtime_key(),
+                Tile::from_ints(vec![20, 10]),
+            )]))),
+            Predicate::True,
+            BitSet::new(),
+        );
+        let extent = Tiling::data_function(
+            Extent::Base(BaseType::UInt),
+            Tiling::Record(HashMap::from([(
+                Label::new("x").runtime_key(),
+                Tiling::cells(value_extent()),
+            )])),
+        )
+        .extent();
+        let seed = seed_value(&value).unwrap();
+        assert_ne!(
+            seed.clone().in_key_order(),
+            seed,
+            "the seed arrives out of key order"
+        );
+        let mut engine = CommitEngine::new(HashMap::from([(key.clone(), seed.clone())]));
+        let tiling = full_store_tiling(
+            commit_clock_domain(),
+            HashMap::from([("xs".into(), Tiling::cells(extent.clone()))]),
+        );
+        let subscribe = || {
+            let (store, _) =
+                NotifyingOp::new(engine.render_full_store_tile(&tiling), tiling.clone());
+            let driver = Arc::new(TransactDriver::new(
+                Arc::new(store),
+                0,
+                Arc::new(ItemSource::new(&[1])),
+                vec![key.clone()],
+                vec![extent.clone()],
+                value_extent(),
+                None,
+            ));
+            driver.clone().subscribe(
+                driver.tiling().universal_guard(),
+                Box::new(|| {}),
+                &mut SubscribeContext::new(),
+            )
+        };
+        let mut reader = subscribe();
+        let attempt = advance_drive(&mut reader);
+        let reads = attempt_reads(&attempt, &pos(0), std::slice::from_ref(&key));
+        assert_eq!(reads[&key], seed.in_key_order());
+
+        assert!(matches!(
+            engine.attempt(Proposal {
+                snapshot: pos(0),
+                reads,
+                writes: HashMap::new()
+            }),
+            CommitOutcome::Committed { .. }
+        ));
+    }
+
+    #[test]
+    fn a_placeholder_for_an_absent_read_is_not_a_validation_dependency() {
+        use crate::interpreter::tile_operators::test_helpers::NotifyingOp;
+        let tiling = store_tiling(&["pool", "absent"]);
+        let engine = CommitEngine::new(balances(&[("pool", 100)]));
+        let (store, _) = NotifyingOp::new(engine.render_full_store_tile(&tiling), tiling);
+        let keys = vec![acct("pool"), acct("absent")];
+        let driver = Arc::new(TransactDriver::new(
+            Arc::new(store),
+            0,
+            Arc::new(ItemSource::new(&[100])),
+            keys.clone(),
+            vec![value_extent(), value_extent()],
+            value_extent(),
+            None,
+        ));
+        let mut reader = driver.clone().subscribe(
+            driver.tiling().universal_guard(),
+            Box::new(|| {}),
+            &mut SubscribeContext::new(),
+        );
+        let attempt = advance_drive(&mut reader);
+        assert_eq!(
+            attempt_reads(&attempt, &pos(0), &keys),
+            balances(&[("pool", 100)]),
+            "equal payloads cannot establish presence"
+        );
+    }
+
     /// The driver retries an item at each new frontier after a rejection. Releasing superseded
     /// rows keeps the window within [`MAX_LIVE_ATTEMPTS`]. The final validation releases the
     /// newest row and the committed outcome finishes the item and the drive.
@@ -10279,6 +10508,22 @@ mod tests {
         );
         for retry in 0..=8u64 {
             if retry > 0 {
+                let mut early = engine.render_full_store_tile(&tiling);
+                set_test_outcome(&mut early, retry - 1, retry - 1, false);
+                *snapshot.write().unwrap() = early;
+                assert_eq!(
+                    newest_body_position(&advance_drive(&mut driver)),
+                    Some(pos(retry - 1)),
+                    "rejection requires a newer visible snapshot before retry"
+                );
+                let mut wrong = engine.render_full_store_tile(&tiling);
+                set_test_outcome(&mut wrong, retry, retry - 1, true);
+                *snapshot.write().unwrap() = wrong;
+                assert_eq!(
+                    newest_body_position(&advance_drive(&mut driver)),
+                    Some(pos(retry - 1)),
+                    "only the pending proposal step can acknowledge this item"
+                );
                 assert!(matches!(
                     engine.attempt(Proposal {
                         snapshot: pos(retry - 1),
@@ -10371,7 +10616,6 @@ mod tests {
         ));
         let fan = Arc::new(FanOut::new(driver));
         let writer = Arc::new(TransactWriter::new(
-            store,
             fan.slot(),
             fan.slot(),
             vec![acct("pool")],
@@ -10432,13 +10676,11 @@ mod tests {
     /// committed outcome. The body slot in this test forwards the release directly.
     #[test]
     fn a_commit_ack_reaches_the_drive_through_the_writers_body() {
-        use crate::interpreter::tile_operators::test_helpers::{NotifyingOp, SnapshotHook};
+        use crate::interpreter::tile_operators::test_helpers::NotifyingOp;
         let tiling = store_tiling(&["pool"]);
         let mut engine = CommitEngine::new(balances(&[("pool", 100)]));
-        let (mut store, _, snapshot, _) =
+        let (store, _, snapshot, _) =
             NotifyingOp::scripted(engine.render_full_store_tile(&tiling), tiling.clone());
-        let during_read = SnapshotHook::default();
-        store.after_snapshot = Some(during_read.clone());
         let store: Arc<dyn TileOperator> = Arc::new(store);
         let driver = Arc::new(TransactDriver::new(
             store.clone(),
@@ -10451,7 +10693,6 @@ mod tests {
         ));
         let fan = Arc::new(FanOut::new(driver));
         let writer = Arc::new(TransactWriter::new(
-            store,
             Arc::new(AddIfBody::new(fan.slot(), i64::MIN, "pool")),
             fan.slot(),
             vec![acct("pool")],
@@ -10479,16 +10720,7 @@ mod tests {
             }),
             CommitOutcome::Committed { .. }
         ));
-        // While the writer reads tick 0, publish tick 1 and emit the first attempt at tick 1.
-        // This consume must keep the attempt it selected before the read.
         let published = engine.render_full_store_tile(&tiling);
-        let resume_snapshot = snapshot.clone();
-        let during_read_snapshot = published.clone();
-        *during_read.lock().unwrap() = Some(Box::new(move || {
-            *resume_snapshot.write().unwrap() = during_read_snapshot;
-            let all = drive.input_tiling(InputId::ONLY).universal_guard();
-            drive.consume_in_pipeline(InputId::ONLY, all);
-        }));
         let writer_breaker = writer.shared_breaker().unwrap();
         writer_breaker.consume_in_pipeline(
             InputId::ONLY,
@@ -10497,8 +10729,13 @@ mod tests {
         let initial = writer.read_in_pipeline(writer.tiling().universal_guard());
         assert!(
             domain_positions(&initial).is_empty(),
-            "the attempt arrived during the store read"
+            "the writer cannot propose before the driver captures a row"
         );
+        *snapshot.write().unwrap() = published.clone();
+        let all = drive.input_tiling(InputId::ONLY).universal_guard();
+        drive.consume_in_pipeline(InputId::ONLY, all);
+        // No subsequent store read by the writer can supply the old value.
+        *snapshot.write().unwrap() = tiling.empty_tile();
         writer.visit_chain_inputs(&mut |_, breaker| {
             let breaker = breaker.as_breaking().expect("the writer is a breaker");
             let whole = breaker.input_tiling(InputId::ONLY).universal_guard();
@@ -10509,6 +10746,11 @@ mod tests {
             domain_positions(&proposals),
             vec![pos(0)],
             "the body decides the attempt: {proposals:?}"
+        );
+        assert_eq!(
+            value_to_map(&driver_field_at(&proposals, &pos(0), F_READS)),
+            balances(&[("pool", 90)]),
+            "the proposal carries the driver's captured read"
         );
         let mut published = published;
         set_test_outcome(&mut published, 0, 1, true);
@@ -10526,6 +10768,48 @@ mod tests {
             "the acknowledged item finishes the drive: {rows:?}"
         );
         assert_eq!(newest_body_position(&rows), None);
+    }
+
+    #[test]
+    fn an_idle_writer_cannot_pin_the_active_writers_changelog() {
+        use crate::ccl::{BaseType as CclBase, Type};
+        use crate::interpreter::TestDataSource;
+        let idle = TestDataSource::new("source1", Type::Base(CclBase::Int), value_extent());
+        let mut fixture = DispatchedStore::with(
+            indoc::indoc! {r#"
+                out = test_sink()
+                pool: Cell(Int) := 100
+                for r in source1():
+                    with begin():
+                        pool := pool - r
+                for r in [1,2,3,4,5,6,7,8]:
+                    with begin():
+                        pool := pool - r
+                out << await_final(pool)
+            "#},
+            |ctx| ctx.register_source(idle.clone()),
+        );
+        fixture.poll();
+        let tile = fixture
+            .fan
+            .cached_tile()
+            .expect("a running transaction store");
+        assert_eq!(store_frontier(&tile), Some(pos(8)));
+        assert!(
+            tile.store_change_positions().len() <= 2,
+            "an idle driver retains only current values: {:?}",
+            tile.store_change_positions()
+        );
+        assert_eq!(store_value_now(&tile, &acct("pool")), Some(int(64)));
+        let mut source = idle.write().unwrap();
+        source.add_data(&[(Value::UInt(0), int(1))]);
+        source.set_yield_predicate(Predicate::True);
+        drop(source);
+        fixture.run();
+        assert_eq!(
+            store_value_now(&fixture.fan.cached_tile().unwrap(), &acct("pool")),
+            Some(int(63))
+        );
     }
 
     #[test]

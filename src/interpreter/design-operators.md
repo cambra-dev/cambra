@@ -1329,7 +1329,8 @@ identifies an item to retry; it is not a priority among writers.
 A drive outputs its attempt-row collection and a writer outputs its proposal-row collection.
 The attempt row carries `item_position` and `attempt_snapshot` beside the body's slots. The latter
 is the frontier the driver sampled, so a body that runs while a sibling commits still proposes
-against its original snapshot. The writer reads its read set as of that frontier. Source progress
+against its original snapshot. The writer takes the captured values from the same
+row as the body. A presence bit per read excludes placeholders for absent keys. Source progress
 is the driver's release guard; no separate stream-level statement duplicates it. Acknowledging a
 product key releases that key alone; a later delivery may contain a smaller key. The drive caches
 source rows between notifications, removes acknowledged rows by key, and releases decided-absent
@@ -1339,16 +1340,19 @@ Every decision is a proposal whose read set the engine validates, including a de
 that writes nothing. A successful validation takes one commit tick. The store releases every
 validated proposal step. The writer forwards that release to the corresponding attempt row.
 
-The store publishes the latest outcome per writer, identified by the source item and the
-snapshot it read. A driver reads the outcome for its pending attempt. A commit lets the driver
+The store publishes the latest outcome per writer, identified by proposal step, source item
+and snapshot. A driver reads the outcome for its pending attempt. A commit lets the driver
 release the source item. A rejection lets it emit another attempt at the current frontier. An
 outcome can wake a driver independently of the commit watermark. A writer waiting for a body
 input wakes when that input delivers a row.
 See [Transaction pipelines](design-dispatcher.md#transaction-pipelines).
 
 The store reclaims its changelog where every fan-out slot has released it
-(`CommitProducer::release_impl`). Each writer retains the snapshot its proposal read until
-validation.
+(`CommitProducer::release_impl`). The driver reads through a current-value recurrence slot.
+The writer holds the attempt row through validation and owns no store slot. A delayed body
+can still propose after the store reclaims the historical version. Validation first checks
+for conflicting writes since the captured frontier. Only a successful proposal requires
+the captured reads to equal the current values.
 
 A drive's source release is exactly the set of items whose decisions committed, plus the positions
 it decided absent, until the drive is exhausted and releases its source whole. A resuming
@@ -1772,7 +1776,7 @@ its keys. The operator validates proposals and serializes commits on the store's
   transaction decisions](#ready-transaction-decisions)). The store releases every validated
   proposal and publishes the latest outcome for each writer. The proposal carries its item's
   source position. Writer inputs are
-  wired after construction through a cyclic `FanOut`, so every writer reads the published store
+  wired after construction through a cyclic `FanOut`, so each driver reads the published store
   snapshot. A writer's source may read another writer's item-keyed tap (`WriterSite::fed_back`):
   `build_commit_store` binds it to `RekeySorted` over `StoreValueStream` on the store's recurrence
   slot. The tap's key closes when that writer finishes, independent of the reading writer.
@@ -1783,7 +1787,7 @@ its keys. The operator validates proposals and serializes commits on the store's
   emits nothing. It closes (terminal) once every transaction has committed over a source that can
   deliver no more — the writer's completeness signal, since the writer owns no source of its own. It
   releases each finished source key when the store reports that its attempt committed. The
-  driver reads the outcome for its writer, item and snapshot. A stale decision leaves the
+  driver reads the outcome for its writer, proposal step, item and snapshot. A stale decision leaves the
   item in flight, and the driver emits it again at the current frontier. Only one item is
   pending at a time. An item delivered below the pending one waits until it finishes. The
   driver decodes the source after a source notification and releases positions the source

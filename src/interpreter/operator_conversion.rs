@@ -4324,7 +4324,7 @@ fn build_commit_store(
         let driver = TransactDriver::new(
             // The driver is placed inside this store by `set_writer` below, so
             // its read of the store is a recurrence rather than a reader.
-            store_fan.recurrence_slot(),
+            store_fan.current_recurrence_slot(),
             writer,
             source_op,
             w.read_keys.iter().map(runtime_key).collect(),
@@ -4377,9 +4377,6 @@ fn build_commit_store(
             tap_fields.push(field);
         }
         let writer = CommitWriter::new(
-            // The writer *is* this store's input, so its read of the store is a
-            // recurrence. `driver_fan` is a sibling, and held as a reader.
-            store_fan.recurrence_slot(),
             body_op,
             driver_fan.slot(),
             w.read_keys.iter().map(runtime_key).collect(),
