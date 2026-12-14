@@ -193,7 +193,7 @@ pub fn expect_scalar_currently_buggy(source: &str, current_buggy_output: &str) {
 /// piping `stdin_input` into it; assert that the captured stdout contains
 /// each substring in `expected_substrings`.
 ///
-/// Used for programs that consume `stdin()` — the in-process
+/// Used for programs that consume `stdin::lines()` — the in-process
 /// [`compile_program`] path can't easily inject stdin without replacing the
 /// real `StdinDataSource`, which would dodge the very thing we're
 /// demonstrating.  Subprocess execution drives the actual stdin file

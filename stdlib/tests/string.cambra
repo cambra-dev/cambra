@@ -3,4 +3,6 @@
 
 import std::string
 
-[(string::len(line), not string::parse_int(string::trim(line)).is_none()) for line in stdin()]
+import std::io::stdin
+
+[(string::len(line), not string::parse_int(string::trim(line)).is_none()) for line in stdin::lines()]

@@ -564,7 +564,8 @@ pub enum Effect {
     Append(Name),
     /// The transaction a `with begin():` block runs.
     RunTransaction,
-    /// An output outside the program.
+    /// An output outside the program. Only a contribution to a feed a sink binds causes it
+    /// today ([`Effect::contributes_to_a_feed`]).
     AffectWorld,
     /// An exception, raised at one site and of one type (`docs/chl-spec.md`, "Exceptions").
     Raise(Raised),
@@ -809,6 +810,26 @@ impl Hash for Raised {
 }
 
 impl Effect {
+    /// Whether this is a contribution to a feed: `Append(𝑓)`, or `AffectWorld`, which a
+    /// contribution to a feed a sink binds causes in its place (`docs/chl-spec.md`, "Output
+    /// outside the program").
+    ///
+    /// `AffectWorld` counts because a contribution to a sink's feed is its only producer
+    /// (`InferCtx::record_append`). The spec gives the effect other causes, a call of a sink
+    /// function and a request sent out, which contribute to no feed. Every pass that reads
+    /// `AffectWorld` as a contribution to a feed reads it through this or
+    /// [`Self::contributes_to_a_sink`], so a change that adds another producer finds each reader
+    /// from here and decides it.
+    pub fn contributes_to_a_feed(&self) -> bool {
+        matches!(self, Effect::Append(_)) || self.contributes_to_a_sink()
+    }
+
+    /// Whether this is a contribution to a feed a sink binds: `AffectWorld`, under the invariant
+    /// [`Self::contributes_to_a_feed`] states.
+    pub fn contributes_to_a_sink(&self) -> bool {
+        matches!(self, Effect::AffectWorld)
+    }
+
     /// The variable this names: `x` in `Write(x)`, `WriteCell(x)` and `Append(x)`.
     pub fn variable(&self) -> Option<&Name> {
         match self {
@@ -887,17 +908,24 @@ pub fn discharge(expr: &mut crate::ccl::Expr, discharged: &impl Fn(&Capability) 
 /// children, and a write, a feed and a block each state their own effect. A lambda's body is
 /// latent in the lambda's type, a `with begin():` block supplies `Transaction` to its body, a
 /// `try` discharges what it catches, a node binding a variable ends that variable's history
-/// ([`CapabilityVar::in_scope`]), and an exception holds one of a subtype.
+/// ([`CapabilityVar::in_scope`]), and an exception holds one of a subtype. `sinks` are the feeds
+/// a sink binds ([`crate::ccl::lower::sink_feeds`]), a contribution to which may state
+/// `AffectWorld` in place of `Append`.
 /// A pass that builds a node states its capabilities; this catches one that does not.
 #[expect(
     clippy::mutable_key_type,
     reason = "an `Item` reaches a `Type` only through an exception's type or a requirement's \
               trait declaration, and both hash and order by what never changes"
 )]
-pub fn assert_monotone_in(vars: &mut dyn Vars, expr: &crate::ccl::Expr, after: &str) {
+pub fn assert_monotone_in(
+    vars: &mut dyn Vars,
+    expr: &crate::ccl::Expr,
+    sinks: &HashSet<Name>,
+    after: &str,
+) {
     use crate::ccl::TypedExprNode as N;
     if matches!(expr.node, N::Lambda { .. }) {
-        expr.walk_children(|child| assert_monotone_in(vars, child, after));
+        expr.walk_children(|child| assert_monotone_in(vars, child, sinks, after));
         return;
     }
     let total = expr.capabilities.set_in(vars);
@@ -909,6 +937,14 @@ pub fn assert_monotone_in(vars: &mut dyn Vars, expr: &crate::ccl::Expr, after: &
                 .footprint()
                 .is_some_and(|access| access.root == place.root)
         }),
+        // Inference states a contribution to a feed a sink binds as `AffectWorld`. A pass after it
+        // that builds the node (`Expr::feed_at`), or inlines a `def` that fed a borrowed
+        // parameter, states `Append` of the sink's feed, which every reader after inference
+        // takes alike ([`Effect::contributes_to_a_feed`]).
+        N::Feed { name, .. } | N::Define { name, .. } if sinks.contains(name) => {
+            own.causes.contains(&Effect::AffectWorld)
+                || own.causes.contains(&Effect::Append(name.clone()))
+        }
         N::Feed { name, .. } | N::Define { name, .. } => {
             own.causes.contains(&Effect::Append(name.clone()))
         }
@@ -984,14 +1020,14 @@ pub fn assert_monotone_in(vars: &mut dyn Vars, expr: &crate::ccl::Expr, after: &
         check(vars, theirs, &|| {
             format!("its child `{}`", crate::ccl::symbolic::symbolic(child))
         });
-        assert_monotone_in(vars, child, after);
+        assert_monotone_in(vars, child, sinks, after);
     });
 }
 
 /// [`assert_monotone_in`] outside every typing run, through
 /// [`Closed`](crate::ccl::infer::solver::Closed).
-pub fn assert_monotone(expr: &crate::ccl::Expr, after: &str) {
-    assert_monotone_in(&mut Closed::default(), expr, after)
+pub fn assert_monotone(expr: &crate::ccl::Expr, sinks: &HashSet<Name>, after: &str) {
+    assert_monotone_in(&mut Closed::default(), expr, sinks, after)
 }
 
 /// Panic unless `expr` is pure-functional: no node and no function type it carries requires or

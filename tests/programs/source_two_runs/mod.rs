@@ -1,4 +1,4 @@
-//! Two runs of a module that reads `stdin()`. The context holds stdin as one
+//! Two runs of a module that reads `stdin::lines()`. The context holds stdin as one
 //! source, and each run's read subscribes to it, so both runs receive every
 //! line: `a` and `b` each tag both piped lines.
 //!

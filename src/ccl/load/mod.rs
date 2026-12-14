@@ -35,6 +35,14 @@ use std::path::Path;
 const STD_MODULES: &[(&str, &str)] = &[
     ("std", include_str!("../../../stdlib/src/std.cambra")),
     (
+        "std::io::stdin",
+        include_str!("../../../stdlib/src/std/io/stdin.cambra"),
+    ),
+    (
+        "std::io::stdout",
+        include_str!("../../../stdlib/src/std/io/stdout.cambra"),
+    ),
+    (
         "std::http::serve",
         include_str!("../../../stdlib/src/std/http/serve.cambra"),
     ),

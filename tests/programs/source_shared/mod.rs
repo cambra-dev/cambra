@@ -1,4 +1,4 @@
-//! Two reads of one data source. `stdin()` appears twice, so conversion builds
+//! Two reads of one data source. `stdin::lines()` appears twice, so conversion builds
 //! two `MapResultWithSource` readers. A source is not a node of the operator
 //! graph: each reader reads from an input-free `IterateExtent` over the
 //! source's domain, whose tiling names `Source(stdin)`.

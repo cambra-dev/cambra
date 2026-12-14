@@ -127,7 +127,7 @@ fn await_reloaded_frame(socket: &mut WebSocket<TcpStream>, deadline: Instant) {
 fn the_served_payload_follows_a_reload_of_main_and_no_other_branch() {
     let inspect = reserve_test_port();
     let launched = launch_under_control_with(
-        "[\"A\" + line for line in stdin()]\n",
+        "import std::io::stdin\n[\"A\" + line for line in stdin::lines()]\n",
         &[format!("--inspect={inspect}")],
     );
     await_inspector(inspect);
@@ -138,7 +138,7 @@ fn the_served_payload_follows_a_reload_of_main_and_no_other_branch() {
     let created = control(
         launched.control,
         "/branch/b",
-        "[\"B\" + line for line in stdin()]\n",
+        "import std::io::stdin\n[\"B\" + line for line in stdin::lines()]\n",
     );
     assert!(created.starts_with("created `b@1`"), "{created}");
     let after_branch = settled_snapshot(inspect, launched.control);
@@ -152,7 +152,7 @@ fn the_served_payload_follows_a_reload_of_main_and_no_other_branch() {
     let reloaded = control(
         launched.control,
         "/reload",
-        "[\"C\" + line for line in stdin()]\n",
+        "import std::io::stdin\n[\"C\" + line for line in stdin::lines()]\n",
     );
     assert!(reloaded.starts_with("reloaded"), "{reloaded}");
     let second = settled_snapshot(inspect, launched.control);
@@ -174,7 +174,7 @@ fn the_served_payload_follows_a_reload_of_main_and_no_other_branch() {
 fn probe_frames_follow_a_reload_of_main_after_the_payload_does() {
     let inspect = reserve_test_port();
     let mut launched = launch_under_control_with(
-        "[\"A\" + line for line in stdin()]\n",
+        "import std::io::stdin\n[\"A\" + line for line in stdin::lines()]\n",
         &[format!("--inspect={inspect}")],
     );
     await_inspector(inspect);
@@ -192,7 +192,7 @@ fn probe_frames_follow_a_reload_of_main_after_the_payload_does() {
     let reloaded = control(
         launched.control,
         "/reload",
-        "[\"C\" + line for line in stdin()]\n",
+        "import std::io::stdin\n[\"C\" + line for line in stdin::lines()]\n",
     );
     assert!(reloaded.starts_with("reloaded"), "{reloaded}");
     writeln!(input, "y").expect("feeding stdin");
@@ -218,13 +218,17 @@ fn probe_frames_follow_a_reload_of_main_after_the_payload_does() {
 fn a_reload_of_main_publishes_a_frame_before_any_input() {
     let inspect = reserve_test_port();
     let launched = launch_under_control_with(
-        "[\"A\" + line for line in stdin()]\n",
+        "import std::io::stdin\n[\"A\" + line for line in stdin::lines()]\n",
         &[format!("--inspect={inspect}")],
     );
     await_inspector(inspect);
     let mut socket = connect_live(inspect);
 
-    let reloaded = control(launched.control, "/reload", "[line for line in stdin()]\n");
+    let reloaded = control(
+        launched.control,
+        "/reload",
+        "import std::io::stdin\n[line for line in stdin::lines()]\n",
+    );
     assert!(reloaded.starts_with("reloaded"), "{reloaded}");
 
     await_reloaded_frame(&mut socket, Instant::now() + Duration::from_secs(10));
@@ -263,7 +267,7 @@ fn post_reload(port: u16, source: &str) -> (u16, Value) {
 fn the_inspector_reloads_main_with_a_posted_version() {
     let inspect = reserve_test_port();
     let launched = launch_under_control_with(
-        "[\"A\" + line for line in stdin()]\n",
+        "import std::io::stdin\n[\"A\" + line for line in stdin::lines()]\n",
         &[format!("--inspect={inspect}")],
     );
     await_inspector(inspect);
@@ -275,7 +279,7 @@ fn the_inspector_reloads_main_with_a_posted_version() {
         "a run with a control port reloads"
     );
 
-    let edited = "[\"C\" + line for line in stdin()]\n";
+    let edited = "import std::io::stdin\n[\"C\" + line for line in stdin::lines()]\n";
     let (status, reply) = post_reload(inspect, edited);
     assert_eq!(status, 200, "{reply}");
     let (kept, bound) = (reply["kept"].as_u64(), reply["bound"].as_u64());
@@ -296,12 +300,12 @@ fn the_inspector_reloads_main_with_a_posted_version() {
 fn a_posted_version_that_does_not_compile_is_refused_with_its_spans() {
     let inspect = reserve_test_port();
     let launched = launch_under_control_with(
-        "[\"A\" + line for line in stdin()]\n",
+        "import std::io::stdin\n[\"A\" + line for line in stdin::lines()]\n",
         &[format!("--inspect={inspect}")],
     );
     await_inspector(inspect);
 
-    let broken = "[\"A\" + nowhere for line in stdin()]\n";
+    let broken = "import std::io::stdin\n[\"A\" + nowhere for line in stdin::lines()]\n";
     let (status, reply) = post_reload(inspect, broken);
     assert_eq!(status, 400, "{reply}");
     let diagnostics = reply["diagnostics"].as_array().expect("diagnostics");
@@ -325,7 +329,7 @@ fn a_posted_version_that_does_not_compile_is_refused_with_its_spans() {
 fn an_inspector_without_a_control_port_takes_no_reload() {
     let inspect = reserve_test_port();
     let _spawned = launch_with(
-        "[\"A\" + line for line in stdin()]\n",
+        "import std::io::stdin\n[\"A\" + line for line in stdin::lines()]\n",
         &[format!("--inspect={inspect}")],
     );
     await_inspector(inspect);
@@ -333,7 +337,10 @@ fn an_inspector_without_a_control_port_takes_no_reload() {
     let capabilities: Value =
         serde_json::from_str(&http_get(inspect, "/api/capabilities")).expect("JSON");
     assert_eq!(capabilities["reload"], false);
-    let (status, reply) = post_reload(inspect, "[\"B\" + line for line in stdin()]\n");
+    let (status, reply) = post_reload(
+        inspect,
+        "import std::io::stdin\n[\"B\" + line for line in stdin::lines()]\n",
+    );
     assert_eq!(status, 404, "{reply}");
 }
 
@@ -342,12 +349,12 @@ fn an_inspector_without_a_control_port_takes_no_reload() {
 fn a_reload_from_another_origin_is_refused() {
     let inspect = reserve_test_port();
     let launched = launch_under_control_with(
-        "[\"A\" + line for line in stdin()]\n",
+        "import std::io::stdin\n[\"A\" + line for line in stdin::lines()]\n",
         &[format!("--inspect={inspect}")],
     );
     await_inspector(inspect);
 
-    let body = serde_json::json!({ "source": "[\"X\" + line for line in stdin()]\n" }).to_string();
+    let body = serde_json::json!({ "source": "import std::io::stdin\n[\"X\" + line for line in stdin::lines()]\n" }).to_string();
     let response = raw_http_response(
         inspect,
         &format!(
@@ -394,7 +401,11 @@ fn port_zero_prints_the_port_the_os_picked() {
     let dir = std::env::temp_dir().join(format!("cambra-port-zero-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("scratch dir");
     let source = dir.join("v1.cambra");
-    std::fs::write(&source, "[line for line in stdin()]\n").expect("write v1");
+    std::fs::write(
+        &source,
+        "import std::io::stdin\n[line for line in stdin::lines()]\n",
+    )
+    .expect("write v1");
     let mut program = RunningProgram::from_child(
         crate::it::cli::command()
             .args(["--inspect=0", "--control=0"])

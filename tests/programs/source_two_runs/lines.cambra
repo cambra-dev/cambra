@@ -1,1 +1,3 @@
-pub lines = [line for line in stdin()]
+import std::io::stdin
+
+pub lines = [line for line in stdin::lines()]

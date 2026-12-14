@@ -2,7 +2,9 @@
 
 import std::random
 
+import std::io::stdin
+
 samples: Feed(_)
 
-for line in stdin():
+for line in stdin::lines():
     samples << random::next()

@@ -2331,12 +2331,13 @@ fn refuse_uncompiled_aborting_blocks_in(
                 expr.node_id(),
             ));
         }
+        // A block sends output by feeding a feed, the program's or one bound to a sink.
         let sends = expr
             .capabilities
             .set()
             .causes
             .iter()
-            .any(|c| matches!(c, crate::ccl::capabilities::Effect::Append(_)));
+            .any(crate::ccl::capabilities::Effect::contributes_to_a_feed);
         if !is_site(&expr.capabilities, body, &domains.reachable_from(domain)) && sends {
             return Err(Located::new(
                 "a `with begin():` block an exception escapes that sends output and mentions no \

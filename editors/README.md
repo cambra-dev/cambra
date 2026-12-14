@@ -147,7 +147,7 @@ non-word character between the two.
 ### Builtins
 
 The builtin class covers every spelling in `SURFACE_BUILTINS` in `chl-parser/src/builtins.rs`,
-including functions, `begin`, sink declarations, `stdin`, and `summon`. A row's kind determines
+including functions, `begin`, sink declarations and `summon`. A row's kind determines
 where the name is accepted, not whether it receives builtin highlighting.
 `tests/it/editor_grammars.rs` reads the TextMate `builtin` rule and the Vim
 `syn match cambraBuiltin` line, and fails when either differs from the table.

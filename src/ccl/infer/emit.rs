@@ -482,10 +482,7 @@ fn emit_node_inner(
 
         TypedExprNode::ExprStmt { expr: e, body } => emit_expr_stmt(e, body, node_id, ctx)?,
 
-        TypedExprNode::Defer => {
-            ctx.record_sink_binding();
-            emit_defer(ctx)
-        }
+        TypedExprNode::Defer => emit_defer(ctx),
         // A value known only by its type, which the `let` binding it states.
         TypedExprNode::Abstract => ctx.fresh(),
 
@@ -503,7 +500,7 @@ fn emit_node_inner(
             site: _,
         } => {
             let target_ty = ctx.instantiate_binding(name)?;
-            ctx.record_capability(Capability::Causes(Effect::Append(name.clone())));
+            ctx.record_append(name);
             let ty =
                 emit_feed(name, &target_ty, value, row, &feed_role(name), ctx).map_err(|e| {
                     e.with_escape_target(EscapeTarget::Feed {
@@ -524,7 +521,7 @@ fn emit_node_inner(
                 Some(name) => format!("a definition of `{name}`"),
                 None => "this definition".to_string(),
             };
-            ctx.record_capability(Capability::Causes(Effect::Append(name.clone())));
+            ctx.record_append(name);
             let ty = emit_define(name, &target_ty, value, &label, ctx)?;
             ctx.note_handed_out(name, &value.ty, true);
             ty
@@ -1825,9 +1822,7 @@ fn borrowed_arguments<C: Typing>(
                                 place.footprint(),
                             )));
                         }
-                        crate::ccl::place::PlaceKind::Deferred => {
-                            ctx.record_capability(Capability::Causes(Effect::Append(name.clone())));
-                        }
+                        crate::ccl::place::PlaceKind::Deferred => ctx.record_append(name),
                     }
                 }
             }
@@ -2932,7 +2927,7 @@ pub(super) fn emit_let<C: Typing>(
     let declares_feed = matches!(bound_expr.node, TypedExprNode::Defer);
     let body_ty = ctx.scoped_let(binding, defined.then_some(&*bound_expr), scheme, |ctx| {
         if declares_feed {
-            ctx.declare_mutable(&binding.name, &binding.ty, None);
+            ctx.declare_feed(&binding.name, &binding.ty, bound_expr.node_id());
         }
         ctx.with_read_copy(binding, selection, |ctx| ctx.subexpr_reading(body, reads))
     })?;

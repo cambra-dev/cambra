@@ -2,11 +2,13 @@
 
 import std::time
 
+import std::io::stdin
+
 started = time::now()
 deadlines: Cell(Map(String, time::Instant)) := empty_map()
 elapsed: Cell(Map(String, time::Duration)) := empty_map()
 
-for line in stdin():
+for line in stdin::lines():
     with begin():
         deadlines[line] := time::now() + time::minutes(30)
         elapsed[line] := time::now() - started
