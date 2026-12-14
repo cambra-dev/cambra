@@ -1128,6 +1128,7 @@ struct MapAggregateProducer {
 
 /// Group accumulators and completeness protected by the map aggregate's state lock.
 pub(crate) struct MapAggregateState {
+    dirty: Option<HashSet<Vec<Value>>>,
     kind: AggregateKind,
     accumulators: HashMap<Vec<Value>, GroupAccumulator>,
     keys_with_nothing_beneath: HashSet<Vec<Value>>,
@@ -1167,6 +1168,7 @@ impl MapAggregateState {
     pub(crate) fn new(kind: AggregateKind) -> Self {
         Self {
             kind,
+            dirty: None,
             accumulators: HashMap::new(),
             keys_with_nothing_beneath: HashSet::new(),
             stated: None,
@@ -1193,6 +1195,9 @@ impl MapAggregateState {
             for (row, path) in input_tile.row_paths_at(level).into_iter().enumerate() {
                 let (from, to) = children.row_run(row);
                 if from == to && !obsolete.covers_path(&path) {
+                    if let Some(keys) = &mut self.dirty {
+                        keys.insert(path.clone());
+                    }
                     self.keys_with_nothing_beneath.insert(path);
                 }
             }
@@ -1245,6 +1250,9 @@ impl MapAggregateState {
                 continue;
             }
             let (start, end) = folded.row_run(row);
+            if let Some(keys) = &mut self.dirty {
+                keys.insert(path.clone());
+            }
             let acc = accumulators.entry(path.clone()).or_insert_with(|| {
                 GroupAccumulator::new(*kind, &output_tiling, element_paths.is_some())
             });
@@ -1283,13 +1291,25 @@ impl MapAggregateState {
             .retain(|path, _| !obsolete.covers_path(path));
         for path in removed {
             for len in 1..path.len() {
-                if !obsolete.covers_path(&path[..len]) {
-                    self.keys_with_nothing_beneath.insert(path[..len].to_vec());
+                if !obsolete.covers_path(&path[..len])
+                    && self.keys_with_nothing_beneath.insert(path[..len].to_vec())
+                    && let Some(keys) = &mut self.dirty
+                {
+                    keys.insert(path[..len].to_vec());
                 }
             }
+            if let Some(keys) = &mut self.dirty {
+                keys.insert(path);
+            }
         }
-        self.keys_with_nothing_beneath
-            .retain(|path| !obsolete.covers_path(path));
+        for path in self
+            .keys_with_nothing_beneath
+            .extract_if(|path| obsolete.covers_path(path))
+        {
+            if let Some(keys) = &mut self.dirty {
+                keys.insert(path);
+            }
+        }
     }
 }
 
@@ -1365,12 +1385,82 @@ impl MapAggregateState {
     }
 }
 
-/// A [`MapAggregateProducer`]'s state as a checkpoint copies it out.
 #[derive(serde::Serialize, serde::Deserialize)]
-struct MapAggregateCheckpoint {
-    accumulators: HashMap<Vec<Value>, GroupAccumulator>,
-    keys_with_nothing_beneath: HashSet<Vec<Value>>,
-    stated: Option<Stated>,
+enum MapAggregatePart {
+    Accumulator(GroupAccumulator),
+    EmptyParent,
+}
+
+/// A finished fold has no remaining decisions. Its depth comes from the compiled tiling.
+/// For a live fold, each level settles its descendants. Preserve a separate group
+/// predicate only when the levels do not reproduce it exactly.
+#[derive(serde::Serialize, serde::Deserialize)]
+enum SavedProgress {
+    Finished,
+    Open {
+        levels: Vec<StatedLevel>,
+        elements: Predicate,
+        explicit: Option<Predicate>,
+    },
+}
+
+impl SavedProgress {
+    fn derived(levels: &[StatedLevel]) -> Predicate {
+        levels.iter().fold(Predicate::False, |parent, level| {
+            parent.descend(1).union(&level.predicate)
+        })
+    }
+
+    fn save(stated: Stated) -> Self {
+        let Stated {
+            levels,
+            elements,
+            complete,
+        } = stated;
+        if elements.is_true() && complete.is_true() && levels.iter().all(|l| l.predicate.is_true())
+        {
+            return Self::Finished;
+        }
+        let explicit = (Self::derived(&levels) != complete).then_some(complete);
+        Self::Open {
+            levels,
+            elements,
+            explicit,
+        }
+    }
+
+    fn restore(self, depth: usize, name: &str) -> Result<Stated, String> {
+        match self {
+            Self::Finished => Ok(Stated {
+                levels: vec![
+                    StatedLevel {
+                        predicate: Predicate::True,
+                        follows: FollowEvidence::DoesNot
+                    };
+                    depth
+                ],
+                complete: Predicate::True,
+                elements: Predicate::True,
+            }),
+            Self::Open {
+                levels,
+                elements,
+                explicit,
+            } => {
+                if levels.len() != depth {
+                    return Err(format!(
+                        "{name} has a completion depth inconsistent with its tiling"
+                    ));
+                }
+                let complete = explicit.unwrap_or_else(|| Self::derived(&levels));
+                Ok(Stated {
+                    levels,
+                    elements,
+                    complete,
+                })
+            }
+        }
+    }
 }
 
 /// What the answers of a map aggregate's input state about completeness: the outermost keys
@@ -1709,31 +1799,116 @@ impl BreakingProducer for MapAggregateProducer {
 }
 
 impl Checkpointed for MapAggregateProducer {
-    /// Every group's accumulator, the keys with nothing beneath, and what the answers stated.
-    /// The kind is the compiled program's.
     fn reserve_checkpoint(&self, mode: Reservation) -> Option<Reserved<'_>> {
         let releasing = mode.write(&self.releasing)?;
-        let state = mode.read(&self.state)?;
+        let mut state = mode.write(&self.state)?;
         Some(Box::new(move || {
             let _held = &releasing;
-            checkpoint::detach(
-                self.name(),
-                MapAggregateCheckpoint {
-                    accumulators: state.accumulators.clone(),
-                    keys_with_nothing_beneath: state.keys_with_nothing_beneath.clone(),
-                    stated: state.stated.clone(),
+            let MapAggregateState {
+                dirty,
+                accumulators,
+                keys_with_nothing_beneath: empty,
+                stated,
+                ..
+            } = &mut *state;
+            let groups = checkpoint::parts::detach(
+                dirty,
+                || {
+                    accumulators
+                        .iter()
+                        .map(|(k, v)| (k.clone(), MapAggregatePart::Accumulator(v.clone())))
+                        .chain(
+                            empty
+                                .iter()
+                                .cloned()
+                                .map(|k| (k, MapAggregatePart::EmptyParent)),
+                        )
+                        .collect()
                 },
-                vec![self.input.obsolete_guard()],
-            )
+                |k| {
+                    accumulators
+                        .get(k)
+                        .cloned()
+                        .map(MapAggregatePart::Accumulator)
+                        .or_else(|| empty.contains(k).then_some(MapAggregatePart::EmptyParent))
+                },
+            );
+            let progress = stated.clone();
+            let guard = self.input.obsolete_guard();
+            let name = self.name();
+            Box::new(move || Snapshot {
+                state: checkpoint::encode(&name, &progress.map(SavedProgress::save)),
+                guards: checkpoint::encode("input guards", std::slice::from_ref(&guard)),
+                parts: groups
+                    .into_iter()
+                    .map(|(path, part)| {
+                        (
+                            checkpoint::parts::path(path),
+                            part.map(|v| checkpoint::encode(&name, &v)),
+                        )
+                    })
+                    .collect(),
+                ranges: Vec::new(),
+            })
         }))
     }
+    fn restore(&self, state: &[u8], guards: &[TileGuard]) {
+        self.restore_parts(state, Vec::new(), guards)
+            .expect("a map header encodes valid progress");
+    }
+    fn restore_parts(
+        &self,
+        whole: &[u8],
+        keyed: Vec<(Vec<u8>, Vec<u8>)>,
+        _guards: &[TileGuard],
+    ) -> Result<(), String> {
+        let name = self.name();
+        let progress: Option<SavedProgress> = checkpoint::try_decode(&name, whole)?;
+        let (domains, output) = folded_shape(self.tiling());
+        let depth = domains.len();
+        let stated = progress.map(|s| s.restore(depth, &name)).transpose()?;
+        if stated.is_none() && !keyed.is_empty() {
+            return Err(format!("{name} has groups before its first input"));
+        }
+        let parts = keyed
+            .into_iter()
+            .map(|(key, bytes)| {
+                let path: Vec<Value> = checkpoint::parts::read(&key)?;
+                let part: MapAggregatePart = checkpoint::try_decode(&name, &bytes)?;
+                if path.is_empty()
+                    || path.iter().zip(&domains).any(|(key, extent)| {
+                        !Predicate::point(key.clone()).is_applicable_to(extent)
+                    })
+                    || match &part {
+                        MapAggregatePart::Accumulator(acc) => {
+                            path.len() != depth
+                                || !acc.tile().check_from(&output)
+                                || !validate_tile(acc.tile())
+                        }
+                        MapAggregatePart::EmptyParent => path.len() >= depth,
+                    }
+                {
+                    return Err(format!("{name} has a group part at invalid path {path:?}"));
+                }
+                Ok((path, part))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
 
-    fn restore(&self, state: &[u8], _: &[TileGuard]) {
-        let saved = checkpoint::decode::<MapAggregateCheckpoint>(&self.name(), state);
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        state.accumulators = saved.accumulators;
-        state.keys_with_nothing_beneath = saved.keys_with_nothing_beneath;
-        state.stated = saved.stated;
+        state.stated = stated;
+        state.dirty = Some(HashSet::new());
+        for (path, part) in parts {
+            let fresh = match part {
+                MapAggregatePart::EmptyParent => state.keys_with_nothing_beneath.insert(path),
+                MapAggregatePart::Accumulator(acc) => {
+                    state.accumulators.insert(path, acc).is_none()
+                }
+            };
+            if !fresh {
+                return Err(format!("{name} restores a duplicate group"));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1743,6 +1918,453 @@ mod tests {
     use crate::interpreter::tile_operators::test_helpers::{QuietSpy, ReleaseSpy};
     use crate::interpreter::tiling::KeysFollow;
     use crate::interpreter::{BaseType, Extent, Predicate, Tile};
+    fn put(parts: Vec<(Vec<u8>, Option<Vec<u8>>)>) -> Vec<(Vec<u8>, Vec<u8>)> {
+        parts.into_iter().map(|(k, v)| (k, v.unwrap())).collect()
+    }
+    impl MapAggregateProducer {
+        fn encode_unkeyed(&self) -> Vec<u8> {
+            checkpoint::encode(
+                "progress",
+                &self
+                    .state
+                    .read()
+                    .unwrap()
+                    .stated
+                    .clone()
+                    .map(SavedProgress::save),
+            )
+        }
+        fn keyed_parts(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+            self.state.write().unwrap().dirty = None;
+            let mut rows =
+                put(self.reserve_checkpoint(Reservation::Independent).unwrap()()().parts);
+            rows.sort();
+            rows
+        }
+    }
+    #[test]
+    fn malformed_groups_are_rejected_before_installation() {
+        let fresh = gathering_sums(0..1);
+        let empty = fresh.encode_unkeyed();
+        let live = gathering_sums(0..1);
+        live.consume_in_pipeline(InputId::ONLY, key_range(0, 0));
+        let header = live.encode_unkeyed();
+        let valid = live.keyed_parts();
+        assert_eq!(valid.len(), 1);
+        assert!(
+            fresh.restore_parts(&empty, valid.clone(), &[]).is_err(),
+            "an unopened map has no groups"
+        );
+        let bad_key = checkpoint::parts::path(vec![Value::Int(0)]);
+        assert!(
+            fresh
+                .restore_parts(&header, vec![(bad_key, valid[0].1.clone())], &[])
+                .is_err(),
+            "a UInt group cannot have an Int key"
+        );
+        let bad = MapAggregatePart::Accumulator(GroupAccumulator::Fold(Tile::from_uints(vec![1])));
+        assert!(
+            fresh
+                .restore_parts(
+                    &header,
+                    vec![(valid[0].0.clone(), checkpoint::encode("bad", &bad))],
+                    &[]
+                )
+                .is_err(),
+            "an Int sum cannot restore a UInt column"
+        );
+        assert!(
+            fresh.keyed_parts().is_empty(),
+            "rejected groups never become visible"
+        );
+    }
+
+    fn recover_map(old: &MapAggregateProducer, new: &MapAggregateProducer) {
+        let guard = old.input.obsolete_guard();
+        new.restore_parts(
+            &old.encode_unkeyed(),
+            old.keyed_parts(),
+            std::slice::from_ref(&guard),
+        )
+        .unwrap();
+        new.input.release(guard);
+    }
+    #[test]
+    fn map_aggregate_recovery_keeps_follow_evidence_for_enclosing_keys() {
+        let first = Predicate::point(Value::UInt(0));
+        let input = |early: bool, flag: KeysFollow| {
+            let mut answer = Tile::data_function(
+                Tile::from_uints(vec![0]),
+                Box::new(Tile::grouped(
+                    vec![0],
+                    Tile::from_uints(vec![if early { 0 } else { 1 }]),
+                    Box::new(Tile::grouped(
+                        vec![0],
+                        Tile::from_uints(vec![0]),
+                        Box::new(Tile::Scalar(ColumnValue::Ints(vec![4]))),
+                        Predicate::False,
+                        BitSet::new(),
+                    )),
+                    if early {
+                        first.clone()
+                    } else {
+                        Predicate::True.minus(&first)
+                    },
+                    BitSet::new(),
+                )),
+                Predicate::False,
+                BitSet::new(),
+            );
+            let Tile::DataFunction {
+                keys_follow_beneath,
+                ..
+            } = &mut answer
+            else {
+                unreachable!()
+            };
+            *keys_follow_beneath = flag;
+            aggregate_over_tile(answer, 2)
+        };
+        let open = |flag| {
+            let p = input(true, flag);
+            p.consume_in_pipeline(InputId::ONLY, p.input.tiling().universal_guard());
+            p
+        };
+        let follows = open(KeysFollow::Follows);
+        let independent = open(KeysFollow::DoesNot);
+        assert_eq!(
+            follows.input.obsolete_guard(),
+            independent.input.obsolete_guard()
+        );
+        let finished = |p: &MapAggregateProducer| {
+            let next = input(false, KeysFollow::Follows);
+            recover_map(p, &next);
+            next.consume_in_pipeline(InputId::ONLY, next.input.tiling().universal_guard());
+            next.get(next.tiling().universal_guard()).is_terminal()
+        };
+        assert!(
+            finished(&follows),
+            "both answers let outer keys follow the completed groups"
+        );
+        assert!(
+            !finished(&independent),
+            "one independent answer keeps the outer domain open"
+        );
+    }
+
+    #[test]
+    fn map_aggregate_recovery_detaches_releases_and_dirty_groups_together() {
+        let p = gathering_sums(0..4);
+        p.consume_in_pipeline(InputId::ONLY, key_range(0, 0));
+        let release = p.input.obsolete_guard();
+        let checkpoint = p.reserve_checkpoint(Reservation::Independent).unwrap()();
+        assert!(
+            p.state.try_write().is_ok(),
+            "encoding a detached snapshot holds no aggregate lock"
+        );
+        p.consume_in_pipeline(InputId::ONLY, key_range(1, 2));
+        p.release(key_range(0, 0));
+        let before = checkpoint();
+        assert!(
+            matches!(
+                checkpoint::try_decode::<Option<SavedProgress>>("a partial fold", &before.state)
+                    .unwrap(),
+                Some(SavedProgress::Open { explicit: None, .. })
+            ),
+            "the saved levels already settle every completed group"
+        );
+        assert_eq!(
+            checkpoint::decode::<Vec<TileGuard>>("guards", &before.guards),
+            vec![release]
+        );
+        let past = gathering_sums(0..4);
+        past.restore_parts(&before.state, put(before.parts), &[])
+            .unwrap();
+        assert_eq!(
+            past.state
+                .read()
+                .unwrap()
+                .accumulators
+                .keys()
+                .cloned()
+                .collect::<HashSet<_>>(),
+            HashSet::from([vec![Value::UInt(0)]])
+        );
+        let later = p.reserve_checkpoint(Reservation::Independent).unwrap()()();
+        assert_eq!(
+            checkpoint::decode::<Vec<TileGuard>>("guards", &later.guards),
+            vec![p.input.obsolete_guard()]
+        );
+        assert_eq!(later.parts.len(), 3);
+        assert!(
+            later
+                .parts
+                .contains(&(checkpoint::parts::path(vec![Value::UInt(0)]), None))
+        );
+        assert_eq!(
+            later
+                .parts
+                .iter()
+                .filter(|(_, part)| part.is_some())
+                .count(),
+            2
+        );
+        let again = p.reserve_checkpoint(Reservation::Independent).unwrap()()();
+        assert!(again.parts.is_empty());
+    }
+
+    #[test]
+    fn map_aggregate_recovery_distinguishes_held_elements_from_stated_ones() {
+        let first = Predicate::point(Value::UInt(0));
+        let input = |key, statement| {
+            aggregate_over_tile(
+                Tile::data_function(
+                    Tile::from_uints(vec![0]),
+                    Box::new(Tile::grouped(
+                        vec![0],
+                        Tile::from_uints(vec![key]),
+                        Box::new(Tile::Scalar(ColumnValue::Ints(vec![1]))),
+                        Predicate::qualified(first.clone(), statement),
+                        BitSet::new(),
+                    )),
+                    Predicate::False,
+                    BitSet::new(),
+                ),
+                1,
+            )
+        };
+        let open = |statement| {
+            let p = input(0, statement);
+            p.consume_in_pipeline(InputId::ONLY, p.input.tiling().universal_guard());
+            p
+        };
+        let stated = open(first.clone());
+        let held = open(Predicate::False);
+        assert_eq!(stated.input.obsolete_guard(), held.input.obsolete_guard());
+        let finished = |p: &MapAggregateProducer| {
+            let next = input(1, Predicate::True.minus(&first));
+            recover_map(p, &next);
+            next.consume_in_pipeline(InputId::ONLY, next.input.tiling().universal_guard());
+            next.complete().covers_path(&[Value::UInt(0)])
+        };
+        assert!(finished(&stated));
+        assert!(!finished(&held));
+    }
+
+    fn aggregate_over_tile(tile: Tile, depth: usize) -> MapAggregateProducer {
+        let collection = |t| Tiling::data_function(Extent::Base(BaseType::UInt), t);
+        let int = || Tiling::cells(Extent::Base(BaseType::Int));
+        let mut input = collection(int());
+        let mut output = Tiling::Aggregation {
+            kind: AggregateKind::Sum,
+            accumulator: Box::new(int()),
+        };
+        for _ in 0..depth {
+            input = collection(input);
+            output = collection(output);
+        }
+        let (spy, _) = QuietSpy::new(tile, input);
+        MapAggregateProducer::new(
+            ProducerBase::unowned(MapAggregateProducer::alloc_id(), &output),
+            Box::new(spy),
+            AggregateKind::Sum,
+        )
+    }
+
+    #[test]
+    fn map_aggregate_recovery_distinguishes_empty_parents_from_absent_ones() {
+        let source = |present: bool| {
+            Tile::data_function(
+                Tile::from_uints(if present { vec![0, 1] } else { vec![1] }),
+                Box::new(Tile::grouped(
+                    if present { vec![0, 0] } else { vec![0] },
+                    Tile::from_uints(vec![0]),
+                    Box::new(Tile::grouped(
+                        vec![0],
+                        Tile::from_uints(vec![0]),
+                        Box::new(Tile::Scalar(ColumnValue::Ints(vec![30]))),
+                        Predicate::True,
+                        BitSet::new(),
+                    )),
+                    Predicate::True,
+                    BitSet::new(),
+                )),
+                Predicate::True,
+                BitSet::new(),
+            )
+        };
+        let run = |present| {
+            let p = aggregate_over_tile(source(present), 2);
+            p.consume_in_pipeline(InputId::ONLY, p.input.tiling().universal_guard());
+            p
+        };
+        let present = run(true);
+        let absent = run(false);
+        assert!(present.input.obsolete_guard().is_universal());
+        assert_eq!(
+            present.input.obsolete_guard(),
+            absent.input.obsolete_guard()
+        );
+        assert_eq!(present.encode_unkeyed(), absent.encode_unkeyed());
+        let mut groups = present.keyed_parts();
+        groups.retain(|(path, _)| checkpoint::parts::read(path).unwrap().len() == 2);
+        assert_eq!(groups, absent.keyed_parts());
+        let read = |p: &MapAggregateProducer| p.get(p.tiling().universal_guard());
+        let restored = aggregate_over_tile(source(false), 2);
+        recover_map(&present, &restored);
+        assert_eq!(read(&restored), read(&present));
+        let omitted = aggregate_over_tile(source(false), 2);
+        omitted
+            .restore_parts(&present.encode_unkeyed(), groups, &[])
+            .unwrap();
+        omitted.input.release(present.input.obsolete_guard());
+        assert_eq!(read(&omitted), read(&absent));
+        assert_ne!(
+            read(&omitted),
+            read(&present),
+            "only the enclosing marker distinguishes an empty parent from an absent key"
+        );
+    }
+
+    #[test]
+    fn map_aggregate_recovery_keeps_partial_element_progress() {
+        let first = Predicate::point(Value::UInt(0));
+        let tile = |first_half: bool, follows: KeysFollow| {
+            let mut answer = Tile::data_function(
+                Tile::from_uints(vec![0]),
+                Box::new(Tile::grouped(
+                    vec![0],
+                    Tile::from_uints(vec![if first_half { 0 } else { 1 }]),
+                    Box::new(Tile::Scalar(ColumnValue::Ints(vec![1]))),
+                    if first_half {
+                        first.clone()
+                    } else {
+                        Predicate::True.minus(&first)
+                    },
+                    BitSet::new(),
+                )),
+                Predicate::False,
+                BitSet::new(),
+            );
+            let Tile::DataFunction {
+                keys_follow_beneath,
+                ..
+            } = &mut answer
+            else {
+                unreachable!()
+            };
+            *keys_follow_beneath = follows;
+            answer
+        };
+        let start = |flag| {
+            let p = aggregate_over_tile(tile(true, flag), 1);
+            p.consume_in_pipeline(InputId::ONLY, p.input.tiling().universal_guard());
+            p
+        };
+        let p = start(KeysFollow::Follows);
+        let resume = |p: &MapAggregateProducer, forget_elements: bool| {
+            let next = aggregate_over_tile(tile(false, KeysFollow::Follows), 1);
+            recover_map(p, &next);
+            if forget_elements {
+                next.state
+                    .write()
+                    .unwrap()
+                    .stated
+                    .as_mut()
+                    .unwrap()
+                    .elements = Predicate::False;
+            }
+            next.consume_in_pipeline(InputId::ONLY, next.input.tiling().universal_guard());
+            next.complete()
+        };
+        let no_group = &[Value::UInt(5)];
+        assert!(
+            resume(&p, false).covers_path(no_group),
+            "a following domain closes after both halves"
+        );
+        assert!(
+            !resume(&p, true).covers_path(no_group),
+            "forgetting the first half leaves the domain open"
+        );
+    }
+
+    #[test]
+    fn map_aggregate_recovery_keeps_absent_keys_at_their_level() {
+        let mut p = gathering_sums(0..1);
+        p.consume_in_pipeline(InputId::ONLY, key_range(0, 0));
+        p.finish_parallel_input();
+        let before_finish = p.input.obsolete_guard();
+        let dispatcher =
+            crate::interpreter::dispatcher::Dispatcher::new(vec![vec![], vec![0]], usize::MAX);
+        test_helpers::push_to(&mut p, &[1]);
+        dispatcher.finish_by_hand(crate::interpreter::dispatcher::PipelineId(0), |pushes| {
+            p.finish(InputId::ONLY, pushes)
+        });
+        assert_eq!(before_finish, p.input.obsolete_guard());
+        assert!(
+            matches!(
+                checkpoint::try_decode::<Option<SavedProgress>>(
+                    "a finished fold",
+                    &p.encode_unkeyed()
+                )
+                .unwrap(),
+                Some(SavedProgress::Finished)
+            ),
+            "a completed fold requires no individual predicates"
+        );
+        let next = gathering_sums(0..1);
+        recover_map(&p, &next);
+        assert!(next.complete().covers_path(&[Value::UInt(5)]));
+        next.state.write().unwrap().stated.as_mut().unwrap().levels[0].predicate = Predicate::False;
+        assert!(
+            !next.complete().covers_path(&[Value::UInt(5)]),
+            "dropping level progress loses decided absence"
+        );
+    }
+
+    fn gathering_sums(keys: std::ops::Range<u64>) -> MapAggregateProducer {
+        use crate::interpreter::tile_operators::test_helpers::ScriptedProducer;
+        let uints = || Extent::Base(BaseType::UInt);
+        let input_tiling = Tiling::data_function(
+            uints(),
+            Tiling::data_function(uints(), Tiling::Scalar(Extent::Base(BaseType::Int))),
+        );
+        let rows = (keys.end - keys.start) as usize;
+        let input = Tile::data_function(
+            Tile::from_uints(keys.collect()),
+            Box::new(Tile::grouped(
+                (0..rows).collect(),
+                Tile::from_uints(vec![0; rows]),
+                Box::new(Tile::Scalar(ColumnValue::Ints(vec![1; rows]))),
+                Predicate::False,
+                BitSet::new(),
+            )),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let (input, _) = ScriptedProducer::new(input, input_tiling);
+        let output = Tiling::data_function(
+            uints(),
+            Tiling::Aggregation {
+                kind: AggregateKind::Sum,
+                accumulator: Box::new(Tiling::Scalar(Extent::Base(BaseType::Int))),
+            },
+        );
+        MapAggregateProducer::new(
+            ProducerBase::unowned(MapAggregateProducer::alloc_id(), &output),
+            Box::new(input),
+            AggregateKind::Sum,
+        )
+    }
+    /// The guard naming the outermost keys from `low` to `high`, both included.
+    fn key_range(low: u64, high: u64) -> TileGuard {
+        TileGuard::Function(FunctionGuard::Domain(Predicate::union_all(
+            (low..=high)
+                .map(|key| Predicate::point(Value::UInt(key)))
+                .collect(),
+        )))
+    }
+
     fn int_function(domain: Vec<u64>, values: Vec<i64>) -> Tile {
         Tile::data_function(
             Tile::from_uints(domain),

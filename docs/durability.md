@@ -1704,3 +1704,16 @@ are sorted recursively. An unsigned final component has fixed-width big-endian
 bytes, so paths with identical prefixes can use an inclusive range. Other
 keys use equality and explicit deletions. Restore rejects unknown owners and
 orphaned keyed records before replaying releases.
+
+### Grouped aggregates
+
+A grouped aggregate keeps one part per group path. An empty parent has its
+own marker because an absent parent and a present parent with no children
+can have identical input releases. The first capture reads every group.
+Later captures take the changed paths and look up their current values
+under the state lock. A path that disappeared becomes a point deletion.
+
+The header keeps the completion evidence for each level and the progress
+of the folded elements. It omits the group predicate only if the levels
+reconstruct it exactly. A fully settled fold records a finished marker.
+The compiled tiling supplies its depth on recovery.
