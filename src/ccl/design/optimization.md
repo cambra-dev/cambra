@@ -92,7 +92,10 @@ function are still substituted, the former because its projections fold only whe
 and the compute function because it is inlined at its uses. If the substituted function is not
 a lambda, the application remains. Substitution respects binders that shadow the function
 name and also visits refinement predicates stored in type slots, where a use may otherwise be
-missed by the ordinary expression walk.
+missed by the ordinary expression walk. A type outside the binding's scope holds the function as a
+type `let` ([A type `let`](type-inference.md#a-type-let)). The pass discharges each such `let` at
+its binder's reads (`discharge_function_type_lets`), and a call there of a lambda of a parameter
+list then reduces as any call in a type does.
 
 An anonymous application is left for later passes: lambda elimination's rules read its shape,
 and a group-by's partition applied to its key is recognized as a lambda of its own.
@@ -405,7 +408,8 @@ cast(λ k → (k ▷ g) ▷ f, {D | r} ⤇ V)   ⟹   cast(λ k → k ▷ g, {D 
 more conditions hold:
 - each refinement reads `g` only at its own element, `__elem ▷ g ▷ 𝑞`, and the filter function `𝑞`
   reads no name besides the program's constants: names a `let` outside every lambda binds to a
-  value that reads only constants;
+  value that reads only constants. Where `𝑞` reads the binder of a
+  [type `let`](type-inference.md#a-type-let), it reads what that `let`'s definition reads;
 - `g` reads the parameter of the innermost lambda around the generator;
 - the element function reads a name that is not a constant and that `g` does not read, as `y` in
   `x + y`.
