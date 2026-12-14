@@ -920,3 +920,65 @@ fn a_rebuilt_sink_over_a_tagged_live_collection_resumes_without_replay() {
     assert_eq!(writes(&a), [(0, 2), (1, 4), (2, 9)]);
     assert_eq!(writes(&b), [(0, 1), (1, 2), (2, 3)]);
 }
+
+#[test]
+fn a_reply_reader_rebuilt_over_a_kept_store_resumes_after_its_own_release() {
+    let code = |suffix: &str| {
+        formatdoc! {"
+        replies: Feed(_)
+        pool: Cell(Int) := 100
+        for request in source1():
+            answer = with begin():
+                pool := pool - request
+                pool
+            replies << answer{suffix}
+        replies
+    "}
+    };
+    let mut ctx = GlobalContext::default();
+    let source = TestDataSource::new(
+        "source1",
+        Type::Base(BaseType::Int),
+        Extent::Base(BaseType::Int),
+    );
+    ctx.register_source(source.clone());
+    let mut live = LiveProgram::start_text(&mut ctx, &code(""), &no_main).unwrap();
+    let deliver = |key, amount, done| {
+        let mut feed = source.write().unwrap();
+        feed.add_data(&[(Value::UInt(key), Value::Int(amount))]);
+        feed.set_yield_predicate(if done {
+            Predicate::True
+        } else {
+            Predicate::at_or_below(Value::UInt(key))
+        });
+    };
+    deliver(0, 30, false);
+    let read = |live: &mut LiveProgram| {
+        let tile = super::serving::run_branch_to_idle(live, MAIN_BRANCH);
+        let Tile::DataFunction {
+            domain, codomain, ..
+        } = tile
+        else {
+            panic!("a reply collection")
+        };
+        (*domain, *codomain)
+    };
+    assert_eq!(
+        read(&mut live),
+        (
+            Tile::from_uints(vec![0]),
+            Tile::Scalar(ColumnValue::Ints(vec![70]))
+        )
+    );
+    live.reload_text(&mut ctx, MAIN_BRANCH, &code(" + 1"), &no_main)
+        .unwrap();
+    deliver(1, 50, true);
+    assert_eq!(
+        read(&mut live),
+        (
+            Tile::from_uints(vec![1]),
+            Tile::Scalar(ColumnValue::Ints(vec![21]))
+        ),
+        "rebuilding the expression preserves the committed state and suppresses earlier delivery"
+    );
+}

@@ -159,7 +159,13 @@ EXPECTED_EXCEPTIONS = [
     ("src/interpreter/tile_operators/aggregate.rs", "cell of `MapAggregateState`"),
     ("src/interpreter/tile_operators/extract_final.rs", "cell of `FinalValueState`"),
     ("src/interpreter/tile_operators/fanout.rs", "cell of `Tile`"),
-    ("src/interpreter/tile_operators/rekey_sorted.rs", "cell of `RekeyState`"),
+    # The driver's second output states finished keys through an empty collection.
+    ("src/interpreter/commit_operator/replies.rs", "cell of `Predicate`"),
+    # All reply ports of one writer publish the same exact completion.
+    ("src/interpreter/commit_operator/replies.rs", "cell of `Progress`"),
+    # The commit producer owns sparse rows behind one ordinary fan-out per tap.
+    ("src/interpreter/commit_operator/replies.rs", "cell of `Weak<Mutex<Replies>>`"),
+    ("src/interpreter/commit_operator/replies.rs", "shared cell of `Replies`"),
     # A pipeline chain producer's own state. Several worker threads pull one pipeline's chain, so
     # `get` and `release` change it through `&self` under the lock. No other operator holds the
     # producer.

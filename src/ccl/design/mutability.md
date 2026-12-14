@@ -1351,13 +1351,9 @@ recognition.
   release the item from its source. A stale decision is released to nobody, so the drive emits its
   item again at the advanced frontier. The store compacts by the MVCC law and GCs the released
   prefix.
-- **`StoreValueStream`** — projects one key's commit-value stream, commit time ⇀ `V`, by folding the
-  store changelog, on the axis the key's registration fixes: a mutable variable's **carry** stream
-  gains a position at every commit tick; a **reply tap inside a transaction** (`out << e` inside a
-  `with begin():` block) appears only at the ticks that wrote it, each value paired with the item it
-  answers, which `RekeySorted` re-keys it by. The terminal read [`await_final`](#await_final) does
-  not come through here: it is `final_read`, compiling to `StoreFinalRead`, which samples the key
-  once its own writers have drained.
+- **`StoreValueStream`** projects the values of a mutable key through commit time. A reply
+  inside a transaction uses a separate item-keyed collection. The terminal read
+  [`await_final`](#await_final) compiles to `StoreFinalRead` and samples a key once its writers drain.
 
 The two loop engines are **not interchangeable**: the commit operator is built for an open commit
 clock and mis-drives an incremental/live source, while the induction accumulator is the ordered loop recurrence.
@@ -1488,17 +1484,14 @@ A reply is keyed by the item its transaction ran for, the key the site's commit 
 that request, which is what an HTTP route's response sink dispatches on. The commit order decides
 what each transaction read, and the key says which iteration replied.
 
-At runtime the store keys the tap by commit tick, as it keys every write. The `TransactWriter`
-commits each tap value as the pair of the item's source position, which the `TransactDriver`'s rows
-carry, and the value, and op-conversion reads the tap through `RekeySorted`, which re-keys the
-pairs by position. A site commits each item once. A stream's positions are delivered in their own
-order, so a site over a stream commits its items in that order: an item's reply settles every key up
-to the item's own, a denied item's below it included, and the read completes each reply as it
-commits. A product, a concatenation or a keyed collection delivers its items in no fixed order, so a
-site over one can commit a smaller item after a larger one: the read settles each item's key at that
-item's reply, and the key of an item that replied nothing once the site finishes
+At runtime a proposal carries its source position and each fired tap value. The commit
+producer publishes these values at their source positions only after accepting the proposal.
+A site commits each item once. The item is complete across the site's taps at that commit,
+including taps that did not fire. Rejection leaves the position open. Source completion proves
+absence after subtracting pending items, even if a filter removes every item in a delivery.
+A key alone proves no prefix. A concatenation retains the branch tag with each offset
 ([design-operators.md](../../interpreter/design-operators.md#the-commit-operator-interpretercommit_operatorrs),
-`RekeySorted`).
+`ReplyTap`).
 
 A sibling reply outside the transaction (`resp << cnt`) rides the induction domain and fires every
 iteration regardless of commit: request-indexed and value-correct, but not commit-ordered. To gate
@@ -1531,7 +1524,7 @@ values are `__values = tap ≫ variant_project(`fired) : 𝐼 ⤇
 
 An item's value is final at its commit
 ([design-operators.md](../../interpreter/design-operators.md#the-commit-operator-interpretercommit_operatorrs),
-`RekeySorted`).
+`ReplyTap`).
 
 A block that mentions no root cell has nothing to commit: it is unwrapped to
 `let x = block in rest`.
@@ -1627,8 +1620,8 @@ A block in another store reads the earlier block's `__values` from the store pla
 own. A block in the same store reads them inside the store's `letrec`, where `plan_store` binds the
 earlier site's tap: the later site's source reads ``tap ≫ variant_project(`fired)``. Recognition
 records the tap on the reading writer (`WriterSite::fed_back`), which binds its name in the
-writer's source, and op-conversion reads the tap back from the store through the commit operator's
-recurrence slot, keyed by item (`RekeySorted`). A writer reads only an earlier writer's tap: its
+writer's source. The feedback slot shares the tap's fan-out with external readers and identifies
+the enclosing store by ID. It reads no commit ticks. A writer reads only an earlier writer's tap: its
 own would be a cycle `check_letrec_causal` refuses.
 
 An exception escaping a block is this shape too: the code after the block reads its outcome, so a

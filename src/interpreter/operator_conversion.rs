@@ -38,20 +38,19 @@ use crate::{
         // (aliased `CommitWriter` to avoid clashing with the CCL `TransactWriter`
         // node field imported from `ccl` above).
         commit_operator::{
-            CommitOperator, InductionDriver, InductionStore, StoreDenseRead, StoreFinalRead,
-            StoreValueStream, TransactDriver, TransactWriter as CommitWriter, full_store_tiling,
-            nested_engines_tiling, store_value_now,
+            CommitOperator, InductionDriver, InductionStore, ReplyTap, StoreDenseRead,
+            StoreFinalRead, StoreValueStream, TransactDriver, TransactWriter as CommitWriter,
+            full_store_tiling, nested_engines_tiling, store_value_now,
         },
         operator_graph::{record_kept_operators, record_sink},
         scalar_expr,
         tile_operators::{
             Aggregate, CheckedLookup, Constant, Converse, ExtractAggregate, ExtractFinal, FanOut,
-            Filter, FlattenTupleDomain, IterateExtent, KeyOrder, Lookup, MakeRecord, MapAggregate,
-            MapDomain, MapExtractAggregate, MapResult, MapResultToConst, MapResultToConstMode,
+            Filter, FlattenTupleDomain, IterateExtent, Lookup, MakeRecord, MapAggregate, MapDomain,
+            MapExtractAggregate, MapResult, MapResultToConst, MapResultToConstMode,
             MapResultWithSource, Memo, PermuteRecordDomain, Product, ReadingSource, Readings,
-            RekeySorted, Restrict, SelectField, SlotReader, TileOperator, Tiling, Uncurry,
-            UnionOperator, VariantIs, VariantProject, VariantWrap, Version, zip_arms_at,
-            zip_arms_named_at,
+            Restrict, SelectField, SlotReader, TileOperator, Tiling, Uncurry, UnionOperator,
+            VariantIs, VariantProject, VariantWrap, Version, zip_arms_at, zip_arms_named_at,
         },
         tuple_field,
         uint_of_row,
@@ -380,12 +379,19 @@ struct KeyReadInfo {
     /// The per-commit value extent for [`StoreValueStream`] (`commit` stores
     /// only; the accumulator value extent for induction stores).
     value_extent: Extent,
-    /// A reply tap's item order; other store keys are read by commit position.
-    by_item: Option<KeyOrder>,
+    /// The item collection of a reply tap. Other store keys are read by commit position.
+    by_item: Option<ReplyOutput>,
     /// Whether the variable's declared type mentions a nominal type, whose value no
     /// reload carries over yet ([`StateConflict::NominalState`]). Read only for a
     /// `carried` key.
     holds_nominal: bool,
+}
+
+/// Feedback uses a weak store edge. External readers share an item-domain fan
+/// so a successor inherits its own exact guard, even while a sibling holds rows.
+#[derive(Clone)]
+struct ReplyOutput {
+    readers: Arc<FanOut>,
 }
 
 impl KeyReadInfo {
@@ -614,8 +620,8 @@ impl OperatorMap {
     /// By reference, because the map offered to branch-and-reload is the
     /// parent's, which stays the parent's.
     pub fn handover(&self) -> Offer {
-        for entry in self.entries.values() {
-            entry.fan().reopen();
+        for fan in self.operators() {
+            fan.reopen();
         }
         Offer {
             operators: self.clone(),
@@ -632,9 +638,16 @@ impl OperatorMap {
     pub fn operators(&self) -> Vec<Arc<FanOut>> {
         let mut out: Vec<Arc<FanOut>> = Vec::new();
         for entry in self.entries.values() {
-            let fan = entry.fan();
-            if !out.iter().any(|held| Arc::ptr_eq(held, fan)) {
-                out.push(fan.clone());
+            let mut add = |fan: &Arc<FanOut>| {
+                if !out.iter().any(|held| Arc::ptr_eq(held, fan)) {
+                    out.push(fan.clone());
+                }
+            };
+            add(entry.fan());
+            if let Recorded::Store(store) = entry {
+                for output in store.keys.values().filter_map(|key| key.by_item.as_ref()) {
+                    add(&output.readers);
+                }
             }
         }
         out
@@ -1142,6 +1155,9 @@ impl OpConversionContext {
                 // this compilation does not walk to them, so they are re-recorded
                 // here rather than at `iteration_input`.
                 self.keep_region(bound_expr, &info.fan);
+                for output in info.keys.values().filter_map(|key| key.by_item.as_ref()) {
+                    output.readers.with_input(record_kept_operators);
+                }
                 info
             }
             Some(Recorded::Operator(_)) => unreachable!(
@@ -3988,28 +4004,6 @@ fn body_tap_fields(body_ty: &Type) -> Vec<(Label, Type)> {
         .collect()
 }
 
-/// The extent of the value a commit store holds for writer `w`'s reply tap, of type `tap_ty`: the
-/// pair of the item's source position and the tap's value, which the writer commits and
-/// `RekeySorted` re-keys. A transaction's tap is keyed by the item it ran for
-/// (`src/ccl/design/mutability.md`, "Replies ride their transaction").
-fn stored_tap_extent(
-    w: &WriterSite,
-    tap_ty: &Type,
-    ctx: &mut OpConversionContext,
-) -> Result<Extent, ConversionError> {
-    let value = ctx.extent_of(tap_ty)?;
-    let positions = w.source.ty.domain().ok_or_else(|| {
-        ConversionError::TypeError(format!(
-            "transact writer source must have function type, got {}",
-            w.source.ty
-        ))
-    })?;
-    Ok(Extent::Record(HashMap::from([
-        (tuple_field(0), ctx.extent_of(&positions)?),
-        (tuple_field(1), value),
-    ])))
-}
-
 /// Each key's value type as a `Transact` states it: the codomain of the key's history in the
 /// node's history record, which is under the enclosing parameter for a nested one. Letrec
 /// recognition builds that record from the variable's declared type, the join of its seed and
@@ -4181,6 +4175,12 @@ fn build_commit_store(
              carries no uid, so distinctness is by spelling",
         );
     }
+    for (_, ty) in per_writer_taps.iter().flatten() {
+        let extent = ctx.extent_of(ty)?;
+        if !value_extents.contains(&extent) {
+            value_extents.push(extent);
+        }
+    }
     let value_extent = match value_extents.len() {
         0 => Extent::Base(BaseType::Unit),
         1 => value_extents.pop().expect("len == 1"),
@@ -4221,22 +4221,36 @@ fn build_commit_store(
             )
         })
         .collect();
+    let mut reply_taps = Vec::new();
     for (w, taps) in writers.iter().zip(&per_writer_taps) {
+        let progress = Arc::new(crate::interpreter::commit_operator::WriterProgress::default());
         for (field, tap_ty) in taps {
-            store_values.insert(
-                field.runtime_key(),
-                Tiling::cells(stored_tap_extent(w, tap_ty, ctx)?),
-            );
+            let domain = w.source.ty.domain().ok_or_else(|| {
+                ConversionError::TypeError("a transaction writer has an item domain".into())
+            })?;
+            let payload = ctx.extent_of(tap_ty)?;
+            reply_taps.push(ReplyTap::new(
+                store_key(field),
+                ctx.extent_of(&domain)?,
+                payload.clone(),
+                progress.clone(),
+            ));
+            store_values.insert(field.runtime_key(), Tiling::cells(payload));
         }
     }
 
-    let commit = CommitOperator::with_seed_ops(seed_ops, store_values, writer_write_keys);
+    let fans: Vec<_> = reply_taps.iter().map(ReplyTap::fan).collect();
+    let commit = CommitOperator::with_seed_ops(seed_ops, store_values, writer_write_keys)
+        .with_taps(
+            reply_taps.clone(),
+            fans.iter().map(|fan| fan.output()).collect(),
+        );
     let setters: Vec<_> = (0..writers.len())
-        .map(|k| commit.writer_input_setter(k))
+        .map(|k| (commit.writer_input_setter(k), commit.finished_setter(k)))
         .collect();
     let store_fan = Arc::new(FanOut::new_cyclic(Arc::new(commit)));
 
-    for (writer, ((set_writer, w), taps)) in setters
+    for (writer, (((set_writer, set_finished), w), taps)) in setters
         .into_iter()
         .zip(writers.iter())
         .zip(per_writer_taps)
@@ -4256,12 +4270,8 @@ fn build_commit_store(
         let item_extent = ctx.extent_of(&item_ty)?;
         // A transaction drive attempts the source items still offered, acknowledges each key
         // separately, and resumes with its predecessor's released prefix where one is supplied.
-        // A source reading an earlier writer's item tap reads it back from this store through
-        // the recurrence slot, as the writers read their snapshots: the source is in the
-        // store's own input chain. Its value at an item is final at that writer's commit for
-        // the item, and `RekeySorted` releases an item to the source once every item before
-        // it is decided. The names are marked rebuilt, so a reload never keeps a source that
-        // reads a store it rebuilds.
+        // A fed-back reply shares the external fan's rows and intersection.
+        // Its store dependency uses only the enclosing store's identity.
         let mut scope = ctx.enter_scope();
         for (fed, field) in &w.fed_back {
             let info = keys_map.get(field).ok_or_else(|| {
@@ -4269,14 +4279,11 @@ fn build_commit_store(
                     "a writer source reads the tap `{field}` of no earlier writer of its store"
                 ))
             })?;
-            let order = info.by_item.expect("a fed-back tap is keyed by item");
-            let stream = Arc::new(StoreValueStream::new(
-                store_fan.recurrence_slot(),
-                info.runtime_key.clone(),
-                info.value_extent.clone(),
-                false,
-            ));
-            let fan = Arc::new(FanOut::new(Arc::new(RekeySorted::new(stream, order))));
+            let tap = info
+                .by_item
+                .as_ref()
+                .expect("a fed-back tap is keyed by item");
+            let fan = Arc::new(tap.readers.published_by(&store_fan, true));
             scope.rebuilt.insert(fed.name.clone());
             let binding = LetBinding {
                 fan,
@@ -4321,7 +4328,7 @@ fn build_commit_store(
                 source_op.tiling()
             )));
         };
-        let driver = TransactDriver::new(
+        let mut driver = TransactDriver::new(
             // The driver is placed inside this store by `set_writer` below, so
             // its read of the store is a recurrence rather than a reader.
             store_fan.current_recurrence_slot(),
@@ -4332,34 +4339,36 @@ fn build_commit_store(
             item_extent,
             drive_resume,
         );
+        let finished_fan = (!taps.is_empty()).then(|| {
+            let finished =
+                crate::interpreter::commit_operator::Finished::new(item_positions.clone());
+            let fan = FanOut::new(finished.clone());
+            driver.finished = Some((finished, fan.output()));
+            fan
+        });
         // A driver window row is reclaimed when the writer and body slots both release it.
         // The writer holds its slot until the store validates the proposal.
         let driver_fan = Arc::new(FanOut::new(Arc::new(driver)));
+        if let Some(fan) = finished_fan {
+            set_finished(fan.published_by(&driver_fan, false).slot());
+        }
         let body_op = convert_at(&w.body, Some(driver_fan.slot()), CurryLevel::new(1), ctx)?;
-        // A reply (`out << e`) rides this writer body as `__to_<defer>` decision
-        // taps. Each commits as a write-only key (appended after the mutable variable write
-        // keys), so the reply rides this transaction's commit and is read back as a
-        // `Fun(Txn, V)` value-stream off the shared log. A tap takes no seed op —
-        // it has no seed, so its stream starts at the first reply.
+        // A tap travels in the proposal. Once accepted the store owns its replies.
         let mut write_keys: Vec<Value> = w.write_keys.iter().map(runtime_key).collect();
         let mut tap_fields: Vec<Label> = Vec::with_capacity(taps.len());
         for (field, tap_ty) in taps {
-            let tap_value_extent = stored_tap_extent(w, &tap_ty, ctx)?;
+            let tap_value_extent = ctx.extent_of(&tap_ty)?;
             write_keys.push(store_key(&field));
-            let Extent::Record(pair) = &tap_value_extent else {
-                unreachable!("a tap keyed by item stores `(item position, value)` pairs")
-            };
-            let positions = pair[&tuple_field(0)].clone();
-            let order = KeyOrder::of_items(&positions);
+            let index = reply_taps
+                .iter()
+                .position(|tap| tap.key == store_key(&field))
+                .expect("a tap has one reply collection");
             let prior = keys_map.insert(
                 field.clone(),
                 KeyReadInfo {
-                    by_item: Some(order),
-                    // A reply tap is a per-commit event, not a persistent value:
-                    // emit it only at the tick that wrote it, so two writers'
-                    // taps to one defer don't smear across the shared clock. It
-                    // carries nothing between ticks and so nothing between
-                    // versions.
+                    by_item: Some(ReplyOutput {
+                        readers: Arc::new(fans[index].published_by(&store_fan, false)),
+                    }),
                     carry_forward: false,
                     carried: None,
                     runtime_key: store_key(&field),
@@ -5786,29 +5795,23 @@ fn convert_store_read(
                 k.runtime_key.clone(),
                 k.value_extent.clone(),
                 k.carry_forward(),
-                k.by_item,
+                k.by_item.clone(),
             )
         });
         (info.fan.clone(), info.kind, key)
     };
     match (kind, key) {
-        // A `Txn` store key as a [`StoreValueStream`] over the commit log, keyed by
-        // `runtime_key`. The key's registration fixes `carry_forward`: a mutable
-        // variable holds its value across ticks that wrote other keys, and a reply tap
-        // appears only at the tick that wrote it.
+        // A reply reads its item collection. A carried value reads the store log.
         (StoreReadKind::Commit, Some((runtime_key, value_extent, carry_forward, by_item))) => {
-            let stream = Arc::new(StoreValueStream::new(
+            if let Some(tap) = by_item {
+                return Ok(ctx.slot_read_by(&tap.readers, reader));
+            }
+            Ok(Arc::new(StoreValueStream::new(
                 ctx.slot_read_by(&fan, reader),
-                runtime_key.clone(),
+                runtime_key,
                 value_extent,
                 carry_forward,
-            ));
-            // A tap keyed by item holds `(item position, value)` at each commit, and its site
-            // commits its items in its source's order.
-            Ok(match by_item {
-                Some(order) => Arc::new(RekeySorted::new(stream, order)),
-                None => stream,
-            })
+            )))
         }
         // An `InductionChangelog` key read off the changelog by [`StoreDenseRead`],
         // folded at every position the store decided. An **accumulator**

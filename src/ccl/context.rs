@@ -1170,7 +1170,8 @@ impl GlobalContext {
     /// Offer `predecessor`'s operators to the next compilation, in a fresh
     /// conversion context.
     ///
-    /// Call once the reloaded branch's graph has been torn down. Each operator
+    /// Call before dropping the reloaded branch's outputs. Opening handover first
+    /// keeps pending replies and reader guards until replacements subscribe. Each operator
     /// the map holds is offered by the node it was built from
     /// ([`OperatorMap::handover`]). Every fan the map holds is reopened, which
     /// drops its dead slots and resets its `inspect` bookkeeping; its live slots
