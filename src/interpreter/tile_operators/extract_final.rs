@@ -483,15 +483,24 @@ impl BreakingProducer for ExtractFinalProducer {
 impl Checkpointed for ExtractFinalProducer {
     /// The final value once there is one, whether it is complete, and the row at the greatest key
     /// merged so far.
-    fn checkpoint(&self) -> Vec<u8> {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        checkpoint::encode(
-            &self.name(),
-            &(&state.final_tile, state.complete, &state.merged),
-        )
+    fn reserve_checkpoint(&self, mode: Reservation) -> Option<Reserved<'_>> {
+        let state = mode.lock(&self.state)?;
+        Some(Box::new(move || {
+            checkpoint::detach(
+                self.name(),
+                (
+                    state.final_tile.clone(),
+                    state.complete,
+                    state.merged.clone(),
+                ),
+                std::iter::once(self.source.obsolete_guard())
+                    .chain(self.default.iter().map(|d| d.obsolete_guard()))
+                    .collect(),
+            )
+        }))
     }
 
-    fn restore(&self, state: &[u8]) {
+    fn restore(&self, state: &[u8], _: &[TileGuard]) {
         let (final_tile, complete, merged) =
             checkpoint::decode::<(Option<Tile>, bool, Tile)>(&self.name(), state);
         *self.state.lock().unwrap_or_else(PoisonError::into_inner) = FinalValueState {

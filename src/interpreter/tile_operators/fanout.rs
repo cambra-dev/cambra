@@ -1809,6 +1809,9 @@ impl TileOperator for Memo {
 }
 
 pub(crate) struct MemoProducer {
+    // shared-state-ok: a copy excludes the interval between mutation and forwarding
+    // the input release. Mutators share this lock through forwarding and drop the state lock first.
+    releasing: RwLock<()>,
     base: ProducerBase,
     input: Box<dyn TileProducer>,
     // shared-state-ok: this producer's own state, which `get`, `consume_impl` and `release` change
@@ -1825,6 +1828,7 @@ impl MemoProducer {
     fn new(base: ProducerBase, input: Box<dyn TileProducer>) -> Self {
         let cached_tile = base.tiling.empty_tile();
         Self {
+            releasing: RwLock::new(()),
             base,
             input,
             cached_tile: RwLock::new(cached_tile),
@@ -1930,6 +1934,10 @@ impl MemoProducer {
         };
         // A field reader must trim under the same lock as reclamation. A whole-value
         // reader holds reading_input and can trim before taking the cache write lock.
+        let _forwarding = self
+            .releasing
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         let locked = partial.then(write_cache);
         let obsolete = self.obsolete_guard();
         if !obsolete.is_empty() {
@@ -2083,17 +2091,20 @@ impl BreakingProducer for MemoProducer {
 impl Checkpointed for MemoProducer {
     /// The cache. A memo releases everything it merges, so nothing upstream holds what the cache
     /// holds.
-    fn checkpoint(&self) -> Vec<u8> {
-        checkpoint::encode(
-            &self.name(),
-            &*self
-                .cached_tile
-                .read()
-                .unwrap_or_else(PoisonError::into_inner),
-        )
+    fn reserve_checkpoint(&self, mode: Reservation) -> Option<Reserved<'_>> {
+        let releasing = mode.write(&self.releasing)?;
+        let state = mode.read(&self.cached_tile)?;
+        Some(Box::new(move || {
+            let _held = &releasing;
+            checkpoint::detach(
+                self.name(),
+                state.clone(),
+                vec![self.input.obsolete_guard()],
+            )
+        }))
     }
 
-    fn restore(&self, state: &[u8]) {
+    fn restore(&self, state: &[u8], _: &[TileGuard]) {
         let cached = checkpoint::decode::<Tile>(&self.name(), state);
         *self
             .cached_tile
@@ -2149,9 +2160,15 @@ impl TileProducer for MemoProducer {
     }
 
     fn release_impl(&self, guard: TileGuard) {
+        // A whole consume takes reading_input before releasing. A waiting
+        // checkpoint can exclude new readers of releasing, so use that order here too.
         let _no_reads = self
             .reading_input
             .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _forwarding = self
+            .releasing
+            .read()
             .unwrap_or_else(PoisonError::into_inner);
         let mut cache = self
             .cached_tile
@@ -4304,6 +4321,42 @@ mod consuming_tests {
     /// A memo over `source`.
     fn memo_over(source: &Shared) -> MemoProducer {
         MemoProducer::over(Box::new(Input::over(source)), &ints())
+    }
+
+    #[test]
+    fn a_release_waiting_for_a_whole_read_allows_an_independent_memo_copy() {
+        use std::time::{Duration, Instant};
+        let memo = memo_over(&source(0..8));
+        std::thread::scope(|scope| {
+            // Stop a whole consume just before it takes its cache lock.
+            let reading = memo.reading_input.read().unwrap();
+            let (send, recv) = std::sync::mpsc::channel();
+            scope.spawn(|| memo.release(keys_between(1, 2)));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while memo.obsolete_guard().is_empty() {
+                assert!(
+                    Instant::now() < deadline,
+                    "the reader announces its release before forwarding"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let m = &memo;
+            scope.spawn(move || {
+                let copy = m.reserve_checkpoint(Reservation::Independent).unwrap()();
+                send.send(copy).unwrap();
+            });
+            let copy = recv.recv_timeout(Duration::from_secs(5));
+            drop(reading);
+            let (_, guards) = copy
+                .expect("a waiting release cannot hold the lock needed by an independent snapshot")(
+            );
+            let guards: Vec<TileGuard> = checkpoint::decode("memo", &guards);
+            assert!(
+                guards[0].is_empty(),
+                "the cache has not forwarded a release while a whole consume is reading"
+            );
+        });
+        assert!(memo.input.obsolete_guard().subsumes(&keys_between(1, 2)));
     }
 
     /// What the memo's cached tile states complete.

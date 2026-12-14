@@ -16,3 +16,6 @@ mod gate;
 mod records;
 
 use gate::ReleaseGate;
+
+#[cfg(test)]
+pub(crate) mod disk_cuts;

@@ -67,7 +67,7 @@ use crate::interpreter::{
 
 use crate::interpreter::operator_conversion::{store_key, store_key_name};
 use crate::interpreter::operator_graph::{EdgeRole, InputEdgeSpec, value, value_keyed, value_late};
-use crate::interpreter::tile_operators::InputId;
+use crate::interpreter::tile_operators::{InputId, checkpoint};
 use crate::interpreter::tile_operators::{
     OperatorBase, ProducerStateInfo, column_of_rows, impl_operator_base, impl_producer_base,
     stored_value_tile, with_values_at,
@@ -938,32 +938,35 @@ impl Checkpointed for InductionStoreProducer {
     /// The engines, what the body stated complete, the position a predecessor reached, and whether
     /// a step has rendered the store. The rendered store is not copied: restore renders it again
     /// from the engines.
-    fn checkpoint(&self) -> Vec<u8> {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::interpreter::tile_operators::checkpoint::encode(
-            &self.name(),
-            &InductionStoreCheckpoint {
-                resumed_after: self.resumed_after.clone(),
-                complete_rows: state.complete_rows.clone(),
-                engines: state.engines.clone(),
-                opened: state.breaker.snapshot.is_some(),
+    fn reserve_checkpoint(
+        &self,
+        mode: checkpoint::Reservation,
+    ) -> Option<checkpoint::Reserved<'_>> {
+        let state = mode.lock(&self.state)?;
+        Some(Box::new(move || {
+            let mut guards = Vec::new();
+            self.visit_inputs_in_state(&state, &mut |_, p| guards.push(p.obsolete_guard()));
+            checkpoint::detach(
+                self.name(),
+                InductionStoreCheckpoint {
+                    resumed_after: self.resumed_after.clone(),
+                    complete_rows: state.complete_rows.clone(),
+                    engines: state.engines.clone(),
+                    opened: state.breaker.snapshot.is_some(),
 
-                #[cfg(debug_assertions)]
-                stepped_through: state.stepped_through.clone(),
-            },
-        )
+                    #[cfg(debug_assertions)]
+                    stepped_through: state.stepped_through.clone(),
+                },
+                guards,
+            )
+        }))
     }
 
     /// Installs the engines and, for a store a step had opened, renders it and publishes the
     /// rendering through its cyclic fan-out, as a step does, so the operators in its cycle read
     /// what the store held.
-    fn restore(&self, state: &[u8]) {
-        let saved = crate::interpreter::tile_operators::checkpoint::decode::<
-            InductionStoreCheckpoint,
-        >(&self.name(), state);
+    fn restore(&self, state: &[u8], _: &[TileGuard]) {
+        let saved = checkpoint::decode::<InductionStoreCheckpoint>(&self.name(), state);
         // Set at construction from the compiled program, so the recompiled store holds it already.
         assert_eq!(
             self.resumed_after,
@@ -1276,32 +1279,34 @@ impl BreakingProducer for CommitProducer {
 
 impl Checkpointed for CommitProducer {
     /// The engine, its replies and the last outcome and terminal flag of each writer.
-    fn checkpoint(&self) -> Vec<u8> {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::interpreter::tile_operators::checkpoint::encode(
-            &self.name(),
-            &CommitCheckpoint {
-                attempts: state.attempts.clone(),
-                replies: self.taps.iter().map(|tap| tap.snapshot()).collect(),
-                writer_terminal: state.writer_terminal.clone(),
-                engine: state.engine.clone(),
+    fn reserve_checkpoint(
+        &self,
+        mode: checkpoint::Reservation,
+    ) -> Option<checkpoint::Reserved<'_>> {
+        let state = mode.lock(&self.state)?;
+        Some(Box::new(move || {
+            let mut guards = Vec::new();
+            self.visit_inputs_in_state(&state, &mut |_, p| guards.push(p.obsolete_guard()));
+            checkpoint::detach(
+                self.name(),
+                CommitCheckpoint {
+                    attempts: state.attempts.clone(),
+                    replies: self.taps.iter().map(|tap| tap.snapshot()).collect(),
+                    writer_terminal: state.writer_terminal.clone(),
+                    engine: state.engine.clone(),
 
-                #[cfg(debug_assertions)]
-                reported_closed: state.reported_closed.clone(),
-            },
-        )
+                    #[cfg(debug_assertions)]
+                    reported_closed: state.reported_closed.clone(),
+                },
+                guards,
+            )
+        }))
     }
 
     /// Installs the store and, for a store a step had opened, renders it and publishes the
     /// rendering through its cyclic fan-out, as a step does.
-    fn restore(&self, state: &[u8]) {
-        let saved = crate::interpreter::tile_operators::checkpoint::decode::<CommitCheckpoint>(
-            &self.name(),
-            state,
-        );
+    fn restore(&self, state: &[u8], _: &[TileGuard]) {
+        let saved = checkpoint::decode::<CommitCheckpoint>(&self.name(), state);
         let mut guard = self
             .state
             .lock()
@@ -2567,6 +2572,11 @@ struct CommitCheckpoint {
     replies: Vec<replies::Saved>,
     #[cfg(debug_assertions)]
     reported_closed: std::collections::HashSet<Value>,
+}
+
+#[cfg(test)]
+pub(crate) fn saved_attempts(bytes: &[u8]) -> Vec<Option<crate::interpreter::StoreAttempt>> {
+    checkpoint::decode::<CommitCheckpoint>("store", bytes).attempts
 }
 
 #[doc(hidden)]
@@ -6156,32 +6166,35 @@ impl Checkpointed for InductionDriverProducer {
     /// and absent, and the last rendering. The decoded source is a cache of input the drive has
     /// not released. A drive compiled again reads its source whole at its first step, since
     /// its source subscription starts with the whole input pending.
-    fn checkpoint(&self) -> Vec<u8> {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::interpreter::tile_operators::checkpoint::encode(
-            &self.name(),
-            &InductionDriverCheckpoint {
-                first_position: state.first_position,
-                decided_through: state.decided_through.clone(),
-                window: state.window.progress(),
-                emitted_through: state.emitted_through.clone(),
-                source_released_through: state.source_released_through.clone(),
-                source_fully_released: state.source_fully_released,
-                source_complete: state.source_complete.clone(),
-                source_absent: state.source_absent.clone(),
-                reseeded: state.reseeded.clone(),
-                rendered: state.rendered.clone(),
-            },
-        )
+    fn reserve_checkpoint(
+        &self,
+        mode: checkpoint::Reservation,
+    ) -> Option<checkpoint::Reserved<'_>> {
+        let state = mode.lock(&self.state)?;
+        Some(Box::new(move || {
+            let mut guards = Vec::new();
+            self.visit_inputs_in_state(&state, &mut |_, p| guards.push(p.obsolete_guard()));
+            checkpoint::detach(
+                self.name(),
+                InductionDriverCheckpoint {
+                    first_position: state.first_position,
+                    decided_through: state.decided_through.clone(),
+                    window: state.window.progress(),
+                    emitted_through: state.emitted_through.clone(),
+                    source_released_through: state.source_released_through.clone(),
+                    source_fully_released: state.source_fully_released,
+                    source_complete: state.source_complete.clone(),
+                    source_absent: state.source_absent.clone(),
+                    reseeded: state.reseeded.clone(),
+                    rendered: state.rendered.clone(),
+                },
+                guards,
+            )
+        }))
     }
 
-    fn restore(&self, state: &[u8]) {
-        let saved = crate::interpreter::tile_operators::checkpoint::decode::<
-            InductionDriverCheckpoint,
-        >(&self.name(), state);
+    fn restore(&self, state: &[u8], _: &[TileGuard]) {
+        let saved = checkpoint::decode::<InductionDriverCheckpoint>(&self.name(), state);
         let mut state = self
             .state
             .lock()
@@ -7080,29 +7093,32 @@ impl BreakingProducer for TransactDriverProducer {
 impl Checkpointed for TransactDriverProducer {
     /// The pending item and snapshot survive validation even after the writer releases the
     /// attempt. The source supplies all other unreleased items on the next subscription.
-    fn checkpoint(&self) -> Vec<u8> {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::interpreter::tile_operators::checkpoint::encode(
-            &self.name(),
-            &TransactDriverCheckpoint {
-                pending_item: state
-                    .pending_attempt
-                    .as_ref()
-                    .map(|(item, _)| state.source.items[&one_component(item.clone())].clone()),
-                rendered: state.rendered.clone(),
-                window: state.window.progress(),
-                pending_attempt: state.pending_attempt.clone(),
-            },
-        )
+    fn reserve_checkpoint(
+        &self,
+        mode: checkpoint::Reservation,
+    ) -> Option<checkpoint::Reserved<'_>> {
+        let state = mode.lock(&self.state)?;
+        Some(Box::new(move || {
+            let mut guards = Vec::new();
+            self.visit_inputs_in_state(&state, &mut |_, p| guards.push(p.obsolete_guard()));
+            checkpoint::detach(
+                self.name(),
+                TransactDriverCheckpoint {
+                    pending_item: state
+                        .pending_attempt
+                        .as_ref()
+                        .map(|(item, _)| state.source.items[&one_component(item.clone())].clone()),
+                    rendered: state.rendered.clone(),
+                    window: state.window.progress(),
+                    pending_attempt: state.pending_attempt.clone(),
+                },
+                guards,
+            )
+        }))
     }
 
-    fn restore(&self, state: &[u8]) {
-        let saved = crate::interpreter::tile_operators::checkpoint::decode::<
-            TransactDriverCheckpoint,
-        >(&self.name(), state);
+    fn restore(&self, state: &[u8], _: &[TileGuard]) {
+        let saved = checkpoint::decode::<TransactDriverCheckpoint>(&self.name(), state);
         let mut state = self
             .state
             .lock()
@@ -8120,26 +8136,29 @@ impl BreakingProducer for TransactWriterProducer {
 impl Checkpointed for TransactWriterProducer {
     /// The proposals the store has not released, where the stream's live window starts, the last
     /// decision acted on, and whether the drive has closed.
-    fn checkpoint(&self) -> Vec<u8> {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::interpreter::tile_operators::checkpoint::encode(
-            &self.name(),
-            &TransactWriterCheckpoint {
-                last_decided_pos: state.last_decided_pos.clone(),
-                driver_terminal: state.driver_terminal,
-                validated_base: state.validated_base,
-                emitted: state.emitted.clone(),
-            },
-        )
+    fn reserve_checkpoint(
+        &self,
+        mode: checkpoint::Reservation,
+    ) -> Option<checkpoint::Reserved<'_>> {
+        let state = mode.lock(&self.state)?;
+        Some(Box::new(move || {
+            let mut guards = Vec::new();
+            self.visit_inputs_in_state(&state, &mut |_, p| guards.push(p.obsolete_guard()));
+            checkpoint::detach(
+                self.name(),
+                TransactWriterCheckpoint {
+                    last_decided_pos: state.last_decided_pos.clone(),
+                    driver_terminal: state.driver_terminal,
+                    validated_base: state.validated_base,
+                    emitted: state.emitted.clone(),
+                },
+                guards,
+            )
+        }))
     }
 
-    fn restore(&self, state: &[u8]) {
-        let saved = crate::interpreter::tile_operators::checkpoint::decode::<
-            TransactWriterCheckpoint,
-        >(&self.name(), state);
+    fn restore(&self, state: &[u8], _: &[TileGuard]) {
+        let saved = checkpoint::decode::<TransactWriterCheckpoint>(&self.name(), state);
         let mut state = self
             .state
             .lock()
@@ -10939,7 +10958,31 @@ mod tests {
         let attempt = advance_drive(&mut reader);
         let reads = attempt_reads(&attempt, &pos(0), std::slice::from_ref(&key));
         assert_eq!(reads[&key], seed.in_key_order());
-
+        let mut detached = None;
+        reader.visit_chain_inputs(&mut |_, p| {
+            let b = p.as_breaking().unwrap();
+            let reserve = b
+                .reserve_checkpoint(checkpoint::Reservation::Independent)
+                .unwrap();
+            detached = Some(reserve());
+        });
+        let (bytes, guards) = detached.unwrap()();
+        let restored = subscribe();
+        restored.visit_chain_inputs(&mut |_, p| {
+            let b = p.as_breaking().unwrap();
+            b.restore(
+                &bytes,
+                &checkpoint::decode::<Vec<TileGuard>>("guards", &guards),
+            );
+        });
+        let recovered = crate::interpreter::dispatcher::read_for_test(
+            &*restored,
+            restored.tiling().universal_guard(),
+        );
+        assert_eq!(
+            attempt_reads(&recovered, &pos(0), std::slice::from_ref(&key)),
+            reads
+        );
         assert!(matches!(
             engine.attempt(Proposal {
                 snapshot: pos(0),

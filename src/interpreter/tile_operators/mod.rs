@@ -81,6 +81,7 @@ mod union;
 
 pub(crate) use crate::interpreter::sinks::SinkConsumer;
 pub use aggregate::*;
+pub use checkpoint::{Detached, Reservation, Reserved};
 pub use combinators::*;
 pub use cycle_slot::*;
 pub use extract_final::*;
@@ -1978,18 +1979,15 @@ pub trait BreakingProducer: TileProducer + Breaker + Checkpointed {
 
 /// A breaker's state as bytes that a breaker of a graph compiled again from the same text installs.
 pub trait Checkpointed: TileProducer {
-    /// The breaker's state encoded as bytes ([`checkpoint::encode`]): what a recovered breaker
-    /// needs to answer every region its readers have not released, and nothing a run rebuilds.
-    /// It can be taken where a loop's or a transaction's request is open. It holds no handle on
-    /// an operator or a data source, so it carries nothing of the graph it came from into another.
-    fn checkpoint(&self) -> Vec<u8>;
+    /// Keep a local cut reserved until every member of its group is available.
+    fn reserve_checkpoint(&self, mode: Reservation) -> Option<Reserved<'_>>;
 
-    /// Install `state`, which [`checkpoint`](Self::checkpoint) copied out of the breaker at the
+    /// Install `state`, which [`reserve_checkpoint`](Self::reserve_checkpoint) copied out of the breaker at the
     /// same position of a graph compiled from the same text, into this breaker, which has run
     /// nothing. It releases none of its inputs. A store publishes its rendering through its cyclic
     /// fan-out, as a step does, and the release that publication sends the store waits until the
     /// store is no longer borrowed.
-    fn restore(&self, state: &[u8]);
+    fn restore(&self, state: &[u8], released: &[TileGuard]);
 
     /// Rebuild derived progress after all input releases have been replayed,
     /// before the recovered graph can be read.
