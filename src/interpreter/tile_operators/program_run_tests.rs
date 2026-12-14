@@ -5917,3 +5917,6 @@ fn reply_ports_keep_equal_offsets_on_live_concatenation_distinct(#[values(1, 4)]
     assert_eq!(phase, 2);
     assert_eq!(sink.value().unwrap().as_function().len(), 2);
 }
+
+#[path = "reply_cuts.rs"]
+mod reply_cuts;

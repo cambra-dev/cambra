@@ -185,7 +185,7 @@ impl TileProducer for PermuteRecordDomainProducer {
         permuted
     }
 
-    fn obsolete_guard(&self) -> TileGuard {
+    fn local_obsolete_guard(&self) -> TileGuard {
         restate_tuple_guard(
             self.input.obsolete_guard(),
             CurryLevel::OUTERMOST,
@@ -661,7 +661,7 @@ impl TileProducer for FlattenTupleDomainProducer {
         flat
     }
 
-    fn obsolete_guard(&self) -> TileGuard {
+    fn local_obsolete_guard(&self) -> TileGuard {
         restate_tuple_guard(self.input.obsolete_guard(), self.level, &|keys| {
             flatten_predicate(keys, &self.field_map)
         })

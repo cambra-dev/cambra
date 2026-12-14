@@ -311,6 +311,11 @@ pub enum BranchError {
     /// The version a reload or a creation installs is refused. The control
     /// port answers 400.
     Reload(ReloadError),
+    /// A durable run has served the named branch. It cannot reload or supply a new branch
+    /// ([`OperatorMap::refuse_durable_run`],
+    /// including when the version has no recorded operators).
+    /// The control port answers 400.
+    DurableRun(String),
 }
 
 impl From<ReloadError> for BranchError {
@@ -832,7 +837,13 @@ impl LiveProgram {
             .compile_to(loaded, Phase::Planning)?;
         Ok(DiffReport {
             diff,
-            unreadable: ctx.unreadable_inputs(&branch.operator_map, &branch.program.ast, &planned),
+            unreadable: ctx
+                .unreadable_inputs(&branch.operator_map, &branch.program.ast, &planned)
+                .map_err(|_| {
+                    BranchError::Refused(format!(
+                        "branch `{name}` has no exact record of the missing input positions\n"
+                    ))
+                })?,
         })
     }
 
@@ -896,7 +907,9 @@ impl LiveProgram {
         }
         // Read before teardown, off the same planned tree the guard used, so this
         // and `/diff` answer alike and neither has to walk a graph that is gone.
-        let unreadable = ctx.unreadable_inputs(predecessor, previous_ast, &planned);
+        let unreadable = ctx
+            .unreadable_inputs(predecessor, previous_ast, &planned)
+            .expect("a handover checks for durable operators before planning");
         Ok(Checked { diff, unreadable })
     }
 
@@ -928,6 +941,9 @@ impl LiveProgram {
     /// Everything else is allowed: logic freely, sources and sinks by addition,
     /// and a variable moving to another loop, which seeds with the value it held
     /// and counts positions in whatever it now iterates.
+    ///
+    /// Refused where a durable run has served the branch's version
+    /// ([`BranchError::DurableRun`]).
     ///
     /// On `Err` every branch is untouched and still serving: both the compile to
     /// [`Phase::Planning`] and the guard run before anything is torn down. That
@@ -962,6 +978,7 @@ impl LiveProgram {
         main_consumer: MainConsumerFactory<'_>,
     ) -> Result<ReloadReport, BranchError> {
         let at = self.index_of(name)?;
+        self.refuse_durable_run(at)?;
         let checked = {
             let branch = &self.branches[at];
             Self::check(
@@ -983,7 +1000,8 @@ impl LiveProgram {
         // A sole reader can disappear during teardown. Protect its unreleased
         // reply rows and exact release history until its successor subscribes.
         let previous = std::mem::take(&mut branch.operator_map);
-        ctx.offer_predecessor(&previous);
+        ctx.offer_predecessor(&previous)
+            .expect("a reload checks for durable versions before handover");
         branch.tear_down();
         drop(previous);
         // The tree the torn-down graph was built from is still here — a teardown
@@ -1052,6 +1070,7 @@ impl LiveProgram {
             )));
         }
         let from = self.index_of(parent)?;
+        self.refuse_durable_run(from)?;
         let checked = {
             let p = &self.branches[from];
             Self::check(
@@ -1066,7 +1085,8 @@ impl LiveProgram {
         let bound_elsewhere = self.routes_bound_except(None);
         let p = &self.branches[from];
         ctx.carry_release_from(&p.source_producers());
-        ctx.offer_predecessor(&p.operator_map);
+        ctx.offer_predecessor(&p.operator_map)
+            .expect("the creation refused a parent a durable run has served before the compile");
         let program = compile_replacement(
             ctx,
             loaded,
@@ -1105,6 +1125,15 @@ impl LiveProgram {
         })
     }
 
+    /// The version is protected even when the map holds no shared operators.
+    fn refuse_durable_run(&self, at: usize) -> Result<(), BranchError> {
+        let branch = &self.branches[at];
+        branch
+            .operator_map
+            .refuse_durable_run()
+            .map_err(|_| BranchError::DurableRun(branch.name.clone()))
+    }
+
     /// Delete branch `name`'s entry and leave its tombstone
     /// (`src/ccl/design/program-evolution.md`, "Deleting a branch").
     ///
@@ -1136,5 +1165,112 @@ impl LiveProgram {
         let still_bound = self.routes_bound_except(None);
         ctx.retire_routes_absent_from(&still_bound);
         Ok(version)
+    }
+}
+
+#[cfg(test)]
+mod durable_version_tests {
+    use super::*;
+    #[test]
+    fn a_durable_version_protects_other_maps_sharing_its_operators() {
+        let mut ctx = GlobalContext::default();
+        let program = LoadedProgram::test("xs = [1, 2, 3]\n[x + 1 for x in xs]");
+        let main: MainConsumerFactory<'_> = &|| Box::new(|| {});
+        let mut live = LiveProgram::start(&mut ctx, &program, main)
+            .unwrap_or_else(|errors| panic!("the program compiles: {errors:?}"));
+        live.create_branch(&mut ctx, "copy", MAIN_BRANCH, &program, main)
+            .unwrap_or_else(|_| panic!("the second branch compiles"));
+        let original = live.branches[0].operator_map.clone();
+        let copy = live.branches[1].operator_map.clone();
+        assert!(
+            original
+                .operators()
+                .iter()
+                .any(|a| copy.operators().iter().any(|b| Arc::ptr_eq(a, b))),
+            "the fixture shares an operator between independent versions"
+        );
+        live.branches[0]
+            .main_producer
+            .as_ref()
+            .unwrap()
+            .base()
+            .version
+            .get()
+            .unwrap()
+            .serve();
+        assert!(
+            ctx.offer_predecessor(&copy).is_err(),
+            "a second version cannot reopen a shared durable operator"
+        );
+        assert!(matches!(
+            live.reload(&mut ctx, "copy", &program, main),
+            Err(BranchError::DurableRun(_))
+        ));
+        assert!(
+            live.branches[1].main_producer.is_some(),
+            "refusal precedes teardown"
+        );
+    }
+
+    #[test]
+    fn a_predecessor_offer_expires_when_its_version_starts_a_durable_run() {
+        let mut ctx = GlobalContext::default();
+        let program = LoadedProgram::test("xs = [1, 2, 3]\n[x + 1 for x in xs]");
+        let main: MainConsumerFactory<'_> = &|| Box::new(|| {});
+        let live = LiveProgram::start(&mut ctx, &program, main).unwrap_or_else(|e| panic!("{e:?}"));
+        let branch = &live.branches[0];
+        ctx.offer_predecessor(&branch.operator_map).unwrap();
+        branch
+            .main_producer
+            .as_ref()
+            .unwrap()
+            .base()
+            .version
+            .get()
+            .unwrap()
+            .serve();
+        let errors = compile_replacement(
+            &mut ctx,
+            &program,
+            main(),
+            &branch.program.ast,
+            &Default::default(),
+        )
+        .err()
+        .expect("a stale offer must not reopen a protected operator");
+        assert!(errors[0].message().contains("durable"));
+    }
+    #[test]
+    fn a_served_version_without_any_shared_operator_refuses_direct_handover() {
+        let mut ctx = GlobalContext::default();
+        let program = LoadedProgram::test("42");
+        let main: MainConsumerFactory<'_> = &|| Box::new(|| {});
+        let mut live =
+            LiveProgram::start(&mut ctx, &program, main).unwrap_or_else(|e| panic!("{e:?}"));
+        let branch = &live.branches[0];
+        assert!(branch.operator_map.operators().is_empty());
+        let boundary = branch
+            .main_producer
+            .as_ref()
+            .unwrap()
+            .base()
+            .version
+            .get()
+            .unwrap();
+        assert!(
+            branch.operator_map.refuse_durable_run().is_ok(),
+            "compilation alone leaves a version available"
+        );
+        boundary.serve();
+        assert!(ctx.offer_predecessor(&branch.operator_map).is_err());
+        assert!(matches!(
+            live.create_branch(&mut ctx, "copy", MAIN_BRANCH, &program, main),
+            Err(BranchError::DurableRun(_))
+        ));
+        assert_eq!(live.branches.len(), 1);
+        assert!(
+            live.diff_against(&ctx, MAIN_BRANCH, &program, Phase::Planning)
+                .is_ok()
+        );
     }
 }

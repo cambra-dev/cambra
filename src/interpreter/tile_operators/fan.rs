@@ -255,7 +255,7 @@ impl TileProducer for RecordWrapProducer {
         tile
     }
 
-    fn obsolete_guard(&self) -> TileGuard {
+    fn local_obsolete_guard(&self) -> TileGuard {
         match self.input.obsolete_guard() {
             // The outer keys stand above the field and the input has already normalized them.
             keys @ TileGuard::Function(FunctionGuard::Domain(_)) => keys,
@@ -1007,7 +1007,7 @@ impl TileProducer for ZipProducer {
                 // key, which is what a path is read against.
                 (!input.tiling().values_at(self.level).holds_a_level()).then(|| {
                     TileGuard::flatten_or(vec![crate::interpreter::tiling::onto_record_field(
-                        self.obsolete_guard().clone(),
+                        self.local_obsolete_guard().clone(),
                         self.level.index(),
                         name,
                         input.tiling(),
@@ -1058,7 +1058,7 @@ impl TileProducer for ZipProducer {
             if let Some(keys) = emitted {
                 state.emitted = state.emitted.union(keys);
             }
-            self.obsolete_guard()
+            self.local_obsolete_guard()
         };
         let (mut out, obsolete) = if aligned || flat_match.is_some() {
             let (flat_rows, given_back) = match flat_match {
@@ -1126,7 +1126,7 @@ impl TileProducer for ZipProducer {
         // The released fields of the rest are taken out of the pair instead. Beneath standing
         // levels only whole pairs are passed on.
         let whole = TileGuard::flatten_or(vec![whole_pair_rows(
-            self.obsolete_guard(),
+            self.local_obsolete_guard(),
             0,
             level,
             &pair,
@@ -1426,7 +1426,7 @@ impl TileProducer for MakeRecordProducer {
         Tile::record(fields)
     }
 
-    fn obsolete_guard(&self) -> TileGuard {
+    fn local_obsolete_guard(&self) -> TileGuard {
         TileGuard::Record(
             self.names
                 .iter()
@@ -1449,7 +1449,7 @@ impl TileProducer for MakeRecordProducer {
         // A release after retirement still reaches the operands so they can finish
         // reclamation on a repeated delivery, including an empty one.
         let guard = if guard.is_empty() {
-            let released = self.obsolete_guard();
+            let released = self.local_obsolete_guard();
             if !released.is_universal() {
                 return;
             }
@@ -1722,7 +1722,7 @@ impl TileProducer for SelectFieldProducer {
         tile
     }
 
-    fn obsolete_guard(&self) -> TileGuard {
+    fn local_obsolete_guard(&self) -> TileGuard {
         crate::interpreter::tiling::onto_record_field(
             self.input.obsolete_guard(),
             self.input.tiling().levels(),
@@ -2140,7 +2140,7 @@ mod tests {
             fn release_impl(&self, guard: TileGuard) {
                 self.reader.release(guard);
             }
-            fn obsolete_guard(&self) -> TileGuard {
+            fn local_obsolete_guard(&self) -> TileGuard {
                 panic!("ordinary read queried the child's release history")
             }
         }
@@ -3451,7 +3451,7 @@ mod tests {
         }
 
         fn withheld_guard(&self) -> TileGuard {
-            let released = self.obsolete_guard();
+            let released = self.local_obsolete_guard();
             match &*self.withheld.read().unwrap_or_else(PoisonError::into_inner) {
                 Some(withheld) => released.union(withheld),
                 None => released,

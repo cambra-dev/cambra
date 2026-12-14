@@ -154,7 +154,10 @@ EXPECTED_EXCEPTIONS = [
     # `consume_impl` and `release` take `&self` and change it under the lock
     # (`src/interpreter/design-dispatcher.md`, "Shared native pipeline execution"). No other
     # operator holds the producer, so nothing crosses the cell between operators.
-    ("src/interpreter/tile_operators/aggregate.rs", "cell of `Tile`"),
+    ("src/interpreter/tile_operators/aggregate.rs", "cell of `FoldCut`"),
+    # A snapshot excludes the interval between mutation and release forwarding.
+    ("src/interpreter/tile_operators/aggregate.rs", "cell of `()`"),
+    ("src/interpreter/tile_operators/fanout.rs", "cell of `()`"),
     ("src/interpreter/tile_operators/aggregate.rs", "cell of `ExtractedAggregate`"),
     ("src/interpreter/tile_operators/aggregate.rs", "cell of `MapAggregateState`"),
     ("src/interpreter/tile_operators/extract_final.rs", "cell of `FinalValueState`"),
@@ -172,6 +175,9 @@ EXPECTED_EXCEPTIONS = [
     ("src/interpreter/tile_operators/combinators.rs", "cell of `Vec<HeldRow>`"),
     ("src/interpreter/tile_operators/fan.rs", "cell of `ZipState`"),
     ("src/interpreter/tile_operators/map.rs", "cell of `Option<HeldBeneathKeys>`"),
+    # A compiled root identifies its owning version once, before the graph runs.
+    # This blocks handover of a durable version and carries no operator values.
+    ("src/interpreter/tile_operators/mod.rs", "cell of `Arc<VersionBoundary>`"),
     # Every producer's release state and its debug record of its last output (`ProducerBase`),
     # which `release` and `get` change through `&self`; no other operator holds them.
     ("src/interpreter/tile_operators/mod.rs", "cell of `Box<RwLock<TileGuard>>`"),
@@ -210,6 +216,10 @@ EXPECTED_EXCEPTIONS = [
     ("src/interpreter/durability/committer.rs", "cell of `Queue`"),
     ("src/interpreter/durability/committer.rs", "cell of `Option<Vec<Edge>>`"),
     ("src/interpreter/durability/gate.rs", "cell of `GateState`"),
+    # A worker and a storage callback meet at a subscription's guard. An idle
+    # breaker also signals its owner when downstream release abandons its input.
+    ("src/interpreter/tile_operators/mod.rs", "cell of `Arc<crate::interpreter::durability::ReleaseGate>`"),
+    ("src/interpreter/tile_operators/mod.rs", "cell of `Box<dyn Fn() + Send + Sync>`"),
 ]
 
 # Inner types that are legitimate by construction. Matched against the inner
