@@ -1712,12 +1712,14 @@ pub enum Family {
     Append,
     /// `Raise(T)` for every type `T`.
     Raise,
+    /// `Transaction(R)` for every realm `R`.
+    Transaction,
 }
 
 impl Family {
     /// Whether this family's capabilities are effects rather than requirements.
     pub fn of_causes(self) -> bool {
-        !matches!(self, Family::Read | Family::ReadCell)
+        !matches!(self, Family::Read | Family::ReadCell | Family::Transaction)
     }
 
     /// This family's top, `Write(*)`.
@@ -1747,6 +1749,7 @@ impl Family {
         match (self, item) {
             (Family::Read, Capability::Requires(r)) => *r.trait_() == Trait::read(),
             (Family::ReadCell, Capability::Requires(r)) => *r.trait_() == Trait::read_cell(),
+            (Family::Transaction, Capability::Requires(r)) => r.transaction_realm().is_some(),
             (Family::Write, Capability::Causes(Effect::Write(_)))
             | (Family::WriteCell, Capability::Causes(Effect::WriteCell(_)))
             | (Family::Append, Capability::Causes(Effect::Append(_)))
@@ -1766,6 +1769,7 @@ impl Family {
             Family::WriteCell => "WriteCell",
             Family::Append => "Append",
             Family::Raise => "Raise",
+            Family::Transaction => "Transaction",
         }
     }
 }
@@ -2180,6 +2184,13 @@ impl Children {
         }
         if let Some(required) = &self.transaction {
             set.requires.remove(required.as_ref());
+            let taken = taken_from_tops(required);
+            for top in std::mem::take(&mut set.tops) {
+                let passed = top.less(vars, [taken.clone()]);
+                if !passed.is_taken(vars) {
+                    set.add_every_in(vars, passed);
+                }
+            }
         }
         set
     }
@@ -2345,6 +2356,14 @@ impl Capability {
                 raised
                     .resolved(vars)
                     .is_some_and(|s| t.resolved(vars).is_some_and(|t| covers(vars, &s, &t)))
+            }
+            // A transaction requirement is held by its resolved realm, as a stated one meets it
+            // ([`Requirement::implied_by`]): an inferred realm is a type variable until
+            // inference decides it.
+            (Capability::Requires(e), Capability::Requires(r))
+                if r.transaction_realm().is_some() =>
+            {
+                r.implied_by(vars, e)
             }
             _ => false,
         }
@@ -3075,10 +3094,7 @@ impl Filter {
         let Capability::Every(every) = &capability.item else {
             return Some(capability.clone());
         };
-        let discharged = self
-            .discharges
-            .iter()
-            .map(|r| Capability::Requires(r.clone()));
+        let discharged = self.discharges.iter().map(taken_from_tops);
         let passed = every.less(vars, discharged.chain(self.except.iter().cloned()));
         (!passed.is_taken(vars)).then(|| LocatedCapability {
             item: Capability::Every(passed),
@@ -3094,11 +3110,20 @@ impl Filter {
         {
             return false;
         }
+        // A context supplies one item of a trait over types, so a requirement of the trait
+        // crossing the edge is related to what the edge supplies ([`Step::relate_discharged`]).
+        // The edge discharges one the relation decided: one that what it supplies implies, and
+        // one whose relation failed, which that failure reports. One crossing held behind a
+        // deferred step was not related, so it passes and is reported where it is unsupplied.
         if let Capability::Requires(r) = &capability.item
-            && self
-                .discharges
-                .iter()
-                .any(|provided| r.implied_by(vars, provided))
+            && self.discharges.iter().any(|provided| {
+                r.implied_by(vars, provided)
+                    || (supplied_once(&capability.item)
+                        && same_head(&capability.item, &Capability::Requires(provided.clone()))
+                        && vars.solving(|solver| {
+                            failed_against(solver, &capability.item, Blame::Supply(self.at))
+                        }))
+            })
         {
             return false;
         }
@@ -3188,6 +3213,10 @@ pub(crate) struct CapabilityState {
     /// what arrives here is related to them, and each of those variables checks its own
     /// ([`CapabilityVar::carry_bound`]).
     carried: Vec<Upper>,
+    /// The items a context supplies once that the deeper variables reading this one hold,
+    /// extruded at this variable's level: what arrives here agrees with them
+    /// ([`CapabilityVar::carry_agreed`]).
+    agreed: Vec<LocatedCapability>,
     /// Where the written function type this variable stands for is written, when a clause
     /// of it ends in `_`, which a bounded clause it reaches then bounds
     /// ([`CapabilityVar::bound_holes_reaching`]).
@@ -3199,16 +3228,21 @@ pub(crate) struct CapabilityState {
 }
 
 impl CapabilityState {
-    /// Record `entry` unless an entry that is the same one ([`Pushed::same`]) is recorded;
-    /// whether it was recorded.
-    fn record_pushed(&mut self, entry: Pushed) -> bool {
-        let positions = self.pushed_buckets.entry(entry.bucket()).or_default();
-        if positions.iter().any(|&i| self.pushed[i].same(&entry)) {
-            return false;
-        }
-        positions.push(self.pushed.len());
+    /// Whether an entry that is the same one as `entry` ([`Pushed::same`]) is recorded.
+    fn holds_pushed(&self, entry: &Pushed) -> bool {
+        self.pushed_buckets
+            .get(&entry.bucket())
+            .is_some_and(|positions| positions.iter().any(|&i| self.pushed[i].same(entry)))
+    }
+
+    /// Record `entry`, which [`Self::holds_pushed`] does not hold.
+    fn record_pushed(&mut self, entry: Pushed) {
+        debug_assert!(!self.holds_pushed(&entry), "an entry is recorded once");
+        self.pushed_buckets
+            .entry(entry.bucket())
+            .or_default()
+            .push(self.pushed.len());
         self.pushed.push(entry);
-        true
     }
 }
 
@@ -3384,13 +3418,7 @@ impl Pushed {
     fn extruded(self, solver: &mut Solver, level: Level) -> Pushed {
         match self {
             Pushed::Item(capability, guard) => {
-                let item = crate::ccl::infer::solver::transport::transport_capability(
-                    solver,
-                    &capability.item,
-                    crate::ccl::infer::solver::transport::Side::Pos,
-                    &mut crate::ccl::infer::solver::constrain::Extruding { level },
-                );
-                Pushed::Item(LocatedCapability { item, ..capability }, guard)
+                Pushed::Item(extruded_capability(solver, capability, level), guard)
             }
             entry => entry,
         }
@@ -3401,6 +3429,9 @@ impl Pushed {
     fn cross(self, solver: &mut Solver, step: &Step) -> Option<Pushed> {
         match self {
             Pushed::Item(mut capability, guard) => {
+                if guard.is_empty() {
+                    step.relate_discharged(solver, &capability);
+                }
                 if step.waits(solver, &capability)
                     || (guard.ordered()
                         && !guard.is_empty()
@@ -3454,8 +3485,15 @@ impl Pushed {
 impl Step {
     /// Whether this step's decision on `capability` waits on a fact still open: an edge waiting on
     /// a kind not yet settled, an exception whose type, or an ordering requirement whose answer,
-    /// is still open where a bound, a catch or a stated clause decides it, or a transaction
-    /// requirement whose realm is still open where a block's discharge or a bound decides it.
+    /// is still open where a bound, a catch or a stated clause decides it.
+    ///
+    /// A requirement a context supplies once ([`supplied_once`]) does not wait on a written
+    /// bound, one a hole takes later included. The block it reaches fixes its open types by
+    /// relation ([`Self::relate_discharged`]), and a requirement held here would reach the
+    /// block's step with its guard and never be related. The bound admits it by the types it
+    /// has as it crosses, and the check once inference is done reads the decided types
+    /// ([`exceeded_uppers`]), as a bound admits an exception whose type is still open
+    /// ([`Upper::states_a_wider_raise`]).
     fn waits(&self, solver: &mut Solver, capability: &LocatedCapability) -> bool {
         if let Some(kind) = &self.filter.when_data
             && matches!(kind.resolved_in(solver), crate::ccl::ty::KindPin::Unpinned)
@@ -3463,8 +3501,9 @@ impl Step {
             return true;
         }
         // A hole takes its bounds where its definition's body closes, after what it holds has
-        // left it, so what leaves it waits on them.
-        if self.source.state(solver).hole.is_some() {
+        // left it, so what leaves it waits on them. A requirement supplied once does not, as at a
+        // written bound.
+        if self.source.state(solver).hole.is_some() && !supplied_once(&capability.item) {
             return true;
         }
         let written = !self.source.written_uppers(solver).is_empty();
@@ -3478,18 +3517,40 @@ impl Step {
                 filters || (written && raised.decided_type(solver).is_none())
             }
             Capability::Requires(r) => {
-                (r.ordering().is_some() && (written || filters))
-                    || !self.filter.stated.is_empty()
-                    || (r.transaction_realm().is_some()
-                        && (written
-                            || self
-                                .filter
-                                .discharges
-                                .iter()
-                                .any(|d| d.transaction_realm().is_some()))
-                        && !realm_resolved(solver, r))
+                (r.ordering().is_some() && (written || filters)) || !self.filter.stated.is_empty()
             }
             _ => false,
+        }
+    }
+
+    /// Relate `capability`, crossing this step with every decision on its way made, to the item
+    /// of its head the step discharges, by the head's variance ([`relate_by_variance`]). A
+    /// block's edge discharges the one transaction the block supplies, and a context supplies
+    /// one ([`supplied_once`]), so a transaction requirement crossing it names the block's
+    /// realm: `Transaction(𝐵)` constrains the requirement's realm to `𝐵`. The discharge then
+    /// decides the requirement by the resolved realm ([`Requirement::implied_by`]). A relation
+    /// that fails is the error reported for the requirement ([`FailedRelation`]).
+    fn relate_discharged(&self, solver: &mut Solver, capability: &LocatedCapability) {
+        if !supplied_once(&capability.item) {
+            return;
+        }
+        let mut same = self
+            .filter
+            .discharges
+            .iter()
+            .map(|d| Capability::Requires(d.clone()))
+            .filter(|d| same_head(&capability.item, d));
+        if let Some(discharged) = same.next() {
+            debug_assert!(
+                same.next().is_none(),
+                "a step discharges one item of a trait a context supplies once"
+            );
+            relate_to(
+                solver,
+                capability,
+                &discharged,
+                Blame::Supply(self.filter.at),
+            );
         }
     }
 
@@ -3558,15 +3619,6 @@ impl Step {
         };
         holds && self.source.uppers(solver).is_empty() && self.source.state(solver).hole.is_none()
     }
-}
-
-/// Whether transaction requirement `r`'s realm resolves to a type holding no variable. A block's
-/// discharge and a written bound compare realms by resolved type ([`Requirement::implied_by`]), so
-/// one still holding a variable is decided where the requirement is read.
-fn realm_resolved(solver: &mut Solver, r: &Requirement) -> bool {
-    r.resolved_types(solver)
-        .transaction_realm()
-        .is_some_and(|realm| !crate::ccl::subst::type_contains_infer(realm))
 }
 
 /// Whether a filter can change this capability by subtracting items from it.
@@ -3701,16 +3753,23 @@ fn note_try_steps(solver: &mut Solver, chain: &Chain) {
 }
 
 /// `entry`, arrived at `target`, held there and pushed on along the edges out of it. An entry
-/// already held carries nothing new, which also ends a cycle.
+/// already held carries nothing new, which also ends a cycle. An item that disagrees with what
+/// `target` holds is not held ([`CapabilityVar::agree_with_held`]).
 fn push_into(solver: &mut Solver, target: &Rc<CapabilityVar>, entry: Pushed) {
     let mut work = vec![(Rc::clone(target), entry)];
     while let Some((target, entry)) = work.pop() {
-        if !target.state_mut(solver).record_pushed(entry.clone()) {
+        if target.state(solver).holds_pushed(&entry) {
             continue;
         }
-        if let Pushed::Item(capability, guard) = &entry
-            && guard.is_empty()
-        {
+        let arrived = match &entry {
+            Pushed::Item(capability, guard) if guard.is_empty() => Some(capability),
+            _ => None,
+        };
+        if arrived.is_some_and(|capability| !target.agree_with_held(solver, capability)) {
+            continue;
+        }
+        target.state_mut(solver).record_pushed(entry.clone());
+        if let Some(capability) = arrived {
             target.arrived(solver, capability);
         }
         for (after, chain) in target.out_edges(solver) {
@@ -3719,6 +3778,22 @@ fn push_into(solver: &mut Solver, target: &Rc<CapabilityVar>, entry: Pushed) {
             }
         }
     }
+}
+
+/// `capability` as a variable at `level` holds it: each type it names extruded to `level`, as a
+/// type flowing into a variable there is (`crate::ccl::infer::solver::constrain::extrude`).
+fn extruded_capability(
+    solver: &mut Solver,
+    capability: LocatedCapability,
+    level: Level,
+) -> LocatedCapability {
+    let item = crate::ccl::infer::solver::transport::transport_capability(
+        solver,
+        &capability.item,
+        crate::ccl::infer::solver::transport::Side::Pos,
+        &mut crate::ccl::infer::solver::constrain::Extruding { level },
+    );
+    LocatedCapability { item, ..capability }
 }
 
 /// The steps of `chain`: each variable it leaves, with the edge's filter.
@@ -3844,6 +3919,17 @@ impl Upper {
         })
     }
 
+    /// The items this bound states with `item`'s head ([`same_head`]).
+    fn stated_of_head<'a>(&'a self, item: &'a Capability) -> impl Iterator<Item = Capability> + 'a {
+        self.set
+            .requires
+            .iter()
+            .cloned()
+            .map(Capability::Requires)
+            .chain(self.set.causes.iter().cloned().map(Capability::Causes))
+            .filter(move |stated| same_head(item, stated))
+    }
+
     /// Relate `item`'s type operands to those of the one item with `item`'s head that this bound
     /// states, by the head's variance ([`relate_by_variance`]): the variables in them then stand
     /// for what meets the bound, as a type variable meeting an upper bound is bounded by it. Only
@@ -3860,14 +3946,7 @@ impl Upper {
         if !bounded {
             return;
         }
-        let mut same = self
-            .set
-            .requires
-            .iter()
-            .cloned()
-            .map(Capability::Requires)
-            .chain(self.set.causes.iter().cloned().map(Capability::Causes))
-            .filter(|stated| same_head(item, stated));
+        let mut same = self.stated_of_head(item);
         let (Some(stated), None) = (same.next(), same.next()) else {
             return;
         };
@@ -3923,6 +4002,49 @@ fn carries_operands(item: &Capability) -> bool {
         Capability::Requires(r) => !r.types().is_empty(),
         _ => false,
     }
+}
+
+/// Whether a context supplies `item`'s trait once, so that the items of it one set holds agree:
+/// a requirement over types, whose trait a context supplies ([`Requirement::of_types`]). A
+/// context supplies one transaction (`docs/chl-spec.md`, "Inferred realms").
+fn supplied_once(item: &Capability) -> bool {
+    matches!(item, Capability::Requires(r) if !r.types().is_empty())
+}
+
+/// What a context supplying `supplied` takes away from a top (`docs/chl-spec.md`, "Discharging
+/// requirements and effects"). A context supplies one transaction ([`supplied_once`]), so it takes
+/// away `Transaction(*)`: a transaction requirement entering the context is related to the one it
+/// supplies ([`Step::relate_discharged`]), and one of another realm is reported there. A top
+/// loses any other requirement the context supplies alone.
+fn taken_from_tops(supplied: &Requirement) -> Capability {
+    let item = Capability::Requires(supplied.clone());
+    if !supplied_once(&item) {
+        return item;
+    }
+    assert!(
+        supplied.transaction_realm().is_some(),
+        "a context supplies once only a transaction, whose family is `Transaction(*)`"
+    );
+    Capability::Every(Family::Transaction.top())
+}
+
+/// Two requirements of one trait in `set` that a context supplies once and whose types differ,
+/// each type holding no inference variable: no context supplies both ([`supplied_once`]). A
+/// variable holds no such pair ([`CapabilityVar::agree_with_held`]) and a clause states none
+/// (`InferCtx::written_realms_agree`), so a set holding one is the union a join of two functions
+/// forms. Types still open are related where the join's value is called, since each call's
+/// context relates the requirements it receives.
+pub(crate) fn disagreeing_supplied_once(set: &CapabilitySet) -> Option<(Requirement, Requirement)> {
+    let closed = |r: &Requirement| {
+        !r.types().is_empty() && !r.types().iter().any(crate::ccl::subst::type_contains_infer)
+    };
+    let items: Vec<&Requirement> = set.requires.iter().filter(|r| closed(r)).collect();
+    items.iter().enumerate().find_map(|(i, a)| {
+        items[i + 1..]
+            .iter()
+            .find(|b| a.trait_() == b.trait_() && a.types() != b.types())
+            .map(|b| ((*a).clone(), (*b).clone()))
+    })
 }
 
 /// Whether `a` and `b` are items of one head carrying type operands: two exceptions, or two
@@ -3986,6 +4108,25 @@ pub(crate) fn failed_relations(solver: &Solver) -> Vec<FailedRelation> {
     solver.capability_run().failed_relations.clone()
 }
 
+/// Relate `arriving`, an item a context supplies once, to `held`, an item a variable holds or
+/// carries beside it, when they differ and share a head: a context supplies one item of the
+/// trait, so they name the same types ([`relate_by_variance`]). A relation that fails is the error
+/// reported for `arriving`, beside `held` ([`Blame::Agrees`]). Whether the relation held.
+///
+/// A clause's item entered nowhere, so where only `arriving` is one, `held` is the one related and
+/// reported. Two of them are a clause's own items, which the check of the clause relates
+/// (`InferCtx::written_realms_agree`).
+fn agree_pair(solver: &mut Solver, arriving: &LocatedCapability, held: &LocatedCapability) -> bool {
+    if held.item == arriving.item || !same_head(&arriving.item, &held.item) {
+        return true;
+    }
+    if arriving.at.is_none() && held.at.is_some() {
+        relate_to(solver, held, &arriving.item, Blame::Agrees(None))
+    } else {
+        relate_to(solver, arriving, &held.item, Blame::Agrees(held.at))
+    }
+}
+
 /// Relate `capability` to `stated`, an item of its head that `blame` states, recording the
 /// relation if it fails.
 fn relate_to(
@@ -3993,18 +4134,20 @@ fn relate_to(
     capability: &LocatedCapability,
     stated: &Capability,
     blame: Blame,
-) {
-    if let Err(error) = relate_by_variance(solver, &capability.item, stated) {
-        solver
-            .capability_run_mut()
-            .failed_relations
-            .push(FailedRelation {
-                capability: capability.clone(),
-                stated: stated.clone(),
-                blame,
-                error,
-            });
-    }
+) -> bool {
+    let Err(error) = relate_by_variance(solver, &capability.item, stated) else {
+        return true;
+    };
+    solver
+        .capability_run_mut()
+        .failed_relations
+        .push(FailedRelation {
+            capability: capability.clone(),
+            stated: stated.clone(),
+            blame,
+            error,
+        });
+    false
 }
 
 /// Whether a failed relation of `capability` to the bound `blame` names is the error reported
@@ -4070,6 +4213,12 @@ pub enum Blame {
     Bound(chl_parser::ast::Span),
     /// A written type's refinement predicate, at its root node, which causes nothing.
     Predicate(NodeId),
+    /// The transaction a `with begin():` block supplies its body, at the block's node, which
+    /// each transaction requirement crossing the block's edge names ([`Step::relate_discharged`]).
+    Supply(Option<NodeId>),
+    /// Another item of the head held in the same set, where it entered: a context supplies one
+    /// item of a trait over types, so the items of it one set holds agree ([`supplied_once`]).
+    Agrees(Option<NodeId>),
 }
 
 /// An [`Upper`] that a variable's capabilities exceed.
@@ -4424,26 +4573,90 @@ impl CapabilityVar {
             self.in_scope(&capability.item),
             "a capability enters only a variable whose telescope binds its named place"
         );
-        if self.state_mut(solver).own.insert(capability.clone()) {
-            self.arrived(solver, &capability);
-            let guard = Guard::for_item(&capability.item);
-            self.push_own(solver, Pushed::Item(capability, guard));
+        if self.state(solver).own.contains(&capability)
+            || !self.agree_with_held(solver, &capability)
+        {
+            return;
         }
+        self.state_mut(solver).own.insert(capability.clone());
+        self.arrived(solver, &capability);
+        let guard = Guard::for_item(&capability.item);
+        self.push_own(solver, Pushed::Item(capability, guard));
     }
 
-    /// `capability`, arrived here with every decision on its way made, related to each bound of
-    /// this variable and each bound it carries for a deeper variable reading it
+    /// `capability`, arrived here with every decision on its way made and held, related to each
+    /// bound of this variable and each bound it carries for a deeper variable reading it
     /// ([`Upper::relate_operands`]). A bound arriving later relates what is here then
-    /// ([`Self::bound_above`], [`Self::carry_bound`]).
+    /// ([`Self::bound_above`], [`Self::carry_bound`]). An item a context supplies once is carried
+    /// by each variable this one reads ([`Self::carry_agreed`]).
     fn arrived(self: &Rc<Self>, solver: &mut Solver, capability: &LocatedCapability) {
         if !carries_operands(&capability.item) {
             return;
+        }
+        if supplied_once(&capability.item) {
+            self.agreed_to_sources(solver, capability);
         }
         let state = self.state(solver);
         let bounds: Vec<Upper> = state.uppers.iter().chain(&state.carried).cloned().collect();
         for upper in bounds {
             upper.relate_operands(solver, capability);
         }
+    }
+
+    /// Each item a context supplies once that this variable holds with every decision on its way
+    /// made: its own and what was pushed here.
+    fn held_supplied_once(&self, solver: &Solver) -> Vec<LocatedCapability> {
+        let state = self.state(solver);
+        let pushed = state.pushed.iter().filter_map(|entry| match entry {
+            Pushed::Item(capability, guard) if guard.is_empty() => Some(capability),
+            _ => None,
+        });
+        state
+            .own
+            .iter()
+            .chain(pushed)
+            .filter(|c| supplied_once(&c.item))
+            .cloned()
+            .collect()
+    }
+
+    /// Relate `capability`, arriving here, to each item of its head held or carried here when it
+    /// is an item a context supplies once: a context supplies one item of the trait, so they
+    /// name the same types ([`agree_pair`]). Whether every relation held: an item that disagrees
+    /// is not held, so what reads this variable, a copy of its scheme included, holds no pair
+    /// that disagrees, as a failed constraint records no bound.
+    fn agree_with_held(&self, solver: &mut Solver, capability: &LocatedCapability) -> bool {
+        if !supplied_once(&capability.item) {
+            return true;
+        }
+        let mut against = self.held_supplied_once(solver);
+        against.extend(self.state(solver).agreed.iter().cloned());
+        let mut agrees = true;
+        for held in against {
+            agrees &= agree_pair(solver, capability, &held);
+        }
+        agrees
+    }
+
+    /// Carry `capability`, an item a context supplies once that a deeper variable reading this
+    /// one holds or carries, extruded at this variable's level: each item of its head held here
+    /// is related to it now, and each arriving later as it arrives ([`Self::agree_with_held`]).
+    /// Carried items are not related to one another: two deeper variables reading this one, two
+    /// copies of one scheme say, need not agree. Each variable this one reads carries it in turn.
+    fn carry_agreed(self: &Rc<Self>, solver: &mut Solver, capability: LocatedCapability) {
+        if self
+            .state(solver)
+            .agreed
+            .iter()
+            .any(|c| c.item == capability.item && c.at == capability.at)
+        {
+            return;
+        }
+        for held in self.held_supplied_once(solver) {
+            agree_pair(solver, &capability, &held);
+        }
+        self.state_mut(solver).agreed.push(capability.clone());
+        self.agreed_to_sources(solver, &capability);
     }
 
     /// Carry `upper`, a bound of a deeper variable reading this one or one such a variable
@@ -4482,17 +4695,34 @@ impl CapabilityVar {
         }
     }
 
+    /// Have each variable this one reads carry `capability`, extruded at its level
+    /// ([`Self::carry_agreed`]).
+    fn agreed_to_sources(&self, solver: &mut Solver, capability: &LocatedCapability) {
+        for (source, _) in self.incoming_chains(solver) {
+            let level = source.level(solver);
+            let capability = extruded_capability(solver, capability.clone(), level);
+            source.carry_agreed(solver, capability);
+        }
+    }
+
     /// Have `source`, a shallower variable this one now reads, carry what this one demands of
-    /// what arrives: each bound it states or carries ([`Self::carry_bound`]). A deeper type
+    /// what arrives: each bound it states or carries, and each item a context supplies once that
+    /// it holds or carries ([`Self::carry_bound`], [`Self::carry_agreed`]). A deeper type
     /// variable's proxy holds the original's upper bounds the same way
     /// (`crate::ccl::infer::solver::constrain::Proxied::link`).
     fn demands_to(self: &Rc<Self>, solver: &mut Solver, source: &Rc<CapabilityVar>) {
         let level = source.level(solver);
         let state = self.state(solver);
         let bounds: Vec<Upper> = state.uppers.iter().chain(&state.carried).cloned().collect();
+        let mut items = self.held_supplied_once(solver);
+        items.extend(self.state(solver).agreed.iter().cloned());
         for upper in bounds {
             let upper = upper.extruded(solver, level);
             source.carry_bound(solver, upper);
+        }
+        for capability in items {
+            let capability = extruded_capability(solver, capability, level);
+            source.carry_agreed(solver, capability);
         }
     }
 
@@ -4500,6 +4730,12 @@ impl CapabilityVar {
     /// ([`Self::carry_bound`]).
     pub(crate) fn carried(&self, solver: &Solver) -> Vec<Upper> {
         self.state(solver).carried.clone()
+    }
+
+    /// The items a context supplies once that this variable carries for deeper variables
+    /// reading it, for a copy to freshen ([`Self::carry_agreed`]).
+    pub(crate) fn agreed(&self, solver: &Solver) -> Vec<LocatedCapability> {
+        self.state(solver).agreed.clone()
     }
 
     /// Record that what `source` holds, through `filter`, is held here too ([`relate`]).
@@ -4763,14 +4999,19 @@ impl CapabilityVar {
     /// freshened: a copy carries its original's stored state, as a type variable's copy carries
     /// its bounds, so nothing is pushed again and nothing is recorded on the variable at an edge's
     /// other end (`crate::ccl::infer::solver::scheme`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is one part of the stored state a copy carries"
+    )]
     pub(crate) fn carry_copied(
-        &self,
+        self: &Rc<Self>,
         solver: &mut Solver,
         incoming: Vec<(Rc<CapabilityVar>, Chain)>,
         out: Vec<(Rc<CapabilityVar>, Chain)>,
         pushed_from: Vec<Rc<CapabilityVar>>,
         pushed: Vec<Pushed>,
         carried: Vec<Upper>,
+        agreed: Vec<LocatedCapability>,
     ) {
         for (_, chain) in incoming.iter().chain(out.iter()) {
             note_try_steps(solver, chain);
@@ -4779,6 +5020,15 @@ impl CapabilityVar {
         for upper in carried {
             if !state.carried.contains(&upper) {
                 state.carried.push(upper);
+            }
+        }
+        for capability in agreed {
+            if !state
+                .agreed
+                .iter()
+                .any(|held| held.item == capability.item && held.at == capability.at)
+            {
+                state.agreed.push(capability);
             }
         }
         for (source, chain) in incoming {
@@ -4803,7 +5053,9 @@ impl CapabilityVar {
             state.pushed_from.entry(source.uid).or_insert(source);
         }
         for entry in pushed {
-            state.record_pushed(entry);
+            if !state.holds_pushed(&entry) {
+                state.record_pushed(entry);
+            }
         }
     }
 
@@ -5890,10 +6142,12 @@ mod tests {
         assert_eq!(written, ["Transaction", "ObserveWorld", "Read(x)"]);
     }
 
+    /// A block's discharge states `Transaction(𝐵)`, so a transaction requirement whose realm is a
+    /// variable crossing it takes `𝐵` and is discharged ([`Step::relate_discharged`]).
     #[test]
-    fn a_transaction_requirement_is_discharged_once_its_realm_resolves() {
+    fn a_discharge_fixes_the_realm_of_a_requirement_crossing_it() {
         use crate::ccl::Type;
-        use crate::ccl::infer::solver::{ConstrainCache, constrain_subtype, fresh_var};
+        use crate::ccl::infer::solver::fresh_var;
         let solver = &mut Solver::new();
         let realm = fresh_var(solver, 1);
         let scope = Telescope::empty();
@@ -5918,14 +6172,6 @@ mod tests {
                 ..Filter::default()
             },
         );
-        assert_eq!(
-            transaction.resolved(solver).len(),
-            1,
-            "an unresolved realm cannot discharge"
-        );
-        constrain_subtype(solver, &default_realm, &realm, &mut ConstrainCache::new())
-            .expect("the reference selects the default realm");
-        capability_types_settled(solver);
         assert!(transaction.resolved(solver).is_empty());
         assert_eq!(required.resolved_types(solver).to_string(), "Transaction");
         assert_eq!(
@@ -6439,7 +6685,7 @@ mod tests {
             &source,
             Filter {
                 when_data: Some(Rc::clone(&kind)),
-                discharges: BTreeSet::from([transaction.clone()]),
+                discharges: BTreeSet::from([transaction]),
                 ..Filter::default()
             },
         );
@@ -6452,8 +6698,9 @@ mod tests {
         );
         assert!(downstream.resolved(solver).is_empty());
         kind.stamp_data(solver);
+        // A context supplies one transaction, so the block takes every transaction away.
         let expected = Capability::Every(
-            Every::of_direction(false).less(solver, [Capability::Requires(transaction)]),
+            Every::of_direction(false).less(solver, [Capability::Every(Family::Transaction.top())]),
         );
         assert_eq!(
             downstream.resolved(solver),
@@ -7048,6 +7295,16 @@ mod tests {
         ));
         assert!(!effect().holds(solver, &read));
         assert!(!context.holds(solver, &write("x")));
+        let transaction = Capability::Requires(Requirement::transaction_of_domain(
+            &crate::ccl::Type::default_txn_for_tests(),
+        ));
+        assert!(context.holds(solver, &top(Family::Transaction)));
+        assert!(Family::Transaction.top().holds(solver, &transaction));
+        assert!(!Family::Transaction.top().holds(solver, &read));
+        let no_transaction = context.less(solver, [top(Family::Transaction)]);
+        assert!(!no_transaction.holds(solver, &transaction));
+        assert!(!no_transaction.overlaps_in(solver, &top(Family::Transaction)));
+        assert!(no_transaction.holds(solver, &read));
     }
 
     /// A run's top, `WriteCell(h::*)`, holds a write to each root cell of the run

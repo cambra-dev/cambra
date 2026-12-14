@@ -2583,11 +2583,11 @@ fn a_runs_state_is_written_where_it_has_one(#[case] code: &str, #[case] needle: 
             x
     "},
     "pub apply: ((Int => Int requires Context causes Effect except RunTransaction), Int) => Int \
-     requires Context except Transaction causes Effect"
+     requires Context except Transaction(*) causes Effect"
 )]
 #[case::a_top_level_requiring_context_but_a_transaction(
-    "g: Int => Int requires Context except Transaction = \\x -> x\ny = g(1)\n",
-    "run, since its top level requires `Context except Transaction`"
+    "g: Int => Int requires Context except Transaction(*) = \\x -> x\ny = g(1)\n",
+    "run, since its top level requires `Context except Transaction(*)`"
 )]
 #[case::every_raise(
     "pub def apply(f: (Int => Int causes Raise(*)), x: Int) => Int:\n    f(x)\n",
