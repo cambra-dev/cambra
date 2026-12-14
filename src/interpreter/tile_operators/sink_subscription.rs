@@ -105,108 +105,102 @@ impl<T: DataSink + 'static> From<Arc<T>> for SinkOutput {
     }
 }
 
-/// The pipeline breaker of a sink or a `main` output: it consumes a morsel by pulling the
-/// producer at the morsel's guard, releasing what the answer states, and handing the answer
-/// to the sink ([`Hands`]). No
-/// pipeline reads it, so it is no producer: it offers nothing and pushes nothing.
-///
-/// A morsel's answer states only its own region complete, so it is terminal only where the
-/// morsel is the producer's whole input. The sink is done once its producer is released whole
-/// ([`input_released`]), however many morsels that took.
-///
-/// [`input_released`]: Breaker::input_released
-pub(crate) struct SinkBreaker {
-    producer: ProducerSlot,
-    sink: SinkOutput,
-    // shared-state-ok: the sink breaker's own state at the I/O boundary, which each consume changes
-    // through `&self`; nothing reads it back into the graph.
-    hands: Mutex<Hands>,
+/// The subscription is the breaker. Only a main output buffers an answer
+/// or needs to remember that a previous delivery was terminal.
+pub(crate) enum OutputMode {
+    Named,
+    Finite(FiniteMain),
+    Live(LiveMain),
 }
 
-/// When a [`SinkBreaker`] hands its sink what it pulled.
-enum Hands {
-    /// Each morsel's answer, as the morsel is consumed: a sink output's breaker.
-    EachMorsel,
-    /// A `main` output's breaker, whose driver prints each answer. At finish it hands the
-    /// driver the terminal answer.
-    Main {
-        /// Whether it hands each morsel's answer as it consumes it, and at its finish the answer
-        /// that states it complete where no answer before was terminal
-        /// ([`SinkBreaker::hand_each_morsel`]); otherwise it merges the answers and hands them
-        /// once, at its finish.
-        each_morsel: bool,
-        /// The answers of the morsels consumed, merged: all of them, or, where it hands each
-        /// morsel's answer, in a debug build only, for the check that they add up to a terminal
-        /// one.
-        answer: Option<Box<Tile>>,
-        /// Whether an answer handed so far was terminal.
-        handed_terminal: bool,
-    },
+#[derive(Default)]
+pub(crate) struct FiniteMain {
+    answer: Option<Box<Tile>>,
 }
 
-impl SinkBreaker {
-    /// Hand `tile` to the sink, or merge it into the `main` output's answer, without the rows it
-    /// marks deleted ([`live_rows`]).
+impl FiniteMain {
+    fn accept(&mut self, tile: Tile) {
+        match &mut self.answer {
+            None => self.answer = Some(Box::new(tile)),
+            Some(answer) => answer.merge(tile),
+        }
+    }
+
+    fn finish(&mut self, rest: Tile, target: &dyn DataSink) {
+        self.accept(rest);
+        let answer = self
+            .answer
+            .take()
+            .expect("finish supplied a final tile")
+            .in_key_order();
+        debug_assert!(answer.is_terminal(), "the merged main answer is terminal");
+        target.process(&answer);
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct LiveMain {
+    sent_terminal: bool,
+    #[cfg(debug_assertions)]
+    delivered: FiniteMain,
+}
+
+impl LiveMain {
+    fn accept(&mut self, tile: Tile, target: &dyn DataSink) {
+        self.sent_terminal |= tile.is_terminal();
+        target.process(&tile);
+        #[cfg(debug_assertions)]
+        self.delivered.accept(tile);
+    }
+
+    fn finish(&mut self, rest: Tile, target: &dyn DataSink) {
+        #[cfg(debug_assertions)]
+        {
+            self.delivered.accept(rest.clone());
+            let merged = self
+                .delivered
+                .answer
+                .take()
+                .expect("finish supplied a final tile");
+            debug_assert!(
+                merged.is_terminal() || rest.is_terminal(),
+                "live main deliveries cover the terminal answer"
+            );
+        }
+        if !self.sent_terminal {
+            target.process(&rest);
+            self.sent_terminal = true;
+        }
+    }
+}
+
+impl SinkConsumer {
     fn deliver(&self, tile: Tile, _release: &TileGuard) {
         let tile = live_rows(tile);
         #[cfg(debug_assertions)]
         self.sink.record(&tile, _release);
-        match &mut *self.hands.lock().unwrap_or_else(PoisonError::into_inner) {
-            Hands::EachMorsel => self.sink.target.process(&tile),
-            Hands::Main {
-                each_morsel,
-                answer,
-                handed_terminal,
-                ..
-            } => {
-                if *each_morsel {
-                    *handed_terminal |= tile.is_terminal();
-                    self.sink.target.process(&tile);
-                    if !cfg!(debug_assertions) {
-                        return;
-                    }
-                }
-                match answer {
-                    None => *answer = Some(Box::new(tile)),
-                    Some(answer) => answer.merge(tile),
-                }
-            }
+        match &mut *self.output.lock().unwrap_or_else(PoisonError::into_inner) {
+            OutputMode::Named => self.sink.target.process(&tile),
+            OutputMode::Finite(main) => main.accept(tile),
+            OutputMode::Live(main) => main.accept(tile, &*self.sink.target),
         }
     }
 
-    /// The breaker of the sink that hands what it pulls of `producer`, which `subscribe` has
-    /// filled, to `sink`, one answer per morsel.
-    pub(crate) fn new(producer: ProducerSlot, sink: impl Into<SinkOutput>) -> Self {
-        Self {
-            producer,
-            sink: sink.into(),
-            hands: Mutex::new(Hands::EachMorsel),
-        }
-    }
-
-    /// The breaker of a `main` output, which hands what it pulls of `producer` to `sink` once, at
-    /// its finish ([`Hands::Main`]).
     pub(crate) fn main(producer: ProducerSlot, sink: impl Into<SinkOutput>) -> Self {
-        Self {
+        Self::with_output(
             producer,
-            sink: sink.into(),
-            hands: Mutex::new(Hands::Main {
-                each_morsel: false,
-                answer: None,
-                handed_terminal: false,
-            }),
-        }
+            sink.into(),
+            OutputMode::Finite(FiniteMain::default()),
+        )
     }
 
-    /// Have a `main` output hand each morsel's answer as it consumes it, and at its finish the
-    /// answer that states it complete: a run over a live source finishes it only once every
-    /// source yields everything.
     pub(crate) fn hand_each_morsel(&self) {
-        if let Hands::Main { each_morsel, .. } =
-            &mut *self.hands.lock().unwrap_or_else(PoisonError::into_inner)
-        {
-            *each_morsel = true;
-        }
+        let mut mode = self.output.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            matches!(&*mode, OutputMode::Finite(main) if main.answer.is_none()),
+            "the planner selects live main before the first delivery"
+        );
+        *mode = OutputMode::Live(LiveMain::default());
     }
 
     fn reading(
@@ -216,13 +210,12 @@ impl SinkBreaker {
     }
 }
 
-impl Breaker for SinkBreaker {
+impl Breaker for SinkConsumer {
     /// A consume hands the sink what the answer holds and releases it, so a row is handed once. A
     /// `main` output that merges its answers and hands them once, at its finish, publishes
     /// nothing a read before its finish could bring forward.
     ///
-    /// A sink's breaker keeps no mode: it pulls its producer at each consume, in a dispatched run
-    /// only.
+    /// Only the dispatcher pulls this subscription.
     fn consume_impl(&self, _: InputId, guard: TileGuard) {
         // `get` and `release` take the producer shared, so workers consume several morsels at
         // once.
@@ -235,42 +228,23 @@ impl Breaker for SinkBreaker {
     }
 
     fn finish(&self, _input: InputId, _: &mut Pushes<'_>) {
-        let Hands::Main {
-            each_morsel,
-            answer,
-            handed_terminal,
-        } = &mut *self.hands.lock().unwrap_or_else(PoisonError::into_inner)
-        else {
-            return;
-        };
-        let slot = Self::reading(&self.producer);
-        let producer = slot.as_ref().expect("a sink has subscribed its producer");
-        let rest = crate::interpreter::sinks::terminal_at_finish(&**producer, &self.sink);
-        producer.release(rest.to_guard());
-        let rest = live_rows(rest);
-        let merged = answer.take().map(|mut answer| {
-            answer.merge(rest.clone());
-            *answer
-        });
-        if *each_morsel {
-            debug_assert!(
-                merged.as_ref().is_none_or(Tile::is_terminal) || rest.is_terminal(),
-                "the answers handed to a `main` output add up to a terminal one: {merged:?}"
-            );
-            // Handed even with no row where no answer handed before was terminal: it states the
-            // output complete, as after a delivery of no key or a key a filter drops.
-            if !*handed_terminal {
-                self.sink.target.process(&rest);
-            }
+        let mut output = self.output.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(*output, OutputMode::Named) {
             return;
         }
-        // Morsels merge in the order they finish, so the answer is put in key order once, here.
-        let answer = merged.unwrap_or(rest).in_key_order();
-        debug_assert!(
-            answer.is_terminal(),
-            "a `main` output is handed a terminal answer at its finish"
-        );
-        self.sink.target.process(&answer);
+        let slot = Self::reading(&self.producer);
+        let producer = slot
+            .as_ref()
+            .expect("a main output has subscribed its producer");
+        let rest = crate::interpreter::sinks::terminal_at_finish(&**producer, &self.sink);
+        producer.release(rest.to_guard());
+        drop(slot);
+        let rest = live_rows(rest);
+        match &mut *output {
+            OutputMode::Finite(main) => main.finish(rest, &*self.sink.target),
+            OutputMode::Live(main) => main.finish(rest, &*self.sink.target),
+            OutputMode::Named => unreachable!(),
+        }
     }
 
     fn input_tiling(&self, _: InputId) -> Tiling {
@@ -315,12 +289,12 @@ mod tests {
     }
 
     /// A sink breaker over a producer answering `tile`, and its sink.
-    fn sink_over(tile: Tile) -> (SinkBreaker, Arc<Counting>) {
+    fn sink_over(tile: Tile) -> (SinkConsumer, Arc<Counting>) {
         let tiling = Tiling::cells(Extent::Base(BaseType::Int));
         let (spy, _, _) = ProjectionSpy::new(tile, tiling);
         let producer: ProducerSlot = Arc::new(RwLock::new(Some(Box::new(spy))));
         let sink = Arc::new(Counting::default());
-        (SinkBreaker::new(producer, sink.clone()), sink)
+        (SinkConsumer::over(producer, sink.clone()), sink)
     }
 
     /// A morsel reaches the sink as the producer's answer at its guard, and the producer is
@@ -352,7 +326,7 @@ mod tests {
         let (spy, _, _) = ProjectionSpy::new(tile, tiling);
         let producer: ProducerSlot = Arc::new(RwLock::new(Some(Box::new(spy))));
         let sink = Arc::new(Counting::default());
-        let breaker = SinkBreaker::new(producer, sink.clone());
+        let breaker = SinkConsumer::over(producer, sink.clone());
         let one = Predicate::from_column_value(&Tile::Scalar(ColumnValue::Ints(vec![1])));
         let domain = |keys: Predicate| TileGuard::Function(FunctionGuard::Domain(keys));
         breaker.consume_in_pipeline(InputId::ONLY, domain(one.clone()));
@@ -402,7 +376,7 @@ mod tests {
             tiling.clone(),
         )))));
         let sink = Arc::new(Recording::default());
-        let breaker = SinkBreaker::new(producer, sink.clone());
+        let breaker = SinkConsumer::over(producer, sink.clone());
         breaker.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
         let handed = sink.0.lock().expect("no hand-off panics");
         let [
@@ -442,7 +416,7 @@ mod tests {
 
     /// A `main` output over the scripted producer, its sink, and the producer's script: key 0
     /// complete through 0, then keys 0, 2 and 3 complete.
-    fn main_over() -> (SinkBreaker, Arc<Recording>, Arc<RwLock<Tile>>) {
+    fn main_over() -> (SinkConsumer, Arc<Recording>, Arc<RwLock<Tile>>) {
         let tiling = Tiling::data_function(
             Extent::Base(BaseType::Int),
             Tiling::cells(Extent::Base(BaseType::Int)),
@@ -450,7 +424,7 @@ mod tests {
         let (spy, script) = ProjectionSpy::scripted(input(vec![0], through(0)), tiling);
         let producer: ProducerSlot = Arc::new(RwLock::new(Some(Box::new(spy))));
         let sink = Arc::new(Recording::default());
-        (SinkBreaker::main(producer, sink.clone()), sink, script)
+        (SinkConsumer::main(producer, sink.clone()), sink, script)
     }
 
     fn input(keys: Vec<i64>, complete: Predicate) -> Tile {
@@ -476,7 +450,7 @@ mod tests {
     /// Consume key 0, then keys 2 and 3 once the producer states everything complete, and
     /// finish: what the sink was handed, as each answer's keys and whether it is terminal.
     fn handed(
-        breaker: SinkBreaker,
+        breaker: SinkConsumer,
         sink: &Recording,
         script: &RwLock<Tile>,
     ) -> Vec<(Vec<i64>, bool)> {
@@ -541,7 +515,7 @@ mod tests {
             .obsolete_guard()
     }
 
-    fn finish(breaker: &SinkBreaker) {
+    fn finish(breaker: &SinkConsumer) {
         let dispatcher = crate::interpreter::dispatcher::Dispatcher::new(vec![vec![]], 1);
         breaker.finish(
             InputId::ONLY,
@@ -562,7 +536,7 @@ mod tests {
             let (spy, pulls, _) = ProjectionSpy::new(tile.clone(), tiling.clone());
             let slot: ProducerSlot = Arc::new(RwLock::new(Some(Box::new(spy))));
             let sink = Arc::new(Recording::default());
-            let breaker = SinkBreaker::main(slot.clone(), sink.clone());
+            let breaker = SinkConsumer::main(slot.clone(), sink.clone());
             if stream {
                 breaker.hand_each_morsel();
             }
@@ -584,7 +558,7 @@ mod tests {
         let (spy, pulls, _) = ProjectionSpy::new(value.clone(), tiling.clone());
         let slot: ProducerSlot = Arc::new(RwLock::new(Some(Box::new(spy))));
         let sink = Arc::new(Recording::default());
-        let breaker = SinkBreaker::main(slot, sink.clone());
+        let breaker = SinkConsumer::main(slot, sink.clone());
 
         breaker.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
         finish(&breaker);
@@ -617,7 +591,7 @@ mod tests {
         *slot.write().unwrap() = Some(reader());
         let other = reader();
 
-        let breaker = SinkBreaker::new(slot.clone(), consumer.sink());
+        let breaker = &consumer;
         breaker.consume_in_pipeline(InputId::ONLY, keys(vec![1]));
         assert_eq!(obsolete(&slot), keys(vec![1]));
         breaker.consume_in_pipeline(InputId::ONLY, keys(vec![2]));
@@ -754,7 +728,7 @@ mod tests {
             Predicate::exactly(&[Value::Int(10), Value::Int(1)]),
         )
         .guard(&tiling);
-        let breaker = SinkBreaker::new(slot.clone(), consumer.sink());
+        let breaker = &consumer;
         breaker.consume_in_pipeline(InputId::ONLY, member.clone());
         assert!(obsolete(&slot).subsumes(&member));
         assert!(!obsolete(&slot).covers_path(&[Value::Int(10)]));

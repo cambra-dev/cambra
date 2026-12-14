@@ -4,7 +4,7 @@
 //! and are used by [`crate::ccl::context`] to wire compiled sink operators into
 //! dispatcher runs.
 
-use crate::interpreter::tile_operators::SinkOutput;
+use crate::interpreter::tile_operators::{OutputMode, SinkOutput};
 use crate::interpreter::{FunctionGuard, Projection, TileGuard};
 use std::sync::PoisonError;
 use std::sync::RwLock;
@@ -84,10 +84,12 @@ impl DoneNotifier {
 /// it (`CompiledOutput::sink_consumer`), and a notification takes no lock on it.
 pub struct SinkConsumer {
     /// The compiled responses producer, filled in after subscribe returns.
-    producer: ProducerSlot,
+    pub(crate) producer: ProducerSlot,
     /// The sink that receives completed morsels and the final terminal tile.
-    sink: SinkOutput,
-    done: DoneNotifier,
+    pub(crate) sink: SinkOutput,
+    done: Option<DoneNotifier>,
+    // shared-state-ok: output deliveries are serialized by the subscription that owns them.
+    pub(crate) output: std::sync::Mutex<OutputMode>,
     /// Whether [`complete`](Self::complete) has run, which signals `done` at most once.
     completed: AtomicBool,
     /// The sink's pipeline in a dispatched run, and the tiling of the producer it pulls,
@@ -98,19 +100,29 @@ pub struct SinkConsumer {
 }
 
 impl SinkConsumer {
+    pub(crate) fn with_output(producer: ProducerSlot, sink: SinkOutput, mode: OutputMode) -> Self {
+        Self {
+            producer,
+            sink,
+            done: None,
+            output: std::sync::Mutex::new(mode),
+            completed: AtomicBool::new(false),
+            placed: RwLock::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn over(producer: ProducerSlot, sink: impl Into<SinkOutput>) -> Self {
+        Self::with_output(producer, sink.into(), OutputMode::Named)
+    }
+
     /// Pair `sink` and `done` with an empty producer slot for the caller to fill after subscription.
     pub fn new(sink: Arc<dyn DataSink>, done: DoneNotifier) -> (Self, ProducerSlot) {
         let producer = Arc::new(RwLock::new(None));
-        (
-            Self {
-                producer: producer.clone(),
-                sink: SinkOutput::new(sink),
-                done,
-                completed: AtomicBool::new(false),
-                placed: RwLock::new(None),
-            },
-            producer,
-        )
+        let mut subscription =
+            Self::with_output(producer.clone(), SinkOutput::new(sink), OutputMode::Named);
+        subscription.done = Some(done);
+        (subscription, producer)
     }
 
     /// Reconcile terminal output and signal completion after all sink pipelines finish.
@@ -129,7 +141,10 @@ impl SinkConsumer {
             tile.is_terminal(),
             "a finished sink reconciles a terminal tile"
         );
-        self.done.signal();
+        self.done
+            .as_ref()
+            .expect("a named sink has a completion notifier")
+            .signal();
     }
 
     /// The slot holding the producer this consumer pulls, which a dispatched run walks.
