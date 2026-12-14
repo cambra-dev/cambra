@@ -117,7 +117,7 @@ impl Group {
             };
             copies
         } else {
-            let reserve = self.layout.members[0]
+            let mut reserve = self.layout.members[0]
                 .reserve_checkpoint(checkpoint::Reservation::Independent)
                 .expect("one independent reservation can wait for its local lock");
             vec![reserve()]
@@ -125,13 +125,9 @@ impl Group {
         let mut batch = Batch::default();
         let mut released = Vec::new();
         for (offset, copy) in copies.into_iter().enumerate() {
-            let (state, inputs) = copy();
-            released.extend(edges(&self.gates[offset], &inputs));
-            let id = self.first + offset;
-            batch.writes.push((CheckpointKey::State(id), Some(state)));
-            batch
-                .writes
-                .push((CheckpointKey::Released(id), Some(inputs)));
+            let snapshot = copy();
+            released.extend(edges(&self.gates[offset], &snapshot.guards));
+            batch.snapshot(self.first + offset, snapshot);
         }
         writer.write_for(
             CheckpointFile::Group(self.first),
@@ -322,8 +318,16 @@ impl Session {
             }
             answers.push(saved);
         }
-        if !records.is_empty() {
-            return Err(mismatch("unknown checkpoint records"));
+        let mut keyed = vec![Vec::new(); root_start];
+        for (key, value) in records {
+            match key {
+                CheckpointKey::Part(owner, key)
+                    if saved.get(owner).is_some_and(Option::is_some) =>
+                {
+                    keyed[owner].push((key, value))
+                }
+                _ => return Err(mismatch("unknown checkpoint records")),
+            }
         }
         id = 0;
         for layout in &layouts {
@@ -348,18 +352,22 @@ impl Session {
                 return Err(mismatch("checkpoint inputs differ from the planned graph"));
             }
         }
-        super::admission::install(admissions).map_err(mismatch)?;
         // The freshly built graph is private until installation succeeds. Restore
         // every state before an input release can re-enter an upstream member.
         id = 0;
         for layout in &layouts {
+            let mut restored = Ok(());
             layout.each(|p| {
-                if let Some((state, guards)) = &saved[id] {
-                    p.restore(state, guards);
+                if let Some((state, guards)) = &saved[id]
+                    && restored.is_ok()
+                {
+                    restored = p.restore_parts(state, std::mem::take(&mut keyed[id]), guards);
                 }
                 id += 1;
             });
+            restored.map_err(mismatch)?;
         }
+        super::admission::install(admissions).map_err(mismatch)?;
         id = 0;
         for layout in &layouts {
             layout.each(|p| {

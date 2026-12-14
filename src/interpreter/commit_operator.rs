@@ -10938,12 +10938,12 @@ mod tests {
         let mut detached = None;
         reader.visit_chain_inputs(&mut |_, p| {
             let b = p.as_breaking().unwrap();
-            let reserve = b
+            let mut reserve = b
                 .reserve_checkpoint(checkpoint::Reservation::Independent)
                 .unwrap();
             detached = Some(reserve());
         });
-        let (bytes, guards) = detached.unwrap()();
+        let (bytes, guards) = detached.unwrap()().whole();
         let restored = subscribe();
         restored.visit_chain_inputs(&mut |_, p| {
             let b = p.as_breaking().unwrap();
@@ -11003,12 +11003,12 @@ mod tests {
         let cell = fixture.store().unwrap();
         let producer = cell.read();
         let breaker = producer.as_breaking().unwrap();
-        let capture = breaker
+        let mut capture = breaker
             .reserve_checkpoint(checkpoint::Reservation::Independent)
             .unwrap();
         let detached = capture();
         drop(capture);
-        let (bytes, guards) = detached();
+        let (bytes, guards) = detached().whole();
         let mut saved = checkpoint::decode::<CommitCheckpoint>("store", &bytes);
         assert!(
             saved
