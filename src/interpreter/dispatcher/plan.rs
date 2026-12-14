@@ -477,10 +477,24 @@ fn run_targets(
         reach(pipeline, &mut |breaker, at| {
             dispatcher.consumes_input(pipeline, breaker.input_tiling(at));
         });
+        let mut extra_feed = false;
         for &read in &planner.reads[id] {
-            let (pusher, one) = pushing_end(&mut reach, PipelineId(read));
-            let reached = !routes_to(&pusher, &one, id).is_empty();
-            dispatcher.plan_route(pipeline, PipelineId(read), reached);
+            let outputs = &mut dispatcher.states[read].additional;
+            let (pusher, one) = pushing_end(&mut reach, PipelineId(read), outputs);
+            let primary = pusher
+                .as_ref()
+                .is_some_and(|p| !routes_to(p, &one, id).is_empty());
+            let extra = !primary
+                && outputs
+                    .get_mut()
+                    .is_some_and(|outputs| outputs.plan_reader(id));
+            extra_feed |= extra;
+            dispatcher.plan_route(pipeline, PipelineId(read), primary || extra);
+        }
+        // A retained terminal output can close its feed in the opening poll,
+        // before the reader's inherited announcements have landed.
+        if extra_feed && leaves.is_empty() && !planner.inherited.is_empty() {
+            dispatcher.take_arrivals(pipeline);
         }
         for (consumer, input) in leaves.drain(..) {
             // A fan-out exposes the same subscription along each of its reader paths.
@@ -795,8 +809,37 @@ pub struct Planned {
     pub held: bool,
 }
 
+impl AdditionalOutputs {
+    /// Walk each output in its own coordinates after dropping the breaker
+    /// borrow. A reader also reached from the primary output waits for finish.
+    pub(super) fn plan_reader(&mut self, reader: usize) -> bool {
+        let ports: Vec<_> = self
+            .ports
+            .iter()
+            .enumerate()
+            .filter_map(|(index, port)| {
+                (!routes_to(&port.downstream, &pushes_of(&port.tiling), reader).is_empty())
+                    .then_some(index)
+            })
+            .collect();
+        if ports.is_empty() {
+            return false;
+        }
+        self.progress
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .readers
+            .push((reader, ports));
+        true
+    }
+}
+
 /// A breaker's downstream consumer and representative regions for walking its routes.
-fn pushing_end(reach: &mut Reach<'_>, pipeline: PipelineId) -> (SharedConsumer, Vec<Projection>) {
+fn pushing_end(
+    reach: &mut Reach<'_>,
+    pipeline: PipelineId,
+    additional: &mut OnceLock<Box<AdditionalOutputs>>,
+) -> (Option<SharedConsumer>, Vec<Projection>) {
     let mut end = None;
     reach(pipeline, &mut |breaker, _| {
         let producer = breaker.as_producer().unwrap_or_else(|| {
@@ -805,18 +848,20 @@ fn pushing_end(reach: &mut Reach<'_>, pipeline: PipelineId) -> (SharedConsumer, 
                 pipeline.0
             )
         });
+        let outputs = producer.additional_outputs();
+        if !outputs.is_empty() {
+            additional.get_or_init(|| Box::new(AdditionalOutputs::new(outputs)));
+        }
         end = Some((
             producer.base().downstream.clone(),
             pushes_of(producer.tiling()),
         ));
     });
     let (downstream, pushed) = end.expect("a reach calls the breaker it reaches");
-    let downstream = downstream.unwrap_or_else(|| {
-        panic!(
-            "pipeline {} is read, so its breaker pushes to a consumer",
-            pipeline.0
-        )
-    });
+    assert!(
+        downstream.is_some() || additional.get().is_some(),
+        "a pipeline with readers publishes through at least one consumer"
+    );
     (downstream, pushed)
 }
 
@@ -1552,6 +1597,171 @@ fn drive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn output(reader: usize, tiling: Tiling) -> Output {
+        Output {
+            downstream: Arc::new(Entry::new(PipelineId(reader), tiling.clone())),
+            tiling,
+        }
+    }
+
+    fn with_outputs(reads: Vec<Vec<usize>>, ports: &[Output]) -> Dispatcher {
+        let mut dispatcher = Dispatcher::new(reads, 1);
+        let mut planned = AdditionalOutputs::new(ports);
+        for id in 1..dispatcher.infos.len() {
+            assert!(
+                planned.plan_reader(id),
+                "each test reader is reached by an output"
+            );
+            dispatcher.plan_route(PipelineId(id), PipelineId(0), true);
+        }
+        assert!(
+            dispatcher.states[0]
+                .additional
+                .set(Box::new(planned))
+                .is_ok()
+        );
+        dispatcher
+    }
+
+    #[test]
+    fn additional_outputs_close_independently_after_the_last_landing() {
+        use crate::interpreter::tile_operators::test_helpers::keys_between;
+        let scalar = Tiling::cells(Extent::Base(BaseType::Int));
+        let rows = Tiling::data_function(Extent::Base(BaseType::UInt), scalar.clone());
+        let d = with_outputs(
+            vec![vec![], vec![0], vec![0]],
+            &[output(1, rows.clone()), output(2, scalar.clone())],
+        );
+        let source = PipelineId(0);
+        let row_reader = PipelineId(1);
+        let scalar_reader = PipelineId(2);
+        let sparse = keys_between(1, 1).union(&keys_between(3, 3));
+        let mut first = d.pushes(source);
+        first.push_additional(0, &sparse, |g, _| vec![g.clone()]);
+        let mut last = d.pushes(source);
+        last.push_additional(0, &rows.universal_guard(), |g, _| vec![g.clone()]);
+        d.land(last);
+        assert!(
+            !d.states[1].queue.is_closed(),
+            "an earlier claim still owes the sparse region"
+        );
+        d.land(first);
+        assert!(
+            d.states[1].queue.is_closed(),
+            "all completed regions have landed"
+        );
+        assert!(
+            !d.states[2].queue.is_closed(),
+            "closing one output leaves its sibling open"
+        );
+        let mut seen = rows.empty_guard();
+        while let Some(m) = d.claim_morsel(row_reader) {
+            assert!(seen.intersect(&m.guard).is_empty(), "each key lands once");
+            seen = seen.union(&m.guard);
+            d.acknowledge(m);
+        }
+        assert!(
+            seen.is_universal(),
+            "the two landings cover holes and absent positions"
+        );
+        let mut repeated = d.pushes(source);
+        repeated.push_additional(0, &sparse, |g, _| vec![g.clone()]);
+        repeated.push_additional(1, &scalar.universal_guard(), |g, _| vec![g.clone()]);
+        d.land(repeated);
+        assert!(d.claim_morsel(row_reader).is_none());
+        let value = d
+            .claim_morsel(scalar_reader)
+            .expect("the scalar reaches its own reader");
+        assert_eq!(value.guard, scalar.universal_guard());
+        d.acknowledge(value);
+        d.close(source);
+        d.begin_finish(source);
+        d.finish(d.pushes(source));
+        assert!(
+            d.ready_to_finish(1) && d.ready_to_finish(2),
+            "finish counts each upstream pipeline once"
+        );
+    }
+
+    #[test]
+    fn retained_output_leaves_room_for_inherited_work_during_startup() {
+        let scalar = Tiling::cells(Extent::Base(BaseType::Int));
+        let mut d = with_outputs(vec![vec![], vec![0]], &[output(1, scalar.clone())]);
+        let reader = PipelineId(1);
+        d.take_arrivals(reader);
+        let mut opening = d.pushes(PipelineId(0));
+        opening.push_additional(0, &scalar.universal_guard(), |g, _| vec![g.clone()]);
+        d.land(opening);
+        assert!(d.only_arrivals_remain(reader));
+        let inherited: SharedConsumer = Arc::new(Entry::new(reader, scalar));
+        for arrival in Landing::inherited_arrivals(&d, &[(inherited, Projection::Everything)]) {
+            d.queue_for(arrival.pipeline, &arrival.guard);
+        }
+        d.close(reader);
+        for _ in 0..2 {
+            let m = d
+                .claim_morsel(reader)
+                .expect("retained and inherited deliveries both land");
+            d.acknowledge(m);
+        }
+        assert!(
+            d.ready_to_finish(1),
+            "the opening poll closed the last feed"
+        );
+    }
+
+    #[test]
+    fn additional_output_cuts_a_sparse_publication_at_held_keys() {
+        let rows = Tiling::data_function(
+            Extent::Base(BaseType::UInt),
+            Tiling::cells(Extent::Base(BaseType::Int)),
+        );
+        let d = with_outputs(vec![vec![], vec![0]], &[output(1, rows.clone())]);
+        let mut pushes = d.pushes(PipelineId(0));
+        pushes.push_additional(0, &rows.universal_guard(), |g, n| {
+            crate::interpreter::tile_operators::cut_at_keys(
+                g,
+                [Value::UInt(0), Value::UInt(3), Value::UInt(7)],
+                n,
+                &rows,
+            )
+        });
+        d.land(pushes);
+        let mut pieces = Vec::new();
+        while let Some(m) = d.claim_morsel(PipelineId(1)) {
+            pieces.push(m.guard.clone());
+            d.acknowledge(m);
+        }
+        assert_eq!(pieces.len(), 3, "each single-row morsel holds one value");
+        assert!(
+            partition_gap(&rows.universal_guard(), &pieces).is_none(),
+            "the pieces cover even positions without a value"
+        );
+    }
+
+    #[test]
+    fn a_reader_of_two_outputs_waits_for_both_on_one_queue() {
+        let scalar = Tiling::cells(Extent::Base(BaseType::Int));
+        let d = with_outputs(
+            vec![vec![], vec![0]],
+            &[output(1, scalar.clone()), output(1, scalar.clone())],
+        );
+        for port in 0..2 {
+            let mut pushes = d.pushes(PipelineId(0));
+            pushes.push_additional(port, &scalar.universal_guard(), |g, _| vec![g.clone()]);
+            d.land(pushes);
+            let m = d
+                .claim_morsel(PipelineId(1))
+                .expect("each independent publication wakes the same reader");
+            d.acknowledge(m);
+            assert_eq!(
+                d.states[1].queue.is_closed(),
+                port == 1,
+                "the only upstream pipeline owes both outputs"
+            );
+        }
+    }
 
     #[rstest::rstest]
     #[case(1)]

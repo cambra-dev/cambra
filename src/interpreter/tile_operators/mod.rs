@@ -1895,6 +1895,13 @@ pub trait Breaker {
 /// and every morsel is acknowledged.
 /// A placed producer's [`get_impl`](TileProducer::get_impl) reads state without pulling its input.
 pub trait BreakingProducer: TileProducer + Breaker {
+    /// Additional outputs in stable index order for the life of this producer.
+    /// Each has its own key domain and ordinary downstream consumer. The
+    /// producer announces their completion through `Pushes::push_additional`.
+    fn additional_outputs(&self) -> &[crate::interpreter::dispatcher::Output] {
+        &[]
+    }
+
     /// Announce readable output to the current plan, on subscription and as the output advances.
     fn push_output(&self, pushes: &mut Pushes<'_>) {
         pushes.push_final(self);

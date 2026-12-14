@@ -84,6 +84,7 @@ struct Scripted {
     releases: Option<TileGuard>,
     /// The morsels it cuts any guard into, where the test names them.
     cut: Option<Vec<TileGuard>>,
+    outputs: Vec<crate::interpreter::dispatcher::Output>,
 }
 
 impl Scripted {
@@ -115,6 +116,7 @@ impl Scripted {
             held,
             releases,
             cut: None,
+            outputs: Vec::new(),
         }
     }
 
@@ -162,8 +164,53 @@ impl Breaker for Scripted {
 }
 
 impl BreakingProducer for Scripted {
+    fn additional_outputs(&self) -> &[crate::interpreter::dispatcher::Output] {
+        &self.outputs
+    }
+
+    fn push_output(&self, pushes: &mut Pushes<'_>) {
+        pushes.push_final(self);
+        for (port, output) in self.outputs.iter().enumerate() {
+            pushes.push_additional(port, &output.tiling.universal_guard(), |g, _| {
+                vec![g.clone()]
+            });
+        }
+    }
+
     fn complete(&self) -> TileGuard {
         self.held.clone()
+    }
+}
+
+#[rstest::rstest]
+#[case(false)]
+#[case(true)]
+fn a_breaker_can_have_a_reader_of_only_its_additional_output(#[case] primary: bool) {
+    use crate::interpreter::dispatcher::{Entry, Output};
+    let mut source = Scripted::holding(ints().universal_guard());
+    source.outputs.push(Output {
+        tiling: ints(),
+        downstream: Arc::new(Entry::new(PipelineId(1), ints())),
+    });
+    let mut breakers = vec![
+        breaker_with_readers(source, if primary { &[2] } else { &[] }),
+        Arc::new(Scripted::holding(ints().universal_guard())),
+    ];
+    let mut reads = vec![vec![], vec![0]];
+    if primary {
+        breakers.push(Arc::new(Scripted::holding(ints().universal_guard())));
+        reads.push(vec![0]);
+    }
+    let events = run_over(reads, &breakers);
+    for reader in 1..breakers.len() {
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| **event == consume(reader, ints().universal_guard()))
+                .count(),
+            1,
+            "each output is delivered once despite publication at consume and finish"
+        );
     }
 }
 

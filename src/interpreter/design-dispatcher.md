@@ -296,12 +296,28 @@ A breaker publishes each region of its output once, and only once the region is 
 the breaker's final guard less the region its pipeline has pushed before (`Pushes::push_final`).
 Each reader therefore receives a decided row once.
 
+A breaker may publish several outputs from the same consume. The primary output uses the
+producer's tiling and downstream consumer. Each entry in `BreakingProducer::additional_outputs`
+has a stable index, its own tiling and a downstream consumer. A publisher calls
+`Pushes::push_additional` with that index, the cumulative region of complete keys, and a cut
+that partitions the new region into projections. A key can be complete without carrying a value.
+The dispatcher reserves the new region under the publication lock and releases the lock before
+cutting it or notifying consumers. The producer still owns all values.
+
+A reader has one feed from an upstream pipeline even when several outputs reach it. A reader of
+only additional outputs can finish as soon as the last of those outputs is complete and every
+reserved notification has landed. A reader also reached through the primary output waits for
+the pipeline to finish. An inherited announcement at startup joins the arrival feed, so an
+already complete output cannot close the queue before that announcement lands. Each plan
+starts with empty publication history and republishes retained completion on its opening poll.
+
 Four records are authoritative:
 
 - **Completion.** A breaker's `complete()` states what it has decided, including keys whose
   payloads readers have released. `final_guard()` derives the region to publish from it, after
   releases and resumed store positions.
-- **Publication history.** `PipelineState::pushed` names the output a pipeline has pushed. A push
+- **Publication history.** `PipelineState::pushed` records the primary output. Each additional
+  output has its own `Publication::announced` guard. A push
   subtracts it and grows it under one lock, so two pushes from two threads push disjoint regions.
 - **Queue history.** A queue holds its ready morsels and those in flight, and counts the morsels
   reserved and acknowledged. It keeps no region history and refuses no morsel as a repeat. In a
