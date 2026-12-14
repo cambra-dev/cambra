@@ -82,7 +82,7 @@ implemented, or syntax copied from a program that does not compile.
   `encoding::base64_decode(s)` and `encoding::url_decode(s)` are each an `Option(String)`
   ([7.8 Encoding](../../../docs/chl-spec.md#78-encoding)).
 - **Hashes are in `std::hash`.** After `import std::hash`: `hash::sha256_hex(s)`,
-  and `hash::sha256_int64(s)`, an `Int` from `0` through `9223372036854775807` that is the same in
+  and `hash::sha256_int(s)`, the digest as an `Int` from `0` through 2^256 - 1, the same in
   every run. No function answers a digest's bytes, so a program cannot compute a base64-encoded
   digest. An HMAC is typed: `hash::hmac_sha256(hash::hmac_key_utf8(secret), message)` answers an
   `HmacSha256`, which has no `==`. Check a received tag with

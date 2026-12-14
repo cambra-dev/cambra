@@ -447,7 +447,7 @@ fn add_nums(nums: &SourceDefinition<TestDataSource>, from: u64, to: u64) {
         .map(|i| {
             (
                 Value::UInt(i),
-                Value::Int(i64::try_from(i).expect("fits") + 1),
+                Value::int(i64::try_from(i).expect("fits") + 1),
             )
         })
         .collect();
@@ -479,7 +479,7 @@ fn by_position(sink: &TestSink) -> Vec<(u64, i64)> {
     let mut written: Vec<(u64, i64)> = bindings
         .iter()
         .map(|b| match (&b.input, &b.output) {
-            (Value::UInt(position), Value::Int(value)) => (*position, *value),
+            (Value::UInt(position), Value::Int(value)) => (*position, value.to_i64().unwrap()),
             other => panic!("a position and an integer, got {other:?}"),
         })
         .collect();
@@ -622,7 +622,7 @@ fn a_rebuilt_direct_reader_states_positions_its_sibling_still_holds() {
         let mut hold_b = hold_b
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        hold_b.add_data(&[(Value::UInt(0), Value::Int(0))]);
+        hold_b.add_data(&[(Value::UInt(0), Value::int(0))]);
         hold_b.set_yield_predicate(Predicate::True);
     }
     run_to_drained(&mut live);
@@ -717,7 +717,7 @@ fn a_rebuilt_reader_releases_inherited_collection_keys_inside_a_shared_record() 
             .unwrap()
             .as_function()
             .iter()
-            .map(|b| (b.input.as_uint(), b.output.as_int()))
+            .map(|b| (b.input.as_uint(), b.output.as_int().to_i64().unwrap()))
             .collect::<Vec<_>>()
     };
     assert_eq!(writes(&a), [(0, 2), (1, 4)]);
@@ -818,7 +818,7 @@ fn a_replacement_held_behind_its_sibling_starts_at_its_predecessors_release() {
         let mut hold_b = hold_b
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        hold_b.add_data(&[(Value::UInt(0), Value::Int(0))]);
+        hold_b.add_data(&[(Value::UInt(0), Value::int(0))]);
         hold_b.set_yield_predicate(Predicate::True);
     }
     run_to_drained(&mut live);
@@ -894,7 +894,7 @@ fn a_rebuilt_sink_over_a_tagged_live_collection_resumes_without_replay() {
             .unwrap()
             .as_function()
             .iter()
-            .map(|b| (b.input.as_uint(), b.output.as_int()))
+            .map(|b| (b.input.as_uint(), b.output.as_int().to_i64().unwrap()))
             .collect::<Vec<_>>()
     };
     assert_eq!(writes(&a), [(0, 2), (1, 4)]);

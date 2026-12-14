@@ -6,7 +6,7 @@ use bit_set::BitSet;
 use smol_str::SmolStr;
 
 use super::{ColumnValue, Value, ValueOrder, field_slot, fields_in_order, union_row};
-use crate::{ccl::FieldKey, interpreter::Tile};
+use crate::{ccl::FieldKey, int::Int, interpreter::Tile};
 
 #[derive(Clone, Copy)]
 enum Row<'a> {
@@ -18,6 +18,8 @@ enum Cell<'a> {
     Unit,
     Bool(bool),
     Int(i64),
+    /// An `Int` read from an exact integer column or a boxed value, which may lie outside `i64`.
+    BigInt(&'a Int),
     UInt(u64),
     String(&'a SmolStr),
     Record(Record<'a>),
@@ -67,7 +69,15 @@ impl<'a> Row<'a> {
                 ColumnValue::Units(n) if i < *n => Cell::Unit,
                 ColumnValue::Units(_) => return None,
                 ColumnValue::Bools(v) => Cell::Bool(*v.get(i)?),
-                ColumnValue::Ints(v) => Cell::Int(*v.get(i)?),
+                ColumnValue::Ints(v) => match v.view() {
+                    super::IntView::Small(crate::view::View::Slice(values)) => {
+                        Cell::Int(*values.get(i)?)
+                    }
+                    super::IntView::Exact(crate::view::View::Slice(values)) => {
+                        Cell::BigInt(values.get(i)?)
+                    }
+                    _ => unreachable!("an owned integer column lends a slice"),
+                },
                 ColumnValue::UInts(v) => Cell::UInt(*v.get(i)?),
                 ColumnValue::Strings(v) => Cell::String(v.get(i)?),
                 ColumnValue::Variants(v) => return Self::Boxed(v.get(i)?).cell(),
@@ -83,7 +93,7 @@ impl<'a> Row<'a> {
             Self::Boxed(v) => match v {
                 Value::Unit => Cell::Unit,
                 Value::Bool(v) => Cell::Bool(*v),
-                Value::Int(v) => Cell::Int(*v),
+                Value::Int(v) => Cell::BigInt(v),
                 Value::UInt(v) => Cell::UInt(*v),
                 Value::String(v) => Cell::String(v),
                 Value::Record(fields) => Cell::Record(Record::Boxed(fields)),
@@ -167,6 +177,9 @@ impl<'a> Row<'a> {
             (Cell::Unit, Cell::Unit) => Some(Ordering::Equal),
             (Cell::Bool(a), Cell::Bool(b)) => a.partial_cmp(&b),
             (Cell::Int(a), Cell::Int(b)) => a.partial_cmp(&b),
+            (Cell::BigInt(a), Cell::BigInt(b)) => a.partial_cmp(b),
+            (Cell::BigInt(a), Cell::Int(b)) => a.partial_cmp(&b),
+            (Cell::Int(a), Cell::BigInt(b)) => b.partial_cmp(&a).map(Ordering::reverse),
             (Cell::UInt(a), Cell::UInt(b)) => a.partial_cmp(&b),
             (Cell::String(a), Cell::String(b)) => a.partial_cmp(b),
             _ => None,
@@ -231,7 +244,7 @@ mod tests {
         let inner = Tile::record(
             [(
                 "_0".into(),
-                Tile::Scalar(ColumnValue::Ints(vec![2, 1, 2, 2])),
+                Tile::Scalar(ColumnValue::ints(vec![2, 1, 2, 2])),
             )]
             .into(),
         );
@@ -240,7 +253,7 @@ mod tests {
                 ("_2".into(), inner),
                 (
                     "_10".into(),
-                    Tile::Scalar(ColumnValue::Ints(vec![3, 9, 4, 1])),
+                    Tile::Scalar(ColumnValue::ints(vec![3, 9, 4, 1])),
                 ),
             ]
             .into(),
@@ -260,8 +273,8 @@ mod tests {
     fn released_fields_shift_each_column_independently() {
         let left = Tile::Record {
             fields: [
-                ("a".into(), Tile::Scalar(ColumnValue::Ints(vec![3, 5]))),
-                ("z".into(), Tile::Scalar(ColumnValue::Ints(vec![11, 12]))),
+                ("a".into(), Tile::Scalar(ColumnValue::ints(vec![3, 5]))),
+                ("z".into(), Tile::Scalar(ColumnValue::ints(vec![11, 12]))),
             ]
             .into(),
             absent: [
@@ -272,8 +285,8 @@ mod tests {
         };
         let right = Tile::Record {
             fields: [
-                ("a".into(), Tile::Scalar(ColumnValue::Ints(vec![1, 5]))),
-                ("z".into(), Tile::Scalar(ColumnValue::Ints(vec![19, 13]))),
+                ("a".into(), Tile::Scalar(ColumnValue::ints(vec![1, 5]))),
+                ("z".into(), Tile::Scalar(ColumnValue::ints(vec![19, 13]))),
             ]
             .into(),
             absent: [
@@ -293,7 +306,7 @@ mod tests {
     #[test]
     fn different_tags_still_require_a_complete_payload() {
         let partial = Tile::Record {
-            fields: [("qty".into(), Tile::Scalar(ColumnValue::Ints(vec![])))].into(),
+            fields: [("qty".into(), Tile::Scalar(ColumnValue::ints(vec![])))].into(),
             absent: [("qty".into(), [0].into_iter().collect())].into(),
         };
         let tagged = |name: &str, payload| {
@@ -312,7 +325,7 @@ mod tests {
     #[should_panic(expected = "an extreme needs a complete input row")]
     fn an_extreme_cannot_seed_its_accumulator_with_a_released_field() {
         let rows = Tile::Record {
-            fields: [("qty".into(), Tile::Scalar(ColumnValue::Ints(vec![9])))].into(),
+            fields: [("qty".into(), Tile::Scalar(ColumnValue::ints(vec![9])))].into(),
             absent: [("qty".into(), [0].into_iter().collect())].into(),
         };
         let mut acc = rows.select_indices(std::iter::empty(), 0);
@@ -323,7 +336,7 @@ mod tests {
     fn boxed_and_columnar_payloads_agree_in_both_field_orders() {
         let a = Tile::record(
             [
-                ("a".into(), Tile::Scalar(ColumnValue::Ints(vec![0]))),
+                ("a".into(), Tile::Scalar(ColumnValue::ints(vec![0]))),
                 (
                     "z".into(),
                     Tile::Scalar(ColumnValue::Strings(vec!["zebra".into()])),
@@ -333,7 +346,7 @@ mod tests {
         );
         let b = Tile::Scalar(ColumnValue::Variants(vec![Value::Record(
             [
-                ("a".into(), Value::Int(1)),
+                ("a".into(), Value::int(1)),
                 ("z".into(), Value::String("apple".into())),
             ]
             .into(),

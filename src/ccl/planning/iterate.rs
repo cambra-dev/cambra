@@ -1037,7 +1037,7 @@ fn base_keys(
             let uncompiled_pair = pair_of(uncompiled, uncompiled_components);
             let paired = domain_keys(&pair, &uncompiled_pair, ctx, site)?;
             let indices = Expr::list(vec![
-                Expr::lit(Lit::Int(0)).with_ty(Type::Base(BaseType::Int)),
+                Expr::lit(Lit::int(0)).with_ty(Type::Base(BaseType::Int)),
             ])
             .with_ty(Type::data_fun(
                 Type::index_range(1),
@@ -1275,7 +1275,7 @@ mod tests {
         // iteration source.
         let int = int_ty();
         let const_apply = apply_builtin(
-            Expr::lit(Lit::Int(5)).with_ty(int.clone()),
+            Expr::lit(Lit::int(5)).with_ty(int.clone()),
             Builtin::Const,
             fun_ty(int.clone(), fun_ty(int.clone(), int.clone())),
             fun_ty(int.clone(), int),
@@ -1361,7 +1361,7 @@ mod tests {
                 Expr::tuple(vec![
                     Expr::builtin(Builtin::Id).with_ty(fun_ty(int.clone(), int.clone())),
                     apply_builtin(
-                        Expr::lit(Lit::Int(10)).with_ty(int.clone()),
+                        Expr::lit(Lit::int(10)).with_ty(int.clone()),
                         Builtin::Const,
                         fun_ty(int.clone(), fun_ty(int.clone(), int.clone())),
                         fun_ty(int.clone(), int.clone()),
@@ -1597,7 +1597,7 @@ mod tests {
             RecordEntry::new(
                 "constant",
                 Occurrence::mint(),
-                Expr::lit(Lit::Int(42)).with_ty(int.clone()),
+                Expr::lit(Lit::int(42)).with_ty(int.clone()),
             ),
         ]))
         .with_ty(Type::Record(vec![
@@ -1625,7 +1625,7 @@ mod tests {
     fn test_wrap_with_iterate_scalar_is_noop() {
         // Top-level scalars (e.g. an aggregate result) have no domain
         // to iterate; the helper bails without modifying anything.
-        let mut expr = Expr::lit(Lit::Int(5)).with_ty(int_ty());
+        let mut expr = Expr::lit(Lit::int(5)).with_ty(int_ty());
         let before = symbolic(&expr);
         wrap_with_iterate(
             &mut expr,
@@ -1831,7 +1831,7 @@ mod tests {
         let mut expr = Expr::new(TypedExprNode::Transact {
             keys: vec![TransactKey {
                 name: "acc".into(),
-                init: Expr::lit(Lit::Int(0)).with_ty(int.clone()),
+                init: Expr::lit(Lit::int(0)).with_ty(int.clone()),
                 site: None,
             }],
             writers: vec![WriterSite {
@@ -1908,7 +1908,7 @@ mod tests {
             RecordEntry::new(
                 "n",
                 Occurrence::mint(),
-                Expr::lit(Lit::Int(0)).with_ty(int.clone()),
+                Expr::lit(Lit::int(0)).with_ty(int.clone()),
             ),
         ]))
         .with_ty(Type::Record(vec![

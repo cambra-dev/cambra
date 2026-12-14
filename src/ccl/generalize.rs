@@ -2011,7 +2011,7 @@ mod tests {
             let predicate = Expr::binop(
                 Expr::var(Name::elem()).with_ty(value.ty.domain().unwrap()),
                 BinOpKind::Compare(CompareKind::Greater),
-                Expr::lit(Lit::Int(limit as i64)).with_ty(int.clone()),
+                Expr::lit(Lit::int(limit as i64)).with_ty(int.clone()),
             )
             .with_ty(Type::Base(BaseType::Bool));
             let target = Type::data_fun(
@@ -2104,7 +2104,7 @@ mod tests {
         };
         let below_four = compare(
             CompareKind::Less,
-            Expr::lit(Lit::Int(4)).with_ty(int.clone()),
+            Expr::lit(Lit::int(4)).with_ty(int.clone()),
         );
         let above_i = compare(CompareKind::Greater, Expr::var("i").with_ty(int.clone()));
         let both = Expr::binop(

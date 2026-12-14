@@ -1272,8 +1272,8 @@ mod tests {
                 pairs
                     .iter()
                     .map(|(k, v)| crate::interpreter::types::FuncBinding {
-                        input: Value::Int(*k),
-                        output: Value::Int(*v),
+                        input: Value::int(*k),
+                        output: Value::int(*v),
                     })
                     .collect(),
             )
@@ -1281,8 +1281,8 @@ mod tests {
         let changes = [
             StoreChange::Replace(int_map(&[(0, 10), (1, 20)])),
             StoreChange::Entries(vec![
-                (Value::Int(2), Some(Value::Int(30))),
-                (Value::Int(0), None),
+                (Value::int(2), Some(Value::int(30))),
+                (Value::int(0), None),
             ]),
         ];
         // The changelog's cell tiling, as `Tiling::store_state` derives it.

@@ -21,13 +21,13 @@
 #             case Option::some(key): hash::hmac_verify_base64(key, body, header)
 #             case Option::none: false
 #
-# Example, a stable partition number from `0` through `7` for a string key. Dividing by 2^60 keeps
-# the top three bits of the 63-bit result:
+# Example, a stable partition number from `0` through `15` for a string key. Dividing by 2^252
+# keeps the top four bits of the 256-bit result:
 #
 #     import std::hash
 #
 #     def partition(key: String) => Int:
-#         hash::sha256_int64(key) // 2 ** 60
+#         hash::sha256_int(key) // 2 ** 252
 #
 # Status: implemented (docs/chl-spec.md, "7.9 Hashing").
 
@@ -94,8 +94,7 @@ pub def hmac_tag_to_hex(tag: HmacSha256) => String:
 @Builtin
 pub def hmac_tag_to_base64(tag: HmacSha256) => String
 
-# Returns the first eight bytes of the SHA-256 digest of `s`, read as a big-endian integer with its
-# highest bit cleared, so the result is from `0` through `9223372036854775807`. Among n strings,
-# the probability that two share a `sha256_int64` is at most n^2 / 2^64.
+# Returns the SHA-256 digest of `s`, read as one big-endian integer, so the result is from `0`
+# through `2 ** 256 - 1`. It is `sha256_hex(s)` read as a number.
 @Builtin
-pub def sha256_int64(s: String) => {Int where _ >= 0 and _ <= 9223372036854775807}
+pub def sha256_int(s: String) => {Int where _ >= 0 and _ <= 115792089237316195423570985008687907853269984665640564039457584007913129639935}

@@ -254,7 +254,7 @@ mod tests {
     fn opaque_let(name: &Name, body: Expr) -> Expr {
         let mut binding = TypedBinding::new_unannotated(name.clone(), Occurrence::mint());
         binding.transparency = BindingTransparency::Opaque;
-        Expr::let_in(binding, Expr::lit(Lit::Int(1)), body)
+        Expr::let_in(binding, Expr::lit(Lit::int(1)), body)
     }
 
     fn lambda(body: Expr) -> Expr {
@@ -302,7 +302,7 @@ mod tests {
         let y = Name::fresh("y");
         let body = Expr::let_in(
             TypedBinding::new_unannotated(y.clone(), Occurrence::mint()),
-            Expr::lit(Lit::Int(1)),
+            Expr::lit(Lit::int(1)),
             Expr::var(y),
         );
         let out = run(lambda(body));
@@ -377,7 +377,7 @@ mod tests {
                 Occurrence::mint(),
                 Annotation::new(Type::Base(BaseType::Int), Occurrence::mint()),
             ),
-            Expr::lit(Lit::Int(1)),
+            Expr::lit(Lit::int(1)),
             opaque_let(&r, Expr::var(r.clone())),
         );
         let out = run(lambda(body));

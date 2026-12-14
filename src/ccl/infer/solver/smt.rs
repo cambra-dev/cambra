@@ -76,6 +76,7 @@
 //! equality, and Z3's built-in `String` sort.
 
 use crate::ccl::infer::solver::Solver;
+use crate::int::Int;
 use std::collections::{HashMap, HashSet};
 
 use easy_smt::{Context, ContextBuilder, SExpr};
@@ -177,7 +178,7 @@ impl std::fmt::Display for SmtError {
 pub enum Sort {
     Bool,
     Int,
-    /// Represented as `Int` where `_ >= 0`.
+    /// Represented as `Int` where `0 <= _ <= u64::MAX`.
     UInt,
     /// Represented as `Int` where `_ >= 0 && _ < n`.
     UIntRange(u64),
@@ -218,7 +219,7 @@ impl Sort {
         let non_neg = ctx.gte(x, ctx.numeral(0));
         match self {
             Self::Bool | Self::Int | Self::Named(_) | Self::Uninterpreted(_) => None,
-            Self::UInt => Some(non_neg),
+            Self::UInt => Some(ctx.and(non_neg, ctx.lte(x, ctx.numeral(u64::MAX)))),
             Self::UIntRange(n) => Some(ctx.and(non_neg, ctx.lt(x, ctx.numeral(*n)))),
             Self::TagSet(tags) => Some(
                 ctx.or_many(
@@ -1470,8 +1471,8 @@ impl<'a> Encode<'a> {
     /// The SMT sort a Cambra type is encoded at, or `None` outside the fragment.
     ///
     /// The sort a name is declared at carries the constraint pinning it to the
-    /// Cambra type, which [`Sort::declare`] asserts: non-negativity for `UInt`,
-    /// non-negativity and the upper bound for `UIntRange`.
+    /// Cambra type. [`Sort::declare`] asserts the lower and upper bounds for `UInt` and
+    /// `UIntRange`.
     fn sort(&self, ty: &Type) -> Option<Sort> {
         match ty.peel_refinements() {
             Type::Base(BaseType::Int) => Some(Sort::Int),
@@ -1493,7 +1494,7 @@ impl<'a> Encode<'a> {
                 return equal;
             }
             match &e.node {
-                TypedExprNode::Lit(Lit::Int(n)) => Ok(self.numeral(*n)),
+                TypedExprNode::Lit(Lit::Int(n)) => Ok(self.numeral(n)),
                 TypedExprNode::Lit(Lit::Bool(b)) => Ok(if *b {
                     self.ctx.true_()
                 } else {
@@ -1865,9 +1866,11 @@ impl<'a> Encode<'a> {
 
     /// SMT-LIB numerals are non-negative, so a negative literal encodes as a
     /// negation applied to its magnitude.
-    fn numeral(&self, n: i64) -> SExpr {
-        let magnitude = self.ctx.numeral(n.unsigned_abs());
-        if n < 0 {
+    /// `n` as an SMT-LIB numeral, of any size: a negative one is the negation of its magnitude,
+    /// as SMT-LIB writes no negative numeral.
+    fn numeral(&self, n: &Int) -> SExpr {
+        let magnitude = self.ctx.atom(n.abs().to_string());
+        if n.is_negative() {
             self.ctx.negate(magnitude)
         } else {
             magnitude
@@ -2043,7 +2046,7 @@ mod tests {
     }
 
     fn lit(n: i64) -> TypedExpr {
-        TypedExpr::lit(Lit::Int(n)).with_ty(int())
+        TypedExpr::lit(Lit::int(n)).with_ty(int())
     }
 
     fn add(l: TypedExpr, r: TypedExpr) -> TypedExpr {
@@ -2831,6 +2834,24 @@ mod tests {
         assert!(
             !try_sub_at(solver, &uint, &range, &eq(1), &eq(2), &NoScope).unwrap(),
             "the rhs refinements are still demanded beside the bound"
+        );
+    }
+
+    #[test]
+    fn uint_subject_has_machine_bounds() {
+        let solver = &mut Solver::new();
+        let uint = Type::Base(BaseType::UInt);
+        let max = TypedExpr::lit(Lit::int(u64::MAX)).with_ty(int());
+        assert!(
+            try_sub_at(
+                solver,
+                &uint,
+                &uint,
+                &[],
+                &[elem_cmp(CompareKind::LessOrEq, max)],
+                &NoScope,
+            )
+            .unwrap()
         );
     }
 

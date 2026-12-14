@@ -252,6 +252,6 @@ mod tests {
         let qty = selected.payload.field(&"qty".into()).unwrap();
         let id = TileRows::new(&root).field(&"id".into()).unwrap();
         assert_eq!(qty.common(&id).collect::<Vec<_>>(), [(3, 0, 3)]);
-        assert_eq!(qty.column.value_at(0), Some(Value::Int(4)));
+        assert_eq!(qty.column.value_at(0), Some(Value::int(4)));
     }
 }

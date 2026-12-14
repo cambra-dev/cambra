@@ -6089,8 +6089,16 @@ fn lower_type_application(
                     "`Array(n, T)` needs an integer-literal length `n`",
                 ));
             };
-            let n = u64::try_from(*n).map_err(|_| {
-                LoweringError::unsupported(n_arg.span, "`Array` length must be non-negative")
+            let n = n.to_u64().ok_or_else(|| {
+                let why = if n.is_negative() {
+                    "`Array` length must be non-negative".to_owned()
+                } else {
+                    format!(
+                        "`Array` length must be at most {}, the most elements a list holds",
+                        u64::MAX
+                    )
+                };
+                LoweringError::unsupported(n_arg.span, why)
             })?;
             Ok(Type::data_fun(
                 Type::UIntRange(n),

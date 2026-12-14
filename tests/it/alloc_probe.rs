@@ -38,7 +38,7 @@ use std::cell::Cell;
 
 thread_local! {
     /// Allocations this thread has made since it armed its window.
-    static ALLOCS: Cell<usize> = const { Cell::new(0) };
+    static ALLOCS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
     /// Is this thread's measurement window open?
     static COUNTING: Cell<bool> = const { Cell::new(false) };
 }
@@ -53,23 +53,24 @@ impl Counting {
     /// destructor registration, and so no allocation. That matters here and not
     /// just for accuracy — an allocating counter inside `GlobalAlloc` would
     /// recurse.
-    fn charge() {
+    fn charge(bytes: usize) {
         if COUNTING.get() {
-            ALLOCS.set(ALLOCS.get() + 1);
+            let (count, total) = ALLOCS.get();
+            ALLOCS.set((count + 1, total + bytes));
         }
     }
 }
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        Self::charge();
+        Self::charge(layout.size());
         unsafe { System.alloc(layout) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         unsafe { System.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        Self::charge();
+        Self::charge(new_size);
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
@@ -88,7 +89,7 @@ struct Window;
 impl Window {
     /// Zero this thread's counter and arm it.
     fn open() -> Self {
-        ALLOCS.set(0);
+        ALLOCS.set((0, 0));
         COUNTING.set(true);
         Window
     }
@@ -106,7 +107,14 @@ impl Drop for Window {
 pub fn allocations(body: impl FnOnce()) -> usize {
     let _window = Window::open();
     body();
-    ALLOCS.get()
+    ALLOCS.get().0
+}
+
+/// Bytes requested by allocations and reallocations on this thread during `body`.
+pub fn allocated_bytes(body: impl FnOnce()) -> usize {
+    let _window = Window::open();
+    body();
+    ALLOCS.get().1
 }
 
 /// The probe has to be able to *see* an allocation, or a zero-allocation claim
