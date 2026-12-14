@@ -2773,9 +2773,7 @@ fn a_transaction_over_a_source_yielding_out_of_order(#[values(1, usize::MAX)] ro
     assert_eq!(value, Value::Int(85));
 }
 
-/// A live source's replies are re-keyed by item in any order (`KeyOrder::of_items` answers `Any`
-/// for a source's positions), so a key that arrives after a later one commits after it, and its
-/// reply holds the pool after both.
+/// A live source can deliver items in either order. The tap states only the keys it has decided.
 #[rstest_log::rstest]
 fn a_transaction_with_replies_over_a_source_yielding_out_of_order(
     #[values(1, usize::MAX)] rows: usize,
@@ -5775,4 +5773,147 @@ fn a_fold_over_a_chain_refusing_its_inner_level_answers_at_each_dop() {
     for workers in [2, 4] {
         assert_eq!(written(workers), one, "{workers} workers");
     }
+}
+
+/// With no later commit to wake the store, a filtered item still completes
+/// its position. An unfired conditional tap also decides the committed item.
+#[rstest_log::rstest]
+fn reply_ports_publish_exact_holes_without_another_commit(
+    #[values(1, 4)] workers: usize,
+    #[values(1, 64)] rows: usize,
+) {
+    use crate::interpreter::Predicate;
+    let source = indoc! {"
+        out = test_sink()
+        pool: Cell(Int) := 100
+        for r in [x for x in source1() if x > 0]:
+            with begin():
+                pool := pool - r
+                if r > 1:
+                    out << pool
+    "};
+    let point = |k| Predicate::point(Value::UInt(k));
+    let entry = |k, x| (Value::UInt(k), Value::Int(x));
+    let first = point(0).union(&point(2));
+    let second = first.union(&point(5));
+    let third = second.union(&point(3));
+    let batches = vec![
+        (vec![entry(0, 30), entry(2, 50)], first.clone()),
+        (vec![entry(5, 1)], second.clone()),
+        (vec![entry(3, 0)], third.clone()),
+        (vec![], Predicate::True),
+    ];
+    let mut expected = [first, second, third].into_iter();
+    let (answer, _) = dispatched_live_observed_on(source, rows, workers, batches, |sink, root| {
+        let root = root.read().unwrap();
+        let delivered = root.as_ref().unwrap().obsolete_guard().whole_keys();
+        let want = expected.next().unwrap();
+        assert!(
+            want.minus(&delivered).is_false() && delivered.minus(&want).is_false(),
+            "a live reply completes exactly the decided source items, including absent keys: {delivered:?} vs {want:?}"
+        );
+        assert_eq!(
+            keyed_ints(&sink.written_so_far().unwrap()),
+            [(0, 70), (2, 20)]
+        );
+    });
+    assert!(expected.next().is_none());
+    assert_eq!(keyed_ints(&answer), [(0, 70), (2, 20)]);
+}
+
+#[rstest_log::rstest]
+fn reply_ports_share_feedback_and_external_reads(#[values(1, 64)] rows: usize) {
+    let source = indoc! {"
+        out = test_sink()
+        first: Feed(_)
+        pool: Cell(Int) := 0
+        for x in [10,20,30]:
+            y = with begin():
+                pool += x
+                x
+            first << y
+            with begin():
+                pool += y
+        out << (sum(first), await_final(pool))
+    "};
+    assert_eq!(dispatched(source, rows).0.to_string(), "{60, 120}");
+}
+
+#[test]
+fn reply_ports_keep_a_reply_only_stores_source_in_the_graph() {
+    let source = indoc! {"
+        out = test_sink()
+        pool: Cell(Int) := 100
+        for r in source1():
+            with begin():
+                pool := pool - r
+                out << pool
+    "};
+    let graph = operator_graph(source, true);
+    assert!(graph.nodes().iter().any(|node| matches!(
+        node,
+        crate::interpreter::operator_graph::GraphNode::Operator {
+            kind: "CommitOperator",
+            ..
+        }
+    )));
+    assert!(crate::interpreter::operator_graph::source_nodes(&graph).contains_key("source1"));
+}
+
+#[rstest_log::rstest]
+fn reply_ports_keep_equal_offsets_on_live_concatenation_distinct(#[values(1, 4)] workers: usize) {
+    use crate::interpreter::{Predicate, SinkReadError};
+    let mut ctx = GlobalContext::default();
+    let feeds = live_int_sources(&mut ctx, &["source1", "source2"]);
+    let sink = ctx.register_test_sink("out");
+    let source = indoc! {"
+        out = test_sink()
+        sum_cell: Cell(Int) := 0
+        for r in source1() ++ source2():
+            with begin():
+                sum_cell += r
+                out << r
+    "};
+    let mut program =
+        compile_program(&mut ctx, &LoadedProgram::test(source), Box::new(|| {})).unwrap();
+    let root = program
+        .outputs
+        .iter()
+        .find(|o| o.name == "out")
+        .unwrap()
+        .sink_consumer
+        .as_ref()
+        .unwrap()
+        .producer_slot()
+        .clone();
+    let key = |tag, offset| Value::Union {
+        tag: crate::ccl::FieldKey::Index(tag),
+        inner: Box::new(Value::UInt(offset)),
+    };
+    let deliver = |branch: usize, offset, amount| {
+        let mut feed = feeds[branch].write().unwrap();
+        feed.add_data(&[(Value::UInt(offset), Value::Int(amount))]);
+        feed.set_yield_predicate(Predicate::point(Value::UInt(offset)));
+    };
+    deliver(1, 2, 70);
+    let mut phase = 0;
+    crate::interpreter::dispatcher::run_program_polling_with_workers(&mut program,1,workers,&mut || {
+        assert_eq!(sink.value(),Err(SinkReadError::Incomplete));
+        let mut expected = Predicate::point(key(1,2));
+        if phase==1 { expected=expected.union(&Predicate::point(key(0,2))); }
+        let delivered=root.read().unwrap().as_ref().unwrap().obsolete_guard().whole_keys();
+        assert!(expected.minus(&delivered).is_false() && delivered.minus(&expected).is_false(),
+            "a tagged source position decides neither an earlier gap nor its opposite arm: {delivered:?} vs {expected:?}");
+        let reply=sink.written_so_far().unwrap();
+        let replies=reply.as_function();
+        assert_eq!(replies.len(),phase+1);
+        assert!(replies.iter().any(|b|b.input==key(1,2)&&b.output==Value::Int(70)));
+        if phase==0 {deliver(0,2,20);} else {
+            assert!(replies.iter().any(|b|b.input==key(0,2)&&b.output==Value::Int(20)));
+            for feed in &feeds {feed.write().unwrap().set_yield_predicate(Predicate::True);}
+        }
+        phase+=1;
+    }).unwrap();
+    assert_eq!(phase, 2);
+    assert_eq!(sink.value().unwrap().as_function().len(), 2);
 }
