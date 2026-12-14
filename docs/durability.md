@@ -40,9 +40,9 @@ Two conditions follow:
 This document separates what the model requires ([The model](#the-model)) from how a runtime meets
 it ([Runtime obligations](#runtime-obligations), [Implementation](#implementation)).
 
-**Status.** Nothing here is implemented. The runtime persists nothing today: a restart starts every
-source at position `0` and every store at its declared initializer. The model is **[Tentative]**
-except where a section marks a point **[Decided]**. Sites are on main for feeds, yields and calls.
+**Status.** The checkpoint committer and release gate implement batch writes and deferred reclaim
+([The implementation](#the-implementation)). The model is **[Tentative]** except where a section
+marks a point **[Decided]**. Sites are on main for feeds, yields and calls.
 The effects work, in pull requests #656 and #691 and not yet merged, adds readings (`__now`,
 `__random`), the spec's position, and sites for stores and loops. This document uses
 those terms provisionally, as [Terms](#terms) defines them, until their definitions land on main. A
@@ -1007,6 +1007,23 @@ latest in-memory state pulls again the regions it had not released, and its inpu
 because the release never went out. A recovered producer pulls only outside the guards its
 checkpoint holds, so recovery never merges into a producer a region its checkpoint already
 covers.
+
+#### The implementation
+
+##### The committer and the storage
+
+`CheckpointCommitter` queues whole batches. A background thread commits the pending
+batches for a storage partition in order. Concurrent writes can join the next commit.
+Each successful commit covers the exact guards attached to its batches. A storage
+failure stops new writes and reports the first error to pending subscribers.
+
+##### Release gates
+
+Each subscription records the region its reader has released and the region covered
+by durable checkpoints. The reader can suppress duplicate delivery immediately.
+Reclamation advances through the intersection of those regions. Either can arrive
+first. If a reader releases positions 1 and 3 and storage covers positions 1 and 2,
+only position 1 can be reclaimed. A later checkpoint covering 3 leaves 2 untouched.
 
 ### Sinks persist their release
 
