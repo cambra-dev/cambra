@@ -37,8 +37,8 @@ mod plan;
 mod workers;
 
 pub use plan::{
-    Ended, Planned, Refused, Run, RunObserver, Targets, run_program, run_program_into,
-    run_program_polling, run_program_with_workers,
+    DurableTargets, Ended, Planned, Refused, Run, RunObserver, Targets, run_program,
+    run_program_into, run_program_polling, run_program_with_workers,
 };
 #[cfg(test)]
 pub(crate) use plan::{default_workers, run_program_polling_with_workers};
@@ -474,6 +474,7 @@ type StoreConsumeProbe = Arc<dyn Fn(PipelineId) + Sync + Send>;
 
 /// The graph of pipelines, the morsels queued for each pipeline, and what each has consumed.
 pub struct Dispatcher {
+    checkpoints: Option<Arc<crate::interpreter::durability::session::Session>>,
     // shared-state-ok: the first failed input reports the reason the run stopped.
     subscription_failure: OnceLock<String>,
     subscriptions: Vec<Arc<AtomicBool>>,
@@ -605,6 +606,7 @@ impl Dispatcher {
             infos,
             states,
 
+            checkpoints: None,
             subscription_failure: OnceLock::new(),
             subscriptions: Vec::new(),
             run_state: AtomicU8::new(RunState::Running as u8),
@@ -1603,9 +1605,23 @@ struct Push {
 }
 
 impl Pushes<'_> {
+    pub(crate) fn fail_subscription(&self, reason: String) {
+        self.dispatcher.subscription_failure.set(reason).ok();
+        self.dispatcher.fail();
+    }
+
     /// Complete a breaker morsel. A follower can observe the body's last acknowledgement,
     /// so all pending output must land and a previous release decision must expire first.
+    fn checkpoint(&self) {
+        if let Some(run) = &self.dispatcher.checkpoints
+            && let Err(error) = run.changed(self.pipeline)
+        {
+            self.fail_subscription(error.to_string());
+        }
+    }
+
     fn acknowledge(self, morsel: Morsel) {
+        self.checkpoint();
         let dispatcher = self.dispatcher;
         #[cfg(test)]
         if let Some(probe) = &dispatcher.after_morsel {
@@ -2409,7 +2425,9 @@ fn finish_with(dispatcher: &Dispatcher, reach: &mut Reach<'_>, pipeline: Pipelin
         });
         finished = Some(pushes);
     });
-    dispatcher.finish(finished.expect("a reach calls the breaker it reaches"));
+    let pushes = finished.expect("a reach calls the breaker it reaches");
+    pushes.checkpoint();
+    dispatcher.finish(pushes);
 }
 
 #[cfg(test)]

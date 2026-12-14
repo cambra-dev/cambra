@@ -71,7 +71,7 @@ impl DoneNotifier {
 
 /// The dispatcher consumer of a program's sink output.
 /// A region delivery queues work for its sink pipeline. After every pipeline finishes,
-/// [`complete`](Self::complete) reconciles terminal output and signals [`DoneNotifier`].
+/// [`complete`](Self::try_complete) reconciles terminal output and signals [`DoneNotifier`].
 /// The producer slot is filled after subscription returns.
 ///
 /// The operator the consumer subscribes to holds it weakly
@@ -83,14 +83,16 @@ impl DoneNotifier {
 /// Every method takes `&self`: the compiled output shares the consumer with the runs that place
 /// it (`CompiledOutput::sink_consumer`), and a notification takes no lock on it.
 pub struct SinkConsumer {
+    // shared-state-ok: one immutable storage binding for this subscription.
+    checkpoint: std::sync::OnceLock<super::durability::session::Root>,
     /// The compiled responses producer, filled in after subscribe returns.
     pub(crate) producer: ProducerSlot,
     /// The sink that receives completed morsels and the final terminal tile.
     pub(crate) sink: SinkOutput,
     done: Option<DoneNotifier>,
     // shared-state-ok: output deliveries are serialized by the subscription that owns them.
-    pub(crate) delivery: std::sync::Mutex<()>,
-    /// Whether [`complete`](Self::complete) has run, which signals `done` at most once.
+    pub(crate) delivery: std::sync::Mutex<super::tile_operators::OutputState>,
+    /// Whether [`complete`](Self::try_complete) has run, which signals `done` at most once.
     completed: AtomicBool,
     /// The sink's pipeline in a dispatched run, and the tiling of the producer it pulls,
     /// which a push names regions of ([`place`](Self::place)).
@@ -104,8 +106,9 @@ impl SinkConsumer {
         Self {
             producer,
             sink,
+            checkpoint: Default::default(),
             done: None,
-            delivery: std::sync::Mutex::new(()),
+            delivery: Default::default(),
             completed: AtomicBool::new(false),
             placed: RwLock::new(None),
         }
@@ -127,16 +130,23 @@ impl SinkConsumer {
     }
 
     /// Named outputs reconcile together after all sink pipelines finish.
-    pub(crate) fn finish_pipeline(&self) {
+    pub(crate) fn finish_pipeline(&self) -> Result<(), super::SinkError> {
         if self.done.is_none() {
-            self.complete();
+            self.try_complete()
+        } else {
+            self.settle_at_pause()
         }
     }
 
-    /// Reconcile terminal output and signal the optional completion notifier.
+    #[cfg(test)]
     pub(crate) fn complete(&self) {
+        self.try_complete().unwrap();
+    }
+
+    /// Reconcile terminal output and signal the optional completion notifier.
+    pub(crate) fn try_complete(&self) -> Result<(), super::SinkError> {
         if self.completed.swap(true, Ordering::AcqRel) {
-            return;
+            return Ok(());
         }
         // A callback can read or replace the producer slot. No slot borrow
         // crosses user code, and a failed callback cannot acknowledge an input.
@@ -149,11 +159,15 @@ impl SinkConsumer {
             }
         }
         let _claim = Completing(&self.completed);
+        if let Err(error) = self.settle_at_pause() {
+            self.completed.store(false, Ordering::Release);
+            return Err(error);
+        }
         let (id, tile) = {
             let slot = self.producer.read().unwrap_or_else(PoisonError::into_inner);
             let producer = slot.as_ref().expect("a compiled sink holds its producer");
             (
-                producer.producer_id(),
+                producer.subscription_id(),
                 terminal_at_finish(&**producer, &self.sink),
             )
         };
@@ -165,17 +179,53 @@ impl SinkConsumer {
                 "a named sink reconciles a terminal tile"
             );
         }
-        self.sink.target.finish(Some(&tile));
-        self.release_delivery(id, release);
+        if let Err(error) = self.finish_answer(id, &tile, release) {
+            self.completed.store(false, Ordering::Release);
+            return Err(error);
+        }
         if let Some(done) = &self.done {
             done.signal();
         }
+        Ok(())
     }
 
-    pub(crate) fn release_delivery(&self, id: usize, guard: TileGuard) {
+    pub(crate) fn bind_root(&self, root: super::durability::session::Root, terminal: bool) {
+        assert!(
+            self.checkpoint.set(root).is_ok(),
+            "a durable subscription has one checkpoint file"
+        );
+        if terminal
+            && !self.completed.swap(true, Ordering::AcqRel)
+            && let Some(done) = &self.done
+        {
+            done.signal();
+        }
+    }
+    pub(crate) fn closed(&self) -> bool {
+        self.completed.load(Ordering::Acquire)
+    }
+    pub(crate) fn record_delivery(
+        &self,
+        id: (&'static str, usize),
+        terminal: bool,
+    ) -> Result<(), super::SinkError> {
+        if let Some(checkpoint) = self.checkpoint.get() {
+            let slot = self.producer.read().unwrap();
+            if slot.as_ref().is_none_or(|p| p.subscription_id() != id) {
+                return Err(super::SinkError(
+                    "a durable sink lost its original subscription".into(),
+                ));
+            }
+            checkpoint
+                .record(terminal)
+                .map_err(|e| super::SinkError(e.to_string()))?;
+        }
+        Ok(())
+    }
+    pub(crate) fn release_delivery(&self, id: (&'static str, usize), guard: TileGuard) {
         let slot = self.producer.read().unwrap_or_else(PoisonError::into_inner);
         if let Some(producer) = slot.as_ref()
-            && producer.producer_id() == id
+            && producer.subscription_id() == id
         {
             producer.release(guard);
         }
