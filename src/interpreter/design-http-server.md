@@ -100,8 +100,9 @@ differently serve one route, which is refused as a duplicate.
 
 For a matched request, the dispatcher reads and validates the UTF-8 body before enqueueing it.
 It rejects an oversized Content-Length before reading and otherwise reads at most 1 MiB plus one
-byte to detect overflow. Body reads and unread-body cleanup have no deadline. A stalled upload can
-still block the port's dispatcher, including after a 413 response has been sent.
+byte to detect overflow. Body reads and unread-body cleanup have no deadline. An upload whose
+client stops sending can still block the port's dispatcher, including after a 413 response has been
+sent.
 Its raw value is `(method, target, headers, body)`, where headers are a materialized list of
 String pairs. The embedded module uses ordinary CHL constructors to build nominal Header and
 Request values. Sources continue to return `ColumnValue`; collection-valued fields open through

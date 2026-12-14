@@ -4955,8 +4955,8 @@ fn commit_decision_reads_induction_accumulator() {
 /// Exercises the writer's deferred-wakeup convergence: the broadcast `cnt`'s
 /// `ExtractFinal` is empty until its loop's own cycle drains, so the writer
 /// re-arms itself on the wakeup queue each not-ready pull rather than deadlocking
-/// on the stalled commit frontier; the reply inside the transaction demands each commit and
-/// drives that convergence.
+/// on a commit frontier that does not advance; the reply inside the transaction demands each
+/// commit and drives that convergence.
 #[test]
 fn commit_decision_reads_cross_loop_accumulator_broadcast() {
     check_tile(
@@ -5172,7 +5172,7 @@ fn reply_inside_a_transaction_with_deny_replies_at_committing_items() {
 /// self-re-arm (no reader-side drive-to-fixpoint), so **every request is served** (no
 /// freeze — one reply per request), and the request delivered *after* the writer
 /// completes observes the **post-deny** commit (`total = 30`) — which the old
-/// producer-side `drive_store_to_fixpoint` stopped short of (a deny stalls the
+/// producer-side `drive_store_to_fixpoint` stopped short of (a deny does not advance the
 /// frontier, so the drive returned the pre-deny `total = 10` and a request latching
 /// then froze there).
 ///
@@ -5259,7 +5259,7 @@ fn live_read_progresses_past_deny() {
         "later request observes a value >= the earlier one, got {observed_total:?}"
     );
     // The request delivered after the writer completed observes the post-deny commit —
-    // the store stepped past the interior deny (which the old drive-to-fixpoint stalled
+    // the store stepped past the interior deny (which the old drive-to-fixpoint stopped
     // on).
     assert_eq!(
         observed_total[1], 30,

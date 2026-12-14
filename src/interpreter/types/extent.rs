@@ -479,7 +479,7 @@ pub trait DataSourceDomainExtentImpl: Send + Sync {
     /// A commit store asks nothing of this and starts at `0` whatever the source
     /// has done. Its drive attempts the lowest position the source still offers
     /// at or above its cursor, so a cursor below the frontier costs a comparison
-    /// rather than a stall
+    /// rather than a wait for an element that is not coming
     /// ([`TransactDriver`](crate::interpreter::commit_operator::TransactDriver)).
     ///
     /// There is no default, for the same reason

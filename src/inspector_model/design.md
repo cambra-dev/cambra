@@ -114,7 +114,7 @@ client to refetch the previous one. While probing is on, the next frame is publi
 any flow arrived: in the same pass in pull mode, and at the publisher's next tick in a dispatched
 run. Until then the newest frame carries the previous version's stamp and source anchors, and a
 client that connects is handed it. A request in flight finishes on the payload it started with, and
-the replacement does not wait for it, so a client that stops reading cannot stall the driver.
+the replacement does not wait for it, so a client that stops reading cannot block the driver.
 
 A reload keeps some operators and rebuilds the rest. A kept operator keeps its `NodeId`. A rebuilt
 operator mints a fresh one, and the producers it replaced detach their probes at teardown, so no

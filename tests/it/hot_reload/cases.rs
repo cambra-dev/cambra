@@ -333,7 +333,7 @@ fn a_reload_keeps_the_state_of_logic_it_did_not_change() {
 /// appends to, so a decision is indexed by the row that produced it — the *n*th
 /// position *this store* drove. A store resuming a running program starts at the
 /// source's frontier rather than at `0`, so looking a decision up by absolute
-/// position found nothing and the drive stalled, silently: the reload was
+/// position found nothing and the drive stopped, silently: the reload was
 /// accepted, the program's other endpoints kept serving, and the resumed loop
 /// answered nothing.
 ///
@@ -5095,7 +5095,7 @@ fn reordering_two_identical_anonymous_call_sites_is_accepted() {
 /// `p` is new in the replacement, so its seed is compiled rather than taken from a
 /// carried value, and compiling it reaches `base`. Keeping `base` there hands the store a
 /// branch that answers empty, and a store opens only once its seed carries a value — so
-/// `p`'s store never opens and the loop stalls with the accumulator absent instead of
+/// `p`'s store never opens and the loop stops with the accumulator absent instead of
 /// folding.
 ///
 /// The iteration input at the same node is kept in the same reload, released in

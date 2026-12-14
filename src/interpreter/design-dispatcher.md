@@ -426,7 +426,7 @@ for their output to settle before collecting proposals and validating them
 (`CommitProducer::complete_attempt`). The store releases a proposal to its writer only once it
 commits, and only then does the drive release the item from its source. A parent request is
 acknowledged once its source region is released, which means every decision for it committed, or
-once its attempts stall, with the positions it has not decided waiting for inputs.
+once it parks: its attempts make no progress, and the positions it has not decided wait for inputs.
 
 At intake close, the writer needs one final attempt if its drive still owes input or the
 store has yet to observe the end of its proposal stream. When the drive has released the whole
@@ -752,7 +752,7 @@ last notifications. Open queues can receive more work in a later round. The hold
 records a concurrent body claim even when that claim produced no rows. The dispatcher
 therefore needs no copy of the regions the store has already released.
 
-### Waiting and stalls
+### Waiting and waking
 
 A live run replays retained output before starting workers and polling sources.
 The run offers one initial readiness check for each scope group after starting its

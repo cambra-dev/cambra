@@ -953,6 +953,11 @@ A negative exponent or an exponent of unrefined type `Int` is rejected. Exponent
 right-associative, so `2 ** 3 ** 2` is rejected: the inner `3 ** 2` has type `Int`, which does
 not establish the outer exponent's bound. `(2 ** 3) ** 2` is accepted.
 
+> **Direction [Decided] — a nonzero divisor.** The divisor of `//` will be refined to be nonzero,
+> `{Int where _ != 0}`, as the exponent of `**` is refined to be non-negative. The checker
+> discharges the refinement from an `if` guard or a ternary's condition, so
+> `x // y if y != 0 else 0` is accepted. Division by zero then has no result to define.
+
 The expression operators `/`, `%`, `>>`, `~`, and `@` are not supported; see
 [Operators and punctuation](#18-operators-and-punctuation).
 
@@ -1472,6 +1477,10 @@ for example `m: Map(Int, Int) = box(map([1: 10, 2: 20]))`.
 Repeated set elements produce one key. A map with a duplicate key compiles, and the program panics
 when it builds that key's entry (`sole: 2 elements under one key`). The panic is a defect:
 [A duplicate key is a process fault today](../src/ccl/design/collections.md#a-duplicate-key-is-a-process-fault-today).
+
+> **Direction [Decided] — map keys are unique.** `map(entries)` will require the first components
+> of its entries to be distinct, so a map with a duplicate key is not an accepted program. How the
+> requirement is stated and checked is **[Open]**.
 
 #### Empty forms
 
@@ -4237,8 +4246,17 @@ def checked_or_zero(qty):
 raises an exception is part of
 [Partiality is not yet defined [Open]](#partiality-is-not-yet-defined-open).
 
-**[Open] — crash handling.** What a program does when an operation outside it fails at run time,
-and in particular whether the dataflow downstream of the failure pauses, is undecided.
+> **Direction [Decided] — a failure at run time is a wait.** A failure at run time that the
+> program's text gives no answer to, such as running out of a resource or a defect in the
+> implementation, leaves the position where it happens with no value in the running version. An
+> expression that reads that position waits for it as for input that has not arrived, and an
+> expression that does not read it proceeds. A selection (`and`, `or`, a ternary, `if`) that does
+> not select an operand does not wait for it. No program can observe or handle the failure, so no
+> output depends on it. A reload computes the position again under the new version, and a new
+> implementation computes it again under its own code. Two consequences follow. An HTTP request
+> whose response reads the position gets no response until its client stops waiting. An aggregate
+> over a collection that holds the position has no value until a reload computes the position
+> again. [Faults](faults.md) describes the mechanism.
 
 #### Effects in traits
 
@@ -5088,6 +5106,10 @@ line of UTF-8 input without its line terminator, and every call reaches the same
 source. HTTP routes expose a request collection and accept a response collection
 ([10. Sinks](#10-sinks)).
 
+> **Direction [Tentative] — standard input as bytes.** A line of standard input that is not UTF-8
+> has no `String` value. `std::io::stdin` will be able to yield its input as bytes, so every line is
+> a value whatever its bytes. The bytes type is not designed.
+
 ```python
 import std::io::stdin
 import std::io::stdout
@@ -5364,6 +5386,11 @@ is written as `int_to_uint` of an `Int` literal.
 
 The argument must be between 0 and 2⁶⁴ − 1, inclusive. An argument outside this range causes a
 runtime error.
+
+> **Direction [Decided] — `UInt` goes with `int_to_uint`.** Once list lookups take `Int` keys and
+> `int_to_uint` is removed, a program no longer writes or builds a `UInt`. Its partial operations go
+> with it: a sum or product above 2⁶⁴ − 1, division by zero, and `int_to_uint` of an argument out of
+> range.
 
 ### 7.7 Strings
 

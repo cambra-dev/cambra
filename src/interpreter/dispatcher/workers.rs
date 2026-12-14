@@ -68,7 +68,7 @@ pub(super) struct WorkerPool {
     #[cfg(test)]
     stats: Vec<Stats>,
     /// The test counters the worker threads counted: a transaction driver's reissued attempts
-    /// (`RETRIES`) and its stalled requests (`STALLS`). The coordinator adds them to its own
+    /// (`RETRIES`) and its parked requests (`PARKS`). The coordinator adds them to its own
     /// ([`hand_over_counters`](Self::hand_over_counters)), so a test that runs a program reads
     /// every thread's counts on its own thread.
     #[cfg(test)]
@@ -259,7 +259,7 @@ impl WorkerPool {
     fn collect_counters(&self) {
         let mut counters = self.counters.lock().unwrap_or_else(PoisonError::into_inner);
         counters[0] += crate::interpreter::commit_operator::RETRIES.with(|c| c.replace(0));
-        counters[1] += transaction_scope::STALLS.with(|c| c.replace(0));
+        counters[1] += transaction_scope::PARKS.with(|c| c.replace(0));
     }
 
     pub(super) fn drained(&self, dispatcher: &Dispatcher, generation: &Generation) -> bool {
@@ -272,7 +272,7 @@ impl WorkerPool {
         let counters =
             std::mem::take(&mut *self.counters.lock().unwrap_or_else(PoisonError::into_inner));
         crate::interpreter::commit_operator::RETRIES.with(|c| c.set(c.get() + counters[0]));
-        transaction_scope::STALLS.with(|c| c.set(c.get() + counters[1]));
+        transaction_scope::PARKS.with(|c| c.set(c.get() + counters[1]));
     }
 
     /// [`consume`](Self::consume) on the coordinator, which claims as worker 0. It wakes the
@@ -374,7 +374,7 @@ impl WorkerPool {
     }
 
     /// Whether a worker holds or can claim a package: the coordinator waits for the workers rather
-    /// than deciding the run is stalled.
+    /// than deciding the run can make no progress.
     fn may_progress(&self, dispatcher: &Dispatcher) -> bool {
         dispatcher.signal.scope_work.load(Ordering::SeqCst) != 0
             || self.threaded()
@@ -898,7 +898,7 @@ mod tests {
         }
     }
 
-    /// The second ordered consume stalls inside its input. The first publication remains
+    /// The second ordered consume blocks inside its input. The first publication remains
     /// readable through the subscription while the writer is inside that call.
     #[test]
     fn an_ordered_breaker_serves_published_output_during_its_next_pull() {

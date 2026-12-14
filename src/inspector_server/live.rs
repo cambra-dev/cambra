@@ -727,7 +727,7 @@ mod tests {
     }
 
     /// A client that stops reading blocks only its own writer. Each frame here
-    /// is several megabytes, so the stalled socket's buffers fill within the
+    /// is several megabytes, so that client's socket buffers fill within the
     /// first few, and a single writer serving every connection would stop
     /// there for all of them.
     #[test]
