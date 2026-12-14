@@ -175,28 +175,31 @@ fn is_pure_non_dependent(expr: &Expr) -> bool {
             if *capabilities == crate::ccl::capabilities::Capabilities::none())
 }
 
-fn scalar_operation(op: &Builtin, allow_arithmetic: bool) -> bool {
+fn scalar_operation(op: &Builtin) -> bool {
     matches!(
         op,
-        Builtin::NotFn | Builtin::BinOp(BinOpKind::BoolLogic(_) | BinOpKind::Compare(_))
-    ) || allow_arithmetic && matches!(op, Builtin::Neg | Builtin::BinOp(BinOpKind::Arithmetic(_)))
+        Builtin::Neg
+            | Builtin::NotFn
+            | Builtin::BinOp(
+                BinOpKind::Arithmetic(_) | BinOpKind::BoolLogic(_) | BinOpKind::Compare(_)
+            )
+    )
 }
 
-/// A pure scalar step in an eager composition. Pushdown permits arithmetic before pairing
+/// A pure scalar step in an eager composition. Arithmetic can move before pairing
 /// under the error-mask contract.
-pub(super) fn scalar_step(expr: &Expr, allow_arithmetic: bool) -> bool {
+pub(super) fn scalar_step(expr: &Expr) -> bool {
     if !is_pure_non_dependent(expr) {
         return false;
     }
-    let accepts = |step: &Expr| scalar_step(step, allow_arithmetic);
     match &expr.node {
         Node::Proj(_) | Node::Builtin(Builtin::Id) => true,
-        Node::Builtin(op) => scalar_operation(op, allow_arithmetic),
-        Node::Compose(steps) => steps.iter().all(accepts),
+        Node::Builtin(op) => scalar_operation(op),
+        Node::Compose(steps) => steps.iter().all(scalar_step),
         Node::Apply { argument, function } => match &function.node {
             Node::Builtin(Builtin::Const) => matches!(argument.node, Node::Lit(_)),
             Node::Builtin(Builtin::Zip) => {
-                zip_arms(argument).is_some_and(|arms| arms.iter().all(accepts))
+                zip_arms(argument).is_some_and(|arms| arms.iter().all(scalar_step))
             }
             _ => false,
         },
@@ -221,9 +224,9 @@ fn pushdown_prefix(steps: &[Expr]) -> Option<(&[Expr], &[Expr])> {
 fn scalar_prefix(steps: &[Expr]) -> Option<(&[Expr], &[Expr])> {
     steps
         .iter()
-        .take_while(|step| scalar_step(step, true))
+        .take_while(|step| scalar_step(step))
         .enumerate()
-        .filter(|(_, step)| matches!(&step.node, Node::Builtin(op) if scalar_operation(op, true)))
+        .filter(|(_, step)| matches!(&step.node, Node::Builtin(op) if scalar_operation(op)))
         .last()
         .map(|(i, _)| steps.split_at(i + 1))
 }
@@ -243,7 +246,7 @@ fn scalar_arm_on_side(e: &Expr, side: Side, input: &Type, saw_read: &mut bool) -
     {
         return None;
     }
-    if !scalar_step(e, true) {
+    if !scalar_step(e) {
         return None;
     }
     let fun = quantified_body(&e.ty);
@@ -403,7 +406,7 @@ fn pair_collection_values(strength: &Expr, map: &Expr) -> Option<(Expr, Expr)> {
     let Node::Apply { argument, function } = &strength.node else {
         return None;
     };
-    if !is_builtin(function, Builtin::StrengthOver) {
+    if !is_builtin(function, Builtin::StrengthOver(1)) {
         return None;
     }
     let operand = quantified_body(&function.ty).domain()?;
@@ -669,7 +672,7 @@ fn factor(strength: &Expr, map: &Expr, side: Side) -> Option<(Expr, Expr)> {
     else {
         return None;
     };
-    if !is_builtin(builtin, Builtin::StrengthOver) {
+    if !is_builtin(builtin, Builtin::StrengthOver(1)) {
         return None;
     }
     let Node::Apply {
@@ -1112,7 +1115,7 @@ mod tests {
             Expr::builtin(and).with_ty(fun_ty(tuple_ty(vec![boolean.clone(); 2]), boolean)),
         ] {
             assert!(!key_preserving_aggregate(&step));
-            assert!(scalar_step(&step, true));
+            assert!(scalar_step(&step));
         }
     }
 }
