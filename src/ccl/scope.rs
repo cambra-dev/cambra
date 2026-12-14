@@ -1095,6 +1095,11 @@ impl Renamer<'_> {
         }
         match ty {
             Type::ChanDom(name, _) => changed |= slots.retarget(name),
+            Type::BarrierHole(names) if slots.renames_any(names.iter()) => {
+                for name in Rc::make_mut(names) {
+                    changed |= slots.retarget(name);
+                }
+            }
             Type::Fun {
                 binder,
                 fun_kind,

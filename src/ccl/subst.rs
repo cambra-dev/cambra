@@ -259,6 +259,22 @@ impl Mapping {
         }
     }
 
+    fn extend_image_of(&self, binder: &Binder, out: &mut BTreeSet<Binder>) {
+        match self {
+            Mapping::Rename(to) => {
+                out.insert(to.clone());
+            }
+            Mapping::Discharge(term) => out.extend(crate::ccl::ccl_utils::free_names(term)),
+            // The occurrence stays in place. A keyed join can also read the term at its key.
+            Mapping::Join(term, _) => {
+                out.insert(binder.clone());
+                if let Some(term) = term {
+                    out.extend(crate::ccl::ccl_utils::free_names(term));
+                }
+            }
+        }
+    }
+
     /// The variable this mapping sends its binder to, when it sends it to a bare variable:
     /// a rename's target, or a discharge whose term is a variable.
     fn var_target(&self) -> Option<Binder> {
@@ -1247,22 +1263,22 @@ impl Subst {
         let mut out = BTreeSet::new();
         for n in names {
             match self.binders.get(n) {
-                Some(Mapping::Rename(to)) => {
-                    out.insert(to.clone());
-                }
-                Some(Mapping::Discharge(t)) => out.extend(crate::ccl::ccl_utils::free_names(t)),
-                // A joined binder's occurrence stays, and in a collection's domain a keyed
-                // join reads its term at the key instead ([`Self::in_data_domain`]).
-                Some(Mapping::Join(Some(t), _)) => {
-                    out.insert(n.clone());
-                    out.extend(crate::ccl::ccl_utils::free_names(t));
-                }
-                Some(Mapping::Join(None, _)) | None => {
+                Some(mapping) => mapping.extend_image_of(n, &mut out),
+                None => {
                     out.insert(n.clone());
                 }
             }
         }
         out
+    }
+
+    /// The image of each mapped name, as [`Self::image_of`] reads it.
+    pub(crate) fn binder_images(&self) -> impl Iterator<Item = (&Binder, BTreeSet<Binder>)> {
+        self.binders.iter().map(|(name, mapping)| {
+            let mut image = BTreeSet::new();
+            mapping.extend_image_of(name, &mut image);
+            (name, image)
+        })
     }
 
     /// Visit each captured term mutably: a discharge's, and a keyed join's (renames and an
@@ -1272,6 +1288,29 @@ impl Subst {
     /// copies — see `solver::scheme::freshen_subst_payloads`, called from `freshen_above`'s
     /// bound-copying arm. Each payload visited gets a new `Rc` ([`Mapping::Discharge`] says
     /// why).
+    /// Replace each term this substitution carries, a discharge's or an elimination's, by what
+    /// `f` makes of it where it makes something. A term `f` leaves keeps its `Rc`, so a mapping
+    /// that changes nothing leaves the substitution's identities as they were.
+    pub(crate) fn replace_discharge_terms(
+        &mut self,
+        f: &mut impl FnMut(&TypedExpr) -> Option<TypedExpr>,
+    ) {
+        for m in self.binders.values_mut() {
+            if let Mapping::Discharge(t) | Mapping::Join(Some(t), _) = m
+                && let Some(term) = f(t)
+            {
+                *t = Rc::new(term);
+            }
+        }
+        for e in &mut self.elims {
+            if let Elim::Top(t) | Elim::Kind(_, t) | Elim::ReadBack(_, t) = e
+                && let Some(term) = f(t)
+            {
+                *t = Rc::new(term);
+            }
+        }
+    }
+
     pub fn for_each_discharge_term_mut(&mut self, f: &mut impl FnMut(&mut TypedExpr)) {
         for m in self.binders.values_mut() {
             match m {
@@ -1397,6 +1436,7 @@ impl Subst {
     }
 
     /// Each kind an elimination names, as [`Self::map_witness_half`] passes it to `kind`.
+    #[cfg(debug_assertions)]
     pub(crate) fn eliminated_kinds(
         &self,
     ) -> impl Iterator<Item = &Rc<crate::ccl::ty::FunKindVar>> + '_ {

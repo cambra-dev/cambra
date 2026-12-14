@@ -11,9 +11,8 @@
 //!
 //! The annotation is a `Type::BarrierHole` per lambda, which names the opaque binders the body
 //! binds. An opaque binder withholds its definiens, so a type leaving its scope cannot read the
-//! binder back as anything else. Inference mints a barrier variable for the annotation
-//! ([`crate::ccl::InferVar::barrier`]), the slot at which the body's type leaves the scope of
-//! every opaque binder inside it.
+//! binder back as anything else. The result keeps a variable whose scope excludes those binders.
+//! Other results flow through a [barrier variable](crate::ccl::InferVar::barrier).
 //!
 //! A lambda is left alone in two cases:
 //!
@@ -295,6 +294,31 @@ mod tests {
         let r = Name::fresh("r");
         let out = run(lambda(opaque_let(&r, Expr::var(r.clone()))));
         assert!(is_output_wrap(body_of(&out)));
+    }
+
+    #[test]
+    fn a_copied_output_barrier_hides_the_copied_binder() {
+        let read = Name::fresh("read");
+        let mut expr = run(lambda(opaque_let(&read, Expr::var(read.clone()))));
+        crate::ccl::scope::freshen_bound_names(&mut expr, crate::ccl::Ids::Fresh);
+        let TypedExprNode::Let {
+            binding,
+            bound_expr,
+            ..
+        } = &body_of(&expr).node
+        else {
+            panic!("expected the output binding");
+        };
+        let TypedExprNode::Let {
+            binding: snapshot, ..
+        } = &bound_expr.node
+        else {
+            panic!("expected the private read");
+        };
+        assert_ne!(snapshot.name, read);
+        assert!(
+            matches!(binding.annotation_ty(), Some(Type::BarrierHole(names)) if names.as_ref() == std::slice::from_ref(&snapshot.name))
+        );
     }
 
     #[test]

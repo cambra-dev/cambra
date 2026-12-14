@@ -2,8 +2,8 @@
 //! bounds against its
 //! resolution, the phase that runs between constraint emission and compaction.
 //!
-//! A barrier variable's resolution is the join of its lower bounds with the refinements at
-//! its positive positions dropped ([`super::compact::barrier_resolution`]). The check of
+//! A barrier variable's resolution is the join of its lower bounds with opaque-dependent
+//! positive refinements removed ([`super::compact::barrier_resolution`]). The check of
 //! an upper bound against it is a `constrain`, which records bounds on every variable it
 //! reaches, including other barrier variables. Compaction reads the graph and must leave
 //! it as it found it, so the checks run here, before any compaction reads a position they
