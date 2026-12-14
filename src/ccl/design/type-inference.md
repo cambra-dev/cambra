@@ -1688,7 +1688,8 @@ give the same value at every argument the term is applied at.
     operand, as a channel's guard holds the map a lookup reads, then compares equal to the
     definition planning wrote;
   - `(𝐹, 𝑔) ▷ curry_over` reads as `𝑔 ▷ curry`, `𝑎 ▷ (𝑓 ▷ strength_over)` as
-    `λ 𝑘 → (𝑎, 𝑘 ▷ (𝑎 ▷ 𝑓))`, and `𝑥 ▷ (𝑐 ▷ map(𝑔))` as `(𝑥 ▷ 𝑐) ▷ 𝑔`;
+    `λ 𝑘 → (𝑎, 𝑘 ▷ (𝑎 ▷ 𝑓))`, at depth `𝑛` as `λ 𝑘₁ → … λ 𝑘ₙ → (𝑎, 𝑘ₙ ▷ (… (𝑘₁ ▷ (𝑎 ▷ 𝑓))))`,
+    and `𝑥 ▷ (𝑐 ▷ map(𝑔))` as `(𝑥 ▷ 𝑐) ▷ 𝑔`;
 - a `Realized` node reads as the conditional it realizes, which realization keeps on the node
   (`TypedExprNode::Realized`'s `staged`). Its gated legs are not read back: realization changes
   the representation, from a sum to gated legs, and constant folding rewrites the gates
