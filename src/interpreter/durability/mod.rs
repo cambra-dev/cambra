@@ -16,3 +16,19 @@ mod gate;
 mod records;
 
 use gate::ReleaseGate;
+
+#[cfg(test)]
+pub(crate) mod disk_cuts;
+
+/// Call only after every checkpoint has been validated and restored. A refused
+/// start must leave every version available for ordinary handover.
+pub(crate) fn protect_versions(roots: &[crate::interpreter::sinks::ProducerSlot]) {
+    for root in roots {
+        let producer = root
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(version) = producer.as_ref().and_then(|p| p.base().version.get()) {
+            version.serve();
+        }
+    }
+}

@@ -81,6 +81,7 @@ mod union;
 
 pub(crate) use crate::interpreter::sinks::SinkConsumer;
 pub use aggregate::*;
+pub use checkpoint::{Detached, Reservation, Reserved};
 pub use combinators::*;
 pub use cycle_slot::*;
 pub use extract_final::*;
@@ -1002,6 +1003,8 @@ pub(crate) struct RecordedAnswer {
 
 /// Identity, output shape, release state and notification/probe handles for a producer.
 pub struct ProducerBase {
+    // shared-state-ok: a compiled root identifies its version for handover checks only.
+    pub(crate) version: OnceLock<Arc<VersionBoundary>>,
     /// Instance-unique ID, allocated by [`TileProducer::alloc_id`].
     pub id: usize,
     /// The operator that built this producer. `None` for an unprobed forwarding reader
@@ -1096,6 +1099,7 @@ impl ProducerBase {
             node_id: owner.operator_id(),
             probes: cx.probes().clone(),
             tiling: tiling.clone(),
+            version: OnceLock::new(),
             local_release: OnceLock::new(),
             #[cfg(debug_assertions)]
             authorized_release: RwLock::new(tiling.empty_guard()),
@@ -1141,6 +1145,7 @@ impl ProducerBase {
             node_id: None,
             probes: ProbeSlot::default(),
             tiling: tiling.clone(),
+            version: OnceLock::new(),
             local_release: OnceLock::new(),
             #[cfg(debug_assertions)]
             authorized_release: RwLock::new(tiling.empty_guard()),
@@ -1978,18 +1983,15 @@ pub trait BreakingProducer: TileProducer + Breaker + Checkpointed {
 
 /// A breaker's state as bytes that a breaker of a graph compiled again from the same text installs.
 pub trait Checkpointed: TileProducer {
-    /// The breaker's state encoded as bytes ([`checkpoint::encode`]): what a recovered breaker
-    /// needs to answer every region its readers have not released, and nothing a run rebuilds.
-    /// It can be taken where a loop's or a transaction's request is open. It holds no handle on
-    /// an operator or a data source, so it carries nothing of the graph it came from into another.
-    fn checkpoint(&self) -> Vec<u8>;
+    /// Keep a local cut reserved until every member of its group is available.
+    fn reserve_checkpoint(&self, mode: Reservation) -> Option<Reserved<'_>>;
 
-    /// Install `state`, which [`checkpoint`](Self::checkpoint) copied out of the breaker at the
+    /// Install `state`, which [`reserve_checkpoint`](Self::reserve_checkpoint) copied out of the breaker at the
     /// same position of a graph compiled from the same text, into this breaker, which has run
     /// nothing. It releases none of its inputs. A store publishes its rendering through its cyclic
     /// fan-out, as a step does, and the release that publication sends the store waits until the
     /// store is no longer borrowed.
-    fn restore(&self, state: &[u8]);
+    fn restore(&self, state: &[u8], released: &[TileGuard]);
 
     /// Rebuild derived progress after all input releases have been replayed,
     /// before the recovered graph can be read.

@@ -1184,9 +1184,18 @@ impl GlobalContext {
     /// keeps strong source handles across versions for inspection and route retirement
     /// ([`SourceRegistry::add_source_handle`]); retiring a route removes its handle with
     /// [`SourceRegistry::forget_source`].
-    pub fn offer_predecessor(&mut self, predecessor: &OperatorMap) {
+    ///
+    /// Refused where a durable run has served `predecessor`
+    /// ([`OperatorMap::refuse_durable_run`]), which leaves this context as it
+    /// was.
+    pub fn offer_predecessor(
+        &mut self,
+        predecessor: &OperatorMap,
+    ) -> Result<(), crate::interpreter::operator_conversion::DurableRunServed> {
+        let offer = predecessor.handover()?;
         self.conversion = OpConversionContext::new();
-        self.conversion.accept_offer(predecessor.handover());
+        self.conversion.accept_offer(offer);
+        Ok(())
     }
 
     /// The operator map of what the last compilation built and kept, for the
@@ -1251,7 +1260,8 @@ impl GlobalContext {
         predecessor: &OperatorMap,
         previous: &Expr,
         planned: &Expr,
-    ) -> Vec<UnreadableInput> {
+    ) -> Result<Vec<UnreadableInput>, crate::interpreter::operator_conversion::DurableRunServed>
+    {
         self.conversion
             .unreadable_inputs(predecessor, previous, planned)
     }
@@ -3793,6 +3803,12 @@ fn compile_version(
     previous: Option<&Expr>,
     bound_elsewhere: &HashSet<String>,
 ) -> Result<CompiledProgram, Vec<CompileError>> {
+    ctx.conversion.check_offer().map_err(|_| {
+        vec![CompileError::Internal {
+            stage: "operator handover",
+            message: "the offered version has since served a durable run".into(),
+        }]
+    })?;
     ctx.seed_lowering();
     // `run_frontend` runs parse through join planning, every check between, and
     // every pane but `post-conversion` — each of which is a captured phase
@@ -3905,6 +3921,7 @@ fn compile_version(
     let (mut notifiers, done_rx) = DoneNotifier::create(sink_count);
 
     let mut main_consumer = Some(main_consumer);
+    let boundary = ctx.conversion.version_boundary();
     let mut outputs = Vec::with_capacity(per_field_ops.len());
     for (name, op) in per_field_ops {
         let name = name.to_string();
@@ -3919,6 +3936,10 @@ fn compile_version(
             let producer =
                 op.clone()
                     .subscribe(universal, Box::new(entry), ctx.subscribe_context());
+            assert!(
+                producer.base().version.set(boundary.clone()).is_ok(),
+                "a compiled main root belongs to one version"
+            );
             debug!(
                 "Main producer:\n{}",
                 pretty_tile_producer_with(
@@ -3953,6 +3974,10 @@ fn compile_version(
                 universal,
                 Box::new(Arc::downgrade(&consumer_rc)),
                 ctx.subscribe_context(),
+            );
+            assert!(
+                sink_producer.base().version.set(boundary.clone()).is_ok(),
+                "a compiled sink root belongs to one version"
             );
             debug!(
                 "Sink producer for {name}:\n{}",
