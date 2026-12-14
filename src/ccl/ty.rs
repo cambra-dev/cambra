@@ -475,23 +475,6 @@ impl FunKind {
         !matches!(self.resolved_in(vars), KindPin::Compute)
     }
 
-    /// Whether a function of this kind may be **a sum** — its slot is filled, or its
-    /// variable has not yet been narrowed away from one.
-    ///
-    /// `Data(None)` answers `false`: a plain collection and a sum are two of the three
-    /// concrete kinds, and neither is below the other, so a phase that forms a sum from a
-    /// plain collection is performing an edge `constrain_fun_kind` refuses.
-    pub fn admits_sum(&self, solver: &Solver) -> bool {
-        match self {
-            FunKind::Compute => false,
-            FunKind::Data(slot) => slot.is_some(),
-            // **Unpinned is not a licence.** Nothing determined this kind, so it is not
-            // known to be data at all, let alone a sum; admitting one here wraps a function
-            // whose kind no value ever settled.
-            FunKind::Var(v) => matches!(v.resolved_in(solver), KindPin::Data | KindPin::Sum(_)),
-        }
-    }
-
     /// How many binders a function of this kind is over, where anything has said.
     pub fn arity(&self, vars: &dyn Vars) -> Option<usize> {
         self.resolved_in(vars).arity()
@@ -3770,13 +3753,6 @@ impl Witness {
         (*self.range).clone()
     }
 
-    /// The type children this binder carries, **borrowed** — for a walk whose lifetime ties
-    /// what it collects to the type it is walking. A settled binder's kind is written, so
-    /// there is something to borrow; an unsettled one's lives on its kind variable.
-    pub fn children(&self) -> impl Iterator<Item = &Type> {
-        self.range.children()
-    }
-
     /// The type children this binder carries — its kind's candidates and bounds.
     pub fn types(&self) -> impl Iterator<Item = &Type> {
         self.range.children()
@@ -6053,19 +6029,6 @@ impl Type {
                 }
             }
         }
-    }
-
-    /// Fold `f` left-to-right over the direct child [`Type`]s, starting
-    /// from `init`.  Mirrors [`TypedExpr::fold_children`].
-    pub fn fold_children<T>(&self, init: T, mut f: impl FnMut(T, &Type) -> T) -> T {
-        let mut acc = Some(init);
-        self.walk_children(|t| {
-            let v = acc
-                .take()
-                .expect("Type::fold_children: closure invoked re-entrantly");
-            acc = Some(f(v, t));
-        });
-        acc.expect("Type::fold_children: walk_children dropped accumulator")
     }
 
     /// Return `true` if `f` returns `true` for any direct child [`Type`]. Mirrors

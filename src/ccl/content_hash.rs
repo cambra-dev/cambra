@@ -405,7 +405,7 @@ fn hash_type<'a>(
             ws.len().hash(state);
             for w in ws {
                 std::mem::discriminant(&w.type_kind()).hash(state);
-                for c in w.children() {
+                for c in w.types() {
                     hash_type(c, env, wenv, free, state);
                 }
                 wenv.push(*w.id());

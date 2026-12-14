@@ -755,11 +755,6 @@ impl Trait {
         self.assoc_bounds.is_empty()
     }
 
-    /// The parameters the trait's operands are named by in its own types.
-    pub fn operand_params(&self) -> &[Rc<TypeParam>] {
-        &self.operands
-    }
-
     /// The parameter the associated type `name` is named by in the trait's own types.
     pub fn assoc_param(&self, name: &Assoc) -> Option<&Rc<TypeParam>> {
         self.assocs.iter().find(|(a, _)| a == name).map(|(_, p)| p)
@@ -1543,13 +1538,6 @@ impl InstanceTable {
     /// Add an instance of `trait_`.
     pub fn add(&mut self, trait_: Trait, instance: Rc<TraitInstance>) {
         self.instances.push((trait_, instance));
-    }
-
-    /// Whether `def`s implement some instance of `trait_` ([`TraitInstance::binds_functions`]).
-    pub fn binds_functions_of(&self, trait_: &Trait) -> bool {
-        self.instances
-            .iter()
-            .any(|(t, i)| t == trait_ && i.binds_functions())
     }
 
     /// Record that the run at `run` copies the module at `module`.

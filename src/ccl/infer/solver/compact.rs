@@ -4074,8 +4074,7 @@ fn compact_go_inner(
                 // relations it is in — and this materializes a sum only where those answer
                 // every position. An arity is pinned by whatever reached the kind, a demand
                 // from *above* among it, and a consumer asking to read something as a
-                // width-`n` sum does not make it one ([`crate::ccl::ty::FunKind::admits_sum`]
-                // declines the same claim for the same reason). Materializing the positions
+                // width-`n` sum does not make it one. Materializing the positions
                 // it does answer would put a binder count in the type that no relation
                 // supports; the alternatives at an unanswered position are the universe,
                 // which types it `Collection(𝑉)` and loses the extent, and an empty
