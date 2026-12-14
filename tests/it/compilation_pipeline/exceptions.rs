@@ -5,6 +5,7 @@ use super::helpers::*;
 use cambra::interpreter::Value;
 use indoc::{formatdoc, indoc};
 use rstest_log::rstest;
+use std::time::Duration;
 
 /// `raise` and `try` in straight-line code: an exception ends its path, the statements before
 /// it stand, and the first exception in written order escapes.
@@ -1024,6 +1025,48 @@ fn caught_inside_a_block(#[case] code: &str, #[case] expected: i64) {
     check_scalar(
         &format!("{defs}{code}\nawait_final(pool)"),
         Value::Int(expected),
+    );
+}
+
+/// A block that calls a function which may raise, then writes a second cell, and answers with a
+/// value computed from the loop's element. Of two requests for the one pen, the first reserves it
+/// and the second answers `"sold out: pen"`, so one answer is `"reserved pen"`.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+fn a_block_writes_a_second_variable_after_a_call_that_may_raise() {
+    check_scalar(
+        indoc! {r#"
+            stock: Cell(Map(String, Int)) := box(map(["pen": 1]))
+            last_sold: Cell(String) := "(none)"
+            type OutOfStock = {sku: String}
+
+            def take(sku: String):
+                match stock[sku]:
+                    case Option::some(n):
+                        if n > 0:
+                            stock[sku] := n - 1
+                            n - 1
+                        else:
+                            raise OutOfStock::new(sku=sku)
+                    case Option::none:
+                        raise OutOfStock::new(sku=sku)
+
+            def reserve(sku: String) => String:
+                try:
+                    take(sku)
+                    last_sold := sku
+                    "reserved " + sku
+                except OutOfStock:
+                    "sold out: " + sku
+
+            out: Feed(_)
+            for sku in ["pen", "pen"]:
+                reply = with begin():
+                    reserve(sku)
+                out << reply
+            sum([1 for r in out if r == "reserved pen"])
+        "#},
+        Value::Int(1),
     );
 }
 
