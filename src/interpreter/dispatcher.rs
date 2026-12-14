@@ -333,11 +333,17 @@ impl Output {
     }
 }
 
-#[derive(Default)]
-struct OutputProgress {
-    ports: Vec<Publication>,
-    // One feed per producer-reader pair, even for several output domains.
-    readers: Vec<(usize, Vec<usize>)>,
+struct OutputPlan {
+    ports: Box<[PlannedOutput]>,
+    /// Readers reached only by pulling wait for pipeline finish.
+    pull_only: Vec<usize>,
+}
+
+struct PlannedOutput {
+    output: Output,
+    readers: Vec<usize>,
+    // shared-state-ok: reservations and landings share this output's publication history.
+    publication: Mutex<Publication>,
 }
 
 #[derive(Default)]
@@ -347,33 +353,38 @@ struct Publication {
     sealed: bool,
 }
 
-impl OutputProgress {
-    fn publication(&mut self, port: usize) -> &mut Publication {
-        if self.ports.len() <= port {
-            self.ports.resize_with(port + 1, Default::default);
-        }
-        &mut self.ports[port]
-    }
-    fn landed(&mut self, port: usize, dispatcher: &Dispatcher) {
-        let publication = &mut self.ports[port];
-        assert!(
-            publication.in_flight > 0,
-            "a notification lands exactly one prior reservation"
-        );
-        publication.in_flight -= 1;
-        self.close_if_ready(port, dispatcher);
+impl PlannedOutput {
+    fn publication(&self) -> MutexGuard<'_, Publication> {
+        self.publication
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn close_if_ready(&mut self, port: usize, dispatcher: &Dispatcher) {
-        let publication = &self.ports[port];
-        if publication.in_flight == 0 && publication.sealed {
-            for (reader, waiting) in &mut self.readers {
-                if let Some(i) = waiting.iter().position(|&id| id == port) {
-                    waiting.swap_remove(i);
-                    if waiting.is_empty() {
-                        dispatcher.count_toward_close(*reader);
-                    }
-                }
+    /// The transition to sealed with zero reservations closes each route once.
+    fn close(&self, dispatcher: &Dispatcher) {
+        for &reader in &self.readers {
+            dispatcher.count_toward_close(reader);
+        }
+    }
+
+    fn landed(&self, dispatcher: &Dispatcher) {
+        let mut publication = self.publication();
+        publication.in_flight = publication
+            .in_flight
+            .checked_sub(1)
+            .expect("a notification lands exactly one prior reservation");
+        if publication.sealed && publication.in_flight == 0 {
+            self.close(dispatcher)
+        }
+    }
+
+    fn seal(&self, dispatcher: &Dispatcher) {
+        let mut publication = self.publication();
+        if !publication.sealed {
+            publication.announced = Some(self.output.tiling.universal_guard());
+            publication.sealed = true;
+            if publication.in_flight == 0 {
+                self.close(dispatcher)
             }
         }
     }
@@ -384,8 +395,7 @@ impl OutputProgress {
 struct PipelineInfo {
     /// The pipelines it reads: the breakers its chain pulls.
     reads: Vec<usize>,
-    /// Readers reachable through this pipeline. Each owes one feed, shared
-    /// by all the outputs it reads from this producer.
+    /// Readers reachable through this pipeline, each listed once regardless of output count.
     readers: Vec<usize>,
     /// Whether it consumes its morsels in queue order one at a time
     /// ([`order`](Dispatcher::order)).
@@ -414,15 +424,14 @@ struct PipelineInfo {
 struct PipelineState {
     queue: Queue,
     phase: AtomicPhase,
-    /// Open input feeds. Each upstream pipeline counts once, as do external arrivals for
-    /// a source or a pipeline that takes them alongside upstream pushes.
+    /// One feed per routed output, one per pull-only dependency and one for
+    /// external arrivals where applicable.
     unfinished: AtomicUsize,
-    // shared-state-ok: output domains are static after planning. Each
-    // notification climbs its own downstream subscription outside the lock.
-    outputs: OnceLock<Box<[Output]>>,
-    // shared-state-ok: one publication lock protects exact guard differences
-    // and deliveries still owed to each reader of this pipeline.
-    progress: Mutex<OutputProgress>,
+    // shared-state-ok: the plan fixes each output and its readers before publication.
+    outputs: OnceLock<OutputPlan>,
+    #[cfg(test)]
+    // shared-state-ok: tests with manually wired pushes have no output plan.
+    manual: Mutex<Publication>,
     /// How many of the pipeline's morsels have been acknowledged.
     acknowledged: AtomicUsize,
 }
@@ -434,13 +443,19 @@ impl PipelineState {
             phase: AtomicPhase::new(Phase::Running),
             unfinished: AtomicUsize::new(reads.max(1)),
             outputs: OnceLock::new(),
-            progress: Mutex::default(),
+            #[cfg(test)]
+            manual: Mutex::default(),
             acknowledged: AtomicUsize::new(0),
         }
     }
 
-    fn progress(&self) -> MutexGuard<'_, OutputProgress> {
-        self.progress.lock().unwrap_or_else(PoisonError::into_inner)
+    fn port(&self, port: usize) -> &PlannedOutput {
+        self.outputs
+            .get()
+            .expect("publications require a plan")
+            .ports
+            .get(port)
+            .expect("a planned output pushes to a consumer")
     }
     fn retire_if_complete(&self, breaker: &dyn Breaker) {
         if !self.queue.is_closed()
@@ -780,7 +795,7 @@ impl Dispatcher {
         self.states[pipeline.0].unfinished.load(Ordering::Acquire) == 1
     }
 
-    /// Count one feed of `reader`'s queue finished: a pipeline it reads, or the end of
+    /// Count one feed of `reader`'s queue finished: a routed output, a pull-only dependency, or the end of
     /// its arrivals. The last of them closes the queue.
     ///
     /// # Panics
@@ -1258,7 +1273,7 @@ impl Dispatcher {
     /// # Panics
     ///
     /// When the pipeline has begun to finish already, a morsel queued for it has not been
-    /// acknowledged, a pipeline it reads has not finished, its queue is not closed, or it is held.
+    /// acknowledged, its queue is not closed, or it is held.
     pub fn begin_finish(&self, pipeline: PipelineId) {
         let p = pipeline.0;
         self.state(pipeline);
@@ -1342,7 +1357,13 @@ impl Dispatcher {
                     &mut landing,
                 );
             }
-            state.progress().landed(*port, self);
+            #[cfg(test)]
+            if target.is_none() {
+                let mut publication = state.manual.lock().unwrap_or_else(PoisonError::into_inner);
+                publication.in_flight -= 1;
+                continue;
+            }
+            state.port(*port).landed(self);
         }
     }
 
@@ -1379,26 +1400,23 @@ impl Dispatcher {
             pushes.to.as_ref(),
         );
         phase.0.store(Phase::Finished as u8, Ordering::Release);
-        let mut progress = self.states[p].progress();
-        for port in &mut progress.ports {
-            assert_eq!(
-                port.in_flight, 0,
-                "pipeline finish follows every reserved notification"
-            );
-            // A restricted publication can finish without ever holding its released keys.
-            port.sealed = true;
-        }
-        for &reader in &self.infos[p].readers {
-            if progress
-                .readers
-                .iter()
-                .any(|(id, waiting)| *id == reader && waiting.is_empty())
-            {
-                continue;
+        let pull_only = match self.states[p].outputs.get() {
+            Some(plan) => {
+                for port in &plan.ports {
+                    assert_eq!(
+                        port.publication().in_flight,
+                        0,
+                        "pipeline finish follows every reserved notification"
+                    );
+                    port.seal(self);
+                }
+                &plan.pull_only
             }
+            None => &self.infos[p].readers,
+        };
+        for &reader in pull_only {
             self.count_toward_close(reader);
         }
-        drop(progress);
         self.unfinished.fetch_sub(1, Ordering::AcqRel);
         self.advance();
     }
@@ -1611,6 +1629,7 @@ impl Pushes<'_> {
             .outputs
             .get()
             .expect("publications require a plan")
+            .ports
             .len()
     }
 
@@ -1648,21 +1667,17 @@ impl Pushes<'_> {
             breaker.morsels(guard, rows)
         });
         if terminal && !self.unspelled && !spelled.is_universal() {
-            self.close_released(0, breaker.tiling());
+            self.close_released(0);
         }
     }
 
     /// The terminal observation has already reserved every still-held key.
     /// A delayed observation from another worker may include keys since
     /// released. Account for them without notifying or losing older claims.
-    fn close_released(&self, port: usize, tiling: &Tiling) {
-        let mut progress = self.dispatcher.states[self.pipeline].progress();
-        let publication = progress.publication(port);
-        if !publication.sealed {
-            publication.announced = Some(tiling.universal_guard());
-            publication.sealed = true;
-            progress.close_if_ready(port, self.dispatcher);
-        }
+    fn close_released(&self, port: usize) {
+        self.dispatcher.states[self.pipeline]
+            .port(port)
+            .seal(self.dispatcher)
     }
 
     /// Reserve exactly the newly visible region. A terminal reservation
@@ -1677,12 +1692,7 @@ impl Pushes<'_> {
             return;
         }
         let state = &self.dispatcher.states[self.pipeline];
-        let output = state
-            .outputs
-            .get()
-            .expect("the dispatcher plans every publication")
-            .get(port)
-            .expect("a planned output pushes to a consumer");
+        let output = &state.port(port).output;
         debug_assert!(
             complete.check_from(&output.tiling),
             "completion uses its output's coordinates"
@@ -1697,8 +1707,15 @@ impl Pushes<'_> {
         exact: bool,
         cut: impl FnOnce(&TileGuard, usize) -> Vec<TileGuard>,
     ) {
-        let mut progress = self.dispatcher.states[self.pipeline].progress();
-        let publication = progress.publication(port);
+        let state = &self.dispatcher.states[self.pipeline];
+        #[cfg(test)]
+        let mut publication = if target.is_none() {
+            state.manual.lock().unwrap_or_else(PoisonError::into_inner)
+        } else {
+            state.port(port).publication()
+        };
+        #[cfg(not(test))]
+        let mut publication = state.port(port).publication();
         let region = match &publication.announced {
             Some(before) => {
                 debug_assert!(
@@ -1724,7 +1741,7 @@ impl Pushes<'_> {
         publication.sealed = announced.is_universal();
         publication.announced = Some(announced);
         publication.in_flight += 1;
-        drop(progress);
+        drop(publication);
         let morsels = cut(&region, self.dispatcher.morsel_rows);
         debug_assert!(
             partition_gap(&region, &morsels).is_none(),
@@ -1739,14 +1756,26 @@ impl Pushes<'_> {
     }
     pub(crate) fn push_region<B: BreakingProducer + ?Sized>(
         &mut self,
-        breaker: &B,
+        _breaker: &B,
         region: &TileGuard,
         cut: impl FnOnce(&TileGuard, usize) -> Vec<TileGuard>,
     ) {
-        let state = &self.dispatcher.states[self.pipeline];
-        state
+        // Manually driven tests publish without the planner's route walk.
+        #[cfg(test)]
+        self.dispatcher.states[self.pipeline]
             .outputs
-            .get_or_init(|| breaker.outputs().into_boxed_slice());
+            .get_or_init(|| OutputPlan {
+                ports: _breaker
+                    .outputs()
+                    .into_iter()
+                    .map(|output| PlannedOutput {
+                        output,
+                        readers: Vec::new(),
+                        publication: Mutex::default(),
+                    })
+                    .collect(),
+                pull_only: self.dispatcher.infos[self.pipeline].readers.clone(),
+            });
         self.publish(0, region, cut);
     }
     #[cfg(test)]
@@ -2182,13 +2211,7 @@ pub fn run(dispatcher: &Dispatcher, breakers: &[BreakerHandle]) {
             if info.readers.is_empty() {
                 continue;
             }
-            let state = &dispatcher.states[id];
-            let ports = state
-                .outputs
-                .get_or_init(|| producer.outputs().into_boxed_slice());
-            for &reader in &info.readers {
-                state.progress().plan_reader(ports, reader);
-            }
+            dispatcher.plan_outputs(id, || producer.outputs());
         }
         drive(dispatcher, &mut handles(breakers));
     });

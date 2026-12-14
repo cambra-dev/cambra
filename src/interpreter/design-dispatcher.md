@@ -302,12 +302,15 @@ and a downstream consumer. `Pushes::publish` reserves the exact difference betwe
 completion and prior announcements under the publication lock. It releases that lock before
 cutting morsels or calling consumers. An absent key can be complete. Values stay in the producer.
 
-Each producer contributes one feed to each reader. The planner records which outputs reach that
-reader. Universal completion seals an output against new regions. Earlier reservations may
-still land. The last landing of the last relevant sealed output closes the feed, even while
-another output remains active. A terminal observation
-also covers positions already released, without sending them. Pipeline finish settles
-remaining pull-only feeds and incremental outputs with no earlier terminal observation.
+Each planned output records the distinct readers it reaches and owns its publication lock.
+Each output contributes one feed per reader, even if several paths reach the same queue.
+A reader reached by two outputs of one producer counts both feeds. A reader that only pulls
+from a producer counts one feed until the producer finishes.
+
+Universal completion seals an output against new regions. Earlier reservations may still land.
+The last landing of a sealed output closes its feeds. A terminal observation also covers
+positions already released without sending them. Pipeline finish settles remaining pull-only
+feeds and incremental outputs with no earlier terminal observation.
 A closed queue drains its reservations before the reader finishes. Inherited announcements
 hold the arrival feed open during startup. Every new plan announces retained completion afresh.
 
@@ -325,7 +328,7 @@ Four records are authoritative:
   payloads readers have released. `final_guard()` derives the region to publish from it, after
   releases and resumed store positions.
 - **Publication history.** Each output has a `Publication::announced` guard and an outstanding
-  reservation count in `OutputProgress`. Concurrent reservations cover disjoint regions.
+  reservation count in its `PlannedOutput`. Concurrent reservations cover disjoint regions.
 - **Queue history.** A queue holds its ready morsels and those in flight, and counts the morsels
   reserved and acknowledged. It keeps no region history and refuses no morsel as a repeat. In a
   debug build it also records the union of the acknowledged guards for the finish check.

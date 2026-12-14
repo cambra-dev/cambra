@@ -494,8 +494,7 @@ fn run_targets(
         });
         let mut routed = false;
         for &read in &planner.reads[id] {
-            let state = &mut dispatcher.states[read];
-            let outputs = state.outputs.get_or_init(|| {
+            let plan = dispatcher.plan_outputs(read, || {
                 let mut ports = Vec::new();
                 reach(PipelineId(read), &mut |breaker, _| {
                     ports = breaker
@@ -507,13 +506,9 @@ fn run_targets(
                     !ports.is_empty(),
                     "a pipeline with readers publishes through at least one consumer"
                 );
-                ports.into_boxed_slice()
+                ports
             });
-            let reached = state
-                .progress
-                .get_mut()
-                .unwrap_or_else(PoisonError::into_inner)
-                .plan_reader(outputs, id);
+            let reached = !plan.pull_only.contains(&id);
             routed |= reached;
             dispatcher.plan_route(pipeline, PipelineId(read), reached);
         }
@@ -828,22 +823,59 @@ pub struct Planned {
     pub held: bool,
 }
 
-impl OutputProgress {
-    /// Each reader owes one feed per producer, however many domains reach it.
-    pub(super) fn plan_reader(&mut self, outputs: &[Output], reader: usize) -> bool {
-        let ports: Vec<_> = outputs
-            .iter()
-            .enumerate()
-            .filter_map(|(id, port)| {
-                (!routes_to(&port.downstream, &pushes_of(&port.tiling), reader).is_empty())
-                    .then_some(id)
-            })
-            .collect();
-        if ports.is_empty() {
-            return false;
-        }
-        self.readers.push((reader, ports));
-        true
+impl Dispatcher {
+    /// Each dependency starts with one feed. Its first routed output uses that
+    /// feed, subsequent outputs add one each. With no route, finish owns it.
+    pub(super) fn plan_outputs(
+        &self,
+        producer: usize,
+        outputs: impl FnOnce() -> Vec<Output>,
+    ) -> &OutputPlan {
+        self.states[producer].outputs.get_or_init(|| {
+            let mut counts: HashMap<_, usize> = self.infos[producer]
+                .readers
+                .iter()
+                .map(|&id| (id, 0))
+                .collect();
+            let ports: Vec<_> = outputs()
+                .into_iter()
+                .map(|output| {
+                    // Several arms or levels can reach the same reader through one output.
+                    let mut readers: Vec<_> =
+                        routes(&output.downstream, &pushes_of(&output.tiling))
+                            .into_iter()
+                            .map(|r| r.pipeline.0)
+                            .filter(|r| counts.contains_key(r))
+                            .collect();
+                    readers.sort_unstable();
+                    readers.dedup();
+                    for reader in &readers {
+                        *counts.get_mut(reader).unwrap() += 1;
+                    }
+                    PlannedOutput {
+                        output,
+                        readers,
+                        publication: Mutex::default(),
+                    }
+                })
+                .collect();
+            let mut pull_only = Vec::new();
+            for &reader in &self.infos[producer].readers {
+                match counts[&reader] {
+                    0 => pull_only.push(reader),
+                    1 => {}
+                    n => {
+                        self.states[reader]
+                            .unfinished
+                            .fetch_add(n - 1, Ordering::Relaxed);
+                    }
+                }
+            }
+            OutputPlan {
+                ports: ports.into_boxed_slice(),
+                pull_only,
+            }
+        })
     }
 }
 
@@ -947,15 +979,18 @@ pub(super) fn routes_to(
     regions: &[Projection],
     reader: usize,
 ) -> Vec<Route> {
+    routes(consumer, regions)
+        .into_iter()
+        .filter(|route| route.pipeline.0 == reader)
+        .collect()
+}
+
+fn routes(consumer: &SharedConsumer, regions: &[Projection]) -> Vec<Route> {
     let mut landing = Landing::route();
     for region in regions {
         crate::interpreter::notifications::notify_shared(consumer, region, &mut landing);
     }
-    landing
-        .routes()
-        .into_iter()
-        .filter(|route| route.pipeline.0 == reader)
-        .collect()
+    landing.routes()
 }
 
 /// What a push of `region` through `consumer`, as `from`'s, brings to the entry of `reader`.
@@ -1589,16 +1624,14 @@ mod tests {
 
     fn with_outputs(reads: Vec<Vec<usize>>, ports: &[Output]) -> Dispatcher {
         let mut dispatcher = Dispatcher::new(reads, 1);
-        let mut planned = OutputProgress::default();
+        let plan = dispatcher.plan_outputs(0, || ports.to_vec());
+        assert!(
+            plan.pull_only.is_empty(),
+            "each test reader is reached by an output"
+        );
         for id in 1..dispatcher.infos.len() {
-            assert!(
-                planned.plan_reader(ports, id),
-                "each test reader is reached by an output"
-            );
             dispatcher.plan_route(PipelineId(id), PipelineId(0), true);
         }
-        assert!(dispatcher.states[0].outputs.set(ports.into()).is_ok());
-        *dispatcher.states[0].progress() = planned;
         dispatcher
     }
 
@@ -1664,7 +1697,7 @@ mod tests {
         d.finish(d.pushes(source));
         assert!(
             !d.ready_to_finish(1) && d.ready_to_finish(2),
-            "finish counts each upstream pipeline once"
+            "finish leaves already closed output feeds alone"
         );
     }
 
@@ -1680,7 +1713,7 @@ mod tests {
         let mut p = d.pushes(PipelineId(0));
         let held = keys_between(2, 3);
         p.publish(0, &held, |g, _| vec![g.clone()]);
-        p.close_released(0, &rows);
+        p.close_released(0);
         assert!(!d.states[1].queue.is_closed(), "held keys remain in flight");
         d.land(p);
         assert!(d.states[1].queue.is_closed());
@@ -1694,8 +1727,7 @@ mod tests {
         d.acknowledge(m);
         assert!(d.ready_to_finish(1));
         assert!(!d.ready_to_finish(2));
-        d.pushes(PipelineId(0))
-            .close_released(1, &Tiling::cells(Extent::Base(BaseType::Int)));
+        d.pushes(PipelineId(0)).close_released(1);
         assert!(
             d.ready_to_finish(2),
             "a fully released output needs no notification"
@@ -1759,11 +1791,110 @@ mod tests {
     }
 
     #[test]
+    fn output_feeds_close_independently_of_pull_only_and_arrival_feeds() {
+        let scalar = Tiling::cells(Extent::Base(BaseType::Int));
+        let mut d = Dispatcher::new(vec![vec![], vec![0], vec![0]], 1);
+        let source = PipelineId(0);
+        let mixed = PipelineId(1);
+        let pull = PipelineId(2);
+        d.take_arrivals(mixed);
+        d.plan_outputs(0, || {
+            vec![output(1, scalar.clone()), output(1, scalar.clone())]
+        });
+        d.plan_route(mixed, source, true);
+        d.plan_route(pull, source, false);
+        for port in [1, 0] {
+            let mut p = d.pushes(source);
+            p.publish(port, &scalar.universal_guard(), |g, _| vec![g.clone()]);
+            d.land(p);
+            let m = d
+                .claim_morsel(mixed)
+                .expect("each output reaches the shared queue");
+            d.acknowledge(m);
+        }
+        assert!(
+            d.only_arrivals_remain(mixed),
+            "each output closed exactly one feed"
+        );
+        assert!(
+            !d.ready_to_finish(2),
+            "a pull-only reader waits for producer finish"
+        );
+        d.close(mixed);
+        assert!(
+            d.ready_to_finish(1),
+            "the shared queue has drained its last feed"
+        );
+        d.close(source);
+        d.begin_finish(source);
+        d.finish(d.pushes(source));
+        assert!(d.ready_to_finish(2), "finish closes the pull-only feed");
+    }
+
+    #[test]
+    fn concurrent_final_landings_count_duplicate_routes_once_per_output() {
+        struct Both(Entry, Entry);
+        impl Consumer for Both {
+            fn notify(&self, region: &Projection, landing: &mut Landing<'_>) {
+                self.0.notify(region, landing);
+                self.1.notify(region, landing);
+            }
+        }
+        let reader = PipelineId(1);
+        let scalar = Tiling::cells(Extent::Base(BaseType::Int));
+        let entry = || Entry::new(reader, scalar.clone());
+        let duplicate = Output {
+            downstream: Arc::new(Both(entry(), entry())),
+            tiling: scalar.clone(),
+        };
+        let d = with_outputs(
+            vec![vec![], vec![0]],
+            &[duplicate, output(1, scalar.clone())],
+        );
+        assert_eq!(
+            d.states[1].unfinished.load(Ordering::Acquire),
+            2,
+            "two routes from one output share a feed"
+        );
+        let barrier = std::sync::Barrier::new(2);
+        let publish = |port| {
+            let mut pushes = d.pushes(PipelineId(0));
+            barrier.wait();
+            pushes.publish(port, &scalar.universal_guard(), |g, _| vec![g.clone()]);
+            d.land(pushes);
+        };
+        thread::scope(|scope| {
+            scope.spawn(|| publish(0));
+            scope.spawn(|| publish(1));
+        });
+        assert!(
+            d.states[1].queue.is_closed(),
+            "both terminal reservations have landed"
+        );
+        assert!(
+            !d.ready_to_finish(1),
+            "the shared queue must drain before finishing"
+        );
+        while let Some(m) = d.claim_morsel(reader) {
+            d.acknowledge(m);
+        }
+        assert!(
+            d.ready_to_finish(1),
+            "the last landing closes exactly two feeds"
+        );
+    }
+
+    #[test]
     fn a_reader_of_two_outputs_waits_for_both_on_one_queue() {
         let scalar = Tiling::cells(Extent::Base(BaseType::Int));
         let d = with_outputs(
             vec![vec![], vec![0]],
             &[output(1, scalar.clone()), output(1, scalar.clone())],
+        );
+        assert_eq!(
+            d.states[1].unfinished.load(Ordering::Acquire),
+            2,
+            "each output owns a feed to the shared reader"
         );
         for port in 0..2 {
             let mut pushes = d.pushes(PipelineId(0));
