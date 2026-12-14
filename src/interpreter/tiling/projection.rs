@@ -1907,7 +1907,7 @@ impl Tile {
                         let mask: Vec<bool> = if matches!(field, Tile::Union(_)) {
                             // The tagged column is packed. Cut each payload using its original
                             // row path, then put the selection back at the record's positions.
-                            let paths = super::tile::packed_paths(rows, Some(missing));
+                            let paths = super::tile::pack(rows, Some(missing));
                             let whole = part.map_or_else(
                                 || whole.clone(),
                                 |g| whole.union(&super::guard::whole_rows(g)),
