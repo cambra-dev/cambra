@@ -116,6 +116,10 @@ EXPECTED_EXCEPTIONS = [
     # appends grow and claims and acknowledgements take from under the lock, on any thread. What
     # crosses it is guards naming regions of the pipeline's input, never a tile.
     ("src/interpreter/dispatcher.rs", "cell of `QueueState`"),
+    # Storage signals checkpoint coverage and failure. Values stay in the producer.
+    ("src/interpreter/commit_operator/ahead.rs", "cell of `Delivery`"),
+    # The first failed input records its diagnostic for the caller of the run.
+    ("src/interpreter/dispatcher.rs", "cell of `String`"),
     # The region a pipeline's breaker has pushed to its reader. A push of the breaker's final
     # guard pushes what is not in it and grows it in one step, so two threads pushing for one
     # pipeline push disjoint regions. What crosses it is a guard naming a region, never a tile.

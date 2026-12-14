@@ -138,6 +138,7 @@ fn verify(slot: &ProducerSlot, cut: Cut) {
     compare(cut.answer, at_reply(reader, &mut |p| read(p)));
     compare(cut.sink_input, read(reader));
 }
+#[track_caller]
 fn compare(expected: Tile, recovered: Tile) {
     let want = expected.level_statement();
     let got = recovered.level_statement();
@@ -257,6 +258,27 @@ fn reply_cuts(#[values(false, true)] tagged: bool, #[values(false, true)] confli
             if !attempt.committed {
                 if stale == 0 {
                     crash_indices.push(i);
+                    let before = &cuts[i - 1];
+                    let through = |c: &Cut| {
+                        crate::interpreter::commit_operator::saved_frontier(
+                            &c.parts.last().unwrap().0,
+                        )
+                        .unwrap()
+                    };
+                    assert_eq!(
+                        through(before),
+                        through(cut),
+                        "a stale rejection consumes no tick"
+                    );
+                    assert!(
+                        through(cut) > attempt.snapshot,
+                        "a retry needs a newer visible snapshot"
+                    );
+                    crate::interpreter::durability::disk_cuts::held_decisions([
+                        &before.parts,
+                        &cut.parts,
+                        &cuts.last().unwrap().parts,
+                    ]);
                 }
                 stale += 1;
                 assert!(
@@ -352,8 +374,8 @@ fn reply_cuts(#[values(false, true)] tagged: bool, #[values(false, true)] confli
     }
 }
 
-#[test]
-fn filtered_progress_on_an_open_source_survives_without_a_tick() {
+#[rstest_log::rstest]
+fn filtered_progress_on_an_open_source_survives_without_a_tick(#[values(false, true)] gated: bool) {
     let text = indoc! {"
         out = test_sink()
         pool: Cell(Int) := 100
@@ -384,8 +406,26 @@ fn filtered_progress_on_an_open_source_survives_without_a_tick() {
     let (program, feeds, _sink, root) = build();
     let mut targets = Targets::default();
     targets.add_sinks(&program);
+    let gated = if gated {
+        use crate::interpreter::durability::{bind_transactions, committer::CheckpointCommitter};
+        let writer = Arc::new(CheckpointCommitter::in_memory());
+        writer.open(1127).unwrap();
+        let mut graph = Graph::default();
+        graph.walk(&**root.read().unwrap().as_ref().unwrap());
+        bind_transactions(writer.clone(), &[(graph.store.unwrap(), graph.handles)]);
+        Some(writer)
+    } else {
+        None
+    };
     let mut decided = Predicate::False;
     let mut previous = None;
+    let mut acknowledged = root
+        .read()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .tiling()
+        .empty_guard();
     for (offset, value) in [(7, 30), (3, 1), (5, 0)] {
         let key = Value::UInt(offset);
         decided = decided.union(&Predicate::point(key.clone()));
@@ -395,7 +435,17 @@ fn filtered_progress_on_an_open_source_survives_without_a_tick() {
             source.set_yield_predicate(decided.clone());
         }
         targets.run_with_workers(1, 1, &mut PauseAtOnce).unwrap();
-        let cut = capture(&root);
+        let mut cut = capture(&root);
+        if let Some(writer) = &gated {
+            use crate::interpreter::durability::records::CheckpointKey;
+            let stored = writer.crashed().open(1127).unwrap();
+            for (i, part) in cut.parts.iter_mut().enumerate() {
+                *part = (
+                    stored[&CheckpointKey::State(i)].clone(),
+                    stored[&CheckpointKey::Released(i)].clone(),
+                );
+            }
+        }
         let got = cut.answer.level_statement();
         assert!(
             decided.minus(&got).is_false() && got.minus(&decided).is_false(),
@@ -411,8 +461,54 @@ fn filtered_progress_on_an_open_source_survives_without_a_tick() {
             );
         }
         previous = Some(attempts);
-        let (_program, _feeds, _sink, fresh) = build();
-        verify(&fresh, cut);
+        let (program, _feeds, fresh_sink, fresh) = build();
+        if gated.is_some() {
+            // Crash before the sink persists this delivery. Startup must
+            // deliver the new position even if it carries no row.
+            let (pending, _feeds, sink, other) = build();
+            install(&other, &cut.parts, acknowledged);
+            let mut run = Targets::default();
+            run.add_sinks(&pending);
+            run.run_with_workers(1, 1, &mut PauseAtOnce).unwrap();
+            let expected = if offset == 7 { vec![(7, 70)] } else { vec![] };
+            assert_eq!(
+                keyed_ints(&sink.written_so_far().unwrap()),
+                expected,
+                "startup delivers exactly the unreleased reply values"
+            );
+            let delivered = other
+                .read()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .obsolete_guard()
+                .whole_keys();
+            assert!(
+                decided.minus(&delivered).is_false() && delivered.minus(&decided).is_false(),
+                "startup delivers every decided position and preserves the holes"
+            );
+            acknowledged = cut.sink_release.clone();
+            // The durable group precedes publication. Its downstream Memo can
+            // still be waiting for the very announcement this checkpoint covers.
+            install(&fresh, &cut.parts, cut.sink_release);
+            {
+                let restored = fresh.read().unwrap();
+                compare(
+                    cut.answer,
+                    at_reply(&**restored.as_ref().unwrap(), &mut |p| read(p)),
+                );
+            }
+            let mut restart = Targets::default();
+            restart.add_sinks(&program);
+            restart.run_with_workers(1, 1, &mut PauseAtOnce).unwrap();
+            assert_eq!(
+                fresh_sink.written_so_far(),
+                Err(crate::interpreter::SinkReadError::NothingWritten),
+                "a persisted delivery must not be sent again after recovery"
+            );
+        } else {
+            verify(&fresh, cut);
+        }
     }
 }
 
@@ -694,6 +790,420 @@ fn loop_body_at_each_boundary(#[values(false, true)] live: bool) {
             &expected,
             sink.value().unwrap().as_function(),
             "loop cut {index} replays only the remaining answer"
+        );
+    }
+}
+enum Workload {
+    Run(usize),
+    Refuse,
+}
+fn ahead_run(
+    writers: usize,
+    conflict: bool,
+    workers: usize,
+    rows: usize,
+    disk: bool,
+    serial: bool,
+    workload: Workload,
+) {
+    let (count, fail) = match workload {
+        Workload::Run(n) => (n, false),
+        Workload::Refuse => (8, true),
+    };
+    use crate::interpreter::durability::{
+        committer::{CheckpointCommitter, CheckpointStorage, MemoryStorage},
+        records::{Batch, CheckpointError, CheckpointKey, Partition},
+        redb_storage::{RedbStorage, TempFile},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    struct Storage {
+        inner: Arc<dyn CheckpointStorage>,
+        calls: AtomicUsize,
+        batches: AtomicUsize,
+    }
+    impl CheckpointStorage for Storage {
+        fn open(
+            &self,
+            key: u64,
+        ) -> Result<std::collections::HashMap<CheckpointKey, Vec<u8>>, CheckpointError> {
+            self.inner.open(key)
+        }
+        fn commit(&self, file: Partition, batches: Vec<Batch>) -> Result<(), CheckpointError> {
+            self.calls.fetch_add(1, Relaxed);
+            self.batches.fetch_add(batches.len(), Relaxed);
+            self.inner.commit(file, batches)
+        }
+        fn partition(
+            &self,
+            owner: crate::interpreter::durability::records::CheckpointFile,
+        ) -> Partition {
+            self.inner.partition(owner)
+        }
+    }
+    let mut text = String::from("out = test_sink()\n");
+    let keys = if conflict { 1 } else { writers };
+    for k in 0..keys {
+        text += &format!("pool{k}: Cell(Int) := 0\n");
+    }
+    if !conflict {
+        text += "audit: Cell(Int) := 0\n";
+    }
+    for j in 0..writers {
+        let k = j % keys;
+        let data = vec!["1"; count / writers].join(", ");
+        text += &formatdoc! {"
+            for x in [{data}]:
+                with begin():
+                    pool{k} := pool{k} + x
+        "};
+        if !conflict {
+            text += "        audit := x\n";
+        }
+    }
+    text += "out << (";
+    text += &(0..keys)
+        .map(|k| format!("await_final(pool{k})"))
+        .collect::<Vec<_>>()
+        .join(" + ");
+    if !conflict {
+        text += " + await_final(audit) - 1";
+    }
+    text += ")\n";
+    let mut ctx = GlobalContext::default();
+    let sink = ctx.register_test_sink("out");
+    let program = compile_program(&mut ctx, &LoadedProgram::test(&text), Box::new(|| {})).unwrap();
+    let root = program
+        .outputs
+        .iter()
+        .find(|o| o.name == "out")
+        .unwrap()
+        .sink_consumer
+        .as_ref()
+        .unwrap()
+        .producer_slot()
+        .clone();
+    let mut graph = Graph::default();
+    graph.walk(&**root.read().unwrap().as_ref().unwrap());
+    let store = graph.store.unwrap();
+    let file = disk.then(TempFile::new);
+    let memory = Arc::new(MemoryStorage::default());
+    let inner: Arc<dyn CheckpointStorage> = if let Some(file) = &file {
+        Arc::new(RedbStorage::create(&file.0).unwrap())
+    } else {
+        memory.clone()
+    };
+    let storage = Arc::new(Storage {
+        inner,
+        calls: AtomicUsize::new(0),
+        batches: AtomicUsize::new(0),
+    });
+    let committer = Arc::new(CheckpointCommitter::new(storage.clone()));
+    committer.open(1127).unwrap();
+    if fail {
+        memory.fail_commits();
+    }
+    crate::interpreter::durability::bind_transactions(
+        committer.clone(),
+        &[(store.clone(), graph.handles)],
+    );
+    store
+        .read()
+        .as_transaction_store()
+        .unwrap()
+        .measure_ahead(writers, serial);
+    let mut targets = Targets::default();
+    targets.add_sinks(&program);
+    let start = std::time::Instant::now();
+    let end = targets.run_with_workers(rows, workers, &mut PauseAtOnce);
+    let us = start.elapsed().as_micros();
+    if fail {
+        let Err(reason) = end else {
+            panic!("storage refusal terminates the run")
+        };
+        assert!(reason.to_string().contains("disk is full"), "{reason}");
+        for again in [1, 4] {
+            let Err(next) = targets.run_with_workers(rows, again, &mut PauseAtOnce) else {
+                panic!("a failed checkpoint ends this graph permanently")
+            };
+            assert_eq!(
+                next.to_string(),
+                reason.to_string(),
+                "every re-entry reports the first storage error"
+            );
+        }
+        return;
+    }
+    assert!(matches!(
+        end.unwrap(),
+        crate::interpreter::dispatcher::Ended::Done(_)
+    ));
+    assert_eq!(
+        sink.value().unwrap().as_function()[0].output,
+        Value::Int(count as i64),
+        "each increment commits exactly once"
+    );
+    let (peak, attempts, held, lag, waited) =
+        store.read().as_transaction_store().unwrap().ahead_stats();
+    eprintln!(
+        "VALIDATE {writers} {conflict} {workers} {rows} {disk} {serial} {count} {us} {} {} {peak} {attempts} {held} {lag} {waited}",
+        storage.calls.load(Relaxed),
+        storage.batches.load(Relaxed)
+    );
+}
+
+#[test]
+fn ahead_refusal() {
+    for workers in [1, 4] {
+        ahead_run(2, false, workers, 1, false, false, Workload::Refuse);
+    }
+}
+
+#[test]
+fn ahead_progress() {
+    for workers in [1, 4] {
+        for conflict in [false, true] {
+            ahead_run(2, conflict, workers, 1, false, false, Workload::Run(8));
+        }
+    }
+}
+
+#[test]
+#[ignore = "release comparison on cambra-mac"]
+fn ahead_benchmark() {
+    for trial in 0..5 {
+        for disk in [false, true] {
+            for workers in [1, 4] {
+                for rows in [1, 32] {
+                    for writers in [4, 2, 1] {
+                        for conflict in [false, true] {
+                            if writers == 1 && conflict {
+                                continue;
+                            }
+                            for serial in [trial % 2 == 0, trial % 2 != 0] {
+                                ahead_run(
+                                    writers,
+                                    conflict,
+                                    workers,
+                                    rows,
+                                    disk,
+                                    serial,
+                                    Workload::Run(96),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+#[cfg(test)]
+type TransactionFrame = Vec<(Vec<u8>, Vec<u8>)>;
+#[cfg(test)]
+struct HoldDecisions {
+    store: StoreCell,
+    writer: Arc<crate::interpreter::durability::committer::CheckpointCommitter>,
+    seen: Arc<Mutex<Vec<TransactionFrame>>>,
+    members: usize,
+}
+impl RunObserver for HoldDecisions {
+    fn configure_dispatcher(&mut self, dispatcher: &mut Dispatcher) {
+        use crate::interpreter::durability::records::CheckpointKey;
+        let writer = self.writer.clone();
+        let store = self.store.clone();
+        let seen = self.seen.clone();
+        let members = self.members;
+        dispatcher.after_morsel = Some(Arc::new(move || {
+            let mut seen = seen.lock().unwrap();
+            let producer = store.read();
+            let tx = producer.as_transaction_store().unwrap();
+            let (attempts, visible) = tx.attempt_counts();
+            if seen.is_empty() && attempts == 1 {
+                assert_eq!(
+                    visible, 0,
+                    "a validation cannot publish before its checkpoint commits"
+                );
+                return;
+            }
+            if attempts >= 2 && seen.is_empty() {
+                assert_eq!(
+                    visible, 0,
+                    "one worker validates both proposals while the disk is held"
+                );
+                assert_eq!(writer.uncommitted(), 2);
+                writer.flush_first(1);
+            } else if seen.len() == 1 {
+                if visible == 0 {
+                    return;
+                }
+                assert_eq!(
+                    visible, 1,
+                    "only the covered decision is visible while the next is held"
+                );
+                assert_eq!(
+                    attempts, 2,
+                    "a stale item cannot retry on an earlier checkpoint at the same tick"
+                );
+                writer.flush_first(1);
+            } else {
+                writer.flush();
+                return;
+            }
+            let records = writer.crashed().open(1127).unwrap();
+            seen.push(
+                (0..members)
+                    .map(|i| {
+                        (
+                            records[&CheckpointKey::State(i)].clone(),
+                            records[&CheckpointKey::Released(i)].clone(),
+                        )
+                    })
+                    .collect(),
+            );
+        }));
+    }
+    fn drained(&mut self, _: bool) -> std::ops::ControlFlow<()> {
+        std::ops::ControlFlow::Break(())
+    }
+}
+
+#[test]
+fn ahead_held_stale_retry() {
+    use crate::interpreter::durability::{bind_transactions, committer::CheckpointCommitter};
+    let text = indoc::indoc! {r#"
+        out = test_sink()
+        pool: Cell(Int) := 0
+        for x in [1]:
+            with begin():
+                pool := pool + x
+        for y in [2]:
+            with begin():
+                pool := pool + y
+        out << await_final(pool)
+    "#};
+    let build = || {
+        let mut ctx = GlobalContext::default();
+        let sink = ctx.register_test_sink("out");
+        let program =
+            compile_program(&mut ctx, &LoadedProgram::test(text), Box::new(|| {})).unwrap();
+        let root = program
+            .outputs
+            .iter()
+            .find(|o| o.name == "out")
+            .unwrap()
+            .sink_consumer
+            .as_ref()
+            .unwrap()
+            .producer_slot()
+            .clone();
+        (program, sink, root)
+    };
+    let (program, sink, root) = build();
+    let mut graph = Graph::default();
+    graph.walk(&**root.read().unwrap().as_ref().unwrap());
+    let store = graph.store.unwrap();
+    let writer = Arc::new(CheckpointCommitter::in_memory());
+    writer.open(1127).unwrap();
+    writer.commit_at_steps();
+    let mut observer = HoldDecisions {
+        store: store.clone(),
+        writer: writer.clone(),
+        seen: Default::default(),
+        members: graph.handles.len() + 1,
+    };
+    bind_transactions(writer, &[(store, graph.handles)]);
+    let mut targets = Targets::default();
+    targets.add_sinks(&program);
+    targets.run_with_workers(1, 1, &mut observer).unwrap();
+    assert_eq!(sink.value().unwrap().as_function()[0].output, Value::Int(3));
+    let seen = observer.seen.lock().unwrap();
+    assert_eq!(
+        seen.len(),
+        2,
+        "both increments reached the store before either was durable"
+    );
+    let released = root
+        .read()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .tiling()
+        .empty_guard();
+    let disk_frame = |i: usize| (seen[i].clone(), checkpoint::encode("release", &released));
+    for stop in 1..=3 {
+        let (frame, _) =
+            crate::interpreter::durability::disk_cuts::crash(&disk_frame(0), &disk_frame(1), stop);
+        assert_eq!(
+            frame,
+            seen[usize::from(stop == 3)],
+            "redb exposes exactly the last committed outcome at the unchanged clock"
+        );
+    }
+    for (i, frame) in seen.iter().enumerate() {
+        let bytes = &frame.last().unwrap().0;
+        let outcomes = crate::interpreter::commit_operator::saved_attempts(bytes);
+        assert_eq!(
+            outcomes.iter().flatten().filter(|a| !a.committed).count(),
+            i,
+            "the second batch covers one rejection"
+        );
+        assert_eq!(
+            crate::interpreter::commit_operator::saved_frontier(bytes),
+            crate::interpreter::commit_operator::saved_frontier(&seen[0].last().unwrap().0),
+            "a rejected attempt consumes no tick"
+        );
+        let (fresh, answer, slot) = build();
+        let released = slot
+            .read()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .tiling()
+            .empty_guard();
+        install(&slot, frame, released);
+        let mut resumed = Graph::default();
+        resumed.walk(&**slot.read().unwrap().as_ref().unwrap());
+        let next = Arc::new(CheckpointCommitter::in_memory());
+        next.open(1127).unwrap();
+        bind_transactions(next.clone(), &[(resumed.store.unwrap(), resumed.handles)]);
+        let mut restart = Targets::default();
+        restart.add_sinks(&fresh);
+        restart.run_with_workers(1, 4, &mut PauseAtOnce).unwrap();
+        assert!(
+            next.written() > 0 && next.uncommitted() == 0,
+            "restart covers its offline retry before returning"
+        );
+        use crate::interpreter::durability::records::CheckpointKey;
+        let durable = next.crashed().open(1127).unwrap();
+        let accepted = crate::interpreter::commit_operator::saved_attempts(
+            &durable[&CheckpointKey::State(frame.len() - 1)],
+        );
+
+        assert_eq!(
+            accepted.len(),
+            2,
+            "the recovered group retains both writers"
+        );
+        for (prior, final_outcome) in outcomes.iter().zip(&accepted) {
+            let done = final_outcome.as_ref().unwrap();
+            assert!(
+                done.committed,
+                "both writes are durable after offline retry"
+            );
+            // A crash before the rejection can let the second writer start
+            // on the newer snapshot without ever making a stale attempt.
+            let Some(prior) = prior else { continue };
+            assert_eq!(done.item, prior.item, "retry preserves the original item");
+            assert_eq!(
+                done.step,
+                prior.step + u64::from(!prior.committed),
+                "only the rejected writer advances its proposal step"
+            );
+        }
+        assert_eq!(
+            answer.value().unwrap().as_function()[0].output,
+            Value::Int(3),
+            "both crash cuts retry the unfinished item without new input"
         );
     }
 }
