@@ -106,17 +106,6 @@ pub trait Consumer: Send + Sync {
         Readiness::Region
     }
 
-    /// The writer whose attempt decisions this direct store subscription reads, if any.
-    fn attempt_writer(&self) -> Option<usize> {
-        None
-    }
-
-    /// The transaction store key whose closure completes this direct subscription of the store,
-    /// if any.
-    fn completion_key(&self) -> Option<&Value> {
-        None
-    }
-
     /// Record an announced region and deliver it toward its dispatcher entries.
     ///
     /// It takes `&self`, so delivery takes no lock on the consumer: state it records sits behind
@@ -151,10 +140,6 @@ impl<C: Consumer + ?Sized> Consumer for Weak<C> {
 impl Consumer for Box<dyn Consumer> {
     fn readiness(&self) -> Readiness {
         (**self).readiness()
-    }
-
-    fn completion_key(&self) -> Option<&Value> {
-        (**self).completion_key()
     }
 
     fn notify(&self, region: &Projection, landing: &mut dispatcher::Landing<'_>) {

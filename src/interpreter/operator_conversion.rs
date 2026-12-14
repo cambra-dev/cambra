@@ -4133,8 +4133,8 @@ fn build_commit_store(
     let mut seed_ops: Vec<(Value, Arc<dyn TileOperator>)> = Vec::new();
     let continues = ctx.store_continues(keys, paths);
 
-    // The store-wide per-commit value extent types a *proposal's* read and write set
-    // cells (`proposal_stream_tiling`). One cell holds every key the writer touches, so
+    // The store-wide per-commit value extent types a *proposal's* write set
+    // cell (`proposal_stream_tiling`). One cell holds every key the writer touches, so
     // the extent must describe them all: for a heterogeneous multi-key store
     // (`Cell(String)` + `Cell(Int)`) it is the union of the distinct per-key
     // extents, not whichever key was iterated last. A homogeneous store collapses the
@@ -4230,7 +4230,12 @@ fn build_commit_store(
         }
     }
 
-    let commit = CommitOperator::with_seed_ops(seed_ops, store_values, writer_write_keys);
+    let read_keys: Vec<Vec<Value>> = writers
+        .iter()
+        .map(|w| w.read_keys.iter().map(runtime_key).collect())
+        .collect();
+    let commit =
+        CommitOperator::with_seed_ops(seed_ops, store_values, read_keys.clone(), writer_write_keys);
     let setters: Vec<_> = (0..writers.len())
         .map(|k| commit.writer_input_setter(k))
         .collect();
@@ -4324,10 +4329,10 @@ fn build_commit_store(
         let driver = TransactDriver::new(
             // The driver is placed inside this store by `set_writer` below, so
             // its read of the store is a recurrence rather than a reader.
-            store_fan.recurrence_slot(),
+            store_fan.current_recurrence_slot(),
             writer,
             source_op,
-            w.read_keys.iter().map(runtime_key).collect(),
+            read_keys[writer].clone(),
             read_extents,
             item_extent,
             drive_resume,
@@ -4377,12 +4382,8 @@ fn build_commit_store(
             tap_fields.push(field);
         }
         let writer = CommitWriter::new(
-            // The writer *is* this store's input, so its read of the store is a
-            // recurrence. `driver_fan` is a sibling, and held as a reader.
-            store_fan.recurrence_slot(),
             body_op,
             driver_fan.slot(),
-            w.read_keys.iter().map(runtime_key).collect(),
             write_keys,
             tap_fields.iter().map(Label::runtime_key).collect(),
             key_extent.clone(),
