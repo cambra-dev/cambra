@@ -5,8 +5,10 @@
 //! that quotes a reworded message, or refuses a form main now accepts, misleads it. [`ROWS`] holds
 //! a program or two per row:
 //!
-//! - a **refused** program commits the habit. Its diagnostic contains the text the case names, and
-//!   the row's diagnostic cell quotes that same text, so the test and the table cannot disagree;
+//! - a **refused** program commits the habit. Loading or compiling it fails with a diagnostic that
+//!   contains the text the case names, and the row's diagnostic cell quotes that same text, so the
+//!   test and the table cannot disagree. A refused program is never run, and a panic never stands
+//!   for the refusal;
 //! - a program with a **value** is written in the CHL form the row gives, and runs to that value.
 //!
 //! [`every_row_holds_on_main`] runs them all and reports every row that fails.
@@ -17,7 +19,7 @@ use std::collections::BTreeSet;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 
-use cambra::ccl::context::{CompileResultExt, GlobalContext, compile_program};
+use cambra::ccl::context::{GlobalContext, compile_program, render_errors};
 use cambra::ccl::load::{InMemory, LoadedProgram, RootFile};
 use indoc::indoc;
 
@@ -33,7 +35,7 @@ const TABLE: &str = include_str!(concat!(
 
 /// What a case's program does on main.
 enum Expect {
-    /// Compiling or running fails with a message containing this text.
+    /// Loading or compiling fails with a diagnostic containing this text.
     Refused(&'static str),
     /// The program's result, in the form `tile_to_canonical` renders.
     Value(&'static str),
@@ -89,16 +91,10 @@ const fn row(habit: &'static str, cases: &'static [Case]) -> Row {
 }
 
 /// Rows no program decides, each with the reason.
-const UNCHECKED: &[(&str, &str)] = &[
-    (
-        "statements with side effects run top to bottom",
-        "the row states the ordering model; the skill's examples exercise it",
-    ),
-    (
-        "a loop relying on iteration order",
-        "an unordered loop's order is not observable in a one-thread run",
-    ),
-];
+const UNCHECKED: &[(&str, &str)] = &[(
+    "statements with side effects run top to bottom",
+    "the row states the ordering model; the skill's examples exercise it",
+)];
 
 const ROWS: &[Row] = &[
     // ---- Values and syntax
@@ -198,6 +194,13 @@ const ROWS: &[Row] = &[
     row(
         "`7 / 2`, `7 % 2`",
         &[
+            refused(
+                indoc! {"
+                    x = 7 / 2
+                    x
+                "},
+                "lex error",
+            ),
             refused(
                 indoc! {"
                     x = 7 / 2
@@ -923,6 +926,18 @@ const ROWS: &[Row] = &[
             "parse error",
         )],
     ),
+    row(
+        "a loop relying on iteration order",
+        &[value(
+            indoc! {r#"
+                acc := ""
+                for s in ["a", "b", "c"]:
+                    acc := acc + s
+                acc
+            "#},
+            "\"abc\"",
+        )],
+    ),
     // ---- State and transactions
     row(
         "`out = []` then `out.append(v)`",
@@ -1513,21 +1528,51 @@ fn load(case: &Case) -> Result<LoadedProgram, String> {
     loaded
 }
 
-/// The program's result in canonical form, or the message it fails with.
-fn outcome(case: &Case) -> Result<String, String> {
-    let loaded = load(case)?;
-    let run = || {
-        let mut ctx = GlobalContext::default();
-        let mut compiled =
-            compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
-        let mut tile = cambra::interpreter::dispatcher::run_program(&mut compiled, 1)
-            .expect("program dispatches")
-            .main
-            .expect("program has a main output");
-        tile.compact();
-        tile_to_canonical(tile)
+/// What a case's program did on this build.
+enum Outcome {
+    /// Loading or compiling returned these diagnostics, rendered.
+    Refused(String),
+    /// The program compiled, and its case expects a refusal, so it was not run.
+    Compiled,
+    /// The program ran to this result, in canonical form.
+    Value(String),
+    /// The program failed without a diagnostic: the compiler or the interpreter panicked, the
+    /// planner refused it, or it has no result.
+    Failed(String),
+}
+
+/// `body`'s result, or the message it panics with.
+fn catching<T>(body: impl FnOnce() -> T) -> Result<T, String> {
+    quietly(|| panic::catch_unwind(AssertUnwindSafe(body))).map_err(|panic| panic_message(&*panic))
+}
+
+fn outcome(case: &Case) -> Outcome {
+    let loaded = match load(case) {
+        Ok(loaded) => loaded,
+        Err(message) => return Outcome::Refused(message),
     };
-    quietly(|| panic::catch_unwind(AssertUnwindSafe(run))).map_err(|panic| panic_message(&*panic))
+    let mut ctx = GlobalContext::default();
+    let mut compiled = match catching(|| compile_program(&mut ctx, &loaded, Box::new(|| {}))) {
+        Ok(Ok(compiled)) => compiled,
+        Ok(Err(errors)) => return Outcome::Refused(render_errors(&errors, loaded.sources())),
+        Err(panic) => return Outcome::Failed(panic),
+    };
+    // A habit that compiles is reported without running it, since a program that serves HTTP
+    // runs until it is stopped.
+    if matches!(case.expect, Expect::Refused(_)) {
+        return Outcome::Compiled;
+    }
+    let run = || {
+        let finished = cambra::interpreter::dispatcher::run_program(&mut compiled, 1)
+            .map_err(|refused| format!("the planner refuses the program: {refused}"))?;
+        let mut tile = finished.main.ok_or("the program has no main output")?;
+        tile.compact();
+        Ok::<_, String>(tile_to_canonical(tile))
+    };
+    match catching(run) {
+        Ok(Ok(value)) => Outcome::Value(value),
+        Ok(Err(message)) | Err(message) => Outcome::Failed(message),
+    }
 }
 
 /// The diagnostic lines of a rendered failure, for a report that fits a terminal.
@@ -1550,29 +1595,41 @@ fn brief(message: &str) -> String {
 fn failure(case: &Case, table: &TableRow) -> Option<String> {
     let program = case.root.trim_end().replace('\n', "\n        ");
     match (&case.expect, outcome(case)) {
-        (Expect::Value(expected), Ok(actual)) if actual.trim() == *expected => None,
-        (Expect::Value(expected), Ok(actual)) => Some(format!(
+        (_, Outcome::Failed(message)) => Some(format!(
+            "the program fails without a diagnostic ({}):\n        {program}",
+            brief(&message)
+        )),
+        (Expect::Value(expected), Outcome::Value(actual)) if actual.trim() == *expected => None,
+        (Expect::Value(expected), Outcome::Value(actual)) => Some(format!(
             "the CHL form gives `{}`, not `{expected}`:\n        {program}",
             actual.trim()
         )),
-        (Expect::Value(_), Err(message)) => Some(format!(
+        (Expect::Value(_), Outcome::Refused(message)) => Some(format!(
             "the CHL form is refused ({}):\n        {program}",
             brief(&message)
         )),
-        (Expect::Refused(diagnostic), Ok(actual)) => Some(format!(
-            "the habit runs and gives `{}`, where the row quotes `{diagnostic}`:\n        {program}",
-            actual.trim()
+        (Expect::Value(_), Outcome::Compiled) | (Expect::Refused(_), Outcome::Value(_)) => {
+            unreachable!("`outcome` runs a program exactly when its case expects a value")
+        }
+        (Expect::Refused(diagnostic), Outcome::Compiled) => Some(format!(
+            "the habit compiles, where the row quotes `{diagnostic}`:\n        {program}"
         )),
-        (Expect::Refused(diagnostic), Err(message)) if !message.contains(diagnostic) => {
+        (Expect::Refused(diagnostic), Outcome::Refused(message))
+            if !message.contains(diagnostic) =>
+        {
             Some(format!(
                 "the habit's diagnostic is no longer `{diagnostic}` ({}):\n        {program}",
                 brief(&message)
             ))
         }
-        (Expect::Refused(diagnostic), Err(_)) if !table.diagnostic.contains(diagnostic) => Some(
-            format!("main prints `{diagnostic}`, and the row's diagnostic cell does not quote it"),
-        ),
-        (Expect::Refused(_), Err(_)) => None,
+        (Expect::Refused(diagnostic), Outcome::Refused(_))
+            if !table.diagnostic.contains(diagnostic) =>
+        {
+            Some(format!(
+                "main prints `{diagnostic}`, and the row's diagnostic cell does not quote it"
+            ))
+        }
+        (Expect::Refused(_), Outcome::Refused(_)) => None,
     }
 }
 
@@ -1617,6 +1674,11 @@ fn every_row_is_checked() {
         ROWS.len() + UNCHECKED.len(),
         checked.len() + unchecked.len(),
         "`ROWS` or `UNCHECKED` names a row twice"
+    );
+    let both: Vec<&&str> = checked.intersection(&unchecked).collect();
+    assert!(
+        both.is_empty(),
+        "`ROWS` and `UNCHECKED` both name these rows: {both:#?}"
     );
 
     let listed: BTreeSet<&str> = checked.union(&unchecked).copied().collect();
