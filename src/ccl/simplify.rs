@@ -1137,7 +1137,7 @@ fn builtin_preserves_domain(builtin: &Builtin) -> bool {
         Builtin::EmptyMap
         | Builtin::Curry
         | Builtin::CurryOver
-        | Builtin::StrengthOver
+        | Builtin::StrengthOver(_)
         | Builtin::MapDomain
         | Builtin::Compose
         | Builtin::Converse
@@ -1234,7 +1234,7 @@ fn try_constant_strength_source(expr: &mut Expr) -> bool {
     let TypedExprNode::Apply { argument, function } = &expr.node else {
         return false;
     };
-    if !is_builtin(function, Builtin::StrengthOver) {
+    if !is_builtin(function, Builtin::StrengthOver(1)) {
         return false;
     }
     let TypedExprNode::Tuple(operands) = &argument.node else {
