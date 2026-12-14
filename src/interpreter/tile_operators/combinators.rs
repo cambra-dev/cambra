@@ -3593,6 +3593,88 @@ mod tests {
         assert!(!released([1, 2]), "{upstream:?}");
     }
 
+    #[test]
+    fn durable_converse_replays_translated_holes_before_the_first_pull() {
+        use crate::interpreter::{
+            DataSink,
+            dispatcher::in_pipeline_for_test,
+            durability::{
+                committer::CheckpointCommitter,
+                redb_storage::{RedbStorage, TempFile},
+                session::Session,
+            },
+            sinks::{ProducerSlot, SinkConsumer},
+        };
+        struct Output;
+        impl DataSink for Output {
+            fn process(&self, _: &Tile) {
+                unreachable!()
+            }
+        }
+        let path = TempFile::new();
+        for restart in 0..3 {
+            let writer = Arc::new(CheckpointCommitter::new(Arc::new(
+                RedbStorage::create(&path.0).unwrap(),
+            )));
+            let records = writer.open(1125).unwrap();
+            let (converse, next) = growing_nested_converse();
+            let input = converse.input.clone();
+            let id = converse.subscription_id();
+            let slot: ProducerSlot = Arc::new(RwLock::new(Some(Box::new(converse))));
+            let sink = Arc::new(SinkConsumer::over(slot.clone(), Arc::new(Output)));
+            let _session = Session::install(
+                writer.clone(),
+                records,
+                vec![],
+                std::slice::from_ref(&sink),
+                1,
+            )
+            .unwrap();
+            let covered = |key| {
+                input
+                    .local_obsolete_guard()
+                    .covers_path(&[Value::Int(1), Value::Int(key)])
+            };
+            assert_eq!(
+                covered(0),
+                restart > 0,
+                "recovery replays translated keys before reading their values"
+            );
+            assert_eq!(
+                covered(3),
+                restart == 2,
+                "a late mapping survives the next reopen"
+            );
+            assert!(!covered(2), "a hole belongs to another group");
+            if restart == 2 {
+                continue;
+            }
+            if restart == 1 {
+                *next.write().unwrap() = growing_rows(&[10, 10, 20, 10], &[10]);
+            }
+            in_pipeline_for_test(|| {
+                let read = slot.read().unwrap();
+                let p = read.as_ref().unwrap();
+                let _ = p.get(p.tiling().universal_guard());
+            });
+            let g = under_a_row(TileGuard::Function(FunctionGuard::Domain(
+                Predicate::exactly(&[Value::Int(1), Value::Int(10)]),
+            )));
+            sink.release_delivery(id, g);
+            sink.record_delivery(id, false).unwrap();
+            writer.wait_for_releases().unwrap();
+            assert!(
+                covered(0) && covered(1) && !covered(2),
+                "only members of the released group can be reclaimed"
+            );
+            assert_eq!(
+                covered(3),
+                restart == 1,
+                "a repeated release covers a late mapping without another distinct release"
+            );
+        }
+    }
+
     /// A row that arrives after its group was released is reclaimed on the next release:
     /// row 1's key 3 joins its released group 10.
     #[test]

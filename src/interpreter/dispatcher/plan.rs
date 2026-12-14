@@ -221,7 +221,7 @@ fn run_into(
         program.outputs[*at].producer = producer;
     }
     let planned = result?;
-    complete_sinks(&targets);
+    complete_sinks(&targets)?;
     Ok(planned)
 }
 
@@ -250,12 +250,15 @@ impl Drop for MainGivenBackOnUnwind<'_> {
 
 /// Reconcile terminal output after every pipeline finishes and signal each sink's completion.
 /// Producers answer from completed breakers and are released whole.
-fn complete_sinks(targets: &[RunTarget]) {
+fn complete_sinks(targets: &[RunTarget]) -> Result<(), Refused> {
     for (_, _, entry) in targets {
         if let TargetEntry::Sink(consumer) = entry {
-            consumer.complete();
+            consumer
+                .try_complete()
+                .map_err(|e| Refused::Subscription(e.to_string()))?;
         }
     }
+    Ok(())
 }
 
 /// What a run's driver is told at a run's boundaries, on the run's thread, inside the run
@@ -299,6 +302,154 @@ pub enum Ended {
 #[derive(Default)]
 pub struct Targets(Vec<RunTarget>);
 
+/// A fixed set of subscriptions bound to one checkpoint file. Rebuild the graph
+/// on failure. A resumed run must have the same executable, program and input positions.
+pub struct DurableTargets {
+    targets: Targets,
+    storage: Binding,
+    failed: bool,
+}
+struct Binding {
+    writer: Arc<crate::interpreter::durability::committer::CheckpointCommitter>,
+    records: Option<HashMap<crate::interpreter::durability::records::CheckpointKey, Vec<u8>>>,
+    session: Option<Arc<crate::interpreter::durability::session::Session>>,
+}
+impl Targets {
+    /// Use a fresh graph for a single checkpoint file. The caller supplies a stable
+    /// program identity and replayable sources. Live source admission is separate.
+    ///
+    /// # Errors
+    /// Returns the storage error or a mismatched program identity.
+    pub fn checkpointed(
+        self,
+        path: impl AsRef<std::path::Path>,
+        program: u64,
+    ) -> Result<DurableTargets, Refused> {
+        use crate::interpreter::durability::{
+            committer::CheckpointCommitter, redb_storage::RedbStorage,
+        };
+        let backend =
+            RedbStorage::create(path).map_err(|e| Refused::Subscription(e.to_string()))?;
+        self.bind(
+            Arc::new(CheckpointCommitter::new(Arc::new(backend))),
+            program,
+        )
+    }
+    pub(crate) fn bind(
+        self,
+        writer: Arc<crate::interpreter::durability::committer::CheckpointCommitter>,
+        program: u64,
+    ) -> Result<DurableTargets, Refused> {
+        let records = writer
+            .open(program)
+            .map_err(|e| Refused::Subscription(e.to_string()))?;
+        Ok(DurableTargets {
+            targets: self,
+            storage: Binding {
+                writer,
+                records: Some(records),
+                session: None,
+            },
+            failed: false,
+        })
+    }
+}
+impl DurableTargets {
+    /// Run until completion or pause. Reuse this handle after a pause.
+    ///
+    /// # Errors
+    /// A failed subscription, storage error or incompatible graph ends the run.
+    pub fn run(
+        &mut self,
+        rows: usize,
+        workers: usize,
+        observer: &mut dyn RunObserver,
+    ) -> Result<Ended, Refused> {
+        if self.failed {
+            return Err(Refused::Subscription(
+                "a failed durable run requires a fresh graph".into(),
+            ));
+        }
+        self.failed = true;
+        let targets = &self.targets.0;
+        let ended = run_bound(targets, rows, workers, observer, Some(&mut self.storage))?;
+        if matches!(ended, Ended::Done(_)) {
+            complete_sinks(targets)?;
+        }
+        self.storage
+            .writer
+            .wait_for_releases()
+            .map_err(|e| Refused::Subscription(e.to_string()))?;
+        self.failed = false;
+        Ok(ended)
+    }
+}
+
+impl Planner {
+    fn layouts(&self) -> Vec<crate::interpreter::durability::session::Layout> {
+        use crate::interpreter::durability::session::Layout;
+        // A store owns the chains on paths that lead back to it. Do not
+        // cross another store when looking for its loop body.
+        let mut assigned = vec![false; self.reads.len()];
+        let mut groups = Vec::new();
+        for (id, location) in self.located.iter().enumerate() {
+            let Located::Store { store, .. } = location else {
+                continue;
+            };
+            let mut up = vec![false; assigned.len()];
+            let mut work = vec![id];
+            while let Some(i) = work.pop() {
+                if up[i] || (i != id && !matches!(self.located[i], Located::Chain(_))) {
+                    continue;
+                }
+                up[i] = true;
+                work.extend(self.reads[i].iter().copied());
+            }
+            let mut cycle = vec![false; assigned.len()];
+            cycle[id] = true;
+            loop {
+                let mut changed = false;
+                for (i, deps) in self.reads.iter().enumerate() {
+                    if up[i] && !cycle[i] && deps.iter().any(|d| cycle[*d]) {
+                        cycle[i] = true;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            let mut group = Layout {
+                store: Some(store.clone()),
+                members: vec![],
+                pipelines: vec![id],
+            };
+            for (i, inside) in cycle.into_iter().enumerate() {
+                if inside
+                    && !assigned[i]
+                    && let Located::Chain(member) = &self.located[i]
+                {
+                    group.members.push(member.clone());
+                    group.pipelines.push(i);
+                    assigned[i] = true;
+                }
+            }
+            groups.push(group);
+        }
+        for (i, l) in self.located.iter().enumerate() {
+            if !assigned[i]
+                && let Located::Chain(member) = l
+            {
+                groups.push(Layout {
+                    store: None,
+                    members: vec![member.clone()],
+                    pipelines: vec![i],
+                });
+            }
+        }
+        groups
+    }
+}
 impl Targets {
     /// Every sink output of `program`.
     pub fn add_sinks(&mut self, program: &CompiledProgram) {
@@ -359,7 +510,7 @@ impl Targets {
     ) -> Result<Ended, Refused> {
         let ended = run_targets(&self.0, morsel_rows, workers, observer)?;
         if let Ended::Done(_) = ended {
-            complete_sinks(&self.0);
+            complete_sinks(&self.0)?;
         }
         Ok(ended)
     }
@@ -415,6 +566,16 @@ fn run_targets(
     workers: usize,
     observer: &mut dyn RunObserver,
 ) -> Result<Ended, Refused> {
+    run_bound(targets, morsel_rows, workers, observer, None)
+}
+
+fn run_bound(
+    targets: &[RunTarget],
+    morsel_rows: usize,
+    workers: usize,
+    observer: &mut dyn RunObserver,
+    storage: Option<&mut Binding>,
+) -> Result<Ended, Refused> {
     let _sinks = SinksUnplacedOnUnwind(targets);
     let mut planner = Planner::default();
     let mut sink_pipelines = Vec::new();
@@ -464,6 +625,26 @@ fn run_targets(
                 .clone(),
         })
         .collect();
+    let mut checkpoints = None;
+    if let Some(storage) = storage {
+        if storage.session.is_none() {
+            let prepared = crate::interpreter::durability::session::Session::install(
+                storage.writer.clone(),
+                storage.records.take().expect("a run restores once"),
+                planner.layouts(),
+                &output_subscriptions,
+                planner.located.len(),
+            );
+            match prepared {
+                Ok(session) => storage.session = Some(session),
+                Err(e) => {
+                    unplace(&planner.placements, targets);
+                    return Err(Refused::Subscription(e.to_string()));
+                }
+            }
+        }
+        checkpoints = storage.session.clone();
+    }
     for ((_, _, entry), (pipeline, breaker)) in targets
         .iter()
         .zip(sink_pipelines.iter().zip(&output_subscriptions))
@@ -488,6 +669,7 @@ fn run_targets(
         Located::Chain(handle) => call(&**handle, InputId::ONLY),
     };
     let mut dispatcher = Dispatcher::new(planner.reads.clone(), morsel_rows);
+    dispatcher.checkpoints = checkpoints;
     let mut planned = Vec::new();
     let mut sources: Vec<Leaf> = Vec::new();
     let mut registered = HashMap::new();
@@ -645,6 +827,15 @@ fn run_targets(
             }
         }));
     }
+    if let Some(session) = &dispatcher.checkpoints {
+        let target = Arc::downgrade(&dispatcher);
+        session.writer.on_failure(Box::new(move |reason| {
+            if let Some(dispatcher) = target.upgrade() {
+                let _ = dispatcher.subscription_failure.set(reason);
+                dispatcher.fail();
+            }
+        }));
+    }
     // Finish the first poll before a worker can release any of the opening snapshots.
     let changed = in_a_run(|| {
         poll_sources(
@@ -699,6 +890,10 @@ fn run_targets(
         false => {
             // The next run plans the graph afresh and places what it reaches.
             unplace(&planner.placements, targets);
+            for sink in &output_subscriptions {
+                sink.settle_at_pause()
+                    .map_err(|e| Refused::Subscription(e.to_string()))?;
+            }
             Ended::Paused(planned)
         }
     })

@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::sync::PoisonError;
 
 use super::*;
-use crate::interpreter::DataSink;
 use crate::interpreter::sinks::{ProducerSlot, live_rows};
+use crate::interpreter::{DataSink, SinkDelivery, SinkError, SinkReleases};
 
 /// What a finish read can still see after a delivered group's members are released.
 #[cfg(debug_assertions)]
@@ -152,6 +152,29 @@ impl DataSink for FiniteMain {
     fn process(&self, tile: &Tile) {
         self.answer.append(tile);
     }
+    fn deliver(&self, tile: &Tile, input: SinkDelivery) -> Result<(), SinkError> {
+        self.process(tile);
+        input.buffer_answer();
+        input.release();
+        Ok(())
+    }
+    fn finish_delivery(&self, rest: Option<&Tile>, input: SinkDelivery) -> Result<(), SinkError> {
+        let answer = self.answer.merged(rest).in_key_order();
+        debug_assert!(answer.is_terminal(), "the merged main answer is terminal");
+        let mut input = input;
+        input.guard = crate::interpreter::sinks::sink_release(&*self.target, &answer);
+        let deliveries = input.input.clone();
+        self.target.finish_delivery(Some(&answer), input)?;
+        self.target.flush()?;
+        if deliveries
+            .upgrade()
+            .is_some_and(|r| r.lock().unwrap().outstanding != 0)
+        {
+            return Err(SinkError("flush left the main answer unreleased".into()));
+        }
+        self.answer.clear();
+        Ok(())
+    }
     fn finish(&self, rest: Option<&Tile>) {
         let answer = self.answer.merged(rest).in_key_order();
         debug_assert!(answer.is_terminal(), "the merged main answer is terminal");
@@ -179,6 +202,45 @@ impl DataSink for LiveMain {
                 .store(true, std::sync::atomic::Ordering::Release);
         }
     }
+    fn deliver(&self, tile: &Tile, input: SinkDelivery) -> Result<(), SinkError> {
+        if self
+            .sent_terminal
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            input.mark_terminal();
+            input.release();
+            return Ok(());
+        }
+        if tile.is_terminal() {
+            input.mark_terminal();
+        }
+        self.target.deliver(tile, input)?;
+        #[cfg(debug_assertions)]
+        self.delivered.append(tile);
+        if tile.is_terminal() {
+            self.sent_terminal
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        Ok(())
+    }
+    fn finish_delivery(&self, rest: Option<&Tile>, input: SinkDelivery) -> Result<(), SinkError> {
+        let remaining = rest.filter(|_| {
+            !self
+                .sent_terminal
+                .load(std::sync::atomic::Ordering::Acquire)
+        });
+        #[cfg(debug_assertions)]
+        assert!(
+            self.delivered.merged(remaining).is_terminal()
+                || remaining.is_some_and(Tile::is_terminal),
+            "live main deliveries cover the terminal answer"
+        );
+        // Preserve the coverage check until the subscription's flush succeeds.
+        self.target.finish_delivery(remaining, input)
+    }
+    fn flush(&self) -> Result<(), SinkError> {
+        self.target.flush()
+    }
     fn finish(&self, rest: Option<&Tile>) {
         let remaining = rest.filter(|_| {
             !self
@@ -200,14 +262,212 @@ impl DataSink for LiveMain {
     }
 }
 
-impl SinkConsumer {
-    fn deliver(&self, tile: Tile, _release: &TileGuard) {
-        let tile = live_rows(tile);
-        let _delivery = self.delivery.lock().unwrap_or_else(PoisonError::into_inner);
-        self.sink.target.process(&tile);
-        #[cfg(debug_assertions)]
-        self.sink.record(&tile, _release);
+/// The subscription remembers in-flight positions independently of storage.
+/// Empty deliveries spend one unit so a stream of absent rows also flushes.
+const FLUSH_ROWS: usize = 4096;
+#[derive(Default)]
+pub(crate) struct OutputState {
+    held: Option<TileGuard>,
+    forwarding: bool,
+    id: Option<(&'static str, usize)>,
+    rows: usize,
+    error: Option<SinkError>,
+    // shared-state-ok: delayed releases carry only exact guards back into the subscription.
+    releases: Arc<Mutex<SinkReleases>>,
+}
+impl OutputState {
+    fn delivery(&mut self, id: (&'static str, usize), guard: TileGuard) -> SinkDelivery {
+        assert_eq!(
+            *self.id.get_or_insert(id),
+            id,
+            "a pending delivery belongs to one producer"
+        );
+        self.held = Some(match self.held.take() {
+            Some(old) => old.union(&guard),
+            None => guard.clone(),
+        });
+        self.releases.lock().unwrap().outstanding += 1;
+        SinkDelivery {
+            guard,
+            input: Arc::downgrade(&self.releases),
+        }
     }
+
+    fn flush(&mut self, sink: &dyn DataSink) -> Result<(), SinkError> {
+        sink.flush()?;
+        if self.releases.lock().unwrap().outstanding != 0 {
+            return Err(SinkError("flush left an unreleased delivery".into()));
+        }
+        self.rows = 0;
+        Ok(())
+    }
+
+    fn send(
+        &mut self,
+        consumer: &SinkConsumer,
+        id: (&'static str, usize),
+        mut tile: Tile,
+    ) -> Result<(), SinkError> {
+        // A parallel pull can finish after a peer has persisted overlapping rows.
+        let slot = SinkConsumer::reading(&consumer.producer);
+        let Some(p) = slot.as_ref().filter(|p| p.subscription_id() == id) else {
+            return Ok(());
+        };
+        p.base().cut_issued(Some(p.obsolete_guard()), &mut tile);
+        drop(slot);
+        let target = &*consumer.sink.target;
+        let mut g = crate::interpreter::sinks::sink_release(target, &tile);
+        if let Some(held) = self.held.clone() {
+            if held.subsumes(&g) {
+                return Ok(());
+            }
+            if !g.intersect(&held).is_empty() {
+                // A cumulative statement can still name rows removed from the payload.
+                // Keep independently persisted deliveries disjoint. A partial overlap
+                // without a representable difference must first persist the old rows.
+                if matches!((&g,&held),(TileGuard::Function(FunctionGuard::Domain(a)),TileGuard::Function(FunctionGuard::Domain(b))) if !a.qualifies() && !b.qualifies())
+                {
+                    g = guard_minus(&g, &held);
+                } else {
+                    self.flush(target)?;
+                }
+            }
+            tile.drop_guarded(held);
+        }
+        let tile = live_rows(tile);
+        let input = self.delivery(id, g.clone());
+        target.deliver(&tile, input)?;
+        #[cfg(debug_assertions)]
+        consumer.sink.record(&tile, &g);
+        let rows = match &tile {
+            Tile::DataFunction { domain, .. } => domain.len(),
+            _ => tile.rows(),
+        };
+        self.rows = self.rows.saturating_add(rows.max(1));
+        if tile.is_terminal() || self.rows >= FLUSH_ROWS {
+            self.flush(target)?;
+        }
+        Ok(())
+    }
+}
+
+impl SinkConsumer {
+    fn output_state(&self) -> Result<std::sync::MutexGuard<'_, OutputState>, SinkError> {
+        // A callback that unwound may have staged an uncommitted release.
+        self.delivery
+            .lock()
+            .map_err(|_| SinkError("sink callback unwound during delivery".into()))
+    }
+    // One worker forwards the accumulated releases. A peer can deliver disjoint
+    // rows while upstream is blocked. Held rows remain excluded until the
+    // producer has recorded every release and no delivery is outstanding.
+    fn drain<'a>(
+        &'a self,
+        mut out: std::sync::MutexGuard<'a, OutputState>,
+    ) -> Result<(), SinkError> {
+        if out.forwarding {
+            return Ok(());
+        }
+        out.forwarding = true;
+        loop {
+            if let Some(error) = out.error.clone() {
+                out.forwarding = false;
+                return Err(error);
+            }
+            let (release, terminal, buffered, empty) = {
+                let mut r = out.releases.lock().unwrap();
+                (
+                    r.released.take(),
+                    r.terminal,
+                    r.buffered,
+                    r.outstanding == 0,
+                )
+            };
+            let Some(g) = release else {
+                if empty {
+                    out.held = None;
+                    out.id = None;
+                    out.rows = 0;
+                }
+                out.forwarding = false;
+                return Ok(());
+            };
+            let id = out.id.expect("a released delivery belongs to one producer");
+            drop(out);
+            self.release_delivery(id, g);
+            let result = if buffered && !terminal {
+                Ok(())
+            } else {
+                self.record_delivery(id, terminal)
+            };
+            out = self.output_state()?;
+            if let Err(e) = result {
+                out.forwarding = false;
+                out.error = Some(e.clone());
+                return Err(e);
+            }
+        }
+    }
+
+    pub(crate) fn settle_at_pause(&self) -> Result<(), SinkError> {
+        let mut out = self.output_state()?;
+        if let Some(error) = &out.error {
+            return Err(error.clone());
+        }
+        if out.held.is_some() {
+            out.flush(&*self.sink.target)?;
+            return self.drain(out);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish_answer(
+        &self,
+        id: (&'static str, usize),
+        tile: &Tile,
+        g: TileGuard,
+    ) -> Result<(), SinkError> {
+        // A terminal callback can unwind. No delivery it retained may discharge
+        // a later attempt to finish this subscription.
+        let mut out = OutputState::default();
+        let input = out.delivery(id, g);
+        self.sink.target.finish_delivery(Some(tile), input)?;
+        out.flush(&*self.sink.target)?;
+        let release = out
+            .releases
+            .lock()
+            .unwrap()
+            .released
+            .take()
+            .expect("a successful terminal flush releases its delivery");
+        self.release_delivery(id, release);
+        self.record_delivery(id, true)
+    }
+
+    fn send(&self, guard: TileGuard) -> Result<(), SinkError> {
+        if self.closed() {
+            return Ok(());
+        }
+        // A pull may depend on a peer landing its delivery. Serialize only callbacks.
+        let (id, tile) = {
+            let slot = Self::reading(&self.producer);
+            let p = slot.as_ref().expect("a placed sink holds its producer");
+            (p.subscription_id(), p.get(guard))
+        };
+        let mut out = self.output_state()?;
+        if let Some(error) = &out.error {
+            return Err(error.clone());
+        }
+        if self.closed() {
+            return Ok(());
+        }
+        if let Err(e) = out.send(self, id, tile) {
+            out.error = Some(e.clone());
+            return Err(e);
+        }
+        self.drain(out)
+    }
+
     pub(crate) fn main(producer: ProducerSlot, sink: impl Into<SinkOutput>, live: bool) -> Self {
         let mut sink = sink.into();
         let target = sink.target;
@@ -241,22 +501,18 @@ impl Breaker for SinkConsumer {
     ///
     /// Only the dispatcher pulls this subscription.
     fn consume_impl(&self, _: InputId, guard: TileGuard) {
-        // `get` and `release` take the producer shared, so workers consume several morsels at
-        // once.
-        let slot = Self::reading(&self.producer);
-        let producer = slot.as_ref().expect("a sink has subscribed its producer");
-        let tile = producer.get(guard);
-        let release = crate::interpreter::sinks::sink_release(self.sink.target.as_ref(), &tile);
-        let id = producer.producer_id();
-        drop(slot);
-        self.deliver(tile, &release);
-        self.release_delivery(id, release);
+        self.send(guard).unwrap();
     }
-
-    fn finish(&self, _input: InputId, _: &mut Pushes<'_>) {
-        self.finish_pipeline();
+    fn consume_for_dispatch(&self, _: InputId, guard: TileGuard, pushes: &mut Pushes<'_>) {
+        if let Err(e) = self.send(guard) {
+            pushes.fail_subscription(e.to_string());
+        }
     }
-
+    fn finish(&self, _: InputId, pushes: &mut Pushes<'_>) {
+        if let Err(e) = self.finish_pipeline() {
+            pushes.fail_subscription(e.to_string());
+        }
+    }
     fn input_tiling(&self, _: InputId) -> Tiling {
         Self::reading(&self.producer)
             .as_ref()
@@ -266,11 +522,12 @@ impl Breaker for SinkConsumer {
     }
 
     fn input_released(&self, _: InputId) -> TileGuard {
-        Self::reading(&self.producer)
+        let out = self.delivery.lock().unwrap_or_else(PoisonError::into_inner);
+        let g = Self::reading(&self.producer)
             .as_ref()
-            .expect("a sink has subscribed its producer")
-            .obsolete_guard()
-            .clone()
+            .unwrap()
+            .obsolete_guard();
+        out.held.as_ref().map_or_else(|| g.clone(), |h| g.union(h))
     }
 
     fn as_producer(&self) -> Option<&dyn BreakingProducer> {
@@ -551,14 +808,63 @@ mod tests {
             let sink = Arc::new(Recording::default());
             let breaker = SinkConsumer::main(slot.clone(), sink.clone(), stream);
             breaker.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
+            if stream {
+                breaker.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
+            }
             assert!(obsolete(&slot).is_universal());
             finish(&breaker);
             assert_eq!(sink.0.lock().unwrap().as_slice(), &[tile]);
             assert_eq!(
                 pulls.read().unwrap().as_slice(),
-                &[tiling.universal_guard()]
+                vec![tiling.universal_guard(); 1 + usize::from(stream)]
             );
         }
+    }
+
+    #[rstest_log::rstest]
+    fn terminal_flush_failure_preserves_main_for_retry(#[values(false, true)] live: bool) {
+        struct FailOnce {
+            fail: std::sync::atomic::AtomicBool,
+            answers: Mutex<Vec<Tile>>,
+        }
+        impl DataSink for FailOnce {
+            fn process(&self, tile: &Tile) {
+                self.answers.lock().unwrap().push(tile.clone())
+            }
+            fn flush(&self) -> Result<(), SinkError> {
+                if self.fail.swap(false, Ordering::AcqRel) {
+                    Err(SinkError("first terminal flush failed".into()))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let tiling = Tiling::data_function(
+            Extent::Base(BaseType::Int),
+            Tiling::cells(Extent::Base(BaseType::Int)),
+        );
+        let expected = input(vec![1], Predicate::True);
+        let (spy, _, _) = ProjectionSpy::new(expected.clone(), tiling.clone());
+        let slot: ProducerSlot = Arc::new(RwLock::new(Some(Box::new(spy))));
+        let sink = Arc::new(FailOnce {
+            fail: Default::default(),
+            answers: Default::default(),
+        });
+        let consumer = SinkConsumer::main(slot, sink.clone(), live);
+        consumer.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
+        sink.fail.store(true, Ordering::Release);
+        assert!(
+            consumer.try_complete().is_err(),
+            "an unsuccessful flush cannot complete the subscription"
+        );
+        consumer.try_complete().unwrap();
+        consumer.try_complete().unwrap();
+        let answers = sink.answers.lock().unwrap();
+        assert_eq!(
+            *answers,
+            vec![expected; if live { 1 } else { 2 }],
+            "only the unflushed finite answer needs another delivery"
+        );
     }
 
     #[test]
@@ -905,5 +1211,174 @@ mod tests {
             &producer,
             &SinkOutput::new(Arc::new(Counting::default())),
         );
+    }
+
+    #[derive(Default)]
+    struct Buffered {
+        pending: Mutex<Vec<SinkDelivery>>,
+        received: AtomicUsize,
+        fail: std::sync::atomic::AtomicBool,
+    }
+    impl DataSink for Buffered {
+        fn process(&self, _: &Tile) {}
+        fn deliver(&self, _: &Tile, input: SinkDelivery) -> Result<(), SinkError> {
+            self.pending.lock().unwrap().push(input);
+            self.received.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+        fn flush(&self) -> Result<(), SinkError> {
+            if self.fail.load(Ordering::Acquire) {
+                return Err(SinkError("refused flush".into()));
+            }
+            for input in self.pending.lock().unwrap().drain(..).rev() {
+                input.release();
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn panicking_delivery_cannot_be_acknowledged_by_a_disjoint_peer() {
+        struct PanicOnce;
+        impl DataSink for PanicOnce {
+            fn process(&self, _: &Tile) {
+                unreachable!()
+            }
+            fn deliver(&self, _: &Tile, input: SinkDelivery) -> Result<(), SinkError> {
+                let first = input.guard() == &keys(vec![1]);
+                input.release();
+                if first {
+                    panic!("delivery unwound after staging a release")
+                }
+                Ok(())
+            }
+        }
+        let t = Tiling::data_function(
+            Extent::Base(BaseType::Int),
+            Tiling::cells(Extent::Base(BaseType::Int)),
+        );
+        let (spy, _, _) = ProjectionSpy::new(input(vec![1, 2], Predicate::True), t);
+        let slot: ProducerSlot = Arc::new(RwLock::new(Some(Box::new(spy))));
+        let consumer = SinkConsumer::over(slot.clone(), Arc::new(PanicOnce));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            consumer.send(keys(vec![1]))
+        }));
+        assert!(result.is_err(), "the first callback unwinds");
+        assert!(
+            consumer.send(keys(vec![2])).is_err(),
+            "a peer must refuse the poisoned subscription"
+        );
+        assert!(
+            consumer.settle_at_pause().is_err(),
+            "pause cannot persist a poisoned delivery"
+        );
+        assert!(
+            obsolete(&slot).is_empty(),
+            "neither row may be reclaimed after the callback unwinds"
+        );
+    }
+
+    #[test]
+    fn failed_callback_cannot_leave_a_release_for_a_peer() {
+        struct Refuse;
+        impl DataSink for Refuse {
+            fn process(&self, _: &Tile) {
+                unreachable!()
+            }
+            fn deliver(&self, _: &Tile, input: SinkDelivery) -> Result<(), SinkError> {
+                input.release();
+                Err(SinkError("delivery failed after staging a release".into()))
+            }
+        }
+        let t = Tiling::data_function(
+            Extent::Base(BaseType::Int),
+            Tiling::cells(Extent::Base(BaseType::Int)),
+        );
+        let (spy, _, _) = ProjectionSpy::new(input(vec![1], Predicate::True), t);
+        let slot: ProducerSlot = Arc::new(RwLock::new(Some(Box::new(spy))));
+        let consumer = SinkConsumer::over(slot.clone(), Arc::new(Refuse));
+        assert!(
+            consumer.send(keys(vec![1])).is_err(),
+            "a callback can fail after staging a release"
+        );
+        assert!(
+            consumer.drain(consumer.delivery.lock().unwrap()).is_err(),
+            "a peer must observe the failure before draining releases"
+        );
+        assert!(
+            obsolete(&slot).is_empty(),
+            "the failed callback leaves its input available on recovery"
+        );
+    }
+
+    #[test]
+    fn later_delivery_cannot_acknowledge_an_earlier_pending_row() {
+        let t = Tiling::data_function(
+            Extent::Base(BaseType::Int),
+            Tiling::cells(Extent::Base(BaseType::Int)),
+        );
+        let (p, _, _) = ProjectionSpy::new(input(vec![1, 2], Predicate::True), t);
+        let slot: ProducerSlot = Arc::new(RwLock::new(Some(Box::new(p))));
+        let sink = Arc::new(Buffered::default());
+        let consumer = SinkConsumer::over(slot.clone(), sink.clone());
+        consumer.send(keys(vec![1])).unwrap();
+        consumer.send(keys(vec![1, 2])).unwrap();
+        let later = sink.pending.lock().unwrap().pop().unwrap();
+        assert_eq!(
+            later.guard(),
+            &keys(vec![2]),
+            "a later delivery owns only newly delivered positions"
+        );
+        later.release();
+        consumer.drain(consumer.delivery.lock().unwrap()).unwrap();
+        assert_eq!(
+            obsolete(&slot),
+            keys(vec![2]),
+            "the earlier row is still pending"
+        );
+        consumer.settle_at_pause().unwrap();
+        assert_eq!(obsolete(&slot), keys(vec![1, 2]), "flush covers both rows");
+    }
+    #[rstest_log::rstest]
+    fn buffered_delivery_preserves_holes_until_flush(#[values(false, true)] fail: bool) {
+        let t = Tiling::data_function(
+            Extent::Base(BaseType::Int),
+            Tiling::cells(Extent::Base(BaseType::Int)),
+        );
+        let (p, _, _) = ProjectionSpy::new(input(vec![1, 3], Predicate::True), t);
+        let slot: ProducerSlot = Arc::new(RwLock::new(Some(Box::new(p))));
+        let sink = Arc::new(Buffered::default());
+        let consumer = SinkConsumer::over(slot.clone(), sink.clone());
+        let g = keys(vec![1, 2]);
+        consumer.send(g.clone()).unwrap();
+        consumer.send(g.clone()).unwrap();
+        assert_eq!(
+            sink.received.load(Ordering::Acquire),
+            1,
+            "a buffered delivery cannot be sent twice before flush"
+        );
+        assert_eq!(
+            sink.pending.lock().unwrap()[0].guard(),
+            &g,
+            "a failed lookup still decides its absent key"
+        );
+        assert!(
+            obsolete(&slot).is_empty(),
+            "the sink has not persisted its rows"
+        );
+        sink.fail.store(fail, Ordering::Release);
+        assert_eq!(consumer.settle_at_pause().is_err(), fail);
+        if fail {
+            assert!(
+                obsolete(&slot).is_empty(),
+                "a failed flush releases no input"
+            );
+        } else {
+            assert_eq!(
+                obsolete(&slot),
+                g,
+                "only the flushed region can be reclaimed"
+            );
+        }
     }
 }

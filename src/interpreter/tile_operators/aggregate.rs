@@ -3731,6 +3731,50 @@ mod aggregate_consuming_tests {
     }
 
     #[test]
+    fn idle_sum_abandonment_releases_its_input_after_commit() {
+        use crate::interpreter::durability::{
+            committer::CheckpointCommitter,
+            redb_storage::{RedbStorage, TempFile},
+            session::{Layout, Session},
+        };
+        let path = TempFile::new();
+        for restart in [false, true] {
+            let writer = Arc::new(CheckpointCommitter::new(Arc::new(
+                RedbStorage::create(&path.0).unwrap(),
+            )));
+            let records = writer.open(1125).unwrap();
+            let input = source(0..32);
+            let sum = Arc::new(sum_over(&input));
+            let layout = Layout {
+                members: vec![sum.clone()],
+                store: None,
+                pipelines: vec![0],
+            };
+            let session = Session::install(writer.clone(), records, vec![layout], &[], 1).unwrap();
+            if !restart {
+                sum.consume_in_pipeline(InputId::ONLY, keys_between(2, 2));
+                session.changed(0).unwrap();
+                writer.wait_for_releases().unwrap();
+                assert!(
+                    !sum.input.local_obsolete_guard().is_universal(),
+                    "one morsel cannot retire an open input"
+                );
+                sum.release(sum.tiling().universal_guard());
+                writer.wait_for_releases().unwrap();
+            }
+            assert!(
+                sum.input.local_obsolete_guard().is_universal(),
+                "abandonment retires the idle input without another consume"
+            );
+            let fold = sum.accumulator.read().unwrap();
+            assert!(
+                fold.abandoned && !fold.consumed.is_universal(),
+                "abandonment preserves the exact partial fold"
+            );
+        }
+    }
+
+    #[test]
     fn concurrent_sum_cuts_keep_exact_holes_and_abandonment() {
         let input = source(0..32);
         let sum = sum_over(&input);

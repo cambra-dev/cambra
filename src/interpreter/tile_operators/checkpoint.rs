@@ -115,7 +115,6 @@ pub fn detach<T: Serialize + Send + 'static>(
 /// Borrow a store and its participating breakers without waiting on the cycle.
 /// Failure drops reservations before any member copies state. Encoding begins
 /// after all the reservations and the store borrow have been released.
-#[cfg(test)]
 pub(crate) fn detach_group(
     store: &super::StoreCell,
     handles: &[crate::interpreter::dispatcher::BreakerHandle],

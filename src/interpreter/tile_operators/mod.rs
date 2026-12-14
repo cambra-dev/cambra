@@ -94,7 +94,7 @@ pub use map::*;
 pub use reading::*;
 pub use reshape::*;
 pub use scalar::*;
-pub(crate) use sink_subscription::SinkOutput;
+pub(crate) use sink_subscription::{OutputState, SinkOutput};
 pub use union::*;
 
 /// Static descriptor of a computation node in the tile dataflow graph.
