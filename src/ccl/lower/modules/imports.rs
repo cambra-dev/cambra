@@ -446,7 +446,10 @@ pub(super) fn constant(expr: &ChlExpr) -> Option<Lit> {
 }
 
 /// The names a requirement writes that could name a type or a module ([`mentioned_names`]).
-fn requirement_names(r: &chl_parser::ast::Requirement, names: &mut HashSet<SmolStr>) {
+pub(in crate::ccl::lower) fn requirement_names(
+    r: &chl_parser::ast::Requirement,
+    names: &mut HashSet<SmolStr>,
+) {
     match r {
         chl_parser::ast::Requirement::OrderableIfRequiredBy { positions, effects } => {
             mentioned_names(&positions.node, names);

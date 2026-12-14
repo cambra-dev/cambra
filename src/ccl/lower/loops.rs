@@ -253,10 +253,15 @@ fn tagged_for_loop(
         for_span,
         "lower.loop_source",
     );
-    let read = ctx.tag_machinery(Expr::apply(source, unbox), for_span, "lower.loop_source");
+    let positions = ctx.shared_holes().fresh();
+    let read = ctx.tag_machinery(
+        Expr::apply(source, unbox).with_user_annotation(Type::loop_source(positions.clone())),
+        for_span,
+        "lower.loop_source",
+    );
     ctx.tag_image(
         Expr::compose(vec![read, lambda])
-            .with_user_annotation(Type::data_fun(Type::Hole, Type::Hole)),
+            .with_user_annotation(Type::data_fun(positions, Type::Hole)),
         for_span,
     )
 }

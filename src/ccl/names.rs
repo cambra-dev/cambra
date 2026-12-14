@@ -60,8 +60,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A globally-fresh binder identity. Minted only via [`Uid::fresh`]; nothing
-/// observes its numeric value (only `uid` *equality*), so non-determinism
-/// across process runs is fine — uniqueness is all that matters.
+/// observes its numeric value. Non-determinism across process runs is fine: identity depends on
+/// equality, and the source inventory check uses the relative order of allocation.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Uid(u64);
 
@@ -79,6 +79,25 @@ impl fmt::Debug for Uid {
     }
 }
 
+/// A mark taken at the start of copying a source graph. A name minted after the mark cannot
+/// have been in that source graph. This checks the completeness of an established binder
+/// correspondence; it does not decide which source binders a definition owns.
+#[derive(Clone, Copy)]
+pub(crate) struct NameMintMark(Uid);
+
+impl NameMintMark {
+    pub(crate) fn now() -> Self {
+        Self(Uid(FRESH_UID.load(Ordering::Relaxed)))
+    }
+
+    pub(crate) fn minted_after(self, name: &Name) -> bool {
+        match name {
+            Name::Unique { uid, .. } | Name::Synthetic { uid, .. } => *uid >= self.0,
+            _ => false,
+        }
+    }
+}
+
 /// A name carrying semantics beyond "a binder." Each variant has a canonical
 /// spelling and is constructed only through its dedicated [`Name`] constructor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -89,6 +108,10 @@ pub enum ReservedName {
     /// per index across every refinement (see the module docs and
     /// [`crate::ccl::Refinement`]).
     Elem(u32),
+    /// A formal key of an effect or context family. The key belongs to the
+    /// declaration, so every instance of the family uses the same key in its
+    /// own capability set.
+    ClauseIndex(Uid),
 }
 
 impl ReservedName {
@@ -96,6 +119,7 @@ impl ReservedName {
     pub fn spelling(self) -> &'static str {
         match self {
             ReservedName::Elem(_) => "__elem",
+            ReservedName::ClauseIndex(_) => "__clause_key",
         }
     }
 }
@@ -475,7 +499,7 @@ pub enum Name {
     /// A compiler-introduced binder; identity is `uid`, `kind` is its
     /// provenance and whole display (no source spelling — that was noise).
     Synthetic { kind: SyntheticKind, uid: Uid },
-    /// A name with custom semantics (currently only `__elem`).
+    /// A name with custom semantics, such as `__elem`.
     Reserved(ReservedName),
     /// A bound reference to an enclosing function's Pi binder ([`PiRef`]): the
     /// number of `Fun` codomains crossed between the reference and the function
@@ -616,6 +640,14 @@ impl Name {
     /// the reference.
     pub fn elem_at(up: u32) -> Self {
         Name::Reserved(ReservedName::Elem(up))
+    }
+
+    pub(crate) fn clause_index() -> Self {
+        Name::Reserved(ReservedName::ClauseIndex(Uid::fresh()))
+    }
+
+    pub(crate) fn is_clause_index(&self) -> bool {
+        matches!(self, Self::Reserved(ReservedName::ClauseIndex(_)))
     }
 
     /// Mint a compiler-introduced binder of `kind` with a globally fresh
@@ -902,6 +934,16 @@ impl Name {
             Name::PiBound(r) => Some(r.index),
             _ => None,
         }
+    }
+
+    pub(crate) fn at_pi_index(&self, index: u32) -> Self {
+        let Self::PiBound(reference) = self else {
+            unreachable!("only a bound reference has an index");
+        };
+        Self::PiBound(PiRef {
+            index,
+            ..reference.clone()
+        })
     }
 
     /// The component a [`Name::PiBound`] reference reads, if it reads one.

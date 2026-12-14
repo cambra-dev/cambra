@@ -770,6 +770,41 @@ has no user-declared instances and cannot be summoned. A contract may state it i
 clause. Its second argument is an effect clause, including clause variables and `except`, rather
 than a value type.
 
+**[Tentative] — exact keys of a collection value.** `Keys(c)` is the key type of the collection
+bound by `c`. For a boxed collection it uses the key type carried by that value. Given a named
+requirement `r: Iterable(T)` and a parameter `xs: T`, `Keys(r::elements(xs))` names the keys of
+the collection that the instance supplies for `xs`. For example, the result of a comprehension
+that produces one integer per input element has type `Keys(r::elements(xs)) |=> Int`. The value
+`xs` itself need not be a collection. The argument to `elements` must be a binder in scope.
+
+**[Tentative] — the type at one key.** `Element(g, k)` names the result type of `g[k]!` at
+that key. The collection is a binder in scope and the key is a binder or a literal. Using this
+type requires that `g` be a collection and that `k` belong to `Keys(g)`. Each caller must meet
+both conditions, even when it discards the result.
+
+```cambra
+def read(G, K, g: G, k: K) => Element(g, k):
+    g[k]!
+
+def first(G, g: G) => Int requires Element(g, 0) <: Int:
+    g[0]!
+
+def combine(G, K, J, g: G, k: K, j: J) => r::Output requires r: Addable(Element(g, k), Element(g, j)):
+    g[k]! + g[j]!
+```
+
+The bound on `first` permits additional keys. It constrains only the value at the integer key
+`0`. A bound on `Element(g, k)` gives no information about the elements of another collection
+`h`, even if `h` also has type `G`. In `combine` the two operands of `Addable` are the
+types at the two supplied keys. Both keys must be valid. The result is the associated
+type of the instance for those operands.
+
+A clause can require orderability for a range of collection values, as in
+`forall (c: C) OrderableIfRequiredBy(Keys(c), E)`. When `E` contains an ordering effect, the
+requirement checks the keys of every collection of type `C`. The binders of this `forall` are in
+scope in both operands. In `forall (k: K) OrderableIfRequiredBy(P(k), E(k))` the requirement checks
+the positions at `k` against the effects at that same value.
+
 An abstract clause that may contain an ordering effect retains `OrderableIfRequiredBy(P, E)` in the
 function's inferred requirements. Each use substitutes its position type and effect clause into
 the requirement. A callback that only appends admits unordered positions; one that may raise an
@@ -1241,6 +1276,9 @@ a partial application.
 The callee is a name, a field of a product (`(r.f)(x)`), a call
 (`add(1)(2)`), or a lambda (`(\x -> x + 1)(41)`). Any other callee
 expression, such as `(f if c else g)(x)`, is a compile-time error.
+
+The callee is a function, not a collection: a collection's values are read by lookup, `c[k]` or
+`c[k]!` ([3.9](#39-subscript-and-attribute-access)), and calling one is a compile-time error.
 
 A function is a value: it may be bound, passed as an argument, and held
 in a tuple or record field. Every call must resolve to one function at
@@ -2792,6 +2830,21 @@ fall back on; to carry values of several types in one place, say which by taggin
 — a variant (§6.5) if the tags are meaningful to the program, `box` (§7.4) if they
 are not.
 
+A polymorphic function can state that two or more alternative types have a join.
+`Join({A, B})` takes one tuple of types, and its associated `Output` is their join.
+A call checks the requirement at its argument types, even if the function discards
+the merged value. An annotation on the merged value can demand a type above
+`Output`. The requirement still checks every alternative.
+
+```python
+def choose(A, B, flag: Bool, a: A, b: B) => j::Output requires j: Join({A, B}):
+    a if flag else b
+```
+
+`Join({A, B, C})` checks all three alternatives at once. Cambra computes `Output`
+using the same rules as a value expression. A program cannot declare a `Join`
+instance.
+
 > **Direction [Planned] — joining two collections.** Two collections that are not the
 > same collection — `xs if c else ys` over lists of different length — establish
 > nothing in common either, because a collection's elements are indexed and the two
@@ -2803,11 +2856,12 @@ are not.
 
 ### 6.3 Direction: collection types [Decided]
 
-The collection interface has six forms:
+The collection interface has these annotation forms:
 
 | Type | Domain and elements | Access |
 |---|---|---|
 | `Array(n, T)` | `n` indexed values of type `T`; length is static. | `arr[i]!` when the index type establishes the bound. |
+| `Box(C)` | A boxed value whose exact collection type is `C`. | The chosen collection's keys, within the domains stated in the annotation. |
 | `List(T)` | Indexed values of type `T`; length is not named statically. | `lst[i]` returns `Option(T)`. |
 | `Set(K)` | Distinct keys with no associated data beyond unit. | Key membership, or `s[k]` returning `Option(unit)`. |
 | `Map(K, V)` | One value per present key. | `m[k]` returns `Option(V)`; `m[k]!` requires presence. |
@@ -2820,19 +2874,20 @@ the only operation that builds a `FullMap`. No annotation converts another colle
 a `FullMap`'s key type is always such a finite present-key domain. A `List` hides its domain
 length in a sum witness; it does not store a separate length field in a product representation.
 The current representations are specified in
-[The six collection types](../src/ccl/design/collections.md#the-six-collection-types).
+[Collection type annotations](../src/ccl/design/collections.md#collection-type-annotations).
 
-The implemented annotation forms are not six nominal types. `Set(K)` and `Map(K, unit)` lower
-to the same representation. `Array` and `FullMap` have explicit domains; the other four are
-dependent sums. Introducing one of those sums from a concrete collection requires `box`.
+`Set(K)` and `Map(K, unit)` lower to the same representation. `Array` and `FullMap` have
+explicit domains. The other forms are dependent sums. Introducing a sum from a concrete
+collection requires `box`.
 Existing sums can widen under the sum-kind relation; that relation is not automatic insertion
 of a constructor into an unboxed term.
 
 **A data-function type `D |=> V`** is a collection over `D` with values of type `V`.
 
-- **A bare `_` domain admits a sum.** A sum is a collection whose domain is its witness, so
-  `_ |=> V` accepts a plain collection and a `List`, `Collection` or boxed value alike. It is an
-  inferred annotation, so it admits more than `Collection(V)`, which is exact and requires `box`.
+- **An inferred domain admits a sum.** A sum is a collection whose domain is its witness, so
+  `_ |=> V` accepts a plain collection and a `List`, `Collection` or boxed value alike. Writing
+  `(k: _) |=> V` also gives that domain's values a name in `V`. An inferred domain admits more
+  than `Collection(V)`, which is exact and requires `box`.
   An instance's associated type is one type at every use, so there `_ |=> V` is a plain
   collection.
 - **A written domain names a plain collection.** `String |=> Int` is a collection over every
@@ -3140,8 +3195,9 @@ a value of a dependent tuple type, and a component it lists reads none of the ot
 A collection keyed by several positions, such as a comprehension over several generators, is a
 collection over a tuple of its keys, and an inner key may depend on an outer one:
 `[x for xs in rows for x in xs]` is a `{(i: K), (j: D(i))} |=> V` where each row `xs` has its own
-keys `D(i)`. A hole in a component after a named one may be inferred to read it, so
-`{(i: _), (j: _)} |=> Int` annotates that comprehension. A message writes such types in this form.
+keys `D(i)`. An inferred component can depend on an earlier one even when the annotation
+omits its name. Both `{_, _} |=> Int` and `{(i: _), (j: _)} |=> Int` annotate that
+comprehension. A message names the components to show the dependency.
 
 A name is a spelling, not part of the type: `{(a: Int), (b: Int)}` is the type `{Int, Int}`,
 since no component reads `a`. A one-component tuple keeps its comma, `{(a: T),}`.
@@ -3202,8 +3258,8 @@ The rules, and what each one is doing:
   capitalized one binds a value the type language cannot see. A capitalized
   parameter is a type parameter ([Type parameters](#type-parameters)).
 - **The type language's own names are reserved.** `Int`, `UInt`, `String`,
-  `Bool` and `Unit`, and the constructors `Array`, `Cell`, `Collection`, `Feed`, `FullMap`, `List`,
-  `Map`, `Mut` and `Set`, are refused as alias targets. The unit type is written `{}` (§6.6).
+  `Bool` and `Unit`, and the constructors `Array`, `Box`, `Cell`, `Collection`, `Feed`, `FullMap`, `List`,
+  `Map`, `Mut`, `Option` and `Set`, are refused as alias targets. The unit type is written `{}` (§6.6).
 - **An alias is block-scoped** (§5), and each block declares a given name once.
   An alias in an inner block shadows a same-named outer one from its statement
   to the end of that block, and the outer one is back after it.
@@ -3395,11 +3451,12 @@ associated functions, so whatever name it takes is unavailable to every type dec
 
 #### Family parameters
 
-A parameter whose kind is a kind arrow, `V: K => Type`, is a **family parameter**: it takes a type
-for each value of `K`. The declaration applies it to the value binders of the types it writes,
+A parameter `V: K => Type` is a **type family parameter**. It takes a type for each value of `K`.
+The declaration applies it to the value binders of the types it writes,
 `(k: K) |=> V(k)`. In the kind, `=>` is the kind arrow, not a function type: `K` is the type of the
 values `V` is indexed by, and `Type` is what `V` gives at each
-([Kinds and bounds](#kinds-and-bounds)).
+([Kinds and bounds](#kinds-and-bounds)). Families that return requirements or effects appear in
+[Writing requirements and effects](#writing-requirements-and-effects).
 
 ```python
 type Groups(K, V: K => Type) = (k: K) |=> V(k)
@@ -3423,20 +3480,25 @@ gs = Groups::new(groupby([1, 2, 3], \x -> x > 1))
   group-by, whose groups' domains differ by key, and `V: K => Type` admits one.
 - **A function type names its domain's value as `(k: K) |=> T`**, which `T` reads in refinements
   and family applications, in any annotation: `def f(g: (k: _) |=> (_ |=> Int))`.
+  A data-function type without a written key name still scopes the holes in its value type over
+  the key: `_ |=> (_ |=> Int)` admits groups with unequal domains. A written family argument that
+  is not a lambda is different: it is constant over the receiving family's indices.
 - **A family parameter is applied to distinct binders in scope.** `V(k)` names a binder of a type
   around it, and `V(k, k)`, `V(k + 1)` and a bare `V` are errors. Passing it to another family
   parameter, or as `FullMap`'s value type, passes the family:
   `type Outer(K, V: K => Type) = Groups(K, V)`, and `FullMap(K, V)` is `FullMap(K, \k -> V(k))`,
   which is `(k: K) |=> V(k)`.
-- **A family parameter's index types are its binders' types.** The binder it is applied to, the
-  family parameter it is passed to, and the map key it is read at range over its index type, up
-  to refinements: `V: String => Type` is not applied to `(k: Bool)`.
+- **A family application takes a value of its index type.** In a polymorphic function or
+  annotation, `V: A => Type` admits `V(x)` for `x: Int` when the declaration proves `Int <: A`.
+  Passing the whole family still requires matching index types. For example, passing `V` as
+  the value family of `FullMap(K, V)` requires its index type to agree with `K` up to refinements.
 - **A family is written as a lambda, `\k: K -> T`**, a type `T` for each value `k` of `K`, which
   `T` reads in refinements and family applications. A binder written without its type, `\k -> T`,
   ranges over the type the family is taken at, and a family over two values is `\a, b -> T`. A
   family stands only where one is taken: as a family parameter's argument, and as `FullMap`'s
   value type, whose binder is the key, `FullMap(K, \k -> V)`. A `forall` binding a value,
-  `forall (k: K)`, writes no family: it states a requirement at every value of `K`, below.
+  `forall (k: K)`, states a requirement at every value of `K`. Each binder's type can read the
+  binders before it.
 - **Any other type where a family is taken is the family constant at it**: one type for every
   value, whose holes read no binder. `Groups(_, _ |=> Int)` refuses a group-by, whose groups'
   domain reads the key; `Groups(_, \k -> _ |=> Int)` names the binder its holes read, and
@@ -3486,15 +3548,34 @@ count([Bag::new(box([1, 2])), Bag::new(box([3]))])   # 6
 
 - **`forall (k: K)` binds `k`, a value of `K`, over exactly one requirement.** Parentheses group
   several: `requires forall (k: K) (V(k) <: U, W(k) <: X)`. Braces in a type never group
-  ([2.4 Atoms](#24-atoms)), so a bound is written bare, as above, or in parentheses. One `forall`
-  binds every value its group reads; a `forall` inside a `forall` is an error.
+  ([2.4 Atoms](#24-atoms)), so a bound is written bare, as above, or in parentheses.
+- **A nested `forall` can read binders and named requirements in its enclosing group.** In
+  `forall (G: Codomain(r::Elements)) (s: Iterable(G), forall (c: s::Elements)
+  OrderableIfRequiredBy(Keys(c), E(_)))`, the range of `c` comes from the instance of `Iterable`
+  at `G`. Binders and requirement names introduced inside a group are in scope within that group.
 - **`forall` means every value.** A use is checked with `k` abstract, so the requirement holds at
   every value of `K`, not only at the values the use's arguments hold.
-- **`V(k) <: U` bounds the family's values.** Every value of the family is a subtype of `U`, the
-  call is rejected where one is not, and the body uses `V(k)` as a `U`, as it uses a bounded type
-  parameter ([Kinds and bounds](#kinds-and-bounds)). A loop over a `V(k)` walks it as a `U`. `V`
-  is a family parameter of the definition, applied to the `forall`'s binders, each once, and
-  bounded once. Each binder ranges over the index type `V` takes it at, up to refinements.
+- **`forall (G: V)` binds a type in the range of a family `V`.** It states the same requirement
+  as quantifying over fresh binders of `V` and applying `V` to them at each read of `G`. For a family
+  over `K`, `forall (G: V) Iterable(G)` is `forall (k: K) Iterable(V(k))`. Repeating `G` reads the
+  same type. Two range binders choose independently, even when they range over the same family.
+  A range binder is in scope only in its `forall`.
+- **[Tentative] — a collection's codomain range.** `forall (G: Codomain(C)) R` on a type parameter
+  `C` states `R` for every collection value of `C` and every key of that value. At each key, `G`
+  is the result type of a lookup, including any witnesses the collection value carries. Repeating
+  `G` reads the result at the same key. A bound on `C` establishes its collection shape, while the
+  lookup determines the type at each key. In `requires r: Iterable(T), forall (G:
+  Codomain(r::Elements)) (s: Iterable(G), s::Elements <: _ |=> Int)`, `r` can supply the
+  collection through a nominal instance, and `s` can be a nominal or structural instance.
+  A nested group can also use `Codomain(s::Elements)` when the associated type has a collection
+  bound. It ranges over the collections `s` supplies at the enclosing group's values.
+- **`V(k) <: U` bounds the family's values at the quantified indices.** For `V: K => Type`,
+  `forall (k: K) V(k) <: U` lets the body use every `V(k)` as a `U`, as it uses a bounded type
+  parameter ([Kinds and bounds](#kinds-and-bounds)). A loop over a `V(k)` walks it as a `U`.
+  Each application names distinct binders of the `forall`. A function can quantify over a
+  smaller domain. For `V: Int => Type`, a caller satisfying
+  `forall (k: {Int where _ == 0}) V(k) <: U` guarantees `V(0) <: U` and owes no such guarantee
+  at `1`. The family remains indexed by `Int` throughout.
 - **A trait requirement under `forall` holds at every value of its binders.** Its operands read the
   binders through family applications, `Iterable(V(k))`. One that reads none states nothing per
   value, and is an error: it is written without the `forall`. Each use proves it with `k` abstract,
@@ -3516,7 +3597,7 @@ count([Bag::new(box([1, 2])), Bag::new(box([3]))])   # 6
 
 **[Planned]** — a bound that reads a `forall`'s binder,
 `requires forall (k: K) V(k) <: {Int where _ <= k}`, or `i::Elements <: {Int where _ <= k} |=> _`;
-and a subtype requirement on anything but a family parameter's or a named requirement's values.
+and a type stated below an associated type, `Int <: a::Output`.
 
 **[Open]** — reading an instance a requirement under `forall` names outside that `forall`:
 `i::elements(grp)` in the body names an instance for each value of `k`, and which `k` a call
@@ -3852,10 +3933,12 @@ except_requires ::= "except" ( requirement | "(" requirement ( "," requirement )
 except_causes   ::= "except" ( effect | "(" effect ( "," effect )* ")" )
 requirement     ::= … | [ ident ":" ] "Transaction" | "Transaction" "(" realm ")"
                  |  "ObserveWorld" | "ReadCell" "(" states ")"
-                 |  "Read" "(" variables ")" | "Context" | Ident | "_"
+                 |  "Read" "(" variables ")" | "Context" | Ident | clause_family | "_"
 effect          ::= "Write" "(" variables ")" | "WriteCell" "(" states ")"
                  |  "Append" "(" variables ")" | "RunTransaction" | "AffectWorld"
-                 |  "Raise" "(" raised ( "," raised )* ")" | "Effect" | Ident | "_"
+                 |  "Raise" "(" raised ( "," raised )* ")" | "Effect" | Ident | clause_family | "_"
+clause_family   ::= Ident "(" clause_index ( "," clause_index )* ")"
+clause_index    ::= variable | literal | "_"
 variables       ::= ( variable | "*" ) ( "," ( variable | "*" ) )*
 states          ::= state ( "," state )*
 state           ::= variable | "*" | ident "::" "*" | "Module" "::" "*"
@@ -3874,6 +3957,21 @@ standing for a clause. One in a `causes` clause is bounded by `Effect`, and one 
 clause by `Context` ([Kinds and bounds](#kinds-and-bounds),
 [Effects in traits](#effects-in-traits)). Any other is an error, so a raised type is written
 `Raise(NotFound)`, never `NotFound` alone.
+
+A parameter of kind `K => Effect` gives an effect set for each value of `K`. A parameter of
+kind `K => Context` gives a requirement set for each value of `K`. A clause reads the set at an
+immutable value or a literal of the domain type. `_` leaves the key unspecified. A kind over
+multiple values writes its domain as `{K₁, K₂}`, as for [Family parameters](#family-parameters).
+
+```python
+def invoke(R: Int => Context, E: Int => Effect,
+           f: ((k: Int) => Int requires R(k) causes E(k))) => Int requires R(0) causes E(0):
+    f(0)
+```
+
+The callback type gives the families at its own parameter `k`. The outer clauses read both
+families at `0`. If the callback's effect is `WriteCell(stock[k])`, calling `invoke` with it has
+the effect `WriteCell(stock[0])`.
 
 A capability that takes an argument takes a list: `WriteCell(stock, orders)` is
 `WriteCell(stock), WriteCell(orders)`, and `causes Effect except WriteCell(inv::*, stock)` takes
@@ -4215,6 +4313,17 @@ def checked_or_zero(qty):
 - **A type parameter is caught by itself.** `except A` catches `raise x` with `x: A` whatever type
   a use instantiates `A` at. A parameter overlaps every type, so around `raise x` a clause whose
   type `A` is not a subtype of takes `A` in part: `except Int` there is an error.
+- **An effect parameter can be bounded by `CatchableBy`.** Given `E <: Effect`, a requirement
+  `E <: CatchableBy(T, U)` checks the exceptions in `E` against `except T` followed by `except U`.
+  The first handler whose type overlaps a raise must cover its whole type. A raise disjoint
+  from every handler passes through, and the bound admits every effect other than a raise.
+  `CatchableBy` takes one or more handler types. The enclosing function's `causes` clause states
+  which exceptions escape, using `E except (Raise(T), Raise(U))` for a path through both clauses.
+- **A bound on an effect family names the application the handler checks.** Given
+  `E: Int => Effect` and `f: ((k: Int) => Int causes E(k))`, a handler around `f(x)` states
+  `requires E(x) <: CatchableBy(Int)`. The effects that escape that handler are
+  `E(x) except Raise(Int)`. A handler around `f(0)` needs the bound at `E(0)`. As in a
+  `causes` clause, `E(_)` leaves the key unspecified.
 - **A `try` around a top holding `Raise(*)` catches nothing.** `Raise(*)`, and `Effect` that does
   not take it away, hold a `Raise(S)` for every type `S`, and each clause takes some of those in
   part, so an `except` clause whose `try` block causes such a top is an error. A function whose
@@ -4342,8 +4451,10 @@ first("a", "b")   # T = String
   component in an otherwise positional call, which
   [3.8 Function calls](#38-function-calls) leaves open.
 - **Every type parameter is determined by the arguments.** It appears in a value parameter's
-  annotation, or in the bound of a determined type parameter, or it is the associated type of a
-  requirement whose other positions are determined
+  annotation, or in a bound of a determined type parameter, written in the parameter list or
+  stated in the `requires` clause, or it is the associated type of a
+  requirement whose other positions are determined, or the `requires` clause states only
+  determined types below it, whose join it then is
   ([Trait requirements](#trait-requirements)). Any other type parameter is an
   error at the definition. In `def stamp(B, T <: {at: B}, a: T) => {B, T}`, `a` determines `T`
   and `T`'s bound determines `B`. A type in an annotation's clause appears in the annotation: in
@@ -4391,6 +4502,11 @@ clauses. A bound may end in `except` as a clause does: `E <: Effect except RunTr
 over the `causes` clauses without `RunTransaction`, so a function passed as
 `f: (Int => Int causes E)`
 does not commit, and each use is checked against it.
+
+A bound between clause variables of the same kind checks inclusion. With two effect variables
+`E` and `F`, `requires F <: E` checks that the effects supplied for `F` are within those supplied
+for `E`. An occurrence of `F` supplies no effects to `E` through this bound. A declaration may
+also write `F <: E` in the parameter list after `E`, which gives `F` the same clause kind as `E`.
 
 Any other kind, such as a listing `T: [Int, String]`, is **[Open]** and an error.
 
@@ -4440,7 +4556,11 @@ nothing and takes neither clause.
 ```ebnf
 requires_clause ::= "requires" requirement ( "," requirement )*
 requirement     ::= [ ident ":" ] trait_type | ident "::" Ident "<:" expression
+                 | expression "<:" expression
                  | "OrderableIfRequiredBy" "(" expression "," effect_clause ")"
+                 | "forall" "(" requirement_binder ( "," requirement_binder )* ")"
+                   ( requirement | "(" requirement ( "," requirement )* ")" )
+requirement_binder ::= ident ":" expression
 effect_clause   ::= "nothing" | causes_item ( "," causes_item )* [ except_causes ]
 trait_type      ::= trait_name [ "(" expression ( "," expression )* ")" ]
 trait_name      ::= ( ident "::" )* Ident   (* a qualified name is [Decided] *)
@@ -4466,6 +4586,7 @@ trait requirement names one as it names these, which `std` declares and the prel
 | `Equatable` | `==`, `!=`, `in`, `not in` | 2 | none | none | `Int`, `UInt`, `String`, `Bool`, and a tuple or record whose fields are `Equatable` |
 | `Orderable` | `<`, `<=`, `>`, `>=`, `max`, `min` | 2 | none | none | `Int`, `UInt`, `String`, `Bool`, and a tuple whose components are `Orderable` |
 | `Iterable` | `for`-in, a comprehension's `for` clause | 1 | `Elements` | `elements` | every collection, as its own `Elements` |
+| `Join` | a merge of alternatives | 1 tuple | `Output` | none | tuples whose component types have a join |
 
 `max` and `min` place `Orderable(T, T)` on their element type `T`. A binary trait is satisfied by
 two operands of one listed type. A tuple or record satisfies `Equatable` only against the same
@@ -4499,18 +4620,46 @@ instance ([Equality and order](#equality-and-order)).
   the body may write it: `def add(A, B, x: A, y: B) => a::Output requires a: Addable(A, B)`. Each
   call's types decide it. Under `forall (k: K)`, an associated type is a family, a type for each
   `k` ([Family parameters](#family-parameters)).
+- **A function's requirements may read its named arguments.** In the signature below,
+  `Result(v)` is the callback's result type at this call's `v`. `j::Output` is the join for
+  that call. An explicit `forall (k: A)` instead asks for a requirement at every `k` of `A`.
+
+  ```python
+  def choose(A, Result: A => Type, f: (x: A) => Result(x), v: A, c: Bool) => j::Output requires j: Join({Result(v), {Int where _ == 0}}):
+      f(v) if c else 0
+  ```
+
 - **A clause bounds an associated type it names.** `a::Output <: T`, written in the clause after
   the requirement that names `a`, states that the instance's `Output` is below `T`, so `a + b`
   under `requires a: Addable(T, T), a::Output <: T` is a `T`. A call whose instance's `Output` is
   not below `T` is rejected at the call. A bound no instance's associated type meets is an error
   at the bound.
+- **A clause bounds a type parameter.** `L <: P`, with `P` a type parameter of the definition,
+  states `L` below `P`: the body uses a value of `L` as a `P`, and a call whose type for `P` is
+  not above `L` is rejected at the call. `P <: U` states `P` below `U`, as `P <: U` in the
+  parameter list does. A parameter bounded more than once is below each bound, and the body uses
+  its value as any of them. Between two parameters, `A <: B` bounds the one declared later, and
+  each bound names only the parameters declared before the one it bounds. A type stated below a
+  parameter is below each type above it, or the clause is an error. A subtype requirement that
+  bounds no type parameter, and is not a family's under `forall`
+  ([Family parameters](#family-parameters)), is an error.
+
+  ```python
+  def pick(A, B, x: A, c: Bool) => B requires A <: B, Int <: B:
+      x if c else 1
+
+  pick(2, True) + pick(5, False)   # 3: each call's B is the join of its A and Int
+  pick("a", True)                  # rejected: String and Int have no join
+  ```
 - **A trait's bound holds of its associated type in every requirement.** Where the trait declares
   one with a bound ([Declaring a trait](#declaring-a-trait)), a requirement's associated type is
   below that bound at the requirement's operands, unless the clause bounds it itself. A
   requirement with no name has it too, so under `requires Iterable(C)`, `C`'s collection is some
-  collection of some type, and a loop over a `C` types. A hole in a bound, the trait's or the
-  clause's, is a type parameter of the definition, and one in a requirement under `forall (k: K)`
-  is a family parameter of it, a type for each `k` ([Family parameters](#family-parameters)).
+  collection of some type, and a loop over a `C` types. Holes in the bound of a collection
+  with an anonymous domain stay within that collection type, where the value type can depend
+  on the key. Other holes in a bound, the trait's or the clause's, are type parameters of the
+  definition. Under `forall (k: K)` a hole can stand for a type at each `k`
+  ([Family parameters](#family-parameters)).
   Under
   `requires i: Iterable(C), i::Elements <: _ |=> T`, `C`'s collection has values of type `T`,
   whatever its domain.
@@ -4944,7 +5093,7 @@ belongs to the whole program.
   associated type: whether every instance its module reaches agreeing on one, as every
   `Addable(_, Int)` instance gives an `Int`, holds at every use. A type stated or printed without
   that agreement keeps the associated type open: `def inc(a): a + 1` prints as
-  `forall (A, B) A => B ∨ Int requires r: Addable(A, Int), r::Output <: B`.
+  `forall (A, B, C) A => C requires r: Addable(A, Int), r::Output <: B, B <: C, Int <: C`.
 - **[Open] — a trait as a member of a Module type.** A Module type names no trait, so a module
   reaches the traits of a module it takes as an argument only through an import.
 
@@ -4994,8 +5143,9 @@ pick: forall (T) (T, T) => T = first
   requirement, named where it has an associated type. The associated type is written where the
   type is that associated type alone, and otherwise bounded in the clause by what it is.
   `def add(a, b): a + b` prints as `forall (A, B) (A, B) => r::Output requires r: Addable(A, B)`.
-  A part of the type the notation cannot write, such as a parameter joined with another type, is
-  marked in the printed type (`A ∨ Int`), not dropped.
+  A join is a parameter its operands are stated below: `def pick(x, c): x if c else 1` prints
+  as `forall (A, B) (A, Bool) => B requires A <: B, {Int where _ == 1} <: B`. A meet is a
+  parameter its operands are stated above.
 
 #### A use that checks compiles
 
@@ -5273,6 +5423,13 @@ box([y for y in b1]) if c else box([z for z in b2])            # ✅
 The branches of the third spelling are keyed like two different boxes, `b1` and `b2`, and two
 collections keyed differently do not join. Boxing each branch records which keys it has, and
 the boxes join.
+
+`Box(Array(2, Int))` is the type of a boxed collection with exactly the keys of
+`Array(2, Int)`. An annotation can enumerate alternatives that share an element type,
+as in `Box(Array(2, Int) | Array(3, Int))`. A value reaches either annotation through
+`box`, and its key domain must be among the stated alternatives.
+In `Box((k: Int) |=> {Int where _ == k})`, the element type can name the key `k`.
+When the annotation lists several domains, the element type must be valid over every domain.
 
 **An abstract collection type needs `box` too.** `List(T)` and `Collection(T)` say nothing
 about which collection they are, so a value reaches one only by being boxed:
@@ -6899,8 +7056,8 @@ type exactly when those parts agree.
   param T
   def id(x: T) => T: x
 
-  type Box = Int
-  def Box::wrap(self, x): id(x)
+  type Parcel = Int
+  def Parcel::wrap(self, x): id(x)
   ```
 
   Each such parameter is an implicit parameter of the type, and the argument an import or a run
@@ -7003,6 +7160,11 @@ wrote: a member annotated `base: Count` is printed `base: Count`, not with the t
   member's contract is its inferred type, refinements and all, and a `<:` member's is its inferred
   type below the bound. An inferred type depends on the body, so a module using such a member is
   checked together with the member's body. Such a member is **coupled** to its uses.
+  When `cambra check` prints the module's own interface, the module must determine every type
+  shared by all uses of a public member. For example, if a public function appends to a private
+  `out: Feed(_)`, all calls share one element type. An annotation such as `Feed(Int)` or a
+  write in the module can determine it. Otherwise the check diagnoses the member and omits it
+  from the interface. In a linked program the uses in a concrete run can determine the type.
 - **A run is checked at the `run` statement.** Each value argument is checked against its
   parameter's type, and each type argument against its parameter's bound. A `const` parameter's
   argument is checked to be a constant. A module argument's
@@ -7096,7 +7258,8 @@ and values that the compiler supplies by path. Only `std` declares builtin trait
 
 - **A `@Builtin` trait** holds of types beyond its instances: `Equatable` of a product whose
   components are `Equatable`, `Orderable` of a tuple whose components are `Orderable`, and
-  `Iterable` of every structural collection, as its own `Elements`.
+  `Iterable` of every structural collection, as its own `Elements`. The compiler answers
+  every `Join` from its alternative types.
 - **A `@Builtin` instance** is for base types, and runs a primitive for each function its trait
   declares: `@Builtin instance Addable(String, String)` concatenates. Its block defines the
   trait's associated types and no function. An instance of a trait that declares no function
@@ -7299,8 +7462,8 @@ stored `0` must not become a `Price` the new refinement excludes.
   of the type has a concrete type in each version: the old declaration at its old arguments, and
   the new declaration at its new ones. The rules above compare those two, constructor by
   constructor, so adding, dropping or reordering a parameter needs no rule of its own.
-  `type Box: boxed(Int)` becoming `type Box(T): boxed(T)` carries over a variable now declared
-  `Box(Int)`. A change of variance changes no stored value; the new version's compile checks the
+  `type Parcel: boxed(Int)` becoming `type Parcel(T): boxed(T)` carries over a variable now declared
+  `Parcel(Int)`. A change of variance changes no stored value; the new version's compile checks the
   uses it affects.
 - **A change that no subtyping covers is a conversion.** The new version keeps the old declaration
   unchanged and declares the new type under another name, loads the value at the old type with

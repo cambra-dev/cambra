@@ -735,6 +735,7 @@ fn inline_list_element_reads(mut expr: Expr, memo: &PredMemo) -> (Expr, bool) {
         ty,
         user_annotation,
         capabilities,
+        input_mark,
         own_capabilities,
         node_id,
         site,
@@ -751,6 +752,7 @@ fn inline_list_element_reads(mut expr: Expr, memo: &PredMemo) -> (Expr, bool) {
                 ty,
                 user_annotation,
                 capabilities,
+                input_mark,
                 own_capabilities,
                 node_id,
                 site,
@@ -808,6 +810,7 @@ fn inline_list_element_reads(mut expr: Expr, memo: &PredMemo) -> (Expr, bool) {
             ty,
             user_annotation,
             capabilities,
+            input_mark,
             own_capabilities,
             node_id,
             site,
@@ -1069,6 +1072,7 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
         ty,
         user_annotation,
         capabilities,
+        input_mark,
         own_capabilities,
         node_id,
         site,
@@ -1272,6 +1276,7 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
                         ty,
                         user_annotation,
                         capabilities,
+                        input_mark,
                         own_capabilities,
                     },
                 };
@@ -1393,6 +1398,7 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
                 ty,
                 user_annotation,
                 capabilities,
+                input_mark,
                 own_capabilities,
             };
             expr.map_children(|child| inline_impl(child, scope));
@@ -1414,6 +1420,7 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
         ty,
         user_annotation,
         capabilities,
+        input_mark,
         own_capabilities,
     }
     .absorbing_children_capabilities()
@@ -1553,6 +1560,7 @@ fn inline_and_beta_reduce(
             ty,
             user_annotation,
             capabilities,
+            input_mark,
             own_capabilities,
             node_id,
             site,
@@ -1583,6 +1591,7 @@ fn inline_and_beta_reduce(
                     ty,
                     user_annotation,
                     capabilities,
+                    input_mark,
                     own_capabilities,
                 };
             }
@@ -1599,6 +1608,7 @@ fn inline_and_beta_reduce(
         ty,
         user_annotation,
         capabilities,
+        input_mark,
         own_capabilities,
         node_id,
         site,
@@ -1726,6 +1736,7 @@ fn inline_and_beta_reduce(
                 ty,
                 user_annotation,
                 capabilities,
+                input_mark,
                 own_capabilities,
             };
             expr.map_children(|child| inline_and_beta_reduce(child, name, lambda, scope, memo));
@@ -1740,6 +1751,7 @@ fn inline_and_beta_reduce(
         ty,
         user_annotation,
         capabilities,
+        input_mark,
         own_capabilities,
     }
     .absorbing_children_capabilities()
@@ -1786,6 +1798,7 @@ fn beta_reduce(
     let _g = provenance::enter(node_id, "inline.beta", provenance::Nature::Expansion);
     // Several parameters take the argument's components, `argument.𝑗`, and a later one's type
     // reads the earlier ones at theirs.
+    let mut predicate_args = None;
     for (i, param) in params.iter().enumerate() {
         if param.ty.refinements().is_empty() {
             continue;
@@ -1793,15 +1806,11 @@ fn beta_reduce(
         let (arg, param_ty) = match params.len() {
             1 => (argument.clone_preserving_ids(), param.ty.clone()),
             _ => {
-                // The call built its argument list, so each argument is in hand.
-                let passed =
-                    crate::ccl::ccl_utils::predicate_term(&mut Closed::default(), &argument);
-                let TypedExprNode::Tuple(built) = &passed.node else {
-                    unreachable!(
-                        "a call of a lambda of {} parameters passes the list of its arguments",
-                        params.len()
-                    )
-                };
+                let built = predicate_args.get_or_insert_with(|| {
+                    let passed =
+                        crate::ccl::ccl_utils::predicate_term(&mut Closed::default(), &argument);
+                    argument_components(passed, params.len())
+                });
                 let part = |j: usize| built[j].clone_preserving_ids();
                 let earlier: std::collections::HashMap<Name, Expr> = params[..i]
                     .iter()
@@ -1827,6 +1836,38 @@ fn beta_reduce(
         );
     }
     substitute_floating_lets(body, params, argument, scope)
+}
+
+/// The arguments of an already checked parameter-list call. A held term can read
+/// the tuple through a name introduced by A-normalization. Projecting the name
+/// keeps its definition shared.
+fn argument_components(argument: Expr, arity: usize) -> Vec<Expr> {
+    match argument.node {
+        TypedExprNode::Tuple(parts) if parts.len() == arity => parts,
+        TypedExprNode::Var(name) => {
+            let width = match argument.ty.former() {
+                Type::Tuple(parts) => parts.len(),
+                Type::DepTuple(parts) => parts.len(),
+                _ => 0,
+            };
+            assert_eq!(
+                width, arity,
+                "a packed argument list has one component per parameter"
+            );
+            let _g = provenance::enter(
+                argument.node_id,
+                "inline.argument_component",
+                provenance::Nature::Machinery,
+            );
+            (0..arity)
+                .map(|i| Expr::projection(&name, &argument.ty, i))
+                .collect()
+        }
+        other => unreachable!(
+            "a call of a lambda of {arity} parameters passes the list of its arguments, got {}",
+            other.kind_name()
+        ),
+    }
 }
 
 /// `body` with each `let` binding a name in `names` renamed fresh, so a term reading those
@@ -1912,18 +1953,12 @@ fn substitute_floating_lets(
         }
         // A call passes a parameter list its arguments, the list built where the call stands
         // (`docs/chl-spec.md`, "Parameter lists"): no tuple value spreads over one.
-        n => match value.node {
-            TypedExprNode::Tuple(parts) if parts.len() == n => params
-                .into_iter()
-                .zip(parts)
-                .fold(body, |body, (param, part)| {
-                    substitute_one(body, param, part, scope)
-                }),
-            other => unreachable!(
-                "a call of a lambda of {n} parameters passes the list of its arguments, got {}",
-                other.kind_name()
-            ),
-        },
+        n => params
+            .into_iter()
+            .zip(argument_components(value, n))
+            .fold(body, |body, (param, part)| {
+                substitute_one(body, param, part, scope)
+            }),
     };
     lets.into_iter()
         .rev()

@@ -456,7 +456,7 @@ impl Captures {
 }
 
 fn closed(set: &CapabilitySet) -> bool {
-    set.vars.is_empty() && set.named_requires.is_empty() && set.named_causes.is_empty()
+    set.vars.is_empty()
 }
 
 pub(super) fn plan(

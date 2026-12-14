@@ -4176,25 +4176,26 @@ fn a_join_of_functions_in_one_realm() {
     );
 }
 
-/// Functions in two realms meeting at a written `Transaction(_)` have no common type, as where no
-/// type is written, and at a written `Transaction(Billing)` the second is a type mismatch; neither
-/// is a missing `Realm` instance (`docs/chl-spec.md`, "Inferred realms").
+/// The two alternatives already disagree at the conditional. Both an inferred
+/// and a fixed realm on the result must report that conflict once at the join
+/// (`docs/chl-spec.md`, "Inferred realms").
 #[rstest]
-#[case::a_written_realm(
-    "Billing",
-    "Type mismatch for the realm of the one transaction a context supplies, which a clause \
-     states: expected Billing, found Audit"
-)]
-#[case::an_inferred_realm("_", "The values that meet here have no common type")]
-fn functions_in_two_realms_meeting_at_a_written_clause(#[case] realm: &str, #[case] needle: &str) {
+#[case::a_written_realm("Billing")]
+#[case::an_inferred_realm("_")]
+fn functions_in_two_realms_meeting_at_a_written_clause(#[case] realm: &str) {
     let code = formatdoc! {"
         def pick(c: Int) => (Int => Int requires Transaction({realm}), ReadCell(*) causes WriteCell(*)):
             add if c == 1 else note
         0
     "};
     let rendered = compile_errors(&format!("{TWO_REALMS}{code}"));
+    assert_eq!(rendered.matches("Type mismatch").count(), 1, "{rendered}");
     assert!(
-        rendered.contains(needle) && !rendered.contains("Realm instance"),
+        rendered.contains(
+            "Type mismatch for the realm of the one transaction a context supplies, \
+                           which another access requires: expected Billing, found Audit"
+        ) && rendered.contains("add if c == 1 else note")
+            && !rendered.contains("Realm instance"),
         "{rendered}"
     );
 }
@@ -4325,15 +4326,15 @@ const TWO_REALMS: &str = indoc! {"
         pub def plus(n: Int) => Int requires Transaction(_):
             n + 1
     "},
-    "pub plus: forall (A) Int => Int requires Realm(A), Transaction(A)"
+    "pub plus: forall (T1) Int => Int requires Realm(T1), Transaction(T1)"
 )]
 #[case::agreeing_with_a_written_parameter_type(
     indoc! {"
         pub def apply(g: (Int => Int requires Transaction(_)), n: Int) => Int requires Transaction(_):
             g(n)
     "},
-    "pub apply: forall (A) ((Int => Int requires Transaction(A)), Int) => Int requires Realm(A), \
-     Transaction(A)"
+    "pub apply: forall (T1) ((Int => Int requires Transaction(T1)), Int) => Int requires Realm(T1), \
+     Transaction(T1)"
 )]
 fn an_inferred_realm_in_a_contract(#[case] code: &str, #[case] line: &str) {
     let prefix = indoc! {"

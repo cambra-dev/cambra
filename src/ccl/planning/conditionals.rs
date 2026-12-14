@@ -169,7 +169,7 @@ fn instantiate_erased_in_type(
     // A determined witness is its one candidate by any binder's name, so a projection of one
     // is too: copies of one sum's type carry different binders, and the erased set names only
     // the ones a `box` stated.
-    if let Type::WitnessProjection(p) = ty
+    if let Type::CollectionProjection(p) = ty
         && let Some(witness) = p.witness()
         && let Some(sole) = erased
             .get(witness.id())
@@ -697,7 +697,7 @@ fn collapse_determined_sums(expr: &mut Expr) {
         }
         // A projection names its witness through the term it holds, whose type binds it under
         // the id that term was typed with, so the witness is gathered from there.
-        if let Type::WitnessProjection(p) = &ty {
+        if let Type::CollectionProjection(p) = &ty {
             gather(&p.term, out);
         }
         ty.walk_children(|child| gather_type(child, out));

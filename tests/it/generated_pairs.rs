@@ -406,33 +406,33 @@ fn skeletons() -> Vec<Skeleton> {
             out << max([Money::new(x + {}) for x in [1, 2]]).extract()
         "#}},
         Skeleton { name: "trait_function_argument", hole: Ty::Int, scope: &[], body: indoc! {r#"
-            type Box = Int
+            type Parcel = Int
             trait Area(S):
                 def area(s: S) => Int
-            instance Area(Box):
+            instance Area(Parcel):
                 def area(s):
                     s.extract() * 2
 
             out = test_sink()
-            out << summon(Area(_))::area(Box::new({}))
+            out << summon(Area(_))::area(Parcel::new({}))
         "#}},
         Skeleton { name: "trait_instance_body", hole: Ty::Int, scope: &[("n", Ty::Int)], body: indoc! {r#"
-            type Box = Int
+            type Parcel = Int
             trait Area(S):
                 def area(s: S, k: Int) => Int
-            instance Area(Box):
+            instance Area(Parcel):
                 def area(s, n):
                     {}
 
             out = test_sink()
-            out << summon(Area(_))::area(Box::new(1), 5)
+            out << summon(Area(_))::area(Parcel::new(1), 5)
         "#}},
         Skeleton { name: "trait_instance_chain", hole: Ty::Int, scope: &[], body: indoc! {r#"
-            type Box = Int
+            type Parcel = Int
             type One(T) = T
             trait Area(S):
                 def area(s: S) => Int
-            instance Area(Box):
+            instance Area(Parcel):
                 def area(s):
                     s.extract()
             instance forall (T) Area(One(T)) requires Area(T):
@@ -440,14 +440,14 @@ fn skeletons() -> Vec<Skeleton> {
                     summon(Area(_))::area(s.extract()) + 1
 
             out = test_sink()
-            out << summon(Area(_))::area(One::new(One::new(Box::new({}))))
+            out << summon(Area(_))::area(One::new(One::new(Parcel::new({}))))
         "#}},
         Skeleton { name: "trait_function_value", hole: Ty::Int, scope: &[], body: indoc! {r#"
-            type Box = Int
+            type Parcel = Int
             type Pair = {Int, Int}
             trait Area(S):
                 def area(s: S) => Int
-            instance Area(Box):
+            instance Area(Parcel):
                 def area(s):
                     s.extract() * 2
             instance Area(Pair):
@@ -456,14 +456,14 @@ fn skeletons() -> Vec<Skeleton> {
             f = summon(Area(_))::area
 
             out = test_sink()
-            out << f(Box::new({})) + f(Pair::new((3, 4)))
+            out << f(Parcel::new({})) + f(Pair::new((3, 4)))
         "#}},
         Skeleton { name: "trait_generic_use", hole: Ty::Int, scope: &[], body: indoc! {r#"
-            type Box = Int
+            type Parcel = Int
             type Two(T) = {T, T}
             trait Area(S):
                 def area(s: S) => Int
-            instance Area(Box):
+            instance Area(Parcel):
                 def area(s):
                     s.extract()
             instance forall (T) Area(Two(T)) requires Area(T):
@@ -473,7 +473,7 @@ fn skeletons() -> Vec<Skeleton> {
                 summon(Area(_))::area(s)
 
             out = test_sink()
-            out << total(Two::new((Box::new({}), Box::new(1))))
+            out << total(Two::new((Parcel::new({}), Parcel::new(1))))
         "#}},
         Skeleton { name: "function_arg", hole: Ty::Int, scope: &[], body: indoc! {r#"
             def fn_under_test(n):
@@ -2246,6 +2246,18 @@ fn cell_program(name: &str) -> String {
         .find(|(s, f, p)| cell_name(s, f, p) == name)
         .map(|(s, f, p)| program(s, f, &p))
         .unwrap_or_else(|| panic!("no cell is named `{name}`"))
+}
+
+#[test]
+fn a_copied_grouping_predicate_reads_its_own_loop_positions() {
+    let source = cell_program("nominal_key_groupby/groupby_sum");
+    assert_eq!(classify(&source), Outcome::Agrees);
+}
+
+#[test]
+fn nested_iteration_preserves_the_keys_of_each_computed_row() {
+    let source = cell_program("rows_nested_mut/rows_comp");
+    assert_eq!(classify(&source), Outcome::Agrees);
 }
 
 #[test]

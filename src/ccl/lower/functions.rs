@@ -24,6 +24,23 @@ use crate::{
 /// a lambda's result is read through.
 pub(crate) const OUTPUT_BINDER: &str = "__output";
 
+/// Check the function's result inside the lambda, where the annotation
+/// can read its value parameters.
+pub(super) fn annotate_result(
+    body: Expr,
+    annotation: Annotation,
+    mut tag: impl FnMut(Expr) -> Expr,
+) -> Expr {
+    let result = tag(Expr::var(OUTPUT_BINDER));
+    tag(Expr::let_bind_annotated(
+        OUTPUT_BINDER,
+        Occurrence::mint(),
+        body,
+        result,
+        annotation,
+    ))
+}
+
 /// The history type of a parameter annotated `Mut(V)`. Its domain is inferred.
 pub(super) fn mut_parameter_type(
     name: &str,
@@ -192,9 +209,10 @@ impl<'a> ParameterList<'a> {
 /// the place the caller lent with `&`. A later
 /// parameter's annotation may read the earlier parameters, as a dependent tuple's component
 /// reads the components before it.
-pub(super) fn lower_params(
+fn lower_params(
     params: ParameterList<'_>,
-    body_expr: Expr,
+    mut body_expr: Expr,
+    output: Option<&Spanned<ChlExpr>>,
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
     let mut names = HashSet::new();
@@ -285,13 +303,25 @@ pub(super) fn lower_params(
         }
         bindings.push(binding);
     }
+    if let Some(output) = output {
+        let scope = bindings
+            .iter()
+            .map(|b| (b.name.base(), b.annotation_ty().unwrap_or(&b.ty)));
+        let output_type = ctx.with_type_binders(scope, |ctx| lower_type_expr(output, ctx))?;
+        refuse_misplaced_place(&output_type, false, output.span)?;
+        let output_ty = Annotation::new(output_type, ctx.occurrence_at(output.span));
+        body_expr = annotate_result(body_expr, output_ty, |expr| {
+            ctx.tag_image(expr, output.span)
+        });
+    }
+
     Ok(Expr::lambda_of(bindings, body_expr))
 }
 
 /// Stamp `func`, the lambda whose body is a `def`'s body, with the `def`'s clauses:
 /// inference reads them off the function type the stamp states
 /// (`src/ccl/design/type-inference.md`, "Written clauses").
-fn stamp_clauses(func: &mut Expr, written: crate::ccl::capabilities::Written) {
+fn stamp_clauses(func: &mut Expr, written: crate::ccl::capabilities::CapabilityClause) {
     debug_assert!(
         matches!(func.node, TypedExprNode::Lambda { .. }) && func.user_annotation.is_none(),
         "a `def`'s lambda carries no annotation before its clauses"
@@ -301,7 +331,7 @@ fn stamp_clauses(func: &mut Expr, written: crate::ccl::capabilities::Written) {
     };
     let binder = crate::ccl::FunBinder::of_parameters(params.iter().map(|p| &p.name));
     let capabilities =
-        crate::ccl::capabilities::Capabilities::written(written).close_written_keys(&binder);
+        crate::ccl::capabilities::Capabilities::from_clause(written).close_written_keys(&binder);
     func.user_annotation = Some(Type::fun(Type::Hole, Type::Hole).with_capabilities(capabilities));
 }
 
@@ -326,7 +356,7 @@ pub(super) fn lower_lambda(
     // meaning. The shadow set is keyed by pre-uniquify base name.
     let param_names: Vec<String> = params.iter().map(|p| p.name.as_str().to_string()).collect();
     let body_expr = ctx.with_shadowed(param_names, |ctx| lower_expr(body, ctx));
-    let lambda = lower_params(ParameterList::new(params), body_expr?, ctx)?;
+    let lambda = lower_params(ParameterList::new(params), body_expr?, None, ctx)?;
     Ok(ctx.tag_image(lambda, lambda_span))
 }
 
@@ -486,11 +516,40 @@ pub(super) fn lower_def(
             .map(|(d, tp)| (d.param.id, tp.name_span))
             .collect();
         // The requirements first: a clause names their associated effect types, `t::Writes`.
-        let (requires, named) =
-            lower_named_requirements(&trait_items(ctx), Some(&mut declared), ctx)?;
-        ctx.named_requirements.extend(named);
-        let clauses =
+        let arguments = match params.written {
+            [p] => crate::ccl::FunBinder::Whole(Name::raw(p.name.as_str())),
+            params => crate::ccl::FunBinder::Parameters(
+                params
+                    .iter()
+                    .map(|p| Some(Name::raw(p.name.as_str())))
+                    .collect(),
+            ),
+        };
+        let (requirements, capability_scheme) =
+            lower_catch_bounds(trait_items(ctx), &arguments, ctx)?;
+        let annotations: Vec<_> = params
+            .written
+            .iter()
+            .filter_map(|p| Some((Name::raw(p.name.as_str()), &p.annotation.as_ref()?.ty)))
+            .collect();
+        let lowered = lower_function_requirements(
+            &requirements,
+            &mut declared,
+            &arguments,
+            &annotations,
+            ctx,
+        )?;
+        ctx.named_requirements.extend(lowered.named);
+        let mut clauses =
             clauses::lower_clauses(requires_clause, causes, clauses::Site::Def, fn_span, ctx)?;
+        if !lowered.ordering.is_empty() {
+            clauses
+                .as_mut()
+                .expect("ordering requirements come from the written clause")
+                .set
+                .requires
+                .extend(lowered.ordering.into_iter().map(|(_, order)| order));
+        }
         // The parameters the clause added are determined by the requirements naming them,
         // and have no span of their own.
         let spans: Vec<Option<Span>> = declared
@@ -502,9 +561,23 @@ pub(super) fn lower_def(
                     .map(|(_, span)| *span)
             })
             .collect();
-        lower_def_declared(
-            fn_span, declared, &spans, params, output, clauses, requires, body, ctx,
-        )
+        let (func, mut declaration) = lower_def_declared(
+            fn_span,
+            declared,
+            &spans,
+            params,
+            output,
+            clauses,
+            lowered.traits,
+            body,
+            ctx,
+        )?;
+        if let Some(Type::Poly(poly)) = &mut declaration {
+            let poly = Rc::make_mut(poly);
+            poly.capability_scheme = capability_scheme;
+            poly.subtypes = lowered.subtypes;
+        }
+        Ok((func, declaration))
     });
     ctx.named_requirements.truncate(in_scope);
     ctx.end_type_params(scoped);
@@ -524,7 +597,7 @@ pub(super) fn lower_def_declared(
     spans: &[Option<Span>],
     params: ParameterList<'_>,
     output: Option<&Spanned<ChlExpr>>,
-    clauses: Option<crate::ccl::capabilities::Written>,
+    clauses: Option<crate::ccl::capabilities::CapabilityClause>,
     requires: Vec<Rc<crate::ccl::ty::TraitRequirement>>,
     body: DefBody<'_>,
     ctx: &mut LoweringContext,
@@ -536,7 +609,12 @@ pub(super) fn lower_def_declared(
     let mut declared = declared;
     let mut requires = requires;
     imply_declaration_requirements(&func, &mut declared, &mut requires);
-    let mentioned = determined_params(parameter_annotation_params(&func), &declared, &requires);
+    let mentioned = determined_params(
+        ParameterCheck::Declaration,
+        parameter_annotation_params(&func),
+        &declared,
+        &requires,
+    );
     if let Some((Some(span), d)) = spans
         .iter()
         .zip(&declared)
@@ -546,12 +624,18 @@ pub(super) fn lower_def_declared(
             *span,
             format!(
                 "type parameter `{}` appears in no parameter's annotation and in no determined \
-                 type parameter's bound, so no call's arguments determine it",
+                 type parameter's bound, and no determined type is stated below it, so no \
+                 call's arguments determine it",
                 d.param.spelling
             ),
         ));
     }
     let poly = Type::Poly(Rc::new(crate::ccl::ty::PolyType {
+        subtypes: Vec::new(),
+        result_barriers: Vec::new(),
+        memberships: Vec::new(),
+        function_kinds: Default::default(),
+        capability_scheme: Default::default(),
         params: declared,
         requires,
         body: Type::Hole,
@@ -679,6 +763,7 @@ fn imply_declaration_requirements(
         for m in stated.params.iter().skip(decl.params().len()) {
             let fresh = if m.param.arity > 0 {
                 crate::ccl::ty::TypeParam::declared_family(m.param.spelling.clone(), m.param.arity)
+                    .with_index_names(m.param.index_names().iter().cloned())
             } else {
                 crate::ccl::ty::TypeParam::declared(m.param.spelling.clone())
             };
@@ -704,6 +789,16 @@ fn imply_declaration_requirements(
                 param: Rc::clone(&renames[&m.param.id]),
                 kind: m.kind.map_children(|t| respell(t, &renames)),
                 bound_at: m.bound_at,
+                lower: m
+                    .lower
+                    .iter()
+                    .map(|(t, at)| (respell(t, &renames), *at))
+                    .collect(),
+                upper: m
+                    .upper
+                    .iter()
+                    .map(|(t, at)| (respell(t, &renames), *at))
+                    .collect(),
             });
         }
         requires.extend(
@@ -715,11 +810,18 @@ fn imply_declaration_requirements(
     }
 }
 
-/// The type parameters a call's arguments determine (`docs/chl-spec.md`, "Type
-/// parameters"): `determined`, those the parameters' types name, then, until nothing is
-/// added, those in the bound or the family's index types of a determined one of `params`, and
-/// the associated types of each requirement whose operands are all determined.
-pub(super) fn determined_params(
+/// The source rule for a declaration, or the argument flow through a checked call contract.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParameterCheck {
+    Declaration,
+    Instantiation,
+}
+
+/// The parameters reached from argument types. A known parameter determines its upper
+/// bounds and index types, known lower bounds determine their join, and known operands
+/// determine a requirement's associated types (`docs/chl-spec.md`, "Type parameters").
+pub(crate) fn determined_params(
+    check: ParameterCheck,
     mut determined: HashSet<crate::ccl::ty::TypeParamId>,
     params: &[crate::ccl::ty::PolyParam],
     requires: &[Rc<crate::ccl::ty::TraitRequirement>],
@@ -728,8 +830,29 @@ pub(super) fn determined_params(
         let before = determined.len();
         for p in params {
             if determined.contains(&p.param.id) {
-                for t in p.kind.children() {
+                for t in p
+                    .kind
+                    .children()
+                    .iter()
+                    .chain(p.upper.iter().map(|(t, _)| t))
+                {
                     collect_params(t, &mut determined);
+                }
+            } else if !p.lower.is_empty() {
+                let mut in_lower = HashSet::new();
+                for (t, _) in &p.lower {
+                    collect_params(t, &mut in_lower);
+                }
+                // Instantiation deposits A <: B in the solver regardless of which endpoint
+                // stores it. A supplies information to B even when another lower bound on B
+                // comes from a requirement that takes B as an operand.
+                if in_lower.is_subset(&determined)
+                    || (check == ParameterCheck::Instantiation
+                        && p.lower.iter().any(
+                            |(t, _)| matches!(t, Type::Param(a) if determined.contains(&a.id)),
+                        ))
+                {
+                    determined.insert(p.param.id);
                 }
             }
         }
@@ -743,6 +866,7 @@ pub(super) fn determined_params(
                 for (_, t) in &r.assoc {
                     collect_params(t, &mut determined);
                 }
+                determined.extend(r.effect_assoc.iter().map(|(_, p)| p.param.id));
             }
         }
         if determined.len() == before {
@@ -752,7 +876,7 @@ pub(super) fn determined_params(
 }
 
 /// Every type parameter `ty` names, into `out`.
-pub(super) fn collect_params(ty: &Type, out: &mut HashSet<crate::ccl::ty::TypeParamId>) {
+pub(crate) fn collect_params(ty: &Type, out: &mut HashSet<crate::ccl::ty::TypeParamId>) {
     match ty {
         Type::Param(param) => {
             out.insert(param.id);
@@ -768,15 +892,15 @@ pub(super) fn collect_params(ty: &Type, out: &mut HashSet<crate::ccl::ty::TypePa
     // as a bound relates what meets it (`src/ccl/design/type-inference.md`, "Capabilities cross
     // levels by push").
     if let Type::Fun { capabilities, .. } = ty
-        && let crate::ccl::capabilities::Repr::Written(written) = capabilities.repr()
+        && let Some(set) = capabilities.stated_set()
     {
-        out.extend(written.set.params.iter().map(|p| p.param.id));
-        for r in &written.set.requires {
+        out.extend(set.params.iter().map(|p| p.param.id));
+        for r in &set.requires {
             for operand in r.types() {
                 collect_params(operand, out);
             }
         }
-        for e in &written.set.causes {
+        for e in &set.causes {
             if let crate::ccl::capabilities::Effect::Raise(raised) = e {
                 collect_params(&raised.ty, out);
             }
@@ -815,7 +939,7 @@ pub(super) fn lower_function_body(
     fn_span: Span,
     params: ParameterList<'_>,
     output: Option<&Spanned<ChlExpr>>,
-    clauses: Option<crate::ccl::capabilities::Written>,
+    clauses: Option<crate::ccl::capabilities::CapabilityClause>,
     body: DefBody<'_>,
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
@@ -844,25 +968,7 @@ pub(super) fn lower_function_body(
 
     ctx.unannotated_parameters = parameter_scope;
 
-    // A `=> T` output annotation checks the body's result against `T`. Wrap the
-    // body in an annotated let *inside* the lambda, so the annotation's predicate
-    // sees the parameters in scope — a refinement `{Int where _ >= a}` refers to
-    // parameter `a`.
-    let mut body_expr = body_result?;
-    if let Some(output) = output {
-        // A function's result is never a place.
-        let output_type = lower_type_expr(output, ctx)?;
-        refuse_misplaced_place(&output_type, false, output.span)?;
-        let output_ty = Annotation::new(output_type, ctx.occurrence_at(output.span));
-        let ret = ctx.tag_image(Expr::var(OUTPUT_BINDER), output.span);
-        body_expr = ctx.tag_image(
-            Expr::let_bind_annotated(OUTPUT_BINDER, Occurrence::mint(), body_expr, ret, output_ty),
-            output.span,
-        );
-    }
-
-    // Tag the function's lambda with the `def` span.
-    let mut func = lower_params(params, body_expr, ctx)?;
+    let mut func = lower_params(params, body_result?, output, ctx)?;
     if let Some(written) = clauses {
         stamp_clauses(&mut func, written);
     }
@@ -886,6 +992,43 @@ mod tests {
         let body = Expr::borrow(place);
         assert!(super::parameter_uses(&body, &Name::raw("items")).borrow);
         assert!(!super::parameter_uses(&body, &Name::raw("key")).borrow);
+    }
+
+    #[test]
+    fn an_inferred_bound_carries_its_input_into_a_cycle() {
+        use super::{ParameterCheck, determined_params};
+        use crate::ccl::Type;
+        use crate::ccl::ty::{PolyParam, TypeParam};
+        use std::{collections::HashSet, rc::Rc};
+
+        let [a, b, c] = ["A", "B", "C"].map(TypeParam::declared);
+        let mut params = [&a, &b, &c].map(|p| PolyParam::with_bound(Rc::clone(p), None, None));
+        let bound = |p: &Rc<TypeParam>| (Type::Param(Rc::clone(p)), None);
+        // B joins A and C; C receives B. Only A is supplied at the call.
+        params[1].lower = vec![bound(&a), bound(&c)];
+        params[2].lower = vec![bound(&b)];
+        let input = HashSet::from([a.id]);
+        let all = HashSet::from([a.id, b.id, c.id]);
+        assert_eq!(
+            determined_params(ParameterCheck::Instantiation, input.clone(), &params, &[]),
+            all
+        );
+        assert!(
+            determined_params(ParameterCheck::Instantiation, HashSet::new(), &params, &[])
+                .is_empty()
+        );
+        assert_eq!(
+            determined_params(ParameterCheck::Declaration, input.clone(), &params, &[]),
+            input
+        );
+
+        // Recording A <: B on A gives the same inferred result.
+        params[1].lower.remove(0);
+        params[0].upper.push(bound(&b));
+        assert_eq!(
+            determined_params(ParameterCheck::Instantiation, input, &params, &[]),
+            all
+        );
     }
 
     // -----------------------------------------------------------------------

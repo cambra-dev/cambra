@@ -81,6 +81,22 @@ pub(super) enum Exit {
     Unsettled { limit: usize },
 }
 
+/// One completed visit whose component is still open. A later visit may use
+/// the same key before this visit's component consumes its value.
+struct Pending<K, V> {
+    index: usize,
+    key: (K, usize),
+    uniform: bool,
+    value: V,
+}
+
+/// The previous round belongs to its component. A nested component can finish a visit
+/// to the same key without finishing its enclosing component's round.
+struct Round<K, V> {
+    previous: HashMap<(K, usize), V>,
+    attempts: usize,
+}
+
 /// The state of one walk ([`self`](self)).
 pub(super) struct ComponentWalk<K, V, C = ()> {
     status: Vec<Status>,
@@ -93,14 +109,10 @@ pub(super) struct ComponentWalk<K, V, C = ()> {
     contexts: HashMap<K, Vec<C>>,
     /// Finished keys in open components, in entry order, each with whether it is uniform:
     /// Tarjan's stack.
-    open: Vec<(usize, (K, usize), bool)>,
-    /// Each open member's value in its component's last finished round, which a back edge
-    /// reads.
-    previous: HashMap<(K, usize), V>,
-    /// Each open member's value in its component's current round.
-    current: HashMap<(K, usize), V>,
-    /// How many rounds each root of a cyclic component has been walked again.
-    rounds: HashMap<(K, usize), usize>,
+    open: Vec<Pending<K, V>>,
+    rounds: HashMap<(K, usize), Round<K, V>>,
+    /// The enclosing component roots that have a previous round, in entry order.
+    active_rounds: Vec<(usize, (K, usize))>,
     /// The bound on [`rounds`](Self::rounds).
     max_rounds: usize,
 }
@@ -114,9 +126,8 @@ impl<K: Clone + Eq + Hash, V: Clone + PartialEq, C: Clone + PartialEq> Component
             expanding: HashMap::new(),
             contexts: HashMap::new(),
             open: Vec::new(),
-            previous: HashMap::new(),
-            current: HashMap::new(),
             rounds: HashMap::new(),
+            active_rounds: Vec::new(),
             max_rounds,
         }
     }
@@ -149,8 +160,12 @@ impl<K: Clone + Eq + Hash, V: Clone + PartialEq, C: Clone + PartialEq> Component
             previous.is_none(),
             "a key entered while it is being expanded"
         );
+        let key = (key, context_id);
+        if self.rounds.contains_key(&key) {
+            self.active_rounds.push((index, key.clone()));
+        }
         self.frames.push(Frame {
-            key: (key, context_id),
+            key,
             index,
             low: index,
             tainted_from: usize::MAX,
@@ -175,7 +190,12 @@ impl<K: Clone + Eq + Hash, V: Clone + PartialEq, C: Clone + PartialEq> Component
         if index == top.index {
             top.self_edge = true;
         }
-        self.previous.get(&(key.clone(), context_id)).cloned()
+        let member = (key.clone(), context_id);
+        self.active_rounds
+            .iter()
+            .rev()
+            .filter(|(root, _)| *root <= index)
+            .find_map(|(_, root)| self.rounds[root].previous.get(&member).cloned())
     }
 
     /// Record an edge to `key`, which is being expanded, that the caller answers as a
@@ -236,51 +256,77 @@ impl<K: Clone + Eq + Hash, V: Clone + PartialEq, C: Clone + PartialEq> Component
             parent.tainted_from = parent.tainted_from.min(frame.tainted_from);
         }
         let index = frame.index;
+        let continuing = self
+            .active_rounds
+            .last()
+            .is_some_and(|(root, _)| *root == index);
+        if continuing {
+            self.active_rounds.pop();
+        }
         let memoizable = index < frame.tainted_from;
         if frame.low < index {
+            if continuing {
+                self.rounds.remove(&frame.key);
+            }
             self.status[index] = Status::Pending;
-            self.current.insert(frame.key.clone(), value.clone());
-            self.open.push((index, frame.key, uniform));
+            self.open.push(Pending {
+                index,
+                key: frame.key,
+                uniform,
+                value: value.clone(),
+            });
             return Exit::Done { index, memoizable };
         }
-        let first = self.open.partition_point(|(i, _, _)| *i < index);
+        let first = self.open.partition_point(|member| member.index < index);
         if first == self.open.len() && !frame.self_edge {
+            if continuing {
+                self.rounds.remove(&frame.key);
+            }
             self.status[index] = Status::Final;
             return Exit::Done { index, memoizable };
         }
-        let members: Vec<(usize, (K, usize), bool)> = self.open.drain(first..).collect();
-        self.current.insert(frame.key.clone(), value.clone());
-        let keys = || {
-            members
-                .iter()
-                .map(|(_, k, _)| k)
-                .chain(std::iter::once(&frame.key))
-        };
-        let settled = keys().all(|k| self.previous.get(k) == self.current.get(k));
-        let rounds = self.rounds.entry(frame.key.clone()).or_default();
-        let seed = *rounds == 0 && uniform && members.iter().all(|(_, _, u)| *u);
-        *rounds += 1;
+        let member_count = self.open.len() - first;
+        let mut members = Vec::with_capacity(member_count);
+        let mut current = HashMap::with_capacity(member_count + 1);
+        let mut all_uniform = uniform;
+        for member in self.open.drain(first..) {
+            members.push(member.index);
+            current.insert(member.key, member.value);
+            all_uniform &= member.uniform;
+        }
+        current.insert(frame.key.clone(), value.clone());
+        let round = self
+            .rounds
+            .entry(frame.key.clone())
+            .or_insert_with(|| Round {
+                previous: HashMap::new(),
+                attempts: 0,
+            });
+        let settled = current
+            .iter()
+            .all(|(key, value)| round.previous.get(key) == Some(value));
+        let seed = round.attempts == 0 && all_uniform;
+        round.attempts += 1;
         // A contribution can cross only one back edge per round. A long component
         // needs its own length in rounds before the bound on additional rounds applies.
         let limit = self.max_rounds.saturating_add(members.len());
-        let unsettled = !settled && *rounds >= limit;
+        let unsettled = !settled && round.attempts >= limit;
         let settles = if settled {
             Status::Final
         } else {
             Status::Stale
         };
-        for (i, _, _) in &members {
-            self.status[*i] = settles;
+        for member in members {
+            self.status[member] = settles;
         }
         self.status[index] = if unsettled { Status::Final } else { settles };
-        for k in keys() {
-            let mine = self.current.remove(k);
-            if settled || unsettled {
-                self.previous.remove(k);
-            } else if seed {
-                self.previous.insert(k.clone(), value.clone());
-            } else if let Some(mine) = mine {
-                self.previous.insert(k.clone(), mine);
+        if !settled && !unsettled {
+            if seed {
+                round
+                    .previous
+                    .extend(current.into_keys().map(|key| (key, value.clone())));
+            } else {
+                round.previous.extend(current);
             }
         }
         if settled || unsettled {
@@ -300,6 +346,40 @@ impl<K: Clone + Eq + Hash, V: Clone + PartialEq, C: Clone + PartialEq> Component
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn a_nested_component_keeps_the_enclosing_rounds_values() {
+        let visit_member = |walk: &mut ComponentWalk<&str, u32>, expected| {
+            walk.enter("shared", &());
+            assert_eq!(walk.back_edge(&"outer", &()), expected);
+            assert!(matches!(walk.exit(&1, false), Exit::Done { .. }));
+        };
+        let visit_nested = |walk: &mut ComponentWalk<&str, u32>| {
+            walk.enter("shared", &());
+            assert_eq!(walk.back_edge(&"shared", &()), Some(1));
+            assert!(matches!(walk.exit(&2, false), Exit::Rerun));
+            walk.enter("shared", &());
+            assert_eq!(walk.back_edge(&"shared", &()), Some(2));
+            assert!(matches!(walk.exit(&2, false), Exit::Done { .. }));
+        };
+        for nested_first in [true, false] {
+            let mut walk = ComponentWalk::new(4);
+            walk.enter("outer", &());
+            visit_member(&mut walk, None);
+            assert!(matches!(walk.exit(&1, false), Exit::Rerun));
+
+            walk.enter("outer", &());
+            // A separate nested cycle visits the same key as the outer component.
+            if nested_first {
+                visit_nested(&mut walk);
+                visit_member(&mut walk, Some(1));
+            } else {
+                visit_member(&mut walk, Some(1));
+                visit_nested(&mut walk);
+            }
+            assert!(matches!(walk.exit(&1, false), Exit::Done { .. }));
+        }
+    }
 
     /// A graph whose nodes each hold labels, every edge carrying a node's labels to its
     /// predecessor through a map of labels, `None` for the identity; a node's value is its

@@ -15,6 +15,21 @@ use rstest_log::rstest;
 use super::helpers::*;
 
 #[test]
+fn borrowing_a_place_need_not_write_it() {
+    check_scalar(
+        indoc! {"
+        def keep(x: Mut(Int), n: Int):
+            n
+        x: Mut(Int) := 2
+        a = keep(&x, 3)
+        x += a
+        x
+    "},
+        Value::int(5),
+    );
+}
+
+#[test]
 fn nested_whole_borrowed_writes_reach_the_continuation() {
     check_scalar(
         indoc! {r#"

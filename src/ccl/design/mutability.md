@@ -1013,9 +1013,10 @@ Input: a typed, inlined, surface-CCL tree. Output: pure CCL (`let`/`letrec` alge
    its parameter splices its body at the call site, which can bury a mutable write off the statement
    spine: under another `ExprStmt` (`bump2(cnt)` with a two-write body), inside a `Let` bound to a
    value (`y = bump(cnt)`), in a `Let`-headed effect (a bare `bump(cnt)` whose body has a leading
-   `let`), or in terminal/value position (a trailing `cnt += 1`). Whether an expression writes is
-   read off its capabilities, so a write counts wherever the body holds it: past a leading `let`,
-   in a nested binding's definiens (a writer calling another writer), under a mutable variable the
+   `let`), or in terminal/value position (a trailing `cnt += 1`). Capabilities rule out writes quickly.
+   A borrow can retain permission to write after inlining even if its body only returns a
+   value. When the capabilities admit a write, `Spine::performs` looks for the statement
+   that performs it, including under a leading `let`, in a nested binding, under a mutable variable the
    body declares, in a statement `if` or `for`. A write to a variable the expression declares
    itself is its own and counts for nothing outside it. Commuting conversions lift every writer
    body's leading statements, intermediate `let`s and declarations onto the spine so the write lands
