@@ -339,17 +339,16 @@ const ROWS: &[Row] = &[
             refused(
                 indoc! {"
                     s = `running
-                    s == `running
+                    s == \"running\"
                 "},
-                "No Equatable instance for `==`: operand 1 is {`running}, ",
+                "No Equatable instance for `==`: operand 2 is String, ",
             ),
             value(
                 indoc! {"
                     s = `running
-                    match s:
-                        case `running: 1
+                    s == `running
                 "},
-                "1",
+                "true",
             ),
         ],
     ),
