@@ -15,9 +15,8 @@
 
 use std::collections::HashSet;
 
-use crate::ccl::ccl_utils::{
-    PredMemo, projected_element, projected_element_ref, walk_refined_predicates_mut,
-};
+use crate::ccl::capabilities::Sent;
+use crate::ccl::ccl_utils::{PredMemo, projected_element, walk_refined_predicates_mut};
 use crate::ccl::expr::Handler;
 use crate::ccl::mut_elim::{binding, tvar};
 use crate::ccl::ty::Openness;
@@ -349,7 +348,7 @@ fn raised_type(value: &Expr) -> Type {
 }
 
 /// Whether a lambda's body makes it a loop that only feeds, `λ 𝑟 → (𝑟 ▷ 𝑠) ▷ (λ 𝑥 → body)`
-/// with a `Unit` body, whose body may raise.
+/// with a `Unit` body, whose body holds a `raise` or a `try` to replace.
 fn is_feeding_loop(body: &Expr) -> bool {
     let TypedExprNode::Apply { argument, function } = &body.node else {
         return false;
@@ -370,14 +369,118 @@ fn holds_raise(e: &Expr) -> bool {
     }
 }
 
-/// Whether an exception may escape a refinement predicate in `ty` ([`Cx::escapes`]). A filter
-/// whose every `try` catches what it raises holds a `raise` without one escaping it.
+/// The exception types `e`'s capabilities list.
+fn raise_items(e: &Expr) -> Vec<Type> {
+    use crate::ccl::capabilities::Effect;
+    e.capabilities
+        .set()
+        .causes
+        .into_iter()
+        .filter_map(|effect| match effect {
+            Effect::Raise(raised) => Some(raised.decided_type().unwrap_or(raised.ty)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The exception types that escape the filters under `e`, added to `out`. A filter is the
+/// predicate of a `cast`'s target type, and its capabilities stay on the predicate rather than
+/// the `cast`, so they are read there. A `try` lets out the filter exceptions of its body that
+/// no clause takes.
+fn filter_escapes_in(e: &Expr, out: &mut Vec<Type>) {
+    match &e.node {
+        TypedExprNode::Try { body, handlers } => {
+            let mut inner = Vec::new();
+            filter_escapes_in(body, &mut inner);
+            out.extend(
+                inner
+                    .into_iter()
+                    .filter(|t| !handlers.iter().any(|h| caught(t, &h.catches))),
+            );
+            for h in handlers {
+                filter_escapes_in(&h.body, out);
+            }
+        }
+        TypedExprNode::Lambda { body, .. } if !e.ty.is_collection() && !is_feeding_loop(body) => {}
+        _ => {
+            if let TypedExprNode::Cast { target, .. } = &e.node {
+                crate::ccl::ccl_utils::walk_refined_predicates(
+                    target,
+                    &mut HashSet::new(),
+                    &mut |predicate, _| out.extend(raise_items(predicate)),
+                );
+            }
+            e.walk_children(|c| filter_escapes_in(c, out));
+        }
+    }
+}
+
+/// `raise 𝑧`, re-raising what a scan took from an outcome, with the `Raise(𝑡)` capability
+/// inference records for a `raise` ([`escapes`] reads it where the node is eliminated in turn).
+fn reraise(z: &TypedBinding, t: &Type, ty: &Type) -> Expr {
+    use crate::ccl::capabilities::{Capabilities, CapabilitySet, Effect, Raised};
+    let raise = Expr::new(TypedExprNode::Raise {
+        value: Box::new(tvar(&z.name, t.clone())),
+    })
+    .with_ty(ty.clone());
+    let raised = Raised::at(raise.node_id(), t.clone());
+    raise.doing_of_its_own(&Capabilities::known(CapabilitySet {
+        causes: [Effect::Raise(raised)].into(),
+        ..Default::default()
+    }))
+}
+
+/// The exception types that may escape `e`: its capabilities' `Raise` items. Each is read at
+/// the type of the `raise` in `e` that raises it where one has the same type, so the arms'
+/// types are terms of the tree rather than the capability's copy, whose predicate nodes no
+/// pane records.
+fn escapes(e: &Expr) -> Vec<Type> {
+    fn raised_types(e: &Expr, out: &mut Vec<Type>) {
+        if let TypedExprNode::Raise { value } = &e.node {
+            out.push(raised_type(value));
+        }
+        if let TypedExprNode::Cast { target, .. } = &e.node {
+            crate::ccl::ccl_utils::walk_refined_predicates(
+                target,
+                &mut HashSet::new(),
+                &mut |predicate, _| raised_types(predicate, out),
+            );
+        }
+        e.walk_children(|c| raised_types(c, out));
+    }
+    let mut written = Vec::new();
+    let mut out: Vec<Type> = Vec::new();
+    let mut raised_here = raise_items(e);
+    filter_escapes_in(e, &mut raised_here);
+    for ty in raised_here {
+        if written.is_empty() {
+            raised_types(e, &mut written);
+        }
+        let canonical = ty.canonical();
+        let ty = written
+            .iter()
+            .find(|w| w.canonical() == canonical)
+            .cloned()
+            .unwrap_or(ty);
+        if !out.iter().any(|o| o.canonical() == canonical) {
+            out.push(ty);
+        }
+    }
+    out
+}
+
+/// Whether an exception may escape `e` ([`escapes`]).
+fn raises(e: &Expr) -> bool {
+    !escapes(e).is_empty()
+}
+
+/// Whether an exception may escape a refinement predicate in `ty`.
 fn filter_escapes(ty: &Type) -> bool {
-    let mut raised = Vec::new();
+    let mut raises_ = false;
     crate::ccl::ccl_utils::walk_refined_predicates(ty, &mut HashSet::new(), &mut |predicate, _| {
-        Cx::escapes(predicate, &mut raised)
+        raises_ |= raises(predicate)
     });
-    !raised.is_empty()
+    raises_
 }
 
 /// Whether a refinement predicate in `ty` holds a `raise` or a `try`.
@@ -723,6 +826,9 @@ struct Cx {
     /// The first shape met that elimination does not compile, left in the tree as it stood,
     /// at the `raise` that reaches it. [`eliminate`] answers it once the walk ends.
     refused: Option<provenance::Located<String>>,
+    /// Whether the expression being eliminated is a pure form ([`Cx::pure_filter`]), a copy
+    /// read only where nothing in it raised.
+    pure_form: bool,
 }
 
 /// A comprehension's filter that may raise, `raising`, which its domain states as `held`:
@@ -754,6 +860,17 @@ impl Cx {
         let tag = Label::new(format!("__raise{}", self.tags.len()));
         self.tags.push((canonical, tag.clone()));
         tag
+    }
+
+    /// The tag of the arm an exception of type `raised` takes: the first of `arms` that covers
+    /// it. An arm's type is the capability's, which a `raise` of a narrower type meets.
+    fn arm_tag(&mut self, raised: &Type, arms: &Arms) -> Label {
+        match arms.iter().find(|(_, ty)| {
+            crate::ccl::capabilities::sent(std::slice::from_ref(ty), raised) == Sent::To(0)
+        }) {
+            Some((tag, _)) => tag.clone(),
+            None => self.tag(raised),
+        }
     }
 
     /// The arms of the outcome of a `try` body raising `raised`.
@@ -813,54 +930,26 @@ impl Cx {
         dispatch(scrutinee, branches, result)
     }
 
-    /// The exception types that may escape `e`, in the order it raises them.
-    fn escapes(e: &Expr, out: &mut Vec<Type>) {
-        match &e.node {
-            TypedExprNode::Raise { value } => {
-                Self::escapes(value, out);
-                out.push(raised_type(value));
-            }
-            TypedExprNode::Try { body, handlers } => {
-                let mut inner = Vec::new();
-                Self::escapes(body, &mut inner);
-                out.extend(
-                    inner
-                        .into_iter()
-                        .filter(|s| !handlers.iter().any(|h| caught(s, &h.catches))),
-                );
-                for h in handlers {
-                    Self::escapes(&h.body, out);
-                }
-            }
-            // A function raises where it is applied, and one applied where it stands raises
-            // there. A collection's elements are evaluated where it stands.
-            TypedExprNode::Apply { argument, function } => {
-                Self::escapes(projected_element_ref(argument), out);
-                let function = projected_element_ref(function);
-                match function.node {
-                    TypedExprNode::Lambda { .. } => {
-                        function.walk_children(|c| Self::escapes(c, out));
-                    }
-                    _ => Self::escapes(function, out),
-                }
-            }
-            // A loop that only feeds runs its body where it stands.
-            TypedExprNode::Lambda { body, .. } if is_feeding_loop(body) => Self::escapes(body, out),
-            TypedExprNode::Lambda { .. } if !e.ty.is_collection() => {}
-            // A comprehension's filter is evaluated at each position before its element.
-            TypedExprNode::Cast { target, value } => {
-                crate::ccl::ccl_utils::walk_refined_predicates(
-                    target,
-                    &mut HashSet::new(),
-                    &mut |predicate, _| Self::escapes(predicate, out),
-                );
-                Self::escapes(value, out);
-            }
-            _ => e.walk_children(|c| Self::escapes(c, out)),
-        }
+    /// `e` with every `raise` and `try` replaced: an outcome where an exception may escape
+    /// `e` ([`escapes`]), and its value where none can.
+    ///
+    /// The debug assertion holds the sound direction, that an outcome answers only where the
+    /// input's capabilities hold a `Raise`. A collection is exempt, because it stands as its
+    /// elements' outcomes, scanned where it is read. The converse does not hold at a `def`
+    /// whose `causes` clause states a `Raise` its body never raises.
+    fn elim(&mut self, e: Expr, arms: &Arms) -> Elim {
+        let escapes_input =
+            (cfg!(debug_assertions) && !e.ty.is_collection()).then(|| !escapes(&e).is_empty());
+        let out = self.elim_node(e, arms);
+        debug_assert!(
+            escapes_input.is_none_or(|escapes| escapes) || !matches!(out, Elim::Raising(_)),
+            "exception elimination answers `Raising` only where the input's capabilities hold a \
+             `Raise`"
+        );
+        out
     }
 
-    fn elim(&mut self, e: Expr, arms: &Arms) -> Elim {
+    fn elim_node(&mut self, e: Expr, arms: &Arms) -> Elim {
         if !holds_raise(&e) {
             return Elim::Pure(e);
         }
@@ -873,6 +962,7 @@ impl Cx {
             let taken = std::mem::take(&mut **argument);
             **argument = projected_element(taken);
         }
+        let escapes_here = raises(&e);
         let _g = provenance::enter(
             e.node_id(),
             "exceptions.eliminate",
@@ -885,10 +975,11 @@ impl Cx {
         // flattens. Read as the collection of its positions, `λ 𝑘 → 𝑘 ▷ (nest ▷ uncurry(𝑛))`,
         // it is eliminated as a one-generator comprehension is, and each position reads its
         // outcome off the nest ([`Self::uncurried_outcomes`]).
-        if ty.is_collection() && uncurried_arity(&e).is_some() {
+        if escapes_here && ty.is_collection() && uncurried_arity(&e).is_some() {
             return self.elim(positions_of(e), arms);
         }
         if let TypedExprNode::Cast { value, .. } = &mut e.node
+            && escapes_here
             && uncurried_arity(value).is_some()
         {
             let taken = std::mem::take(&mut **value);
@@ -898,7 +989,7 @@ impl Cx {
         match e.node {
             TypedExprNode::Raise { value } => {
                 let value_ty = raised_type(&value);
-                let tag = self.tag(&value_ty);
+                let tag = self.arm_tag(&value_ty, arms);
                 let result = Self::outcome(&ty, arms);
                 match self.elim(*value, arms) {
                     Elim::Pure(v) => Elim::Raising(
@@ -1048,7 +1139,7 @@ impl Cx {
             // A position of a comprehension over several generators, `𝑘 ▷ (nest ▷ uncurry(𝑛))`:
             // the outcome there of the nest whose elements are their outcomes.
             TypedExprNode::Apply { argument, function }
-                if !holds_raise(&argument) && uncurried_arity(&function).is_some() =>
+                if escapes_here && !raises(&argument) && uncurried_arity(&function).is_some() =>
             {
                 let function = self.uncurried_outcomes(*function, arms);
                 Elim::Raising(
@@ -1193,7 +1284,7 @@ impl Cx {
                 left,
                 op: BinOpKind::BoolLogic(logic @ (LogicKind::And | LogicKind::Or)),
                 right,
-            } if holds_raise(&right) => {
+            } if raises(&right) => {
                 let constant = Expr::lit(Lit::Bool(logic == LogicKind::Or)).with_ty(ty.clone());
                 let (then, otherwise) = match logic {
                     LogicKind::And => (*right, constant),
@@ -1275,7 +1366,7 @@ impl Cx {
         // `Case` splits there, `{𝑔₁ → 𝐴₁; …; true → let 𝑐 = 𝑔ᵢ in {𝑐 → 𝐴ᵢ; …}}`, and the binding
         // is matched on as any is.
         if scrutinee.is_none()
-            && let Some(i) = branches.iter().position(|b| holds_raise(&b.guard))
+            && let Some(i) = branches.iter().position(|b| raises(&b.guard))
         {
             let mut branches = branches;
             let rest = branches.split_off(i);
@@ -1313,7 +1404,7 @@ impl Cx {
         let mut heads = Vec::with_capacity(branches.len());
         for b in branches {
             assert!(
-                !holds_raise(&b.guard),
+                !raises(&b.guard),
                 "exception elimination: a guard of a `match` arm that raises is not handled yet"
             );
             heads.push((b.pattern, b.guard));
@@ -1402,9 +1493,7 @@ impl Cx {
     ) -> Elim {
         let iter_ty = iter.ty.clone();
         let iter = self.elim(iter, arms);
-        let mut raised = Vec::new();
-        Self::escapes(&body, &mut raised);
-        let inner = self.arms(&raised);
+        let inner = self.arms(&escapes(&body));
         let body = match self.elim(body, &inner) {
             Elim::Pure(body) => Elim::Pure(statement_form(body)),
             raising => raising,
@@ -1590,7 +1679,7 @@ impl Cx {
                 body,
             } => {
                 assert!(
-                    !holds_raise(&bound_expr),
+                    !raises(&bound_expr),
                     "a binding between an uncurried comprehension's levels raises"
                 );
                 let body = self.outcome_spine(*body, levels, arms);
@@ -1605,7 +1694,7 @@ impl Cx {
                 if matches!(function.node, TypedExprNode::Lambda { .. }) =>
             {
                 assert!(
-                    !holds_raise(&argument),
+                    !raises(&argument),
                     "a source inside an uncurried comprehension raises"
                 );
                 let function_kept = Kept::of(&function);
@@ -1690,8 +1779,7 @@ impl Cx {
         ty: &Type,
         arms: &Arms,
     ) -> Elim {
-        let mut raised = Vec::new();
-        Self::escapes(&body, &mut raised);
+        let raised = escapes(&body);
         if raised.is_empty() {
             let Elim::Pure(body) = self.elim(body, &[]) else {
                 unreachable!("an element that no exception escapes eliminates to its value")
@@ -1752,10 +1840,7 @@ impl Cx {
         )];
         for (tag, t) in &inner {
             let z = binding(Name::fresh("__exc"), t.clone());
-            let raise = Expr::new(TypedExprNode::Raise {
-                value: Box::new(tvar(&z.name, t.clone())),
-            })
-            .with_ty(unit_ty.clone());
+            let raise = reraise(&z, t, &unit_ty);
             scan.push((tag.clone(), z, raise));
         }
         let scan = Expr::new(TypedExprNode::For {
@@ -1786,7 +1871,13 @@ impl Cx {
             Expr::apply(at_k, project).with_ty(value_ty),
         )
         .with_ty(ty.clone());
-        let read = Expr::expr_stmt(scan, value).with_ty(ty.clone());
+        // A pure form is a predicate, an expression that holds no statement. It is read only
+        // where nothing in it raised, so each position's `__ok` payload is its value and no scan
+        // runs.
+        let read = match self.pure_form {
+            true => value,
+            false => Expr::expr_stmt(scan, value).with_ty(ty.clone()),
+        };
         self.elim(
             Expr::let_in(elements, lambda, read).with_ty(ty.clone()),
             arms,
@@ -1827,10 +1918,7 @@ impl Cx {
         };
         let domain = target.domain().expect("a cast target is a collection");
         let filter = {
-            let mut raising = domain
-                .refinements()
-                .iter()
-                .filter(|r| holds_raise(&r.predicate));
+            let mut raising = domain.refinements().iter().filter(|r| raises(&r.predicate));
             let filter = raising.next().expect("the filter raises");
             assert!(raising.next().is_none(), "a comprehension has one filter");
             Expr::clone(&filter.predicate)
@@ -1840,9 +1928,7 @@ impl Cx {
         let unit_ty = Type::Base(BaseType::Unit);
 
         // The filter's outcome at each position.
-        let mut raised = Vec::new();
-        Self::escapes(&filter, &mut raised);
-        let inner = self.arms(&raised);
+        let inner = self.arms(&escapes(&filter));
         let filter_at = TypedBinding {
             name: Name::fresh_like(&param.name),
             ..param.clone()
@@ -1918,10 +2004,7 @@ impl Cx {
         )];
         for (tag, t) in &inner {
             let z = binding(Name::fresh("__exc"), t.clone());
-            let raise = Expr::new(TypedExprNode::Raise {
-                value: Box::new(tvar(&z.name, t.clone())),
-            })
-            .with_ty(unit_ty.clone());
+            let raise = reraise(&z, t, &unit_ty);
             on_outcome.push((
                 tag.clone(),
                 z,
@@ -2044,11 +2127,12 @@ impl Cx {
     /// elsewhere. A position whose filter raised is dropped where nothing raised, which is
     /// the only place the filtered collection is read.
     fn pure_filter(&mut self, filter: Expr) -> Expr {
-        let mut raised = Vec::new();
-        Self::escapes(&filter, &mut raised);
-        let inner = self.arms(&raised);
+        let inner = self.arms(&escapes(&filter));
         let bool_ty = Type::Base(BaseType::Bool);
-        let mut pure = match self.elim(filter, &inner) {
+        let was_pure_form = std::mem::replace(&mut self.pure_form, true);
+        let eliminated = self.elim(filter, &inner);
+        self.pure_form = was_pure_form;
+        let mut pure = match eliminated {
             Elim::Pure(filter) => filter,
             Elim::Raising(outcome) => {
                 let holds = binding(Name::fresh("__holds"), bool_ty.clone());
@@ -2102,9 +2186,7 @@ impl Cx {
     /// The second runs each clause's body under its binder, so a clause catching several
     /// types is still one body.
     fn elim_try(&mut self, body: Expr, handlers: Vec<Handler>, ty: &Type, arms: &Arms) -> Elim {
-        let mut raised = Vec::new();
-        Self::escapes(&body, &mut raised);
-        let inner = self.arms(&raised);
+        let inner = self.arms(&escapes(&body));
         let body_ty = body.ty.clone();
         let body = self.elim(body, &inner);
         let Elim::Raising(body) = body else {
@@ -2119,6 +2201,7 @@ impl Cx {
                 .enumerate()
                 .map(|(j, h)| (FieldKey::Name(clause_tag(j)), h.catches.clone())),
         );
+        let clauses: Vec<Type> = handlers.iter().map(|h| h.catches.clone()).collect();
         let mut passed: Vec<(Label, Type)> = Vec::new();
         let mut sort_branches = Vec::new();
         let v = binding(Name::fresh("__value"), body_ty.clone());
@@ -2127,9 +2210,11 @@ impl Cx {
         for (tag, raised_ty) in &inner {
             let z = binding(Name::fresh("__exc"), raised_ty.clone());
             let payload = tvar(&z.name, raised_ty.clone());
-            match handlers.iter().position(|h| caught(raised_ty, &h.catches)) {
-                Some(j) => sort_branches.push((z, clause_tag(j), payload)),
-                None => {
+            match crate::ccl::capabilities::sent(&clauses, raised_ty) {
+                Sent::To(j) | Sent::Partly(j) => {
+                    sort_branches.push((z, clause_tag(j), payload));
+                }
+                Sent::On => {
                     if !passed.iter().any(|(t, _)| t == tag) {
                         passed.push((tag.clone(), raised_ty.clone()));
                     }

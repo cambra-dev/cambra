@@ -3462,20 +3462,6 @@ pub(crate) fn projected_element(e: Expr) -> Expr {
     projected_element(elements.swap_remove(i))
 }
 
-/// [`projected_element`] of a borrowed `e`.
-pub(crate) fn projected_element_ref(e: &Expr) -> &Expr {
-    let Some(i) = projected_index(e) else {
-        return e;
-    };
-    let TypedExprNode::Apply { argument, .. } = &e.node else {
-        unreachable!("`projected_index` answers only for an application")
-    };
-    let TypedExprNode::Tuple(elements) = &argument.node else {
-        unreachable!("`projected_index` answers only for a tuple")
-    };
-    projected_element_ref(&elements[i])
-}
-
 /// The index `e` projects, where it projects an element out of a tuple of values written
 /// where it stands ([`projected_element`]).
 fn projected_index(e: &Expr) -> Option<usize> {

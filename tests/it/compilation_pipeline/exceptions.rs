@@ -1501,6 +1501,17 @@ fn an_exception_through_a_function_parameter(
             -1
     lines = [(name=s, total=h(s)) for s in [150, 0, -5]]
 "#}, &[-5, 0, 150], &[-1, 0, 150])]
+#[case::caught_in_a_two_generator_element(indoc! {"
+    def g(x):
+        try:
+            if x > 0:
+                x
+            else:
+                raise 1
+        except Int:
+            0
+    lines = [(name=s * j, total=g(s * j)) for s in [150, 0] for j in [1, 2]]
+"}, &[0, 150, 300], &[0, 150, 300])]
 fn a_caught_value_grouped_into_a_returned_map(
     #[case] lines: &str,
     #[case] keys: &[i64],
@@ -1516,5 +1527,25 @@ fn a_caught_value_grouped_into_a_returned_map(
             Predicate::True,
             BitSet::new(),
         ),
+    );
+}
+
+/// A comprehension over several generators whose element calls a function with a `try` that no
+/// exception escapes is a pure value: the nest it reads is not an outcome.
+#[test]
+fn a_caught_element_over_two_generators() {
+    check_scalar(
+        indoc! {"
+            def g(x):
+                try:
+                    if x > 0:
+                        x
+                    else:
+                        raise 1
+                except Int:
+                    0
+            sum([g(x * j) for x in [1, 0, 2] for j in [1, 10]])
+        "},
+        Value::Int(33),
     );
 }
