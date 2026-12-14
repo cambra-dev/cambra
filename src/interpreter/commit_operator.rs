@@ -15,9 +15,8 @@
 //!   stream of proposals), which the dispatcher queues as morsels. Each morsel it consumes
 //!   steps the engine (`consume_impl`), and `get` answers the published store tile without
 //!   advancing a writer. The writer input is wired through a `writer_input_setter` so that, in a
-//!   cyclic graph, the writer can read the store back (the operator's own output) before proposing
-//!   — the cyclic-`FanOut` feedback idiom. The store the writer reads carries a watermark, and the
-//!   writer reports the timestamp it observed as its proposal's snapshot.
+//!   cyclic graph, the driver can sample the store through its cyclic fan-out.
+//!   The writer reports the timestamp the driver observed as its proposal's snapshot.
 //!
 //! Both the **engine** and the **operator** are multi-key. The store is
 //! `Position ⇀ {key: value}`, held in the engine as one changelog per key; the in-engine
@@ -34,12 +33,9 @@
 //! `DataFunction`. A tick's write set spanning several keys is one tick in each of their
 //! changelogs, so heterogeneity across ticks needs no encoding of its own.
 //!
-//! A writer's *proposal*, unlike the store, carries its read and write sets as map cells:
-//! each rides a [`map_to_value`] `Value::Function` in a `Tile::Variants` column, so
-//! the proposal stream is `step → {snap, reads, writes, pos}` with `reads`/`writes` map-valued.
-//! Their key sets vary from one decision to the next: a write set holds every carry key of
-//! the store consuming it and only the taps that fired, and a read set omits a key the
-//! store holds no value for yet.
+//! Each writer has a fixed read footprint. Its proposal stream is
+//! `step → {snap, writes, pos}`. Only effects vary, including which taps fired.
+//! The store validates the original snapshot against the proposing writer's keys.
 //!
 //! Writers compute proposals concurrently. A store validates them serially against its clock.
 
@@ -96,6 +92,11 @@ fn path_levels(tiling: &Tiling) -> Vec<Extent> {
     }
 }
 
+struct Effect {
+    snapshot: Position,
+    writes: HashMap<Value, Value>,
+}
+
 /// A transaction proposal, evaluated against a snapshot.
 ///
 /// A writer produces one of these by reading some keys at a decided snapshot and
@@ -131,8 +132,7 @@ pub struct CommitEngine {
     /// The store's value before any change: every key's initial value. Held beside
     /// the changelog rather than at a position of it, because a position-keyed
     /// changelog has no position below its first — see [`Tile::Store`]'s `seed`.
-    /// A key absent here has no value until its first change (a collection-valued
-    /// key, whose log starts empty).
+    /// Every compiled transaction read key is seeded. Write-only taps can start absent.
     seed: HashMap<Value, Value>,
     /// Per key, its **changelog**: the positions that wrote it, against the values written.
     /// A position a key's changelog omits is decided-absent for that key, its value holding
@@ -346,19 +346,7 @@ impl CommitEngine {
     /// consumes no tick and returns [`CommitOutcome::Stale`], leaving the writer
     /// to retry.
     pub fn attempt(&mut self, p: Proposal) -> CommitOutcome {
-        debug_assert!(
-            p.snapshot <= *self.watermark(),
-            "proposal snapshot {} is beyond the watermark {}",
-            p.snapshot,
-            self.watermark()
-        );
-        // Backward validation: no key the writer read may have been overwritten
-        // by a commit after the snapshot. Disjoint write sets never conflict.
-        let stale = p
-            .reads
-            .keys()
-            .any(|k| self.latest_write(k).is_some_and(|t| *t > p.snapshot));
-        if stale {
+        if self.stale(&p.snapshot, p.reads.keys()) {
             return CommitOutcome::Stale;
         }
         // A stale proposal can outlive its historical version. For a
@@ -374,12 +362,31 @@ impl CommitEngine {
             "a proposal read does not match the store at its snapshot"
         );
 
+        self.commit_writes(p.writes)
+    }
+
+    /// The latest write survives collection even when the value read is gone.
+    fn stale<'a>(&self, snapshot: &Position, mut keys: impl Iterator<Item = &'a Value>) -> bool {
+        debug_assert!(
+            snapshot <= self.watermark(),
+            "a writer reads an available snapshot"
+        );
+        keys.any(|key| self.latest_write(key).is_some_and(|tick| tick > snapshot))
+    }
+
+    fn attempt_static(&mut self, keys: &[Value], p: Effect) -> CommitOutcome {
+        if self.stale(&p.snapshot, keys.iter()) {
+            return CommitOutcome::Stale;
+        }
+        self.commit_writes(p.writes)
+    }
+    fn commit_writes(&mut self, writes: HashMap<Value, Value>) -> CommitOutcome {
         // Allocate-on-validate on a dense clock: the watermark is the last allocated
         // tick, so the next one follows it.
         let c = next_commit_tick(self.watermark());
         self.decided = Some(c.clone());
         self.decided_positions.push(c.clone());
-        self.write_at(&c, p.writes);
+        self.write_at(&c, writes);
         self.debug_check();
         CommitOutcome::Committed { ts: c }
     }
@@ -1810,7 +1817,7 @@ pub(crate) fn read_tile(
 /// Encode a `Key ⇀ Value` map (a read set, write set, or store delta) as a
 /// `Value::Function` — a collection of `key ↦ value` bindings. This is how a map
 /// rides in a single tile cell: a column of these is a `Tile::Variants`
-/// (row-wise, heterogeneous), so per-tick write sets and per-proposal read/write
+/// (row-wise, heterogeneous), so per-tick write sets and per-proposal write
 /// sets can have *different* key sets without a fixed `Record` extent or a
 /// `DataFunction` CSR layout. The multi-key operator and the E4 proposal
 /// wrapper both use this encoding.
@@ -1829,9 +1836,8 @@ pub fn map_to_value(map: &HashMap<Value, Value>) -> Value {
 ///
 /// A non-`Function` cell is `unreachable!`, not a runtime error: every map cell
 /// this decodes rode a `ColumnValue::Variants` column whose extent is a
-/// [`map_extent`] (`Key ⇀ Value`). That holds for proposal read/write sets —
-/// inference's `emit_transact_writer` types the proposal codomain's `reads`/`writes`
-/// fields as map-valued, and the writer renders them via [`map_to_value`]. A value other
+/// [`map_extent`] (`Key ⇀ Value`). The proposal tiling declares the writes field
+/// as a map and the writer renders it via [`map_to_value`]. A value other
 /// than a `Value::Function` would be a `Variants` cell holding something other than its
 /// declared map extent — impossible by construction.
 pub fn value_to_map(v: &Value) -> HashMap<Value, Value> {
@@ -1848,8 +1854,8 @@ pub fn value_to_map(v: &Value) -> HashMap<Value, Value> {
 }
 
 /// The extent of a `Key ⇀ Value` map cell — a [`map_to_value`] `Value::Function`
-/// carried in a `Variants` column. This is a **proposal's** read and write sets, whose key
-/// sets vary per decision; the store's own state is one changelog per key
+/// carried in a `Variants` column. This is a **proposal's** write set, whose keys
+/// vary per decision; the store's own state is one changelog per key
 /// ([`full_store_tiling`]).
 fn map_extent(key_extent: &Extent, value_extent: &Extent) -> Extent {
     Extent::Function {
@@ -2102,55 +2108,46 @@ fn changelog_value(values: &Tile, i: usize) -> Value {
 /// letrec phase, inference, and this engine) and is reused here for the proposal's
 /// write-set map.
 const F_SNAP: &str = "snap";
-const F_READS: &str = "reads";
+
 /// The source position of the item a proposal is for, which a consuming store keys its take
 /// by (`src/interpreter/design-operators.md`, "Ready transaction decisions").
 const F_POS: &str = "pos";
-/// The tiling of a writer's proposal stream: `step → {snap, reads, writes, pos}`,
-/// where `reads`/`writes` are map-valued (`Key ⇀ Value`) cells and
+/// The tiling of a writer's proposal stream: `step → {snap, writes, pos}`,
+/// where `writes` is a map-valued (`Key ⇀ Value`) cell and
 /// `pos` is a position of `item_positions`, the transaction source's.
 pub fn proposal_stream_tiling(
     key_extent: &Extent,
     value_extent: &Extent,
     item_positions: &Extent,
 ) -> Tiling {
-    proposal_rows_tiling(key_extent, value_extent, item_positions)
-}
-
-/// The rows of a writer's proposal stream: `step → {snap, reads, writes, pos}`.
-fn proposal_rows_tiling(
-    key_extent: &Extent,
-    value_extent: &Extent,
-    item_positions: &Extent,
-) -> Tiling {
-    let map = map_extent(key_extent, value_extent);
-    Tiling::data_function(
-        Extent::Base(BaseType::UInt),
-        Tiling::Record(HashMap::from([
-            (
-                SmolStr::from(F_SNAP),
-                Tiling::cells(Extent::Base(BaseType::UInt)),
-            ),
-            (SmolStr::from(F_READS), Tiling::cells(map.clone())),
-            (F_WRITES.runtime_key(), Tiling::cells(map)),
-            (SmolStr::from(F_POS), Tiling::cells(item_positions.clone())),
-        ])),
-    )
+    let fields = HashMap::from([
+        (
+            SmolStr::from(F_SNAP),
+            Tiling::cells(Extent::Base(BaseType::UInt)),
+        ),
+        (
+            F_WRITES.runtime_key(),
+            Tiling::cells(map_extent(key_extent, value_extent)),
+        ),
+        (SmolStr::from(F_POS), Tiling::cells(item_positions.clone())),
+    ]);
+    Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::Record(fields))
 }
 
 /// A commit operator over a multi-key store `Position ⇀ (Key ⇀ Value)`,
 /// fed by `n_writers` concurrent writers.
 ///
-/// Each writer input — a proposal stream `step → {snap, reads, writes, pos}` with
-/// map-valued read/write sets — is wired after construction via
+/// Each writer input — a proposal stream `step → {snap, writes, pos}` with
+/// map-valued writes — is wired after construction via
 /// [`CommitOperator::writer_input_setter`]. That ordering is what allows the
-/// cycle: a writer is built around a slot of the operator's own (store)
-/// output, so it reads the store before proposing.
+/// cycle. The driver reads the store and passes its snapshot to the body and writer.
 ///
 /// Dispatcher morsels drive each writer. The store takes ready decisions and arbitrates their
 /// proposals; a stale proposal consumes no tick and is retried against the current snapshot.
 /// Reads return the published snapshot without advancing a writer.
 pub struct CommitOperator {
+    /// Per writer in the same slot order the driver uses to capture its snapshot.
+    writer_reads: Vec<Vec<Value>>,
     signals: std::sync::Arc<StoreOutputs>,
     taps: Vec<std::sync::Arc<ReplyTap>>,
     outputs: Vec<crate::interpreter::dispatcher::Output>,
@@ -2158,11 +2155,8 @@ pub struct CommitOperator {
     /// by engine-level tests). Computed scalar keys are layered on top from
     /// `seed_ops`.
     seed: HashMap<Value, Value>,
-    /// Per scalar key, the stream producing its tick-0 value — the value the key
-    /// stands at before any commit. A literal init is a constant; a collection key
-    /// has no entry (its log starts empty). This is the op-conversion seeding
-    /// path, and it is the same field [`InductionStore`] carries: a seed is
-    /// ordinary dataflow either side, read per pull until it settles.
+    /// Each variable's tick-zero value is an ordinary dataflow input. A literal
+    /// is constant. A computed initializer must settle before the store opens.
     seed_ops: Vec<(Value, std::sync::Arc<dyn TileOperator>)>,
     base: OperatorBase,
     writer_inputs: Vec<CycleSlot<dyn TileOperator>>,
@@ -2198,34 +2192,28 @@ impl CommitOperator {
     pub fn new(
         init: HashMap<Value, Value>,
         values: HashMap<SmolStr, Tiling>,
+        writer_reads: Vec<Vec<Value>>,
         writer_write_keys: Vec<Vec<Value>>,
     ) -> Self {
-        let output_tiling = full_store_tiling(commit_clock_domain(), values);
-        Self {
-            seed: init,
-            seed_ops: Vec::new(),
-            base: OperatorBase::new(output_tiling),
-            finished_inputs: vec![],
-            writer_inputs: (0..writer_write_keys.len())
-                .map(|_| CycleSlot::new())
-                .collect(),
-            signals: Default::default(),
-            taps: vec![],
-            outputs: vec![],
-            writer_write_keys,
-        }
+        let mut op = Self::with_seed_ops(Vec::new(), values, writer_reads, writer_write_keys);
+        op.seed = init;
+        op
     }
 
-    /// Create a commit operator whose scalar keys' tick-0 values are produced by
-    /// `seed_ops`, one stream per key. This is the op-conversion path for
-    /// cell keys; a literal init is a constant, and a collection key
-    /// contributes no entry (its log starts empty). ([`Self::new`] is the
-    /// concrete-map constructor used by engine-level tests.)
+    /// The driver and store use the same writer index. A read footprint is required
+    /// even for a blind writer, whose list is empty. Collection initializers produce
+    /// one value per variable, including for empty collections.
     pub fn with_seed_ops(
         seed_ops: Vec<(Value, std::sync::Arc<dyn TileOperator>)>,
         values: HashMap<SmolStr, Tiling>,
+        writer_reads: Vec<Vec<Value>>,
         writer_write_keys: Vec<Vec<Value>>,
     ) -> Self {
+        assert_eq!(
+            writer_reads.len(),
+            writer_write_keys.len(),
+            "each writer has a static read footprint"
+        );
         let output_tiling = full_store_tiling(commit_clock_domain(), values);
         Self {
             seed: HashMap::new(),
@@ -2238,6 +2226,7 @@ impl CommitOperator {
             signals: Default::default(),
             taps: vec![],
             outputs: vec![],
+            writer_reads,
             writer_write_keys,
         }
     }
@@ -2362,6 +2351,7 @@ impl TileOperator for CommitOperator {
             base,
             seed_placements,
             writer_placements: placements,
+            writer_reads: self.writer_reads.clone(),
             writer_write_keys: self.writer_write_keys.clone(),
             state: std::sync::Mutex::new(CommitState {
                 finished,
@@ -2396,6 +2386,8 @@ impl TileOperator for CommitOperator {
 
 #[doc(hidden)]
 pub struct CommitProducer {
+    /// Per writer in the same slot order the driver uses to capture its snapshot.
+    writer_reads: Vec<Vec<Value>>,
     signals: std::sync::Arc<StoreOutputs>,
     taps: Vec<std::sync::Arc<ReplyTap>>,
     outputs: Vec<crate::interpreter::dispatcher::Output>,
@@ -2439,8 +2431,8 @@ struct CommitState {
 }
 
 /// A proposal-stream record field, as its scalar column. The proposal codomain
-/// is `{snap, reads, writes, pos}` with every field scalar-shaped (`snap` a UInt
-/// column, `reads`/`writes` `Variants` map columns, `pos` a column of source
+/// is `{snap, writes, pos}` with every field scalar-shaped (`snap` a UInt
+/// column, `writes` a `Variants` map column, `pos` a column of source
 /// positions): `proposal_stream_tiling` declares it so and the writer renders it to
 /// match, so a missing or non-`Scalar` field is impossible.
 fn record_field<'a>(fields: &'a HashMap<SmolStr, Tile>, name: &str) -> &'a Tile {
@@ -2448,7 +2440,7 @@ fn record_field<'a>(fields: &'a HashMap<SmolStr, Tile>, name: &str) -> &'a Tile 
         Some(cv) if cv.is_complete_column() => cv,
         other => unreachable!(
             "proposal record field {name} is scalar-shaped (the proposal codomain \
-             {{snap, reads, writes, pos}} is declared by proposal_stream_tiling); got {other:?}"
+             {{snap, writes, pos}} is declared by proposal_stream_tiling); got {other:?}"
         ),
     }
 }
@@ -2536,13 +2528,8 @@ impl TileProducer for CommitProducer {
         let state = &mut *state_guard;
 
         // Read-side commit-log GC. The store sits behind a cyclic `FanOut`, so this guard is
-        // the intersection of what every slot, the writers' and the readers', has released.
-        // A writer releases no version a proposal in its own window read
-        // (`TransactWriterProducer::consume_impl`), and a proposal stays in the writer's window
-        // until the store commits it or the writer supersedes it, so the store still answers
-        // every proposal it attempts at its snapshot, which `attempt` checks in a debug build.
-        // The store holds a proposal of its own only inside an attempt pass, which runs under this
-        // lock. Staleness reads each key's latest change, which no reclaim drops. The reclaim
+        // the intersection of releases by drivers and other store readers. Validation
+        // needs only the latest write tick per key, which survives reclamation. The reclaim
         // drops the committed versions through the last tick the meet covers from the start,
         // not through its highest point, since a tick the meet skips is still read, and so is
         // everything after it; it keeps the carry source a live position reads.
@@ -2594,6 +2581,16 @@ impl CommitProducer {
 }
 
 impl CommitProducer {
+    fn assert_seeded_reads(&self, seed: &HashMap<Value, Value>) {
+        assert!(
+            self.writer_reads
+                .iter()
+                .flatten()
+                .all(|key| seed.contains_key(key)),
+            "every static transaction read has a seed when the store opens"
+        );
+    }
+
     fn open_store(&self, state: &mut CommitState) -> bool {
         if state.engine.is_none() {
             let mut seed = state.seed.clone();
@@ -2606,6 +2603,7 @@ impl CommitProducer {
                 }
             }
             if resolved == state.seed_producers.len() {
+                self.assert_seeded_reads(&seed);
                 let engine = CommitEngine::new(seed);
                 state.engine = Some(engine);
                 // The engine holds the seed from here, so the concrete part is not kept twice.
@@ -2621,7 +2619,7 @@ impl CommitProducer {
 
     /// Pull writer `k`, and answer the proposals it holds that the store has neither attempted
     /// nor taken, with the step of each and the source position of its item.
-    fn new_proposals(&self, state: &mut CommitState, k: usize) -> Vec<(u64, Position, Proposal)> {
+    fn new_proposals(&self, state: &mut CommitState, k: usize) -> Vec<(u64, Position, Effect)> {
         let guard = state.writer_producers[k].tiling().universal_guard();
         let tile = state.writer_producers[k].get(guard);
         let Tile::DataFunction {
@@ -2638,18 +2636,17 @@ impl CommitProducer {
         // un-finish, so latch with `|=` rather than `=` (a transient non-`True` pull after
         // terminality must not un-set it — the store's terminality gates output convergence).
         state.writer_terminal[k] |= matches!(domain_predicate, Predicate::True);
-        // The proposal-stream codomain is a record `{snap, reads, writes, pos}` —
+        // The proposal-stream codomain is a record `{snap, writes, pos}` —
         // `proposal_stream_tiling` declares it so and the writer renders it to match, so a
         // non-`Record` value on a collection proposal tile is impossible.
         let Tile::Record { fields, absent } = *codomain else {
             unreachable!(
-                "the proposal stream's codomain is a {{snap, reads, writes, pos}} record \
+                "the proposal stream's codomain is a {{snap, writes, pos}} record \
                  (proposal_stream_tiling); got a non-Record codomain"
             );
         };
         crate::interpreter::tile_operators::assert_no_absent_cells(&absent);
         let snaps = record_field(&fields, F_SNAP);
-        let reads = record_field(&fields, F_READS);
         let writes = record_field(&fields, &F_WRITES.runtime_key());
         let positions = record_field(&fields, F_POS);
         // The proposal tile is an offset window: its domain carries the absolute step values
@@ -2679,9 +2676,8 @@ impl CommitProducer {
                 Some((
                     step,
                     Position::new(positions.index_at(j)),
-                    Proposal {
+                    Effect {
                         snapshot,
-                        reads: value_to_map(&reads.index_at(j)),
                         writes: value_to_map(&writes.index_at(j)),
                     },
                 ))
@@ -2782,9 +2778,9 @@ impl CommitProducer {
     }
 
     /// Pull writer `k` and answer each decision it brings that the store has not attempted, with
-    /// its proposal step and its item's position, in step order. Every decision retains its read
-    /// set for validation, including an empty write set. The take releases nothing.
-    fn take(&self, state: &mut CommitState, k: usize) -> Vec<(u64, Position, Proposal)> {
+    /// its proposal step and its item's position, in step order. The store validates the writer's
+    /// static reads even when the write set is empty. The take releases nothing.
+    fn take(&self, state: &mut CommitState, k: usize) -> Vec<(u64, Position, Effect)> {
         self.new_proposals(state, k)
             .into_iter()
             .map(|(step, item, proposal)| {
@@ -2806,7 +2802,7 @@ impl CommitProducer {
         &self,
         state: &mut CommitState,
         k: usize,
-        decisions: Vec<(u64, Position, Proposal)>,
+        decisions: Vec<(u64, Position, Effect)>,
     ) {
         #[cfg(debug_assertions)]
         {
@@ -2833,7 +2829,8 @@ impl CommitProducer {
                 .filter_map(|tap| proposal.writes.remove(&tap.key).map(|value| (tap, value)))
                 .collect();
             let committed = matches!(
-                self.open_engine(state).attempt(proposal),
+                self.open_engine(state)
+                    .attempt_static(&self.writer_reads[k], proposal),
                 CommitOutcome::Committed { .. }
             );
             #[cfg(debug_assertions)]
@@ -4709,9 +4706,6 @@ impl TileProducer for StoreDenseReadProducer {
 /// `position` there — a retried item occupies several attempt positions — and equal
 /// to it on the induction side, where a row's position *is* its source position.
 struct DriverRow {
-    /// An absent transaction read has a placeholder in the body but no
-    /// entry in the validation read set. Induction uses no placeholders.
-    absent_reads: Vec<usize>,
     /// The store frontier a transaction attempt's decision reads at ([`F_ATTEMPT_SNAPSHOT`]);
     /// `None` for an induction row, which reads its slots alone.
     snapshot_at: Option<Position>,
@@ -4875,7 +4869,7 @@ impl DriverWindow {
         item_position: Position,
         position: Position,
         snapshot_at: Option<Position>,
-    ) -> &mut DriverRow {
+    ) {
         debug_assert_eq!(
             snapshot.len(),
             self.read_extents.len(),
@@ -4912,7 +4906,6 @@ impl DriverWindow {
         );
         let group = self.groups.last_mut().expect("a group was just ensured");
         group.inner_rows.push(DriverRow {
-            absent_reads: Vec::new(),
             snapshot_at,
             snapshot,
             item,
@@ -4922,7 +4915,6 @@ impl DriverWindow {
             position,
         });
         self.attempts += 1;
-        group.inner_rows.last_mut().expect("the pushed row")
     }
 
     /// Drop the rows a release names: whole rows of a level by `Domain`, and within
@@ -5076,16 +5068,6 @@ impl DriverWindow {
         });
         let mut fields = fields;
         if let Some(extent) = &self.item_positions {
-            for i in 0..self.read_extents.len() {
-                fields.insert(
-                    read_present(i),
-                    Tile::Scalar(ColumnValue::Bools(
-                        self.inner_rows()
-                            .map(|row| !row.absent_reads.contains(&i))
-                            .collect(),
-                    )),
-                );
-            }
             fields.insert(
                 SmolStr::new_static(F_ATTEMPT_SNAPSHOT),
                 Tile::from_values(
@@ -6557,15 +6539,7 @@ impl TransactDriverProducer {
         let store = state
             .store_producer
             .get(state.store_producer.tiling().universal_guard());
-        // The snapshot the attempt is built against: the store's decided
-        // frontier. A read key with no value yet (an *append* onto an empty
-        // collection store) folds to nothing — the empty-store bootstrap.
         let frontier = store_frontier(&store);
-        let olds: Vec<Option<Value>> = self
-            .read_keys
-            .iter()
-            .map(|k| store_current(&store, k).map(|(_, v)| v))
-            .collect();
         // Release the store below the decided frontier: this driver reads only the frontier
         // and each key's latest value at or below it, which the store's reclaim keeps, so the
         // changelog behind the frontier is dead to it. The release names the last change
@@ -6617,40 +6591,29 @@ impl TransactDriverProducer {
                 RETRIES.with(|retries| retries.set(retries.get() + 1));
             }
             let item = state.source.items[path].clone();
-            // The body reads snapshot position `i` as `p.i`. A read key with no
-            // value yet gets the item as a stand-in of the right extent. Load-
-            // bearing assumption: a body that writes an *absent* key is
-            // append-shaped, so it ignores the snapshot at that position and the
-            // stand-in is never observed. (Even if it were, the writer's read set
-            // omits the absent key, so the proposal cannot go stale on it.)
-            //
-            // A snapshot slot holds what the store holds, which is a value, so the
-            // stand-in is read out of the item's row as one.
-            let snap_in: Vec<Value> = olds
+            // A missing map entry is part of a seeded collection value.
+            let snap_in = self
+                .read_keys
                 .iter()
-                .map(|o| o.clone().unwrap_or_else(|| materialized_row(item.clone())))
+                .map(|k| {
+                    store_current(&store, k)
+                        .expect("an open transaction store supplies every static read key")
+                        .1
+                })
                 .collect();
             // An attempt occupies the next contiguous position: a retried item
             // takes a fresh one, which is why a row's source position and its own
             // position are separate here.
             let attempt = state.window.next_attempt();
-            state
-                .window
-                .push(
-                    snap_in,
-                    item,
-                    None,
-                    None,
-                    pos.clone(),
-                    attempt,
-                    Some(frontier.clone()),
-                )
-                .absent_reads = olds
-                .iter()
-                .enumerate()
-                .filter_map(|(i, v)| v.is_none().then_some(i))
-                .collect();
-
+            state.window.push(
+                snap_in,
+                item,
+                None,
+                None,
+                pos.clone(),
+                attempt,
+                Some(frontier.clone()),
+            );
             state.pending_attempt = Some((pos, frontier));
         }
         self.debug_assert_window_invariants(state);
@@ -6880,9 +6843,6 @@ fn body_input_tiling(
 ) -> Tiling {
     let mut fields = body_input_fields(read_extents, item, |_, ext| Tiling::from_extent(ext));
     if let Some(extent) = item_positions {
-        for i in 0..read_extents.len() {
-            fields.insert(read_present(i), Tiling::cells(Extent::Base(BaseType::Bool)));
-        }
         fields.insert(
             SmolStr::new_static(F_ATTEMPT_SNAPSHOT),
             Tiling::cells(Extent::Base(BaseType::UInt)),
@@ -6989,30 +6949,6 @@ fn item_position_at(driver_tile: &Tile, pos: &Position) -> Value {
     driver_field_at(driver_tile, pos, F_ITEM_POSITION)
 }
 
-fn read_present(i: usize) -> SmolStr {
-    format!("attempt_read_{i}_present").into()
-}
-
-/// Validation sees exactly what the body saw, even when another writer
-/// has already advanced the clock and reclaimed that version.
-fn attempt_reads(tile: &Tile, pos: &Position, keys: &[Value]) -> HashMap<Value, Value> {
-    let (row, fields) = driver_row(tile, pos);
-    keys.iter()
-        .enumerate()
-        .filter_map(|(i, key)| {
-            let Value::Bool(present) = fields[&read_present(i)].index_at(row) else {
-                unreachable!("read presence is boolean")
-            };
-            present.then(|| {
-                (
-                    key.clone(),
-                    materialized_row(fields[&tuple_field(i)].select_rows(&[row])),
-                )
-            })
-        })
-        .collect()
-}
-
 fn driver_field_at(driver_tile: &Tile, pos: &Position, field: &str) -> Value {
     let (row, fields) = driver_row(driver_tile, pos);
     fields[field].index_at(row)
@@ -7049,8 +6985,7 @@ thread_local! {
 /// projection of the body's parameter reaches it.
 pub(crate) const F_ITEM_POSITION: &str = "item_position";
 /// The field of a transaction driver's row holding the store frontier the attempt's decision reads
-/// at. The writer reads its proposal's old values there, so a decision a body computed before
-/// another writer committed proposes against the snapshot it read.
+/// at. The writer copies that tick even if another writer commits while the body runs.
 const F_ATTEMPT_SNAPSHOT: &str = "attempt_snapshot";
 
 /// The `` `fired `` tag of a write's or a tap's `` {`fired{𝑉} | `idle} ``, matched by name
@@ -7282,7 +7217,7 @@ fn decision_at_index(
 }
 
 /// A complete transaction writer over a multi-key [`CommitOperator`], fused into
-/// one operator (the store read, the body application, and the proposal build)
+/// one operator (body application and proposal construction)
 /// so it has a *single* consumer — the `CommitProducer` — and emits a
 /// **stable, append-only** proposal stream (positions never shift), exactly like
 /// the hand-written `TokenWriter`. Fusing is load-bearing: a writer split across
@@ -7292,7 +7227,7 @@ fn decision_at_index(
 ///
 /// Each consume: take the newest live position from the [`TransactDriver`] — which built
 /// that row from `(item, frontier)`, one row per pair — pull the body for its decision,
-/// and append the proposal `{snap: frontier, reads: {key ↦ old}, writes: {key ↦ new}}`.
+/// and append the proposal `{snap: frontier, writes: {key ↦ new}, pos: item}`.
 /// Validation releases the driver row. The published commit outcome advances the driver to
 /// the next item. A rejection makes the driver emit a new attempt at the current frontier.
 pub struct TransactWriter {
@@ -7302,9 +7237,6 @@ pub struct TransactWriter {
     /// current attempt and holds the row until validation. A body that fans its input through
     /// a `Memo` can release the row as soon as it consumes it.
     driver_op: std::sync::Arc<dyn TileOperator>,
-    /// Runtime keys the body reads a snapshot of, in body-parameter order
-    /// (snapshot position `i` ↦ `read_keys[i]`).
-    read_keys: Vec<Value>,
     /// Runtime keys the body writes, aligned with the decision's `writes` tuple
     /// followed by the `tap_fields` taps (`write_keys[j]` ↦ the `j`-th committed
     /// value). A reply (`resps << e`) rides the writer body as a `__to_<defer>`
@@ -7325,7 +7257,6 @@ impl TransactWriter {
     pub fn new(
         body_op: std::sync::Arc<dyn TileOperator>,
         driver_op: std::sync::Arc<dyn TileOperator>,
-        read_keys: Vec<Value>,
         write_keys: Vec<Value>,
         tap_fields: Vec<SmolStr>,
         key_extent: Extent,
@@ -7340,7 +7271,6 @@ impl TransactWriter {
             )),
             body_op,
             driver_op,
-            read_keys,
             write_keys,
             tap_fields,
             item_positions,
@@ -7391,7 +7321,6 @@ impl TileOperator for TransactWriter {
                 cx,
             )
             .breaking(consumer, body_entry),
-            read_keys: self.read_keys.clone(),
             write_keys: self.write_keys.clone(),
             tap_fields: self.tap_fields.clone(),
             item_positions: self.item_positions.clone(),
@@ -7409,16 +7338,12 @@ impl TileOperator for TransactWriter {
 
 /// A proposal awaiting the operator's verdict.
 ///
-/// The snapshot, read set and write set describe what the store validates. The source position
+/// The snapshot and write set describe what the store validates. The source position
 /// identifies the item in the published outcome. The driver position names the row to release.
 struct InFlightProposal {
     /// The store frontier this proposal was built against — the read set is
     /// current iff no read key was overwritten after it.
     snapshot: Position,
-    /// The multi-key read set. Omits a key with no value yet: an append onto an
-    /// empty store reads nothing, so it can never go stale (the empty-store
-    /// bootstrap).
-    reads: HashMap<Value, Value>,
     /// The multi-key write set, mutable variable writes then fired taps.
     writes: HashMap<Value, Value>,
     /// The [`TransactDriver`] position this proposal was decided from.
@@ -7429,7 +7354,6 @@ struct InFlightProposal {
 
 struct TransactWriterProducer {
     base: ProducerBase,
-    read_keys: Vec<Value>,
     write_keys: Vec<Value>,
     /// Reply-tap decision fields, appended to each write set (see
     /// [`TransactWriter::tap_fields`]).
@@ -7464,11 +7388,6 @@ struct TransactionWriterState {
 impl TransactWriterProducer {
     fn render(&self, state: &TransactionWriterState) -> Tile {
         let n = state.emitted.len();
-        let reads: Vec<Value> = state
-            .emitted
-            .iter()
-            .map(|p| map_to_value(&p.reads))
-            .collect();
         let writes: Vec<Value> = state
             .emitted
             .iter()
@@ -7498,10 +7417,6 @@ impl TransactWriterProducer {
                             .collect(),
                         &Extent::Base(BaseType::UInt),
                     ),
-                ),
-                (
-                    SmolStr::from(F_READS),
-                    Tile::Scalar(ColumnValue::Variants(reads)),
                 ),
                 (
                     F_WRITES.runtime_key(),
@@ -7699,7 +7614,6 @@ impl Breaker for TransactWriterProducer {
                     }
                 };
             if let Some(writes) = writes {
-                let reads = attempt_reads(&driver_tile, &pos, &self.read_keys);
                 // The store releases the preceding proposal before publishing its outcome.
                 debug_assert!(
                     state.emitted.is_empty(),
@@ -7709,7 +7623,6 @@ impl Breaker for TransactWriterProducer {
                 // The writer holds the attempt row until validation releases its proposal.
                 state.emitted.push(InFlightProposal {
                     snapshot: frontier,
-                    reads,
                     writes,
                     attempt: pos,
                     item,
@@ -7802,13 +7715,7 @@ impl TileProducer for TransactWriterProducer {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = &mut *state_guard;
 
-        ProducerStateInfo::holding(
-            state
-                .emitted
-                .iter()
-                .map(|p| p.reads.len() + p.writes.len())
-                .sum(),
-        )
+        ProducerStateInfo::holding(state.emitted.iter().map(|p| p.writes.len()).sum())
     }
 
     fn get_impl(&self, guard: TileGuard) -> Tile {
@@ -7855,7 +7762,7 @@ impl TileProducer for TransactWriterProducer {
         // Drop the released leading prefix and advance the window base. Releases
         // are prefixes (`at_or_below(step)`, accumulated across validations), so the
         // released positions form a run from `validated_base` up. Dropping frees
-        // the proposal records (their read/write maps) without renumbering the
+        // the proposal records (their write maps) without renumbering the
         // live suffix — `CommitProducer` reads remaining positions by value.
         let mut drop = 0;
         while drop < state.emitted.len()
@@ -9875,7 +9782,7 @@ mod tests {
 
     // --- The engine as a live tile operator ---------------------------------
 
-    /// Balances are ints; they type a proposal's read and write sets, which ride one cell per
+    /// Balances are ints; they type a proposal's writes, which ride one cell per
     /// attempt.
     fn value_extent() -> Extent {
         Extent::Base(BaseType::Int)
@@ -10240,6 +10147,7 @@ mod tests {
             HashMap::new(),
             HashMap::new(),
             vec![vec![]],
+            vec![vec![]],
         ));
         let tiling = store.tiling().clone();
         let dispatcher = Dispatcher::new(vec![vec![], vec![0], vec![0]], 1);
@@ -10280,6 +10188,7 @@ mod tests {
         let store: Arc<dyn TileOperator> = Arc::new(CommitOperator::new(
             HashMap::new(),
             HashMap::new(),
+            vec![vec![], vec![]],
             vec![vec![], vec![]],
         ));
         let tiling = store.tiling().clone();
@@ -10333,12 +10242,6 @@ mod tests {
             Tile::from_uints(vec![step]),
             Box::new(Tile::record(HashMap::from([
                 (F_SNAP.into(), Tile::from_uints(vec![0])),
-                (
-                    F_READS.into(),
-                    Tile::Scalar(ColumnValue::Variants(vec![map_to_value(&balances(&[(
-                        "n", 0,
-                    )]))])),
-                ),
                 (
                     F_WRITES.runtime_key(),
                     Tile::Scalar(ColumnValue::Variants(vec![map_to_value(&balances(&[(
@@ -10542,21 +10445,42 @@ mod tests {
         };
         let mut reader = subscribe();
         let attempt = advance_drive(&mut reader);
-        let reads = attempt_reads(&attempt, &pos(0), std::slice::from_ref(&key));
-        assert_eq!(reads[&key], seed.in_key_order());
+        let (row, fields) = driver_row(&attempt, &pos(0));
+        assert_eq!(
+            materialized_row(fields[&tuple_field(0)].select_rows(&[row])),
+            seed.in_key_order()
+        );
 
         assert!(matches!(
-            engine.attempt(Proposal {
-                snapshot: pos(0),
-                reads,
-                writes: HashMap::new()
-            }),
+            engine.attempt_static(
+                &[key],
+                Effect {
+                    snapshot: pos(0),
+                    writes: HashMap::new()
+                }
+            ),
             CommitOutcome::Committed { .. }
         ));
     }
 
     #[test]
-    fn a_placeholder_for_an_absent_read_is_not_a_validation_dependency() {
+    #[should_panic(expected = "every static transaction read has a seed when the store opens")]
+    fn a_missing_seed_blocks_the_opening_snapshot_before_any_proposal() {
+        let store = Arc::new(CommitOperator::new(
+            HashMap::new(),
+            store_values(&["pool"]),
+            vec![vec![acct("pool")]],
+            vec![vec![]],
+        ));
+        let writer = Arc::new(ItemSource::new(&[]));
+        store.writer_input_setter(0)(writer.clone());
+        let guard = store.tiling().universal_guard();
+        let _reader = store.subscribe(guard, Box::new(|| {}), &mut SubscribeContext::new());
+    }
+
+    #[test]
+    #[should_panic(expected = "an open transaction store supplies every static read key")]
+    fn a_malformed_store_cannot_substitute_the_item_for_a_missing_seed() {
         use crate::interpreter::tile_operators::test_helpers::NotifyingOp;
         let tiling = store_tiling(&["pool", "absent"]);
         let engine = CommitEngine::new(balances(&[("pool", 100)]));
@@ -10576,12 +10500,7 @@ mod tests {
             Box::new(|| {}),
             &mut SubscribeContext::new(),
         );
-        let attempt = advance_drive(&mut reader);
-        assert_eq!(
-            attempt_reads(&attempt, &pos(0), &keys),
-            balances(&[("pool", 100)]),
-            "equal payloads cannot establish presence"
-        );
+        let _ = advance_drive(&mut reader);
     }
 
     /// The driver retries an item at each new frontier after a rejection. Releasing superseded
@@ -10682,6 +10601,31 @@ mod tests {
         assert_eq!(newest_body_position(&rows), None);
     }
 
+    #[test]
+    fn writer_rejects_a_same_value_overwrite_after_reclamation() {
+        let mut engine = CommitEngine::new(balances(&[("pool", 0)]));
+        for n in 0..3 {
+            let _ = engine.attempt(Proposal {
+                snapshot: pos(n),
+                reads: HashMap::new(),
+                writes: balances(&[("pool", 42)]),
+            });
+        }
+        engine.gc_released_prefix(&pos(2));
+        assert_eq!(
+            engine.attempt_static(
+                &[acct("pool")],
+                Effect {
+                    snapshot: pos(1),
+                    writes: balances(&[("pool", 99)])
+                }
+            ),
+            CommitOutcome::Stale,
+            "a later write conflicts even after reclaiming the read version"
+        );
+        assert_eq!(*engine.watermark(), pos(3), "rejection consumes no tick");
+    }
+
     /// Run `at` on the drive that `writer` reads through its driver slot.
     fn drive_under_writer(
         writer: &mut Box<dyn TileProducer>,
@@ -10722,7 +10666,6 @@ mod tests {
         let writer = Arc::new(TransactWriter::new(
             fan.slot(),
             fan.slot(),
-            vec![acct("pool")],
             vec![acct("pool")],
             Vec::new(),
             Extent::Base(BaseType::Unit),
@@ -10800,7 +10743,6 @@ mod tests {
             Arc::new(AddIfBody::new(fan.slot(), i64::MIN, "pool")),
             fan.slot(),
             vec![acct("pool")],
-            vec![acct("pool")],
             Vec::new(),
             Extent::Base(BaseType::Unit),
             value_extent(),
@@ -10852,9 +10794,9 @@ mod tests {
             "the body decides the attempt: {proposals:?}"
         );
         assert_eq!(
-            value_to_map(&driver_field_at(&proposals, &pos(0), F_READS)),
-            balances(&[("pool", 90)]),
-            "the proposal carries the driver's captured read"
+            driver_field_at(&proposals, &pos(0), F_SNAP),
+            Value::UInt(1),
+            "the proposal carries the driver's original snapshot"
         );
         let mut published = published;
         set_test_outcome(&mut published, 0, 1, true);
@@ -13027,6 +12969,7 @@ mod tests {
                 vec![(acct("xs"), Arc::new(op))],
                 HashMap::from([(SmolStr::new("xs"), tiling.clone())]),
                 Vec::new(),
+                Vec::new(),
             ));
             let producer = store.clone().subscribe(
                 store.tiling().universal_guard(),
@@ -13063,7 +13006,12 @@ mod tests {
 
     #[test]
     fn a_concrete_commit_seed_is_readable_when_the_cycle_is_attached() {
-        let op = CommitOperator::new(balances(&[("acc", 7)]), store_values(&["acc"]), Vec::new());
+        let op = CommitOperator::new(
+            balances(&[("acc", 7)]),
+            store_values(&["acc"]),
+            Vec::new(),
+            Vec::new(),
+        );
         let fan = Arc::new(FanOut::new_cyclic(Arc::new(op)));
         let reader = fan.slot();
         let guard = reader.tiling().universal_guard();
@@ -13083,6 +13031,7 @@ mod tests {
         let op = CommitOperator::with_seed_ops(
             vec![(acc.clone(), Arc::new(seed))],
             store_values(&["acc"]),
+            Vec::new(),
             Vec::new(),
         );
         let fan = Arc::new(FanOut::new_cyclic(Arc::new(op)));
