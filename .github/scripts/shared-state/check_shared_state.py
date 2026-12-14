@@ -165,7 +165,8 @@ EXPECTED_EXCEPTIONS = [
     ("src/interpreter/tile_operators/aggregate.rs", "cell of `ExtractedAggregate`"),
     ("src/interpreter/tile_operators/aggregate.rs", "cell of `MapAggregateState`"),
     ("src/interpreter/tile_operators/extract_final.rs", "cell of `FinalValueState`"),
-    ("src/interpreter/tile_operators/fanout.rs", "cell of `Tile`"),
+    # The memo holds its tile and pending row changes under the same producer lock.
+    ("src/interpreter/tile_operators/fanout.rs", "cell of `MemoCache`"),
     # The driver's second output states finished keys through an empty collection.
     ("src/interpreter/commit_operator/replies.rs", "cell of `Predicate`"),
     # All reply ports of one writer publish the same exact completion.
