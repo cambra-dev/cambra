@@ -1575,3 +1575,14 @@ must check before reopening an operator or tearing down a branch.
 A read-only diff may still report exact missing rows. For an open stream
 whose terminal release erased a gap, a previous prefix cannot establish
 the final position. A diff that needs that position fails.
+
+### Opening checkpoint storage
+
+The redb backend maps every logical group to one physical commit lane. One
+immediate transaction applies the queued batches in order. A failure is
+terminal for this committer. Restart opens the last durable transaction.
+The immutable entity table identifies breakers, sinks, translations and
+sources by kind and graph position. Recovery checks the entire table before
+using the records. The current reader loads all records eagerly, so the
+recovered state must fit in memory. Recovery assumes the same executable
+and CHL program.
