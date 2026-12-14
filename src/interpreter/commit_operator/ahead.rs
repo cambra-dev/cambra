@@ -5,7 +5,7 @@ use crate::interpreter::{
     dispatcher::BreakerHandle,
     durability::{
         committer::CheckpointCommitter,
-        records::{Batch, CheckpointFile, CheckpointKey},
+        records::{Batch, CheckpointFile},
     },
     tile_operators::StoreCell,
 };
@@ -318,7 +318,7 @@ impl Group {
             .iter()
             .map(|h| &**h)
             .chain(std::iter::once(tx as &dyn BreakingProducer));
-        let Some(reservations) = members
+        let Some(mut reservations) = members
             .map(|b| b.reserve_checkpoint(checkpoint::Reservation::Group))
             .collect::<Option<Vec<_>>>()
         else {
@@ -338,7 +338,7 @@ impl Group {
             }
             return;
         };
-        let copies: Vec<_> = reservations.iter().map(|detach| detach()).collect();
+        let copies: Vec<_> = reservations.iter_mut().map(|detach| detach()).collect();
         drop(reservations);
         {
             let mut state = tx.state.lock().unwrap();
@@ -390,19 +390,14 @@ impl Group {
         let mut batch = Batch::default();
         let mut edges = Vec::new();
         for (i, copy) in copies.into_iter().enumerate() {
-            let (state, releases) = copy();
+            let snapshot = copy();
             if self.gates[i].iter().any(Option::is_some) {
                 edges.extend(crate::interpreter::durability::session::edges(
                     &self.gates[i],
-                    &releases,
+                    &snapshot.guards,
                 ));
             }
-            batch
-                .writes
-                .push((CheckpointKey::State(self.start + i), Some(state)));
-            batch
-                .writes
-                .push((CheckpointKey::Released(self.start + i), Some(releases)));
+            batch.snapshot(self.start + i, snapshot);
         }
         let written = match self.committer.write_for(
             CheckpointFile::Group(self.start),

@@ -1688,3 +1688,19 @@ Bytes that reach the process before the admission commit can be lost. HTTP
 recovery restores the request value. The original socket is gone, so its
 response has no recipient. A client retry receives a fresh position. Other
 sources must replay the same values at their original positions.
+
+### Keyed checkpoint state
+
+A breaker reserves its state before detaching its header, changed keys and
+input guards. Every reservation in a group remains held through the last
+detach. Encoding runs afterwards. Repeat edits to one tracked key collapse
+to its final value or a point deletion. Each batch removes its physical
+ranges before applying its point changes. Batches retain their original
+order even when storage commits several together.
+
+The redb key distinguishes a breaker's header, its releases and each keyed
+part. An empty path differs from an empty header. Record fields in a path
+are sorted recursively. An unsigned final component has fixed-width big-endian
+bytes, so paths with identical prefixes can use an inclusive range. Other
+keys use equality and explicit deletions. Restore rejects unknown owners and
+orphaned keyed records before replaying releases.

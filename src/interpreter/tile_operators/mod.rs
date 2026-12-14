@@ -81,7 +81,7 @@ mod union;
 
 pub(crate) use crate::interpreter::sinks::SinkConsumer;
 pub use aggregate::*;
-pub use checkpoint::{Detached, Reservation, Reserved};
+pub use checkpoint::{Detached, Reservation, Reserved, Snapshot};
 pub use combinators::*;
 pub use cycle_slot::*;
 pub use extract_final::*;
@@ -2015,6 +2015,21 @@ pub trait Checkpointed: TileProducer {
     /// fan-out, as a step does, and the release that publication sends the store waits until the
     /// store is no longer borrowed.
     fn restore(&self, state: &[u8], released: &[TileGuard]);
+
+    /// Install the retained keyed state together with its unkeyed header.
+    /// A whole-state operator rejects extra parts before releasing any input.
+    fn restore_parts(
+        &self,
+        state: &[u8],
+        parts: Vec<(Vec<u8>, Vec<u8>)>,
+        released: &[TileGuard],
+    ) -> Result<(), String> {
+        if !parts.is_empty() {
+            return Err(format!("{} has unexpected keyed state", self.name()));
+        }
+        self.restore(state, released);
+        Ok(())
+    }
 
     /// Rebuild derived progress after all input releases have been replayed,
     /// before the recovered graph can be read.

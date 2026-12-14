@@ -11,9 +11,10 @@ use super::records::{BREAKER, CheckpointId, Manifest, SINK, SOURCE, TRANSLATION}
 use super::records::{Batch, CheckpointError, CheckpointFile, CheckpointKey, Partition};
 use redb::ReadableTableMetadata;
 
-type RecordKey = (CheckpointId, u8, [u8; 8]);
+const KEYED: u8 = 3;
+type RecordKey<'a> = (CheckpointId, u8, &'a [u8]);
 const ENTITIES: TableDefinition<CheckpointId, &[u8]> = TableDefinition::new("entities");
-const RECORDS: TableDefinition<RecordKey, &[u8]> = TableDefinition::new("records");
+const RECORDS: TableDefinition<RecordKey<'static>, &[u8]> = TableDefinition::new("records");
 const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
 const PROGRAM: &str = "program";
 
@@ -91,16 +92,30 @@ impl RedbStorage {
         let transaction = self.begin()?;
         {
             let mut table = transaction.open_table(RECORDS)?;
-            for (key, record) in batches.iter().flat_map(|b| &b.writes) {
-                let key = encode(key);
-                if let Some(record) = record {
-                    table.insert(key, record.as_slice())?;
-                } else {
-                    table.remove(key)?;
+            for batch in batches {
+                for (owner, bounds) in &batch.ranges {
+                    let id = (BREAKER, *owner as u64);
+                    assert!(
+                        !bounds.is_empty(),
+                        "a physical removal range has ordered endpoints"
+                    );
+                    table.retain_in(
+                        (id, KEYED, bounds.start().as_slice())
+                            ..=(id, KEYED, bounds.end().as_slice()),
+                        |_, _| false,
+                    )?;
                 }
-                #[cfg(test)]
-                if self.stop == 1 {
-                    std::process::exit(81)
+                for (key, record) in &batch.writes {
+                    let key = encode(key);
+                    if let Some(record) = record {
+                        table.insert(key, record.as_slice())?;
+                    } else {
+                        table.remove(key)?;
+                    }
+                    #[cfg(test)]
+                    if self.stop == 1 {
+                        std::process::exit(81)
+                    }
                 }
             }
         }
@@ -117,25 +132,29 @@ impl RedbStorage {
     }
 }
 
-fn encode(key: &CheckpointKey) -> RecordKey {
+fn encode(key: &CheckpointKey) -> RecordKey<'_> {
     use CheckpointKey::*;
     match *key {
-        State(i) => ((BREAKER, i as u64), 0, [0; 8]),
-        Released(i) => ((BREAKER, i as u64), 1, [0; 8]),
-        Identity(i) => ((BREAKER, i as u64), 2, [0; 8]),
-        Sink(i) => ((SINK, i as u64), 0, [0; 8]),
-        Translation(i) => ((TRANSLATION, i as u64), 0, [0; 8]),
-        Source(i) => ((SOURCE, i as u64), 0, [0; 8]),
-        Input(i, k) => ((SOURCE, i as u64), 1, k),
+        State(i) => ((BREAKER, i as u64), 0, &[]),
+        Released(i) => ((BREAKER, i as u64), 1, &[]),
+        Identity(i) => ((BREAKER, i as u64), 2, &[]),
+        Sink(i) => ((SINK, i as u64), 0, &[]),
+        Translation(i) => ((TRANSLATION, i as u64), 0, &[]),
+        Source(i) => ((SOURCE, i as u64), 0, &[]),
+        Part(i, ref k) => ((BREAKER, i as u64), KEYED, k),
+        Input(i, ref k) => ((SOURCE, i as u64), 1, k),
     }
 }
-fn decode(((entity, index), field, key): RecordKey) -> Option<CheckpointKey> {
+fn decode(((entity, index), field, key): RecordKey<'_>) -> Option<CheckpointKey> {
     use CheckpointKey::*;
     let i = usize::try_from(index).ok()?;
     if (entity, field) == (SOURCE, 1) {
-        return Some(Input(i, key));
+        return Some(Input(i, key.try_into().ok()?));
     }
-    if key != [0; 8] {
+    if (entity, field) == (BREAKER, KEYED) {
+        return Some(Part(i, key.to_vec()));
+    }
+    if !key.is_empty() {
         return None;
     }
     Some(match (entity, field) {
@@ -253,12 +272,51 @@ mod tests {
             State(0),
             Released(0),
             Identity(0),
+            Part(0, vec![]),
+            Part(0, vec![0, 255, 1]),
             State(usize::MAX),
         ] {
             assert_eq!(decode(encode(&k)), Some(k));
         }
-        assert_eq!(decode(((BREAKER, 1), 0, [1; 8])), None);
-        assert_eq!(decode(((SOURCE, 1), 2, [0; 8])), None);
+        assert_eq!(decode(((BREAKER, 1), 0, &[1; 8])), None);
+        assert_eq!(decode(((SOURCE, 1), 2, &[0; 8])), None);
+    }
+
+    #[test]
+    fn bounded_removals_precede_replacements_in_each_batch() {
+        use CheckpointKey::{Part, State};
+        let path = TempFile::new();
+        let db = RedbStorage::create(&path.0).unwrap();
+        db.open(7).unwrap();
+        let keys = [
+            State(0),
+            Part(0, vec![]),
+            Part(0, vec![1]),
+            Part(0, vec![1, 0]),
+            Part(0, vec![2]),
+            Part(0, vec![2, 0]),
+            Part(1, vec![1]),
+        ];
+        let seed = Batch::of(keys.iter().cloned().map(|k| (k, Some(vec![0]))).collect());
+        let replace = Batch {
+            ranges: vec![(0, vec![1]..=vec![2])],
+            writes: vec![(Part(0, vec![1]), Some(vec![9]))],
+        };
+        let remove = Batch::of(vec![(Part(0, vec![2, 0]), None)]);
+        db.commit(Partition::Data(0), vec![seed, replace, remove])
+            .unwrap();
+        drop(db);
+        let saved = RedbStorage::create(&path.0).unwrap().open(7).unwrap();
+        assert_eq!(
+            saved,
+            HashMap::from([
+                (State(0), vec![0]),
+                (Part(0, vec![]), vec![0]),
+                (Part(0, vec![1]), vec![9]),
+                (Part(1, vec![1]), vec![0])
+            ]),
+            "an inclusive range deletes only its owner's keys before replacements and later point deletions"
+        );
     }
 
     #[test]
