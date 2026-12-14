@@ -42,6 +42,7 @@
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ConsumeInPipeline as _;
 use bit_set::BitSet;
+pub(crate) mod ahead;
 mod replies;
 pub(crate) use replies::{Finished, ReplyTap, WriterProgress};
 use smol_str::SmolStr;
@@ -1040,7 +1041,8 @@ fn proposal_input_tiling(writers: usize) -> Tiling {
 }
 
 /// Seed and writer deliveries wake the store. Every validation releases its proposal step
-/// and publishes the attempt's outcome.
+/// immediately. A checkpointed store publishes the attempt's outcome when its
+/// storage subscription covers that decision.
 impl Breaker for CommitProducer {
     /// Commits are decided in transaction order.
     fn consumes_concurrently(&self) -> bool {
@@ -1048,7 +1050,9 @@ impl Breaker for CommitProducer {
     }
 
     fn input_tiling(&self, _: InputId) -> Tiling {
-        proposal_input_tiling(self.writer_placements.len())
+        proposal_input_tiling(
+            self.writer_placements.len() + usize::from(self.checkpoint.get().is_some()),
+        )
     }
 
     fn input_released(&self, _: InputId) -> TileGuard {
@@ -1057,9 +1061,15 @@ impl Breaker for CommitProducer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.breaker.terminal() {
-            proposal_input_tiling(self.writer_placements.len()).universal_guard()
+            proposal_input_tiling(
+                self.writer_placements.len() + usize::from(self.checkpoint.get().is_some()),
+            )
+            .universal_guard()
         } else {
-            proposal_input_tiling(self.writer_placements.len()).empty_guard()
+            proposal_input_tiling(
+                self.writer_placements.len() + usize::from(self.checkpoint.get().is_some()),
+            )
+            .empty_guard()
         }
     }
 
@@ -1076,7 +1086,11 @@ impl Breaker for CommitProducer {
     }
 
     fn consume_impl(&self, _: InputId, guard: TileGuard) {
-        self.validate_ready(&guard);
+        if let Some(group) = self.checkpoint.get() {
+            group.consume(self, &guard);
+        } else {
+            self.validate_ready(&guard);
+        }
     }
 }
 
@@ -1151,7 +1165,7 @@ impl StoreOutput {
         };
         let end = closures.at(0);
         match self {
-            Self::Decisions(writer) if !end.terminal && !state.writer_terminal[*writer] => {
+            Self::Decisions(writer) if !end.terminal && !state.published_terminal[*writer] => {
                 // Zero makes the initial snapshot available. Each proposal step
                 // advances this prefix once, including retries with no commit tick.
                 let last = attempts[*writer].as_ref().map_or(0, |a| {
@@ -1354,6 +1368,7 @@ impl Checkpointed for CommitProducer {
         }
         state.attempts = saved.attempts;
         state.writer_terminal = saved.writer_terminal;
+        state.published_terminal.clone_from(&state.writer_terminal);
         state.engine = saved.engine;
 
         #[cfg(debug_assertions)]
@@ -1388,11 +1403,12 @@ impl Checkpointed for CommitProducer {
 }
 impl CommitProducer {
     /// Validate each new proposal once, against the snapshot its writer actually read.
-    fn validate_ready(&self, guard: &TileGuard) {
+    fn validate_ready(&self, guard: &TileGuard) -> bool {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut changed = state.engine.is_none();
         if self.open_store(&mut state) {
             let TileGuard::Function(FunctionGuard::Domain(keys)) = guard else {
                 unreachable!("the store's input guard names writer indices")
@@ -1408,7 +1424,9 @@ impl CommitProducer {
                 // Read proposals first. A newly emitted proposal implies the
                 // preceding attempt was acknowledged. Its item's progress
                 // must be included before this outcome replaces the last.
+                let old = state.writer_terminal[writer];
                 let decisions = self.take(&mut state, writer);
+                changed |= !decisions.is_empty() || old != state.writer_terminal[writer];
                 if let Some((_, output)) = state.finished.iter().find(|(k, _)| *k == writer) {
                     let keys = output
                         .get(output.tiling().universal_guard())
@@ -1418,17 +1436,26 @@ impl CommitProducer {
                         .iter()
                         .find(|tap| self.writer_write_keys[writer].contains(&tap.key))
                         .expect("only writers with replies publish finished source positions");
-                    tap.progress.include(&keys);
+                    changed |= tap.progress.include(&keys);
                     output.release(TileGuard::Function(FunctionGuard::Domain(keys)));
                 }
                 if !decisions.is_empty() {
                     self.commit_ready(&mut state, writer, decisions);
                 }
             }
+            if self.checkpoint.get().is_some() {
+                return changed;
+            }
             let tile = self.render_store(&mut state);
+            let current = &mut *state;
+            current
+                .published_terminal
+                .clone_from(&current.writer_terminal);
             state.breaker.publish(tile);
             self.publish_replies(&state);
+            return changed;
         }
+        false
     }
 
     fn complete_in_state(&self, state: &CommitState) -> TileGuard {
@@ -2519,6 +2546,7 @@ impl TileOperator for CommitOperator {
             None => base.leaf(consumer),
         };
         let producer = CommitProducer {
+            checkpoint: Default::default(),
             signals: self.signals.clone(),
             taps: self.taps.clone(),
             outputs: self.outputs.clone(),
@@ -2532,6 +2560,11 @@ impl TileOperator for CommitOperator {
                 writer_producers,
                 consumed: vec![0; n],
                 writer_terminal: vec![false; n],
+                published_terminal: vec![false; n],
+                dirty: false,
+                #[cfg(test)]
+                dirty_since: None,
+                unpublished: Default::default(),
                 attempts: vec![None; n],
                 seed: self.seed.clone(),
                 seed_producers,
@@ -2571,12 +2604,20 @@ struct CommitCheckpoint {
 }
 
 #[cfg(test)]
+pub(crate) fn saved_frontier(bytes: &[u8]) -> Option<Position> {
+    checkpoint::decode::<CommitCheckpoint>("store", bytes)
+        .engine?
+        .decided
+}
+
+#[cfg(test)]
 pub(crate) fn saved_attempts(bytes: &[u8]) -> Vec<Option<crate::interpreter::StoreAttempt>> {
     checkpoint::decode::<CommitCheckpoint>("store", bytes).attempts
 }
 
 #[doc(hidden)]
 pub struct CommitProducer {
+    checkpoint: std::sync::OnceLock<ahead::Group>,
     /// Per writer in the same slot order the driver uses to capture its snapshot.
     writer_reads: Vec<Vec<Value>>,
     signals: std::sync::Arc<StoreOutputs>,
@@ -2601,6 +2642,11 @@ struct CommitState {
     /// finished all its transactions). The store is terminal — fully decided,
     /// no more commits coming — once every writer is.
     writer_terminal: Vec<bool>,
+    published_terminal: Vec<bool>,
+    dirty: bool,
+    #[cfg(test)]
+    dirty_since: Option<std::time::Instant>,
+    unpublished: std::collections::VecDeque<ahead::Prefix>,
     attempts: Vec<Option<crate::interpreter::StoreAttempt>>,
     /// The concrete part of the tick-0 state, which `seed_producers` completes. Emptied once
     /// the store opens, since the engine holds the seed from then on.
@@ -6758,6 +6804,13 @@ impl TransactDriverProducer {
         state
             .source_producer
             .release(TileGuard::Function(FunctionGuard::Domain(region)));
+        // A live source can go silent after an absent key or the last ack.
+        // Exhaustion on a closed source already notifies the store.
+        if !state.source.terminal
+            && let Some(gate) = state.source_producer.base().release_gate.get()
+        {
+            gate.request_checkpoint();
+        }
     }
 
     /// The live window contains attempts for at most one source item. Validation releases
