@@ -79,7 +79,9 @@ use crate::ccl::Duplicate;
 use crate::ccl::{
     BaseType, BinOpKind, Builtin, Expr, F_DECISION, F_TIME, F_WRITE, F_WRITE_TARGETS, FieldKey,
     Lit, LogicKind, Name, ProjKey, Type, TypedBinding, TypedExprNode, WriterSite,
-    ccl_utils::{free_names_in_value, free_reads, is_free, is_free_in_value, refresh_let_binder},
+    ccl_utils::{
+        free_names_in_value, free_reads, history_ty, is_free, is_free_in_value, refresh_let_binder,
+    },
     feed_nest::LoopFeed,
     mut_elim::{
         Declared, FeedSite, WriterParam, WriterWalk, binding, close_recurrence_group,
@@ -4271,17 +4273,6 @@ fn collect_key_inits(expr: &Expr, keys: &[Name], out: &mut HashMap<Name, MutVarD
         );
     }
     expr.walk_children(|c| collect_key_inits(c, keys, out));
-}
-
-/// The commit history type of a mutable variable key — `Txn ⤇ V`. A key's history
-/// binding has this type; a variable read of the key reduces it with
-/// `final_or_default`.
-///
-/// **A collection**, for the same reason an induction history is one: the engine stores one
-/// value per commit time of the domain, and every read of it is a read at a position.
-/// `Type::fun` would declare it a compute function.
-fn history_ty(domain: &Type, value_ty: &Type) -> Type {
-    Type::data_fun(domain.clone(), value_ty.clone())
 }
 
 /// `arg ▷ func : ty`.
