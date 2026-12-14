@@ -2,7 +2,7 @@
 //! connected component it discovers before any result inside the component is final.
 //!
 //! The solver's walks over the bound graph ([`super::compact`]'s `compact_go` and
-//! [`super::spec_key`]'s `key_go`) each compute one value per key, and a key's value is computed
+//! [`mod@super::spec_key`]'s `key_go`) each compute one value per key, and a key's value is computed
 //! from the values of the keys its bounds reach. The graph cycles:
 //! inference records `?a <: ?b` and `?b <: ?a` alike, and a data domain is drawn in both
 //! directions. A key reached again while it is being expanded is a **back edge**.

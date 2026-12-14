@@ -1558,7 +1558,7 @@ fn candidate_bodies(solver: &mut Solver, ty: &Type) -> Option<Vec<Type>> {
 ///
 /// Checked in the form it denotes and the form planning will compile,
 /// `λ 𝑒 : base → predicate[__elem ↦ 𝑒]` with `𝑒` fresh
-/// ([`crate::ccl::planning::predicates::fn_of_bare_predicate`]), because a bare predicate is
+/// (`fn_of_bare_predicate` in `ccl::planning`), because a bare predicate is
 /// open in `__elem` and would report an unbound variable on its own. The rename reaches a
 /// nested refinement's `__elem^1`, so a query under that refinement assumes what `𝑒` ranges
 /// over.

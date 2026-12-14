@@ -3110,7 +3110,7 @@ fn lower_requirement_item(
 /// every value of the binders (`docs/chl-spec.md`, "Family parameters").
 ///
 /// - `V(k) <: U` bounds the values of a family parameter of the definition, which the
-///   parameter's kind records ([`crate::ccl::ty::TypeKind::family`]).
+///   parameter's kind records ([`crate::ccl::ty::TypeParamKind::family`]).
 /// - A trait requirement, `i: Iterable(V(k))`, is a [`TraitRequirement`] whose `binders` are
 ///   the `forall`'s. Each associated type it gives a parameter is a member **family**
 ///   parameter, a type for each value of the binders, applied to them, `i::Elements(k)`.
@@ -3654,7 +3654,7 @@ pub(super) fn lower_trait_type(
 ///
 /// The domain of `_ |=> 𝑉` stays a hole. That function admits a sum, whose domain is its
 /// witness, and a parameter of the definition instantiated with a witness would name it
-/// outside its sum (`docs/chl-spec.md`, "6.3 Direction: collection types [Decided]").
+/// outside its sum (`docs/chl-spec.md`, "6.3 Direction: collection types \[Decided\]").
 fn holes_to_params(
     ty: &Type,
     bounded: &crate::ccl::ty::TypeParam,

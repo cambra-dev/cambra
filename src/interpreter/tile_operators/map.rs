@@ -1175,7 +1175,7 @@ impl TileProducer for MapResultToConstProducer {
 
     /// The input shares the output's levels down to `level`, and beneath them the output
     /// holds the constant too, so only a release naming a whole value there reaches the
-    /// input ([`through_shared_levels`]): the output is rebuilt from the input's rows on
+    /// input ([`through_shared_levels`](crate::interpreter::tiling::through_shared_levels)): the output is rebuilt from the input's rows on
     /// every pull, and a row the input gave back could not be rebuilt for what of it is still
     /// held here.
     fn release_impl(&self, obsolete_guard: TileGuard) {

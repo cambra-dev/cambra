@@ -1,6 +1,6 @@
 //! Lambda / `def` / parameter lowering.
 //!
-//! A lambda or a function lowers to one [`Expr::Lambda`] over its parameters, each a named
+//! A lambda or a function lowers to one [`TypedExprNode::Lambda`](crate::ccl::TypedExprNode::Lambda) over its parameters, each a named
 //! binder ([`lower_params`]). A parameter receives a value, or borrows a place its caller
 //! lends with `&`.
 
@@ -309,7 +309,7 @@ fn stamp_clauses(func: &mut Expr, written: crate::ccl::capabilities::Written) {
     func.user_annotation = Some(Type::fun(Type::Hole, Type::Hole).with_capabilities(capabilities));
 }
 
-/// Lower a CHL lambda expression to an [`Expr::Lambda`] via
+/// Lower a CHL lambda expression to an [`TypedExprNode::Lambda`](crate::ccl::TypedExprNode::Lambda) via
 /// [`lower_params`].
 ///
 /// Explicitly nested lambdas can produce the internal `curry` combinator when

@@ -130,7 +130,7 @@ pub(crate) fn column_of_rows(rows: impl Iterator<Item = Tile>, tiling: &Tiling) 
 
 /// Repeat a whole value's tile `len` times along the domain axis.
 ///
-/// Used by [`MapResultToConstProducer`] to broadcast a constant value across all
+/// Used by `MapResultToConstProducer` (in `map`) to broadcast a constant value across all
 /// domain elements: `Tile::Scalar(cv)` → `Tile::Scalar(cv.repeat(len))`;
 /// a record → each field repeated; a collection, one row
 /// holding its keys, → one group per element, each a copy of that row's.

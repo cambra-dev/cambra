@@ -5655,6 +5655,8 @@ impl InductionDriverProducer {
     /// being run entirely, and within that row everything up to the frontier — which is
     /// what a sequential drive has consumed at any depth. A drive with no rows above it
     /// has paths of one component, where that prefix is the watermark it always was.
+    ///
+    /// [`domain_prefix`]: crate::interpreter::tiling::domain_prefix
     fn reclaim_consumed(
         &self,
         state: &mut InductionDriverState,

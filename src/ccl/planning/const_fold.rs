@@ -62,7 +62,7 @@
 //! exponentiation and checks the computed result against the cap afterward.
 //!
 //! **A compound constant**, including a `Let` of a tuple, a record or a variant.
-//! Substituting one copies nodes, and a copy needs minted [`NodeId`]s and a recording
+//! Substituting one copies nodes, and a copy needs minted [`NodeId`](crate::ccl::provenance::NodeId)s and a recording
 //! (`src/ccl/design/provenance.md`, "Where to open a recording"). Replacing `expr.node`
 //! with a `Lit` mints nothing and duplicates no id, which is why this pass opens no
 //! recording.

@@ -217,7 +217,7 @@ fn insert_let(e: &mut Expr, taken: &mut Option<Taken>, pending: &mut HashSet<Nam
 }
 
 /// `spine` with each `let` binding on its statement spine that `arms` read or bind renamed
-/// ([`refresh_let_binder`]), so the arms, placed at its end, meet no binder of theirs there
+/// ([`refresh_let_binder`](crate::ccl::ccl_utils::refresh_let_binder)), so the arms, placed at its end, meet no binder of theirs there
 /// (`src/ccl/design/ir.md`, "Structured names and α-uniquification (Barendregt convention)").
 fn apart_from(spine: Expr, arms: &[(Label, TypedBinding, Expr)]) -> Expr {
     let taken = arm_names(arms);

@@ -1,10 +1,10 @@
 //! Sink declarations.
 //!
 //! A sink's binding is a field of the program's sink record, which reads only the top-level
-//! block's bindings. [`sink_declaration`] recognizes `name = test_sink()`:
+//! block's bindings. `sink_declaration` recognizes `name = test_sink()`:
 //! [`lower_middle_stmt`](super::lower_middle_stmt) dispatches on it, the loop body and the
-//! `with` block refuse through [`refuse_nested_sink`], and
-//! [`sink_rebindings`](super::sink_rebindings) exempts the declaration from the rebinding check.
+//! `with` block refuse through `refuse_nested_sink`, and
+//! `sink_rebindings` (in `stmts`) exempts the declaration from the rebinding check.
 //! An HTTP route's sink is a `@Builtin` Feed of `std::http::serve` ([`super::http`]), and standard
 //! output's is one of `std::io::stdout` ([`super::stdio`]). Both declare it through
 //! [`sink_feed_declaration`].

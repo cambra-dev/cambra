@@ -1050,7 +1050,7 @@ fn polarity_word(polarity: bool) -> &'static str {
 /// order by name (BTreeMap iterates in key order, so output is stable).
 /// Payloads coalesce at the same polarity as the outer (covariant depth).
 ///
-/// The [`Openness`] rides through unchanged. It reaches here only from a
+/// The [`Openness`](crate::ccl::ty::Openness) rides through unchanged. It reaches here only from a
 /// *demand* — the arm set of a `match` with a `case _:` — which is what makes a
 /// diagnostic naming that demand render it as the partial arm set it is
 /// (``{`a{Int} | …}``) rather than as an exact sum the scrutinee failed to be.

@@ -50,7 +50,7 @@ use crate::ccl::{
 /// group (`get_prev_txn`-causal `mutable variable ↔ commits` cycles from
 /// `transact_phase`) → `Transact{domain: Txn}`; a
 /// single-binding **induction** group (a `get_prev_seq`-causal self-cycle
-/// from [`crate::ccl::mut_elim::transform_loop`]) → `Transact{domain: iteration extent}`.
+/// from `mut_elim`'s `transform_loop`) → `Transact{domain: iteration extent}`.
 pub(crate) fn plan_loops(expr: Expr) -> Expr {
     let mut expr = expr;
     if let TypedExprNode::LetRec { .. } = &expr.node {

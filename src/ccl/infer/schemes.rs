@@ -135,7 +135,7 @@ pub struct OperatorSchemes {
     final_or_default: PolyScheme,
     /// `∀𝑑 𝑣. (𝑑 ⤇ 𝑣) ⇒ Σ (σ : [𝑑]). σ ⤇ 𝑣` — [`Builtin::Box`], the way into a sum.
     /// Inline-built because `𝑑` is shared between the parameter's domain and the sum's
-    /// single candidate — a position inside a [`TypeKind`] rather than a type position
+    /// single candidate — a position inside a [`TypeKind`](crate::ccl::ty::TypeKind) rather than a type position
     /// `normalize_annotation` would reach — and `𝑣` between the parameter's codomain and
     /// the sum's.
     box_intro: PolyScheme,

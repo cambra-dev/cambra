@@ -1162,7 +1162,7 @@ pub(super) fn lower_define(
     Ok(Expr::define(name, occurrence, value))
 }
 
-/// Lower a CHL unary expression to a CCL [`Expr::UnaryOp`].
+/// Lower a CHL unary expression to a CCL [`TypedExprNode::UnaryOp`](crate::ccl::TypedExprNode::UnaryOp).
 ///
 /// - `Neg` (`-x`) lowers to [`UnaryOpKind::Neg`].
 /// - `Not` (`not x`) lowers to [`UnaryOpKind::Not`].
@@ -1198,7 +1198,7 @@ pub(super) fn lower_unaryop(
     Ok(Expr::unary(kind, inner))
 }
 
-/// Lower a CHL comparison expression to a CCL [`Expr::BinOp`] chain.
+/// Lower a CHL comparison expression to a CCL [`TypedExprNode::BinOp`](crate::ccl::TypedExprNode::BinOp) chain.
 ///
 /// CHL comparison expressions may chain multiple operators, e.g. `a < b < c`
 /// desugars to `a < b and b < c`. Each consecutive pair of operands is compared
@@ -1278,7 +1278,7 @@ pub(super) fn lower_compare(
         .expect("ops is non-empty"))
 }
 
-/// Lower a CHL boolean operator expression to a left-folded [`Expr::BinOp`] chain.
+/// Lower a CHL boolean operator expression to a left-folded [`TypedExprNode::BinOp`](crate::ccl::TypedExprNode::BinOp) chain.
 ///
 /// `BoolOp` carries a list of two or more operands sharing a single
 /// operator (`and` / `or`). For example, `a and b and c` becomes

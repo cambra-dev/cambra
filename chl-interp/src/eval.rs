@@ -3947,7 +3947,7 @@ fn int_pow(base: &BigInt, exponent: &BigInt) -> Option<BigInt> {
 }
 
 /// Apply a binary operator. A division by zero is an [`Error`]: the spec leaves it undefined
-/// (`docs/chl-spec.md`, "Partiality is not yet defined [Open]"). Integer arithmetic is exact.
+/// (`docs/chl-spec.md`, "Partiality is not yet defined \[Open\]"). Integer arithmetic is exact.
 fn binop(op: BinOp, l: Value, r: Value) -> Result<Value, Error> {
     if any_pending([&l, &r]) {
         return Ok(Value::Pending);

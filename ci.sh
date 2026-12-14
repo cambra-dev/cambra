@@ -166,9 +166,12 @@ ci_vscode() {
   CAMBRA_VSCODE_VERSION="${CAMBRA_VSCODE_VERSION:-1.142.0}" \
     node editors/vscode/test/lsp/run.mjs "${target}/debug/cambra"
 }
+# Private items included: rustdoc resolves a doc link only in the items it
+# documents, so without them a broken link in a private item's doc goes unseen.
 ci_doc() {
   RUSTDOCFLAGS="-A warnings -D rustdoc::broken_intra_doc_links" \
-    cargo doc -p cambra -p chl-int -p chl-parser -p chl-interp -p cambra-lsp --no-deps
+    cargo doc -p cambra -p chl-int -p chl-parser -p chl-interp -p cambra-lsp --no-deps \
+    --document-private-items
 }
 # The frontend's correctness checks: typecheck and vitest. `ci_web` and
 # `ci_fast` both call this, so the fast tier's web coverage is a subset of the

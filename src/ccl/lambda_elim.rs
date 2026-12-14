@@ -837,11 +837,6 @@ pub fn const_(c: Expr) -> Expr {
     Expr::apply(c, Expr::builtin(Builtin::Const))
 }
 
-// Free-variable check lives in [`crate::ccl::ccl_utils`]: `is_free` is a
-// thin wrapper around `count_free`, which counts occurrences across the
-// AST and inside refinement predicates carried by types.  Imported at the
-// top of this module.
-
 // ---------------------------------------------------------------------------
 // Substitution
 // ---------------------------------------------------------------------------
@@ -868,11 +863,8 @@ pub(crate) fn substitute(expr: Expr, name: &Name, replacement: &Expr) -> Expr {
 }
 
 // ---------------------------------------------------------------------------
-// BinOp desugaring
+// Zip typing
 // ---------------------------------------------------------------------------
-
-// `BinOpKind` and `UnaryOpKind` are mapped to the corresponding [`Builtin`]
-// variant via [`Builtin::for_binop`] / [`Builtin::for_unaryop`].
 
 /// Compute the type of `zip(f, g): A → (B, C)` from `f: A → B` and `g: A → C`.
 ///

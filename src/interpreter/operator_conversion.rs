@@ -769,7 +769,7 @@ identities is not distinguishing them",
 
     /// Every mutable variable the graph declares, by identity.
     ///
-    /// What a name addresses, as against [`Self::mutable_state`], which is what
+    /// What a name addresses, as against [`Self::live_state`], which is what
     /// a variable currently holds. The two differ for a store the running
     /// program never drove: it declares its variables and holds no value for
     /// them.
@@ -2146,7 +2146,7 @@ enum DependentTuples {
 /// `None` means the expression is the start of the pipeline.
 ///
 /// Let-bound variables are stored in `ctx.scopes` as [`FanOut`]
-/// entries; each use produces a fresh [`FanOutSlot`] handle via [`FanOut::slot`].
+/// entries; each use produces a fresh `FanOutSlot` handle via [`FanOut::slot`].
 fn convert_impl(
     expr: &Expr,
     input: Option<Arc<dyn TileOperator>>,
@@ -5420,7 +5420,7 @@ struct StoreParts {
 /// A `Transact` reseeds at one enclosing position and sequences positions within it, which is the
 /// two levels just below the `standing` ones the enclosing context already has, counted
 /// from the top. Everything above stands: the `Transact` is replicated once per row of it, the
-/// way [`Zip::new_at`] and [`VariantWrap::new_at`] leave theirs standing.
+/// way [`Zip::new_at`](crate::interpreter::tile_operators::Zip::new_at) and [`VariantWrap::new_at`] leave theirs standing.
 ///
 /// A nest three deep is therefore two `Transact`s, the inner one standing over the outer's
 /// rows — not one `Transact` whose positions carry three components. The levels below the two

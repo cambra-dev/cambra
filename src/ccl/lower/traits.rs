@@ -611,7 +611,7 @@ fn builtin_trait_reading(
 /// Make every data-function type in `ty` whose funkind is a hole a plain collection. An
 /// instance's associated type is one type at every use, and a funkind hole is a fresh kind per
 /// use, which a sum could pin after inference has read the instance
-/// (`docs/chl-spec.md`, "6.3 Direction: collection types [Decided]").
+/// (`docs/chl-spec.md`, "6.3 Direction: collection types \[Decided\]").
 fn close_kind_holes(ty: &mut Type) {
     if let Type::Fun { fun_kind, .. } = ty
         && matches!(fun_kind, crate::ccl::FunKind::Var(v) if v.is_hole())

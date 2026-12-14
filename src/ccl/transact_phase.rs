@@ -598,7 +598,7 @@ fn partition_keys(key_names: &[Name], sites: &[RawSite]) -> Vec<Vec<Name>> {
 /// Each folded loop's history joins `bindings` as its own single-binding
 /// induction letrec wrapped *around* the transaction letrec; its trailing final
 /// reads and feed hoists go in the shared innermost body (the same shape
-/// [`crate::ccl::mut_elim::transform_loop`] emits, so recognition handles it
+/// `mut_elim`'s `transform_loop` emits, so recognition handles it
 /// unchanged), and `acc_views` carries each cross-read accumulator's per-position
 /// value stream for the writer-source zip.
 #[derive(Default)]
@@ -1299,7 +1299,7 @@ fn flatten_begin_bodies(mut expr: Expr) -> Expr {
 /// A call the block makes reaches here inlined: where the call stood — a statement's effect
 /// (`take(q)`), a binding's definition (`left = take(q)`), or an operand (`take(1) +
 /// take(2)`) — stands the callee's body, a chain of bindings and statements ending in its
-/// value, which [`walk_block`] and the footprint scans do not walk into. Each such chain is
+/// value, which [`WriterWalk`] and the footprint scans do not walk into. Each such chain is
 /// moved onto the block's spine in evaluation order, ahead of what it stood in, which keeps
 /// the chain's value ([`hoist_onto_spine`]); a statement left holding only a value does
 /// nothing and is dropped. Two calls of one function leave two copies of its body, binding
@@ -1525,7 +1525,7 @@ fn acts(effect: &Expr) -> bool {
 }
 
 /// Whether the function `f` of an application is a lambda, written where it stands or
-/// projected out of a tuple of values ([`projected_element`]).
+/// projected out of a tuple of values ([`projected_element`](crate::ccl::ccl_utils::projected_element)).
 fn applies_a_lambda(f: &Expr) -> bool {
     match &f.node {
         TypedExprNode::Lambda { .. } => true,
@@ -3290,8 +3290,8 @@ pub fn check_no_induction_only_transactions(
 ///
 /// [`partition_spine`] lifts only *top-level spine* induction writes out onto the
 /// enclosing loop; a write nested inside a statement-`Case` (an `if`) stays in the
-/// block. There, the writer walk has no `write_key` for it (`allowed_writes` holds
-/// only the root cells), so its value would be folded into the env and
+/// block. There, its target is outside [`WriterWalk`]'s `allowed_writes`, which holds
+/// only the root cells, so its value would be folded into the env and
 /// **silently dropped** from the decision record — the worst failure for a DB
 /// substrate, and one a `debug_assert` alone would let through in release. Catch
 /// it here as a user-facing error before the phase runs.
@@ -4906,7 +4906,7 @@ impl StorePlan {
 /// need — a writer's iteration source, chiefly — and *above* everything that reads its
 /// keys. Cell declarations (`x: Cell(V) := init`, always top-level) are
 /// dropped on the way past: their seeds ride `key_init` and are consumed by the history
-/// bindings, and each key is re-bound by [`StorePlan::reads`] inside its own store. The
+/// bindings ([`StorePlan::bindings`]). The
 /// lower bound is what fixes a key declared *above* a writer's source binding (`pool:
 /// Mut(…); reqs = […]; for r in reqs: …`): splicing at the key would leave `reqs` bound
 /// below the letrec, a dangling reference the strict typecheck does not catch.

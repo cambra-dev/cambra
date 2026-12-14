@@ -686,7 +686,7 @@ fn build_join_plan(
 ///
 /// `arm_types` is the ordered list of types for each arm of the loop join (length ≥ 2).
 /// `refinement` is the join predicate over the n-tuple domain; it must decompose into
-/// single-arm equality conditions (see [`collect_join_conditions`]).  Returns `None` if the
+/// single-arm equality conditions (see [`split_join_conditions`]).  Returns `None` if the
 /// condition graph is disconnected or any condition spans more than one arm per side.
 fn plan_loop_join(
     arm_types: &[Type],
