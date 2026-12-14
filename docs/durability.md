@@ -1707,3 +1707,17 @@ The header keeps the completion evidence for each level and the progress
 of the folded elements. It omits the group predicate only if the levels
 reconstruct it exactly. A fully settled fold records a finished marker.
 The compiled tiling supplies its depth on recovery.
+
+### Collection memos
+
+A collection memo stores the rows beneath each live outermost key separately.
+The header preserves the statements and follow evidence even when no rows
+remain. Finish can change this header without releasing any more input.
+A scalar memo keeps its value in the header.
+
+While a checkpoint waits for a group reservation, the cache and its change
+set stay together. The memo detaches the affected rows and input guards
+before unlocking. A release of complementary fields uses the accumulated
+guard to determine when the whole row disappears. A bounded interval of
+whole unsigned keys can be removed directly in storage. Other releases
+identify affected outermost keys before compaction.
