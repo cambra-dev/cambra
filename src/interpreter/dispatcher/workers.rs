@@ -478,7 +478,7 @@ mod tests {
         use crate::interpreter::{
             DataSink, Tile,
             tile_operators::{
-                MemoProducer, SinkBreaker,
+                MemoProducer, SinkConsumer,
                 growing::{Input, KEYS, NestedInput, source},
                 guard_covers, map_aggregate_over,
                 test_helpers::{
@@ -653,14 +653,14 @@ mod tests {
                 let chain =
                     crate::interpreter::tile_operators::test_helpers::first_breaker(&*producer)
                         .unwrap();
-                aggregate_sink = Some(SinkBreaker::new(
+                aggregate_sink = Some(SinkConsumer::over(
                     Arc::new(RwLock::new(Some(producer))),
                     Arc::new(Sink(delivered.clone())),
                 ));
                 chain
             }
             TestBreaker::Sink => {
-                let sink = SinkBreaker::new(
+                let sink = SinkConsumer::over(
                     Arc::new(RwLock::new(Some(input))),
                     Arc::new(Sink(delivered)),
                 );
@@ -1379,7 +1379,7 @@ mod tests {
         use crate::interpreter::{
             DataSink, Tile,
             tile_operators::{
-                MemoProducer, ProducerBase, SinkBreaker, TileProducer, share_breaker,
+                MemoProducer, ProducerBase, SinkConsumer, TileProducer, share_breaker,
                 test_helpers::{ConsumeInPipeline, ProjectionSpy, first_breaker},
             },
         };
@@ -1451,7 +1451,7 @@ mod tests {
         let reader = share_breaker(memo);
         let chain = first_breaker(&*reader).unwrap();
         let (sent, tiles) = mpsc::channel();
-        let output = Arc::new(SinkBreaker::new(
+        let output = Arc::new(SinkConsumer::over(
             Arc::new(RwLock::new(Some(reader))),
             Arc::new(Output(sent)),
         ));

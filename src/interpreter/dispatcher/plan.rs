@@ -3,7 +3,7 @@
 //! the calling thread. See `src/interpreter/design-dispatcher.md`, "Running a compiled program".
 
 use std::ops::ControlFlow;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::{PoisonError, RwLock};
 
 use smol_str::SmolStr;
@@ -21,7 +21,7 @@ use crate::interpreter::{BaseType, DataSink, Extent};
 /// Run `program`'s pipelines through a dispatcher of `morsel_rows` on the calling thread.
 /// The breakers are the producers in the chains under its sinks' producers and its `main` output's that are pipeline
 /// breakers (`TileProducer::as_breaking`), each store a reader slot reaches, and each sink's
-/// own and the `main` output's ([`SinkBreaker`]), whose pipeline no pipeline reads. A breaker's
+/// own and the `main` output's ([`SinkConsumer`]), whose pipeline no pipeline reads. A breaker's
 /// pipeline reads the pipelines of the nearest breakers beneath it, and the consumer at the
 /// breaker's input is placed in the pipeline: the [`Entry`] there for a breaker in a chain, the
 /// sink's consumer for a sink, and the entry before the driver's consumer for the `main` output
@@ -36,7 +36,7 @@ use crate::interpreter::{BaseType, DataSink, Extent};
 /// inputs so a feedback subscription refers to the same pipeline. Each transaction writer submits its proposals through its own pipeline.
 ///
 ///
-/// [`SinkBreaker`]: crate::interpreter::tile_operators::SinkBreaker
+/// [`SinkConsumer`]: crate::interpreter::tile_operators::SinkConsumer
 ///
 /// After placement each leaf announces its decided region through its consumer. The first
 /// poll also delivers retained output and inherited completion. Each pipeline queues the
@@ -136,7 +136,7 @@ fn collect_run(
     })
 }
 
-/// [`run_program_polling`] handing `main` the answers of the `main` output (`SinkBreaker::main`):
+/// [`run_program_polling`] handing `main` the answers of the `main` output (`SinkConsumer::main`):
 /// with no live source, one answer at the output pipeline's finish, its morsels' answers merged
 /// with what the producer states complete; over a live
 /// source, each morsel's answer as it is consumed, and at the finish the answer that states the
@@ -192,7 +192,7 @@ fn run_into(
             targets.push((
                 slot,
                 SinkOutput::new(main.clone()),
-                TargetEntry::Main(placement),
+                TargetEntry::Main(placement, Default::default()),
             ));
         }
     }
@@ -312,7 +312,7 @@ impl Targets {
     }
 
     /// `program`'s `main` output, whose producer the run pulls from `slot` and hands the answers
-    /// to `sink` (`SinkBreaker::main`).
+    /// to `sink` (`SinkConsumer::main`).
     ///
     /// # Panics
     ///
@@ -327,8 +327,11 @@ impl Targets {
             .main()
             .and_then(|output| output.main_entry.clone())
             .expect("a `main` output keeps the placement of the entry before its consumer");
-        self.0
-            .push((slot, SinkOutput::new(sink), TargetEntry::Main(placement)));
+        self.0.push((
+            slot,
+            SinkOutput::new(sink),
+            TargetEntry::Main(placement, Default::default()),
+        ));
     }
 
     /// Run the pipelines under every root until `observer` breaks or every live source yields
@@ -412,45 +415,56 @@ fn run_targets(
 ) -> Result<Ended, Refused> {
     let _sinks = SinksUnplacedOnUnwind(targets);
     let mut planner = Planner::default();
-    let mut sink_breakers = Vec::new();
     let mut sink_pipelines = Vec::new();
-    for (at, (root, sink, entry)) in targets.iter().enumerate() {
-        let breaker = match entry {
-            TargetEntry::Sink(_) => {
-                crate::interpreter::tile_operators::SinkBreaker::new(root.clone(), sink.clone())
-            }
-            TargetEntry::Main(_) => {
-                crate::interpreter::tile_operators::SinkBreaker::main(root.clone(), sink.clone())
-            }
-        };
+    for (at, (root, _, _)) in targets.iter().enumerate() {
         let under = {
             let root = root.read().unwrap_or_else(PoisonError::into_inner);
             let producer = root.as_ref().expect("a root holds the producer it pulls");
             planner.pipelines_under(&**producer, "sink", None)
         };
-        let pipeline = planner.add(Located::Sink(at), format!("SinkBreaker#{at}"), under);
+        let pipeline = planner.add(Located::Sink(at), format!("SinkConsumer#{at}"), under);
         sink_pipelines.push(pipeline);
-        sink_breakers.push(Arc::new(breaker));
     }
     planner.check_direct();
     if let Some(refused) = planner.refused.take() {
         unplace(&planner.placements, targets);
         return Err(refused);
     }
+    // Choose the main sink before any delivery. Reuse it across pauses so
+    // an already delivered terminal morsel is remembered on the next pass.
+    let mut live = false;
+    for (_, input) in planner.leaves.iter().flatten() {
+        input.visit_sources(&mut |_| live = true);
+    }
+    let output_subscriptions: Vec<_> = targets
+        .iter()
+        .map(|(root, sink, entry)| match entry {
+            TargetEntry::Sink(consumer) => consumer.clone(),
+            TargetEntry::Main(_, subscription) => subscription
+                .get_or_init(|| {
+                    Arc::new(crate::interpreter::sinks::SinkConsumer::main(
+                        root.clone(),
+                        sink.clone(),
+                        live,
+                    ))
+                })
+                .clone(),
+        })
+        .collect();
     for ((_, _, entry), (pipeline, breaker)) in targets
         .iter()
-        .zip(sink_pipelines.iter().zip(&sink_breakers))
+        .zip(sink_pipelines.iter().zip(&output_subscriptions))
     {
         let local = PipelineId(*pipeline);
         match entry {
             TargetEntry::Sink(consumer) => {
                 consumer.place(local, breaker.input_tiling(InputId::ONLY))
             }
-            TargetEntry::Main(placement) => placement.set(Some(local)),
+            TargetEntry::Main(placement, _) => placement.set(Some(local)),
         }
     }
     let mut reach = |pipeline: PipelineId, call: &mut Call<'_>| match &planner.located[pipeline.0] {
-        Located::Sink(sink) => call(&*sink_breakers[*sink], InputId::ONLY),
+        Located::Sink(sink) => call(&*output_subscriptions[*sink], InputId::ONLY),
         Located::Store { store, .. } => call(
             store
                 .write()
@@ -544,17 +558,10 @@ fn run_targets(
         unplace(&planner.placements, targets);
         return Err(Refused("an external source must use UInt positions".into()));
     }
-    if !external.is_empty() {
-        for ((_, _, entry), breaker) in targets.iter().zip(&sink_breakers) {
-            if let TargetEntry::Main(_) = entry {
-                breaker.hand_each_morsel();
-            }
-        }
-    }
     order_inputs_of_ordered_breakers(&mut dispatcher, &mut reach);
     let workers = worker_pool(&mut dispatcher, workers, |p| match &planner.located[p] {
         Located::Chain(handle) => worker_breaker(handle.clone()),
-        Located::Sink(sink) => worker_breaker(sink_breakers[*sink].clone()),
+        Located::Sink(sink) => worker_breaker(output_subscriptions[*sink].clone()),
         Located::Store { store, .. } => WorkerPipeline::Store(store.clone(), InputId::ONLY),
     });
     #[cfg(test)]
@@ -714,7 +721,7 @@ fn unplace(placements: &[Vec<Placement>], targets: &[RunTarget]) {
     for (_, _, entry) in targets {
         match entry {
             TargetEntry::Sink(consumer) => consumer.unplace(),
-            TargetEntry::Main(placement) => placement.set(None),
+            TargetEntry::Main(placement, _) => placement.set(None),
         }
     }
 }
@@ -768,7 +775,7 @@ enum TargetEntry {
     Sink(SinkTarget),
     /// The placement of the entry before a `main` output's consumer
     /// (`CompiledOutput::main_entry`).
-    Main(Placement),
+    Main(Placement, OnceLock<SinkTarget>),
 }
 
 /// What [`run_program`] planned for one pipeline.
@@ -953,9 +960,9 @@ enum Located {
     /// The shared cell owning a breaker subscription.
     Chain(BreakerHandle),
     /// The breaker of the sink, or the `main` output, of this index among the run's targets
-    /// ([`SinkBreaker`]).
+    /// ([`SinkConsumer`]).
     ///
-    /// [`SinkBreaker`]: crate::interpreter::tile_operators::SinkBreaker
+    /// [`SinkConsumer`]: crate::interpreter::tile_operators::SinkConsumer
     Sink(usize),
     /// The store that publishes the feedback snapshot for this fan-out.
     Store { fan: usize, store: StoreCell },
@@ -1609,7 +1616,7 @@ mod tests {
         let target: RunTarget = (
             Arc::new(RwLock::new(Some(producer))),
             sink.clone().into(),
-            TargetEntry::Main(placement),
+            TargetEntry::Main(placement, Default::default()),
         );
         assert!(matches!(
             run_targets(&[target], 65536, workers, &mut Idle(&mut || {})).unwrap(),
@@ -1927,7 +1934,7 @@ mod tests {
         use crate::interpreter::{
             ColumnValue,
             tile_operators::{
-                MemoProducer, SinkBreaker, TileProducer, share_breaker,
+                MemoProducer, SinkConsumer, TileProducer, share_breaker,
                 test_helpers::{ConsumeInPipeline, ProjectionSpy, first_breaker},
             },
         };
@@ -1952,7 +1959,7 @@ mod tests {
         let reader = share_breaker(memo);
         let chain = first_breaker(&*reader).unwrap();
         let (sent, received) = mpsc::channel();
-        let output = Arc::new(SinkBreaker::new(
+        let output = Arc::new(SinkConsumer::over(
             Arc::new(RwLock::new(Some(reader))),
             Arc::new(SendTile(sent)),
         ));
