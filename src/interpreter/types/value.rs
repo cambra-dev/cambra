@@ -38,12 +38,17 @@ pub enum FunctionDef {
 
 /// A record's field names in the order its values compare and its rows enumerate: a tuple's,
 /// `_0`, `_1`, …, by position, and named fields by name, an internal order (a record with
-/// named fields has none in the language).
+/// named fields has none in the language). Two names that spell one position, such as `_1` and
+/// `_01`, order by name.
+///
+/// The order depends only on the set of names. Callers pass a `HashMap`'s keys, and two maps with
+/// the same keys can iterate them in different orders, so a tie left to the input order would
+/// flatten two equal records differently.
 pub fn fields_in_order<'a>(names: impl IntoIterator<Item = &'a SmolStr>) -> Vec<&'a SmolStr> {
     let mut names: Vec<&SmolStr> = names.into_iter().collect();
     let position = |k: &SmolStr| k.strip_prefix('_').and_then(|i| i.parse::<usize>().ok());
     if names.iter().all(|k| position(k).is_some()) {
-        names.sort_by_key(|k| position(k));
+        names.sort_by_key(|k| (position(k), *k));
     } else {
         names.sort();
     }
@@ -828,6 +833,22 @@ mod tests {
     use super::*;
     use crate::interpreter::BaseType;
     use std::collections::HashMap;
+
+    /// `_1` and `_01` spell one position, so name breaks the tie, and the result is the same in
+    /// either input order. `_2` before `_10` shows that position still orders first.
+    #[test]
+    fn fields_in_order_breaks_a_position_tie_by_name() {
+        let ordered = |names: [&str; 4]| -> Vec<String> {
+            let names = names.map(SmolStr::new);
+            fields_in_order(&names)
+                .into_iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        let expected = ["_01", "_1", "_2", "_10"];
+        assert_eq!(ordered(["_10", "_1", "_2", "_01"]), expected);
+        assert_eq!(ordered(["_01", "_2", "_1", "_10"]), expected);
+    }
 
     // --- Display tests ---
 
