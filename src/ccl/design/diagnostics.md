@@ -57,7 +57,10 @@ separately. `defect_reports.rs` checks each rule below.
   reported as having no common type, `x + 1` over the elements of `[1, "a"]` failing at `"a"`, is
   that join met where its values are used, and fixing the join fixes it. Such an error is dropped
   (`drop_met_downstream`), read by the node its "the value comes from here" label names.
-  A statement's continuation is outside that join, so defects in later statements remain.
+  A statement's continuation is outside that join, so defects in later statements remain. A
+  missing join is dropped too when it lies outside that join: `x + 1`'s operand meeting `Int` and
+  `String` from `[1, "a"]`. A join nested in another keeps its report, since its values come from
+  inside both.
 - **One span and one defect are one diagnostic.** `compile_program` merges inference errors
   that underline one span and satisfy `InferError::same_defect`, keeping the secondary labels
   of each (`Blame::infer`).

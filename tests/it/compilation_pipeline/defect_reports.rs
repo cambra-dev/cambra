@@ -245,6 +245,15 @@ fn a_join_labels_the_types_of_its_contributing_values() {
     "#},
     &[r#"[1, "a"]"#],
 )]
+// The conditional's values come from inside the list, and the list lies inside the conditional.
+#[case::a_join_around_a_failing_join(
+    indoc! {r#"
+        c = 1 > 0
+        xs = [1, "a"] if c else [2]
+        xs
+    "#},
+    &[r#"[1, "a"]"#],
+)]
 fn a_defect_is_reported_once_per_site(#[case] code: &str, #[case] expected: &[&str]) {
     assert_eq!(underlined(code), expected);
 }

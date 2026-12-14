@@ -4176,6 +4176,29 @@ fn a_join_of_functions_in_one_realm() {
     );
 }
 
+/// Functions in two realms meeting at a written `Transaction(_)` have no common type, as where no
+/// type is written, and at a written `Transaction(Billing)` the second is a type mismatch; neither
+/// is a missing `Realm` instance (`docs/chl-spec.md`, "Inferred realms").
+#[rstest]
+#[case::a_written_realm(
+    "Billing",
+    "Type mismatch for the realm of the one transaction a context supplies, which a clause \
+     states: expected Billing, found Audit"
+)]
+#[case::an_inferred_realm("_", "The values that meet here have no common type")]
+fn functions_in_two_realms_meeting_at_a_written_clause(#[case] realm: &str, #[case] needle: &str) {
+    let code = formatdoc! {"
+        def pick(c: Int) => (Int => Int requires Transaction({realm}), ReadCell(*) causes WriteCell(*)):
+            add if c == 1 else note
+        0
+    "};
+    let rendered = compile_errors(&format!("{TWO_REALMS}{code}"));
+    assert!(
+        rendered.contains(needle) && !rendered.contains("Realm instance"),
+        "{rendered}"
+    );
+}
+
 /// A context supplies one transaction, so a block takes every transaction away from a top its
 /// body requires: a transaction the callback requires is related to the block's there, and
 /// nothing leaves the block requiring one (`docs/chl-spec.md`, "Discharging requirements and
