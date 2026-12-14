@@ -7,6 +7,7 @@
 //! integration — without depending on CHL surface syntax for variants
 //! (which is a separate workstream).
 
+use crate::ccl::infer::solver::Solver;
 use cambra::ccl::Annotation;
 use cambra::ccl::ArithmeticKind;
 use cambra::ccl::Occurrence;
@@ -29,7 +30,7 @@ fn int() -> Type {
 /// The type of the integer literal `n` — its **singleton**, `{Int | __elem == n}`
 /// (rendered `n`). A literal is typed by which literal it is.
 fn int_lit(n: i64) -> Type {
-    cambra::ccl::infer::lit_singleton(&Lit::Int(n))
+    cambra::ccl::infer::lit_singleton(&Lit::int(n))
 }
 /// The type of the string literal `s` — see [`int_lit`].
 fn str_lit_ty_local(s: &str) -> Type {
@@ -58,6 +59,7 @@ fn arm(tag: &str, binding: &str, guard: Option<TypedExpr>, body: TypedExpr) -> B
             head_occurrence: Occurrence::mint(),
             head: cambra::ccl::PatternHead::Tag(tag.into()),
             binding: TypedBinding {
+                parameter_mode: Default::default(),
                 occurrence: Occurrence::mint(),
                 name: binding.into(),
                 ty: Type::Hole,
@@ -73,7 +75,7 @@ fn arm(tag: &str, binding: &str, guard: Option<TypedExpr>, body: TypedExpr) -> B
 }
 
 fn lit_int(n: i64) -> TypedExpr {
-    TypedExpr::lit(Lit::Int(n))
+    TypedExpr::lit(Lit::int(n))
 }
 fn lit_string(s: &str) -> TypedExpr {
     TypedExpr::lit(Lit::String(s.into()))
@@ -99,7 +101,7 @@ fn var(name: &str) -> TypedExpr {
 /// inference.
 fn run(expr: TypedExpr) -> Result<Type, Vec<InferError>> {
     let mut expr = uniquify::run(expr);
-    let mut ctx = TypeInferenceContext::new();
+    let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
     infer(&mut expr, &mut ctx).map_err(LocatedInferError::bare)
 }
 
@@ -107,7 +109,7 @@ fn run(expr: TypedExpr) -> Result<Type, Vec<InferError>> {
 /// inspect inner `expr.ty` / `binding.ty` slots, not just the root type).
 fn run_full(expr: TypedExpr) -> Result<TypedExpr, Vec<InferError>> {
     let mut expr = uniquify::run(expr);
-    let mut ctx = TypeInferenceContext::new();
+    let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
     infer(&mut expr, &mut ctx).map_err(LocatedInferError::bare)?;
     Ok(expr)
 }
@@ -171,14 +173,15 @@ fn variant_ctor_nested_payload() {
 fn variant_param_accepts_subtype() {
     let param_ty = variant(&[("some", int()), ("none", unit_ty())]);
     let lambda = TypedExpr::new(TypedExprNode::Lambda {
-        param: TypedBinding {
+        params: vec![TypedBinding {
+            parameter_mode: Default::default(),
             occurrence: Occurrence::mint(),
             name: "v".into(),
             ty: param_ty.clone(),
             user_annotation: Some(Annotation::new(param_ty.clone(), Occurrence::mint())),
             transparency: BindingTransparency::Transparent,
             site: None,
-        },
+        }],
         body: Box::new(var("v")),
     });
     let arg = TypedExpr::variant_ctor("some", Occurrence::mint(), lit_int(5));
@@ -193,14 +196,15 @@ fn variant_param_accepts_subtype() {
 fn variant_extra_tag_rejected() {
     let param_ty = variant(&[("some", int())]);
     let lambda = TypedExpr::new(TypedExprNode::Lambda {
-        param: TypedBinding {
+        params: vec![TypedBinding {
+            parameter_mode: Default::default(),
             occurrence: Occurrence::mint(),
             name: "v".into(),
             ty: param_ty.clone(),
             user_annotation: Some(Annotation::new(param_ty, Occurrence::mint())),
             transparency: BindingTransparency::Transparent,
             site: None,
-        },
+        }],
         body: Box::new(var("v")),
     });
     let arg = TypedExpr::variant_ctor("other", Occurrence::mint(), lit_int(5));
@@ -221,6 +225,7 @@ fn variant_extra_tag_rejected() {
 /// unlisted tag falls in canonical tag order.
 #[test]
 fn open_variant_admits_extra_tags_and_still_constrains_shared_payloads() {
+    let solver = &mut Solver::new();
     use cambra::ccl::infer::solver::ConstrainCache;
     use cambra::ccl::infer::solver::constrain_subtype;
 
@@ -238,7 +243,7 @@ fn open_variant_admits_extra_tags_and_still_constrains_shared_payloads() {
     ]);
     let mut cache = ConstrainCache::new();
     assert!(
-        constrain_subtype(&subtype, &open_demand, &mut cache).is_ok(),
+        constrain_subtype(solver, &subtype, &open_demand, &mut cache).is_ok(),
         "an open arm set admits tags it does not list"
     );
 
@@ -249,7 +254,7 @@ fn open_variant_admits_extra_tags_and_still_constrains_shared_payloads() {
     ]);
     let mut cache = ConstrainCache::new();
     assert!(
-        constrain_subtype(&subtype, &closed_demand, &mut cache).is_err(),
+        constrain_subtype(solver, &subtype, &closed_demand, &mut cache).is_err(),
         "a closed arm set rejects a tag it does not list"
     );
 
@@ -261,7 +266,7 @@ fn open_variant_admits_extra_tags_and_still_constrains_shared_payloads() {
     ]);
     let mut cache = ConstrainCache::new();
     assert!(
-        constrain_subtype(&bad, &open_demand, &mut cache).is_err(),
+        constrain_subtype(solver, &bad, &open_demand, &mut cache).is_err(),
         "openness relaxes the tag set, not the shared payloads"
     );
 }
@@ -277,6 +282,7 @@ fn open_variant_admits_extra_tags_and_still_constrains_shared_payloads() {
 fn value_ascription_accepts_widening() {
     let expr = TypedExpr::new(TypedExprNode::Let {
         binding: TypedBinding {
+            parameter_mode: Default::default(),
             occurrence: Occurrence::mint(),
             name: "x".into(),
             ty: Type::Hole,
@@ -465,14 +471,15 @@ fn match_empty_arms_rejected() {
 #[test]
 fn lambda_returns_variant() {
     let lambda = TypedExpr::new(TypedExprNode::Lambda {
-        param: TypedBinding {
+        params: vec![TypedBinding {
+            parameter_mode: Default::default(),
             occurrence: Occurrence::mint(),
             name: "x".into(),
             ty: int(),
             user_annotation: Some(Annotation::new(int(), Occurrence::mint())),
             transparency: BindingTransparency::Transparent,
             site: None,
-        },
+        }],
         body: Box::new(TypedExpr::variant_ctor(
             "some",
             Occurrence::mint(),
@@ -508,6 +515,7 @@ fn if_returns_variant() {
     let expr = TypedExpr::new(TypedExprNode::Case {
         scrutinee: None,
         branches: arms,
+        refuted: Vec::new(),
     });
     let ty = run(expr).expect("inference ok");
     // Each arm flows one-way into a shared result variable, so coalescing at
@@ -529,14 +537,15 @@ fn if_returns_variant() {
 fn payload_covariance_accept() {
     let param_ty = variant(&[("a", int()), ("b", string())]);
     let lambda = TypedExpr::new(TypedExprNode::Lambda {
-        param: TypedBinding {
+        params: vec![TypedBinding {
+            parameter_mode: Default::default(),
             occurrence: Occurrence::mint(),
             name: "v".into(),
             ty: param_ty.clone(),
             user_annotation: Some(Annotation::new(param_ty.clone(), Occurrence::mint())),
             transparency: BindingTransparency::Transparent,
             site: None,
-        },
+        }],
         body: Box::new(var("v")),
     });
     let arg = TypedExpr::variant_ctor("a", Occurrence::mint(), lit_int(5));
@@ -549,14 +558,15 @@ fn payload_covariance_accept() {
 fn payload_mismatch_reject() {
     let param_ty = variant(&[("a", string())]);
     let lambda = TypedExpr::new(TypedExprNode::Lambda {
-        param: TypedBinding {
+        params: vec![TypedBinding {
+            parameter_mode: Default::default(),
             occurrence: Occurrence::mint(),
             name: "v".into(),
             ty: param_ty.clone(),
             user_annotation: Some(Annotation::new(param_ty, Occurrence::mint())),
             transparency: BindingTransparency::Transparent,
             site: None,
-        },
+        }],
         body: Box::new(var("v")),
     });
     let arg = TypedExpr::variant_ctor("a", Occurrence::mint(), lit_int(5));
@@ -610,6 +620,7 @@ fn unobservable_arm_payload_resolves_everywhere() {
             arm("a", "v", None, var("v")),
             arm("b", "w", None, lit_int(0)),
         ],
+        refuted: Vec::new(),
     });
     let lambda = TypedExpr::lambda("x", Occurrence::mint(), Type::Hole, body);
     let call = TypedExpr::apply(
@@ -640,6 +651,7 @@ fn ignored_arm_payload_still_takes_its_argument_type() {
             arm("a", "v", None, lit_int(0)),
             arm("b", "w", None, lit_int(0)),
         ],
+        refuted: Vec::new(),
     });
     let lambda = TypedExpr::lambda("x", Occurrence::mint(), Type::Hole, body);
     let call = TypedExpr::apply(
@@ -677,6 +689,7 @@ fn read_arm_payload_is_pinned_to_where_it_flows() {
     let body = TypedExpr::new(TypedExprNode::Case {
         scrutinee: Some(Box::new(var("x"))),
         branches: vec![arm("a", "v", None, var("v")), arm("b", "w", None, var("w"))],
+        refuted: Vec::new(),
     });
     let lambda = TypedExpr::lambda("x", Occurrence::mint(), Type::Hole, body);
     let call = TypedExpr::apply(
@@ -737,10 +750,12 @@ fn read_arm_payload_is_pinned_to_a_type_its_reads_accept(
         left: Box::new(var("w")),
         op: BinOpKind::Arithmetic(op),
         right: Box::new(rhs),
+        obligation: Default::default(),
     });
     let body = TypedExpr::new(TypedExprNode::Case {
         scrutinee: Some(Box::new(var("x"))),
         branches: vec![arm("a", "v", None, var("v")), arm("b", "w", None, read)],
+        refuted: Vec::new(),
     });
     let lambda = TypedExpr::lambda("x", Occurrence::mint(), Type::Hole, body);
     let call = TypedExpr::apply(
@@ -784,7 +799,7 @@ fn a_bounded_variant_annotation_does_not_become_the_binders_type() {
         var("x"),
         Annotation::new(ann, Occurrence::mint()),
     );
-    let mut ctx = TypeInferenceContext::new();
+    let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
     let ty = infer(&mut e, &mut ctx).expect("bounded annotation admits the value");
     assert_eq!(ty, variant(&[("some", int_lit(1))]));
 }
@@ -821,6 +836,7 @@ fn an_upper_bound_alone_does_not_count_as_a_value_reaching_a_payload() {
     let body = TypedExpr::new(TypedExprNode::Case {
         scrutinee: Some(Box::new(var("m"))),
         branches: vec![arm("a", "v", None, var("v")), arm("b", "w", None, var("w"))],
+        refuted: Vec::new(),
     });
     let unwrap = TypedExpr::lambda("m", Occurrence::mint(), Type::Hole, body);
     let call = |n: i64| {
@@ -845,11 +861,11 @@ fn an_upper_bound_alone_does_not_count_as_a_value_reaching_a_payload() {
             TypedExpr::let_bind("q", Occurrence::mint(), call(2), sum),
         ),
     );
-    let mut ctx = TypeInferenceContext::new();
+    let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
     assert_eq!(
         infer(&mut e, &mut ctx).expect("two call sites type-check"),
         int()
     );
-    cambra::ccl::infer::check_pre_channelize(&e)
+    crate::ccl::infer::check_pre_channelize(&e, &ctx.instances, crate::ccl::infer::CheckMode::Full)
         .expect("every arm's recorded type is the join the wall recomputes");
 }

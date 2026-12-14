@@ -1,5 +1,5 @@
-// Store-level tests over **golden `/api/snapshot` fixtures** produced by the
-// real backend (`cambra <program> --dump-snapshot`, see
+// Store-level tests over `/api/snapshot` payloads of gallery programs, dumped
+// fresh by the real backend (`cambra <program> --dump-snapshot`, see
 // `__fixtures__/README.md`). `Store` is DOM-free, so it constructs and resolves
 // in plain vitest. These cover:
 //   - T1: the B5 hole -> downstream-type stitch (`resolvedTypesFor`);
@@ -16,17 +16,17 @@ import { describe, expect, it } from "vitest";
 import { Store } from "./store";
 import { isIrPane } from "./types";
 import { PANE_IDS } from "./wireValidate";
-import { allNodes, fixture, irPaneById, theNode } from "./__fixtures__/helpers";
+import { allNodes, dumped, fixture, irPaneById, theNode } from "./__fixtures__/helpers";
 
-import arithmeticJson from "./__fixtures__/arithmetic.snapshot.json";
-import polymorphicJson from "./__fixtures__/polymorphic.snapshot.json";
+const arithmeticJson = dumped("udf_closure");
+const polymorphicJson = dumped("polymorphic");
 
 const arithmetic = fixture(arithmeticJson);
 const polymorphic = fixture(polymorphicJson);
 
 const sorted = (xs: string[]): string[] => [...xs].sort();
 
-describe("T3: wire-shape contract (golden fixture matches the TS types)", () => {
+describe("T3: wire-shape contract (a real payload matches the TS types)", () => {
   for (const [name, snap] of [
     ["arithmetic", arithmetic],
     ["polymorphic", polymorphic],
@@ -84,7 +84,7 @@ describe("T3: wire-shape contract (golden fixture matches the TS types)", () => 
   }
 });
 
-// NOTE: the exact type strings these tests pin (`"_"`, `"((Int@1, Int@2) ⇒ Int)"`,
+// NOTE: the exact type strings these tests pin (`"_"`, `"(((_, _): (Int@1, Int@2)) ⇒ Int)"`,
 // `"(Int@1, Int@1)"`, ...) are CCL's canonical type rendering —
 // `Display for Type` in `src/ccl/mod.rs`. The coupling is intentional: if that
 // formatting changes, these expectations must be updated in lockstep (the
@@ -104,10 +104,10 @@ describe("T1: B5 hole -> downstream-type stitch (resolvedTypesFor)", () => {
     // Resolves to the literal's singleton type, which prints as `Int@10`.
     expect(store.resolvedTypesFor("pre-inference", lit.nodeId)).toEqual(["Int@10"]);
 
-    const lambda = theNode(pre, "Lambda(__arg_tuple_0)");
-    expect(lambda.type).toBe("((_, _) ⇒ _)"); // a function of two parameters, types still holes
+    const lambda = theNode(pre, "Lambda(p, q)");
+    expect(lambda.type).toBe("(((_, _): (_, _)) ⇒ _)"); // a function of two parameters, types still holes
     expect(store.resolvedTypesFor("pre-inference", lambda.nodeId)).toEqual([
-      "((Int@1, Int@2) ⇒ Int)",
+      "(((_, _): (Int@1, Int@2)) ⇒ Int)",
     ]);
   });
 

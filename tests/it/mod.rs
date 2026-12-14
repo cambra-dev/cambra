@@ -22,27 +22,29 @@ mod serving;
 #[path = "../type_gen/mod.rs"]
 mod type_gen;
 
-mod alloc_probe;
+pub(crate) mod alloc_probe;
 mod binding_nodes;
 mod chl_parser_roundtrip;
 mod cli_driver_convergence;
 mod compilation_pipeline;
 mod constraint_order_fuzz;
 mod differential_interp;
+mod dispatch_cli;
 mod editor_grammars;
 mod generated_pairs;
 mod hot_reload;
 mod http_server;
 mod inference_variants;
-mod inspector_goldens;
+mod inspector_wire;
 mod live_keys_readers;
 mod loop_body_binding_cost;
 mod nested_extract_allocations;
 mod nested_filter_cost;
 mod predicate_sharing;
 mod predicate_sharing_review;
+mod program_teardown;
 // The gallery stays at `tests/programs/`: its `program.cambra` paths are read at run time
-// and recorded in the inspector's golden fixtures. Its root is `mod.rs` rather than
+// and recorded in the inspector's dumps (`inspector_wire.rs`). Its root is `mod.rs` rather than
 // `main.rs`, which autodiscovery would build as a binary of its own.
 #[path = "../programs/mod.rs"]
 mod programs;
@@ -53,55 +55,41 @@ mod subtype_transitivity_fuzz;
 mod test_layout;
 mod test_sink;
 mod type_check;
+mod type_predicates;
 
-/// The `cambra` command line, run as this test executable.
+/// The `cambra` command line, run as the package's own executable.
 ///
-/// The suite builds no `cambra` executable: that would need the library compiled again
-/// without `cfg(test)` (`Cargo.toml`, above the `[[bin]]`). A test spawns this executable
-/// instead, with [`AS_CLI`] set, and [`run_as_cli`] runs the command line before libtest's
-/// `main` starts, exiting with its status.
+/// A test spawns `target/<profile>/cambra`, which `cargo test` builds because the package has an
+/// integration-test target (`tests/cli.rs`). `cargo test --lib` builds no executable: a run that
+/// passes it spawns the executable an earlier build of the same profile left, which can be
+/// stale, and panics in [`executable`] when there is none.
 pub(crate) mod cli {
     use std::path::PathBuf;
     use std::process::Command;
 
-    /// Set in a spawned test executable's environment to make it the command line.
-    pub(crate) const AS_CLI: &str = "CAMBRA_TEST_AS_CLI";
-
-    /// This test executable, which runs as `cambra` under [`AS_CLI`]: for a caller that
-    /// spawns it through another program and sets [`AS_CLI`] there.
+    /// The `cambra` executable of this test build's profile: in the directory above `deps/`,
+    /// which holds this test executable.
     pub(crate) fn executable() -> PathBuf {
-        std::env::current_exe().expect("the test executable has a path")
+        let test_executable = std::env::current_exe().expect("the test executable has a path");
+        let mut dir = test_executable
+            .parent()
+            .expect("the test executable is in a directory")
+            .to_path_buf();
+        if dir.ends_with("deps") {
+            dir.pop();
+        }
+        let path = dir.join(format!("cambra{}", std::env::consts::EXE_SUFFIX));
+        assert!(
+            path.is_file(),
+            "no `cambra` executable at {}: `cargo test --lib` does not build it. Run `cargo test` \
+             without `--lib`, or add `--test cli`, which builds it.",
+            path.display()
+        );
+        path
     }
 
     /// `cambra`, with no arguments yet.
     pub(crate) fn command() -> Command {
-        let mut command = Command::new(executable());
-        command.env(AS_CLI, "1");
-        command
-    }
-
-    /// Runs the command line and exits, when this process was spawned as it.
-    ///
-    /// This runs before `main`, so before the start-up an executable's `main` gets: it
-    /// ignores `SIGPIPE` here as that start-up would, so a write to a closed pipe is an
-    /// error the command line reports rather than a signal that kills it. A panic exits with
-    /// the status an executable's panicking `main` would, its message already printed by the
-    /// panic hook.
-    #[ctor::ctor(unsafe)]
-    fn run_as_cli() {
-        if std::env::var_os(AS_CLI).is_none() {
-            return;
-        }
-        // SAFETY: the process is single-threaded here, before `main`, and `SIG_IGN` installs
-        // no handler.
-        #[cfg(unix)]
-        unsafe {
-            libc::signal(libc::SIGPIPE, libc::SIG_IGN);
-        }
-        let status = match std::panic::catch_unwind(crate::cli::main) {
-            Ok(()) => 0,
-            Err(_) => 101,
-        };
-        std::process::exit(status);
+        Command::new(executable())
     }
 }

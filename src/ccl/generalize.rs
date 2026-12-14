@@ -9,9 +9,11 @@
 //! also reads a binder of the type's own is a family over that binder, applied to it:
 //! `∀ (D, D1(_)). ((k : D) ⤇ (D1(k) ⤇ Int)) ⇒ …`.
 
+use crate::ccl::infer::solver::Closed;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use crate::ccl::Duplicate;
 use crate::ccl::Type;
 use crate::ccl::ty::TypeParamId;
 
@@ -35,7 +37,7 @@ pub(crate) fn instantiate(ty: &Type, incoming: &Type) -> Type {
     let params: Vec<TypeParamId> = poly.params.iter().map(|p| p.param.id).collect();
     let mut bound = HashMap::new();
     match_params(&domain, incoming, &params, &mut bound);
-    closed_deep(&instantiate_with(poly, &bound))
+    closed_deep(&instantiate_with(poly, &bound), crate::ccl::Ids::Fresh)
 }
 
 /// What a generalized parameter is instantiated to ([`match_params`]).
@@ -135,110 +137,121 @@ fn generalized_bodies(ty: &Type) -> Type {
 
 /// `codomain`, the codomain of the function `fun`, with `fun`'s references to its binder read
 /// as the name `b`.
-fn codomain_opened_as(fun: &Type, codomain: &Type, b: &crate::ccl::Name) -> Type {
-    let Type::Fun {
-        fun_kind,
-        domain,
-        capabilities,
-        ..
-    } = fun.peel_refinements()
-    else {
+fn codomain_opened_as(fun: &Type, codomain: &Type, b: &crate::ccl::FunBinder) -> Type {
+    let Type::Fun { domain, .. } = fun.peel_refinements() else {
         unreachable!("only a function has a codomain")
     };
-    let renamed = Type::Fun {
-        name: Some(b.clone()),
-        fun_kind: fun_kind.clone(),
-        domain: domain.clone(),
-        codomain: Box::new(codomain.clone()),
-        capabilities: capabilities.clone(),
-    };
-    crate::ccl::subst::open_codomain(&renamed, codomain)
+    crate::ccl::subst::open_at_binder(b, domain, codomain, crate::ccl::Ids::Fresh)
 }
 
-/// `ty` with every named function's references to its own binder read by name.
-pub(crate) fn opened_deep(ty: &Type) -> Type {
+/// `ty` with every named function's references to its own binder read by name, the terms the
+/// opening copies copied as `ids` says.
+pub(crate) fn opened_deep(ty: &Type, ids: crate::ccl::Ids) -> Type {
     match ty {
         Type::Fun {
-            name: Some(b),
+            binder,
             fun_kind,
             domain,
             codomain,
             capabilities,
-        } => Type::Fun {
-            name: Some(b.clone()),
-            fun_kind: fun_kind.clone(),
-            domain: Box::new(opened_deep(domain)),
-            codomain: Box::new(opened_deep(&crate::ccl::subst::open_codomain(ty, codomain))),
-            capabilities: capabilities.clone(),
-        },
+        } if !binder.is_none() => {
+            let binder = crate::ccl::subst::named_binder(binder);
+            let codomain = crate::ccl::subst::open_at_binder(&binder, domain, codomain, ids);
+            Type::Fun {
+                binder,
+                fun_kind: fun_kind.clone(),
+                domain: Box::new(opened_deep(domain, ids)),
+                codomain: Box::new(opened_deep(&codomain, ids)),
+                capabilities: capabilities.clone(),
+            }
+        }
         // A family's body reads its binders by their names.
         Type::Family { binders, body } if binders.iter().all(|(n, _)| n.is_some()) => {
-            let opened = crate::ccl::subst::opened_family_body(binders, body);
+            let opened =
+                crate::ccl::subst::opened_family_body(&mut Closed::default(), binders, body, ids);
             Type::Family {
                 binders: binders
                     .iter()
-                    .map(|(n, t)| (n.clone(), opened_deep(t)))
+                    .map(|(n, t)| (n.clone(), opened_deep(t, ids)))
                     .collect(),
-                body: Box::new(opened_deep(opened.as_ref().unwrap_or(body))),
+                body: Box::new(opened_deep(opened.as_ref().unwrap_or(body), ids)),
             }
         }
         // A component's references to the components before it are read by their names, as a
         // codomain's to its function's binder. A tuple naming each component has them.
         Type::DepTuple(cs) if cs.iter().all(|(n, _)| n.is_some()) => {
-            let opened = crate::ccl::subst::open_tuple_components(cs, |j, _| {
-                crate::ccl::subst::Mapping::Rename(
-                    cs[j]
-                        .0
-                        .clone()
-                        .unwrap_or_else(|| unreachable!("every component is named")),
-                )
-            });
+            let opened = crate::ccl::subst::open_tuple_components(
+                &mut Closed::default(),
+                cs,
+                |j, _| {
+                    crate::ccl::subst::Mapping::Rename(
+                        cs[j]
+                            .0
+                            .clone()
+                            .unwrap_or_else(|| unreachable!("every component is named")),
+                    )
+                },
+                ids,
+            );
             Type::DepTuple(
                 cs.iter()
                     .zip(opened)
-                    .map(|((n, _), t)| (n.clone(), opened_deep(&t)))
+                    .map(|((n, _), t)| (n.clone(), opened_deep(&t, ids)))
                     .collect(),
             )
         }
         _ => {
             let mut out = ty.clone();
-            out.walk_children_mut(|c| *c = opened_deep(c));
+            out.walk_children_mut(|c| *c = opened_deep(c, ids));
             out
         }
     }
 }
 
-/// [`opened_deep`] undone: every named function closed over its binder (`Type::pi_kinded`).
-pub(crate) fn closed_deep(ty: &Type) -> Type {
+/// [`opened_deep`] undone: every named function closed over its binder (`Type::pi_kinded`), the
+/// terms the closing copies copied as `ids` says.
+pub(crate) fn closed_deep(ty: &Type, ids: crate::ccl::Ids) -> Type {
     match ty {
         Type::Fun {
-            name: Some(b),
+            binder,
             fun_kind,
             domain,
             codomain,
-            ..
-        } => Type::pi_kinded(
-            b.clone(),
-            closed_deep(domain),
-            closed_deep(codomain),
-            fun_kind.clone(),
-        ),
-        Type::Family { binders, body } if binders.iter().all(|(n, _)| n.is_some()) => Type::family(
-            binders
-                .iter()
-                .map(|(n, t)| (n.clone().expect("matched named"), closed_deep(t)))
-                .collect(),
-            closed_deep(body),
-        ),
+            capabilities,
+        } if !binder.is_none() => Type::Fun {
+            binder: binder.clone(),
+            fun_kind: fun_kind.clone(),
+            domain: Box::new(closed_deep(domain, ids)),
+            codomain: Box::new(crate::ccl::subst::close_at_binder(
+                &mut Closed::default(),
+                binder,
+                &closed_deep(codomain, ids),
+                ids,
+            )),
+            capabilities: capabilities.clone(),
+        },
+        Type::Family { binders, body } if binders.iter().all(|(n, _)| n.is_some()) => {
+            Type::family_with_ids(
+                &mut Closed::default(),
+                binders
+                    .iter()
+                    .map(|(n, t)| (n.clone().expect("matched named"), closed_deep(t, ids)))
+                    .collect(),
+                closed_deep(body, ids),
+                ids,
+            )
+        }
         // Closed over the components' names, and the plain tuple where none reads another.
-        Type::DepTuple(cs) => Type::dep_tuple(
+        Type::DepTuple(cs) => Type::dep_tuple_with_ids(
+            &mut Closed::default(),
             cs.iter()
-                .map(|(n, t)| (n.clone(), closed_deep(t)))
+                .map(|(n, t)| (n.clone(), closed_deep(t, ids)))
                 .collect(),
+            ids,
         ),
         _ => {
             let mut out = ty.clone();
-            out.walk_children_mut(|c| *c = closed_deep(c));
+            out.walk_children_mut(|c| *c = closed_deep(c, ids));
             out
         }
     }
@@ -281,7 +294,7 @@ fn align_sub(sub: &Type, sup: &Type) -> Type {
                     &still.params.iter().map(|q| q.param.id).collect::<Vec<_>>(),
                     &mut bound,
                 );
-                closed_deep(&substitute(&still.body, &bound))
+                closed_deep(&substitute(&still.body, &bound), crate::ccl::Ids::Fresh)
             }
             // An instance can hold generalized types of its own, a pair of generic morphisms whose
             // pairing is generic too, which meet the supertype's components in turn.
@@ -291,74 +304,87 @@ fn align_sub(sub: &Type, sup: &Type) -> Type {
     match (sub, sup.peel_refinements()) {
         (
             Type::Fun {
-                name,
+                binder,
                 fun_kind,
                 domain,
                 codomain,
                 capabilities,
             },
             sup_fun @ Type::Fun {
-                name: sup_name,
+                binder: sup_name,
                 domain: sd,
                 codomain: sc,
                 ..
             },
         ) => {
             let domain = Box::new(align_sub(domain, sd));
+            // A sum's candidates align as the parts they are.
+            let mut fun_kind = fun_kind.clone();
+            for part in crate::ccl::pairing::paired_parts(sub, sup_fun)
+                .map(|p| p.parts)
+                .unwrap_or_default()
+            {
+                if let crate::ccl::pairing::PartAt::Candidate { witness, index } = part.at {
+                    fun_kind.witnesses_mut()[witness].types_mut()[index] =
+                        align_sub(part.left, part.right);
+                }
+            }
+            let fun_kind = &fun_kind;
             // The codomains are aligned with the binder read by name in both: an index would
             // be loose in either alone, and a type a parameter is bound to would carry it to a
             // depth where it reads a different function.
-            match name.clone().or_else(|| sup_name.clone()) {
-                Some(b) => {
-                    let aligned = align_sub(
-                        &codomain_opened_as(sub, codomain, &b),
-                        &codomain_opened_as(sup_fun, sc, &b),
-                    );
-                    if name.is_none() && !crate::ccl::subst::type_free_vars(&aligned).contains(&b) {
-                        Type::Fun {
-                            name: None,
-                            fun_kind: fun_kind.clone(),
-                            domain,
-                            codomain: Box::new(aligned),
-                            capabilities: capabilities.clone(),
-                        }
-                    } else {
-                        Type::pi_kinded(b, *domain, aligned, fun_kind.clone())
-                    }
-                }
-                None => Type::Fun {
-                    name: None,
+            let named = if binder.is_none() { sup_name } else { binder };
+            if named.is_none() {
+                return Type::Fun {
+                    binder: crate::ccl::FunBinder::None,
                     fun_kind: fun_kind.clone(),
                     domain,
                     codomain: Box::new(align_sub(codomain, sc)),
                     capabilities: capabilities.clone(),
-                },
+                };
+            }
+            let b = crate::ccl::subst::named_binder(named);
+            let aligned = align_sub(
+                &codomain_opened_as(sub, codomain, &b),
+                &codomain_opened_as(sup_fun, sc, &b),
+            );
+            // The subtype keeps its binder, read or not; one it lacks is taken only where the
+            // aligned codomain reads it.
+            let b = if binder.is_none() && !crate::ccl::subst::binder_reads(&b, &aligned) {
+                b.unread()
+            } else {
+                b
+            };
+            Type::Fun {
+                codomain: Box::new(crate::ccl::subst::close_at_binder(
+                    &mut Closed::default(),
+                    &b,
+                    &aligned,
+                    crate::ccl::Ids::Fresh,
+                )),
+                binder: b,
+                fun_kind: fun_kind.clone(),
+                domain,
+                capabilities: capabilities.clone(),
             }
         }
-        (Type::Tuple(subs), Type::Tuple(sups)) if subs.len() == sups.len() => Type::Tuple(
-            subs.iter()
-                .zip(sups)
-                .map(|(a, b)| align_sub(a, b))
-                .collect(),
-        ),
-        (Type::Record(subs), Type::Record(sups)) => Type::Record(
-            subs.iter()
-                .map(|(label, a)| match sups.iter().find(|(l, _)| l == label) {
-                    Some((_, b)) => (label.clone(), align_sub(a, b)),
-                    None => (label.clone(), a.clone()),
-                })
-                .collect(),
-        ),
-        (Type::Variant(subs, openness), Type::Variant(sups, _)) => Type::Variant(
-            subs.iter()
-                .map(|(key, a)| match sups.iter().find(|(k, _)| k == key) {
-                    Some((_, b)) => (key.clone(), align_sub(a, b)),
-                    None => (key.clone(), a.clone()),
-                })
-                .collect(),
-            *openness,
-        ),
-        _ => sub.clone(),
+        // A tuple instantiated at a dependent tuple's components reads the earlier ones as they
+        // do, by index, so it is that dependent tuple, under its names. One whose components
+        // read none is the plain tuple still ([`Type::closed_dep_tuple`]).
+        (Type::Tuple(subs), Type::DepTuple(sups)) if subs.len() == sups.len() => {
+            Type::closed_dep_tuple(
+                &mut Closed::default(),
+                subs.iter()
+                    .zip(sups)
+                    .map(|(a, (name, b))| (name.clone(), align_sub(a, b)))
+                    .collect(),
+                crate::ccl::Ids::Fresh,
+            )
+        }
+        // Every other shape aligns position by position, a position the supertype lacks kept.
+        (sub, sup) => {
+            crate::ccl::pairing::rebuilt(sub, sup, &mut |part| align_sub(part.left, part.right))
+        }
     }
 }
 
@@ -376,7 +402,7 @@ pub(crate) fn shape(ty: &Type) -> Type {
 /// against `actual` binds them to: a part of one type read in the parameters of another, which
 /// names the same structure by parameters of its own.
 ///
-/// The result stands beside the type it is read from, so the terms it quotes are recorded
+/// The result stands beside the type it is read from, so the terms it holds are recorded
 /// copies with identities of their own, where [`substitute`] rewrites a type in place.
 pub(crate) fn renamed_by_match(part: &Type, pattern: &Type, actual: &Type) -> Type {
     let params: Vec<TypeParamId> = free_params(pattern).iter().map(|q| q.id).collect();
@@ -388,12 +414,12 @@ pub(crate) fn renamed_by_match(part: &Type, pattern: &Type, actual: &Type) -> Ty
     }
     let mut out = substitute(part, &bound);
     let _copy = crate::ccl::provenance::copy_frame("generalize.renamed_by_match");
-    crate::ccl::ccl_utils::walk_quoted_terms_mut(
+    crate::ccl::ccl_utils::walk_held_terms_mut(
         &mut out,
         &crate::ccl::ccl_utils::PredMemo::default(),
         &(),
         &mut |term, _| {
-            *term = term.clone();
+            *term = term.duplicate();
             true
         },
     );
@@ -446,8 +472,8 @@ fn match_params(
 ) {
     let mut met = Vec::new();
     match_direct(
-        &opened_deep(pattern),
-        &opened_deep(actual),
+        &opened_deep(pattern, crate::ccl::Ids::Fresh),
+        &opened_deep(actual, crate::ccl::Ids::Fresh),
         params,
         &[],
         out,
@@ -544,90 +570,91 @@ fn match_direct(
         }
         return;
     }
-    match (pattern.peel_refinements(), actual.peel_refinements()) {
-        (
-            Type::Fun {
-                name: pn,
-                domain: pd,
-                codomain: pc,
-                ..
-            },
-            Type::Fun {
-                name: an,
-                domain: ad,
-                codomain: ac,
-                ..
-            },
-        ) => {
-            match_direct(pd, ad, params, pairs, out, met);
-            let mut inner = pairs.to_vec();
-            if let Some(ours) = pn {
-                inner.push((ours.clone(), an.clone().unwrap_or_else(|| ours.clone())));
-            }
-            match_direct(pc, ac, params, &inner, out, met);
-        }
-        (Type::Tuple(ps), Type::Tuple(acts)) if ps.len() == acts.len() => {
-            for (p, a) in ps.iter().zip(acts) {
-                match_direct(p, a, params, pairs, out, met);
+    let (pattern, actual) = (pattern.peel_refinements(), actual.peel_refinements());
+    // Each part under the binders the pattern names around it, paired with the actual's.
+    for part in crate::ccl::pairing::paired_parts(pattern, actual)
+        .map(|p| p.parts)
+        .unwrap_or_default()
+    {
+        let mut inner = pairs.to_vec();
+        for (ours, theirs) in &part.binders {
+            if let Some(ours) = ours {
+                inner.push(((*ours).clone(), (*theirs).unwrap_or(ours).clone()));
             }
         }
-        (Type::DepTuple(ps), Type::DepTuple(acts)) if ps.len() == acts.len() => {
-            let mut inner = pairs.to_vec();
-            for ((pn, p), (an, a)) in ps.iter().zip(acts) {
-                match_direct(p, a, params, &inner, out, met);
-                if let Some(ours) = pn {
-                    inner.push((ours.clone(), an.clone().unwrap_or_else(|| ours.clone())));
-                }
+        match_direct(part.left, part.right, params, &inner, out, met);
+    }
+    // A sum over one candidate is the instance whose every candidate is that one:
+    // `Σ (σ : [𝑋]). σ ⤇ 𝑉` is `Σ (σ : [𝑋, 𝑋]). σ ⤇ 𝑉`. A planned conditional that kept one arm
+    // hands a consumer stated over every arm that arm's sum. Candidates as many as the
+    // pattern's are paired above. Planning keeps every arm of a conditional or exactly one, so
+    // no other count reaches here: pairing a shorter list by position would pair a kept arm with
+    // another arm's candidate. If planning comes to keep some arms and drop others, it records the
+    // kept arms' positions on the witness kind, and each actual candidate pairs with the generic
+    // candidate at its recorded position.
+    if let (Type::Fun { fun_kind: pk, .. }, Type::Fun { fun_kind: ak, .. }) = (pattern, actual) {
+        for (pw, aw) in pk.witnesses().iter().zip(ak.witnesses()) {
+            let (generic, actual) = (pw.types(), aw.types());
+            if actual.is_empty() || generic.len() <= actual.len() {
+                continue;
+            }
+            assert!(
+                actual.len() == 1,
+                "a sum over {} candidates instantiates a generic sum over {}: planning keeps \
+                 every arm of a conditional or exactly one, so the kept candidates' positions \
+                 are unknown",
+                actual.len(),
+                generic.len()
+            );
+            for p in generic {
+                match_direct(p, &actual[0], params, pairs, out, met);
             }
         }
-        (Type::Record(ps), Type::Record(acts)) => {
-            for (label, p) in ps {
-                if let Some((_, a)) = acts.iter().find(|(l, _)| l == label) {
-                    match_direct(p, a, params, pairs, out, met);
-                }
-            }
-        }
-        (Type::Variant(ps, _), Type::Variant(acts, _)) => {
-            for (key, p) in ps {
-                if let Some((_, a)) = acts.iter().find(|(k, _)| k == key) {
-                    match_direct(p, a, params, pairs, out, met);
-                }
-            }
-        }
-        _ => {}
     }
 }
 
-/// `ty` with each parameter `bound` maps replaced, in the terms it quotes as well. A refined
+/// `ty` with each parameter `bound` maps replaced, in the terms it holds as well. A refined
 /// parameter's refinements join what replaces it ([`Type::refined`]), and a family's
 /// application is its instance with the instance's binders discharged to the arguments.
 fn substitute(ty: &Type, bound: &HashMap<TypeParamId, Instance>) -> Type {
+    substitute_sharing(ty, bound, &crate::ccl::ccl_utils::PredMemo::default())
+}
+
+/// [`substitute`], rewriting each held term once however many type slots it is reached
+/// through: a predicate's type slots hold predicates of their own, and a predicate shared by
+/// every slot (a group's membership) would otherwise be rewritten again at each level.
+fn substitute_sharing(
+    ty: &Type,
+    bound: &HashMap<TypeParamId, Instance>,
+    memo: &crate::ccl::ccl_utils::PredMemo,
+) -> Type {
     // An application's arguments read the binders around it, so they are discharged into the
     // instance with those binders read by name, an index being loose there.
     let families = bound
         .values()
         .any(|i| matches!(i, Instance::Type { binders, .. } if !binders.is_empty()));
     let mut out = if families {
-        closed_deep(&substitute_go(&opened_deep(ty), bound))
+        closed_deep(
+            &substitute_go(&opened_deep(ty, crate::ccl::Ids::Fresh), bound),
+            crate::ccl::Ids::Fresh,
+        )
     } else {
         substitute_go(ty, bound)
     };
-    // The terms a type quotes carry type slots of their own, written over the same
-    // parameters. The rewrite is the same type's, so it keeps the identities it copies.
-    crate::ccl::provenance::preserving_ids(|| {
-        crate::ccl::ccl_utils::walk_quoted_terms_mut(
-            &mut out,
-            &crate::ccl::ccl_utils::PredMemo::default(),
-            &(),
-            &mut |term, _| {
-                fn in_term(e: &mut crate::ccl::Expr, bound: &HashMap<TypeParamId, Instance>) {
-                    e.walk_type_slots_mut(|t| *t = substitute(t, bound));
-                    e.walk_children_mut(|c| in_term(c, bound));
-                }
-                in_term(term, bound);
-                true
-            },
-        )
+    // The terms a type holds carry type slots of their own, written over the same
+    // parameters. The instance lives on beside the type it instantiates, so the rewrite
+    // duplicates the terms it copies, each recorded as a copy of its origin.
+    crate::ccl::ccl_utils::walk_held_terms_mut(&mut out, memo, &(), &mut |term, memo| {
+        fn in_term(
+            e: &mut crate::ccl::Expr,
+            bound: &HashMap<TypeParamId, Instance>,
+            memo: &crate::ccl::ccl_utils::PredMemo,
+        ) {
+            e.walk_type_slots_mut(|t| *t = substitute_sharing(t, bound, memo));
+            e.walk_children_mut(|c| in_term(c, bound, memo));
+        }
+        in_term(term, bound, memo);
+        true
     });
     out
 }
@@ -641,22 +668,21 @@ fn substitute_go(ty: &Type, bound: &HashMap<TypeParamId, Instance>) -> Type {
         },
         Type::FamilyApp(app) => match bound.get(&app.param.id) {
             // The arguments are the application's own terms, moved into the instance, so
-            // they keep their identities, as `substitute`'s rewrite of quoted terms does.
+            // they keep their identities.
             Some(Instance::Type { binders, ty: at }) => {
-                crate::ccl::provenance::preserving_ids(|| {
-                    let is_itself = |b: &crate::ccl::Name, a: &crate::ccl::ty::FamilyArg| matches!(&a.term.node, crate::ccl::TypedExprNode::Var(n) if n == b);
-                    let env: HashMap<crate::ccl::Name, crate::ccl::Expr> = binders
-                        .iter()
-                        .zip(&app.args)
-                        .filter(|(b, a)| !is_itself(b, a))
-                        .map(|(b, a)| (b.clone(), (*a.term).clone()))
-                        .collect();
-                    if env.is_empty() {
-                        at.clone()
-                    } else {
-                        crate::ccl::subst::Subst::discharging(&env).apply_type(at)
-                    }
-                })
+                let is_itself = |b: &crate::ccl::Name, a: &crate::ccl::ty::FamilyArg| matches!(&a.term.node, crate::ccl::TypedExprNode::Var(n) if n == b);
+                let env: HashMap<crate::ccl::Name, crate::ccl::Expr> = binders
+                    .iter()
+                    .zip(&app.args)
+                    .filter(|(b, a)| !is_itself(b, a))
+                    .map(|(b, a)| (b.clone(), (*a.term).clone_preserving_ids()))
+                    .collect();
+                if env.is_empty() {
+                    at.clone()
+                } else {
+                    crate::ccl::subst::Subst::discharging(&env, crate::ccl::Ids::Kept)
+                        .apply_type(at)
+                }
             }
             Some(Instance::Param(q)) => Type::FamilyApp(crate::ccl::ty::FamilyApp {
                 param: Rc::clone(q),
@@ -708,7 +734,7 @@ type GeneralizedCache = HashMap<(Type, Vec<crate::ccl::Name>), Type>;
 /// family binders.
 fn type_binders(ty: &Type, out: &mut Vec<crate::ccl::Name>) {
     match ty {
-        Type::Fun { name: Some(n), .. } => out.push(n.clone()),
+        Type::Fun { binder, .. } => out.extend(binder.names().cloned()),
         Type::DepTuple(cs) => out.extend(cs.iter().filter_map(|(n, _)| n.clone())),
         Type::Family { binders, .. } => out.extend(binders.iter().filter_map(|(n, _)| n.clone())),
         _ => {}
@@ -727,7 +753,7 @@ fn walk(
     // The traversals below take closures, so a failure inside one is held here, the rest of the
     // traversal skipped, and returned after it.
     let mut failed = None;
-    // The terms a type slot quotes hold types of their own, under the node's scope, the
+    // The terms a type slot holds hold types of their own, under the node's scope, the
     // refinement's `__elem`, and the binders of the type around them. Every binder of the
     // type is taken as in scope, which can leave a type ungeneralized but never generalizes
     // one over a name the type binds.
@@ -743,7 +769,7 @@ fn walk(
         inner.push(crate::ccl::Name::elem());
         type_binders(ty, &mut inner);
         changed |=
-            crate::ccl::ccl_utils::walk_quoted_terms_mut(ty, memo, &inner, &mut |term, memo| {
+            crate::ccl::ccl_utils::walk_held_terms_mut(ty, memo, &inner, &mut |term, memo| {
                 if failed.is_some() {
                     return false;
                 }
@@ -770,7 +796,7 @@ fn walk(
             .iter()
             .any(out_of_scope)
     {
-        // The terms the generalized type quotes are minted for the node it types.
+        // The terms the generalized type holds are minted for the node it types.
         let _g = crate::ccl::provenance::enter(
             e.node_id(),
             "generalize.generalize",
@@ -814,7 +840,7 @@ fn walk(
             )
         };
         let instance = |codomain: Type| Type::Fun {
-            name: None,
+            binder: crate::ccl::FunBinder::None,
             fun_kind: fun_kind.clone(),
             domain: Box::new(argument.ty.clone()),
             codomain: Box::new(codomain),
@@ -909,14 +935,17 @@ fn constructor_generalized(
             body => requantify(&p.params, body),
         });
     }
-    let mut groups: Vec<Type> = Vec::new();
-    refined_parts_naming(ty, out_of_scope, &mut groups);
-    quantified(
-        ty,
-        groups,
-        out_of_scope,
-        "a builtin whose output its use states",
-    )
+    let free = crate::ccl::subst::type_free_vars(ty);
+    with_open_binders(ty, &free, out_of_scope, |opened, out_of_scope| {
+        let mut groups = Vec::new();
+        refined_parts_naming(opened, out_of_scope, &mut groups);
+        quantified(
+            opened,
+            groups,
+            out_of_scope,
+            "a builtin whose output its use states",
+        )
+    })
 }
 
 /// A type no generalizing makes well-scoped ([`generalized`]): it reads a binder no term binder
@@ -929,13 +958,12 @@ pub(crate) struct Ungeneralizable(pub(crate) String);
 /// reading none of them: whether every part reading one is determined by what the morphism
 /// receives.
 pub(crate) fn generalizes(ty: &Type, out_of_scope: &dyn Fn(&crate::ccl::Name) -> bool) -> bool {
-    // The generalized type is discarded, so the terms it quotes are copied under their own ids.
-    crate::ccl::provenance::preserving_ids(|| {
-        generalized(ty, out_of_scope, "", &mut HashMap::new()).is_ok_and(|t| {
-            !crate::ccl::subst::type_free_vars(&t)
-                .iter()
-                .any(out_of_scope)
-        })
+    // The generalized type is discarded. Its copies of the terms it holds take fresh ids,
+    // which no tree reaches (`src/ccl/design/provenance.md`, "Duplication").
+    generalized(ty, out_of_scope, "", &mut HashMap::new()).is_ok_and(|t| {
+        !crate::ccl::subst::type_free_vars(&t)
+            .iter()
+            .any(out_of_scope)
     })
 }
 
@@ -983,25 +1011,34 @@ pub(crate) fn generalized(
         cache.insert(key, done.clone());
         return Ok(done);
     }
-    // Generalized with every Pi binder read by name: a part the type states under a binder
-    // of its own and again opened is then one part, spelled one way. A name such a binder
-    // binds is the type's own, not one out of scope. A binder spelled like a name the type
-    // reads outside it is renamed apart first: a part read under the binder depends on the
-    // value it binds, which a parameter quantified outside the binder cannot.
+    let done = with_open_binders(ty, &free, out_of_scope, |opened, out_of_scope| {
+        generalized_go(opened, out_of_scope, at, cache)
+    })?;
+    cache.insert(key, done.clone());
+    Ok(done)
+}
+
+/// Generalize with each type binder read by name, then close over it again. A binder's
+/// spelling can also occur free elsewhere in the type, so the two scopes are renamed apart.
+fn with_open_binders(
+    ty: &Type,
+    free: &std::collections::BTreeSet<crate::ccl::Name>,
+    out_of_scope: &dyn Fn(&crate::ccl::Name) -> bool,
+    derive: impl FnOnce(&Type, &dyn Fn(&crate::ccl::Name) -> bool) -> Result<Type, Ungeneralizable>,
+) -> Result<Type, Ungeneralizable> {
     let mut renames = Vec::new();
-    let apart = renamed_apart(ty, &free, &mut renames);
+    let apart = renamed_apart(ty, free, &mut renames);
     let mut own = Vec::new();
     type_binders(&apart, &mut own);
     let out_of_scope_here = |n: &crate::ccl::Name| out_of_scope(n) && !own.contains(n);
-    let generalized = closed_deep(&generalized_go(
-        &opened_deep(&apart),
-        &out_of_scope_here,
-        at,
-        cache,
-    )?);
-    let done = restored_names(&generalized, &renames);
-    cache.insert(key, done.clone());
-    Ok(done)
+    let generalized = closed_deep(
+        &derive(
+            &opened_deep(&apart, crate::ccl::Ids::Fresh),
+            &out_of_scope_here,
+        )?,
+        crate::ccl::Ids::Fresh,
+    );
+    Ok(restored_names(&generalized, &renames))
 }
 
 /// `ty` with each Pi binder spelled like a name in `free` renamed to a fresh spelling, one per
@@ -1014,27 +1051,37 @@ fn renamed_apart(
 ) -> Type {
     match ty {
         Type::Fun {
-            name: Some(b),
+            binder,
             fun_kind,
             domain,
             codomain,
-            ..
-        } if free.contains(b) => {
-            let fresh = match renames.iter().find(|(_, original)| original == b) {
-                Some((fresh, _)) => fresh.clone(),
-                None => {
-                    let fresh = b.refreshed();
-                    renames.push((fresh.clone(), b.clone()));
-                    fresh
+            capabilities,
+        } if binder.names().any(|b| free.contains(b)) => {
+            let fresh = binder.map_names(|b| {
+                if !free.contains(b) {
+                    return b.clone();
                 }
-            };
+                if let Some((fresh, _)) = renames.iter().find(|(_, original)| original == b) {
+                    return fresh.clone();
+                }
+                let fresh = b.refreshed();
+                renames.push((fresh.clone(), b.clone()));
+                fresh
+            });
             let opened = codomain_opened_as(ty, codomain, &fresh);
-            Type::pi_kinded(
-                fresh,
-                renamed_apart(domain, free, renames),
-                renamed_apart(&opened, free, renames),
-                fun_kind.clone(),
-            )
+            let codomain = renamed_apart(&opened, free, renames);
+            Type::Fun {
+                codomain: Box::new(crate::ccl::subst::close_at_binder(
+                    &mut Closed::default(),
+                    &fresh,
+                    &codomain,
+                    crate::ccl::Ids::Fresh,
+                )),
+                binder: fresh,
+                domain: Box::new(renamed_apart(domain, free, renames)),
+                fun_kind: fun_kind.clone(),
+                capabilities: capabilities.clone(),
+            }
         }
         _ => {
             let mut out = ty.clone();
@@ -1052,22 +1099,22 @@ fn restored_names(ty: &Type, renames: &[(crate::ccl::Name, crate::ccl::Name)]) -
     }
     match ty {
         Type::Fun {
-            name: Some(b),
+            binder,
             fun_kind,
             domain,
             codomain,
             capabilities,
         } => {
-            let name = match renames.iter().find(|(fresh, _)| fresh == b) {
+            let names = binder.map_names(|b| match renames.iter().find(|(fresh, _)| fresh == b) {
                 Some((_, original))
                     if !crate::ccl::subst::type_free_vars(codomain).contains(original) =>
                 {
                     original.clone()
                 }
                 _ => b.clone(),
-            };
+            });
             Type::Fun {
-                name: Some(name),
+                binder: names,
                 fun_kind: fun_kind.clone(),
                 domain: Box::new(restored_names(domain, renames)),
                 codomain: Box::new(restored_names(codomain, renames)),
@@ -1095,7 +1142,7 @@ fn generalized_go(
             .any(|n| out_of_scope(&n))
     };
     let Type::Fun {
-        name,
+        binder,
         fun_kind,
         domain,
         codomain,
@@ -1142,7 +1189,7 @@ fn generalized_go(
         // its binder, the one place Check's derivation of an application puts them.
         let inner = product_hoisted(generalized(codomain, out_of_scope, at, cache)?);
         let fun = |codomain: Type| Type::Fun {
-            name: name.clone(),
+            binder: binder.clone(),
             fun_kind: fun_kind.clone(),
             domain: domain.clone(),
             codomain: Box::new(codomain),
@@ -1151,7 +1198,7 @@ fn generalized_go(
         return Ok(match inner {
             Type::Poly(p)
                 if p.is_generalized()
-                    && name.as_ref().is_none_or(|b| {
+                    && binder.names().all(|b| {
                         p.params.iter().all(|q| {
                             q.param
                                 .bound
@@ -1281,11 +1328,28 @@ fn quantified(
             Type::FamilyApp(crate::ccl::ty::FamilyApp::new(Rc::clone(&param), args))
         };
         let d = Type::refined(d, staying);
-        body = abstract_deep(&body, &group, &d, out_of_scope);
-        // A later part can hold this one inside the terms it quotes; it is matched as the
+        body = abstract_deep(&body, &group, &d);
+        // A later part can hold this one inside the terms it holds; it is matched as the
         // abstraction leaves it.
         for later in groups.iter_mut().skip(i + 1) {
-            *later = abstract_deep(later, &group, &d, out_of_scope);
+            *later = abstract_deep(later, &group, &d);
+        }
+        // The part read at other values of its indices is the family applied there: an
+        // application's result reads the part at the argument, `__args.0`, where the function
+        // it applies reads it at its own binder.
+        for args in index_instances(&body, &indices, &own) {
+            let instance = crate::ccl::subst::discharge_binders(
+                &mut Closed::default(),
+                &indices,
+                &group,
+                &args,
+            );
+            if instance == group {
+                continue;
+            }
+            let at =
+                crate::ccl::subst::discharge_binders(&mut Closed::default(), &indices, &d, &args);
+            body = abstract_deep(&body, &instance, &at);
         }
         params.push(crate::ccl::ty::PolyParam {
             param,
@@ -1304,12 +1368,97 @@ fn quantified(
     })))
 }
 
+/// The argument lists a family over `indices` may be read at in `body`: for each index, every
+/// term `body` holds that reads one of the type's own binders `own` through projections only,
+/// as `__args.0` does, and has the index's type. A part read at such a term is the family applied
+/// there ([`quantified`]).
+fn index_instances(
+    body: &Type,
+    indices: &[crate::ccl::Name],
+    own: &[crate::ccl::Name],
+) -> Vec<Vec<Rc<crate::ccl::TypedExpr>>> {
+    fn own_path(e: &crate::ccl::TypedExpr, own: &[crate::ccl::Name]) -> bool {
+        match &e.node {
+            crate::ccl::TypedExprNode::Var(n) => own.contains(n),
+            crate::ccl::TypedExprNode::Apply { function, argument } => {
+                matches!(function.node, crate::ccl::TypedExprNode::Proj(_))
+                    && own_path(argument, own)
+            }
+            _ => false,
+        }
+    }
+    fn collect(
+        e: &crate::ccl::TypedExpr,
+        own: &[crate::ccl::Name],
+        out: &mut Vec<crate::ccl::TypedExpr>,
+    ) {
+        if own_path(e, own) {
+            if !out.iter().any(|o| o == e) {
+                out.push(e.duplicate());
+            }
+            return;
+        }
+        e.walk_children(|c| collect(c, own, out));
+    }
+    // A path's root reads one of the type's own binders, so it takes the type that binder
+    // states in `body`, which reads the parts already abstracted, rather than the type the
+    // held copy carried.
+    fn retype_root(e: &mut crate::ccl::TypedExpr, body: &Type) {
+        match &mut e.node {
+            crate::ccl::TypedExprNode::Var(n) => {
+                if let Some(ty) = binder_domain(body, n) {
+                    e.ty = ty;
+                }
+            }
+            crate::ccl::TypedExprNode::Apply { argument, .. } => retype_root(argument, body),
+            _ => {}
+        }
+    }
+    // The paths are copies of terms `body` holds, which the instances below place in the
+    // generalized type beside the originals.
+    let _copy = crate::ccl::provenance::copy_frame("generalize.index_instances");
+    let mut paths = Vec::new();
+    body.walk_held_terms(&mut |q| collect(q, own, &mut paths));
+    for path in &mut paths {
+        retype_root(path, body);
+    }
+    let per_index: Vec<Vec<Rc<crate::ccl::TypedExpr>>> = indices
+        .iter()
+        .map(|b| {
+            let domain = binder_domain(body, b);
+            paths
+                .iter()
+                .filter(|p| !matches!(&p.node, crate::ccl::TypedExprNode::Var(n) if n == b))
+                .filter(|p| {
+                    domain
+                        .as_ref()
+                        .is_some_and(|d| p.ty.peel_refinements() == d.peel_refinements())
+                })
+                .map(|p| Rc::new(p.duplicate()))
+                .collect()
+        })
+        .collect();
+    // Every combination of one term per index.
+    per_index.iter().fold(vec![Vec::new()], |lists, terms| {
+        lists
+            .iter()
+            .flat_map(|list| {
+                terms.iter().map(move |t| {
+                    let mut next = list.clone();
+                    next.push(Rc::clone(t));
+                    next
+                })
+            })
+            .collect()
+    })
+}
+
 /// The type `ty` gives its binder `b`: a function's domain, a dependent tuple's component, or a
 /// family binder's domain.
 fn binder_domain(ty: &Type, b: &crate::ccl::Name) -> Option<Type> {
     match ty {
         Type::Fun {
-            name: Some(n),
+            binder: crate::ccl::FunBinder::Whole(n),
             domain,
             ..
         } if n == b => return Some((**domain).clone()),
@@ -1334,7 +1483,9 @@ fn binder_domain(ty: &Type, b: &crate::ccl::Name) -> Option<Type> {
 /// and a part holding it reads its parameter.
 fn contained_first(mut groups: Vec<Type>) -> Vec<Type> {
     let contains = |outer: &Type, inner: &Type| {
-        outer != inner && abstract_go(outer, inner, &Type::Hole) != *outer
+        let mut replaced = false;
+        abstract_go(outer, inner, &Type::Hole, &mut replaced);
+        outer != inner && replaced
     };
     let mut ordered = Vec::with_capacity(groups.len());
     while !groups.is_empty() {
@@ -1371,6 +1522,43 @@ fn part_range(
             .witness()
             .map(|w| w.type_kind())
             .unwrap_or(crate::ccl::ty::TypeKind::Type);
+        // A candidate naming a binder out of scope is bounded as a part is: by its base, without
+        // the refinements that name the binder.
+        let in_scope = |c: &Type| -> Result<Type, Ungeneralizable> {
+            if !crate::ccl::subst::type_free_vars(c)
+                .iter()
+                .any(out_of_scope)
+            {
+                return Ok(c.clone());
+            }
+            let base = refinements_in_scope(c, out_of_scope, reads_own);
+            if crate::ccl::subst::type_free_vars(&base)
+                .iter()
+                .any(out_of_scope)
+            {
+                return Err(Ungeneralizable(format!(
+                    "`{at}`'s type reads `{group}`, whose candidate `{c}` still names a binder \
+                     out of scope once its refinements naming it are dropped"
+                )));
+            }
+            Ok(closed_deep(&base, crate::ccl::Ids::Fresh))
+        };
+        let kind = match kind {
+            crate::ccl::ty::TypeKind::Enumerated(candidates) => {
+                let mut kept: Vec<Type> = Vec::with_capacity(candidates.len());
+                for c in &candidates {
+                    let c = in_scope(c)?;
+                    if !kept.contains(&c) {
+                        kept.push(c);
+                    }
+                }
+                crate::ccl::ty::TypeKind::Enumerated(kept)
+            }
+            crate::ccl::ty::TypeKind::SubtypesOf(b) => {
+                crate::ccl::ty::TypeKind::SubtypesOf(Box::new(in_scope(&b)?))
+            }
+            other => other,
+        };
         let bound = match &kind {
             crate::ccl::ty::TypeKind::SubtypesOf(b) => Some((**b).clone()),
             _ => None,
@@ -1388,7 +1576,7 @@ fn part_range(
     }
     // Stated closed: closing the quantified type ([`generalized`]) rebuilds the kind's copy of
     // the bound but not the parameter's, which would keep terms no tree holds.
-    let bound = closed_deep(&base);
+    let bound = closed_deep(&base, crate::ccl::Ids::Fresh);
     Ok((
         crate::ccl::ty::TypeKind::SubtypesOf(Box::new(bound.clone())),
         Some(bound),
@@ -1451,6 +1639,7 @@ fn refinements_in_scope(
             left,
             op: BinOpKind::BoolLogic(LogicKind::And),
             right,
+            ..
         } = &e.node
         {
             conjuncts_in_scope(left, out_of_scope, reads_own, out);
@@ -1477,45 +1666,82 @@ fn refinements_in_scope(
 }
 
 /// `ty` with `group` replaced by `d`, and a refinement of `group`'s base that holds all of
-/// `group`'s refinements by `d` refined by the rest, in the terms it quotes as well.
+/// `group`'s refinements by `d` refined by the rest, in held annotations as well.
+/// Held `Cast` computations transport their values and retain their filters.
 ///
-/// The generalized type is a new type beside the ones that keep the quoted terms as they were,
+/// The generalized type is a new type beside the ones that keep the held terms as they were,
 /// so the terms it rewrites are derived ones, minted under the caller's recording.
-fn abstract_deep(
-    ty: &Type,
-    group: &Type,
-    d: &Type,
-    out_of_scope: &dyn Fn(&crate::ccl::Name) -> bool,
-) -> Type {
-    let mut out = abstract_go(ty, group, d);
-    crate::ccl::ccl_utils::walk_quoted_terms_mut(
+fn abstract_deep(ty: &Type, group: &Type, d: &Type) -> Type {
+    let mut out = ty.clone();
+    abstract_type(
         &mut out,
+        group,
+        d,
         &crate::ccl::ccl_utils::PredMemo::default(),
-        &(),
-        &mut |term, _| {
-            fn in_term(
-                e: &mut crate::ccl::Expr,
-                group: &Type,
-                d: &Type,
-                out_of_scope: &dyn Fn(&crate::ccl::Name) -> bool,
-            ) -> bool {
-                let mut changed = false;
-                e.walk_type_slots_mut(|t| {
-                    let next = abstract_deep(t, group, d, out_of_scope);
-                    changed |= next != *t;
-                    *t = next;
-                });
-                e.walk_children_mut(|c| changed |= in_term(c, group, d, out_of_scope));
-                changed
-            }
-            in_term(term, group, d, out_of_scope)
-        },
     );
     out
 }
 
-fn abstract_go(ty: &Type, group: &Type, d: &Type) -> Type {
+/// [`abstract_deep`] in place, answering whether it replaced anything. Reported rather than read
+/// off the result: a type compares a Σ's binder by identity, not by its candidates, so a rewrite
+/// of a candidate leaves the type equal to what it was, and equality ignores annotations inside
+/// held terms.
+///
+/// `memo` is shared by the whole walk, as [`substitute`]'s is, so a held term reached through
+/// many type slots is rewritten once.
+fn abstract_type(
+    ty: &mut Type,
+    group: &Type,
+    d: &Type,
+    memo: &crate::ccl::ccl_utils::PredMemo,
+) -> bool {
+    let mut changed = false;
+    *ty = abstract_go(ty, group, d, &mut changed);
+    changed |= crate::ccl::ccl_utils::walk_held_terms_mut(ty, memo, &(), &mut |term, memo| {
+        abstract_held_term(term, group, d, memo)
+    });
+    changed
+}
+
+fn abstract_held_term(
+    term: &mut crate::ccl::Expr,
+    group: &Type,
+    d: &Type,
+    memo: &crate::ccl::ccl_utils::PredMemo,
+) -> bool {
+    if let crate::ccl::TypedExprNode::Cast { value, target } = &mut term.node {
+        let mut changed = abstract_held_term(value, group, d, memo);
+        // A target's predicates define its filter. Rewrite their annotations, then derive
+        // both stored types from the transported value instead of abstracting the filter.
+        changed |=
+            crate::ccl::ccl_utils::walk_held_terms_mut(target, memo, &(), &mut |held, memo| {
+                abstract_held_term(held, group, d, memo)
+            });
+        let (born, result) = crate::ccl::ccl_utils::canonical_cast_types(
+            &mut Closed::default(),
+            target,
+            &value.ty,
+            value.ty.clone(),
+        );
+        changed |= term.ty != result || *target != born;
+        term.ty = result;
+        *target = born;
+        if let Some(annotation) = &mut term.user_annotation {
+            changed |= abstract_type(annotation, group, d, memo);
+        }
+        return changed;
+    }
+    let mut changed = false;
+    term.walk_type_slots_mut(|ty| changed |= abstract_type(ty, group, d, memo));
+    term.walk_children_mut(|child| changed |= abstract_held_term(child, group, d, memo));
+    changed
+}
+
+/// `ty` with `group` replaced by `d` ([`abstract_deep`] outside the terms `ty` holds), setting
+/// `replaced` where it replaced anything.
+fn abstract_go(ty: &Type, group: &Type, d: &Type, replaced: &mut bool) -> Type {
     if ty == group {
+        *replaced = true;
         return d.clone();
     }
     if let (Type::Refinement(base, refinements), Type::Refinement(gbase, grefinements)) =
@@ -1530,12 +1756,13 @@ fn abstract_go(ty: &Type, group: &Type, d: &Type) -> Type {
             .filter(|r| !grefinements.iter().any(|g| g == *r))
             .cloned()
             .collect();
+        *replaced = true;
         return Type::refined(d.clone(), rest);
     }
     // The type is abstracted opened, its dependent tuples reading their components by name;
     // closing it again ([`closed_deep`]) makes a tuple whose components read none plain.
     let mut out = ty.clone();
-    out.walk_children_mut(|c| *c = abstract_go(c, group, d));
+    out.walk_children_mut(|c| *c = abstract_go(c, group, d, replaced));
     out
 }
 
@@ -1584,13 +1811,13 @@ fn drop_facts_naming(
                 )
             }
             Type::Fun {
-                name,
+                binder,
                 fun_kind,
                 domain,
                 codomain,
                 capabilities,
             } => Type::Fun {
-                name: name.clone(),
+                binder: binder.clone(),
                 fun_kind: fun_kind.clone(),
                 domain: Box::new(go(
                     domain,
@@ -1766,6 +1993,104 @@ mod tests {
         BaseType, BinOpKind, CompareKind, Expr, FunKind, Lit, LogicKind, Name, Refinement,
     };
 
+    #[rstest::rstest]
+    #[case(1)]
+    #[case(2)]
+    fn a_held_cast_is_rebuilt_from_its_value_and_keeps_its_filter(#[case] filters: usize) {
+        let int = Type::Base(BaseType::Int);
+        let above_outer = Expr::binop(
+            Expr::var(Name::elem()).with_ty(int.clone()),
+            BinOpKind::Compare(CompareKind::Greater),
+            Expr::var("outer").with_ty(int.clone()),
+        )
+        .with_ty(Type::Base(BaseType::Bool));
+        let group = Type::refined_one(int.clone(), Refinement::born(Rc::new(above_outer)));
+        let source_ty = Type::data_fun(group.clone(), Type::Base(BaseType::Bool));
+        let mut value = Expr::var("g").with_ty(source_ty.clone());
+        for limit in 0..filters {
+            let predicate = Expr::binop(
+                Expr::var(Name::elem()).with_ty(value.ty.domain().unwrap()),
+                BinOpKind::Compare(CompareKind::Greater),
+                Expr::lit(Lit::int(limit as i64)).with_ty(int.clone()),
+            )
+            .with_ty(Type::Base(BaseType::Bool));
+            let target = Type::data_fun(
+                Type::refined_one(int.clone(), Refinement::born(Rc::new(predicate))),
+                Type::Base(BaseType::Bool),
+            );
+            let result = crate::ccl::ccl_utils::canonical_cast_ty(
+                &mut Closed::default(),
+                &target,
+                Some(&value.ty),
+                value.ty.clone(),
+            );
+            value = Expr::cast(value, target).with_ty(result);
+        }
+        let held = Expr::lambda("g", crate::ccl::Occurrence::mint(), source_ty, value);
+        crate::ccl::infer::check_against_std(&held).unwrap();
+        let mut ty = Type::FamilyApp(crate::ccl::ty::FamilyApp::new(
+            crate::ccl::ty::TypeParam::generalized_family("F".to_owned(), None, 1),
+            vec![Rc::new(held)],
+        ));
+        let d = Type::Param(crate::ccl::ty::TypeParam::generalized_family(
+            "D".to_owned(),
+            Some(int),
+            0,
+        ));
+        assert!(abstract_type(
+            &mut ty,
+            &group,
+            &d,
+            &crate::ccl::ccl_utils::PredMemo::default()
+        ));
+        assert!(!crate::ccl::subst::type_free_vars(&ty).contains(&Name::from("outer")));
+        let Type::FamilyApp(app) = &ty else {
+            unreachable!()
+        };
+        let held = &app.args[0].term;
+        let crate::ccl::TypedExprNode::Lambda { params, body } = &held.node else {
+            unreachable!()
+        };
+        let param = &params[0];
+        let crate::ccl::TypedExprNode::Cast { target, .. } = &body.node else {
+            unreachable!()
+        };
+        assert_eq!(param.ty.domain().unwrap(), d);
+        assert_eq!(target.domain().unwrap().refinements().len(), 1);
+        assert_eq!(body.ty.domain().unwrap().refinements().len(), filters);
+        crate::ccl::infer::check_against_std(held).unwrap();
+    }
+
+    #[test]
+    fn parameter_list_binders_round_trip_through_name_form() {
+        let int = Type::Base(BaseType::Int);
+        let result = Type::refined_one(
+            int.clone(),
+            Refinement::born(Rc::new(
+                Expr::binop(
+                    Expr::var(Name::elem()).with_ty(int.clone()),
+                    BinOpKind::Compare(CompareKind::GreaterOrEq),
+                    Expr::var("a").with_ty(int.clone()),
+                )
+                .with_ty(Type::Base(BaseType::Bool)),
+            )),
+        );
+        let ty = Type::fun_of_params(
+            vec![(Name::from("a"), int.clone()), (Name::from("b"), int)],
+            result,
+            FunKind::Compute,
+        );
+        let named = opened_deep(&ty, crate::ccl::Ids::Fresh);
+        let Type::Fun { codomain, .. } = &named else {
+            unreachable!()
+        };
+        assert!(crate::ccl::subst::type_free_vars(codomain).contains(&Name::from("a")));
+        assert_eq!(closed_deep(&named, crate::ccl::Ids::Fresh), ty);
+        let mut binders = Vec::new();
+        type_binders(&ty, &mut binders);
+        assert_eq!(binders, vec![Name::from("a"), Name::from("b")]);
+    }
+
     /// A comprehension joins its guards into one conjunction, so a guard reading a binder out of
     /// scope leaves its siblings in the bound: `{Int | __elem < 4 and __elem > i}` with `i` out of
     /// scope is bounded by `{Int | __elem < 4}`.
@@ -1779,11 +2104,11 @@ mod tests {
         };
         let below_four = compare(
             CompareKind::Less,
-            Expr::lit(Lit::Int(4)).with_ty(int.clone()),
+            Expr::lit(Lit::int(4)).with_ty(int.clone()),
         );
         let above_i = compare(CompareKind::Greater, Expr::var("i").with_ty(int.clone()));
         let both = Expr::binop(
-            below_four.clone(),
+            below_four.duplicate(),
             BinOpKind::BoolLogic(LogicKind::And),
             above_i,
         )
@@ -1855,6 +2180,23 @@ mod tests {
             FunKind::Data(None),
         );
         Type::pi_kinded(Name::from("g"), curried, flat, FunKind::Compute)
+    }
+
+    #[test]
+    fn a_constructor_retains_the_family_between_nested_collection_domains() {
+        let rows = uncurry_over_rows_of("rows", "k").domain().unwrap();
+        let ty = Type::fun(
+            rows.clone(),
+            crate::ccl::ccl_utils::tap_variant_ty(rows.clone()),
+        );
+        let generic = constructor_generalized(&ty, &|n| *n == Name::from("rows")).unwrap();
+        let Type::Poly(poly) = &generic else {
+            panic!("the constructor's payload reads `rows`: {generic}")
+        };
+        let arities: Vec<_> = poly.params.iter().map(|p| p.param.arity).collect();
+        assert_eq!(arities, vec![0, 1], "{generic}");
+        assert!(crate::ccl::subst::type_free_vars(&generic).is_empty());
+        assert_eq!(instantiate(&generic, &rows), ty);
     }
 
     /// A part reading the type's own binder generalizes to a family applied to it, and a use

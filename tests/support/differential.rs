@@ -1,16 +1,17 @@
 //! Running one program through the compiler and through the differential interpreter, each
 //! observed through the sink `out`, and reading both answers in the interpreter's domain.
 //!
-//! Compiled into the two differential suites: the hand-written cases
-//! (`tests/it/differential_interp.rs`) and the generated grid (`tests/it/generated_pairs.rs`).
+//! The compiler's side of both differential suites, the hand-written cases
+//! (`tests/it/differential_interp.rs`) and the generated grid (`tests/it/generated_pairs.rs`), is
+//! a dispatched run. [`run_dispatched`] runs at one morsel size, and [`dispatch`] compares two.
+//! [`run_compiled`] also dispatches the compilation-pipeline tests' `check_sink`.
 
+use crate::ccl::infer::solver::Closed;
 use cambra::ccl::Type;
-use cambra::ccl::context::{GlobalContext, compile_program};
-use cambra::interpreter::{Consumer, SinkReadError, Value as TileValue};
+use cambra::ccl::context::{CompiledProgram, GlobalContext, compile_program};
+use cambra::interpreter::dispatcher::run_program;
+use cambra::interpreter::{Consumer, SinkReadError, TestSink, Value as TileValue};
 use chl_interp::{Collection, Value};
-
-/// How many scheduler pulls a program gets to complete before it counts as not finishing.
-const CAP: usize = 10_000;
 
 /// What the compiler made of a program.
 #[derive(Debug)]
@@ -20,7 +21,7 @@ pub enum Compiled {
     Rejected(String),
     /// The program completed and its sink could not state a value.
     Unreadable(SinkReadError),
-    /// The program did not complete within [`CAP`] pulls.
+    /// The dispatched run ended without completing the program.
     DidNotFinish,
 }
 
@@ -30,28 +31,26 @@ impl std::fmt::Display for Compiled {
             Compiled::Value(v) => write!(f, "{v}"),
             Compiled::Rejected(errs) => write!(f, "rejected: {errs}"),
             Compiled::Unreadable(e) => write!(f, "sink unreadable: {e}"),
-            Compiled::DidNotFinish => write!(f, "did not finish within {CAP} pulls"),
+            Compiled::DidNotFinish => write!(f, "did not finish"),
         }
     }
 }
 
-/// Compile and run `source`, answering what sink `out` observed.
+/// Compile and dispatch `source`, answering what sink `out` observed.
 pub fn run_compiled(source: &str) -> Compiled {
     let mut ctx = GlobalContext::default();
     let sink = ctx.register_test_sink("out");
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = cambra::ccl::load::LoadedProgram::test(source);
-    let program = match compile_program(&mut ctx, &loaded, consumer) {
-        Ok(p) => p,
-        Err(errs) => return Compiled::Rejected(format!("{errs:?}")),
+    let mut program = match compile_program(&mut ctx, &loaded, Box::new(|| {})) {
+        Ok(program) => program,
+        Err(errors) => return Compiled::Rejected(format!("{errors:?}")),
     };
-    let completed = (0..CAP).any(|_| {
-        ctx.scheduler().check_for_notifications();
-        program.done.try_recv().is_ok()
-    });
-    if !completed {
-        return Compiled::DidNotFinish;
-    }
+    run_program(&mut program, 1).unwrap_or_else(|why| panic!("dispatcher refused: {why}"));
+    read_out(&program, &sink)
+}
+
+/// What `sink`, the sink `out` of `program`, holds, read as a value of its type.
+fn read_out(program: &CompiledProgram, sink: &TestSink) -> Compiled {
     // The program's type is the record of its sinks' types.
     let Type::Record(sinks) = program.ast.ty.peel_refinements() else {
         panic!(
@@ -67,6 +66,118 @@ pub fn run_compiled(source: &str) -> Compiled {
     match sink.value() {
         Ok(v) => Compiled::Value(convert(v, &ty)),
         Err(e) => Compiled::Unreadable(e),
+    }
+}
+
+/// What a dispatched run made of a program.
+pub enum Dispatched {
+    /// What the run made of it, as [`run_compiled`] reports it.
+    Ran(Compiled),
+    /// Why the planner refused it.
+    Refused(String),
+    /// The runs at morsels of one row and of every row made different things of it, each
+    /// rendered.
+    MorselsDisagree { one: String, every: String },
+}
+
+impl std::fmt::Display for Dispatched {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Dispatched::Ran(ran) => ran.fmt(f),
+            Dispatched::Refused(why) => write!(f, "refused: {why}"),
+            Dispatched::MorselsDisagree { one, every } => write!(
+                f,
+                "the dispatched runs disagree: at morsels of 1 {one}, at morsels of every row \
+                 {every}"
+            ),
+        }
+    }
+}
+
+/// Compile `source` for a dispatched run and run its pipelines at morsels of `rows`
+/// (`cambra::interpreter::dispatcher::run_program`), answering what sink `out` observed.
+pub fn run_dispatched(source: &str, rows: usize) -> Dispatched {
+    let mut ctx = GlobalContext::default();
+    let sink = ctx.register_test_sink("out");
+    let consumer: Box<dyn Consumer> = Box::new(|| {});
+    let loaded = cambra::ccl::load::LoadedProgram::test(source);
+    let mut program = match compile_program(&mut ctx, &loaded, consumer) {
+        Ok(p) => p,
+        Err(errs) => return Dispatched::Ran(Compiled::Rejected(format!("{errs:?}"))),
+    };
+    if let Err(refused) = run_program(&mut program, rows) {
+        return Dispatched::Refused(refused.to_string());
+    }
+    if program.done.try_recv().is_err() {
+        return Dispatched::Ran(Compiled::DidNotFinish);
+    }
+    Dispatched::Ran(read_out(&program, &sink))
+}
+
+/// What a dispatched run of `source` makes of it at morsels of one row, where a run at morsels
+/// of every row makes the same of it, and [`Dispatched::MorselsDisagree`] otherwise.
+///
+/// Two values are the same where they compare equal, so a commit time compares by its rank
+/// (`chl_interp::Value`); any other outcome is the same where it renders the same.
+pub fn dispatch(source: &str) -> Dispatched {
+    let one = run_dispatched(source, 1);
+    let every = run_dispatched(source, usize::MAX);
+    let same = match (&one, &every) {
+        (Dispatched::Ran(Compiled::Value(a)), Dispatched::Ran(Compiled::Value(b))) => a == b,
+        (a, b) => a.to_string() == b.to_string(),
+    };
+    match same {
+        true => one,
+        false => Dispatched::MorselsDisagree {
+            one: one.to_string(),
+            every: every.to_string(),
+        },
+    }
+}
+
+/// The tests whose programs the planner refuses, with the start of the refusal each expects:
+/// one `<test name>\t<refusal>` line each, a test's name as its thread names it.
+const DISPATCH_REFUSED: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/it/dispatch_refused.txt"
+));
+
+/// Check each morsel size independently when the program admits several legal serializations.
+/// A planner refusal must match the running test's entry in [`DISPATCH_REFUSED`].
+pub fn check_dispatched_outcomes(source: &str, expected: &[&str]) {
+    let test = std::thread::current()
+        .name()
+        .unwrap_or("an unnamed thread")
+        .to_string();
+    let pin = DISPATCH_REFUSED
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .find(|(name, _)| *name == test)
+        .map(|(_, refusal)| refusal);
+    for rows in [1, usize::MAX] {
+        match (run_dispatched(source, rows), pin) {
+            (Dispatched::Ran(Compiled::Value(value)), None) => assert!(
+                expected.contains(&value.to_string().as_str()),
+                "{test}: unexpected result at {rows} rows per package: {value}; expected one of {expected:?}"
+            ),
+            (Dispatched::Refused(why), Some(refusal)) => assert!(
+                why.starts_with(refusal),
+                "{test}: the planner refuses the program as `{why}`, where \
+             tests/it/dispatch_refused.txt pins `{refusal}`"
+            ),
+            (other, Some(refusal)) => panic!(
+                "{test}: the dispatched run is no longer refused ({refusal}): {other}; remove its \
+             line from tests/it/dispatch_refused.txt"
+            ),
+            (Dispatched::Refused(why), None) => {
+                let line = why.lines().next().unwrap_or_default();
+                panic!(
+                    "{test}: the planner refuses the program: {why}\n  pin it in \
+                 tests/it/dispatch_refused.txt as `{test}<TAB>{line}`, or make it run"
+                )
+            }
+            (other, None) => panic!("{test}: the dispatched run: {other}\n  program:\n{source}"),
+        }
     }
 }
 
@@ -111,7 +222,7 @@ pub fn convert(v: TileValue, ty: &Type) -> Value {
             let ctor = tag.to_string();
             let payload = decl
                 .ctor(&ctor)
-                .map(|c| decl.instantiate(&c.payload(), args))
+                .map(|c| decl.instantiate(&mut Closed::default(), &c.payload(), args))
                 .unwrap_or(Type::Hole);
             Value::Nominal {
                 ty: decl.name.to_string(),
@@ -151,8 +262,8 @@ pub fn convert(v: TileValue, ty: &Type) -> Value {
 /// [`convert`] where the type says nothing more than the value does.
 fn convert_untyped(v: TileValue) -> Value {
     match v {
-        TileValue::Int(i) => Value::Int(i),
-        TileValue::UInt(u) => Value::Int(u as i64),
+        TileValue::Int(i) => Value::Int((&i).into()),
+        TileValue::UInt(u) => Value::Int(u.into()),
         TileValue::String(s) => Value::Str(s.to_string()),
         TileValue::Bool(b) => Value::Bool(b),
         TileValue::Unit => Value::Unit,

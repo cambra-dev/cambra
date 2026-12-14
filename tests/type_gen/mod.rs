@@ -10,6 +10,8 @@
 use cambra::ccl::Occurrence;
 use std::rc::Rc;
 
+use cambra::ccl::Duplicate;
+use cambra::ccl::infer::solver::Solver;
 use cambra::ccl::{
     BaseType, BinOpKind, CompareKind, FieldKey, FunKind, FunKindVar, Lit, Name, Openness,
     Refinement, Type, TypeKind, TypedExpr, UnaryOpKind, ccl_utils,
@@ -72,7 +74,7 @@ fn gen_pred_at(rng: &mut Rng, depth: u32) -> Rc<TypedExpr> {
     match rng.below(12) {
         0 => Rc::new(TypedExpr::var(Name::elem())),
         1 => Rc::new(TypedExpr::lit(Lit::Bool(true))),
-        2 => Rc::new(TypedExpr::lit(Lit::Int(rng.below(3) as i64))),
+        2 => Rc::new(TypedExpr::lit(Lit::int(rng.below(3) as i64))),
         3 => Rc::new(TypedExpr::lit(Lit::String(
             if rng.chance(1, 2) { "p" } else { "q" }.into(),
         ))),
@@ -83,7 +85,7 @@ fn gen_pred_at(rng: &mut Rng, depth: u32) -> Rc<TypedExpr> {
             } else {
                 UnaryOpKind::Neg
             },
-            (*gen_pred_at(rng, depth - 1)).clone(),
+            (*gen_pred_at(rng, depth - 1)).duplicate(),
         )),
         // A projection: `Apply` of a `Proj` morphism, which is how field and
         // index access is spelled (`TypedExpr::proj_field` / `proj_index`).
@@ -94,13 +96,13 @@ fn gen_pred_at(rng: &mut Rng, depth: u32) -> Rc<TypedExpr> {
                 TypedExpr::proj_index(rng.below(2) as usize)
             };
             Rc::new(TypedExpr::apply(
-                (*gen_pred_at(rng, depth - 1)).clone(),
+                (*gen_pred_at(rng, depth - 1)).duplicate(),
                 key,
             ))
         }
         // A general application, the other compound the model's `Predicate` carries.
         7 => Rc::new(TypedExpr::apply(
-            (*gen_pred_at(rng, depth - 1)).clone(),
+            (*gen_pred_at(rng, depth - 1)).duplicate(),
             TypedExpr::var(Name::raw(binder(rng))),
         )),
         // A binder the predicate itself introduces, referenced from its body —
@@ -113,10 +115,10 @@ fn gen_pred_at(rng: &mut Rng, depth: u32) -> Rc<TypedExpr> {
                 TypedExpr::binop(
                     TypedExpr::var(name.clone()),
                     BinOpKind::Compare(CompareKind::Equals),
-                    (*gen_pred_at(rng, depth - 1)).clone(),
+                    (*gen_pred_at(rng, depth - 1)).duplicate(),
                 )
             } else {
-                (*gen_pred_at(rng, depth - 1)).clone()
+                (*gen_pred_at(rng, depth - 1)).duplicate()
             };
             Rc::new(TypedExpr::lambda(
                 name,
@@ -130,21 +132,21 @@ fn gen_pred_at(rng: &mut Rng, depth: u32) -> Rc<TypedExpr> {
         9 => {
             let target = ccl_utils::refined_data_fun(
                 Type::Base(BaseType::Int),
-                (*gen_pred_at(rng, depth - 1)).clone(),
+                (*gen_pred_at(rng, depth - 1)).duplicate(),
                 Type::Base(BaseType::Int),
                 // A plain collection: the sum shapes come from `gen_ty`'s
                 // `Type::sum_over` arm.
                 FunKind::Data(None),
             );
             Rc::new(
-                ccl_utils::make_cast((*gen_pred_at(rng, depth - 1)).clone(), target)
+                ccl_utils::make_cast((*gen_pred_at(rng, depth - 1)).duplicate(), target)
                     .with_ty(Type::Base(BaseType::Int)),
             )
         }
         _ => {
             let x = binder(rng);
             Rc::new(TypedExpr::binop(
-                (*gen_pred_at(rng, depth - 1)).clone(),
+                (*gen_pred_at(rng, depth - 1)).duplicate(),
                 BinOpKind::Compare(CompareKind::Equals),
                 TypedExpr::var(Name::raw(x)),
             ))
@@ -159,7 +161,7 @@ pub fn gen_leaf(rng: &mut Rng) -> Type {
         2 => Type::Base(BaseType::String),
         3 => Type::UIntRange(2 + rng.below(3)),
         4 => Type::DataSource(if rng.chance(1, 2) { "s" } else { "t" }.into()),
-        _ => Type::Txn,
+        _ => Type::default_txn_for_tests(),
     }
 }
 
@@ -187,12 +189,12 @@ impl KindVarPool {
     /// One of the variables already handed out, or a fresh one. Biased toward
     /// reuse, since a set of all-distinct variables is the case that already had
     /// coverage.
-    fn pick(&mut self, rng: &mut Rng) -> Rc<FunKindVar> {
+    fn pick(&mut self, rng: &mut Rng, solver: &mut Solver) -> Rc<FunKindVar> {
         if !self.0.is_empty() && rng.chance(2, 3) {
             let i = rng.below(self.0.len() as u64) as usize;
             return Rc::clone(&self.0[i]);
         }
-        let v = FunKindVar::fresh();
+        let v = FunKindVar::fresh(solver, 0, &cambra::ccl::Telescope::empty());
         self.0.push(Rc::clone(&v));
         v
     }
@@ -205,19 +207,24 @@ impl KindVarPool {
 /// are unreachable without this. A kind variable holds mutable state behind an
 /// `Rc` (its pin, and the variables it is related to), which is why a generator
 /// that replays re-runs rather than cloning.
-pub fn maybe_kind_var_from(rng: &mut Rng, pool: &mut KindVarPool, t: Type) -> Type {
+pub fn maybe_kind_var_from(
+    rng: &mut Rng,
+    pool: &mut KindVarPool,
+    solver: &mut Solver,
+    t: Type,
+) -> Type {
     match t {
         // A sum's kind is its binders, which its domain names: replacing it would leave those
         // references with no binder.
         Type::Fun {
-            name,
+            binder,
             fun_kind,
             domain,
             codomain,
             capabilities,
         } if !matches!(fun_kind, FunKind::Data(Some(_))) && rng.chance(1, 2) => Type::Fun {
-            name,
-            fun_kind: FunKind::Var(pool.pick(rng)),
+            binder,
+            fun_kind: FunKind::Var(pool.pick(rng, solver)),
             domain,
             codomain,
             capabilities: capabilities.clone(),
@@ -230,8 +237,8 @@ pub fn maybe_kind_var_from(rng: &mut Rng, pool: &mut KindVarPool, t: Type) -> Ty
 /// a harness whose cases are independent and share nothing.
 // Used by `differential_oracle` only.
 #[allow(dead_code)]
-pub fn maybe_kind_var(rng: &mut Rng, t: Type) -> Type {
-    maybe_kind_var_from(rng, &mut KindVarPool::new(), t)
+pub fn maybe_kind_var(rng: &mut Rng, solver: &mut Solver, t: Type) -> Type {
+    maybe_kind_var_from(rng, &mut KindVarPool::new(), solver, t)
 }
 
 /// Which fragment of the type language a sampler draws from.
@@ -302,7 +309,7 @@ pub fn gen_ty(rng: &mut Rng, depth: u32, fragment: Fragment) -> Type {
                 gen_ty(rng, depth - 1, fragment)
             };
             Type::Fun {
-                name,
+                binder: name.into(),
                 fun_kind,
                 domain: Box::new(domain),
                 codomain: Box::new(codomain),
@@ -375,7 +382,10 @@ pub fn edit(rng: &mut Rng, t: &Type, fragment: Fragment) -> Type {
             }
             Type::Variant(tags, openness) => {
                 let mut tags = tags.clone();
-                tags.push((FieldKey::Name("extra".into()), Type::Txn));
+                tags.push((
+                    FieldKey::Name("extra".into()),
+                    Type::default_txn_for_tests(),
+                ));
                 Type::Variant(tags, *openness)
             }
             Type::Tuple(ts) => {
@@ -402,7 +412,7 @@ pub fn partner(rng: &mut Rng, t: &Type, fragment: Fragment) -> Type {
             // Edit *inside* a function: domain/codomain near-misses probe the
             // contravariant edge and the codomain correspondence.
             Type::Fun {
-                name,
+                binder,
                 fun_kind,
                 domain,
                 codomain,
@@ -410,7 +420,7 @@ pub fn partner(rng: &mut Rng, t: &Type, fragment: Fragment) -> Type {
             } => {
                 let flip_kind = rng.chance(1, 4);
                 Type::Fun {
-                    name: name.clone(),
+                    binder: binder.clone(),
                     // Flipping data-vs-compute, not the binder slot: a slot carrying
                     // binders is a sum, and dropping them here would edit the *kind* into
                     // a shape no term built.

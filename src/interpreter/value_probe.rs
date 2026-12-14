@@ -1,7 +1,7 @@
 //! Probes: what each producer returned, rendered and bounded, for the live
 //! value pane.
 //!
-//! Every producer holds the [`ProbeSlot`] of the scheduler it was built under.
+//! Every producer holds the [`ProbeSlot`] of the subscribe context it was built under.
 //! While the slot holds a table, each producer's probe takes a [`Reading`] of
 //! each result
 //! [`TileProducer::get`](crate::interpreter::tile_operators::TileProducer::get)
@@ -20,27 +20,29 @@
 //! rows held, to `probes × 2 × rows`. [`CHARS_PER_CELL`] bounds each rendered
 //! key, value, completeness and obsolete guard, however deeply the value nests.
 //! Rendering stops at the budget, so its cost is bounded by it too rather than
-//! by the value's length. Rendering happens on the driver thread, and no tile
-//! is cloned.
+//! by the value's length. A reading is rendered on the thread that runs the
+//! `get`, and no tile is cloned; a frame is rendered from the readings on the
+//! thread that publishes it.
 //!
 //! A pane asks what flowed through a node, which the newest reading cannot
 //! answer: empty readings outnumber row-carrying ones by orders of magnitude.
 //! Each probe therefore holds its last row-carrying reading beside its newest.
 
+#[cfg(test)]
+use crate::interpreter::ColumnValue;
 use smol_str::SmolStr;
 use std::{
-    cell::RefCell,
     collections::{HashMap, hash_map::Entry},
     fmt::{self, Write as _},
-    rc::Rc,
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use crate::{
     ccl::provenance::NodeId,
-    interpreter::{
-        tiling::{Tile, TileGuard, running_frontier},
-        types::ColumnValue,
-    },
+    interpreter::tiling::{Tile, TileGuard, running_frontier},
 };
 
 /// Rows kept per reading.
@@ -52,44 +54,76 @@ pub const CHARS_PER_CELL: usize = 256;
 /// The probe table of one program's producers, or nothing while no one is
 /// watching.
 ///
-/// Every producer holds a clone, taken from its [`Scheduler`] when it is built,
+/// Every producer holds a clone, taken from its [`SubscribeContext`] when it is built,
 /// so one [`enable`](Self::enable) or [`disable`](Self::disable) switches
-/// probing for all of them at once. While the slot is empty a
-/// `TileProducer::get` costs one `None` check.
+/// probing for all of them at once. While probing is off a
+/// `TileProducer::get` costs one atomic load.
 ///
-/// [`Scheduler`]: crate::interpreter::Scheduler
+/// The slot is shared with the thread that publishes the inspector's frames,
+/// which switches probing and copies the table on a timer of its own
+/// (`src/inspector_model/design.md`, "Probing follows the live route"). Each
+/// holder takes the table's lock for one reading, one switch or one copy, so a
+/// switch or a copy lands between two readings, never inside one.
+///
+/// [`SubscribeContext`]: crate::interpreter::SubscribeContext
 #[derive(Clone, Default)]
 pub struct ProbeSlot(
     // shared-state-ok: the observation boundary. A producer writes what it has
     // already returned to its consumer, rendered; nothing reads it back into
     // the graph, and no operator reaches another operator's rows. Shared
-    // because the driver reads one table and every producer writes it, and the
-    // producer graph has no `&self` traversal that would let the driver collect
-    // per-producer buffers instead.
-    Rc<RefCell<Option<ProbeTable>>>,
+    // because the publisher reads one table and every producer writes it, and
+    // the producer graph has no `&self` traversal that would let the publisher
+    // collect per-producer buffers instead.
+    Arc<Probes>,
 );
+
+/// What a [`ProbeSlot`] shares: whether probing is on, and the table while it
+/// is.
+#[derive(Default)]
+struct Probes {
+    /// Whether a table is installed, read without the lock on every `get`.
+    enabled: AtomicBool,
+    /// The installed table, which every producer writes and the publisher reads.
+    // shared-state-ok: the observation boundary, as on `ProbeSlot`: what crosses it is a rendered
+    // row a producer has already returned, never a tile passed between operators.
+    table: Mutex<Option<ProbeTable>>,
+}
+
+impl Probes {
+    fn lock(&self) -> MutexGuard<'_, Option<ProbeTable>> {
+        self.table.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
 
 impl ProbeSlot {
     /// Start probing with an empty [`ProbeTable`], if not already probing.
     pub fn enable(&self) {
-        self.0
-            .borrow_mut()
-            .get_or_insert_with(ProbeTable::with_defaults);
+        let mut table = self.0.lock();
+        table.get_or_insert_with(ProbeTable::with_defaults);
+        self.0.enabled.store(true, Ordering::Release);
     }
 
     /// Stop probing and drop every reading taken so far.
     pub fn disable(&self) {
-        *self.0.borrow_mut() = None;
+        let mut table = self.0.lock();
+        self.0.enabled.store(false, Ordering::Release);
+        *table = None;
     }
 
     /// Whether producers are taking readings.
     pub fn is_enabled(&self) -> bool {
-        self.0.borrow().is_some()
+        self.0.enabled.load(Ordering::Acquire)
     }
 
     /// Read the table, or `None` while probing is off.
     pub fn with_table<R>(&self, read: impl FnOnce(&ProbeTable) -> R) -> Option<R> {
-        self.0.borrow().as_ref().map(read)
+        self.0.lock().as_ref().map(read)
+    }
+
+    /// A copy of the table, or `None` while probing is off. The readings are shared, so the copy
+    /// costs one entry per probe, and a frame rendered from it holds no lock a `get` waits on.
+    pub fn snapshot(&self) -> Option<ProbeTable> {
+        self.0.lock().clone()
     }
 
     /// Take a reading of `tile` for one producer. A no-op while probing is off.
@@ -101,30 +135,25 @@ impl ProbeSlot {
         tile: &Tile,
         obsolete: &TileGuard,
     ) {
-        if let Some(table) = self.0.borrow_mut().as_mut() {
+        if !self.is_enabled() {
+            return;
+        }
+        if let Some(table) = self.0.lock().as_mut() {
             table.observe_named(node_id, producer_id, name, tile, obsolete);
         }
     }
 
     /// Detach one producer's probe, when that producer is dropped.
     ///
-    /// Nothing drops a producer while the table is borrowed: `observe_named`
-    /// holds a mutable borrow only for the call, and a frame render holds a
-    /// shared one while it iterates, building no producers and dropping none. A
-    /// failed borrow is that invariant breaking. It panics in debug builds only,
-    /// since this runs in `Drop` and a panic there during an unwind aborts.
+    /// The lock is held only for a reading, a switch or a copy, none of which
+    /// builds or drops a producer, so a drop waits only on another thread. A drop
+    /// inside one of them would wait on its own thread forever.
     pub(crate) fn detach(&self, node_id: Option<NodeId>, producer_id: usize) {
-        match self.0.try_borrow_mut() {
-            Ok(mut slot) => {
-                if let Some(table) = slot.as_mut() {
-                    table.detach(node_id, producer_id);
-                }
-            }
-            Err(_) => debug_assert!(
-                false,
-                "a producer was dropped while the probe table was borrowed, so its \
-                 probe outlives it",
-            ),
+        if !self.is_enabled() {
+            return;
+        }
+        if let Some(table) = self.0.lock().as_mut() {
+            table.detach(node_id, producer_id);
         }
     }
 }
@@ -159,7 +188,7 @@ pub struct Reading {
     pub producer_id: usize,
     /// The producer's display name, e.g. `"MapResultWithSource#1"`, shared by
     /// every reading of one probe.
-    pub producer: Rc<str>,
+    pub producer: Arc<str>,
     /// The tile's variant name.
     pub shape: &'static str,
     /// The region of the domain the output is complete for, in its `Debug`
@@ -168,7 +197,7 @@ pub struct Reading {
     /// (`True` once the store is terminal). An aggregation reports whether it
     /// is terminal. `None` for a shape carrying no such region.
     pub completeness: Option<String>,
-    /// The producer's obsolete guard when the call returned, in its `Debug`
+    /// The producer's obsolete guard at the read wrapper's field cleanup, in its `Debug`
     /// form: the region its consumer has released, which the producer never
     /// returns again. `completeness` says how much of the output is final; this
     /// says how much of it the consumer is done with.
@@ -203,6 +232,7 @@ impl Reading {
 /// Keyed by instance as well as operator because one operator can build
 /// several producers. Which of them a reader is shown is a rendering choice,
 /// and keeping both keys leaves it open.
+#[derive(Clone)]
 pub struct ProbeTable {
     next_seq: u64,
     next_flow: u64,
@@ -220,15 +250,16 @@ pub struct ProbeTable {
 /// consumer releases after the `get` that carried the rows, so both advance on
 /// readings that carry nothing.
 ///
-/// A reading is held behind an `Rc`, so the two share one allocation when the
+/// A reading is held behind an `Arc`, so the two share one allocation when the
 /// newest reading carried rows.
+#[derive(Clone)]
 struct Probe {
     /// The producer's display name, computed once when the probe is attached.
-    name: Rc<str>,
+    name: Arc<str>,
     /// The newest reading, empty or not.
-    newest: Rc<Reading>,
+    newest: Arc<Reading>,
     /// The newest reading that carried rows.
-    last_flow: Option<Rc<Reading>>,
+    last_flow: Option<Arc<Reading>>,
 }
 
 /// One probe's last flow, and its newest reading beside it.
@@ -317,15 +348,15 @@ impl ProbeTable {
                     name(),
                     "two producers share the probe key ({node_id:?}, {producer_id})",
                 );
-                Rc::clone(&probe.name)
+                Arc::clone(&probe.name)
             }
             None => name().into(),
         };
-        let reading = Rc::new(Reading {
+        let reading = Arc::new(Reading {
             seq: self.next_seq,
             node_id,
             producer_id,
-            producer: Rc::clone(&name),
+            producer: Arc::clone(&name),
             shape: rendered.shape,
             completeness: rendered.completeness,
             obsolete: (!obsolete.is_empty()).then(|| bounded(|out| write!(out, "{obsolete:?}"))),
@@ -334,7 +365,7 @@ impl ProbeTable {
             total: rendered.total,
         });
         self.next_seq += 1;
-        let flow = (!reading.is_empty()).then(|| Rc::clone(&reading));
+        let flow = (!reading.is_empty()).then(|| Arc::clone(&reading));
         if flow.is_some() {
             self.next_flow += 1;
         }
@@ -441,8 +472,8 @@ pub fn render_source_window(
     node_ids: Vec<NodeId>,
     name: &str,
     total: usize,
-    keys: &ColumnValue,
-    values: &ColumnValue,
+    keys: &Tile,
+    values: &Tile,
 ) -> SourceWindow {
     debug_assert!(
         keys.len() <= total,
@@ -475,7 +506,7 @@ struct Rendered {
 /// The last `limit` rows of `tile`, rendered.
 fn render(tile: &Tile, limit: usize) -> Rendered {
     match tile {
-        Tile::Scalar(column) => {
+        column @ Tile::Scalar(_) => {
             let total = column.len();
             Rendered {
                 shape: "Scalar",
@@ -514,6 +545,23 @@ fn render(tile: &Tile, limit: usize) -> Rendered {
                 total,
             }
         }
+        // One row per row the union stands over, each its tag around its payload.
+        Tile::Union(_) => {
+            let total = tile.rows();
+            Rendered {
+                shape: "Union",
+                completeness: None,
+                note: None,
+                rows: tail(total, limit)
+                    .map(|i| ReadingRow {
+                        key: None,
+                        value: position(tile, i),
+                        deleted: false,
+                    })
+                    .collect(),
+                total,
+            }
+        }
         Tile::DataFunction {
             domain,
             codomain,
@@ -542,7 +590,12 @@ fn render(tile: &Tile, limit: usize) -> Rendered {
             terminal,
         } => Rendered {
             shape: "Aggregation",
-            completeness: Some(format!("terminal: {}", cell(terminal, 0))),
+            completeness: Some(format!(
+                "terminal: {}",
+                terminal
+                    .first()
+                    .map_or_else(|| "<absent>".to_owned(), bool::to_string)
+            )),
             note: None,
             rows: vec![ReadingRow {
                 key: Some(format!("{kind:?}")),
@@ -552,7 +605,7 @@ fn render(tile: &Tile, limit: usize) -> Rendered {
             total: 1,
         },
         Tile::Store {
-            frontier, terminal, ..
+            frontier, closures, ..
         } => {
             // One row per key, holding the change events themselves rather than
             // the step function they decide: what a reader asks of a slot is what
@@ -561,7 +614,7 @@ fn render(tile: &Tile, limit: usize) -> Rendered {
             let total = names.len();
             // A terminal store is decided everywhere; a live one through its
             // running row's watermark.
-            let completeness = if *terminal {
+            let completeness = if closures.terminal() {
                 "True".to_string()
             } else {
                 bounded(|out| write!(out, "{:?}", running_frontier(frontier)))
@@ -594,7 +647,7 @@ fn tail(total: usize, limit: usize) -> std::ops::Range<usize> {
 }
 
 /// One position of a column, rendered within [`CHARS_PER_CELL`].
-fn cell(column: &ColumnValue, i: usize) -> String {
+fn cell(column: &Tile, i: usize) -> String {
     bounded(|out| write_cell(column, i, out))
 }
 
@@ -655,7 +708,7 @@ impl fmt::Write for Bounded {
     }
 }
 
-fn write_cell(column: &ColumnValue, i: usize, out: &mut Bounded) -> fmt::Result {
+fn write_cell(column: &Tile, i: usize, out: &mut Bounded) -> fmt::Result {
     if i < column.len() {
         write!(out, "{}", column.index_at(i))
     } else {
@@ -671,7 +724,7 @@ fn write_cell(column: &ColumnValue, i: usize, out: &mut Bounded) -> fmt::Result 
 /// cell was given. The budget is what bounds the rendering, not the depth.
 fn write_position(tile: &Tile, i: usize, out: &mut Bounded) -> fmt::Result {
     match tile {
-        Tile::Scalar(column) => write_cell(column, i, out),
+        column @ Tile::Scalar(_) => write_cell(column, i, out),
         Tile::Record { fields, .. } => {
             let mut names: Vec<&SmolStr> = fields.keys().collect();
             names.sort();
@@ -695,6 +748,14 @@ fn write_position(tile: &Tile, i: usize, out: &mut Bounded) -> fmt::Result {
             })
         }
         Tile::DataFunction { .. } => out.write_str("<absent>"),
+        Tile::Union(_) => match tile.union_arm_at(i) {
+            Some((tag, arm, slot)) => {
+                write!(out, "`{tag}(")?;
+                write_position(&arm.tile, slot, out)?;
+                out.write_str(")")
+            }
+            None => out.write_str("<absent>"),
+        },
         Tile::Aggregation { accumulator, .. } => write_position(accumulator, i, out),
         // A store is a whole value, so it stands at one row.
         Tile::Store { .. } if i < tile.rows() => {
@@ -746,15 +807,37 @@ fn sorted_store_keys(store: &Tile) -> Vec<&SmolStr> {
     names
 }
 
-/// Store key `name`'s changelog as `[position ↦ value, …]`.
+/// Store key `name`'s changelog as `[position ↦ change, …]`: a change is the value written, or
+/// for a collection's entry edit its puts and removals, `edit(+k ↦ v, -k)`, as the changelog
+/// holds it and not the collection it folds to.
 fn write_changelog(store: &Tile, name: &str, out: &mut Bounded) -> fmt::Result {
+    use crate::interpreter::store_change::StoreChange;
     let (positions, values) = store
         .store_changelog(name)
         .unwrap_or_else(|| unreachable!("{name} is one of the store's own keys"));
     write_entries(0..positions.len(), out, |j, out| {
         write_cell(positions, j, out)?;
         out.write_str(" ↦ ")?;
-        write_position(values, j, out)
+        let cell = values.index_at(j);
+        if !StoreChange::encoded(&cell) {
+            return write_position(values, j, out);
+        }
+        match StoreChange::from_tile(cell) {
+            StoreChange::Replace(value) => write!(out, "{value}"),
+            StoreChange::Entries(edits) => {
+                out.write_str("edit(")?;
+                for (n, (key, value)) in edits.iter().enumerate() {
+                    if n > 0 {
+                        out.write_str(", ")?;
+                    }
+                    match value {
+                        Some(value) => write!(out, "+{key} ↦ {value}")?,
+                        None => write!(out, "-{key}")?,
+                    }
+                }
+                out.write_str(")")
+            }
+        }
     })
 }
 
@@ -789,7 +872,7 @@ fn write_entries(
 pub(crate) fn one_key_store(
     key: &str,
     positions: Vec<u64>,
-    values: ColumnValue,
+    values: Tile,
     watermark: Option<u64>,
     terminal: bool,
 ) -> Tile {
@@ -804,8 +887,8 @@ pub(crate) fn one_key_store(
         state: Box::new(Tile::record(HashMap::from([(
             SmolStr::from(key),
             Tile::data_function(
-                ColumnValue::UInts(positions),
-                Box::new(Tile::Scalar(values)),
+                Tile::Scalar(ColumnValue::UInts(positions)),
+                Box::new(values),
                 Predicate::False,
                 BitSet::new(),
             ),
@@ -814,12 +897,11 @@ pub(crate) fn one_key_store(
             SmolStr::from(key),
             Tile::Scalar(ColumnValue::Units(0)),
         )]))),
-        decided: Box::new(one_row_decided(ColumnValue::UInts(decided))),
-        frontier: Box::new(one_row_decided(ColumnValue::UInts(
+        decided: Box::new(one_row_decided(Tile::Scalar(ColumnValue::UInts(decided)))),
+        frontier: Box::new(one_row_decided(Tile::Scalar(ColumnValue::UInts(
             watermark.into_iter().collect(),
-        ))),
-        terminal,
-        closed_keys: Vec::new(),
+        )))),
+        closures: crate::interpreter::StoreClosures::uniform(terminal),
     }
 }
 
@@ -833,18 +915,20 @@ mod tests {
         types::Value,
     };
 
-    fn strings(values: &[&str]) -> ColumnValue {
-        ColumnValue::Strings(values.iter().map(|s| (*s).into()).collect())
+    fn strings(values: &[&str]) -> Tile {
+        Tile::Scalar(ColumnValue::Strings(
+            values.iter().map(|s| (*s).into()).collect(),
+        ))
     }
 
-    fn uints(values: &[u64]) -> ColumnValue {
-        ColumnValue::UInts(values.to_vec())
+    fn uints(values: &[u64]) -> Tile {
+        Tile::Scalar(ColumnValue::UInts(values.to_vec()))
     }
 
     fn collection(domain: &[u64], values: &[&str], deleted: &[usize]) -> Tile {
         Tile::data_function(
             uints(domain),
-            Box::new(Tile::Scalar(strings(values))),
+            Box::new(strings(values)),
             Predicate::True,
             deleted.iter().copied().collect::<BitSet>(),
         )
@@ -1052,20 +1136,8 @@ mod tests {
     fn one_operator_with_two_producers_keeps_them_apart() {
         let node = Some(NodeId::fresh());
         let mut probes = ProbeTable::with_defaults();
-        probes.observe(
-            node,
-            1,
-            "FanOut#1",
-            &Tile::Scalar(strings(&["left"])),
-            &unreleased(),
-        );
-        probes.observe(
-            node,
-            2,
-            "FanOut#1",
-            &Tile::Scalar(strings(&["right"])),
-            &unreleased(),
-        );
+        probes.observe(node, 1, "FanOut#1", &strings(&["left"]), &unreleased());
+        probes.observe(node, 2, "FanOut#1", &strings(&["right"]), &unreleased());
 
         assert_eq!(probes.probe_keys().count(), 2);
         assert_eq!(values(newest(&probes, node, 1)), vec!["\"left\""]);
@@ -1077,8 +1149,8 @@ mod tests {
     #[test]
     fn a_record_codomain_renders_its_fields_in_sorted_order() {
         let mut fields = HashMap::new();
-        fields.insert("text".into(), Tile::Scalar(strings(&["a"])));
-        fields.insert("tagged".into(), Tile::Scalar(strings(&["> a"])));
+        fields.insert("text".into(), strings(&["a"]));
+        fields.insert("tagged".into(), strings(&["> a"]));
         let tile = Tile::data_function(
             uints(&[0]),
             Box::new(Tile::record(fields)),
@@ -1099,7 +1171,7 @@ mod tests {
         let inner = Tile::grouped(
             vec![0, 2],
             uints(&[0, 1, 0]),
-            Box::new(Tile::Scalar(strings(&["a", "b", "c"]))),
+            Box::new(strings(&["a", "b", "c"])),
             Predicate::True,
             BitSet::new(),
         );
@@ -1147,8 +1219,8 @@ mod tests {
         let entries = CHARS_PER_CELL;
         let inner = Tile::grouped(
             vec![0],
-            ColumnValue::uints_from_rows(0..entries),
-            Box::new(Tile::Scalar(strings(&vec!["v"; entries]))),
+            Tile::uints_from_rows(0..entries),
+            Box::new(strings(&vec!["v"; entries])),
             Predicate::True,
             BitSet::new(),
         );
@@ -1183,6 +1255,53 @@ mod tests {
         probes.observe(None, 1, "Sink#1", &tile, &unreleased());
         let reading = newest(&probes, None, 1);
         assert_eq!(values(reading), vec!["(acc: [u0 ↦ \"a\", u2 ↦ \"b\"])"]);
+    }
+
+    /// A collection's changelog shows each change as it is stored: a replacement as the
+    /// collection it writes, an entry edit as its puts and removals, not the map it folds to.
+    #[test]
+    fn a_collection_changelog_renders_its_edits() {
+        use crate::interpreter::store_change::StoreChange;
+        use crate::interpreter::types::{BaseType, Extent};
+        let map = Extent::Function {
+            domain: Box::new(Extent::Base(BaseType::Int)),
+            codomain: Box::new(Extent::Base(BaseType::Int)),
+        };
+        let int_map = |pairs: &[(i64, i64)]| {
+            Value::Function(
+                pairs
+                    .iter()
+                    .map(|(k, v)| crate::interpreter::types::FuncBinding {
+                        input: Value::int(*k),
+                        output: Value::int(*v),
+                    })
+                    .collect(),
+            )
+        };
+        let changes = [
+            StoreChange::Replace(int_map(&[(0, 10), (1, 20)])),
+            StoreChange::Entries(vec![
+                (Value::int(2), Some(Value::int(30))),
+                (Value::int(0), None),
+            ]),
+        ];
+        // The changelog's cell tiling, as `Tiling::store_state` derives it.
+        let cells = Tile::from_values(
+            changes.iter().map(|c| c.to_tile(&map)).collect(),
+            &crate::interpreter::tiling::Tiling::cells(StoreChange::extent(&map)).extent(),
+        );
+        let store = one_key_store("m", vec![0, 1], cells, Some(1), false);
+
+        let mut probes = ProbeTable::with_defaults();
+        probes.observe(None, 1, "Commit#1", &store, &unreleased());
+        let reading = newest(&probes, None, 1);
+        assert_eq!(
+            reading.rows[0].value,
+            format!(
+                "[u0 ↦ {}, u1 ↦ edit(+2 ↦ 30, -0)]",
+                int_map(&[(0, 10), (1, 20)])
+            ),
+        );
     }
 
     #[test]
@@ -1258,7 +1377,7 @@ mod tests {
             Vec::new(),
             "stdin",
             0,
-            &ColumnValue::from_uints(Vec::new()),
+            &Tile::from_uints(Vec::new()),
             &strings(&[]),
         );
         assert_eq!(window.total, 0);
@@ -1269,27 +1388,9 @@ mod tests {
     #[test]
     fn a_sequence_number_orders_every_reading() {
         let mut probes = ProbeTable::with_defaults();
-        probes.observe(
-            None,
-            1,
-            "A#1",
-            &Tile::Scalar(strings(&["x"])),
-            &unreleased(),
-        );
-        probes.observe(
-            None,
-            2,
-            "B#1",
-            &Tile::Scalar(strings(&["y"])),
-            &unreleased(),
-        );
-        probes.observe(
-            None,
-            1,
-            "A#1",
-            &Tile::Scalar(strings(&["z"])),
-            &unreleased(),
-        );
+        probes.observe(None, 1, "A#1", &strings(&["x"]), &unreleased());
+        probes.observe(None, 2, "B#1", &strings(&["y"]), &unreleased());
+        probes.observe(None, 1, "A#1", &strings(&["z"]), &unreleased());
 
         let flow = probes.last_flow(None, 1).expect("observed");
         assert_eq!(flow.newest.seq, 2, "the gap is B's reading");
@@ -1337,6 +1438,61 @@ mod tests {
             Some(0),
             "switching off drops the readings, and switching on starts empty",
         );
+    }
+
+    /// The publisher switches probing and reads the table from a thread of its own, while
+    /// producers record on the run's thread.
+    #[test]
+    fn another_thread_switches_probing_and_reads_the_readings() {
+        let slot = ProbeSlot::default();
+        let publisher = slot.clone();
+        std::thread::spawn(move || publisher.enable())
+            .join()
+            .expect("the switch does not panic");
+        slot.observe_named(
+            None,
+            1,
+            || "P#1".into(),
+            &collection(&[0], &["a"], &[]),
+            &unreleased(),
+        );
+        let publisher = slot.clone();
+        let flows = std::thread::spawn(move || publisher.with_table(ProbeTable::flows))
+            .join()
+            .expect("the read does not panic");
+        assert_eq!(
+            flows,
+            Some(1),
+            "the reading taken on this thread is read on the other"
+        );
+    }
+
+    /// Readings taken while another thread switches probing on and off and copies the table
+    /// neither panic nor lose count: each copy holds as many flows as readings it saw.
+    #[test]
+    fn readings_and_switches_on_two_threads_interleave() {
+        let slot = ProbeSlot::default();
+        slot.enable();
+        let switching = slot.clone();
+        let switcher = std::thread::spawn(move || {
+            for round in 0..200 {
+                if round % 3 == 0 {
+                    switching.disable();
+                } else {
+                    switching.enable();
+                }
+                if let Some(table) = switching.snapshot() {
+                    assert!(table.flows() <= 1000, "a copy counts the readings it saw");
+                }
+            }
+        });
+        let tile = collection(&[0], &["a"], &[]);
+        for producer in 0..1000 {
+            slot.observe_named(None, producer, || "P".into(), &tile, &unreleased());
+        }
+        switcher
+            .join()
+            .expect("the switching thread does not panic");
     }
 
     /// Every producer holds a clone of one slot, so one switch reaches all.

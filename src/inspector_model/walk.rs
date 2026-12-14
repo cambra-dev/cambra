@@ -42,17 +42,17 @@ use std::collections::HashSet;
 /// `collect_tree_ids` enumerates.
 ///
 /// Shares `collect_tree_ids`' type descent rather than mirroring it
-/// ([`Type::walk_quoted_terms`](crate::ccl::Type::walk_quoted_terms)): a quoted term
+/// ([`Type::walk_held_terms`](crate::ccl::Type::walk_held_terms)): a held term
 /// that walk enumerates and this one does not is a node the fold explains and
 /// the table omits, so the two cannot be allowed to drift apart. They now cannot,
 /// because there is one descent.
 pub(super) fn predicate_children(expr: &Expr) -> Vec<&Expr> {
-    // Every term the slot quotes, a refinement's predicate or a projection's sum, is
-    // its own child. The descent is `Type::walk_quoted_terms`, which is also what
+    // Every term the slot holds, a refinement's predicate or a projection's sum, is
+    // its own child. The descent is `Type::walk_held_terms`, which is also what
     // `collect_tree_ids` folds over — one function, so the shipped node table and
     // the shipped links cannot drift onto different id domains.
     let mut roots: Vec<&Expr> = Vec::new();
-    expr.walk_quoted_terms(&mut |term| roots.push(term));
+    expr.walk_held_terms(&mut |term| roots.push(term));
     let mut seen: HashSet<NodeId> = HashSet::new();
     roots.retain(|p| seen.insert(p.node_id()));
     roots
@@ -63,6 +63,7 @@ pub(super) fn predicate_children(expr: &Expr) -> Vec<&Expr> {
 pub(super) fn node_label(node: &TypedExprNode) -> String {
     use TypedExprNode::*;
     match node {
+        Borrow(_) => "Borrow".to_string(),
         Comprehension { .. } => "Comprehension".to_string(),
         Lit(l) => format!("Lit({l:?})"),
         Var(n) => format!("Var({n})"),
@@ -70,8 +71,15 @@ pub(super) fn node_label(node: &TypedExprNode) -> String {
         Apply { .. } => "Apply".to_string(),
         Cast { .. } => "Cast".to_string(),
         BinOp { op, .. } => format!("BinOp({op:?})"),
-        UnaryOp(op, _) => format!("UnaryOp({op:?})"),
-        Lambda { param, .. } => format!("Lambda({})", param.name),
+        UnaryOp(op, ..) => format!("UnaryOp({op:?})"),
+        Lambda { params, .. } => format!(
+            "Lambda({})",
+            params
+                .iter()
+                .map(|p| p.name.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         Aggregate { kind, .. } => format!("Aggregate({kind:?})"),
         Let { binding, .. } => format!("Let({})", binding.name),
         List(_) => "List".to_string(),
@@ -90,13 +98,17 @@ pub(super) fn node_label(node: &TypedExprNode) -> String {
         LetRec { .. } => "LetRec".to_string(),
         DefGroup { .. } => "DefGroup".to_string(),
         For { .. } => "For".to_string(),
-        MutWrite { name, .. } => format!("MutWrite({name})"),
+        MutWrite {
+            place: crate::ccl::place::Place { root: name, .. },
+            ..
+        } => format!("MutWrite({name})"),
         // The declaring half of `:=`, named after its binder as `MutWrite` is
         // after its target.
         MutDecl { binding, .. } => format!("MutDecl({})", binding.name),
         LetType { name, .. } => format!("LetType({name})"),
         Run { name, .. } => format!("Run({name})"),
         Tuple(_) => "Tuple".to_string(),
+        Arguments(_) => "Arguments".to_string(),
         Proj(k) => format!("Proj({k:?})"),
         Record(_) => "Record".to_string(),
         Source(s, keys) if keys.is_empty() => format!("Source({s})"),

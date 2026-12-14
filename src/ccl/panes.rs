@@ -694,7 +694,7 @@ mod tests {
     /// binder and its guard — is the point being pinned, so the loop's empty
     /// descent is asserted rather than tolerated.
     ///
-    /// A `with begin():` block that mentions no transactional variable is what
+    /// A `with begin():` block that mentions no root cell is what
     /// reaches that path: it is unwrapped onto its loop, while a loop with no block,
     /// `for n in xs: out << n`, is already a `Compose` by `post-inference`, lowered
     /// without ever reaching `mut_elim`.
@@ -806,7 +806,7 @@ mod tests {
                 _ => None,
             }
         }
-        /// `tree`'s nodes, the terms its types quote included.
+        /// `tree`'s nodes, the terms its types hold included.
         fn nodes(tree: &Expr) -> Vec<&Expr> {
             let mut out = Vec::new();
             let mut stack = vec![tree];
@@ -814,7 +814,7 @@ mod tests {
                 out.push(e);
                 e.walk_children(|c| stack.push(c));
                 e.walk_type_slots(|t| {
-                    t.walk_quoted_terms(&mut |q| stack.push(q.as_ref()));
+                    t.walk_held_terms(&mut |q| stack.push(q.as_ref()));
                 });
             }
             out
@@ -864,6 +864,7 @@ mod tests {
                         OccurrenceOf::Label(entry) => {
                             ("label", Some(entry.label.name().to_string()))
                         }
+                        OccurrenceOf::Projection(key) => ("projection", Some(key.to_string())),
                         OccurrenceOf::Tag { tag, .. } => ("tag", Some(tag.name().to_string())),
                         OccurrenceOf::Head(pattern) => {
                             if i == 0 && lowerings_own(occurrence) {
@@ -1046,9 +1047,12 @@ mod tests {
     fn every_resolved_name_spans_its_spelling() {
         let mut wrong = Vec::new();
         for (program_name, code) in corpus() {
-            let program = compile_ok(&code);
+            let loaded = LoadedProgram::test(spelled(&code));
+            let mut ctx = GlobalContext::default();
+            let program = compile_program(&mut ctx, &loaded, Box::new(|| {}))
+                .unwrap_or_else(|errors| panic!("expected a successful compile, got {errors:?}"));
             for row in &program.resolved_names {
-                let at = |s: Span| &code[s.start..s.end];
+                let at = |s: Span| &loaded.sources().text(s.file)[s.start..s.end];
                 if at(row.use_span) != row.name {
                     wrong.push(format!(
                         "{program_name}: use of `{}` at {:?}",
@@ -1134,14 +1138,14 @@ mod tests {
     /// module that declares it, through an import's `use` clause and a run's, for an alias
     /// and a nominal type alike, and under a name `as` gives it
     /// (`src/ccl/design/lowering.md`, "Names lowering resolves"). The module a run runs holds
-    /// a transactional variable, which makes it runnable.
+    /// a root cell, which makes it runnable.
     #[rstest::rstest]
     #[case::an_import("import shop use Item, Shape", "Item", "Shape", "")]
     #[case::a_run(
         "run shop as sh use Item, Shape",
         "Item",
         "Shape",
-        "visits: Mut(Int, Txn) := 0"
+        "visits: Cell(Int) := 0"
     )]
     #[case::renamed("import shop use Item as Entry, Shape as Form", "Entry", "Form", "")]
     fn a_type_a_use_item_brings_in_resolves_into_its_module(
@@ -1185,7 +1189,11 @@ mod tests {
         let root_file = sources.root();
         let shop_file = sources
             .files()
-            .find(|&file| file != root_file)
+            .find(|&file| {
+                sources
+                    .module(file)
+                    .is_some_and(|module| module.segments() == ["shop"])
+            })
             .expect("the program loads `shop`");
         let rows: Vec<(usize, &str, Span)> = program
             .resolved_names

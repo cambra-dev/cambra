@@ -8,6 +8,7 @@ use intervalsets::numeric::Domain;
 use smol_str::SmolStr;
 
 use crate::ccl::FieldKey;
+use crate::int::Int;
 use crate::interpreter::{
     BinOpKind, Extent, Tile, UnaryOpKind, apply_binop_column, apply_unaryop_column, tuple_field,
 };
@@ -25,6 +26,10 @@ pub enum FunctionDef {
     Scalar(crate::interpreter::ScalarProgram),
     /// Unary arithmetic or boolean operation applied element-wise to a single column.
     UnaryOp(UnaryOpKind),
+    /// A std primitive applied element-wise to its argument: the column itself for one parameter,
+    /// and the record column of the arguments' tuple for several
+    /// ([`crate::interpreter::apply_primitive_column`]).
+    Primitive(crate::primitive::Primitive),
     RecordField(SmolStr),
     /// `insert(m, k, v)` — the collection with one key's value replaced, inserting the key
     /// where it was absent. Applied to a `Records` column of the tupled argument
@@ -68,12 +73,11 @@ impl ValueOrder {
             }),
             (ValueOrder::Fields(fields), Value::Record(x), Value::Record(y)) => {
                 for (name, order) in fields {
-                    let field = |r: &HashMap<SmolStr, Value>| {
-                        r.get(name)
-                            .unwrap_or_else(|| panic!("an ordered product has its field `{name}`"))
-                            .clone()
-                    };
-                    match order.compare(&field(x), &field(y)) {
+                    let missing = || panic!("an ordered product has its field `{name}`");
+                    match order.compare(
+                        x.get(name).unwrap_or_else(missing),
+                        y.get(name).unwrap_or_else(missing),
+                    ) {
                         Ordering::Equal => continue,
                         unequal => return unequal,
                     }
@@ -86,31 +90,140 @@ impl ValueOrder {
 }
 
 impl FunctionDef {
-    pub fn apply(&self, input: ColumnValue) -> ColumnValue {
+    /// Project at the function's declared domain before a kernel reads columnar operands.
+    /// A field projection on row-oriented records needs only the selected field.
+    pub(crate) fn apply_at(&self, input: Tile, argument_extent: &Extent) -> Tile {
+        self.apply_selected_at(self.select_input(input), argument_extent)
+    }
+
+    /// The caller has already aligned every operand with its output key.
+    pub(crate) fn apply_selected_at(&self, input: Tile, argument_extent: &Extent) -> Tile {
         match (self, input) {
-            (FunctionDef::BinOp(op), ColumnValue::Records(fields)) => apply_binop_column(
+            (Self::RecordField(name), Tile::Scalar(ColumnValue::Variants(rows))) => {
+                let field = &argument_extent.record_fields().expect("a record argument")[name];
+                let values = rows
+                    .into_iter()
+                    .map(|row| {
+                        let Value::Record(mut record) = row else {
+                            panic!("expected a record row")
+                        };
+                        record.remove(name).expect("the projected field exists")
+                    })
+                    .collect();
+                Tile::from_values(values, field)
+            }
+            (_, mut input) => {
+                input.retain_declared_fields(argument_extent);
+                self.apply_selected(input)
+            }
+        }
+    }
+
+    /// Rows on which this kernel can read all of its operands. Dense
+    /// columns take the borrowed fast path without building a selection.
+    pub(crate) fn input_selection(&self, input: &Tile) -> Option<Vec<bool>> {
+        if input.is_complete_column() {
+            return None;
+        }
+        let mut keep = vec![false; input.rows()];
+        let field = |name: &SmolStr| super::TileRows::new(input).field(name);
+        match self {
+            Self::RecordField(name) => {
+                let Some(field) = field(name) else {
+                    return Some(keep);
+                };
+                for (row, _) in field.entries() {
+                    keep[row] = true;
+                }
+            }
+            Self::BinOp(_) => {
+                let (Some(left), Some(right)) = (field(&tuple_field(0)), field(&tuple_field(1)))
+                else {
+                    return Some(keep);
+                };
+                for (row, i, j) in left.common(&right) {
+                    keep[row] = left.column.has_value_at(i) && right.column.has_value_at(j);
+                }
+            }
+            Self::Scalar(program) => {
+                let Some(reads) = program.input_views(input) else {
+                    return Some(keep);
+                };
+                for (row, present) in keep.iter_mut().enumerate() {
+                    *present = reads.iter().all(|v| v.has_value_at(row));
+                }
+            }
+            Self::UnaryOp(_) => {
+                for (row, present) in keep.iter_mut().enumerate() {
+                    *present = input.has_value_at(row);
+                }
+            }
+            Self::Primitive(p) => {
+                for (row, present) in keep.iter_mut().enumerate() {
+                    *present = if p.arity() == 1 {
+                        input.has_value_at(row)
+                    } else {
+                        (0..p.arity()).all(|i| {
+                            input
+                                .field_row(row, &tuple_field(i))
+                                .is_some_and(|(column, slot)| column.has_value_at(slot))
+                        })
+                    };
+                }
+            }
+            Self::Insert => {
+                let operands = [tuple_field(0), tuple_field(1), tuple_field(2)];
+                for (row, present) in keep.iter_mut().enumerate() {
+                    *present = operands.iter().enumerate().all(|(i, field)| {
+                        input.field_row(row, field).is_some_and(|(column, slot)| {
+                            // An opened collection contributes its group, even when empty.
+                            (i == 0 && column.is_data_function())
+                                || column.has_materializable_row(slot)
+                        })
+                    });
+                }
+            }
+        }
+        keep.contains(&false).then_some(keep)
+    }
+
+    fn select_input(&self, mut input: Tile) -> Tile {
+        if let Some(keep) = self.input_selection(&input) {
+            input.retain_rows(&keep);
+        }
+        input
+    }
+
+    pub fn apply(&self, input: Tile) -> Tile {
+        self.apply_selected(self.select_input(input))
+    }
+
+    fn apply_selected(&self, input: Tile) -> Tile {
+        match (self, input) {
+            (FunctionDef::BinOp(op), Tile::Record { fields, .. }) => apply_binop_column(
                 *op,
                 fields.get(&tuple_field(0)).expect("Not a tuple"),
                 &fields[&tuple_field(1)],
             ),
             (FunctionDef::Scalar(program), cv) => program.eval(&cv),
             (FunctionDef::UnaryOp(op), cv) => apply_unaryop_column(*op, &cv),
-            (FunctionDef::RecordField(f), ColumnValue::Records(mut fields)) => fields
+            (FunctionDef::Primitive(p), cv) => crate::interpreter::apply_primitive_column(*p, &cv),
+            (FunctionDef::RecordField(f), Tile::Record { mut fields, .. }) => fields
                 .remove(f)
                 .unwrap_or_else(|| panic!("Missing field {f}")),
-            (FunctionDef::Insert, ColumnValue::Records(mut fields)) => {
+            (FunctionDef::Insert, Tile::Record { mut fields, .. }) => {
                 let maps = fields
                     .remove(&tuple_field(0))
                     .expect("insert: no collection");
                 let keys = fields.remove(&tuple_field(1)).expect("insert: no key");
                 let values = fields.remove(&tuple_field(2)).expect("insert: no value");
-                ColumnValue::Variants(
+                Tile::Scalar(ColumnValue::Variants(
                     (0..maps.len())
                         .map(|i| {
                             insert_binding(maps.index_at(i), keys.index_at(i), values.index_at(i))
                         })
                         .collect(),
-                )
+                ))
             }
             _ => panic!("Invalid function application"),
         }
@@ -193,7 +306,7 @@ impl FunctionDef {
             }
         }
         let mut keys = domain.clone();
-        keys.append(new_keys);
+        keys.append_column(new_keys);
         let mut values = (**codomain).clone();
         values.merge_rows(new_values);
         Tile::grouped(
@@ -210,7 +323,7 @@ impl FunctionDef {
 ///
 /// A map value is a [`Value::Function`] binding list, so a key is present at most once and
 /// replacement is positional. A non-function `m` is a shape error the type system rules out.
-fn insert_binding(m: Value, key: Value, value: Value) -> Value {
+pub(crate) fn insert_binding(m: Value, key: Value, value: Value) -> Value {
     let Value::Function(mut bindings) = m else {
         panic!("insert: the collection operand is not a function value, got {m:?}");
     };
@@ -228,6 +341,7 @@ impl std::fmt::Display for FunctionDef {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             FunctionDef::UnaryOp(op) => write!(f, "UnaryOp({op:?})"),
+            FunctionDef::Primitive(p) => write!(f, "{}", p.spelling()),
             FunctionDef::BinOp(op) => write!(f, "BinOp({})", fmt_binop(op)),
             FunctionDef::Scalar(program) => write!(f, "Scalar({program})"),
             FunctionDef::RecordField(field) => write!(f, ".{field}"),
@@ -239,7 +353,7 @@ impl std::fmt::Display for FunctionDef {
 /// Values in CCL
 #[derive(Clone, PartialEq, Eq)]
 pub enum Value {
-    Int(i64),
+    Int(Int),
     UInt(u64),
     String(SmolStr),
     Bool(bool),
@@ -538,7 +652,7 @@ impl std::fmt::Display for Value {
                         if is_list {
                             format!("{}", b.output)
                         } else {
-                            format!("{} -> {}", b.input, b.output)
+                            format!("{}: {}", b.input, b.output)
                         }
                     })
                     .collect();
@@ -571,8 +685,9 @@ impl Domain for Value {
             (Value::Bool(true), Side::Left) => Some(Value::from(false)),
             (Value::Bool(false), Side::Right) => Some(Value::from(true)),
             (Value::Bool(true), Side::Right) => None,
-            (Value::Int(i), Side::Left) => i.checked_sub(1).map(Value::from),
-            (Value::Int(i), Side::Right) => i.checked_add(1).map(Value::from),
+            // `Int` is unbounded, so every value has a neighbour on each side.
+            (Value::Int(i), Side::Left) => Some(Value::Int(i - &Int::ONE)),
+            (Value::Int(i), Side::Right) => Some(Value::Int(i + &Int::ONE)),
             (Value::UInt(i), Side::Left) => i.checked_sub(1).map(Value::from),
             (Value::UInt(i), Side::Right) => i.checked_add(1).map(Value::from),
             _ => None,
@@ -580,8 +695,22 @@ impl Domain for Value {
     }
 }
 
+#[cfg(test)]
+impl Value {
+    /// An `Int` value from an `i64`, which a literal in a test is.
+    pub(crate) fn int(v: i64) -> Self {
+        Value::Int(Int::small(v))
+    }
+}
+
 impl From<i64> for Value {
     fn from(v: i64) -> Self {
+        Value::Int(Int::small(v))
+    }
+}
+
+impl From<Int> for Value {
+    fn from(v: Int) -> Self {
         Value::Int(v)
     }
 }
@@ -612,9 +741,9 @@ impl Value {
         }
     }
 
-    pub fn as_int(&self) -> i64 {
+    pub fn as_int(&self) -> &Int {
         match self {
-            Value::Int(i) => *i,
+            Value::Int(i) => i,
             _ => panic!("Not int: {self:?}"),
         }
     }
@@ -645,6 +774,69 @@ impl Value {
             _ => panic!("Not function: {self:?}"),
         }
     }
+
+    /// This value with every collection's bindings in key order, at every depth.
+    ///
+    /// A collection is a map from its keys, so the order of its bindings states nothing. A sink
+    /// fed by several workers merges each package's answer in the order the packages land, so a
+    /// reader of the output takes it in key order. A collection whose keys do not compare with
+    /// one another keeps its order ([`keys_compare`]).
+    pub fn in_key_order(self) -> Value {
+        match self {
+            Value::Function(bindings) => {
+                let mut bindings: Vec<FuncBinding> = bindings
+                    .into_iter()
+                    .map(|binding| FuncBinding {
+                        input: binding.input,
+                        output: binding.output.in_key_order(),
+                    })
+                    .collect();
+                if keys_compare(&bindings) {
+                    bindings.sort_by(|a, b| {
+                        a.input
+                            .partial_cmp(&b.input)
+                            .expect("`keys_compare` checked that every key compares")
+                    });
+                }
+                Value::Function(bindings)
+            }
+            Value::Record(fields) => Value::Record(
+                fields
+                    .into_iter()
+                    .map(|(name, field)| (name, field.in_key_order()))
+                    .collect(),
+            ),
+            Value::Union { tag, inner } => Value::Union {
+                tag,
+                inner: Box::new(inner.in_key_order()),
+            },
+            scalar => scalar,
+        }
+    }
+}
+
+/// Whether the keys of `bindings` compare with one another, so sorting by key is a total order.
+///
+/// [`Value`]'s comparison is defined for no function, and for records only of one field set. The
+/// check compares each key with the first, which is complete for keys of one type. Union keys are
+/// the exception: two keys whose tags both differ from the first key's tag are compared by
+/// payload, which the check does not read. Such keys still compare where each arm of the union
+/// stores one type. A collection's keys are values of its key type, which meets that bound.
+fn keys_compare(bindings: &[FuncBinding]) -> bool {
+    fn orderable(value: &Value) -> bool {
+        match value {
+            Value::Function(_) | Value::ComputableFunction(_) => false,
+            Value::Record(fields) => fields.values().all(orderable),
+            Value::Union { inner, .. } => orderable(inner),
+            _ => true,
+        }
+    }
+    let Some(first) = bindings.first() else {
+        return true;
+    };
+    bindings.iter().all(|binding| {
+        orderable(&binding.input) && binding.input.partial_cmp(&first.input).is_some()
+    })
 }
 
 #[cfg(test)]
@@ -657,8 +849,8 @@ mod tests {
 
     #[test]
     fn test_value_display_primitives() {
-        assert_eq!(Value::Int(42).to_string(), "42");
-        assert_eq!(Value::Int(-7).to_string(), "-7");
+        assert_eq!(Value::int(42).to_string(), "42");
+        assert_eq!(Value::int(-7).to_string(), "-7");
         assert_eq!(Value::UInt(3).to_string(), "u3");
         assert_eq!(Value::String("hello".into()).to_string(), "\"hello\"");
         assert_eq!(Value::Bool(true).to_string(), "true");
@@ -674,7 +866,7 @@ mod tests {
         assert_eq!(
             Value::Union {
                 tag: FieldKey::Name("commit".into()),
-                inner: Box::new(Value::Int(7)),
+                inner: Box::new(Value::int(7)),
             }
             .to_string(),
             "`commit(7)"
@@ -710,15 +902,15 @@ mod tests {
         // Inputs are not u0..uN — should be shown explicitly.
         let f = Value::Function(vec![
             FuncBinding {
-                input: Value::String("x".into()),
-                output: Value::Int(1),
+                input: Value::String("x -> z".into()),
+                output: Value::int(1),
             },
             FuncBinding {
                 input: Value::String("y".into()),
-                output: Value::Int(2),
+                output: Value::int(2),
             },
         ]);
-        assert_eq!(f.to_string(), r#"Function [ "x" -> 1, "y" -> 2 ]"#);
+        assert_eq!(f.to_string(), r#"Function [ "x -> z": 1, "y": 2 ]"#);
     }
 
     #[test]
@@ -727,20 +919,70 @@ mod tests {
         let f = Value::Function(vec![
             FuncBinding {
                 input: Value::UInt(0),
-                output: Value::Int(10),
+                output: Value::int(10),
             },
             FuncBinding {
                 input: Value::UInt(2),
-                output: Value::Int(20),
+                output: Value::int(20),
             },
         ]);
-        assert_eq!(f.to_string(), "Function [ u0 -> 10, u2 -> 20 ]");
+        assert_eq!(f.to_string(), "Function [ u0: 10, u2: 20 ]");
+    }
+
+    fn collection(bindings: impl IntoIterator<Item = (Value, Value)>) -> Value {
+        Value::Function(
+            bindings
+                .into_iter()
+                .map(|(input, output)| FuncBinding { input, output })
+                .collect(),
+        )
+    }
+
+    /// Key order sorts each collection by its keys at every depth, a union's keys by tag and then
+    /// payload, and leaves a collection keyed by functions as it is.
+    #[test]
+    fn key_order_sorts_every_collection_by_its_keys() {
+        let arm = |tag: usize, key: u64| Value::Union {
+            tag: FieldKey::Index(tag),
+            inner: Box::new(Value::UInt(key)),
+        };
+        let nested = collection([
+            (
+                Value::UInt(1),
+                collection([
+                    (Value::UInt(1), Value::int(4)),
+                    (Value::UInt(0), Value::int(3)),
+                ]),
+            ),
+            (
+                Value::UInt(0),
+                collection([(Value::UInt(0), Value::int(2))]),
+            ),
+        ]);
+        assert_eq!(
+            nested.in_key_order().to_string(),
+            "Function [ Function [ 2 ], Function [ 3, 4 ] ]"
+        );
+        let union = collection([
+            (arm(1, 0), Value::int(7)),
+            (arm(0, 1), Value::int(4)),
+            (arm(0, 0), Value::int(2)),
+        ]);
+        assert_eq!(
+            union.in_key_order().to_string(),
+            "Function [ `0(u0): 2, `0(u1): 4, `1(u0): 7 ]"
+        );
+        let by_function = collection([
+            (collection([(Value::UInt(0), Value::int(1))]), Value::int(1)),
+            (collection([]), Value::int(0)),
+        ]);
+        assert_eq!(by_function.clone().in_key_order(), by_function);
     }
 
     #[test]
     fn test_value_display_record() {
         let mut fields = HashMap::new();
-        fields.insert("x".into(), Value::Int(1));
+        fields.insert("x".into(), Value::int(1));
         let r = Value::Record(fields);
         assert_eq!(r.to_string(), "{x: 1}");
     }
@@ -774,8 +1016,8 @@ mod tests {
         }
         Tile::grouped(
             starts,
-            ColumnValue::UInts(positions),
-            Box::new(Tile::Scalar(ColumnValue::Ints(elements))),
+            Tile::Scalar(ColumnValue::UInts(positions)),
+            Box::new(Tile::Scalar(ColumnValue::ints(elements))),
             crate::interpreter::Predicate::True,
             bit_set::BitSet::new(),
         )
@@ -789,7 +1031,7 @@ mod tests {
         // Row 0 is `{a: [1, 2]}`, row 1 is `{a: [3]}`.
         let level = Tile::grouped(
             vec![0, 1],
-            ColumnValue::Strings(vec!["a".into(), "a".into()]),
+            Tile::Scalar(ColumnValue::Strings(vec!["a".into(), "a".into()])),
             Box::new(int_lists(&[&[1, 2], &[3]])),
             crate::interpreter::Predicate::True,
             bit_set::BitSet::new(),
@@ -820,7 +1062,11 @@ mod tests {
         assert_eq!(row_starts, vec![0, 1]);
         assert_eq!(
             domain,
-            ColumnValue::Strings(vec!["a".into(), "a".into(), "b".into()])
+            Box::new(Tile::Scalar(ColumnValue::Strings(vec![
+                "a".into(),
+                "a".into(),
+                "b".into()
+            ])))
         );
         assert_eq!(*codomain, int_lists(&[&[7], &[3], &[8, 9]]));
     }
@@ -832,8 +1078,12 @@ mod tests {
     fn apply_tile_writes_its_key_in_every_row() {
         let level = Tile::grouped(
             vec![0, 2],
-            ColumnValue::Strings(vec!["a".into(), "b".into(), "a".into()]),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3]))),
+            Tile::Scalar(ColumnValue::Strings(vec![
+                "a".into(),
+                "b".into(),
+                "a".into(),
+            ])),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2, 3]))),
             crate::interpreter::Predicate::True,
             bit_set::BitSet::new(),
         );
@@ -846,7 +1096,7 @@ mod tests {
             ),
             (
                 tuple_field(2),
-                Tile::Scalar(ColumnValue::Ints(vec![20, 30])),
+                Tile::Scalar(ColumnValue::ints(vec![20, 30])),
             ),
         ]));
         let Tile::DataFunction {
@@ -861,11 +1111,16 @@ mod tests {
         assert_eq!(row_starts, vec![0, 2]);
         assert_eq!(
             domain,
-            ColumnValue::Strings(vec!["a".into(), "b".into(), "a".into(), "c".into()])
+            Box::new(Tile::Scalar(ColumnValue::Strings(vec![
+                "a".into(),
+                "b".into(),
+                "a".into(),
+                "c".into()
+            ])))
         );
         assert_eq!(
             *codomain,
-            Tile::Scalar(ColumnValue::Ints(vec![1, 20, 3, 30]))
+            Tile::Scalar(ColumnValue::ints(vec![1, 20, 3, 30]))
         );
     }
 }

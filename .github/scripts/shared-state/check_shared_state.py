@@ -82,48 +82,140 @@ JUSTIFICATION = re.compile(r"//\s*shared-state-ok:\s*\S")
 EXPECTED_EXCEPTIONS = [
     ("src/interpreter/http_server.rs", "cell of `HashMap<u64, tiny_http::Request>`"),
     ("src/interpreter/http_server.rs", "shared cell of `RouteTable`"),
+    # A sink consumer's placement, which the planner writes before a run and `notify` reads. What
+    # crosses it is a pipeline's index and a tiling, never a tile.
+    ("src/interpreter/sinks.rs", "cell of `Option<(PipelineId, Tiling)>`"),
     # The test sink's accumulator: a sink is a terminal consumer at the I/O boundary,
     # and `DataSink::process` takes `&self`.
     ("src/interpreter/test_sink.rs", "cell of `Option<Tile>`"),
-    ("src/interpreter/mod.rs", "shared cell of `C`"),
-    # `Notified::Flag`, the one-bit input-notified flag; see its type doc.
-    ("src/interpreter/tile_operators/mod.rs", "shared cell of `bool`"),
-    # `DirtyRegion`, the regions a `Memo` must read: what it has not read and what its input
-    # has notified since; see its type doc. The input's consumer and the memo share it so a
-    # notification marks the region at once, and a notification carries a region, which a one-bit
-    # flag cannot hold.
-    ("src/interpreter/tile_operators/fanout.rs", "shared cell of `Projection`"),
-    # `BreakerHandle`, the cell owning one breaker subscription, shared by the breaker's reader,
-    # which pulls it, and the plan that drives its consumes; see its type doc. What crosses it is
-    # a call, and every value reaches the reader through `get`.
-    ("src/interpreter/tile_operators/breaker_reader.rs", "shared cell of `dyn BreakingProducer`"),
-    # `Admission`'s region passed since the last pull, shared by an operator's gate and the
-    # forwarders that read it on reentry, while the consumer behind the gate is borrowed.
-    ("src/interpreter/scheduler.rs", "shared cell of `Projection`"),
+    # The shared consumers a thread is notifying, which `notify_shared` checks a notification
+    # against to find re-entry. What crosses it is a consumer's address, never a tile.
+    ("src/interpreter/notifications.rs", "ambient mutable state"),
+    # `Arrivals`, the regions an input has notified since they were last taken; see its type
+    # doc. `subscribe` installs its consumer on the input before the producer exists, and the cell
+    # connects the two; what crosses it is a region, never a tile.
+    ("src/interpreter/tile_operators/mod.rs", "shared cell of `Projection`"),
     # The operator-graph recorder, twice: the `thread_local!` and the cell inside
     # it each match the ambient-state shape. Necessary because `OperatorBase::new`
     # runs inside operator constructors, which take no context parameter; what
     # crosses the cell is graph structure, never a tile.
     ("src/interpreter/operator_graph.rs", "ambient mutable state"),
     ("src/interpreter/operator_graph.rs", "ambient mutable state"),
-    ("src/interpreter/tile_operators/cycle_slot.rs", "shared cell of `Option<Box<T>>`"),
-    ("src/interpreter/tile_operators/fanout.rs", "cell of `bool`"),
-    ("src/interpreter/tile_operators/fanout.rs", "shared cell of `usize`"),
-    ("src/interpreter/tile_operators/fanout.rs", "shared cell of `Box<dyn TileOperator>`"),
-    ("src/interpreter/tile_operators/fanout.rs", "shared cell of `Box<dyn TileOperator>`"),
+    # The flag that a thread is in a compiled program's dispatched run, twice: the
+    # `thread_local!` and the cell inside it. A debug build checks against it that no consumer
+    # is notified in the run, and the consumers a notification passes take no context
+    # parameter to carry it; what crosses it is one bit, never a tile.
+    ("src/interpreter/dispatcher.rs", "ambient mutable state"),
+    ("src/interpreter/dispatcher.rs", "ambient mutable state"),
+    ("src/interpreter/tile_operators/cycle_slot.rs", "shared cell of `Arc<T>`"),
+    # `BreakerHandle`, the dispatcher's handle on a pipeline's breaker; see its type doc. The
+    # driver calls the breaker through it, and what crosses it is a call, never a tile.
+    # A worker's handle on a `main` or tap sink's breaker, as `BreakerHandle` is on a chain's: the
+    # workers call it, and what crosses it is a call, never a tile.
+    # A pipeline's queue: its unclaimed and in-flight packages and the region they partition, which
+    # appends grow and claims and acknowledgements take from under the lock, on any thread. What
+    # crosses it is guards naming regions of the pipeline's input, never a tile.
+    ("src/interpreter/dispatcher.rs", "cell of `QueueState`"),
+    ("src/interpreter/dispatcher/scope.rs", "cell of `CheckPhase`"),
+    # The region a pipeline's breaker has pushed to its reader. A push of the breaker's final
+    # guard pushes what is not in it and grows it in one step, so two threads pushing for one
+    # pipeline push disjoint regions. What crosses it is a guard naming a region, never a tile.
+    ("src/interpreter/dispatcher.rs", "cell of `Option<TileGuard>`"),
+    # `Offers`, a scope's intake: what its input has offered and the scope has not queued, and the
+    # positions waiting for inputs. The scope and the entries in its body hold it, and a push the
+    # entries' pipelines do not take wakes the scope through it. What crosses it is guards of the
+    # scope's input, never a tile.
+    ("src/interpreter/dispatcher/loop_scope.rs", "shared cell of `Offered`"),
+    # `CompletionTarget`, the scope an unplaced entry in front of a loop's drive offers a push to,
+    # with the store's input, which the planner writes before the run. What crosses it is a scope's
+    # intake and a tiling, never a tile.
+    ("src/interpreter/dispatcher.rs", "shared cell of `Option<(Offers, Tiling)>`"),
+    # `Placement`'s scope: the intake of the scope an entry sits in, which the scope's run sets and
+    # clears. What crosses it is guards of the scope's input, never a tile.
+    ("src/interpreter/dispatcher.rs", "shared cell of `Option<Offers>`"),
+    # The lock a dispatcher's sleeping worker waits under; it guards no data.
+    ("src/interpreter/dispatcher.rs", "cell of `()`"),
+    # The notification caches in front of a pairing operator's inputs (`SharedDelivered`) and of
+    # an aligned operator's arms (`SharedAligned`): the regions each input has delivered, which the
+    # consumers in front of the inputs read and grow on each delivery. What crosses them is
+    # predicates, never a tile.
+    ("src/interpreter/notifications.rs", "shared cell of `Delivered`"),
+    ("src/interpreter/notifications.rs", "shared cell of `AlignedDelivered`"),
+    # `WholeOnceComplete::delivered`: which of a record's fields have delivered, set by each
+    # field's notification. What crosses it is one flag per field, never a tile.
+    ("src/interpreter/notifications.rs", "cell of `Vec<bool>`"),
+    # `MemoProducer::reading_input`: held shared by each consume while it reads the input and
+    # exclusively by a release of the input, so a release waits for the consumes in flight. It
+    # guards no data.
+    ("src/interpreter/tile_operators/fanout.rs", "cell of `()`"),
+    # The placement an entry and its breaker share, which the planner writes before a run; what
+    # crosses it is a pipeline's index. See `Placement`.
+    ("src/interpreter/dispatcher.rs", "shared cell of `Option<PipelineId>`"),
+    # What a dispatched run's `main` output answers, merged at the I/O boundary as a sink merges
+    # what it is handed; nothing reads it back into the graph. See `Collected`.
+    ("src/interpreter/dispatcher/plan.rs", "cell of `Option<Tile>`"),
+    # A scope's request and round or attempt state, which its request and step handlers advance
+    # one at a time. What crosses it is guards of the scope's input, never a tile.
+    ("src/interpreter/dispatcher/scope.rs", "cell of `LoopSchedule`"),
+    ("src/interpreter/dispatcher/scope.rs", "cell of `WriterPhase`"),
+    # The ordinary fan-out releases its slot lock before accessing the shared input producer.
+    ("src/interpreter/tile_operators/fanout.rs", "shared cell of `Box<dyn TileProducer>`"),
+    # A cyclic fan-out's store (`Store`, shared as `StoreCell`): its producer, held in a cell apart
+    # from the fan-out's state so a pull that re-enters through the store's recurrence finds it
+    # borrowed and reads the snapshot, and the release region that waits for the current
+    # operation's borrow to end, with wakers for scopes waiting on that borrow. What crosses
+    # them is the producer, a wake handle and a guard naming a region,
+    # never a tile passed between operators.
+    ("src/interpreter/tile_operators/fanout.rs", "cell of `Box<dyn TileProducer>`"),
+    ("src/interpreter/tile_operators/fanout.rs", "cell of `PendingStore`"),
+    # A breaker's own state. Several worker threads consume one breaker, so `get`,
+    # `consume_impl` and `release` take `&self` and change it under the lock
+    # (`src/interpreter/design-dispatcher.md`, "Shared native pipeline execution"). No other
+    # operator holds the producer, so nothing crosses the cell between operators.
+    ("src/interpreter/tile_operators/aggregate.rs", "cell of `Tile`"),
+    ("src/interpreter/tile_operators/aggregate.rs", "cell of `ExtractedAggregate`"),
+    ("src/interpreter/tile_operators/aggregate.rs", "cell of `MapAggregateState`"),
+    ("src/interpreter/tile_operators/extract_final.rs", "cell of `FinalValueState`"),
+    ("src/interpreter/tile_operators/fanout.rs", "cell of `Tile`"),
+    ("src/interpreter/tile_operators/rekey_sorted.rs", "cell of `RekeyState`"),
+    # A pipeline chain producer's own state. Several worker threads pull one pipeline's chain, so
+    # `get` and `release` change it through `&self` under the lock. No other operator holds the
+    # producer.
+    ("src/interpreter/tile_operators/combinators.rs", "cell of `Vec<HeldRow>`"),
+    ("src/interpreter/tile_operators/fan.rs", "cell of `ZipState`"),
+    ("src/interpreter/tile_operators/map.rs", "cell of `Option<HeldBeneathKeys>`"),
+    # Every producer's release state and its debug record of its last output (`ProducerBase`),
+    # which `release` and `get` change through `&self`; no other operator holds them.
+    ("src/interpreter/tile_operators/mod.rs", "cell of `Box<RwLock<TileGuard>>`"),
+    ("src/interpreter/tile_operators/mod.rs", "cell of `TileGuard`"),
+    ("src/interpreter/tile_operators/mod.rs", "cell of `Vec<RecordedAnswer>`"),
+    # A sink breaker's own state at the I/O boundary, which each consume changes through `&self`;
+    # nothing reads it back into the graph.
+    ("src/interpreter/tile_operators/sink_breaker.rs", "cell of `Hands`"),
+    ("src/interpreter/tile_operators/sink_breaker.rs", "shared cell of `HashMap<EntryKey, DeliveredIdentity>`"),
+    # A Cartesian iteration's state, twice: the producer's field and the field of its own leaf
+    # consumer (`CartesianSource`), which ingests arrivals from data sources at the I/O boundary into
+    # it. No other operator reaches the cell.
+    ("src/interpreter/tile_operators/iterate/cartesian.rs", "shared cell of `CartesianIteration`"),
+    ("src/interpreter/tile_operators/iterate.rs", "shared cell of `CartesianIteration`"),
+    # An HTTP route's requests from the dispatcher thread. A `Receiver` is not `Sync` and a data
+    # source is; each poll reaches it through `get_mut`. The external boundary; no operator's output
+    # crosses it.
+    ("src/interpreter/http_server.rs", "cell of `Receiver<RouteMessage>`"),
+    # `PRODUCER_COUNTERS`, the producer ID allocator; see its comment.
     ("src/interpreter/tile_operators/mod.rs", "ambient mutable state"),
     # The record of pulls in progress that the `get` wrapper checks each input's pull
-    # against, twice: the `thread_local!` and the cell inside it. A debug build only;
-    # what crosses it is the level a producer declares for each input, never a tile.
-    ("src/interpreter/tile_operators/mod.rs", "ambient mutable state"),
+    # against: the `thread_local!`. The cell inside it is spelled with its `std::cell`
+    # path, which the ambient pattern does not match. A debug build only; what crosses
+    # it is the level a producer declares for each input, never a tile.
     ("src/interpreter/tile_operators/mod.rs", "ambient mutable state"),
     ("src/interpreter/types/extent.rs", "shared cell of `Restriction`"),
     ("src/interpreter/types/extent.rs", "shared cell of `Restriction`"),
-    # The probe slot. Shared because the driver reads one table while every
-    # producer writes it, and the producer graph has no `&self` traversal that
-    # would let the driver collect per-producer buffers instead; what crosses it
-    # is a rendered row, never a tile passed between operators.
-    ("src/interpreter/value_probe.rs", "shared cell of `Option<ProbeTable>`"),
+    # The probe table inside `Probes`, which a `ProbeSlot` shares through an `Arc`. Shared because
+    # the publisher reads one table while every producer writes it, and the producer graph has no
+    # `&self` traversal that would let the publisher collect per-producer buffers instead; what
+    # crosses it is a rendered row, never a tile passed between operators.
+    ("src/interpreter/value_probe.rs", "cell of `Option<ProbeTable>`"),
 ]
 
 # Inner types that are legitimate by construction. Matched against the inner
@@ -140,10 +232,9 @@ ALLOWED_INNER = {
     # No entry here spells a *slot*. `Option<Box<dyn TileOperator>>` and the bare
     # `Box<dyn TileOperator>` are both deliberately absent, because either shape
     # hand-rolls what `CycleSlot` already is, and `CycleSlot` carries its own
-    # justification — a second copy has to argue for itself. `FanOut`'s owned
-    # input is the one live site of the bare form and is listed by path in
-    # `EXPECTED_EXCEPTIONS` instead, so allowing the *kind* would blanket-excuse
-    # every future hand-rolled one to save a single annotation.
+    # justification — a second copy has to argue for itself. No site holds either
+    # form, and allowing the *kind* would blanket-excuse every future hand-rolled
+    # one.
     "Option<Box<dyn TileProducer>>": "late-wired producer slot",
     "Option<Box<dyn TileProducer>>": "late-wired producer slot",
     # A fan-out and its branches are one logical operator; the shared state is
@@ -301,21 +392,32 @@ def _blank_test_items(code: str) -> str:
 
     The gated item is found by matching its braces (or its `;`, for a gated `use`),
     because a `#[cfg(test)]` is not always the trailing `mod tests` — it also gates
-    single functions mid-file.
+    single functions mid-file. A gated field or struct-literal entry has no braces of
+    its own: it ends at the first `,` outside brackets, or at the `}` that closes the
+    block it stands in, which must not be blanked past. The `>` of `->` and `=>` closes
+    no bracket.
     """
     out = list(code)
     for attr in CFG_TEST.finditer(code):
-        end, depth, started = attr.end(), 0, False
+        end, depth, started, nested = attr.end(), 0, False, 0
         while end < len(code):
             ch = code[end]
             if ch == "{":
                 depth, started = depth + 1, True
             elif ch == "}":
+                if depth == 0:
+                    break
                 depth -= 1
                 if depth == 0:
                     end += 1
                     break
-            elif ch == ";" and not started:
+            elif started:
+                pass
+            elif ch in "([<":
+                nested += 1
+            elif ch in ")]" or (ch == ">" and code[end - 1] not in "-="):
+                nested = max(nested - 1, 0)
+            elif ch == ";" or (ch == "," and nested == 0):
                 end += 1
                 break
             end += 1

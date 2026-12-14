@@ -1,3 +1,4 @@
+import std::http as http_api
 # A time-pinned view over a transactionally-fed collection.  `ledger` is fed
 # only inside transactions, so each element carries the commit time of the
 # transaction that fed it; /balance answers with the sum of deposits committed
@@ -9,18 +10,20 @@
 
 ledger: Feed({amount: Int})
 
-import std::http
+run std::http::serve(port="8080", method="POST", path="/deposit") as deposit
+deposit_replies: Feed(http_api::Response)
+run std::http::serve(port="8080", method="GET", path="/balance") as balance_route
+balance_route_replies: Feed(http_api::Response)
 
-deposit_reqs, deposit_resps = http.serve("8080", "POST", "/deposit")
-balance_reqs, balance_resps = http.serve("8080", "GET", "/balance")
-
-for req in deposit_reqs:
+for req in deposit::requests:
     with begin():
         ledger << (amount=req.body.amount)
-    deposit_resps[req.id] = "ok"
+    deposit_replies[req.id] = "ok"
 
-for req in balance_reqs:
-    with txn = begin():
-        deposits = ledger.restrict(\e -> e.time < txn::now())
+for req in balance_route::requests:
+    with t = begin():
+        deposits = ledger.restrict(\e -> e.time < t::now())
         balance = sum([e.amount for e in deposits])
-    balance_resps[req.id] = balance
+    balance_route_replies[req.id] = balance
+deposit::respond(deposit_replies)
+balance_route::respond(balance_route_replies)

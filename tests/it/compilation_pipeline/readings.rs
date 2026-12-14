@@ -12,11 +12,11 @@ use super::helpers::check_program_scalar;
 
 /// `root`, loaded against the std root, whose `std::random::next()` is the random reading.
 fn with_random(root: &str) -> LoadedProgram {
-    with_random_and(root, &[])
+    with_modules(root, &[])
 }
 
-/// [`with_random`] with the user modules `modules`, each a path and its text.
-fn with_random_and(root: &str, modules: &[(&str, &str)]) -> LoadedProgram {
+/// `root` loaded against the std root and the user modules `modules`, each a path and its text.
+fn with_modules(root: &str, modules: &[(&str, &str)]) -> LoadedProgram {
     let mut files = modules
         .iter()
         .fold(InMemory::default(), |files, (path, text)| {
@@ -27,7 +27,7 @@ fn with_random_and(root: &str, modules: &[(&str, &str)]) -> LoadedProgram {
         module: None,
         text: root.to_owned(),
     };
-    crate::it::std_root::load_against_std(root, &mut files)
+    LoadedProgram::load(root, &mut files)
 }
 
 #[rstest]
@@ -138,23 +138,34 @@ fn a_reading_in_a_refinement_under_a_loop_is_refused(#[case] root: &str) {
     );
 }
 
-/// Only a std module declares a `@Builtin` function, and only one whose path the compiler
-/// supplies a body for (`docs/chl-spec.md`, "9.16 The std root"), with clauses or without.
+/// Only a std module declares a `@Builtin`, and only one whose path the compiler supplies
+/// (`docs/chl-spec.md`, "9.16 The std root"): a function, with clauses or without, a type, or
+/// a value.
 #[rstest]
-#[case::with_a_clause(indoc! {"
+#[case::a_function_with_a_clause(indoc! {"
     @Builtin
     def next() => Int requires ObserveWorld
     next()
 "})]
-#[case::with_no_clause(indoc! {"
+#[case::a_function_with_no_clause(indoc! {"
     @Builtin
     def f() => Int
     1
 "})]
-fn a_builtin_function_outside_std_is_refused(#[case] code: &str) {
+#[case::a_type(indoc! {"
+    @Builtin
+    type Keys
+    1
+"})]
+#[case::a_value(indoc! {"
+    @Builtin
+    requests: Int
+    requests
+"})]
+fn a_builtin_outside_std_is_refused(#[case] code: &str) {
     super::helpers::check_compile_error(
         code,
-        "a `@Builtin` function is declared at a std module's top level",
+        "a `@Builtin` declaration stands only at a std module's top level",
     );
 }
 
@@ -187,16 +198,57 @@ fn a_builtin_function_the_compiler_does_not_supply_is_refused() {
     );
 }
 
+/// A std module's `@Builtin` type or value is one the compiler supplies by its path.
+#[rstest]
+#[case::a_type(
+    indoc! {"
+        @Builtin
+        pub type Ticks
+        pub one = 1
+    "},
+    "the compiler supplies no type `std::extra::Ticks`"
+)]
+#[case::a_value(
+    indoc! {"
+        @Builtin
+        ticks: Int
+        pub one = ticks
+    "},
+    "the compiler supplies no value `std::extra::ticks`"
+)]
+fn a_builtin_declaration_the_compiler_does_not_supply_is_refused(
+    #[case] module: &str,
+    #[case] expected: &str,
+) {
+    let root = RootFile {
+        path: "main.cambra".to_owned(),
+        module: None,
+        text: indoc! {"
+            import std::extra
+            extra::one
+        "}
+        .to_owned(),
+    };
+    let program =
+        LoadedProgram::load_with_std(root, &mut InMemory::default(), &[("std::extra", module)]);
+    let errors = super::modules::compile_errors(&program);
+    assert!(errors.contains(expected), "{errors}");
+}
+
 /// A reading requires `ObserveWorld`, which only the run supplies: a module whose top level takes
 /// one is run, and one whose functions take one is imported (`docs/chl-spec.md`, "Inputs from
 /// outside the program").
-#[test]
-fn a_module_whose_top_level_takes_a_reading_is_run() {
-    let stamps = indoc! {"
-        import std::random
-        pub first = random::next()
-    "};
-    let errors = super::modules::compile_errors(&with_random_and(
+#[rstest]
+#[case::random(indoc! {"
+    import std::random
+    pub first = random::next()
+"})]
+#[case::time(indoc! {"
+    import std::time
+    pub first = time::now()
+"})]
+fn a_module_whose_top_level_takes_a_reading_is_run(#[case] stamps: &str) {
+    let errors = super::modules::compile_errors(&with_modules(
         indoc! {"
             import stamps
             stamps::first
@@ -209,21 +261,28 @@ fn a_module_whose_top_level_takes_a_reading_is_run() {
     );
 }
 
-#[test]
-fn a_module_whose_functions_take_readings_is_imported() {
-    let stamps = indoc! {"
-        import std::random
-        pub def pair():
-            (random::next(), random::next())
-    "};
-    let program = with_random_and(
-        indoc! {"
-            import stamps
-            p = stamps::pair()
-            p.0 != p.1
-        "},
-        &[("stamps", stamps)],
-    );
+#[rstest]
+#[case::random(indoc! {"
+    import std::random
+    pub def pair():
+        (random::next(), random::next())
+"}, indoc! {"
+    import stamps
+    p = stamps::pair()
+    p.0 != p.1
+"})]
+#[case::time(indoc! {"
+    import std::time
+    pub def pair():
+        t = time::now()
+        (t, time::from_unix_nanoseconds(time::unix_nanoseconds(t)))
+"}, indoc! {"
+    import stamps
+    p = stamps::pair()
+    p.0 == p.1
+"})]
+fn a_module_whose_functions_take_readings_is_imported(#[case] stamps: &str, #[case] root: &str) {
+    let program = with_modules(root, &[("stamps", stamps)]);
     check_program_scalar(&program, Value::Bool(true));
 }
 
@@ -242,7 +301,7 @@ fn a_module_whose_functions_take_readings_is_imported() {
 "})]
 #[case::a_transaction(indoc! {"
     import std::random
-    stock: Mut(Int, Txn) := 0
+    stock: Cell(Int) := 0
     for n in [1, 2, 3]:
         with begin():
             stock := random::next()
@@ -293,7 +352,7 @@ fn a_reading_in_a_writer(#[case] root: &str) {
 "})]
 #[case::a_block_that_writes_then_feeds(indoc! {"
     import std::random
-    t: Mut(Int, Txn) := 0
+    t: Cell(Int) := 0
     ys: Feed(_)
     for x in [1, 2]:
         with begin():
@@ -404,8 +463,5 @@ const PAIRS: &str = indoc! {"
 "})]
 #[timeout(Duration::from_secs(10))]
 fn each_call_of_a_function_value_takes_its_own_reading(#[case] root: &str) {
-    check_program_scalar(
-        &with_random_and(root, &[("pairs", PAIRS)]),
-        Value::Bool(true),
-    );
+    check_program_scalar(&with_modules(root, &[("pairs", PAIRS)]), Value::Bool(true));
 }

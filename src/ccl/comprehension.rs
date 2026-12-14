@@ -41,6 +41,7 @@
 //! records resolve an error to a span whether or not the compile captures
 //! provenance.
 
+use crate::ccl::Duplicate;
 use crate::ccl::{
     BinOpKind, Expr, Generator, LogicKind, Name, Occurrence, SharedHoleMint, Type, TypedBinding,
     TypedExprNode, anf,
@@ -86,8 +87,8 @@ impl Rewrite<'_> {
         let comprehension = matches!(e.node, TypedExprNode::Comprehension { .. });
         self.depth += usize::from(comprehension);
         // A refinement predicate is a term like any other and can hold a
-        // comprehension — `lower_groupby` copies its collection into one, and
-        // that collection is whatever the program iterated.
+        // comprehension, such as one inside a group-by's key function, which
+        // `lower_groupby` copies into one.
         e.walk_type_slots_mut(|t| self.ty(t));
         e.walk_children_mut(|c| self.expr(c));
         if is_loop(e) {
@@ -182,12 +183,12 @@ fn index_loop(e: &mut Expr) {
     let position = Name::iter_record();
     let read = Expr::apply(Expr::var(position.clone()), source);
     let step = Expr::apply(read, body);
-    let TypedExprNode::Lambda { param, body } =
+    let TypedExprNode::Lambda { params, body } =
         Expr::lambda(position, Occurrence::mint(), Type::Hole, step).node
     else {
         unreachable!("Expr::lambda builds a Lambda")
     };
-    *e = Expr::preserve(id, TypedExprNode::Lambda { param, body });
+    *e = Expr::preserve(id, TypedExprNode::Lambda { params, body });
     e.user_annotation = annotation;
 }
 
@@ -271,7 +272,7 @@ fn encode(
     // The filter's copy of the source is taken before the body's is stamped: a copy of a
     // minted tree stays structurally equal to its origin, which is what lets inference dedup
     // the predicate-side refinements against the body-side ones.
-    let pred_source = pred_op.as_ref().map(|_| source.clone());
+    let pred_source = pred_op.as_ref().map(|_| source.duplicate());
 
     // An **unfiltered** comprehension iterates exactly the domain of the collection its
     // generator walks, and nothing in the encoded shape says so: the `▷` records only
@@ -314,7 +315,7 @@ fn encode(
         // scope.
         let read = match &iter_dom {
             Some(shared) => read.with_user_annotation(Type::Fun {
-                name: Some(Name::fresh("__src_k")),
+                binder: crate::ccl::FunBinder::Whole(Name::fresh("__src_k")),
                 fun_kind: FunKind::Data(None),
                 domain: Box::new(shared.clone()),
                 codomain: Box::new(Type::Hole),
@@ -334,11 +335,17 @@ fn encode(
         (Some(pred_op), Some(pred_source)) => {
             // The refinement's element is the reserved `REFINEMENT_BINDER`, the position the
             // filter is read at; the predicate is a bare boolean expression, not a lambda.
+            // The predicate's lambda binds the generator's element too, at a second place, so it
+            // binds a name of its own
+            // (`src/ccl/design/type-inference.md`, "Every binder is bound in one place").
+            let mut pred_lambda =
+                // A copy of the generator's occurrence, as the predicate's binder is a copy of
+                // the generator's.
+                per_element_lambda(&binding.duplicate(), binding.occurrence.duplicate(), pred_op);
+            crate::ccl::scope::freshen_bound_names(&mut pred_lambda, crate::ccl::Ids::Fresh);
             let pred_expr = Expr::apply(
                 Expr::apply(Expr::var(Name::elem()), unbox(pred_source)),
-                // The predicate's lambda is a second binder for the same generator, a copy
-                // of its occurrence.
-                per_element_lambda(&binding, binding.occurrence.clone(), pred_op),
+                pred_lambda,
             );
             // A refined parameter is `cast(refined_data_fun, λ outer_var → body_expr)`, a
             // type-level assertion of the predicate-refined domain. The refinement is carried
@@ -354,7 +361,7 @@ fn encode(
             let unrefined_lambda =
                 Expr::lambda(outer_var, Occurrence::mint(), Type::Hole, body_expr)
                     .with_user_annotation(Type::Fun {
-                        name: None,
+                        binder: crate::ccl::FunBinder::None,
                         fun_kind: result_kind.clone(),
                         domain: Box::new(Type::Hole),
                         codomain: Box::new(Type::Hole),
@@ -368,7 +375,7 @@ fn encode(
         // counterpart of the filtered branch's `refined_data_fun` cast target.
         _ => Expr::lambda(outer_var, Occurrence::mint(), Type::Hole, body_expr)
             .with_user_annotation(Type::Fun {
-                name: None,
+                binder: crate::ccl::FunBinder::None,
                 fun_kind: result_kind,
                 domain: Box::new(iter_dom.unwrap_or(Type::Hole)),
                 codomain: Box::new(Type::Hole),
@@ -462,7 +469,7 @@ fn encode_curried(
     // The filter's nest binds each generator a second time, so its binders are copies, and the
     // element's nest takes the generators' own.
     let (pred_bindings, pred_sources) = if pred_op.is_some() {
-        (bindings.clone(), sources.clone())
+        (bindings.duplicate(), sources.duplicate())
     } else {
         (Vec::new(), Vec::new())
     };
@@ -475,7 +482,11 @@ fn encode_curried(
         // read as it types the element: by `uncurry`'s dependent scheme, with no positional
         // projection to type ahead of knowing the domain's shape.
         Some(pred_op) => {
-            let filter = flattened_nest(pred_bindings, pred_sources, &ids, pred_op, holes, false);
+            let mut filter =
+                flattened_nest(pred_bindings, pred_sources, &ids, pred_op, holes, false);
+            // The filter's nest binds each generator a second time, so it binds names of its
+            // own (`src/ccl/design/type-inference.md`, "Every binder is bound in one place").
+            crate::ccl::scope::freshen_bound_names(&mut filter, crate::ccl::Ids::Fresh);
             let pred_expr = Expr::apply(Expr::var(Name::elem()), filter);
             make_cast(
                 flat,
@@ -533,8 +544,8 @@ fn flattened_nest(
 /// `λ target → body` at a generator's binder, at `occurrence`.
 ///
 /// The binder is the one lowering put on the generator, so the lambda it becomes
-/// binds the same [`Name`] the element and the guards already reference — which
-/// is what keeps this phase from needing to rename anything it did not mint.
+/// binds the same [`Name`] the element and the guards already reference. A filter's
+/// lambda is a second binding of it, which the filter's builder renames.
 fn per_element_lambda(target: &TypedBinding, occurrence: Occurrence, body: Expr) -> Expr {
     debug_assert!(
         target.user_annotation.is_none(),
@@ -547,7 +558,7 @@ fn per_element_lambda(target: &TypedBinding, occurrence: Occurrence, body: Expr)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ccl::lower::{LoweringContext, lower_stmts};
+    use crate::ccl::lower::LoweringContext;
     use crate::ccl::symbolic::symbolic;
     use crate::ccl::uniquify;
     use crate::ccl::{PredicateId, ccl_utils::walk_refined_predicates};
@@ -559,12 +570,12 @@ mod tests {
     /// comprehension alone.
     fn encoded(code: &str) -> String {
         let mut lctx = LoweringContext::default();
-        let module = chl_parser::parse_module(chl_parser::FileId::ROOT, code)
-            .into_result()
-            .expect("parse failed");
-        let lowered = lower_stmts(&module, &mut lctx)
-            .into_result()
-            .expect("lowering failed");
+        let lowered = crate::ccl::lower::modules::lower_program(
+            &crate::ccl::load::LoadedProgram::test(code),
+            &mut lctx,
+        )
+        .into_result()
+        .expect("lowering failed");
         let out = run(uniquify::run(lowered), lctx.shared_holes());
         symbolic(&out)
     }
@@ -687,12 +698,12 @@ mod tests {
     )]
     fn no_binding_stands_inside_a_predicate(#[case] code: &str) {
         let mut lctx = LoweringContext::default();
-        let module = chl_parser::parse_module(chl_parser::FileId::ROOT, code)
-            .into_result()
-            .expect("parse failed");
-        let lowered = lower_stmts(&module, &mut lctx)
-            .into_result()
-            .expect("lowering failed");
+        let lowered = crate::ccl::lower::modules::lower_program(
+            &crate::ccl::load::LoadedProgram::test(code),
+            &mut lctx,
+        )
+        .into_result()
+        .expect("lowering failed");
         let out = run(anf::run(uniquify::run(lowered)), lctx.shared_holes());
         assert_eq!(lets_in_predicates(&out), 0, "{}", symbolic(&out));
     }

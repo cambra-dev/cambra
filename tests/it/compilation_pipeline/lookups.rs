@@ -51,6 +51,13 @@ fn int_to_uint_of_a_negative_int_panics() {
     check_scalar("int_to_uint(0 - 1)", Value::UInt(0))
 }
 
+/// No `UInt` equals an `Int` above `u64::MAX` either.
+#[test]
+#[should_panic(expected = "int_to_uint applied to the Int 18446744073709551616, above u64::MAX")]
+fn int_to_uint_past_the_largest_uint_panics() {
+    check_scalar("int_to_uint(2 ** 64)", Value::UInt(0))
+}
+
 /// A checked lookup's key is bounded by the range's base, `UInt`, so a key inside the range
 /// answers `some`.
 #[test]

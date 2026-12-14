@@ -12,12 +12,12 @@ ci_fmt() {
 # targets regardless. That extra target-checking is why `ci_fast` drops
 # `--all-targets` for the local iteration loop (it is kept here so the full gate
 # still lints test code).
-ci_clippy() { cargo clippy -p cambra -p chl-parser -p chl-interp -p cambra-lsp --all-targets -- -D warnings; }
+ci_clippy() { cargo clippy -p cambra -p chl-int -p chl-parser -p chl-interp -p cambra-lsp --all-targets -- -D warnings; }
 # Same lint, in release. The debug checks never compile the test target in
 # release, so a `#[cfg(debug_assertions)]`-gated item referenced by ungated code
 # (e.g. a test calling a debug-only fn) only breaks here. `-- -D warnings` is
 # scoped to our crate, not deps.
-ci_clippy_release() { cargo clippy -p cambra -p chl-parser -p chl-interp -p cambra-lsp --release --all-targets -- -D warnings; }
+ci_clippy_release() { cargo clippy -p cambra -p chl-int -p chl-parser -p chl-interp -p cambra-lsp --release --all-targets --features cambra/compiler-scaling -- -D warnings; }
 # The library with `test-helpers` on, and the differential oracle, the one target that turns
 # it on. The passes above compile the library without features, as a consumer builds it, and
 # under `cfg(test)`, as the suite does; neither turns the feature on, and the oracle is
@@ -42,7 +42,7 @@ ci_clippy_oracle() { cargo clippy -p cambra --features test-helpers --lib --test
 # `--no-fail-fast` because the suite is many binaries: without it the first failing binary
 # ends the run and the rest never execute, so a red run reports the failure it found plus
 # an unknown number it did not look for.
-ci_test() { .github/scripts/order-followup/order_followup.py cargo test -p cambra -p chl-parser -p chl-interp -p cambra-lsp -q --no-fail-fast; }
+ci_test() { .github/scripts/order-followup/order_followup.py cargo test -p cambra -p chl-int -p chl-parser -p chl-interp -p cambra-lsp -q --no-fail-fast; }
 # The suite with `debug_assertions` off, which no other gate runs: `ci_test`
 # runs it on, and `ci_clippy_release` lints that configuration without running
 # it. A check compiled out here and nowhere else makes two compilers, and the
@@ -50,8 +50,8 @@ ci_test() { .github/scripts/order-followup/order_followup.py cargo test -p cambr
 # pinning a `debug_assert!` passes in the build where the assert fires and only
 # there, and a debug-only path that mints a `NodeId` shifts every id after it.
 # Behavior that depends on *optimization* is out of scope: `profile.no-assertions`
-# keeps `dev`'s `opt-level`, and GitHub raises it for speed alone.
-ci_test_no_assertions() { .github/scripts/order-followup/order_followup.py cargo test -p cambra -p chl-parser -p chl-interp -p cambra-lsp -q --no-fail-fast --profile no-assertions; }
+# optimizes as `profile.dev` does.
+ci_test_no_assertions() { .github/scripts/order-followup/order_followup.py cargo test -p cambra -p chl-int -p chl-parser -p chl-interp -p cambra-lsp -q --no-fail-fast --profile no-assertions; }
 # The formal model (`formal/`): building it is what elaborates every theorem,
 # evaluates every `#guard`, and checks every headline result's axiom list
 # (`CclFormal/Axioms.lean`) in the Lean development, and the differential tests
@@ -80,22 +80,6 @@ ci_formal() {
   # that compared nothing is indistinguishable from one that compared
   # everything: the test line reports neither.
   cargo test -q --features test-helpers --test differential_oracle -- --nocapture
-}
-# Refinement subtyping decides a structural deficit by asking `z3`
-# (`src/ccl/infer/solver/smt.rs`), spawned as a subprocess. Without the binary
-# every query fails and the thread's solver slot poisons, which shows up as
-# dozens of unrelated test failures reporting an OS error that never names z3 —
-# so this gate says it once, up front, instead. The `lake` precedent skips;
-# this one cannot, because a missing solver does not make a gate a no-op, it
-# makes the suite red.
-ci_solver() {
-  if ! command -v z3 >/dev/null 2>&1; then
-    echo "ci_solver: no \`z3\` on PATH — refinement subtyping runs queries against it," >&2
-    echo "  so the test suite fails with Process { message: \"No such file or directory\" }." >&2
-    echo "  Install it from https://github.com/Z3Prover/z3/releases and put it on PATH;" >&2
-    echo "  .github/workflows/ci.yml pins the release CI installs." >&2
-    return 1
-  fi
 }
 # The editor grammars (`editors/`) against the lexer: `dump_tokens` prints the
 # lexer's highlight spans over every `.cambra` file under `tests/` and
@@ -184,13 +168,14 @@ ci_vscode() {
 }
 ci_doc() {
   RUSTDOCFLAGS="-A warnings -D rustdoc::broken_intra_doc_links" \
-    cargo doc -p cambra -p chl-parser -p chl-interp -p cambra-lsp --no-deps
+    cargo doc -p cambra -p chl-int -p chl-parser -p chl-interp -p cambra-lsp --no-deps
 }
 # The frontend's correctness checks: typecheck and vitest. `ci_web` and
 # `ci_fast` both call this, so the fast tier's web coverage is a subset of the
-# full gate's rather than a second list that drifts from it. Requires npm;
-# skipped (not failed) when npm is absent so the Rust-only local path still
-# works.
+# full gate's rather than a second list that drifts from it. Vitest's setup
+# dumps every gallery program through `cargo test` (`web/src/__fixtures__/dumps.ts`);
+# `CAMBRA_SNAPSHOT_PROFILE` names the profile to reuse. Requires npm; skipped
+# (not failed) when npm is absent so the Rust-only local path still works.
 ci_web_tests() {
   if ! command -v npm > /dev/null 2>&1; then
     echo "ci_web_tests: npm not found; skipping web frontend checks" >&2
@@ -245,56 +230,6 @@ ci_web() {
       echo "  (the bundle also embeds editors/vscode/syntaxes/cambra.tmLanguage.json and editors/highlight-classes.json)" >&2
       exit 1
     fi
-  )
-}
-# Golden-fixture drift gate: regenerate the frontend's snapshot fixtures into a
-# temp dir through the same script the fix path uses (regen-fixtures.sh, driven
-# by scripts/fixtures.manifest) and fail on any byte difference from the
-# committed copies. The fix on an intended wire change is the script itself:
-#   web/scripts/regen-fixtures.sh   # then commit the diff
-# (Cross-process dump determinism — the property this gate relies on — is
-# pinned corpus-wide by tests/it/inspector_goldens.rs under ci_test.)
-ci_fixtures() {
-  (
-    tmp="$(mktemp -d)"
-    trap 'rm -rf "${tmp}"' EXIT
-    # A regen failure is a BUILD error, not fixture drift — bail before the
-    # comparisons below, which read "absent from the temp dir" as a fixture
-    # problem. Falling through would report the empty/partial temp dir as drift
-    # and, worse, name every unreached fixture an "orphan" and advise deleting
-    # it — its manifest row is fine, regen just never got there. Checked
-    # explicitly (`if !`) rather than via `set -e`: `ci_all` calls this gate on
-    # the left of a `||`, which suppresses errexit for this whole subshell.
-    if ! web/scripts/regen-fixtures.sh "${tmp}"; then
-      echo "ci_fixtures FAILED: fixture regeneration failed (see the error above) — a build/regen failure, NOT fixture drift" >&2
-      exit 1
-    fi
-    fix="web/src/__fixtures__"
-    drifted=0
-    for f in "${tmp}"/*.snapshot.json; do
-      name="$(basename "${f}")"
-      # cmp + a short excerpt, not a full `git diff`: a drifted snapshot diff
-      # is thousands of lines and buries which fixture failed.
-      if ! cmp -s "${fix}/${name}" "${f}"; then
-        committed_size="$(wc -c < "${fix}/${name}")"
-        regen_size="$(wc -c < "${f}")"
-        echo "ci_fixtures FAILED: fixture drift: ${name} (committed ${committed_size} bytes vs regenerated ${regen_size} bytes)" >&2
-        diff -u "${fix}/${name}" "${f}" | head -n 12 >&2 || true
-        echo "  re-bless via: web/scripts/regen-fixtures.sh, then commit the diff" >&2
-        echo "  (if web/src/ changed too: cd web && npm run build, then commit dist/index.html — ci_web compares it)" >&2
-        drifted=1
-      fi
-    done
-    # Orphan check: a committed fixture with no manifest row would otherwise be
-    # compared against nothing and rot silently.
-    for committed in "${fix}"/*.snapshot.json; do
-      name="$(basename "${committed}")"
-      if [[ ! -f "${tmp}/${name}" ]]; then
-        echo "ci_fixtures FAILED: orphan fixture: ${name} is committed but has no row in web/scripts/fixtures.manifest (add the row or delete the fixture)" >&2
-        drifted=1
-      fi
-    done
-    exit "${drifted}"
   )
 }
 # Installed npm packages and the VS Code `ci_vscode` downloads are not the
@@ -355,6 +290,24 @@ ci_shared_state() {
   python3 .github/scripts/shared-state/check_shared_state.py || return 1
 }
 
+# Peak RSS of the ordinary release compiler is independent of the test build's
+# assertions and parallel test load. The release Clippy pass lints the driver.
+ci_compiler_scaling() {
+  if ! python3 tools/compiler-scaling/run.py --check-platform; then
+    if [[ -n "${CI:-}" ]]; then
+      echo "ci_compiler_scaling: unsupported measurement platform under CI" >&2
+      return 1
+    fi
+    echo "ci_compiler_scaling: compiler scaling not checked on this platform" >&2
+    return 0
+  fi
+  python3 -m unittest discover -s tools/compiler-scaling -p 'test_*.py' || return 1
+  cargo build --release --features compiler-scaling --example compiler-scaling || return 1
+  local target="${CARGO_TARGET_DIR:-target}"
+  python3 tools/compiler-scaling/run.py --binary "${target}/release/examples/compiler-scaling" \
+    --output "${target}/compiler-scaling.tsv"
+}
+
 # Fast inner-loop gate for local iteration: format, lint (debug, lib+bins only),
 # the frontend's typecheck and tests, and the Rust suite. Skips the phases whose
 # cost is compile-bound and rarely relevant mid-iteration — the release clippy
@@ -377,17 +330,13 @@ ci_fast() {
   ci_fmt || failed=1
   # Lib+bins only (no --all-targets) — see the comment on `ci_clippy`.
   # shellcheck disable=SC2310
-  { cargo clippy -p cambra -p chl-parser -p chl-interp -p cambra-lsp -- -D warnings; } || failed=1
-  # Before `ci_test`, so a missing solver reads as one line rather than as the
-  # suite's failures.
-  # shellcheck disable=SC2310
-  ci_solver || failed=1
-  # Ahead of `ci_test`: the frontend checks are the cheapest in the set, so a
-  # broken `.ts` reports in seconds rather than after the Rust suite.
-  # shellcheck disable=SC2310
-  ci_web_tests || failed=1
+  { cargo clippy -p cambra -p chl-int -p chl-parser -p chl-interp -p cambra-lsp -- -D warnings; } || failed=1
   # shellcheck disable=SC2310
   ci_test || failed=1
+  # After `ci_test`: the frontend's tests dump the gallery programs through the
+  # suite's build (`web/src/__fixtures__/dumps.ts`), which is then in place.
+  # shellcheck disable=SC2310
+  ci_web_tests || failed=1
   exit "${failed}"
 }
 
@@ -421,10 +370,6 @@ ci_all() {
   # shellcheck disable=SC2310
   # intentional: || captures failure without exiting
   ci_doc || failed="${failed} doc"
-  # Before `ci_test`, for the reason `ci_solver`'s own comment gives.
-  # shellcheck disable=SC2310
-  # intentional: || captures failure without exiting
-  ci_solver || failed="${failed} solver"
   # Before `ci_test`, so the oracle binary exists by the time the suite runs:
   # the differential tests skip themselves without it, and a skip in the middle
   # of the gate is the failure mode this step exists to remove.
@@ -439,7 +384,7 @@ ci_all() {
   ci_test_no_assertions || failed="${failed} test_no_assertions"
   # shellcheck disable=SC2310
   # intentional: || captures failure without exiting
-  ci_fixtures || failed="${failed} fixtures"
+  ci_compiler_scaling || failed="${failed} compiler_scaling"
   # shellcheck disable=SC2310
   # intentional: || captures failure without exiting
   ci_web || failed="${failed} web"

@@ -6,8 +6,8 @@
 //! [`crate::ccl::comprehension`]'s, which runs after A-normalization. What
 //! lowering settles is what only the surface AST can answer: a target that
 //! names no value, a guard before any generator, and which names a body or
-//! guard reads as a comprehension local rather than as a transactional mutable
-//! variable.
+//! guard reads as a comprehension local rather than as a root
+//! cell.
 
 use super::*;
 use crate::{
@@ -19,7 +19,7 @@ use crate::{
 /// [`Comprehension`](TypedExprNode::Comprehension) node.
 ///
 /// Generators stay in source order. Each generator's target shadows a like-spelled
-/// transactional mutable variable over the clauses to its right and over the
+/// root cell over the clauses to its right and over the
 /// element, which is the scope [`crate::ccl::scope`] gives it: `[x for x in
 /// xs]` reads `x` in the element as the comprehension local.
 pub(super) fn lower_list_comp(
@@ -144,7 +144,8 @@ fn lower_clauses(
                     "comprehension `if` clause must follow a `for` clause",
                 ));
             }
-            let guard = lower_expr(guard, ctx)?;
+            // The comprehension phase copies the guard into the filtered domain's predicate.
+            let guard = ctx.with_copied_term(|ctx| lower_expr(guard, ctx))?;
             out.last_mut()
                 .expect("checked non-empty above")
                 .guards
@@ -202,7 +203,7 @@ mod tests {
     )]
     fn test_lower_list_comp(#[case] code: &str, #[case] expected: &str) {
         let stmts = parse_module(code);
-        let ccl = lower_stmts(&stmts, &mut LoweringContext::default())
+        let ccl = lower_stmts(&stmts, &mut std_context())
             .into_result()
             .expect("lowering failed");
         assert_eq!(symbolic(&ccl), expected);
@@ -217,14 +218,14 @@ mod tests {
     )]
     fn test_lower_generator_expr(#[case] code: &str, #[case] expected: &str) {
         let expr = parse_expr(code);
-        let ccl = lower_expr(&expr, &mut LoweringContext::default()).expect("lowering failed");
+        let ccl = lower_expr(&expr, &mut std_context()).expect("lowering failed");
         assert_eq!(symbolic(&ccl), expected);
     }
 
     /// A source call nested inside a larger expression lowers correctly.
     #[test]
     fn test_lower_source_in_list_comp() {
-        let mut ctx = LoweringContext::default();
+        let mut ctx = std_context();
         ctx.register_source("src", stub_source("src"));
         let stmts = parse_module("[x for x in src()]");
         let ccl = lower_stmts(&stmts, &mut ctx)

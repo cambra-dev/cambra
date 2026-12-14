@@ -199,7 +199,9 @@ impl Walk {
                 self.target(target);
                 self.expr(value);
             }
-            Stmt::Declare { target, annotation } => {
+            Stmt::Declare {
+                target, annotation, ..
+            } => {
                 self.target(target);
                 self.annotation(annotation);
             }
@@ -253,6 +255,7 @@ impl Walk {
                     }
                 });
             }
+            Stmt::BuiltinType { .. } => {}
             Stmt::TypeDecl(decl) => match &decl.body {
                 TypeDeclBody::Constructors(ctors) => ctors
                     .iter()
@@ -321,10 +324,7 @@ impl Walk {
     fn target(&mut self, target: &Spanned<AssignTarget>) {
         match &target.node {
             AssignTarget::Tuple(parts) => parts.iter().for_each(|p| self.target(p)),
-            AssignTarget::Subscript { target, index } => {
-                self.expr(target);
-                self.expr(index);
-            }
+            AssignTarget::Projected(path) => self.expr(path),
             AssignTarget::Name(_) | AssignTarget::Qualified(_) | AssignTarget::Constructor(_) => {}
         }
     }
@@ -454,7 +454,9 @@ impl Walk {
                 self.expr(left);
                 self.expr(right);
             }
-            Expr::UnaryOp { operand, .. } => self.expr(operand),
+            Expr::Borrow(operand) | Expr::UnaryOp { operand, .. } | Expr::Unwrap(operand) => {
+                self.expr(operand)
+            }
             Expr::BoolOp { operands, .. } => operands.iter().for_each(|o| self.expr(o)),
             Expr::Compare {
                 left, comparators, ..
@@ -543,7 +545,7 @@ fn target_spelling(target: &AssignTarget) -> SmolStr {
             SmolStr::new(format!("({})", parts.join(", ")))
         }
         AssignTarget::Qualified(q) => qualified(&q.qualifier, &q.name),
-        AssignTarget::Subscript { .. } | AssignTarget::Constructor(_) => SmolStr::new_static("_"),
+        AssignTarget::Projected(_) | AssignTarget::Constructor(_) => SmolStr::new_static("_"),
     }
 }
 

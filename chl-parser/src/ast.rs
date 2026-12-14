@@ -3,6 +3,7 @@
 //! AST shape choices are specified in `chl-parser/design-chl-parser.md`,
 //! "Stage 3 — AST (`ast.rs`)". Type-expression nodes retain syntax for lowering to interpret.
 
+use chl_int::Int;
 use smol_str::SmolStr;
 
 pub use super::source_map::FileId;
@@ -191,10 +192,14 @@ pub enum Stmt {
     ///
     /// A feed is the one binding introduced before anything gives it a value: the
     /// statements that feed it give it one (`docs/chl-spec.md`, "3.7 Feed operator `<<`").
-    /// Which annotations may be declared this way is lowering's to decide.
+    /// Under `@Builtin` the compiler gives it its value. Which annotations may be declared this
+    /// way is lowering's to decide.
     Declare {
         target: Spanned<AssignTarget>,
         annotation: TypeAnnotation,
+        /// The `@Builtin` decorator on the line above: the compiler supplies the value
+        /// (`docs/chl-spec.md`, "9.16 The std root").
+        builtin: Option<Span>,
     },
 
     /// Augmented assignment: `target op= value`, e.g. `x += 1`.
@@ -209,8 +214,7 @@ pub enum Stmt {
     /// assignment as a store introduction (first `:=` to a name) or a store write
     /// (subsequent), so lowering never has to guess `MutWrite`-vs-`Let` from a
     /// name registry. The annotation is optional: bare `x := 0` is an induction
-    /// accumulator (domain inferred), `x: Mut(V, Txn) := 0` a transactional
-    /// mutable variable (the annotation carries the `Txn` domain, exactly as before).
+    /// accumulator, and `x: Cell(V) := 0` a cell in the default realm.
     MutAssign {
         target: Spanned<AssignTarget>,
         annotation: Option<TypeAnnotation>,
@@ -306,6 +310,14 @@ pub enum Stmt {
         /// The `@Builtin` decorator on the line above: the compiler supplies the body, which is
         /// empty (`docs/chl-spec.md`, "9.16 The std root").
         builtin: Option<Span>,
+    },
+
+    /// `@Builtin type N`: a type the compiler supplies, declared by a std module
+    /// (`docs/chl-spec.md`, "9.16 The std root").
+    BuiltinType {
+        name: Spanned<SmolStr>,
+        /// The `@Builtin` decorator on the line above.
+        builtin: Span,
     },
 
     /// `type N(P…):` over constructor lines, or `type N(P…) = R` (`docs/chl-spec.md`,
@@ -614,11 +626,18 @@ pub enum PayloadPattern {
 /// A nominal type declaration ([`Stmt::TypeDecl`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TypeDecl {
+    /// `abstract` after `pub`: another module holds the type's values but neither builds nor
+    /// matches them, and reaches neither `new` nor `extract` (`docs/chl-spec.md`, "9.5
+    /// Visibility").
+    pub abstract_kw: Option<Span>,
     /// The capitalized type name.
     pub name: Spanned<SmolStr>,
     /// The type parameters, `T` in `type Option(T):`, each with its kind where it states one:
     /// a family parameter's is a kind arrow, `V: K => Type`.
     pub params: Vec<TypeParam>,
+    /// What every application of the type requires of its arguments, `requires forall (k: K)
+    /// V(k) <: U` (`docs/chl-spec.md`, "Declaring a nominal type"); empty without a clause.
+    pub requires: Vec<Spanned<Requirement>>,
     pub body: TypeDeclBody,
 }
 
@@ -647,6 +666,9 @@ pub struct ImplBlock {
     /// The block's `def`s, each a [`Stmt::FunctionDef`], or one under [`Stmt::Pub`]. Empty
     /// for a head written with no block, an instance of a trait that declares no function.
     pub defs: Vec<Spanned<Stmt>>,
+    /// The `@Builtin` decorator on the line above an instance: the compiler supplies the
+    /// instance's functions (`docs/chl-spec.md`, "9.16 The std root").
+    pub builtin: Option<Span>,
 }
 
 /// A trait declaration ([`Stmt::TraitDecl`]).
@@ -659,8 +681,12 @@ pub struct TraitDecl {
     /// What every instance of the trait requires of its operands, `Equatable(A, B)` in
     /// `trait Ordered(A, B) requires Equatable(A, B):`.
     pub requires: Vec<Spanned<Requirement>>,
-    /// The body's lines, in source order.
+    /// The body's lines, in source order. Empty for a trait written with no body, which
+    /// associates no type and declares no function.
     pub items: Vec<TraitItem>,
+    /// The `@Builtin` decorator on the line above: the compiler answers the trait for types
+    /// beyond its instances (`docs/chl-spec.md`, "9.16 The std root").
+    pub builtin: Option<Span>,
 }
 
 /// One line of a [`TraitDecl`].
@@ -919,34 +945,16 @@ pub enum BindingTransparency {
 /// The left-hand side of an assignment, augmented assignment, defer-define,
 /// for-loop, or comprehension `for` clause — i.e. anywhere CHL binds names.
 ///
-/// Restricted to bare names, (possibly-nested) tuple patterns, and a subscript.
-/// Attribute targets (`obj.f = ...`) are not part of CHL today; if added later
-/// they would extend this enum rather than reopening the `target: Expr` escape
-/// hatch the previous AST allowed.
+/// A target either binds a pattern or writes an existing place.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AssignTarget {
     /// A bare identifier: `x = ...`.
     Name(SmolStr),
+
     /// A tuple destructuring pattern: `(a, b), c = ...`. May nest.
     Tuple(Vec<Spanned<AssignTarget>>),
-    /// One key of a `Map`: `m[k] := v`.
-    ///
-    /// Not a binding position, unlike the other two: the collection is not being
-    /// bound, one of its keys is being written. Only `:=` accepts it, a keyed write
-    /// being a write to a mutable collection (`src/ccl/design/mutability.md`,
-    /// "Surface-marker nodes: `For`, `MutWrite`, `Begin`, `Feed`"); every other
-    /// statement form rejects it at lowering, where the message can name the binder
-    /// the form wanted. The proven spelling `m[k]! := v` is refused earlier, in
-    /// [`expr_to_assign_target`](crate::parser), because it is not a
-    /// target this enum can hold rather than a target used in the wrong statement.
-    ///
-    /// The target is an arbitrary expression rather than a name so that a write
-    /// through a path (`a.b[k] := v`) has somewhere to land; lowering accepts only
-    /// the shapes it can resolve a mutable variable from.
-    Subscript {
-        target: Box<Spanned<Expr>>,
-        index: Box<Spanned<Expr>>,
-    },
+    /// A field or indexed path from an existing place. It binds no name.
+    Projected(Box<Spanned<Expr>>),
     /// A variable of another module or run, `c::count := v`
     /// (`docs/chl-spec.md`, "9.6 Qualified references").
     Qualified(QualifiedName),
@@ -958,7 +966,7 @@ pub enum AssignTarget {
 impl AssignTarget {
     /// The names the target binds, in the order written: a name, each name a tuple
     /// pattern's components bind, and each binder of a constructor pattern. The wildcard
-    /// `_`, a keyed write and another module's variable bind none.
+    /// `_`, a projected write and another module's variable bind none.
     pub fn bound_names(&self) -> Vec<&SmolStr> {
         let mut names = Vec::new();
         self.collect_bound_names(&mut names);
@@ -979,7 +987,7 @@ impl AssignTarget {
                     .flatten()
                     .filter_map(|binder| binder.node.as_ref()),
             ),
-            AssignTarget::Subscript { .. } | AssignTarget::Qualified(_) => {}
+            AssignTarget::Projected(_) | AssignTarget::Qualified(_) => {}
         }
     }
 }
@@ -1019,6 +1027,9 @@ pub enum Expr {
 
     /// A bare identifier — variable or function name.
     Name(SmolStr),
+
+    /// A place lent to a parameter or a method receiver: `&x`.
+    Borrow(Box<Spanned<Expr>>),
 
     /// A qualified reference, `cart::total` or `shop::eu::stock`: a member
     /// reached through an import name, a run name, or a Module-typed parameter
@@ -1191,6 +1202,11 @@ pub enum Expr {
         checked: bool,
     },
 
+    /// Unwrap: `target!` — the payload of an `Option` proven to be `Option::some`
+    /// (`docs/chl-spec.md`, "Subscript and unwrap syntax \[Decided\]"). `c[k]!` directly
+    /// after a subscript is the proven lookup [`Expr::Subscript`] instead.
+    Unwrap(Box<Spanned<Expr>>),
+
     /// Attribute access: `target.attr` — a record field by **name** (`r.age`) or a
     /// tuple position by **index** (`t.0`, whose digits are held here verbatim).
     ///
@@ -1311,6 +1327,37 @@ pub enum Expr {
 }
 
 impl Expr {
+    /// The expression at the root of a field or index path.
+    fn path_root(&self) -> &Self {
+        match self {
+            Expr::Attribute { target, .. } | Expr::Subscript { target, .. } => {
+                target.node.path_root()
+            }
+            other => other,
+        }
+    }
+
+    /// The root of a name-rooted field or index path, if this expression is one.
+    pub fn place_root_name(&self) -> Option<&str> {
+        match self.path_root() {
+            Expr::Name(name) => Some(name.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Whether the source marks the root of this path with `&`.
+    pub fn is_borrowed_path(&self) -> bool {
+        matches!(self.path_root(), Expr::Borrow(_))
+    }
+
+    /// The expression the `&` at the root of this path marks, where the source marks one.
+    pub fn borrowed_root(&self) -> Option<&Spanned<Expr>> {
+        match self.path_root() {
+            Expr::Borrow(place) => Some(place),
+            _ => None,
+        }
+    }
+
     /// Whether this expression in type position reads as variant **arms**: a
     /// backticked tag, or a `|`-chain whose every leaf is one.
     ///
@@ -1341,7 +1388,8 @@ impl Expr {
 /// A literal value.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Lit {
-    Int(i64),
+    /// An integer literal, of any size.
+    Int(Int),
     /// String literal with escapes already processed.
     String(SmolStr),
     Bool(bool),
@@ -1563,5 +1611,51 @@ mod tests {
         assert!(!is_type_name("t"));
         assert!(!is_type_name("_T"));
         assert!(!is_type_name(""));
+    }
+}
+
+/// How a projected write uses the last index of its path, which decides whether the index takes
+/// `!` (`docs/chl-spec.md`, "Projected writes").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteForm {
+    /// `path := v`: a write at a key makes the key present, so it reads no entry.
+    Assign,
+    /// `path op= v`: the write reads the entry it replaces.
+    Compound,
+}
+
+/// The spelling a projected write's path must have, or the span and message of the first index
+/// spelled otherwise. An index returns an `Option`, so an index the path continues past, and the
+/// last index of a compound write, read an entry and take `!`; the last index of `:=` does not.
+pub fn check_write_spelling(
+    path: &Spanned<Expr>,
+    form: WriteForm,
+) -> Result<(), (Span, &'static str)> {
+    const PAST: &str = "an index is an `Option`, so a write through its entry is written with `!` after the index, as in `r[i]!.x := v`";
+    const COMPOUND: &str = "a compound write reads the entry it replaces, so its last index is written with `!`, as in `counts[k]! += 1`";
+    const ASSIGN: &str = "an assignment makes the key present rather than reading the entry, so its last index takes no `!`, as in `m[k] := v`";
+    let mut node = path;
+    let mut last = true;
+    loop {
+        match &node.node {
+            Expr::Attribute { target, .. } => {
+                node = target;
+                last = false;
+            }
+            Expr::Subscript {
+                target, checked, ..
+            } => {
+                let proven = !*checked;
+                match (last, form, proven) {
+                    (false, _, false) => return Err((node.span, PAST)),
+                    (true, WriteForm::Compound, false) => return Err((node.span, COMPOUND)),
+                    (true, WriteForm::Assign, true) => return Err((node.span, ASSIGN)),
+                    _ => {}
+                }
+                node = target;
+                last = false;
+            }
+            _ => return Ok(()),
+        }
     }
 }

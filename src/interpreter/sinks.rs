@@ -2,30 +2,29 @@
 //!
 //! These types are independent of any particular data source (HTTP, stdin, etc.)
 //! and are used by [`crate::ccl::context`] to wire compiled sink operators into
-//! the scheduler.
+//! dispatcher runs.
 
-use crate::interpreter::Projection;
-use std::{
-    cell::RefCell,
-    rc::Rc,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-        mpsc::{self, Receiver, Sender},
-    },
+use crate::interpreter::tile_operators::SinkOutput;
+use crate::interpreter::{FunctionGuard, Projection, TileGuard};
+use std::sync::PoisonError;
+use std::sync::RwLock;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    mpsc::{self, Receiver, Sender},
 };
 
+use crate::interpreter::{Consumer, DataSink, Predicate, Tile, tile_operators::TileProducer};
 use crate::interpreter::{
-    Consumer, DataSink,
-    scheduler::{SharedConsumer, WakeupQueue},
-    tile_operators::TileProducer,
+    dispatcher::{Landing, PipelineId, pushed_guard},
+    tile_operators::Tiling,
 };
 
 /// Shared slot for injecting the producer after `subscribe` returns.
 ///
 /// [`SinkConsumer::new`] hands one clone to the consumer and returns the other
 /// to the caller so it can be filled once [`crate::interpreter::tile_operators::TileOperator::subscribe`] completes.
-pub type ProducerSlot = Rc<RefCell<Option<Box<dyn TileProducer>>>>;
+pub type ProducerSlot = Arc<RwLock<Option<Box<dyn TileProducer>>>>;
 
 // ---------------------------------------------------------------------------
 // Completion notification
@@ -45,7 +44,8 @@ pub struct DoneNotifier {
 
 impl DoneNotifier {
     /// Record this sink's completion.  Sends on the shared channel iff this was the last one.
-    pub fn signal(self) {
+    /// The caller signals once.
+    pub fn signal(&self) {
         if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
             let _ = self.tx.send(());
         }
@@ -69,98 +69,163 @@ impl DoneNotifier {
 // Sink consumer
 // ---------------------------------------------------------------------------
 
-/// A [`Consumer`] that, on notification, schedules a pull of the wrapped producer on the
-/// scheduler's sink pull queue
-/// ([`Scheduler::sink_pull_queue`](crate::interpreter::Scheduler::sink_pull_queue)). The pull
-/// passes the current tile to the paired [`DataSink`] and fires the [`DoneNotifier`] when a
-/// terminal tile is received.
+/// The dispatcher consumer of a program's sink output.
+/// A region delivery queues work for its sink pipeline. After every pipeline finishes,
+/// [`complete`](Self::complete) reconciles terminal output and signals [`DoneNotifier`].
+/// The producer slot is filled after subscription returns.
 ///
-/// The pull is scheduled rather than made in [`notify`](Consumer::notify) because a change
-/// reaches a sink once along every notification path from where it happened, and the queue
-/// holds one pull however many arrive (`src/interpreter/design-operators.md`, "The
-/// notification contract").
+/// The operator the consumer subscribes to holds it weakly
+/// ([`crate::ccl::context::compile_program`]), so the program's output is its only strong owner.
+/// Dropping the output therefore ends the consumer's dispatch and frees the producer chain behind
+/// it. A [`DataSink`] outlives any one version of a program, and the consumer that feeds it does
+/// not.
 ///
-/// The producer reference is held in an `Option` that starts as `None` and is
-/// filled after [`crate::interpreter::tile_operators::TileOperator::subscribe`] returns (solving the chicken-and-egg:
-/// the consumer must exist before subscribe is called, but subscribe is what
-/// creates the producer).
-///
-/// A pull scheduled *during* `subscribe` — an induction store notifies to start its
-/// loop — waits on that queue and runs at the scheduler's next delivery, by which time the
-/// slot is filled. [`pull_now`](Self::pull_now) pulls at once instead, which is what
-/// [`crate::ccl::context::compile_program`] does once it has filled the slot.
+/// Every method takes `&self`: the compiled output shares the consumer with the runs that place
+/// it (`CompiledOutput::sink_consumer`), and a notification takes no lock on it.
 pub struct SinkConsumer {
     /// The compiled responses producer, filled in after subscribe returns.
     producer: ProducerSlot,
-    /// The pull a notification schedules: one `get` of the producer, handed to the sink.
-    pull: SharedConsumer,
-    /// Where a notification schedules [`pull`](Self::pull).
-    wakeups: WakeupQueue,
+    /// The sink that receives completed packages and the final terminal tile.
+    sink: SinkOutput,
+    done: DoneNotifier,
+    /// Whether [`complete`](Self::complete) has run, which signals `done` at most once.
+    completed: AtomicBool,
+    /// The sink's pipeline in a dispatched run, and the tiling of the producer it pulls,
+    /// which a push names regions of ([`place`](Self::place)).
+    // shared-state-ok: the planner writes the placement before a run and `notify` reads it; what
+    // crosses it is a pipeline's index and a tiling, never a tile.
+    placed: RwLock<Option<(PipelineId, Tiling)>>,
 }
 
 impl SinkConsumer {
-    /// Create a new consumer paired with `sink` and `done`.
-    ///
-    /// The returned consumer holds a shared handle to the `producer` slot. The
-    /// caller fills it with the `TileProducer` returned by
-    /// [`crate::interpreter::tile_operators::TileOperator::subscribe`] and then pulls
-    /// once ([`pull_now`](Self::pull_now)).
-    pub fn new(
-        sink: Arc<dyn DataSink>,
-        done: DoneNotifier,
-        wakeups: WakeupQueue,
-    ) -> (Self, ProducerSlot) {
-        let slot: ProducerSlot = Rc::new(RefCell::new(None));
-        let producer = slot.clone();
-        let mut done = Some(done);
-        let pull: SharedConsumer = Rc::new(RefCell::new(move || {
-            if let Some(prod) = producer.borrow_mut().as_mut() {
-                let guard = prod.tiling().universal_guard();
-                let tile = prod.get(guard);
-                sink.process(&tile);
-                let is_terminal = tile.is_terminal();
-                prod.release(tile.to_guard());
-                if is_terminal && let Some(notifier) = done.take() {
-                    notifier.signal();
-                }
-            }
-        }));
+    /// Pair `sink` and `done` with an empty producer slot for the caller to fill after subscription.
+    pub fn new(sink: Arc<dyn DataSink>, done: DoneNotifier) -> (Self, ProducerSlot) {
+        let producer = Arc::new(RwLock::new(None));
         (
             Self {
-                producer: slot.clone(),
-                pull,
-                wakeups,
+                producer: producer.clone(),
+                sink: SinkOutput::new(sink),
+                done,
+                completed: AtomicBool::new(false),
+                placed: RwLock::new(None),
             },
-            slot,
+            producer,
         )
     }
 
-    /// Pull now rather than when the scheduler next drains. Installing a version pulls it
-    /// at once: the version a reload replaces hands its state to its successor, and one
-    /// replaced before it was ever pulled has opened none to hand on.
-    pub fn pull_now(&self) {
-        self.pull.borrow_mut().notify(&Projection::Everything);
+    /// Reconcile terminal output and signal completion after all sink pipelines finish.
+    pub(crate) fn complete(&self) {
+        if self.completed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let slot = self.producer.read().unwrap_or_else(PoisonError::into_inner);
+        let producer = slot.as_ref().expect("a compiled sink holds its producer");
+        let tile = terminal_at_finish(&**producer, &self.sink);
+        let release = sink_release(self.sink.target.as_ref(), &tile);
+        let tile = live_rows(tile);
+        self.sink.target.process(&tile);
+        producer.release(release);
+        assert!(
+            tile.is_terminal(),
+            "a finished sink reconciles a terminal tile"
+        );
+        self.done.signal();
     }
 
-    /// Stop dispatching and release the producer chain behind this consumer.
-    ///
-    /// A [`DataSink`] outlives any one version of a program; the subscription
-    /// that feeds it does not. Detaching is what ends a replaced version's
-    /// dispatch, and it is not achieved by dropping the consumer alone: an
-    /// operator carried across the replacement still holds the notification
-    /// closure that reaches this consumer, so the replaced version would keep
-    /// being woken and keep writing to a sink its successor now owns. Clearing
-    /// the producer slot also drops the operators behind it, which is what lets
-    /// the fan-outs they subscribed to see those subscriptions end.
-    pub fn detach(&mut self) {
-        *self.producer.borrow_mut() = None;
+    /// The slot holding the producer this consumer pulls, which a dispatched run walks.
+    pub(crate) fn producer_slot(&self) -> &ProducerSlot {
+        &self.producer
+    }
+
+    /// The sink this consumer hands its producer's answers to.
+    pub(crate) fn sink(&self) -> SinkOutput {
+        self.sink.clone()
+    }
+
+    /// Take the sink out of the pipeline it was placed in: a push that reaches it queues nothing.
+    pub(crate) fn unplace(&self) {
+        *self.placed.write().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Place the sink in `pipeline` of a dispatched run, whose breaker pulls a producer of
+    /// `input`: a push that reaches the sink queues for that pipeline what it names of `input`.
+    pub(crate) fn place(&self, pipeline: PipelineId, input: Tiling) {
+        *self.placed.write().unwrap_or_else(PoisonError::into_inner) = Some((pipeline, input));
+    }
+}
+
+pub(super) fn sink_release(sink: &dyn DataSink, tile: &Tile) -> TileGuard {
+    if sink.consumes_whole_rows() {
+        TileGuard::Function(FunctionGuard::Domain(tile.complete_keys()))
+    } else {
+        tile.to_guard()
     }
 }
 
 impl Consumer for SinkConsumer {
-    /// Schedules one pull rather than pulling. A change reaches the sink once along every
-    /// path from where it happened, and the queue holds a pull once however many arrive.
-    fn notify(&mut self, _arrived: &Projection) {
-        self.wakeups.request(self.pull.clone());
+    /// Cache invalidation executes no sink; output delivery is scheduled by `notify`.
+    fn notify(&self, region: &Projection, landing: &mut Landing<'_>) {
+        let queued = match &*self.placed.read().unwrap_or_else(PoisonError::into_inner) {
+            Some((pipeline, input)) => pushed_guard(region, input).map(|guard| {
+                let guard = if self.sink.target.consumes_whole_rows() {
+                    TileGuard::Function(FunctionGuard::Domain(guard.touched_keys()))
+                } else {
+                    guard
+                };
+                (*pipeline, guard)
+            }),
+            None => None,
+        };
+        if let Some((pipeline, guard)) = queued {
+            landing.queue(pipeline, &guard);
+        }
     }
+}
+
+/// `tile` without the rows it marks deleted ([`Tile::compact`]), which is what a sink is
+/// handed.
+///
+/// Removing the marked rows leaves whether the tile is terminal unchanged, which a debug build
+/// checks. `Tile::is_terminal` counts held keys toward closing a collection over a finite key
+/// type, and `MainOutput` reads it from the tile it is handed. A filter and `Restrict` state
+/// each key they reject complete (`Tile::reject_keys`), and a tagged union carries each arm's
+/// statement under the arm's tag, so a removed key stays stated.
+///
+/// A filter and `Restrict` mark the keys they reject, and a union carries its arms' marks. Every
+/// sink reads each row it is handed. `Collected`, which `Run.main` reads, and the CLI's
+/// `PrintedMain` would therefore print a marked row. `TestSink` and the HTTP sink check in a
+/// debug build, as each tile is handed to them, that it marks no row. The release guard is computed before compaction
+/// so it includes keys known absent.
+pub(crate) fn live_rows(mut tile: Tile) -> Tile {
+    let terminal = cfg!(debug_assertions).then(|| tile.is_terminal());
+    tile.compact();
+    debug_assert!(
+        terminal.is_none_or(|terminal| terminal == tile.is_terminal()),
+        "removing the rows a tile marks deleted leaves whether it is terminal unchanged: \
+         {tile:?}"
+    );
+    tile
+}
+
+/// The empty tile that closes collection levels after every sink package has been consumed.
+/// A scalar main already received its value in a package, so this tile adds nothing to it.
+pub(crate) fn terminal_at_finish(producer: &dyn TileProducer, _output: &SinkOutput) -> Tile {
+    let tiling = producer.tiling();
+    #[cfg(debug_assertions)]
+    {
+        let released = producer.obsolete_guard().whole_keys();
+        let remaining = Predicate::True.minus(&released);
+        if !remaining.is_false() {
+            let rest = producer.get(Projection::admitting(remaining).guard(tiling));
+            debug_assert!(
+                _output.already_delivered(&rest),
+                "{} has undelivered collection rows at finish: {rest:?}; released keys: {released:?}",
+                producer.name()
+            );
+        }
+    }
+
+    let mut tile = tiling.empty_tile();
+    tile.map_level_predicates(&mut |_, _| Predicate::True);
+    tile
 }

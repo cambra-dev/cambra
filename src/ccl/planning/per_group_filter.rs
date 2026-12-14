@@ -2,6 +2,7 @@
 //! collection's domain as `map(filter_values(𝑞))`.
 
 use super::{join::combine_predicates, *};
+use crate::ccl::Duplicate;
 use crate::ccl::{Name, Refinement, application_order, subst::Subst, subst::open_codomain};
 
 /// Insert a per-group filter wherever a morphism's codomain refines the collection its
@@ -227,7 +228,7 @@ struct Narrowing {
 
 fn narrowing(expr: &Expr) -> Option<Narrowing> {
     let Type::Fun {
-        name: Some(binder),
+        binder: crate::ccl::FunBinder::Whole(binder),
         domain,
         codomain,
         ..
@@ -369,7 +370,7 @@ pub(super) fn reject_unmaterialized_narrowings(expr: &Expr) -> Result<(), String
 /// filters of the input's values.
 fn refines_by_its_input(e: &Expr) -> bool {
     let Type::Fun {
-        name: Some(binder),
+        binder: crate::ccl::FunBinder::Whole(binder),
         domain,
         codomain,
         ..
@@ -439,13 +440,13 @@ fn value_predicate(predicate: &Expr, binder: &Name) -> Option<Expr> {
     }
     let q = match rest {
         [] => return None,
-        [only] => only.clone(),
+        [only] => only.duplicate(),
         many => {
             let ty = match (many.first()?.ty.domain(), many.last()?.ty.codomain()) {
                 (Some(d), Some(c)) => Type::fun(d, c),
                 _ => Type::Hole,
             };
-            ccl_utils::chain_typed(many.to_vec(), ty)
+            ccl_utils::chain_typed(many.iter().map(Duplicate::duplicate).collect(), ty)
         }
     };
     // The filter is handed the values alone, so a value predicate reading the site's input
@@ -519,7 +520,7 @@ mod tests {
     #[test]
     fn two_added_refinements_become_one_conjoined_filter() {
         let (mut expr, _) = site_adding(&["q1", "q2"]);
-        insert_per_group_filters(&mut expr, &mut Default::default()).unwrap();
+        insert_per_group_filters(&mut expr, &mut PlanningCtx::of(std_checker())).unwrap();
         let (filter, site_ty) = planned(&expr);
         let filter = filter.expect("the site narrows, so a filter was inserted");
         assert_eq!(
@@ -563,8 +564,8 @@ mod tests {
         };
         refinements.insert(closed);
 
-        let before = expr.clone();
-        insert_per_group_filters(&mut expr, &mut Default::default()).unwrap();
+        let before = expr.duplicate();
+        insert_per_group_filters(&mut expr, &mut PlanningCtx::of(std_checker())).unwrap();
         assert_eq!(planned(&expr).0, None, "no filter was inserted");
         assert_eq!(expr, before, "the site is untouched");
         let rejected = reject_unmaterialized_narrowings(&expr)
@@ -584,7 +585,7 @@ mod tests {
         let elsewhere = Type::data_fun(Type::refined(Type::UIntRange(4), added), value);
         let site = var("m").with_ty(Type::pi(binder, unfiltered.clone(), elsewhere));
         let mut expr = Expr::compose(vec![var("u").with_ty(unfiltered), site]);
-        insert_per_group_filters(&mut expr, &mut Default::default()).unwrap();
+        insert_per_group_filters(&mut expr, &mut PlanningCtx::of(std_checker())).unwrap();
         assert_eq!(planned(&expr).0, None, "no filter was inserted");
         let rejected = reject_unmaterialized_narrowings(&expr)
             .expect_err("the narrowing no operator performs is rejected");
@@ -595,7 +596,7 @@ mod tests {
     #[test]
     fn a_materialized_site_is_not_rejected() {
         let (mut expr, _) = site_adding(&["q1"]);
-        insert_per_group_filters(&mut expr, &mut Default::default()).unwrap();
+        insert_per_group_filters(&mut expr, &mut PlanningCtx::of(std_checker())).unwrap();
         assert_eq!(reject_unmaterialized_narrowings(&expr), Ok(()));
     }
 }

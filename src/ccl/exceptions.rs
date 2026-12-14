@@ -13,8 +13,10 @@
 //! not raise. A `try` matches its body's outcome, running the clause that catches each
 //! exception, and passes the rest on to the `try` around it.
 
+use crate::ccl::infer::solver::{Closed, Solver};
 use std::collections::HashSet;
 
+use crate::ccl::Duplicate;
 use crate::ccl::capabilities::Sent;
 use crate::ccl::ccl_utils::{PredMemo, projected_element, walk_refined_predicates_mut};
 use crate::ccl::expr::Handler;
@@ -80,7 +82,7 @@ fn replace_filter(ty: &mut Type, memo: &PredMemo<()>, from: &Expr, to: &Expr) {
         if !crate::ccl::ty::eq_term_modulo_ty_slots(predicate, from) {
             return false;
         }
-        *predicate = to.clone();
+        *predicate = to.duplicate();
         true
     });
 }
@@ -304,6 +306,7 @@ fn at_terminal(e: Expr, f: impl FnOnce(Expr) -> Expr) -> Expr {
                 .with_own_capabilities(kept.own.clone())
         }
         TypedExprNode::MutDecl {
+            storage,
             binding,
             init,
             body,
@@ -311,6 +314,7 @@ fn at_terminal(e: Expr, f: impl FnOnce(Expr) -> Expr) -> Expr {
             let body = at_terminal(*body, f);
             let ty = body.ty.clone();
             kept.rebuild(TypedExprNode::MutDecl {
+                storage,
                 binding,
                 init,
                 body: Box::new(body),
@@ -377,7 +381,11 @@ fn raise_items(e: &Expr) -> Vec<Type> {
         .causes
         .into_iter()
         .filter_map(|effect| match effect {
-            Effect::Raise(raised) => Some(raised.decided_type().unwrap_or(raised.ty)),
+            Effect::Raise(raised) => Some(
+                raised
+                    .decided_type(&mut Closed::default())
+                    .unwrap_or(raised.ty),
+            ),
             _ => None,
         })
         .collect()
@@ -507,6 +515,7 @@ type Arms = [(Label, Type)];
 /// inference decides it (`InferCtx::settle_catches`).
 fn caught(raised: &Type, catches: &Type) -> bool {
     crate::ccl::infer::solver::constrain::constrain_subtype_in(
+        &mut Solver::new(),
         raised,
         catches,
         &mut crate::ccl::infer::solver::constrain::ConstrainCache::new().without_capabilities(),
@@ -536,6 +545,7 @@ fn value_match(o: &TypedBinding, arms: Vec<(Label, TypedBinding, Expr)>, result:
                 body,
             })
             .collect(),
+        refuted: Vec::new(),
     })
     .with_ty(result.clone())
 }
@@ -572,6 +582,7 @@ fn dispatch(scrutinee: Expr, mut arms: Vec<(Label, TypedBinding, Expr)>, result:
             let TypedExprNode::Case {
                 scrutinee,
                 branches,
+                refuted,
             } = value.node
             else {
                 unreachable!("`branch_constructors` answers only for a `Case`")
@@ -599,6 +610,7 @@ fn dispatch(scrutinee: Expr, mut arms: Vec<(Label, TypedBinding, Expr)>, result:
                 .rebuild(TypedExprNode::Case {
                     scrutinee,
                     branches,
+                    refuted,
                 })
                 .with_ty(result);
         }
@@ -613,13 +625,14 @@ fn dispatch(scrutinee: Expr, mut arms: Vec<(Label, TypedBinding, Expr)>, result:
             };
             let function_kept = Kept::of(&function);
             let function_ty = with_codomain(&function.ty, &result);
-            let TypedExprNode::Lambda { mut param, body } = function.node else {
+            let TypedExprNode::Lambda { params, body } = function.node else {
                 unreachable!("matched as a `Lambda`")
             };
+            let mut param = crate::ccl::into_one_param(params);
             let body = binder_apart(&mut param, *body, &arm_names(&arms));
             let function = function_kept
                 .rebuild(TypedExprNode::Lambda {
-                    param,
+                    params: vec![param],
                     body: Box::new(dispatch(body, arms, &result)),
                 })
                 .with_ty(function_ty);
@@ -641,10 +654,10 @@ fn dispatch(scrutinee: Expr, mut arms: Vec<(Label, TypedBinding, Expr)>, result:
 /// function's binder.
 fn with_codomain_over(ty: &Type, param: &Name, codomain: &Type) -> Type {
     let mut fun = with_codomain(ty, codomain);
-    if let Type::Fun { name, .. } = &mut fun
+    if let Type::Fun { binder, .. } = &mut fun
         && crate::ccl::subst::type_free_vars(codomain).contains(param)
     {
-        *name = Some(param.clone());
+        *binder = crate::ccl::FunBinder::Whole(param.clone());
     }
     fun
 }
@@ -667,12 +680,15 @@ fn positions_of(c: Expr) -> Expr {
     let ty = c.ty.clone();
     let (position, domain, codomain) = match ty.peel_refinements() {
         Type::Fun {
-            name,
+            binder,
             domain,
             codomain,
             ..
         } => (
-            name.clone().unwrap_or_else(|| Name::fresh("__position")),
+            binder
+                .whole()
+                .cloned()
+                .unwrap_or_else(|| Name::fresh("__position")),
             (**domain).clone(),
             (**codomain).clone(),
         ),
@@ -687,13 +703,13 @@ fn positions_of(c: Expr) -> Expr {
 fn with_codomain(ty: &Type, codomain: &Type) -> Type {
     match ty.peel_refinements() {
         Type::Fun {
-            name,
+            binder,
             fun_kind,
             domain,
             capabilities,
             ..
         } => Type::Fun {
-            name: name.clone(),
+            binder: binder.clone(),
             fun_kind: fun_kind.clone(),
             domain: domain.clone(),
             codomain: Box::new(codomain.clone()),
@@ -753,11 +769,13 @@ fn statement_form(e: Expr) -> Expr {
             })
             .with_ty(ty),
         TypedExprNode::MutDecl {
+            storage,
             binding,
             init,
             body,
         } => kept
             .rebuild(TypedExprNode::MutDecl {
+                storage,
                 binding,
                 init,
                 body: Box::new(statement_form(*body)),
@@ -798,6 +816,7 @@ fn statement(e: Expr) -> Expr {
         TypedExprNode::Case {
             scrutinee,
             branches,
+            refuted,
         } => kept
             .rebuild(TypedExprNode::Case {
                 scrutinee,
@@ -808,6 +827,7 @@ fn statement(e: Expr) -> Expr {
                         ..b
                     })
                     .collect(),
+                refuted,
             })
             .with_ty(ty),
         node => kept.rebuild(node).with_ty(ty),
@@ -866,7 +886,8 @@ impl Cx {
     /// it. An arm's type is the capability's, which a `raise` of a narrower type meets.
     fn arm_tag(&mut self, raised: &Type, arms: &Arms) -> Label {
         match arms.iter().find(|(_, ty)| {
-            crate::ccl::capabilities::sent(std::slice::from_ref(ty), raised) == Sent::To(0)
+            crate::ccl::capabilities::sent(&mut Closed::default(), std::slice::from_ref(ty), raised)
+                == Sent::To(0)
         }) {
             Some((tag, _)) => tag.clone(),
             None => self.tag(raised),
@@ -1016,7 +1037,7 @@ impl Cx {
                 let bind = |bound: Expr, body: Expr, body_ty: Type| {
                     at_terminal(bound, |value| {
                         kept.rebuild(TypedExprNode::Let {
-                            binding: b.clone(),
+                            binding: b.duplicate(),
                             bound_expr: Box::new(value),
                             body: Box::new(body),
                         })
@@ -1070,8 +1091,10 @@ impl Cx {
             TypedExprNode::Case {
                 scrutinee,
                 branches,
-            } => self.elim_case(kept, scrutinee, branches, &ty, arms),
+                refuted,
+            } => self.elim_case(kept, scrutinee, branches, refuted, &ty, arms),
             TypedExprNode::MutDecl {
+                storage,
                 binding: b,
                 init,
                 body,
@@ -1080,7 +1103,8 @@ impl Cx {
                 let body = self.elim(*body, arms);
                 let rebuild = |init: Expr, body: Expr, ty: Type| {
                     kept.rebuild(TypedExprNode::MutDecl {
-                        binding: b.clone(),
+                        storage,
+                        binding: b.duplicate(),
                         init: Box::new(init),
                         body: Box::new(body),
                     })
@@ -1112,7 +1136,8 @@ impl Cx {
             // lowering gives that form before inference says whether a call in it raises
             // (`comprehension::index_loop`). One that may raise is the loop it is, over the
             // positions `𝑟` names.
-            TypedExprNode::Lambda { param, body } if is_feeding_loop(&body) => {
+            TypedExprNode::Lambda { params, body } if is_feeding_loop(&body) => {
+                let param = crate::ccl::into_one_param(params);
                 let TypedExprNode::Apply { argument, function } = body.node else {
                     unreachable!("`is_feeding_loop` reads an `Apply`")
                 };
@@ -1120,12 +1145,13 @@ impl Cx {
                     unreachable!("`is_feeding_loop` reads the source at the position")
                 };
                 let TypedExprNode::Lambda {
-                    param: target,
+                    params: targets,
                     body,
                 } = function.node
                 else {
                     unreachable!("`is_feeding_loop` reads a `Lambda`")
                 };
+                let target = crate::ccl::into_one_param(targets);
                 self.elim_for(
                     kept,
                     param.name,
@@ -1158,9 +1184,10 @@ impl Cx {
             {
                 let function_kept = Kept::of(&function);
                 let function_ty = function.ty.clone();
-                let TypedExprNode::Lambda { param, body } = function.node else {
+                let TypedExprNode::Lambda { params, body } = function.node else {
                     unreachable!("matched as a `Lambda`")
                 };
+                let param = crate::ccl::into_one_param(params);
                 let argument = self.elim(*argument, arms);
                 let body_ty = body.ty.clone();
                 let body = self.elim(*body, arms);
@@ -1168,7 +1195,7 @@ impl Cx {
                     (Elim::Pure(argument), Elim::Pure(body)) => {
                         let function = function_kept
                             .rebuild(TypedExprNode::Lambda {
-                                param,
+                                params: vec![param],
                                 body: Box::new(body),
                             })
                             .with_ty(function_ty);
@@ -1191,7 +1218,7 @@ impl Cx {
                         );
                         let function = function_kept
                             .rebuild(TypedExprNode::Lambda {
-                                param: param.clone(),
+                                params: vec![param.duplicate()],
                                 body: Box::new(body),
                             })
                             .with_ty(function_ty);
@@ -1210,7 +1237,8 @@ impl Cx {
                     }
                 }
             }
-            TypedExprNode::Lambda { param, body } if ty.is_collection() => {
+            TypedExprNode::Lambda { params, body } if ty.is_collection() => {
+                let param = crate::ccl::into_one_param(params);
                 let lambda_ty = ty.clone();
                 self.elim_collection(kept, param, *body, &lambda_ty, None, &ty, arms)
             }
@@ -1225,9 +1253,10 @@ impl Cx {
             {
                 let lambda_kept = Kept::of(&value);
                 let lambda_ty = value.ty.clone();
-                let TypedExprNode::Lambda { param, body } = value.node else {
+                let TypedExprNode::Lambda { params, body } = value.node else {
                     unreachable!("matched as a `Lambda`")
                 };
+                let param = crate::ccl::into_one_param(params);
                 self.elim_collection(
                     lambda_kept,
                     param,
@@ -1238,16 +1267,22 @@ impl Cx {
                     arms,
                 )
             }
-            // A block an exception escapes is its body's outcome, and commits only where that
-            // holds a value: an escaping exception aborts it.
-            TypedExprNode::Begin { body, commits_on } => {
+            // A block an exception escapes is its body's outcome, and its transaction commits
+            // only where that holds a value: an escaping exception aborts the transaction.
+            TypedExprNode::Begin {
+                domain,
+                body,
+                commits_on,
+            } => {
                 assert!(
                     commits_on.is_none(),
-                    "exception elimination runs once, so no block commits on a tag yet"
+                    "exception elimination runs once, so no block's transaction commits on a tag \
+                     yet"
                 );
                 match self.elim(*body, arms) {
                     Elim::Pure(body) => Elim::Pure(
                         kept.rebuild(TypedExprNode::Begin {
+                            domain,
                             body: Box::new(body),
                             commits_on: None,
                         })
@@ -1257,6 +1292,7 @@ impl Cx {
                         let outcome = body.ty.clone();
                         Elim::Raising(
                             kept.rebuild(TypedExprNode::Begin {
+                                domain,
                                 body: Box::new(body),
                                 commits_on: Some(Self::ok()),
                             })
@@ -1284,6 +1320,7 @@ impl Cx {
                 left,
                 op: BinOpKind::BoolLogic(logic @ (LogicKind::And | LogicKind::Or)),
                 right,
+                ..
             } if raises(&right) => {
                 let constant = Expr::lit(Lit::Bool(logic == LogicKind::Or)).with_ty(ty.clone());
                 let (then, otherwise) = match logic {
@@ -1305,6 +1342,7 @@ impl Cx {
                                 body: otherwise,
                             },
                         ],
+                        refuted: Vec::new(),
                     })
                     .with_ty(ty);
                 self.elim(case, arms)
@@ -1359,6 +1397,7 @@ impl Cx {
         kept: Kept,
         scrutinee: Option<Box<Expr>>,
         branches: Vec<Branch>,
+        refuted: Vec<Label>,
         ty: &Type,
         arms: &Arms,
     ) -> Elim {
@@ -1381,6 +1420,7 @@ impl Cx {
             let inner = Expr::new(TypedExprNode::Case {
                 scrutinee: None,
                 branches: inner,
+                refuted: Vec::new(),
             })
             .with_ty(ty.clone());
             let split = Expr::let_in(c, first.guard, inner).with_ty(ty.clone());
@@ -1395,6 +1435,7 @@ impl Cx {
                 kept.rebuild(TypedExprNode::Case {
                     scrutinee: None,
                     branches,
+                    refuted: Vec::new(),
                 })
                 .with_ty(ty.clone())
             };
@@ -1446,6 +1487,7 @@ impl Cx {
             .rebuild(TypedExprNode::Case {
                 scrutinee,
                 branches,
+                refuted,
             })
             .with_ty(result.clone());
         match matched {
@@ -1503,7 +1545,7 @@ impl Cx {
         let lp = |iter: Expr, body: Expr| {
             kept.rebuild(TypedExprNode::For {
                 position: Box::new(position.clone()),
-                target: target.clone(),
+                target: target.duplicate(),
                 iter: Box::new(iter),
                 body: Box::new(body),
             })
@@ -1525,7 +1567,7 @@ impl Cx {
             Elim::Raising(body) => {
                 let state_ty = Self::outcome(&unit_ty, &inner);
                 let state = Name::exception_loop();
-                // A projected domain quotes its source. Bind a computed sum once so later
+                // A projected domain holds its source. Bind a computed sum once so later
                 // rewrites reach its definition rather than a second copy inside the type.
                 let (iter, source) = if iter.ty.read_view().sum().is_some()
                     && !matches!(iter.node, TypedExprNode::Var(_))
@@ -1571,8 +1613,10 @@ impl Cx {
                         .with_ty(unit_ty.clone())
                         .doing_of_its_own(&crate::ccl::capabilities::Capabilities::known(
                             crate::ccl::capabilities::CapabilitySet {
-                                causes: [crate::ccl::capabilities::Effect::Write(state.clone())]
-                                    .into(),
+                                causes: [crate::ccl::capabilities::Effect::Write(
+                                    state.clone().into(),
+                                )]
+                                .into(),
                                 ..Default::default()
                             },
                         ));
@@ -1651,12 +1695,13 @@ impl Cx {
         let kept = Kept::of(&level);
         let ty = Self::outcomes_beneath(&level.ty, levels, arms);
         let kind = level.node.kind_name();
-        let TypedExprNode::Lambda { param, body } = level.node else {
+        let TypedExprNode::Lambda { params, body } = level.node else {
             panic!("a level of an uncurried comprehension is a lambda, got {kind}")
         };
+        let param = crate::ccl::into_one_param(params);
         let body = self.outcome_spine(*body, levels, arms);
         kept.rebuild(TypedExprNode::Lambda {
-            param,
+            params: vec![param],
             body: Box::new(body),
         })
         .with_ty(ty)
@@ -1699,9 +1744,10 @@ impl Cx {
                 );
                 let function_kept = Kept::of(&function);
                 let function_ty = function.ty.clone();
-                let TypedExprNode::Lambda { param, body } = function.node else {
+                let TypedExprNode::Lambda { params, body } = function.node else {
                     unreachable!("matched as a `Lambda`")
                 };
+                let param = crate::ccl::into_one_param(params);
                 let body = if levels == 1 {
                     let value_ty = body.ty.clone();
                     let element = self.elim(*body, arms);
@@ -1719,7 +1765,7 @@ impl Cx {
                 );
                 let function = function_kept
                     .rebuild(TypedExprNode::Lambda {
-                        param,
+                        params: vec![param],
                         body: Box::new(body),
                     })
                     .with_ty(function_ty);
@@ -1786,7 +1832,7 @@ impl Cx {
             };
             let lambda = kept
                 .rebuild(TypedExprNode::Lambda {
-                    param,
+                    params: vec![param],
                     body: Box::new(body),
                 })
                 .with_ty(lambda_ty.clone());
@@ -1808,7 +1854,7 @@ impl Cx {
         let lambda_ty = with_codomain_over(lambda_ty, &param.name, &outcome_ty);
         let lambda = kept
             .rebuild(TypedExprNode::Lambda {
-                param,
+                params: vec![param],
                 body: Box::new(element),
             })
             .with_ty(lambda_ty);
@@ -1845,7 +1891,7 @@ impl Cx {
         }
         let scan = Expr::new(TypedExprNode::For {
             position: Box::new(Name::fresh("__position")),
-            target: o.clone(),
+            target: o.duplicate(),
             iter: Box::new(tvar(&elements.name, elements_ty.clone())),
             body: Box::new(value_match(&o, scan, &unit_ty)),
         })
@@ -1855,7 +1901,10 @@ impl Cx {
         // A collection whose element type reads its position names it in its type, and the
         // value's binder takes that name, so its body's type is the one the type states.
         let position = match ty.peel_refinements() {
-            Type::Fun { name: Some(b), .. } => b.clone(),
+            Type::Fun {
+                binder: crate::ccl::FunBinder::Whole(b),
+                ..
+            } => b.clone(),
             _ => Name::fresh("__position"),
         };
         let k = binding(position, domain_ty.clone());
@@ -1913,15 +1962,16 @@ impl Cx {
     ) -> Elim {
         let value_kept = Kept::of(&value);
         let mut lambda_ty = value.ty.clone();
-        let TypedExprNode::Lambda { param, body } = value.node else {
+        let TypedExprNode::Lambda { params, body } = value.node else {
             unreachable!("a filter is a comprehension's, and it filters a lambda")
         };
+        let param = crate::ccl::into_one_param(params);
         let domain = target.domain().expect("a cast target is a collection");
         let filter = {
             let mut raising = domain.refinements().iter().filter(|r| raises(&r.predicate));
             let filter = raising.next().expect("the filter raises");
             assert!(raising.next().is_none(), "a comprehension has one filter");
-            Expr::clone(&filter.predicate)
+            Expr::duplicate(&filter.predicate)
         };
         let value_ty = body.ty.clone();
         let bool_ty = Type::Base(BaseType::Bool);
@@ -1931,10 +1981,10 @@ impl Cx {
         let inner = self.arms(&escapes(&filter));
         let filter_at = TypedBinding {
             name: Name::fresh_like(&param.name),
-            ..param.clone()
+            ..param.duplicate()
         };
         let guard = crate::ccl::lambda_elim::substitute(
-            filter.clone(),
+            filter.duplicate(),
             &Name::elem(),
             &tvar(&filter_at.name, filter_at.ty.clone()),
         );
@@ -1975,7 +2025,7 @@ impl Cx {
         // The scan's positions under a binder of their own: the cast keeps the element's.
         let at = TypedBinding {
             name: Name::fresh_like(&param.name),
-            ..param.clone()
+            ..param.duplicate()
         };
         let read_at = tvar(&at.name, at.ty.clone());
         let scanned = crate::ccl::lambda_elim::substitute(*body, &param.name, &read_at);
@@ -1983,7 +2033,7 @@ impl Cx {
         let holds = binding(Name::fresh("__holds"), guard_ty.clone());
         let mut on_outcome = vec![(
             Self::ok(),
-            holds.clone(),
+            holds.duplicate(),
             Expr::new(TypedExprNode::Case {
                 scrutinee: None,
                 branches: vec![
@@ -1999,6 +2049,7 @@ impl Cx {
                         body: dropped_value(),
                     },
                 ],
+                refuted: Vec::new(),
             })
             .with_ty(kept_ty.clone()),
         )];
@@ -2016,7 +2067,7 @@ impl Cx {
             Occurrence::mint(),
             at.ty.clone(),
             Expr::let_in(
-                outcome_b.clone(),
+                outcome_b.duplicate(),
                 filter_read(read_at),
                 value_match(&outcome_b, on_outcome, &kept_ty),
             )
@@ -2040,7 +2091,7 @@ impl Cx {
         // Where the filter held, as a predicate on `__elem`: what stands for 𝑃 in every type.
         let mut where_held = vec![(
             Self::ok(),
-            holds.clone(),
+            holds.duplicate(),
             tvar(&holds.name, guard_ty.clone()),
         )];
         for (tag, t) in &inner {
@@ -2069,7 +2120,7 @@ impl Cx {
 
         let lambda = value_kept
             .rebuild(TypedExprNode::Lambda {
-                param,
+                params: vec![param],
                 body: Box::new(element),
             })
             .with_ty(lambda_ty);
@@ -2118,7 +2169,7 @@ impl Cx {
             }
         }
         let mut expr = expr;
-        let pure = self.pure_filter(lifted.raising.clone());
+        let pure = self.pure_filter(lifted.raising.duplicate());
         replace_filter_in(&mut expr, &PredMemo::default(), &lifted.held, &pure);
         expr
     }
@@ -2138,7 +2189,7 @@ impl Cx {
                 let holds = binding(Name::fresh("__holds"), bool_ty.clone());
                 let mut arms = vec![(
                     Self::ok(),
-                    holds.clone(),
+                    holds.duplicate(),
                     tvar(&holds.name, bool_ty.clone()),
                 )];
                 for (tag, t) in &inner {
@@ -2210,7 +2261,7 @@ impl Cx {
         for (tag, raised_ty) in &inner {
             let z = binding(Name::fresh("__exc"), raised_ty.clone());
             let payload = tvar(&z.name, raised_ty.clone());
-            match crate::ccl::capabilities::sent(&clauses, raised_ty) {
+            match crate::ccl::capabilities::sent(&mut Closed::default(), &clauses, raised_ty) {
                 Sent::To(j) | Sent::Partly(j) => {
                     sort_branches.push((z, clause_tag(j), payload));
                 }

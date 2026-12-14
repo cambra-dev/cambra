@@ -236,7 +236,7 @@ decided, the one built-in rule is that the last branch in the table cannot be de
 > `a_lagging_branch_does_not_make_a_reload_fold_twice`,
 > `a_lagging_branch_does_not_make_a_new_branch_fold_twice`,
 > `a_store_shared_at_creation_is_unshared_by_the_reload_that_rebuilds_it`,
-> `a_reload_over_an_iteration_a_lagging_branch_reads_is_refused` and
+> `a_reload_over_an_iteration_a_lagging_branch_reads_resumes_where_it_stopped` and
 > `the_driver_pulls_every_branch_and_exits_when_all_have_finished`.
 
 **A branch's entry is its branch origin, its version number, its version, and the operators it
@@ -264,14 +264,16 @@ claims an element for itself. What a client receives when several replies race i
 ### What a branch holds
 
 **An operator lives as long as some branch holds it.** An entry holds each `Recorded::Operator` by
-its `Rc<FanOut>`, and each fan-out owns the chain under it, per [Nothing inside a fan-out owns
+its `Arc<FanOut>`, and each fan-out owns the chain under it, per [Nothing inside a fan-out owns
 it](#nothing-inside-a-fan-out-owns-it). Dropping an operator from one entry therefore frees it only
 when no other entry holds it.
 
 **A sink consumer belongs to exactly one entry.** It is built by the compile that installs one
-entry's version, branch-and-reload's included, and only that entry holds it. A sink consumer needs
-an explicit `SinkConsumer::detach` to stop dispatch, and a teardown detaches every sink consumer of
-its branch (`Branch::tear_down`).
+entry's version, branch-and-reload's included, and only that entry's outputs hold it strongly, per
+[A subscription lasts as long as its producer](#a-subscription-lasts-as-long-as-its-producer). A
+teardown clears the branch's outputs, which stops every sink consumer of the branch
+(`Branch::tear_down`). A dropped `CompiledProgram` drops its outputs, so a dropped `LiveProgram`
+stops every branch.
 
 ![An operator graph beside its branch table: main holds r1, r2 and r3; v1, v2 and v3 each hold the part of that chain they share with it and their own ember nodes g1, b1 to b2, and o1](img/branch-table.svg)
 
@@ -345,15 +347,15 @@ holds stay alive, because that branch holds them, and it goes on running them. A
 reload diffs against its own version, so a parent's reload never has to be followed by one.
 
 **A held operator must be run, not only held.** A held fragment nothing pulls stops releasing, so
-the `released_position` of every fan-out it reads stops rising, per [Guards intersect at a
-fan-out](#guards-intersect-at-a-fan-out). A reload that keeps such a fan-out as an iteration input
-is refused, per [Routes across branches](#routes-across-branches). A branch's outputs stay
-subscribed and pulled for as long as its entry exists. The binary's driver pulls every branch's
-`main` output (`LiveProgram::pull_mains`). It prints `main`'s value as `Got value: …` and every
-other branch's as `Got value from <branch>: …`, so a branch created under the name `main` after the
-first one is deleted prints unlabelled. A version whose `main` output has finished is no longer
-pulled. The process exits when every branch's `main` output has finished and every branch's sink
-outputs have signalled completion, which a sink program serving a route never does.
+every fan-out it reads stops reclaiming, per [Guards intersect at a
+fan-out](#guards-intersect-at-a-fan-out). It does not move where another branch's rebuilt reader
+starts, per [Where a rebuilt reader picks up](#where-a-rebuilt-reader-picks-up). A branch's outputs
+stay subscribed for as long as its entry exists. `LiveProgram::run` schedules every branch's outputs
+through one shared dispatcher. It prints `main`'s value as `Got value: …` and every other branch's
+as `Got value from <branch>: …`, so a branch created under the name `main` after the first one is
+deleted prints unlabelled. A version whose `main` output has finished is no longer pulled. The
+process exits when every branch's `main` output has finished and every branch's sink outputs have
+signalled completion, which a sink program serving a route never does.
 
 ![main's operator graph with branch_1 hanging off n1, then the same graph after main's reload: n4 to n6 built, n1 kept, n2 and n3 freed](img/branching-flow.svg)
 
@@ -369,8 +371,8 @@ outputs have signalled completion, which a sink program serving a route never do
 
 ### Deleting a branch
 
-**Deleting a branch removes its entry and leaves its tombstone.** Its outputs are dropped and every
-sink consumer it holds is detached. Its operators are freed where no other entry holds them, and a
+**Deleting a branch removes its entry and leaves its tombstone.** Its outputs are dropped, which
+stops every sink consumer it holds. Its operators are freed where no other entry holds them, and a
 freed producer's `Drop` returns its release record to the source it read, per [Retention is the
 agreement, and a record dies with its
 producer](#retention-is-the-agreement-and-a-record-dies-with-its-producer). Each route no remaining
@@ -403,33 +405,24 @@ predecessor's producers' releases, and the source's own agreement goes on govern
 A predecessor with no producer on a source records the agreement there. Every branch reading a
 source reads it through its own producer, and at the source no producer's progress moves where
 another branch's new producers start (`a_lagging_branch_does_not_make_a_reload_fold_twice`,
-`a_lagging_branch_does_not_make_a_new_branch_fold_twice`). A fan-out two branches share does not
-keep that separation, per the note below.
+`a_lagging_branch_does_not_make_a_new_branch_fold_twice`). A fan-out two branches share keeps the
+same separation: a rebuilt reader starts at the slot of the reader it replaces, per [Where a
+rebuilt reader picks up](#where-a-rebuilt-reader-picks-up), so another branch's lagging slot holds
+back what the fan-out reclaims and not where the reader starts
+(`a_reload_over_an_iteration_a_lagging_branch_reads_resumes_where_it_stopped`).
 
 **A branch's producers are the ones its version's compile registered and the ones under the
-operators it holds.** A producer registers with a source from `IterateExtent::subscribe`, which
-reports it to the innermost frame `Scheduler::begin_source_producers` opened. A fan-out opens a
-frame around subscribing its input and keeps what it collects (`FanOut::source_producers`), so the
-producers under a kept operator are read off the operator. A compile opens a frame around conversion
-and subscription and keeps what it collects (`CompiledProgram::source_producers`), which covers its
-outputs' producers. The carry runs before the reloaded branch's teardown, because the teardown drops
-its outputs' producers, and a producer's release record dies with the producer. A producer that
-registers outside every frame, which only a subscription made outside a compile does, is attributed
-to no branch.
-
-> **Open: a rebuilt reader resumes from the intersection over every slot.** A reader rebuilt behind
-> a kept fan-out starts at `FanOutShared::released`, the intersection over every live slot, not at
-> the slot of the reader it replaces, so any lagging slot holds it down. A rebuilt store over a kept
-> iteration resumes one past `FanOut::released_position`, read off the same intersection, and folds
-> the positions between a second time. `tests/it/hot_reload/fanout_lag.rs` pins the form of this one
-> version reaches on its own. Branch-and-reload reaches it a second way: within one version an
-> iteration input has one reader, and a branch that keeps the iteration and rebuilds the store adds
-> a second slot. `LiveProgram::check` refuses a reload or a creation that keeps an iteration whose
-> live slots disagree (`OperatorMap::disagreeing_kept_iterations`,
-> `a_reload_over_an_iteration_a_lagging_branch_reads_is_refused`), whether or not the store over it
-> is rebuilt, because that is decided at conversion, after the teardown. The fix that covers both
-> forms is per reader: snapshot each slot's guard before teardown, and resume a rebuilt reader from
-> the slot of the reader it replaces.
+operators it holds.** An `IterateExtent` producer reports itself from `IterateExtent::subscribe` to
+the innermost frame `SubscribeContext::begin_source_producers` opened. A `MapResultWithSource`
+producer registers with the source it reads values from but reports itself to no frame, so the
+carried start reads its record only through the agreement, where the predecessor has no producer on
+the source. A fan-out opens a frame around subscribing its input and keeps what it collects
+(`FanOut::source_producers`), so the producers under a kept operator are read off the operator. A
+compile opens a frame around conversion and subscription and keeps what it collects
+(`CompiledProgram::source_producers`), which covers its outputs' producers. The carry runs before
+the reloaded branch's teardown, because the teardown drops its outputs' producers, and a producer's
+release record dies with the producer. A producer that registers outside every frame, which only a
+subscription made outside a compile does, is attributed to no branch.
 
 **Every branch pins retention for every other.** A source keeps an element until every branch's
 producer releases it, so a slow branch holds memory for all of them, until it is reloaded or
@@ -484,10 +477,12 @@ changed](#a-binding-whose-operator-is-spent-is-rebuilt-not-changed)).
 
 An operator with no correspondent is built and subscribed like any other. Subscribing is how it
 learns where it is: a new subscriber's guard starts at what its input has already released, so it
-claims neither data that is gone nor data nobody has finished with. A `FanOut` seeds that guard from
-what it has released upstream, and a source seeds a newly registered producer the same way
-(`ProducerReleases`, `carry_release_to_new_producers`). This asks one thing of every producer: that
-it release what it has finished, and only that.
+claims neither data that is gone nor data nobody has finished with. A `FanOut` seeds a subscriber
+that replaces a reader from that reader's slot, and any other from what it has released upstream,
+per [Where a rebuilt reader picks up](#where-a-rebuilt-reader-picks-up). A source seeds a newly
+registered producer from its predecessor's producers (`ProducerReleases`,
+`carry_release_to_new_producers`). This asks one thing of every producer: that it release what it
+has finished, and only that.
 
 A loop driver has finished a row its source's filter removed once it reads past it, so it releases
 that row too (`test_filtered_rows_of_a_live_transaction_source_are_released`). Under an induction
@@ -510,9 +505,10 @@ Two things a subscription cannot supply are computed and handed to the operator 
   fan-out at handover, `Offer::mutable_state` carries it, and a rebuilt store seeds from it
   under the variable's `VarPath`.
 - **The position a rebuilt recurrence starts at.** It is derived from the input rather than carried,
-  but a store and a drive are told it at construction: one past `FanOut::released_position` for an
-  iteration the reload kept, `first_position_for_a_new_producer` for one built fresh over a source,
-  and `0` for one over a collection.
+  but a store and a drive are told it at construction: one past the position its predecessor's slot
+  released (`FanOut::released_position_of`) for an iteration the reload kept,
+  `first_position_for_a_new_producer` for one built fresh over a source, and `0` for one over a
+  collection.
 
 [Where a rebuilt store picks up](#where-a-rebuilt-store-picks-up) is both of those in full.
 
@@ -624,7 +620,7 @@ fold its whole input on top of the value it carries: the doubling
 `a_loop_added_over_a_folded_collection_reads_it_whole` pins.
 
 An iteration input is reused for the position it reached, not for what it supplies, and
-`FanOut::released_position` reports that from a spent operator as from a live one. So
+`FanOut::released_position_of` reports that from a spent operator as from a live one. So
 `iteration_input` looks the correspondence up through `OpConversionContext::correspondent` and takes
 a released-in-full operator. Keeping it says the fold is finished. Building a fresh one would offer
 every position of the collection again and fold the whole list onto the carried value
@@ -669,21 +665,31 @@ subscriber has said so. Reuse, resumption and retirement all follow from that ru
 
 ### Retention is the agreement, and a record dies with its producer
 
-`retire_producer` is called from a producer's own `Drop`, so a record lasts exactly as long as the
-producer that made it. A record left behind would hold the agreement where a dead producer stopped
-for the life of the process. The input would then retain everything above that point, and hand each
-replacement a starting point below what its predecessor handled, so the program would answer
-requests it answered two versions ago.
+Compiler source registries retain a `SourceDefinition`: the exact compiler `Type` beside an
+`Arc<RwLock<dyn DataSourceDomainExtentImpl>>`. Lowering and inference use the former; native
+operator conversion receives only the latter. This keeps inference ownership on the coordinator
+while runtime source reads, polling and release can synchronize independently. The producers of
+`IterateExtent` and `MapResultWithSource` register with a source and capture a
+`SourceReaderRetirement` during registration (`DataSourceDomainExtentImpl::register_reader`). Its
+destruction removes the reader from an independent release ledger without acquiring the source data
+lock, including during concurrent reads or teardown by an operation already holding that lock.
+
+The producer holds that handle, so a record lasts exactly as long as the producer that made it. A
+record left behind would hold the agreement where a dead producer stopped for the life of the
+process. The input would then retain everything above that point, and hand each replacement a
+starting point below what its predecessor handled, so the program would answer requests it answered
+two versions ago.
 
 An operator carried across a reload keeps its producer and its record, which stops the source
 dropping data that operator has not finished with.
 
 ### Guards intersect at a fan-out
 
-A fan-out holds one release guard per subscriber slot and intersects them before releasing upstream.
+A fan-out holds one slot record per subscription and intersects their release guards before releasing upstream.
+Only slots with named readers keep release history for a replacement.
 A slot whose producer is gone is skipped, both when notifying and when intersecting, so a departed
 subscriber does not pin the intersection where it stopped. A producer addresses its guard by slot
-number, so the number lives in a `Cell` the producer and the registry share. `FanOut::reopen` drops
+number, so the producer and registry share an atomic slot index. `FanOut::reopen` drops
 the dead slots and writes each survivor its new number. Without that, the slot list would grow by
 one dead entry per replaced subscriber on every reload, and both the notify walk and the
 intersection scan it (`reopening_a_fan_out_drops_dead_slots_and_renumbers_the_rest`).
@@ -693,16 +699,118 @@ A reload reads two derived facts off a fan-out:
 - **`released_in_full`**: every subscriber has released everything, so the operator can only answer
   empty and a `Memo` input drops what it holds. A binding standing behind one hands its readers
   nothing.
-- **`released_position`**: the highest position the releases have named, kept beside the guard, and
-  only rising. A consumer that finishes an iteration releases the whole domain, and a universal
-  guard names no position. Without the watermark a fold that ran to the end of its list would read
-  as one that had released nothing, and its replacement would decide every position again
-  (`a_fold_over_a_fixed_collection_resumes_where_it_stopped`).
+- **`released_position_of`**: the last position one reader's slot released as a prefix, kept beside
+  its guard, and only rising. A consumer that finishes an iteration releases the whole domain, and a
+  universal guard names no position. Without the position a fold that ran to the end of its list
+  would read as one that had released nothing, and its replacement would decide every position
+  again (`a_fold_over_a_fixed_collection_resumes_where_it_stopped`).
+
+### Where a rebuilt reader picks up
+
+**A reader a reload rebuilds starts at the release of the reader it replaces, read off that reader's
+own fan-out slot.** A slot is keyed by the reader that minted it: the node of the term whose
+conversion minted it (`SlotReader`). At most one live slot of a fan-out serves each reader, which
+subscribing asserts. Each place that mints a reader's slot (`OpConversionContext::slot_read_by`)
+mints one slot of one fan-out for the term it converts, so the invariant holds where conversion
+converts each node of the tree once. Nothing else enforces that, and the subscribing assert is the
+check. A slot minted for a term whose correspondent read the fan-out starts at that correspondent's
+slot's guard (`FanOut::slot_read_by`). A slot minted for a term with no correspondent starts at the
+intersection. The intersection over every slot (`FanOutShared::released`) decides what the input
+reclaims and nothing else, so a sibling that lags, in this version or in another branch, does not
+move where a rebuilt reader starts
+(`two_rebuilt_readers_each_start_at_their_own_predecessors_release`,
+`a_reload_over_an_iteration_a_lagging_branch_reads_resumes_where_it_stopped`).
+
+**The release a reader starts at is exact.** A predecessor that released positions 0 and 2 and not 1
+hands its successor `{0, 2}`, and the successor reads 1 (`a_release_with_holes_is_carried_exactly`).
+The two store reads that emit a stream, `StoreDenseRead` and `StoreValueStream`, start their own
+release record there too, because the store answers its whole state on every pull and the read
+filters by its own record. Each takes that release from the slot it subscribed
+(`TileProducer::inherited_release`), so the slot alone decides where a replacement starts. A store
+read that replaces none starts empty and emits every position the store still holds, including
+those above a hole in the intersection, which it never saw (`inherited_release`,
+`a_dense_reader_drops_exactly_the_positions_it_released`,
+`a_value_stream_drops_and_forwards_exactly_the_ticks_it_released`,
+`a_stdin_feed_resumes_after_the_cut_when_its_other_writer_is_edited`,
+`a_feed_resumes_after_each_cut_while_a_sibling_lags`). A read of a settled value, `StoreFinalRead`,
+starts empty: each version's output takes the value once. A reader that drops what a release covers
+by position asserts that the release is a prefix (`released_prefix`), and every other reader keeps
+its exact release. `RekeySorted` releases the positions of exactly the keys its consumer released,
+above a gap as well, so the slot under a reply tap holds what the tap has finished with.
+
+**A rebuilt slot announces inherited completion when its plan starts.** The fan-out's input pushes
+only what it still holds. Once entries are placed, the plan sends the keys the predecessor
+released whole through the rebuilt reader's consumer. Reading them yields no rows, so downstream
+operators can mark them complete even when the source stays quiet. A memo skips a package its
+input has released only where the memo already states it complete, so a memo rebuilt over the slot
+reads a package naming only inherited keys
+(`a_rebuilt_direct_reader_states_positions_its_sibling_still_holds`). Ordinary pushes carry only
+their own region. Startup derives the outstanding keys from the predecessors' releases and the
+current reader's acknowledgements. A pause can discard an unclaimed package, in which case the
+next plan announces the outstanding keys again
+(`inherited_feed_keys_reach_rebuilt_readers_before_the_next_source_row`,
+`rebuilt_readers_state_the_prefix_their_predecessors_released_complete`). Every release the
+reader makes counts, including one the inherited release already covers. A key stops being
+announced once the reader's accumulated releases name it whole
+(`an_announcement_shrinks_with_each_increment_the_reader_releases`).
+
+At handover, the slot combines its predecessors' releases with this reader's acknowledgements
+(`ReaderHistory::for_successor`). The successor announces the keys this combined guard names
+whole, less the keys it has itself acknowledged whole (`ReaderHistory::pending_completion`).
+This excludes individual cells beneath a key, such as a single field of a record's row
+(`an_announcement_names_the_keys_a_release_of_cells_leaves_whole`).
+Whole keys of a collection inside a record field keep their field and enclosing row when announced.
+A reader rebuilt over `pair.xs` can acknowledge its inherited prefix while the
+source is quiet (`a_rebuilt_reader_releases_inherited_collection_keys_inside_a_shared_record`).
+If a slot dies before handover, its replacement starts past any rows the fan-out reclaimed after
+it died. Those rows
+are absent from the reader's release history. A run that needs them stays unfinished
+(`an_announcement_names_only_what_a_slot_dead_before_the_handover_released`).
+A later reload that replaces the replacement announces the same keys, since the replacement's
+release history also leaves the reclaimed rows out
+(`a_second_reload_announces_only_what_a_slot_dead_before_the_first_released`).
+
+**A slot that served a reader holds reclamation back until the handover settles.**
+`FanOut::reopen` opens the handover and moves each dead slot that served a reader into the fan-out's
+retired record. Until `OpConversionContext::take_operator_map` settles the handover, after every
+replacement has subscribed (`FanOut::settle_handover`), the reclamation intersection counts the
+retired slots, every live slot, and every dead slot that served a reader. A slot under an operator
+the new version declined dies when the offer is released, after `reopen` and before its replacement
+subscribes. A replacement that subscribes and releases before another replacement subscribes
+releases in between
+(`retired_slots_hold_reclamation_back_until_the_handover_settles`,
+`a_slot_that_dies_during_the_handover_holds_reclamation_back_until_it_settles`). A replacement's
+guard covers what the fan-out reclaimed, which subscribing asserts.
+
+**A kept reader answers to the nodes of every version still held.** A reader inside a region a
+version keeps keeps its slot, and the version after names it by the keeping version's nodes.
+`keep_region` adds those nodes to the slot's readers, each with the version that names it
+(`FanOut::alias_readers`, `a_slot_answers_to_the_nodes_its_reader_is_renamed_to`). A version is held
+while an operator map of it is: by the branch that runs it, or by a compilation that replaces it,
+from the offer until the handover settles (`Version`, `OpConversionContext::release_offer`). The
+slot keeps an earlier version's names while that version is held, for a branch that shares the
+reader, and drops them at the fan-out's first alias or compaction after the version is gone
+(`a_kept_slot_answers_only_to_the_names_of_versions_still_held`,
+`reloads_beside_a_kept_branch_keep_only_the_names_of_versions_still_held`). A dead slot whose names
+are all gone is dropped at compaction without retiring, since no compilation can name it as a
+predecessor.
+
+**A recurrence resumes past its predecessor's position.** Each slot keeps the last position its
+releases named as a prefix, accumulated or as given. A release of keys absent above the drive's
+cursor is no prefix and leaves it (`a_slots_position_rises_only_on_a_prefix`). `iteration_input`
+resumes a rebuilt induction store one past the position of the slot its predecessor's drive read. A
+transaction drive finishes items out of order, so a rebuilt one starts from the exact region its
+predecessor's drive released instead (`IterationInput::released`, `TransactDriver::resumed_from`):
+items 0 and 2 finished before a reload leave item 1 to the drive after it, which a resume past
+position 2 would drop (`a_reload_carries_the_items_a_transaction_writer_finished_exactly`,
+`a_reload_carries_a_nested_writers_items_exactly`). A drive whose predecessor released its source
+whole reads the source as complete and pulls nothing.
 
 ### A drive runs one position behind its decision
 
 A drive holds the input it reads one position back through, so the release runs one position behind
-the decision, and a store resuming over a kept iteration starts one past `released_position`.
+the decision, and a store resuming over a kept iteration starts one past the position its
+predecessor's slot released (`FanOut::released_position_of`).
 `InductionDriver` asserts that a decision cannot precede the input it decides.
 
 Two cursors say where a resuming drive is, and neither is recoverable from the window.
@@ -766,7 +874,9 @@ same identity takes the value it held, whether or not anything names it. Identit
 the scope the variable's store stands in, read off the site that names the store
 ([sites.md](sites.md#stores)): the run, each call that reached it and the author-written bindings
 around it, outermost first. Then come the variable's own spelling and the store's position among the
-stores sharing both.
+stores sharing both. A [product cell](mutability.md#product-cell-keys) has one identity for its
+whole value. Its store hands over the record or tuple assembled from the component keys, and the
+successor seeds each component from that value.
 
 **Load** is `@LoadFrom(x)`, which decorates a declaration and binds it to the value the predecessor
 held for `x`, read once when the replacement takes over ([chl-spec, "8.8
@@ -774,12 +884,12 @@ held for `x`, read once when the replacement takes over ([chl-spec, "8.8
 
 ```python
 # v1
-qty: Mut(Map(String, Int), Txn) := Map::empty
+qty: Cell(Map(String, Int)) := Map::empty
 
 # v2
 @LoadFrom(qty)
 held <: Map(String, Int)
-qty_units: Mut(Map(String, Int), Txn) := map([k -> q * 10000 for k -> q in held])
+qty_units: Cell(Map(String, Int)) := map([k: q * 10000 for k, q in held])
 ```
 
 `x` is a name the predecessor declared, so the version being compiled need not declare it. Renaming
@@ -973,14 +1083,14 @@ survive. The scope a site states is what is left, the calls and bindings around 
 walk (`state_identities`) assigns identity for both the guard and conversion to read.
 
 **The position** travels with the kept iteration operator and is not carried. A rebuilt store
-resumes one position past what its iteration operator has released (`FanOut::released_position`),
-which is where the retired recurrence had reached, per [A drive runs one position behind its
-decision](#a-drive-runs-one-position-behind-its-decision). The store's seed tick
-(`CommitEngine::seeded_at`) and the drive's cursors both come from that one number. A variable whose
-new version reads a different iteration seeds its value and takes that iteration's position. That is
-a variable moving between loops, or a program moving to another port: the positions it is about to
-decide belong to something its predecessor never read, so none is decided twice and none is skipped,
-while the value goes on.
+resumes one position past what its predecessor's slot of the iteration operator released
+(`FanOut::released_position_of`), which is where the retired recurrence had reached, per [A drive
+runs one position behind its decision](#a-drive-runs-one-position-behind-its-decision). The store's
+seed tick (`CommitEngine::seeded_at`) and the drive's cursors both come from that one number. A
+variable whose new version reads a different iteration seeds its value and takes that iteration's
+position. That is a variable moving between loops, or a program moving to another port: the
+positions it is about to decide belong to something its predecessor never read, so none is decided
+twice and none is skipped, while the value goes on.
 
 **Starting again is not starting at `0`.** A loop's iteration built fresh over a source starts at
 `first_position_for_a_new_producer`: `0` for a source nothing has read, and the released frontier
@@ -1084,8 +1194,8 @@ one.
 3. Record, for each source, where producers registering from then on start
    (`GlobalContext::carry_release_from`, `carry_release_to_new_producers`): where the predecessor's
    producers stopped, per [Routes across branches](#routes-across-branches). This runs while the
-   predecessor's producers all exist. Then tear down the branch's graph: detach every sink consumer
-   it holds and drop its outputs. A sink consumer belongs to the compile that built it, so to
+   predecessor's producers all exist. Then tear down the branch's graph: drop its outputs, which
+   stops every sink consumer it holds. A sink consumer belongs to the compile that built it, so to
    exactly one entry, per [The branch table](#the-branch-table). Branch-and-reload tears nothing
    down: it builds no copy of the parent's entry, and the parent's sink consumers stay the
    parent's.
@@ -1105,9 +1215,9 @@ Where each part of a program stands after a swap:
 | Part of the program | Where it starts | Mechanism |
 | --- | --- | --- |
 | An operator the new version also has | Where it already was; nothing is replaced | Node correspondence, one more `FanOut` slot |
-| A rebuilt map or feed over a kept operator | What that operator has released | A new subscriber's guard starts there |
+| A rebuilt map or feed over a kept operator | What the reader it replaces released | Its slot starts at that reader's slot (`FanOut::slot_read_by`) |
 | A rebuilt map or feed over a source | What the predecessor's producers on that source released | `carry_release_to_new_producers` |
-| A rebuilt recurrence over a kept iteration | One past what that iteration's readers released | `FanOut::released_position` |
+| A rebuilt recurrence over a kept iteration | One past what its predecessor's drive released | `FanOut::released_position_of` |
 | A rebuilt recurrence over a rebuilt iteration | Where that iteration begins: a source's carried release, or `0` for a collection | `first_position_for_a_new_producer` |
 | A transaction writer's drive | Its writer's iteration input where the reload kept it, and `0` over a rebuilt one | Absolute item positions, released on the commit-ack |
 | A rebuilt store's commit tick | `0`, seeded from the carried value | Private and restartable |
@@ -1195,23 +1305,23 @@ What it costs:
 > (`the_last_branch_cannot_be_deleted`).
 
 A `SourceSinkRegistry` (`ccl/context.rs`) holds a program's open data sources, the reply sink of
-each open `http_serve` route, and the listener behind each bound port. A listener's socket, its
+each open HTTP route, and the listener behind each bound port. A listener's socket, its
 routing-table entry, and the requests buffered behind it are program state, not compilation state,
 and they outlive the version that opened them.
 
-Compiling any version seeds a fresh `LoweringContext` from that registry. An `http_serve` call
-naming a route the registry holds binds it, keeping the listener and everything buffered behind it.
-The compile that installs a version opens a route the registry does not hold, and the compiles
-before it open none ([Order of a reload](#order-of-a-reload)). Adding an `http_serve` therefore
-works: the added route serves as soon as the swap completes, and what was already there keeps its
-state. Routes are keyed by their source name, not by the response binding's name, which a new
-version may spell differently. Seeding the registry is also what lets `/diff` be answered about a
-running program: compiling the new version in a fresh `GlobalContext` would try to bind a port the
+Compiling any version seeds a fresh `LoweringContext` from that registry. A run of
+`std::http::serve` naming a route the registry holds binds it, keeping the listener and everything
+buffered behind it. The compile that installs a version opens a route the registry does not hold,
+and the compiles before it open none ([Order of a reload](#order-of-a-reload)). Adding a route
+therefore works: the added route serves as soon as the swap completes, and what was already there
+keeps its state. Routes are keyed by their source name, not by the response binding's name, which a
+new version may spell differently. Seeding the registry is also what lets `/diff` be answered about
+a running program: compiling the new version in a fresh `GlobalContext` would try to bind a port the
 running program holds and fail.
 
 ### A route a version stops serving is retired
 
-Removing an `http_serve` is accepted, and the route goes with it. Left registered, the address would
+Removing a route is accepted, and the route goes with it. Left registered, the address would
 keep matching requests and buffering them for a reader that no longer exists, and the client would
 wait on a reply nobody computes. `SourceSinkRegistry::retire_routes_absent_from` compares the routes
 the registry holds against the union of the routes the pass bound and the routes every other
@@ -1241,22 +1351,26 @@ dispatcher thread and unblocks the thread on drop, so the thread's own shutdown 
 
 ### A subscription lasts as long as its producer
 
-Replacing a graph while sharing operators with it requires knowing which subscriptions are still
-live. Three registrations answer that the same way: the subscriber owns its side, and the registry
-holds a weak reference.
+Registrations for a compiled version end when its producer graph is retired. Fan-out slots use
+weak ownership; sources track producer release records; sink operators hold their consumers
+weakly.
 
-- **Fan-out slots.** `FanOutShared::subscribers` holds a weak reference per slot, and the strong
+- **Fan-out slots.** Each entry in `FanOutShared::slots` holds a weak reference, and the strong
   side lives in the `FanOutProducer` that slot handed out. A dead slot is skipped and renumbered per
   [Guards intersect at a fan-out](#guards-intersect-at-a-fan-out).
-- **Scheduler wake-ups.** `Scheduler::add_source_handle` records a `Weak<RefCell<dyn Consumer>>`,
-  and the `IterateExtentProducer` that registered it owns the strong side. A source handle outlives
-  a version and the subscriptions against it do not. A strong registration would keep every operator
-  any version ever subscribed alive and notified.
-- **Sink dispatch.** `SinkConsumer::detach` clears the producer slot at teardown. An operator the
-  next version carries forward still holds the notification closure that reaches the old sink
-  consumers, so without the clear they would keep being woken and keep writing to sinks the new
-  version now feeds. Clearing the slot also drops the operators behind it, which lets the fan-outs
-  they subscribed to see those subscriptions end.
+- **Source release records.** The producers of `IterateExtent` and `MapResultWithSource` register
+  with the sources they read (`DataSourceDomainExtentImpl::register_reader`) and hold the
+  `SourceReaderRetirement` that call returns. Dropping the producer drops it, removing its release
+  records so a retired reader no longer constrains the release intersection.
+  `SourceRegistry` keeps strong source handles for inspection and route retirement; it registers
+  no notification consumers.
+- **Sink dispatch.** `compile_program` subscribes a sink's operator with a weak handle on the
+  `SinkConsumer`, and the program's `CompiledOutput::sink_consumer` owns the strong side. The
+  consumer owns its producer slot. Dropping the output, at teardown or with its `CompiledProgram`,
+  therefore ends dispatch. An operator the next version carries forward still reaches the old
+  consumer, but only through the weak handle, so it queues no sink work. Dropping the consumer also
+  drops the operators behind it, which lets the fan-outs they subscribed to see those subscriptions
+  end.
 
 ### Nothing inside a fan-out owns it
 
@@ -1265,9 +1379,9 @@ from inside that chain closes a cycle and nothing in the subgraph is freed. `Fan
 distinction that avoids it: a downstream reader owns the fan-out, and a reader inside its input
 chain does not. Two readers sit inside:
 
-- **The notification closure.** `FanOutSlot::subscribe` hands the input a closure that wakes the
-  fan-out's consumers. The closure holds a weak reference and does nothing when it cannot upgrade,
-  which is when the fan-out is gone and has no consumers left to wake.
+- **The input notification consumer.** `FanOutSlot::subscribe` hands the input a consumer that
+  forwards notifications to the fan-out's consumers. It holds a weak reference and forwards
+  nothing when that reference cannot upgrade, after the fan-out is gone.
 - **A store's recurrence.** A store's driver reads the store to recover each position's prior value,
   and a transaction's writer reads it to decide a commit. Both hold the store by
   `FanOut::recurrence_slot`, and both read only while the fan-out is pulling the chain they sit

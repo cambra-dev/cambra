@@ -234,14 +234,16 @@ mod tests {
     /// `/api/live` exists there.
     const GOLDEN: &str = "web/src/__fixtures__/probe_frame.json";
 
-    fn strings(values: &[&str]) -> ColumnValue {
-        ColumnValue::Strings(values.iter().map(|s| (*s).into()).collect())
+    fn strings(values: &[&str]) -> Tile {
+        Tile::Scalar(ColumnValue::Strings(
+            values.iter().map(|s| (*s).into()).collect(),
+        ))
     }
 
     fn collection(values: &[&str], deleted: &[usize]) -> Tile {
         Tile::data_function(
-            ColumnValue::uints_from_rows(0..values.len()),
-            Box::new(Tile::Scalar(strings(values))),
+            Tile::uints_from_rows(0..values.len()),
+            Box::new(strings(values)),
             Predicate::True,
             deleted.iter().copied().collect::<BitSet>(),
         )
@@ -276,15 +278,15 @@ mod tests {
         let mut probes = ProbeTable::with_defaults();
         let node = NodeId::fresh();
         let partial = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
-            Box::new(Tile::Scalar(strings(&["a", "b"]))),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
+            Box::new(strings(&["a", "b"])),
             Predicate::at_or_below(CellValue::UInt(1)),
             BitSet::new(),
         );
         probes.observe(Some(node), 1, "IterateExtent#1", &partial, &released(None));
         let terminal = Tile::data_function(
-            ColumnValue::UInts(Vec::new()),
-            Box::new(Tile::Scalar(strings(&[]))),
+            Tile::Scalar(ColumnValue::UInts(Vec::new())),
+            Box::new(strings(&[])),
             Predicate::True,
             BitSet::new(),
         );
@@ -315,8 +317,8 @@ mod tests {
         let mut probes = ProbeTable::with_defaults();
         let node = NodeId::fresh();
         let empty = Tile::data_function(
-            ColumnValue::UInts(Vec::new()),
-            Box::new(Tile::Scalar(strings(&[]))),
+            Tile::Scalar(ColumnValue::UInts(Vec::new())),
+            Box::new(strings(&[])),
             Predicate::True,
             BitSet::new(),
         );
@@ -367,14 +369,14 @@ mod tests {
                 &released(Some(0)),
             );
             let mut fields = HashMap::new();
-            fields.insert("text".into(), Tile::Scalar(strings(&["a"])));
-            fields.insert("tagged".into(), Tile::Scalar(strings(&["> a"])));
+            fields.insert("text".into(), strings(&["a"]));
+            fields.insert("tagged".into(), strings(&["> a"]));
             table.observe(
                 Some(ids[2]),
                 1,
                 "FanIn#1",
                 &Tile::data_function(
-                    ColumnValue::UInts(vec![0]),
+                    Tile::Scalar(ColumnValue::UInts(vec![0])),
                     Box::new(Tile::record(fields)),
                     Predicate::True,
                     BitSet::new(),
@@ -388,7 +390,10 @@ mod tests {
                 &one_key_store(
                     "acc",
                     vec![0, 1],
-                    ColumnValue::Variants(vec![CellValue::Unit, CellValue::Unit]),
+                    Tile::Scalar(ColumnValue::Variants(vec![
+                        CellValue::Unit,
+                        CellValue::Unit,
+                    ])),
                     Some(1),
                     true,
                 ),
@@ -408,7 +413,7 @@ mod tests {
             vec![ids[0]],
             "stdin",
             1,
-            &ColumnValue::UInts(vec![1]),
+            &Tile::Scalar(ColumnValue::UInts(vec![1])),
             &strings(&["b"]),
         );
 

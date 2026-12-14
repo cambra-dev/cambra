@@ -79,7 +79,8 @@ pub fn simplify_type_pinning(cty: CompactGraph, pinned: &BTreeSet<InferVarId>) -
     // Guards against re-entering a rec-var bound during analysis.
     let mut rec_processed: BTreeSet<InferVarId> = BTreeSet::new();
     // co_occurrences[(pol, uid)] = set of items that ALWAYS co-occur with uid at polarity pol.
-    let mut co_occurrences: HashMap<(bool, InferVarId), HashSet<CoOccItem>> = HashMap::new();
+    let mut co_occurrences: HashMap<(bool, InferVarId), std::rc::Rc<HashSet<CoOccItem>>> =
+        HashMap::new();
     // The variables of each data function's domain, an invariant position.
     let mut invariant_sites: Vec<BTreeSet<InferVarId>> = Vec::new();
 
@@ -143,13 +144,10 @@ pub fn simplify_type_pinning(cty: CompactGraph, pinned: &BTreeSet<InferVarId>) -
             continue;
         }
         for pol in [true, false] {
-            let occs: Vec<CoOccItem> = co_occurrences
-                .get(&(pol, v))
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .collect();
-            for item in occs {
+            let Some(occs) = co_occurrences.get(&(pol, v)).cloned() else {
+                continue;
+            };
+            for item in occs.iter().cloned() {
                 if var_subst.contains_key(&v) {
                     break; // v was just eliminated; stop processing
                 }
@@ -176,10 +174,16 @@ pub fn simplify_type_pinning(cty: CompactGraph, pinned: &BTreeSet<InferVarId>) -
                                 // Non-recursive: intersect v's !pol co-occs with w's !pol co-occs.
                                 #[allow(clippy::mutable_key_type)]
                                 // `AtomKey::Witness` holds a `RefCell` kind; ordering reads its `uid` alone.
-                                let w_neg: HashSet<CoOccItem> =
+                                let w_neg =
                                     co_occurrences.get(&(!pol, w)).cloned().unwrap_or_default();
-                                if let Some(v_neg) = co_occurrences.get_mut(&(!pol, v)) {
-                                    v_neg.retain(|t| *t == CoOccItem::Var(v) || w_neg.contains(t));
+                                if let Some(v_neg) = co_occurrences.get_mut(&(!pol, v))
+                                    && !std::rc::Rc::ptr_eq(v_neg, &w_neg)
+                                    && v_neg
+                                        .iter()
+                                        .any(|t| *t != CoOccItem::Var(v) && !w_neg.contains(t))
+                                {
+                                    std::rc::Rc::make_mut(v_neg)
+                                        .retain(|t| *t == CoOccItem::Var(v) || w_neg.contains(t));
                                 }
                             }
                         }
@@ -228,28 +232,32 @@ fn simplify_analyze(
     input_rec_vars: &BTreeMap<InferVarId, CompactType>,
     all_vars: &mut BTreeSet<InferVarId>,
     rec_processed: &mut BTreeSet<InferVarId>,
-    co_occurrences: &mut HashMap<(bool, InferVarId), HashSet<CoOccItem>>,
+    co_occurrences: &mut HashMap<(bool, InferVarId), std::rc::Rc<HashSet<CoOccItem>>>,
     invariant_sites: &mut Vec<BTreeSet<InferVarId>>,
 ) {
     // Items present at this position (vars + atoms).
     #[allow(clippy::mutable_key_type)]
     // `AtomKey::Witness` holds a `RefCell` kind; ordering reads its `uid` alone.
-    let here: HashSet<CoOccItem> = ct
-        .vars
-        .iter()
-        .map(|&v| CoOccItem::Var(v))
-        .chain(ct.atoms.iter().map(|a| CoOccItem::Atom(a.clone())))
-        .collect();
+    let here: std::rc::Rc<HashSet<CoOccItem>> = std::rc::Rc::new(
+        ct.vars
+            .iter()
+            .map(|&v| CoOccItem::Var(v))
+            .chain(ct.atoms.iter().map(|a| CoOccItem::Atom(a.clone())))
+            .collect(),
+    );
 
     for &tv in &ct.vars {
         all_vars.insert(tv);
         // Intersect existing co-occurrence set with items here, or initialize it.
         match co_occurrences.entry((pol, tv)) {
             std::collections::hash_map::Entry::Occupied(mut e) => {
-                e.get_mut().retain(|x| here.contains(x));
+                if !std::rc::Rc::ptr_eq(e.get(), &here) && e.get().iter().any(|x| !here.contains(x))
+                {
+                    std::rc::Rc::make_mut(e.get_mut()).retain(|x| here.contains(x));
+                }
             }
             std::collections::hash_map::Entry::Vacant(e) => {
-                e.insert(here.clone());
+                e.insert(std::rc::Rc::clone(&here));
             }
         }
         // If tv has a recursive bound in the input, process it once (guards cycles).
@@ -450,7 +458,7 @@ fn simplify_reconstruct(
     });
 
     let new_fun = ct.fun.map(|cf| CompactFun {
-        name: cf.name,
+        binder: cf.binder,
         kind: cf.kind,
         capabilities: cf.capabilities,
         // A binder's candidates are ordinary positions, so they are reconstructed like any
@@ -523,6 +531,7 @@ fn simplify_reconstruct(
         var: new_var,
         fun: new_fun,
         refinements: ct.refinements,
+        met_refinements: ct.met_refinements,
         history_slot: new_history_slot,
         dep_tuple: new_dep_tuple,
         family: new_family,
@@ -563,10 +572,16 @@ fn invariant_groups(sites: &[BTreeSet<InferVarId>]) -> Vec<Vec<InferVarId>> {
 /// Whether `v` stands in `ct` anywhere but at the top of a data function's domain, the
 /// invariant position [`simplify_analyze`] collects.
 fn outside_invariant_sites(ct: &CompactType, v: InferVarId) -> bool {
-    if ct.vars.contains(&v) {
+    stands_outside_invariant_sites(ct, v, false)
+}
+
+/// [`outside_invariant_sites`], where `invariant_site` says `ct` is the top of a data
+/// function's domain, whose own variables stand at the invariant site.
+fn stands_outside_invariant_sites(ct: &CompactType, v: InferVarId, invariant_site: bool) -> bool {
+    if !invariant_site && ct.vars.contains(&v) {
         return true;
     }
-    let below = |c: &CompactType| outside_invariant_sites(c, v);
+    let below = |c: &CompactType| stands_outside_invariant_sites(c, v, false);
     ct.rec.iter().flat_map(|r| r.values()).any(below)
         || ct.dep_tuple.iter().flat_map(|d| &d.components).any(below)
         || ct
@@ -576,15 +591,7 @@ fn outside_invariant_sites(ct: &CompactType, v: InferVarId) -> bool {
             .any(below)
         || ct.var.iter().flat_map(|tags| tags.tags.values()).any(below)
         || ct.fun.as_ref().is_some_and(|cf| {
-            let site_below = if is_data(cf) {
-                CompactType {
-                    vars: BTreeSet::new(),
-                    ..(*cf.domain).clone()
-                }
-            } else {
-                (*cf.domain).clone()
-            };
-            below(&site_below) || below(&cf.codomain)
+            stands_outside_invariant_sites(&cf.domain, v, is_data(cf)) || below(&cf.codomain)
         })
         || ct
             .history_slot
@@ -605,6 +612,7 @@ pub(super) fn is_data(cf: &CompactFun) -> bool {
 mod tests {
 
     use super::*;
+    use crate::ccl::infer::solver::Solver;
     use crate::ccl::ty::KindPin;
     use crate::ccl::{BaseType, InferVar};
 
@@ -613,7 +621,7 @@ mod tests {
         Some(CompactFun {
             binders: Vec::new(),
             capabilities: Default::default(),
-            name: None,
+            binder: crate::ccl::FunBinder::None,
             kind: KindPin::Compute,
             domains_disagree: false,
             domain: Box::new(dom),
@@ -623,17 +631,18 @@ mod tests {
     }
 
     /// Build a fresh [`InferVarId`] for use in hand-constructed CompactTypes.
-    fn fresh_uid() -> InferVarId {
-        InferVar::fresh(0).uid
+    fn fresh_uid(solver: &mut Solver) -> InferVarId {
+        InferVar::fresh(solver, 0).uid
     }
 
     #[test]
     fn simplify_polar_only_elimination() {
+        let solver = &mut Solver::new();
         // term: Fun(dom={a}, cod={a,b})
         // b appears only at positive polarity (cod) → eliminated.
         // a appears at both → kept.
-        let uid_a = fresh_uid();
-        let uid_b = fresh_uid();
+        let uid_a = fresh_uid(solver);
+        let uid_b = fresh_uid(solver);
 
         let dom = CompactType {
             vars: [uid_a].into_iter().collect(),
@@ -663,9 +672,10 @@ mod tests {
 
     #[test]
     fn simplify_atomic_absorption() {
+        let solver = &mut Solver::new();
         // term: Fun(dom={a,Int}, cod={a,Int})
         // Int co-occurs with a at both polarities → a is sandwiched and eliminated.
-        let uid_a = fresh_uid();
+        let uid_a = fresh_uid(solver);
         let int_key = AtomKey::Prim(BaseType::Int);
 
         let make_side = |vars: BTreeSet<InferVarId>| CompactType {
@@ -697,10 +707,11 @@ mod tests {
 
     #[test]
     fn simplify_co_occurrence_merge() {
+        let solver = &mut Solver::new();
         // term: Fun(dom={a,b}, cod={a,b})
         // a and b always appear together at both polarities → one merged into the other.
-        let uid_a = fresh_uid();
-        let uid_b = fresh_uid();
+        let uid_a = fresh_uid(solver);
+        let uid_b = fresh_uid(solver);
         let both: BTreeSet<InferVarId> = [uid_a, uid_b].into_iter().collect();
 
         let graph = CompactGraph {
@@ -732,9 +743,10 @@ mod tests {
 
     #[test]
     fn simplify_identity_both_polarities_preserved() {
+        let solver = &mut Solver::new();
         // term: Fun(dom={a}, cod={a})
         // a appears at both polarities; no simplification applies.
-        let uid_a = fresh_uid();
+        let uid_a = fresh_uid(solver);
 
         let graph = CompactGraph {
             term: CompactType {

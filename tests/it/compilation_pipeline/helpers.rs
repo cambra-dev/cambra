@@ -27,10 +27,9 @@
 //! Most tests get 10s; the three heaviest compiles get 30s.
 
 use smol_str::SmolStr;
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::panic::{self, AssertUnwindSafe};
-use std::rc::Rc;
+use std::sync::PoisonError;
 
 use bit_set::BitSet;
 use cambra::ccl::context::{CompileResultExt, GlobalContext, compile_program};
@@ -38,9 +37,8 @@ use cambra::ccl::load::LoadedProgram;
 use cambra::ccl::{Expr, FieldKey, Label, TagMap};
 use cambra::interpreter::tile_operators::scalar_tile_to_column_value;
 use cambra::interpreter::{
-    ColumnValue, Consumer, Predicate, Tile, Value, pull_laps, sort_function_by_domain, tuple_field,
+    ColumnValue, Consumer, Predicate, Tile, Value, sort_function_by_domain, tuple_field,
 };
-use cambra::pretty_graph::VizOptions;
 use cambra::pretty_tree::InspectNode;
 
 use super::panic_message::panic_message;
@@ -58,11 +56,11 @@ pub(crate) fn operator_kinds_over_source1(code: &str) -> Vec<&'static str> {
     use cambra::interpreter::{BaseType, Extent, TestDataSource};
 
     let mut ctx = GlobalContext::default();
-    ctx.register_source(Rc::new(RefCell::new(TestDataSource::new(
+    ctx.register_source(TestDataSource::new(
         "source1",
         Type::Base(BaseType::Int),
         Extent::Base(BaseType::Int),
-    ))));
+    ));
     let consumer: Box<dyn Consumer> = Box::new(|| {});
     let program = LoadedProgram::test(code);
     let compiled = compile_program(&mut ctx, &program, consumer).unwrap_or_render(&program);
@@ -83,13 +81,17 @@ pub(crate) fn operator_kinds_over_source1(code: &str) -> Vec<&'static str> {
     kinds
 }
 
-/// The most values each kind of operator held at any lap of running `code` to its end, by
-/// the operator's name less its instance (`InductionStore`, `Memo`, …), summed over the
-/// instances of that kind at each lap ([`TileProducer::state_info`]).
-///
-/// What a test of how much state a program keeps reads: a count that grows with how far
-/// the program has run, where its data does not, is state it never gives back.
-pub(crate) fn peak_held_values(code: &str) -> HashMap<String, usize> {
+/// Peak held values per operator kind while `source1()` delivers `rows` items one at a time.
+/// Counts are sampled at drained dispatcher boundaries, before source closure.
+pub(crate) fn peak_held_values(code: &str, rows: usize) -> HashMap<String, usize> {
+    peak_held_values_and_result(code, rows).0
+}
+
+/// [`peak_held_values`], with the program's value once `source1()` closes.
+pub(crate) fn peak_held_values_and_result(
+    code: &str,
+    rows: usize,
+) -> (HashMap<String, usize>, Tile) {
     fn held(node: &InspectNode, by_kind: &mut HashMap<String, usize>) {
         if let Some(values) = node.held_values {
             let kind = node.label.split('#').next().unwrap_or(&node.label);
@@ -99,30 +101,46 @@ pub(crate) fn peak_held_values(code: &str) -> HashMap<String, usize> {
             held(child, by_kind);
         }
     }
+    use cambra::ccl::{BaseType, Type};
+    use cambra::interpreter::{Extent, Predicate, TestDataSource, Value};
     let mut ctx = GlobalContext::default();
+    let source = TestDataSource::new(
+        "source1",
+        Type::Base(BaseType::Int),
+        Extent::Base(BaseType::Int),
+    );
+    ctx.register_source(source.clone());
     let loaded = LoadedProgram::test(code);
-    let mut compiled =
-        compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
-    let producer = compiled
-        .main_mut()
-        .and_then(|o| o.producer.as_mut())
-        .expect("a `main` output");
-    let universal = producer.tiling().universal_guard();
+    let compiled = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let mut runner = crate::it::serving::ProgramRunner::new(compiled);
     let mut peak: HashMap<String, usize> = HashMap::new();
-    for _ in 0..4096 {
-        ctx.scheduler().check_for_notifications();
-        let tile = producer.get(universal.clone());
+    for i in 0..rows {
+        source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .add_data(&[(Value::uint_from_row(i), Value::int(i as i64 + 1))]);
+        source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .set_yield_predicate(Predicate::at_or_below(Value::uint_from_row(i)));
+        runner.run();
         let mut now = HashMap::new();
-        held(&producer.inspect(&VizOptions::default()), &mut now);
+        held(&runner.inspect(), &mut now);
         for (kind, values) in now {
             let at = peak.entry(kind).or_default();
             *at = (*at).max(values);
         }
-        if tile.is_terminal() {
-            return peak;
-        }
     }
-    panic!("{code}: stopped short of a terminal tile");
+    source
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set_yield_predicate(Predicate::True);
+    let result = runner.run();
+    assert!(
+        result.is_terminal(),
+        "{code}: completes after source closure"
+    );
+    (peak, result)
 }
 
 /// Lower `code` through the CCL pipeline (parse → `ccl::lower` → `ccl::infer`
@@ -147,38 +165,34 @@ pub(crate) fn run_program_with_ctx(
     ctx: &mut GlobalContext,
     loaded: &LoadedProgram,
 ) -> (Expr, Tile) {
-    let notified = Rc::new(RefCell::new(false));
-    let notified_clone = notified.clone();
-    let consumer: Box<dyn Consumer> = Box::new(move || {
-        *notified_clone.borrow_mut() = true;
-    });
-    let mut compiled = compile_program(ctx, loaded, consumer).unwrap_or_render(loaded);
-    ctx.scheduler().check_for_notifications();
-    assert!(*notified.borrow(), "expected notification (pipeline path)");
+    let mut compiled = compile_program(ctx, loaded, Box::new(|| {})).unwrap_or_render(loaded);
+    let tiling = compiled
+        .main_mut()
+        .and_then(|o| o.producer.as_ref())
+        .expect("pipeline test expects main")
+        .tiling()
+        .clone();
+    let run = cambra::interpreter::dispatcher::run_program(&mut compiled, 1)
+        .unwrap_or_else(|why| panic!("dispatcher refused pipeline test: {why}"));
+    // The run releases `main`'s producer whole and hands it back. A released region never comes
+    // back out, so a read of it after the run answers empty or trips the release assertion in
+    // `TileProducer::get`.
     let producer = compiled
         .main_mut()
         .and_then(|o| o.producer.as_mut())
-        .expect("pipeline test expects a `main` output");
-    // A single `get` is not always enough to drain a producer: a mutation loop's
-    // store/drive cycle decides one more position of the recurrence per pass, and
-    // re-arms by asking the scheduler to wake its consumer. The cap catches a cycle
-    // that stops converging without reaching a terminal tile.
-    let universal = producer.tiling().universal_guard();
-    let mut result = pull_laps(ctx.scheduler(), &mut **producer, 1024, Tile::is_terminal);
+        .expect("the run hands `main`'s producer back");
     assert!(
-        result.is_terminal(),
-        "pipeline path: producer stopped short of a terminal tile, quiescent or after 1024 \
-         laps: {result:?}"
+        producer.obsolete_guard().is_universal(),
+        "the run releases `main`'s producer whole: {:?}",
+        producer.obsolete_guard()
     );
-    result.compact();
-    // Release everything, then pull once more: a released region must never come
-    // back out, so this answers empty or trips the contract assertion.
-    producer.release(universal.clone());
-    let after = producer.get(universal.clone());
+    let after = producer.get(tiling.universal_guard());
     assert!(
         after.is_empty(),
-        "pull after a universal release returned {after:?}"
+        "a read after the run's universal release returned {after:?}"
     );
+    let result =
+        sort_function_by_domain(run.main.expect("pipeline main output").closed_over(&tiling));
     (*compiled.ast, result)
 }
 
@@ -187,13 +201,9 @@ pub(crate) fn run_program_with_ctx(
 // ---------------------------------------------------------------------------
 
 /// The union column a feed's channel holds: arm `j` keyed by the tag of site `sites[j]`, with
-/// the rows `tags` gives it ([`ColumnValue::positional_union`]).
-pub(crate) fn channel_union(
-    sites: &[&str],
-    tags: &[usize],
-    variants: Vec<ColumnValue>,
-) -> ColumnValue {
-    ColumnValue::tagged_union(site_keys(sites), tags, variants)
+/// the rows `tags` gives it ([`Tile::positional_union`]).
+pub(crate) fn channel_union(sites: &[&str], tags: &[usize], variants: Vec<Tile>) -> Tile {
+    Tile::tagged_union(site_keys(sites), tags, variants)
 }
 
 /// The domain predicate holding every arm of a channel over `sites`.
@@ -213,12 +223,16 @@ fn site_keys(sites: &[&str]) -> Vec<FieldKey> {
         .collect()
 }
 
-/// Assert `code` produces `expected` via the pipeline path.
+/// Assert `code` produces `expected` via the pipeline path, domain predicates compared by region
+/// ([`same_tile`]).
 pub(crate) fn check_tile(code: &str, expected: Tile) {
-    assert_eq!(
+    let (actual, expected) = (
         sort_function_by_domain(run_pipeline(code)),
         sort_function_by_domain(expected),
-        "pipeline path"
+    );
+    assert!(
+        same_tile(&actual, &expected),
+        "pipeline path: {actual:?}\n  is not\n{expected:?}"
     );
 }
 
@@ -226,15 +240,18 @@ pub(crate) fn check_tile(code: &str, expected: Tile) {
 /// table's binding order before comparing, since [`Value::Function`] compares
 /// positionally and a collection's order is unspecified.
 pub(crate) fn check_collection_tile(code: &str, expected: Tile) {
-    assert_eq!(
+    let (actual, expected) = (
         sort_tile_collections(run_pipeline(code)),
         sort_tile_collections(expected),
-        "pipeline path"
+    );
+    assert!(
+        same_tile(&actual, &expected),
+        "pipeline path: {actual:?}\n  is not\n{expected:?}"
     );
 }
 
 /// Scalar variant of [`check_tile`]: unwraps the result via
-/// [`cambra::interpreter::ColumnValue::as_single`] before comparing.
+/// [`cambra::interpreter::Tile::as_single`] before comparing.
 pub(crate) fn check_scalar(code: &str, expected: Value) {
     check_program_scalar(&LoadedProgram::test(code), expected);
 }
@@ -283,8 +300,8 @@ pub fn compile_panic(code: &str) -> String {
 
 pub(crate) fn make_int_list(v: &[i64]) -> Tile {
     Tile::data_function(
-        ColumnValue::uints_from_rows(0..v.len()),
-        Box::new(Tile::Scalar(ColumnValue::Ints(v.into()))),
+        Tile::uints_from_rows(0..v.len()),
+        Box::new(Tile::Scalar(ColumnValue::ints(v.into()))),
         Predicate::True,
         BitSet::new(),
     )
@@ -318,6 +335,75 @@ pub(crate) fn sort_collection_bindings(value: Value) -> Value {
     }
 }
 
+/// Whether `actual` and `expected` are one tile, with each collection level compared by the paths
+/// it holds complete rather than by how its statement is spelled: `True` and
+/// `Record({_0: True, _1: True})` name the same region of a record domain, and a path beneath a key
+/// a level above calls complete is complete whether or not its own level repeats it. A merge of
+/// several packages' answers states such a path once, at the outermost level that settles it
+/// (`Tile::merge`), and one package's answer may state it at every level. The closure is the one
+/// `Tile::completion_at` reads, carried through record fields, which stand over their record's
+/// rows.
+pub(crate) fn same_tile(actual: &Tile, expected: &Tile) -> bool {
+    fn same_regions(
+        actual: &mut Tile,
+        expected: &mut Tile,
+        above: Option<(&Predicate, &Predicate)>,
+    ) -> bool {
+        let closed = |tile: &Tile, above: Option<&Predicate>| match above {
+            None => tile.level_statement(),
+            Some(above) => above.descend(1).union(&tile.level_statement()),
+        };
+        match (&mut *actual, &mut *expected) {
+            (Tile::DataFunction { .. }, Tile::DataFunction { .. }) => {
+                let actual_complete = closed(actual, above.map(|(a, _)| a));
+                let expected_complete = closed(expected, above.map(|(_, e)| e));
+                if !(actual_complete.subsumes(&expected_complete)
+                    && expected_complete.subsumes(&actual_complete))
+                {
+                    return false;
+                }
+                let (
+                    Tile::DataFunction {
+                        domain_predicate: actual_region,
+                        codomain: actual_codomain,
+                        keys_follow_beneath: actual_follow,
+                        ..
+                    },
+                    Tile::DataFunction {
+                        domain_predicate: expected_region,
+                        codomain: expected_codomain,
+                        keys_follow_beneath: expected_follow,
+                        ..
+                    },
+                ) = (actual, expected)
+                else {
+                    unreachable!("matched as collections above")
+                };
+                *expected_region = actual_region.clone();
+                *expected_follow = *actual_follow;
+                same_regions(
+                    actual_codomain,
+                    expected_codomain,
+                    Some((&actual_complete, &expected_complete)),
+                )
+            }
+            (
+                Tile::Record { fields: actual, .. },
+                Tile::Record {
+                    fields: expected, ..
+                },
+            ) => actual.iter_mut().all(|(name, actual)| {
+                expected
+                    .get_mut(name)
+                    .is_some_and(|expected| same_regions(actual, expected, above))
+            }),
+            _ => true,
+        }
+    }
+    let (mut actual, mut expected) = (actual.in_key_order(), expected.in_key_order());
+    same_regions(&mut actual, &mut expected, None) && actual == expected
+}
+
 /// [`sort_collection_bindings`] over every scalar cell of a tile.
 ///
 /// Descends through the tilings that hold a cell rather than being one: a record's
@@ -340,14 +426,14 @@ pub(crate) fn sort_tile_collections(tile: Tile) -> Tile {
             codomain,
             domain_predicate,
             deleted,
-            absent_keys,
+            keys_follow_beneath,
         } => Tile::DataFunction {
             row_starts,
             domain,
             codomain: Box::new(sort_tile_collections(*codomain)),
             domain_predicate,
             deleted,
-            absent_keys,
+            keys_follow_beneath,
         },
         other => other,
     }
@@ -372,7 +458,7 @@ pub(crate) fn make_record(fields: &[(&str, Value)]) -> Value {
 
 /// Extract a single named field from the record values of a collection tile, whether the
 /// records are a tile per field or one column of records.
-pub(crate) fn extract_record_field(tile: Tile, field: &str) -> ColumnValue {
+pub(crate) fn extract_record_field(tile: Tile, field: &str) -> Tile {
     let Tile::DataFunction { codomain, .. } = tile else {
         panic!("expected a collection, got {tile:?}");
     };
@@ -381,10 +467,6 @@ pub(crate) fn extract_record_field(tile: Tile, field: &str) -> ColumnValue {
     match *codomain {
         Tile::Record { mut fields, .. } => match fields.remove(field) {
             Some(tile) => scalar_tile_to_column_value(tile),
-            None => missing(fields.keys().collect()),
-        },
-        Tile::Scalar(ColumnValue::Records(mut fields)) => match fields.remove(field) {
-            Some(column) => column,
             None => missing(fields.keys().collect()),
         },
         other => panic!("expected records, got {other:?}"),

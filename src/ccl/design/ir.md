@@ -26,6 +26,15 @@ Compound expressions may occur directly inside other expressions. `f(x + y)` can
 when the lowering or a later pass needs a shared binding or a scope. The tree is less normalized
 than strict A-normal form, leaving nested expression structure available to later rewrites.
 
+### Stack use in tree walks
+
+Program nesting sets the depth of a recursive descent through expressions. A walk can use a loop
+with an explicit stack, or check the remaining thread stack at each recursive step.
+`TypedExpr::walk_children` and `walk_children_mut` perform this check for callbacks that recurse
+through them, as does `scope::for_each_scoped_item` for scope-aware walks. Duplication checks the
+stack at each expression it copies. A direct descent through `TypedExprNode` fields needs its own
+loop or a call to `util::ensure_sufficient_stack` on the recursive path.
+
 ### Structured names and α-uniquification (Barendregt convention)
 
 `Name` distinguishes source spellings, minted binder identities, compiler binders, and references
@@ -86,13 +95,14 @@ are:
 
 | Node | Binder scope |
 |---|---|
-| `Lambda` | `param` binds in `body`. |
+| `Lambda` | `params` bind in `body`, and each in the types of the ones after it. Its argument is the product of their types: the one's, the tuple of several, or the unit for none. A lambda of other than one parameter takes a parameter list, which inlining substitutes call by call, so past inlining every lambda left binds one parameter. |
 | `Let`, `MutDecl` | `binding` binds in `body`; `bound_expr` or `init` is outside its scope. |
 | `LetRec`, `DefGroup` | Every group binder binds in every definition and in `body`. |
 | `For` | `position` and `target` bind in `body`, and `target`'s type is in `position`'s scope; `iter` is outside their scope. |
 | `Case` | A branch pattern's payload binder binds in that branch's `guard` and `body` only. |
 | `Comprehension` | A generator's `target` binds in its own `guards`, in every later generator, and in `element`; its own `iter` is outside its scope. |
-| `Feed`, `Define`, `MutWrite` | `name` is a use of an enclosing binder. |
+| `Feed`, `Define` | `name` is a use of an enclosing binder. |
+| `Borrow`, `MutWrite` | The place root is a use of an enclosing binder. Each index expression is in the enclosing scope. |
 | `Transact` | Keys and writer footprints are history-record labels, not variable uses; the node binds nothing. |
 
 `Binders` borrows binder slots without allocating a list and implements the `shadows` check for
@@ -131,7 +141,7 @@ around the slot's node. A program reads no name free: a source lowers to `Source
 to a binding. The term binders are the ones [Binding structure lives in one place](#binding-structure-lives-in-one-place)
 lists. Inside a type, that type's own binders bind too: a Pi binder over its codomain, a dependent
 tuple's component over the components after it, `__elem` over a refinement's predicate, and a
-quoted term's binders over that term. A sum binds its witnesses within its own type and nowhere
+held term's binders over that term. A sum binds its witnesses within its own type and nowhere
 else, and a generalized type's `Poly` binds its type parameters within that type and nowhere else.
 
 The rule does not change from phase to phase. Lowering and elimination change which form a term
@@ -155,44 +165,37 @@ value each read took and makes every opaque `let` transparent
 
 [dependent-types.md](dependent-types.md) maps the forms that bind inside a type.
 
-`well_scoped::assert_well_scoped` checks the rule in debug builds at every boundary `settle`
-checks, type parameters included, and `infer::debug_assert_no_free_witness` checks witnesses.
+`well_scoped::assert_well_scoped` checks the rule in debug builds at every boundary `settle` checks,
+type parameters included, and `infer::debug_assert_no_free_witness` checks witnesses. A function's
+binder, read by index, is checked too: no unnamed function's codomain reads the function, since such
+a reference counts the function as its binder and has no name to read. In debug builds
+`Expr::with_ty` checks the top of each type it stores (`Type::assert_indices_bound`), which reports
+a type where it is built, and `assert_well_scoped` checks every type slot at every depth at each
+boundary, however the slot was written. A rebuild whose codomain may read its binder states the
+function with `Type::fun_over`, which binds it exactly when the codomain reads it, and a chain hands
+each morphism the codomain before it read by name (`ccl_utils::chain_type`).
 
 ### Source locations on substituted parameter projections
 
-An ordinary multi-parameter `def f(p, q)` lowers to one lambda over a tuple parameter.
-`uncurry_params` substitutes a projection for every use of `p` or `q`:
+A function's parameters are binders of its `Lambda`, each a `TypedBinding` with its own occurrence.
+The named fields of a constructor pattern of several parameters are not: `bind_parameters`
+substitutes a projection of the arm's payload binder for each use, so `w` in
+`case Shape::rect(w, h): w` becomes a projection. The outer `Apply` of the substituted projection
+keeps the field occurrence's `NodeId` and source span. Its `Proj` child carries the field's
+declaration span from the substitution template, tagged `lower.param_proj`, which is the label a
+definition lookup identifies a substituted projection by. A definition lookup can therefore
+distinguish the use site from the declaration.
 
-```
-λ __arg_tuple_0 → __arg_tuple_0.0 + __arg_tuple_0.1
-```
-
-The original parameter has no `TypedBinding` in that shape. The outer `Apply` of the substituted
-projection keeps the parameter occurrence's `NodeId` and source span. Its `Proj` child carries the
-parameter declaration span from the substitution template. A definition lookup can therefore
-distinguish the use site from the declaration. The test
-`a_substituted_parameter_carries_occurrence_and_declaration_spans` checks both spans.
-
-`bind_parameters` substitutes the named fields of a constructor pattern of several parameters the
-same way: `w` in `case Shape::rect(w, h): w` becomes a projection of the arm's payload binder. Both
-tag the template `lower.param_proj` at the name the parameter or field declares, which is the label
-a definition lookup identifies a substituted projection by.
-
-Replacing each parameter with an inner `let p = __arg_tuple_0.0` would introduce `Let` nodes
-that lambda elimination lifts to function-valued bindings. The resulting `zip(.0, .1)`-shaped
-morphisms need reductions that simplification does not implement. Direct projection substitution
-avoids that unsupported form, as specified by `substitute_params` in `lower/functions.rs`.
-Scope exit is a separate mechanism: inference discharges an ordinary `let` definition into result
-refinements when they leave its scope (see
-[`let` binders and scope exit](type-inference.md#let-binders-and-scope-exit)). A function with a
-`Mut` parameter still uses named curried binders because a mutable write needs a named target.
+Replacing each field with an inner `let w = payload.0` would introduce `Let` nodes that lambda
+elimination lifts to function-valued bindings, whose `zip(.0, .1)`-shaped morphisms need reductions
+that simplification does not implement. Direct projection substitution avoids that form.
 
 ### Application shape
 
 `Apply` has one function child and one argument child; its symbolic form places the argument first:
-`𝑎 ▷ 𝑓` means `𝑓(𝑎)`. A one-argument CHL call uses one `Apply`. An ordinary multi-argument call
-`f(a, b)` packs `(a, b)` into one argument, matching the tupled parameter lambda. A call to a
-function with a `Mut` parameter instead uses chained applications matching its named lambdas.
+`𝑎 ▷ 𝑓` means `𝑓(𝑎)`. A one-argument CHL call uses one `Apply`. A multi-argument call
+`f(a, b)` packs `(a, b)` into one argument, including calls with borrowed parameters. The
+function's parameter list binds the tuple's components.
 
 At the IR level, a curried application forms a chain: `𝑏 ▷ (𝑎 ▷ 𝑓)` has an outer application
 whose function is the inner application. CHL call lowering currently requires a named target, so
@@ -263,16 +266,19 @@ source left in place inside the level, out of the domain's scope.
 
 ### `MutDecl` — the mutable variable introduction
 
-`x := init` introduces a mutable variable with `MutDecl { binding, init, body }`. The binder is
-live only in `body`; the seed `init` is evaluated outside its scope. `MutWrite` names an existing
-mutable variable and optionally carries a key for a keyed write. The mutability phases eliminate
-these nodes into a causal `LetRec` or, for sequential positions, shadowing `Let`s.
+`x := init` introduces overwrite storage with `MutDecl { storage, binding, init, body }`.
+The storage kind distinguishes a local induction accumulator from a run-owned cell
+(`x: Cell(V) := init`) before inference chooses or specializes any history domain. The binder is
+live only in `body`; the seed `init` is evaluated outside its scope. `MutWrite { place, value }`
+writes a [place](#borrow--a-place-argument). The mutability phases eliminate these nodes into a
+causal `LetRec` or, for sequential positions, shadowing `Let`s.
 
 `MutDecl` is the node that introduces a mutable variable in an expression body. A `Let` over a
 mutable initializer binds the value read from it; `b = a` does not create a mutable alias. A
-`Lambda` parameter may also bind a mutable history for pass-by-reference calls. This distinction
-is structural and remains available after source annotations are cleared by inference. See
-[mutability](mutability.md) for read and write rules.
+`Lambda` parameter may also bind a mutable history as a borrowed parameter; it introduces no
+storage. Lending a cell's content uses the same place argument as an induction accumulator and
+requires a transaction. This distinction is structural and remains available after source
+annotations are cleared by inference. See [mutability](mutability.md) for read and write rules.
 
 ### Type aliases resolve where they are declared
 
@@ -443,9 +449,9 @@ Operator conversion merges the legs under the key bound `extent_of` gives the su
 (`UnionOperator::new_flat_over`), so the value is the leg holding rows, keyed by its own keys. It
 is standing: no input feeds it.
 
-`staged` is the conditional the node replaces, quoted as a type quotes a term: term walks do not
-reach it, and id enumeration does (`TypedExpr::walk_quoted_terms`). Normal form reads the node as
-`staged`, so a consumer's type quoting the conditional equals the type rebuilt over the realized
+`staged` is the conditional the node replaces, held as a type holds a term: term walks do not
+reach it, and id enumeration does (`TypedExpr::walk_held_terms`). Normal form reads the node as
+`staged`, so a consumer's type holding the conditional equals the type rebuilt over the realized
 tree
 ([Predicates are compared by normal form](type-inference.md#predicates-are-compared-by-normal-form)).
 
@@ -453,6 +459,30 @@ It differs from a `DisjointJoin` in its typing and its runtime. A disjoint join'
 one domain and are merged where an input splits them; a realized conditional's legs are over
 distinct candidates of a sum and are merged under the sum's bound. See
 [Compiling a conditional collection](collections.md#compiling-a-conditional-collection).
+
+### `Borrow` — a place argument
+
+`Borrow(place)` denotes a call-duration borrow, written `&x`. Both `Borrow` and `MutWrite`
+carry a `Place`, consisting of a root name, its source occurrence, and a path of projections.
+An empty path denotes the whole place. A product projection carries its field key; a collection
+projection carries an ordinary index expression. The index expressions are children in path
+order. The root is a reference to a declaration, not an expression that reads its value.
+
+`Type::as_place` classifies mutable and deferred places and exposes their ordinary read type.
+`ParameterMode` records whether the parameter borrows. Inference checks projected writes and
+loans along the path ([mutability.md](mutability.md#surface-marker-nodes-for-mutwrite-begin-feed)).
+The loan carries the root history's type and has the history type of its selected content.
+Dependent application reads the selected value; the borrow marker is not a value term.
+
+After inference, `check_places` refuses a borrow reaching a value parameter, an exclusive place
+reached twice in one call (`exclusive_borrows`), two unordered parts of one statement sharing a
+place one writes (`unordered_accesses`), and a function writing a captured induction variable
+(`captured_induction_writes`). A borrowed parameter is an ordinary binder of its function, so a
+function capturing it cannot outlive the call (`InferCtx::escaping_results`). Beta reduction
+consumes the marker when substituting the lent place for the parameter. A substitution of a place
+argument composes the actual path with every path from the formal, supplies pure projected reads
+for value occurrences, and retargets root-level capabilities. No `Borrow` reaches channelization or
+planning.
 
 ### The program's outputs are a trailing `Record`
 
@@ -483,11 +513,11 @@ Its decision is the record `{writes: {𝑘: …}, __to_<defer>*}`, each write an
 scheduling belong to the compiled operator, while the node denotes the resulting history record.
 
 `planning::plan_loops` constructs `Transact` from a recognized causal `LetRec` after lambda
-elimination. An induction group has one writer with the accumulator footprint; a transaction
-group can have multiple writers with separate read and write sets. Operator conversion selects
-the position-driven induction store for a concrete iteration domain and the concurrent commit
-store for `Type::Txn`. The node carries the domain so conversion can choose the engine without
-reconstructing it from the writer expressions.
+elimination. An induction group has one writer with the accumulator footprint; a transaction group
+can have multiple writers with separate read and write sets. Operator conversion selects the
+position-driven induction store for a concrete iteration domain and the concurrent commit store for
+a commit domain `Type::Txn(R)`. The node carries the domain so conversion can choose the engine
+without reconstructing it from the writer expressions.
 
 `parameter` is `None` for a top-level `Transact`, whose writers take the snapshot tuple alone. A
 **nested** `Transact`, an inner loop's, sets it to the `(enclosing, position)` pair `lambda_elim`
@@ -495,7 +525,11 @@ merged the two loops' binders into, and is the top-level `Transact` lifted point
 parameter 𝑃: each writer's body takes `(𝑃, (snap…, item))`. Each `init` is `enclosing ⇒ 𝑉`, a
 morphism of the enclosing position alone, so the inner loop seeds from wherever the enclosing one
 had got to, and an enclosing position whose inner loop runs no position has a seed all the same. The
-source is curried instead, `enclosing ⤇ (domain ⤇ item)`, one collection per enclosing position. The
+source is curried instead, `enclosing ⤇ (domain ⤇ item)`, one collection per enclosing position. An
+item that reads the pair, a group read at the inner loop's key, reads its halves there: the
+enclosing value by the curried function's binder and the position by the collection's own key. A
+writer's body then takes the dependent pair `(𝑝 : 𝑃) × (snap…, item)`, the item reading `𝑝.0`
+and `𝑝.1`, and a body generic in the item's domain is instantiated at it. The
 `Transact` then denotes one history record per enclosing position, `enclosing ⇒ {key: 𝐷 ⤇ 𝑉}`, and a
 variable read is the morphism `__hist ≫ .key` of the enclosing parameter. The parameter is stated
 rather than rebuilt from `enclosing` and `domain` because the pair carries refinements neither
@@ -535,11 +569,12 @@ and binder `user_annotation` slots before downstream passes. No persistent `decl
 the binder's resolved `ty` is the type at which references are bound. See
 [the binder slot](type-inference.md#the-binder-slot-and-why-annotations-do-not-outlive-inference).
 
-`NodeId` tracks provenance, not expression equality: `TypedExpr` comparison ignores it.
-`Clone` freshens node identities, while `clone_preserving_ids` and `preserve` are explicit paths
-for carrying an existing identity through a rebuild. A substitution's in-place replacement keeps
-the occurrence root and freshens copied interiors. Passes that rebuild nodes must decide which
-identities survive so the lowering projection can still attribute diagnostics; see
+`NodeId` tracks provenance, not expression equality: `TypedExpr` comparison ignores it. `duplicate`
+freshens node identities, while `clone_preserving_ids` and `preserve` carry an existing identity
+through a rebuild (`Duplicate`, `src/ccl/expr.rs`). A substitution's in-place replacement keeps the
+occurrence root and copies the replacement's interior as the substitution's `Ids` states. Passes
+that rebuild nodes must decide which identities survive so the lowering projection can still
+attribute diagnostics; see
 [provenance](provenance.md).
 
 ### Type vocabulary
@@ -590,7 +625,7 @@ for one collection. See [type inference](type-inference.md) for witness subtypin
 | `SharedHole(id)` | Lowering positions that must share one inferred type. | Annotation normalization maps equal ids to one inference variable. |
 | `BoundedHole(𝑇)` | An annotation slot constrained below 𝑇. | Annotation normalization creates an inference variable with an upper bound. |
 | `Infer(var)` | Solver variable with level and bounds. | Coalescing resolves it where required; strict typecheck rejects a survivor. |
-| `History` | Mutable or deferred-output handle over a domain. | Mutability phases or `channelize` erase it to a function type. |
+| `History` | Place type of a mutable variable or feed over a domain. | Mutability phases or `channelize` erase it to a function type. |
 | `ChanDom(name, level)` | Nominal domain of a defer channel. | `channelize` substitutes its assembled domain. |
 
 `Hole` has no identity, while `SharedHole` links positions before inference. Neither is a value
@@ -598,7 +633,7 @@ type. `BoundedHole` is also an annotation obligation, not a union of all subtype
 `Infer` may remain temporarily where a value has not been exercised; strict typecheck requires a
 fully resolved tree before operator conversion. Lowering does not mint solver variables.
 
-`History { function, history_kind }` denotes a handle over the data function
+`History { function, history_kind }` denotes a place over the data function
 `function : domain ⤇ value`. `Overwrite` is a mutable variable, rendered `Mut(value, domain)`:
 ordinary reads yield its value, and its phase builds carry-forward histories. `Append` is a feed
 channel, rendered `feed(domain ⤇ value)`: reads yield the whole collection, with no off-path
@@ -730,6 +765,44 @@ drops a position once each reader's releases cover every key of its rows that be
 position's components (`Extensions`), so a position stays while any inner row extending it may
 still be read.
 
+## Primitives
+
+`Builtin::Primitive(p)` is the body of a pure `@Builtin` std function, such as
+`std::string::len` (`docs/chl-spec.md`, "9.16 The std root"). `crate::primitive` holds what each
+primitive computes on one row's values (`primitive::row`) and the types it reads and answers, below
+both CCL and the interpreter. Lowering chooses the primitive by the function's path
+(`builtin_body`). The body applies the primitive to the one parameter, `𝑥 ▷ primitive(𝑝)`, or to the
+tuple of the parameters, `(𝑥₁, …, 𝑥ₙ) ▷ primitive(𝑝)`, as the point-free `Builtin::BinOp` takes its
+operands.
+
+The declaration is the primitive's type. Lowering stamps the declared `𝐴 ⇒ 𝐵`, or
+`(𝐴₁, …, 𝐴ₙ) ⇒ 𝐵`, on the node (`stamp_primitive`). Inference takes it as it takes any builtin's
+stamped type, and types its predicates as a written annotation's. A refinement the declaration
+writes is taken as given, so `len`'s `{Int | __elem >= 0}` is the type of every call's result.
+Lowering refuses a declaration that leaves a parameter's type or the result type unwritten, and one
+whose result type reads a parameter. It also refuses one whose parameter count, or whose types
+under any refinement, differ from the implementation's (`Primitive::signature`): a base type for
+each parameter, and a base type or std's `Option` of one for the result. That check supplies no
+type.
+
+Inlining copies the body to each call, and lambda elimination keeps the primitive point-free. At
+every arity, operator conversion applies it as `FunctionDef::Primitive`, and the scalar-expression
+compiler as `Instr::Prim`, with one operand per parameter. Both run one loop per primitive over
+the operands' columns (`apply_primitive_views`), and answer the column the primitive's result type
+shapes, a union for an `Option` ([design-operators.md, "Pointwise
+functions"](../../interpreter/design-operators.md#pointwise-functions)).
+
+The refinement encoding has no reading of a primitive's application (`smt.rs`, `Path::of`).
+A predicate that still applies a primitive after constant folding proves nothing about the
+application, including its declared result refinement.
+
+The link-time constant evaluator reads a pure primitive as a constant function over its parameters.
+It folds an application at constant values using the primitive's row implementation. An
+application over a module's unresolved constant parameters remains a term until linking supplies
+them. A primitive returning std's `Option` answers a nominal constructor term, identified by its
+declaration, constructor and arguments. Capability checking applies to these calls as to ordinary
+function calls.
+
 ## Exceptions
 
 `Raise { value }` raises `value`, and `Try { body, handlers }` evaluates `body` and, where it
@@ -808,3 +881,10 @@ to the `try` around it.
   `` `__ok ``: the code after it matches the outcome, and the transaction commits the block's
   writes and sends its outputs only where the outcome is `` `__ok ``
   ([mutability.md](mutability.md#a-block-an-exception-escapes)).
+
+
+### Symbolic parameter lists
+
+A lambda binds a list as `λ (𝑥, 𝑦) → body`, or `λ () → body` for none. `args(𝑎, 𝑏)` passes
+its arguments, and `args()` passes none. A tuple remains one argument. Inlining eliminates
+parameter lists before later phases require single-parameter lambdas.

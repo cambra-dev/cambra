@@ -61,6 +61,10 @@ nest. Tests include `block_right_hand_side_opens_a_level_of_its_own`,
 `the_chain_column_is_fixed_by_its_first_line` and
 `a_match_right_hand_side_closes_its_level_unpinned`.
 
+An integer token holds the exact value in the same `Int` type used by CCL and the runtime
+(`chl-int/src/lib.rs`). A value that fits in `i64` is stored inline. Tokenization, the AST
+and lowering share the heap value for a larger literal.
+
 A string literal ends at its closing quote on the same line. A backtick is immediately followed
 by an identifier. `raw_tokens` runs Logos and these two checks once for both `tokenize` and
 `highlight`.
@@ -151,9 +155,10 @@ Key shape choices:
   Its operands are expressions; lowering validates their use as types.
   A `def` return annotation consumes its delimiter before this production runs, so its
   return type may itself contain `=>`.
-- `k -> v` constructs `Expr::Tuple`, the same node as `(k, v)`. No map-literal node is
-  introduced. Pair-arrow precedence places `k -> v if c else w` around the conditional
-  value, and `m << k -> v` feeds the pair. Chaining `->` reports a custom error.
+- An entry list `[k: v, …]` and an entry comprehension `[k: v for …]` are distinct bracket
+  forms. The parser checks that every item in an entry list is an entry, then desugars the
+  entries to `Expr::Tuple` elements in `Expr::List` or `Expr::ListComp`. An ordinary list may
+  contain tuple expressions, but cannot mix them with entries.
 - `Expr::Feed` and `Stmt::Define` directly represent `<<` and `<<=`. They are not
   shift-operator variants requiring later reclassification.
 - **Type parameters are split out of the parameter list.** A capitalized `def` parameter is a
@@ -268,8 +273,6 @@ is the specification for most rows. Six rows are specified in other sections:
 These rows and the spec disagree:
 
 - `test_sink` has no entry in the spec.
-- `http_serve` is a source and a sink in the spec, and its kind here is `SinkDeclaration` alone,
-  because lowering recognizes it by `sink_declaration`.
 - The spec's planned aggregates (`count`, `avg`, `len`) and tentative builtins (`str`,
   `open`, `stdout`, `restrict`) have no row.
 
@@ -601,9 +604,7 @@ runs after them. An unrecovered grammar failure returns no AST. Recovery can ret
 containing `Expr::Error` or `Stmt::Error`. A `validate` rule can instead report a custom error while
 retaining an ordinary node; a nonempty error list does not imply that the AST contains a hole.
 
-For example, `parse_expression(file, "1 +")` has no AST, whereas
-`parse_expression(file, "1 -> 2 -> 3")`
-retains a pair node and reports that the pair arrow does not chain.
+For example, `parse_expression(file, "1 +")` has no AST.
 `is_ok()` requires both a value and no errors. `into_result()` rejects any recorded error;
 if both outputs are empty, it synthesizes a parse error at `0..0`.
 
@@ -611,7 +612,7 @@ if both outputs are empty, it synthesizes a parse error at `0..0`.
 
 `run_frontend` in `src/ccl/context.rs` accumulates parse errors before examining the AST.
 If no module is available, it returns those errors. An empty module gets an empty-program
-diagnostic. Otherwise it invokes `lower_stmts` even when parsing reported errors, lexical errors
+diagnostic. Otherwise it invokes `lower_program` even when parsing reported errors, lexical errors
 included, allowing independent lowering errors to appear in the same response. Lowering sees the
 token stream [Lexer recovery](#lexer-recovery) leaves, so a call the lexer closed with a
 zero-width closer lowers as an ordinary call.
@@ -648,7 +649,7 @@ possible errors were discovered. Regressions include `multiple_parse_errors_all_
 
 `ParseErrorInfo` owns source-independent diagnostic data: a primary span, optional custom
 message, found token, categorized expected entries, and context labels with spans.
-Four mechanisms construct that information:
+Five mechanisms construct that information:
 
 1. `Token::Display` supplies source-like token names, such as `(` or `integer literal`,
    rather than enum debug names.
@@ -657,6 +658,10 @@ Four mechanisms construct that information:
 3. `rich_to_info` collapses complete expected-token categories from `CATEGORIES`.
 4. A validation rule can emit `Rich::custom`. Its message replaces the derived
    found/expected text in both single-line and source-context rendering.
+5. `rich_to_info` gives a failure at a `->` that the expected set lacks the custom message
+   `STRAY_ARROW`. That message names `=>` for function and return types, and `(k, v)` or `k: v`
+   for pairs. `->` ends a lambda's binders and has no other use. The grammar has no production
+   for a misplaced arrow, so expected sets never list `->` outside a lambda.
 
 The labeled productions include atoms and the outer expression choice (`expression`),
 attribute/lambda names (`identifier`), function and parameter names, the block opener

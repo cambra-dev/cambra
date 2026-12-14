@@ -1,28 +1,35 @@
-//! A reload replays output when a rebuilt reader subscribes to a kept fan-out
-//! whose readers disagree about what they have released.
+//! A reader a reload rebuilds over a kept fan-out whose readers disagree about what
+//! they have released.
 //!
-//! `FanOutSlot::subscribe` seeds every new subscriber with `FanOutShared::released`,
-//! the intersection of all subscribers' releases, not with the release of the
-//! subscriber it replaces. A reader the reload rebuilds therefore starts at the
-//! slowest sibling's frontier and receives again every position between that
-//! frontier and the one its predecessor had reached.
+//! `FanOutSlot::subscribe` seeds a rebuilt reader's slot with the release of the
+//! reader it replaces, read off that reader's slot, and the reader starts its own
+//! release record there (`src/ccl/design/program-evolution.md`, "Where a rebuilt
+//! reader picks up"). The intersection of every slot's release only reclaims, so a
+//! sibling that lags does not move where the rebuilt reader starts.
 //!
-//! Every feed case here reads a `defer` feed whose other writer the reload edits.
-//! That edit rebuilds the `out` binding, and with it the `StoreDenseRead` that reads
-//! the feed's tap off the store. The loop is unchanged, so the store and its fan-out
-//! are kept.
+//! The binary case cuts a live feed between lines. The finite case checks collection reuse at
+//! supported execution boundaries.
 //!
-//! Every test here is a pinned failure: it asserts the wrong output the runtime
-//! produces today, so it passes now and turns red on any change to that output. Each
-//! test's doc comment gives the correct output. A change that fixes the bug should
-//! replace the pinned value with the correct one and rename the test to state the
-//! behavior it then pins.
+//! `rebuilt_readers_state_the_prefix_their_predecessors_released_complete` reloads two sinks'
+//! readers of a kept feed between dispatched runs and runs the program to its end.
+//!
+//! `a_replacement_held_behind_its_sibling_starts_at_its_predecessors_release`
+//! drives two sinks whose readers share a kept feed's fan-out through four versions, so that
+//! one reader's replacement starts behind the release its sibling's replacement reaches.
+//!
+//! A reload subscribes every replacement before a run releases anything, so no case here
+//! releases between two replacements' subscriptions. The fan-out's unit tests
+//! `retired_slots_hold_reclamation_back_until_the_handover_settles` and
+//! `a_slot_that_dies_during_the_handover_holds_reclamation_back_until_it_settles` check that
+//! order.
 
-use indoc::indoc;
+use indoc::{formatdoc, indoc};
 
 use cambra::{
-    ccl::context::GlobalContext,
-    interpreter::{ColumnValue, FunctionGuard, Tile, TileGuard},
+    ccl::{SourceDefinition, Type, context::GlobalContext},
+    interpreter::{
+        BaseType, ColumnValue, Extent, Predicate, TestDataSource, TestSink, Tile, Value,
+    },
     live_program::{LiveProgram, MAIN_BRANCH},
 };
 
@@ -30,12 +37,6 @@ use super::harness::{OneFile, stdin_across_reload};
 use super::serving::no_main;
 
 const ITEMS: &str = r#"["a", "b", "c", "d", "e", "f", "g", "h"]"#;
-
-/// Every running value `n` takes over [`ITEMS`], which is what a correct feed emits
-/// once each.
-const EXPECTED: [&str; 8] = [
-    "a", "ab", "abc", "abcd", "abcde", "abcdef", "abcdefg", "abcdefgh",
-];
 
 /// A feed of `n` over `source`, plus a second writer to the same feed that loops
 /// over a collection that is always empty.
@@ -67,186 +68,15 @@ fn feed(source: &str, reads_n: bool, mark: &str) -> String {
     )
 }
 
-/// Pull `main` once and release what it delivered, as the binary's driver does
-/// (`run_program` in `src/main.rs`).
-fn pull(ctx: &mut GlobalContext, live: &mut LiveProgram) -> (Vec<String>, bool) {
-    ctx.scheduler().check_for_notifications();
-    let producer = live
-        .main_producer_mut(MAIN_BRANCH)
-        .expect("the program's value is `out`");
-    let tile = producer.get(producer.tiling().universal_guard());
-    let Tile::DataFunction {
-        codomain,
-        deleted,
-        domain_predicate,
-        ..
-    } = &tile
-    else {
-        panic!("a feed is a function, got {tile:?}");
-    };
-    let Tile::Scalar(ColumnValue::Strings(values)) = codomain.as_ref() else {
-        panic!("the feed carries strings, got {codomain:?}");
-    };
-    let emitted = values
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| !deleted.contains(*i))
-        .map(|(_, v)| v.to_string())
-        .collect();
-    let guard = TileGuard::Function(FunctionGuard::Domain(domain_predicate.clone()));
-    let done = guard.is_universal();
-    producer.release(guard);
-    (emitted, done)
-}
-
-/// Run the feed over [`ITEMS`] for `pulls` pulls, reload with the second writer
-/// edited, drive to the end, and return everything `main` emitted.
-fn emitted_across_reload(reads_n: bool, pulls: usize) -> Vec<String> {
-    let mut ctx = GlobalContext::default();
-    let mut live = LiveProgram::start_text(&mut ctx, &feed(ITEMS, reads_n, ""), &no_main)
-        .expect("v1 compiles");
-    let mut all = Vec::new();
-    for _ in 0..pulls {
-        all.extend(pull(&mut ctx, &mut live).0);
-    }
-    live.reload_text(&mut ctx, MAIN_BRANCH, &feed(ITEMS, reads_n, "!"), &no_main)
-        .expect("only the second writer changed");
-    for _ in 0..100 {
-        let (emitted, done) = pull(&mut ctx, &mut live);
-        all.extend(emitted);
-        if done {
-            return all;
-        }
-    }
-    panic!("the feed never finished: {all:?}");
-}
-
-/// What `main` emits across a reload at each cut from 0 to 10 pulls. Two pulls
-/// decide the first position; eight more finish the fold.
-fn emitted_at_each_cut(reads_n: bool) -> Vec<Vec<String>> {
-    (0..=10)
-        .map(|pulls| emitted_across_reload(reads_n, pulls))
-        .collect()
-}
-
-/// Assert that each cut's output is the pinned buggy output, and name every cut
-/// that differs.
-fn assert_cuts_pinned(actual: &[Vec<String>], pinned: &[Vec<String>]) {
-    let changed: Vec<String> = actual
-        .iter()
-        .zip(pinned)
-        .enumerate()
-        .filter(|(_, (actual, pinned))| actual != pinned)
-        .map(|(pulls, (actual, pinned))| {
-            format!("{pulls} pulls:\n    actual: {actual:?}\n    pinned: {pinned:?}")
-        })
-        .collect();
-    assert!(
-        changed.is_empty(),
-        "the feed's output across a reload changed. If the replay was fixed, pin the \
-         correct output from this test's doc comment instead.\n  {}",
-        changed.join("\n  "),
-    );
-}
-
-fn strings(values: &[&str]) -> Vec<String> {
-    values.iter().map(|v| v.to_string()).collect()
-}
-
-/// PINNED FAILURE. The value at the cut is emitted twice, as in
-/// [`a_feed_repeats_the_position_the_recurrence_still_reads`].
+/// A subprocess reload of a feed with an edited empty writer starts the rebuilt tap reader
+/// after the last value the old version printed. With `a` and `b` sent before the reload and
+/// `c` after, the output is `["a", "ab", "abc"]`.
 ///
-/// Correct at every cut from 0 to 10 pulls:
-///
-/// ```text
-/// ["a", "ab", "abc", "abcd", "abcde", "abcdef", "abcdefg", "abcdefgh"]
-/// ```
-///
-/// Pinned: cuts 0 and 1 are correct, and each cut from 2 to 10 repeats the last value
-/// decided before the swap:
-///
-/// ```text
-/// 3 pulls:  ["a", "ab", "ab", "abc", "abcd", "abcde", "abcdef", "abcdefg", "abcdefgh"]
-/// 9 pulls:  ["a", "ab", "abc", "abcd", "abcde", "abcdef", "abcdefg", "abcdefgh", "abcdefgh"]
-/// ```
-///
-/// The second writer reads `n` without taking anything (see [`feed`]), and releases the
-/// store's fan-out once its empty loop is done, so the kept fan-out's release is what the
-/// recurrence has read: the rebuilt tap reader starts one position behind its predecessor.
+/// The store's recurrence has not released the last position when `--control` reloads, so the
+/// intersection of every slot's release trails the tap reader's own; the rebuilt reader starts
+/// at its predecessor's release, not at the intersection.
 #[test]
-fn a_feed_read_by_a_sibling_that_takes_nothing_repeats_the_position_at_the_cut() {
-    let pinned: Vec<Vec<String>> = (0..=10)
-        .map(|pulls| match pulls {
-            0 | 1 => strings(&EXPECTED),
-            // The last value decided before the swap, twice.
-            _ => {
-                let decided = (pulls - 1).min(EXPECTED.len());
-                strings(&[&EXPECTED[..decided], &EXPECTED[decided - 1..]].concat())
-            }
-        })
-        .collect();
-    assert_cuts_pinned(&emitted_at_each_cut(true), &pinned);
-}
-
-/// PINNED FAILURE. The value at the cut is emitted twice.
-///
-/// Correct at every cut from 0 to 10 pulls:
-///
-/// ```text
-/// ["a", "ab", "abc", "abcd", "abcde", "abcdef", "abcdefg", "abcdefgh"]
-/// ```
-///
-/// Pinned: cuts 0 and 1 are correct. Each cut from 2 to 10 repeats the last value
-/// decided before the swap, which after the fold finished is the last value:
-///
-/// ```text
-/// 3 pulls:  ["a", "ab", "ab", "abc", "abcd", "abcde", "abcdef", "abcdefg", "abcdefgh"]
-/// 8 pulls:  ["a", "ab", "abc", "abcd", "abcde", "abcdef", "abcdefg", "abcdefg", "abcdefgh"]
-/// 9 pulls:  ["a", "ab", "abc", "abcd", "abcde", "abcdef", "abcdefg", "abcdefgh", "abcdefgh"]
-/// ```
-///
-/// In-process only: through the binary over `stdin` the recurrence has caught up at
-/// the quiet point where `--control` reloads, and nothing is replayed.
-///
-/// No reader here is unpulled. The induction driver's recurrence slot reads each key
-/// at the store's frontier, the position before the one it feeds, so its release trails
-/// the tap reader's by one position, and the rebuilt tap reader is seeded at the driver's
-/// frontier.
-#[test]
-fn a_feed_repeats_the_position_the_recurrence_still_reads() {
-    let pinned: Vec<Vec<String>> = (0..=10)
-        .map(|pulls| match pulls {
-            0 | 1 => strings(&EXPECTED),
-            // The last value decided before the swap, twice.
-            _ => {
-                let decided = (pulls - 1).min(EXPECTED.len());
-                strings(&[&EXPECTED[..decided], &EXPECTED[decided - 1..]].concat())
-            }
-        })
-        .collect();
-    assert_cuts_pinned(&emitted_at_each_cut(false), &pinned);
-}
-
-/// PINNED FAILURE through the real binary. The new version prints again the last value
-/// the old version printed.
-///
-/// With `a` and `b` sent before the reload and `c` after, correct:
-///
-/// ```text
-/// ["a", "ab", "abc"]
-/// ```
-///
-/// Pinned:
-///
-/// ```text
-/// ["a", "ab", "ab", "abc"]
-/// ```
-///
-/// The program of
-/// [`a_feed_read_by_a_sibling_that_takes_nothing_repeats_the_position_at_the_cut`], over
-/// `stdin`, reloaded through `--control` at a quiet point between lines.
-#[test]
-fn a_stdin_feed_repeats_the_value_at_the_cut_when_its_other_writer_is_edited() {
+fn a_stdin_feed_resumes_after_the_cut_when_its_other_writer_is_edited() {
     let (reply, out) = stdin_across_reload(
         &feed("stdin()", true, ""),
         &feed("stdin()", true, "!"),
@@ -260,7 +90,7 @@ fn a_stdin_feed_repeats_the_value_at_the_cut_when_its_other_writer_is_edited() {
     // The driver prints each tile's `Debug` form, one string value per line of a `Strings`
     // column. A channel's arm tags print quoted too, outside any `Strings` column.
     let mut in_strings = false;
-    let printed: Vec<&str> = out
+    let mut printed: Vec<&str> = out
         .lines()
         .map(str::trim)
         .filter_map(|l| {
@@ -274,38 +104,180 @@ fn a_stdin_feed_repeats_the_value_at_the_cut_when_its_other_writer_is_edited() {
                 .flatten()
         })
         .collect();
+    // A `main` output hands each package's answer as the package finishes, in no order, so the
+    // values are compared sorted. Sorted, each value extends the one before it, as the
+    // accumulation built them.
+    printed.sort_unstable();
+    assert!(
+        printed.windows(2).all(|pair| pair[1].starts_with(pair[0])),
+        "each value extends the one before it: {printed:?}"
+    );
     assert_eq!(
         printed,
-        vec!["a", "ab", "ab", "abc"],
-        "the printed values changed. If the replay was fixed, pin the correct \
-         [\"a\", \"ab\", \"abc\"] instead: {out}"
+        vec!["a", "ab", "abc"],
+        "each value prints once: {out}"
     );
 }
 
-/// PINNED FAILURE of a related bug: lost input, not replay. A loop the reload adds
-/// over a list-literal binding misses the prefix the existing fold had consumed.
-///
-/// Correct at every cut from 0 to 10 pulls, as
-/// `a_loop_added_over_a_folded_collection_reads_it_whole` pins for a finished fold:
-///
-/// ```text
-/// abcdefgh|abcdefgh
-/// ```
-///
-/// Pinned: cuts 0, 1, 9 and 10 are correct. At 9 and 10 the fold has finished, so
-/// `items` is released in full and rebuilt. Cuts 2 to 8 lose one more element each:
-///
-/// ```text
-/// 2 pulls: abcdefgh|bcdefgh
-/// 3 pulls: abcdefgh|cdefgh
-/// 8 pulls: abcdefgh|h
-/// ```
-///
-/// `bind_let` rebuilds a binding only when it is released in full. A partially
-/// released `items` is kept, and the new loop's reader is seeded with the kept
-/// fan-out's intersection, which is `n`'s frontier.
+/// The values a feed of [`DELIVERED`] over a live `source1()` emits when the items arrive one at
+/// a time and a reload that edits the second writer comes before each batch named in `cuts`,
+/// each run to a drained boundary at `morsel_rows` rows to a work package.
+fn feed_across_reloads(reads_n: bool, cuts: &[usize], morsel_rows: usize) -> Vec<String> {
+    let mut feed = LiveFeed::start(reads_n);
+    let mut emitted = Vec::new();
+    let mut reloads = 0;
+    for at in 0..DELIVERED.len() {
+        if cuts.contains(&at) {
+            reloads += 1;
+            feed.reload(MAIN_BRANCH, &"!".repeat(reloads));
+        }
+        feed.deliver(at);
+        emitted.extend(feed.run(MAIN_BRANCH, morsel_rows));
+    }
+    feed.complete();
+    emitted.extend(feed.run(MAIN_BRANCH, morsel_rows));
+    emitted
+}
+
+/// The items a [`LiveFeed`] delivers, one per position of `source1()`.
+const DELIVERED: [&str; 8] = ["a", "b", "c", "d", "e", "f", "g", "h"];
+
+/// A [`feed`] over a live `source1()` that delivers [`DELIVERED`] one at a time, and the branches
+/// running it, each run to a drained boundary.
+struct LiveFeed {
+    ctx: GlobalContext,
+    live: LiveProgram,
+    source: SourceDefinition<TestDataSource>,
+    reads_n: bool,
+}
+
+impl LiveFeed {
+    /// The feed's first version over a `source1()` that has delivered nothing.
+    fn start(reads_n: bool) -> Self {
+        use cambra::ccl::Type;
+        use cambra::interpreter::{BaseType, Extent, TestDataSource};
+        let mut ctx = GlobalContext::default();
+        let source = TestDataSource::new(
+            "source1",
+            Type::Base(BaseType::String),
+            Extent::Base(BaseType::String),
+        );
+        ctx.register_source(source.clone());
+        let live = LiveProgram::start_text(&mut ctx, &feed("source1()", reads_n, ""), &no_main)
+            .expect("v1 compiles");
+        Self {
+            ctx,
+            live,
+            source,
+            reads_n,
+        }
+    }
+
+    /// Deliver the item at position `at` and yield every position through it.
+    fn deliver(&mut self, at: usize) {
+        use cambra::interpreter::{Predicate, Value};
+        let mut source = self
+            .source
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        source.add_data(&[(
+            Value::uint_from_row(at),
+            Value::String(DELIVERED[at].into()),
+        )]);
+        source.set_yield_predicate(Predicate::at_or_below(Value::uint_from_row(at)));
+    }
+
+    /// Yield every position, so the source completes.
+    fn complete(&mut self) {
+        self.source
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_yield_predicate(Predicate::True);
+    }
+
+    /// Reload `branch` with the second writer marked `mark`.
+    fn reload(&mut self, branch: &str, mark: &str) {
+        self.live
+            .reload_text(
+                &mut self.ctx,
+                branch,
+                &feed("source1()", self.reads_n, mark),
+                &no_main,
+            )
+            .expect("only the second writer changed");
+    }
+
+    /// Run `branch` to a drained boundary at `morsel_rows` rows to a work package, and return
+    /// what its `main` emitted.
+    fn run(&mut self, branch: &str, morsel_rows: usize) -> Vec<String> {
+        struct Pause;
+        impl cambra::interpreter::dispatcher::RunObserver for Pause {
+            fn drained(&mut self, _: bool) -> std::ops::ControlFlow<()> {
+                std::ops::ControlFlow::Break(())
+            }
+        }
+        let output = std::sync::Arc::new(Emitted::default());
+        self.live
+            .run_branch(branch, morsel_rows, &|_| output.clone(), &mut Pause)
+            .expect("the branch dispatches");
+        output.0.lock().unwrap().clone()
+    }
+}
+
+/// A sink that keeps every string value a run emitted, in order.
+#[derive(Default)]
+struct Emitted(std::sync::Mutex<Vec<String>>);
+
+impl cambra::interpreter::DataSink for Emitted {
+    fn process(&self, tile: &Tile) {
+        let Tile::DataFunction { codomain, .. } = tile else {
+            return;
+        };
+        let Tile::Scalar(ColumnValue::Strings(values)) = codomain.as_ref() else {
+            return;
+        };
+        self.0
+            .lock()
+            .unwrap()
+            .extend(values.iter().map(|v| v.to_string()));
+    }
+}
+
+/// Every running value of `n`, once each.
+fn every_value_once() -> Vec<String> {
+    [
+        "a", "ab", "abc", "abcd", "abcde", "abcdef", "abcdefg", "abcdefgh",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+/// A feed whose tap reader a reload rebuilds while a sibling of it lags, the second writer
+/// that takes nothing (`reads_n`) or the recurrence a position behind (`!reads_n`), emits each
+/// value once at every cut, after one reload and after two. The rebuilt reader starts at its
+/// predecessor's release, not at the intersection the lagging sibling holds back.
+#[rstest::rstest]
+#[case::before_the_first_item(vec![0])]
+#[case::partway(vec![3])]
+#[case::before_the_last_item(vec![7])]
+#[case::twice(vec![2, 5])]
+#[case::twice_in_a_row(vec![4, 5])]
+fn a_feed_resumes_after_each_cut_while_a_sibling_lags(
+    #[case] cuts: Vec<usize>,
+    #[values(false, true)] reads_n: bool,
+    #[values(1, usize::MAX)] morsel_rows: usize,
+) {
+    assert_eq!(
+        feed_across_reloads(reads_n, &cuts, morsel_rows),
+        every_value_once(),
+        "cuts {cuts:?}, reads_n {reads_n}, morsel_rows {morsel_rows}"
+    );
+}
+
+/// A loop added at a drained finite boundary reads the complete fixed collection, before or
+/// after the existing fold finishes. Mid-pull cuts are not execution boundaries.
 #[test]
-fn a_loop_added_over_a_collection_caught_mid_fold_loses_its_prefix() {
+fn a_loop_added_over_a_finite_collection_reads_its_whole_prefix() {
     let fold = |added: &str, result: &str| {
         format!(
             indoc! {r#"
@@ -326,16 +298,12 @@ fn a_loop_added_over_a_collection_caught_mid_fold_loses_its_prefix() {
             p := p + y
     "#};
     let mut changed = Vec::new();
-    for pulls in 0..=10 {
+    for completed in [false, true] {
         let mut ctx = GlobalContext::default();
         let mut live =
             LiveProgram::start_text(&mut ctx, &fold("", "n"), &no_main).expect("compiles");
-        for _ in 0..pulls {
-            let producer = live
-                .main_producer_mut(MAIN_BRANCH)
-                .expect("the value is `n`");
-            let _ = producer.get(producer.tiling().universal_guard());
-            ctx.scheduler().check_for_notifications();
+        if completed {
+            super::serving::run_branch_to_idle(&mut live, MAIN_BRANCH);
         }
         live.reload_text(
             &mut ctx,
@@ -346,12 +314,11 @@ fn a_loop_added_over_a_collection_caught_mid_fold_loses_its_prefix() {
         .expect("a loop over a list literal is a collection this version can build again");
         let value = drive_to_terminal(&mut ctx, &mut live);
         // The added loop folds `items` from the element the kept fold is on.
-        let pinned = match pulls {
-            2..=8 => format!("abcdefgh|{}", &"abcdefgh"[pulls - 1..]),
-            _ => "abcdefgh|abcdefgh".to_string(),
-        };
+        let pinned = "abcdefgh|abcdefgh";
         if value != pinned {
-            changed.push(format!("{pulls} pulls: actual {value}, pinned {pinned}"));
+            changed.push(format!(
+                "completed={completed}: actual {value}, pinned {pinned}"
+            ));
         }
     }
     assert!(
@@ -362,19 +329,594 @@ fn a_loop_added_over_a_collection_caught_mid_fold_loses_its_prefix() {
     );
 }
 
-fn drive_to_terminal(ctx: &mut GlobalContext, live: &mut LiveProgram) -> String {
-    for _ in 0..500 {
-        ctx.scheduler().check_for_notifications();
-        let producer = live
-            .main_producer_mut(MAIN_BRANCH)
-            .expect("the value is a string");
-        let tile = producer.get(producer.tiling().universal_guard());
-        if tile.is_terminal() {
-            let Tile::Scalar(ColumnValue::Strings(v)) = tile else {
-                panic!("a string value, got {tile:?}");
-            };
-            return v[0].to_string();
+fn drive_to_terminal(_ctx: &mut GlobalContext, live: &mut LiveProgram) -> String {
+    let Tile::Scalar(ColumnValue::Strings(values)) =
+        super::serving::run_branch_to_idle(live, MAIN_BRANCH)
+    else {
+        panic!("a final string")
+    };
+    values[0].to_string()
+}
+
+/// The most names one slot answers to, over the fan-outs `branch` holds.
+fn most_names_held_by(live: &LiveProgram, branch: &str) -> usize {
+    live.held_operators(branch)
+        .expect("the branch exists")
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .map(|fan| fan.most_names_of_a_slot())
+        .max()
+        .unwrap_or(0)
+}
+
+/// A reader kept across reloads answers to the names of the versions still held. A branch
+/// created from `main` holds an older version while `main` reloads six times. After each reload a
+/// kept slot answers to three names: the version `main` runs, the version it replaced, whose names
+/// go at the next compaction, and the branch's. Without dropping the names of versions no longer
+/// held, the count grows by one each reload. Reloading the branch finds its predecessors by the
+/// branch's own names, so its feed emits each value it had not emitted once. Once the branch is
+/// deleted and `main` reloads again, a slot answers to two names. `main`'s feed emits each value
+/// once throughout.
+#[test]
+fn reloads_beside_a_kept_branch_keep_only_the_names_of_versions_still_held() {
+    let mut feed = LiveFeed::start(false);
+    feed.deliver(0);
+    let mut emitted = feed.run(MAIN_BRANCH, usize::MAX);
+    feed.live
+        .create_branch_text(
+            &mut feed.ctx,
+            "old",
+            MAIN_BRANCH,
+            &self::feed("source1()", false, ""),
+            &no_main,
+        )
+        .expect("the branch compiles");
+    let mut most = Vec::new();
+    for at in 1..=6 {
+        feed.reload(MAIN_BRANCH, &"!".repeat(at));
+        most.push(most_names_held_by(&feed.live, MAIN_BRANCH));
+        feed.deliver(at);
+        emitted.extend(feed.run(MAIN_BRANCH, usize::MAX));
+    }
+    assert_eq!(
+        most, [3; 6],
+        "a kept slot's names stay bounded across reloads"
+    );
+    feed.reload("old", "#");
+    let old = feed.run("old", usize::MAX);
+    assert_eq!(
+        old,
+        every_value_once()[1..7],
+        "the branch branched after `a`"
+    );
+    feed.live
+        .delete_branch(&mut feed.ctx, "old")
+        .expect("the branch is deleted");
+    feed.reload(MAIN_BRANCH, "?");
+    assert_eq!(
+        most_names_held_by(&feed.live, MAIN_BRANCH),
+        2,
+        "deleting the branch drops its version's names"
+    );
+    feed.deliver(7);
+    feed.complete();
+    emitted.extend(feed.run(MAIN_BRANCH, usize::MAX));
+    assert_eq!(emitted, every_value_once());
+}
+
+/// Two sinks read the feed `f` through one kept fan-out. Version `k` writes `v * k` to each,
+/// and a sink marked as waiting adds the sum of a source that has not completed, so its
+/// reader takes nothing from the fan-out while it waits.
+fn two_readers_of_a_feed(k: i64, a_waits: bool, b_waits: bool) -> String {
+    let wait = |waits: bool, source: &str| {
+        if waits {
+            format!(" + sum({source}())")
+        } else {
+            String::new()
+        }
+    };
+    formatdoc! {r#"
+        a = test_sink()
+        b = test_sink()
+        f: Feed(_)
+        n := 0
+        for x in nums():
+            n := n + x
+            f << n
+        for v in f:
+            a << v * {k}{a_wait}
+        for v in f:
+            b << v * {k}{b_wait}
+    "#,
+        a_wait = wait(a_waits, "hold_a"),
+        b_wait = wait(b_waits, "hold_b"),
+    }
+}
+
+/// A test source of integers named `name`, registered with `ctx`.
+fn int_source(ctx: &mut GlobalContext, name: &str) -> SourceDefinition<TestDataSource> {
+    let source = TestDataSource::new(name, Type::Base(BaseType::Int), Extent::Base(BaseType::Int));
+    ctx.register_source(source.clone());
+    source
+}
+
+/// Add rows `from..=to` of `nums`, row `i` holding `i + 1`, and declare every row up to `to`
+/// complete.
+fn add_nums(nums: &SourceDefinition<TestDataSource>, from: u64, to: u64) {
+    let rows: Vec<(Value, Value)> = (from..=to)
+        .map(|i| {
+            (
+                Value::UInt(i),
+                Value::int(i64::try_from(i).expect("fits") + 1),
+            )
+        })
+        .collect();
+    let mut nums = nums
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    nums.add_data(&rows);
+    nums.set_yield_predicate(Predicate::at_or_below(Value::UInt(to)));
+}
+
+/// Run every branch to a drained boundary, so every sink has taken what the program decided.
+fn run_to_drained(live: &mut LiveProgram) {
+    struct Pause;
+    impl cambra::interpreter::dispatcher::RunObserver for Pause {
+        fn drained(&mut self, _: bool) -> std::ops::ControlFlow<()> {
+            std::ops::ControlFlow::Break(())
         }
     }
-    panic!("the fold never settled");
+    let output = std::sync::Arc::new(Emitted::default());
+    live.run(1, &|_| output.clone(), &mut Pause)
+        .expect("the program dispatches");
+}
+
+/// What `sink` holds, as the value written at each position of `nums`, in position order.
+fn by_position(sink: &TestSink) -> Vec<(u64, i64)> {
+    let Value::Function(bindings) = sink.value().expect("the sink is complete") else {
+        panic!("a feed reads as a function");
+    };
+    let mut written: Vec<(u64, i64)> = bindings
+        .iter()
+        .map(|b| match (&b.input, &b.output) {
+            (Value::UInt(position), Value::Int(value)) => (*position, value.to_i64().unwrap()),
+            other => panic!("a position and an integer, got {other:?}"),
+        })
+        .collect();
+    written.sort_unstable();
+    written
+}
+
+/// Readers that two reloads rebuild over a kept feed state the positions their predecessors
+/// released complete, so the run to the program's end finishes and each sink holds each position
+/// once, written by the version that decided it. Version `k` writes `v * k`, and each version
+/// decides two positions.
+///
+/// A rebuilt reader's slot starts at its predecessor's release, and the fan-out's input pushes only
+/// the positions it still holds. The slot announces the inherited region to its reader, so the
+/// memo above it states that region complete. Without the announcement, the memo states only the
+/// positions it read, and the run-end check fails.
+#[test]
+fn rebuilt_readers_state_the_prefix_their_predecessors_released_complete() {
+    let mut ctx = GlobalContext::default();
+    let nums = int_source(&mut ctx, "nums");
+    let a = ctx.register_test_sink("a");
+    let b = ctx.register_test_sink("b");
+    let mut live =
+        LiveProgram::start_text(&mut ctx, &two_readers_of_a_feed(1, false, false), &no_main)
+            .expect("v1 compiles");
+    add_nums(&nums, 0, 1);
+    run_to_drained(&mut live);
+    for (k, through) in [(2, 3), (3, 5)] {
+        live.reload_text(
+            &mut ctx,
+            MAIN_BRANCH,
+            &two_readers_of_a_feed(k, false, false),
+            &no_main,
+        )
+        .expect("only the writes changed");
+        add_nums(&nums, through - 1, through);
+        run_to_drained(&mut live);
+    }
+    add_nums(&nums, 6, 7);
+    nums.write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .set_yield_predicate(Predicate::True);
+    run_to_drained(&mut live);
+    assert!(live.poll_finished(), "both sinks complete");
+    let each_position_once = [
+        (0, 1),
+        (1, 3),
+        (2, 12),
+        (3, 20),
+        (4, 45),
+        (5, 63),
+        (6, 84),
+        (7, 108),
+    ];
+    assert_eq!(by_position(&a), each_position_once, "`a`");
+    assert_eq!(by_position(&b), each_position_once, "`b`");
+}
+
+/// Readers rebuilt by a reload that no later row reaches state the positions their predecessors
+/// released complete. The run after the reload adds no row, and the source then closes with no new
+/// row, so every package the rebuilt readers take names only inherited positions and the source's
+/// end. Each sink holds each position once, written by the version that decided it.
+#[rstest::rstest]
+#[case::drained_before_the_close(true)]
+#[case::closed_at_once(false)]
+fn rebuilt_readers_with_no_later_row_state_the_inherited_prefix_complete(
+    #[case] drains_first: bool,
+) {
+    let mut ctx = GlobalContext::default();
+    let nums = int_source(&mut ctx, "nums");
+    let a = ctx.register_test_sink("a");
+    let b = ctx.register_test_sink("b");
+    let mut live =
+        LiveProgram::start_text(&mut ctx, &two_readers_of_a_feed(1, false, false), &no_main)
+            .expect("v1 compiles");
+    add_nums(&nums, 0, 1);
+    run_to_drained(&mut live);
+    live.reload_text(
+        &mut ctx,
+        MAIN_BRANCH,
+        &two_readers_of_a_feed(2, false, false),
+        &no_main,
+    )
+    .expect("only the writes changed");
+    if drains_first {
+        run_to_drained(&mut live);
+        assert!(!live.poll_finished(), "the source is still open");
+    }
+    nums.write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .set_yield_predicate(Predicate::True);
+    run_to_drained(&mut live);
+    assert!(live.poll_finished(), "both sinks complete");
+    assert_eq!(by_position(&a), [(0, 1), (1, 3)], "`a`");
+    assert_eq!(by_position(&b), [(0, 1), (1, 3)], "`b`");
+}
+
+/// A reader rebuilt to read the feed directly states the positions its predecessor released
+/// complete, though its first package names nothing else. Version 1 writes `v * 2` to `a`, and
+/// `b` waits on `hold_b`, so the fan-out still holds positions 0 through 3 when version 2 makes
+/// `a` read `v` itself. The memo version 2 builds over `a`'s slot starts where its predecessor
+/// released, and the fan-out pushes the positions it holds, all of which that release covers. The
+/// memo has stated none of them, so it reads the package, and the run finishes with each position
+/// written once, by the version that decided it.
+#[test]
+fn a_rebuilt_direct_reader_states_positions_its_sibling_still_holds() {
+    let program = |a_reads_directly: bool| {
+        let a_writes = if a_reads_directly { "v" } else { "v * 2" };
+        formatdoc! {r#"
+            a = test_sink()
+            b = test_sink()
+            f: Feed(_)
+            n := 0
+            for x in nums():
+                n := n + x
+                f << n
+            for v in f:
+                a << {a_writes}
+            for v in f:
+                b << v + sum(hold_b())
+        "#}
+    };
+    let mut ctx = GlobalContext::default();
+    let nums = int_source(&mut ctx, "nums");
+    let hold_b = int_source(&mut ctx, "hold_b");
+    let a = ctx.register_test_sink("a");
+    let b = ctx.register_test_sink("b");
+    let mut live =
+        LiveProgram::start_text(&mut ctx, &program(false), &no_main).expect("v1 compiles");
+    add_nums(&nums, 0, 3);
+    run_to_drained(&mut live);
+    live.reload_text(&mut ctx, MAIN_BRANCH, &program(true), &no_main)
+        .expect("only `a`'s write changed");
+    run_to_drained(&mut live);
+    assert!(!live.poll_finished(), "the sources are still open");
+    nums.write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .set_yield_predicate(Predicate::True);
+    {
+        let mut hold_b = hold_b
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        hold_b.add_data(&[(Value::UInt(0), Value::int(0))]);
+        hold_b.set_yield_predicate(Predicate::True);
+    }
+    run_to_drained(&mut live);
+    assert!(live.poll_finished(), "both sinks complete");
+    assert_eq!(
+        by_position(&a),
+        [(0, 2), (1, 6), (2, 12), (3, 20)],
+        "`a` from version 1"
+    );
+    assert_eq!(
+        by_position(&b),
+        [(0, 1), (1, 3), (2, 6), (3, 10)],
+        "`b` once held"
+    );
+}
+
+/// A rebuilt reader can acknowledge old keys at a quiet boundary, without replaying any
+/// writes or waiting for the open source to produce another position.
+#[test]
+fn inherited_feed_keys_reach_rebuilt_readers_before_the_next_source_row() {
+    let mut ctx = GlobalContext::default();
+    let nums = int_source(&mut ctx, "nums");
+    let a = ctx.register_test_sink("a");
+    let b = ctx.register_test_sink("b");
+    let mut live =
+        LiveProgram::start_text(&mut ctx, &two_readers_of_a_feed(1, false, false), &no_main)
+            .expect("the first version compiles");
+    add_nums(&nums, 0, 1);
+    run_to_drained(&mut live);
+    live.reload_text(
+        &mut ctx,
+        MAIN_BRANCH,
+        &two_readers_of_a_feed(2, false, false),
+        &no_main,
+    )
+    .expect("the replacement compiles");
+    let fans: Vec<_> = live
+        .held_operators(MAIN_BRANCH)
+        .unwrap()
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .collect();
+    let before = [a.written_so_far().unwrap(), b.written_so_far().unwrap()];
+    assert!(
+        fans.iter()
+            .any(|fan| !fan.pending_inherited_keys().is_empty())
+    );
+    run_to_drained(&mut live);
+    assert!(
+        !fans
+            .iter()
+            .any(|fan| !fan.pending_inherited_keys().is_empty()),
+        "the quiet plan acknowledged the inherited keys"
+    );
+    run_to_drained(&mut live);
+    assert_eq!(
+        [a.written_so_far().unwrap(), b.written_so_far().unwrap()],
+        before
+    );
+    add_nums(&nums, 2, 2);
+    nums.write().unwrap().set_yield_predicate(Predicate::True);
+    run_to_drained(&mut live);
+    assert_eq!(by_position(&a), [(0, 1), (1, 3), (2, 12)]);
+    assert_eq!(by_position(&b), [(0, 1), (1, 3), (2, 12)]);
+}
+
+#[test]
+fn a_rebuilt_reader_releases_inherited_collection_keys_inside_a_shared_record() {
+    use cambra::interpreter::{Projection, Tiling};
+    let program = |factor: i64| {
+        formatdoc! {r#"
+            a = test_sink()
+            b = test_sink()
+            pair = (xs=nums(), ys=others())
+            for x in pair.xs:
+                a << x * {factor}
+            for y in pair.ys:
+                b << y
+        "#}
+    };
+    let mut ctx = GlobalContext::default();
+    let nums = int_source(&mut ctx, "nums");
+    let others = int_source(&mut ctx, "others");
+    let a = ctx.register_test_sink("a");
+    let b = ctx.register_test_sink("b");
+    let mut live = LiveProgram::start_text(&mut ctx, &program(2), &no_main).unwrap();
+    add_nums(&nums, 0, 1);
+    add_nums(&others, 0, 0);
+    run_to_drained(&mut live);
+    let writes = |sink: &TestSink| {
+        sink.written_so_far()
+            .unwrap()
+            .as_function()
+            .iter()
+            .map(|b| (b.input.as_uint(), b.output.as_int().to_i64().unwrap()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(writes(&a), [(0, 2), (1, 4)]);
+    assert_eq!(writes(&b), [(0, 1)]);
+    live.reload_text(&mut ctx, MAIN_BRANCH, &program(3), &no_main)
+        .unwrap();
+    let records: Vec<_> = live
+        .held_operators(MAIN_BRANCH)
+        .unwrap()
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .filter(|fan| matches!(fan.tiling(), Tiling::Record(fields) if fields.contains_key("xs")))
+        .collect();
+    let pending = || {
+        records
+            .iter()
+            .flat_map(|fan| fan.pending_inherited_keys())
+            .collect::<Vec<_>>()
+    };
+    let inherited = pending();
+    let prefix = Projection::admitting(Predicate::at_or_below(Value::UInt(1)));
+    assert!(
+        inherited.iter().any(|keys| keys.field("xs") == prefix),
+        "rebuilt field reader must inherit its released prefix: {inherited:?}"
+    );
+    run_to_drained(&mut live);
+    assert!(
+        pending().is_empty(),
+        "the quiet plan acknowledged the inherited keys"
+    );
+    assert_eq!(writes(&a), [(0, 2), (1, 4)]);
+    assert_eq!(writes(&b), [(0, 1)]);
+    assert!(!live.poll_finished());
+    add_nums(&nums, 2, 2);
+    run_to_drained(&mut live);
+    assert_eq!(writes(&a), [(0, 2), (1, 4), (2, 9)]);
+    assert_eq!(writes(&b), [(0, 1)]);
+    assert!(!live.poll_finished());
+    nums.write().unwrap().set_yield_predicate(Predicate::True);
+    others.write().unwrap().set_yield_predicate(Predicate::True);
+    run_to_drained(&mut live);
+    assert!(live.poll_finished());
+    assert_eq!(by_position(&a), [(0, 2), (1, 4), (2, 9)]);
+    assert_eq!(by_position(&b), [(0, 1)]);
+}
+
+/// A replacement whose predecessor was held behind its sibling starts at its predecessor's
+/// release, and its sibling's replacement releasing further reclaims nothing it still reads.
+/// Each sink holds each position's value once, written by the version that decided it:
+///
+/// ```text
+/// a: 1, 3 (v1)  12, 20 (v2)  60, 84, 112, 144 (v4)
+/// b: 1, 3 (v1)  24, 40, 60, 84, 112, 144 (v4)
+/// ```
+///
+/// The four versions place the cut. Version 1 has both readers release through position 1.
+/// Version 2 holds `b` back, and `a` releases through 3. Version 3 holds both back while the
+/// fold decides positions 4 and 5. Version 4 releases `a`, so `a`'s replacement can take
+/// positions 4 and 5 and release through 5 while `b`'s replacement starts at its predecessor's
+/// release, through 1 (`src/ccl/design/program-evolution.md`, "Where a rebuilt reader picks
+/// up").
+#[test]
+fn a_replacement_held_behind_its_sibling_starts_at_its_predecessors_release() {
+    let mut ctx = GlobalContext::default();
+    let nums = int_source(&mut ctx, "nums");
+    int_source(&mut ctx, "hold_a");
+    let hold_b = int_source(&mut ctx, "hold_b");
+    let a = ctx.register_test_sink("a");
+    let b = ctx.register_test_sink("b");
+    let mut live =
+        LiveProgram::start_text(&mut ctx, &two_readers_of_a_feed(1, false, false), &no_main)
+            .expect("v1 compiles");
+    add_nums(&nums, 0, 1);
+    run_to_drained(&mut live);
+    for (k, a_waits, b_waits, through) in [(2, false, true, 3), (3, true, true, 5)] {
+        live.reload_text(
+            &mut ctx,
+            MAIN_BRANCH,
+            &two_readers_of_a_feed(k, a_waits, b_waits),
+            &no_main,
+        )
+        .expect("only the writes changed");
+        add_nums(&nums, through - 1, through);
+        run_to_drained(&mut live);
+    }
+    live.reload_text(
+        &mut ctx,
+        MAIN_BRANCH,
+        &two_readers_of_a_feed(4, false, true),
+        &no_main,
+    )
+    .expect("only the writes changed");
+    add_nums(&nums, 6, 7);
+    nums.write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .set_yield_predicate(Predicate::True);
+    {
+        let mut hold_b = hold_b
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        hold_b.add_data(&[(Value::UInt(0), Value::int(0))]);
+        hold_b.set_yield_predicate(Predicate::True);
+    }
+    run_to_drained(&mut live);
+    assert!(live.poll_finished(), "both sinks complete");
+    assert_eq!(
+        by_position(&a),
+        [
+            (0, 1),
+            (1, 3),
+            (2, 12),
+            (3, 20),
+            (4, 60),
+            (5, 84),
+            (6, 112),
+            (7, 144)
+        ],
+        "`a` holds each position once"
+    );
+    assert_eq!(
+        by_position(&b),
+        [
+            (0, 1),
+            (1, 3),
+            (2, 24),
+            (3, 40),
+            (4, 60),
+            (5, 84),
+            (6, 112),
+            (7, 144)
+        ],
+        "`b`'s replacement starts after position 1"
+    );
+}
+
+#[test]
+fn a_rebuilt_sink_over_a_tagged_live_collection_resumes_without_replay() {
+    use cambra::interpreter::Tiling;
+    let program = |factor| {
+        formatdoc! {r#"
+        type Streams(T):
+            live(T)
+            other(T)
+        a = test_sink()
+        b = test_sink()
+        stream = Streams::live(nums())
+        def scaled(s):
+            match s:
+                case Streams::live(xs):
+                    [x * {factor} for x in xs]
+                case Streams::other(ys):
+                    ys
+        def plain(s):
+            match s:
+                case Streams::live(xs):
+                    xs
+                case Streams::other(ys):
+                    ys
+        for x in scaled(stream):
+            a << x
+        for y in plain(stream):
+            b << y
+    "#}
+    };
+    let mut ctx = GlobalContext::default();
+    let nums = int_source(&mut ctx, "nums");
+    let a = ctx.register_test_sink("a");
+    let b = ctx.register_test_sink("b");
+    let mut live = LiveProgram::start_text(&mut ctx, &program(2), &no_main).unwrap();
+    add_nums(&nums, 0, 1);
+    run_to_drained(&mut live);
+    let writes = |sink: &TestSink| {
+        sink.written_so_far()
+            .unwrap()
+            .as_function()
+            .iter()
+            .map(|b| (b.input.as_uint(), b.output.as_int().to_i64().unwrap()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(writes(&a), [(0, 2), (1, 4)]);
+    assert_eq!(writes(&b), [(0, 1), (1, 2)]);
+    live.reload_text(&mut ctx, MAIN_BRANCH, &program(3), &no_main)
+        .unwrap();
+    let fans: Vec<_> = live
+        .held_operators(MAIN_BRANCH)
+        .unwrap()
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .filter(|fan| matches!(fan.tiling(), Tiling::Union(_)))
+        .collect();
+    assert!(
+        !fans.is_empty(),
+        "the compiled graph retains a tagged fan-out"
+    );
+    run_to_drained(&mut live);
+    assert_eq!(writes(&a), [(0, 2), (1, 4)]);
+    assert_eq!(writes(&b), [(0, 1), (1, 2)]);
+    add_nums(&nums, 2, 2);
+    run_to_drained(&mut live);
+    assert_eq!(writes(&a), [(0, 2), (1, 4), (2, 9)]);
+    assert_eq!(writes(&b), [(0, 1), (1, 2), (2, 3)]);
 }

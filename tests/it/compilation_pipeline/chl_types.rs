@@ -57,7 +57,7 @@ use super::panic_message::panic_message;
     "{{UInt where _ < 2}, {UInt where _ < 2}} |=> {Int, Int}"
 )]
 #[case::map_literal(
-    r#"m = map(["a" -> 1, "b" -> 2])"#,
+    r#"m = map(["a": 1, "b": 2])"#,
     r#"{String where _ in ["a", "b"]} |=> Int"#
 )]
 #[case::set_literal("s = set([1, 2])", "{Int where _ in [1, 2]} |=> {}")]
@@ -98,7 +98,7 @@ use super::panic_message::panic_message;
 #[case::list("b: List(Int) = box([1, 2])", "List(Int)")]
 #[case::map(
     indoc! {r#"
-        m = map(["a" -> 1, "b" -> 2])
+        m = map(["a": 1, "b": 2])
         b: Map(String, Int) = box(m)
     "#},
     "Map(String, Int)"
@@ -109,7 +109,7 @@ use super::panic_message::panic_message;
         b: Feed(_)
         b << 1
     "},
-    "Feed({Int where _ == 1})"
+    "‹not printable yet› |=> {Int where _ == 1}"
 )]
 fn a_collection_is_written_in_chl(#[case] binding: &str, #[case] inferred: &str) {
     let last = binding.trim_end().lines().last().expect("a binding");

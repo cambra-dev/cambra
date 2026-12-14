@@ -105,21 +105,43 @@ Emptiness is what makes the choice unobservable. A nonempty comprehension such a
 program that has no type. The pinning pass walks expression children, not copies stored in
 refinement predicate type slots.
 
-### The empty collection has no key morphism [Interim]
+### The empty collection's key type comes from its uses
 
-`map([])` and `set([])` fail inference with an unresolved-variable error. Their key type is
-derived from [the key morphism's image](#the-key-domain-is-the-key-morphisms-image), and the empty
-source supplies no key value. The re-keying stores a copy of that source in a refinement
-predicate; the term-only pinning pass does not choose the copied literal's element type.
-`a_re_keying_constructor_rejects_an_empty_literal` also covers `box(map([]))` under an explicit
-`Map(String, Int)` annotation.
+`map([])` and `set([])` derive their key type from
+[the key morphism's image](#the-key-domain-is-the-key-morphisms-image), and an empty source
+supplies no key value, so the literal's element type is pinned as any empty literal's is. Three
+things carry its uses to the pin:
+
+- **One literal.** The group-by's expansion copies its collection into the key domain's predicate
+  and the groups' refinement, and a copy in a predicate keeps its own variables, which the pin,
+  walking terms only, never reaches. Lowering binds the literal once
+  ([A group-by's collection is bound once](#a-group-bys-collection-is-bound-once)), and every
+  copy reads the one binding the pin decides.
+- **The annotation's key type.** A `Set(𝐾)` or `Map(𝐾, 𝑉)` annotation meets the boxed key domain as
+  a membership in `SubtypesOf(𝐾)`, recorded on the key variable without a bound. The type of a
+  position reads that membership as a demand
+  ([The type of a position](type-inference.md#the-type-of-a-position)), so the element takes `𝐾`.
+  A mutable variable's annotation reaches it the same way.
+- **A joined collection's key type.** `box(set(["a"])) if c else box(set([]))` joins two sums,
+  each listing its own key domain as a candidate. The other candidate's base is the key type the
+  empty one takes, as a joined value is a use of an empty list's element.
+
+A `def` returning an empty re-keyed literal leaves its key type to no use: the key is a candidate
+of the sum the `def` returns, which instantiation does not generalize, so the `def`'s calls do not
+reach it (`a_def_returning_an_empty_set_takes_no_key_from_its_calls_yet`).
+
+`map`'s entry is declared a pair, so its element is the pair `(𝐾, 𝑉)`, and the pin decides each
+component that no value reaches the same way. With no use, the element is unit, and a map's is
+`(unit, unit)`.
+
+### `empty_map()` [Interim]
 
 `empty_map()` constructs a keyed sum without deriving a type from entries:
 `Σ (σ : SubtypesOf(𝐾)). σ ⤇ 𝑉`. A `Map(𝐾, 𝑉)` annotation fixes its parameters. A `Set(𝐾)`
 annotation also works because `Set(𝐾)` is represented as `Map(𝐾, unit)`.
 
 ```python
-cart: Mut(Map(String, Int), Txn) := empty_map()
+cart: Cell(Map(String, Int)) := empty_map()
 ```
 
 The builtin introduces the sum directly, without `box`. Boxing an empty list retains its
@@ -135,9 +157,27 @@ inferred type. No entry is available from which to recover its key or value type
 
 `TypeKind` has no inference-variable form. Generalizing the empty constructor across kinds
 would require a representation and inference rules for an unknown kind; this remains a proposal,
-not an implemented replacement for `empty_map()`. The decided nominal `Set` and `Map` replace it
-with the two values `Set::empty` and `Map::empty`; see
-[Telling `Set` and `Map` apart](#telling-set-and-map-apart-decided).
+not an implemented replacement for `empty_map()`.
+
+### A map's entry is declared a pair by lowering [Interim]
+
+`map(kvs)` keys each entry by `λ __map_kv → __map_kv.0`, and lowering declares that λ's parameter
+a pair, `{_, _}` (`lower/exprs.rs`). The projection alone constrains an entry only to an open
+tuple, which a wider entry fits, so `map([(1, 10, 100)])` would key by the first component and
+drop the third. `a_map_entry_is_a_pair` pins the refusal of widths 1 and 3.
+
+The requirement belongs to `map`'s own type, as the parameter annotation
+`entries: _ |=> {K, V}`. A `def` states it today: `def mk(kvs: _ |=> {_, _}): map(kvs)` refuses a
+3-wide entry at the call. `map` cannot be declared that way yet, for two reasons:
+
+- Its result type has no CHL spelling. The key domain is a membership predicate over
+  `entries ≫ .0`, and CHL has no `in`.
+- `m[k]` on a map a `def` returns is unsupported: "Reaching a collection through a *parameter*
+  is not supported yet".
+
+Once both hold, `map` is a `@Builtin def` in `std` with that signature
+([9.16 The std root](../../../docs/chl-spec.md#916-the-std-root), the builtins in the prelude), and
+lowering declares nothing.
 
 ## The collection type is declared, not read off the shape
 
@@ -156,7 +196,7 @@ its keys are reached through `keys` rather than through a structural reading of 
 `Type` has no nominal collection constructor distinguishing `Set(K)` from `Map(K, unit)` today.
 The decision is that `Set`, `Map` and `FullMap` become **nominal builtins**: type constructors the
 compiler declares, opaque as a `type` declaration is
-([chl-spec, 6.8 Nominal types and methods [Decided]](../../../docs/chl-spec.md#68-nominal-types-and-methods-decided)),
+([chl-spec, 6.8 Nominal types and methods](../../../docs/chl-spec.md#68-nominal-types-and-methods)),
 with no constructors or `extract` a program can reach. `Array`, `List` and `Collection` stay
 structural: the kind already tells a bare range `Fun`, `UIntRanges` and `Type` apart. `FullMap` is nominal
 because it iterates entries as `Map` does, which a structural `(𝑘: 𝐾) ⤇ 𝑉` does not.
@@ -205,13 +245,43 @@ A checked lookup substitutes its key into the dependent group type during infere
 The streamed collection-valued answer is rejected later at operator conversion; see
 [The checked lookup](#the-checked-lookup-𝑐𝑘).
 
+### A group-by's collection is bound once
+
+Lowering binds a group-by's collection to an A-normalization temp and expands the group-by over
+that variable: `let __anf = 𝑐 in λ __gb_k : 𝐷 → cast(…, λ __gb_i → __gb_i ▷ __anf)`
+(`lower/exprs.rs`, `bind_grouped`). The expansion places the collection in the key domain, in the
+groups' refinement and in the groups. Each copy is the variable, which every pass keeps as it
+stands, so the copies stay one term. A-normalization floats the binding ahead of the statement,
+as it floats its own temps, so the binding scopes over every use of the group-by's value.
+
+A group-by's domain belongs to its site. Two group-bys over equal collections with equal keys
+have key domains whose predicates hold two different binders, so their domains differ, and the
+two combine as any two collections over different domains do: through `box`
+(`a_family_applied_at_two_sites_over_two_domains_is_refused`).
+Whether two sites agreed would otherwise depend on how the collections are spelled
+(`[1, 2] ++ [3]` against `[1, 2, 3]`) and on which subterms A-normalization names.
+
+Two group-bys are written out with their collection in place instead:
+
+- **A collection that is a variable** is one term in every copy already, so it is not bound
+  again. Two group-bys over one variable state one domain when their keys are one term too:
+  `groupby(xs, \x -> x > 1)` and `groupby(xs, \x -> 1 < x)` have two domains, since keys are
+  compared by structure. Binding the key function to a name as well makes the two keys one term.
+- **A group-by inside a term copied into a type**, a group-by's key function, a comprehension's
+  guard or a refinement predicate, keeps its collection inline. A binding there would stand
+  inside a refinement predicate, which A-normalization never reaches, and every copy of the
+  enclosing term holds the group-by written out alike.
+
 ### The key domain is the key morphism's image
 
 `present_key_domain` in `lower/exprs.rs` constructs
-`{K | __elem ▷ ((c ≫ key) ▷ collection_contains)}`. `comprehension::run` rewrites `c ≫ key` as it
-rewrites a loop, to `λ __iter_record → __iter_record ▷ c ▷ key`, the key at each of `c`'s
-positions. The predicate retains the producer morphism rather than an opaque key-set identifier. Its structural identity therefore depends
-on the named term and its free references, not merely on the keys that term happens to produce.
+`{K | __elem ▷ ((c ≫ key) ▷ collection_contains)}`, where `c` is the temp the group-by's
+collection is bound to, or the collection where it stays in place.
+`comprehension::run` rewrites `c ≫ key` as it rewrites a loop, to
+`λ __iter_record → __iter_record ▷ c ▷ key`, the key at each of `c`'s positions. The predicate
+retains the producer morphism rather than an opaque key-set identifier. Its structural identity
+therefore depends on the named term and its free references, not merely on the keys that term
+happens to produce.
 
 The helper shares one `SharedHole` between the refinement base and the morphism's codomain.
 Using only the builtin scheme would leave a one-way bound instead of establishing that identity.
@@ -279,8 +349,8 @@ The implemented re-keying constructors return concrete data functions:
 | `set(xs)` | Identity on an element | `Drain` | Present-key domain to `unit`. |
 | `map(entries)` | First projection of a pair | `Sole`, then second projection | Present-key domain to the entry value. |
 
-`lower_rekeyed` builds both. It retains the domain returned by `lower_groupby` and
-eta-expands the application as `λ __iter_record → __iter_record ▷ keyed ▷ collapse`.
+`lower_rekeyed` builds both, over the collection's one binding. It retains the domain returned by
+`lower_groupby` and eta-expands the application as `λ __iter_record → __iter_record ▷ keyed ▷ collapse`.
 A bare composition would expose the dependent key binder in the collapse parameter's type.
 The iteration lambda carries both the present-key domain and a data-function annotation;
 the refinement and function-kind stamps serve different constraints.
@@ -290,7 +360,7 @@ the group would leave the source without the consumer through which planning ass
 site. Duplicate set elements are absorbed by the drain; duplicate map keys reach `Sole`.
 
 Neither constructor inserts `box`. A sum annotation requires explicit boxing, for example
-`m: Map(Int, Int) = box(map([1 -> 10, 2 -> 20]))`.
+`m: Map(Int, Int) = box(map([1: 10, 2: 20]))`.
 `list(...)` is not a surface builtin; use `box` to introduce a list sum.
 Annotation-driven insertion of these constructors remains planned.
 
@@ -313,7 +383,7 @@ semantics.
 A query-local fault channel and compile-time checking of constant collections are separate work.
 
 `set([1, 1])` instead consumes the repeated group with `Drain` and produces one key.
-Explicit `map([k -> v for ...])` uses the same constructor path. Implicit re-keying selected
+Explicit `map([k: v for ...])` uses the same constructor path. Implicit re-keying selected
 only by an annotation or lookup remains planned.
 Literals are not the fault boundary: a map comprehension built from request data inherits this
 process fault. The appropriate failure behavior for that case remains an open decision.
@@ -486,7 +556,7 @@ sum's binders into each consumer's scope, and the term and the position stay the
 mentions `σᵢ(𝑥)` and leaves the binding of `𝑥` substitutes `𝑥`'s definition, as any type naming a
 `let` binder does ([`let` binders and scope exit](type-inference.md#let-binders-and-scope-exit)).
 Realization rewrites `σᵢ(𝑐)` in a leg to the candidate the leg chose. It reads the witness off the
-term the projection quotes, under the id that term was typed with.
+term the projection holds, under the id that term was typed with.
 
 ### Typing
 
@@ -497,7 +567,9 @@ and once every argument is settled the pipeline removes each `unbox` of a plain 
 (`drop_plain_unboxes` in `src/ccl/context.rs`). The post-inference check, which knows the
 argument's sum, stamps `(𝑐 : Σ (σ : 𝐾). 𝐷[σ] ⤇ 𝑉) ⇒ 𝐷[σ ↦ σ₁(𝑐)] ⤇ 𝑉` (`ty::unbox_type`) and
 holds it to that rule (`check_unbox`), as it does `strength_over`'s. Applying either type
-discharges `𝑐` to the argument. A key typed `σ₁(𝑐)` then applies to `unbox(𝑐)` as to any
+discharges `𝑐` to the argument. A determined witness projects to its one candidate
+(`ty::projected_witness`), so where every witness is determined the result reads no `𝑐`, and the
+type binds none. A key typed `σ₁(𝑐)` then applies to `unbox(𝑐)` as to any
 collection over that domain. Two projections are equal when their positions are and their terms
 are equal by normal form.
 
@@ -524,9 +596,9 @@ as for a map source ([The store](../../interpreter/design-operators.md#the-store
 
 A source `𝑒` that is not a variable and reads nothing an enclosing loop binds or writes is bound
 first, as `let __src = 𝑒 in for 𝑥 in __src` (`mut_elim::bind_sum_loop_sources`). The projection
-quotes `__src`, and a pass rewriting `𝑒` rewrites the binding's definition. The binding stands
+holds `__src`, and a pass rewriting `𝑒` rewrites the binding's definition. The binding stands
 outside every enclosing loop, so the domain depends on no enclosing position. A source computed per
-position of an enclosing loop is quoted as written.
+position of an enclosing loop is held as written.
 
 A loop over an outer loop's element ranges over the projected domain of that element, so the
 nested positions are a dependent tuple whose second component is `σ₁(𝑡(𝑥))` for the row `𝑡(𝑥)`
@@ -574,7 +646,7 @@ the literal as a constant, and takes a collection-valued element only written ou
 A conditional is realized where it stands. The `Case` is replaced in place by a `Realized` node
 typed as the `Case` was, which keeps the `Case` as the term it stages. Every consumer reads the
 conditional through `unbox`, over the projected domain `σ₁(𝑐)` of the `Case` term `𝑐`, so a
-consumer's types quote the conditional rather than name its witness. The check after planning
+consumer's types hold the conditional rather than name its witness. The check after planning
 rebuilds a consumer's result from the realized tree, and normal form reads the `Realized` node as
 the `Case` it stages, so the rebuilt result equals the recorded one
 ([The check after planning reads planning's rewrites back](type-inference.md#the-check-after-planning-reads-plannings-rewrites-back)).
@@ -583,6 +655,22 @@ A `let`-bound conditional is realized once, in its binding, and its consumers sh
 Unboxed arms sharing a domain need no sum; boxed arms sharing a domain still have a
 one-candidate sum. A same-domain boxed conditional is realized like any other, and the realized
 conditional's type keeps its binder.
+
+### A `match` selecting a collection
+
+A `match` in value position whose arms are collections is a conditional collection. Lambda
+elimination rewrites it to a guard `Case` and leaves it standing, as it leaves an `if` whose arms
+are collections (`value_tag_case_to_guard_case`). Arm `𝑐ᵢ(𝑤ᵢ) → 𝑒ᵢ` becomes the guard
+``𝑠 ▷ variant_is(`𝑐ᵢ)`` with body ``𝑒ᵢ[𝑤ᵢ ↦ 𝑠 ▷ variant_project(`𝑐ᵢ)]``. The tags are exhaustive,
+so the last arm's guard is `true`. Planning realizes the result as it realizes any conditional
+collection.
+
+A `match` with one arm selects nothing, and lambda elimination binds its payload instead:
+`match 𝑠 { 𝑐(𝑤) → 𝑒 }` is ``let 𝑤 = 𝑠 ▷ variant_project(`𝑐) in 𝑒``.
+
+``variant_project(`𝑐)`` applied to one variant value, rather than to a collection of them, is the
+payload: the collection itself where the payload is one. A value known to carry another tag holds
+no rows of a collection payload, so that projection is the empty collection, complete. An unselected branch reads that projection, so its empty result completes the union.
 
 ### A conditional chosen per row
 
@@ -628,7 +716,7 @@ Each row's value has type `Σ (σ : [0..2, 0..3]). σ ⤇ Int` and carries its o
 arm keeps its `box`, as every `box` does. A consumer that iterates a leg's arm finds the list
 beneath the `box` (`mark_component_source`).
 
-A loop over a conditional chosen per row reads it through `unbox`, so a type after the loop quotes
+A loop over a conditional chosen per row reads it through `unbox`, so a type after the loop holds
 the conditional as written, `σ₁({ 𝑔(𝑥) → 𝑎; true → 𝑏 })`, while the tree holds its fan-out. Normal
 form reads the fan-out applied to the row back as the `Case`, so the two compare equal
 ([Predicates are compared by normal form](type-inference.md#predicates-are-compared-by-normal-form)).
@@ -650,6 +738,12 @@ Each leg is one arm, gated by its first-match path condition `π̂ᵢ`. The arm'
 the `Case`'s witness, which the leg instantiates with the arm's domain, in its refinement
 predicates as well (`read_the_arm_instead` and `instantiate_witness_in_types` in
 `src/ccl/planning/conditionals.rs`).
+
+An arm typed `List(Int)` carries its domain in its value. A result over `UIntRanges` or
+`SubtypesOf(𝐾)` can use `unbox` and the arm's domain projection. The result type supplies the
+extent bound, and [checking the legs](type-inference.md#a-realized-conditional-is-typed-as-its-sum)
+checks the projected domain for membership. For `Enumerated`, each candidate needs a leg with
+a known domain. A nested conditional without such a domain stays for operator conversion.
 
 Two conditional generators in one comprehension are two `Case`s, each realized where it stands.
 The comprehension reads each source through `unbox`, so its domain is the product of their

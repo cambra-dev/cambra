@@ -7,6 +7,14 @@ use smol_str::SmolStr;
 
 use crate::interpreter::tuple_field;
 
+/// Run one level of program-dependent recursion. The red zone covers the frames between checks.
+#[inline]
+pub(crate) fn ensure_sufficient_stack<R>(f: impl FnOnce() -> R) -> R {
+    const RED_ZONE: usize = 512 * 1024;
+    const STACK_PER_RECURSION: usize = 1024 * 1024;
+    stacker::maybe_grow(RED_ZONE, STACK_PER_RECURSION, f)
+}
+
 /// Format a map of named fields as either a positional tuple or a named record.
 ///
 /// If every key is a dense `_0`…`_n` sequence, emits `{v0, v1, …}`; otherwise

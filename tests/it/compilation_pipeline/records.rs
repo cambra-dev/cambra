@@ -1,9 +1,9 @@
 //! Records: literals, computed fields, field access, records inside list
 //! comprehensions, and joins producing record outputs.
 
-use std::cell::RefCell;
+use crate::it::serving::PublishRows as _;
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::PoisonError;
 use std::time::Duration;
 
 use bit_set::BitSet;
@@ -28,15 +28,15 @@ use super::helpers::*;
 #[timeout(Duration::from_secs(10))]
 #[case(
     "(x=1, y=2)",
-    make_record(&[("x", Value::Int(1)), ("y", Value::Int(2))])
+    make_record(&[("x", Value::int(1)), ("y", Value::int(2))])
 )]
 #[case(
     r#"(name="alice", age=30)"#,
-    make_record(&[("name", Value::String("alice".into())), ("age", Value::Int(30))])
+    make_record(&[("name", Value::String("alice".into())), ("age", Value::int(30))])
 )]
-#[case("(x=1, y=2).x", Value::Int(1))]
-#[case("(x=1, y=2).y", Value::Int(2))]
-#[case(r#"r = (name="bob", score=99); r.score"#, Value::Int(99))]
+#[case("(x=1, y=2).x", Value::int(1))]
+#[case("(x=1, y=2).y", Value::int(2))]
+#[case(r#"r = (name="bob", score=99); r.score"#, Value::int(99))]
 #[case(r#"r = (name="bob", score=99); r.name"#, Value::String("bob".into()))]
 fn test_records(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -58,7 +58,7 @@ fn test_records(#[case] code: &str, #[case] expected: Value) {
         r = (f=inc, k=10)
         (r.f)(r.k)
     "},
-    Value::Int(11),
+    Value::int(11),
 )]
 #[case::field_bound_before_the_call(
     indoc! {"
@@ -68,9 +68,9 @@ fn test_records(#[case] code: &str, #[case] expected: Value) {
         g = r.f
         g(r.k)
     "},
-    Value::Int(11),
+    Value::int(11),
 )]
-#[case::lambda_field(r"r = (f=\x -> x * 2,); (r.f)(21)", Value::Int(42))]
+#[case::lambda_field(r"r = (f=\x -> x * 2,); (r.f)(21)", Value::int(42))]
 #[case::multi_argument_field(
     indoc! {"
         def add(x, y):
@@ -78,7 +78,7 @@ fn test_records(#[case] code: &str, #[case] expected: Value) {
         r = (f=add,)
         (r.f)(3, 4)
     "},
-    Value::Int(7),
+    Value::int(7),
 )]
 #[case::field_capturing_a_binding(
     indoc! {"
@@ -88,7 +88,7 @@ fn test_records(#[case] code: &str, #[case] expected: Value) {
         r = (f=addk,)
         (r.f)(1)
     "},
-    Value::Int(101),
+    Value::int(101),
 )]
 #[case::record_passed_as_an_argument(
     indoc! {"
@@ -98,7 +98,7 @@ fn test_records(#[case] code: &str, #[case] expected: Value) {
             (m.f)(v) + m.k
         apply_to((f=inc, k=10), 1)
     "},
-    Value::Int(12),
+    Value::int(12),
 )]
 #[case::two_records_one_consumer(
     indoc! {"
@@ -110,7 +110,7 @@ fn test_records(#[case] code: &str, #[case] expected: Value) {
             (m.f)(v)
         apply_to((f=a,), 5) + apply_to((f=b,), 5)
     "},
-    Value::Int(56),
+    Value::int(56),
 )]
 #[case::generic_member(
     indoc! {"
@@ -120,7 +120,7 @@ fn test_records(#[case] code: &str, #[case] expected: Value) {
             (m.id)(1)
         apply_to((id=ident,))
     "},
-    Value::Int(1),
+    Value::int(1),
 )]
 #[case::lambda_in_a_record_argument(
     indoc! {r"
@@ -128,7 +128,7 @@ fn test_records(#[case] code: &str, #[case] expected: Value) {
             (m.f)(v)
         apply_to((f=\x -> x * 3,), 7)
     "},
-    Value::Int(21),
+    Value::int(21),
 )]
 #[case::nested_record(
     indoc! {"
@@ -137,7 +137,7 @@ fn test_records(#[case] code: &str, #[case] expected: Value) {
         r = (inner=(f=inc,), k=2)
         (r.inner.f)(r.k)
     "},
-    Value::Int(3),
+    Value::int(3),
 )]
 #[case::record_returned_by_a_call(
     indoc! {r"
@@ -146,7 +146,7 @@ fn test_records(#[case] code: &str, #[case] expected: Value) {
         m = mk(5)
         (m.f)(m.n)
     "},
-    Value::Int(10),
+    Value::int(10),
 )]
 #[case::field_called_in_a_comprehension(
     indoc! {"
@@ -155,7 +155,7 @@ fn test_records(#[case] code: &str, #[case] expected: Value) {
         r = (f=inc,)
         sum([(r.f)(x) for x in [1, 2, 3]])
     "},
-    Value::Int(9),
+    Value::int(9),
 )]
 #[case::record_holding_a_function_and_a_collection(
     indoc! {"
@@ -164,7 +164,7 @@ fn test_records(#[case] code: &str, #[case] expected: Value) {
         r = (f=inc, xs=[x * 2 for x in [1, 2, 3]])
         sum([(r.f)(x) for x in r.xs]) + sum(r.xs)
     "},
-    Value::Int(27),
+    Value::int(27),
 )]
 #[case::tuple_component(
     indoc! {"
@@ -173,10 +173,22 @@ fn test_records(#[case] code: &str, #[case] expected: Value) {
         t = (inc, 41)
         (t.0)(t.1)
     "},
-    Value::Int(42),
+    Value::int(42),
 )]
 fn test_record_field_call(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
+}
+
+#[test]
+fn constant_subfields_and_pushed_subfields_of_a_nested_record_both_settle() {
+    check_scalar(
+        indoc! {r#"
+            r = (a=(x=1, y=2), b=3)
+            s = (a=(x=7, y=r.a.y), b=r.b)
+            s.a.x + s.a.y + s.b
+        "#},
+        Value::int(12),
+    );
 }
 
 /// A `Mut`-parameter function held in a field is refused. A field's call is tupled, and a
@@ -204,9 +216,9 @@ fn a_mut_parameter_function_called_through_a_field_is_refused() {
 
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-#[case("(x=1 + 2, y=3 * 4)", make_record(&[("x", Value::Int(3)), ("y", Value::Int(12))]))]
-#[case(r#"r = (x=10, y=3); r.x - r.y"#, Value::Int(7))]
-#[case(r#"r = (x=10, y=3); r.x * r.y"#, Value::Int(30))]
+#[case("(x=1 + 2, y=3 * 4)", make_record(&[("x", Value::int(3)), ("y", Value::int(12))]))]
+#[case(r#"r = (x=10, y=3); r.x - r.y"#, Value::int(7))]
+#[case(r#"r = (x=10, y=3); r.x * r.y"#, Value::int(30))]
 fn test_records_computed(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -231,11 +243,11 @@ fn test_comp_with_record_body() {
     let tile = sort_function_by_domain(run_pipeline("[(n=x, doubled=x * 2) for x in [1, 2, 3]]"));
     assert_eq!(
         extract_record_field(tile.clone(), "n"),
-        ColumnValue::Ints(vec![1, 2, 3]),
+        Tile::Scalar(ColumnValue::ints(vec![1, 2, 3])),
     );
     assert_eq!(
         extract_record_field(tile, "doubled"),
-        ColumnValue::Ints(vec![2, 4, 6]),
+        Tile::Scalar(ColumnValue::ints(vec![2, 4, 6])),
     );
 }
 
@@ -248,7 +260,7 @@ fn test_comp_with_record_body() {
 )]
 #[case(
     r#"[r.y for r in [(x=1, y="a"), (x=2, y="b"), (x=3, y="c")]]"#,
-    Tile::data_function(ColumnValue::UInts(vec![0, 1, 2]), Box::new(Tile::Scalar(ColumnValue::Strings(vec![
+    Tile::data_function(Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])), Box::new(Tile::Scalar(ColumnValue::Strings(vec![
             "a".into(),
             "b".into(),
             "c".into(),
@@ -270,7 +282,7 @@ fn test_comp_filter_on_record_field() {
     };
     assert_eq!(
         scalar_tile_to_column_value(*codomain),
-        ColumnValue::strings(&["alice", "carol"])
+        Tile::strings(&["alice", "carol"])
     );
 }
 
@@ -280,7 +292,7 @@ fn test_comp_filter_on_record_field() {
 fn test_aggregate_over_record_field() {
     check_scalar(
         r#"sum([r.score for r in [(score=10), (score=20), (score=30)]])"#,
-        Value::Int(60),
+        Value::int(60),
     );
 }
 
@@ -295,13 +307,19 @@ fn test_join_with_record_body() {
     let tile = run_pipeline("[(a=x, b=y) for x in [1, 2] for y in [3, 4] if x + y == 5]");
     // (1,4) and (2,3) are the only pairs summing to 5.
     // Output order is determined by join domain — sort both fields together by "a" to compare.
-    let ColumnValue::Ints(a_vals) = extract_record_field(tile.clone(), "a") else {
+    let Tile::Scalar(ColumnValue::Ints(a_vals)) = extract_record_field(tile.clone(), "a") else {
         panic!("expected Ints for field a")
     };
-    let ColumnValue::Ints(b_vals) = extract_record_field(tile, "b") else {
+    let Tile::Scalar(ColumnValue::Ints(b_vals)) = extract_record_field(tile, "b") else {
         panic!("expected Ints for field b")
     };
-    let mut pairs: Vec<(i64, i64)> = a_vals.into_iter().zip(b_vals).collect();
+    let mut pairs: Vec<(i64, i64)> = a_vals
+        .as_small()
+        .unwrap()
+        .iter()
+        .copied()
+        .zip(b_vals.as_small().unwrap().iter().copied())
+        .collect();
     pairs.sort();
     let (sorted_a, sorted_b): (Vec<i64>, Vec<i64>) = pairs.into_iter().unzip();
     assert_eq!(sorted_a, vec![1, 2]);
@@ -318,11 +336,11 @@ fn test_hash_join_record_body() {
     // matched pairs: (2,2) and (3,3)
     assert_eq!(
         extract_record_field(tile.clone(), "left"),
-        ColumnValue::Ints(vec![2, 3])
+        Tile::Scalar(ColumnValue::ints(vec![2, 3]))
     );
     assert_eq!(
         extract_record_field(tile, "right"),
-        ColumnValue::Ints(vec![2, 3])
+        Tile::Scalar(ColumnValue::ints(vec![2, 3]))
     );
 }
 
@@ -339,85 +357,88 @@ fn test_datasource_named_record_join() {
         ("id".into(), Extent::Base(BaseType::Int)),
         ("label".into(), Extent::Base(BaseType::String)),
     ]));
-    let src1 = Rc::new(RefCell::new(TestDataSource::new(
-        "src1",
-        record_type.clone(),
-        record_extent.clone(),
-    )));
-    let src2 = Rc::new(RefCell::new(TestDataSource::new(
-        "src2",
-        record_type,
-        record_extent,
-    )));
+    let src1 = TestDataSource::new("src1", record_type.clone(), record_extent.clone());
+    let src2 = TestDataSource::new("src2", record_type, record_extent);
     ctx.register_source(src1.clone());
     ctx.register_source(src2.clone());
 
-    src1.borrow_mut().add_data(&[
-        (
-            Value::UInt(0),
-            Value::Record(HashMap::from([
-                ("id".into(), Value::Int(1)),
-                ("label".into(), Value::String("a".into())),
-            ])),
-        ),
-        (
-            Value::UInt(1),
-            Value::Record(HashMap::from([
-                ("id".into(), Value::Int(2)),
-                ("label".into(), Value::String("b".into())),
-            ])),
-        ),
-    ]);
-    src1.borrow_mut()
+    src1.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .publish_rows(&[
+            (
+                Value::UInt(0),
+                Value::Record(HashMap::from([
+                    ("id".into(), Value::int(1)),
+                    ("label".into(), Value::String("a".into())),
+                ])),
+            ),
+            (
+                Value::UInt(1),
+                Value::Record(HashMap::from([
+                    ("id".into(), Value::int(2)),
+                    ("label".into(), Value::String("b".into())),
+                ])),
+            ),
+        ]);
+    src1.write()
+        .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::at_or_below(Value::from(1u64)));
 
-    src2.borrow_mut().add_data(&[
-        (
-            Value::UInt(0),
-            Value::Record(HashMap::from([
-                ("id".into(), Value::Int(1)),
-                ("label".into(), Value::String("x".into())),
-            ])),
-        ),
-        (
-            Value::UInt(1),
-            Value::Record(HashMap::from([
-                ("id".into(), Value::Int(3)),
-                ("label".into(), Value::String("y".into())),
-            ])),
-        ),
-    ]);
-    src2.borrow_mut()
+    src2.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .publish_rows(&[
+            (
+                Value::UInt(0),
+                Value::Record(HashMap::from([
+                    ("id".into(), Value::int(1)),
+                    ("label".into(), Value::String("x".into())),
+                ])),
+            ),
+            (
+                Value::UInt(1),
+                Value::Record(HashMap::from([
+                    ("id".into(), Value::int(3)),
+                    ("label".into(), Value::String("y".into())),
+                ])),
+            ),
+        ]);
+    src2.write()
+        .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::at_or_below(Value::from(1u64)));
 
-    let notified = Rc::new(RefCell::new(false));
-    let notified_clone = notified.clone();
-    let consumer: Box<dyn Consumer> = Box::new(move || {
-        *notified_clone.borrow_mut() = true;
-    });
+    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let code = "[(x.label, y.label) for x in src1() for y in src2() if x.id == y.id]";
     let loaded = LoadedProgram::test(code);
-    let mut compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
-    let mut producer = compiled.main_mut().unwrap().producer.take().unwrap();
-    ctx.scheduler().check_for_notifications();
-    assert!(*notified.borrow());
+    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
-    let tile = sort_function_by_domain(producer.get(producer.tiling().universal_guard()));
-    // Only (id=1, "a") × (id=1, "x") should match
-    let Tile::DataFunction { codomain, .. } = tile else {
-        panic!("expected Function, got {tile:?}");
+    // The match is answered while both sources are open, and closing them does not bring it twice.
+    let check = |tile: Tile| {
+        let tile = sort_function_by_domain(tile);
+        // Only (id=1, "a") × (id=1, "x") should match
+        let Tile::DataFunction { codomain, .. } = tile else {
+            panic!("expected Function, got {tile:?}");
+        };
+        let Tile::Record { mut fields, .. } = *codomain else {
+            panic!("expected Record codomain");
+        };
+        assert_eq!(
+            scalar_tile_to_column_value(fields.remove(&tuple_field(0)).unwrap()),
+            Tile::strings(&["a"]),
+        );
+        assert_eq!(
+            scalar_tile_to_column_value(fields.remove(&tuple_field(1)).unwrap()),
+            Tile::strings(&["x"]),
+        );
     };
-    let Tile::Record { mut fields, .. } = *codomain else {
-        panic!("expected Record codomain");
-    };
-    assert_eq!(
-        scalar_tile_to_column_value(fields.remove(&tuple_field(0)).unwrap()),
-        ColumnValue::strings(&["a"]),
-    );
-    assert_eq!(
-        scalar_tile_to_column_value(fields.remove(&tuple_field(1)).unwrap()),
-        ColumnValue::strings(&["x"]),
-    );
+    check(producer.run());
+    src1.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set_yield_predicate(Predicate::True);
+    src2.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set_yield_predicate(Predicate::True);
+    check(producer.run());
 }
 
 /// A conditional whose arms are records of **different width**.
@@ -460,7 +481,7 @@ fn test_datasource_named_record_join() {
 )]
 #[ignore = "UnionProducer cannot merge Tile::Record arms; needs record-width narrowing"]
 fn test_conditional_arms_at_different_record_widths(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 // ---------------------------------------------------------------------------
@@ -489,13 +510,13 @@ fn test_collection_component_of_a_product(#[case] code: &str, #[case] expected: 
 /// a projected collection component reads it as any other collection.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-#[case("r = (cash=10, lines=[1, 2, 3]); r.cash", Value::Int(10))]
-#[case("t = (10, [4, 5, 6]); t.0", Value::Int(10))]
-#[case("r = (cash=10, lines=[1, 2, 3]); sum(r.lines)", Value::Int(6))]
-#[case("t = (10, [4, 5, 6]); sum(t.1)", Value::Int(15))]
+#[case("r = (cash=10, lines=[1, 2, 3]); r.cash", Value::int(10))]
+#[case("t = (10, [4, 5, 6]); t.0", Value::int(10))]
+#[case("r = (cash=10, lines=[1, 2, 3]); sum(r.lines)", Value::int(6))]
+#[case("t = (10, [4, 5, 6]); sum(t.1)", Value::int(15))]
 #[case(
     "r = (n=1, inner=(k=2, deep=[7, 8])); sum(r.inner.deep)",
-    Value::Int(15)
+    Value::int(15)
 )]
 fn test_scalar_component_beside_a_collection(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -529,17 +550,17 @@ fn test_list_of_records_holding_collections() {
     check_tile(
         "xs = [(a=1, b=[1, 2]), (a=3, b=[4, 5])]; xs",
         Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::record(
                 [
-                    ("a".into(), Tile::Scalar(ColumnValue::Ints(vec![1, 3]))),
+                    ("a".into(), Tile::Scalar(ColumnValue::ints(vec![1, 3]))),
                     (
                         "b".into(),
                         Tile::grouped(
                             vec![0, 2],
-                            ColumnValue::UInts(vec![0, 1, 0, 1]),
-                            Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 4, 5]))),
-                            Predicate::True,
+                            Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1])),
+                            Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2, 4, 5]))),
+                            Predicate::False,
                             BitSet::new(),
                         ),
                     ),
@@ -561,14 +582,14 @@ fn test_list_of_records_holding_collections() {
 /// table is built directly, with no iteration in between.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-#[case::record_comprehension("r = (n=1, xs=[y * 2 for y in [1, 2, 3]]); sum(r.xs)", Value::Int(12))]
+#[case::record_comprehension("r = (n=1, xs=[y * 2 for y in [1, 2, 3]]); sum(r.xs)", Value::int(12))]
 #[case::record_filtered(
     "r = (n=1, xs=[y for y in [1, 2, 3] if y > 2]); sum(r.xs)",
-    Value::Int(3)
+    Value::int(3)
 )]
-#[case::record_scalar_beside("r = (n=1, xs=[y * 2 for y in [1, 2, 3]]); r.n", Value::Int(1))]
-#[case::tuple_comprehension("t = ([y * 2 for y in [1, 2, 3]], 1); sum(t.0)", Value::Int(12))]
-#[case::tuple_filtered("t = ([y for y in [1, 2, 3] if y > 2], 1); sum(t.0)", Value::Int(3))]
+#[case::record_scalar_beside("r = (n=1, xs=[y * 2 for y in [1, 2, 3]]); r.n", Value::int(1))]
+#[case::tuple_comprehension("t = ([y * 2 for y in [1, 2, 3]], 1); sum(t.0)", Value::int(12))]
+#[case::tuple_filtered("t = ([y for y in [1, 2, 3] if y > 2], 1); sum(t.0)", Value::int(3))]
 fn test_computed_collection_component(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -577,12 +598,12 @@ fn test_computed_collection_component(#[case] code: &str, #[case] expected: Valu
 /// collection, so it tiles as two levels, and the component keeps both.
 ///
 /// Held rather than read back: reading a partition's entries takes
-/// `for k -> v in g`, which this version does not lower. What is pinned is that
+/// `for k, v in g`, which this version does not lower. What is pinned is that
 /// holding one compiles and leaves its siblings readable, bound by a `let` or not.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-#[case::record_field(r"r = (n=1, g=groupby([1, 1, 2], \x -> x)); r.n", Value::Int(1))]
-#[case::tuple_component(r"t = (groupby([1, 1, 2], \x -> x), 7); t.1", Value::Int(7))]
+#[case::record_field(r"r = (n=1, g=groupby([1, 1, 2], \x -> x)); r.n", Value::int(1))]
+#[case::tuple_component(r"t = (groupby([1, 1, 2], \x -> x), 7); t.1", Value::int(7))]
 // `g`'s discharge is the partition's lambda over `__gb_k`, typed `(__gb_k: K) |=> …`, and
 // composing a later substitution into a term that binds `__gb_k` applied it eagerly
 // (`Subst::then`), which the capture check refused. Nothing captures: `__gb_k` is not free
@@ -590,7 +611,7 @@ fn test_computed_collection_component(#[case] code: &str, #[case] expected: Valu
 // deferred composition is built only where an occurrence is filled, and none is here. An
 // `apply_expr` of that discharge under a `__gb_k` binder would still be refused, until the
 // walk scopes a type's binders.
-#[case::let_bound(r"g = groupby([1, 1, 2], \x -> x); t = (g, 7); t.1", Value::Int(7))]
+#[case::let_bound(r"g = groupby([1, 1, 2], \x -> x); t = (g, 7); t.1", Value::int(7))]
 fn a_partition_is_a_product_component_like_any_other(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -608,12 +629,12 @@ fn test_a_filtered_component_keeps_the_domain_it_binds() {
         "r = (n=1, xs=[y for y in [1, 2, 3] if y > 2]); r",
         Tile::record(
             [
-                ("n".into(), Tile::Scalar(ColumnValue::Ints(vec![1]))),
+                ("n".into(), Tile::Scalar(ColumnValue::ints(vec![1]))),
                 (
                     "xs".into(),
                     Tile::data_function(
-                        ColumnValue::UInts(vec![2]),
-                        Box::new(Tile::Scalar(ColumnValue::Ints(vec![3]))),
+                        Tile::Scalar(ColumnValue::UInts(vec![2])),
+                        Box::new(Tile::Scalar(ColumnValue::ints(vec![3]))),
                         Predicate::True,
                         BitSet::new(),
                     ),
@@ -637,33 +658,33 @@ fn test_a_filtered_component_keeps_the_domain_it_binds() {
 #[timeout(Duration::from_secs(10))]
 #[case::record(
     "r = (n=1, xs=[1, 2, 3, 4]); sum([z for z in r.xs if z < 4])",
-    Value::Int(6)
+    Value::int(6)
 )]
-#[case::tuple("t = ([1, 2, 3, 4], 1); sum([z for z in t.0 if z < 4])", Value::Int(6))]
+#[case::tuple("t = ([1, 2, 3, 4], 1); sum([z for z in t.0 if z < 4])", Value::int(6))]
 #[case::filtered_component(
     "r = (n=1, xs=[y for y in [1, 2, 3, 4] if y > 1]); sum([z for z in r.xs if z < 4])",
-    Value::Int(5)
+    Value::int(5)
 )]
 #[case::filter_and_map(
     "r = (n=1, xs=[1, 2, 3, 4]); sum([z * 2 for z in r.xs if z < 4])",
-    Value::Int(12)
+    Value::int(12)
 )]
 #[case::nothing_survives(
     "r = (n=1, xs=[1, 2, 3]); sum([z for z in r.xs if z > 99])",
-    Value::Int(0)
+    Value::int(0)
 )]
 #[case::everything_survives(
     "r = (n=1, xs=[1, 2, 3]); sum([z for z in r.xs if z > 0])",
-    Value::Int(6)
+    Value::int(6)
 )]
 #[case::nested_projection(
     "r = (a=(b=[1, 2, 3, 4])); sum([z for z in r.a.b if z < 3])",
-    Value::Int(3)
+    Value::int(3)
 )]
 // Two filters over one component: the projection is read at two different domains.
 #[case::two_filters(
     "r = (n=1, xs=[1, 2, 3, 4]); sum([z for z in r.xs if z < 4]) + sum([w for w in r.xs if w > 2])",
-    Value::Int(13)
+    Value::int(13)
 )]
 fn test_filter_over_a_projected_component(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -675,7 +696,7 @@ fn test_filter_over_a_projected_component(#[case] code: &str, #[case] expected: 
 fn a_per_element_record_holding_a_list_literal() {
     check_scalar(
         "xs = [1, 2]; ys = [(a=l, b=[1, 2]) for l in xs]; sum([y.a * sum(y.b) for y in ys])",
-        Value::Int(9),
+        Value::int(9),
     );
 }
 
@@ -685,4 +706,55 @@ fn a_per_element_record_holding_a_list_literal() {
 #[should_panic(expected = "a list element must be a constant, but this one varies with `x`")]
 fn a_per_element_record_holding_a_computed_list_is_refused() {
     run_pipeline("xs = [1, 2]; ys = [(a=x, b=[x, x]) for x in xs]; ys");
+}
+
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::a_collection_field("[sum([1 for h in req.headers]) for req in requests()]", vec![2])]
+#[case::a_projected_collection(
+    "[sum([1 for h in hs]) for hs in [req.headers for req in requests()]]", vec![2]
+)]
+#[case::beneath_two_levels(
+    "[sum([1 for h in req.headers]) for outer in [0, 1] for req in requests()]", vec![2, 2]
+)]
+fn a_source_opens_collection_fields(#[case] code: &str, #[case] expected: Vec<i64>) {
+    use cambra::interpreter::FuncBinding;
+    let source = TestDataSource::new(
+        "requests",
+        Type::Record(vec![(
+            "headers".into(),
+            Type::list_of(Type::Base(BaseType::String)),
+        )]),
+        Extent::Record(HashMap::from([(
+            "headers".into(),
+            Extent::Function {
+                domain: Box::new(Extent::Base(BaseType::UInt)),
+                codomain: Box::new(Extent::Base(BaseType::String)),
+            },
+        )])),
+    );
+    let headers = Value::Function(
+        (0..2)
+            .map(|n| FuncBinding {
+                input: Value::UInt(n),
+                output: Value::String("header".into()),
+            })
+            .collect(),
+    );
+    let mut ctx = GlobalContext::default();
+    ctx.register_source(source.clone());
+    let loaded = LoadedProgram::test(code);
+    let compiled = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let mut runner = crate::it::serving::ProgramRunner::new(compiled);
+    let _ = runner.run();
+    source.write().unwrap().add_data(&[(
+        Value::UInt(0),
+        Value::Record(HashMap::from([("headers".into(), headers)])),
+    )]);
+    source.write().unwrap().set_yield_predicate(Predicate::True);
+    let tile = runner.run();
+    let Tile::DataFunction { codomain, .. } = tile else {
+        panic!("expected request-keyed output")
+    };
+    assert_eq!(*codomain, Tile::Scalar(ColumnValue::ints(expected)));
 }

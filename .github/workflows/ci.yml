@@ -120,6 +120,15 @@ jobs:
       - uses: ./.github/actions/rust
       - name: Clippy (release)
         run: ./ci.sh clippy_release
+      - name: Compiler scaling guard
+        if: success() || failure()
+        run: ./ci.sh compiler_scaling
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: compiler-scaling
+          path: target/compiler-scaling.tsv
+          if-no-files-found: ignore
 
   # The checks that finish in seconds, kept together because three more runners
   # would cost more setup than the work they do.
@@ -157,10 +166,8 @@ jobs:
 
   # The suite with debug assertions on. A debug test build checks the provenance gate on every
   # compile, and `random` draws each compiled program's refinement order from the commit and
-  # this job's name (`ci.sh`, `ci_test`). Both test jobs build at `opt-level=1` here only: an
-  # unoptimized suite runs about three times as long, while a local edit-and-rerun loop wants
-  # the cheaper unoptimized rebuild. They also turn off the crate-local ThinLTO an optimized
-  # build otherwise runs, which costs a third of the build for about 7% of the suite's run.
+  # this job's name (`ci.sh`, `ci_test`). Both test jobs build at `opt-level=1` with
+  # `lto = "off"`, which `[profile.dev]` in `Cargo.toml` sets and both test profiles inherit.
   test:
     needs: repo_checks
     if: ${{ !cancelled() && needs.repo_checks.outputs.is_code_change == 'true' }}
@@ -174,13 +181,16 @@ jobs:
       - name: Test
         env:
           CAMBRA_REFINEMENT_ORDER: random:${{ github.sha }}-test
-          CARGO_PROFILE_TEST_OPT_LEVEL: "1"
-          CARGO_PROFILE_TEST_LTO: "off"
         run: ./ci.sh test
 
   # The no-assertions profile compiles with `debug_assertions` disabled and
   # has its own build and cache entry. Its refinement orders are drawn
   # independently of `test`'s.
+  #
+  # The frontend's checks run here too: its tests read every gallery program's
+  # payload, which `web/src/__fixtures__/dumps.ts` dumps through the build this
+  # job's suite made. The profile settings are the job's, so that dump builds
+  # nothing again.
   test_no_assertions:
     needs: repo_checks
     if: ${{ !cancelled() && needs.repo_checks.outputs.is_code_change == 'true' }}
@@ -192,9 +202,20 @@ jobs:
       - name: Test (no debug assertions)
         env:
           CAMBRA_REFINEMENT_ORDER: random:${{ github.sha }}-no-assertions
-          CARGO_PROFILE_NO_ASSERTIONS_OPT_LEVEL: "1"
-          CARGO_PROFILE_NO_ASSERTIONS_LTO: "off"
         run: ./ci.sh test_no_assertions
+
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v4
+        if: ${{ !cancelled() }}
+        with:
+          node-version: 20
+
+      # Typecheck, vitest and committed-bundle freshness. It runs after a failed
+      # suite too, so one run reports both.
+      - name: Web
+        if: ${{ !cancelled() }}
+        env:
+          CAMBRA_SNAPSHOT_PROFILE: no-assertions
+        run: ./ci.sh web
 
   # The Lean model: `lake build` elaborates every theorem and evaluates every
   # `#guard`, then the differential tests diff the model's verdicts against the
@@ -214,38 +235,6 @@ jobs:
       - name: Formal model
         run: ./ci.sh formal
 
-  # The golden wire fixtures: regenerate into a temp dir and diff against the
-  # committed corpus, plus the orphan-fixture check. Its own job because
-  # `regen-fixtures.sh` drives a bare `cargo run`, which builds the library and
-  # executable as a consumer does — a build the suite, compiling only the
-  # library's test build, shares nothing with.
-  fixtures:
-    needs: repo_checks
-    if: ${{ !cancelled() && needs.repo_checks.outputs.is_code_change == 'true' }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-      - uses: ./.github/actions/rust
-      - name: Fixtures
-        run: ./ci.sh fixtures
-
-  # The frontend: typecheck + vitest + committed-bundle freshness. Needs Node
-  # and no Rust, so it shares none of the setup above.
-  web:
-    needs: repo_checks
-    if: ${{ !cancelled() && needs.repo_checks.outputs.is_code_change == 'true' }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-
-      # TODO: pin to a SHA to match this repo's action-pinning convention.
-      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v4
-        with:
-          node-version: 20
-
-      - name: Web
-        run: ./ci.sh web
-
   # The editor grammars against the lexer's highlight spans, and each editor's
   # indentation against the shared cases. The span dump is a Rust example and
   # the checkers run under Node and Neovim, so this needs both toolchains; no
@@ -263,9 +252,9 @@ jobs:
         with:
           node-version: 20
 
-      # A release tarball pinned by version and verified by hash, like z3 in the
-      # Rust action, rather than Ubuntu's older apt package: the Neovim the
-      # syntax file is checked under changes only with a commit.
+      # A release tarball pinned by version and verified by hash, rather than
+      # Ubuntu's older apt package: the Neovim the syntax file is checked under
+      # changes only with a commit.
       - name: Setup Neovim
         run: |
           curl -sSfL -o /tmp/nvim.tar.gz \
@@ -288,7 +277,7 @@ jobs:
   # Keeping that name on a job that only collects results is what lets the gates
   # above be split, renamed, or added to without a ruleset edit.
   check:
-    needs: [repo_checks, lint, clippy, clippy_release, test, test_no_assertions, formal, fixtures, web, editors]
+    needs: [repo_checks, lint, clippy, clippy_release, test, test_no_assertions, formal, editors]
     # `always()` so this runs when a gate failed; without it the job would be
     # skipped and the required check would never report.
     if: always()

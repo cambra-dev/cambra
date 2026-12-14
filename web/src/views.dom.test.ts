@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 //
 // View-integration test (the one that would have caught Bug 1). Mounts the REAL
-// SourceView + per-pane TreeViews over a golden fixture, then drives the shared
+// SourceView + per-pane TreeViews over a gallery program's payload, then drives the shared
 // selection in both directions and asserts the cross-link reaches the DOM:
 //   - a tree-node selection -> source span highlight (.cm-sel-node) + tree row
 //   - a source selection      -> every tree pane highlights its node
@@ -12,6 +12,8 @@
 // bug present this test fails (the source highlight never appears / the loop
 // throws); with the fix it passes.
 
+import { EditorSelection } from "@codemirror/state";
+import { EditorView } from "@codemirror/view";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { renderApp } from "./main";
@@ -22,12 +24,12 @@ import { TreeView, serializeTree } from "./treeView";
 
 import { serializeOperatorGraph } from "./operatorView";
 
-import { fixture, irPaneById, operatorPaneById, stubLayout, theNode } from "./__fixtures__/helpers";
+import { dumped, fixture, irPaneById, operatorPaneById, stubLayout, theNode } from "./__fixtures__/helpers";
 import { isIrPane } from "./types";
 import type { Snapshot } from "./types";
 
-import arithmeticJson from "./__fixtures__/arithmetic.snapshot.json";
-import listMinJson from "./__fixtures__/list_min.snapshot.json";
+const arithmeticJson = dumped("udf_closure");
+const listMinJson = dumped("list_min");
 
 const listMin = fixture(listMinJson);
 const arithmetic = fixture(arithmeticJson);
@@ -35,6 +37,20 @@ const arithmetic = fixture(arithmeticJson);
 // source<->tree link, and the operator pane's own rendering is covered in
 // operatorView.dom.test.ts.
 const treePanes = listMin.panes.filter(isIrPane);
+
+/** Where `placeRowsBelow` puts every row, in px below its pane's top. */
+const ROW_TOP = 100;
+
+/**
+ * Put every row of a tree pane `ROW_TOP` below the pane's top. jsdom lays
+ * nothing out, so without this a pane that scrolls to a row moves by nothing;
+ * with it, the pane's `scrollTop` says whether it scrolled.
+ */
+function placeRowsBelow(body: HTMLElement): void {
+  for (const row of body.querySelectorAll<HTMLElement>(".tree-row")) {
+    row.getBoundingClientRect = () => new DOMRect(0, ROW_TOP, 100, 18);
+  }
+}
 
 // Mount the source view and one tree pane per tree-shaped pane entry into a
 // fresh container, returning the store and the per-pane tree-pane DOM roots.
@@ -148,21 +164,18 @@ describe("view integration: cross-pane source<->tree linking", () => {
   });
 
   it("draws only the clicked pane's span strongly when panes disagree on extent", () => {
-    // The behaviour `txn_multi_read` exposed and no committed fixture covers:
-    // the panes disagree about how much source a node claims, so reading every
-    // pane's anchor as primary drew the widest of them strongly and a click
-    // anywhere inside it looked the same. Widening one downstream twin
-    // reproduces the disagreement over a real payload.
+    // The behaviour `txn_multi_read` exposed: the panes disagree about how much
+    // source a node claims, so reading every pane's anchor as primary drew the
+    // widest of them strongly and a click anywhere inside it looked the same.
+    // Widening one downstream twin reproduces the disagreement over a real
+    // payload.
     //
     // `[1, 2, 3, 4]` — the literal `1` is [1,2) in post-inference; its
     // post-channelize twin is widened to [1,5) (`1, 2`). Clicking the literal
     // must draw `1` strongly and the rest of the wider span lightly, not the
     // whole of `1, 2` strongly.
     const snap = structuredClone(listMin) as Snapshot;
-    const widened = snap.panes.find((p) => p.id === "post-channelize")!;
-    const twin = (widened as { nodes: { nodeId: number; spans: unknown[] }[] }).nodes.find(
-      (n) => n.nodeId === 1,
-    )!;
+    const twin = theNode(irPaneById(snap, "post-channelize"), "Lit(Int(1))");
     twin.spans = [{ file: 0, start: 1, end: 5 }];
 
     const root = document.createElement("div");
@@ -177,8 +190,6 @@ describe("view integration: cross-pane source<->tree linking", () => {
     expect(strong).toBe("1");
     expect(light).toBe(", 2");
   });
-
-
 
   it("says so in a pane that holds no part of the selection", () => {
     // `ExprStmt` is rewritten away by channelize, so a click on a statement has
@@ -218,28 +229,48 @@ describe("view integration: cross-pane source<->tree linking", () => {
   });
 
   it("the pane a selection came from does not scroll itself", () => {
-    // Every row is in the DOM and jsdom has no layout, so the observable is the
-    // scrollIntoView call rather than a position: the clicked pane must not
-    // make one, and the others must.
     const { store, trees } = mountApp(listMin);
-    const calls = new Map<string, number>();
-    for (const [id, body] of trees) {
-      calls.set(id, 0);
-      for (const row of body.querySelectorAll(".tree-row")) {
-        (row as HTMLElement).scrollIntoView = () => {
-          calls.set(id, (calls.get(id) ?? 0) + 1);
-        };
-      }
-    }
+    for (const body of trees.values()) placeRowsBelow(body);
 
     const origin = "post-inference";
     const lit = theNode(irPaneById(listMin, origin), "Lit(Int(1))");
     store.setSelection({ kind: "node", paneId: origin, nodeId: lit.nodeId }, origin);
 
-    expect(calls.get(origin)).toBe(0);
-    for (const [id, n] of calls) {
-      if (id !== origin) expect(n, `${id} scrolls`).toBeGreaterThan(0);
+    expect(trees.get(origin)!.scrollTop).toBe(0);
+    for (const [id, body] of trees) {
+      if (id !== origin) expect(body.scrollTop, `${id} scrolls`).toBe(ROW_TOP);
     }
+  });
+
+  it("a selection scrolls the panes and never the page", () => {
+    // `scrollIntoView` moves every scrollable ancestor, the page included, so
+    // no pane may call it: a selection in one pane would carry the page away
+    // from it.
+    const page = vi.spyOn(Element.prototype, "scrollIntoView");
+    const { store, trees } = mountApp(listMin);
+    for (const body of trees.values()) placeRowsBelow(body);
+    const lit = theNode(irPaneById(listMin, "post-inference"), "Lit(Int(1))");
+    store.setSelection({ kind: "node", paneId: "post-inference", nodeId: lit.nodeId });
+    expect([...trees.values()].some((body) => body.scrollTop > 0)).toBe(true);
+    expect(page).not.toHaveBeenCalled();
+  });
+
+  it("a source scroll moves the editor alone, at the line it scrolls to", () => {
+    // CodeMirror's own scroll moves the window too; the editor's handler
+    // answers every scroll, so that one never runs.
+    const { sourceView } = mountApp(listMin);
+    const view = sourceView.view;
+    const [handler] = view.state.facet(EditorView.scrollHandler);
+    const line = view.state.doc.line(Math.min(3, view.state.doc.lines));
+    const answered = handler(view, EditorSelection.cursor(line.from), {
+      x: "nearest",
+      y: "start",
+      xMargin: 0,
+      yMargin: 0,
+    });
+    expect(answered).toBe(true);
+    expect(view.lineBlockAt(line.from).top).toBeGreaterThan(0);
+    expect(view.scrollDOM.scrollTop).toBe(view.lineBlockAt(line.from).top);
   });
 
   it("re-selecting the same node from elsewhere scrolls the pane that held it", () => {
@@ -254,13 +285,7 @@ describe("view integration: cross-pane source<->tree linking", () => {
 
     // Clicked here: this pane deliberately does not scroll.
     store.setSelection({ kind: "node", paneId: origin, nodeId: lit.nodeId }, origin);
-
-    let scrolls = 0;
-    for (const row of trees.get(origin)!.querySelectorAll(".tree-row")) {
-      (row as HTMLElement).scrollIntoView = () => {
-        scrolls += 1;
-      };
-    }
+    placeRowsBelow(trees.get(origin)!);
 
     // Same node, no origin: "take me there".
     let latest: Resolved | null = null;
@@ -269,7 +294,7 @@ describe("view integration: cross-pane source<->tree linking", () => {
     });
     store.setSelection({ kind: "node", paneId: origin, nodeId: lit.nodeId });
     expect(latest!.origin).toBeNull();
-    expect(scrolls).toBeGreaterThan(0);
+    expect(trees.get(origin)!.scrollTop).toBe(ROW_TOP);
   });
 
   it("a jump scrolls every pane, including the one it came from", () => {
@@ -277,17 +302,12 @@ describe("view integration: cross-pane source<->tree linking", () => {
     // so they pass no origin and the pane holding the target moves too.
     const { store, trees } = mountApp(listMin);
     const target = "post-inference";
-    let scrolled = 0;
-    for (const row of trees.get(target)!.querySelectorAll(".tree-row")) {
-      (row as HTMLElement).scrollIntoView = () => {
-        scrolled += 1;
-      };
-    }
+    placeRowsBelow(trees.get(target)!);
 
     const lit = theNode(irPaneById(listMin, target), "Lit(Int(1))");
     store.setSelection({ kind: "node", paneId: target, nodeId: lit.nodeId });
 
-    expect(scrolled).toBeGreaterThan(0);
+    expect(trees.get(target)!.scrollTop).toBe(ROW_TOP);
   });
 
   it("a source selection produces a primary source highlight (.cm-sel-node)", () => {

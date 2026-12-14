@@ -35,12 +35,15 @@ pub mod names;
 pub mod nominal;
 pub mod observe_world;
 pub mod opaque_output;
+pub(crate) mod pairing;
 pub mod panes;
+pub mod place;
 pub mod planning;
 pub mod provenance;
 pub mod scope;
 pub mod simplify;
 pub mod site;
+
 pub mod subst;
 pub mod symbolic;
 #[cfg(test)]
@@ -75,11 +78,8 @@ pub use ty::*;
 // `pub(crate)` items are NOT carried by the globs above (a glob re-exports only
 // `pub` items), so they are re-exported explicitly here to preserve their
 // `crate::ccl::X` paths:
-//   - `arena_enter` / `arena_exit` are used by `infer.rs`;
 //   - `fresh_infer_var_id` is used by `solver`.
-pub(crate) use infer_var::{
-    arena_barrier_vars, arena_enter, arena_exit, barrier_arena_exit, fresh_infer_var_id,
-};
+pub(crate) use infer_var::fresh_infer_var_id;
 
 /// Reset all IDs allocated by ccl module counters. Test-only convenience for
 /// differential harnesses that re-run lowering + inference and need stable
@@ -87,7 +87,6 @@ pub(crate) use infer_var::{
 #[cfg(test)]
 pub fn reset_all_id_counters() {
     reset_infer_var_counter();
-    reset_barrier_var_counter();
     reset_fun_kind_var_counter();
 }
 
@@ -101,3 +100,6 @@ macro_rules! unexpected_error_node {
         unreachable!("Unexpected <error>")
     };
 }
+
+mod source_definition;
+pub use source_definition::{SourceDefinition, SourceType};

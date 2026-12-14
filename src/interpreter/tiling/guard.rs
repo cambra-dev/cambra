@@ -4,11 +4,14 @@
 //! Region algebra and normalization are specified in `src/interpreter/design-operators.md`,
 //! "Guard normalization". These operations preserve regions; they do not approximate releases.
 
+#[cfg(test)]
+use crate::interpreter::Tile;
 use smol_str::SmolStr;
 use std::collections::HashMap;
 
 use intervalsets::{Bounding, Interval, IntervalSet};
 
+use crate::ccl::TagMap;
 use crate::interpreter::{CurryLevel, Extent, Predicate, Tiling, Value};
 
 /// Specifies a sub-region of interest within a [`Tile`](crate::interpreter::Tile), used for
@@ -21,6 +24,9 @@ pub enum TileGuard {
     /// its path ends in ([leaf rows](TileGuard::leaf_rows)).
     Scalar(Predicate),
     Record(HashMap<SmolStr, TileGuard>),
+    /// One region per tag of a [`Tiling::Union`], each within the rows carrying that tag, as a
+    /// [`Self::Record`] names one per field.
+    Union(TagMap<TileGuard>),
     Function(FunctionGuard),
     /// An aggregate's result, named under the paths that reach it as [`Self::Scalar`] is.
     Aggregation(Predicate),
@@ -31,40 +37,64 @@ pub enum TileGuard {
 }
 
 impl TileGuard {
-    /// The part of this guard naming a record's scalar field at some of the rows of a level:
-    /// cells a producer stops returning once released, though their row stays open
-    /// (`src/interpreter/design-operators.md`, "The release contract"). Everything else
-    /// becomes empty, so `None` where there is no such part.
-    pub(crate) fn released_cells(&self) -> Option<TileGuard> {
-        fn walk(guard: &TileGuard, under_a_level: bool) -> TileGuard {
-            match guard {
-                TileGuard::Function(FunctionGuard::Codomain(inner)) => {
-                    TileGuard::Function(FunctionGuard::Codomain(Box::new(walk(inner, true))))
+    /// Enclosing rows whose entire field this guard names. A partial commit-time
+    /// region describes versions inside a store rather than the store field itself.
+    pub(crate) fn field_rows(&self) -> Option<&Predicate> {
+        match self {
+            Self::Scalar(p) | Self::Aggregation(p) => Some(Self::leaf_rows(p)),
+            Self::Function(FunctionGuard::Domain(p)) => {
+                let (rows, here) = p.split_qualification();
+                if p.is_false() {
+                    Some(&Predicate::False)
+                } else {
+                    here.is_true().then_some(rows)
                 }
-                TileGuard::Record(fields) => TileGuard::Record(
+            }
+            _ => None,
+        }
+    }
+
+    /// Extract released row fields that a kernel recomputing an enclosing row must omit.
+    /// Commit-time releases inside a store still use the store's version reclamation.
+    pub(crate) fn released_fields(&self, tiling: &Tiling) -> Option<TileGuard> {
+        fn walk(g: &TileGuard, t: &Tiling, under_rows: bool) -> TileGuard {
+            match (g, t) {
+                (TileGuard::Or(arms), _) => {
+                    TileGuard::flatten_or(arms.iter().map(|arm| walk(arm, t, under_rows)).collect())
+                }
+                (
+                    TileGuard::Function(FunctionGuard::Codomain(inner)),
+                    Tiling::DataFunction { codomain, .. },
+                ) => TileGuard::Function(FunctionGuard::Codomain(Box::new(walk(
+                    inner, codomain, true,
+                )))),
+                (TileGuard::Record(fields), Tiling::Record(types)) => TileGuard::Record(
                     fields
                         .iter()
-                        .map(|(name, field)| {
-                            let part = match field {
-                                TileGuard::Scalar(_) if under_a_level => field.clone(),
-                                TileGuard::Scalar(_) => TileGuard::Scalar(Predicate::False),
-                                other => walk(other, under_a_level),
-                            };
-                            (name.clone(), part)
-                        })
+                        .map(|(name, field)| (name.clone(), walk(field, &types[name], under_rows)))
                         .collect(),
                 ),
-                TileGuard::Or(arms) => {
-                    TileGuard::flatten_or(arms.iter().map(|arm| walk(arm, under_a_level)).collect())
+                (TileGuard::Union(arms), Tiling::Union(types)) => {
+                    TileGuard::Union(arms.map(|tag, arm| {
+                        walk(
+                            arm,
+                            types.get(tag).expect("guard fits its union tiling"),
+                            under_rows,
+                        )
+                    }))
                 }
-                TileGuard::Function(FunctionGuard::Domain(_)) => {
-                    TileGuard::Function(FunctionGuard::Domain(Predicate::False))
+                // A keyless field under rows, a scalar, an accumulator or a store, is released at
+                // the rows its guard names whole, whether the guard is the field's or one arm of an
+                // `Or` of them.
+                (leaf, Tiling::Scalar(_) | Tiling::Aggregation { .. } | Tiling::Store { .. })
+                    if under_rows && leaf.field_rows().is_some() =>
+                {
+                    leaf.clone()
                 }
-                TileGuard::Scalar(_) => TileGuard::Scalar(Predicate::False),
-                TileGuard::Aggregation(_) => TileGuard::Aggregation(Predicate::False),
+                _ => t.empty_guard(),
             }
         }
-        let part = walk(self, false);
+        let part = walk(self, tiling, false);
         (!part.is_empty()).then_some(part)
     }
 
@@ -122,6 +152,8 @@ impl TileGuard {
                         .map(|(name, field)| (name.clone(), walk(field, depth, f)))
                         .collect(),
                 ),
+                // A union's arms stand over its rows as a record's fields do.
+                TileGuard::Union(arms) => TileGuard::Union(arms.map(|_, arm| walk(arm, depth, f))),
                 TileGuard::Or(arms) => {
                     TileGuard::flatten_or(arms.iter().map(|arm| walk(arm, depth, f)).collect())
                 }
@@ -166,6 +198,9 @@ impl TileGuard {
             // field's part of it is. A path does not say which field it runs into, so a
             // deeper one asks every field too.
             TileGuard::Record(fields) => fields.values().all(|g| g.covers_at(path, level)),
+            // A path does not say which tag its row carries, so it is covered where every
+            // arm covers it.
+            TileGuard::Union(arms) => arms.values().all(|g| g.covers_at(path, level)),
             // A keyless leaf at `level` stands under the path of the `level` keys above it.
             TileGuard::Scalar(pred) | TileGuard::Aggregation(pred) => {
                 let rows = TileGuard::leaf_rows(pred);
@@ -179,13 +214,68 @@ impl TileGuard {
     pub fn whole_keys(&self) -> Predicate {
         match TileGuard::flatten_or(vec![self.clone()]) {
             TileGuard::Function(FunctionGuard::Domain(pred)) => pred,
-            TileGuard::Or(arms) => arms.iter().fold(Predicate::False, |acc, arm| match arm {
-                TileGuard::Function(FunctionGuard::Domain(pred)) => acc.union(pred),
-                _ => acc,
-            }),
+            TileGuard::Or(arms) => arms
+                .iter()
+                .filter_map(|arm| match arm {
+                    TileGuard::Function(FunctionGuard::Domain(pred)) => Some(pred.clone()),
+                    _ => None,
+                })
+                .collect(),
             g if g.is_universal() => Predicate::True,
             _ => Predicate::False,
         }
+    }
+
+    /// The keys of the outermost level this guard names any part of: a `Domain` arm names its
+    /// keys, a `Codomain` arm the keys its path qualifies, or every key where a level beneath the
+    /// outermost names no path, and a cell's guard (`Scalar`, `Aggregation`) beneath a level the
+    /// keys its rows' paths qualify. A guard of no collection names every key, and an empty
+    /// guard none.
+    ///
+    /// What a reader of a row beneath its outermost keys reads again whole: every chain can be
+    /// pulled at its outermost keys (`TileProducer::restates`).
+    pub fn touched_keys(&self) -> Predicate {
+        // The outermost keys `keys`, the keys of a level `depth` levels beneath the outermost,
+        // reach: through the paths that qualify them, or all of them where a level names no path.
+        fn outermost(keys: &Predicate, depth: usize) -> Predicate {
+            match (keys, depth) {
+                (Predicate::False, _) => Predicate::False,
+                (keys, 0) => keys.clone(),
+                (Predicate::Qualified { enclosing, .. }, depth) => outermost(enclosing, depth - 1),
+                (Predicate::Or(arms), depth) => {
+                    arms.iter().map(|arm| outermost(arm, depth)).collect()
+                }
+                _ => Predicate::True,
+            }
+        }
+        fn touched(guard: &TileGuard, depth: usize) -> Predicate {
+            match guard {
+                TileGuard::Function(FunctionGuard::Domain(keys)) => outermost(keys, depth),
+                TileGuard::Function(FunctionGuard::Codomain(inner)) => touched(inner, depth + 1),
+                TileGuard::Or(arms) => arms.iter().map(|arm| touched(arm, depth)).collect(),
+                TileGuard::Record(fields) => {
+                    fields.values().map(|field| touched(field, depth)).collect()
+                }
+                // A variant's arms stand over the rows of its level, as a record's fields do.
+                TileGuard::Union(arms) => arms.values().map(|arm| touched(arm, depth)).collect(),
+                // A cell beneath a level is named by the paths of that level's rows.
+                TileGuard::Scalar(rows) | TileGuard::Aggregation(rows) => match depth {
+                    0 => match rows.is_false() {
+                        true => Predicate::False,
+                        false => Predicate::True,
+                    },
+                    depth => {
+                        let rows = if rows.qualifies() {
+                            TileGuard::leaf_rows(rows)
+                        } else {
+                            rows
+                        };
+                        outermost(rows, depth - 1)
+                    }
+                },
+            }
+        }
+        touched(self, 0)
     }
 
     /// Whether any predicate constrains an enclosing path. `Tile::remove_guarded` uses this
@@ -196,6 +286,7 @@ impl TileGuard {
             TileGuard::Scalar(pred) | TileGuard::Aggregation(pred) => pred.qualifies(),
             TileGuard::Function(FunctionGuard::Codomain(inner)) => inner.names_a_path(),
             TileGuard::Record(fields) => fields.values().any(TileGuard::names_a_path),
+            TileGuard::Union(arms) => arms.values().any(TileGuard::names_a_path),
             TileGuard::Or(arms) => arms.iter().any(TileGuard::names_a_path),
         }
     }
@@ -235,6 +326,7 @@ fn lift(chain: TileGuard) -> Vec<TileGuard> {
             );
         }
         TileGuard::Record(fields) => return lift_record(fields, depth),
+        TileGuard::Union(arms) => return lift_union(arms, depth),
         _ => return vec![chain],
     };
     let arms = match pred {
@@ -299,9 +391,35 @@ fn lift_record(fields: &HashMap<SmolStr, TileGuard>, depth: usize) -> Vec<TileGu
     lifted
 }
 
+/// A union at `depth` codomain steps, restated with the keys above it that every arm names
+/// whole as those keys, as [`lift_record`] restates a record's.
+///
+/// A row carries one tag, and a guard does not say which, so a key is named whole for
+/// certain only where every arm names it whole. What the arms name beyond those keys stays as
+/// a union arm, so the guard still names exactly the region it named.
+fn lift_union(arms: &TagMap<TileGuard>, depth: usize) -> Vec<TileGuard> {
+    let union = || CurryLevel::new(depth).wrap_guard(TileGuard::Union(arms.clone()));
+    let whole = arms
+        .values()
+        .fold(Predicate::True, |acc, arm| acc.intersect(&whole_rows(arm)));
+    if whole.is_false() {
+        return vec![union()];
+    }
+    let mut covered = vec![Predicate::False; depth];
+    covered[depth - 1] = whole.clone();
+    let mut lifted = lift(
+        CurryLevel::new(depth - 1).wrap_guard(TileGuard::Function(FunctionGuard::Domain(whole))),
+    );
+    let rest = TileGuard::Union(arms.map(|_, arm| without_covered_keys(arm.clone(), &covered)));
+    if !rest.is_empty() {
+        lifted.push(CurryLevel::new(depth).wrap_guard(rest));
+    }
+    lifted
+}
+
 /// The paths reaching `guard` under which it names everything: for a guard standing under
 /// a level, the keys of that level whose whole value it names.
-fn whole_rows(guard: &TileGuard) -> Predicate {
+pub(super) fn whole_rows(guard: &TileGuard) -> Predicate {
     match guard {
         g if g.is_universal() => Predicate::True,
         g if g.is_empty() => Predicate::False,
@@ -313,9 +431,10 @@ fn whole_rows(guard: &TileGuard) -> Predicate {
         TileGuard::Record(fields) => fields.values().fold(Predicate::True, |acc, field| {
             acc.intersect(&whole_rows(field))
         }),
-        TileGuard::Or(arms) => arms
-            .iter()
-            .fold(Predicate::False, |acc, arm| acc.union(&whole_rows(arm))),
+        TileGuard::Union(arms) => arms
+            .values()
+            .fold(Predicate::True, |acc, arm| acc.intersect(&whole_rows(arm))),
+        TileGuard::Or(arms) => arms.iter().map(whole_rows).collect(),
     }
 }
 
@@ -324,9 +443,7 @@ fn whole_rows(guard: &TileGuard) -> Predicate {
 /// some keys, since the keys still to come are not among them.
 fn whole_under(pred: &Predicate) -> Predicate {
     match pred {
-        Predicate::Or(arms) => arms
-            .iter()
-            .fold(Predicate::False, |acc, arm| acc.union(&whole_under(arm))),
+        Predicate::Or(arms) => arms.iter().map(whole_under).collect(),
         p if p.is_true() => Predicate::True,
         Predicate::Qualified { enclosing, here } if here.is_true() => (**enclosing).clone(),
         _ => Predicate::False,
@@ -356,6 +473,9 @@ fn without_covered_keys(guard: TileGuard, covered: &[Predicate]) -> TileGuard {
                 .map(|(name, field)| (name, without_covered_keys(field, covered)))
                 .collect(),
         ),
+        TileGuard::Union(arms) => {
+            TileGuard::Union(arms.map(|_, arm| without_covered_keys(arm.clone(), covered)))
+        }
         TileGuard::Or(arms) => TileGuard::flatten_or(
             arms.into_iter()
                 .map(|arm| without_covered_keys(arm, covered))
@@ -497,6 +617,7 @@ fn same_place(a: &TileGuard, b: &TileGuard) -> bool {
         // A record's fields are cells of their own, so two record guards union field by
         // field ([`TileGuard::union`]) whatever each field names.
         (TileGuard::Record(_), TileGuard::Record(_)) => true,
+        (TileGuard::Union(_), TileGuard::Union(_)) => true,
         (TileGuard::Scalar(_), TileGuard::Scalar(_))
         | (TileGuard::Aggregation(_), TileGuard::Aggregation(_)) => true,
         _ => false,
@@ -515,6 +636,7 @@ fn union_in_place(a: &TileGuard, b: &TileGuard) -> TileGuard {
             TileGuard::Function(FunctionGuard::Codomain(y)),
         ) => TileGuard::Function(FunctionGuard::Codomain(Box::new(union_in_place(x, y)))),
         (TileGuard::Record(_), TileGuard::Record(_))
+        | (TileGuard::Union(_), TileGuard::Union(_))
         | (TileGuard::Scalar(_), TileGuard::Scalar(_))
         | (TileGuard::Aggregation(_), TileGuard::Aggregation(_)) => a.union(b),
         _ => unreachable!("only two guards naming one place are unioned this way"),
@@ -584,6 +706,7 @@ fn without_paths(guard: &TileGuard, above: &[Predicate]) -> TileGuard {
                 .map(|(name, field)| (name.clone(), without_paths(field, above)))
                 .collect(),
         ),
+        TileGuard::Union(arms) => TileGuard::Union(arms.map(|_, arm| without_paths(arm, above))),
         TileGuard::Scalar(cells) => TileGuard::Scalar(Predicate::qualified(
             leaf_rows_beyond(cells, above),
             Predicate::True,
@@ -664,6 +787,26 @@ fn zip_fields(
         .collect()
 }
 
+/// Combine two union guards arm by arm, as [`zip_fields`] combines record guards: both describe
+/// the same `Tiling::Union`, so they name the same tags.
+fn zip_arms(
+    a: &TagMap<TileGuard>,
+    b: &TagMap<TileGuard>,
+    combine: impl Fn(&TileGuard, &TileGuard) -> TileGuard,
+) -> TagMap<TileGuard> {
+    assert_eq!(
+        a.len(),
+        b.len(),
+        "Incompatible union guards: {a:?} vs {b:?}"
+    );
+    a.map(|tag, g| {
+        let other = b
+            .get(tag)
+            .unwrap_or_else(|| panic!("Incompatible union guards: {a:?} vs {b:?}"));
+        combine(g, other)
+    })
+}
+
 impl TileGuard {
     /// Normalize a nonempty union: distribute codomain steps, lift whole regions, combine
     /// matching shapes and prune covered inner domains. Return one arm without an `Or` wrapper.
@@ -696,10 +839,12 @@ impl TileGuard {
         // Leaving them apart would make a guard's shape depend on how it was assembled,
         // and a consumer that matches on the shape reads that as a different guard.
         let mut merged: Vec<TileGuard> = Vec::with_capacity(flat.len());
+        let mut combined = false;
         for arm in flat {
             match merged.iter().position(|g| same_place(g, &arm)) {
                 Some(i) => {
                     merged[i] = union_in_place(&merged[i], &arm);
+                    combined = true;
                 }
                 None => merged.push(arm),
             }
@@ -709,6 +854,15 @@ impl TileGuard {
         // positions beneath, so without this every row it finishes leaves an arm behind and
         // the guard — and every union into it — grows with the number of rows run.
         let merged = without_covered_arms(merged);
+        // Combining two arms can make one name everything beneath some keys where neither part
+        // did, so the arms are lifted again. Each lift that changes an arm moves part of it to a
+        // shallower level, so the recursion ends within the guard's depth.
+        if combined {
+            let relifted: Vec<TileGuard> = merged.iter().cloned().flat_map(lift).collect();
+            if relifted != merged {
+                return Self::flatten_or(relifted);
+            }
+        }
         match merged.len() {
             0 => unreachable!("flatten_or called with no arms"),
             1 => merged.into_iter().next().unwrap(),
@@ -736,6 +890,9 @@ impl TileGuard {
             }
             (TileGuard::Record(m1), TileGuard::Record(m2)) => {
                 TileGuard::Record(zip_fields(m1, m2, |a, b| a.intersect_at(b, level)))
+            }
+            (TileGuard::Union(a1), TileGuard::Union(a2)) => {
+                TileGuard::Union(zip_arms(a1, a2, |a, b| a.intersect_at(b, level)))
             }
             // Or distributes over intersect: (A | B) & C = (A & C) | (B & C).
             (TileGuard::Or(arms), g) | (g, TileGuard::Or(arms)) => {
@@ -768,6 +925,11 @@ impl TileGuard {
             (TileGuard::Record(m1), TileGuard::Record(m2)) => {
                 TileGuard::Record(zip_fields(m1, m2, TileGuard::union))
             }
+            // Arm regions combine independently, as fields do; whole rows lift through the
+            // canonical form ([`lift_union`]).
+            (TileGuard::Union(a1), TileGuard::Union(a2)) => {
+                TileGuard::flatten_or(vec![TileGuard::Union(zip_arms(a1, a2, TileGuard::union))])
+            }
             // Or: accumulate all arms, flattening nested Ors.
             (TileGuard::Or(arms), g) | (g, TileGuard::Or(arms)) => {
                 let mut new_arms = arms.clone();
@@ -788,24 +950,41 @@ impl TileGuard {
     /// only where its payload predicate is `True`.
     ///
     /// An arm naming keys beneath the outermost collection is dropped where it names no key of
-    /// its level's extent, a finite range of positions: the paths of a row past its last
-    /// position, which a difference of nested guards leaves (`guard_minus`). A guard every arm of
+    /// its level's extent. Over a finite range of positions those are the paths of a row past its
+    /// last position, which a difference of nested guards leaves (`guard_minus`). Over a union's
+    /// tags they are the keys under no tag of the union. A guard every arm of
     /// which is dropped is the empty guard. Any other guard is answered as it is.
     pub fn closed_over(self, tiling: &Tiling) -> TileGuard {
-        self.closed_over_tags(tiling).closed_over_levels(tiling)
+        self.closed_over_tags(tiling)
+            .closed_over_levels(tiling, false)
+    }
+
+    /// Close a notification over the receiver's keys while preserving positional row ends.
+    /// Each arm can land independently, including a field update beside a row end.
+    pub(crate) fn closed_keeping_row_ends(self, tiling: &Tiling) -> TileGuard {
+        match self {
+            TileGuard::Or(arms) => TileGuard::flatten_or(
+                arms.into_iter()
+                    .map(|arm| arm.closed_keeping_row_ends(tiling))
+                    .collect(),
+            ),
+            arm => arm
+                .closed_over_tags(tiling)
+                .closed_over_levels(tiling, true),
+        }
     }
 
     /// The arms of this guard that name a key of their level's extent, where the extent is a
     /// finite range of positions beneath the outermost collection
     /// ([`closed_over`](Self::closed_over)).
-    fn closed_over_levels(self, tiling: &Tiling) -> TileGuard {
+    fn closed_over_levels(self, tiling: &Tiling, keep_row_ends: bool) -> TileGuard {
         let arms = match &self {
             TileGuard::Or(arms) => arms.as_slice(),
             single => std::slice::from_ref(single),
         };
         let kept: Vec<TileGuard> = arms
             .iter()
-            .filter(|arm| !names_no_key_of_its_level(arm, tiling, 0))
+            .filter(|arm| !names_no_key_of_its_level(arm, tiling, 0, keep_row_ends))
             .cloned()
             .collect();
         match (kept.len() == arms.len(), kept.is_empty()) {
@@ -815,7 +994,7 @@ impl TileGuard {
         }
     }
 
-    fn closed_over_tags(self, tiling: &Tiling) -> TileGuard {
+    pub(crate) fn closed_over_tags(self, tiling: &Tiling) -> TileGuard {
         let TileGuard::Function(FunctionGuard::Domain(keys @ Predicate::Union { .. })) = &self
         else {
             return self;
@@ -844,6 +1023,7 @@ impl TileGuard {
         match self {
             TileGuard::Scalar(pred) | TileGuard::Aggregation(pred) => pred.as_bool() == Some(true),
             TileGuard::Record(m) => m.values().all(TileGuard::is_universal),
+            TileGuard::Union(arms) => arms.values().all(TileGuard::is_universal),
             TileGuard::Function(g) => g.is_universal(),
             // Or is universal if any arm covers everything.
             TileGuard::Or(arms) => arms.iter().any(TileGuard::is_universal),
@@ -858,6 +1038,7 @@ impl TileGuard {
             // independently, so a guard with one empty field is still meaningful
             // for the non-empty fields.)
             TileGuard::Record(m) => m.values().all(TileGuard::is_empty),
+            TileGuard::Union(arms) => arms.values().all(TileGuard::is_empty),
             TileGuard::Function(g) => g.is_empty(),
             // Or is empty only when every arm is empty.
             TileGuard::Or(arms) => arms.iter().all(TileGuard::is_empty),
@@ -952,6 +1133,16 @@ impl TileGuard {
                             .is_some_and(|t| g.check_from_under(t, above))
                     })
             }
+            // A union guard names each tag of the tiling, with each arm's guard compatible
+            // with that arm's tiling.
+            (TileGuard::Union(guard_arms), Tiling::Union(tiling_arms)) => {
+                guard_arms.len() == tiling_arms.len()
+                    && guard_arms.iter().all(|(tag, g)| {
+                        tiling_arms
+                            .get(tag)
+                            .is_some_and(|t| g.check_from_under(t, above))
+                    })
+            }
             // All arms of an Or must be compatible with the same tiling.
             (TileGuard::Or(arms), _) => arms.iter().all(|g| g.check_from_under(tiling, above)),
             _ => false,
@@ -960,15 +1151,23 @@ impl TileGuard {
 }
 
 /// Whether `arm`, a guard `depth` levels beneath the outermost collection of `tiling`, is a domain
-/// guard beneath it that names no key of its level's extent, a finite range of positions.
-fn names_no_key_of_its_level(arm: &TileGuard, tiling: &Tiling, depth: usize) -> bool {
+/// guard beneath it that names no key of its level's extent: no position of a finite range of
+/// positions, or no tag of a union's tags.
+fn names_no_key_of_its_level(
+    arm: &TileGuard,
+    tiling: &Tiling,
+    depth: usize,
+    keep_row_ends: bool,
+) -> bool {
     match arm {
-        TileGuard::Function(FunctionGuard::Codomain(inner)) => tiling
-            .codomain()
-            .is_some_and(|codomain| names_no_key_of_its_level(inner, &codomain, depth + 1)),
+        TileGuard::Function(FunctionGuard::Codomain(inner)) => {
+            tiling.codomain().is_some_and(|codomain| {
+                names_no_key_of_its_level(inner, &codomain, depth + 1, keep_row_ends)
+            })
+        }
         TileGuard::Function(FunctionGuard::Domain(keys)) if depth > 0 => {
             match tiling.domain_extent() {
-                Some(Extent::UIntRange(positions)) => keys
+                Some(Extent::UIntRange(positions)) if !keep_row_ends => keys
                     .intersect(&Predicate::intervals(IntervalSet::from_iter(
                         positions.intervals().iter().map(|positions| {
                             let first = positions.lval().copied().unwrap_or(0);
@@ -981,6 +1180,10 @@ fn names_no_key_of_its_level(arm: &TileGuard, tiling: &Tiling, depth: usize) -> 
                         }),
                     )))
                     .is_false(),
+                // A predicate qualified by an enclosing path answers no part per tag, and is kept.
+                Some(Extent::Union(tags)) => tags
+                    .keys()
+                    .all(|tag| keys.under_tag(tag).is_some_and(|under| under.is_false())),
                 _ => false,
             }
         }
@@ -1054,6 +1257,9 @@ fn require_at(guard: TileGuard, p: &Predicate, at: usize, level: usize) -> TileG
                 .map(|(name, field)| (name, require_at(field, p, at, level)))
                 .collect(),
         ),
+        TileGuard::Union(arms) => {
+            TileGuard::Union(arms.map(|_, arm| require_at(arm.clone(), p, at, level)))
+        }
         // A keyless leaf at `level` is named under the paths above it, so the requirement is
         // conjoined where its chain reaches `at`, as for a key of that level.
         TileGuard::Scalar(pred) => TileGuard::Scalar(require_level(&pred, p, at, level)),
@@ -1171,7 +1377,13 @@ fn subsumes_at(guard: Option<&TileGuard>, other: &TileGuard, above: &[Predicate]
         None => parts.domain.clone(),
     };
     match other {
-        TileGuard::Function(FunctionGuard::Domain(keys)) => whole.subsumes(&beyond(keys, above)),
+        TileGuard::Function(FunctionGuard::Domain(keys)) => {
+            let needed = beyond(keys, above);
+            whole.subsumes(&needed)
+                || matches!(parts.codomain.as_ref(),
+                Some(TileGuard::Function(FunctionGuard::Domain(children)))
+                if children.subsumes(&needed.minus(&whole).descend(1)))
+        }
         TileGuard::Function(FunctionGuard::Codomain(inner)) => {
             let mut deeper = above.to_vec();
             deeper.push(whole);
@@ -1185,6 +1397,14 @@ fn subsumes_at(guard: Option<&TileGuard>, other: &TileGuard, above: &[Predicate]
             });
             subsumes_at(own, field, above)
         }),
+        TileGuard::Union(arms) => arms.iter().all(|(tag, arm)| {
+            let own = parts.union.as_ref().map(|union| {
+                union.get(tag).unwrap_or_else(|| {
+                    panic!("guards of one variant name the same tags: {union:?} and {arms:?}")
+                })
+            });
+            subsumes_at(own, arm, above)
+        }),
         TileGuard::Scalar(cells) => {
             TileGuard::leaf_rows(&parts.scalar).subsumes(&leaf_rows_beyond(cells, above))
         }
@@ -1196,21 +1416,24 @@ fn subsumes_at(guard: Option<&TileGuard>, other: &TileGuard, above: &[Predicate]
 }
 
 /// The arms of a guard at one position, by what they name: keys, what lies one level in, a
-/// record's fields, or a keyless leaf. A guard of one tiling names only kinds its shape has.
-struct Parts {
-    domain: Predicate,
-    codomain: Option<TileGuard>,
-    record: Option<HashMap<SmolStr, TileGuard>>,
-    scalar: Predicate,
+/// record's fields, a variant's tags, or a keyless leaf. A guard of one tiling names only kinds
+/// its shape has.
+pub(super) struct Parts {
+    pub(super) domain: Predicate,
+    pub(super) codomain: Option<TileGuard>,
+    pub(super) record: Option<HashMap<SmolStr, TileGuard>>,
+    pub(super) union: Option<TagMap<TileGuard>>,
+    pub(super) scalar: Predicate,
     aggregation: Predicate,
 }
 
 impl Parts {
-    fn of(guard: Option<&TileGuard>) -> Parts {
+    pub(super) fn of(guard: Option<&TileGuard>) -> Parts {
         let mut parts = Parts {
             domain: Predicate::False,
             codomain: None,
             record: None,
+            union: None,
             scalar: Predicate::False,
             aggregation: Predicate::False,
         };
@@ -1234,6 +1457,12 @@ impl Parts {
                     parts.record = Some(match parts.record.take() {
                         Some(held) => zip_fields(&held, fields, TileGuard::union),
                         None => fields.clone(),
+                    });
+                }
+                TileGuard::Union(arms) => {
+                    parts.union = Some(match parts.union.take() {
+                        Some(held) => zip_arms(&held, arms, TileGuard::union),
+                        None => arms.clone(),
                     });
                 }
                 TileGuard::Scalar(cells) => parts.scalar = parts.scalar.union(cells),
@@ -1282,10 +1511,79 @@ mod tests {
     use crate::interpreter::tiling::tests::*;
     use crate::interpreter::{BaseType, ColumnValue};
 
+    /// A store field released at some rows through an `Or` of its whole-row guards keeps every
+    /// arm, as a store field released through one such guard does.
+    #[test]
+    fn released_fields_keep_every_arm_of_a_store_fields_or() {
+        let store = Tiling::Store {
+            domain: Extent::Base(BaseType::UInt),
+            codomain: Box::new(Tiling::Record(HashMap::new())),
+        };
+        let tiling = Tiling::data_function(
+            Extent::uint_range(8),
+            Tiling::Record(HashMap::from([
+                ("s".into(), store),
+                ("b".into(), Tiling::cells(Extent::Base(BaseType::Int))),
+            ])),
+        );
+        let rows = |k| {
+            TileGuard::Function(FunctionGuard::Domain(Predicate::qualified(
+                Predicate::point(Value::UInt(k)),
+                Predicate::True,
+            )))
+        };
+        let either = TileGuard::Or(vec![rows(0), rows(2)]);
+        let released = TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Record(
+            HashMap::from([
+                ("s".into(), either.clone()),
+                ("b".into(), TileGuard::Scalar(Predicate::False)),
+            ]),
+        ))));
+        let Some(TileGuard::Function(FunctionGuard::Codomain(inner))) =
+            released.released_fields(&tiling)
+        else {
+            panic!("the release names cells beneath the rows")
+        };
+        let TileGuard::Record(fields) = *inner else {
+            panic!("the cells are a record's")
+        };
+        assert_eq!(fields["s"], TileGuard::flatten_or(vec![either]));
+        assert!(!fields["s"].is_empty());
+    }
+
+    /// A keyless field's release that is an `Or` of leaves keeps every leaf: each names the rows
+    /// whose cell the consumer released, and a recomputed row omits those cells.
+    #[test]
+    fn released_fields_keep_every_leaf_of_an_or() {
+        let int = || Tiling::cells(Extent::Base(BaseType::Int));
+        let tiling = Tiling::data_function(
+            Extent::uint_range(8),
+            Tiling::Record(HashMap::from([("a".into(), int()), ("b".into(), int())])),
+        );
+        let row = |k| Predicate::qualified(Predicate::point(Value::UInt(k)), Predicate::True);
+        let either = TileGuard::Or(vec![TileGuard::Scalar(row(0)), TileGuard::Scalar(row(2))]);
+        let released = TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Record(
+            HashMap::from([
+                ("a".into(), either.clone()),
+                ("b".into(), TileGuard::Scalar(Predicate::False)),
+            ]),
+        ))));
+        let Some(TileGuard::Function(FunctionGuard::Codomain(inner))) =
+            released.released_fields(&tiling)
+        else {
+            panic!("the release names cells beneath the rows")
+        };
+        let TileGuard::Record(fields) = *inner else {
+            panic!("the cells are a record's")
+        };
+        assert_eq!(fields["a"], TileGuard::flatten_or(vec![either]));
+        assert!(!fields["a"].is_empty());
+    }
+
     fn keyed_by(arms: TagMap<Extent>) -> Tiling {
         Tiling::data_function(
             Extent::Union(arms),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         )
     }
 
@@ -1298,6 +1596,33 @@ mod tests {
 
     fn name(tag: &str) -> FieldKey {
         FieldKey::Name(tag.into())
+    }
+
+    /// The outermost keys a guard touches: its domain arm's keys, the keys its codomain arm's path
+    /// qualifies, every key where a codomain arm names no path, the rows a record's cell names, and
+    /// no key for an empty guard.
+    #[test]
+    fn touched_keys_are_the_outermost_keys_a_guard_names_any_part_of() {
+        let point = |key: u64| Predicate::point(Value::UInt(key));
+        let beneath = |keys: Predicate| {
+            TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Function(
+                FunctionGuard::Domain(keys),
+            ))))
+        };
+        let qualified = beneath(Predicate::qualified(point(1), point(5)));
+        assert_eq!(qualified.touched_keys(), point(1));
+        let unqualified = beneath(point(5));
+        assert_eq!(unqualified.touched_keys(), Predicate::True);
+        let both = TileGuard::Or(vec![
+            TileGuard::Function(FunctionGuard::Domain(point(0))),
+            qualified,
+        ]);
+        assert_eq!(both.touched_keys(), point(0).union(&point(1)));
+        let cell = TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Record(
+            HashMap::from([(SmolStr::from("a"), TileGuard::Scalar(point(1)))]),
+        ))));
+        assert_eq!(cell.touched_keys(), point(1));
+        assert_eq!(beneath(Predicate::False).touched_keys(), Predicate::False);
     }
 
     /// A guard naming every named tag of the domain whole closes to the universal guard, and one
@@ -1328,7 +1653,7 @@ mod tests {
     fn a_guard_of_one_tag_in_part_stays_partial() {
         let int = || Extent::Base(BaseType::Int);
         let tiling = keyed_by(TagMap::from_positional(vec![int(), int()]));
-        let partial = Predicate::from_column_value(&ColumnValue::Ints(vec![1]));
+        let partial = Predicate::from_column_value(&Tile::Scalar(ColumnValue::ints(vec![1])));
         let guard = keys(vec![(FieldKey::Index(0), partial.clone())], true);
         assert_eq!(guard.clone().closed_over(&tiling), guard);
     }
@@ -1338,10 +1663,10 @@ mod tests {
     fn a_guard_of_another_domain_is_unchanged() {
         let tiling = Tiling::data_function(
             Extent::Base(BaseType::Int),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let guard = TileGuard::Function(FunctionGuard::Domain(Predicate::from_column_value(
-            &ColumnValue::Ints(vec![1]),
+            &Tile::Scalar(ColumnValue::ints(vec![1])),
         )));
         assert_eq!(guard.clone().closed_over(&tiling), guard);
     }
@@ -1372,6 +1697,35 @@ mod tests {
         ));
     }
 
+    /// Two arms beneath the same keys that together name everything beneath them name the
+    /// keys, as one arm naming everything beneath them does.
+    #[test]
+    fn flatten_or_lifts_arms_whose_merge_names_whole_rows() {
+        let rows = || Predicate::point(Value::UInt(1)).union(&Predicate::point(Value::UInt(2)));
+        let beneath = |here: Predicate| {
+            TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Function(
+                FunctionGuard::Domain(Predicate::qualified(rows(), here)),
+            ))))
+        };
+        let low = Predicate::at_or_below(Value::UInt(20));
+        let high = Predicate::True.minus(&low);
+        let key_0 = TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::UInt(0))));
+        let keys_0_to_2 = TileGuard::Function(FunctionGuard::Domain(
+            Predicate::point(Value::UInt(0)).union(&rows()),
+        ));
+        let assembled = TileGuard::flatten_or(vec![key_0.clone(), beneath(low.clone())])
+            .union(&beneath(high.clone()));
+        assert!(assembled.subsumes(&keys_0_to_2) && keys_0_to_2.subsumes(&assembled));
+        assert!(
+            matches!(&assembled, TileGuard::Function(FunctionGuard::Domain(_))),
+            "{assembled:?}"
+        );
+        assert_eq!(
+            TileGuard::flatten_or(vec![key_0, beneath(low), beneath(high)]),
+            assembled
+        );
+    }
+
     mod subsumes {
         use super::*;
 
@@ -1385,6 +1739,19 @@ mod tests {
         fn under(path: &[u64], here: Predicate) -> Predicate {
             let path: Vec<Value> = path.iter().map(|&k| Value::UInt(k)).collect();
             Predicate::qualified(Predicate::exactly(&path), here)
+        }
+
+        #[test]
+        fn complementary_child_ranges_can_cover_a_parent_across_qualified_arms() {
+            let low = Predicate::at_or_below(Value::UInt(2));
+            let high = Predicate::True.minus(&low);
+            let ranges = Predicate::qualified(keys(&[1, 2]), low)
+                .union(&Predicate::qualified(keys(&[1]), high));
+            let guard = TileGuard::Function(FunctionGuard::Codomain(Box::new(
+                TileGuard::Function(FunctionGuard::Domain(ranges)),
+            )));
+            assert!(guard.subsumes(&domain(keys(&[1]))));
+            assert!(!guard.subsumes(&domain(keys(&[2]))));
         }
 
         /// Two domain guards compare as their predicates.
@@ -1811,7 +2178,7 @@ mod tests {
             Extent::Base(BaseType::UInt),
             Tiling::data_function(
                 Extent::Base(BaseType::UInt),
-                Tiling::Scalar(Extent::Base(BaseType::Int)),
+                Tiling::cells(Extent::Base(BaseType::Int)),
             ),
         );
         assert!(met.check_from(&tiling), "{met:?} against {tiling}");
@@ -1995,7 +2362,7 @@ mod tests {
     fn agg_tiling() -> Tiling {
         Tiling::Aggregation {
             kind: AggregateKind::Sum,
-            accumulator: Box::new(Tiling::Scalar(int())),
+            accumulator: Box::new(Tiling::cells(int())),
         }
     }
 
@@ -2086,7 +2453,7 @@ mod tests {
 
     #[test]
     fn check_from_record_matches_record_tiling_with_same_keys() {
-        let tiling = record_tiling(&[("x", Tiling::Scalar(int())), ("y", agg_tiling())]);
+        let tiling = record_tiling(&[("x", Tiling::cells(int())), ("y", agg_tiling())]);
         let guard = TileGuard::Record(
             [
                 ("x".into(), TileGuard::Scalar(Predicate::True)),
@@ -2099,7 +2466,7 @@ mod tests {
 
     #[test]
     fn check_from_record_rejects_missing_key() {
-        let tiling = record_tiling(&[("x", Tiling::Scalar(int())), ("y", Tiling::Scalar(int()))]);
+        let tiling = record_tiling(&[("x", Tiling::cells(int())), ("y", Tiling::cells(int()))]);
         // Guard only has "x", not "y".
         let guard = TileGuard::Record([("x".into(), TileGuard::Scalar(Predicate::True))].into());
         assert!(!guard.check_from(&tiling));
@@ -2107,7 +2474,7 @@ mod tests {
 
     #[test]
     fn check_from_record_rejects_wrong_field_shape() {
-        let tiling = record_tiling(&[("x", Tiling::Scalar(int()))]);
+        let tiling = record_tiling(&[("x", Tiling::cells(int()))]);
         // "x" field guard is Aggregation but tiling says Scalar.
         let guard =
             TileGuard::Record([("x".into(), TileGuard::Aggregation(Predicate::True))].into());
@@ -2116,7 +2483,7 @@ mod tests {
 
     #[test]
     fn check_from_record_rejects_extra_key() {
-        let tiling = record_tiling(&[("x", Tiling::Scalar(int()))]);
+        let tiling = record_tiling(&[("x", Tiling::cells(int()))]);
         let guard = TileGuard::Record(
             [
                 ("x".into(), TileGuard::Scalar(Predicate::True)),
@@ -2129,7 +2496,7 @@ mod tests {
 
     #[test]
     fn check_from_or_all_arms_compatible() {
-        let tiling = Tiling::Scalar(int());
+        let tiling = Tiling::cells(int());
         let guard = TileGuard::Or(vec![
             TileGuard::Scalar(Predicate::True),
             TileGuard::Scalar(Predicate::False),
@@ -2139,7 +2506,7 @@ mod tests {
 
     #[test]
     fn check_from_or_rejects_when_any_arm_incompatible() {
-        let tiling = Tiling::Scalar(int());
+        let tiling = Tiling::cells(int());
         // Second arm is an Aggregation guard, which does not match a Scalar tiling.
         let guard = TileGuard::Or(vec![
             TileGuard::Scalar(Predicate::True),

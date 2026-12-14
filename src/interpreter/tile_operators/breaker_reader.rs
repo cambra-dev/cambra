@@ -1,16 +1,11 @@
 use super::*;
-/// The shared cell owning one breaker subscription.
-// shared-state-ok: the breaker itself, which its reader pulls and the plan drives; what crosses it
-// is a call, and every value reaches the reader through `get`.
-pub(crate) type BreakerHandle = Rc<RefCell<dyn BreakingProducer>>;
+use crate::interpreter::dispatcher::BreakerHandle;
 
-/// Own one breaker subscription in a cell shared by its reader and the execution plan.
-/// The breaker retains only a weak reference to its cell.
+/// Share one subscription between its downstream reader and the execution plan.
 pub(crate) fn share_breaker(producer: impl BreakingProducer + 'static) -> Box<dyn TileProducer> {
     let tiling = producer.tiling().clone();
-    let handle: BreakerHandle = Rc::new(RefCell::new(producer));
-    handle.borrow_mut().base_mut().breaker_handle = Some(Rc::downgrade(&handle));
-    Box::new(BreakerReader {
+    let handle: BreakerHandle = Arc::new(producer);
+    forwarding_subscription(BreakerReader {
         base: ProducerBase::unowned(BreakerReader::alloc_id(), &tiling),
         handle,
     })
@@ -26,32 +21,44 @@ struct BreakerReader {
 impl TileProducer for BreakerReader {
     impl_producer_base!();
 
-    fn get(&mut self, guard: TileGuard) -> Tile {
+    fn shared_breaker(&self) -> Option<&BreakerHandle> {
+        Some(&self.handle)
+    }
+
+    fn get(&self, guard: TileGuard) -> Tile {
         #[cfg(debug_assertions)]
         pull_levels::check_input_level(pull_levels::address_of(self), || self.name(), &guard);
-        self.handle.borrow_mut().get(guard)
+        self.handle.get(guard)
     }
-    fn get_impl(&mut self, guard: TileGuard) -> Tile {
-        self.handle.borrow_mut().get(guard)
+    fn get_impl(&self, guard: TileGuard) -> Tile {
+        self.handle.get(guard)
     }
-    fn release_impl(&mut self, guard: TileGuard) {
-        self.handle.borrow_mut().release(guard);
+    fn obsolete_guard(&self) -> TileGuard {
+        self.handle.obsolete_guard()
+    }
+    fn forward_release(&self, guard: TileGuard) {
+        self.release_impl(guard);
+    }
+    fn release_impl(&self, guard: TileGuard) {
+        self.handle.release(guard);
     }
     fn restates(&self) -> Restates {
-        self.handle.borrow().restates()
+        self.handle.restates()
     }
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
-        visit("breaker", &*self.handle.borrow());
+        visit("breaker", &*self.handle);
     }
-    fn inspect(&self, opts: &VizOptions) -> InspectNode {
-        self.handle.borrow().inspect(opts)
+    fn inspect_in(&self, walk: &mut Inspection<'_>) -> InspectNode {
+        self.handle.inspect_in(walk)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::interpreter::tile_operators::test_helpers::{TestTileProducer, two_levels_of_ints};
+    use crate::interpreter::tile_operators::test_helpers::{
+        ConsumeInPipeline, TestTileProducer, keys_between, two_levels_of_ints,
+    };
 
     #[cfg(debug_assertions)]
     #[test]
@@ -67,7 +74,7 @@ mod tests {
             fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
                 visit("input", &*self.input);
             }
-            fn get_impl(&mut self, _: TileGuard) -> Tile {
+            fn get_impl(&self, _: TileGuard) -> Tile {
                 self.input
                     .get(
                         CurryLevel::new(1).wrap_guard(TileGuard::Function(FunctionGuard::Domain(
@@ -75,12 +82,12 @@ mod tests {
                         ))),
                     )
             }
-            fn release_impl(&mut self, _: TileGuard) {}
+            fn release_impl(&self, _: TileGuard) {}
         }
         let (tile, tiling) = two_levels_of_ints();
         let input = ProjectionSpy::new(tile, tiling.clone()).0;
         let reader = share_breaker(MemoProducer::over(Box::new(input), &tiling));
-        let mut consumer = IncorrectRead {
+        let consumer = IncorrectRead {
             base: ProducerBase::unowned(IncorrectRead::alloc_id(), &tiling),
             input: reader,
         };
@@ -96,20 +103,21 @@ mod tests {
             Box::new(TestTileProducer::new(tile.clone(), tiling.clone())),
             &tiling,
         );
-        let mut reader = share_breaker(producer);
-        let mut weak = None;
-        reader.visit_input_producers(&mut |_, producer| {
-            weak = producer.base().breaker_handle.clone()
-        });
-        let weak = weak.expect("the concrete breaker retains its weak handle");
-        let handle = weak.upgrade().expect("the reader owns its breaker");
-        handle.borrow_mut().enter_consuming_mode();
-        handle
-            .borrow_mut()
-            .consume_impl(InputId::ONLY, tiling.universal_guard());
+        let reader = share_breaker(producer);
+        let handle = reader
+            .shared_breaker()
+            .expect("a shared subscription")
+            .clone();
+        let weak = Arc::downgrade(&handle);
+        handle.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
         assert_eq!(reader.get(tiling.universal_guard()), tile);
+        // The plan can release the subscription directly. Its reader sees that release too.
+        let first = keys_between(0, 0);
+        handle.release(first.clone());
+        assert_eq!(reader.obsolete_guard(), first);
         reader.release(tiling.universal_guard());
-        assert!(handle.borrow().obsolete_guard().is_universal());
+        assert!(handle.obsolete_guard().is_universal());
+        assert!(handle.final_guard().is_empty());
         drop(reader);
         assert!(
             weak.upgrade().is_some(),

@@ -2,12 +2,25 @@
 //! `V: K => Type` takes a family, a type for each value of `K`, which the declaration applies to
 //! the binders of the types it writes, `(k: K) |=> V(k)`.
 
-use indoc::indoc;
+use indoc::{formatdoc, indoc};
 use rstest::rstest;
+use std::time::Duration;
 
 use cambra::interpreter::Value;
 
 use super::helpers::{check_compile_error, check_scalar};
+
+#[test]
+fn a_failed_projection_with_a_held_answer_reports_a_type_mismatch() {
+    check_compile_error(
+        indoc! {r#"
+            def add(K, V: K => Type, W: K => Type, left: (k: K) |=> V(k), right: (k: K) |=> W(k)) => Int requires forall (k: K) (V(k) <: Int, W(k) <: Int, a: Addable(V(k), W(k)), a::Output <: Int):
+                sum([x + right[k]! for k, x in left])
+            add([1, 2], [3, 4])
+        "#},
+        "Type mismatch for projection `.0`",
+    );
+}
 
 /// A group-by's groups read their key, so its value type is a family over the key.
 const GROUPS: &str = "type Groups(K, V: K => Type) = (k: K) |=> V(k)\n";
@@ -29,7 +42,7 @@ fn a_family_parameter_carries_a_dependent_payload() {
         r"gs: Groups(_, \k -> _ |=> Int) = Groups::new(groupby([1, 2, 3], \x -> x > 1))",
         r"gs: Groups(_, \k: _ -> _ |=> Int) = Groups::new(groupby([1, 2, 3], \x -> x > 1))",
     ] {
-        check_scalar(&format!("{GROUPS}{value}\n{SUM_GROUPS}"), Value::Int(6));
+        check_scalar(&format!("{GROUPS}{value}\n{SUM_GROUPS}"), Value::int(6));
     }
 }
 
@@ -44,7 +57,7 @@ fn a_parameter_after_a_family_parameter() {
                 case P::new(pair):
                     sum([sum(grp) for grp in pair.0]) + pair.1
         "#},
-        Value::Int(16),
+        Value::int(16),
     );
 }
 
@@ -64,7 +77,7 @@ fn a_family_parameter_is_passed_on() {
                                 sum([sum(grp) for grp in g])
             "#}
         ),
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -79,7 +92,7 @@ fn a_family_parameter_is_a_full_map_s_value_type() {
                 case G::new(m):
                     sum([sum(grp) for grp in m])
         "#},
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -98,7 +111,7 @@ fn a_family_parameter_of_a_type_with_several_constructors() {
                 case Grouped::empty:
                     0
         "#},
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -113,7 +126,7 @@ fn two_applications_relate_their_families() {
                 gs: Groups(_, _) = a
             "#}
         ),
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -134,7 +147,7 @@ fn a_family_over_two_values() {
                             sum([sum(row) for row in n])
                 "}
             ),
-            Value::Int(10),
+            Value::int(10),
         );
     }
 }
@@ -156,7 +169,7 @@ fn a_parameter_of_a_type_with_a_family_parameter() {
                     t(Groups::new(groupby([1, 2, 3], \x -> x > 1)))
                 "#}
             ),
-            Value::Int(6),
+            Value::int(6),
         );
     }
 }
@@ -169,7 +182,7 @@ fn a_full_map_takes_a_written_family() {
             g: FullMap(_, \k -> _ |=> Int) = groupby([1, 2, 3], \x -> x > 1)
             sum([sum(grp) for grp in g])
         "#},
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -188,7 +201,7 @@ fn a_function_type_names_its_domain_s_value_in_an_annotation() {
             f(groupby([1, 2, 3], \x -> x > 1))
         "#},
     ] {
-        check_scalar(program, Value::Int(6));
+        check_scalar(program, Value::int(6));
     }
 }
 
@@ -239,15 +252,14 @@ fn a_constant_family_s_holes_read_no_binder(#[case] groups: &str) {
 }
 
 /// A family parameter applied at two sites, in one declaration and through two applications of
-/// another: the two applications' domains reach its variable through two binders, and read in
-/// its own terms they are one domain.
+/// another, to one group-by: the two applications' domains reach its variable through two
+/// binders, and read in its own terms they are one domain.
 #[rstest]
 #[case::in_one_declaration(
     indoc! {r#"
         type Two(K, V: K => Type) = {(k: K) |=> V(k), (j: K) |=> V(j)}
         g = groupby([1, 2, 3], \x -> x > 1)
-        h = groupby([1, 2, 3], \x -> x > 1)
-        t = Two::new((g, h))
+        t = Two::new((g, g))
         match t:
             case Two::new(p):
                 sum([sum(grp) for grp in p.0]) + sum([sum(grp) for grp in p.1])
@@ -259,8 +271,7 @@ fn a_constant_family_s_holes_read_no_binder(#[case] groups: &str) {
         type G2(K, V: K => Type) = (k: K) |=> V(k)
         type Pair(K, V: K => Type) = {G2(K, V), G2(K, V)}
         g = groupby([1, 2, 3], \x -> x > 1)
-        h = groupby([1, 2, 3], \x -> x > 1)
-        t = Pair::new((G2::new(g), G2::new(h)))
+        t = Pair::new((G2::new(g), G2::new(g)))
         match t:
             case Pair::new(p):
                 match p.0:
@@ -270,22 +281,29 @@ fn a_constant_family_s_holes_read_no_binder(#[case] groups: &str) {
     6
 )]
 fn a_family_applied_at_two_sites(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
-/// Two applications of one family over different domains have none in common.
-#[test]
-fn a_family_applied_at_two_sites_over_two_domains_is_refused() {
-    check_compile_error(
-        indoc! {r#"
-            type Two(K, V: K => Type) = {(k: K) |=> V(k), (j: K) |=> V(j)}
-            g = groupby([1, 2, 3], \x -> x > 1)
-            h = groupby([1, 2, 3, 4], \x -> x > 1)
-            t = Two::new((g, h))
-            1
-        "#},
-        "Type mismatch for collection domain",
-    );
+/// Two applications of one family over different domains have none in common. Two group-bys
+/// have two domains even over equal collections and keys: a group-by's domain belongs to its
+/// site (`src/ccl/design/collections.md`, "A group-by's collection is bound once").
+#[rstest]
+#[case::different_collections(indoc! {r#"
+    type Two(K, V: K => Type) = {(k: K) |=> V(k), (j: K) |=> V(j)}
+    g = groupby([1, 2, 3], \x -> x > 1)
+    h = groupby([1, 2, 3, 4], \x -> x > 1)
+    t = Two::new((g, h))
+    1
+"#})]
+#[case::two_sites_over_equal_collections(indoc! {r#"
+    type Two(K, V: K => Type) = {(k: K) |=> V(k), (j: K) |=> V(j)}
+    g = groupby([1, 2, 3], \x -> x > 1)
+    h = groupby([1, 2, 3], \x -> x > 1)
+    t = Two::new((g, h))
+    1
+"#})]
+fn a_family_applied_at_two_sites_over_two_domains_is_refused(#[case] code: &str) {
+    check_compile_error(code, "Collection domains have no common answer");
 }
 
 /// A diagnostic writes the inferred family with its binder, which the group's domain reads. The
@@ -484,7 +502,7 @@ fn a_kind_naming_its_value_is_the_kind_without_the_name() {
                                 sum([sum(grp) for grp in g])
             "#}
         ),
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -504,7 +522,7 @@ fn a_nested_group_by_is_a_family() {
                         sum([sum([sum(inner) for inner in outer]) for outer in n])
             "#}
         ),
-        Value::Int(10),
+        Value::int(10),
     );
 }
 
@@ -578,7 +596,7 @@ fn a_function_takes_a_family_parameter() {
                 g
             sum([sum(grp) for grp in same(groupby([1, 2, 3], \x -> x > 1))])
         "#},
-        Value::Int(6),
+        Value::int(6),
     );
     check_scalar(
         &format!(
@@ -590,7 +608,7 @@ fn a_function_takes_a_family_parameter() {
                 gs = first(g, g)
             "#}
         ),
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -605,7 +623,7 @@ fn a_polymorphic_type_takes_a_family_parameter() {
                 gs = wrap(groupby([1, 2, 3], \x -> x > 1))
             "#}
         ),
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -625,6 +643,51 @@ fn a_polymorphic_type_writes_its_family_parameter_s_kind(
     #[case] message: &str,
 ) {
     check_compile_error(&format!("{GROUPS}{annotation}\n1"), message);
+}
+
+/// Values of a family at two different keys have no common type but the bound on its values, as
+/// two type parameters have none but their bounds: groups at two keys meet as the bound.
+#[rstest]
+#[case::groups(
+    "V(k) <: _ |=> Int",
+    "sum([sum([sum(g1 if c else g2) for g2 in g]) for g1 in g])",
+    "[box([1, 2]), box([3])]",
+    12
+)]
+#[case::scalars(
+    "V(k) <: Int",
+    "sum([sum([(g1 if c else g2) for g2 in g]) for g1 in g])",
+    "[1, 2]",
+    6
+)]
+fn values_at_two_keys_join_at_the_family_s_bound(
+    #[case] bound: &str,
+    #[case] body: &str,
+    #[case] map: &str,
+    #[case] expected: i64,
+) {
+    check_scalar(
+        &formatdoc! {"
+            def pick(K, V: K => Type, g: FullMap(K, V), c: Bool) => Int requires forall (k: K) {bound}:
+                {body}
+            pick({map}, 1 > 0)
+        "},
+        Value::int(expected),
+    );
+}
+
+/// With no bound on the family's values, values at two keys have no common type.
+#[test]
+fn values_at_two_keys_of_an_unbounded_family_have_no_common_type() {
+    check_compile_error(
+        indoc! {"
+            def pick(K, V: K => Type, g: FullMap(K, V), c: Bool) => Int:
+                pairs = [[(g1 if c else g2) for g2 in g] for g1 in g]
+                1
+            pick([1, 2], 1 > 0)
+        "},
+        "The values that meet here have no common type",
+    );
 }
 
 /// Inside a function, an application of its family parameter is opaque, as a type parameter is,
@@ -703,7 +766,7 @@ fn a_family_parameter_is_opaque_in_its_function() {
     10
 )]
 fn a_family_parameter_s_bound_is_its_values_type(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// A call whose family has a value outside the bound is refused at the call.
@@ -731,7 +794,7 @@ fn a_family_parameter_ends_with_its_function() {
                 x
             keep(1) + sum([sum(grp) for grp in same(groupby([1, 2, 3], \x -> x > 1))])
         "#},
-        Value::Int(7),
+        Value::int(7),
     );
 }
 
@@ -842,10 +905,692 @@ fn a_functions_family_parameter_errors_name_what_is_wrong() {
             "a bound that reads the `forall`'s binder `k` is not supported yet",
         ),
         (
-            with_requires("forall (k: K) (i: Iterable(V(k)), i::Elements <: _ |=> Int)"),
-            "any other requirement under `forall` is not supported yet",
+            with_requires(
+                "forall (k: K) (i: Iterable(V(k)), i::Elements <: {Int where _ <= 1 if k else 2} |=> Int)",
+            ),
+            "a bound that reads the `forall`'s binder `k` is not supported yet",
+        ),
+        // A trait requirement under `forall` reads its binders, a bound under it reads an
+        // instance the same `forall` names, and one `forall` binds every value.
+        (
+            with_requires("forall (k: K) Equatable(T, T)"),
+            "a requirement under `forall` reads the `forall`'s binders",
+        ),
+        (
+            with_requires("forall (k: K) (Iterable(V(k)), i::Elements <: Int)"),
+            "`i` names no requirement before this bound in its `forall`",
+        ),
+        (
+            with_requires("forall (k: K) (i: Iterable(V(k)), i::Size <: Int)"),
+            "`Iterable` associates no type named `Size`",
+        ),
+        (
+            with_requires("forall (k: K) (i: Iterable(V(k))), i::Elements <: _ |=> Int"),
+            "`i` is a requirement under `forall`, whose `i::Elements` is a type for each value",
+        ),
+        (
+            with_requires("forall (k: K) forall (j: K) V(k) <: Int"),
+            "a `forall` inside a `forall` is not supported",
         ),
     ] {
         check_compile_error(&program, message);
     }
+}
+
+/// A join of two family values at different keys is the family's bound at no key, `K ⤇ K ⤇ Int`,
+/// which does not meet a result type whose values read the outer key.
+#[test]
+fn a_join_of_family_values_does_not_retain_one_keys_type() {
+    check_compile_error(
+        indoc! {"
+            def pick(K, V: K => Type, g: (k: K) |=> V(k), c: Bool) => (k: K) |=> (j: K) |=> V(k) requires forall (k: K) V(k) <: Int:
+                [[(g1 if c else g2) for g2 in g] for g1 in g]
+            pick([1, 2], 1 > 0)
+        "},
+        "annotated as (k: K) |=> K |=> V(k), but inferred as K |=> K |=> Int",
+    );
+}
+
+/// A join of a family parameter's values at two keys, `g(a) if c else g(b)`, moves a fact about
+/// the instance at `a` to the instance at `b`, which `src/ccl/design/type-inference.md`, "An edge
+/// through a discharge is a fact about an instance", rules out; the record-time scope check
+/// panics on it. Without the join, `sum(g(a)) + sum(g(b))` stops at the call, whose `True` is not
+/// proven a key of the collection, and this program should stop there too.
+#[test]
+#[should_panic(expected = "open bound recorded on an instance of")]
+fn a_join_of_a_family_parameter_s_values_at_two_keys() {
+    check_compile_error(
+        indoc! {"
+            def two(K, V: K => Type, g: FullMap(K, V), a: K, b: K, c: Bool) => Int requires forall (k: K) V(k) <: _ |=> Int:
+                sum(g(a) if c else g(b))
+            two(groupby([1, 2, 3], \\x -> x > 1), True, False, 1 > 0)
+        "},
+        "is not known to lie in the collection's domain",
+    );
+}
+
+/// The join of [`a_join_of_family_values_does_not_retain_one_keys_type`] under an annotated
+/// statement, whose definiens's temporaries A-normalization peels onto the spine ahead of it.
+#[test]
+fn a_join_of_family_values_does_not_retain_one_keys_type_through_an_annotated_statement() {
+    check_compile_error(
+        indoc! {"
+            def pick(K, V: K => Type, g: (k: K) |=> V(k), c: Bool) => (k: K) |=> (j: K) |=> V(k) requires forall (k: K) V(k) <: Int:
+                r: (k: K) |=> (j: K) |=> V(k) = [[(g1 if c else g2) for g2 in g] for g1 in g]
+                s = r
+                s
+            pick([1, 2], 1 > 0)
+        "},
+        "annotated as (k: K) |=> K |=> V(k), but inferred as K |=> K |=> Int",
+    );
+}
+
+/// A nominal type a module makes `Iterable`, whose `Elements` is the list it wraps.
+const BAG: &str = indoc! {"
+    type Bag = List(Int)
+    instance Iterable(Bag):
+        Elements = List(Int)
+        def elements(b):
+            b.extract()
+"};
+
+/// Bags of `Int`s, a family that is `Bag` at every key.
+const BAGS: &str = "[Bag::new(box([1, 2])), Bag::new(box([3]))]";
+
+/// A trait requirement under `forall` holds at every value of its binders, so the body iterates
+/// a family's value at whichever key it is at, through the instance its use passes: a nominal
+/// type's, with its `Elements` named and bounded or left to the trait's bound, and a structural
+/// collection's. A use inside another definition passes the requirement it is under, and a
+/// built-in trait over two operands and two binders reads the family the same way.
+#[rstest]
+#[case::a_nominal_type_s_instance(
+    indoc! {"
+        def total(K, V: K => Type, g: FullMap(K, V)) => Int requires forall (k: K) (i: Iterable(V(k)), i::Elements <: _ |=> Int):
+            sum([sum([x for x in grp]) for grp in g])
+    "},
+    &format!("total({BAGS})"),
+    6
+)]
+#[case::an_unnamed_requirement(
+    indoc! {"
+        def count(K, V: K => Type, g: FullMap(K, V)) => Int requires forall (k: K) Iterable(V(k)):
+            sum([sum([1 for x in grp]) for grp in g])
+    "},
+    &format!("count({BAGS})"),
+    3
+)]
+#[case::a_structural_collection(
+    indoc! {"
+        def total(K, V: K => Type, g: FullMap(K, V)) => Int requires forall (k: K) (i: Iterable(V(k)), i::Elements <: _ |=> Int):
+            sum([sum([x for x in grp]) for grp in g])
+    "},
+    r"total(groupby([1, 2, 3], \x -> x > 1))",
+    6
+)]
+#[case::a_use_under_the_requirement(
+    indoc! {"
+        def total(K, V: K => Type, g: FullMap(K, V)) => Int requires forall (k: K) (i: Iterable(V(k)), i::Elements <: _ |=> Int):
+            sum([sum([x for x in grp]) for grp in g])
+        def twice(K, V: K => Type, g: FullMap(K, V)) => Int requires forall (k: K) (i: Iterable(V(k)), i::Elements <: _ |=> Int):
+            total(g) + total(g)
+    "},
+    &format!("twice({BAGS})"),
+    12
+)]
+#[case::a_built_in_trait(
+    indoc! {"
+        def double(K, V: K => Type, g: FullMap(K, V)) => Int requires forall (k: K) (a: Addable(V(k), V(k)), a::Output <: Int):
+            sum([x + x for x in g])
+    "},
+    "double([1, 2, 3])",
+    12
+)]
+#[case::two_binders(
+    indoc! {"
+        def total(A, B, V: {A, B} => Type, n: (a: A) |=> (b: B) |=> V(a, b)) => Int requires forall (a: A, b: B) (r: Addable(V(a, b), V(a, b)), r::Output <: Int):
+            sum([sum([x + x for x in row]) for row in n])
+    "},
+    "total([[1, 2], [3, 4]])",
+    20
+)]
+#[case::under_a_bound_on_the_family_s_values(
+    indoc! {"
+        def total(K, V: K => Type, g: FullMap(K, V)) => Int requires forall (k: K) (V(k) <: Bag, i: Iterable(V(k)), i::Elements <: _ |=> Int):
+            sum([sum([x for x in grp]) for grp in g])
+    "},
+    &format!("total({BAGS})"),
+    6
+)]
+#[case::a_method_on_an_element_its_member_bound_names(
+    indoc! {"
+        type Bags = List(Bag)
+        instance Iterable(Bags):
+            Elements = List(Bag)
+            def elements(b):
+                b.extract()
+        def total(K, V: K => Type, g: FullMap(K, V)) => Int requires forall (k: K) (i: Iterable(V(k)), i::Elements <: _ |=> Bag):
+            sum([sum([sum(b.extract()) for b in grp]) for grp in g])
+    "},
+    "total([Bags::new(box([Bag::new(box([1, 2]))])), Bags::new(box([Bag::new(box([3]))]))])",
+    6
+)]
+#[case::read_in_a_lambda(
+    indoc! {r"
+        def total(K, V: K => Type, g: FullMap(K, V)) => Int requires forall (k: K) (i: Iterable(V(k)), i::Elements <: _ |=> Int):
+            sum([(\y -> sum([x for x in grp]) + y)(1) for grp in g])
+    "},
+    &format!("total({BAGS})"),
+    8
+)]
+#[case::one_group_reached_through_both_arms(
+    indoc! {"
+        def total(K, V: K => Type, g: FullMap(K, V), c: Bool) => Int requires forall (k: K) (i: Iterable(V(k)), i::Elements <: _ |=> Int):
+            sum([sum([x for x in (grp if c else grp)]) for grp in g])
+    "},
+    &format!("total({BAGS}, 1 > 0)"),
+    6
+)]
+#[case::independent_binders_across_operands(
+    indoc! {"
+        def add(A, B, V: A => Type, W: B => Type, left: (a: A) |=> V(a), right: (b: B) |=> W(b)) => Int requires forall (a: A, b: B) (r: Addable(V(a), W(b)), r::Output <: Int):
+            sum([sum([x + y for y in right]) for x in left])
+    "},
+    "add([1, 2], [3, 4])",
+    20
+)]
+#[case::two_bounded_families(
+    indoc! {"
+        def add(K, V: K => Type, W: K => Type, rows: (k: K) |=> {V(k), W(k)}) => Int requires forall (k: K) (V(k) <: Int, W(k) <: Int, a: Addable(V(k), W(k)), a::Output <: Int):
+            sum([row.0 + row.1 for row in rows])
+    "},
+    "add([(1, 3), (2, 4)])",
+    10
+)]
+#[case::independent_bounded_binders(
+    indoc! {"
+        def add(A, B, V: A => Type, W: B => Type, left: (a: A) |=> V(a), right: (b: B) |=> W(b)) => Int requires forall (a: A, b: B) (V(a) <: Int, W(b) <: Int, r: Addable(V(a), W(b)), r::Output <: Int):
+            sum([sum([x + y for y in right]) for x in left])
+    "},
+    "add([1, 2], [3, 4])",
+    20
+)]
+#[case::applications_inside_nominal_arguments(
+    indoc! {"
+        type Wrap(T) = T
+        instance Addable(Wrap(Int), Wrap(Int)):
+            Output = Int
+            def add(x, y):
+                x.extract() + y.extract()
+        def add(A, B, V: A => Type, W: B => Type, left: (a: A) |=> V(a), right: (b: B) |=> W(b)) => Int requires forall (a: A, b: B) (r: Addable(Wrap(V(a)), Wrap(W(b))), r::Output <: Int):
+            sum([sum([Wrap::new(x) + Wrap::new(y) for y in right]) for x in left])
+    "},
+    "add([1, 2], [3, 4])",
+    20
+)]
+fn a_trait_requirement_under_forall_holds_at_every_value(
+    #[case] def: &str,
+    #[case] call: &str,
+    #[case] expected: i64,
+) {
+    check_scalar(&format!("{BAG}\n{def}{call}"), Value::int(expected));
+}
+
+/// A use is refused where a value of its family has no instance, and a body uses only what the
+/// requirement states: `Equatable` of a family's values does not iterate them.
+#[rstest]
+#[case::a_value_with_no_instance(
+    indoc! {"
+        type Bag = List(Int)
+        def total(K, V: K => Type, g: FullMap(K, V)) => Int requires forall (k: K) (i: Iterable(V(k)), i::Elements <: _ |=> Int):
+            sum([sum([x for x in grp]) for grp in g])
+        total([Bag::new(box([1, 2])), Bag::new(box([3]))])
+    "},
+    "No Iterable instance for this call: operand 1 is Bag"
+)]
+#[case::a_body_using_another_trait(
+    indoc! {r"
+        def total(K, V: K => Type, g: FullMap(K, V)) => Int requires forall (k: K) Equatable(V(k), V(k)):
+            sum([sum([x for x in grp]) for grp in g])
+        total(groupby([1, 2, 3], \x -> x > 1))
+    "},
+    "No requirement states that `V` is Iterable"
+)]
+#[case::an_instance_read_outside_its_forall(
+    indoc! {r"
+        def total(K, V: K => Type, g: FullMap(K, V)) => Int requires forall (k: K) (i: Iterable(V(k)), i::Elements <: _ |=> Int):
+            sum([sum(i::elements(grp)) for grp in g])
+        1
+    "},
+    "`i` names an instance of `Iterable` for each value its `forall` binds"
+)]
+#[case::a_method_on_an_element_no_member_bound_names(
+    &format!("{BAG}\n{}", indoc! {"
+        type Bags = List(Bag)
+        instance Iterable(Bags):
+            Elements = List(Bag)
+            def elements(b):
+                b.extract()
+        def total(K, V: K => Type, g: FullMap(K, V)) => Int requires forall (k: K) (i: Iterable(V(k))):
+            sum([sum([sum(b.extract()) for b in grp]) for grp in g])
+        total([Bags::new(box([Bag::new(box([1, 2]))])), Bags::new(box([Bag::new(box([3]))]))])
+    "}),
+    "nothing but the uses of a definition polymorphic over that type determines it"
+)]
+#[case::two_groups_with_no_common_type(
+    &format!("{BAG}\n{TWO_GROUPS}"),
+    "The values that meet here have no common type"
+)]
+fn a_requirement_under_forall_errors_name_what_is_wrong(#[case] code: &str, #[case] message: &str) {
+    check_compile_error(code, message);
+}
+
+/// Groups at two keys meeting where the body iterates them: values of a family at two
+/// different keys have no common type but the bound on its values.
+const TWO_GROUPS: &str = indoc! {"
+    def pick(K, V: K => Type, g: FullMap(K, V), c: Bool) => Int requires forall (k: K) (i: Iterable(V(k)), i::Elements <: _ |=> Int):
+        sum([sum([sum([x for x in (g1 if c else g2)]) for g2 in g]) for g1 in g])
+    pick([Bag::new(box([1, 2])), Bag::new(box([3]))], 1 > 0)
+"};
+
+/// With a bound on the family's values, two groups at different keys meet at the bound, and a
+/// loop over them calls the bound's instance, whether or not a trait requirement under `forall`
+/// also states one of the family's values.
+#[rstest]
+#[case::the_bound_alone("V(k) <: Bag")]
+#[case::the_bound_and_a_trait_requirement(
+    "(V(k) <: Bag, i: Iterable(V(k)), i::Elements <: _ |=> Int)"
+)]
+fn two_groups_meeting_at_a_nominal_bound_iterate_through_its_instance(#[case] requires: &str) {
+    let bounded = TWO_GROUPS.replace("(i: Iterable(V(k)), i::Elements <: _ |=> Int)", requires);
+    check_scalar(&format!("{BAG}\n{bounded}"), Value::int(12));
+}
+
+/// A diagnostic writes a trait requirement under `forall` with its binders, and the bounds on
+/// its associated types in the same group.
+#[test]
+fn a_polymorphic_type_writes_a_trait_requirement_under_forall() {
+    check_compile_error(
+        &format!(
+            "{GROUPS}{}",
+            indoc! {r"
+                wrap: forall (K, V: K => Type) FullMap(K, V) => Groups(K, V) requires forall (k: K) (i: Iterable(V(k)), i::Elements <: _ |=> Int) = \g -> 1
+                1
+            "}
+        ),
+        "requires forall (k: K) (i: Iterable(V(k)), i::Elements <: _ |=> Int), but inferred",
+    );
+}
+
+/// A loop over a family's value iterates the bound on its values, a sum among them.
+#[rstest]
+#[case::a_group_by(r"total(groupby([1, 2, 3], \x -> x > 1))", 6)]
+#[case::sums(r"total([box([1, 2]), box([3])])", 6)]
+fn a_loop_over_a_family_s_value_reads_its_bound(#[case] call: &str, #[case] expected: i64) {
+    let def = indoc! {"
+        def total(K, V: K => Type, g: FullMap(K, V)) => Int requires forall (k: K) V(k) <: _ |=> Int:
+            sum([sum([x for x in grp]) for grp in g])
+    "};
+    check_scalar(&format!("{def}{call}\n"), Value::int(expected));
+}
+
+/// An element of a family's value is typed through the bound on the family's values, a hole in
+/// it inferred at each value, so arithmetic on it resolves.
+#[rstest]
+#[case::a_hole("_ |=> _")]
+#[case::int_values("_ |=> Int")]
+fn an_element_of_a_family_s_value_is_typed_through_its_bound(#[case] bound: &str) {
+    check_scalar(
+        &formatdoc! {"
+            def total(K, V: K => Type, g: FullMap(K, V)) => Int requires forall (k: K) V(k) <: {bound}:
+                sum([sum([b + 1 for b in grp]) for grp in g])
+            total([box([1, 2]), box([3])])
+        "},
+        Value::int(9),
+    );
+}
+
+/// `Groups` with a bound on its family's values, which every application satisfies.
+const BOUNDED_GROUPS: &str =
+    "type Groups(K, V: K => Type) requires forall (k: K) V(k) <: _ |=> Int = (k: K) |=> V(k)\n";
+
+/// `Groups` whose family's values are `Iterable`, with `Int` elements.
+const ITERABLE_GROUPS: &str = "type Groups(K, V: K => Type) requires forall (k: K) (i: Iterable(V(k)), i::Elements <: _ |=> Int) = (k: K) |=> V(k)\n";
+
+/// A type declaration's `requires` clause holds at every application: a constructor call
+/// satisfies it, an annotation states it, and a `def` taking the type relies on it without
+/// restating it, its bound and its trait requirement alike.
+#[rstest]
+#[case::a_constructor_call(
+    BOUNDED_GROUPS,
+    indoc! {r"
+        gs = Groups::new(groupby([1, 2, 3], \x -> x > 1))
+        match gs:
+            case Groups::new(g):
+                sum([sum(grp) for grp in g])
+    "},
+    6
+)]
+#[case::an_annotation(
+    BOUNDED_GROUPS,
+    indoc! {r"
+        gs: Groups(_, _) = Groups::new(groupby([1, 2, 3], \x -> x > 1))
+        match gs:
+            case Groups::new(g):
+                sum([sum(grp) for grp in g])
+    "},
+    6
+)]
+#[case::a_def_relying_on_the_bound(
+    BOUNDED_GROUPS,
+    indoc! {r"
+        def total(K, V: K => Type, gs: Groups(K, V)) => Int:
+            match gs:
+                case Groups::new(g):
+                    sum([sum([x for x in grp]) for grp in g])
+        total(Groups::new(groupby([1, 2, 3], \x -> x > 1)))
+    "},
+    6
+)]
+#[case::a_def_relying_on_the_trait_requirement(
+    ITERABLE_GROUPS,
+    indoc! {"
+        def total(K, V: K => Type, gs: Groups(K, V)) => Int:
+            sum([sum([x for x in grp]) for grp in gs.extract()])
+        total(Groups::new([Bag::new(box([1, 2])), Bag::new(box([3]))]))
+    "},
+    6
+)]
+#[case::an_annotation_mixing_a_parameter_and_a_closed_family(
+    ITERABLE_GROUPS,
+    indoc! {"
+        def size(K, gs: Groups(K, \\k -> Bag)) => Int:
+            sum([sum([x for x in grp]) for grp in gs.extract()])
+        size(Groups::new([Bag::new(box([1, 2])), Bag::new(box([3]))]))
+    "},
+    6
+)]
+fn a_type_declaration_s_requirements_hold_at_every_application(
+    #[case] decl: &str,
+    #[case] program: &str,
+    #[case] expected: i64,
+) {
+    check_scalar(&format!("{BAG}\n{decl}{program}"), Value::int(expected));
+}
+
+/// An application whose arguments do not satisfy the declaration's clause is refused: at a
+/// constructor call, for the bound and for the trait requirement, and at an annotation.
+#[rstest]
+#[case::a_constructor_call_outside_the_bound(
+    BOUNDED_GROUPS,
+    r#"Groups::new(groupby(["a", "bb"], \x -> x == "a"))"#,
+    "expected Int, found String"
+)]
+#[case::a_constructor_call_with_no_instance(
+    indoc! {"
+        type Groups(K, V: K => Type) requires forall (k: K) Iterable(V(k)) = (k: K) |=> V(k)
+        type Box = Int
+    "},
+    "Groups::new([Box::new(1)])",
+    "No Iterable instance for this call: operand 1 is Box"
+)]
+#[case::an_annotation_outside_the_bound(
+    BOUNDED_GROUPS,
+    indoc! {r"
+        def f(gs: Groups(Bool, \k -> _ |=> String)) => Int:
+            1
+    "},
+    "`Groups(Bool, _ |=> String)` passes `V` a family whose values are not below the bound"
+)]
+#[case::a_let_annotation_outside_the_bound(
+    BOUNDED_GROUPS,
+    r#"gs: Groups(Bool, \k -> _ |=> String) = Groups::new(groupby(["a"], \x -> x == "a"))"#,
+    "`Groups(Bool, _ |=> String)` passes `V` a family whose values are not below the bound"
+)]
+#[case::an_annotation_with_no_instance(
+    indoc! {"
+        type Groups(K, V: K => Type) requires forall (k: K) Iterable(V(k)) = (k: K) |=> V(k)
+        type Box = Int
+    "},
+    indoc! {r"
+        def f(gs: Groups(UInt, \k -> Box)) => Int:
+            1
+    "},
+    "no instance of `Iterable` accepts (Box)"
+)]
+#[case::an_annotation_mixing_a_parameter_and_a_family_outside_the_bound(
+    BOUNDED_GROUPS,
+    indoc! {r"
+        def f(K, gs: Groups(K, \k -> _ |=> String)) => Int:
+            1
+    "},
+    "`Groups(K, _ |=> String)` passes `V` a family whose values are not below the bound"
+)]
+#[case::an_annotation_outside_a_member_bound(
+    indoc! {"
+        type Groups(K, V: K => Type) requires forall (k: K) (i: Iterable(V(k)), i::Elements <: _ |=> Int) = (k: K) |=> V(k)
+        type Words = List(String)
+        instance Iterable(Words):
+            Elements = List(String)
+            def elements(w):
+                w.extract()
+    "},
+    indoc! {r"
+        def f(gs: Groups(UInt, \k -> Words)) => Int:
+            1
+    "},
+    "`Groups(UInt, Words)` passes types whose `Iterable` instance at (Words) associates a type not below"
+)]
+fn a_type_declaration_s_requirements_refuse_an_application(
+    #[case] decl: &str,
+    #[case] program: &str,
+    #[case] message: &str,
+) {
+    check_compile_error(&format!("{decl}{program}\n1"), message);
+}
+
+#[test]
+fn quantified_satisfiability_preserves_repeated_family_applications() {
+    for requirement in ["Apart(V(k), V(k))", "Apart(Pair(V(k)), Pair(V(k)))"] {
+        let code = formatdoc! {"
+            type One = Int
+            type Two = Int
+            type Pair(T) = {{T, T}}
+            trait Apart(A, B):
+                Output
+            instance Apart(One, Two):
+                Output = Int
+            instance Apart(Pair(One), Pair(Two)):
+                Output = Int
+            def impossible(K, V: K => Type, xs: (k: K) |=> V(k)) => Int requires forall (k: K) {requirement}:
+                1
+            1
+        "};
+        check_compile_error(&code, "no instance of `Apart` accepts");
+    }
+}
+
+#[test]
+fn a_quantified_requirement_passes_through_three_generic_definitions() {
+    check_scalar(
+        &format!(
+            "{BAG}\n{}",
+            indoc! {"
+            def total(K, V: K => Type, g: (k: K) |=> V(k)) => Int requires forall (k: K) (i: Iterable(V(k)), i::Elements <: _ |=> Int):
+                sum([sum([x for x in grp]) for grp in g])
+            def twice(K, V: K => Type, g: (k: K) |=> V(k)) => Int requires forall (k: K) (i: Iterable(V(k)), i::Elements <: _ |=> Int):
+                total(g) + total(g)
+            def four(K, V: K => Type, g: (k: K) |=> V(k)) => Int requires forall (k: K) (i: Iterable(V(k)), i::Elements <: _ |=> Int):
+                twice(g) + twice(g)
+            four([Bag::new(box([1, 2])), Bag::new(box([3]))])
+        "}
+        ),
+        Value::int(24),
+    );
+}
+
+#[test]
+fn an_inherited_quantified_requirement_passes_through_two_generic_definitions() {
+    check_scalar(
+        &format!(
+            "{BAG}\n{ITERABLE_GROUPS}\n{}",
+            indoc! {"
+            def total(K, V: K => Type, gs: Groups(K, V)) => Int:
+                sum([sum([x for x in grp]) for grp in gs.extract()])
+            def twice(K, V: K => Type, gs: Groups(K, V)) => Int:
+                total(gs) + total(gs)
+            twice(Groups::new([Bag::new(box([1, 2])), Bag::new(box([3]))]))
+        "}
+        ),
+        Value::int(12),
+    );
+}
+
+/// A def relying on its parameter type's family bound, inherited or restated, calls another
+/// twice, and each call specializes the callee at the groups' inner collections.
+#[rstest]
+#[case::inherited("")]
+#[case::restated(" requires forall (k: K) V(k) <: _ |=> Int")]
+fn an_inherited_family_bound_passes_through_two_generic_definitions(#[case] clause: &str) {
+    check_scalar(
+        &formatdoc! {"
+            {BOUNDED_GROUPS}
+            def total(K, V: K => Type, gs: Groups(K, V)) => Int{clause}:
+                sum([sum([x for x in grp]) for grp in gs.extract()])
+            def twice(K, V: K => Type, gs: Groups(K, V)) => Int{clause}:
+                total(gs) + total(gs)
+            twice(Groups::new([box([1, 2]), box([3])]))
+        "},
+        Value::int(12),
+    );
+}
+
+/// `an_inherited_family_bound_passes_through_two_generic_definitions` with `total`'s result
+/// bound by an annotated statement.
+#[rstest]
+#[case::inherited("")]
+#[case::restated(" requires forall (k: K) V(k) <: _ |=> Int")]
+fn an_inherited_family_bound_passes_through_two_generic_definitions_through_an_annotated_statement(
+    #[case] clause: &str,
+) {
+    check_scalar(
+        &formatdoc! {"
+            {BOUNDED_GROUPS}
+            def total(K, V: K => Type, gs: Groups(K, V)) => Int{clause}:
+                s: Int = sum([sum([x for x in grp]) for grp in gs.extract()])
+                s + 0
+            def twice(K, V: K => Type, gs: Groups(K, V)) => Int{clause}:
+                total(gs) + total(gs)
+            twice(Groups::new([box([1, 2]), box([3])]))
+        "},
+        Value::int(12),
+    );
+}
+
+#[rstest]
+#[case::plain(
+    "type Boxed(T) requires Nice(T) = T",
+    "Boxed::new(Number::new(3)).extract().extract()",
+    3
+)]
+#[case::quantified(
+    "type Boxed(K, V: K => Type) requires forall (k: K) Nice(V(k)) = (k: K) |=> V(k)",
+    "sum([x.extract() for x in Boxed::new([Number::new(1), Number::new(2)]).extract()])",
+    3
+)]
+fn a_type_declarations_clause_names_a_user_trait(
+    #[case] decl: &str,
+    #[case] body: &str,
+    #[case] expected: i64,
+) {
+    check_scalar(
+        &format!(
+            "{}\n{decl}\n{body}",
+            indoc! {"
+            type Number = Int
+            trait Nice(T):
+                def nice(x: T) => Int
+            instance Nice(Number):
+                def nice(x):
+                    x.extract()
+        "}
+        ),
+        Value::int(expected),
+    );
+}
+
+#[test]
+fn a_nominal_type_declaration_refuses_a_context_requirement() {
+    check_compile_error(
+        indoc! {"
+            type Boxed(T) requires Transaction = T
+            Boxed::new(1).extract()
+        "},
+        "a nominal type declaration's `requires` clause accepts no context requirements",
+    );
+}
+
+/// A family's bound passes through three generic definitions, each calling the next twice, and
+/// each call's argument carries its own witness binder.
+#[rstest]
+#[timeout(Duration::from_secs(15))]
+fn a_family_bound_passes_through_three_generic_definitions() {
+    check_scalar(
+        indoc! {"
+            def total(K, V: K => Type, g: (k: K) |=> V(k)) => Int requires forall (k: K) V(k) <: _ |=> Int:
+                sum([sum([x for x in grp]) for grp in g])
+            def twice(K, V: K => Type, g: (k: K) |=> V(k)) => Int requires forall (k: K) V(k) <: _ |=> Int:
+                total(g) + total(g)
+            def four(K, V: K => Type, g: (k: K) |=> V(k)) => Int requires forall (k: K) V(k) <: _ |=> Int:
+                twice(g) + twice(g)
+            four([box([1, 2]), box([3])])
+        "},
+        Value::int(24),
+    );
+}
+
+/// [`a_family_bound_passes_through_three_generic_definitions`] with `total`'s sum under an
+/// annotated statement, whose definiens's temporaries A-normalization peels onto the spine ahead of
+/// it.
+#[rstest]
+#[timeout(Duration::from_secs(15))]
+fn a_family_bound_passes_through_three_generic_definitions_through_an_annotated_statement() {
+    check_scalar(
+        indoc! {"
+            def total(K, V: K => Type, g: (k: K) |=> V(k)) => Int requires forall (k: K) V(k) <: _ |=> Int:
+                s: Int = sum([sum([x for x in grp]) for grp in g])
+                s + 0
+            def twice(K, V: K => Type, g: (k: K) |=> V(k)) => Int requires forall (k: K) V(k) <: _ |=> Int:
+                total(g) + total(g)
+            def four(K, V: K => Type, g: (k: K) |=> V(k)) => Int requires forall (k: K) V(k) <: _ |=> Int:
+                twice(g) + twice(g)
+            four([box([1, 2]), box([3])])
+        "},
+        Value::int(24),
+    );
+}
+
+#[rstest]
+#[case::earlier(indoc! {"
+    type Outer = Boxed(String)
+    type Boxed(T) requires Nice(T) = T
+"})]
+#[case::later(indoc! {"
+    type Boxed(T) requires Nice(T) = T
+    type Outer = Boxed(String)
+"})]
+fn nominal_payloads_check_requirements_after_the_modules_traits_are_declared(#[case] decls: &str) {
+    check_compile_error(
+        &format!(
+            "{}\n{decls}\n1",
+            indoc! {"
+            type Number = Int
+            trait Nice(T):
+                def nice(x: T) => Int
+            instance Nice(Number):
+                def nice(x):
+                    x.extract()
+        "}
+        ),
+        "no instance of `Nice` accepts (String)",
+    );
 }

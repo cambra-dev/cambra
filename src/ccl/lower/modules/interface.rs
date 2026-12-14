@@ -4,12 +4,14 @@
 use super::*;
 use crate::ccl::constant::{ConstParam, ConstTerm};
 use crate::ccl::infer::Contract;
+use crate::ccl::infer::solver::Closed;
 use crate::ccl::lower::constants::Refused;
 
 /// What a module declares, for the modules that reach it (`docs/modules.md`,
 /// "The module interface").
 #[derive(Debug)]
 pub struct Interface {
+    pub(super) routes: Vec<super::super::http::HttpRoute>,
     pub module: ModulePath,
     /// Parsing omitted declarations, so a missing entry does not establish absence.
     pub(super) incomplete: bool,
@@ -32,9 +34,16 @@ pub struct Interface {
     /// which a module reading it where a constant is required reports.
     pub(in crate::ccl::lower) constants: HashMap<SmolStr, Result<ConstTerm, Refused>>,
     /// What each public `def` is as a function a constant may call (`docs/chl-spec.md`, "9.19
-    /// Constants"): its term, or why it may not be called in one.
+    /// Constants"): its term, or why it may not be called in one. Whether it also requires and
+    /// causes nothing is what the module's check infers.
     pub(in crate::ccl::lower) const_functions:
         HashMap<SmolStr, Result<crate::ccl::constant::ConstFunction, Refused>>,
+    /// The functions each public constant's term calls, which the module's check confirms
+    /// require and cause nothing.
+    pub(in crate::ccl) constant_calls:
+        HashMap<SmolStr, Vec<crate::ccl::lower::constants::ConstCall>>,
+    /// Each read in the module where the language requires a constant.
+    pub(in crate::ccl) required_constants: Vec<crate::ccl::lower::constants::RequiredConstant>,
 }
 
 /// One parameter of a module.
@@ -298,9 +307,6 @@ pub struct Member {
     pub public: bool,
     /// The statement that binds it.
     pub declared: Span,
-    /// For a `def` with a `Mut(…)` or `Feed(…)` parameter, whose calls take a curried
-    /// shape, its number of parameters.
-    pub history_param: Option<usize>,
 }
 
 /// One top-level type alias of a module.
@@ -332,9 +338,10 @@ pub struct NominalMember {
 }
 
 impl NominalMember {
-    /// The declaration as `cambra check` prints it: written as its module writes it, with
-    /// the variance of each type parameter, which is part of the type's interface
-    /// (`docs/chl-spec.md`, "6.8 Nominal types and methods \[Decided\]"), and the type
+    /// The declaration as `cambra check` prints it: written as its module writes it, its
+    /// anonymous parameters after its written ones past a `;`, with the variance of each type
+    /// parameter, which is part of the type's interface
+    /// (`docs/chl-spec.md`, "6.8 Nominal types and methods"), and the type
     /// parameters of its module whose arguments tell its instances apart
     /// (`docs/chl-spec.md`, "Nominal type identity").
     fn written(&self) -> String {
@@ -345,7 +352,7 @@ impl NominalMember {
         // A family parameter is written with its kind, `V: K => Type`, and a family over
         // several values with a tuple domain, `V: {A, B} => Type`.
         let params: Vec<String> = decl
-            .params
+            .written_params()
             .iter()
             .enumerate()
             .map(|(i, p)| match decl.family_domains(i) {
@@ -357,12 +364,24 @@ impl NominalMember {
                 }
             })
             .collect();
-        let head = match params.as_slice() {
-            [] => decl.name.to_string(),
-            params => format!("{}({})", decl.name, params.join(", ")),
+        // The anonymous parameters follow the written ones past a `;`, as a nominal type's
+        // anonymous arguments do in the interface's types (`chl_print::chl_type_in`).
+        let anonymous: Vec<&str> = decl.params()[decl.written_params().len()..]
+            .iter()
+            .map(|p| p.spelling.as_str())
+            .collect();
+        let head = match (params.as_slice(), anonymous.as_slice()) {
+            ([], []) => decl.name.to_string(),
+            (params, []) => format!("{}({})", decl.name, params.join(", ")),
+            (params, anonymous) => format!(
+                "{}({}; {})",
+                decl.name,
+                params.join(", "),
+                anonymous.join(", ")
+            ),
         };
         let mut notes: Vec<String> = decl
-            .params
+            .params()
             .iter()
             .zip(&body.variances)
             .map(|(p, v)| {
@@ -387,6 +406,11 @@ impl NominalMember {
             [] => String::new(),
             notes => format!("  # {}", notes.join("; ")),
         };
+        // An abstract type's constructors are its module's alone, so the interface states its
+        // head and no constructor.
+        if decl.is_abstract {
+            return format!("pub abstract type {head}{note}");
+        }
         if decl.declares_extract {
             let [ctor] = body.ctors.as_slice() else {
                 unreachable!("the single-constructor form declares one constructor")
@@ -465,15 +489,14 @@ impl TraitMember {
             lines.push(format!(
                 "    {} <: {top}{}",
                 assoc.param.spelling,
-                crate::ccl::capabilities::except_text(&assoc.param.clause_except)
+                crate::ccl::capabilities::except_text(
+                    &mut Closed::default(),
+                    &assoc.param.clause_except
+                )
             ));
         }
         for function in &trait_.functions {
             let signature = &function.signature;
-            let domain = match signature.inputs.as_slice() {
-                [one] => one.clone(),
-                inputs => Type::tuple(inputs.to_vec()),
-            };
             let forall = match signature.params.as_slice() {
                 [] => String::new(),
                 params => {
@@ -484,10 +507,14 @@ impl TraitMember {
             let mut line = format!(
                 "    {}: {forall}{}",
                 function.name,
-                ty(&Type::fun(domain, signature.output.clone()))
+                ty(&crate::ccl::infer::solver::traits::function_over(
+                    &signature.inputs,
+                    signature.output.clone()
+                ))
             );
             let requires: Vec<String> = signature.requires.iter().map(|r| requirement(r)).collect();
             line.push_str(&crate::ccl::capabilities::clauses(
+                &mut Closed::default(),
                 requires,
                 &signature.capabilities,
             ));
@@ -509,15 +536,49 @@ pub struct AssociatedMember {
     pub is_method: bool,
 }
 
-/// A reference to another module's member: the member spelled through its
-/// qualifier, and whether calls to it take a curried shape.
+/// A reference to another module's member, spelled through its qualifier.
 #[derive(Debug, Clone)]
 pub struct Reference {
     pub name: QualifiedName,
-    pub history_param: bool,
 }
 
 impl Interface {
+    /// The names the route sources of this module take where `consts` gives its constant
+    /// parameters, reached through the run or qualifier `run`.
+    pub(super) fn source_renames<'a>(
+        &self,
+        consts: &HashMap<TypeParamId, ConstTerm>,
+        run: &'a str,
+    ) -> crate::ccl::lower::http::SourceRenames<'a> {
+        let mut names: HashMap<String, crate::ccl::SourceName> = self
+            .routes
+            .iter()
+            .map(|route| match route.at(consts) {
+                Some(Ok((at, from))) => (from, at.source_name().into()),
+                _ => (route.source_name().to_string(), route.source_name().into()),
+            })
+            .collect();
+        let mut aliases: Vec<_> = self
+            .types
+            .iter()
+            .filter(|(_, member)| member.public)
+            .collect();
+        aliases.sort_by_key(|(name, _)| *name);
+        let mut spelled = HashSet::new();
+        for (alias, member) in aliases {
+            if let AliasType::Type(Type::DataSource(source)) = &member.ty
+                && spelled.insert(source.as_str())
+                && let Some(to) = names.get_mut(source.as_str())
+            {
+                to.set_spelling(format!("{run}::{alias}"));
+            }
+        }
+        crate::ccl::lower::http::SourceRenames {
+            names,
+            run: Some(run),
+        }
+    }
+
     /// The value parameters whose annotation leaves part of their type to `_`, whose types
     /// a check infers from the module's uses.
     pub fn inferred_parameters(&self) -> impl Iterator<Item = &SmolStr> {
@@ -586,7 +647,7 @@ impl Interface {
             .flat_map(|member| {
                 let extract = member
                     .decl
-                    .declares_extract
+                    .exports_extract()
                     .then(|| SmolStr::new_static("extract"));
                 member
                     .functions
@@ -616,7 +677,7 @@ impl Interface {
     fn written_contract(&self, contract: &Contract) -> String {
         contract
             .map_type(|ty| {
-                crate::ccl::capabilities::own_state_as_module(ty, &|x| {
+                crate::ccl::capabilities::own_state_as_module(&mut Closed::default(), ty, &|x| {
                     x.home().is_some() || !(self.is_public(x.base()) || x.base().contains("::"))
                 })
             })
@@ -639,6 +700,15 @@ impl Interface {
         run_because: Option<&str>,
     ) -> String {
         self.write_contracts(contracts, false, run_because)
+    }
+
+    /// The public `def`s whose bodies a constant may compute, which may be called in one when
+    /// they also require and cause nothing.
+    pub(in crate::ccl) fn computable_functions(&self) -> impl Iterator<Item = &SmolStr> {
+        self.const_functions
+            .iter()
+            .filter(|(_, function)| function.is_ok())
+            .map(|(name, _)| name)
     }
 
     /// Write a failed check's interface, omitting values with no established contract.
@@ -688,20 +758,8 @@ impl Interface {
                     );
                     continue;
                 };
-                // A caller writes a curried `def`'s arguments as one call's.
-                let contract = match member.history_param {
-                    Some(arity) => contract.uncurried(arity),
-                    None => contract.clone(),
-                };
-                let constant = if matches!(self.constants.get(name), Some(Ok(_))) {
-                    "  # a constant"
-                } else if matches!(self.const_functions.get(name), Some(Ok(_))) {
-                    "  # callable in a constant"
-                } else {
-                    ""
-                };
-                let written = self.written_contract(&contract);
-                members.push((member.declared, format!("pub {name}: {written}{constant}")));
+                let written = self.written_contract(contract);
+                members.push((member.declared, format!("pub {name}: {written}")));
             }
         }
         for (name, member) in &self.types {
@@ -754,6 +812,7 @@ impl Interface {
         ast: &ChlModule,
         chain: &Expr,
         mut parameters: Vec<Parameter>,
+        sinks: &[DeclaredSink],
         ctx: &LoweringContext,
     ) -> Self {
         let bindings = &top_level_bindings(&ast.body);
@@ -788,9 +847,6 @@ impl Interface {
                 Member {
                     public: binding.public,
                     declared: binding.span,
-                    history_param: ctx
-                        .is_history_param_fn(&binding.name)
-                        .then(|| def_arity(&ast.body, binding.span)),
                 },
             );
         }
@@ -815,7 +871,32 @@ impl Interface {
                 )
             })
             .collect();
+        let mut routes = Vec::new();
+        for sink in sinks {
+            match sink {
+                DeclaredSink::Http { route, .. } => routes.push((**route).clone()),
+                #[cfg(test)]
+                DeclaredSink::Test { .. } => {}
+            }
+        }
+        for qualifier in ctx.module.qualifiers.values() {
+            if let Some(interface) = &qualifier.interface {
+                for route in &interface.routes {
+                    let at = match route.at(&qualifier.types.consts) {
+                        Some(Ok((at, _))) => at,
+                        None => route.clone(),
+                        // Creating the run reports an invalid address. Retain its template
+                        // so forwarding the module does not erase that declaration.
+                        Some(Err(_)) => route.clone(),
+                    };
+                    if !routes.iter().any(|r| r.source_name() == at.source_name()) {
+                        routes.push(at);
+                    }
+                }
+            }
+        }
         Interface {
+            routes,
             module,
             incomplete: false,
             members,
@@ -840,6 +921,16 @@ impl Interface {
                     Some((binding.name.clone(), settled))
                 })
                 .collect(),
+            constant_calls: bindings
+                .iter()
+                .filter(|binding| binding.public)
+                .filter(|binding| matches!(ctx.constants.settled(&binding.name), Some(Ok(_))))
+                .map(|binding| {
+                    let calls = ctx.constants.settled_calls(&binding.name);
+                    (binding.name.clone(), calls)
+                })
+                .collect(),
+            required_constants: ctx.constants.required().to_vec(),
         }
     }
 }
@@ -957,22 +1048,6 @@ pub struct TopLevelBinding {
     pub public: bool,
 }
 
-/// The number of parameters of the `def` at `span`, a statement of `stmts`.
-fn def_arity(stmts: &[Spanned<ChlStmt>], span: Span) -> usize {
-    let stmt = stmts
-        .iter()
-        .find(|stmt| stmt.span == span)
-        .unwrap_or_else(|| panic!("a top-level binding's statement stands at {span:?}"));
-    let inner = match &stmt.node {
-        ChlStmt::Pub { stmt, .. } => &stmt.node,
-        other => other,
-    };
-    let ChlStmt::FunctionDef { params, .. } = inner else {
-        panic!("a member with a `Mut` parameter is a `def`");
-    };
-    params.len()
-}
-
 /// The value bindings of `stmts`, a module's top level, in order. A type alias
 /// is a type member rather than a value, so it is not one.
 pub fn top_level_bindings(stmts: &[Spanned<ChlStmt>]) -> Vec<TopLevelBinding> {
@@ -991,7 +1066,7 @@ pub fn top_level_bindings(stmts: &[Spanned<ChlStmt>]) -> Vec<TopLevelBinding> {
                     .flatten()
                     .filter_map(|b| Some((b.node.clone()?, b.span))),
             ),
-            AssignTarget::Subscript { .. } | AssignTarget::Qualified(_) => {}
+            AssignTarget::Projected(_) | AssignTarget::Qualified(_) => {}
         }
     }
     let mut out = Vec::new();
@@ -1039,14 +1114,19 @@ pub fn top_level_aliases(stmts: &[Spanned<ChlStmt>]) -> Vec<TopLevelBinding> {
                 ChlStmt::Pub { stmt, .. } => (&stmt.node, true),
                 other => (other, false),
             };
-            let ChlStmt::Assign { target, value, .. } = inner else {
-                return None;
+            let (name, name_span) = match inner {
+                ChlStmt::Assign { target, value, .. } => (
+                    crate::ccl::lower::stmts::type_alias_decl(target, value)?.0,
+                    target.span,
+                ),
+                // A `@Builtin type` is an alias of the type the compiler supplies.
+                ChlStmt::BuiltinType { name, .. } => (name.node.as_str(), name.span),
+                _ => return None,
             };
-            let (name, _) = crate::ccl::lower::stmts::type_alias_decl(target, value)?;
             Some(TopLevelBinding {
                 name: name.into(),
                 span: stmt.span,
-                name_span: target.span,
+                name_span,
                 public,
             })
         })
@@ -1133,7 +1213,7 @@ impl Interface {
             if let Some(nominal) = self.nominal.get(name) {
                 if !nominal.public {
                     missing.push(format!("`{name}` is private to module `{module}`"));
-                } else if !nominal.decl.params.is_empty() {
+                } else if !nominal.decl.written_params().is_empty() {
                     missing.push(format!(
                         "`{name}` in module `{module}` takes type arguments, and the entry names \
                          a type"
@@ -1163,10 +1243,6 @@ impl Interface {
                     Some(member) if !member.public => {
                         missing.push(format!("`{name}` is private to module `{module}`"));
                     }
-                    Some(member) if member.history_param.is_some() => missing.push(format!(
-                        "`{name}` takes a `Mut(…)` or `Feed(…)` parameter, and a parameter's \
-                         Module type does not reach one yet"
-                    )),
                     Some(_) => {}
                     None if self.may_be_unparsed(name) => {}
                     None => missing.push(format!("module `{module}` has no member `{name}`")),

@@ -206,11 +206,43 @@ where
         // arguments, a subscript index, a record field, a brace item, a
         // refinement predicate, a comprehension clause. `match` is a keyword, so
         // no `expr` can start with one and the choice needs no backtracking.
-        let bracketed_expr = choice((oneline_match, expr.clone())).boxed();
+        let bracketed_expr = choice((oneline_match.clone(), expr.clone())).boxed();
 
-        // List literal / list comprehension. We parse the first element,
-        // then peek for `for` (comprehension) vs `,` / `]` (list).
-        let list_elements = bracketed_expr
+        struct BracketItem {
+            first: Spanned<Expr>,
+            entry_value: Option<Spanned<Expr>>,
+            span: Span,
+        }
+
+        impl BracketItem {
+            fn is_entry(&self) -> bool {
+                self.entry_value.is_some()
+            }
+
+            fn into_element(self) -> Spanned<Expr> {
+                match self.entry_value {
+                    Some(value) => Spanned::new(self.span, Expr::Tuple(vec![self.first, value])),
+                    None => self.first,
+                }
+            }
+        }
+
+        let bracket_item = oneline_match
+            .map_with(|first, e| BracketItem {
+                first,
+                entry_value: None,
+                span: e.span(),
+            })
+            .or(expr
+                .clone()
+                .then(just(Token::Colon).ignore_then(bracketed_expr.clone()).or_not())
+                .map_with(|(first, entry_value), e| BracketItem {
+                    first,
+                    entry_value,
+                    span: e.span(),
+                }))
+            .boxed();
+        let bracket_items = bracket_item
             .clone()
             .separated_by(just(Token::Comma))
             .allow_trailing()
@@ -236,41 +268,46 @@ where
         }
         .boxed();
 
-        // The span is taken outside `ignore_then`, so it covers the opening `[`.
+        enum BracketTail {
+            List(Vec<BracketItem>),
+            Comprehension(Vec<CompClause>),
+        }
+
+        // An entry list and an ordinary list are distinct bracket forms. Classify the
+        // complete list before desugaring entries, so a tuple expression is not an entry.
         let list_or_listcomp = just(Token::LBracket)
             .ignore_then(
-                // Empty list `[]`.
-                just(Token::RBracket)
-                    .to(Expr::List(vec![]))
-                    .or(bracketed_expr
-                        .clone()
-                        .then(choice((
-                            // Comprehension: first element, then `for ...`
-                            comp_clauses.clone().map(Some),
-                            // List: more elements (with optional leading comma)
-                            empty().to(None),
-                        )))
-                        .then(
-                            // After first element + optional comp, allow `, more...` for list
-                            just(Token::Comma)
-                                .ignore_then(list_elements.clone())
-                                .or_not(),
-                        )
-                        .then_ignore(just(Token::RBracket))
-                        .map(|((first, comp), rest)| {
-                            if let Some(clauses) = comp {
-                                Expr::ListComp(Comprehension {
-                                    element: Box::new(first),
-                                    clauses,
-                                })
-                            } else {
-                                let mut elts = vec![first];
-                                if let Some(rest) = rest {
-                                    elts.extend(rest);
+                just(Token::RBracket).to(Expr::List(vec![])).or(bracket_item
+                    .then(choice((
+                        comp_clauses.clone().map(BracketTail::Comprehension),
+                        just(Token::Comma)
+                            .ignore_then(bracket_items)
+                            .or_not()
+                            .map(|rest| BracketTail::List(rest.unwrap_or_default())),
+                    )))
+                    .then_ignore(just(Token::RBracket))
+                    .try_map(|(first, tail), _| {
+                        match tail {
+                            BracketTail::Comprehension(clauses) => Ok(Expr::ListComp(Comprehension {
+                                element: Box::new(first.into_element()),
+                                clauses,
+                            })),
+                            BracketTail::List(rest) => {
+                                let entry_list = first.is_entry();
+                                let mut elts = vec![first.into_element()];
+                                for item in rest {
+                                    if item.is_entry() != entry_list {
+                                        return Err(Rich::custom(
+                                            item.span,
+                                            "an entry list contains only `key: value` entries; an ordinary list contains expressions",
+                                        ));
+                                    }
+                                    elts.push(item.into_element());
                                 }
-                                Expr::List(elts)
+                                Ok(Expr::List(elts))
                             }
-                        })),
+                        }
+                    })),
             )
             .map_with(|node, e| Spanned::new(e.span(), node))
             .boxed();
@@ -317,50 +354,60 @@ where
             })
             .boxed();
 
-        // Parenthesised expression / tuple / record / generator expression.
+        // Parse each entry once; a named entry distinguishes a parameter list from a tuple.
+        let paren_entry = type_binder.or(bracketed_expr.clone()).boxed();
         let paren_group = just(Token::LParen)
             .ignore_then(choice((
-                // Empty tuple `()`.
                 just(Token::RParen).map_with(|_, e| Spanned::new(e.span(), Expr::Tuple(vec![]))),
-                // Record value `(name=value, …)`.
                 paren_record,
-                // The domain of a dependent function type, `(k: K)`.
-                type_binder
-                    .then_ignore(just(Token::RParen))
-                    .map_with(|binder, e| Spanned::new(e.span(), binder.node)),
-                bracketed_expr
+                paren_entry
                     .clone()
                     .then(choice((
-                        // Generator expression `(expr for ...)`.
                         comp_clauses.clone().map(GroupTail::Gen),
-                        // Tuple with trailing comma or more: `(a,)` or `(a, b, ...)`.
                         just(Token::Comma)
-                            .ignore_then(list_elements.clone().or_not())
-                            .map(|rest| GroupTail::Tuple(rest.unwrap_or_default())),
-                        // Plain parenthesised expr.
+                            .ignore_then(
+                                paren_entry
+                                    .separated_by(just(Token::Comma))
+                                    .collect::<Vec<_>>()
+                                    .then(just(Token::Comma).or_not()),
+                            )
+                            .map(|(rest, trailing)| {
+                                let trailing = rest.is_empty() || trailing.is_some();
+                                GroupTail::Tuple(rest, trailing)
+                            }),
                         empty().to(GroupTail::Group),
                     )))
                     .then_ignore(just(Token::RParen))
-                    .map_with(|(first, tail), e| match tail {
-                        GroupTail::Group => first, // re-use sub-expression's span via .node
-                        GroupTail::Tuple(rest) => {
+                    .try_map(|(first, tail), span| match tail {
+                        GroupTail::Group => Ok(first),
+                        GroupTail::Tuple(rest, trailing) => {
                             let mut elts = vec![first];
                             elts.extend(rest);
-                            Spanned::new(e.span(), Expr::Tuple(elts))
+                            if trailing
+                                && elts
+                                    .iter()
+                                    .any(|e| matches!(e.node, Expr::TypeBinder { .. }))
+                            {
+                                return Err(Rich::custom(
+                                    span,
+                                    "a parameter list has no trailing comma",
+                                ));
+                            }
+                            Ok(Spanned::new(span, Expr::Tuple(elts)))
                         }
-                        GroupTail::Gen(clauses) => Spanned::new(
-                            e.span(),
+                        GroupTail::Gen(clauses) => Ok(Spanned::new(
+                            span,
                             Expr::GenExp(Comprehension {
                                 element: Box::new(first),
                                 clauses,
                             }),
-                        ),
+                        )),
                     }),
             )))
             .boxed();
 
         // Brace literal `{ … }` — always **type** syntax (record values are
-        // `(x=1)`, §2.4; maps are `[k -> v]`). One production covers every
+        // `(x=1)`, §2.4; maps are constructed with `map([k: v])`). One production covers every
         // brace form, classified after the fact by whether its items carry a
         // `: value`:
         //
@@ -512,7 +559,7 @@ where
                     emitter.emit(Rich::custom(
                         span,
                         "`{…}` is type syntax: a record type `{field: T}` or a \
-                         tuple type `{T, U}`; a map is written `[k -> v]`",
+                         tuple type `{T, U}`; a map is constructed with `map([k: v])`",
                     ));
                     (Spanned::new(span, Expr::Error), false)
                 }
@@ -777,7 +824,7 @@ where
             .boxed();
         let call_args = call_arg_list.clone().map(PostfixOp::Call).boxed();
         // A subscript index is a comma-separated list: a single element is
-        // the index itself (`xs[0]`); several become a tuple (`Mut(Int, Txn)`
+        // the index itself (`xs[0]`); several become a tuple (`Cell(Int, Inventory)`
         // — the multi-argument type-annotation form), matching Python's
         // `a[i, j]` tuple-index convention.
         let subscript = bracketed_expr
@@ -830,10 +877,24 @@ where
             .map(|(qualifier, name)| PostfixOp::Attribute(name, qualifier))
             .boxed();
 
-        let postfix = atom
+        // `!` after anything but a subscript unwraps an `Option`; after a subscript the
+        // subscript parser above has already taken it as the proven lookup.
+        let unwrap = just(Token::Bang).to(PostfixOp::Unwrap);
+
+        // One `&` borrows the atom it marks. A borrow is no place, so `&&x` borrows
+        // nothing and is a parse error at the second `&`.
+        let place_atom =
+            just(Token::Amp)
+                .or_not()
+                .then(atom.clone())
+                .map_with(|(mark, atom), e| match mark {
+                    Some(_) => Spanned::new(e.span(), Expr::Borrow(Box::new(atom))),
+                    None => atom,
+                });
+        let postfix = place_atom
             .clone()
             .foldl_with(
-                choice((call_args, subscript, method_call, attribute)).repeated(),
+                choice((call_args, subscript, method_call, attribute, unwrap)).repeated(),
                 |target, op, e| {
                     let span = e.span();
                     let node = match op {
@@ -841,6 +902,7 @@ where
                             func: Box::new(target),
                             args,
                         },
+                        PostfixOp::Unwrap => Expr::Unwrap(Box::new(target)),
                         PostfixOp::Subscript(index, checked) => Expr::Subscript {
                             target: Box::new(target),
                             index,
@@ -1094,10 +1156,8 @@ where
         // ---- Ternary `then if cond else else_` ----------------------
         // The else-branch is a **ternary**, not the whole expression: that is what chains
         // (`a if c else b if d else e`, right-associative) while leaving anything looser to
-        // the levels above. Recursing into `expr` here instead put `pair` inside the else,
-        // so `k if hot else base -> price` read as a conditional between a scalar and a
-        // pair rather than as the entry whose key is the conditional — the grouping
-        // `docs/chl-spec.md`, "2.3 Expression precedence" states.
+        // the levels above. For example, `a if c else m << v` feeds to the whole conditional
+        // (`docs/chl-spec.md`, "2.3 Expression precedence").
         let ternary = recursive(|ternary| {
             bool_or
                 .clone()
@@ -1122,12 +1182,11 @@ where
         })
         .boxed();
 
-        // ---- Lambda (a pair's value, and a top-level expression form) ---
+        // ---- Lambda (a top-level expression form) ----------------------
         //
         // A lambda is `\params -> body`: `\` introduces the binders, `->`
         // separates them from the body. A parameter may state its type, `\x: T -> body`,
-        // as a `def`'s does. The annotation is a ternary, below `pair`, so the `->` that
-        // ends the binders is not read as a pair inside it.
+        // as a `def`'s does. Parenthesize a function type in the annotation.
         let lambda_param = ident_only
             .then(
                 annotation_mode()
@@ -1218,55 +1277,10 @@ where
             })
             .boxed();
 
-        // ---- Pair `k -> v` (single, not chainable) ------------------
-        //
-        // `a -> b` builds the `Expr::Tuple` the parenthesised spelling builds
-        // (`docs/chl-spec.md`, "2.4 Atoms"), so nothing below the parser tells the two
-        // apart: a map literal is an ordinary list of pairs, and `for k -> v in m` an
-        // ordinary tuple target.
-        //
-        // The value also admits a lambda, which the ladder does not reach: a map of
-        // functions is the ordinary reason to write one, and the value is the last thing on
-        // the line, so there is nothing after it for the lambda body to swallow. The key
-        // cannot, a lambda there having the pair's own `->` as its binder terminator.
-        //
-        // A pair has two components, so a chain names nothing. Collecting the tail rather
-        // than taking one operand is what lets the third arrow report that instead of
-        // leaving `-> c` unconsumed for the enclosing bracket to reject.
-        let pair = ternary
-            .clone()
-            .then(
-                just(Token::Arrow)
-                    .ignore_then(choice((lambda.clone(), ternary.clone())))
-                    .repeated()
-                    .collect::<Vec<_>>(),
-            )
-            .validate(|(key, mut values), e, emitter| {
-                if values.is_empty() {
-                    return key;
-                }
-                // Reported rather than failed, so the arrow is what the diagnostic names. A
-                // failure here backtracks out of the whole expression production and the
-                // top-level `choice` reports "expected expression" at the second arrow.
-                if values.len() > 1 {
-                    emitter.emit(Rich::custom(
-                        e.span(),
-                        "`->` does not chain: a pair has two components. Parenthesise to \
-                         nest one pair inside another.",
-                    ));
-                    values.truncate(1);
-                }
-                Spanned::new(
-                    e.span(),
-                    Expr::Tuple(vec![key, values.pop().expect("a value")]),
-                )
-            })
-            .boxed();
-
         // ---- Feed `x << y` (single, not chainable) -----------------
-        let feed = pair
+        let feed = ternary
             .clone()
-            .then(just(Token::LShift).ignore_then(pair.clone()).or_not())
+            .then(just(Token::LShift).ignore_then(ternary.clone()).or_not())
             .map_with(|(lhs, rhs), e| match rhs {
                 None => lhs,
                 Some(value) => Spanned::new(
@@ -1337,7 +1351,7 @@ where
 #[derive(Clone)]
 enum GroupTail {
     Group,
-    Tuple(Vec<Spanned<Expr>>),
+    Tuple(Vec<Spanned<Expr>>, bool),
     Gen(Vec<CompClause>),
 }
 
@@ -1374,6 +1388,8 @@ enum PostfixOp {
     Attribute(Spanned<SmolStr>, Vec<Spanned<SmolStr>>),
     /// `.m(args)`: the method's name, its path's qualifier, and the arguments.
     MethodCall(Spanned<SmolStr>, Vec<Spanned<SmolStr>>, Vec<Spanned<Expr>>),
+    /// `!` after anything but a subscript.
+    Unwrap,
 }
 
 /// The n-ary boolean operation `first op₁ e₁ op₂ e₂ …`, flattened while the operator repeats.
@@ -1684,6 +1700,58 @@ where
             param.clone(),
             skip_tail.clone(),
         );
+
+        // ---- @Builtin above a trait or an instance -------------------
+        // (`docs/chl-spec.md`, "9.16 The std root")
+        //
+        // The decorator and its declaration are one statement, as the other decorators'
+        // are. Lowering refuses it outside the std root. `pub` stands on the line below the
+        // decorator, at the head of the declaration it marks.
+        let builtin_stmt = just(Token::At)
+            .ignore_then(
+                select! { Token::Ident(s) if s == "Builtin" => () }.map_with(|(), e| e.span()),
+            )
+            .then_ignore(just(Token::Newline))
+            .then(just(Token::Pub).map_with(|_, e| e.span()).or_not())
+            .then(choice((trait_stmt.clone(), impl_stmt.clone())))
+            .validate(|((builtin, keyword), stmt), e, emitter| {
+                let node = match stmt.node {
+                    Stmt::TraitDecl(mut decl) => {
+                        decl.builtin = Some(builtin);
+                        Stmt::TraitDecl(decl)
+                    }
+                    Stmt::Instance(mut block) => {
+                        block.builtin = Some(builtin);
+                        Stmt::Instance(block)
+                    }
+                    other => {
+                        emitter.emit(Rich::custom(
+                            builtin,
+                            "`@Builtin` decorates a `trait` or an `instance`; an `impl` block's \
+                             functions are written in CHL",
+                        ));
+                        other
+                    }
+                };
+                if let Some(keyword) = keyword
+                    && let Some(refused) = pub_refusal(&node)
+                {
+                    emitter.emit(Rich::custom(keyword, refused));
+                }
+                let stmt = Spanned::new(e.span(), node);
+                match keyword {
+                    None => stmt,
+                    Some(keyword) => Spanned::new(
+                        e.span(),
+                        Stmt::Pub {
+                            keyword,
+                            stmt: Box::new(stmt),
+                        },
+                    ),
+                }
+            })
+            .boxed();
+
         // ---- simple statements (must end at NEWLINE) ----------------
         let return_stmt = just(Token::Return)
             .ignore_then(expr.clone().or_not())
@@ -1813,19 +1881,34 @@ where
         // statement rather than as a failure to parse it.
         let pub_stmt = just(Token::Pub)
             .map_with(|_, e| e.span())
+            .then(just(Token::Abstract).map_with(|_, e| e.span()).or_not())
             .then(stmt.clone())
-            .validate(|(keyword, inner): (Span, Spanned<Stmt>), e, emitter| {
-                if let Some(refused) = pub_refusal(&inner.node) {
-                    emitter.emit(Rich::custom(keyword, refused));
-                }
-                Spanned::new(
-                    e.span(),
-                    Stmt::Pub {
-                        keyword,
-                        stmt: Box::new(inner),
-                    },
-                )
-            })
+            .validate(
+                |((keyword, abstract_kw), mut inner): ((Span, Option<Span>), Spanned<Stmt>),
+                 e,
+                 emitter| {
+                    if let Some(refused) = pub_refusal(&inner.node) {
+                        emitter.emit(Rich::custom(keyword, refused));
+                    }
+                    if let Some(abstract_kw) = abstract_kw {
+                        match &mut inner.node {
+                            Stmt::TypeDecl(decl) => decl.abstract_kw = Some(abstract_kw),
+                            _ => emitter.emit(Rich::custom(
+                                abstract_kw,
+                                "`abstract` stands on a `type`: it exports the type without its \
+                             constructors",
+                            )),
+                        }
+                    }
+                    Spanned::new(
+                        e.span(),
+                        Stmt::Pub {
+                            keyword,
+                            stmt: Box::new(inner),
+                        },
+                    )
+                },
+            )
             .boxed();
 
         // `const` before the `param` it marks (`docs/chl-spec.md`, "9.19 Constants"). Any
@@ -1849,6 +1932,21 @@ where
             })
             .boxed();
 
+        // `abstract` with no `pub` before it: a type its module does not export has private
+        // constructors already.
+        let abstract_stmt = just(Token::Abstract)
+            .map_with(|_, e| e.span())
+            .then(stmt.clone())
+            .validate(|(keyword, inner): (Span, Spanned<Stmt>), _, emitter| {
+                emitter.emit(Rich::custom(
+                    keyword,
+                    "`abstract` stands after `pub`, as `pub abstract type`: a type its module \
+                     does not export has private constructors already",
+                ));
+                inner
+            })
+            .boxed();
+
         let stmt_recovery = skip_statement
             .map_with(|_, e| {
                 Spanned::new(
@@ -1869,8 +1967,10 @@ where
             impl_stmt,
             trait_stmt,
             builtin_def,
+            builtin_stmt,
             decorated_stmt,
             pub_stmt,
+            abstract_stmt,
             const_stmt,
             block_assign,
             simple_stmt,
@@ -1993,8 +2093,13 @@ where
                 .or_not()
                 .map(Option::unwrap_or_default),
         )
+        .then(
+            requires_clause(expr.clone())
+                .or_not()
+                .map(Option::unwrap_or_default),
+        )
         .then(type_body)
-        .validate(|((name, params), body), e, emitter| {
+        .validate(|(((name, params), requires), body), e, emitter| {
             let heads = std::iter::once((&name.node, name.span, "type name")).chain(
                 params
                     .iter()
@@ -2011,7 +2116,16 @@ where
                     ));
                 }
             }
-            Spanned::new(e.span(), Stmt::TypeDecl(TypeDecl { name, params, body }))
+            Spanned::new(
+                e.span(),
+                Stmt::TypeDecl(TypeDecl {
+                    abstract_kw: None,
+                    name,
+                    params,
+                    requires,
+                    body,
+                }),
+            )
         })
         .boxed();
 
@@ -2078,53 +2192,73 @@ where
             )
         })
         .boxed();
-    // ---- @Builtin above a `def` with no body ---------------------
+    // ---- @Builtin above a declaration with no value -------------
     // (`docs/chl-spec.md`, "9.16 The std root")
     //
-    // The decorator and its declaration are one statement, as the other decorators' are,
-    // and the signature ends the declaration. `pub` stands on the line below the
-    // decorator. Lowering refuses it outside a std module.
+    // The decorator and its declaration are one statement, as the other decorators' are. The
+    // declaration is a `def` signature, a `type` name, or an annotated name, and it ends the
+    // statement. `pub` stands on the line below the decorator. Lowering refuses it outside a std
+    // module.
+    let builtin_signature = def_head.then_ignore(just(Token::Newline)).map(
+        |((owner, name), (((type_params, params), output), (requires, causes)))| {
+            BuiltinItem::Def(Box::new(Stmt::FunctionDef {
+                owner,
+                name,
+                type_params,
+                params,
+                output,
+                requires: Box::new(requires),
+                causes: Box::new(causes),
+                body: Vec::new(),
+                builtin: None,
+            }))
+        },
+    );
+    let builtin_type = just(Token::Type)
+        .ignore_then(binder())
+        .then_ignore(just(Token::Newline))
+        .map(BuiltinItem::Type);
+    let builtin_value = binder()
+        .then(annotation_mode())
+        .then(expr.clone())
+        .then_ignore(just(Token::Newline))
+        .map(|((name, mode), ty)| BuiltinItem::Value(name, TypeAnnotation { mode, ty }));
     let builtin_def = just(Token::At)
         .ignore_then(select! { Token::Ident(s) if s == "Builtin" => () }.map_with(|(), e| e.span()))
         .then_ignore(just(Token::Newline))
         .then(just(Token::Pub).map_with(|_, e| e.span()).or_not())
         .then(
-            def_head
-                .then_ignore(just(Token::Newline))
-                .map_with(|head, e| (head, e.span())),
+            choice((builtin_signature, builtin_type, builtin_value))
+                .map_with(|item, e| (item, e.span())),
         )
-        .map_with(
-            |(
-                (builtin, keyword),
-                (((owner, name), (((type_params, params), output), (requires, causes))), def_span),
-            ),
-             e| {
-                let def = Spanned::new(
-                    def_span,
-                    Stmt::FunctionDef {
-                        owner,
-                        name,
-                        type_params,
-                        params,
-                        output,
-                        requires: Box::new(requires),
-                        causes: Box::new(causes),
-                        body: Vec::new(),
-                        builtin: Some(builtin),
-                    },
-                );
-                match keyword {
-                    None => Spanned::new(e.span(), def.node),
-                    Some(keyword) => Spanned::new(
-                        e.span(),
-                        Stmt::Pub {
-                            keyword,
-                            stmt: Box::new(def),
-                        },
-                    ),
+        .map_with(|((builtin, keyword), (item, item_span)), e| {
+            let stmt = match item {
+                BuiltinItem::Def(mut def) => {
+                    let Stmt::FunctionDef { builtin: at, .. } = &mut *def else {
+                        unreachable!("a builtin signature is a `def`")
+                    };
+                    *at = Some(builtin);
+                    *def
                 }
-            },
-        )
+                BuiltinItem::Type(name) => Stmt::BuiltinType { name, builtin },
+                BuiltinItem::Value(name, annotation) => Stmt::Declare {
+                    target: Spanned::new(name.span, AssignTarget::Name(name.node)),
+                    annotation,
+                    builtin: Some(builtin),
+                },
+            };
+            let decl = Spanned::new(item_span, stmt);
+            match keyword {
+                None => Spanned::new(e.span(), decl.node),
+                Some(keyword) => Spanned::new(
+                    e.span(),
+                    Stmt::Pub {
+                        keyword,
+                        stmt: Box::new(decl),
+                    },
+                ),
+            }
+        })
         .boxed();
 
     // ---- impl N(P…): ( [pub] def … | A = T )+ ----------------------
@@ -2239,6 +2373,7 @@ where
                 assoc,
                 requires: requires.unwrap_or_default(),
                 defs,
+                builtin: None,
             };
             let stmt = if instance {
                 Stmt::Instance(block)
@@ -2317,17 +2452,24 @@ where
                 .delimited_by(just(Token::LParen), just(Token::RParen)),
         )
         .then(requires_clause(expr.clone()).or_not())
-        .then_ignore(just(Token::Colon))
-        .then_ignore(just(Token::Newline))
-        .then_ignore(just(Token::Indent).labelled("indented associated types and signatures"))
+        // A trait with no body associates no type and declares no function, as
+        // `Equatable` does: its instances state only that their types satisfy it.
         .then(
-            trait_item
-                .then_ignore(just(Token::Newline).repeated())
-                .repeated()
-                .at_least(1)
-                .collect::<Vec<_>>(),
+            just(Token::Colon)
+                .ignore_then(just(Token::Newline))
+                .ignore_then(
+                    just(Token::Indent).labelled("indented associated types and signatures"),
+                )
+                .ignore_then(
+                    trait_item
+                        .then_ignore(just(Token::Newline).repeated())
+                        .repeated()
+                        .at_least(1)
+                        .collect::<Vec<_>>(),
+                )
+                .then_ignore(just(Token::Dedent))
+                .or(just(Token::Newline).to(Vec::new())),
         )
-        .then_ignore(just(Token::Dedent))
         .validate(|(((name, params), requires), items), e, emitter| {
             let heads = std::iter::once((&name, "trait name"))
                 .chain(params.iter().map(|p| (p, "trait operand")))
@@ -2354,6 +2496,7 @@ where
                     params,
                     requires: requires.unwrap_or_default(),
                     items,
+                    builtin: None,
                 }),
             )
         })
@@ -2927,6 +3070,7 @@ fn pub_refusal(stmt: &Stmt) -> Option<&'static str> {
         | Stmt::MutAssign { .. }
         | Stmt::FunctionDef { .. }
         | Stmt::TypeDecl(_)
+        | Stmt::BuiltinType { .. }
         | Stmt::TraitDecl(_)
         | Stmt::Error { .. } => return None,
         Stmt::Import { .. } => {
@@ -2984,6 +3128,14 @@ fn failed_statement(
     }
 }
 
+/// The declaration under `@Builtin`.
+#[derive(Clone)]
+enum BuiltinItem {
+    Def(Box<Stmt>),
+    Type(Spanned<SmolStr>),
+    Value(Spanned<SmolStr>, TypeAnnotation),
+}
+
 /// Intermediate type used inside the statement-level expression dispatch.
 #[derive(Clone)]
 enum AssignTail {
@@ -2995,7 +3147,7 @@ enum AssignTail {
     /// `:= value` — a bare mutable assignment (`MutAssign` with no annotation).
     MutPlain(Spanned<Expr>),
     /// `: ty := value` / `<: ty := value` — an annotated mutable assignment
-    /// (`MutAssign` carrying the annotation, e.g. `Mut(V, Txn)`).
+    /// (`MutAssign` carrying the annotation, e.g. `Cell(V)`).
     MutAnnotated(TypeAnnotation, Spanned<Expr>),
     Aug(AugOp, Spanned<Expr>),
     Define(Spanned<Expr>),
@@ -3207,7 +3359,7 @@ where
 }
 
 /// A clause item's argument: an expression, or a top's `*`, alone, `Write(*)`, or after the
-/// path of a run, `WriteTxn(inv::*)` (`docs/chl-spec.md`, "Writing requirements and effects").
+/// path of a run, `WriteCell(inv::*)` (`docs/chl-spec.md`, "Writing requirements and effects").
 /// The `*` is a name, `Expr::Name("*")` or an `Expr::Qualified` one, which lowering reads.
 fn clause_arg<'src, I, E>(expr: E) -> BoxedParser<'src, I, Spanned<Expr>>
 where
@@ -3592,6 +3744,7 @@ fn assign_stmt<'src>(
         AssignTail::Declared(annotation) => Stmt::Declare {
             target: to_target(target)?,
             annotation,
+            builtin: None,
         },
         AssignTail::Broken => {
             fn names(target: &AssignTarget, out: &mut Vec<SmolStr>) {
@@ -3605,7 +3758,7 @@ fn assign_stmt<'src>(
                             .flatten()
                             .filter_map(|n| n.node.clone()),
                     ),
-                    AssignTarget::Subscript { .. } | AssignTarget::Qualified(_) => {}
+                    AssignTarget::Projected(_) | AssignTarget::Qualified(_) => {}
                 }
             }
             let mut binds = Vec::new();
@@ -3767,15 +3920,12 @@ fn expr_to_assign_target(spanned: Spanned<Expr>) -> Result<Spanned<AssignTarget>
             }
             AssignTarget::Tuple(out)
         }
-        // `m[k]` in target position. The proven form is refused here rather than at
-        // lowering: `m[k]! := v` asks for a proof that `k` is present before the
-        // write, and a write establishes presence rather than reading it, so there
-        // is nothing for the `!` to mean.
-        Expr::Subscript {
-            target,
-            index,
-            checked: true,
-        } => AssignTarget::Subscript { target, index },
+        // A path from a place. Either form of every index parses; whether an index takes `!`
+        // depends on the statement (`:=` or a compound write), so lowering and the interpreter
+        // check it with `ast::check_write_spelling`.
+        node @ (Expr::Attribute { .. } | Expr::Subscript { .. }) => {
+            AssignTarget::Projected(Box::new(Spanned::new(span, node)))
+        }
         Expr::Qualified(q) => AssignTarget::Qualified(q),
         // `Price::new(r)`: a call of a name qualified by a type, whose arguments are the
         // binders a constructor pattern takes.
@@ -3826,15 +3976,28 @@ mod tests {
             .unwrap_or_else(|errs| panic!("parse errors: {errs:#?}"))
     }
 
-    /// A ternary on the **key** side of a pair is the key.
-    ///
-    /// `->` is looser than the ternary at both operands, so the conditional completes and
-    /// the arrow pairs it. An else-branch reaching the whole expression would put the arrow
-    /// inside the conditional instead, reading `k if hot else base -> price` as a branch
-    /// between a scalar and a pair — two shapes no conditional relates.
+    #[test]
+    fn place_paths_distinguish_the_root_borrow_marker() {
+        for source in ["&xs", "&xs[0].amount", "&(xs[0].amount)"] {
+            let expr = parse_e(source).node;
+            assert!(expr.is_borrowed_path(), "{source}");
+            assert_eq!(expr.place_root_name(), None);
+        }
+        let path = parse_e("xs[0].amount").node;
+        assert_eq!(path.place_root_name(), Some("xs"));
+        assert!(!path.is_borrowed_path());
+        let call = parse_e("f(&xs).amount").node;
+        assert_eq!(call.place_root_name(), None);
+        assert!(!call.is_borrowed_path());
+        let key = parse_e("xs[f(&other)]").node;
+        assert_eq!(key.place_root_name(), Some("xs"));
+        assert!(!key.is_borrowed_path());
+    }
+
+    /// An entry's key can be a conditional.
     #[test]
     fn a_ternary_on_the_key_side_is_the_key() {
-        let Expr::List(items) = parse_e("[k if hot else base -> price]").node else {
+        let Expr::List(items) = parse_e("[k if hot else base: price]").node else {
             panic!("expected a list")
         };
         let Expr::Tuple(parts) = &items[0].node else {
@@ -3847,7 +4010,7 @@ mod tests {
         );
         assert!(
             matches!(&parts[1].node, Expr::Name(n) if n.as_str() == "price"),
-            "and the value is what follows the arrow, got {:?}",
+            "and the value is what follows the colon, got {:?}",
             parts[1].node
         );
     }
@@ -3866,7 +4029,7 @@ mod tests {
         );
     }
 
-    /// An `<<` right operand is a pair, and its left operand is the whole conditional.
+    /// A feed can target a conditional.
     ///
     /// `<<` is looser than the ternary, so narrowing the else-branch to `ternary` regrouped
     /// `1 if c else m << 2` from a conditional whose else-branch feeds to a feed whose
@@ -3883,7 +4046,7 @@ mod tests {
             target.node
         );
         assert!(
-            matches!(value.node, Expr::Lit(Lit::Int(2))),
+            matches!(value.node, Expr::Lit(Lit::Int(ref n)) if *n == 2),
             "and the value is what follows `<<`, got {:?}",
             value.node
         );
@@ -3901,10 +4064,9 @@ mod tests {
         );
     }
 
-    /// A pair's **value** admits a lambda, so a map of functions is writable with the arrow.
     #[test]
-    fn a_pair_value_admits_a_lambda() {
-        let Expr::List(items) = parse_e(r#"["inc" -> \x -> x + 1]"#).node else {
+    fn an_entry_value_admits_a_lambda() {
+        let Expr::List(items) = parse_e(r#"["inc": \x -> x + 1]"#).node else {
             panic!("expected a list")
         };
         let Expr::Tuple(parts) = &items[0].node else {
@@ -3917,17 +4079,101 @@ mod tests {
         );
     }
 
-    /// A chain of arrows reports the chain rather than the token after the second pair.
     #[test]
-    fn a_pair_does_not_chain() {
-        let errs = parse_expr("a -> b -> c")
-            .into_result()
-            .expect_err("`->` does not chain");
-        assert!(
-            errs.iter()
-                .any(|e| e.to_string().contains("does not chain")),
-            "the error names the chain, got {errs:#?}"
-        );
+    fn an_entry_value_admits_a_one_line_match() {
+        let Expr::List(items) = parse_e("[a: match x: case _: 0]").node else {
+            panic!("expected a list");
+        };
+        let Expr::Tuple(parts) = &items[0].node else {
+            panic!("expected an entry pair");
+        };
+        assert!(matches!(parts[1].node, Expr::Block(_)));
+    }
+
+    #[test]
+    fn entry_colons_are_confined_to_bracketed_entry_forms() {
+        for expr in ["a: b", "f(a: b)", "m[a: b]"] {
+            assert!(parse_expr(expr).into_result().is_err(), "parsed {expr}");
+        }
+        assert!(matches!(parse_e("(a: b)").node, Expr::TypeBinder { .. }));
+    }
+
+    #[test]
+    fn entry_lists_and_ordinary_lists_do_not_mix() {
+        for expr in [
+            "[(1, 10), 2: 20]",
+            "[1: 10, (2, 20)]",
+            "[1, 2: 20]",
+            "[1: 10, 2]",
+        ] {
+            let errors = parse_expr(expr)
+                .into_result()
+                .expect_err("mixed bracket forms");
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.to_string().contains("an entry list contains only")),
+                "{expr}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn entry_lists_keep_repeated_keys_and_trailing_commas() {
+        let Expr::List(items) = parse_e("[1: 10, 1: 20,]").node else {
+            panic!("expected a list");
+        };
+        assert_eq!(items.len(), 2);
+        for entry in items {
+            let Expr::Tuple(parts) = entry.node else {
+                panic!("expected an entry pair");
+            };
+            assert_eq!(parts[0].node, Expr::Lit(Lit::Int(1.into())));
+        }
+        let _ = parse_e("[(1, 10), (1, 20),]");
+        let _ = parse_e("[[1: 10], [2: 20]]");
+    }
+
+    #[test]
+    fn pair_arrows_are_refused() {
+        let named_once = |src: &str, errors: Vec<ParseError>| {
+            let messages: Vec<String> = errors
+                .iter()
+                .map(|error| match error {
+                    ParseError::Parse(info) => info.message(),
+                    ParseError::Lex(error) => format!("lex error: {error}"),
+                })
+                .collect();
+            assert_eq!(messages, [STRAY_ARROW], "{src}");
+        };
+        for expr in [
+            "a -> b",
+            "a -> b -> c",
+            "[a -> b]",
+            "[1: 2, 3 -> 4]",
+            r"\x -> x -> 1",
+            r#"["inc" -> \x -> x + 1]"#,
+        ] {
+            named_once(expr, parse_expr(expr).into_result().expect_err(expr));
+        }
+        for src in [
+            "for a -> b in m:\n    a\n",
+            "[a for a -> b in m]\n",
+            "f: (Int -> Int) = \\x -> x\n",
+            "def f(g: Int -> Int):\n    g(1)\n",
+            "def f(x: Int) -> Int:\n    x\n",
+        ] {
+            named_once(src, parse_mod(src).into_result().expect_err(src));
+        }
+    }
+
+    /// A lambda parameter's annotation ends at the arrow that ends the binders.
+    #[test]
+    fn a_lambda_arrow_after_a_typed_parameter_ends_the_binders() {
+        let Expr::Lambda { params, .. } = parse_e(r"\x: Int -> x").node else {
+            panic!("expected a Lambda");
+        };
+        assert!(params[0].annotation.is_some());
     }
 
     fn parse_m(src: &str) -> Module {
@@ -4156,6 +4402,57 @@ mod tests {
         assert_eq!(requirement_binder(&block.requires[0].node), Some("c"));
     }
 
+    /// A trait with no body declares nothing, and `@Builtin` marks a trait or an instance on
+    /// the line below it, under `pub` or not (`docs/chl-spec.md`, "9.16 The std root").
+    #[test]
+    fn builtin_marks_a_trait_or_an_instance() {
+        let m = parse_m(indoc! {"
+            trait Same(A, B)
+            @Builtin
+            pub trait Ordered(A, B) requires Same(A, B)
+            @Builtin
+            instance Same(Int, Int)
+            @Builtin
+            instance Sized(Int):
+                Size = Int
+        "});
+        let Stmt::TraitDecl(same) = &m.body[0].node else {
+            panic!("expected a trait declaration, got {:?}", m.body[0].node)
+        };
+        assert!(same.items.is_empty() && same.builtin.is_none());
+        let Stmt::Pub { stmt, .. } = &m.body[1].node else {
+            panic!("expected `pub`, got {:?}", m.body[1].node)
+        };
+        let Stmt::TraitDecl(ordered) = &stmt.node else {
+            panic!("expected a trait declaration, got {:?}", stmt.node)
+        };
+        assert!(ordered.builtin.is_some() && ordered.requires.len() == 1);
+        for (i, assoc) in [(2, 0), (3, 1)] {
+            let Stmt::Instance(block) = &m.body[i].node else {
+                panic!("expected an instance, got {:?}", m.body[i].node)
+            };
+            assert!(block.builtin.is_some());
+            assert_eq!(block.assoc.len(), assoc);
+        }
+    }
+
+    #[test]
+    fn builtin_refuses_an_impl_block() {
+        let errors = parse_mod(indoc! {"
+            @Builtin
+            impl Two(T):
+                def first(self) => T:
+                    self.extract().0
+        "})
+        .errors;
+        assert!(
+            errors.iter().any(|e| e
+                .to_string()
+                .contains("`@Builtin` decorates a `trait` or an `instance`")),
+            "{errors:?}"
+        );
+    }
+
     /// The name a trait requirement binds its instance to.
     fn requirement_binder(r: &Requirement) -> Option<&str> {
         match r {
@@ -4310,6 +4607,69 @@ mod tests {
         );
     }
 
+    /// A component of a brace product may be a binder, `{(a: A), (b: B(a))}`: a tuple naming
+    /// its components, in a type and as a function type's domain.
+    #[test]
+    fn a_brace_product_names_its_components() {
+        let Expr::FunctionType { domain, .. } = parse_e("{(a: A), B, (c: C(a))} => D(c)").node
+        else {
+            panic!("expected a function type");
+        };
+        let Expr::BraceGroup(parts) = &domain.node else {
+            panic!("expected a brace product, got {:?}", domain.node)
+        };
+        let named: Vec<Option<&str>> = parts
+            .iter()
+            .map(|p| match &p.node {
+                Expr::TypeBinder { name, .. } => Some(name.node.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(named, [Some("a"), None, Some("c")]);
+    }
+
+    #[test]
+    fn deeply_nested_parentheses_parse_each_group_once() {
+        let source = format!("{}1{}", "(".repeat(32), ")".repeat(32));
+        assert!(parse_expr(&source).errors.is_empty());
+    }
+
+    #[test]
+    fn a_named_parameter_list_has_no_trailing_comma() {
+        assert!(!parse_expr("(a: Int,) => Int").errors.is_empty());
+        assert!(!parse_expr("(a: Int, b: Int,) => Int").errors.is_empty());
+        assert!(parse_expr("(1,)").errors.is_empty());
+        assert!(parse_expr("(1, 2,)").errors.is_empty());
+    }
+
+    /// A function type's parameter list may name its parameters, `(a: A, B, c: C(a))`: a
+    /// parenthesised list of binders and types, which a list naming none, `(A, B)`, also is.
+    #[test]
+    fn a_parameter_list_names_its_parameters() {
+        let Expr::FunctionType { domain, .. } = parse_e("(a: A, B, c: C(a)) => D(c)").node else {
+            panic!("expected a function type");
+        };
+        let Expr::Tuple(entries) = &domain.node else {
+            panic!("expected a parameter list, got {:?}", domain.node)
+        };
+        let named: Vec<Option<&str>> = entries
+            .iter()
+            .map(|p| match &p.node {
+                Expr::TypeBinder { name, .. } => Some(name.node.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(named, [Some("a"), None, Some("c")]);
+        let Expr::FunctionType { domain, .. } = parse_e("(A, B) => C").node else {
+            panic!("expected a function type");
+        };
+        assert!(
+            matches!(&domain.node, Expr::Tuple(entries) if entries.len() == 2),
+            "an unnamed list is a tuple of its types, got {:?}",
+            domain.node
+        );
+    }
+
     /// A lambda's parameter may state its type; the annotation ends at the lambda's `->`, so a
     /// family over two values, `\a: A, b: B -> V(a, b)`, is two annotated parameters.
     #[test]
@@ -4362,7 +4722,7 @@ mod tests {
 
     #[test]
     fn int_literal() {
-        assert_eq!(parse_e("42").node, Expr::Lit(Lit::Int(42)));
+        assert_eq!(parse_e("42").node, Expr::Lit(Lit::Int(42.into())));
     }
 
     #[test]
@@ -4380,7 +4740,7 @@ mod tests {
                 left,
                 right,
             } => {
-                assert_eq!(left.node, Expr::Lit(Lit::Int(1)));
+                assert_eq!(left.node, Expr::Lit(Lit::Int(1.into())));
                 assert!(matches!(right.node, Expr::BinOp { op: BinOp::Mul, .. }));
             }
             other => panic!("expected Add, got {other:?}"),
@@ -4413,7 +4773,7 @@ mod tests {
         else {
             panic!("expected Pow, got {:?}", parse_e("2 ** 3 ** 2").node);
         };
-        assert_eq!(left.node, Expr::Lit(Lit::Int(2)));
+        assert_eq!(left.node, Expr::Lit(Lit::Int(2.into())));
         assert!(matches!(right.node, Expr::BinOp { op: BinOp::Pow, .. }));
 
         // `-2 ** 2` is `-(2 ** 2)`.
@@ -4475,7 +4835,7 @@ mod tests {
     #[test]
     fn tuple_vs_paren_group() {
         // `(1)` is just `1`, not a tuple.
-        assert_eq!(parse_e("(1)").node, Expr::Lit(Lit::Int(1)));
+        assert_eq!(parse_e("(1)").node, Expr::Lit(Lit::Int(1.into())));
         // `(1,)` is a single-element tuple.
         assert!(matches!(parse_e("(1,)").node, Expr::Tuple(v) if v.len() == 1));
         // `(1, 2)` is a tuple.
@@ -4493,7 +4853,7 @@ mod tests {
         assert!(matches!(parse_e("(x)").node, Expr::Name(_)));
         // Brace with bare-ident keys is a record *type* (`BraceRecord`).
         assert!(matches!(parse_e("{x: 1, y: 2}").node, Expr::BraceRecord(_)));
-        // Expression-key braces are not a valid type — a map is `[k -> v]`.
+        // Expression-key braces are not a valid type — a map is `[k: v]`.
         assert!(
             !parse_expr(r#"{"name": "alice"}"#).errors.is_empty(),
             "expression-key braces should be a parse error"
@@ -4810,95 +5170,50 @@ mod tests {
         assert!(matches!(e, Expr::Feed { .. }));
     }
 
-    /// `a -> b` is the two-tuple `(a, b)`, so it parses to the node the
-    /// parenthesised spelling builds.
-    #[test]
-    fn pair_arrow_is_a_two_tuple() {
-        let Expr::Tuple(elts) = parse_e("1 -> 2").node else {
-            panic!("expected a Tuple");
-        };
-        let [key, value] = elts.as_slice() else {
-            panic!("expected two components");
-        };
-        assert_eq!(key.node, Expr::Lit(Lit::Int(1)));
-        assert_eq!(value.node, Expr::Lit(Lit::Int(2)));
-    }
-
-    /// Both operands take a whole operator expression, so neither half of a
-    /// pair needs parentheses.
-    #[test]
-    fn pair_arrow_binds_looser_than_the_operators() {
-        let Expr::Tuple(elts) = parse_e("1 + 1 -> 2 * 3").node else {
-            panic!("expected a Tuple");
-        };
-        let [key, value] = elts.as_slice() else {
-            panic!("expected two components");
-        };
-        assert!(matches!(key.node, Expr::BinOp { op: BinOp::Add, .. }));
-        assert!(matches!(value.node, Expr::BinOp { op: BinOp::Mul, .. }));
-    }
-
-    /// The pair is a value and `<<` an effect on one, so `m << k -> v` feeds
-    /// the entry rather than pairing the feed with `v`.
     #[test]
     fn a_feed_takes_a_whole_pair_as_its_value() {
-        let Expr::Feed { target, value } = parse_e("m << k -> v").node else {
+        let Expr::Feed { target, value } = parse_e("m << (k, v)").node else {
             panic!("expected a Feed");
         };
         assert_eq!(target.node, Expr::Name("m".into()));
         assert!(matches!(value.node, Expr::Tuple(ref kv) if kv.len() == 2));
     }
 
-    /// The ternary binds tighter, so a conditional value is the pair's second
-    /// component rather than the pair being the conditional's first branch.
-    #[test]
-    fn a_pair_value_may_be_a_ternary() {
-        let Expr::Tuple(elts) = parse_e("k -> v if c else w").node else {
-            panic!("expected a Tuple");
-        };
-        assert!(matches!(elts[1].node, Expr::IfExp { .. }));
-    }
-
-    /// The pair carries two components and nothing associates a third, so
-    /// `a -> b -> c` is rejected rather than nested.
-    #[test]
-    fn pair_arrow_does_not_chain() {
-        assert!(parse_expr("1 -> 2 -> 3").into_result().is_err());
-    }
-
-    /// The first `->` closes the binder list and the rest is the body
-    /// (`docs/chl-spec.md`, "3.10 Lambda").
     #[test]
     fn a_lambda_body_can_be_a_pair() {
-        let Expr::Lambda { params, body, .. } = parse_e("\\x -> x -> 1").node else {
+        let Expr::Lambda { params, body, .. } = parse_e(r"\x -> (x, 1)").node else {
             panic!("expected a Lambda");
         };
         assert_eq!(params.len(), 1);
         assert!(matches!(body.node, Expr::Tuple(ref elts) if elts.len() == 2));
     }
 
-    /// A map literal is an ordinary list whose elements are pairs
+    /// An entry list denotes a positional list of pairs
     /// (`docs/chl-spec.md`, "3.11 List, tuple, record literals").
     #[test]
-    fn a_map_literal_is_a_list_of_pairs() {
-        let Expr::List(elts) = parse_e("[1 -> 10, 2 -> 20]").node else {
-            panic!("expected a List");
-        };
-        assert_eq!(elts.len(), 2);
-        for elt in &elts {
-            assert!(matches!(elt.node, Expr::Tuple(ref kv) if kv.len() == 2));
+    fn an_entry_list_denotes_a_list_of_pairs() {
+        for code in ["[(1, 10), (2, 20)]", "[1: 10, 2: 20]"] {
+            let Expr::List(elts) = parse_e(code).node else {
+                panic!("expected a List");
+            };
+            assert_eq!(elts.len(), 2);
+            for elt in &elts {
+                assert!(matches!(elt.node, Expr::Tuple(ref kv) if kv.len() == 2));
+            }
         }
     }
 
-    /// A map comprehension is an ordinary comprehension whose element is a
+    /// An entry comprehension denotes a comprehension whose element is a
     /// pair (`docs/chl-spec.md`, "3.12 Comprehensions").
     #[test]
-    fn a_map_comprehension_is_a_comprehension_of_pairs() {
-        let Expr::ListComp(comp) = parse_e("[k -> k * 10 for k in ks]").node else {
-            panic!("expected a ListComp");
-        };
-        assert!(matches!(comp.element.node, Expr::Tuple(ref kv) if kv.len() == 2));
-        assert_eq!(comp.clauses.len(), 1);
+    fn an_entry_comprehension_denotes_a_comprehension_of_pairs() {
+        for code in ["[(k, k * 10) for k in ks]", "[k: k * 10 for k in ks]"] {
+            let Expr::ListComp(comp) = parse_e(code).node else {
+                panic!("expected a ListComp");
+            };
+            assert!(matches!(comp.element.node, Expr::Tuple(ref kv) if kv.len() == 2));
+            assert_eq!(comp.clauses.len(), 1);
+        }
     }
 
     /// A `for` binder and a comprehension binder take a tuple pattern without its parentheses,
@@ -4962,34 +5277,6 @@ mod tests {
             panic!("expected a for clause");
         };
         assert!(matches!(&target.node, AssignTarget::Tuple(parts) if parts.len() == 1));
-    }
-
-    /// A `for` binder reads the pair as the tuple target it is, so entry
-    /// iteration needs no target form of its own.
-    #[test]
-    fn a_pair_arrow_binds_a_for_target() {
-        let m = parse_m(indoc! {r#"
-            for k -> v in m:
-                k
-        "#});
-        let Stmt::For { target, .. } = &m.body[0].node else {
-            panic!("expected a For");
-        };
-        let AssignTarget::Tuple(parts) = &target.node else {
-            panic!("expected a tuple target, got {:?}", target.node);
-        };
-        let bound: Vec<&str> = parts
-            .iter()
-            .map(|p| match &p.node {
-                AssignTarget::Name(n) => n.as_str(),
-                other => panic!("expected a name target, got {other:?}"),
-            })
-            .collect();
-        assert_eq!(
-            bound,
-            ["k", "v"],
-            "the key binds first and the value second, which only the order pins"
-        );
     }
 
     #[test]
@@ -5073,11 +5360,14 @@ mod tests {
         let m = parse_m("m[k] := 1\n");
         match &m.body[0].node {
             Stmt::MutAssign { target, .. } => match &target.node {
-                AssignTarget::Subscript { target, index } => {
+                AssignTarget::Projected(path) => {
+                    let Expr::Subscript { target, index, .. } = &path.node else {
+                        panic!("expected a subscript path");
+                    };
                     assert!(matches!(&target.node, Expr::Name(n) if n == "m"));
                     assert!(matches!(&index.node, Expr::Name(n) if n == "k"));
                 }
-                other => panic!("expected Subscript target, got {other:?}"),
+                other => panic!("expected projected target, got {other:?}"),
             },
             other => panic!("expected MutAssign, got {other:?}"),
         }
@@ -5123,24 +5413,17 @@ mod tests {
         assert!(matches!(left.node, Expr::Subscript { checked: true, .. }));
     }
 
-    /// `!` is accepted only directly after a subscript.
+    /// `!` after anything but a subscript unwraps it, binding as tightly as the other
+    /// postfix operations.
     #[test]
-    fn a_bang_after_a_non_subscript_is_a_parse_error() {
-        for src in ["x!\n", "f(x)!\n", "r.a!\n"] {
-            assert!(!parse_mod(src).errors.is_empty(), "{src:?} must not parse");
+    fn a_bang_after_a_non_subscript_is_an_unwrap() {
+        for src in ["x!", "f(x)!", "r.a!"] {
+            assert!(matches!(parse_e(src).node, Expr::Unwrap(_)), "{src:?}");
         }
-    }
-
-    #[test]
-    fn proven_subscript_is_not_an_assign_target() {
-        // `m[k]! := v` asks for `k`'s presence before a write. A write is what makes
-        // a key present, so the proven form has nothing to mean on the left and is
-        // refused in target position rather than at lowering.
-        let r = parse_mod("m[k]! := 1\n");
-        assert!(
-            !r.errors.is_empty(),
-            "expected parse error for a proven subscript in target position"
-        );
+        let Expr::Attribute { target, .. } = parse_e("x!.a").node else {
+            panic!("expected `x!.a` to read a field of the unwrap");
+        };
+        assert!(matches!(target.node, Expr::Unwrap(_)));
     }
 
     #[test]
@@ -5249,7 +5532,7 @@ mod tests {
     fn mutable_assignment_annotated() {
         // `x: Mut(Int) := 0` — the annotation still rides `:=` (carrying the
         // value type / domain), it's just no longer required to signal
-        // mutability. (Two-arg `Mut(Int, Txn)` is a transactional/top-PR form.)
+        // mutability.
         let m = parse_m("x: Mut(Int) := 0\n");
         assert!(matches!(
             m.body[0].node,
@@ -5442,7 +5725,7 @@ mod tests {
                 assert_eq!(tag.as_str(), "some");
                 match payload.expect("payload") {
                     VariantPayload::Term(p) => {
-                        assert!(matches!(p.node, Expr::Lit(Lit::Int(1))))
+                        assert!(matches!(p.node, Expr::Lit(Lit::Int(ref n)) if *n == 1))
                     }
                     other => panic!("expected a term payload, got {other:?}"),
                 }
@@ -6032,6 +6315,44 @@ mod tests {
         let transaction = requirement_trait(&requires[2].node);
         assert_eq!(transaction.name.as_str(), "Transaction");
         assert!(transaction.args.is_empty());
+    }
+
+    /// A type declaration's `requires` clause follows its parameters, before either body form.
+    #[test]
+    fn a_type_declaration_states_a_requires_clause() {
+        let m = parse_m(indoc! {"
+            type Groups(K, V: K => Type) requires forall (k: K) V(k) <: _ |=> Int = (k: K) |=> V(k)
+            type Bags(K, V: K => Type) requires forall (k: K) Iterable(V(k)):
+                new(g: (k: K) |=> V(k))
+            type Plain = Int
+        "});
+        let decls: Vec<&TypeDecl> = m
+            .body
+            .iter()
+            .map(|s| match &s.node {
+                Stmt::TypeDecl(decl) => decl,
+                other => panic!("expected a type declaration, got {other:?}"),
+            })
+            .collect();
+        let shape: Vec<(&str, usize, bool)> = decls
+            .iter()
+            .map(|d| {
+                (
+                    d.name.node.as_str(),
+                    d.requires.len(),
+                    matches!(d.body, TypeDeclBody::Single(_)),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [("Groups", 1, true), ("Bags", 1, false), ("Plain", 0, true)]
+        );
+        assert!(
+            matches!(&decls[0].requires[0].node, Requirement::Forall { .. }),
+            "{:?}",
+            decls[0].requires
+        );
     }
 
     /// A `forall` in a `requires` clause binds values over one requirement, or over a
@@ -6646,5 +6967,31 @@ mod tests {
         assert_eq!(def(&m.body[1]), (true, 0));
         assert_eq!(def(&m.body[2]), (false, 1));
         assert!(matches!(m.body[1].node, Stmt::Pub { .. }));
+    }
+
+    /// `@Builtin` marks a `type` name or an annotated name the compiler supplies, under `pub`
+    /// or not (`docs/chl-spec.md`, "9.16 The std root").
+    #[test]
+    fn builtin_marks_a_type_and_a_value() {
+        let m = parse_m(indoc! {"
+            @Builtin
+            pub type Reqs
+            @Builtin
+            requests: Reqs |=> String
+            out: Feed(Int)
+        "});
+        let Stmt::Pub { stmt, .. } = &m.body[0].node else {
+            panic!("expected `pub`, got {:?}", m.body[0].node);
+        };
+        assert!(matches!(&stmt.node, Stmt::BuiltinType { name, .. } if name.node == "Reqs"));
+        assert!(matches!(
+            &m.body[1].node,
+            Stmt::Declare { target, builtin: Some(_), .. }
+                if matches!(&target.node, AssignTarget::Name(n) if n == "requests")
+        ));
+        assert!(matches!(
+            &m.body[2].node,
+            Stmt::Declare { builtin: None, .. }
+        ));
     }
 }

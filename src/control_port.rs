@@ -311,9 +311,8 @@ fn posted_rejection(error: &ReloadError, posted: &LoadedProgram) -> String {
 /// Answer `request` against the running branch table.
 ///
 /// The main loop's half of the control port, a library function so a test can
-/// drive every verb without a socket. A reload or a creation arms the reloaded
-/// branch's `main` output for the driver's next pass
-/// ([`LiveProgram::pull_mains`]).
+/// drive every verb without a socket. A reload or creation takes effect in the next
+/// [`LiveProgram::run`].
 pub fn service(
     request: &ControlRequest,
     ctx: &mut GlobalContext,
@@ -345,7 +344,7 @@ pub fn service(
                 Err(e) => branch_error(e, &LoadedProgram::from_text(POSTED, "")),
             }
         }
-        // A rebuilt operator's producer takes the scheduler's probe slot when it
+        // A rebuilt operator's producer takes the subscribe context's probe slot when it
         // is built, as the first compile's did; a created branch's do too.
         ControlRequest::Reload { branch, code } => {
             let posted = LoadedProgram::from_text(POSTED, code.as_str());

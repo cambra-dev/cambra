@@ -1,3 +1,5 @@
+use crate::interpreter::Tile;
+use std::sync::PoisonError;
 use std::{
     io::BufRead,
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
@@ -21,19 +23,20 @@ use crate::interpreter::{
 /// one buffer. The gallery programs `source_shared` and `source_two_runs` pin
 /// the two cases.
 ///
-/// Lines are read by a background thread so that `check_for_new_data` never
-/// blocks — it simply drains whatever the reader thread has buffered so far.
+/// Lines are read by a background thread, so `check_for_new_data` never blocks. It takes at most
+/// [`POLL_BUDGET`](crate::interpreter::stream_buffer::POLL_BUDGET) of the lines the thread has
+/// buffered, and leaves the rest to the next poll.
 pub struct StdinDataSource {
     /// Shared buffer, indexing, and predicate bookkeeping.
     buf: UIntStreamBuffer,
 
     /// Lines from the background reader thread, then the end of file or the error that stopped
     /// it.
-    receiver: Receiver<StdinMessage>,
+    receiver: std::sync::Mutex<Option<Receiver<StdinMessage>>>,
 }
 
 /// What the stdin reader thread sends.
-enum StdinMessage {
+pub(crate) enum StdinMessage {
     Line(SmolStr),
     /// Stdin reached end of file, and the reader has returned.
     Eof,
@@ -70,18 +73,33 @@ fn read_lines(mut reader: impl BufRead, sender: Sender<StdinMessage>) {
 }
 
 impl StdinDataSource {
-    pub fn new() -> Self {
-        let (sender, receiver) = mpsc::channel();
-        thread::spawn(move || read_lines(std::io::BufReader::new(std::io::stdin()), sender));
+    /// A source reading `receiver`, with no reader thread on stdin.
+    #[cfg(test)]
+    pub(crate) fn reading(receiver: Receiver<StdinMessage>) -> Self {
         Self {
             buf: UIntStreamBuffer::new(),
-            receiver,
+            receiver: std::sync::Mutex::new(Some(receiver)),
         }
     }
 
+    pub fn new() -> Self {
+        Self {
+            buf: UIntStreamBuffer::new(),
+            receiver: std::sync::Mutex::new(None),
+        }
+    }
+
+    #[cfg(test)]
     fn add(&mut self, line: SmolStr) {
         self.buf.push(line);
     }
+}
+
+/// Start a thread reading stdin with [`read_lines`], and return the channel it sends on.
+fn spawn_reader() -> Receiver<StdinMessage> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || read_lines(std::io::BufReader::new(std::io::stdin()), sender));
+    receiver
 }
 
 impl Default for StdinDataSource {
@@ -99,7 +117,9 @@ impl DataSourceDomainExtentImpl for StdinDataSource {
         Some(self.buf.retained_window())
     }
 
-    /// Drains the lines the background reader thread has buffered, and never blocks.
+    /// Takes the lines the reader thread has sent, at most
+    /// [`POLL_BUDGET`](crate::interpreter::stream_buffer::POLL_BUDGET) of them, starting the thread
+    /// on the first call, and never blocks.
     ///
     /// Returns `true` if at least one line or the end of file arrived, which tells the scheduler
     /// to notify consumers. Panics on the error that stopped the reader: the stream can neither
@@ -109,11 +129,16 @@ impl DataSourceDomainExtentImpl for StdinDataSource {
         if self.buf.eof_reached {
             return false;
         }
+        let receiver = self
+            .receiver
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert_with(spawn_reader);
         let mut got_data = false;
-        loop {
-            match self.receiver.try_recv() {
+        for _ in 0..crate::interpreter::stream_buffer::POLL_BUDGET {
+            match receiver.try_recv() {
                 Ok(StdinMessage::Line(line)) => {
-                    self.add(line);
+                    self.buf.push(line);
                     got_data = true;
                 }
                 Ok(StdinMessage::Eof) => {
@@ -137,7 +162,7 @@ impl DataSourceDomainExtentImpl for StdinDataSource {
         self.buf.get_yield_predicate()
     }
 
-    fn get_elements(&self, producer: &str) -> ColumnValue {
+    fn get_elements(&self, producer: &str) -> Tile {
         self.buf.get_elements(producer)
     }
 
@@ -145,21 +170,17 @@ impl DataSourceDomainExtentImpl for StdinDataSource {
         Extent::Base(BaseType::UInt)
     }
 
-    fn get(&self, key: ColumnValue) -> ColumnValue {
+    fn get(&self, key: Tile) -> Tile {
         match key {
-            ColumnValue::UInts(v) => {
-                ColumnValue::Strings(v.iter().map(|i| self.buf.get(*i)).cloned().collect())
-            }
+            Tile::Scalar(ColumnValue::UInts(v)) => Tile::Scalar(ColumnValue::Strings(
+                v.iter().map(|i| self.buf.get(*i)).cloned().collect(),
+            )),
             other => panic!("StdinDataSource::get expected UInt key, got {other:?}"),
         }
     }
 
     fn output_value_extent(&self) -> Extent {
         Extent::Base(BaseType::String)
-    }
-
-    fn output_type(&self) -> Type {
-        Type::Base(BaseType::String)
     }
 
     fn release(&mut self, producer: &str, obsolete: Predicate) {
@@ -174,19 +195,25 @@ impl DataSourceDomainExtentImpl for StdinDataSource {
         self.buf.first_index_for_a_new_producer()
     }
 
-    fn retire_producer(&mut self, producer: &str) {
-        self.buf.retire_producer(producer);
+    fn producer_retirement(&self, producer: &str) -> crate::interpreter::SourceReaderRetirement {
+        self.buf.releases.retirement(producer)
+    }
+}
+impl crate::ccl::SourceType for StdinDataSource {
+    fn output_type(&self) -> Type {
+        Type::Base(BaseType::String)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::interpreter::Tile;
     use std::{io::Cursor, sync::mpsc};
 
     use crate::interpreter::{
         ColumnValue, DataSourceDomainExtentImpl, Value,
         stdio::{StdinDataSource, StdinMessage, read_lines},
-        stream_buffer::UIntStreamBuffer,
+        stream_buffer::POLL_BUDGET,
         tiling::Predicate,
     };
     use test_log::test;
@@ -197,10 +224,26 @@ mod tests {
         for message in messages {
             sender.send(message).unwrap();
         }
-        StdinDataSource {
-            buf: UIntStreamBuffer::new(),
-            receiver,
+        StdinDataSource::reading(receiver)
+    }
+
+    /// A poll takes at most [`POLL_BUDGET`] lines, so a backlog the reader keeps full is taken
+    /// over several polls, each of which returns, rather than by one poll that drains it.
+    #[test]
+    fn a_poll_takes_at_most_its_budget_of_lines() {
+        let lines = 3 * POLL_BUDGET;
+        let mut messages: Vec<StdinMessage> = (0..lines)
+            .map(|line| StdinMessage::Line(line.to_string().into()))
+            .collect();
+        messages.push(StdinMessage::Eof);
+        let mut source = source_reading(messages);
+        let mut taken = Vec::new();
+        while source.check_for_new_data() {
+            taken.push(source.buf.ready_size);
         }
+        let budget = POLL_BUDGET as u64;
+        assert_eq!(taken, [budget, 2 * budget, 3 * budget, 3 * budget]);
+        assert!(source.buf.eof_reached);
     }
 
     /// `Predicate::False` means nothing is obsolete: all indices in `start_idx..ready_size`.
@@ -213,7 +256,7 @@ mod tests {
         source.buf.releases.record("p", &Predicate::False);
 
         let result = source.get_elements("p");
-        assert_eq!(result, ColumnValue::from_uints(vec![0, 1, 2]));
+        assert_eq!(result, Tile::from_uints(vec![0, 1, 2]));
     }
 
     /// `Predicate::at_or_below(i)` means indices `0..=i` are obsolete, so only
@@ -231,7 +274,7 @@ mod tests {
             .record("p", &Predicate::at_or_below(Value::UInt(1)));
 
         let result = source.get_elements("p");
-        assert_eq!(result, ColumnValue::from_uints(vec![2, 3]));
+        assert_eq!(result, Tile::from_uints(vec![2, 3]));
     }
 
     /// `Predicate::True` means all data is obsolete: the result is empty.
@@ -243,7 +286,7 @@ mod tests {
         source.buf.releases.record("p", &Predicate::True);
 
         let result = source.get_elements("p");
-        assert_eq!(result, ColumnValue::from_uints(vec![]));
+        assert_eq!(result, Tile::from_uints(vec![]));
     }
 
     /// `Predicate::Intervals` subtracts the obsolete set from the live window
@@ -255,11 +298,11 @@ mod tests {
             source.add(line.into());
         }
         // Mark indices 1 and 2 as obsolete; live window [0,4] minus {1,2} = {0,3,4}.
-        let filter = Predicate::from_column_value(&ColumnValue::UInts(vec![1, 2]));
+        let filter = Predicate::from_column_value(&Tile::Scalar(ColumnValue::UInts(vec![1, 2])));
         source.buf.releases.record("p", &filter);
 
         let result = source.get_elements("p");
-        assert_eq!(result, ColumnValue::from_uints(vec![0, 3, 4]));
+        assert_eq!(result, Tile::from_uints(vec![0, 3, 4]));
     }
 
     /// With `start_idx > 0` the interval subtraction still uses the correct
@@ -274,11 +317,11 @@ mod tests {
         source.buf.release_index(1);
 
         // Mark index 3 as obsolete; live window [2,4] minus {3} = {2,4}.
-        let filter = Predicate::from_column_value(&ColumnValue::UInts(vec![3]));
+        let filter = Predicate::from_column_value(&Tile::Scalar(ColumnValue::UInts(vec![3])));
         source.buf.releases.record("p", &filter);
 
         let result = source.get_elements("p");
-        assert_eq!(result, ColumnValue::from_uints(vec![2, 4]));
+        assert_eq!(result, Tile::from_uints(vec![2, 4]));
     }
 
     /// When the buffer is empty the `Intervals` branch returns an empty vec
@@ -287,11 +330,11 @@ mod tests {
     fn test_get_elements_intervals_empty_buffer_returns_empty() {
         let mut source = StdinDataSource::new();
         // No lines added; start_idx == ready_size == 0.
-        let filter = Predicate::from_column_value(&ColumnValue::UInts(vec![0]));
+        let filter = Predicate::from_column_value(&Tile::Scalar(ColumnValue::UInts(vec![0])));
         source.buf.releases.record("p", &filter);
 
         let result = source.get_elements("p");
-        assert_eq!(result, ColumnValue::from_uints(vec![]));
+        assert_eq!(result, Tile::from_uints(vec![]));
     }
 
     #[test]
@@ -403,14 +446,14 @@ mod tests {
         source.release("producer_a", Predicate::at_or_below(Value::UInt(0)));
 
         // Store the first predicate
-        let pred_after_first = source.buf.releases.of("producer_a").cloned().unwrap();
+        let pred_after_first = source.buf.releases.of("producer_a").unwrap();
 
         // Second release from producer A: index 1
         // This should use union with the existing predicate
         source.release("producer_a", Predicate::at_or_below(Value::UInt(1)));
 
         // The predicate should now be an OR of the two
-        let pred_after_second = source.buf.releases.of("producer_a").cloned().unwrap();
+        let pred_after_second = source.buf.releases.of("producer_a").unwrap();
 
         // The second predicate should be different from the first (should be OR'd)
         assert_ne!(

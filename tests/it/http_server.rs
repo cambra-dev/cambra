@@ -1,12 +1,13 @@
-//! End-to-end tests for the HTTP server source/sink (`http_serve`).
+//! End-to-end tests for the HTTP server source/sink (`std::http::serve`).
 //!
-//! These tests compile a CHL program that uses `http_serve`, drive the Cambra
+//! These tests compile a CHL program that runs `std::http::serve`, drive the Cambra
 //! scheduler on the main thread, and send real HTTP requests from a background
 //! thread, verifying that the computed responses are delivered back to the
 //! caller.
 
 use cambra::ccl::load::LoadedProgram;
 use cambra::chl_parser::FileId;
+use cambra::interpreter::Value;
 use std::{
     io::{Read, Write},
     net::TcpStream,
@@ -18,9 +19,8 @@ use std::{
 use cambra::{
     ccl::{
         context::{CompileResultExt, GlobalContext, compile_program},
-        lower::{LoweringContext, LoweringError, lower_stmts},
+        lower::LoweringContext,
     },
-    chl_parser,
     interpreter::{
         Consumer, DataSourceDomainExtentImpl, HttpServerDataSource,
         http_server::{SharedHttpServer, reserve_test_port},
@@ -29,7 +29,6 @@ use cambra::{
 use indoc::formatdoc;
 use indoc::indoc;
 use rstest_log::rstest;
-use test_log::test;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -99,27 +98,14 @@ fn http_get(port: u16, path: &str) -> String {
 /// the scheduler notifies it; this function only needs to keep the scheduler
 /// ticking.
 ///
-/// `check_for_notifications` has no blocking form, so the scheduler has to be
-/// pumped on a timer; `recv_timeout` supplies that cadence while still returning
-/// the instant the response lands, rather than up to a tick later.
-fn drive_until<T>(ctx: &mut GlobalContext, rx: &mpsc::Receiver<T>, timeout: Duration) -> T {
-    const PUMP_INTERVAL: Duration = Duration::from_millis(10);
-
-    let deadline = Instant::now() + timeout;
-    loop {
-        ctx.scheduler().check_for_notifications();
-
-        match rx.recv_timeout(PUMP_INTERVAL) {
-            Ok(value) => return value,
-            Err(mpsc::RecvTimeoutError::Timeout) => assert!(
-                Instant::now() < deadline,
-                "timed out after {timeout:?} waiting for HTTP response"
-            ),
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                panic!("request thread dropped the channel without sending a response")
-            }
-        }
-    }
+/// The run polls live sources between drained passes. `recv_timeout` lets the response observer
+/// return as soon as the HTTP request completes.
+fn drive_until<T>(
+    program: &mut cambra::ccl::context::CompiledProgram,
+    rx: &mpsc::Receiver<T>,
+    timeout: Duration,
+) -> T {
+    crate::it::serving::drive_until_named(program, rx, timeout, "HTTP response")
 }
 
 // ---------------------------------------------------------------------------
@@ -132,9 +118,12 @@ fn test_http_serve_echo() {
     let port = reserve_test_port();
     let code = indoc::formatdoc!(
         r#"
-            requests, responses = http_serve("{port}", "POST", "/echo")
-            for req in requests:
-            	responses << "Received: " + req
+            import std::http as http_api
+            run std::http::serve(port="{port}", method="POST", path="/echo") as server
+            server_replies: Feed(http_api::Response)
+            for req in [request.body() for request in server::requests]:
+                server_replies << http_api::ok_text("Received: " + req)
+            server::respond(server_replies)
             "#
     );
 
@@ -142,7 +131,7 @@ fn test_http_serve_echo() {
 
     let mut ctx = GlobalContext::default();
     let loaded = LoadedProgram::test(&code);
-    let _ = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let mut program = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
 
     // Send one POST request from a background thread and collect the response.
     let (tx, rx) = mpsc::channel::<String>();
@@ -151,9 +140,41 @@ fn test_http_serve_echo() {
         tx.send(resp).unwrap();
     });
 
-    let response = drive_until(&mut ctx, &rx, Duration::from_secs(5));
+    let response = drive_until(&mut program, &rx, Duration::from_secs(5));
 
     assert_eq!(response, "Received: hello");
+}
+
+/// A request reaches the route whose path its target spells equivalently: percent-encodings of
+/// unreserved characters, hex case and dot segments do not change the path (RFC 3986,
+/// "6.2.2. Syntax-Based Normalization").
+#[rstest]
+#[case::the_declared_spelling("/a%62/c%2f")]
+#[case::decoded("/ab/c%2F")]
+#[case::dot_segments("/x/../ab/./c%2F")]
+#[case::absolute_form("http://localhost/ab/c%2F?q=1")]
+fn a_request_reaches_the_route_its_path_spells_equivalently(#[case] target: &str) {
+    let port = reserve_test_port();
+    let code = indoc::formatdoc!(
+        r#"
+            import std::http as http_api
+            run std::http::serve(port="{port}", method="POST", path="/a%62/c%2f") as server
+            server::respond([http_api::ok_text("at " + r.target()) for r in server::requests])
+            "#
+    );
+    let mut ctx = GlobalContext::default();
+    let loaded = LoadedProgram::test(&code);
+    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let (tx, rx) = mpsc::channel::<String>();
+    let sent = target.to_string();
+    thread::spawn(move || {
+        tx.send(http_post(port, &sent, "")).unwrap();
+    });
+    let expected = format!("at {target}");
+    assert_eq!(
+        drive_until(&mut program, &rx, Duration::from_secs(5)),
+        expected
+    );
 }
 
 #[rstest]
@@ -161,9 +182,13 @@ fn test_http_serve_const() {
     let port = reserve_test_port();
     let code = indoc::formatdoc!(
         r#"
-            requests, responses = http_serve("{port}", "GET", "/static")
+            import std::http as http_api
+            run std::http::serve(port="{port}", method="GET", path="/static") as http_responses
+            http_responses_replies: Feed(http_api::Response)
+            requests = [request.body() for request in http_responses::requests]
             for req in requests:
-            	responses << "Hello, world!"
+                http_responses_replies << http_api::ok_text("Hello, world!")
+            http_responses::respond(http_responses_replies)
             "#
     );
 
@@ -171,7 +196,7 @@ fn test_http_serve_const() {
 
     let mut ctx = GlobalContext::default();
     let loaded = LoadedProgram::test(&code);
-    let _ = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let mut program = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
 
     // Send one GET request from a background thread and collect the response.
     let (tx, rx) = mpsc::channel::<String>();
@@ -180,7 +205,7 @@ fn test_http_serve_const() {
         tx.send(resp).unwrap();
     });
 
-    let response = drive_until(&mut ctx, &rx, Duration::from_secs(5));
+    let response = drive_until(&mut program, &rx, Duration::from_secs(5));
 
     assert_eq!(response, "Hello, world!");
 }
@@ -192,9 +217,13 @@ fn test_http_serve_two_sequential_requests() {
     let port = reserve_test_port();
     let code = indoc::formatdoc!(
         r#"
-            requests, responses = http_serve("{port}", "POST", "/echo")
+            import std::http as http_api
+            run std::http::serve(port="{port}", method="POST", path="/echo") as http_responses
+            http_responses_replies: Feed(http_api::Response)
+            requests = [request.body() for request in http_responses::requests]
             for req in requests:
-            	responses << "OK: " + req
+                http_responses_replies << http_api::ok_text("OK: " + req)
+            http_responses::respond(http_responses_replies)
             "#
     );
 
@@ -202,7 +231,7 @@ fn test_http_serve_two_sequential_requests() {
 
     let mut ctx = GlobalContext::default();
     let loaded = LoadedProgram::test(&code);
-    let _ = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let mut program = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
 
     // Send two requests sequentially; each blocks until the server responds.
     let (tx, rx) = mpsc::channel::<Vec<String>>();
@@ -212,7 +241,7 @@ fn test_http_serve_two_sequential_requests() {
         tx.send(vec![r1, r2]).unwrap();
     });
 
-    let responses = drive_until(&mut ctx, &rx, Duration::from_secs(5));
+    let responses = drive_until(&mut program, &rx, Duration::from_secs(5));
 
     assert_eq!(responses, vec!["OK: first", "OK: second"]);
 }
@@ -227,12 +256,13 @@ fn test_http_serve_two_paths() {
     let port1 = reserve_test_port();
     let code = indoc::formatdoc!(
         r#"
-            reqs1, resps1 = http_serve("{port1}", "GET", "/greet")
-            for req in reqs1:
-            	resps1 << "hello"
-            reqs2, resps2 = http_serve("{port1}", "POST", "/echo")
-            for req in reqs2:
-            	resps2 << "echo: " + req
+            import std::http as http_api
+            def handle(req: http_api::Request, prefix: String) => http_api::Response:
+                http_api::ok_text(prefix + req.body())
+            run std::http::serve(port="{port1}", method="GET", path="/greet") as greet
+            run std::http::serve(port="{port1}", method="POST", path="/echo") as echo
+            greet::respond([handle(req, "hello") for req in greet::requests])
+            echo::respond([handle(req, "echo: ") for req in echo::requests])
             "#
     );
 
@@ -240,7 +270,7 @@ fn test_http_serve_two_paths() {
 
     let mut ctx = GlobalContext::default();
     let loaded = LoadedProgram::test(&code);
-    let _ = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let mut program = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
 
     // Send requests sequentially: each http_post/http_get blocks until the
     // server responds, so the second request is only sent after the first
@@ -252,7 +282,7 @@ fn test_http_serve_two_paths() {
         tx.send(vec![r1, r2]).unwrap();
     });
 
-    let responses = drive_until(&mut ctx, &rx, Duration::from_secs(5));
+    let responses = drive_until(&mut program, &rx, Duration::from_secs(5));
 
     assert_eq!(responses, vec!["hello", "echo: world"]);
 }
@@ -265,13 +295,20 @@ fn test_http_serve_two_paths_shared_outer_let() {
     let port = reserve_test_port();
     let code = indoc::formatdoc!(
         r#"
+            import std::http as http_api
             prefix = "greeting: "
-            reqs1, resps1 = http_serve("{port}", "POST", "/a")
-            reqs2, resps2 = http_serve("{port}", "POST", "/b")
+            run std::http::serve(port="{port}", method="POST", path="/a") as http_resps1
+            http_resps1_replies: Feed(http_api::Response)
+            reqs1 = [request.body() for request in http_resps1::requests]
+            run std::http::serve(port="{port}", method="POST", path="/b") as http_resps2
+            http_resps2_replies: Feed(http_api::Response)
+            reqs2 = [request.body() for request in http_resps2::requests]
             for req in reqs1:
-            	resps1 << prefix + "alice"
+                http_resps1_replies << http_api::ok_text(prefix + "alice")
             for req in reqs2:
-            	resps2 << prefix + req
+                http_resps2_replies << http_api::ok_text(prefix + req)
+            http_resps1::respond(http_resps1_replies)
+            http_resps2::respond(http_resps2_replies)
             "#
     );
 
@@ -279,7 +316,7 @@ fn test_http_serve_two_paths_shared_outer_let() {
 
     let mut ctx = GlobalContext::default();
     let loaded = LoadedProgram::test(&code);
-    let _ = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let mut program = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
 
     let (tx, rx) = mpsc::channel::<Vec<String>>();
     thread::spawn(move || {
@@ -288,7 +325,7 @@ fn test_http_serve_two_paths_shared_outer_let() {
         tx.send(vec![r1, r2]).unwrap();
     });
 
-    let responses = drive_until(&mut ctx, &rx, Duration::from_secs(5));
+    let responses = drive_until(&mut program, &rx, Duration::from_secs(5));
     assert_eq!(responses, vec!["greeting: alice", "greeting: bob"]);
 }
 
@@ -300,10 +337,14 @@ fn test_http_serve_echo_with_outer_let() {
     let port = reserve_test_port();
     let code = indoc::formatdoc!(
         r#"
+            import std::http as http_api
             prefix = "Echo: "
-            requests, responses = http_serve("{port}", "POST", "/echo")
+            run std::http::serve(port="{port}", method="POST", path="/echo") as http_responses
+            http_responses_replies: Feed(http_api::Response)
+            requests = [request.body() for request in http_responses::requests]
             for req in requests:
-            	responses << prefix + req
+                http_responses_replies << http_api::ok_text(prefix + req)
+            http_responses::respond(http_responses_replies)
             "#
     );
 
@@ -311,7 +352,7 @@ fn test_http_serve_echo_with_outer_let() {
 
     let mut ctx = GlobalContext::default();
     let loaded = LoadedProgram::test(&code);
-    let _ = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let mut program = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
 
     let (tx, rx) = mpsc::channel::<String>();
     thread::spawn(move || {
@@ -319,25 +360,29 @@ fn test_http_serve_echo_with_outer_let() {
         tx.send(resp).unwrap();
     });
 
-    let response = drive_until(&mut ctx, &rx, Duration::from_secs(5));
+    let response = drive_until(&mut program, &rx, Duration::from_secs(5));
     assert_eq!(response, "Echo: world");
 }
 
-/// `http_serve` returns a tuple, which a parenthesised pattern takes apart as well as a bare one.
+/// A route exposes ordinary request values through its module.
 #[rstest]
-fn test_http_serve_with_a_parenthesised_pattern() {
+fn test_http_serve_module_request_values() {
     let port = reserve_test_port();
     let code = formatdoc! {r#"
-        (requests, responses) = http_serve("{port}", "POST", "/echo")
+        import std::http as http_api
+        run std::http::serve(port="{port}", method="POST", path="/echo") as http_responses
+        http_responses_replies: Feed(http_api::Response)
+        requests = [request.body() for request in http_responses::requests]
         for req in requests:
-            responses << "Echo: " + req
+            http_responses_replies << http_api::ok_text("Echo: " + req)
+        http_responses::respond(http_responses_replies)
     "#};
 
     let consumer: Box<dyn Consumer> = Box::new(|| {});
 
     let mut ctx = GlobalContext::default();
     let loaded = LoadedProgram::test(&code);
-    let _ = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let mut program = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
 
     let (tx, rx) = mpsc::channel::<String>();
     thread::spawn(move || {
@@ -345,7 +390,7 @@ fn test_http_serve_with_a_parenthesised_pattern() {
         tx.send(resp).unwrap();
     });
 
-    let response = drive_until(&mut ctx, &rx, Duration::from_secs(5));
+    let response = drive_until(&mut program, &rx, Duration::from_secs(5));
     assert_eq!(response, "Echo: world");
 }
 
@@ -354,47 +399,31 @@ fn test_http_serve_with_a_parenthesised_pattern() {
 fn http_serve_lowering_errors(template: &str) -> Vec<String> {
     let code = template.replace("PORT", &reserve_test_port().to_string());
     let mut ctx = LoweringContext::default();
-    let module = chl_parser::parse_module(FileId::ROOT, &code)
-        .into_result()
-        .expect("parse failed");
-    let result = lower_stmts(&module, &mut ctx);
+    let loaded = LoadedProgram::test(&code);
+    let result = cambra::ccl::lower::modules::lower_program(&loaded, &mut ctx);
     result.errors.iter().map(|e| format!("{e:?}")).collect()
 }
 
-/// The tuple `http_serve` returns can be bound to one name and taken apart later.
-#[rstest]
-fn test_http_serve_bound_to_one_name() {
-    let port = reserve_test_port();
-    let code = formatdoc! {r#"
-        route = http_serve("{port}", "POST", "/echo")
-        requests, responses = route
-        for req in requests:
-            responses << "Echo: " + req
-    "#};
-
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
-
-    let mut ctx = GlobalContext::default();
-    let loaded = LoadedProgram::test(&code);
-    let _ = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
-
-    let (tx, rx) = mpsc::channel::<String>();
-    thread::spawn(move || {
-        let resp = http_post(port, "/echo", "world");
-        tx.send(resp).unwrap();
-    });
-
-    let response = drive_until(&mut ctx, &rx, Duration::from_secs(5));
-    assert_eq!(response, "Echo: world");
+/// `http_serve` is no builtin, so a module may bind the name.
+#[test_log::test]
+fn a_module_may_bind_the_name_http_serve() {
+    let errors = http_serve_lowering_errors(indoc! {r#"
+        def http_serve(port: String, method: String, path: String) => String:
+            method + " " + path + " on " + port
+        http_serve("PORT", "POST", "/echo")
+    "#});
+    assert!(errors.is_empty(), "{errors:?}");
 }
 
 /// A route whose responses the program never feeds is refused, and the error names the call
 /// rather than the name its response channel is bound under.
-#[test]
+#[test_log::test]
 fn a_route_whose_responses_are_never_fed_names_the_call() {
     let port = reserve_test_port();
     let code = formatdoc! {r#"
-        requests, responses = http_serve("{port}", "POST", "/e")
+        import std::http as http_api
+        run std::http::serve(port="{port}", method="POST", path="/e") as http_responses
+        requests = [request.body() for request in http_responses::requests]
         1
     "#};
     let consumer: Box<dyn Consumer> = Box::new(|| {});
@@ -404,25 +433,34 @@ fn a_route_whose_responses_are_never_fed_names_the_call() {
         panic!("a route whose responses are never fed compiled");
     };
     let rendered = cambra::ccl::context::render_errors(&errors, loaded.sources());
-    let expected = format!(
-        "the response channel of `http_serve(\"{port}\", \"POST\", \"/e\")` has no feed or define"
-    );
-    assert!(
-        rendered.contains(&expected),
-        "expected {expected:?} in:\n{rendered}"
-    );
+    assert!(rendered.contains("has no feed or define"), "{rendered}");
+    let error = errors
+        .iter()
+        .find(|error| error.message().contains("has no feed or define"))
+        .expect("an unfilled response collection is reported");
+    let span = error.span().expect("the error names the run statement");
+    assert_eq!(span.file, FileId::ROOT);
+    assert!(code[span.start..span.end].starts_with("run std::http"));
+    assert!(error.message().contains("call `respond`"), "{rendered}");
 }
 
 /// Two routes whose paths differ only in a character no identifier holds are two routes.
-#[test]
+#[test_log::test]
 fn paths_differing_only_in_punctuation_are_two_routes() {
     let errors = http_serve_lowering_errors(indoc! {r#"
-        reqs1, resps1 = http_serve("PORT", "GET", "/a-b")
+        import std::http as http_api
+        run std::http::serve(port="PORT", method="GET", path="/a-b") as http_resps1
+        http_resps1_replies: Feed(http_api::Response)
+        reqs1 = [request.body() for request in http_resps1::requests]
         for req in reqs1:
-            resps1 << "dash"
-        reqs2, resps2 = http_serve("PORT", "GET", "/a_b")
+            http_resps1_replies << http_api::ok_text("dash")
+        run std::http::serve(port="PORT", method="GET", path="/a_b") as http_resps2
+        http_resps2_replies: Feed(http_api::Response)
+        reqs2 = [request.body() for request in http_resps2::requests]
         for req in reqs2:
-            resps2 << "underscore"
+            http_resps2_replies << http_api::ok_text("underscore")
+        http_resps1::respond(http_resps1_replies)
+        http_resps2::respond(http_resps2_replies)
     "#});
     assert!(
         errors.is_empty(),
@@ -431,138 +469,31 @@ fn paths_differing_only_in_punctuation_are_two_routes() {
 }
 
 /// Two spellings of one port are one route, so serving it under both is refused.
-#[test]
+#[test_log::test]
 fn spellings_of_one_port_are_one_route() {
     for spelled in ["0PORT", "+PORT"] {
         let errors = http_serve_lowering_errors(&formatdoc! {r#"
-            reqs1, resps1 = http_serve("PORT", "GET", "/x")
+            import std::http as http_api
+            run std::http::serve(port="PORT", method="GET", path="/x") as http_resps1
+            http_resps1_replies: Feed(http_api::Response)
+            reqs1 = [request.body() for request in http_resps1::requests]
             for req in reqs1:
-                resps1 << "one"
-            reqs2, resps2 = http_serve("{spelled}", "GET", "/x")
+                http_resps1_replies << http_api::ok_text("one")
+            run std::http::serve(port="{spelled}", method="GET", path="/x") as http_resps2
+            http_resps2_replies: Feed(http_api::Response)
+            reqs2 = [request.body() for request in http_resps2::requests]
             for req in reqs2:
-                resps2 << "two"
+                http_resps2_replies << http_api::ok_text("two")
+            http_resps1::respond(http_resps1_replies)
+            http_resps2::respond(http_resps2_replies)
         "#});
         assert!(
             errors
                 .iter()
-                .any(|e| e.contains("duplicate http_serve registration")),
+                .any(|e| e.contains("a route is unique across all runs")),
             "expected `{spelled}` to be refused as a duplicate route, got: {errors:?}"
         );
     }
-}
-
-/// A call of `http_serve` inside an expression opens no route, and says where the call goes.
-#[test]
-fn test_http_serve_inside_an_expression_is_error() {
-    let errors = http_serve_lowering_errors(indoc! {r#"
-        requests = http_serve("PORT", "POST", "/echo").0
-        0
-    "#});
-    assert!(
-        errors
-            .iter()
-            .any(|e| e.contains("only supported as the whole right-hand side of a top-level `=`")),
-        "expected the expression-position refusal, got: {errors:?}",
-    );
-}
-
-/// `http_serve` inside an if/else branch is rejected at lowering time.
-#[test]
-fn test_http_serve_in_if_branch_is_error() {
-    let port = reserve_test_port();
-    let code = indoc::formatdoc!(
-        r#"
-            if True:
-            	requests, responses = http_serve("{port}", "POST", "/echo")
-            	for req in requests:
-            		responses << req
-            "#
-    );
-    let mut ctx = LoweringContext::default();
-    let module = chl_parser::parse_module(FileId::ROOT, &code)
-        .into_result()
-        .expect("parse failed");
-    let result = lower_stmts(&module, &mut ctx);
-    assert!(
-        result
-            .errors
-            .iter()
-            .any(|e| matches!(e, LoweringError::Unsupported { .. })),
-        "expected Unsupported error, got: {:?}",
-        result.errors,
-    );
-}
-
-/// `http_serve` inside a function body is rejected at lowering time.
-#[test]
-fn test_http_serve_in_function_body_is_error() {
-    let port = reserve_test_port();
-    let code = indoc::formatdoc!(
-        r#"
-            def handler():
-            	requests, responses = http_serve("{port}", "POST", "/echo")
-            	for req in requests:
-            		responses << req
-            handler()
-            "#
-    );
-    let mut ctx = LoweringContext::default();
-    let module = chl_parser::parse_module(FileId::ROOT, &code)
-        .into_result()
-        .expect("parse failed");
-    let result = lower_stmts(&module, &mut ctx);
-    assert!(
-        result
-            .errors
-            .iter()
-            .any(|e| matches!(e, LoweringError::Unsupported { .. })),
-        "expected Unsupported error, got: {:?}",
-        result.errors,
-    );
-}
-
-/// Lower `template` with a free port in place of `PORT`, and assert that `http_serve` is refused
-/// as not top level.
-fn assert_http_serve_refused_as_nested(template: &str) {
-    let code = template.replace("PORT", &reserve_test_port().to_string());
-    let mut ctx = LoweringContext::default();
-    let module = chl_parser::parse_module(FileId::ROOT, &code)
-        .into_result()
-        .expect("parse failed");
-    let result = lower_stmts(&module, &mut ctx);
-    assert!(
-        result
-            .errors
-            .iter()
-            .any(|e| format!("{e:?}").contains("http_serve is only supported at the top level")),
-        "expected a top-level restriction, got: {:?}",
-        result.errors,
-    );
-}
-
-/// A loop body lowers its statements apart from the top level, and refuses `http_serve` the
-/// same as any other nested block.
-#[test]
-fn test_http_serve_in_loop_body_is_error() {
-    assert_http_serve_refused_as_nested(indoc! {r#"
-        for x in [1, 2]:
-            requests, responses = http_serve("PORT", "POST", "/echo")
-        0
-    "#});
-}
-
-/// A `with` block lowers its statements apart from the top level, and refuses `http_serve`
-/// the same as any other nested block.
-#[test]
-fn test_http_serve_in_with_block_is_error() {
-    assert_http_serve_refused_as_nested(indoc! {r#"
-        pool: Mut(Int, Txn) := 0
-        for x in [1, 2]:
-            with begin():
-                requests, responses = http_serve("PORT", "POST", "/echo")
-                pool := x
-        0
-    "#});
 }
 
 /// Non-matching paths receive a 404 and do not produce a domain element.
@@ -571,9 +502,13 @@ fn test_http_serve_wrong_path_gets_404() {
     let port = reserve_test_port();
     let code = indoc::formatdoc!(
         r#"
-            requests, responses = http_serve("{port}", "POST", "/echo")
+            import std::http as http_api
+            run std::http::serve(port="{port}", method="POST", path="/echo") as http_responses
+            http_responses_replies: Feed(http_api::Response)
+            requests = [request.body() for request in http_responses::requests]
             for req in requests:
-            	responses << req
+                http_responses_replies << http_api::ok_text(req)
+            http_responses::respond(http_responses_replies)
             "#
     );
 
@@ -581,7 +516,7 @@ fn test_http_serve_wrong_path_gets_404() {
 
     let mut ctx = GlobalContext::default();
     let loaded = LoadedProgram::test(&code);
-    let _ = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let _program = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
 
     // Send to a path that doesn't match — expect a 404 status line.
     let request = format!(
@@ -599,51 +534,29 @@ fn test_http_serve_wrong_path_gets_404() {
     );
 }
 
-/// A conditionally fed output answers the requests its guard admits, and only those.
-///
-/// Feeding under a guard restricts the channel's domain, so the output's type is
-/// `{source(…) | __elem ▷ …} ⤇ String`, a refined collection that planning marks as an
-/// iteration site like any other (`Type::is_collection`). A rejected request gets no
-/// response, so it goes first on its own connection, left open, and the admitted request
-/// after it must still be answered with its own body.
-#[rstest]
-fn a_conditionally_fed_output_answers_the_requests_its_guard_admits() {
+/// A response definition cannot omit requests selected out by a guard.
+#[test_log::test]
+fn a_conditionally_fed_output_is_rejected_as_incomplete() {
     let port = reserve_test_port();
     let code = formatdoc! {r#"
-        reqs, resps = http_serve("{port}", "POST", "/g")
-        for req in reqs:
-            if req != "skip":
-                resps << req
+        import std::http
+        run std::http::serve(port="{port}", method="POST", path="/g") as server
+        replies: Feed(http::Response)
+        for req in server::requests:
+            if req.body() != "skip":
+                replies << http::ok_text(req.body())
+        server::respond(replies)
     "#};
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
-    let mut ctx = GlobalContext::default();
     let loaded = LoadedProgram::test(&code);
-    let _ = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
-
-    let (tx, rx) = mpsc::channel::<(String, TcpStream)>();
-    thread::spawn(move || {
-        let mut rejected = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
-        rejected
-            .write_all(
-                format!(
-                    "POST /g HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 4\r\n\
-                     Connection: close\r\n\r\nskip"
-                )
-                .as_bytes(),
-            )
-            .unwrap();
-        rejected.flush().unwrap();
-        tx.send((http_post(port, "/g", "go"), rejected)).unwrap();
-    });
-    let (admitted, mut rejected) = drive_until(&mut ctx, &rx, Duration::from_secs(5));
-    assert_eq!(admitted, "go");
-
-    ctx.scheduler().check_for_notifications();
-    rejected.set_nonblocking(true).unwrap();
-    let mut buf = [0u8; 64];
+    let result = compile_program(&mut GlobalContext::default(), &loaded, Box::new(|| {}));
+    let errors = match result {
+        Ok(_) => panic!("an incomplete response definition compiled"),
+        Err(e) => e,
+    };
+    let text = cambra::ccl::context::render_errors(&errors, loaded.sources());
     assert!(
-        matches!(rejected.read(&mut buf), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
-        "the request the guard rejects is not answered",
+        text.contains("do not answer exactly its requests"),
+        "{text}"
     );
 }
 
@@ -661,7 +574,7 @@ fn a_conditionally_fed_output_answers_the_requests_its_guard_admits() {
 /// answers a one-step route outright.
 /// `a_request_that_arrived_before_its_route_was_retired_is_answered` covers the
 /// other stage, a request still in the channel, through a real reload.
-#[test]
+#[test_log::test]
 fn a_retired_route_answers_a_request_it_had_accepted() {
     let port = reserve_test_port();
     let server = SharedHttpServer::new(port).expect("the reserved port binds");
@@ -699,33 +612,61 @@ fn a_retired_route_answers_a_request_it_had_accepted() {
     );
 }
 
+/// A handler reads a query parameter from a request's target and a field from its form body: the
+/// route matches the path before the query (`docs/chl-spec.md`, "7.3 Sources").
+#[test_log::test]
+fn a_handler_reads_a_query_parameter_and_a_form_field() {
+    let port = reserve_test_port();
+    let code = formatdoc! {r#"
+        import std::http
+        run std::http::serve(port="{port}", method="POST", path="/greet") as server
+        def greeting(r: http::Request) => String:
+            name = http::query_param(r.target(), "name").unwrap_or("nobody")
+            end = http::form_field(r.body(), "end").unwrap_or(".")
+            http::path(r.target()) + ": hello " + name + end
+        server::respond([http::ok_text(greeting(r)) for r in server::requests])
+    "#};
+    assert_eq!(
+        reply_to(&code, move || http_post(
+            port,
+            "/greet?name=Ada+L%2E&x=1",
+            "end=%21"
+        )),
+        "/greet: hello Ada L.!"
+    );
+}
+
 /// Compile `code`, send one request with `request`, and return the reply body, failing after five
 /// seconds without one.
 fn reply_to(code: &str, request: impl FnOnce() -> String + Send + 'static) -> String {
     let consumer: Box<dyn Consumer> = Box::new(|| {});
     let mut ctx = GlobalContext::default();
     let loaded = LoadedProgram::test(code);
-    let _ = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let mut program = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
 
     let (tx, rx) = mpsc::channel::<String>();
     thread::spawn(move || {
         let _ = tx.send(request());
     });
-    drive_until(&mut ctx, &rx, Duration::from_secs(5))
+    drive_until(&mut program, &rx, Duration::from_secs(5))
 }
 
-/// A reply fed in the loop body, after a block that writes a mutable variable, answers each
+/// A reply fed in the loop body, after a transaction that writes a mutable variable, answers each
 /// request.
-#[test]
-fn a_reply_after_a_writing_block_answers_the_request() {
+#[test_log::test]
+fn a_reply_after_a_writing_transaction_answers_the_request() {
     let port = reserve_test_port();
     let code = formatdoc! {r#"
-        reqs, resps = http_serve("{port}", "POST", "/hit")
-        hits: Mut(Int, Txn) := 0
+        import std::http as http_api
+        run std::http::serve(port="{port}", method="POST", path="/hit") as http_resps
+        http_resps_replies: Feed(http_api::Response)
+        reqs = [request.body() for request in http_resps::requests]
+        hits: Cell(Int) := 0
         for req in reqs:
             with begin():
                 hits := hits + 1
-            resps << "ok\n"
+            http_resps_replies << http_api::ok_text("ok\n")
+        http_resps::respond(http_resps_replies)
     "#};
     assert_eq!(
         reply_to(&code, move || http_post(port, "/hit", "x")),
@@ -733,19 +674,23 @@ fn a_reply_after_a_writing_block_answers_the_request() {
     );
 }
 
-/// A reply fed inside the block that writes a mutable variable answers the request: it rides
+/// A reply fed inside the transaction that writes a mutable variable answers the request: it rides
 /// the transaction's commit and is keyed by the request it answers (`docs/chl-spec.md`, "8.4
-/// Feeds are the second form of mutability").
-#[test]
-fn a_reply_inside_a_writing_block_answers_the_request() {
+/// Deferred collections").
+#[test_log::test]
+fn a_reply_inside_a_writing_transaction_answers_the_request() {
     let port = reserve_test_port();
     let code = formatdoc! {r#"
-        reqs, resps = http_serve("{port}", "POST", "/hit")
-        hits: Mut(Int, Txn) := 0
+        import std::http as http_api
+        run std::http::serve(port="{port}", method="POST", path="/hit") as http_resps
+        http_resps_replies: Feed(http_api::Response)
+        reqs = [request.body() for request in http_resps::requests]
+        hits: Cell(Int) := 0
         for req in reqs:
             with begin():
                 hits := hits + 1
-                resps << "ok\n"
+                http_resps_replies << http_api::ok_text("ok\n")
+        http_resps::respond(http_resps_replies)
     "#};
     assert_eq!(
         reply_to(&code, move || http_post(port, "/hit", "x")),
@@ -755,21 +700,25 @@ fn a_reply_inside_a_writing_block_answers_the_request() {
 
 /// Each request is answered with the reply its own transaction fed: the reply is keyed by the
 /// request, and the commit order (here the arrival order) decides what each transaction read.
-#[test]
-fn a_reply_inside_a_writing_block_answers_each_request_with_its_own_value() {
+#[test_log::test]
+fn a_reply_inside_a_writing_transaction_answers_each_request_with_its_own_value() {
     let port = reserve_test_port();
     let code = formatdoc! {r#"
-        reqs, resps = http_serve("{port}", "POST", "/hit")
-        seen: Mut(String, Txn) := ""
+        import std::http as http_api
+        run std::http::serve(port="{port}", method="POST", path="/hit") as server
+        reqs = [request.body() for request in server::requests]
+        resps: Feed(http_api::Response)
+        seen: Cell(String) := ""
         for req in reqs:
             with begin():
                 seen := seen + req
-                resps << seen
+                resps << http_api::ok_text(seen)
+        server::respond(resps)
     "#};
     let consumer: Box<dyn Consumer> = Box::new(|| {});
     let mut ctx = GlobalContext::default();
     let loaded = LoadedProgram::test(&code);
-    let _ = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let mut compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
 
     let (tx, rx) = mpsc::channel::<Vec<String>>();
     thread::spawn(move || {
@@ -778,7 +727,7 @@ fn a_reply_inside_a_writing_block_answers_each_request_with_its_own_value() {
         tx.send(vec![a, b]).unwrap();
     });
     assert_eq!(
-        drive_until(&mut ctx, &rx, Duration::from_secs(5)),
+        drive_until(&mut compiled, &rx, Duration::from_secs(5)),
         vec!["a", "ab"]
     );
 }
@@ -789,12 +738,16 @@ fn a_reply_inside_a_writing_block_answers_each_request_with_its_own_value() {
 fn two_runs_serve_the_routes_their_arguments_give() {
     let port = reserve_test_port();
     let service = indoc! {r#"
+        import std::http as http_api
         const param port: String
         const param path: String
         param reply: String
-        requests, responses = http_serve(port, "GET", path)
+        run std::http::serve(port=port, method="GET", path=path) as http_responses
+        http_responses_replies: Feed(http_api::Response)
+        requests = [request.body() for request in http_responses::requests]
         for req in requests:
-            responses << reply
+            http_responses_replies << http_api::ok_text(reply)
+        http_responses::respond(http_responses_replies)
     "#};
     let root = formatdoc! {r#"
         run service(port="{port}", path="/eu", reply="hello from eu") as eu
@@ -810,7 +763,7 @@ fn two_runs_serve_the_routes_their_arguments_give() {
     );
     let consumer: Box<dyn Consumer> = Box::new(|| {});
     let mut ctx = GlobalContext::default();
-    let _ = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let mut program = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
 
     let (tx, rx) = mpsc::channel::<Vec<String>>();
     thread::spawn(move || {
@@ -818,6 +771,569 @@ fn two_runs_serve_the_routes_their_arguments_give() {
         let us = http_get(port, "/us");
         tx.send(vec![eu, us]).unwrap();
     });
-    let responses = drive_until(&mut ctx, &rx, Duration::from_secs(5));
+    let responses = drive_until(&mut program, &rx, Duration::from_secs(5));
     assert_eq!(responses, vec!["hello from eu", "hello from us"]);
+}
+
+struct HttpReply {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+fn exchange(port: u16, path: &str, body: &[u8], headers: &[(&str, &str)]) -> HttpReply {
+    exchange_method(port, "POST", path, body, headers)
+}
+
+fn exchange_method(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    headers: &[(&str, &str)],
+) -> HttpReply {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    )
+    .unwrap();
+    for (name, value) in headers {
+        write!(stream, "{name}: {value}\r\n").unwrap();
+    }
+    stream.write_all(b"\r\n").unwrap();
+    stream.write_all(body).unwrap();
+    read_http_reply(stream)
+}
+
+fn read_http_reply(mut stream: TcpStream) -> HttpReply {
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let (head, body) = response.split_once("\r\n\r\n").expect("an HTTP response");
+    let mut lines = head.lines();
+    let status = lines
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let headers = lines
+        .map(|l| {
+            let (name, value) = l.split_once(':').unwrap();
+            (name.to_string(), value.trim().to_string())
+        })
+        .collect();
+    HttpReply {
+        status,
+        headers,
+        body: body.to_string(),
+    }
+}
+
+#[test_log::test]
+fn typed_http_preserves_metadata_status_and_repeated_headers() {
+    let port = reserve_test_port();
+    let code = formatdoc! {r#"
+        import std::http
+        run std::http::serve(port="{port}", method="POST", path="/typed") as server
+        def handle(req: http::Request) => http::Response:
+            repeated := ""
+            for h in req.headers():
+                if h.name() == "X-Input":
+                    repeated += h.value() + ";"
+            http::Response::new(201, box([
+                http::Header::new("X-Output", "one"),
+                http::Header::new("X-Output", "two"),
+            ]), req.method() + " " + req.target() + " " + req.body() + " " + repeated)
+        server::respond([handle(req) for req in server::requests])
+    "#};
+    let mut ctx = GlobalContext::default();
+    let loaded = LoadedProgram::test(&code);
+    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        tx.send(exchange(
+            port,
+            "/typed?query=yes",
+            "héllo".as_bytes(),
+            &[("X-Input", "a"), ("X-Input", "b")],
+        ))
+        .unwrap();
+    });
+    let reply = drive_until(&mut program, &rx, Duration::from_secs(5));
+    assert_eq!(reply.status, 201);
+    assert_eq!(reply.body, "POST /typed?query=yes héllo a;b;");
+    let repeated: Vec<_> = reply
+        .headers
+        .iter()
+        .filter(|(n, _)| n.eq_ignore_ascii_case("X-Output"))
+        .map(|(_, v)| v.as_str())
+        .collect();
+    assert_eq!(repeated, ["one", "two"]);
+}
+
+#[test_log::test]
+fn typed_http_rejects_non_utf8_without_poisoning_the_route() {
+    let port = reserve_test_port();
+    let code = formatdoc! {r#"
+        import std::http
+        run std::http::serve(port="{port}", method="POST", path="/text") as server
+        server::respond([http::ok_text(req.body()) for req in server::requests])
+    "#};
+    let mut ctx = GlobalContext::default();
+    let loaded = LoadedProgram::test(&code);
+    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let bad = exchange(port, "/text", &[0xff], &[]);
+        let good = exchange(port, "/text", "λ".as_bytes(), &[]);
+        tx.send((bad, good)).unwrap();
+    });
+    let (bad, good) = drive_until(&mut program, &rx, Duration::from_secs(5));
+    assert_eq!(bad.status, 400);
+    assert_eq!(good.status, 200);
+    assert_eq!(good.body, "λ");
+    let source = ctx
+        .conversion_ctx()
+        .get_source(&cambra::ccl::lower::http_requests_source_name(
+            port, "POST", "/text",
+        ))
+        .unwrap();
+    let admitted = source.read().unwrap().get_yield_predicate();
+    assert!(admitted.contains_path(&[Value::UInt(0)]));
+    assert!(
+        !admitted.contains_path(&[Value::UInt(1)]),
+        "only the valid request gets a key"
+    );
+}
+
+#[rstest]
+#[case::below_limit(1024 * 1024 - 1, 200)]
+#[case::at_limit(1024 * 1024, 200)]
+#[case::above_limit(1024 * 1024 + 1, 413)]
+fn http_request_body_size_is_bounded(#[case] length: usize, #[case] status: u16) {
+    let port = reserve_test_port();
+    let code = formatdoc! {r#"
+        import std::http
+        run std::http::serve(port="{port}", method="POST", path="/limited") as server
+        server::respond([http::ok_text("accepted") for req in server::requests])
+    "#};
+    let mut ctx = GlobalContext::default();
+    let loaded = LoadedProgram::test(&code);
+    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        tx.send(exchange(port, "/limited", &vec![b'x'; length], &[]))
+            .unwrap();
+    });
+    let reply = drive_until(&mut program, &rx, Duration::from_secs(5));
+    assert_eq!(reply.status, status);
+    if status == 200 {
+        assert_eq!(reply.body, "accepted");
+    }
+}
+
+#[rstest]
+#[case::content_length(false, 1024 * 1024 + 1)]
+#[case::maximum_content_length(false, usize::MAX)]
+#[case::chunked(true, 1024 * 1024 + 1)]
+fn an_oversized_http_body_is_rejected_before_the_upload_finishes(
+    #[case] chunked: bool,
+    #[case] length: usize,
+) {
+    let port = reserve_test_port();
+    let code = formatdoc! {r#"
+        import std::http
+        run std::http::serve(port="{port}", method="POST", path="/limited") as server
+        server::respond([http::ok_text(req.body()) for req in server::requests])
+    "#};
+    let mut ctx = GlobalContext::default();
+    let loaded = LoadedProgram::test(&code);
+    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        write!(
+            stream,
+            "POST /limited HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+        )
+        .unwrap();
+        if chunked {
+            write!(stream, "Transfer-Encoding: chunked\r\n\r\n{length:X}\r\n").unwrap();
+            stream.write_all(&vec![b'x'; length]).unwrap();
+            stream.write_all(b"\r\n").unwrap();
+            // The zero chunk is withheld: rejection must not wait for the body to finish.
+        } else {
+            write!(
+                stream,
+                "Content-Length: {length}\r\nExpect: 100-continue\r\n\r\n"
+            )
+            .unwrap();
+        }
+        let rejected = read_http_reply(stream);
+        let accepted = exchange(port, "/limited", b"next", &[]);
+        tx.send((rejected, accepted)).unwrap();
+    });
+    let (rejected, accepted) = drive_until(&mut program, &rx, Duration::from_secs(5));
+    assert_eq!(rejected.status, 413);
+    assert_eq!(accepted.status, 200);
+    assert_eq!(accepted.body, "next");
+    let source = ctx
+        .conversion_ctx()
+        .get_source(&cambra::ccl::lower::http_requests_source_name(
+            port, "POST", "/limited",
+        ))
+        .unwrap();
+    let admitted = source.read().unwrap().get_yield_predicate();
+    assert!(admitted.contains_path(&[Value::UInt(0)]));
+    assert!(
+        !admitted.contains_path(&[Value::UInt(1)]),
+        "the rejected upload consumes no request-domain key"
+    );
+}
+
+#[rstest]
+#[case::wrong_route(indoc! {r#"
+    import std::http
+    run std::http::serve(port="{PORT}", method="POST", path="/left") as left
+    run std::http::serve(port="{PORT}", method="POST", path="/right") as right
+    left::respond([http::ok_text(r.body()) for r in right::requests])
+    right::respond([http::ok_text(r.body()) for r in left::requests])
+"#}, "Conflicting Types: left::Reqs | right::Reqs")]
+#[case::missing_keys(indoc! {r#"
+    import std::http
+    run std::http::serve(port="{PORT}", method="POST", path="/typed") as server
+    server::respond([http::ok_text(r.body()) for r in server::requests if r.body() == "only"])
+"#}, "domain")]
+#[case::nominal_response(indoc! {r#"
+    import std::http
+    run std::http::serve(port="{PORT}", method="POST", path="/typed") as server
+    server::respond([r.body() for r in server::requests])
+"#}, "Response")]
+#[case::missing_connection(indoc! {r#"
+    run std::http::serve(port="{PORT}", method="POST", path="/typed") as server
+"#}, "no feed or define")]
+#[case::conditional_connection(indoc! {r#"
+    import std::http
+    enabled = sum([1 for line in stdin()]) > 0
+    run std::http::serve(port="{PORT}", method="POST", path="/typed") as server
+    if enabled:
+        server::respond([http::ok_text(r.body()) for r in server::requests])
+    else:
+        ()
+    0
+"#}, "<<= must occur as a top-level statement")]
+#[case::repeated_connection(indoc! {r#"
+    import std::http
+    run std::http::serve(port="{PORT}", method="POST", path="/typed") as server
+    server::respond([http::ok_text(r.body()) for r in server::requests])
+    server::respond([http::ok_text(r.body()) for r in server::requests])
+"#}, "multiple definitions")]
+#[case::two_write_sites(indoc! {r#"
+    import std::http
+    run std::http::serve(port="{PORT}", method="POST", path="/twice") as server
+    replies: Feed(http::Response)
+    for req in server::requests:
+        replies << http::ok_text(req.body())
+    for req in server::requests:
+        replies << http::ok_text(req.body())
+    server::respond(replies)
+"#}, "do not answer exactly its requests")]
+#[case::match_filtered_feed(indoc! {r#"
+    import std::http
+    run std::http::serve(port="{PORT}", method="POST", path="/match") as server
+    replies: Feed(http::Response)
+    discarded: Feed(Int)
+    for req in server::requests:
+        selected = `yes(req) if req.body() == "only" else `no
+        match selected:
+            case `yes(value):
+                replies << http::ok_text(value.body())
+            case `no:
+                discarded << 0
+    server::respond(replies)
+"#}, "do not answer exactly its requests")]
+#[case::connection_in_a_loop(indoc! {r#"
+    import std::http
+    run std::http::serve(port="{PORT}", method="POST", path="/loop") as server
+    for unused in [0]:
+        server::respond([http::ok_text(req.body()) for req in server::requests])
+    0
+"#}, "<<= must occur as a top-level statement")]
+#[case::connection_in_a_transaction(indoc! {r#"
+    import std::http
+    run std::http::serve(port="{PORT}", method="POST", path="/transaction") as server
+    with begin():
+        server::respond([http::ok_text(req.body()) for req in server::requests])
+    0
+"#}, "<<= must occur as a top-level statement")]
+fn typed_http_rejects_invalid_response_contracts(#[case] template: &str, #[case] needle: &str) {
+    let code = template.replace("{PORT}", &reserve_test_port().to_string());
+    let loaded = LoadedProgram::test(&code);
+    let result = compile_program(&mut GlobalContext::default(), &loaded, Box::new(|| {}));
+    let errors = match result {
+        Ok(_) => panic!("invalid response contract compiled"),
+        Err(e) => e,
+    };
+    let text = cambra::ccl::context::render_errors(&errors, loaded.sources());
+    assert!(text.contains(needle), "expected {needle:?}: {text}");
+}
+
+#[test_log::test]
+fn a_response_waits_for_its_complete_header_list() {
+    use cambra::{
+        ccl::Type,
+        interpreter::{BaseType, Extent, Predicate, TestDataSource, Value},
+    };
+    let control = TestDataSource::new(
+        "control",
+        Type::Base(BaseType::Int),
+        Extent::Base(BaseType::Int),
+    );
+    let port = reserve_test_port();
+    let code = formatdoc! {r#"
+        import std::http
+        run std::http::serve(port="{port}", method="POST", path="/later") as server
+        later = "seven" if sum(control()) == 7 else "other"
+        server::respond([
+            http::Response::new(202, box([
+                http::Header::new("X-Later", later) for unused in [0]
+            ]), req.body())
+            for req in server::requests
+        ])
+    "#};
+    let mut ctx = GlobalContext::default();
+    ctx.register_source(control.clone());
+    let loaded = LoadedProgram::test(&code);
+    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        tx.send(exchange(port, "/later", b"ready body", &[]))
+            .unwrap();
+    });
+    let source = ctx
+        .conversion_ctx()
+        .get_source(&cambra::ccl::lower::http_requests_source_name(
+            port, "POST", "/later",
+        ))
+        .unwrap();
+    let admission_deadline = Instant::now() + Duration::from_secs(5);
+    while !source
+        .read()
+        .unwrap()
+        .get_yield_predicate()
+        .contains_path(&[Value::UInt(0)])
+    {
+        crate::it::serving::dispatch_until_idle(&mut program);
+        assert!(
+            Instant::now() < admission_deadline,
+            "the request was not admitted"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+    let deadline = Instant::now() + Duration::from_millis(150);
+    while Instant::now() < deadline {
+        crate::it::serving::dispatch_until_idle(&mut program);
+        assert!(
+            rx.try_recv().is_err(),
+            "response sent before its headers completed"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    control
+        .write()
+        .unwrap()
+        .add_data(&[(Value::UInt(0), Value::int(7))]);
+    control
+        .write()
+        .unwrap()
+        .set_yield_predicate(Predicate::True);
+    let reply = drive_until(&mut program, &rx, Duration::from_secs(5));
+    assert_eq!(reply.status, 202);
+    assert_eq!(reply.body, "ready body");
+    assert!(
+        reply
+            .headers
+            .iter()
+            .any(|(n, v)| n.eq_ignore_ascii_case("X-Later") && v == "seven")
+    );
+}
+
+#[test_log::test]
+fn invalid_response_headers_fail_one_request_and_leave_the_route_usable() {
+    let port = reserve_test_port();
+    let code = formatdoc! {r#"
+        import std::http
+        run std::http::serve(port="{port}", method="POST", path="/headers") as server
+        server::respond([
+            http::Response::new(200, box([
+                http::Header::new("X-Echo", req.body()) for unused in [0]
+            ]), "body")
+            for req in server::requests
+        ])
+    "#};
+    let mut ctx = GlobalContext::default();
+    let loaded = LoadedProgram::test(&code);
+    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let bad = exchange(port, "/headers", b"unsafe\r\nX-Injected: yes", &[]);
+        let good = exchange(port, "/headers", b"valid", &[]);
+        tx.send((bad, good)).unwrap();
+    });
+    let (bad, good) = drive_until(&mut program, &rx, Duration::from_secs(5));
+    assert_eq!(bad.status, 500);
+    assert!(
+        !bad.headers
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case("X-Injected"))
+    );
+    assert_eq!(good.status, 200);
+    assert_eq!(good.body, "body");
+    assert!(
+        good.headers
+            .iter()
+            .any(|(n, v)| n.eq_ignore_ascii_case("X-Echo") && v == "valid")
+    );
+}
+
+#[rstest]
+#[case::no_content(204, "", 204)]
+#[case::not_modified(304, "", 304)]
+#[case::no_content_with_body(204, "body", 500)]
+#[case::not_modified_with_body(304, "body", 500)]
+fn status_and_body_are_validated_on_the_wire(
+    #[case] status: i64,
+    #[case] body: &str,
+    #[case] expected: u16,
+) {
+    let port = reserve_test_port();
+    let code = formatdoc! {r#"
+        import std::http
+        run std::http::serve(port="{port}", method="POST", path="/status") as server
+        server::respond([http::Response::new({status}, box([]), "{body}") for req in server::requests])
+    "#};
+    let loaded = LoadedProgram::test(&code);
+    let mut ctx = GlobalContext::default();
+    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || tx.send(exchange(port, "/status", b"", &[])).unwrap());
+    let reply = drive_until(&mut program, &rx, Duration::from_secs(5));
+    assert_eq!(reply.status, expected);
+    if matches!(expected, 204 | 304) {
+        assert!(reply.body.is_empty());
+        assert!(
+            !reply
+                .headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("Content-Length")
+                    || name.eq_ignore_ascii_case("Transfer-Encoding"))
+        );
+    }
+}
+
+#[rstest]
+#[case("Content-Length")]
+#[case("Transfer-Encoding")]
+#[case("Connection")]
+#[case("Keep-Alive")]
+#[case("TE")]
+#[case("Proxy-Connection")]
+fn framing_headers_fail_one_request_and_leave_the_route_usable(#[case] forbidden: &'static str) {
+    let port = reserve_test_port();
+    let code = formatdoc! {r#"
+        import std::http
+        run std::http::serve(port="{port}", method="POST", path="/headers") as server
+        server::respond([http::Response::new(200, box([
+            http::Header::new(req.body(), "managed") for unused in [0]
+        ]), "ok") for req in server::requests])
+    "#};
+    let loaded = LoadedProgram::test(&code);
+    let mut ctx = GlobalContext::default();
+    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let invalid = exchange(port, "/headers", forbidden.as_bytes(), &[]);
+        let valid = exchange(port, "/headers", b"X-Safe", &[]);
+        tx.send((invalid, valid)).unwrap();
+    });
+    let (invalid, valid) = drive_until(&mut program, &rx, Duration::from_secs(5));
+    assert_eq!(invalid.status, 500);
+    assert_eq!(valid.status, 200);
+    assert_eq!(valid.body, "ok");
+}
+
+#[test]
+fn methods_are_case_sensitive_and_trailing_slashes_distinguish_routes() {
+    let port = reserve_test_port();
+    let code = formatdoc! {r#"
+        import std::http
+        run std::http::serve(port="{port}", method="POST", path="/ping") as plain
+        run std::http::serve(port="{port}", method="POST", path="/ping/") as slash
+        plain::respond([http::ok_text("plain") for req in plain::requests])
+        slash::respond([http::ok_text("slash") for req in slash::requests])
+    "#};
+    let loaded = LoadedProgram::test(&code);
+    let mut ctx = GlobalContext::default();
+    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let wrong = exchange_method(port, "post", "/ping", b"", &[]);
+        let plain = exchange(port, "/ping", b"", &[]);
+        let slash = exchange(port, "/ping/", b"", &[]);
+        tx.send((wrong, plain, slash)).unwrap();
+    });
+    let (wrong, plain, slash) = drive_until(&mut program, &rx, Duration::from_secs(5));
+    assert_eq!(wrong.status, 404);
+    assert_eq!(plain.body, "plain");
+    assert_eq!(slash.body, "slash");
+}
+
+#[rstest]
+#[case(199)]
+#[case(600)]
+#[case(-1)]
+fn response_status_literals_must_be_final_statuses(#[case] status: i64) {
+    let code = formatdoc! {r#"
+        import std::http
+        http::Response::new({status}, box([]), "")
+    "#};
+    let loaded = LoadedProgram::test(&code);
+    let Err(errors) = cambra::ccl::context::compile_to(&loaded, cambra::ccl::context::Phase::Infer)
+    else {
+        panic!("invalid status compiled");
+    };
+    let text = cambra::ccl::context::render_errors(&errors, loaded.sources());
+    assert!(
+        text.contains("expected {Int where _ >= 200 and _ <= 599}"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_top_level_helper_can_connect_a_route() {
+    let loaded = LoadedProgram::test(indoc! {r#"
+        import std::http
+        run std::http::serve(port="0", method="POST", path="/function") as server
+        def connect():
+            server::respond([http::ok_text(req.body()) for req in server::requests])
+        connect()
+    "#});
+    cambra::ccl::context::compile_to(&loaded, cambra::ccl::context::Phase::Channelize)
+        .unwrap_or_render(&loaded);
 }

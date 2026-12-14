@@ -1,13 +1,40 @@
 # Cambra
 
-Cambra is a programming language for building data-intensive applications — transaction processing, streaming, analytics, serving — as **one coherent program** rather than a stack of separately-modeled components. The premise (argued at length in [Composition Shouldn't be this Hard](https://cambra.dev/blog/announcement/)) is that systems turn brittle when their components interact through a model lower than the one they're written in: tooling loses its leverage at exactly the boundaries where the hard bugs live. Cambra collapses those boundaries — one language, one type system, one execution model, whole-program tooling.
+Cambra is a language and runtime for distributed applications. A Cambra program is the whole
+backend (transaction processing, streaming, analytics, serving) written as **one program**. The
+compiler checks and optimizes that program as a whole, and the runtime executes it as one system.
 
-The audience for that leverage now includes machines. Cambra treats **coding agents as first-class programmers**: an agent converges on a correct system only as fast as the feedback it gets, and Cambra's job is to maximize the quality of that feedback. Two loops organize the design:
+Applications grow brittle as they sprawl across a database, queues, caches, a stream processor and
+the services between them. The components interact through a model lower than the one they are
+written in, so tooling loses its leverage at exactly the boundaries where the hard bugs live. Coding
+agents make that sprawl cheap to produce, but no easier to get right. The argument is made at length
+in [Composition Shouldn't be this Hard](https://cambra.dev/blog/announcement/).
 
-- **Verification — does the program provably satisfy its invariants?** The type system is built on refinement types: types carry semantic predicates (`{q: Int | q >= 0}`), and because the whole application lives in one model, those predicates can compose across what would otherwise be component boundaries. The core machinery — refinement inference, constraint solving, explicit refinement acquisition — is in the CCL type system today; whole-application contracts on top of it are the driving design direction.
-- **Validation — does the program do what its author intended?** The runtime primitive is **program branching**: a candidate version branches off the running application — logic and state together, not just the code or the data — gets exercised under a realistic workload, and has its behavior compared against production before anything ships. The language is designed from the ground up to make this tractable: the surface syntax lowers to a referentially-transparent intermediate representation, so different versions of programs can be compared syntactically with well-defined semantics.
- 
-These features are landing incrementally; the [demo program library](docs/demo-programs.md) tracks exactly what runs today.
+Cambra removes those boundaries, and the design aims at three results:
+
+- **One program instead of a stack.** One language, one type system, one execution model and
+  whole-program tooling. A feature that would touch several services is one change to one program.
+- **Changes that are checked before they run.** The type system is built on refinement types:
+  types carry predicates (`{Int where _ >= 0}`), and because the whole application lives in one
+  model, those predicates compose across what would otherwise be component boundaries. This is
+  end-to-end, low-overhead checking of application invariants, not full formal verification of
+  the program. A running program can also be replaced in place: the control port's `/reload`
+  keeps every unchanged computation running and carries state across the change (see
+  [Control port](#control-port)). **Program branching**, which forks the running application,
+  logic and state together, to exercise a candidate version before it ships, is the direction
+  that builds on this.
+- **Performance from the whole program.** Programs compile to a dataflow operator graph, so
+  pipelining, incremental computation, parallelization and vectorization are properties of the
+  execution model. The planner sees every query and every handler at once. The aim is the
+  performance of a hand-tuned system without hand-tuning it; today's runtime is single-node.
+
+Cambra treats **coding agents as first-class programmers**. An agent converges on a correct system
+only as fast as the feedback it gets, and the compiler, the refinement checker and the inspector are
+built to give it precise feedback on the whole application, not one component at a time.
+
+These features are landing incrementally. Refinement inference and constraint solving are in the CCL
+type system today; whole-application contracts on top of them are the driving design direction. The
+[demo program library](docs/demo-programs.md) tracks exactly what runs today.
 
 ## Status: research preview
 
@@ -28,24 +55,28 @@ Programs are written in a Pythonic surface syntax — the Cambra High-level Lang
 The aim is to abstract over memory, threads, and connections the way garbage collection abstracted over allocation: the programmer writes the logic and the high-level architecture; batching, incrementality, join strategies, and scheduling are the runtime's job. Put differently: the elegance that query planners bring to `SELECT` statements, applied to whole programs.
 
 ```python
+import std::http
+
 products = [
-    {sku: "espresso", price: 3},
-    {sku: "latte",    price: 5},
+    (sku="espresso", price=3),
+    (sku="latte",    price=5),
 ]
 
 # Orders arrive over HTTP: each POST body is an order record.
-orders, order_acks = http_serve("8080", "POST", "/order")
-for o in orders:
-    order_acks << "ok\n"
+run std::http::serve(port="8080", method="POST", path="/order") as order_route
+orders = [parse_order(r.body()) for r in order_route::requests]
+order_route::respond([http::ok_text("ok\n") for o in orders])
 
 # Rolling revenue, served: the order stream joined to the catalog,
 # summed up to each reading transaction's time.
-revenue_reqs, revenue_resps = http_serve("8080", "GET", "/revenue")
-for req in revenue_reqs:
-    with txn = begin():
-        so_far = orders.restrict(lambda o: o.time < txn::now())
+run std::http::serve(port="8080", method="GET", path="/revenue") as revenue_route
+revenue_resps: Feed(http::Response)
+for req in revenue_route::requests:
+    with t = begin():
+        so_far = orders.restrict(\o -> o.time < t::now())
         revenue = sum([p.price * o.qty for p in products for o in so_far if p.sku == o.sku])
-        revenue_resps[req.id] = str(revenue) + "\n"
+        revenue_resps << http::ok_text(str(revenue) + "\n")
+revenue_route::respond(revenue_resps)
 ```
 
 The comprehension is not an embedded query DSL, and `orders` is not a list — it's the stream of requests hitting `/order`. The planner notices the equality predicate and lowers the cross product to a keyed hash-join. And note what `/revenue` returns: a bare `sum` over the order stream would denote *total* revenue — a value that exists only once the stream closes — so the handler instead pins the aggregate to its transaction's time, making "revenue to date" a well-defined read at any moment. The pinned view is materializable: the runtime is free to maintain the join-and-sum incrementally as orders arrive rather than rescanning the feed per request.
@@ -64,11 +95,33 @@ Ordered for a newcomer; each layer is precise about what is implemented versus d
 
 ## Building from source
 
-Requires a recent Rust toolchain (pinned in [rust-toolchain.toml](rust-toolchain.toml)) and
-[z3](https://github.com/Z3Prover/z3/releases) on `PATH`. The type checker decides a refinement
-subtyping question structural matching leaves open by running a query against z3 as a subprocess,
-so without it the test suite fails. `./ci.sh solver` reports whether it is there; CI installs the
-release pinned in [.github/workflows/ci.yml](.github/workflows/ci.yml).
+Requires:
+
+- a recent Rust toolchain, pinned in [rust-toolchain.toml](rust-toolchain.toml);
+- cmake 3.26 or newer and a C++20 compiler.
+
+The type checker decides refinement subtyping queries with [Z3](https://github.com/Z3Prover/z3),
+linked into the compiler. Running the compiler needs no external solver. The `z3-sys` crate builds
+Z3 from its bundled source with cmake on the first build of each Cargo profile. That adds about 4.5
+minutes to the build on an Apple M5 Pro and about 23 minutes on GitHub's 4-core `ubuntu-latest`
+runner. Cargo builds Z3 again after `cargo clean`, a Rust toolchain change, or a change to the
+profile settings Z3 builds with.
+
+On macOS, install the Xcode command-line tools for the compiler and cmake from Homebrew:
+
+```bash
+xcode-select --install
+brew install cmake
+```
+
+On Debian 13 or Ubuntu 24.04 and newer:
+
+```bash
+sudo apt install cmake g++
+```
+
+Older releases package a cmake older than 3.26; install a newer one from
+[Kitware's APT repository](https://apt.kitware.com/) or with `pip install cmake`.
 
 ```bash
 cargo build          # build

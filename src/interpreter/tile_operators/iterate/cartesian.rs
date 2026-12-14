@@ -1,4 +1,6 @@
 use super::*;
+use crate::interpreter::Tile;
+use std::sync::PoisonError;
 
 struct Side {
     name: SmolStr,
@@ -9,50 +11,57 @@ struct Side {
 }
 
 struct SourceHold {
-    source: Rc<RefCell<dyn DataSourceDomainExtentImpl>>,
+    source: Arc<RwLock<dyn DataSourceDomainExtentImpl>>,
     producer: String,
     side: usize,
     direct: bool,
+    _retirement: crate::interpreter::SourceReaderRetirement,
 }
 
-impl Drop for SourceHold {
-    fn drop(&mut self) {
-        match self.source.try_borrow_mut() {
-            Ok(mut source) => source.retire_producer(&self.producer),
-            Err(_) => debug_assert!(
-                false,
-                "a product retires its source hold outside a source borrow"
-            ),
+/// A correlated record region can contain indexed products at any union arm.
+fn visit_products(region: &Predicate, visit: &mut impl FnMut(&Predicate)) {
+    match region.alternatives() {
+        Some(arms) => {
+            for arm in arms.iter() {
+                visit_products(arm, visit);
+            }
         }
+        None => visit(region),
     }
 }
 
 pub(super) fn subscribe(
-    op: &IterateExtent,
+    op: Arc<IterateExtent>,
     fields: &HashMap<SmolStr, Extent>,
     consumer: Box<dyn Consumer>,
-    cx: &mut Scheduler,
+    cx: &mut SubscribeContext,
 ) -> Box<dyn TileProducer> {
     let mut fields: Vec<_> = fields.iter().map(|(n, e)| (n.clone(), e.clone())).collect();
     fields.sort_by(|(a, _), (b, _)| a.cmp(b));
-    let (wakeup, gate) = shared_consumer(consumer);
-    let leaf = wakeup.shared().clone();
-    IterateExtent::add_all_source_handles(&op.extent, leaf.clone(), cx);
-    let base = ProducerBase::new(IterateExtentProducer::alloc_id(), op.tiling(), &op.base, cx)
-        .sharing(gate);
+    IterateExtent::add_all_source_handles(&op.extent, cx);
+    let base = ProducerBase::new(
+        IterateExtentProducer::alloc_id(),
+        op.tiling(),
+        op.clone(),
+        cx,
+    );
     let mut holds = Vec::new();
     for (side, (_, extent)) in fields.iter().enumerate() {
         let mut sources = Vec::new();
         extent.for_each_source(&mut |source| {
-            if !sources.iter().any(|seen| Rc::ptr_eq(seen, source)) {
+            if !sources.iter().any(|seen| Arc::ptr_eq(seen, source)) {
                 sources.push(source.clone());
             }
         });
         for source in sources {
             let producer = format!("IterateExtent#{}:{side}", base.id);
-            source.borrow_mut().release(&producer, Predicate::False);
+            let retirement = source
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .register_reader(&producer);
             cx.note_source_producer(producer.clone());
             holds.push(SourceHold {
+                _retirement: retirement,
                 source,
                 producer,
                 side,
@@ -65,7 +74,7 @@ pub(super) fn subscribe(
         .enumerate()
         .map(|(side, (name, extent))| {
             let tiling =
-                Tiling::data_function(extent.clone(), Tiling::Scalar(Extent::Base(BaseType::Unit)));
+                Tiling::data_function(extent.clone(), Tiling::cells(Extent::Base(BaseType::Unit)));
             Side {
                 name,
                 extent,
@@ -75,13 +84,15 @@ pub(super) fn subscribe(
             }
         })
         .collect();
+    let state = Arc::new(RwLock::new(CartesianIteration { sides, holds }));
+    let leaf = shared_consumer(Box::new(CartesianSource {
+        state: state.clone(),
+        downstream: consumer,
+    }));
     Box::new(IterateExtentProducer {
-        base,
-        iteration: Iteration::Cartesian(Box::new(CartesianIteration {
-            sides,
-            holds,
-            _source_wakeup: leaf,
-        })),
+        _retirements: Vec::new(),
+        base: base.leaf(leaf),
+        iteration: Iteration::Cartesian(state),
     })
 }
 
@@ -89,24 +100,60 @@ pub(super) struct CartesianIteration {
     sides: Vec<Side>,
     // Each dimension retains source values independently for downstream lookups and future pairs.
     holds: Vec<SourceHold>,
-    _source_wakeup: SharedConsumer,
+}
+
+/// A Cartesian `IterateExtent`'s leaf consumer, sharing the iteration state its producer reads. A
+/// delivery (`Landing::is_delivery`) ingests the sources' new keys into that state and then
+/// forwards the region; a route or a planning probe only forwards it.
+struct CartesianSource {
+    // shared-state-ok: one producer's iteration state, shared only with that producer's own leaf
+    // consumer (`CartesianSource`), which ingests the sources' arrivals into it. The arrivals come
+    // from data sources at the I/O boundary; no other operator reaches the cell.
+    state: Arc<RwLock<CartesianIteration>>,
+    downstream: Box<dyn Consumer>,
+}
+
+impl Consumer for CartesianSource {
+    fn notify(
+        &self,
+        region: &Projection,
+        landing: &mut crate::interpreter::dispatcher::Landing<'_>,
+    ) {
+        if landing.is_delivery() {
+            // A delivery is a dispatcher landing, which happens between consumes. The producer
+            // locks the state only inside its own `get`, `state_info` and `release`, and a data
+            // source's release notifies no consumer, so no delivery lands inside one of them on
+            // this thread; another thread's read finishes before the write proceeds.
+            self.state
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .arrive();
+        }
+        self.downstream.notify(region, landing);
+    }
 }
 
 impl CartesianIteration {
-    fn read(&mut self, obsolete: &TileGuard) {
+    fn arrive(&mut self) {
         for side in &mut self.sides {
             let known = side.tile.to_guard().projection("IterateExtent");
             let known = match known {
+                part @ (Projection::Within { .. } | Projection::Or(_)) => {
+                    Projection::refuse_part_of_values("CartesianIteration::read", &part)
+                }
                 Projection::Everything => Predicate::True,
                 Projection::Nothing => Predicate::False,
                 Projection::Keys { keys, .. } => keys,
+                Projection::Fields { .. } | Projection::Arms(_) => {
+                    unreachable!("an extent's keys are no record of values")
+                }
             }
             .union(&side.released);
             let pending = Predicate::True.minus(&known);
             if pending.is_false() {
                 continue;
             }
-            let decided = side.extent.decided_region();
+            let decided = side.extent.complete_region();
             let values = iterate_extent(&side.extent, &side.producer);
             let rows = values.len();
             let mut tile = Tile::data_function(
@@ -117,10 +164,9 @@ impl CartesianIteration {
             );
             let tiling = Tiling::data_function(
                 side.extent.clone(),
-                Tiling::Scalar(Extent::Base(BaseType::Unit)),
+                Tiling::cells(Extent::Base(BaseType::Unit)),
             );
             tile.restrict_to(&Projection::admitting(pending), &tiling);
-            tile.compact();
             side.tile.merge(tile);
             let Tile::DataFunction {
                 domain_predicate, ..
@@ -130,31 +176,28 @@ impl CartesianIteration {
             };
             *domain_predicate = domain_predicate.union(&decided);
         }
-        self.reclaim_sides(obsolete);
     }
 
-    fn keys(&self, guard: &TileGuard, tiling: &Tiling) -> ColumnValue {
-        fn terms<'a>(predicate: &'a Predicate, into: &mut Vec<&'a Predicate>) {
-            match predicate {
-                Predicate::Or(arms) => arms.iter().for_each(|arm| terms(arm, into)),
-                one => into.push(one),
-            }
-        }
+    fn keys(&self, guard: &TileGuard, tiling: &Tiling) -> Tile {
         let region = match guard.projection("IterateExtent") {
+            part @ (Projection::Within { .. } | Projection::Or(_)) => {
+                Projection::refuse_part_of_values("CartesianIteration::terms", &part)
+            }
             Projection::Everything => Predicate::True,
             Projection::Nothing => Predicate::False,
             Projection::Keys { keys, .. } => keys,
+            Projection::Fields { .. } | Projection::Arms(_) => {
+                unreachable!("an extent's keys are no record of values")
+            }
         };
         let fields: HashMap<_, _> = self
             .sides
             .iter()
             .map(|side| (side.name.clone(), side.extent.clone()))
             .collect();
-        let mut arms = Vec::new();
-        terms(&region, &mut arms);
         let mut seen = std::collections::HashSet::new();
         let mut keys = Vec::new();
-        for arm in arms {
+        visit_products(&region, &mut |arm| {
             let parts = arm.split_record(&fields);
             let columns = self
                 .sides
@@ -172,14 +215,14 @@ impl CartesianIteration {
                     )
                 })
                 .collect();
-            let mut product = ColumnValue::cartesian_product(columns);
+            let mut product = Tile::cartesian_product(columns);
             for key in product.drain_to_value_iter() {
                 if seen.insert(key.clone()) {
                     keys.push(key);
                 }
             }
-        }
-        ColumnValue::from_values(
+        });
+        Tile::from_values(
             keys,
             &tiling.domain_extent().expect("product keys have a domain"),
         )
@@ -196,11 +239,7 @@ impl CartesianIteration {
             .map(|s| (s.name.clone(), s.extent.clone()))
             .collect();
         let mut freed: Vec<Predicate> = self.sides.iter().map(|_| Predicate::False).collect();
-        let arms = match &released {
-            Predicate::Or(arms) => arms.as_slice(),
-            one => std::slice::from_ref(one),
-        };
-        for arm in arms {
+        visit_products(&released, &mut |arm| {
             let parts = arm.split_record(&fields);
             for (index, side) in self.sides.iter().enumerate() {
                 if parts
@@ -210,7 +249,7 @@ impl CartesianIteration {
                     freed[index] = freed[index].union(&parts[&side.name]);
                 }
             }
-        }
+        });
         for (side, freed) in self.sides.iter_mut().zip(&freed) {
             side.released = side.released.union(freed);
             side.tile
@@ -221,7 +260,8 @@ impl CartesianIteration {
             let freed = &freed[hold.side];
             if hold.direct || freed.is_true() {
                 hold.source
-                    .borrow_mut()
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner)
                     .release(&hold.producer, freed.clone());
             }
         }
@@ -231,10 +271,7 @@ impl CartesianIteration {
         ProducerStateInfo::holding(self.sides.iter().map(|side| side.tile.cell_count()).sum())
     }
 
-    pub(super) fn get(&mut self, guard: TileGuard, tiling: &Tiling, obsolete: &TileGuard) -> Tile {
-        if !guard.is_empty() {
-            self.read(obsolete);
-        }
+    pub(super) fn get(&self, guard: TileGuard, tiling: &Tiling, obsolete: &TileGuard) -> Tile {
         self.offer(guard, tiling, obsolete)
     }
 
@@ -256,24 +293,25 @@ impl CartesianIteration {
                 (side.name.clone(), domain_predicate.clone())
             })
             .collect();
-        Predicate::Record(decided)
+        Predicate::record(decided)
     }
 
     fn offer(&self, guard: TileGuard, tiling: &Tiling, obsolete: &TileGuard) -> Tile {
         let region = match guard.projection("IterateExtent") {
+            part @ (Projection::Within { .. } | Projection::Or(_)) => {
+                Projection::refuse_part_of_values("CartesianIteration::offer", &part)
+            }
             Projection::Everything => Predicate::True,
             Projection::Nothing => Predicate::False,
             Projection::Keys { keys, .. } => keys,
+            Projection::Fields { .. } | Projection::Arms(_) => {
+                unreachable!("an extent's keys are no record of values")
+            }
         };
         let pending = Projection::admitting(region.minus(&obsolete.whole_keys())).guard(tiling);
         let keys = self.keys(&pending, tiling);
         let decided = self.decided();
-        let mut tile = Tile::data_function(
-            keys.clone(),
-            Box::new(Tile::Scalar(keys)),
-            decided,
-            BitSet::new(),
-        );
+        let mut tile = Tile::data_function(keys.clone(), Box::new(keys), decided, BitSet::new());
         tile.restrict_to(&guard.projection("IterateExtent"), tiling);
         tile.remove_guarded(obsolete.clone());
         tile
@@ -283,46 +321,73 @@ impl CartesianIteration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::interpreter::RecordPredicate;
     use crate::{ccl::Type, interpreter::TestDataSource};
 
-    fn source(name: &str) -> Rc<RefCell<TestDataSource>> {
-        Rc::new(RefCell::new(TestDataSource::new(
-            name,
-            Type::Base(BaseType::Int),
-            Extent::Base(BaseType::Int),
-        )))
+    fn source(name: &str) -> crate::ccl::SourceDefinition<TestDataSource> {
+        TestDataSource::new(name, Type::Base(BaseType::Int), Extent::Base(BaseType::Int))
     }
-    fn add(source: &Rc<RefCell<TestDataSource>>, keys: &[u64], decided: Predicate) {
-        source.borrow_mut().add_data(
-            &keys
-                .iter()
-                .map(|&k| (Value::UInt(k), Value::Int(k as i64)))
-                .collect::<Vec<_>>(),
-        );
-        source.borrow_mut().set_yield_predicate(decided);
+    fn add(
+        source: &crate::ccl::SourceDefinition<TestDataSource>,
+        keys: &[u64],
+        decided: Predicate,
+    ) {
+        source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .add_data(
+                &keys
+                    .iter()
+                    .map(|&k| (Value::UInt(k), Value::int(k as i64)))
+                    .collect::<Vec<_>>(),
+            );
+        source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .set_yield_predicate(decided);
     }
     fn prefix(last: u64) -> Predicate {
         Predicate::at_or_below(Value::UInt(last))
     }
     fn product(a: Predicate, b: Predicate) -> TileGuard {
-        TileGuard::Function(FunctionGuard::Domain(Predicate::Record(HashMap::from([
+        TileGuard::Function(FunctionGuard::Domain(Predicate::record(HashMap::from([
             ("a".into(), a),
             ("b".into(), b),
         ]))))
     }
     fn head(a: Extent, b: Extent) -> Box<dyn TileProducer> {
-        let mut op = IterateExtent::new(Extent::Record(HashMap::from([
+        let op = Arc::new(IterateExtent::new(Extent::Record(HashMap::from([
             ("a".into(), a),
             ("b".into(), b),
-        ])));
-        op.subscribe(
+        ]))));
+        op.clone().subscribe(
             op.tiling().universal_guard(),
             Box::new(|| {}),
-            &mut Scheduler::new(),
+            &mut SubscribeContext::new(),
         )
     }
+    fn deliver(head: &dyn TileProducer) {
+        // Deliver the sources' keys as source polling does, a push of the yielded region through
+        // the iterator's consumer, before reading.
+        let dispatcher = crate::interpreter::dispatcher::Dispatcher::new(vec![vec![]], 1);
+        let consumer = head
+            .base()
+            .downstream
+            .clone()
+            .expect("an iterator's source consumer");
+        let mut landing = crate::interpreter::dispatcher::Landing::push(
+            &dispatcher,
+            crate::interpreter::dispatcher::PipelineId(0),
+        );
+        crate::interpreter::notifications::notify_shared(
+            &consumer,
+            &Projection::Everything,
+            &mut landing,
+        );
+    }
     fn rows(head: &mut dyn TileProducer) -> usize {
-        let mut tile = head.get(head.tiling().universal_guard());
+        deliver(head);
+        let mut tile = head.read_in_pipeline(head.tiling().universal_guard());
         tile.compact();
         let Tile::DataFunction { domain, .. } = tile else {
             panic!("a product is a collection")
@@ -336,30 +401,51 @@ mod tests {
         add(&a, &[0], prefix(0));
         add(&b, &[0], prefix(0));
         let mut p = head(
-            Extent::DataSourceDomain(a.clone()),
-            Extent::DataSourceDomain(b.clone()),
+            Extent::DataSourceDomain(a.runtime()),
+            Extent::DataSourceDomain(b.runtime()),
         );
         assert_eq!(rows(&mut *p), 1);
         p.release(product(prefix(0), prefix(0)));
-        assert!(a.borrow().get_released_predicate().is_false());
-        assert!(b.borrow().get_released_predicate().is_false());
+        assert!(
+            a.read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_released_predicate()
+                .is_false()
+        );
+        assert!(
+            b.read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_released_predicate()
+                .is_false()
+        );
         add(&a, &[1], prefix(1));
         add(&b, &[1], prefix(1));
         assert_eq!(rows(&mut *p), 3);
         p.release(p.tiling().universal_guard());
-        assert!(a.borrow().get_released_predicate().is_true());
-        assert!(b.borrow().get_released_predicate().is_true());
+        assert!(
+            a.read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_released_predicate()
+                .is_true()
+        );
+        assert!(
+            b.read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_released_predicate()
+                .is_true()
+        );
     }
 
     #[test]
     fn a_released_slice_reclaims_only_its_dimension() {
         let a = source("a");
         add(&a, &[0], prefix(0));
-        let mut p = head(Extent::DataSourceDomain(a.clone()), Extent::uint_range(2));
+        let mut p = head(Extent::DataSourceDomain(a.runtime()), Extent::uint_range(2));
         assert_eq!(rows(&mut *p), 2);
         p.release(product(prefix(0), Predicate::True));
         assert!(
-            a.borrow()
+            a.read()
+                .unwrap_or_else(PoisonError::into_inner)
                 .get_released_predicate()
                 .contains(&Value::UInt(0))
         );
@@ -372,13 +458,14 @@ mod tests {
         let a = source("a");
         add(&a, &[0, 1], prefix(1));
         let mut p = head(
-            Extent::DataSourceDomain(a.clone()),
-            Extent::DataSourceDomain(a.clone()),
+            Extent::DataSourceDomain(a.runtime()),
+            Extent::DataSourceDomain(a.runtime()),
         );
         assert_eq!(rows(&mut *p), 4);
         p.release(product(prefix(0), Predicate::True));
         assert!(
-            !a.borrow()
+            !a.read()
+                .unwrap_or_else(PoisonError::into_inner)
                 .get_released_predicate()
                 .contains(&Value::UInt(0))
         );
@@ -391,9 +478,12 @@ mod tests {
         let (a, b) = (source("a"), source("b"));
         add(&a, &[0, 2], prefix(2));
         add(&b, &[0], prefix(0));
-        let mut p = head(Extent::DataSourceDomain(a), Extent::DataSourceDomain(b));
+        let mut p = head(
+            Extent::DataSourceDomain(a.runtime()),
+            Extent::DataSourceDomain(b.runtime()),
+        );
         assert_eq!(rows(&mut *p), 2);
-        let held = p.get(p.tiling().universal_guard()).to_guard();
+        let held = p.read_in_pipeline(p.tiling().universal_guard()).to_guard();
         let key = Value::Record(HashMap::from([
             ("a".into(), Value::UInt(1)),
             ("b".into(), Value::UInt(0)),
@@ -401,14 +491,72 @@ mod tests {
         assert!(held.covers_path(&[key]));
     }
 
+    #[rstest::rstest]
+    #[case::batch_union(true)]
+    #[case::separate_union_arms(false)]
+    fn read_and_release_two_correlated_key_batches(#[case] normalize: bool) {
+        fn read(p: &mut dyn TileProducer, guard: TileGuard) -> Vec<(u64, u64)> {
+            let mut tile = p.read_in_pipeline(guard);
+            tile.compact();
+            let Tile::DataFunction { domain, .. } = tile else {
+                panic!("expected pairs");
+            };
+            let mut pairs: Vec<_> = (0..domain.len())
+                .map(|i| {
+                    let Value::Record(pair) = domain.index_at(i) else {
+                        panic!("expected a pair");
+                    };
+                    (pair["a"].as_uint(), pair["b"].as_uint())
+                })
+                .collect();
+            pairs.sort_unstable();
+            pairs
+        }
+
+        let a = source("a");
+        add(&a, &[0, 1], prefix(1));
+        let mut p = head(Extent::DataSourceDomain(a.runtime()), Extent::uint_range(4));
+        deliver(&*p);
+        let batch = |b| {
+            Predicate::from_column_value(&Tile::record(HashMap::from([
+                ("a".into(), Tile::from_uints(vec![0, 1])),
+                ("b".into(), Tile::from_uints(b)),
+            ])))
+        };
+        let arms = vec![batch(vec![0, 1]), batch(vec![2, 3])];
+        assert!(
+            arms.iter()
+                .all(|arm| matches!(arm, Predicate::Record(RecordPredicate::Indexed(_))))
+        );
+        let keys = if normalize {
+            let keys = Predicate::union_all(arms);
+            assert!(matches!(
+                keys,
+                Predicate::Record(RecordPredicate::Indexed(_))
+            ));
+            keys
+        } else {
+            Predicate::Or(arms)
+        };
+        let guard = TileGuard::Function(FunctionGuard::Domain(keys));
+        let all = p.tiling().universal_guard();
+        assert_eq!(
+            read(&mut *p, guard.clone()),
+            [(0, 0), (0, 2), (1, 1), (1, 3)]
+        );
+        p.release(guard.clone());
+        assert!(read(&mut *p, guard).is_empty());
+        assert_eq!(read(&mut *p, all), [(0, 1), (0, 3), (1, 0), (1, 2)]);
+    }
+
     #[test]
     fn overlapping_product_regions_offer_each_requested_pair_once() {
         let a = source("a");
         add(&a, &[0, 1, 2], prefix(2));
-        let mut p = head(Extent::DataSourceDomain(a), Extent::uint_range(3));
+        let mut p = head(Extent::DataSourceDomain(a.runtime()), Extent::uint_range(3));
         assert_eq!(rows(&mut *p), 9);
         let guard = product(prefix(1), prefix(0)).union(&product(prefix(0), prefix(1)));
-        let mut tile = p.get(guard.clone());
+        let mut tile = p.read_in_pipeline(guard.clone());
         tile.compact();
         let Tile::DataFunction { domain, .. } = tile else {
             panic!("a product is a collection")
@@ -427,31 +575,42 @@ mod tests {
         for source in [&a, &b, &c] {
             add(source, &[0, 1], prefix(1));
         }
-        let mut op = IterateExtent::new(Extent::Record(HashMap::from([
-            ("a".into(), Extent::DataSourceDomain(a.clone())),
-            ("b".into(), Extent::DataSourceDomain(b.clone())),
-            ("c".into(), Extent::DataSourceDomain(c.clone())),
-        ])));
-        let mut p = op.subscribe(
+        let op = Arc::new(IterateExtent::new(Extent::Record(HashMap::from([
+            ("a".into(), Extent::DataSourceDomain(a.runtime())),
+            ("b".into(), Extent::DataSourceDomain(b.runtime())),
+            ("c".into(), Extent::DataSourceDomain(c.runtime())),
+        ]))));
+        let mut p = op.clone().subscribe(
             op.tiling().universal_guard(),
             Box::new(|| {}),
-            &mut Scheduler::new(),
+            &mut SubscribeContext::new(),
         );
         assert_eq!(rows(&mut *p), 8);
         p.release(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::Record(HashMap::from([
+            Predicate::record(HashMap::from([
                 ("a".into(), prefix(0)),
                 ("b".into(), Predicate::True),
                 ("c".into(), Predicate::True),
             ])),
         )));
         assert!(
-            a.borrow()
+            a.read()
+                .unwrap_or_else(PoisonError::into_inner)
                 .get_released_predicate()
                 .contains(&Value::UInt(0))
         );
-        assert!(b.borrow().get_released_predicate().is_false());
-        assert!(c.borrow().get_released_predicate().is_false());
+        assert!(
+            b.read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_released_predicate()
+                .is_false()
+        );
+        assert!(
+            c.read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_released_predicate()
+                .is_false()
+        );
         add(&a, &[2], prefix(2));
         assert_eq!(rows(&mut *p), 8);
     }
@@ -461,13 +620,13 @@ mod tests {
         let a = source("a");
         add(&a, &[0, 1], prefix(1));
         let nested = Extent::Record(HashMap::from([
-            ("x".into(), Extent::DataSourceDomain(a.clone())),
+            ("x".into(), Extent::DataSourceDomain(a.runtime())),
             ("y".into(), Extent::uint_range(2)),
         ]));
         let mut p = head(nested, Extent::uint_range(2));
         assert_eq!(rows(&mut *p), 8);
         p.release(product(
-            Predicate::Record(HashMap::from([
+            Predicate::record(HashMap::from([
                 ("x".into(), prefix(0)),
                 ("y".into(), Predicate::True),
             ])),
@@ -476,17 +635,25 @@ mod tests {
         add(&a, &[2], prefix(2));
         assert_eq!(rows(&mut *p), 8);
         p.release(p.tiling().universal_guard());
-        assert!(a.borrow().get_released_predicate().is_true());
+        assert!(
+            a.read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_released_predicate()
+                .is_true()
+        );
     }
 
     #[test]
     fn a_key_delivered_before_its_decision_does_not_hide_later_progress() {
         let a = source("a");
         add(&a, &[0], Predicate::False);
-        let mut p = head(Extent::DataSourceDomain(a.clone()), Extent::uint_range(2));
+        let mut p = head(Extent::DataSourceDomain(a.runtime()), Extent::uint_range(2));
         assert_eq!(rows(&mut *p), 2);
-        a.borrow_mut().set_yield_predicate(prefix(0));
-        let tile = p.get(p.tiling().universal_guard());
+        a.write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .set_yield_predicate(prefix(0));
+        deliver(&*p);
+        let tile = p.read_in_pipeline(p.tiling().universal_guard());
         let Tile::DataFunction {
             domain_predicate,
             domain,
@@ -503,18 +670,54 @@ mod tests {
     }
 
     #[test]
-    fn a_cartesian_iterator_is_a_leaf_and_reads_arrivals_on_get() {
+    fn a_cartesian_iterator_is_a_leaf_and_reads_delivered_arrivals() {
         let (a, b) = (source("a"), source("b"));
         add(&a, &[0], prefix(0));
         add(&b, &[0], prefix(0));
         let mut p = head(
-            Extent::DataSourceDomain(a.clone()),
-            Extent::DataSourceDomain(b),
+            Extent::DataSourceDomain(a.runtime()),
+            Extent::DataSourceDomain(b.runtime()),
         );
         p.visit_input_producers(&mut |_, _| panic!("an extent iterator is a leaf"));
         assert_eq!(rows(&mut *p), 1);
         add(&a, &[1], prefix(1));
         assert_eq!(rows(&mut *p), 2);
+        assert_eq!(rows(&mut *p), 2);
+    }
+    #[test]
+    fn source_delivery_ingests_domains_while_reads_and_probes_only_observe() {
+        let (a, b) = (source("a"), source("b"));
+        add(&a, &[0], prefix(0));
+        add(&b, &[0], prefix(0));
+        let mut p = head(
+            Extent::DataSourceDomain(a.runtime()),
+            Extent::DataSourceDomain(b.runtime()),
+        );
+        let consumer = p.base().downstream.clone().unwrap();
+        let mut probe = crate::interpreter::dispatcher::Landing::probe(
+            crate::interpreter::dispatcher::PipelineId(0),
+        );
+        consumer.notify(&Projection::Everything, &mut probe);
+        let before = p.read_in_pipeline(p.tiling().universal_guard());
+        let Tile::DataFunction { domain, .. } = before else {
+            panic!("product rows")
+        };
+        assert_eq!(
+            domain.len(),
+            0,
+            "planning probes and reads do not ingest source data"
+        );
+        assert_eq!(rows(&mut *p), 1);
+        add(&a, &[1], prefix(1));
+        let before_delivery = p.read_in_pipeline(p.tiling().universal_guard());
+        let Tile::DataFunction { domain, .. } = before_delivery else {
+            panic!("product rows")
+        };
+        assert_eq!(
+            domain.len(),
+            1,
+            "a read observes only delivered source news"
+        );
         assert_eq!(rows(&mut *p), 2);
     }
 }

@@ -19,7 +19,7 @@ use rstest_log::rstest;
     except Int:
         t := t + 100
     t
-"}, Value::Int(105))]
+"}, Value::int(105))]
 #[case::reraise_to_an_outer_try(indoc! {r#"
     y = try:
             try:
@@ -29,7 +29,7 @@ use rstest_log::rstest;
         except String as s:
             9
     y
-"#}, Value::Int(9))]
+"#}, Value::int(9))]
 #[case::first_operand_wins(indoc! {"
     def f(x):
         if x > 0:
@@ -40,7 +40,7 @@ use rstest_log::rstest;
         except Int as e:
             e
     y
-"}, Value::Int(1))]
+"}, Value::int(1))]
 #[case::and_short_circuits(indoc! {"
     def f(x):
         if x > 0:
@@ -64,7 +64,7 @@ use rstest_log::rstest;
         except Int as e:
             e - 1
     y
-"}, Value::Int(-1))]
+"}, Value::int(-1))]
 #[case::feed_after_a_raise_skipped(indoc! {"
     ys: Feed(_)
     try:
@@ -74,7 +74,7 @@ use rstest_log::rstest;
     except Int:
         ys << 3
     sum([y for y in ys])
-"}, Value::Int(4))]
+"}, Value::int(4))]
 #[case::a_nominal_exception(indoc! {"
     type Negative = {qty: Int}
     def checked(qty: Int) => Int:
@@ -87,7 +87,7 @@ use rstest_log::rstest;
         except Negative:
             0
     checked_or_zero(-3) * 10 + checked_or_zero(4)
-"}, Value::Int(4))]
+"}, Value::int(4))]
 #[case::an_operand_feeds_before_a_later_operand_raises(indoc! {"
     o: Feed(_)
     def g(x: Int, o: Feed(Int)) => Int:
@@ -98,11 +98,11 @@ use rstest_log::rstest;
             raise x
         x
     y = try:
-            g(5, o) + f(1)
+            g(5, &o) + f(1)
         except Int as e:
             e
     y * 100 + sum(o)
-"}, Value::Int(105))]
+"}, Value::int(105))]
 #[case::a_function_raising_in_a_guard_called_twice(indoc! {"
     def p(x: Int) => Bool:
         if x == 3:
@@ -120,7 +120,7 @@ use rstest_log::rstest;
         except Int as e:
             e * 1000
     y
-"}, Value::Int(30))]
+"}, Value::int(30))]
 #[case::a_caught_exception_and_a_passed_one(indoc! {"
     type NotFound = {key: String}
     type Timeout = {ms: Int}
@@ -140,7 +140,7 @@ use rstest_log::rstest;
         except Timeout as t:
             -1
     y
-"}, Value::Int(-1))]
+"}, Value::int(-1))]
 fn straight_line(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -263,7 +263,7 @@ fn straight_line(#[case] code: &str, #[case] expected: Value) {
     t * 10 + r
 "}, 5)]
 #[case::over_a_map_by_key(indoc! {"
-    m = map([3 -> 30, 1 -> 10, 2 -> 20])
+    m = map([3: 30, 1: 10, 2: 20])
     r = try:
             for v in m:
                 if v > 15:
@@ -274,7 +274,7 @@ fn straight_line(#[case] code: &str, #[case] expected: Value) {
     r
 "}, 20)]
 #[case::over_a_retained_boxed_map(indoc! {"
-    items = box(map([3 -> 30, 1 -> 10, 2 -> 20]))
+    items = box(map([3: 30, 1: 10, 2: 20]))
     r = try:
             for v in items:
                 raise v
@@ -286,7 +286,7 @@ fn straight_line(#[case] code: &str, #[case] expected: Value) {
 #[case::feeding_from_a_boxed_map(indoc! {"
     o: Feed(_)
     r = try:
-            for v in box(map([3 -> 30, 1 -> 10, 2 -> 20])):
+            for v in box(map([3: 30, 1: 10, 2: 20])):
                 o << v
                 if v == 20:
                     raise v
@@ -299,7 +299,7 @@ fn straight_line(#[case] code: &str, #[case] expected: Value) {
     def src(n: Int):
         if n < 0:
             raise n
-        box(map([2 -> 20, 1 -> 10]))
+        box(map([2: 20, 1: 10]))
     r = try:
             for v in src(0):
                 raise v
@@ -309,7 +309,7 @@ fn straight_line(#[case] code: &str, #[case] expected: Value) {
     r
 "}, 10)]
 fn loops(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// A comprehension whose elements may raise raises the exception of its first raising
@@ -382,7 +382,7 @@ fn loops(#[case] code: &str, #[case] expected: i64) {
 "}, 46)]
 #[case::of_pairs(indoc! {"
     y = try:
-            sum([p.1 for p in [x -> f(x) for x in [1, 3, 2]]])
+            sum([p.1 for p in [x: f(x) for x in [1, 3, 2]]])
         except Int as e:
             e
     y
@@ -410,7 +410,7 @@ fn comprehensions(#[case] code: &str, #[case] expected: i64) {
                 raise x
             x * 10
     "};
-    check_scalar(&format!("{f}{code}"), Value::Int(expected));
+    check_scalar(&format!("{f}{code}"), Value::int(expected));
 }
 
 /// A guard that raises is evaluated only where the guards before it failed.
@@ -488,7 +488,7 @@ fn raising_guards(#[case] code: &str, #[case] expected: i64) {
                 raise 100 + x
             x > 1
     "};
-    check_scalar(&format!("{p}{code}"), Value::Int(expected));
+    check_scalar(&format!("{p}{code}"), Value::int(expected));
 }
 
 /// `Raise(T)` in a `causes` clause: under `only`, a body raising a subtype of `T` fits.
@@ -525,7 +525,7 @@ fn raising_guards(#[case] code: &str, #[case] expected: i64) {
     y
 "}, 5)]
 fn raise_clauses(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 #[rstest]
@@ -559,7 +559,7 @@ fn raise_clauses(#[case] code: &str, #[case] expected: i64) {
 )]
 #[case::a_raise_escaping_a_loop_over_positions_with_no_order(
     indoc! {"
-        m = map([(a=1) -> 10, (a=2) -> 20])
+        m = map([(a=1): 10, (a=2): 20])
         r = try:
                 for v in m:
                     if v > 15:
@@ -613,7 +613,7 @@ fn refused(#[case] code: &str, #[case] needle: &str) {
 // block's site cannot carry yet.
 #[case::a_loop_of_blocks_an_exception_escapes(
     indoc! {"
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         out: Feed(_)
         r = try:
                 for x in [1, 2]:
@@ -641,13 +641,13 @@ fn refused_at_its_source(#[case] code: &str, #[case] needle: &str, #[case] sourc
 }
 
 /// A feed after a block an exception escapes, in the same `try` block or in its `except` clause,
-/// runs on the path the block took: the clause's feed where the block aborted.
+/// runs on the path the block took: the clause's feed where its transaction aborted.
 #[test]
 fn a_feed_after_a_block_an_exception_escapes_runs_on_its_path() {
     check_sink(
         indoc! {"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             try:
                 with begin():
                     pool := pool - 5
@@ -657,7 +657,7 @@ fn a_feed_after_a_block_an_exception_escapes_runs_on_its_path() {
             except Int as e:
                 out << e
         "},
-        "[`out<<#1(()) -> 7]",
+        "[`out<<#1(()): 7]",
     );
 }
 
@@ -675,7 +675,7 @@ fn a_feed_after_a_block_an_exception_escapes_runs_on_its_path() {
         except Array(2, Int) as e:
             sum([v * 10 for v in e])
     y
-"}, Value::Int(110))]
+"}, Value::int(110))]
 #[case::a_collection_beside_a_base_type(indoc! {"
     def f(x: Int) => Int:
         if x > 3:
@@ -690,7 +690,7 @@ fn a_feed_after_a_block_an_exception_escapes_runs_on_its_path() {
         except Array(2, Int) as e:
             sum(e)
     y
-"}, Value::Int(11))]
+"}, Value::int(11))]
 #[case::a_type_parameter_by_itself(indoc! {r#"
     def g(A, x: A) => Int:
         try:
@@ -698,7 +698,7 @@ fn a_feed_after_a_block_an_exception_escapes_runs_on_its_path() {
         except A:
             1
     g(3) + g("s")
-"#}, Value::Int(2))]
+"#}, Value::int(2))]
 #[case::a_parameter_raised_out_to_the_caller(indoc! {"
     def g(A, x: A) => Int:
         raise x
@@ -707,7 +707,7 @@ fn a_feed_after_a_block_an_exception_escapes_runs_on_its_path() {
         except Int as e:
             e + 1
     y
-"}, Value::Int(4))]
+"}, Value::int(4))]
 #[case::a_function_every_path_through_which_raises(indoc! {"
     def g(x):
         raise x
@@ -716,7 +716,7 @@ fn a_feed_after_a_block_an_exception_escapes_runs_on_its_path() {
         except Int as e:
             e + 1
     y
-"}, Value::Int(4))]
+"}, Value::int(4))]
 #[case::through_a_generic_caller(indoc! {"
     def g(x):
         raise x
@@ -727,7 +727,7 @@ fn a_feed_after_a_block_an_exception_escapes_runs_on_its_path() {
         except Int as e:
             e + 1
     y
-"}, Value::Int(4))]
+"}, Value::int(4))]
 #[case::a_call_standing_as_a_statement(indoc! {"
     def g(x):
         raise x
@@ -737,7 +737,7 @@ fn a_feed_after_a_block_an_exception_escapes_runs_on_its_path() {
     except Int as e:
         t := e
     t
-"}, Value::Int(3))]
+"}, Value::int(3))]
 fn an_exception_of_any_type_is_caught(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -949,7 +949,7 @@ fn a_clause_taking_part_of_a_type_refused(#[case] code: &str, #[case] clause: &s
     y
 "}, 5)]
 fn a_clause_covering_or_excluding_accepted(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// What is known of a raised value never decides the clause that catches it: `raise 2` is
@@ -972,7 +972,7 @@ fn a_raise_is_caught_by_a_covering_type(#[case] literal: i64, #[case] expected: 
         "},
         literal = literal
     );
-    check_scalar(&code, Value::Int(expected));
+    check_scalar(&code, Value::int(expected));
 }
 
 /// A `try` inside a `with begin():` block: its blocks are paths of the transaction, as an `if`'s
@@ -1020,11 +1020,11 @@ fn caught_inside_a_block(#[case] code: &str, #[case] expected: i64) {
             if v > 15:
                 raise v
             v
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
     "};
     check_scalar(
         &format!("{defs}{code}\nawait_final(pool)"),
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -1099,7 +1099,7 @@ fn caught_inside_a_block(#[case] code: &str, #[case] expected: i64) {
 "}, 5)]
 // A block after it in the same `try`, writing the same variable, runs where the first one did
 // not raise: its source is gated on the first block's outcome, which their shared store computes.
-#[case::a_block_after_a_block_that_aborts(indoc! {"
+#[case::a_block_after_one_whose_transaction_aborts(indoc! {"
     for r in [10, 20, 5]:
         try:
             with begin():
@@ -1117,9 +1117,9 @@ fn escaping_a_block(#[case] code: &str, #[case] expected: i64) {
             if v > 15:
                 raise v
             v
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
     "};
-    check_scalar(&format!("{defs}{code}"), Value::Int(expected));
+    check_scalar(&format!("{defs}{code}"), Value::int(expected));
 }
 
 /// A block an exception escapes whose abort is not compiled, and one in a loop an exception
@@ -1148,7 +1148,7 @@ fn escaping_a_block(#[case] code: &str, #[case] expected: i64) {
         except Int:
             pass
     await_final(pool) + n
-"}, "undoing such a write when the exception aborts the block is not compiled yet")]
+"}, "undoing such a write when the exception aborts the transaction is not compiled yet")]
 #[case::a_block_mentioning_no_variable_that_feeds(indoc! {"
     out: Feed(_)
     for r in [10, 20, 5]:
@@ -1159,20 +1159,20 @@ fn escaping_a_block(#[case] code: &str, #[case] expected: i64) {
         except Int as e:
             out << 0 - e
     out
-"}, "sends output and mentions no transactional variable is not compiled yet")]
+"}, "sends output and mentions no root cell is not compiled yet")]
 fn escaping_a_block_refused(#[case] code: &str, #[case] needle: &str) {
     let defs = indoc! {"
         def check(v):
             if v > 15:
                 raise v
             v
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
     "};
     check_compile_error(&format!("{defs}{code}"), needle);
 }
 
 /// An exception escaping a block that only reads sends none of its outputs, as a writing
-/// block's abort does: the block is a transaction of `pool`'s store.
+/// transaction's abort does: the block is a transaction of `pool`'s store.
 #[test]
 fn escaping_a_reading_block_sends_no_output() {
     check_sink(
@@ -1181,7 +1181,7 @@ fn escaping_a_reading_block_sends_no_output() {
                 if v > 15:
                     raise v
                 v
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             out = test_sink()
             for r in [10, 20, 5]:
                 got = try:
@@ -1193,14 +1193,14 @@ fn escaping_a_reading_block_sends_no_output() {
                         0 - e
                 out << got
         "},
-        "[`got.d.out<<(0) -> 110, `got.d.out<<(2) -> 105, `out<<(0) -> 10, `out<<(1) -> -20, \
-         `out<<(2) -> 5]",
+        "[`got.d.out<<(0): 110, `got.d.out<<(2): 105, `out<<(0): 10, `out<<(1): -20, \
+         `out<<(2): 5]",
     );
 }
 
 /// An exception escaping a block sends none of the outputs inside it, and the code after the
 /// block reads the outcome: the clause that catches it runs, or the value where none escaped.
-/// The aborted block, at item 1, sends nothing.
+/// The aborted transaction, at item 1, sends nothing.
 #[test]
 fn escaping_a_block_sends_no_output() {
     check_sink(
@@ -1209,7 +1209,7 @@ fn escaping_a_block_sends_no_output() {
                 if v > 15:
                     raise v
                 v
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             out = test_sink()
             for r in [10, 20, 5]:
                 got = try:
@@ -1222,8 +1222,8 @@ fn escaping_a_block_sends_no_output() {
                         0 - e
                 out << got
         "},
-        "[`got.d.out<<(0) -> 90, `got.d.out<<(2) -> 85, `out<<(0) -> 10, `out<<(1) -> -20, \
-         `out<<(2) -> 5]",
+        "[`got.d.out<<(0): 90, `got.d.out<<(2): 85, `out<<(0): 10, `out<<(1): -20, \
+         `out<<(2): 5]",
     );
 }
 
@@ -1239,7 +1239,7 @@ fn escaping_a_block_sends_no_output() {
                 check(r)
         except Int as e:
             out << e
-"}, "[1 -> 20]")]
+"}, "[1: 20]")]
 #[case::a_clause_and_the_value_both_feed(indoc! {"
     for r in [10, 20, 5]:
         try:
@@ -1250,14 +1250,14 @@ fn escaping_a_block_sends_no_output() {
             out << d
         except Int as e:
             out << 0 - e
-"}, "[`out<<(0) -> 90, `out<<(2) -> 85, `out<<#1(1) -> -20]")]
+"}, "[`out<<(0): 90, `out<<(2): 85, `out<<#1(1): -20]")]
 fn a_clause_after_a_block_in_a_loop_feeds(#[case] code: &str, #[case] expected: &str) {
     let defs = indoc! {"
         def check(v):
             if v > 15:
                 raise v
             v
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         out = test_sink()
     "};
     check_sink(&format!("{defs}{code}"), expected);
@@ -1268,7 +1268,7 @@ fn a_clause_after_a_block_in_a_loop_feeds(#[case] code: &str, #[case] expected: 
 fn a_clause_inside_a_block_feeds() {
     check_sink(
         indoc! {"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             out = test_sink()
             for r in [10, 20, 30]:
                 with begin():
@@ -1279,7 +1279,7 @@ fn a_clause_inside_a_block_feeds() {
                     except Int as e:
                         out << e
         "},
-        "[1 -> 40, 2 -> 60]",
+        "[1: 40, 2: 60]",
     );
 }
 
@@ -1293,7 +1293,7 @@ fn a_try_ends_a_block_in_value_position() {
                 if v > 15:
                     raise v
                 v
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             out = test_sink()
             for r in [10, 20, 5]:
                 got = with begin():
@@ -1390,17 +1390,12 @@ fn raising_filters(#[case] code: &str, #[case] expected: i64) {
                 raise 100 + x
             x > 1
     "};
-    check_scalar(&format!("{defs}{code}"), Value::Int(expected));
+    check_scalar(&format!("{defs}{code}"), Value::int(expected));
 }
 
-/// A filtered comprehension a function returns, called twice, whose filter may raise.
-///
-/// Wrong today, on main as well: a function returning a filtered comprehension whose filter or
-/// element reads a parameter beside its source fails inference with an unresolved variable at
-/// the source A-normalization binds ahead (`__iter_record ▷ __anf`), whether or not the filter
-/// raises: `def keep(xs, k): [x + k for x in xs if x + k > 1]` fails the same way.
+/// A filtered comprehension a function returns, called twice, whose filter may raise: each call's
+/// filter and element read that call's arguments.
 #[test]
-#[should_panic(expected = "Nothing determines the type of this expression")]
 fn a_raising_filter_in_a_returned_comprehension() {
     check_scalar(
         indoc! {"
@@ -1416,7 +1411,7 @@ fn a_raising_filter_in_a_returned_comprehension() {
                     e
             y
         "},
-        Value::Int(103),
+        Value::int(103),
     );
 }
 
@@ -1452,7 +1447,7 @@ fn an_exception_through_a_function_parameter(
                 x
             {call}
         "},
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -1522,8 +1517,8 @@ fn a_caught_value_grouped_into_a_returned_map(
             "{lines}\n[sum([l.total for l in grp]) for grp in groupby(lines, \\l -> l.name)]\n"
         ),
         Tile::data_function(
-            ColumnValue::Ints(keys.to_vec()),
-            Box::new(Tile::Scalar(ColumnValue::Ints(totals.to_vec()))),
+            Tile::Scalar(ColumnValue::ints(keys.to_vec())),
+            Box::new(Tile::Scalar(ColumnValue::ints(totals.to_vec()))),
             Predicate::True,
             BitSet::new(),
         ),
@@ -1546,6 +1541,74 @@ fn a_caught_element_over_two_generators() {
                     0
             sum([g(x * j) for x in [1, 0, 2] for j in [1, 10]])
         "},
-        Value::Int(33),
+        Value::int(33),
     );
+}
+
+#[test]
+fn each_nested_specialization_has_one_exception_per_use() {
+    use cambra::ccl::capabilities::Effect;
+    use cambra::ccl::context::{Phase, compile_to};
+    use cambra::ccl::names::SyntheticKind;
+    use cambra::ccl::{Expr, Name, Type, TypedExprNode};
+
+    let code = indoc! {"
+        def fail(x):
+            if x > 0:
+                raise x
+            x
+        def relay(x):
+            fail(x)
+        y = try:
+                relay(1) + relay(2)
+            except Int as e:
+                e
+        y
+    "};
+
+    fn raises(e: &Expr, out: &mut Vec<(String, Vec<cambra::ccl::capabilities::Raised>)>) {
+        if let TypedExprNode::Let {
+            binding,
+            bound_expr,
+            ..
+        } = &e.node
+            && let Name::Synthetic {
+                kind: SyntheticKind::Mono(src),
+                ..
+            } = &binding.name
+            && matches!(src.base(), "relay" | "fail")
+            && let Type::Fun { capabilities, .. } = bound_expr.ty.peel_refinements()
+        {
+            out.push((
+                src.base().to_string(),
+                capabilities
+                    .set()
+                    .causes
+                    .into_iter()
+                    .filter_map(|effect| match effect {
+                        Effect::Raise(raised) => Some(raised),
+                        _ => None,
+                    })
+                    .collect(),
+            ));
+        }
+        e.walk_children(|c| raises(c, out));
+    }
+
+    let loaded = cambra::ccl::load::LoadedProgram::test(code);
+    let expr = compile_to(&loaded, Phase::Infer).expect("the program compiles");
+    let mut instances = Vec::new();
+    raises(&expr, &mut instances);
+    assert_eq!(instances.len(), 4, "{instances:?}");
+    assert!(instances.iter().all(|(_, r)| r.len() == 1), "{instances:?}");
+    let keys = |name| -> std::collections::BTreeSet<_> {
+        instances
+            .iter()
+            .filter(|(n, _)| n == name)
+            .map(|(_, r)| r[0].key())
+            .collect()
+    };
+    assert_eq!(keys("relay").len(), 2);
+    assert_eq!(keys("relay"), keys("fail"), "{instances:?}");
+    check_scalar(code, Value::int(1));
 }

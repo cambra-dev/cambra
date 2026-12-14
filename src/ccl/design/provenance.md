@@ -52,10 +52,9 @@ by several slots through one `Rc`; distinct live terms must not share IDs. Two t
 would collapse to one row and one source attribution. [Walking the ids](#walking-the-ids) specifies
 the different traversal rules for these two domains.
 
-`Expr::new` mints an ID and reports it to the recorder. Ordinary `Clone` freshens each expression
-node it copies and reports its origin; type-slot predicates retain their `Rc` sharing.
-The explicit preserving operations and diagnostic-only exceptions are specified under
-[Duplication](#duplication).
+`Expr::new` mints an ID and reports it to the recorder. Each copy of an expression either freshens
+each node it copies and reports its origin, or keeps each node's ID ([Duplication](#duplication));
+type-slot predicates retain their `Rc` sharing.
 
 `NodeId::PLACEHOLDER` is zero; the counter starts at one. `Default`, `mem::take` placeholders and
 diagnostic throwaways use this sentinel without recording a birth. It must not persist in the
@@ -98,9 +97,10 @@ is reached again. Inference records singleton-predicate construction against a l
 `PredMemo::rebuild` normally derives a fresh predicate under `predicate.rebuild`, naming the
 original predicate as its parent. Replacing one `Refinement`'s `Rc` does not prove that the
 original term is dead: another type slot may still hold it. `PredMemo::replacing` permits
-id-preserving rebuilds only when the traversal replaces every occurrence. `uniquify` uses this
-mode and separately checks ID-multiset preservation with `uniquify::collect_node_ids`; that walk
-does not deduplicate by `PredicateId`.
+id-preserving rebuilds only when the traversal replaces every occurrence. A missed occurrence leaves
+two terms at one ID, which debug builds report at the next pipeline boundary
+(`assert_unique_node_ids`). `uniquify` also checks ID-multiset preservation with
+`uniquify::collect_node_ids`; that walk does not deduplicate by `PredicateId`.
 
 Planning raises predicates through `fn_of_bare_predicate`, group-by key extraction and hash-join
 key morphisms. A copied predicate keeps its own parentage through the copy hook, rather than
@@ -116,26 +116,45 @@ memoization contract are specified in
 
 ### Duplication
 
-Ordinary `TypedExpr::Clone` mints a new ID for each copied expression node and reports every
-`(origin, fresh)` pair through `on_copy`. A recording writes each copy against its origin.
-With no recording open, the copy has a fresh ID but no new provenance row; under an active phase,
-the hook's debug coverage assertion detects that missing recording.
+Expressions are not `Clone`. A value holding expressions is copied through `Duplicate::copied`,
+and its `Ids` argument states what the copy does with the IDs it copies:
 
-The explicit copying operations have different identity contracts:
-
-- `clone` duplicates the value at fresh expression IDs. Its type slots share their predicates
-  with the source through `Rc`; they do not duplicate those predicate terms.
-- `clone_preserving_ids` retains every copied expression ID and emits no copy events. Source
+- `Ids::Fresh` (`duplicate`) gives each copied node and occurrence a fresh ID and reports every
+  `(origin, fresh)` pair through `on_copy`. A recording writes each copy against its origin. With
+  no recording open, the copy has a fresh ID but no new provenance row; under an active phase, the
+  hook's debug coverage assertion detects that missing recording.
+- `Ids::Kept` (`clone_preserving_ids`) retains every copied ID and emits no copy events. Source
   and copy must not become distinct occurrences in one reachable tree. Permitted uses include
   substitution templates, separately rooted pane snapshots, rollback/comparison snapshots,
   tests comparing a phase's input with its output, and copies that replace a borrowed source
   which is then dropped. A substitution template is not itself a live tree node; materializing
   a read gives that occurrence fresh identities. A snapshot remains a separate tree.
-- `clone_at(id)` copies a subtree with the supplied root ID and ordinary cloning of its children.
-  Substitution uses it to retain a replaced variable occurrence's identity while freshening the
-  replacement's interior. Distinct occurrences retain distinct roots. Recording a wholly fresh
-  copy against the occurrence could preserve attribution, but would also report the occurrence
-  dead and require an ordering-compatible record.
+
+A copy's type slots share their predicates with the source through `Rc`; neither mode copies
+those predicate terms.
+
+A rewrite that copies terms copies them as its caller states. A `Subst` carries an `Ids`, and so
+does the walk behind the binder conversions (`open_pi_binder`, `close_pi_binder` and the functions
+built on them). Each copy they make follows it, a substitution derived from another carries it, and
+the memos of their results key on it. An instantiation of a family keeps the IDs of the template it
+copies: `NominalDecl::instantiate` opens, substitutes and closes the declaration's types with
+`Ids::Kept`, and `generalize::substitute_go` discharges a family parameter's instance with them, as
+`subst::discharge_binders` discharges a family's arguments into its body. The following
+rewrites for messages or checks keep them too: the respelling of an error raised in a dropped
+definition (`typecheck_discarded_definition`), and the rename that gives a slot's predicate its
+binder for a check (`check_slot_predicates`). So does a family application delivered to a trait
+obligation in the frame of the variable it reaches (`notify_lower`'s holder edge,
+`deliver_in_frame`, `TraitObligation::redeliver` and `link_watches`), and so do the reductions that
+compute a term's normal form (`ccl_utils::normal_form`), which mint no node a tree holds. Every
+other substitution and conversion duplicates. This includes the generalization performed by
+`generalizes` and the channelize run in `check_predicate_defers`. Both discard the resulting tree;
+no copied node reaches the output.
+
+`copied_at(id, ids)` copies a subtree with the supplied root ID and copies its children as `ids`
+states. Substitution uses it to retain a replaced variable occurrence's identity while copying the
+replacement's interior. Distinct occurrences retain distinct roots. Recording a wholly fresh copy
+against the occurrence could preserve attribution, but would also report the occurrence dead and
+require an ordering-compatible record.
 
 `preserve(id, node)` constructs a node directly at an existing ID without minting or recording.
 It defaults the type to `Hole` and the user annotation to `None`. A field-wise rebuild that must
@@ -146,10 +165,6 @@ Minting a root and overwriting its ID would leave a recorded birth that no node 
 `clone_preserving_ids` is not a repair for an `Unrecorded` or `DanglingParent` leak. A duplicated
 term needs a recording around the copy and a recorded origin. Preserving its IDs would instead
 hide the missing recording and may create collisions.
-
-`run_debug_check` is a separate diagnostic-only scope: clones preserve IDs and `Expr::new`
-constructs a `PLACEHOLDER` throwaway. Nothing built in this scope may enter a live tree.
-The scope prevents diagnostic work from shifting later allocation IDs and serialized fixtures.
 
 Every duplicated arm freshens, including the first. Choosing an arm to retain the source ID by
 position assumes that arm survives; later transformations may discard it.
@@ -190,21 +205,22 @@ annotation carries one too, recorded at the span of the type expression it write
 copies, enumerates, folds and gates an occurrence as it does an expression node's id, so a `NodeId`
 names an expression node or an occurrence. Nothing in provenance reads which of the two an id names.
 
-A name appears in a term in seven ways, and the first four carry an `Occurrence`:
+A name appears in a term in eight ways, and the first five carry an `Occurrence`:
 
 | Kind | Example | Held in | Its id |
 |---|---|---|---|
 | **binding occurrence**: the name a binder introduces | `p` in `def f(p)`, `g` in `g = 10` | `TypedBinding.occurrence` | an `Occurrence` |
-| **applied occurrence held as a field**: a use of a binder bound elsewhere, written where the IR holds a name rather than a node | `out` in `out << v` | the `name_occurrence` of a `Feed`, `Define` or `MutWrite` | an `Occurrence` |
+| **applied occurrence held as a field**: a use of a binder bound elsewhere, written where the IR holds a name rather than a node | `out` in `out << v` | the `name_occurrence` of a `Feed` or `Define`, or the `occurrence` of a `Place`, a `MutWrite`'s target or a `Borrow`'s root | an `Occurrence` |
 | **label occurrence**: a record field label or a variant tag a term writes | `x` in `(x=1, y=2)`, `ok` in `` `ok(1) `` | a `Record` entry's `label_occurrence`, a `VariantCtor`'s `tag_occurrence` | an `Occurrence` |
 | **head occurrence**: the tag or constructor a `match` arm matches | `ok` in `` case `ok(v) ``, `rect` in `case Shape::rect(w, h)` | `Pattern.head_occurrence` | an `Occurrence` |
+| **projection occurrence**: the field key of a place path | `a` in `&s.a` and in `s.a := 1` | a `Place`'s `Projection::Field` | an `Occurrence` |
 | applied occurrence held as a node | `g` in `p + g`, `Shape::rect` in `Shape::rect(1, 2)` | a `Var` | the `Var`'s own `NodeId` |
-| field or method name | `x` in `p.x`, `m` in `v.m(a)` | a `Proj` or `Method`, tagged at the name | the node's own `NodeId` |
+| field or method name of a term | `x` in `p.x`, `m` in `v.m(a)` | a `Proj` or `Method`, tagged at the name | the node's own `NodeId` |
 | substituted parameter or field: a use of a name lowering binds to no binder | `q` in `def f(p, q): q`, `w` in `case Shape::rect(w, h): w`, `a` in `[a for (a, b) in ps]` | a projection tagged `lower.param_proj`, or `lower.comprehension_pattern` for a comprehension's pattern binder | the projection's own `NodeId` |
 
-The **annotation occurrence** is the fifth kind of `Occurrence`: `String` in `x: String = 5`, held
+The **annotation occurrence** is the sixth kind of `Occurrence`: `String` in `x: String = 5`, held
 in `Annotation.occurrence` inside `TypedBinding.user_annotation`. In this doc, "an occurrence" means
-any of the five, and a rule that covers fewer names them.
+any of the six, and a rule that covers fewer names them.
 
 A name written in a type has no place in a term: `Shape` in `s: Shape`, an alias, a type
 parameter, a `use` item and a module path. Lowering resolves each one and erases it, so no pass
@@ -237,6 +253,7 @@ pub struct TypedBinding {
     pub ty: Type,
     pub user_annotation: Option<Annotation>,
     pub transparency: BindingTransparency,
+    pub parameter_mode: ParameterMode,
 }
 
 pub struct Annotation {
@@ -250,20 +267,19 @@ pub struct RecordEntry {
     pub value: TypedExpr,
 }
 
-Feed { name: Name, name_occurrence: Occurrence, value: Box<TypedExpr> }   // likewise Define and MutWrite
+Feed { name: Name, name_occurrence: Occurrence, value: Box<TypedExpr> }   // likewise Define
+Place { root: Name, occurrence: Occurrence, path: Vec<Projection> }          // a MutWrite's target, a Borrow's root
 Record(Vec<RecordEntry>)
 VariantCtor { tag: Label, tag_occurrence: Occurrence, payload: Box<TypedExpr> }
 Pattern { head: PatternHead, head_occurrence: Occurrence, binding: TypedBinding, empty_payload: bool }
 ```
 
 `Occurrence` wraps a `NodeId` and gives it the two properties [Node identity](#node-identity) gives
-a `TypedExpr`'s id. Its `Clone` goes through `provenance::copy_id`, which freshens the id and
-reports the copy, or keeps the id inside `preserve_ids()`. Its `PartialEq` holds for any two
-occurrences, so an occurrence is not part of a binder's value. `TypedBinding` and `TypedExprNode`
-derive `Clone` and `PartialEq`, and a bare `NodeId` field under them would be copied verbatim by
-every clone, putting two live binders on one id, and would take part in structural equality.
-`content_hash` hashes a binder field by field (`hash_binding`), so it leaves the occurrence out
-without a change.
+a `TypedExpr`'s id. A copy of it freshens the id and reports the copy, or keeps the id, as its `Ids`
+states ([Duplication](#duplication)). Its `PartialEq` holds for any two occurrences, so an
+occurrence is not part of a binder's value. A bare `NodeId` field under `TypedBinding` or
+`TypedExprNode` would take part in their derived structural equality. `content_hash` hashes a binder
+field by field (`hash_binding`), so it leaves the occurrence out without a change.
 
 An occurrence is a field of the node, beside the name it locates, and never part of the name's value
 (`Name`, `Label`, `Type`). Those values are copied between terms and types by clones no recording
@@ -280,10 +296,9 @@ run's arguments, which linking replaces; `LetType.name`, which `uniquify` remove
 inside a `Type` (`Type::Fun`'s parameter name, a Σ witness, a record or variant
 type's labels).
 
-A multi-parameter function's parameters and the fields of a constructor pattern in a `match` arm
-bind nothing either. `uncurry_params` and `bind_parameters` substitute a projection for each use of
-the name. Both tag each substituted projection `lower.param_proj` at the span of the name the
-parameter or field declares, and keep the channel
+The fields of a constructor pattern in a `match` arm bind nothing either. `bind_parameters`
+substitutes a projection for each use of the name. It tags each substituted projection
+`lower.param_proj` at the span of the name the field declares, and keeps the channel
 [ir.md](ir.md#source-locations-on-substituted-parameter-projections) describes. A constructor's
 fields in a one-field arm and in `N::c(a, b) = v` are binders, and get binding occurrences.
 
@@ -322,11 +337,11 @@ the pattern's `PatternHead::Constructor` reaches through its `decl`.
 | Where | What the occurrence gets |
 |---|---|
 | Lowering, a name the source writes: a binder, an applied occurrence, a label, a tag, a pattern head or an annotation | A `LoweringStep::Leaf` at the span the source writes it at, labelled `lower.image`, from `LoweringContext::occurrence_at`. `AssignmentBindings` and `PrefixStmt::Bind` carry each binder's span to the site that builds its node. |
-| Lowering, a binder or an annotation the source does not write | The leaf of the tag that records its holding node (`tag_source`, `tag_image`, `tag_machinery`, `tag_predicate`), at that tag's span and label, unless the occurrence is already recorded: `__arg_tuple_N`, `__result_N`, the group-by and set binders, `OUTPUT_BINDER`, a constructor's argument, an absent payload, a `def`'s polymorphic annotation, the members and checks a module's parameters bind, the element a `for` or comprehension pattern binder takes apart, the name `_` binds. |
+| Lowering, a binder or an annotation the source does not write | The leaf of the tag that records its holding node (`tag_source`, `tag_image`, `tag_machinery`, `tag_predicate`), at that tag's span and label, unless the occurrence is already recorded: `__result_N`, the group-by and set binders, `OUTPUT_BINDER`, a constructor's argument, an absent payload, a `def`'s polymorphic annotation, the members and checks a module's parameters bind, the element a `for` or comprehension pattern binder takes apart, the name `_` binds. |
 | `uniquify` | Nothing new. It renames binders in place, so every occurrence survives, and mints none. |
-| A copy of a subtree | A fresh id and a copy row, from `Occurrence::clone`. `subst`'s transport, monomorphization and inlining need no change. |
+| A copy of a subtree | A fresh id and a copy row, from `Occurrence::duplicate`. `subst`'s transport, monomorphization and inlining need no change. |
 | A binder a pass makes | A mint under the open recording, which becomes its parent: `__anf_N`, the reads `mut_read` names, `mut_elim`'s history and writer binders. |
-| A binder a pass makes to stand for a source binder | A copy of the source binder's occurrence, by `Occurrence::clone` or `Occurrence::copied_from`, so it resolves to the written name rather than to the recording's node. |
+| A binder a pass makes to stand for a source binder | A copy of the source binder's occurrence, by `Occurrence::duplicate` or `Occurrence::copied_from`, so it resolves to the written name rather than to the recording's node. |
 | A throwaway (`Expr::throwaway`, `mem::take`) | `NodeId::PLACEHOLDER`, which the recorder ignores. |
 
 The construction helpers outside lowering (`Expr::lambda`, `let_bind`, `mut_decl`,
@@ -346,7 +361,7 @@ A binder that stands for a source binder copies that binder's occurrence:
 - `mut_elim`'s final-value binder (`Name::fresh_like(&acc.name)`) copies the applied occurrence of
   the variable's first write, which `AccumulatorVariable` carries: the variable's `MutDecl` stands
   outside the loop the pass rewrites. `channelize_cluster` keeps the defer binders' occurrences with
-  their names, and `normalize_bare_write` gives a `MutWrite`'s `name_occurrence` to the shadowing
+  their names, and `normalize_bare_write` gives a `MutWrite`'s place occurrence to the shadowing
   binder it builds.
 - `transact_phase`'s history binding copies the occurrence of the key's declaration, which
   `MutVarDecl` carries.
@@ -371,12 +386,13 @@ binder records at its name like any other binder the source writes.
 
 Every walk that enumerates the ids of a tree reaches its occurrences, through one enumeration.
 `TypedExpr::for_each_own_id` yields the node's id, the occurrence and the annotation's occurrence of
-each binder `walk_binders` reaches, the `name_occurrence` of a `Feed`, `Define` or `MutWrite`, the
-`label_occurrence` of each `Record` entry, a `VariantCtor`'s `tag_occurrence`, and each `Pattern`'s
-`head_occurrence`. It is an exhaustive match, so a binding form added to the IR fails to compile
-until it is covered. A tree-level walk built on it descends through `walk_children` and, when
-asked, through `walk_type_slots` into refinement predicates, which can hold binders: the group-by
-key predicate holds `λ x → x`.
+each binder `walk_binders` reaches, the `name_occurrence` of a `Feed` or `Define`, the occurrences
+of a `MutWrite`'s or a `Borrow`'s `Place` (its root and each field key), the `label_occurrence` of
+each `Record` entry, a `VariantCtor`'s `tag_occurrence`, and each `Pattern`'s `head_occurrence`. It
+is an exhaustive match, so a binding form added to the IR fails to compile until it is covered. A
+tree-level walk built on it descends through `walk_children` and, when asked, through
+`walk_type_slots` into refinement predicates, which can hold binders: the group-by key predicate
+holds `λ x → x`.
 
 | Walk | Route |
 |---|---|

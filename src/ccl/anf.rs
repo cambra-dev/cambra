@@ -60,18 +60,21 @@
 //! copies its definition into the type. So every chain is peeled and re-sealed
 //! one level out.
 //!
-//! **An annotated result keeps its chain in its definiens.** In `let 𝑦 : 𝑇 =
-//! body in 𝑦`, the shape a `=> 𝑇` output annotation lowers to, the binder is
-//! bound at `𝑇` rather than at its definiens, so no type names a binder sealed
-//! inside `body` and nothing needs peeling. Peeling would also move the chain
-//! ahead of the annotation, and [`crate::ccl::opaque_output`] recognizes the
-//! annotation only as the outermost term of a lambda body
-//! ([`crate::ccl::opaque_output::is_annotated_result`]). The `Lambda` arm of
-//! [`normalize`] asserts the shape survives.
+//! **An annotated `let` is peeled too.** Inference checks an annotation `𝑇`
+//! against its definiens's type. A transparent binder left in the definiens is
+//! discharged into that type, so a hoisted call `1 ▷ 𝑓` reaches the check as a
+//! term the solver reads nothing from. Peeled onto the spine, the binder is in
+//! scope at the check with its own refined type. A `=> 𝑇` output annotation
+//! lowers to `let 𝑦 : 𝑇 = body in 𝑦` as the outermost term of a lambda body,
+//! and is peeled the same way. `𝑇` names none of the temporaries peeled ahead of
+//! it, so moving them changes no type, and
+//! [`crate::ccl::opaque_output::annotated_result`] recognizes the annotation
+//! behind them. The `Lambda` arm of [`normalize_node`] asserts the shape
+//! survives.
 //!
-//! A **handle** position holds the variable rather than its value, so the
+//! A **place** position holds the variable rather than its value, so the
 //! mention there is not a read and stays where it stands
-//! ([`atomize_handle`]).
+//! ([`atomize_place`]).
 //!
 //! **A read that reaches a predicate is renamed, not hoisted** ([`name_reads`]).
 //! A comprehension's guards and sources become its cast's refinement predicate,
@@ -91,18 +94,10 @@
 //! general treatment every other node kind gets from [`normalize`] and
 //! [`atomize`]. The other three are not named at all.
 //!
-//! **The application spine.** An n-ary surface call lowers to a **curried**
-//! `Apply` spine — `f(a, b)` is `Apply(Apply(f, a), b)` — and
-//! `crate::ccl::infer::emit`'s `parameter_type` walks that nesting directly
-//! to find which declared parameter an argument lands on, which is how
-//! `emit_apply` detects a pass-by-reference `Mut` parameter past the first
-//! argument. Naively atomizing every `Apply`'s `function` position — even
-//! when it is itself part of the same curried call — would wedge a `Let`
-//! between two levels of one call and collapse the spine `parameter_type`
-//! walks, silently breaking pass-by-reference detection for calls like
-//! `bump(a + b, cnt)`. [`normalize_apply_spine`] atomizes the whole spine as
-//! one unit instead: the ultimate head and every argument are atomized
-//! independently, and their bindings thread up to wrap the whole spine.
+//! **The application spine.** A call with several parameters has one tuple argument.
+//! `normalize_apply_spine` atomizes its components while keeping borrowed operands as
+//! places, then threads their bindings around the call. Place checking sees the loans
+//! and captured capabilities of that call together.
 //!
 //! **A statement's effect.** `MutWrite`, `For`, `Case`, `Feed` and `Define`
 //! mean nothing except as the `expr` an `ExprStmt` sequences — `mut_elim`
@@ -175,14 +170,18 @@
 //! buried under a `Let` again, which this pass cannot prevent since it runs
 //! before that substitution exists.
 
+use crate::ccl::infer::solver::Closed;
+use crate::ccl::infer::solver::Vars;
+use crate::ccl::place::Place;
 use std::collections::HashMap;
 
+use crate::ccl::Duplicate;
 use crate::ccl::Occurrence;
 use crate::ccl::RecordEntry;
 use crate::ccl::{
     BindingTransparency, Branch, Expr, Name, Type, TypedBinding, TypedExprNode,
     ccl_utils::is_free,
-    mut_scope::{Muts, is_mut_var, under_param, with},
+    mut_scope::{self, Muts, is_mut_var, under_params, with_storage},
     opaque_output::is_annotated_result,
     provenance::{self, Nature},
     subst::Subst,
@@ -201,10 +200,13 @@ pub fn run(expr: Expr) -> Expr {
     let out = {
         let _g = provenance::enter(root_id, "anf.hoist", Nature::Machinery);
         let mut expr = expr;
+        crate::ccl::place::resolve_borrow_bindings(&mut expr);
         if holds_raise(&expr) {
             short_circuits_as_branches(&mut expr);
         }
-        normalize(expr, &Muts::new())
+        let muts = Muts::new();
+        let normalized = normalize(expr, &muts);
+        share_collection_reads(normalized)
     };
     #[cfg(debug_assertions)]
     debug_assert_flat_spines(&out);
@@ -221,8 +223,14 @@ pub fn run(expr: Expr) -> Expr {
 /// [`read_respelling`](crate::ccl::mut_read::read_respelling) spells as its variable. Like
 /// `read_respelling`, this is for diagnostics only. It is applied before `read_respelling`,
 /// because a temp's definition can name a read's binder.
-pub fn temp_respelling(expr: &Expr) -> Subst {
-    fn go(expr: &Expr, env: &mut HashMap<Name, Expr>) {
+pub fn temp_respelling(expr: &Expr, ids: crate::ccl::Ids) -> Subst {
+    temp_respelling_in(&mut Closed::default(), expr, ids)
+}
+
+/// [`temp_respelling`] inside a typing run, of a tree that holds the run's variables, each read
+/// through `solver`.
+pub(crate) fn temp_respelling_in(vars: &mut dyn Vars, expr: &Expr, ids: crate::ccl::Ids) -> Subst {
+    fn go(vars: &mut dyn Vars, expr: &Expr, env: &mut HashMap<Name, Expr>, ids: crate::ccl::Ids) {
         if let TypedExprNode::Let {
             binding,
             bound_expr,
@@ -231,7 +239,8 @@ pub fn temp_respelling(expr: &Expr) -> Subst {
             && binding.name.is_anf_temp()
             && binding.transparency == BindingTransparency::Transparent
         {
-            let mut definition = Subst::discharge_env_in_place((**bound_expr).clone(), env);
+            let mut definition =
+                Subst::discharge_env_in_place_in(vars, (**bound_expr).copied(ids), env, ids);
             // A loop source's `elements` call over a structural collection is the collection,
             // as coalescing reads it.
             if let Some(collection) =
@@ -246,11 +255,65 @@ pub fn temp_respelling(expr: &Expr) -> Subst {
             }
             env.insert(binding.name.clone(), definition);
         }
-        expr.walk_children(|child| go(child, env));
+        expr.walk_children(|child| go(vars, child, env, ids));
     }
     let mut env = HashMap::new();
-    go(expr, &mut env);
-    Subst::discharging(&env)
+    go(vars, expr, &mut env, ids);
+    Subst::discharging(&env, ids)
+}
+
+/// `e` with each temp that names a collection read an enclosing temp already names replaced by
+/// that temp: `let 𝑡₂ = xs ▷ Iterable::elements` inside the body of
+/// `let 𝑡₁ = xs ▷ Iterable::elements` is dropped, and its reads, the types holding it included,
+/// read `𝑡₁`.
+///
+/// A comprehension's domain is refined by predicates that hold its source's temp. Two
+/// comprehensions over one variable with one filter then state one domain, and a join of them
+/// compares equal (`src/ccl/design/type-inference.md`, "A variable base takes a guarded bound"). Only
+/// a read of an immutable variable by a trait that reads collections is shared: it is the
+/// variable's value through one function, the same wherever it is evaluated. A mutable
+/// variable's read depends on where it stands.
+fn share_collection_reads(e: Expr) -> Expr {
+    /// The variable and function of a collection read `𝑣 ▷ Trait::𝑓`, the key two reads share.
+    fn collection_read(e: &Expr, mutable: &Muts) -> Option<(Name, smol_str::SmolStr)> {
+        let TypedExprNode::Apply { function, argument } = &e.node else {
+            return None;
+        };
+        let TypedExprNode::TraitFn {
+            trait_, function, ..
+        } = &function.node
+        else {
+            return None;
+        };
+        let TypedExprNode::Var(v) = &argument.node else {
+            return None;
+        };
+        (trait_.reads_collections() && !mutable.contains(v)).then(|| (v.clone(), function.clone()))
+    }
+    fn go(mut e: Expr, named: &mut Vec<((Name, smol_str::SmolStr), Name)>, mutable: &Muts) -> Expr {
+        if let TypedExprNode::Let {
+            binding,
+            bound_expr,
+            body,
+        } = &mut e.node
+            && binding.name.is_anf_temp()
+            && let Some(key) = collection_read(bound_expr, mutable)
+        {
+            if let Some((_, earlier)) = named.iter().find(|(k, _)| *k == key) {
+                let renamed = Subst::rename(binding.name.clone(), earlier.clone()).apply_expr(body);
+                return go(renamed, named, mutable);
+            }
+            named.push((key, binding.name.clone()));
+            let taken = std::mem::take(&mut **body);
+            **body = go(taken, named, mutable);
+            named.pop();
+            return e;
+        }
+        e.walk_children_mut(|c| *c = go(std::mem::take(c), named, mutable));
+        e
+    }
+    let mutable = mut_scope::bound_in(&e);
+    go(e, &mut Vec::new(), &mutable)
 }
 
 /// Whether `e` holds a `raise` anywhere.
@@ -305,6 +368,7 @@ fn short_circuits_as_branches(e: &mut Expr) {
                 body: otherwise,
             },
         ],
+        refuted: Vec::new(),
     };
 }
 
@@ -323,6 +387,7 @@ fn is_atomic(e: &Expr, muts: &Muts) -> bool {
     }
     match &e.node {
         TypedExprNode::Lit(_)
+        | TypedExprNode::Borrow(_)
         | TypedExprNode::Var(_)
         | TypedExprNode::Source(..)
         | TypedExprNode::LoadFrom(_)
@@ -374,7 +439,7 @@ pub(crate) fn is_atomic_term(e: &Expr) -> bool {
 fn normalize(e: Expr, muts: &Muts) -> Expr {
     // One stack frame per node over the whole tree; grow on demand, as the other
     // pass-level walks do.
-    stacker::maybe_grow(512 * 1024, 1024 * 1024, || match &e.node {
+    crate::util::ensure_sufficient_stack(|| match &e.node {
         TypedExprNode::Let { .. } => normalize_let(e, muts),
         TypedExprNode::ExprStmt { .. } => normalize_expr_stmt(e, muts),
         _ => normalize_node(e, muts),
@@ -400,11 +465,9 @@ fn rebuilt_as(
 
 /// [`normalize`] of a `let`. A read sealed in the definiens moves ahead of the `let`
 /// ([`peel`]): the binding's type is refined by its definiens, and a read binder sealed inside
-/// it is opaque, so the type would name a binder out of scope at every use. An annotated
-/// result is bound at its annotation, so its chain stays in the definiens (module docs).
+/// it is opaque, so the type would name a binder out of scope at every use.
 fn normalize_let(e: Expr, muts: &Muts) -> Expr {
     let id = e.node_id();
-    let annotated_result = is_annotated_result(&e);
     let Expr {
         node:
             TypedExprNode::Let {
@@ -421,12 +484,13 @@ fn normalize_let(e: Expr, muts: &Muts) -> Expr {
         unreachable!("`normalize` dispatches only a `let` here")
     };
     let bound_expr = normalize(*bound_expr, muts);
-    let (binds, bound_expr) = if annotated_result {
-        (Vec::new(), bound_expr)
+    let (binds, bound_expr) = peel(bound_expr);
+    let inner = if binding.parameter_mode == crate::ccl::place::ParameterMode::Borrow {
+        under_params(muts, std::slice::from_ref(&binding))
     } else {
-        peel(bound_expr)
+        std::borrow::Cow::Borrowed(muts)
     };
-    let body = normalize(*body, muts);
+    let body = normalize(*body, &inner);
     let_chain(
         binds,
         rebuilt_as(
@@ -547,6 +611,10 @@ fn normalize_node(e: Expr, muts: &Muts) -> Expr {
                 }),
             )
         }
+        TypedExprNode::Borrow(place) => {
+            let (binds, place) = atomize_place_indices(place, muts);
+            let_chain(binds, rebuild(TypedExprNode::Borrow(place)))
+        }
         TypedExprNode::Lit(_)
         | TypedExprNode::Var(_)
         | TypedExprNode::Source(..)
@@ -567,19 +635,19 @@ fn normalize_node(e: Expr, muts: &Muts) -> Expr {
             let_chain(binds, spine)
         }
 
-        TypedExprNode::Lambda { param, body } => {
-            let inner = under_param(muts, &param);
+        TypedExprNode::Lambda { params, body } => {
+            let inner = under_params(muts, &params);
             let annotated = is_annotated_result(&body);
             let body = normalize(*body, &inner);
             debug_assert!(
                 !annotated || is_annotated_result(&body),
-                "anf: a lambda body's output annotation must stay its outermost term, \
-                 got a {}",
+                "anf: a lambda body's output annotation must stay its outermost term \
+                 after the temporaries peeled ahead of it, got a {}",
                 body.node.kind_name()
             );
             rebuild(TypedExprNode::Lambda {
                 body: Box::new(body),
-                param,
+                params,
             })
         }
 
@@ -619,7 +687,12 @@ fn normalize_node(e: Expr, muts: &Muts) -> Expr {
             )
         }
 
-        TypedExprNode::BinOp { left, op, right } => {
+        TypedExprNode::BinOp {
+            left,
+            op,
+            right,
+            obligation,
+        } => {
             let (mut binds, left) = atomize(*left, muts);
             let (right_binds, right) = atomize(*right, muts);
             binds.extend(right_binds);
@@ -629,15 +702,16 @@ fn normalize_node(e: Expr, muts: &Muts) -> Expr {
                     left: Box::new(left),
                     op,
                     right: Box::new(right),
+                    obligation,
                 }),
             )
         }
 
-        TypedExprNode::UnaryOp(op, operand) => {
+        TypedExprNode::UnaryOp(op, operand, obligation) => {
             let (binds, operand) = atomize(*operand, muts);
             let_chain(
                 binds,
-                rebuild(TypedExprNode::UnaryOp(op, Box::new(operand))),
+                rebuild(TypedExprNode::UnaryOp(op, Box::new(operand), obligation)),
             )
         }
 
@@ -660,6 +734,11 @@ fn normalize_node(e: Expr, muts: &Muts) -> Expr {
         TypedExprNode::Tuple(elts) => {
             let (binds, elts) = atomize_list(elts, muts);
             let_chain(binds, rebuild(TypedExprNode::Tuple(elts)))
+        }
+
+        TypedExprNode::Arguments(elts) => {
+            let (binds, elts) = atomize_list(elts, muts);
+            let_chain(binds, rebuild(TypedExprNode::Arguments(elts)))
         }
 
         // Lowering builds both of these directly (a `for` loop desugars to
@@ -716,13 +795,15 @@ fn normalize_node(e: Expr, muts: &Muts) -> Expr {
             )
         }
 
-        // A constructor's payload is an operand like a tagged variant's.
+        // A constructor's payload is an operand like a tagged variant's. The payload of a
+        // constructor of several parameters is the tuple of them, which stays where it stands,
+        // its parameters' annotations what discharged its refinements.
         TypedExprNode::NominalCtor {
             decl,
             ctor,
             payload,
         } => {
-            let (binds, payload) = atomize(*payload, muts);
+            let (binds, payload) = atomize_tuple_elements(*payload, muts);
             let_chain(
                 binds,
                 rebuild(TypedExprNode::NominalCtor {
@@ -769,29 +850,14 @@ fn normalize_node(e: Expr, muts: &Muts) -> Expr {
             )
         }
 
-        TypedExprNode::MutWrite {
-            name_occurrence,
-            name,
-            key,
-            value,
-        } => {
-            let mut binds = Vec::new();
-            let key = match key {
-                Some(key) => {
-                    let (key_binds, key) = atomize(*key, muts);
-                    binds.extend(key_binds);
-                    Some(Box::new(key))
-                }
-                None => None,
-            };
+        TypedExprNode::MutWrite { place, value } => {
+            let (mut binds, place) = atomize_place_indices(place, muts);
             let (value_binds, value) = atomize(*value, muts);
             binds.extend(value_binds);
             let_chain(
                 binds,
                 rebuild(TypedExprNode::MutWrite {
-                    name_occurrence,
-                    name,
-                    key,
+                    place,
                     value: Box::new(value),
                 }),
             )
@@ -815,12 +881,14 @@ fn normalize_node(e: Expr, muts: &Muts) -> Expr {
         }
         TypedExprNode::Run { .. } => unreachable!("linking expands every `Run`"),
         TypedExprNode::MutDecl {
+            storage,
             binding,
             init,
             body,
         } => {
-            let inner = with(muts, &binding.name);
+            let inner = with_storage(muts, &binding, storage);
             rebuild(TypedExprNode::MutDecl {
+                storage,
                 init: Box::new(normalize(*init, muts)),
                 body: Box::new(normalize(*body, &inner)),
                 binding,
@@ -850,7 +918,12 @@ fn normalize_node(e: Expr, muts: &Muts) -> Expr {
             )
         }
 
-        TypedExprNode::Begin { body, commits_on } => rebuild(TypedExprNode::Begin {
+        TypedExprNode::Begin {
+            domain,
+            body,
+            commits_on,
+        } => rebuild(TypedExprNode::Begin {
+            domain,
             body: Box::new(normalize(*body, muts)),
             commits_on,
         }),
@@ -858,6 +931,7 @@ fn normalize_node(e: Expr, muts: &Muts) -> Expr {
         TypedExprNode::Case {
             scrutinee,
             branches,
+            refuted,
         } => {
             // The scrutinee is **not** named. A `match` on a dependent result
             // — `match c[k]:` — carries the key's discharge in its own type,
@@ -883,6 +957,7 @@ fn normalize_node(e: Expr, muts: &Muts) -> Expr {
                 rebuild(TypedExprNode::Case {
                     scrutinee,
                     branches,
+                    refuted,
                 }),
             )
         }
@@ -964,33 +1039,37 @@ fn bind_sources_ahead(
 /// comprehension's guard or source, which `crate::ccl::comprehension` places in
 /// one, and a refined cast, whose target holds a copy of its value. The rename
 /// reaches the predicates `e`'s types carry, so a cast's two copies stay equal.
-/// Every mention is a read, the [`atomize_handle`] positions included: a
-/// pass-by-reference callee writes, and neither term performs a write.
+/// Borrow operands and `await_final` operands retain their place identity.
+/// Ordinary variable occurrences and quoted value terms become named reads.
 fn name_reads(e: &mut Expr, muts: &Muts, reads: &mut Vec<(Name, Name)>) {
-    let mut read: Vec<&Name> = muts.iter().filter(|m| is_free(m, e)).collect();
-    if read.is_empty() {
-        return;
-    }
-    // Sorted, so the bindings land in an order the program decides.
-    read.sort();
-    let mut rename = Subst::id();
-    for variable in read {
-        let temp = match reads.iter().find(|(r, _)| r == variable) {
+    let retains_place = |e: &Expr| {
+        matches!(&e.node, TypedExprNode::Apply { function, .. }
+                if matches!(function.node, TypedExprNode::Builtin(crate::ccl::Builtin::AwaitFinal)))
+    };
+    let memo = crate::ccl::ccl_utils::PredMemo::new();
+    crate::ccl::ccl_utils::walk_nodes_mut(e, &memo, &|e| !retains_place(e), &mut |e| {
+        let TypedExprNode::Var(name) = &mut e.node else {
+            return false;
+        };
+        if !muts.contains(name) {
+            return false;
+        }
+        let temp = match reads.iter().find(|(variable, _)| variable == name) {
             Some((_, temp)) => temp.clone(),
             None => {
                 let temp = Name::anf_temp();
-                reads.push((variable.clone(), temp.clone()));
+                reads.push((name.clone(), temp.clone()));
                 temp
             }
         };
-        rename = rename.extended_rename(variable.clone(), temp);
-    }
-    rename.rewrite_expr(e);
+        *name = temp;
+        true
+    });
 }
 
 /// Replace each `await_final` of a mutable variable in `muts` within `e` by a reference to
 /// a fresh binder, adding to `awaits` the binding of that binder to the await, for a term
-/// [`name_reads`] names the reads of. The await's operand is the variable's handle, which
+/// [`name_reads`] names the reads of. The await's operand is the variable's place, which
 /// no read may replace, and its value is an ordinary value.
 fn name_awaits(e: &mut Expr, muts: &Muts, awaits: &mut Vec<(TypedBinding, Expr)>) {
     if let TypedExprNode::Apply { argument, function } = &e.node
@@ -1025,6 +1104,17 @@ fn read_bindings(reads: Vec<(Name, Name)>) -> Vec<(TypedBinding, Expr)> {
             )
         })
         .collect()
+}
+
+/// The root is a declaration reference. Only the index terms are value operands.
+fn atomize_place_indices(mut place: Place, muts: &Muts) -> (Vec<(TypedBinding, Expr)>, Place) {
+    let mut binds = Vec::new();
+    for key in place.indices_mut() {
+        let (key_binds, atom) = atomize(std::mem::take(key), muts);
+        binds.extend(key_binds);
+        *key = atom;
+    }
+    (binds, place)
 }
 
 /// Normalize `e` and, if the result is not atomic, hoist it into one fresh
@@ -1094,24 +1184,9 @@ fn peel(mut e: Expr) -> (Vec<(TypedBinding, Expr)>, Expr) {
     }
 }
 
-/// [`atomize`], except at a **handle position**: a bare reference to a mutable
-/// variable is left exactly where it stands.
-///
-/// A read is named to put it in sequence with the writes around it
-/// ([`is_atomic`]), but two of the three positions a handle survives in are not
-/// reads at all (`src/ccl/design/mutability.md`, "A mutable variable read is an
-/// explicit operation"): an application's argument, where `emit_apply` relates
-/// a bare reference to a `Mut` parameter, and an application's function, which
-/// is where a proven keyed read `m[k]!` puts the collection. Naming either leaves
-/// the recognizer a `Var` it cannot read through, so each keeps whatever ordering
-/// it had.
-///
-/// Which argument positions are pass-by-reference is not knowable here —
-/// it is a question about the callee's parameter, and inference has not run
-/// (`crate::ccl::mut_read`, "What ends a segment"). So a read in an argument
-/// position is still performed at the call, after any write an argument beside
-/// it performs.
-fn atomize_handle(e: Expr, muts: &Muts) -> (Vec<(TypedBinding, Expr)>, Expr) {
+/// Retain a whole mutable place in an explicit borrow or an `await_final` operand.
+/// Ordinary arguments are value positions; [`atomize`] names their reads in source order.
+fn atomize_place(e: Expr, muts: &Muts) -> (Vec<(TypedBinding, Expr)>, Expr) {
     if is_mut_var(&e, muts) {
         return (Vec::new(), e);
     }
@@ -1168,29 +1243,14 @@ fn atomize_stmt_effect(expr: Expr, muts: &Muts) -> (Vec<(TypedBinding, Expr)>, E
         out
     };
     match expr.node {
-        TypedExprNode::MutWrite {
-            name_occurrence,
-            name,
-            key,
-            value,
-        } => {
-            let mut binds = Vec::new();
-            let key = match key {
-                Some(key) => {
-                    let (key_binds, key) = atomize(*key, muts);
-                    binds.extend(key_binds);
-                    Some(Box::new(key))
-                }
-                None => None,
-            };
+        TypedExprNode::MutWrite { place, value } => {
+            let (mut binds, place) = atomize_place_indices(place, muts);
             let (value_binds, value) = atomize(*value, muts);
             binds.extend(value_binds);
             (
                 binds,
                 rebuild(TypedExprNode::MutWrite {
-                    name_occurrence,
-                    name,
-                    key,
+                    place,
                     value: Box::new(value),
                 }),
             )
@@ -1215,6 +1275,7 @@ fn atomize_stmt_effect(expr: Expr, muts: &Muts) -> (Vec<(TypedBinding, Expr)>, E
         TypedExprNode::Case {
             scrutinee,
             branches,
+            refuted,
         } => {
             let (binds, scrutinee) = match scrutinee {
                 Some(scrutinee) => {
@@ -1236,6 +1297,7 @@ fn atomize_stmt_effect(expr: Expr, muts: &Muts) -> (Vec<(TypedBinding, Expr)>, E
                 rebuild(TypedExprNode::Case {
                     scrutinee,
                     branches,
+                    refuted,
                 }),
             )
         }
@@ -1282,6 +1344,11 @@ fn atomize_stmt_effect(expr: Expr, muts: &Muts) -> (Vec<(TypedBinding, Expr)>, E
 /// above accumulates them in.
 fn let_chain(binds: Vec<(TypedBinding, Expr)>, tail: Expr) -> Expr {
     binds.into_iter().rev().fold(tail, |body, (binding, def)| {
+        // A binding is minted where its binder was: this pass's own temps where it hoisted them,
+        // and the one lowering gives a group-by's collection at the group-by
+        // (`crate::ccl::lower::exprs`'s `bind_grouped`), so an error at that binding points at
+        // the call the program wrote.
+        let _g = provenance::enter(binding.occurrence.id(), "anf.hoist", Nature::Machinery);
         Expr::let_in(binding, def, body)
     })
 }
@@ -1324,6 +1391,29 @@ fn atomize_tuple_elements(e: Expr, muts: &Muts) -> (Vec<(TypedBinding, Expr)>, E
     (binds, out)
 }
 
+/// Atomize `e`, a call's argument list ([`TypedExprNode::Arguments`]), in place: each argument
+/// passes to one parameter, so the list stays where it stands with each argument atomized as an
+/// operand ([`atomize`]). A mutable variable is read,
+/// and its read is named in written order as any operand's is.
+fn atomize_arguments(e: Expr, muts: &Muts) -> (Vec<(TypedBinding, Expr)>, Expr) {
+    let id = e.node_id();
+    let ty = e.ty;
+    let annotation = e.user_annotation;
+    let TypedExprNode::Arguments(elts) = e.node else {
+        unreachable!("guarded above")
+    };
+    let mut binds = Vec::new();
+    let mut out = Vec::with_capacity(elts.len());
+    for elt in elts {
+        let (elt_binds, elt) = atomize(elt, muts);
+        binds.extend(elt_binds);
+        out.push(elt);
+    }
+    let mut list = Expr::preserve(id, TypedExprNode::Arguments(out)).with_ty(ty);
+    list.user_annotation = annotation;
+    (binds, list)
+}
+
 /// Normalize an `Apply` spine as one unit: walk `function` through nested
 /// `Apply`s to the head, atomizing the head and every argument, threading
 /// every level's hoisted bindings up to the caller instead of sealing them
@@ -1335,7 +1425,7 @@ fn normalize_apply_spine(e: Expr, muts: &Muts) -> (Vec<(TypedBinding, Expr)>, Ex
         // The spine bottoms out at a non-`Apply` head: atomize it like any
         // other value in a position that must be atomic (its own bindings,
         // if any, still thread up rather than sealing here).
-        return atomize_handle(e, muts);
+        return atomize_place(e, muts);
     }
     let id = e.node_id();
     let ty = e.ty.clone();
@@ -1347,8 +1437,15 @@ fn normalize_apply_spine(e: Expr, muts: &Muts) -> (Vec<(TypedBinding, Expr)>, Ex
     let (mut binds, function) = normalize_apply_spine(*function, muts);
     let (arg_binds, argument) = if takes_its_argument_as_a_tuple_term(&function) {
         atomize_tuple_elements(*argument, muts)
+    } else if matches!(argument.node, TypedExprNode::Arguments(_)) {
+        atomize_arguments(*argument, muts)
+    } else if matches!(
+        function.node,
+        TypedExprNode::Builtin(crate::ccl::Builtin::AwaitFinal)
+    ) {
+        atomize_place(*argument, muts)
     } else {
-        atomize_handle(*argument, muts)
+        atomize(*argument, muts)
     };
     binds.extend(arg_binds);
     let mut rebuilt = Expr::preserve(
@@ -1374,8 +1471,7 @@ fn debug_assert_flat_spines(e: &Expr) {
     // A refined `Cast`'s value is left exactly as lowering built it (see the
     // `Cast` arm), so this pass has no claim to make about the spines inside
     // it — a `Case`-headed application there is the shape lowering emits for a
-    // conditional generator source, and `parameter_type` reads such a head's
-    // own `.ty`. What the assertion is about is a wrapper *this pass* minted.
+    // conditional generator source. The assertion concerns wrappers this pass mints.
     if let TypedExprNode::Cast { target, .. } = &e.node
         && target.carries_refinement()
     {
@@ -1393,7 +1489,7 @@ fn debug_assert_flat_spines(e: &Expr) {
                     | TypedExprNode::For { .. }
             ),
             "anf: a Let/statement wrapper reached an Apply's function position at {:?} — \
-             this wedges the application spine that infer::emit's parameter_type walks",
+             borrowing calls must retain their complete application spine",
             function.node.kind_name()
         );
     }
@@ -1415,7 +1511,7 @@ mod tests {
     }
 
     fn lit(n: i64) -> Expr {
-        Expr::lit(Lit::Int(n))
+        Expr::lit(Lit::int(n))
     }
 
     #[test]
@@ -1446,7 +1542,7 @@ mod tests {
     #[test]
     fn both_atoms_needs_no_binding() {
         let e = Expr::binop(var("a"), ADD, var("b"));
-        let out = run(e.clone());
+        let out = run(e.duplicate());
         assert_eq!(out, e);
     }
 
@@ -1495,7 +1591,7 @@ mod tests {
             Type::Hole,
             var("x"),
         );
-        let e = Expr::apply(lam.clone(), var("map"));
+        let e = Expr::apply(lam.duplicate(), var("map"));
         let out = run(e);
         // The lambda argument needs no naming; it stays inline.
         let TypedExprNode::Apply { argument, .. } = out.node else {
@@ -1538,10 +1634,10 @@ mod tests {
     }
 
     /// `λ p → let y : Int = (x, x ▷ f) in y`: the read of `x` is named ahead of
-    /// the call inside `y`'s definiens, and the annotated `let` stays the
-    /// lambda body's outermost term.
+    /// the call, both are peeled onto the spine ahead of `y`, and the annotated
+    /// `let` is the lambda body's term after them.
     #[test]
-    fn a_read_stays_inside_an_annotated_result() {
+    fn a_read_is_peeled_ahead_of_an_annotated_result() {
         let x = Name::fresh("x");
         let y = Name::fresh("y");
         let call = Expr::apply(Expr::var(x.clone()), var("f"));
@@ -1566,25 +1662,33 @@ mod tests {
         };
         assert!(
             is_annotated_result(body),
-            "the annotation stays outermost: {}",
+            "the annotation follows the peeled temporaries: {}",
             symbolic(body)
         );
-        let TypedExprNode::Let { bound_expr, .. } = &body.node else {
-            unreachable!("an annotated result is a Let")
-        };
-        let s = symbolic(bound_expr);
+        let s = symbolic(body);
+        let annotated =
+            crate::ccl::opaque_output::annotated_result(body).expect("the annotated let survives");
+        assert!(
+            symbolic(annotated).starts_with("let y = (__anf, __anf)"),
+            "the definiens is atomic: {s}"
+        );
         assert!(
             s.contains("__anf = x") && s.find("= x").unwrap() < s.find("▷ f").unwrap(),
-            "the read is named ahead of the call, inside the definiens: {s}"
+            "the read is named ahead of the call, both ahead of the annotation: {s}"
         );
     }
 
-    /// An application's argument is a handle position: a bare read there is
-    /// what `emit_apply` relates to a `Mut` parameter, so it stays.
+    /// A borrow preserves its place while an ordinary argument names a value read.
     #[test]
-    fn a_read_in_an_argument_position_stays_bare() {
+    fn a_borrow_in_an_argument_position_stays_bare() {
         let x = Name::fresh("x");
-        let out = run(accumulator(&x, Expr::apply(Expr::var(x.clone()), var("g"))));
+        let out = run(accumulator(
+            &x,
+            Expr::apply(
+                Expr::borrow(Place::whole(x.clone(), Occurrence::mint())),
+                var("g"),
+            ),
+        ));
         let s = symbolic(&out);
         assert!(!s.contains("__anf"), "nothing is named: {s}");
     }
@@ -1599,13 +1703,15 @@ mod tests {
             body: lit(1),
         };
         let case = Expr::new(TypedExprNode::Case {
-            scrutinee: Some(Box::new(scrutinee.clone())),
+            scrutinee: Some(Box::new(scrutinee.duplicate())),
             branches: vec![branch],
+            refuted: Vec::new(),
         });
         let out = run(case);
         let TypedExprNode::Case {
             scrutinee: out_scrutinee,
             branches,
+            ..
         } = out.node
         else {
             panic!("expected the Case with no Let around it");

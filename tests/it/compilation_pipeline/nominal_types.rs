@@ -1,5 +1,5 @@
 //! Nominal types: `type` declarations and their constructors (`docs/chl-spec.md`,
-//! "6.8 Nominal types and methods [Decided]").
+//! "6.8 Nominal types and methods").
 //!
 //! A nominal value is held as its constructor's name and argument, so a program whose
 //! value is one observes the tagged value the constructor built.
@@ -10,8 +10,223 @@ use rstest::rstest;
 use cambra::ccl::FieldKey;
 use cambra::interpreter::Value;
 
-use super::helpers::{check_compile_error, check_scalar, make_record, make_tuple};
+use super::helpers::{
+    check_compile_error, check_program_scalar, check_scalar, make_record, make_tuple,
+};
 use super::modules::{compile_errors, program, report_count};
+
+#[rstest]
+#[case::whole_receiver(indoc! {r#"
+    type Counter = Int
+    impl Counter:
+        def inc(self: Mut(Counter), n: Int):
+            self := Counter::new(self.extract() + n)
+    c: Mut(Counter) := Counter::new(1)
+    &c.inc(2)
+    c.extract()
+"#}, 3)]
+#[case::inferred_receiver(indoc! {r#"
+    type Counter = Int
+    impl Counter:
+        def inc(self, n: Int):
+            self := Counter::new(self.extract() + n)
+    c: Mut(Counter) := Counter::new(1)
+    &c.inc(2)
+    c.extract()
+"#}, 3)]
+#[case::projected_receiver(indoc! {r#"
+    type Counter = Int
+    impl Counter:
+        def inc(self: Mut(Counter), n: Int):
+            self := Counter::new(self.extract() + n)
+    r: Mut({c: Counter, tag: Int}) := (c=Counter::new(2), tag=7)
+    &r.c.inc(3)
+    r.c.extract() * 10 + r.tag
+"#}, 57)]
+#[case::forwarded_receiver(indoc! {r#"
+    type Counter = Int
+    impl Counter:
+        def inc(self: Mut(Counter), n: Int):
+            self := Counter::new(self.extract() + n)
+        def twice(self):
+            &self.inc(2)
+            &self.inc(3)
+    c: Mut(Counter) := Counter::new(1)
+    &c.twice()
+    c.extract()
+"#}, 6)]
+#[case::qualified_call(indoc! {r#"
+    type Counter = Int
+    def Counter::inc(self: Mut(Counter), n: Int):
+        self := Counter::new(self.extract() + n)
+    c: Mut(Counter) := Counter::new(2)
+    Counter::inc(&c, 3)
+    c.extract()
+"#}, 5)]
+#[case::generic_receiver(indoc! {r#"
+    type Box(T):
+        boxed(T)
+    impl Box(T):
+        def replace(self: Mut(Box(T)), v: T):
+            self := Box::boxed(v)
+    b: Mut(Box(Int)) := Box::boxed(2)
+    &b.replace(9)
+    match b:
+        case Box::boxed(v):
+            v
+"#}, 9)]
+#[case::borrowed_argument(indoc! {r#"
+    type Counter = Int
+    def Counter::add_to(self, total: Mut(Int)):
+        total += self.extract()
+    total := 1
+    Counter::new(2).add_to(&total)
+    Counter::add_to(Counter::new(4), &total)
+    total
+"#}, 7)]
+#[case::disjoint_receiver_and_argument(indoc! {r#"
+    type Counter = Int
+    impl Counter:
+        def transfer(self: Mut(Counter), total: Mut(Int)):
+            total += self.extract()
+            self := Counter::new(0)
+    r: Mut({c: Counter, total: Int}) := (c=Counter::new(2), total=5)
+    &r.c.transfer(&r.total)
+    r.c.extract() * 10 + r.total
+"#}, 7)]
+#[case::inferred_forwarding_parameter(indoc! {r#"
+    type Counter = Int
+    impl Counter:
+        def inc(self: Mut(Counter)):
+            self := Counter::new(self.extract() + 1)
+    def bump(x):
+        before = Counter::extract(x)
+        &x.inc()
+        before
+    c: Mut(Counter) := Counter::new(2)
+    old = bump(&c)
+    old * 10 + c.extract()
+"#}, 23)]
+#[case::indexed_receiver(indoc! {r#"
+    type Counter = Int
+    impl Counter:
+        def inc(self: Mut(Counter)):
+            self := Counter::new(self.extract() + 1)
+    def pick(c: Mut(Int)) => {Int where _ == 0}:
+        c += 1
+        0
+    calls: Mut(Int) := 0
+    r: Mut(Array(2, Counter)) := [Counter::new(4), Counter::new(5)]
+    &r[int_to_uint(pick(&calls))].inc()
+    calls * 100 + r[int_to_uint(0)]!.extract() * 10 + r[int_to_uint(1)]!.extract()
+"#}, 155)]
+#[case::transaction(indoc! {r#"
+    type Counter = Int
+    impl Counter:
+        def inc(self: Mut(Counter), n: Int):
+            self := Counter::new(self.extract() + n)
+    c: Cell(Counter) := Counter::new(2)
+    with begin():
+        &c.inc(3)
+    await_final(c).extract()
+"#}, 5)]
+#[case::unannotated_transactional_receiver(indoc! {r#"
+    type Counter = Int
+    impl Counter:
+        def inc(self, n: Int):
+            self := Counter::new(self.extract() + n)
+    c: Cell(Counter) := Counter::new(2)
+    with begin():
+        &c.inc(3)
+    await_final(c).extract()
+"#}, 5)]
+#[case::feed_argument(indoc! {r#"
+    type Counter = Int
+    impl Counter:
+        def emit(self, dst: Feed(Int)):
+            dst << self.extract()
+    dst: Feed(Int)
+    Counter::new(2).emit(&dst)
+    Counter::new(5).emit(&dst)
+    sum(dst)
+"#}, 7)]
+fn borrowed_methods(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::int(expected));
+}
+
+#[rstest]
+#[case::missing_marker(indoc! {r#"
+    type Counter = Int
+    def Counter::inc(self: Mut(Counter)):
+        self := Counter::new(self.extract() + 1)
+    c: Mut(Counter) := Counter::new(1)
+    c.inc()
+    c
+"#}, "parameter that borrows")]
+#[case::immutable_receiver(indoc! {r#"
+    type Counter = Int
+    def Counter::inc(self: Mut(Counter)):
+        self := Counter::new(self.extract() + 1)
+    c = Counter::new(1)
+    &c.inc()
+    c
+"#}, "cannot borrow")]
+#[case::overlapping_receiver_and_argument(indoc! {r#"
+    type Counter = Int
+    impl Counter:
+        def combine(self: Mut(Counter), other: Mut(Counter)):
+            self := Counter::new(self.extract() + other.extract())
+            other := Counter::new(0)
+    c: Mut(Counter) := Counter::new(2)
+    &c.combine(&c)
+    c
+"#}, "reached twice")]
+#[case::parameterised_receiver_borrowed(indoc! {r#"
+    type Box(T) = T
+    def Box::replace(T, self: Mut(Box(Int)), v: T):
+        self := Box::new(v)
+    1
+"#}, "self: Mut(Box(T))")]
+#[case::wrong_receiver_type(indoc! {r#"
+    type Counter = Int
+    type Price = Int
+    def Counter::inc(self: Mut(Price)):
+        self := Price::new(1)
+    1
+"#}, "self: Mut(Counter)")]
+#[case::unspecified_nominal_receiver(indoc! {r#"
+    type Counter = Int
+    impl Counter:
+        def inc(self: Mut(Counter)):
+            self := Counter::new(self.extract() + 1)
+    def bump(x):
+        &x.inc()
+    c: Mut(Counter) := Counter::new(2)
+    bump(&c)
+    c
+"#}, "annotate the receiver with a nominal type")]
+#[case::module_state_capture(indoc! {r#"
+    type Counter = Int
+    stock: Cell(Int) := 0
+    def bump(v: Mut(Int)):
+        v += 1
+    def Counter::bad(self):
+        with begin():
+            bump(&stock)
+    1
+"#}, "mutable variable of its module")]
+#[case::module_feed_capture(indoc! {r#"
+    type Counter = Int
+    dst: Feed(Int)
+    def emit(f: Feed(Int)):
+        f << 1
+    def Counter::bad(self):
+        emit(&dst)
+    1
+"#}, "feed of its module")]
+fn borrowed_methods_refuse_invalid_calls(#[case] code: &str, #[case] expected: &str) {
+    check_compile_error(code, expected);
+}
 
 /// A `Value::Union` at the constructor `tag` carrying `inner`.
 fn ctor(tag: &str, inner: Value) -> Value {
@@ -31,7 +246,7 @@ fn a_constructor_builds_a_value_named_by_its_constructor() {
 
             Shape::circle(2)
         "#},
-        ctor("circle", Value::Int(2)),
+        ctor("circle", Value::int(2)),
     );
 }
 
@@ -47,7 +262,7 @@ fn a_constructor_of_several_parameters_takes_their_tuple() {
 
             Shape::rect(3, 4)
         "#},
-        ctor("rect", make_tuple(&[Value::Int(3), Value::Int(4)])),
+        ctor("rect", make_tuple(&[Value::int(3), Value::int(4)])),
     );
 }
 
@@ -74,7 +289,7 @@ fn the_single_constructor_form_declares_new() {
 
             Price::new(250)
         "#},
-        ctor("new", Value::Int(250)),
+        ctor("new", Value::int(250)),
     );
 }
 
@@ -93,7 +308,7 @@ fn an_annotation_names_a_nominal_type() {
             s: Shape = unit_square(1)
             s
         "#},
-        ctor("rect", make_tuple(&[Value::Int(1), Value::Int(1)])),
+        ctor("rect", make_tuple(&[Value::int(1), Value::int(1)])),
     );
 }
 
@@ -161,7 +376,7 @@ fn a_constructor_is_a_function_value() {
             make = Shape::circle
             make(5)
         "#},
-        ctor("circle", Value::Int(5)),
+        ctor("circle", Value::int(5)),
     );
 }
 
@@ -269,7 +484,7 @@ fn a_covariant_parameter_follows_its_argument() {
         "#},
         ctor(
             "boxed",
-            make_record(&[("a", Value::Int(1)), ("b", Value::Int(2))]),
+            make_record(&[("a", Value::int(1)), ("b", Value::int(2))]),
         ),
     );
 }
@@ -311,7 +526,7 @@ fn a_contravariant_parameter_reverses_its_argument() {
 
             take(Handler::on(\r -> r.a))
         "#},
-        Value::Int(1),
+        Value::int(1),
     );
 }
 
@@ -350,7 +565,7 @@ fn a_parameter_inside_another_nominal_type_takes_its_variance() {
 
             take(Outer::wrapped(Box::boxed((a=1, b=2))))
         "#},
-        Value::Int(1),
+        Value::int(1),
     );
 }
 
@@ -360,13 +575,13 @@ fn a_parameter_inside_another_nominal_type_takes_its_variance() {
 fn an_invariant_parameter_relates_only_equal_arguments() {
     check_compile_error(
         indoc! {r#"
-            type Cell(T):
+            type Transform(T):
                 cell(T, T => T)
 
-            def take(c: Cell({a: Int})) => Int:
+            def take(c: Transform({a: Int})) => Int:
                 1
 
-            c: Cell({a: Int, b: Int}) = Cell::cell((a=1, b=2), \r -> r)
+            c: Transform({a: Int, b: Int}) = Transform::cell((a=1, b=2), \r -> r)
             take(c)
         "#},
         "has no such field",
@@ -374,24 +589,24 @@ fn an_invariant_parameter_relates_only_equal_arguments() {
 }
 
 /// A join of two applications of an invariant type is typed at what both arms accept, or
-/// refused with a diagnostic; it never reaches a compiler panic. `Cell`'s `T` occurs at both
+/// refused with a diagnostic; it never reaches a compiler panic. `Transform`'s `T` occurs at both
 /// polarities, so the join's argument has an input side and an output side
 /// (`src/ccl/design/nominal-types.md`, "Variance").
 #[rstest_log::rstest]
 #[case::equal_after_widening(indoc! {r#"
-    type Cell(T):
+    type Transform(T):
         cell(T, T => T)
 
     c = 1 > 0
-    x = Cell::cell(1, \r -> r) if c else Cell::cell(2, \r -> r + 1)
+    x = Transform::cell(1, \r -> r) if c else Transform::cell(2, \r -> r + 1)
     7
 "#})]
 #[case::no_common_argument(indoc! {r#"
-    type Cell(T):
+    type Transform(T):
         cell(T, T => T)
 
     c = 1 > 0
-    x = Cell::cell((a=1), \r -> r) if c else Cell::cell((a=1, b=2), \r -> r)
+    x = Transform::cell((a=1), \r -> r) if c else Transform::cell((a=1, b=2), \r -> r)
     7
 "#})]
 fn a_join_of_an_invariant_type_reaches_no_compiler_panic(#[case] src: &str) {
@@ -469,7 +684,7 @@ fn values_of_one_nominal_type_join_to_it() {
 
             pick(False)
         "#},
-        ctor("rect", make_tuple(&[Value::Int(2), Value::Int(3)])),
+        ctor("rect", make_tuple(&[Value::int(2), Value::int(3)])),
     );
 }
 
@@ -478,15 +693,15 @@ fn values_of_one_nominal_type_join_to_it() {
 #[rstest_log::rstest]
 #[case::a_tuple_first_arm(
     "(Shape::circle(1), 2) if c else (Shape::dot, 3)",
-    make_tuple(&[ctor("circle", Value::Int(1)), Value::Int(2)])
+    make_tuple(&[ctor("circle", Value::int(1)), Value::int(2)])
 )]
 #[case::a_tuple_second_arm(
     "(Shape::circle(1), 2) if not c else (Shape::dot, 3)",
-    make_tuple(&[ctor("dot", Value::Unit), Value::Int(3)])
+    make_tuple(&[ctor("dot", Value::Unit), Value::int(3)])
 )]
 #[case::a_record(
     "(s=Shape::circle(1), n=2) if c else (s=Shape::dot, n=3)",
-    make_record(&[("s", ctor("circle", Value::Int(1))), ("n", Value::Int(2))])
+    make_record(&[("s", ctor("circle", Value::int(1))), ("n", Value::int(2))])
 )]
 fn a_product_of_nominal_values_joins(#[case] join: &str, #[case] expected: Value) {
     let program = indoc! {"
@@ -515,7 +730,7 @@ fn aliases_and_nominal_types_name_each_other() {
             p: Placed = (Order::placed(5), 5)
             p.0
         "#},
-        ctor("placed", Value::Int(5)),
+        ctor("placed", Value::int(5)),
     );
 }
 
@@ -536,7 +751,7 @@ fn a_constructor_parameter_may_name_a_refined_alias() {
 
             restock(2)
         "#},
-        ctor("held", Value::Int(2)),
+        ctor("held", Value::int(2)),
     );
 }
 
@@ -550,7 +765,7 @@ fn a_constructor_discharges_its_refinement() {
 
             Price::new(3)
         "#},
-        ctor("new", Value::Int(3)),
+        ctor("new", Value::int(3)),
     );
     check_compile_error(
         indoc! {r#"
@@ -631,6 +846,17 @@ fn declaration_errors_name_what_is_wrong() {
                 Box::empty
             "#},
             "type parameter `T` of `Box` appears in no constructor",
+        ),
+        // An abstract type's representation is hidden from other modules, but its variance is
+        // still read off its constructors.
+        (
+            indoc! {r#"
+                pub abstract type Tag(T):
+                    tag(Int)
+
+                1
+            "#},
+            "type parameter `T` of `Tag` appears in no constructor",
         ),
         // A declaration naming one that failed reports the first failure alone.
         (
@@ -818,7 +1044,7 @@ fn a_match_dispatches_on_the_constructor() {
 
             area(Shape::rect(3, 4)) + area(Shape::circle(2))
         "#},
-        Value::Int(24),
+        Value::int(24),
     );
 }
 
@@ -840,7 +1066,7 @@ fn a_constructor_arm_determines_the_scrutinee_type() {
 
             lit(Light::on)
         "#},
-        Value::Int(1),
+        Value::int(1),
     );
 }
 
@@ -863,7 +1089,7 @@ fn a_default_arm_and_an_ignored_parameter() {
 
             width(Shape::rect(5, 9)) + width(Shape::empty)
         "#},
-        Value::Int(5),
+        Value::int(5),
     );
 }
 
@@ -885,7 +1111,7 @@ fn a_parameterised_arm_binds_at_the_argument() {
 
             or_zero(Maybe::just(7)) + or_zero(Maybe::empty)
         "#},
-        Value::Int(7),
+        Value::int(7),
     );
 }
 
@@ -904,7 +1130,7 @@ fn a_single_constructor_type_destructures_by_assignment() {
             Price::new(c) = p
             half(c)
         "#},
-        Value::Int(5),
+        Value::int(5),
     );
 }
 
@@ -925,7 +1151,7 @@ fn a_constructor_of_several_parameters_destructures_by_assignment() {
             Pair::pair(_, z) = Pair::pair(5, 6)
             x * y + z + diff(Pair::pair(9, 4))
         "#},
-        Value::Int(23),
+        Value::int(23),
     );
 }
 
@@ -938,13 +1164,13 @@ fn a_destructuring_assignment_in_a_transaction() {
         indoc! {r#"
             type Price = Int
 
-            c: Mut(Int, Txn) := 0
+            c: Cell(Int) := 0
             with begin():
                 Price::new(x) = Price::new(3)
                 c := c + x
             await_final(c)
         "#},
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -965,7 +1191,7 @@ fn a_destructuring_assignment_in_a_loop_that_accumulates() {
                 total := total + c
             total
         "#},
-        Value::Int(14),
+        Value::int(14),
     );
 }
 
@@ -978,7 +1204,7 @@ fn a_record_payload_destructures_and_projects() {
             Price::new(r) = Price::new((amount=3))
             r.amount
         "#},
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -1254,7 +1480,7 @@ fn extract_answers_the_single_constructors_argument() {
             get = Price::extract
             Price::extract(p).amount + get(p).amount
         "#},
-        Value::Int(6),
+        Value::int(6),
     );
     check_scalar(
         indoc! {r#"
@@ -1262,7 +1488,7 @@ fn extract_answers_the_single_constructors_argument() {
 
             Wrap::extract(Wrap::new(4)) + 1
         "#},
-        Value::Int(5),
+        Value::int(5),
     );
 }
 
@@ -1302,7 +1528,7 @@ fn extract_answers_the_single_constructors_argument() {
     36
 )]
 fn extract_answers_a_collection_of_groups(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// A function's annotated result, a collection of groups taken out of a nominal value, is a
@@ -1320,7 +1546,7 @@ fn an_annotated_functions_collection_of_groups_is_a_source() {
             b = Box1::new(groupby([1, 2, 3], \x -> x > 1))
             sum([sum(grp) for grp in ex(b)])
         "#},
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -1338,8 +1564,8 @@ fn a_constructor_list_declares_no_extract() {
     );
 }
 
-/// An arm's binder shadows an outer binding of the same name, a transactional mutable
-/// variable included, whose read outside a `with begin():` block would otherwise be refused.
+/// An arm's binder shadows an outer binding of the same name, a root
+/// cell included, whose read outside a `with begin():` block would otherwise be refused.
 #[test]
 fn a_constructor_arms_binder_shadows_an_outer_name() {
     check_scalar(
@@ -1347,7 +1573,7 @@ fn a_constructor_arms_binder_shadows_an_outer_name() {
             type Shape:
                 circle(radius: Int)
 
-            r: Mut(Int, Txn) := 0
+            r: Cell(Int) := 0
             def radius(s: Shape) => Int:
                 match s:
                     case Shape::circle(r):
@@ -1355,7 +1581,7 @@ fn a_constructor_arms_binder_shadows_an_outer_name() {
 
             radius(Shape::circle(4))
         "#},
-        Value::Int(4),
+        Value::int(4),
     );
 }
 
@@ -1375,7 +1601,7 @@ fn an_associated_function_is_reached_through_its_type() {
             make = Price::of_cents
             Price::extract(Price::of_cents(250)) + Price::extract(make(5))
         "#},
-        Value::Int(255),
+        Value::int(255),
     );
 }
 
@@ -1396,8 +1622,116 @@ fn a_method_is_called_on_its_receiver() {
             p = Price::new(200)
             p.discounted(10).cents() + Price::cents(p)
         "#},
-        Value::Int(380),
+        Value::int(380),
     );
+}
+
+/// A method's `self` may carry a refinement of the type it has: in an `impl` block, outside one,
+/// and for a type without parameters. Each call proves it, here from `limit`'s value.
+#[rstest]
+#[case::in_a_block(indoc! {r#"
+    limit = 3
+
+    type Pair(T):
+        pair(T, T)
+
+    impl Pair(T):
+        def first(self: {Pair(T) where limit > 0}) => T:
+            match self:
+                case Pair::pair(a, _):
+                    a
+
+    Pair::pair(4, 5).first()
+"#})]
+#[case::outside_a_block(indoc! {r#"
+    limit = 3
+
+    type Pair(T):
+        pair(T, T)
+
+    def Pair::first(T, self: {Pair(T) where limit > 0}) => T:
+        match self:
+            case Pair::pair(a, _):
+                a
+
+    Pair::first(Pair::pair(4, 5))
+"#})]
+#[case::without_parameters(indoc! {r#"
+    limit = 3
+
+    type Price = Int
+
+    def Price::cents(self: {Price where limit > 0}) => Int:
+        Price::extract(self)
+
+    Price::new(4).cents()
+"#})]
+fn a_method_s_self_is_refined(#[case] code: &str) {
+    check_scalar(code, Value::int(4));
+}
+
+/// A call whose receiver does not meet `self`'s refinement is refused at the call.
+#[test]
+fn a_receiver_outside_self_s_refinement_is_refused() {
+    check_compile_error(
+        indoc! {r#"
+            limit = 3
+
+            type Price = Int
+
+            impl Price:
+                def cents(self: {Price where limit < 0}) => Int:
+                    Price::extract(self)
+
+            Price::new(4).cents()
+        "#},
+        "Type mismatch for this call",
+    );
+}
+
+/// A refinement of `self` refines the type `self` has: its base names no other type and no
+/// other parameters.
+#[rstest]
+#[case::another_type_in_a_block(
+    indoc! {r#"
+        type A = Int
+        type B = Int
+
+        impl A:
+            def f(self: {B where True}) => Int:
+                1
+
+        1
+    "#},
+    "`self` of `A::f` is the `A` the block declares functions of, and an annotation only \
+     refines it: `self: {A where …}`"
+)]
+#[case::other_parameters_in_a_block(
+    indoc! {r#"
+        type Box(T) = T
+
+        impl Box(T):
+            def f(self: {Box(Int) where True}) => Int:
+                1
+
+        1
+    "#},
+    "`self` of `Box::f` is the `Box(T)` the block declares functions of, and an annotation \
+     only refines it: `self: {Box(T) where …}`"
+)]
+#[case::other_parameters_outside_a_block(
+    indoc! {r#"
+        type Box(T) = T
+
+        def Box::f(T, self: {Box(Int) where True}) => Int:
+            1
+
+        1
+    "#},
+    "`self` of `Box::f` is `Box` at type parameters of the function's own, each named once"
+)]
+fn a_refinement_of_self_keeps_its_base(#[case] code: &str, #[case] expected: &str) {
+    check_compile_error(code, expected);
 }
 
 #[test]
@@ -1408,7 +1742,7 @@ fn extract_is_a_method() {
 
             Price::new((amount=3)).extract().amount
         "#},
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -1435,7 +1769,7 @@ fn the_receiver_picks_among_same_named_methods() {
 
             Shape::rect(2, 3).size() + Price::new(10).size()
         "#},
-        Value::Int(16),
+        Value::int(16),
     );
 }
 
@@ -1464,7 +1798,7 @@ fn an_impl_block_binds_the_types_parameters() {
             n: Maybe(Int) = Maybe::empty
             m.or_else(0) + n.unwrap_or(5)
         "#},
-        Value::Int(12),
+        Value::int(12),
     );
 }
 
@@ -1485,7 +1819,7 @@ fn a_receivers_type_comes_from_what_precedes_the_call() {
                 total := total + p.cents()
             total
         "#},
-        Value::Int(3),
+        Value::int(3),
     );
     check_scalar(
         indoc! {r#"
@@ -1496,7 +1830,7 @@ fn a_receivers_type_comes_from_what_precedes_the_call() {
                 s := Price::new(i)
             s.extract()
         "#},
-        Value::Int(2),
+        Value::int(2),
     );
     check_scalar(
         indoc! {r#"
@@ -1510,7 +1844,7 @@ fn a_receivers_type_comes_from_what_precedes_the_call() {
 
             Box::boxed(5).get()
         "#},
-        Value::Int(5),
+        Value::int(5),
     );
 }
 
@@ -1530,7 +1864,7 @@ fn a_comprehensions_clauses_type_its_elements_receiver() {
             b = sum([p.cents() * q.cents() for p in ps for q in [Price::new(10)]])
             a + b
         "#},
-        Value::Int(65),
+        Value::int(65),
     );
 }
 
@@ -1554,7 +1888,7 @@ fn an_unchosen_candidate_declared_later_is_no_error() {
 
             f(A::new(1))
         "#},
-        Value::Int(1),
+        Value::int(1),
     );
 }
 
@@ -1776,17 +2110,6 @@ fn method_errors_name_what_is_wrong() {
             indoc! {r#"
                 type Price = Int
 
-                def Price::add(self, total: Mut(Int)) => Int:
-                    1
-
-                1
-            "#},
-            "an associated function with a pass-by-reference parameter is not supported yet",
-        ),
-        (
-            indoc! {r#"
-                type Price = Int
-
                 impl Price:
                     def a(self) => Int:
                         self.b()
@@ -1820,8 +2143,8 @@ fn method_errors_name_what_is_wrong() {
 
                 1
             "#},
-            "`self` of `A::f` is the `A` the block declares functions of, and takes no \
-             annotation",
+            "`self` of `A::f` is the `A` the block declares functions of, and an annotation \
+             only refines it: `self: {A where …}`",
         ),
         (
             indoc! {r#"
@@ -1832,7 +2155,8 @@ fn method_errors_name_what_is_wrong() {
 
                 1
             "#},
-            "`self` of `Price::f` is a `Price`, and takes no annotation",
+            "`self` of `Price::f` is a `Price`, and an annotation only refines it: \
+             `self: {Price where …}`",
         ),
         (
             indoc! {r#"
@@ -1893,7 +2217,7 @@ fn an_impl_blocks_functions_reach_each_other() {
 
             Price::new(21).doubled()
         "#},
-        Value::Int(42),
+        Value::int(42),
     );
 }
 
@@ -1924,7 +2248,7 @@ fn what_states_a_receivers_type_before_its_call() {
             chained = Price::new(0).plus(5000).cents()
             Price::new(100).cents() + p.cents() + cents_of(p) + of(1000).cents() + each + chained
         "#},
-        Value::Int(6132),
+        Value::int(6132),
     );
 }
 
@@ -1966,7 +2290,7 @@ fn a_method_call_waits_for_its_receivers_type() {
 
             apply_to(\p -> p.cents(), Price::new(1)) + twice(Price::new(10)) + held(Price::new(1000)) + later(0)
         "#},
-        Value::Int(2121),
+        Value::int(2121),
     );
 }
 
@@ -1993,7 +2317,7 @@ fn a_waiting_call_instantiates_the_selected_method() {
 
             apply_to(\p -> p.larger(30, 20), Price::new(1)) + pick(Price::new(1))
         "#},
-        Value::Int(40),
+        Value::int(40),
     );
     check_compile_error(
         indoc! {r#"
@@ -2041,7 +2365,7 @@ fn a_receiver_is_found_beside_an_argument_of_unknown_type() {
 
                 "#}
             ),
-            Value::Int(6),
+            Value::int(6),
         );
     }
 }
@@ -2065,7 +2389,7 @@ fn a_waiting_call_reaches_a_later_function_of_its_block() {
 
             Price::new(21).doubled()
         "#},
-        Value::Int(14),
+        Value::int(14),
     );
 }
 
@@ -2110,7 +2434,7 @@ fn a_waiting_call_emits_only_the_function_it_selects() {
             A::new(1).m()
         "#},
     ] {
-        check_scalar(src, Value::Int(2));
+        check_scalar(src, Value::int(2));
     }
 }
 
@@ -2173,7 +2497,7 @@ fn a_waiting_call_leaves_a_definition_not_polymorphic_over_its_receiver() {
             outer(Price::new(5))
         "#},
     ] {
-        check_scalar(src, Value::Int(10));
+        check_scalar(src, Value::int(10));
     }
 }
 
@@ -2510,7 +2834,7 @@ fn a_call_its_receiver_resolves_reaches_a_later_function() {
 
             "#}
         );
-        check_scalar(&src, Value::Int(11));
+        check_scalar(&src, Value::int(11));
     }
 }
 
@@ -2532,7 +2856,7 @@ fn a_blocks_generic_function_is_polymorphic_to_its_siblings() {
 
             Price::new(7).both()
         "#},
-        Value::Int(7),
+        Value::int(7),
     );
 }
 
@@ -2559,7 +2883,7 @@ fn same_named_calls_on_another_type_are_no_cycle() {
 
             A::new(1).x(B::new(2)) * 10 + A::new(1).y(B::new(2))
         "#},
-        Value::Int(21),
+        Value::int(21),
     );
 }
 
@@ -2580,15 +2904,15 @@ fn a_method_delegates_to_another_types_same_named_method() {
 
             Order::new(Price::new(4)).size()
         "#},
-        Value::Int(5),
+        Value::int(5),
     );
 }
 
 // ---------------------------------------------------------------------------
-// The compiler-provided `Option`
+// `Option`, which `std` declares and the prelude imports
 // ---------------------------------------------------------------------------
 
-/// `Option(T)` is a nominal type the compiler provides, built by `Option::some` and
+/// `Option(T)` is the nominal type `std` declares, built by `Option::some` and
 /// `Option::none` and taken apart by arms naming them.
 #[test]
 fn option_is_built_and_matched_by_its_constructors() {
@@ -2604,7 +2928,7 @@ fn option_is_built_and_matched_by_its_constructors() {
             wrap = Option::some
             or_zero(Option::some(4)) + or_zero(Option::none) + or_zero(wrap(3))
         "#},
-        Value::Int(7),
+        Value::int(7),
     );
 }
 
@@ -2621,11 +2945,11 @@ fn a_checked_lookup_answers_an_option() {
                 case Option::none:
                     0
         "#},
-        Value::Int(10),
+        Value::int(10),
     );
 }
 
-/// `Option::is_none` is a method the compiler provides with `Option`.
+/// `Option::is_none` is a method `std` declares with `Option`.
 #[test]
 fn option_declares_is_none() {
     check_scalar(
@@ -2640,13 +2964,13 @@ fn option_declares_is_none() {
 /// `.is_none()` as an `if` condition: the `match` it is puts a value-selecting `Case`'s form in
 /// the gate predicate of each of the `if`'s arms.
 #[rstest_log::rstest]
-#[case::absent("1 if m[2].is_none() else 0", Value::Int(1))]
-#[case::present("1 if m[1].is_none() else 0", Value::Int(0))]
-#[case::elif("5 if m[1].is_none() else (7 if m[4].is_none() else 9)", Value::Int(7))]
-#[case::conjunction("1 if m[2].is_none() and 2 > 1 else 0", Value::Int(1))]
+#[case::absent("1 if m[2].is_none() else 0", Value::int(1))]
+#[case::present("1 if m[1].is_none() else 0", Value::int(0))]
+#[case::elif("5 if m[1].is_none() else (7 if m[4].is_none() else 9)", Value::int(7))]
+#[case::conjunction("1 if m[2].is_none() and 2 > 1 else 0", Value::int(1))]
 #[case::per_element(
     "sum([100 if m[k].is_none() else k for k in [1, 2, 3]])",
-    Value::Int(104)
+    Value::int(104)
 )]
 fn is_none_as_a_condition(#[case] tail: &str, #[case] expected: Value) {
     check_scalar(
@@ -2656,6 +2980,100 @@ fn is_none_as_a_condition(#[case] tail: &str, #[case] expected: Value) {
         {tail}"#
         ),
         expected,
+    );
+}
+
+/// `Option`s compare by value where their payloads do, through the instance of `Equatable`
+/// that `std` declares (`docs/chl-spec.md`, "Equality and order").
+#[test]
+fn options_compare_by_value() {
+    check_scalar(
+        indoc! {r#"
+            m = map([(1, 10)])
+            (m[1] == Option::some(10), m[2] == Option::none, m[1] == m[2])
+        "#},
+        make_tuple(&[Value::Bool(true), Value::Bool(true), Value::Bool(false)]),
+    );
+}
+
+/// A module's own `Option` shadows the prelude's name, and a checked lookup still answers
+/// `std`'s (`docs/chl-spec.md`, "9.16 The std root").
+#[test]
+fn a_module_s_own_option_shadows_the_prelude_s() {
+    check_scalar(
+        indoc! {r#"
+            type Option:
+                yes
+                no
+
+            def flag(o: Option) => Int:
+                match o:
+                    case Option::yes:
+                        1
+                    case Option::no:
+                        0
+
+            m = map([(1, 10)])
+            flag(Option::yes) + (10 if m[2].is_none() else 0)
+        "#},
+        Value::int(11),
+    );
+}
+
+/// In a program where a module declares its own `Option`, a diagnostic writes `std`'s by its
+/// path, so the two read apart (`docs/chl-spec.md`, "9.16 The std root").
+#[test]
+fn a_diagnostic_writes_std_s_option_by_its_path_where_a_module_declares_its_own() {
+    check_compile_error(
+        indoc! {"
+            type Option(T):
+                none
+                some(T)
+
+            m = map([(1, 10)])
+            def f(o: Option(Int)) => Int:
+                0
+            f(m[1])
+        "},
+        "expected Option(Int), found std::Option(",
+    );
+}
+
+/// In a module that declares its own `Option`, `x!` still unwraps `std`'s, reached through an
+/// import that reaches it (`docs/chl-spec.md`, "9.16 The std root").
+#[test]
+fn an_unwrap_in_a_module_with_its_own_option_reaches_std_s_through_an_import() {
+    let root = indoc! {"
+        import lib
+        type Option:
+            yes
+        lib::s!
+    "};
+    check_program_scalar(
+        &program(root, &[("lib", "pub s = Option::some(3)\n")]),
+        Value::int(3),
+    );
+}
+
+/// An import of `std` binds `std` and its `use` names beside the prelude's, and both name one
+/// type.
+#[test]
+fn an_explicit_import_of_std_names_the_prelude_s_type() {
+    check_scalar(
+        indoc! {r#"
+            import std use Option as Opt
+
+            def or_zero(o: Opt(Int)) => Int:
+                match o:
+                    case std::Option::some(v):
+                        v
+                    case Option::none:
+                        0
+
+            m = map([(1, 10)])
+            or_zero(m[1]) + or_zero(Option::some(5))
+        "#},
+        Value::int(15),
     );
 }
 
@@ -2718,21 +3136,13 @@ fn option_errors_name_what_is_wrong() {
         ),
         (
             indoc! {r#"
-                type Option(T):
-                    some(T)
-
-                1
-            "#},
-            "`Option` is a built-in type and cannot be given another meaning",
-        ),
-        (
-            indoc! {r#"
                 def Option::get(T, self: Option(T), d: T) => T:
                     d
 
                 1
             "#},
-            "`Option` is a built-in type, so this module declares no associated function of it",
+            "`Option` is not a nominal type this module declares, so `Option::get` has no type \
+             to belong to",
         ),
         (
             indoc! {r#"
@@ -2748,9 +3158,9 @@ fn option_errors_name_what_is_wrong() {
 
 /// A nullary constructor's type argument is determined by the use, and a join with a
 /// sibling of the same type is one: `Opt::none` joined with `Opt::some(1)` is an `Opt(Int)`,
-/// whichever arm it is (`docs/chl-spec.md`, "6.8 Nominal types and methods \[Decided\]").
+/// whichever arm it is (`docs/chl-spec.md`, "6.8 Nominal types and methods").
 #[rstest_log::rstest]
-#[case::the_value_arm_first("Opt::some(1) if c else Opt::none", ctor("some", Value::Int(1)))]
+#[case::the_value_arm_first("Opt::some(1) if c else Opt::none", ctor("some", Value::int(1)))]
 #[case::the_nullary_arm_first("Opt::none if c else Opt::some(1)", ctor("none", Value::Unit))]
 fn a_join_determines_a_nullary_constructors_argument(#[case] join: &str, #[case] expected: Value) {
     let program = indoc! {"
@@ -2791,7 +3201,7 @@ fn a_collection_payload_compiles() {
             b = Bag::new(box([1, 2, 3]))
             7
         "},
-        Value::Int(7),
+        Value::int(7),
     );
 }
 
@@ -2803,7 +3213,7 @@ fn a_boxed_payload_reads_back_as_its_collection() {
             type Bag(T) = List(T)
             sum(Bag::extract(Bag::new(box([1, 2, 3]))))
         "},
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -2838,7 +3248,7 @@ fn an_instance_function_recursing_through_a_deeply_nested_value() {
             c6 = Two::new((c5, c5))
             summon(Area(_))::area(c6)
         "},
-        Value::Int(64),
+        Value::int(64),
     );
     assert!(
         start.elapsed() < std::time::Duration::from_secs(10),
@@ -2874,7 +3284,7 @@ fn a_chain_of_extracts_on_a_deeply_nested_value() {
             c10 = One::new(c9)
             c10.extract().extract().extract().extract().extract().extract().extract().extract().extract().extract()
         "},
-        Value::Int(1),
+        Value::int(1),
     );
     // A debug build compiles this in a few seconds, and CI's runner in about ten; per path,
     // it took over a minute.

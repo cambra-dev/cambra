@@ -1,5 +1,5 @@
 //! Lowering `type` declarations and the names their constructors bind
-//! (`docs/chl-spec.md`, "6.8 Nominal types and methods \[Decided\]").
+//! (`docs/chl-spec.md`, "6.8 Nominal types and methods").
 //!
 //! A module's declarations lower in two steps around its type aliases, since an alias
 //! may name a nominal type and a constructor's parameter type may name an alias.
@@ -15,6 +15,7 @@
 
 use crate::ccl::Annotation;
 use crate::ccl::Occurrence;
+use crate::ccl::infer::solver::Closed;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -24,6 +25,7 @@ use super::constants::Refused;
 use super::functions::refuse_misannotated_type_binder;
 use super::stmts::{is_kind, is_mut_annotation, lower_type_expr, reserved_name};
 use super::{LoweringContext, LoweringError};
+use crate::ccl::Duplicate;
 use crate::ccl::ccl_utils::strip_refinements;
 use crate::ccl::nominal::{NominalCtor, NominalDecl, WrittenOrder};
 use crate::ccl::ty::{PolyParam, PolyType, TypeKind, TypeParam, TypeParamId};
@@ -31,7 +33,7 @@ use crate::ccl::{
     Expr, FieldKey, Lit, MethodCandidate, Name, Pattern, PatternHead, Type, TypedBinding,
     TypedExprNode,
 };
-use crate::ccl::{V_NONE, V_SOME};
+use crate::ccl::{Label, V_NONE, V_SOME};
 use crate::chl_parser::ast::{
     AnnotationMode, ArmPattern, Clause, ConstructorPattern, Expr as ChlExpr, ImplBlock,
     KindAnnotation, MatchArm, Param, QualifiedName, Requirement, Span, Spanned, Stmt as ChlStmt,
@@ -234,13 +236,20 @@ pub(super) fn declare_nominal_types(
             .labels
             .as_ref()
             .map_or_else(Vec::new, |path| path.segments().to_vec());
-        ctx.nominal_types.push(NominalDecl::declared_in(
+        let prelude_shadowed = crate::ccl::load::prelude_name(&module, &name.node)
+            .is_some_and(|bound| ctx.prelude_names_declared.contains(&bound));
+        let mut declared = NominalDecl::declared_in(
             module,
             name.node.clone(),
             params,
             name.span,
             matches!(decl.body, TypeDeclBody::Single(_)),
-        ));
+        );
+        let fresh =
+            Rc::get_mut(&mut declared).expect("a declaration just made has no other holder");
+        fresh.prelude_shadowed = prelude_shadowed;
+        fresh.is_abstract = decl.abstract_kw.is_some();
+        ctx.nominal_types.push(declared);
     }
     errors
 }
@@ -385,7 +394,7 @@ fn lower_family_domains(
     ctx: &mut LoweringContext,
 ) -> Result<(), LoweringError> {
     let aliases = ctx.snapshot_type_aliases();
-    for param in head.params.iter().filter(|p| p.arity == 0) {
+    for param in head.declared_params().iter().filter(|p| p.arity == 0) {
         ctx.declare_type_throughout(
             param.spelling.as_str(),
             written_param_span(decl, &param.spelling),
@@ -479,7 +488,56 @@ pub(super) fn define_nominal_types(
     for i in 0..lowered.len() {
         define_after_references(i, &lowered, &edges, &mut slots, &mut defined, &mut errors);
     }
+    if errors.is_empty() {
+        // A family's index types name only declared parameters, so an index type that leaves
+        // out a nominal type's arguments is refused at the index type.
+        for (decl, _) in type_decls(stmts) {
+            let Some(head) = lowered
+                .iter()
+                .map(|(head, _)| head)
+                .find(|head| head.name == decl.name.node)
+            else {
+                continue;
+            };
+            for (i, (param, written)) in head.declared_params().iter().zip(&decl.params).enumerate()
+            {
+                let Ok(indices) = family_indices(written) else {
+                    continue;
+                };
+                for (domain, index) in head.family_domains(i).iter().zip(indices) {
+                    let omits = domain.holds_type(&|ty| {
+                        matches!(ty, Type::Nominal(d, args) if args.len() != d.params().len())
+                    });
+                    if omits {
+                        errors.push(LoweringError::unsupported(
+                            index.span,
+                            format!(
+                                "the index type of `{0}`'s family parameter `{1}` leaves out \
+                                 nominal arguments, and a family's index type names them all; \
+                                 name the index type as a parameter of `{0}`: \
+                                 `type {0}(K, {1}: K => Type)`",
+                                head.name, param.spelling
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
     errors
+}
+
+/// Complete the omitted suffix of each nominal application in a lowered type.
+/// Constructors abstract over omissions; uses introduce inference holes.
+pub(super) fn complete_omitted_arguments(
+    ty: &mut Type,
+    omitted: &mut impl FnMut(&TypeParam) -> Type,
+) {
+    ty.walk_children_mut(|child| complete_omitted_arguments(child, omitted));
+    if let Type::Nominal(decl, args) = ty {
+        debug_assert!(args.len() <= decl.params().len());
+        args.extend(decl.params().iter().skip(args.len()).map(|p| omitted(p)));
+    }
 }
 
 /// How far [`define_after_references`] has taken a declaration.
@@ -516,7 +574,18 @@ fn define_after_references(
         return;
     }
     let decl = &lowered[i].0;
-    let ctors = slots[i].take().expect("each declaration is defined once");
+    let mut ctors = slots[i].take().expect("each declaration is defined once");
+    let mut anonymous = Vec::new();
+    for ctor in &mut ctors {
+        for (_, ty) in &mut ctor.params {
+            complete_omitted_arguments(ty, &mut |_| {
+                let param = TypeParam::anonymous(format!("_{}", anonymous.len() + 1));
+                anonymous.push(Rc::clone(&param));
+                Type::Param(param)
+            });
+        }
+    }
+    decl.set_anonymous_params(anonymous);
     if let Err(unused) = decl.define(ctors) {
         defined[i] = Progress::Failed;
         errors.push(LoweringError::unsupported(
@@ -577,25 +646,7 @@ fn lower_constructors(
     head: &Rc<NominalDecl>,
     ctx: &mut LoweringContext,
 ) -> Result<Vec<NominalCtor>, LoweringError> {
-    let aliases = ctx.snapshot_type_aliases();
-    let scoped = ctx.type_param_scope();
-    for (i, param) in head.params.iter().enumerate() {
-        if param.arity == 0 {
-            ctx.declare_type_throughout(
-                param.spelling.as_str(),
-                written_param_span(decl, &param.spelling),
-                crate::ccl::module_type::AliasType::Type(Type::Param(Rc::clone(param))),
-            );
-        } else {
-            ctx.family_params.push((
-                param.spelling.clone(),
-                Rc::clone(param),
-                head.family_domains(i).to_vec(),
-            ));
-        }
-        ctx.type_params_in_scope.push(param.spelling.to_string());
-    }
-    let result = (|| {
+    with_decl_params(decl, head, ctx, |ctx| {
         let mut ctors: Vec<NominalCtor> = Vec::new();
         match &decl.body {
             TypeDeclBody::Single(ty) => {
@@ -645,10 +696,108 @@ fn lower_constructors(
             }
         }
         Ok(ctors)
-    })();
+    })
+}
+
+fn with_decl_params<T>(
+    decl: &TypeDecl,
+    head: &Rc<NominalDecl>,
+    ctx: &mut LoweringContext,
+    lower: impl FnOnce(&mut LoweringContext) -> Result<T, LoweringError>,
+) -> Result<T, LoweringError> {
+    let aliases = ctx.snapshot_type_aliases();
+    let scoped = ctx.type_param_scope();
+    for (i, param) in head.declared_params().iter().enumerate() {
+        if param.arity == 0 {
+            ctx.declare_type_throughout(
+                param.spelling.as_str(),
+                written_param_span(decl, &param.spelling),
+                crate::ccl::module_type::AliasType::Type(Type::Param(Rc::clone(param))),
+            );
+        } else {
+            ctx.family_params.push((
+                param.spelling.clone(),
+                Rc::clone(param),
+                head.family_domains(i).to_vec(),
+            ));
+        }
+        ctx.type_params_in_scope.push(param.spelling.to_string());
+    }
+    let result = lower(ctx);
     ctx.end_type_params(scoped);
     ctx.restore_type_aliases(aliases);
     result
+}
+
+/// Record nominal declarations' requirements after the module's traits are available.
+/// Constructor payloads are defined first because trait signatures may name those types.
+pub(super) fn declare_nominal_requirements(
+    stmts: &[Spanned<ChlStmt>],
+    ctx: &mut LoweringContext,
+) -> Vec<LoweringError> {
+    let mut errors = Vec::new();
+    for (decl, _) in type_decls(stmts) {
+        let head = ctx
+            .nominal_type(&decl.name.node)
+            .expect("a declared nominal head");
+        let requirements = with_decl_params(decl, &head, ctx, |ctx| {
+            lower_decl_requirements(decl, &head, ctx)
+        });
+        match requirements {
+            Ok(requirements) => head.set_requirements(requirements),
+            Err(error) => errors.push(error),
+        }
+    }
+    errors
+}
+
+/// `decl`'s `requires` clause, lowered over its type parameters, which are in scope
+/// (`docs/chl-spec.md`, "Declaring a nominal type"): what every application of the type requires
+/// of its arguments, as a `def`'s clause states what every call requires.
+fn lower_decl_requirements(
+    decl: &TypeDecl,
+    head: &Rc<NominalDecl>,
+    ctx: &mut LoweringContext,
+) -> Result<crate::ccl::nominal::DeclRequirements, LoweringError> {
+    let mut params: Vec<PolyParam> = head
+        .params()
+        .iter()
+        .enumerate()
+        .map(|(i, p)| PolyParam {
+            param: Rc::clone(p),
+            kind: if p.arity == 0 {
+                TypeKind::Type
+            } else {
+                TypeKind::family(head.family_domains(i).to_vec(), None)
+            },
+            bound_at: None,
+        })
+        .collect();
+    if decl.requires.is_empty() {
+        return Ok(crate::ccl::nominal::DeclRequirements::default());
+    }
+    fn refuse_context(
+        requires: &[Spanned<Requirement>],
+        ctx: &LoweringContext,
+    ) -> Result<(), LoweringError> {
+        for req in requires {
+            if super::clauses::is_context_item(req, ctx) {
+                return Err(LoweringError::unsupported(
+                    req.span,
+                    "a nominal type declaration's `requires` clause accepts no context requirements; \
+                     context belongs on a function type",
+                ));
+            }
+            if let Requirement::Forall { requirements, .. } = &req.node {
+                refuse_context(requirements, ctx)?;
+            }
+        }
+        Ok(())
+    }
+    refuse_context(&decl.requires, ctx)?;
+    let (requires, _) =
+        super::stmts::lower_named_requirements(&decl.requires, Some(&mut params), ctx)?;
+    Ok(crate::ccl::nominal::DeclRequirements { params, requires })
 }
 
 /// The order of the parameter type `ty` the declaration writes as `written`: each record it
@@ -707,12 +856,12 @@ fn lower_parameter_type(
         if ctx.constants.param(&base).is_some() {
             continue;
         }
-        let term = match base.split_once("::") {
+        let term = ctx.required_const(ty.span, |ctx| match base.split_once("::") {
             // Another module's constant, as this module writes it.
             Some((qualifier, member)) => ctx.qualified_const(qualifier, member, ty.span),
             // A binding of the module, or another module's constant through a `use` name.
             None => ctx.declared_const(&base, ty.span),
-        };
+        });
         let term = match term {
             Ok(term) => term,
             Err(Refused(Some(error))) => return Err(error),
@@ -750,9 +899,20 @@ pub(in crate::ccl::lower) fn predicate_holds(term: &crate::ccl::constant::ConstT
         ConstTerm::BinOp(_, l, r) => predicate_holds(l) && predicate_holds(r),
         ConstTerm::Neg(t) | ConstTerm::Not(t) => predicate_holds(t),
         ConstTerm::If(c, t, e) => predicate_holds(c) && predicate_holds(t) && predicate_holds(e),
-        ConstTerm::Tuple(_) | ConstTerm::Record(_) | ConstTerm::List(_) => false,
+        ConstTerm::Tuple(_)
+        | ConstTerm::Record(_)
+        | ConstTerm::List(_)
+        | ConstTerm::Constructor(..) => false,
+        ConstTerm::Primitive(p, args) => {
+            matches!(
+                p.operation().signature().result,
+                crate::primitive::ResultType::Base(_)
+            ) && args.iter().all(predicate_holds)
+        }
         // A field or an element of a constant reads a tuple, a record or a list.
         ConstTerm::Field(..) | ConstTerm::Element(..) => false,
+        // A predicate holds a call as its function's body over the arguments.
+        ConstTerm::Call { .. } => term.inlined().is_ok_and(|t| predicate_holds(&t)),
     }
 }
 
@@ -767,6 +927,50 @@ pub(in crate::ccl::lower) fn predicate_term(
     use crate::ccl::UnaryOpKind;
     use crate::ccl::constant::ConstTerm;
     let expr = match term {
+        ConstTerm::Call { .. } => {
+            let inlined = term
+                .inlined()
+                .expect("a predicate holds the call's body over its arguments");
+            return predicate_term(&inlined, param, span, ctx);
+        }
+        ConstTerm::Primitive(p, args) => {
+            use crate::primitive::{ResultType, ScalarType};
+            let base = |t| {
+                Type::Base(match t {
+                    ScalarType::Int => crate::ccl::BaseType::Int,
+                    ScalarType::Bool => crate::ccl::BaseType::Bool,
+                    ScalarType::String => crate::ccl::BaseType::String,
+                })
+            };
+            let signature = p.operation().signature();
+            let ResultType::Base(result) = signature.result else {
+                unreachable!("a predicate holds only base primitive results");
+            };
+            let pack_ty = |mut types: Vec<Type>| {
+                if types.len() == 1 {
+                    types.pop().unwrap()
+                } else {
+                    Type::Tuple(types)
+                }
+            };
+            let domain = pack_ty(signature.params.iter().copied().map(base).collect());
+            let mut args: Vec<_> = args
+                .iter()
+                .map(|arg| predicate_term(arg, param, span, ctx))
+                .collect();
+            let argument = if args.len() == 1 {
+                args.pop().unwrap()
+            } else {
+                ctx.tag_machinery(Expr::tuple(args), span, "lower.constant_primitive")
+            };
+            let function = ctx.tag_machinery(
+                Expr::builtin(crate::ccl::Builtin::Primitive(p.operation()))
+                    .with_ty(Type::fun(domain, base(result))),
+                span,
+                "lower.constant_primitive",
+            );
+            Expr::apply(argument, function)
+        }
         ConstTerm::Lit(lit) => Expr::lit(lit.clone()),
         ConstTerm::Param(p) => Expr::var(param(p)),
         ConstTerm::BinOp(op, l, r) => {
@@ -796,6 +1000,7 @@ pub(in crate::ccl::lower) fn predicate_term(
                         body: otherwise,
                     },
                 ],
+                refuted: Vec::new(),
             })
         }
         _ => unreachable!("a predicate holds `{term}`"),
@@ -832,7 +1037,7 @@ fn replace_in_predicates(ty: &mut Type, name: &str, with: &mut dyn FnMut() -> Ex
         }
         let mut shadowed = false;
         for_each_scoped_item_mut(expr, &mut |item| match item {
-            ScopedItemMut::VarRef(_) | ScopedItemMut::KeyRef(_) => {}
+            ScopedItemMut::VarRef(_) | ScopedItemMut::KeyRef(_) | ScopedItemMut::PlaceRef(_) => {}
             ScopedItemMut::Scope(binders) => shadowed = binders.iter().any(|b| b == name),
             ScopedItemMut::Child(child) if !shadowed => replace(child, name, terms),
             ScopedItemMut::Child(_) => {}
@@ -1106,8 +1311,8 @@ pub(super) fn associated_reach(
             ));
         }
     }
-    // An instance belongs to the whole program, and every copy of its module binds its
-    // functions under one binder, so they reach what an associated function may
+    // An instance belongs to the whole program, and a call it answers takes whichever copy of
+    // its module's functions is in scope, so they reach what an associated function may
     // (`docs/chl-spec.md`, "Traits and instances across modules [Decided]").
     for block in &ctx.instance_blocks {
         let mut reaches = Vec::new();
@@ -1256,7 +1461,7 @@ impl AssociatedReach {
     /// it: what the type's identity takes there is reached.
     fn other_type(&mut self, decl: Rc<NominalDecl>) {
         let params = decl
-            .params
+            .params()
             .iter()
             .map(|p| Type::Param(Rc::clone(p)))
             .collect();
@@ -1318,49 +1523,55 @@ fn first_reached<'a>(
     through: &mut Vec<String>,
     reach: &mut AssociatedReach,
 ) -> Option<(String, Forbidden<'a>)> {
-    let read = match &expr.node {
-        TypedExprNode::Source(name, _) => return Some((name.clone(), Forbidden::Source)),
-        TypedExprNode::Var(name)
-        | TypedExprNode::MutWrite { name, .. }
-        | TypedExprNode::Feed { name, .. }
-        | TypedExprNode::Define { name, .. } => Some(name),
-        _ => None,
-    };
-    if let Some(name) = read {
+    use crate::ccl::scope::{ScopedItem, for_each_scoped_item};
+    if let TypedExprNode::Source(name, _) = &expr.node {
+        return Some((name.clone(), Forbidden::Source));
+    }
+    let mut found = None;
+    // Uniquification has removed lexical shadowing. Scope analysis enumerates the
+    // declaration references, including a borrowed path's root.
+    for_each_scoped_item(expr, &mut |item| {
+        if found.is_some() {
+            return;
+        }
+        let name = match item {
+            ScopedItem::Child { expr: child, .. } => {
+                found = first_reached(child, top, runs, ctx, seen, through, reach);
+                return;
+            }
+            ScopedItem::VarRef(name) => name,
+            _ => return,
+        };
         if name.is_raw()
             && let Some((qualifier, _)) = name.base().split_once("::")
         {
-            // A function of another module's type reaches what the type's identity takes
-            // where the import or run gives it, and reads nothing of a run's.
+            // A function of another module's type reaches what the type's identity takes.
             match ctx.qualified_type(name.base()) {
                 Some(decl) => reach.other_type(decl),
                 None => {
                     if let Some(run) = runs.get(qualifier) {
-                        return Some((name.base().to_string(), Forbidden::Run(run)));
+                        found = Some((name.base().to_string(), Forbidden::Run(run)));
+                        return;
                     }
                 }
             }
         }
         match top.get(name) {
-            Some(TopLevel::Is(reached)) => return Some((name.base().to_string(), *reached)),
+            Some(TopLevel::Is(reached)) => {
+                found = Some((name.base().to_string(), *reached));
+            }
             Some(TopLevel::Const(id)) => {
                 reach.consts.insert(*id);
             }
             Some(TopLevel::Defined(binding, def)) if seen.insert(name.clone()) => {
                 through.push(name.base().to_string());
                 reach.definition(binding, def);
-                if let Some(found) = first_reached(def, top, runs, ctx, seen, through, reach) {
-                    return Some(found);
+                found = first_reached(def, top, runs, ctx, seen, through, reach);
+                if found.is_none() {
+                    through.pop();
                 }
-                through.pop();
             }
             _ => {}
-        }
-    }
-    let mut found = None;
-    expr.walk_children(|child| {
-        if found.is_none() {
-            found = first_reached(child, top, runs, ctx, seen, through, reach);
         }
     });
     found
@@ -1467,16 +1678,6 @@ pub(super) fn bind_constructors(body: Expr, ctx: &mut LoweringContext) -> Expr {
     for (decl, _) in closed.iter().rev() {
         acc = bind_functions(decl, acc, ctx);
     }
-    // A compiler-provided declaration's members are bound only where the module names them
-    // (`LoweringContext::builtin_members_used`).
-    let used = std::mem::take(&mut ctx.builtin_members_used);
-    for (decl, name) in used.into_values().rev() {
-        acc = match decl.ctor(&name) {
-            Some(ctor) => bind_constructor(&decl, ctor, acc, ctx),
-            None if name == IS_NONE => bind_is_none(&decl, acc, ctx),
-            None => unreachable!("`{}` provides no function `{name}`", decl.name),
-        };
-    }
     acc
 }
 
@@ -1544,8 +1745,11 @@ fn below_last_let(
     chain
 }
 
-/// `N::c`, the function `λ __ctor_arg : payload → N::c(__ctor_arg)` a constructor that
-/// declares parameters is.
+/// `N::c`, the function a constructor that declares parameters is: of one,
+/// `λ __ctor_arg : T → N::c(__ctor_arg)`, and of several, their list,
+/// `λ (__ctor_arg_0 : T₀, …) → N::c((__ctor_arg_0, …))`, its payload the tuple of them
+/// (`docs/chl-spec.md`, "Parameter lists"). The parameters' annotations discharge the payload's
+/// refinements.
 fn bind_constructor(
     decl: &Rc<NominalDecl>,
     ctor: &NominalCtor,
@@ -1553,8 +1757,23 @@ fn bind_constructor(
     ctx: &mut LoweringContext,
 ) -> Expr {
     let label = "lower.nominal_ctor";
-    let arg = "__ctor_arg";
-    let payload = ctx.tag_machinery(Expr::var(arg), ctor.span, label);
+    let params: Vec<(String, Type)> = match ctor.params.as_slice() {
+        [(_, ty)] => vec![("__ctor_arg".to_string(), ty.clone())],
+        several => several
+            .iter()
+            .enumerate()
+            .map(|(i, (_, ty))| (format!("__ctor_arg_{i}"), ty.clone()))
+            .collect(),
+    };
+    let mut parts: Vec<Expr> = params
+        .iter()
+        .map(|(p, _)| ctx.tag_machinery(Expr::var(p.as_str()), ctor.span, label))
+        .collect();
+    let payload = if parts.len() == 1 {
+        parts.pop().expect("one parameter")
+    } else {
+        ctx.tag_machinery(Expr::tuple(parts), ctor.span, label)
+    };
     let value = ctx.tag_machinery(
         Expr::nominal_ctor(Rc::clone(decl), ctor.name.as_str(), payload),
         ctor.span,
@@ -1562,88 +1781,109 @@ fn bind_constructor(
     );
     let name = member_binding(decl, &ctor.name);
     // A constructor line writes its name at `ctor.span`. The single-constructor form's
-    // `new` is written nowhere, and its span is the declaration's name, as is a
-    // compiler-provided declaration's.
-    let binder = if decl.is_builtin() || decl.declares_extract {
+    // `new` is written nowhere, and its span is the declaration's name.
+    let binder = if decl.declares_extract {
         Occurrence::mint()
     } else {
         ctx.occurrence_at(ctor.span)
     };
-    bind_function(
-        decl,
-        name,
-        binder,
-        arg,
-        ctor.payload(),
-        value,
-        acc,
-        ctor.span,
-        label,
-        ctx,
+    bind_function_of(
+        decl, name, binder, params, value, acc, ctor.span, label, ctx,
     )
 }
 
-/// The method `Option::is_none` that the compiler provides with `Option`.
+/// The method `Option::is_none`, which `std` declares with `Option`.
 const IS_NONE: &str = "is_none";
 
-/// `Option::is_none`, the function `λ 𝑜 → match 𝑜 { Option::some(_) → false; Option::none →
-/// true }` (`docs/chl-spec.md`, "Subscript and unwrap syntax \[Decided\]"). The interpreter
-/// provides the same method (`BuiltinMethod::IsNone` in `chl-interp/src/eval.rs`).
-fn bind_is_none(decl: &Rc<NominalDecl>, acc: Expr, ctx: &mut LoweringContext) -> Expr {
-    let label = "lower.option_is_none";
-    let span = decl.span;
-    let arg = "__is_none_arg";
-    let scrutinee = ctx.tag_machinery(Expr::var(arg), span, label);
-    let mut arms = Vec::new();
-    for (tag, empty_payload, answer) in [(V_SOME, false, false), (V_NONE, true, true)] {
-        let payload = ctx.fresh_ignored_payload();
-        arms.push(crate::ccl::Branch {
-            pattern: Some(Pattern {
-                head: PatternHead::Constructor {
-                    decl: Rc::clone(decl),
-                    ctor: tag.name().into(),
-                },
-                head_occurrence: Occurrence::mint(),
-                binding: TypedBinding::new_unannotated(payload, Occurrence::mint()),
-                empty_payload,
-            }),
-            guard: ctx.tag_machinery(Expr::lit(Lit::Bool(true)), span, label),
-            body: ctx.tag_machinery(Expr::lit(Lit::Bool(answer)), span, label),
-        });
+/// The method `Option::value`, which `std` declares with `Option`, and that `x!` calls.
+const VALUE: &str = "value";
+
+/// `x!`: the payload of `x`, an `Option` proven `some` (`docs/chl-spec.md`, "Subscript and
+/// unwrap syntax \[Decided\]"). It applies `std`'s `Option::value`, whose parameter's
+/// refinement is the proof `x`'s type owes. A module that declares its own `Option` still
+/// unwraps `std`'s, the type its lookups answer.
+pub(super) fn lower_unwrap(
+    target: &Spanned<ChlExpr>,
+    span: Span,
+    ctx: &mut LoweringContext,
+) -> Result<Expr, LoweringError> {
+    let target = super::lower_expr(target, ctx)?;
+    if matches!(target.node, TypedExprNode::Error) {
+        return Ok(target);
     }
-    let case = ctx.tag_machinery(Expr::match_expr(scrutinee, arms), span, label);
-    let name = member_binding(decl, IS_NONE);
-    let self_ty = decl
-        .applied_to_params(&mut |n, ty| ctx.tag_machinery(Expr::var(n).with_ty(ty), span, label));
-    let binder = Occurrence::mint();
-    bind_function(
-        decl, name, binder, arg, self_ty, case, acc, span, label, ctx,
-    )
+    let binding = std_option_member(VALUE, span, ctx)?;
+    let function = ctx.tag_image(Expr::var(binding), span);
+    Ok(Expr::apply(target, function))
 }
 
-/// The name a reference to `decl`'s member `name` reads, recording the member as used when
-/// the compiler provides `decl`.
-fn member_reference(decl: &Rc<NominalDecl>, name: &str, ctx: &mut LoweringContext) -> String {
-    let binding = member_binding(decl, name);
-    if decl.is_builtin() {
-        ctx.builtin_members_used
-            .entry(binding.clone())
-            .or_insert_with(|| (Rc::clone(decl), SmolStr::from(name)));
+/// The name this module reads `std`'s `Option` member `name` by: the member's own binding in
+/// `std`, which declares it, and elsewhere the binding spelled through the qualifier that
+/// reaches `std`'s `Option`, as a method call spells a foreign candidate ([`foreign_methods`]).
+fn std_option_member(
+    name: &str,
+    span: Span,
+    ctx: &LoweringContext,
+) -> Result<String, LoweringError> {
+    if let Some(decl) = ctx.nominal_types.iter().find(|d| d.is_option()) {
+        return Ok(member_binding(decl, name));
     }
-    binding
+    let mut qualifiers: Vec<&super::modules::Qualifier> = ctx
+        .module
+        .qualifiers
+        .values()
+        .filter(|q| q.view.is_none())
+        .collect();
+    qualifiers.sort_by_key(|q| (q.kind.sequential(), q.name.to_string()));
+    qualifiers
+        .into_iter()
+        .find_map(|qualifier| {
+            let option = qualifier
+                .reachable()?
+                .nominal
+                .values()
+                .find(|ty| ty.public && ty.decl.is_option())?;
+            Some(format!(
+                "{}::{}",
+                qualifier.name,
+                member_binding(&option.decl, name)
+            ))
+        })
+        .ok_or_else(|| {
+            LoweringError::internal(
+                span,
+                "`x!` applies `std`'s `Option::value`, which no qualifier of this module \
+                 reaches: a std module that writes `x!` imports `std`",
+            )
+        })
 }
 
-/// The associated functions the compiler provides with its declarations.
-fn builtin_functions() -> [AssociatedFunction; 1] {
-    let option = crate::ccl::nominal::option();
-    let span = option.span;
-    [AssociatedFunction {
-        decl: option,
-        name: SmolStr::new_static(IS_NONE),
-        arity: 1,
-        is_method: true,
-        span,
-    }]
+/// `Option`'s constructor `ctor`.
+fn option_ctor(decl: &Rc<NominalDecl>, ctor: Label) -> crate::ccl::CtorRef {
+    crate::ccl::CtorRef {
+        decl: Rc::clone(decl),
+        ctor: ctor.name().into(),
+    }
+}
+
+/// The reading a refinement predicate gives `decl`'s method `method`, where the method is one of
+/// `std`'s `Option`'s observers: `is_none` reads `ctor_is(Option::none)`, and `value` reads
+/// `ctor_payload(Option::some)`. A method call (`_.is_none()`) and a path (`Option::is_none(_)`,
+/// [`predicate_reference`]) read the same.
+///
+/// The method's function is what a call of it computes, and the refinement encoding reads
+/// neither function. The reading is what the encoding reads (`src/ccl/infer/solver/smt.rs`,
+/// "Nominal values"). It takes the candidate's place, so the call resolves by its receiver's
+/// type as any method call does. Unlike `value`, `ctor_payload` has no domain refinement: it
+/// states nothing of a `none`, and `_.value() == 3` is a predicate about any `Option`.
+fn predicate_reading(decl: &Rc<NominalDecl>, method: &str) -> Option<crate::ccl::Builtin> {
+    if !decl.is_option() {
+        return None;
+    }
+    match method {
+        IS_NONE => Some(crate::ccl::Builtin::CtorIs(option_ctor(decl, V_NONE))),
+        VALUE => Some(crate::ccl::Builtin::CtorPayload(option_ctor(decl, V_SOME))),
+        _ => None,
+    }
 }
 
 /// `N::extract`, the function `λ n → match n: case N::new(r): r` that the
@@ -1681,8 +1921,9 @@ fn bind_extract(decl: &Rc<NominalDecl>, acc: Expr, ctx: &mut LoweringContext) ->
     );
     let case = ctx.tag_machinery(case, span, label);
     let name = member_binding(decl, "extract");
-    let self_ty = decl
-        .applied_to_params(&mut |n, ty| ctx.tag_machinery(Expr::var(n).with_ty(ty), span, label));
+    let self_ty = decl.applied_to_params(&mut Closed::default(), &mut |n, ty| {
+        ctx.tag_machinery(Expr::var(n).with_ty(ty), span, label)
+    });
     let binder = Occurrence::mint();
     bind_function(
         decl, name, binder, arg, self_ty, case, acc, span, label, ctx,
@@ -1705,19 +1946,32 @@ fn bind_function(
     label: crate::ccl::provenance::RewriteLabel,
     ctx: &mut LoweringContext,
 ) -> Expr {
-    // The function and its parameter are the compiler's own, so their occurrences record
-    // where the function is tagged, as does `binder` unless the caller recorded it.
-    let mut function = Expr::lambda(arg, Occurrence::mint(), Type::Hole, value);
-    if let TypedExprNode::Lambda { param, .. } = &mut function.node {
-        param.declare(Annotation::new(param_ty, Occurrence::mint()));
-    }
-    let function = ctx.tag_machinery(function, span, label);
-    let binding = if decl.params.is_empty() {
-        Expr::let_bind(name, binder, function, acc)
-    } else {
-        let poly = Type::Poly(Rc::new(PolyType {
-            params: decl
-                .params
+    let params = vec![(arg.to_string(), param_ty)];
+    bind_function_of(decl, name, binder, params, value, acc, span, label, ctx)
+}
+
+/// [`bind_function`] over a parameter list, each parameter of the type it is paired with.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "bind_function's parts, with its parameter list"
+)]
+fn bind_function_of(
+    decl: &NominalDecl,
+    name: String,
+    binder: Occurrence,
+    arguments: Vec<(String, Type)>,
+    value: Expr,
+    acc: Expr,
+    span: Span,
+    label: crate::ccl::provenance::RewriteLabel,
+    ctx: &mut LoweringContext,
+) -> Expr {
+    // A constructor states the declaration's `requires` clause, so a call is checked
+    // against it at its own types, and `extract` assumes it.
+    let (params, requires) = match decl.requirements() {
+        Some(r) => (r.params.clone(), r.requires.clone()),
+        None => (
+            decl.params()
                 .iter()
                 .map(|p| PolyParam {
                     param: Rc::clone(p),
@@ -1725,7 +1979,48 @@ fn bind_function(
                     bound_at: None,
                 })
                 .collect(),
-            requires: Vec::new(),
+            Vec::new(),
+        ),
+    };
+    bind_function_over(
+        params, requires, name, binder, arguments, value, acc, span, label, ctx,
+    )
+}
+
+/// `let name = λ (arg : ty, …) → value in acc` over the parameter list `arguments`, polymorphic
+/// over `params` under `requires` when there are any parameters. `binder` is the occurrence of
+/// `name` in the binding.
+#[allow(clippy::too_many_arguments)]
+fn bind_function_over(
+    params: Vec<PolyParam>,
+    requires: Vec<Rc<crate::ccl::ty::TraitRequirement>>,
+    name: String,
+    binder: Occurrence,
+    arguments: Vec<(String, Type)>,
+    value: Expr,
+    acc: Expr,
+    span: Span,
+    label: crate::ccl::provenance::RewriteLabel,
+    ctx: &mut LoweringContext,
+) -> Expr {
+    // The function and its parameters are the compiler's own, so their occurrences record
+    // where the function is tagged, as does `binder` unless the caller recorded it.
+    let arguments = arguments
+        .into_iter()
+        .map(|(arg, ty)| {
+            let mut param = TypedBinding::new_unannotated(arg.as_str(), Occurrence::mint());
+            param.declare(Annotation::new(ty, Occurrence::mint()));
+            param
+        })
+        .collect();
+    let function = Expr::lambda_of(arguments, value);
+    let function = ctx.tag_machinery(function, span, label);
+    let binding = if params.is_empty() {
+        Expr::let_bind(name, binder, function, acc)
+    } else {
+        let poly = Type::Poly(Rc::new(PolyType {
+            params,
+            requires,
             body: Type::Hole,
         }));
         Expr::let_bind_annotated(
@@ -1773,8 +2068,6 @@ fn member(decl: &NominalDecl, name: &str, ctx: &LoweringContext) -> Option<(Memb
     }
     ctx.associated_functions
         .iter()
-        .cloned()
-        .chain(builtin_functions())
         .find(|f| *f.decl == *decl && f.name == name)
         .map(|f| (Member::Associated { arity: f.arity }, f.span))
 }
@@ -1817,9 +2110,12 @@ impl Named {
                 Some(function) => Some(Member::Associated {
                     arity: function.arity,
                 }),
-                None => member(decl, name, ctx)
-                    .map(|(m, _)| m)
-                    .filter(|m| !matches!(m, Member::Associated { .. })),
+                None => {
+                    self.check_member_visible(name, span)?;
+                    member(decl, name, ctx)
+                        .map(|(m, _)| m)
+                        .filter(|m| !matches!(m, Member::Associated { .. }))
+                }
             },
         };
         found.ok_or_else(|| {
@@ -1833,11 +2129,23 @@ impl Named {
         })
     }
 
+    /// Refuse naming the constructor or `extract` called `name`, written at `at`, from another
+    /// module than the type's when the type is `abstract`: another module neither builds nor
+    /// matches its values (`docs/chl-spec.md`, "9.5 Visibility").
+    fn check_member_visible(&self, name: &str, at: Span) -> Result<(), LoweringError> {
+        let constructs =
+            self.decl.ctor(name).is_some() || (name == "extract" && self.decl.declares_extract);
+        if self.foreign.is_none() || !self.decl.is_abstract || !constructs {
+            return Ok(());
+        }
+        Err(abstract_member_refusal(&self.decl, name, at))
+    }
+
     /// The name a reference to the member `name` reads: the binding its module's chain
     /// binds, spelled through the qualifier for another module's type.
-    fn reference(&self, name: &str, ctx: &mut LoweringContext) -> String {
+    fn reference(&self, name: &str) -> String {
         match &self.foreign {
-            None => member_reference(&self.decl, name, ctx),
+            None => member_binding(&self.decl, name),
             Some((qualifier, _)) => {
                 format!("{qualifier}::{}", member_binding(&self.decl, name))
             }
@@ -1845,8 +2153,43 @@ impl Named {
     }
 }
 
-/// The nominal type `path` names, `Shape` or `shop::Shape`: one the module declares or the
-/// compiler provides, or a public one of the module its qualifier names. `None` when that
+/// A public abstract type of single-constructor form that a qualifier of this module reaches:
+/// one whose `extract` another module does not reach.
+fn abstract_extract_owner(ctx: &LoweringContext) -> Option<Rc<NominalDecl>> {
+    let mut qualifiers: Vec<&super::modules::Qualifier> = ctx
+        .module
+        .qualifiers
+        .values()
+        .filter(|q| q.view.is_none())
+        .collect();
+    qualifiers.sort_by_key(|q| (q.kind.sequential(), q.name.to_string()));
+    qualifiers.into_iter().find_map(|qualifier| {
+        let ty = qualifier
+            .reachable()?
+            .nominal
+            .values()
+            .find(|ty| ty.public && ty.decl.declares_extract && ty.decl.is_abstract)?;
+        Some(Rc::clone(&ty.decl))
+    })
+}
+
+/// The refusal of another module naming the constructor or `extract` called `name` of the
+/// abstract type `decl`, written at `at`.
+fn abstract_member_refusal(decl: &NominalDecl, name: &str, at: Span) -> LoweringError {
+    let module = decl.module.join("::");
+    LoweringError::unsupported(
+        at,
+        format!(
+            "`{module}` exports `{}` as `pub abstract type`, so `{}::{name}` is private to \
+             `{module}`",
+            decl.name, decl.name,
+        ),
+    )
+    .with_related(decl.span, "declared `abstract` here")
+}
+
+/// The nominal type `path` names, `Shape` or `shop::Shape`: one the module declares or a `use`
+/// name reaches, or a public one of the module its qualifier names. `None` when that
 /// module has errors of its own, which are reported where they stand.
 pub(super) fn resolve_type(
     path: &[Spanned<SmolStr>],
@@ -2006,8 +2349,22 @@ pub(super) fn lower_member(
             let unit = ctx.tag_machinery(Expr::lit(Lit::Unit), span, "lower.nominal_ctor_unit");
             Ok(Expr::nominal_ctor(named.decl, q.name.node.as_str(), unit))
         }
-        _ => Ok(Expr::var(named.reference(&q.name.node, ctx))),
+        _ => Ok(predicate_reference(&named.decl, &q.name, ctx)
+            .unwrap_or_else(|| Expr::var(named.reference(&q.name.node)))),
     }
+}
+
+/// The reading a refinement predicate gives a reference to `decl`'s member `name`, written
+/// `Option::is_none` rather than as a method call: the same reading [`lower_method_call`] gives
+/// `_.is_none()` ([`predicate_reading`]). `None` outside a predicate, and for a member with no
+/// reading.
+fn predicate_reference(
+    decl: &Rc<NominalDecl>,
+    name: &Spanned<SmolStr>,
+    ctx: &mut LoweringContext,
+) -> Option<Expr> {
+    let reading = predicate_reading(decl, &name.node).filter(|_| ctx.in_refinement_predicate)?;
+    Some(ctx.tag_image(Expr::builtin(reading), name.span))
 }
 
 /// Lower a call of a name qualified by a type, `Shape::circle(1)`.
@@ -2040,10 +2397,18 @@ pub(super) fn lower_member_call(
                 args.len()
             ),
         )),
-        _ => {
-            let binding = named.reference(name, ctx);
-            super::exprs::lower_application(Name::raw(&binding), span, args, ctx)
-        }
+        _ => match predicate_reference(decl, &q.name, ctx) {
+            Some(reading) => {
+                let [arg] = args else {
+                    unreachable!("a member with a predicate reading takes one argument")
+                };
+                Ok(Expr::apply(super::lower_expr(arg, ctx)?, reading))
+            }
+            None => {
+                let binding = named.reference(name);
+                super::exprs::lower_application(Name::raw(&binding), span, args, ctx)
+            }
+        },
     }
 }
 
@@ -2061,12 +2426,9 @@ pub(super) fn refuse_nested(span: Span, decl: &TypeDecl) -> LoweringError {
 
 /// The nominal type a `match`'s constructor arms name, once each arm is checked against
 /// it: every arm names a constructor of that one type and binds one name per declared
-/// parameter, and without a `case _:` every constructor has an arm
-/// (`docs/chl-spec.md`, "4.10 `match` — tag dispatch").
+/// parameter (`docs/chl-spec.md`, "4.10 `match` — tag dispatch").
 pub(super) fn constructor_arms_type(
-    match_span: Span,
     arms: &[MatchArm],
-    has_default: bool,
     ctx: &LoweringContext,
 ) -> Result<Rc<NominalDecl>, LoweringError> {
     let mut found: Option<Rc<NominalDecl>> = None;
@@ -2091,34 +2453,10 @@ pub(super) fn constructor_arms_type(
         }
         check_binders(&decl, pattern)?;
     }
+    // A constructor no arm names is checked by inference, which proves its arm unreachable
+    // from what the scrutinee's type states (`src/ccl/design/type-inference.md`, "Unreachable
+    // arms").
     let decl = found.expect("`constructor_arms_type` is called with a constructor arm");
-    if !has_default {
-        let named: HashSet<&str> = arms
-            .iter()
-            .filter_map(|a| match &a.pattern {
-                Some(ArmPattern::Constructor(p)) => Some(p.ctor.node.as_str()),
-                _ => None,
-            })
-            .collect();
-        let missing: Vec<String> = decl
-            .body()
-            .ctors
-            .iter()
-            .filter(|c| !named.contains(c.name.as_str()))
-            .map(|c| format!("`{}::{}`", decl.name, c.name))
-            .collect();
-        if !missing.is_empty() {
-            return Err(LoweringError::unsupported(
-                match_span,
-                format!(
-                    "`match` over `{}` has no arm for {}; each constructor is handled by an \
-                     arm, or `case _:` covers the rest",
-                    decl.name,
-                    missing.join(", ")
-                ),
-            ));
-        }
-    }
     Ok(decl)
 }
 
@@ -2135,17 +2473,17 @@ fn resolve_pattern_type(
     let Some(named) = resolve_type(&pattern.type_path, ctx)? else {
         return Err(LoweringError::unavailable_member(ty.span));
     };
-    let decl = named.decl;
-    if decl.ctor(&pattern.ctor.node).is_none() {
+    if named.decl.ctor(&pattern.ctor.node).is_none() {
         return Err(LoweringError::unsupported(
             ty.span.join(pattern.ctor.span),
             format!(
                 "`{}` declares no constructor `{}`",
-                decl.name, pattern.ctor.node
+                named.decl.name, pattern.ctor.node
             ),
         ));
     }
-    Ok(decl)
+    named.check_member_visible(&pattern.ctor.node, ty.span.join(pattern.ctor.span))?;
+    Ok(named.decl)
 }
 
 /// A constructor pattern binds one name or `_` per declared parameter, and takes no
@@ -2259,8 +2597,7 @@ pub(super) struct ParameterBind {
 
 /// `body` with each of `binds` replaced by its position of the tuple `payload` names.
 ///
-/// Substituted rather than bound, as a multi-parameter function's parameters are
-/// (`functions::uncurry_params`): an arm whose body is a bare feed keeps that shape, which
+/// Substituted rather than bound: an arm whose body is a bare feed keeps that shape, which
 /// the feed fan-out over a loop's `match` reads (`channelize`'s
 /// `try_extract_fanout_feed`). The payload's name is minted, so no binder in `body` can
 /// capture it.
@@ -2270,8 +2607,8 @@ pub(super) fn bind_parameters(
     body: Expr,
     ctx: &mut LoweringContext,
 ) -> Expr {
-    // Tagged at the parameter's name in the pattern, as `uncurry_params` tags a
-    // function's: the projection is what became of the name, so each use's interior
+    // Tagged at the parameter's name in the pattern: the projection is what became of the
+    // name, so each use's interior
     // resolves to where the pattern declares it (`src/ccl/design/ir.md`, "Source
     // locations on substituted parameter projections").
     let label = "lower.param_proj";
@@ -2430,7 +2767,15 @@ fn declare_one(def: &AssociatedDef, ctx: &mut LoweringContext) -> Result<(), Low
             ),
         ));
     }
-    let Some(decl) = ctx.nominal_type(&owner.node) else {
+    // Whether another module may declare a type's associated functions is open
+    // (`docs/chl-spec.md`, "Associated functions and methods"), so the owner is a type this
+    // module declares, not one a `use` name reaches.
+    let Some(decl) = ctx
+        .nominal_types
+        .iter()
+        .find(|decl| decl.name == owner.node)
+        .cloned()
+    else {
         return Err(LoweringError::unsupported(
             owner.span,
             format!(
@@ -2442,26 +2787,16 @@ fn declare_one(def: &AssociatedDef, ctx: &mut LoweringContext) -> Result<(), Low
             ),
         ));
     };
-    // Whether another module may declare a type's associated functions is open, and the
-    // compiler provides `Option` from no module (`docs/chl-spec.md`, "Associated functions
-    // and methods").
-    if decl.is_builtin() {
-        return Err(LoweringError::unsupported(
-            owner.span,
-            format!(
-                "`{}` is a built-in type, so this module declares no associated function of it",
-                decl.name
-            ),
-        ));
-    }
-    if block.is_some() && def.block_params.len() != decl.params.len() {
+    // The declaring module writes every declared parameter, an anonymous one included.
+    let arity = super::stmts::nominal_written_arity(&decl, ctx);
+    if block.is_some() && !arity.contains(&def.block_params.len()) {
         return Err(LoweringError::unsupported(
             owner.span,
             format!(
                 "`{}` takes {} type parameter{}, and `impl {}` names {}",
                 decl.name,
-                decl.params.len(),
-                if decl.params.len() == 1 { "" } else { "s" },
+                arity.end(),
+                if *arity.end() == 1 { "" } else { "s" },
                 decl.name,
                 def.block_params.len()
             ),
@@ -2478,19 +2813,6 @@ fn declare_one(def: &AssociatedDef, ctx: &mut LoweringContext) -> Result<(), Low
         )
         .with_related(first, "first declared here"));
     }
-    if let Some(p) = params
-        .iter()
-        .find(|p| p.annotation.as_ref().is_some_and(is_mut_annotation))
-    {
-        return Err(LoweringError::unsupported(
-            p.name_span,
-            format!(
-                "`{}::{name}` takes a `Mut` parameter `{}`; an associated function with a \
-                 pass-by-reference parameter is not supported yet",
-                decl.name, p.name
-            ),
-        ));
-    }
     if let Some(p) = params.iter().skip(1).find(|p| p.name == "self") {
         return Err(LoweringError::unsupported(
             p.name_span,
@@ -2504,11 +2826,11 @@ fn declare_one(def: &AssociatedDef, ctx: &mut LoweringContext) -> Result<(), Low
     let receiver = params.first().filter(|p| p.name == "self");
     let is_method = receiver.is_some();
     if let Some(annotation) = receiver.and_then(|p| p.annotation.as_ref()) {
-        check_self_annotation(&decl, name, annotation, def)?;
+        check_self_annotation(&decl, &arity, name, annotation, def)?;
     }
     if let Some(first) = receiver
         && first.annotation.is_none()
-        && !decl.params.is_empty()
+        && *arity.end() > 0
         && block.is_none()
     {
         return Err(LoweringError::unsupported(
@@ -2530,77 +2852,104 @@ fn declare_one(def: &AssociatedDef, ctx: &mut LoweringContext) -> Result<(), Low
     Ok(())
 }
 
-/// Check the annotation on the `self` of `decl`'s method `name`: `self` is the declaration at
-/// type parameters (`docs/chl-spec.md`, "Associated functions and methods"). In an `impl` block
-/// and for a type without parameters it takes no annotation, and outside a block a
-/// parameterised type's `self` is the type applied to the function's own type parameters, each
-/// named once.
+/// Check the annotation on the `self` of `decl`'s method `name` (`docs/chl-spec.md`, "Associated
+/// functions and methods"). `self` is the declaration at type parameters: in an `impl` block the
+/// block's, outside one the function's own, each named once, and for a type without parameters
+/// the type itself. Outside a block a parameterised type's `self` is annotated with that type.
+/// The receiver's value type may be refined. A `Mut` annotation states a borrowed receiver
+/// and is checked at its content type against the same declaring type. `arity` is the number
+/// of arguments the declaring module writes `decl` with ([`super::stmts::nominal_written_arity`]).
 fn check_self_annotation(
     decl: &NominalDecl,
+    arity: &std::ops::RangeInclusive<usize>,
     name: &str,
     annotation: &TypeAnnotation,
     def: &AssociatedDef,
 ) -> Result<(), LoweringError> {
     let qualified = format!("{}::{name}", decl.name);
-    if def.block.is_some() {
-        let params = def
-            .block_params
-            .iter()
-            .map(|p| p.node.as_str())
-            .collect::<Vec<_>>();
+    let borrowed = is_mut_annotation(annotation);
+    let content = if borrowed {
+        let ChlExpr::Call { args, .. } = &annotation.ty.node else {
+            unreachable!("a Mut annotation is an application");
+        };
+        let Some(content) = args.first() else {
+            // The ordinary parameter annotation checker diagnoses a malformed Mut.
+            return Ok(());
+        };
+        content
+    } else {
+        &annotation.ty
+    };
+    let (base, refined) = match &content.node {
+        ChlExpr::BraceRefinement { base, .. } => (&**base, true),
+        _ => (content, false),
+    };
+    let exact = annotation.mode == AnnotationMode::Exact;
+    // The parameter names `base` applies the declaration to, `Some([])` for the bare name.
+    fn applied_to<'a>(decl: &NominalDecl, base: &'a Spanned<ChlExpr>) -> Option<Vec<&'a str>> {
+        match &base.node {
+            ChlExpr::Name(n) if *n == decl.name => Some(Vec::new()),
+            ChlExpr::Call { func, args } if matches!(&func.node, ChlExpr::Name(n) if *n == decl.name) => {
+                args.iter()
+                    .map(|a| match &a.node {
+                        ChlExpr::Name(n) => Some(n.as_str()),
+                        _ => None,
+                    })
+                    .collect()
+            }
+            _ => None,
+        }
+    }
+    if def.block.is_some() || *arity.end() == 0 {
+        let params: Vec<&str> = def.block_params.iter().map(|p| p.node.as_str()).collect();
         let ty = if params.is_empty() {
             decl.name.to_string()
+        } else {
+            format!("{}({})", decl.name, params.join(", "))
+        };
+        if (refined || borrowed)
+            && exact
+            && applied_to(decl, base).is_some_and(|names| names == params)
+        {
+            return Ok(());
+        }
+        let what = if def.block.is_some() {
+            format!("the `{ty}` the block declares functions of")
+        } else {
+            format!("a `{ty}`")
+        };
+        let message = if borrowed {
+            format!("`self` of `{qualified}` borrows {what}; write `self: Mut({ty})`")
+        } else {
+            format!(
+                "`self` of `{qualified}` is {what}, and an annotation only refines it: \
+                 `self: {{{ty} where …}}`"
+            )
+        };
+        return Err(LoweringError::unsupported(annotation.ty.span, message));
+    }
+    let own: Vec<&str> = def.type_params.iter().map(|p| p.name.as_str()).collect();
+    let at_own_params = applied_to(decl, base).is_some_and(|names| {
+        arity.contains(&names.len())
+            && names.iter().all(|n| own.contains(n))
+            && names.iter().collect::<HashSet<_>>().len() == names.len()
+    });
+    if !exact || !at_own_params {
+        let params = decl.declared_params()[..*arity.end()]
+            .iter()
+            .map(|p| p.spelling.as_str())
+            .collect::<Vec<_>>();
+        let receiver = if borrowed {
+            format!("Mut({}({}))", decl.name, params.join(", "))
         } else {
             format!("{}({})", decl.name, params.join(", "))
         };
         return Err(LoweringError::unsupported(
             annotation.ty.span,
             format!(
-                "`self` of `{qualified}` is the `{ty}` the block declares functions of, and \
-                 takes no annotation"
-            ),
-        ));
-    }
-    if decl.params.is_empty() {
-        return Err(LoweringError::unsupported(
-            annotation.ty.span,
-            format!(
-                "`self` of `{qualified}` is a `{}`, and takes no annotation",
-                decl.name
-            ),
-        ));
-    }
-    let own: Vec<&str> = def.type_params.iter().map(|p| p.name.as_str()).collect();
-    let args = match &annotation.ty.node {
-        ChlExpr::Call { func, args } if matches!(&func.node, ChlExpr::Name(n) if *n == decl.name) => {
-            Some(args)
-        }
-        _ => None,
-    };
-    let at_own_params = args.is_some_and(|args| {
-        let names: Vec<&str> = args
-            .iter()
-            .filter_map(|a| match &a.node {
-                ChlExpr::Name(n) => Some(n.as_str()),
-                _ => None,
-            })
-            .collect();
-        names.len() == args.len()
-            && names.len() == decl.params.len()
-            && names.iter().all(|n| own.contains(n))
-            && names.iter().collect::<HashSet<_>>().len() == names.len()
-    });
-    if annotation.mode != AnnotationMode::Exact || !at_own_params {
-        let params = decl
-            .params
-            .iter()
-            .map(|p| p.spelling.as_str())
-            .collect::<Vec<_>>();
-        return Err(LoweringError::unsupported(
-            annotation.ty.span,
-            format!(
                 "`self` of `{qualified}` is `{0}` at type parameters of the function's own, \
-                 each named once: `self: {0}({1})` for `def {0}::{name}({1}, self: …)`",
+                 each named once: `self: {receiver}` for `def {0}::{name}({1}, self: …)`, or a \
+                 refinement of it",
                 decl.name,
                 params.join(", ")
             ),
@@ -2611,8 +2960,9 @@ fn check_self_annotation(
 
 /// Lower the associated function `def N::name(params)` of `decl` to its binding's name and
 /// value, as a `def` with type parameters is lowered: an `impl` block's parameters come
-/// first, and a method's `self` without an annotation is annotated with the declaration
-/// at those parameters (`docs/chl-spec.md`, "Associated functions and methods").
+/// first. An unannotated `self` takes the declaring type at those parameters as its value
+/// type; ordinary parameter lowering determines its borrow mode
+/// (`docs/chl-spec.md`, "Associated functions and methods").
 pub(super) fn lower_associated_def(
     decl: &Rc<NominalDecl>,
     def: &AssociatedDef,
@@ -2641,12 +2991,11 @@ pub(super) fn lower_associated_def(
         })
         .collect();
     all_type_params.extend(type_params.iter().cloned());
-    let mut params = params.to_vec();
-    if let Some(first) = params.first_mut()
-        && first.name == "self"
-        && first.annotation.is_none()
+    let implicit_receiver = if params
+        .first()
+        .is_some_and(|first| first.name == "self" && first.annotation.is_none())
     {
-        let head = Spanned::new(first.name_span, ChlExpr::Name(decl.name.clone()));
+        let head = Spanned::new(def.owner.span, ChlExpr::Name(decl.name.clone()));
         let ty = if impl_params.is_empty() {
             head
         } else {
@@ -2655,22 +3004,24 @@ pub(super) fn lower_associated_def(
                 .map(|p| Spanned::new(p.span, ChlExpr::Name(p.node.clone())))
                 .collect();
             Spanned::new(
-                first.name_span,
+                def.owner.span,
                 ChlExpr::Call {
                     func: Box::new(head),
                     args,
                 },
             )
         };
-        first.annotation = Some(TypeAnnotation {
-            mode: AnnotationMode::Exact,
-            ty,
-        });
-    }
+        Some(ty)
+    } else {
+        None
+    };
     let (func, annotation) = super::functions::lower_def(
         span,
         &all_type_params,
-        &params,
+        super::functions::ParameterList {
+            written: params,
+            implicit_receiver: implicit_receiver.as_ref(),
+        },
         output,
         requires,
         causes,
@@ -2710,7 +3061,7 @@ fn foreign_methods(
             let params = match ty.functions.get(method) {
                 Some(function) if function.public && function.is_method => function.arity - 1,
                 Some(_) => continue,
-                None if method == "extract" && ty.decl.declares_extract => 0,
+                None if method == "extract" && ty.decl.exports_extract() => 0,
                 None => continue,
             };
             let decl = qualifier.instance(&ty.decl);
@@ -2745,7 +3096,7 @@ pub(super) fn lower_method_call(
     }
     // The receiver lowers first, so an error in it is reported rather than a method no type
     // in reach declares.
-    let receiver = super::lower_expr(receiver, ctx)?;
+    let receiver = super::exprs::lower_call_arg(receiver, ctx)?;
     // A receiver read from a module with errors of its own lowers to an error, which those
     // errors account for, so the call reports nothing more.
     if matches!(receiver.node, TypedExprNode::Error) {
@@ -2756,8 +3107,6 @@ pub(super) fn lower_method_call(
     let mut owners: Vec<(Rc<NominalDecl>, usize, Option<QualifiedNameOf>)> = ctx
         .associated_functions
         .iter()
-        .cloned()
-        .chain(builtin_functions())
         .filter(|f| f.is_method && f.name == method.node)
         .map(|f| (Rc::clone(&f.decl), f.arity - 1, None))
         .collect();
@@ -2777,6 +3126,12 @@ pub(super) fn lower_method_call(
     // A type another module declares that no qualifier reaches has its method found by
     // inference, from the copies linking adds (`modules::add_method_copies`).
     if owners.is_empty() && !ctx.reached_methods.contains(&method.node) {
+        // `extract` of an abstract type a qualifier reaches is its module's alone.
+        if method.node == "extract"
+            && let Some(decl) = abstract_extract_owner(ctx)
+        {
+            return Err(abstract_member_refusal(&decl, "extract", method.span));
+        }
         return Err(LoweringError::unsupported(
             method.span,
             format!(
@@ -2789,8 +3144,21 @@ pub(super) fn lower_method_call(
     let candidates = owners
         .into_iter()
         .map(|(decl, params, qualifier)| {
+            let reading = ctx
+                .in_refinement_predicate
+                .then(|| predicate_reading(&decl, &method.node))
+                .flatten();
+            if let Some(reading) = reading {
+                let function = ctx.tag_image(Expr::builtin(reading), method.span);
+                return MethodCandidate {
+                    decl,
+                    params,
+                    function,
+                    copy: false,
+                };
+            }
             let binding = match qualifier {
-                None => member_reference(&decl, &method.node, ctx),
+                None => member_binding(&decl, &method.node),
                 Some(qualifier) => {
                     format!("{qualifier}::{}", member_binding(&decl, &method.node))
                 }
@@ -2805,23 +3173,62 @@ pub(super) fn lower_method_call(
             }
         })
         .collect();
-    let placeholder = ctx.tag_image(
+    let mut placeholder = ctx.tag_image(
         Expr::new(TypedExprNode::Method {
             name: method.node.to_string(),
             args: args.len(),
             candidates,
-            deferred: None,
+            obligation: crate::ccl::expr::CallObligation::default(),
         }),
         method.span,
     );
+    placeholder.site = Some(ctx.places.site(method.span));
     let argument = if args.is_empty() {
         receiver
     } else {
         let mut parts = vec![receiver];
         for a in args {
-            parts.push(super::lower_expr(a, ctx)?);
+            parts.push(super::exprs::lower_call_arg(a, ctx)?);
         }
-        ctx.tag_machinery(Expr::tuple(parts), span, "lower.call_tuple")
+        ctx.tag_machinery(Expr::arguments(parts), span, "lower.call_tuple")
     };
     Ok(Expr::apply(argument, placeholder))
+}
+
+#[cfg(test)]
+mod anonymous_parameter_tests {
+    use super::*;
+
+    #[test]
+    fn omitted_nominal_arguments_are_distinct_parameters() {
+        let declared = TypeParam::anonymous("_1");
+        let decl = NominalDecl::declared_in(
+            Vec::new(),
+            "Opaque".into(),
+            vec![declared],
+            Span::new(chl_parser::FileId::ROOT, 0, 0),
+            false,
+        );
+        decl.set_anonymous_params(Vec::new());
+        assert!(decl.written_params().is_empty());
+        let application = Type::Nominal(decl, Vec::new());
+        let mut ty = Type::Tuple(vec![application.clone(), application]);
+        let mut introduced = Vec::new();
+        complete_omitted_arguments(&mut ty, &mut |_| {
+            let param = TypeParam::anonymous(format!("_{}", introduced.len() + 1));
+            introduced.push(param.clone());
+            Type::Param(param)
+        });
+        assert_eq!(introduced.len(), 2);
+        assert_ne!(introduced[0].id, introduced[1].id);
+        let Type::Tuple(parts) = ty else {
+            unreachable!()
+        };
+        for (part, expected) in parts.iter().zip(introduced) {
+            let Type::Nominal(_, args) = part else {
+                unreachable!()
+            };
+            assert_eq!(args, &[Type::Param(expected)]);
+        }
+    }
 }

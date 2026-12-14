@@ -5,26 +5,29 @@
 //! See `src/interpreter/design-operators.md`, "The notification contract".
 
 use smol_str::SmolStr;
+use std::sync::PoisonError;
 
 use super::test_helpers::{InputConsumer, NotifyingOp, RegionLog, keys_between, notify_input};
 use super::*;
-use crate::interpreter::{BaseType, CurryLevel, Extent, Projection, Scheduler, Tiling};
+use crate::interpreter::{
+    BaseType, CurryLevel, Extent, Predicate, Projection, SubscribeContext, Tiling,
+};
 
 /// An operator and the consumers it installed on its inputs, which a test notifies through.
-type Built = (Box<dyn TileOperator>, Vec<InputConsumer>);
+type Built = (Arc<dyn TileOperator>, Vec<InputConsumer>);
 
 /// A stream of integers keyed by position.
 fn ints() -> Tiling {
     Tiling::data_function(
         Extent::uint_range(8),
-        Tiling::Scalar(Extent::Base(BaseType::Int)),
+        Tiling::cells(Extent::Base(BaseType::Int)),
     )
 }
 
 /// An operator that keeps the consumer it is subscribed with, for the test to notify through.
-fn feed(tiling: Tiling) -> (Box<dyn TileOperator>, InputConsumer) {
+fn feed(tiling: Tiling) -> (Arc<dyn TileOperator>, InputConsumer) {
     let (op, consumer) = NotifyingOp::new(tiling.empty_tile(), tiling);
-    (Box::new(op), consumer)
+    (Arc::new(op), consumer)
 }
 
 fn region() -> Projection {
@@ -39,14 +42,19 @@ fn another_region() -> Projection {
 /// its input `notified`. A gate passes a region once between pulls, so each call builds an
 /// operator of its own.
 fn received(build: &dyn Fn() -> Built, notified: usize, region: &Projection) -> Vec<Projection> {
-    let (mut operator, inputs) = build();
+    let (operator, inputs) = build();
     let (log, regions) = RegionLog::new();
     let guard = operator.tiling().universal_guard();
-    let _producer = operator.subscribe(guard, Box::new(log), &mut Scheduler::new());
+    let _producer = operator
+        .clone()
+        .subscribe(guard, Box::new(log), &mut SubscribeContext::new());
     // Some inputs notify when they are subscribed.
-    regions.borrow_mut().clear();
+    regions
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
     notify_input(&inputs[notified], region);
-    let seen = regions.borrow_mut();
+    let seen = regions.write().unwrap_or_else(PoisonError::into_inner);
     seen.clone()
 }
 
@@ -71,7 +79,7 @@ fn assert_keeps_without_state(build: &dyn Fn() -> Built, notified: usize) {
 fn record_wrap() -> Built {
     let (input, consumer) = feed(ints());
     let op = RecordWrap::new_at(SmolStr::new("a"), input, CurryLevel::new(1));
-    (Box::new(op), vec![consumer])
+    (Arc::new(op), vec![consumer])
 }
 
 #[test]
@@ -86,7 +94,7 @@ fn record_wrap_carries_no_region_between_notifications() {
 
 fn map_domain() -> Built {
     let (input, consumer) = feed(ints());
-    (Box::new(MapDomain::new(input)), vec![consumer])
+    (Arc::new(MapDomain::new(input)), vec![consumer])
 }
 
 #[test]
@@ -102,13 +110,13 @@ fn map_domain_carries_no_region_between_notifications() {
 fn bools() -> Tiling {
     Tiling::data_function(
         Extent::uint_range(8),
-        Tiling::Scalar(Extent::Base(BaseType::Bool)),
+        Tiling::cells(Extent::Base(BaseType::Bool)),
     )
 }
 
 fn restrict() -> Built {
     let (predicate, consumer) = feed(bools());
-    (Box::new(Restrict::new(predicate)), vec![consumer])
+    (Arc::new(Restrict::new(predicate)), vec![consumer])
 }
 
 #[test]
@@ -123,16 +131,16 @@ fn restrict_carries_no_region_between_notifications() {
 
 fn map_result_with_source() -> Built {
     use crate::interpreter::TestDataSource;
-    use std::{cell::RefCell, rc::Rc};
-    let source = Rc::new(RefCell::new(TestDataSource::new(
+
+    let source = TestDataSource::new(
         "source1",
         crate::ccl::Type::Base(BaseType::Int),
         Extent::Base(BaseType::Int),
-    )));
-    let domain = IterateExtent::new(Extent::DataSourceDomain(source.clone()));
+    );
+    let domain = IterateExtent::new(Extent::DataSourceDomain(source.runtime()));
     let (input, consumer) = feed(domain.tiling().clone());
-    let op = MapResultWithSource::new(source, input);
-    (Box::new(op), vec![consumer])
+    let op = MapResultWithSource::new(source.runtime(), input);
+    (Arc::new(op), vec![consumer])
 }
 
 #[test]
@@ -152,7 +160,7 @@ fn nested() -> Tiling {
 fn map_aggregate() -> Built {
     let (input, consumer) = feed(nested());
     let op = MapAggregate::new(input, crate::ccl::AggregateKind::Sum);
-    (Box::new(op), vec![consumer])
+    (Arc::new(op), vec![consumer])
 }
 
 #[test]
@@ -169,8 +177,8 @@ fn map_aggregate_carries_no_region_between_notifications() {
 fn map_extract_aggregate() -> Built {
     let (input, consumer) = feed(nested());
     let fold = MapAggregate::new(input, crate::ccl::AggregateKind::Sum);
-    let op = MapExtractAggregate::new(Box::new(fold), crate::ccl::AggregateKind::Sum);
-    (Box::new(op), vec![consumer])
+    let op = MapExtractAggregate::new(Arc::new(fold), crate::ccl::AggregateKind::Sum);
+    (Arc::new(op), vec![consumer])
 }
 
 #[test]
@@ -185,7 +193,7 @@ fn map_extract_aggregate_carries_no_region_between_notifications() {
 
 fn memo() -> Built {
     let (input, consumer) = feed(ints());
-    (Box::new(Memo::new(input)), vec![consumer])
+    (Arc::new(Memo::new(input)), vec![consumer])
 }
 
 #[test]
@@ -205,9 +213,9 @@ fn a_region_crosses_a_chain_of_operators_that_keep_keys() {
     let chain = || {
         let (input, consumer) = feed(ints());
         let domain = MapDomain::new(input);
-        let wrapped = RecordWrap::new_at(SmolStr::new("a"), Box::new(domain), CurryLevel::new(1));
+        let wrapped = RecordWrap::new_at(SmolStr::new("a"), Arc::new(domain), CurryLevel::new(1));
         (
-            Box::new(Memo::new(Box::new(wrapped))) as Box<dyn TileOperator>,
+            Arc::new(Memo::new(Arc::new(wrapped))) as Arc<dyn TileOperator>,
             vec![consumer],
         )
     };
@@ -222,25 +230,41 @@ fn zip() -> Built {
         vec![a, b],
         CurryLevel::new(1),
     );
-    (Box::new(op), vec![first, second])
+    (Arc::new(op), vec![first, second])
+}
+
+/// The region of arm `name`'s rows `keys` admits, as a zip beneath rows restates it: those rows.
+/// A notification names keys; what of a row's value is final the row's tile states.
+fn zip_field(_name: &str, keys: Predicate) -> Projection {
+    Projection::admitting(keys)
+}
+
+/// Each arm of a zip beneath rows is one field of them, so a region of an arm's rows names those
+/// rows.
+#[test]
+fn zip_forwards_the_region_of_its_first_arm_as_its_rows() {
+    assert_eq!(
+        received(&zip, 0, &region()),
+        [zip_field("_0", keys_of(&region()))]
+    );
 }
 
 #[test]
-fn zip_forwards_the_region_of_its_first_arm() {
-    assert_keeps(&zip, 0);
-}
-
-#[test]
-fn zip_forwards_the_region_of_its_second_arm_without_state() {
-    assert_keeps(&zip, 1);
-    assert_keeps_without_state(&zip, 1);
+fn zip_forwards_the_region_of_its_second_arm_as_its_rows_without_state() {
+    for sent in [region(), Projection::Everything, another_region()] {
+        assert_eq!(
+            received(&zip, 1, &sent),
+            [zip_field("_1", keys_of(&sent))],
+            "{sent:?}"
+        );
+    }
 }
 
 fn product() -> Built {
     let (outer, first) = feed(ints());
     let (inner, second) = feed(nested());
     let op = Product::per_row_at(outer, inner, CurryLevel::new(1));
-    (Box::new(op), vec![first, second])
+    (Arc::new(op), vec![first, second])
 }
 
 #[test]
@@ -273,9 +297,9 @@ fn union(flat: bool) -> Built {
     let (a, first) = feed(ints());
     let (b, second) = feed(ints());
     let arms = vec![a, b];
-    let op: Box<dyn TileOperator> = match flat {
-        true => Box::new(UnionOperator::new_flat(arms, int())),
-        false => Box::new(UnionOperator::new(arms, int())),
+    let op: Arc<dyn TileOperator> = match flat {
+        true => Arc::new(UnionOperator::new_flat(arms, int())),
+        false => Arc::new(UnionOperator::new(arms, int())),
     };
     (op, vec![first, second])
 }
@@ -299,6 +323,7 @@ fn under_arm(arm: usize, keys: Predicate) -> Projection {
 /// The keys of a region of the test streams.
 fn keys_of(region: &Projection) -> Predicate {
     match region {
+        Projection::Everything => Predicate::True,
         Projection::Keys { keys, .. } => keys.clone(),
         other => panic!("a region of keys: {other:?}"),
     }
@@ -324,15 +349,20 @@ fn a_tagged_union_forwards_the_region_of_each_arm_under_its_tag() {
 /// keys of the union under each arm's tag, so the union's gate passes both.
 #[test]
 fn a_tagged_union_passes_the_regions_of_two_arms_between_pulls() {
-    let (mut operator, inputs) = union(false);
+    let (operator, inputs) = union(false);
     let (log, regions) = RegionLog::new();
     let guard = operator.tiling().universal_guard();
-    let _producer = operator.subscribe(guard, Box::new(log), &mut Scheduler::new());
-    regions.borrow_mut().clear();
+    let _producer = operator
+        .clone()
+        .subscribe(guard, Box::new(log), &mut SubscribeContext::new());
+    regions
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
     notify_input(&inputs[0], &region());
     notify_input(&inputs[1], &region());
     assert_eq!(
-        *regions.borrow_mut(),
+        *regions.write().unwrap_or_else(PoisonError::into_inner),
         [
             under_arm(0, keys_of(&region())),
             under_arm(1, keys_of(&region()))
@@ -347,20 +377,28 @@ fn a_region_crosses_a_fan_out_slot_and_a_tagged_union() {
     let (input, consumer) = feed(ints());
     let fan = FanOut::new(input);
     let (other, _) = feed(ints());
-    let mut union = UnionOperator::new(vec![other, fan.slot()], int());
+    let union = Arc::new(UnionOperator::new(vec![other, fan.slot()], int()));
     let (log, regions) = RegionLog::new();
     let guard = union.tiling().universal_guard();
-    let _producer = union.subscribe(guard, Box::new(log), &mut Scheduler::new());
-    regions.borrow_mut().clear();
+    let _producer = union
+        .clone()
+        .subscribe(guard, Box::new(log), &mut SubscribeContext::new());
+    regions
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
     notify_input(&consumer, &region());
-    assert_eq!(*regions.borrow_mut(), [under_arm(1, keys_of(&region()))]);
+    assert_eq!(
+        *regions.write().unwrap_or_else(PoisonError::into_inner),
+        [under_arm(1, keys_of(&region()))]
+    );
 }
 
 fn lookup(keys: Tiling) -> Built {
     let (collection, table) = feed(ints());
     let (keys, stream) = feed(keys);
     let op = CheckedLookup::split(collection, keys, int());
-    (Box::new(op), vec![table, stream])
+    (Arc::new(op), vec![table, stream])
 }
 
 fn lookup_of_a_stream() -> Built {
@@ -380,7 +418,7 @@ fn a_lookup_of_a_stream_carries_no_region_between_notifications() {
 /// One key has no keys to project.
 #[test]
 fn a_lookup_of_one_key_sends_everything_for_any_region() {
-    let one_key = || lookup(Tiling::Scalar(Extent::Base(BaseType::UInt)));
+    let one_key = || lookup(Tiling::cells(Extent::Base(BaseType::UInt)));
     assert_widens(&one_key, 1);
 }
 
@@ -392,14 +430,14 @@ fn paired_lookup() -> Built {
             [
                 (
                     crate::interpreter::tuple_field(0),
-                    Tiling::Scalar(Extent::Function {
+                    Tiling::cells(Extent::Function {
                         domain: Box::new(Extent::Base(BaseType::UInt)),
                         codomain: Box::new(int()),
                     }),
                 ),
                 (
                     crate::interpreter::tuple_field(1),
-                    Tiling::Scalar(Extent::Base(BaseType::UInt)),
+                    Tiling::cells(Extent::Base(BaseType::UInt)),
                 ),
             ]
             .into_iter()
@@ -408,7 +446,7 @@ fn paired_lookup() -> Built {
     );
     let (input, consumer) = feed(pairs);
     let op = CheckedLookup::paired(input, int()).expect("a stream of pairs");
-    (Box::new(op), vec![consumer])
+    (Arc::new(op), vec![consumer])
 }
 
 #[test]
@@ -425,7 +463,7 @@ fn filter(predicate: Tiling) -> Built {
     let (input, data) = feed(ints());
     let (predicate, mask) = feed(predicate);
     let op = Filter::new_at(input, predicate, CurryLevel::OUTERMOST);
-    (Box::new(op), vec![data, mask])
+    (Arc::new(op), vec![data, mask])
 }
 
 #[test]
@@ -440,7 +478,7 @@ fn filter_forwards_the_region_of_each_collection_side() {
 #[test]
 fn filter_sends_everything_for_a_function_valued_predicate() {
     let function = || {
-        filter(Tiling::Scalar(Extent::Function {
+        filter(Tiling::cells(Extent::Function {
             domain: Box::new(int()),
             codomain: Box::new(Extent::Base(BaseType::Bool)),
         }))
@@ -454,9 +492,9 @@ fn map_result_to_const(level: CurryLevel) -> Built {
         true => ints(),
         false => nested(),
     });
-    let (constant, constant_consumer) = feed(Tiling::Scalar(int()));
+    let (constant, constant_consumer) = feed(Tiling::cells(int()));
     let op = MapResultToConst::new_at(input, constant, MapResultToConstMode::Replace, level);
-    (Box::new(op), vec![data, constant_consumer])
+    (Arc::new(op), vec![data, constant_consumer])
 }
 
 fn beneath_a_level() -> Built {
@@ -484,14 +522,14 @@ fn map_result_to_const_at_the_outermost_level_sends_everything_for_its_inputs_re
 
 fn select_field(input: Tiling) -> Built {
     let (input, consumer) = feed(input);
-    (Box::new(SelectField::new(input, "a")), vec![consumer])
+    (Arc::new(SelectField::new(input, "a")), vec![consumer])
 }
 
 fn a_stream_of_records() -> Built {
     select_field(Tiling::data_function(
         Extent::uint_range(8),
         Tiling::Record(
-            [(SmolStr::new("a"), Tiling::Scalar(int()))]
+            [(SmolStr::new("a"), Tiling::cells(int()))]
                 .into_iter()
                 .collect(),
         ),
@@ -504,16 +542,38 @@ fn select_field_forwards_the_region_of_a_stream_of_records() {
     assert_keeps_without_state(&a_stream_of_records, 0);
 }
 
-/// A product of collections is read whole and its field cut, so a region of one collection's keys
-/// is not a region of the field's.
+fn a_product_of_collections() -> Built {
+    select_field(Tiling::Record(
+        [(SmolStr::new("a"), ints()), (SmolStr::new("b"), ints())]
+            .into_iter()
+            .collect(),
+    ))
+}
+
+/// A region of the selected field of a record of values is the field's own region, and a region
+/// of another field names none of it.
 #[test]
-fn select_field_over_a_product_of_collections_sends_everything() {
-    let product = || {
-        select_field(Tiling::Record(
-            [(SmolStr::new("a"), ints())].into_iter().collect(),
-        ))
-    };
-    assert_widens(&product, 0);
+fn select_field_over_a_product_of_collections_forwards_the_part_of_its_field() {
+    assert_eq!(
+        received(
+            &a_product_of_collections,
+            0,
+            &Projection::of_field("a", region())
+        ),
+        [region()]
+    );
+    assert_eq!(
+        received(
+            &a_product_of_collections,
+            0,
+            &Projection::of_field("b", region())
+        ),
+        []
+    );
+    assert_eq!(
+        received(&a_product_of_collections, 0, &Projection::Everything),
+        [Projection::Everything]
+    );
 }
 
 fn variant_wrap(input: Tiling, level: CurryLevel) -> Built {
@@ -524,7 +584,7 @@ fn variant_wrap(input: Tiling, level: CurryLevel) -> Built {
         crate::ccl::TagMap::from_arms(vec![(crate::ccl::FieldKey::Index(0), int())]),
         level,
     );
-    (Box::new(wrap), vec![consumer])
+    (Arc::new(wrap), vec![consumer])
 }
 
 fn wrapped_stream() -> Built {
@@ -541,7 +601,7 @@ fn variant_wrap_forwards_the_region_of_a_stream() {
 #[test]
 fn variant_wrap_at_the_outermost_level_sends_everything() {
     assert_widens(
-        &|| variant_wrap(Tiling::Scalar(int()), CurryLevel::OUTERMOST),
+        &|| variant_wrap(Tiling::cells(int()), CurryLevel::OUTERMOST),
         0,
     );
 }
@@ -554,13 +614,13 @@ fn union_extent() -> Extent {
 }
 
 fn union_stream() -> Tiling {
-    Tiling::data_function(Extent::uint_range(8), Tiling::Scalar(union_extent()))
+    Tiling::data_function(Extent::uint_range(8), Tiling::cells(union_extent()))
 }
 
 fn variant_project(input: Tiling) -> Built {
     let (input, consumer) = feed(input);
     let op = VariantProject::new(input, crate::ccl::FieldKey::Index(0), int());
-    (Box::new(op), vec![consumer])
+    (Arc::new(op), vec![consumer])
 }
 
 #[test]
@@ -572,13 +632,13 @@ fn variant_project_forwards_the_region_of_a_stream() {
 /// A bare union has no keys of its own.
 #[test]
 fn variant_project_over_a_bare_union_sends_everything() {
-    assert_widens(&|| variant_project(Tiling::Scalar(union_extent())), 0);
+    assert_widens(&|| variant_project(Tiling::cells(union_extent())), 0);
 }
 
 fn variant_is(input: Tiling) -> Built {
     let (input, consumer) = feed(input);
     let op = VariantIs::new(input, crate::ccl::FieldKey::Index(0));
-    (Box::new(op), vec![consumer])
+    (Arc::new(op), vec![consumer])
 }
 
 #[test]
@@ -590,7 +650,7 @@ fn variant_is_forwards_the_region_of_a_stream() {
 /// A bare union has no keys of its own.
 #[test]
 fn variant_is_over_a_bare_union_sends_everything() {
-    assert_widens(&|| variant_is(Tiling::Scalar(union_extent())), 0);
+    assert_widens(&|| variant_is(Tiling::cells(union_extent())), 0);
 }
 
 fn converse(level: CurryLevel) -> Built {
@@ -598,7 +658,7 @@ fn converse(level: CurryLevel) -> Built {
         true => ints(),
         false => nested(),
     });
-    (Box::new(Converse::new_at(input, level)), vec![consumer])
+    (Arc::new(Converse::new_at(input, level)), vec![consumer])
 }
 
 #[test]
@@ -636,15 +696,15 @@ fn an_inverse_under_a_tagged_union_reaches_the_union_beneath_the_arms_keys() {
     let build = || {
         let (a, first) = feed(ints());
         let (b, second) = feed(ints());
-        let arms: Vec<Box<dyn TileOperator>> = vec![
-            Box::new(Converse::new_at(a, CurryLevel::OUTERMOST)),
-            Box::new(Converse::new_at(b, CurryLevel::OUTERMOST)),
+        let arms: Vec<Arc<dyn TileOperator>> = vec![
+            Arc::new(Converse::new_at(a, CurryLevel::OUTERMOST)),
+            Arc::new(Converse::new_at(b, CurryLevel::OUTERMOST)),
         ];
         let codomain = match arms[0].tiling() {
             Tiling::DataFunction { codomain, .. } => codomain.extent(),
             other => panic!("an inverse is a collection: {other}"),
         };
-        let op: Box<dyn TileOperator> = Box::new(UnionOperator::new(arms, codomain));
+        let op: Arc<dyn TileOperator> = Arc::new(UnionOperator::new(arms, codomain));
         (op, vec![first, second])
     };
     for arm in [0, 1] {
@@ -664,7 +724,7 @@ fn uncurry(level: CurryLevel) -> Built {
         true => nested(),
         false => Tiling::data_function(Extent::uint_range(8), nested()),
     });
-    (Box::new(Uncurry::new_at(input, level)), vec![consumer])
+    (Arc::new(Uncurry::new_at(input, level)), vec![consumer])
 }
 
 #[test]
@@ -674,16 +734,28 @@ fn uncurry_beneath_a_standing_level_forwards_the_region() {
     assert_keeps_without_state(&beneath, 0);
 }
 
-/// Pairing the whole tile re-keys it.
+/// Pairing the whole tile names a region of outer keys as the pairs whose first field they are.
 #[test]
-fn uncurry_at_the_outermost_level_sends_everything() {
-    assert_widens(&|| uncurry(CurryLevel::OUTERMOST), 0);
+fn uncurry_at_the_outermost_level_restates_outer_keys_as_the_pairs_they_head() {
+    let Projection::Keys { keys: outer, .. } = region() else {
+        unreachable!("the region names keys")
+    };
+    let pairs = Projection::admitting(Predicate::record(HashMap::from([
+        (crate::interpreter::tuple_field(0), outer),
+        (crate::interpreter::tuple_field(1), Predicate::True),
+    ])));
+    let outermost = || uncurry(CurryLevel::OUTERMOST);
+    assert_eq!(received(&outermost, 0, &region()), [pairs]);
+    assert_eq!(
+        received(&outermost, 0, &Projection::Everything),
+        [Projection::Everything]
+    );
 }
 
 fn aggregate() -> Built {
     let (input, consumer) = feed(ints());
     let op = Aggregate::new(input, crate::ccl::AggregateKind::Sum);
-    (Box::new(op), vec![consumer])
+    (Arc::new(op), vec![consumer])
 }
 
 /// The accumulator has no keys.
@@ -703,7 +775,7 @@ fn an_aggregate_sends_everything_for_a_later_region() {
 fn extract_aggregate() -> Built {
     let (input, consumer) = feed(ints());
     let op = ExtractAggregate::new(input, crate::ccl::AggregateKind::Sum, true);
-    (Box::new(op), vec![consumer])
+    (Arc::new(op), vec![consumer])
 }
 
 /// The accumulator has no keys.
@@ -722,9 +794,9 @@ fn an_extract_aggregate_sends_everything_for_a_later_region() {
 
 fn extract_final() -> Built {
     let (source, keys) = feed(ints());
-    let (default, fallback) = feed(Tiling::Scalar(int()));
+    let (default, fallback) = feed(Tiling::cells(int()));
     let op = ExtractFinal::new(source, default);
-    (Box::new(op), vec![keys, fallback])
+    (Arc::new(op), vec![keys, fallback])
 }
 
 /// The final value is the last position's, which a region of keys does not name.
@@ -753,14 +825,14 @@ fn two_keys() -> Extent {
 }
 
 fn permute_record_domain() -> Built {
-    let (input, consumer) = feed(Tiling::data_function(two_keys(), Tiling::Scalar(int())));
+    let (input, consumer) = feed(Tiling::data_function(two_keys(), Tiling::cells(int())));
     let op = PermuteRecordDomain::new(input, vec![1, 0]);
-    (Box::new(op), vec![consumer])
+    (Arc::new(op), vec![consumer])
 }
 
 /// Tuple keys named field by field: field `i` admits the key `fields[i]`.
 fn tuple_keys(fields: &[Predicate]) -> Predicate {
-    Predicate::Record(
+    Predicate::record(
         fields
             .iter()
             .enumerate()
@@ -793,9 +865,9 @@ fn flatten_tuple_domain() -> Built {
             .into_iter()
             .collect(),
     );
-    let (input, consumer) = feed(Tiling::data_function(outer, Tiling::Scalar(int())));
+    let (input, consumer) = feed(Tiling::data_function(outer, Tiling::cells(int())));
     let op = FlattenTupleDomain::new(input, vec![0]);
-    (Box::new(op), vec![consumer])
+    (Arc::new(op), vec![consumer])
 }
 
 /// The keys are the input's with the flattened field's fields spliced in, so a region of the
@@ -827,22 +899,21 @@ fn make_record() -> Built {
     let (a, first) = feed(ints());
     let (b, second) = feed(ints());
     let op = MakeRecord::new(vec![a, b]);
-    (Box::new(op), vec![first, second])
+    (Arc::new(op), vec![first, second])
 }
 
-/// A record of values has no keys of its own.
+/// A record of values has no keys of its own, so a region of a field names that field of it.
 #[test]
-fn make_record_sends_everything_for_a_region_of_either_field() {
-    assert_widens(&make_record, 0);
-    assert_widens(&make_record, 1);
-}
-
-#[test]
-fn make_record_sends_everything_for_a_later_region() {
-    assert_eq!(
-        received(&make_record, 1, &another_region()),
-        [Projection::Everything]
-    );
+fn make_record_names_a_region_of_a_field_as_that_part_of_the_record() {
+    for (field, name) in [(0, "_0"), (1, "_1")] {
+        for sent in [region(), another_region(), Projection::Everything] {
+            assert_eq!(
+                received(&make_record, field, &sent),
+                [Projection::of_field(name, sent.clone())],
+                "{sent:?}"
+            );
+        }
+    }
 }
 
 /// Every key is answered against all of the collection.
@@ -864,21 +935,24 @@ fn a_lookup_sends_everything_for_a_later_region_at_its_collection() {
 /// the feed notifies through.
 macro_rules! fan_out_with_two_slots {
     ($logs:ident, $producers:ident, $consumer:ident) => {
-        let ($logs, mut $producers, $consumer) = {
+        let ($logs, $producers, $consumer) = {
             let (input, consumer) = feed(ints());
             let fan = FanOut::new(input);
-            let mut scheduler = Scheduler::new();
+            let mut cx = SubscribeContext::new();
             let mut logs = Vec::new();
             let mut producers = Vec::new();
             for _ in 0..2 {
                 let (log, regions) = RegionLog::new();
-                let mut slot = fan.slot();
+                let slot = fan.slot();
                 let guard = slot.tiling().universal_guard();
-                producers.push(slot.subscribe(guard, Box::new(log), &mut scheduler));
+                producers.push(slot.clone().subscribe(guard, Box::new(log), &mut cx));
                 logs.push(regions);
             }
             for regions in &logs {
-                regions.borrow_mut().clear();
+                regions
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clear();
             }
             (logs, producers, consumer)
         };
@@ -890,52 +964,77 @@ fn a_fan_out_forwards_a_region_to_every_live_slot_unchanged() {
     fan_out_with_two_slots!(logs, _producers, consumer);
     notify_input(&consumer, &region());
     for regions in &logs {
-        assert_eq!(*regions.borrow_mut(), [region()]);
+        assert_eq!(
+            *regions.write().unwrap_or_else(PoisonError::into_inner),
+            [region()]
+        );
     }
 }
 
 /// Between pulls a fan-out passes a notification only for keys it has not passed since the last
 /// pull; a pull reopens it, and the same region passes again.
 #[test]
-fn a_fan_out_suppresses_a_notification_of_keys_it_passed_until_a_pull_reopens_it() {
+fn a_fan_out_passes_each_notification_to_its_readers() {
     fan_out_with_two_slots!(logs, producers, consumer);
     notify_input(&consumer, &region());
     notify_input(&consumer, &region());
     notify_input(&consumer, &another_region());
-    assert_eq!(*logs[0].borrow_mut(), [region(), another_region()]);
+    assert_eq!(
+        *logs[0].write().unwrap_or_else(PoisonError::into_inner),
+        [region(), region(), another_region()]
+    );
     let guard = producers[0].tiling().universal_guard();
     producers[0].get(guard);
     notify_input(&consumer, &region());
     assert_eq!(
-        *logs[0].borrow_mut(),
-        [region(), another_region(), region()]
+        *logs[0].write().unwrap_or_else(PoisonError::into_inner),
+        [region(), region(), another_region(), region()]
     );
 }
 
-/// A zip's arms notify different keys between pulls, and the zip's consumer hears of each: a memo
-/// above it marks both regions dirty.
+/// A zip's arms notify different keys between pulls, and the zip's consumer hears of each as those
+/// rows: a memo above it marks both regions dirty.
 #[test]
 fn a_zip_passes_the_regions_of_two_arms_between_pulls() {
-    let (mut operator, inputs) = zip();
+    let (operator, inputs) = zip();
     let (log, regions) = RegionLog::new();
     let guard = operator.tiling().universal_guard();
-    let _producer = operator.subscribe(guard, Box::new(log), &mut Scheduler::new());
-    regions.borrow_mut().clear();
+    let _producer = operator
+        .clone()
+        .subscribe(guard, Box::new(log), &mut SubscribeContext::new());
+    regions
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
     notify_input(&inputs[0], &region());
     notify_input(&inputs[1], &another_region());
-    assert_eq!(*regions.borrow_mut(), [region(), another_region()]);
+    assert_eq!(
+        *regions.write().unwrap_or_else(PoisonError::into_inner),
+        [
+            zip_field("_0", keys_of(&region())),
+            zip_field("_1", keys_of(&another_region()))
+        ]
+    );
 }
 
 /// A flat union's arms notify different keys between pulls, and the union's consumer hears of
 /// each: a memo above it marks both regions dirty.
 #[test]
 fn a_union_passes_the_regions_of_two_arms_between_pulls() {
-    let (mut operator, inputs) = union(true);
+    let (operator, inputs) = union(true);
     let (log, regions) = RegionLog::new();
     let guard = operator.tiling().universal_guard();
-    let _producer = operator.subscribe(guard, Box::new(log), &mut Scheduler::new());
-    regions.borrow_mut().clear();
+    let _producer = operator
+        .clone()
+        .subscribe(guard, Box::new(log), &mut SubscribeContext::new());
+    regions
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
     notify_input(&inputs[0], &region());
     notify_input(&inputs[1], &another_region());
-    assert_eq!(*regions.borrow_mut(), [region(), another_region()]);
+    assert_eq!(
+        *regions.write().unwrap_or_else(PoisonError::into_inner),
+        [region(), another_region()]
+    );
 }

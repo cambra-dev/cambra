@@ -8,9 +8,11 @@
 //! op-conversion lowering consume.
 
 use crate::ccl::Occurrence;
+use crate::ccl::infer::solver::Closed;
 use std::collections::HashSet;
 
 use super::*;
+use crate::ccl::Duplicate;
 use crate::ccl::RefinementSet;
 
 // Predicate compilation is a predicate-*rebuilding* pass like any other, so it
@@ -77,13 +79,16 @@ use crate::ccl::RefinementSet;
 fn term_mentions_pair_binder(e: &Expr, referenced: &HashSet<Name>) -> bool {
     let here = match &e.node {
         TypedExprNode::Var(n) => n.is_synthetic_pair() && !referenced.contains(n),
-        TypedExprNode::Lambda { param, .. } => param.name.is_synthetic_pair(),
+        TypedExprNode::Lambda { params, .. } => params.iter().any(|p| p.name.is_synthetic_pair()),
         TypedExprNode::Let { binding, .. } => binding.name.is_synthetic_pair(),
         TypedExprNode::LetRec { bindings, .. } => {
             bindings.iter().any(|(b, _)| b.name.is_synthetic_pair())
         }
         TypedExprNode::For { target, .. } => target.name.is_synthetic_pair(),
-        TypedExprNode::MutWrite { name, .. } => name.is_synthetic_pair(),
+        TypedExprNode::MutWrite {
+            place: crate::ccl::place::Place { root: name, .. },
+            ..
+        } => name.is_synthetic_pair(),
         TypedExprNode::Case { branches, .. } => branches.iter().any(|b| {
             b.pattern
                 .as_ref()
@@ -179,6 +184,7 @@ fn compile_cast_target(target: &mut Type, value_dom: Option<Type>, memo: &PredMe
 
 /// The point-free predicate function `p : base ⇒ Bool` underlying a refinement's
 /// bare predicate `__elem ▷ p` (the inverse of [`ccl_utils::bare_predicate_of_fn`]).
+/// Join-condition sides use the same operation with any codomain.
 /// Fast-pathed when the bare predicate is already that single application; otherwise
 /// η-expands to `λ 𝑒 → bare[__elem ↦ 𝑒]`, `𝑒` fresh, and lambda-eliminates to point-free.
 ///
@@ -191,7 +197,7 @@ fn compile_cast_target(target: &mut Type, value_dom: Option<Type>, memo: &PredMe
 /// `p` stays as it stands unless it holds a `defer`, from a generator called in the key, which
 /// [`eliminate_lifted`] channelizes.
 ///
-/// The function is a **collection**: it yields one `Bool` per element of what the refinement
+/// For a refinement, the function is a **collection**: it yields one `Bool` per element of what it
 /// refines, and the runtime `Restrict` evaluates it over the extent
 /// (`src/ccl/design/type-inference.md`, "A refinement predicate is a data function"). The
 /// η-expanded form is where that is said, the binder being the one place a kind is written,
@@ -220,10 +226,10 @@ pub(crate) fn fn_of_bare_predicate(
         );
         if crate::ccl::channelize::holds_defer(function) || (!membership && holds_lambda(function))
         {
-            return eliminate_lifted((**function).clone())
+            return eliminate_lifted((**function).duplicate())
                 .expect("lambda-elim of a refinement predicate");
         }
-        return (**function).clone();
+        return (**function).duplicate();
     }
     // A plain collection carries no binders; a sum carries the telescope `base` is written
     // under, since a reference names no kind and the binder is the one place a kind is
@@ -244,7 +250,7 @@ pub(crate) fn fn_of_bare_predicate(
     let body = crate::ccl::subst::Subst::rename(Name::elem(), param.clone()).apply_expr(bare);
     // A refined operator's result type records its operands, so the body's type can read
     // `param`, and the function is then a Pi over it.
-    let ty = Type::pi_if_dependent(param.clone(), base.clone(), body.ty.clone(), fun_kind);
+    let ty = Type::fun_over(param.clone(), base.clone(), body.ty.clone(), fun_kind);
     let lam = Expr::lambda(param, Occurrence::mint(), base.clone(), body).with_ty(ty);
     eliminate_lifted(lam).expect("lambda-elim of refinement predicate")
 }
@@ -261,6 +267,8 @@ pub(crate) fn fn_of_bare_predicate(
 /// - `channelize` skips a predicate holding a `defer` block, which a generator called in a
 ///   filter or a key leaves there. This runs it on such a term, then letrec recognition
 ///   (`plan_loops`), which reads the loop channelize builds as the collection it feeds.
+/// - `erase_refinements` skips predicates. This erases the lifted term's value facts before
+///   `lambda_elim`, retaining the data-domain refinements that planning executes.
 /// - `lambda_elim` skips predicates, and this runs it.
 ///
 /// Debug builds assert that the result holds none of these passes' source forms.
@@ -270,9 +278,11 @@ pub(crate) fn eliminate_lifted(term: Expr) -> Result<Expr, lambda_elim::LambdaEl
         // (`channelize::check_predicate_defers`), so this one channelizes.
         let channelized = crate::ccl::channelize::run(term)
             .unwrap_or_else(|e| panic!("channelizing a term lifted out of a predicate: {e:?}"));
-        plan_loops(lambda_elim::run(channelized)?)
+        plan_loops(lambda_elim::run(crate::ccl::erase_refinements::run(
+            channelized,
+        ))?)
     } else {
-        lambda_elim::run(term)?
+        lambda_elim::run(crate::ccl::erase_refinements::run(term))?
     };
     #[cfg(debug_assertions)]
     if let Some(form) = pre_planning_source_form(&eliminated) {
@@ -351,33 +361,40 @@ fn compile_predicates_in_type(
         // whose type reads the binder, and compiled closed, that index is carried under the
         // crossings the compiled morphisms add, where it names another function.
         Type::Fun {
-            name,
+            binder,
             domain,
             codomain,
             ..
         } => {
             compile_predicates_in_type(domain, memo, slot);
-            match name {
-                Some(b) => crate::ccl::subst::map_opened_codomain(b, codomain, |opened| {
-                    compile_predicates_in_type(opened, memo, slot)
-                }),
-                None => compile_predicates_in_type(codomain, memo, slot),
-            }
+            crate::ccl::subst::map_opened_codomain(
+                &mut Closed::default(),
+                binder,
+                domain,
+                codomain,
+                |opened| compile_predicates_in_type(opened, memo, slot),
+            );
         }
         Type::DepTuple(components) => {
             let names = crate::ccl::subst::tuple_component_names(components);
-            let mut opened: Vec<(Option<Name>, Type)> =
-                crate::ccl::subst::open_tuple_components(components, |j, _| {
-                    crate::ccl::subst::Mapping::Rename(names[j].clone())
-                })
-                .into_iter()
-                .zip(&names)
-                .map(|(mut t, name)| {
-                    compile_predicates_in_type(&mut t, memo, slot);
-                    (Some(name.clone()), t)
-                })
-                .collect();
-            crate::ccl::subst::close_tuple_components(&mut opened);
+            let mut opened: Vec<(Option<Name>, Type)> = crate::ccl::subst::open_tuple_components(
+                &mut Closed::default(),
+                components,
+                |j, _| crate::ccl::subst::Mapping::Rename(names[j].clone()),
+                crate::ccl::Ids::Fresh,
+            )
+            .into_iter()
+            .zip(&names)
+            .map(|(mut t, name)| {
+                compile_predicates_in_type(&mut t, memo, slot);
+                (Some(name.clone()), t)
+            })
+            .collect();
+            crate::ccl::subst::close_tuple_components(
+                &mut Closed::default(),
+                &mut opened,
+                crate::ccl::Ids::Fresh,
+            );
             for ((_, component), (_, t)) in components.iter_mut().zip(opened) {
                 *component = t;
             }
@@ -387,9 +404,12 @@ fn compile_predicates_in_type(
             for (_, t) in binders.iter_mut() {
                 compile_predicates_in_type(t, memo, slot);
             }
-            crate::ccl::subst::map_opened_family_body(binders, body, |opened| {
-                compile_predicates_in_type(opened, memo, slot)
-            });
+            crate::ccl::subst::map_opened_family_body(
+                &mut Closed::default(),
+                binders,
+                body,
+                |opened| compile_predicates_in_type(opened, memo, slot),
+            );
         }
         _ => ty.walk_children_mut(|child| compile_predicates_in_type(child, memo, slot)),
     }

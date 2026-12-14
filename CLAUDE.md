@@ -11,23 +11,29 @@ cargo fmt        # Run formatter
 cargo build      # Build the project
 cargo clippy --all-targets -- -D warnings            # Lint (debug) — fast inner-loop check, NOT the full gate
 cargo clippy --release --all-targets -- -D warnings  # Lint (release) — CI runs this too; catches debug-only (cfg(debug_assertions)) breakage the debug pass misses
-./ci.sh fast     # Inner-loop gate: fmt + debug clippy (lib/bins) + the `z3` check + tests over every workspace member, plus the frontend's typecheck and vitest. Skips the release clippy pass, doc, shellcheck, doc-refs, formal, the fixtures gate, the editor grammars, and the vendored-bundle freshness check. ~1/3 the time of the full gate — use this while iterating.
+./ci.sh fast     # Inner-loop gate: fmt + debug clippy (lib/bins) + tests over every workspace member, plus the frontend's typecheck and vitest. Skips the release clippy pass, doc, shellcheck, doc-refs, formal, the editor grammars, and the vendored-bundle freshness check. ~1/3 the time of the full gate — use this while iterating.
 ./ci.sh formal   # The Lean model (formal/): `lake build` — which elaborates every theorem and evaluates every #guard — then the differential oracles. Skips loudly with no `lake` on PATH; fails instead under CI.
-./ci.sh solver   # Checks for `z3` on PATH. Refinement subtyping runs queries against it, so without it the suite is red; this reports it once instead of as dozens of unrelated failures. Runs inside `fast` and the full gate.
+./ci.sh compiler_scaling  # Release compiler peak RSS budgets; see tools/compiler-scaling/README.md.
 ./ci.sh editors  # The editor grammars (`editors/`) against the lexer: the TextMate grammar under Node, the Vim syntax file under headless Neovim, and the inspector's source-pane highlighting (`web/src/cambraSyntax.ts`) under Node, over every `.cambra` file, each editor's indentation against `editors/indent-cases.json`, and the language server through Neovim's client. Skips loudly per editor with no `node` or `nvim` on PATH; fails instead under CI. Part of the full gate, not of `fast`.
 ./ci.sh vscode   # The language server through VS Code's client and the extension in `editors/vscode/`, in a headless VS Code that the first run downloads (about 1 GB). Runs in CI's `editors` job, not in the local full gate. Pins the VS Code version (`CAMBRA_VSCODE_VERSION`, default in `ci_vscode`).
-./ci.sh --fix    # Authoritative gate: fmt + ALL THREE clippy passes + doc + formal + tests + fixtures, auto-formatting first. Run when asked; GitHub CI runs the same gates on every push.
+./ci.sh --fix    # Authoritative gate: fmt + ALL THREE clippy passes + doc + formal + tests + the frontend, auto-formatting first. Run when asked; GitHub CI runs the same gates on every push.
 cargo test -q --no-fail-fast      # Run all tests
 cargo test <name>  # Run a specific test by name
 ```
 
+`cargo test --lib` builds no `cambra` executable. The tests that run the command line spawn
+`target/<profile>/cambra` (`tests/it/mod.rs`, `cli`), so under `--lib` they run the executable an
+earlier build of that profile left, which can be stale, and fail when there is none. Adding
+`--test cli` builds it.
+
 The local default is `./ci.sh fast` (or a bare `cargo test <name>`), including before pushing. Run the full `./ci.sh` when asked.
 
 GitHub's `test` job runs `./ci.sh test` with debug assertions on, and `test_no_assertions` runs
-the suite with them off; both build at `opt-level=1` with `lto = "off"`. A debug test build checks
-the provenance gate on every compile. Both jobs set `CAMBRA_REFINEMENT_ORDER=random:<seed>` from
-the commit, so each draws a refinement order per compiled program; on a failure, `ci.sh` reruns
-each failing test forward and reversed and reports which order it fails in.
+the suite with them off. Both build at `opt-level=1` with `lto = "off"`, as every local build does:
+`[profile.dev]` in `Cargo.toml` sets both, and the test profiles inherit them. A debug test build
+checks the provenance gate on every compile. Both jobs set `CAMBRA_REFINEMENT_ORDER=random:<seed>`
+from the commit, so each draws a refinement order per compiled program; on a failure, `ci.sh`
+reruns each failing test forward and reversed and reports which order it fails in.
 
 CI lints in **three configurations**, because each one compiles code the others do not. Passing the plain debug `cargo clippy` is **not** sufficient; the full `./ci.sh` and GitHub CI run all three.
 
@@ -228,7 +234,8 @@ Vocabulary, matching `src/ccl/symbolic.rs`:
 - **Apply**: `arg ▷ func` (left-assoc; `a ▷ f ▷ g` means `(a ▷ f) ▷ g`).
 - **Apply with `Proj` as function**: postfix dot-access. `t ▷ .0` → `t.0`, `rec ▷ .name` → `rec.name`.
 - **Compose**: `f ≫ g ≫ h`.
-- **Lambda**: `λ x → body`. With annotated param: `λ x : T → body`. With refinement: `λ x : {T | predicate} → body` (an unresolved refined base renders by its own type form: `{_ | predicate}` for a `Hole`, `{?N | predicate}` for an `Infer`). The refinement rides the param *type* — there is no separate lambda refinement slot — and the predicate appears bare inside the braces; do not write `{T | Refined(p)}`.
+- **Arguments**: `args(a, b)` passes an explicit parameter list; `args()` passes none.
+- **Lambda**: `λ x → body`. A list of parameters: `λ (x, y) → body`, and `λ () → body` for none. With annotated param: `λ x : T → body`. With refinement: `λ x : {T | predicate} → body` (an unresolved refined base renders by its own type form: `{_ | predicate}` for a `Hole`, `{?N | predicate}` for an `Infer`). The refinement rides the param *type* — there is no separate lambda refinement slot — and the predicate appears bare inside the braces; do not write `{T | Refined(p)}`.
 - **Let**: `let x = e in body`.
 - **LetType** (a type alias declaration, removed by `uniquify`): `let type Name = T` then `in body` on the next line, mirroring `Let`'s layout.
 - **Run** (a `run` statement before linking, which linking replaces with the run's chain): `run name = module` then `in body` on the next line.
@@ -263,7 +270,8 @@ Types (from `Display for Type` in `src/ccl/mod.rs`):
 - **Dependent tuple**: `(i : A) × (j : B(i)) × C(i, j)` — `Type::DepTuple`, a telescope whose component reads the components before it by name; born after inference (see `src/ccl/design/type-inference.md`, "4.8 Dependent tuples"). One whose components read no earlier one is the plain tuple `(A, B)`, and a component that is itself a dependent tuple renders in parentheses.
 - **Feed**: `Feed(T)` — a transient deferred-output type inference threads and `channelize` erases.
 - **Mut**: `Mut(value, domain)` — a transient mutable-variable type inference threads and the mutability-elimination phases (`mut_elim`) erase; the domain is an induction extent or `Txn`. Its `HistoryKind` is `Overwrite` (the last-write-wins merge law); the append-law sibling is `Feed`'s `Append` kind.
-- **Txn**: `Txn` — the (nullary) transaction-commit sequencing domain, the second slot of a `Mut(V, Txn)` mutable variable.
+- **Txn**: `Txn(R)` — the commit domain of the histories of realm `R`'s cells; the default realm's
+  (`std::txn::Default`) renders `Txn`.
 
 Do **not** write `Apply { function: ..., argument: ... }`, `Apply(f, x)`, `Compose([f, g])`, or other constructor-style forms — those are AST node names, not the rendering. Do **not** fall back to source syntax when the point is what the *AST* looks like. Only deviate if explicitly asked (e.g. "show me the Debug form", "give me the source").
 
@@ -277,12 +285,13 @@ When design-doc prose and inline pseudo-code mix CCL syntax with meta-theoretic 
 
 Use the symbolic forms below in prose and inline pseudo-code (not in fenced code blocks, which represent literal source):
 
-- **Function type with named binder** (`Type::Fun` with `name: Some(_)`): `(𝑥: 𝐴) ⇒ 𝐵`. `𝑥` is bound in `𝐵`.
-- **Function type with no named binder** (`Type::Fun` with `name: None`): `𝐴 ⇒ 𝐵`.
+- **Function type with a whole-input binder** (`Type::Fun` with `binder: FunBinder::Whole(_)`):
+  `(𝑥: 𝐴) ⇒ 𝐵`. `𝑥` is bound in `𝐵`.
+- **Function type with no binder** (`Type::Fun` with `binder: FunBinder::None`): `𝐴 ⇒ 𝐵`.
 - **Data function type** (`FunKind::Data`, rendered live): `𝐴 ⤇ 𝐵`, named-binder form `(𝑥: 𝐴) ⤇ 𝐵` — same associativity as `⇒`; the bar reads "the domain is the data".
 - **Σ type**: **always write the binder, and kind it with `:`.** `Σ (𝐷 : [𝐷₀, 𝐷₁]). 𝐷 ⤇ 𝑉` — a sum is a data arrow carrying its binders, so the body is always the arrow, and every binder scopes over the domain. A described witness kind goes in the same position by name: `Σ (𝐷 : UIntRanges). 𝐷 ⤇ 𝑇`. A listing kind is written in **brackets** — `[𝑇₀, 𝑇₁]`, or `[𝑇₀, …]` where the length is beside the point — because braces are the record type's and a listing whose only cardinality marker is an `ᵢ` subscript (`{𝑇ᵢ}`) does not say whether it is one candidate or many. Reserve `∈` for membership of a candidate in a kind (`𝑑 ∈ 𝐾`, in a rule premise), not for the binder. Do **not** use an anonymous shorthand (`Σ[𝐷₀, 𝐷₁] ⤇ 𝑉`) or a lattice-operator spelling (`⨆[𝑇ᵢ]`) — the binder is what makes the scoping readable.
 - **Refinement type**: `{𝑥: 𝑇 | 𝑝(𝑥)}` — standard subset-type notation.
-- **Lambda** (term): `λ 𝑥 → body`. The `→` after the binder separates the parameter from the body.
+- **Lambda** (term): `λ 𝑥 → body`, and `λ (𝑥, 𝑦) → body` over a list of parameters. The `→` after the binder separates the parameters from the body.
 - **Forward apply** (term level): `𝑎 ▷ 𝑓` means `𝑓(𝑎)`.
 - **Forward compose** (term level): `𝑓 ≫ 𝑔` means `λ 𝑥 → 𝑔(𝑓(𝑥))`.
 
@@ -296,7 +305,55 @@ After making code changes, run the formatter before running the code; prefer run
 
 When planning, include updates to the appropriate docs to reflect the changes; validate the docs are up to date before creating a PR. This includes `docs/design.md` and other `*/design-*.md` files close to source files that were changed.
 
-The inspector crate has its own pinned-expectation suite (the golden wire fixtures) with a re-bless procedure; see `web/CLAUDE.md` before touching anything that moves it. Anything that changes `Display for Type`, or that shifts how many `NodeId`s a phase mints, moves the whole corpus.
+### Keeping the cambra-coding skill current
+
+`tests/programs/skill_examples.rs` runs every program in `.claude/skills/cambra-coding/examples/`
+and fails when one stops compiling or answering as its header says. When a change breaks one,
+update the example and its comments in the same change.
+
+`tests/programs/skill_habits.rs` runs the rows of `references/python-habits.md`. `ROWS` holds
+each row's programs. A row that quotes a diagnostic has a program that commits the habit, with
+text of the diagnostic that the row's last cell quotes. A row that quotes none has a program in
+the CHL form the row gives, with its value. The test fails when main rewords a quoted diagnostic
+or starts accepting a habit, and names the row. Correct the row and its case in the same change.
+A new row needs a case, or an entry in `UNCHECKED` with the reason.
+
+Also update the skill when you:
+- implement or drop a `[Planned]`/`[Decided]` CHL feature (`return`, `in`, `while`, recursion,
+  `with t = begin()`, `@Discard`, structured HTTP requests) — `references/python-habits.md` lists
+  each as missing, with its diagnostic;
+- change the transaction read rule, the capability rules, or the reload refusals — the skill's
+  "The model" and `references/reload.md` state them for authors, and the example comments quote
+  inferred contracts.
+- add, rename or remove a builtin, a std module or a library function (`SURFACE_BUILTINS` in
+  `chl-parser/src/builtins.rs`, `stdlib/`, sources and sinks such as `std::http`) — the skill
+  tells authors what exists, and `references/python-habits.md` lists what is missing;
+- change the grammar, a keyword, or a lowering refusal's wording — the habits table quotes each
+  diagnostic. `skill_habits.rs` catches the rows it has a case for; the prose in `SKILL.md` and
+  `references/reload.md` goes stale silently.
+
+The skill is user-facing: agents read it to write CHL, and its readers can't see the compiler's
+source. When you change it:
+- **State the language, not this compiler's defects.** A known compiler bug, a crash, a hang, a
+  slow compile, or the shape that works around one does not go in the skill or its examples. Pin
+  it with a test and fix the compiler: `#[should_panic]` on the failure, or `#[ignore]` where a
+  run would abort the test binary or slow the suite. An example that hits one is replaced, not
+  annotated.
+- **Say what is missing plainly.** Name a feature that doesn't exist and what to write instead.
+  Don't promise a `[Planned]` design or describe one as if it worked.
+- **Check every claim against main.** Run each habit and copy its diagnostic verbatim from the
+  output; don't paraphrase it or write it from the source. The example programs run under
+  `tests/programs/skill_examples.rs`, and the habits table's rows under
+  `tests/programs/skill_habits.rs`.
+- **Keep answers in the skill.** A spec link backs a rule; it doesn't replace stating the rule. A
+  pointer into compiler source or the tests serves a reader who has this repository, so state the
+  answer first and give the pointer only as a fallback.
+- **Keep it short.** Add a rule where an author would otherwise write the wrong program. Correct or
+  delete a stale row; don't add a second row beside it.
+
+`.claude/hooks/chl-skill-check.py` reminds an agent of these rules and the list above, once per
+session, when an Edit or Write touches the CHL surface: `chl-parser/src/`, `stdlib/`,
+`src/ccl/lower/` or `docs/chl-spec.md`.
 
 ### Compact instructions
 

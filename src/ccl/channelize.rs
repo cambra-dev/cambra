@@ -21,7 +21,7 @@
 //!
 //! Inference checks defer constructs on the user-shaped tree; channelization
 //! validates the channel shapes it consumes. For the history constraint rules,
-//! see `design/type-inference.md`, "Feed handles as invariant histories".
+//! see `design/type-inference.md`, "Feed places as invariant histories".
 //!
 //! **Type-preserving by construction.** Every channel node this module builds is
 //! stamped with its concrete type from its children (mirroring how
@@ -43,7 +43,7 @@
 //! those variants as `unreachable!`.
 //!
 //! A feed under nested loops is keyed by the tuple of the loops' positions
-//! (`docs/chl-spec.md`, "8.4 Feeds are the second form of mutability";
+//! (`docs/chl-spec.md`, "8.4 Deferred collections";
 //! [`crate::ccl::feed_nest`]). How many levels are positions is the number of loops the walk
 //! crossed to reach the feed ([`Contribution`]), never read off a type. Each
 //! contribution is recorded as the product of the `Feed` it came from (`channelize.feed`).
@@ -60,8 +60,8 @@
 //! # Vocabulary
 //!
 //! Throughout this module, a **channel** is the expression that
-//! resolves a deferred binding: the value the cluster's let-wrap
-//! ultimately binds to `d_i`.  For a single `<<` feed the channel is
+//! resolves a deferred binding: the value the cluster's letrec group
+//! binds to `d_i`.  For a single `<<` feed the channel is
 //! that feed's value, lifted to `Fun(Unit, T)` at top level whatever `T`
 //! is; for multiple feeds it is their `++`-union; for feeds
 //! inside an iteration scope it is the companion `Apply`/`Compose`/
@@ -81,11 +81,11 @@
 //!    `++` ([`TypedExprNode::Copair`]); lift scalar feeds
 //!    to `Fun(Unit, T)`; emit refined-source channels for filter-feed
 //!    Case shapes.
-//! 3. **Topological emission.**  Emit the cluster's `let d_i =
-//!    <channel_i> in …` bindings at the cluster wrap site in
-//!    topological order — a defer whose channel references another
-//!    cluster defer is bound *after* the one it references
-//!    ([`bind_cluster_at_scope`]).
+//! 3. **Letrec emission.**  Bind the cluster's channels as one
+//!    `Feed`-kind `LetRec` group at the cluster wrap site
+//!    ([`bind_cluster_at_scope`]). Every channel is in scope of the
+//!    others, so the group needs no binding order.
+//!    [`check_letrec_causal`] rejects a reference cycle among them.
 //!
 //! There is deliberately no α-renaming step: uniquification runs before
 //! channelization, so a channel's captured free variable can never be shadowed
@@ -119,13 +119,11 @@ use std::fmt;
 
 use std::rc::Rc;
 
-use crate::ccl::ccl_utils::compose_typed_or_hole;
+use crate::ccl::Duplicate;
 use crate::ccl::ccl_utils::{
     PredMemo, make_cast, walk_refined_predicates, walk_refined_predicates_mut,
 };
-use crate::ccl::feed_nest::{
-    LoopFeed, contribution_lambda, indexed_nest, key_by_positions, lifted_past,
-};
+use crate::ccl::feed_nest::{FeedValue, LoopFeed, index_chain, key_by_positions};
 use crate::ccl::subst::Subst;
 use crate::ccl::{
     BaseType, BinOpKind, BindingTransparency, Branch, Builtin, Expr, FieldKey, FunKind,
@@ -150,10 +148,10 @@ fn is_channel_type(ty: &Type) -> bool {
 }
 
 /// A type node that must not survive channelization: a channel type, or a `Hole` /
-/// `Infer` stamped on a node this pass constructed or invalidated.
+/// undetermined type stamped on a node this pass constructed or invalidated.
 #[cfg(debug_assertions)]
 fn is_type_residue(ty: &Type) -> bool {
-    matches!(ty, Type::Hole | Type::Infer(_)) || is_channel_type(ty)
+    ty.is_unresolved() || is_channel_type(ty)
 }
 
 /// `true` when `ty` carries channelization-erasable residue anywhere in it.
@@ -181,9 +179,9 @@ pub enum DeferError {
     /// A `Define` appeared inside a context where it is not allowed
     /// (e.g. inside a Loop body, Compose element, or Case branch).
     NestedDefinition(Name),
-    /// A `Feed` references a defer-handle that was never bound by a
+    /// A `Feed` references a feed place that was never bound by a
     /// surrounding `let d = Defer`.
-    UnboundDeferHandle(Name),
+    UnboundDeferPlace(Name),
     /// A cluster of defers has channels that reference each other
     /// cyclically (e.g. `x ≪= y; y ≪= x`). Channels are `Feed`-kind letrec
     /// bindings and carry no `get_prev_*` guard, so a cycle has no
@@ -192,10 +190,11 @@ pub enum DeferError {
     /// governs overwrite recursion. The payload names one of the defers on the
     /// cycle.
     MutuallyRecursiveCycle(Name),
-    /// A feed or define whose target is a feed handle no deferred binding's cluster reached,
-    /// as one taken out of a data structure (`docs/chl-spec.md`, "A deferred collection inside
-    /// a data structure \[Open\]"). The payload names the target.
-    UnreachedFeedHandle(Name),
+    /// A feed or define whose declaration no deferred binding's cluster reached.
+    /// Compiler parameter transport retains references until inlining resolves them;
+    /// source data structures store collection reads (`docs/chl-spec.md`,
+    /// "A deferred collection inside a data structure"). The payload names the target.
+    UnreachedFeedPlace(Name),
     /// A feed under a condition on a value a recursive group computes, whose value's type reads
     /// the iteration it is fed in: the gate's projection has no type for it
     /// ([`crate::ccl::ccl_utils::gate_values`]). The payload names the defer.
@@ -217,9 +216,9 @@ impl DeferError {
             | DeferError::MultipleDefinitions(name)
             | DeferError::FeedsAndDefinesMixed(name)
             | DeferError::NestedDefinition(name)
-            | DeferError::UnboundDeferHandle(name)
+            | DeferError::UnboundDeferPlace(name)
             | DeferError::MutuallyRecursiveCycle(name)
-            | DeferError::UnreachedFeedHandle(name)
+            | DeferError::UnreachedFeedPlace(name)
             | DeferError::GatedValueReadsItsIteration(name) => name,
         }
     }
@@ -234,17 +233,16 @@ impl DeferError {
                 format!("{subject} has both feeds and a define")
             }
             DeferError::NestedDefinition(_) => "<<= must occur as a top-level statement".into(),
-            DeferError::UnboundDeferHandle(name) => format!(
-                "feed/define references unbound defer handle '{}'",
+            DeferError::UnboundDeferPlace(name) => format!(
+                "feed/define references unbound feed place '{}'",
                 name.base()
             ),
             DeferError::MutuallyRecursiveCycle(_) => {
                 format!("deferred bindings form a mutually recursive cycle through {subject}")
             }
-            DeferError::UnreachedFeedHandle(_) => "this feeds a feed taken out of a data \
-                 structure, which this compiler does not follow back to the feed's \
-                 declaration, so what it is fed would be lost; a feed reaches its declaration \
-                 out of a tuple literal whose every element is a literal, a source or a feed"
+            DeferError::UnreachedFeedPlace(_) => "internal compiler error: this feeds a place \
+                 that inlining did not resolve to its declaration, so what it is fed would be \
+                 lost"
                 .into(),
             DeferError::GatedValueReadsItsIteration(_) => "a feed whose value's type depends \
                  on the iteration it is fed in, under a condition on a value the loop computes, \
@@ -269,14 +267,17 @@ impl DeferError {
 /// ([`crate::ccl::infer::emit`], the `Feed` rule), so replacing one with `unit` leaves
 /// every arm at the type the `Case` already has.
 ///
-/// Takes the body by value. The caller drops it, and [`Clone for TypedExpr`] mints a
-/// fresh id per node, so a clone would re-identify the whole residual once per defer.
+/// Takes the body by value. The caller drops it, and a duplicate ([`Duplicate::duplicate`])
+/// mints a fresh id per node, so duplicating would re-identify the whole residual once per
+/// defer.
 fn residual_after_fanout(body: Expr, defer_name: &Name) -> Expr {
     let TypedExpr {
-        node: TypedExprNode::Case {
-            scrutinee,
-            branches,
-        },
+        node:
+            TypedExprNode::Case {
+                scrutinee,
+                branches,
+                refuted,
+            },
         ty,
         user_annotation,
         capabilities,
@@ -302,6 +303,7 @@ fn residual_after_fanout(body: Expr, defer_name: &Name) -> Expr {
         node: TypedExprNode::Case {
             scrutinee,
             branches,
+            refuted,
         },
         ty,
         user_annotation,
@@ -352,10 +354,11 @@ fn try_extract_fanout_feed(body: &Expr, defer_name: &Name) -> Option<Vec<(Expr, 
             ..
         }
     )
-    .then(|| crate::ccl::ccl_utils::tag_case_to_guard_case(body.clone()));
+    .then(|| crate::ccl::ccl_utils::tag_case_to_guard_case(body.duplicate()));
     let TypedExprNode::Case {
         scrutinee: None,
         branches,
+        ..
     } = &converted.as_ref().unwrap_or(body).node
     else {
         return None;
@@ -379,14 +382,14 @@ fn try_extract_fanout_feed(body: &Expr, defer_name: &Name) -> Option<Vec<(Expr, 
         }
         let values = arm_contributions(&b.body, defer_name)?;
         any_feed |= !values.is_empty();
-        arms.push((b.guard.clone(), values));
+        arms.push((b.guard.duplicate(), values));
     }
     any_feed.then_some(arms)
 }
 
 /// One feed of a fanned-out `Case`'s arm ([`arm_contributions`]): the condition a conditional
 /// inside the arm adds, if one does, and the feed's value.
-type ArmFeed = (Option<Expr>, Expr);
+type ArmFeed = (Option<Expr>, FeedValue);
 
 /// What one arm of a fanned-out `Case` feeds `defer_name`: each of its feeds of the defer in
 /// written order, each a site of the channel, as the condition under which the arm reaches
@@ -406,16 +409,21 @@ fn arm_contributions(body: &Expr, defer_name: &Name) -> Option<Vec<ArmFeed>> {
                 if &binding.name == defer_name || feeds_defer(bound, defer_name) {
                     return None;
                 }
-                lets.push((binding.clone(), bound.clone()));
+                lets.push((binding.duplicate(), bound.duplicate()));
             }
             SpineStep::Statement(e) => match &e.node {
-                TypedExprNode::Feed { name, value, .. } if name == defer_name => {
-                    contributions.push((None, under_lets(&lets, (**value).clone())));
+                TypedExprNode::Feed {
+                    name, value, row, ..
+                } if name == defer_name => {
+                    let value = FeedValue::new((**value).duplicate(), row.clone());
+                    contributions.push((None, under_feed_lets(&lets, value)));
                 }
                 TypedExprNode::Case { .. } if feeds_defer(e, defer_name) => {
                     for (condition, value) in case_contributions(e, defer_name)? {
-                        contributions
-                            .push((Some(under_lets(&lets, condition)), under_lets(&lets, value)));
+                        contributions.push((
+                            Some(under_lets(&lets, condition)),
+                            under_feed_lets(&lets, value),
+                        ));
                     }
                 }
                 _ if feeds_defer(e, defer_name) => return None,
@@ -428,7 +436,7 @@ fn arm_contributions(body: &Expr, defer_name: &Name) -> Option<Vec<ArmFeed>> {
 
 /// [`arm_contributions`] of each arm of the `Case` `case`, each feed's condition joined by its
 /// arm's first-match predicate. A `match` reads as the guards it converts to.
-fn case_contributions(case: &Expr, defer_name: &Name) -> Option<Vec<(Expr, Expr)>> {
+fn case_contributions(case: &Expr, defer_name: &Name) -> Option<Vec<(Expr, FeedValue)>> {
     let converted = matches!(
         &case.node,
         TypedExprNode::Case {
@@ -436,10 +444,11 @@ fn case_contributions(case: &Expr, defer_name: &Name) -> Option<Vec<(Expr, Expr)
             ..
         }
     )
-    .then(|| crate::ccl::ccl_utils::tag_case_to_guard_case(case.clone()));
+    .then(|| crate::ccl::ccl_utils::tag_case_to_guard_case(case.duplicate()));
     let TypedExprNode::Case {
         scrutinee: None,
         branches,
+        ..
     } = &converted.as_ref().unwrap_or(case).node
     else {
         return None;
@@ -451,11 +460,11 @@ fn case_contributions(case: &Expr, defer_name: &Name) -> Option<Vec<(Expr, Expr)
             return None;
         }
         let taken = synthesize_arm_predicate(&b.guard, &prior);
-        prior.push(b.guard.clone());
+        prior.push(b.guard.duplicate());
         for (condition, value) in arm_contributions(&b.body, defer_name)? {
             let condition = match condition {
-                Some(condition) => conjunction(taken.clone(), condition),
-                None => taken.clone(),
+                Some(condition) => conjunction(taken.duplicate(), condition),
+                None => taken.duplicate(),
             };
             contributions.push((condition, value));
         }
@@ -560,6 +569,7 @@ fn erase_spine_feeds(body: Expr, defer_name: &Name) -> Expr {
         TypedExprNode::Case {
             scrutinee,
             branches,
+            refuted,
         } => TypedExprNode::Case {
             scrutinee,
             branches: branches
@@ -569,6 +579,7 @@ fn erase_spine_feeds(body: Expr, defer_name: &Name) -> Expr {
                     ..b
                 })
                 .collect(),
+            refuted,
         },
         other => other,
     };
@@ -599,7 +610,7 @@ fn let_chain<'e>(body: &'e Expr, defer_name: &Name) -> (Vec<(TypedBinding, Expr)
         {
             break;
         }
-        lets.push((binding.clone(), (**bound_expr).clone()));
+        lets.push((binding.duplicate(), (**bound_expr).duplicate()));
         end = body;
     }
     (lets, end)
@@ -612,11 +623,18 @@ fn let_chain<'e>(body: &'e Expr, defer_name: &Name) -> (Vec<(TypedBinding, Expr)
 fn under_lets(lets: &[(TypedBinding, Expr)], term: Expr) -> Expr {
     lets.iter().rev().fold(term, |body, (binding, def)| {
         if crate::ccl::ccl_utils::free_reads(&body).contains(&binding.name) {
-            Expr::let_in(binding.clone(), def.clone(), body)
+            Expr::let_in(binding.duplicate(), def.duplicate(), body)
         } else {
             body
         }
     })
+}
+
+fn under_feed_lets(lets: &[(TypedBinding, Expr)], mut value: FeedValue) -> FeedValue {
+    for (binding, definition) in lets.iter().rev() {
+        value.bind_let(binding.duplicate(), definition.duplicate());
+    }
+    value
 }
 
 /// `body` with the end of its first `depth` `let`s replaced by `f` of it, each `let` keeping
@@ -652,7 +670,7 @@ struct DeferLift {
     expr: Expr,
     /// The inner defer binder, which the lift renamed to the outer name.
     inner_name: Name,
-    /// The channel domain of the inner handle the lift replaced, when its type
+    /// The channel domain of the inner place the lift replaced, when its type
     /// records one.
     inner_chan_dom: Option<(Name, crate::ccl::ChanLevel)>,
 }
@@ -684,10 +702,9 @@ fn is_lift_shape(bound_expr: &Expr) -> bool {
 /// through any `ExprStmt`/`Let` chains).
 ///
 /// Rewrites to: `let y = Defer in body_x[x → y] with Var(y) replaced
-/// by body_y`.  The substitution `x → Var(y)` is done via
-/// [`channelize_substitute`], which also renames the *target* name of
-/// `Feed`/`Define` nodes when the replacement is a `Var` — so
-/// `Feed("x", …)` becomes `Feed("y", …)` automatically.
+/// by body_y`.  The rename `x → y` is done via [`channelize_rename`],
+/// which also renames the target name of `Feed`/`Define` nodes, so
+/// `Feed("x", …)` becomes `Feed("y", …)`.
 ///
 /// Also handles an optional `ExprStmt` prefix on `bound_expr`: the
 /// heads of any leading ExprStmts become a prefix that's prepended to
@@ -731,23 +748,21 @@ fn lift_defer(
         "`lift_defer` requires the spine to end in `let x = Defer in body_x` with a \
          defer-returning `body_x` — check `is_lift_shape` first"
     );
-    // Read the inner handle's channel domain off the binding this lift replaces:
+    // Read the inner place's channel domain off the binding this lift replaces:
     // the entry the caller records has to key on the domain name consumer types
     // carry, which for a specialization clone differs from the term binder name.
-    let inner_chan_dom =
-        handle_chan_dom(&inner_binding.ty).or_else(|| handle_chan_dom(&inner_be.ty));
-    // Keep the inner defer's recorded handle type (`feed(ChanDom(F) ⤇ V)`) — the
+    let inner_chan_dom = channel_domain(&inner_binding.ty).or_else(|| channel_domain(&inner_be.ty));
+    // Keep the inner defer's recorded place type (`feed(ChanDom(F) ⤇ V)`) — the
     // lifted binding must carry it so cluster discovery keys the channel by the
     // domain name consumer types reference, not by the term name. (`Hole` on an
     // untyped tree, harmlessly.)
-    let (inner_name, inner_handle_ty, inner_body_x) =
-        (inner_binding.name, inner_be.ty, *inner_body);
+    let (inner_name, inner_place_ty, inner_body_x) = (inner_binding.name, inner_be.ty, *inner_body);
 
     // `body_x[x → y]` — also renames Feed/Define targets named `x` to `y`.
     let inner_subst = channelize_rename(inner_body_x, &inner_name, binding_name);
 
     // Wrap `body_y` with the prefix (renaming stale feed targets to `y`).
-    let mut new_outer_body = body.clone();
+    let mut new_outer_body = body.duplicate();
     for head in prefix.into_iter().rev() {
         let renamed_head = match head.node {
             TypedExprNode::Feed {
@@ -808,11 +823,11 @@ fn lift_defer(
     let spliced = replace_result_var(inner_subst, new_outer_body);
 
     // Rebuild the lifted let type-preservingly: the `Defer` node (and, via
-    // `let_bind`, the binding slot) carries the inner handle type, and the
+    // `let_bind`, the binding slot) carries the inner place type, and the
     // `Let` node itself the body's type.
     let out_ty = spliced.ty.clone();
     let mut defer_node = Expr::new(TypedExprNode::Defer);
-    defer_node.ty = inner_handle_ty;
+    defer_node.ty = inner_place_ty;
     let mut lifted = Expr::let_bind(binding_name, binding_occurrence, defer_node, spliced);
     lifted.ty = out_ty;
     DeferLift {
@@ -842,7 +857,7 @@ fn is_defer_returning(expr: &Expr, name: &Name) -> bool {
 /// statement's type is its body's, so a spine whose terminal is swapped for a
 /// value of another type has a stale type at every node above the swap. The
 /// stale type outlives channelization — a `let` that carried the lifted
-/// defer's handle type still claims it over a body that now ends in the
+/// defer's place type still claims it over a body that now ends in the
 /// program's result — and surfaces as an `Expected function type` at the
 /// letrec-recognition typecheck rather than here.
 ///
@@ -890,12 +905,6 @@ fn replace_result_var(expr: Expr, replacement: Expr) -> Expr {
     }
 }
 
-/// Return `true` if `expr` contains a `Defer` node anywhere
-/// (transitively).
-fn contains_defer(expr: &Expr) -> bool {
-    matches!(expr.node, TypedExprNode::Defer) || expr.any_child(contains_defer)
-}
-
 /// What one feed contributes to its channel: the values it feeds, keyed by the positions of
 /// the loops around it, curried one collection level per loop, outermost first. `levels`
 /// counts those loops as the walk crosses them ([`extract_for_defer`]): 0 for a fed value
@@ -903,7 +912,7 @@ fn contains_defer(expr: &Expr) -> bool {
 /// level. The count is the structure's, so no type has to say which of the value's levels are
 /// positions and which are the fed value's own.
 struct Contribution {
-    value: Expr,
+    value: FeedValue,
     levels: usize,
     /// The `Feed` this contribution is what became of, which records each node built
     /// around it as its product.
@@ -914,8 +923,9 @@ struct Contribution {
 
 /// The contributions a feed-only loop makes, one per feed in it, each with the deferred
 /// collection it feeds: what channelization assembles a loop's channel from, here for a loop
-/// that feeds from inside a recurrence. Each is in [`indexed_nest`]'s form, a collection per
-/// position of the recurrence, with the number of loops it is keyed by. `mut_elim` takes each
+/// that feeds from inside a recurrence. Each is in
+/// [`crate::ccl::feed_nest::indexed_nest`]'s form, a collection per position of the recurrence,
+/// with the number of loops it is keyed by. `mut_elim` takes each
 /// as a tap of the recurrence and hoists it ([`crate::ccl::mut_elim::hoist_feeds`]), which
 /// flattens the levels. A feed is a tap of its own rather than combined with the loop's other
 /// feeds of the same collection, because feeds at different depths are keyed by different
@@ -924,10 +934,8 @@ struct Contribution {
 /// `feed_loop` is a loop, `λ 𝑟 → (𝑟 ▷ 𝑠) ▷ (λ 𝑥 → body)`, with no mutable variable written in
 /// `body`.
 ///
-/// Each contribution is typed from its feed's row rather than from the fed value's type
-/// ([`at_rows`]).
-pub(crate) fn loop_contributions(mut feed_loop: Expr) -> Vec<LoopFeed> {
-    at_rows(&mut feed_loop);
+/// Extraction lifts the fed value and its row through the same loop scopes.
+pub(crate) fn loop_contributions(feed_loop: Expr) -> Vec<LoopFeed> {
     let mut contributions = Vec::new();
     let mut rest = feed_loop;
     for defer in collect_feed_target_names(&rest) {
@@ -958,63 +966,13 @@ pub(crate) fn loop_contributions(mut feed_loop: Expr) -> Vec<LoopFeed> {
         {
             contributions.push(LoopFeed {
                 defer: defer.clone(),
-                view: indexed_nest(value, levels),
+                view: value.indexed(levels),
                 levels,
                 site,
             });
         }
     }
     contributions
-}
-
-/// Type each fed value in `expr` at its feed's row, which the value inhabits. Inside a
-/// recurrence the fed value reads the writer's snapshot of a mutable variable, so its own type
-/// can read `__prev` once the decision is read at a position. The row reads only the loops
-/// around the feed (`src/ccl/design/type-inference.md`, "A contribution crosses the binders
-/// after its target"). Every level extraction wraps around the value, a lambda over a loop's
-/// variable or a loop indexed by its position, states its type from the value's, so typing the
-/// value at the row lifts the row through each level.
-fn at_rows(expr: &mut Expr) {
-    if let TypedExprNode::Feed { value, row, .. } = &mut expr.node {
-        assert!(
-            !matches!(row, Type::Hole),
-            "a feed reaching mutability elimination carries the row inference recorded"
-        );
-        value.ty = row.clone();
-    }
-    expr.walk_children_mut(at_rows);
-}
-
-/// `e` indexed by its position where it is the chain `source ≫ (λ 𝑥 → body)` a loop's
-/// extraction builds ([`crate::ccl::ccl_utils::indexed_loop`]), keeping `e`'s id. The step reads
-/// the position as `position`, which binds it where `same` holds and is renamed to a fresh
-/// binder otherwise.
-fn index_chain(e: &mut Expr, position: &Name, same: bool) {
-    let TypedExprNode::Compose(elts) = &e.node else {
-        return;
-    };
-    if !(elts.len() == 2 && matches!(elts[1].node, TypedExprNode::Lambda { .. })) {
-        return;
-    }
-    let id = e.node_id();
-    let TypedExprNode::Compose(mut elts) = std::mem::replace(&mut e.node, TypedExprNode::Defer)
-    else {
-        unreachable!("matched a Compose above")
-    };
-    let (Some(mut step), Some(source)) = (elts.pop(), elts.pop()) else {
-        unreachable!("matched two elements above")
-    };
-    let name = if same {
-        position.clone()
-    } else {
-        let fresh = position.refreshed();
-        let at = Expr::var(&fresh).with_ty(source.ty.read_view().domain().unwrap_or(Type::Hole));
-        Subst::discharge_in_place(&mut step, position, &at);
-        fresh
-    };
-    let indexed = crate::ccl::ccl_utils::indexed_loop(Some(name), source, step);
-    let ty = indexed.ty.clone();
-    *e = Expr::preserve(id, indexed.node).with_ty(ty);
 }
 
 /// Return `true` if `expr` contains any `Feed(target, …)` or
@@ -1053,28 +1011,19 @@ fn contains_feed_or_define_for(expr: &Expr, name: &Name) -> bool {
             contains_feed_or_define_for(bound_expr, name)
                 || (&binding.name != name && contains_feed_or_define_for(body, name))
         }
-        TypedExprNode::Lambda { param, body, .. } => {
-            &param.name != name && contains_feed_or_define_for(body, name)
+        TypedExprNode::Lambda { params, body } => {
+            params.iter().all(|p| &p.name != name) && contains_feed_or_define_for(body, name)
         }
         _ => expr.any_child(|c| contains_feed_or_define_for(c, name)),
     }
 }
 
-/// Substitute every free `Var(name)` in `expr` with `replacement`.
-///
-/// Replace every free occurrence of `Var(name)` with `replacement` during
-/// channelization, renaming `Feed`/`Define` targets along the way: when
-/// `replacement` is a `Var(new_name)`, handle uses of `name` become
-/// `new_name` — the α-renaming that makes alias-inlining for defer handles
-/// correct.
+/// Rename every free occurrence of `from` in `expr` to `to`: `Var`s,
+/// `Feed`/`Define` targets, and refinement predicates in type slots (`Cast`
+/// targets, annotations). A binder of `from` ends the rename in its scope.
 ///
 /// A thin wrapper over the uniform engine's in-place mode
-/// ([`Subst::rewrite_expr`]). Unlike the pre-port
-/// version, the engine also rewrites type-carried refinement predicates
-/// (`Cast` targets, annotations), so a channelize rename now reaches a
-/// predicate that closes over the renamed binder instead of leaving a stale
-/// reference; and a `Case` pattern binding correctly shadows `name` in its
-/// branch.
+/// ([`Subst::rewrite_expr`]).
 fn channelize_rename(expr: Expr, from: &Name, to: &Name) -> Expr {
     let mut expr = expr;
     // A **rename**, not a discharge of a bare variable. Both rewrite the same
@@ -1143,10 +1092,10 @@ impl ChannelizeCtx {
 /// Walks the expression top-down.  Every `let d = Defer in body` triggers
 /// the channelization rewrite described in the module docs.  After this
 /// pass returns, no `Defer`, `Feed`, or `Define` nodes remain — any
-/// residue is reported as [`DeferError::UnboundDeferHandle`].
+/// residue is reported as [`DeferError::UnboundDeferPlace`].
 ///
 /// **Runs on an inferred tree.** The pass reads types it cannot re-derive — a
-/// feed handle's rigid `ChanDom`, a channel's concrete domain — and closes the
+/// feed place's rigid `ChanDom`, a channel's concrete domain — and closes the
 /// tree by substituting each `ChanDom(d)` to its assembled channel's domain. Its
 /// unit tests type their fixtures for the same reason.
 ///
@@ -1210,14 +1159,13 @@ fn run_memoized(expr: Expr) -> Result<Expr, Located<DeferError>> {
     Ok(rewritten)
 }
 
-/// The channel-domain name (and its inference level) carried by a feed
-/// handle's recorded type — `feed(ChanDom(n) ⤇ V)`, through refinements.
+/// The channel-domain name and inference level of a Feed or its collection read.
 /// This is the name consumer types actually reference. For a specialization
 /// clone it differs from the term binder name (channel identity is
 /// per-instantiation, freshened at `specialize_use`), so channel recording
 /// and lift-alias entries key on it, never on the term name.
-fn handle_chan_dom(ty: &Type) -> Option<(Name, crate::ccl::ChanLevel)> {
-    match ty.as_feed()?.0.peel_refinements() {
+fn channel_domain(ty: &Type) -> Option<(Name, crate::ccl::ChanLevel)> {
+    match ty.read_value_type().domain()?.peel_refinements() {
         Type::ChanDom(n, l) => Some((n.clone(), *l)),
         _ => None,
     }
@@ -1269,7 +1217,7 @@ fn subst_chan_domains_in_type(ty: &mut Type, map: &HashMap<Name, Type>) {
         if let Some(dom) = map.get(name) {
             *ty = dom.clone();
             // The substituted domain is drawn from a *constructed* channel
-            // type; it may nest another feed handle only through an unmapped
+            // type; it may nest another feed place only through an unmapped
             // alias, which the residue assert flags. Recurse for totality —
             // the closed map cannot re-introduce a mapped name, so this
             // terminates.
@@ -1294,11 +1242,11 @@ fn erase_chan_domains_in_type(
         history_kind: HistoryKind::Append,
     } = ty
     {
-        // The handle names its channel, and the channel's assembled type is what says
+        // The place names its channel, and the channel's assembled type is what says
         // whether the read view binds a witness. Read it before the domain is substituted:
         // afterwards the domain is a bare reference, and a reference carries no kind.
         let Type::Fun {
-            name,
+            binder,
             domain,
             codomain: value,
             ..
@@ -1313,7 +1261,7 @@ fn erase_chan_domains_in_type(
         // A feed channel reads as a collection: erase History to its function, a data function
         // keeping the function's binder.
         *ty = Type::Fun {
-            name,
+            binder,
             fun_kind: fun_kind.unwrap_or(FunKind::Data(None)),
             domain,
             codomain: value,
@@ -1376,6 +1324,75 @@ fn predicates_hold_type(
     found
 }
 
+/// A definition stays in the scope that declares its Feed. Check after inlining, before
+/// transaction and induction lowering consume statement chains that cannot contain `Define`.
+pub(crate) fn check_definition_scopes(expr: &Expr) -> Result<(), Located<DeferError>> {
+    fn go(
+        expr: &Expr,
+        depth: usize,
+        declarations: &mut HashMap<Name, usize>,
+    ) -> Result<(), Located<DeferError>> {
+        match &expr.node {
+            TypedExprNode::Let {
+                binding,
+                bound_expr,
+                body,
+            } if matches!(bound_expr.node, TypedExprNode::Defer) => {
+                let previous = declarations.insert(binding.name.clone(), depth);
+                let result = go(body, depth, declarations);
+                if let Some(previous) = previous {
+                    declarations.insert(binding.name.clone(), previous);
+                } else {
+                    declarations.remove(&binding.name);
+                }
+                return result;
+            }
+            TypedExprNode::Define { name, .. }
+                if declarations
+                    .get(name)
+                    .is_some_and(|declared| *declared != depth) =>
+            {
+                return Err(Located::new(
+                    DeferError::NestedDefinition(name.clone()),
+                    expr.node_id(),
+                ));
+            }
+            TypedExprNode::For { iter, body, .. } => {
+                go(iter, depth, declarations)?;
+                return go(body, depth + 1, declarations);
+            }
+            TypedExprNode::Case {
+                scrutinee,
+                branches,
+                ..
+            } => {
+                if let Some(scrutinee) = scrutinee {
+                    go(scrutinee, depth, declarations)?;
+                }
+                for branch in branches {
+                    go(&branch.guard, depth + 1, declarations)?;
+                    go(&branch.body, depth + 1, declarations)?;
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+        let depth = depth
+            + usize::from(matches!(
+                expr.node,
+                TypedExprNode::Lambda { .. } | TypedExprNode::Begin { .. }
+            ));
+        let mut result = Ok(());
+        expr.walk_children(|child| {
+            if result.is_ok() {
+                result = go(child, depth, declarations);
+            }
+        });
+        result
+    }
+    go(expr, 0, &mut HashMap::new())
+}
+
 /// Report the first error in a `defer` block that a refinement predicate in `expr` holds.
 ///
 /// This pass leaves a predicate holding a `defer` in source form, and planning channelizes
@@ -1391,7 +1408,7 @@ fn check_predicate_defers(
     let mut in_predicate = |pred: &Expr, visited: &mut HashSet<PredicateId>| {
         if result.is_ok() {
             result = if holds_defer(pred) {
-                provenance::preserving_ids(|| run(pred.clone())).map(drop)
+                run(pred.clone_preserving_ids()).map(drop)
             } else {
                 check_predicate_defers(pred, visited)
             };
@@ -1408,9 +1425,10 @@ fn check_predicate_defers(
     result
 }
 
-/// Whether `e` binds a `defer` anywhere in its term.
+/// Whether `e` contains a `Defer` node, at `e` or at any descendant expression. Refinement
+/// predicates in type slots are not searched; a caller that needs one passes the predicate itself.
 pub(crate) fn holds_defer(e: &Expr) -> bool {
-    matches!(e.node, TypedExprNode::Defer) || e.fold_children(false, |acc, c| acc || holds_defer(c))
+    matches!(e.node, TypedExprNode::Defer) || e.any_child(holds_defer)
 }
 
 /// Whether one type slot holds a type satisfying `hit`, structure and refinement predicates
@@ -1430,7 +1448,7 @@ fn slot_holds_type(
 /// A predicate over a channel-domain source carries that domain in its node types.
 /// The post-channelization type check visits predicates and rejects residual
 /// channel domains. See `src/ccl/design/type-inference.md`,
-/// "Feed handles as invariant histories".
+/// "Feed places as invariant histories".
 ///
 /// A predicate's own type slots go back through [`erase_chan_domains_in_slot`], so a
 /// refinement sitting in one has its predicate erased too. `walk_refined_predicates_mut`
@@ -1499,7 +1517,7 @@ fn erase_chan_domains(
     predicates: &PredMemo<()>,
 ) {
     // Erase this node's binder-declared type slots — both the declared type and
-    // the annotation, since a handle can ride either. Deliberately *not*
+    // the annotation, since a place type can ride either. Deliberately *not*
     // `walk_type_slots_mut` (which `mut_elim::erase_mut` uses): the slots here are
     // visited in three separate phases — binders, then children, then this node's
     // own `ty`/annotation *after* the `Let`-discharge below has updated `map` —
@@ -1561,12 +1579,16 @@ fn assert_no_type_residue(expr: &Expr) {
         expr.ty
     );
     match &expr.node {
-        TypedExprNode::Lambda { param, .. } => assert!(
-            !has_type_residue(&param.ty),
-            "type residue survived channelize on lambda param `{}` : {}",
-            param.name,
-            param.ty
-        ),
+        TypedExprNode::Lambda { params, .. } => {
+            for param in params {
+                assert!(
+                    !has_type_residue(&param.ty),
+                    "type residue survived channelize on lambda param `{}` : {}",
+                    param.name,
+                    param.ty
+                );
+            }
+        }
         TypedExprNode::Let { binding, .. } => assert!(
             !has_type_residue(&binding.ty),
             "type residue survived channelize on let binding `{}` : {}",
@@ -1627,8 +1649,16 @@ fn reads_any(e: &Expr, names: &HashSet<Name>) -> bool {
             .any(|n| names.contains(n))
 }
 
+/// Whether a condition computes an aggregate, whose collection filters belong in code
+/// rather than being copied into every occurrence of the channel's domain type.
+fn has_aggregate(e: &Expr) -> bool {
+    let mut found = matches!(e.node, TypedExprNode::Aggregate { .. });
+    e.walk_children(|child| found |= !found && has_aggregate(child));
+    found
+}
+
 /// A conditional feed's contribution where its condition cannot be a refinement of the
-/// channel's domain: `source ≫ (λ 𝑝 → {𝑐 → `fired(𝑣); true → `idle}) ≫ variant_project(`fired)`,
+/// channel's domain: `source ≫ (λ 𝑝 → {𝑐 → `fired(𝑣); true → `idle} ▷ variant_project(`fired))`,
 /// with the `let`s ahead of the feed bound around both.
 ///
 /// A refinement is a type, and the channel's type stands where the deferred collection is
@@ -1636,21 +1666,45 @@ fn reads_any(e: &Expr, names: &HashSet<Name>) -> bool {
 /// a recursive group computes, has no spelling there, so the contribution keeps the source's
 /// unrefined domain and gates its values, as a tap of a recurrence or a transaction does
 /// (`src/ccl/design/mutability.md`, "A condition the channel's type cannot state").
+/// Aggregate conditions use this path too where the fed type reads no iteration binding:
+/// their nested collection filters are compiled as code once, rather than held in every
+/// occurrence of the channel's domain.
 fn gated_contribution(
     source: Expr,
     param: &TypedBinding,
     lets: &[(TypedBinding, Expr)],
     condition: Expr,
-    value: Expr,
-) -> Expr {
-    crate::ccl::ccl_utils::gate_values(
+    value: FeedValue,
+) -> FeedValue {
+    let row = lets
+        .iter()
+        .rev()
+        .fold(value.row, |row, (binding, definition)| {
+            crate::ccl::ccl_utils::closed_let_type(
+                &mut crate::ccl::infer::solver::Closed::default(),
+                binding,
+                definition,
+                row,
+            )
+        });
+    let value = crate::ccl::ccl_utils::gate_values(
         Some(source),
         param,
         FunKind::Compute,
         condition,
-        value,
+        value.value,
         |tap| under_lets(lets, tap),
-    )
+    );
+    let row = Type::fun_like(
+        &value.ty,
+        value
+            .ty
+            .read_view()
+            .domain()
+            .expect("a gated contribution is a collection"),
+        row,
+    );
+    FeedValue::new(value, row)
 }
 
 /// What a `let` binds, as far as feeding it goes, read before any cluster is rewritten: a
@@ -1658,7 +1712,7 @@ fn gated_contribution(
 enum Bound {
     /// Another binding's value, `log = out`.
     Alias(Name),
-    /// A feed handle: a `Defer`, or a value of a feed type.
+    /// A feed place: a `Defer`, or a value of a feed type.
     Feed,
     /// Any other value.
     Other,
@@ -1698,7 +1752,7 @@ fn bound_through_aliases<'a>(name: &Name, bound: &'a HashMap<Name, Bound>) -> Op
 
 /// Refuse a feed or define every cluster has passed over, which [`drop_expr_stmts`] would
 /// otherwise drop with the statement it stands in, and its contribution with it: one into a
-/// feed taken out of a data structure.
+/// place a compiler `let` still transports, which inlining should have resolved.
 ///
 /// Inference has made every target a feed, so a target bound to anything else is a compiler
 /// bug. A target a binder other than a `let` binds is a parameter of a function nothing
@@ -1712,7 +1766,7 @@ fn check_unrouted_feeds(
         match bound_through_aliases(name, bound) {
             Some(Bound::Feed) => {
                 return Err(Located::new(
-                    DeferError::UnreachedFeedHandle(name.clone()),
+                    DeferError::UnreachedFeedPlace(name.clone()),
                     expr.node_id,
                 ));
             }
@@ -1752,7 +1806,7 @@ struct Extract<'a> {
 /// reads one or holds a `letrec` of its own. The channel's type stands where the declaration
 /// does, outside every such group, and no type there can state the value. A `let` whose value
 /// reads none is not among them: a contribution reading its binder takes a copy of the `let`
-/// along, its type lifted past the binder ([`lifted_past`]). Nor are a loop's variable and a
+/// along, its type lifted past the binder ([`crate::ccl::ccl_utils::closed_let_type`]). Nor are a loop's variable and a
 /// `match` arm's payload: a feed's keys bind the first ([`crate::ccl::feed_nest`]), and the
 /// guard form a `match` converts to reads the second off its scrutinee.
 fn recursive_values(expr: &Expr) -> HashSet<Name> {
@@ -1770,6 +1824,7 @@ fn recursive_values(expr: &Expr) -> HashSet<Name> {
                 binding,
                 init: value,
                 body,
+                ..
             } => {
                 walk(value, out);
                 if holds_a_letrec(value) || reads_any(value, out) {
@@ -1807,6 +1862,7 @@ fn drop_expr_stmts(mut expr: Expr) -> Expr {
         TypedExprNode::Raise { .. } | TypedExprNode::Try { .. } => unreachable!(
             "a Raise or Try reached channelize; exception elimination removes every one"
         ),
+        TypedExprNode::Borrow(_) => unreachable!("a borrow reached channelization"),
         TypedExprNode::Comprehension { .. } => {
             unreachable!(
                 "a Comprehension reached channelize; the comprehension phase eliminates it"
@@ -1872,6 +1928,7 @@ fn drop_expr_stmts(mut expr: Expr) -> Expr {
         | TypedExprNode::Let { .. }
         | TypedExprNode::List(_)
         | TypedExprNode::Tuple(_)
+        | TypedExprNode::Arguments(_)
         | TypedExprNode::Record(_)
         | TypedExprNode::Case { .. }
         | TypedExprNode::VariantCtor { .. }
@@ -1894,6 +1951,7 @@ fn assert_no_defer_residue(expr: &Expr) -> Result<(), Located<DeferError>> {
         TypedExprNode::Raise { .. } | TypedExprNode::Try { .. } => unreachable!(
             "a Raise or Try reached channelize; exception elimination removes every one"
         ),
+        TypedExprNode::Borrow(_) => unreachable!("a borrow reached channelization"),
         TypedExprNode::Comprehension { .. } => {
             unreachable!(
                 "a Comprehension reached channelize; the comprehension phase eliminates it"
@@ -1932,11 +1990,11 @@ fn assert_no_defer_residue(expr: &Expr) -> Result<(), Located<DeferError>> {
         }
         TypedExprNode::Error => crate::unexpected_error_node!(),
         TypedExprNode::Defer => Err(Located::new(
-            DeferError::UnboundDeferHandle(Name::from("<defer>")),
+            DeferError::UnboundDeferPlace(Name::from("<defer>")),
             expr.node_id,
         )),
         TypedExprNode::Feed { name, .. } | TypedExprNode::Define { name, .. } => Err(Located::new(
-            DeferError::UnboundDeferHandle(name.clone()),
+            DeferError::UnboundDeferPlace(name.clone()),
             expr.node_id,
         )),
         // Children in `walk_children` order, stopping at the first residue.
@@ -1956,6 +2014,7 @@ fn assert_no_defer_residue(expr: &Expr) -> Result<(), Located<DeferError>> {
         | TypedExprNode::Let { .. }
         | TypedExprNode::List(_)
         | TypedExprNode::Tuple(_)
+        | TypedExprNode::Arguments(_)
         | TypedExprNode::Record(_)
         | TypedExprNode::Case { .. }
         | TypedExprNode::VariantCtor { .. }
@@ -1979,13 +2038,12 @@ fn assert_no_defer_residue(expr: &Expr) -> Result<(), Located<DeferError>> {
 
 /// Recursively walk `expr`, looking for `let d = Defer in body` bindings.
 ///
-/// When found, processes the binding via [`channelize_defer`] (feed path) or
-/// inlines the define value directly (define path).  All other nodes are
-/// recursed into structurally.
+/// When found, collects the cluster of consecutive defers and processes it via
+/// [`channelize_cluster`].  All other nodes are recursed into structurally.
 fn channelize_expr(expr: Expr, ctx: &mut ChannelizeCtx) -> Result<Expr, Located<DeferError>> {
     // One stack frame per node over the whole tree; grow on demand, as the other
     // pass-level walks do. A node rebuilt over channelized children does what they do.
-    stacker::maybe_grow(512 * 1024, 1024 * 1024, || channelize_inner(expr, ctx))
+    crate::util::ensure_sufficient_stack(|| channelize_inner(expr, ctx))
         .map(Expr::absorbing_children_capabilities)
 }
 
@@ -2009,29 +2067,28 @@ fn channelize_inner(expr: Expr, ctx: &mut ChannelizeCtx) -> Result<Expr, Located
             body,
         } if matches!(bound_expr.node, TypedExprNode::Defer) => {
             // Collect the entire cluster of consecutive `let d_i = Defer`
-            // bindings so they can be channelized together with
-            // topological ordering — cross-defer channel references like
-            // `define(x, y)` work in either direction only when the
-            // emitted let-chain orders bindings by their data dependencies.
+            // bindings so their channels bind as one letrec group, each in
+            // scope of the others: cross-defer channel references like
+            // `define(x, y)` then resolve in either direction.
             //
             // Stripping one defer at a time and stacking the bindings in
             // processing order breaks for at least one of `x ≪= y; y ≪=
             // [0,1]` (where x depends on y) or `x ≪= [0,1]; y ≪= x`
             // (where y depends on x) — the wrap site doesn't know which.
             // Alongside the term names, capture each defer's *channel-domain
-            // name* off its recorded handle type — the name consumer types
+            // name* off its recorded place type — the name consumer types
             // carry, which the cluster's domain recording keys on (it differs
             // from the term name for a specialization clone).
             // And each defer's element type, which types the union of its feeds.
             let mut chan_names: HashMap<Name, Name> = HashMap::new();
             let mut elements: HashMap<Name, Type> = HashMap::new();
             let mut record =
-                |name: &Name, handles: [&Type; 2], decl: NodeId, ctx: &mut ChannelizeCtx| {
-                    if let Some((n, _)) = handles.iter().find_map(|ty| handle_chan_dom(ty)) {
+                |name: &Name, place_tys: [&Type; 2], decl: NodeId, ctx: &mut ChannelizeCtx| {
+                    if let Some((n, _)) = place_tys.iter().find_map(|ty| channel_domain(ty)) {
                         chan_names.insert(name.clone(), n);
                     }
                     ctx.defer_decls.insert(name.clone(), decl);
-                    if let Some(element) = handles.iter().find_map(|ty| handle_element(ty)) {
+                    if let Some(element) = place_tys.iter().find_map(|ty| place_element(ty)) {
                         elements.insert(name.clone(), element);
                     }
                 };
@@ -2062,7 +2119,7 @@ fn channelize_inner(expr: Expr, ctx: &mut ChannelizeCtx) -> Result<Expr, Located
             // The recording names the **outermost** `let d = Defer`: the cluster's
             // whole product replaces it. A cluster's inner defers are consumed too but
             // are not named, because naming them would assert they die, and a
-            // defer whose handle survives in a type does not.
+            // defer whose place survives in a type does not.
             let _g =
                 provenance::enter(node_id, "channelize.cluster", provenance::Nature::Expansion);
             channelize_cluster(defer_names, &chan_names, &elements, body_rewritten, ctx)
@@ -2085,9 +2142,9 @@ fn channelize_inner(expr: Expr, ctx: &mut ChannelizeCtx) -> Result<Expr, Located
             // body_y`, and the lift collapses the two scopes.
             if is_lift_shape(&bound_expr) {
                 // Read before the lift consumes the binding.
-                let (outer, lvl) = handle_chan_dom(&binding.ty)
+                let (outer, lvl) = channel_domain(&binding.ty)
                     .unwrap_or_else(|| (binding.name.clone(), crate::ccl::ChanLevel(0)));
-                // The lift *mints*: `channelize_substitute` replaces the inner
+                // The lift *mints*: `replace_result_var` replaces the inner
                 // scope's trailing `Var` with the outer body, and any `ExprStmt`
                 // prefix is rebuilt onto the lifted spine. Those products stand in
                 // for this `let`, which the lift consumes, so the recording names it.
@@ -2106,22 +2163,22 @@ fn channelize_inner(expr: Expr, ctx: &mut ChannelizeCtx) -> Result<Expr, Located
                     // outer binder's occurrence.
                     lift_defer(
                         &binding.name,
-                        binding.occurrence.clone(),
+                        binding.occurrence.duplicate(),
                         *bound_expr,
                         &body,
                     )
                 };
                 // The lift renames the inner defer binder to the outer name,
                 // but *consumer types outside the lifted subtree* may carry
-                // the inner handle's rigid `ChanDom`. Record the alias so the
+                // the inner place's rigid `ChanDom`. Record the alias so the
                 // final substitution closes `chan(inner) ↦ chan(outer) ↦
                 // concrete`. Both sides key on the *channel-domain names the
-                // recorded handle types carry* — for a specialization clone
+                // recorded place types carry* — for a specialization clone
                 // these differ from the term binder names (channel identity
                 // is per-instantiation, freshened at `specialize_use`), and
                 // post-freshening the two scopes usually already share one
                 // name, in which case no entry is needed. Term names are the
-                // fallback for handles whose type records no domain.
+                // fallback for places whose type records no domain.
                 let inner_key = lift
                     .inner_chan_dom
                     .map(|(n, _)| n)
@@ -2144,7 +2201,7 @@ fn channelize_inner(expr: Expr, ctx: &mut ChannelizeCtx) -> Result<Expr, Located
                 body: inner_body,
             } = &bound_expr.node
                 && is_defer_returning(inner_body, &inner_binding.name)
-                && contains_defer(inner_be)
+                && holds_defer(inner_be)
             {
                 // This arm rebuilds: it copies the inner scope out of the
                 // borrowed tree and splices the outer body into its tail, so the
@@ -2156,8 +2213,8 @@ fn channelize_inner(expr: Expr, ctx: &mut ChannelizeCtx) -> Result<Expr, Located
                     provenance::Nature::Machinery,
                 );
                 let inner_name = inner_binding.name.clone();
-                let inner_be = (**inner_be).clone();
-                let inner_body = (**inner_body).clone();
+                let inner_be = (**inner_be).duplicate();
+                let inner_body = (**inner_body).duplicate();
                 // Replace the trailing Var(inner_name) inside inner_body
                 // with the outer body_y, so the inner scope's contents
                 // run *before* body_y (preserving execution order).
@@ -2167,11 +2224,11 @@ fn channelize_inner(expr: Expr, ctx: &mut ChannelizeCtx) -> Result<Expr, Located
                 // name for subsequent passes.
                 let renamed = channelize_rename(spliced, &inner_name, &binding.name);
                 // Same alias recording as the lift above — types outside this
-                // subtree may carry the inner handle's rigid name.
-                let inner_key = handle_chan_dom(&inner_binding.ty)
+                // subtree may carry the inner place's rigid name.
+                let inner_key = channel_domain(&inner_binding.ty)
                     .map(|(n, _)| n)
                     .unwrap_or_else(|| inner_name.clone());
-                let (outer, lvl) = handle_chan_dom(&binding.ty)
+                let (outer, lvl) = channel_domain(&binding.ty)
                     .unwrap_or_else(|| (binding.name.clone(), crate::ccl::ChanLevel(0)));
                 if inner_key != outer {
                     ctx.resolved_domains
@@ -2181,7 +2238,7 @@ fn channelize_inner(expr: Expr, ctx: &mut ChannelizeCtx) -> Result<Expr, Located
                 // the outer binder's occurrence.
                 let collapsed = Expr::let_bind(
                     binding.name.clone(),
-                    binding.occurrence.clone(),
+                    binding.occurrence.duplicate(),
                     inner_be,
                     renamed,
                 );
@@ -2197,8 +2254,8 @@ fn channelize_inner(expr: Expr, ctx: &mut ChannelizeCtx) -> Result<Expr, Located
             // a bare-`Var` alias before this pass runs — post-uniquify its
             // `!is_let_bound(x)` guard always holds, since a unique `x` is never
             // re-bound in the body. So a bare-`Var` alias whose body feeds the
-            // alias handle must never reach here; a survivor would silently
-            // mis-route `Feed(y, …)` to the wrong handle. Assert that loudly in
+            // alias place must never reach here; a survivor would silently
+            // mis-route `Feed(y, …)` to the wrong place. Assert that loudly in
             // debug rather than re-implementing the collapse. (The defer-*returning*
             // lifts above — `lift_defer` / the collapse — survive `inline`
             // because their bound-expr is a `let`, not a bare `Var`.)
@@ -2248,26 +2305,22 @@ fn channelize_inner(expr: Expr, ctx: &mut ChannelizeCtx) -> Result<Expr, Located
     }
 }
 
-/// The element type of a feed handle: what one `<<` appends. It types a channel's union
+/// The element type of a feed place: what one `<<` appends. It types a channel's union
 /// ([`copair_type`]), and decides nothing about the channel's shape.
-fn handle_element(ty: &Type) -> Option<Type> {
+fn place_element(ty: &Type) -> Option<Type> {
     ty.as_feed().map(|(_, element)| element.clone())
 }
 
 /// Process a cluster of consecutive `let d_i = Defer in …` bindings.
 ///
 /// Walks `body` once per defer to extract its feeds/defines, then emits
-/// the bindings at the body's terminal in *topological order* — a defer
-/// whose channel value references another cluster defer is bound *after*
-/// the referenced defer.  This makes both `x ≪= y; y ≪= [0, 1]` (x
-/// depends on y) and `x ≪= [0, 1]; y ≪= x` (y depends on x) emit a
-/// well-scoped let-chain without requiring letrec or substitution.
+/// the channels as one `Feed`-kind letrec group ([`bind_cluster_at_scope`]),
+/// so both `x ≪= y; y ≪= [0, 1]` and `x ≪= [0, 1]; y ≪= x` are well scoped.
 ///
-/// Each defer's channel is built using the same rules as
-/// [`channelize_defer`]: a single feed passes through, multiple feeds
-/// union via [`TypedExprNode::Copair`], a `Define` value is
-/// used directly, and top-level scalar feeds are lifted to `Fun(Unit,
-/// T)` via the `λ __unused → V` wrap inside `extract_for_defer`.
+/// A single feed is the channel itself; multiple feeds union via
+/// [`TypedExprNode::Copair`]; a `Define` value is used directly; a top-level
+/// scalar feed is lifted to `Fun(Unit, T)` by the `λ __unused → V` wrap
+/// inside `extract_for_defer`.
 fn channelize_cluster(
     defer_names: Vec<(Name, Occurrence)>,
     chan_names: &HashMap<Name, Name>,
@@ -2311,7 +2364,7 @@ fn channelize_cluster(
                     // what its `Feed` became.
                     let _g =
                         provenance::enter(feed, "channelize.feed", provenance::Nature::Expansion);
-                    (site, key_by_positions(value, levels))
+                    (site, key_by_positions(value.value, levels))
                 },
             )
             .unzip();
@@ -2331,13 +2384,13 @@ fn channelize_cluster(
         channels.insert(name.clone(), channel);
     }
     // Record each channel's concrete domain under its nominal name — the
-    // *channel-domain name off the defer's handle type* (`chan_names`), not
+    // *channel-domain name off the defer's place type* (`chan_names`), not
     // the term binder name: a specialization clone's binder is uid-shared
-    // across specializations while its handle carries the per-instantiation
+    // across specializations while its place type carries the per-instantiation
     // freshened name consumer types reference. The domain comes off the
     // assembled channel's constructed type (`Fun`), or — for an alias channel
     // that is itself a defer read (`x <<= y` leaves `Var(y) : feed(…)`) — off
-    // the read's handle type, whose domain is the referenced channel's own
+    // the read's place type, whose domain is the referenced channel's own
     // `ChanDom` (closed later).
     for (name, _) in &defer_names {
         if let Some(ch) = channels.get(name) {
@@ -2364,8 +2417,7 @@ fn channelize_cluster(
     assert_no_shadowed_captures(&rewritten, &channels);
     // The cluster becomes a **mutually-scoped `Feed`-kind letrec group** —
     // the model's "feeds are the letrec's outputs" — so binding order inside
-    // the group is immaterial and no topological sort is needed at emission.
-    // What a sort used to reject, the letrec causality rule now rejects:
+    // the group is immaterial. The letrec causality rule rejects a cycle:
     // channels carry no guard, so a reference cycle among them
     // (`x <<= y; y <<= x`) has no well-founded solution — the same law that
     // governs overwrite recursion, applied by the same checker.
@@ -2374,6 +2426,7 @@ fn channelize_cluster(
         if let Some(channel) = channels.remove(&name) {
             group.push((
                 TypedBinding {
+                    parameter_mode: Default::default(),
                     name,
                     occurrence,
                     ty: channel.ty.clone(),
@@ -2399,8 +2452,8 @@ fn channelize_cluster(
 /// Debug invariant: channelization relies on **Barendregt uniqueness**
 /// (`uniquify` runs before it), so a channel's captured free variable is never
 /// rebound by a `Let` on the wrap-to-feed spine — a body binder and a captured
-/// outer variable never share a `uid`, so the emitted `let d = channel` can't
-/// be shadow-captured. (A channel legitimately referencing a body-*internal*
+/// outer variable never share a `uid`, so a channel bound in the emitted
+/// letrec group can't be shadow-captured. (A channel legitimately referencing a body-*internal*
 /// binding — e.g. an accumulator — is excluded: such a name is bound in
 /// `body`, hence not free in it, so it never lands in the checked set.) A
 /// violation would mean a duplicate binder `uid` reached channelization (e.g. an
@@ -2443,8 +2496,8 @@ fn assert_no_shadowed_captures(body: &Expr, channels: &HashMap<Name, Expr>) {
 }
 
 /// Walk `expr` through `Let` / `ExprStmt` bodies to the scope where the
-/// cluster's `let d_i = channel_i` bindings belong, then emit them there in
-/// topological order ([`emit_cluster_then`]). The bindings land at the body's
+/// cluster's letrec group belongs, then emit it there
+/// ([`emit_cluster_letrec`]). The bindings land at the body's
 /// terminal, *or* earlier — just above the first `Let` whose bound expression
 /// references a cluster name — so a cross-referencing defer is always bound
 /// before its use (the cross-cluster case in the module docs).
@@ -2586,7 +2639,7 @@ fn bind_cluster_at_scope_in(expr: Expr, group: Vec<(TypedBinding, Expr)>) -> Exp
 /// direction) need no ordering. Recognition flattens the (causality-checked,
 /// therefore acyclic) group back to plain `let`s in dependency order for
 /// planning. An alias channel (`x <<= y`) leaves its binding typed by the
-/// read's handle, whose rigid `ChanDom` the final [`erase_chan_domains`]
+/// read's place type, whose rigid `ChanDom` the final [`erase_chan_domains`]
 /// substitution closes.
 fn emit_cluster_letrec(inner: Expr, group: Vec<(TypedBinding, Expr)>) -> Expr {
     if group.is_empty() {
@@ -2615,6 +2668,7 @@ fn collect_feed_target_names(expr: &Expr) -> Vec<Name> {
             TypedExprNode::Raise { .. } | TypedExprNode::Try { .. } => unreachable!(
                 "a Raise or Try reached channelize; exception elimination removes every one"
             ),
+            TypedExprNode::Borrow(_) => unreachable!("a borrow reached channelization"),
             TypedExprNode::Comprehension { .. } => unreachable!(
                 "a Comprehension reached channelize; the comprehension phase eliminates it"
             ),
@@ -2659,10 +2713,11 @@ fn collect_feed_target_names(expr: &Expr) -> Vec<Name> {
                 rec(body, bound, out);
                 bound.pop();
             }
-            TypedExprNode::Lambda { param, body, .. } => {
-                bound.push(param.name.clone());
+            TypedExprNode::Lambda { params, body } => {
+                let base = bound.len();
+                bound.extend(params.iter().map(|p| p.name.clone()));
                 rec(body, bound, out);
-                bound.pop();
+                bound.truncate(base);
             }
             TypedExprNode::Apply { function, argument } => {
                 rec(function, bound, out);
@@ -2674,10 +2729,11 @@ fn collect_feed_target_names(expr: &Expr) -> Vec<Name> {
                 rec(left, bound, out);
                 rec(right, bound, out);
             }
-            TypedExprNode::UnaryOp(_, inner) | TypedExprNode::Aggregate { input: inner, .. } => {
+            TypedExprNode::UnaryOp(_, inner, _) | TypedExprNode::Aggregate { input: inner, .. } => {
                 rec(inner, bound, out);
             }
             TypedExprNode::Tuple(elts)
+            | TypedExprNode::Arguments(elts)
             | TypedExprNode::List(elts)
             | TypedExprNode::Compose(elts)
             | TypedExprNode::Copair(elts)
@@ -2695,6 +2751,7 @@ fn collect_feed_target_names(expr: &Expr) -> Vec<Name> {
             TypedExprNode::Case {
                 scrutinee,
                 branches,
+                ..
             } => {
                 if let Some(s) = scrutinee {
                     rec(s, bound, out);
@@ -2751,8 +2808,8 @@ fn collect_feed_target_names(expr: &Expr) -> Vec<Name> {
                 bound.pop();
                 bound.pop();
             }
-            TypedExprNode::MutWrite { key, value, .. } => {
-                if let Some(key) = key {
+            TypedExprNode::MutWrite { place, value } => {
+                for key in place.indices() {
                     rec(key, bound, out);
                 }
                 rec(value, bound, out);
@@ -2820,8 +2877,8 @@ fn site_tags(sites: &[Option<Rc<crate::ccl::site::Site>>]) -> Vec<FieldKey> {
 ///
 /// The union is stamped with its type at construction (mirroring
 /// `emit_copair`): one `FieldKey::Index(i)` domain tag per operand
-/// `i`, over the shared element codomain, `element` where the handle states it. A
-/// defer-read operand contributes its handle's rigid `ChanDom` domain, closed by the final
+/// `i`, over the shared element codomain, `element` where the place states it. A
+/// defer-read operand contributes its place's rigid `ChanDom` domain, closed by the final
 /// [`erase_chan_domains`] substitution.
 fn combine_feed_values(
     mut feeds: Vec<Expr>,
@@ -2858,14 +2915,14 @@ fn combine_feed_values(
 /// The type of an N-ary channel union: `Variant[tagᵢ ↦ domainᵢ] ⤇ element`, where each
 /// operand contributes its domain under its site's tag, `sites[i]`. Returns [`Type::Hole`] when an operand is not a
 /// function-shaped type at all (the untyped-mode pipeline); a defer-read operand is
-/// function-shaped via its handle's read view, so typed-mode unions are
+/// function-shaped via its place type's read view, so typed-mode unions are
 /// concrete-modulo-`ChanDom` at construction.
 ///
-/// The element type is the channel's, off its handle: inference constrains every contribution
+/// The element type is the channel's, off its place: inference constrains every contribution
 /// into it, so it is their join. The operands' own codomains say more or less than that. `c <<
 /// 1` and `c << 2` contribute `{Int | __elem == 1}` and `{Int | __elem == 2}` where the channel
 /// holds `Int`, and two jagged rows `box([1])` and `box([2, 3])` differ in their witness
-/// kinds. So no operand's codomain stands in for the channel's, and the handle is the one
+/// kinds. So no operand's codomain stands in for the channel's, and the place is the one
 /// source of it.
 fn copair_type(feeds: &[Expr], sites: &[FieldKey], element: Option<&Type>) -> Type {
     let mut tags: Vec<(FieldKey, Type)> = Vec::with_capacity(feeds.len());
@@ -2879,7 +2936,7 @@ fn copair_type(feeds: &[Expr], sites: &[FieldKey], element: Option<&Type>) -> Ty
     }
     let element = element.unwrap_or_else(|| {
         panic!(
-            "a channel whose contributions are typed has a handle typed by inference, which \
+            "a channel whose contributions are typed has a place typed by inference, which \
              states the channel's element type"
         )
     });
@@ -2901,6 +2958,9 @@ fn copair_type(feeds: &[Expr], sites: &[FieldKey], element: Option<&Type>) -> Ty
 /// `in_inner_scope` is `true` when the walk has crossed a [`TypedExprNode::Lambda`]
 /// or [`TypedExprNode::Case`] branch boundary — `Define` is disallowed in those
 /// contexts since the channelized binding would need to escape the inner scope.
+///
+/// Each contribution retains its fed value and row through extraction. Loop and
+/// scope constructors lift both types; consumers select a view after extraction.
 fn extract_for_defer(
     expr: Expr,
     cx: &Extract<'_>,
@@ -2913,7 +2973,7 @@ fn extract_for_defer(
     // (one `match` over every node kind, so it is sized for the union of all arms)
     // — deep enough trees overflow a test thread's default stack. Every level goes
     // through this wrapper, so each one checks the remaining headroom.
-    stacker::maybe_grow(512 * 1024, 1024 * 1024, || {
+    crate::util::ensure_sufficient_stack(|| {
         extract_for_defer_impl(expr, cx, feeds, define, in_inner_scope, None)
     })
     // A node rebuilt over what extraction left of its children does what they do.
@@ -2965,10 +3025,10 @@ fn extract_for_defer_impl(
             // A contribution is a loop of its own over the source, so it binds a position of
             // its own, which the step's reads of the loop's position become.
             for contribution in &mut feeds[start..] {
-                index_chain(&mut contribution.value, &position.name, false);
+                contribution.value.index_chain(&position.name);
             }
             let mut out = out;
-            index_chain(&mut out, &position.name, true);
+            let _ = index_chain(&mut out, &position.name, true);
             out.user_annotation = annotation;
             return Ok(out);
         }
@@ -2987,6 +3047,7 @@ fn extract_for_defer_impl(
         TypedExprNode::Raise { .. } | TypedExprNode::Try { .. } => unreachable!(
             "a Raise or Try reached channelize; exception elimination removes every one"
         ),
+        TypedExprNode::Borrow(_) => unreachable!("a borrow reached channelization"),
         TypedExprNode::Comprehension { .. } => {
             unreachable!(
                 "a Comprehension reached channelize; the comprehension phase eliminates it"
@@ -3014,7 +3075,7 @@ fn extract_for_defer_impl(
             name_occurrence: _,
             name,
             value,
-            row: _,
+            row,
             site: fed_at,
         } if &name == defer_name => {
             // A feed outside any iteration contributes one element, keyed by the unit: its
@@ -3023,7 +3084,7 @@ fn extract_for_defer_impl(
             // type of the value). Inside an iteration scope (a lambda or loop body) the
             // surrounding generator supplies the keys, so the value stays an element: the
             // Compose-with-Lambda case above wraps it with its own `λ x → V` companion.
-            let value = *value;
+            let value = FeedValue::new(*value, row);
             let feed = node_id;
             let _g = provenance::enter(feed, "channelize.feed", provenance::Nature::Expansion);
             let contribution = if in_inner_scope {
@@ -3034,18 +3095,11 @@ fn extract_for_defer_impl(
                     site: fed_at.clone(),
                 }
             } else {
-                // The channel is a collection — inference says so on the handle, and every
+                // The channel is a collection — inference says so on the place, and every
                 // read of it is `⤇`. `Expr::lambda` declares `Compute`, so the wrap has to
                 // restate what the thing being wrapped is.
-                let vty = value.ty.clone();
                 Contribution {
-                    value: Expr::lambda(
-                        "__unused",
-                        Occurrence::mint(),
-                        Type::Base(BaseType::Unit),
-                        value,
-                    )
-                    .with_ty(Type::data_fun(Type::Base(BaseType::Unit), vty)),
+                    value: value.one_row(Type::Base(BaseType::Unit)),
                     levels: 1,
                     feed,
                     site: fed_at.clone(),
@@ -3078,7 +3132,7 @@ fn extract_for_defer_impl(
             TypedExprNode::Lit(Lit::Unit)
         }
         // Pass through Feed/Define for *other* defers — they'll be processed
-        // by a different `channelize_defer` call.
+        // by a different `extract_for_defer` call.
         node @ (TypedExprNode::Feed { .. } | TypedExprNode::Define { .. }) => node,
         // Channelization runs *before* lambda elimination (see
         // `design/lowering.md`, "The `channelize` step (feed channelization)"), and
@@ -3116,12 +3170,12 @@ fn extract_for_defer_impl(
                 // is bound (a generator body inlined out) needs it carried
                 // along; a channel that doesn't mention it must *not* be
                 // wrapped, or every channel drags in an unused binding — a whole
-                // history record, in the worst case (each `http_serve` reply re-emitting
+                // history record, in the worst case (each HTTP reply re-emitting
                 // a mutable variable it never reads). The reference test is
                 // [`free_reads`](crate::ccl::ccl_utils::free_reads): the binding may be
                 // referenced only through a `user_annotation` / refinement predicate (a
                 // filter-feed guard), which it traverses, so guard-referenced bindings are
-                // kept while dead ones are dropped, and a defer handle another feed in the
+                // kept while dead ones are dropped, and a feed place another feed in the
                 // channel writes is not a binding to copy. Inner lets wrap first as the walk
                 // unwinds, so a transitively-referenced binding is exposed as
                 // free here by the time this (outer) let checks.
@@ -3131,26 +3185,13 @@ fn extract_for_defer_impl(
                     ..
                 } in feeds.iter_mut().skip(prev_len)
                 {
-                    if crate::ccl::ccl_utils::free_reads(feed).contains(&binding.name) {
+                    if feed.reads(&binding.name) {
                         let _g = provenance::enter(
                             *feed_id,
                             "channelize.feed",
                             provenance::Nature::Expansion,
                         );
-                        // A `mem::take` slot, overwritten below: minting for it
-                        // would log a birth for a node no tree ever holds.
-                        let placeholder = Expr::throwaway(TypedExprNode::Lit(Lit::Unit));
-                        let original = std::mem::replace(feed, placeholder);
-                        // Stamp the wrap at construction: the let's type is its body's
-                        // as it reads outside the binder ([`lifted_past`]), and no
-                        // re-derivation pass fills a `Hole` in.
-                        let let_ty = lifted_past(&binding, &bound_expr, &original.ty);
-                        // The `Let` this walk is rebuilding keeps the original
-                        // `bound_expr` in the body, and each extracted feed that
-                        // captures the binder gets its own re-binding of the same
-                        // definition, opacity included, so every wrap is a copy.
-                        *feed = Expr::let_in(binding.clone(), bound_expr.clone(), original)
-                            .with_ty(let_ty);
+                        feed.bind_let(binding.duplicate(), bound_expr.duplicate());
                     }
                 }
                 new_body
@@ -3178,14 +3219,15 @@ fn extract_for_defer_impl(
             // surrounding apply that binds the lambda to its element.
             if matches!(
                 &function.node,
-                TypedExprNode::Lambda { param, .. } if &param.name != defer_name
+                TypedExprNode::Lambda { params, .. }
+                    if &crate::ccl::one_param(params).name != defer_name
             ) {
                 // Peeked above by reference; take ownership without cloning the
                 // whole function subtree (this runs on every `Apply` walked).
                 let TypedExpr {
                     node:
                         TypedExprNode::Lambda {
-                            param,
+                            params,
                             body: lambda_body,
                         },
                     ty: function_ty,
@@ -3199,6 +3241,7 @@ fn extract_for_defer_impl(
                 else {
                     unreachable!("peeked above as a lambda whose param is not the defer binder")
                 };
+                let param = crate::ccl::into_one_param(params);
                 let mut lambda_feeds: Vec<Contribution> = Vec::new();
                 let mut lambda_define: Option<(NodeId, Expr)> = None;
                 let new_lambda_body = extract_for_defer(
@@ -3210,7 +3253,7 @@ fn extract_for_defer_impl(
                 )?;
                 no_inner_define(lambda_define);
                 let new_argument =
-                    extract_for_defer(*argument.clone(), cx, feeds, define, in_inner_scope)?;
+                    extract_for_defer(*argument.duplicate(), cx, feeds, define, in_inner_scope)?;
                 for Contribution {
                     value: v,
                     levels,
@@ -3226,10 +3269,7 @@ fn extract_for_defer_impl(
                     // (the argument matches `param.ty`). Typed at construction.
                     // It binds one element, so it adds no position.
                     // A value reading the element reads the argument.
-                    let v_ty =
-                        crate::ccl::subst::discharge_codomain(&param.name, &new_argument, &v.ty);
-                    let channel_lambda = contribution_lambda(&param, v, None);
-                    let channel = Expr::apply(new_argument.clone(), channel_lambda).with_ty(v_ty);
+                    let channel = v.lambda(&param, None).apply_to(new_argument.duplicate());
                     feeds.push(Contribution {
                         value: channel,
                         levels,
@@ -3239,7 +3279,7 @@ fn extract_for_defer_impl(
                 }
                 let new_function = TypedExpr {
                     node: TypedExprNode::Lambda {
-                        param,
+                        params: vec![param],
                         body: Box::new(new_lambda_body),
                     },
                     ty: function_ty,
@@ -3274,7 +3314,13 @@ fn extract_for_defer_impl(
             )?),
             target,
         },
-        TypedExprNode::BinOp { left, op, right } => TypedExprNode::BinOp {
+        TypedExprNode::BinOp {
+            left,
+            op,
+            right,
+            obligation,
+        } => TypedExprNode::BinOp {
+            obligation,
             left: Box::new(extract_for_defer(*left, cx, feeds, define, in_inner_scope)?),
             op,
             right: Box::new(extract_for_defer(
@@ -3285,7 +3331,7 @@ fn extract_for_defer_impl(
                 in_inner_scope,
             )?),
         },
-        TypedExprNode::UnaryOp(op, inner) => TypedExprNode::UnaryOp(
+        TypedExprNode::UnaryOp(op, inner, obligation) => TypedExprNode::UnaryOp(
             op,
             Box::new(extract_for_defer(
                 *inner,
@@ -3294,6 +3340,7 @@ fn extract_for_defer_impl(
                 define,
                 in_inner_scope,
             )?),
+            obligation,
         ),
         TypedExprNode::Aggregate { input, kind } => TypedExprNode::Aggregate {
             input: Box::new(extract_for_defer(
@@ -3310,6 +3357,9 @@ fn extract_for_defer_impl(
                 .map(|e| extract_for_defer(e, cx, feeds, define, in_inner_scope))
                 .collect::<Result<_, _>>()?,
         ),
+        TypedExprNode::Arguments(_) => {
+            unreachable!("a call's argument list is a tuple once inference has typed it")
+        }
         TypedExprNode::List(elts) => TypedExprNode::List(
             elts.into_iter()
                 .map(|e| extract_for_defer(e, cx, feeds, define, in_inner_scope))
@@ -3337,7 +3387,10 @@ fn extract_for_defer_impl(
                 let elt_node_id = elt.node_id;
                 let elt_site = elt.site.clone();
                 match elt.node {
-                    TypedExprNode::Lambda { param, body } if &param.name != defer_name => {
+                    TypedExprNode::Lambda { params, body }
+                        if &crate::ccl::one_param(&params).name != defer_name =>
+                    {
+                        let param = crate::ccl::into_one_param(params);
                         // Feeding `λ p → Case({g₀ → Feed(d, v₀); …; true → Unit})`
                         // becomes one refined-source channel per feeding arm
                         // plus a Lambda whose body collapses to `Unit`.  See
@@ -3412,9 +3465,9 @@ fn extract_for_defer_impl(
                             // disjoint by first-match, so there is no one domain the
                             // arms could share a scan over.
                             let source_prefix = if new_elts.len() == 1 {
-                                new_elts[0].clone()
+                                new_elts[0].duplicate()
                             } else {
-                                typed_compose(new_elts.clone())
+                                typed_compose(new_elts.duplicate())
                             };
                             let src_domain = source_prefix.ty.domain().unwrap_or(Type::Hole);
                             let src_item = source_prefix.ty.codomain().unwrap_or(Type::Hole);
@@ -3442,12 +3495,12 @@ fn extract_for_defer_impl(
                                         Some(condition) => conjunction(taken, condition),
                                         None => taken,
                                     };
-                                    let pred = under_lets(&lets, condition.clone());
+                                    let pred = under_lets(&lets, condition.duplicate());
                                     let elem = Expr::var(Name::elem()).with_ty(src_domain.clone());
                                     // The item at the element: a family's item reads its key.
                                     let item_at_elem = match source_prefix.ty.peel_refinements() {
                                         Type::Fun {
-                                            name: Some(key),
+                                            binder: crate::ccl::FunBinder::Whole(key),
                                             codomain,
                                             ..
                                         } => crate::ccl::subst::discharge_codomain(
@@ -3455,11 +3508,12 @@ fn extract_for_defer_impl(
                                         ),
                                         _ => src_item.clone(),
                                     };
-                                    let source_at_elem = Expr::apply(elem, source_prefix.clone())
-                                        .with_ty(item_at_elem);
+                                    let source_at_elem =
+                                        Expr::apply(elem, source_prefix.duplicate())
+                                            .with_ty(item_at_elem);
                                     let mut pred_lambda = Expr::lambda(
                                         &param.name,
-                                        param.occurrence.clone(),
+                                        param.occurrence.duplicate(),
                                         param.ty.clone(),
                                         pred,
                                     );
@@ -3476,15 +3530,16 @@ fn extract_for_defer_impl(
                                     // value)` off the two elements' concrete
                                     // types; there is no re-derivation pass
                                     // to fill a `Hole` in.
+                                    let read = crate::ccl::subst::type_free_vars(&value.row);
+                                    let reads_iteration = read.contains(&param.name)
+                                        || lets.iter().any(|(b, _)| read.contains(&b.name));
                                     let channel_expr =
-                                        if reads_any(&pred_on_source, cx.recursive_values) {
-                                            // The gate's projection states the value's type
-                                            // outside the iteration it is fed in: the step's
-                                            // parameter and the `let`s ahead of the feed.
-                                            let read = crate::ccl::subst::type_free_vars(&value.ty);
-                                            if read.contains(&param.name)
-                                                || lets.iter().any(|(b, _)| read.contains(&b.name))
-                                            {
+                                        if reads_any(&pred_on_source, cx.recursive_values)
+                                            || (!reads_iteration && has_aggregate(&condition))
+                                        {
+                                            // Value gating currently accepts a uniform payload
+                                            // type, independent of the step and its locals.
+                                            if reads_iteration {
                                                 return Err(Located::new(
                                                     DeferError::GatedValueReadsItsIteration(
                                                         defer_name.clone(),
@@ -3493,7 +3548,7 @@ fn extract_for_defer_impl(
                                                 ));
                                             }
                                             gated_contribution(
-                                                source_prefix.clone(),
+                                                source_prefix.duplicate(),
                                                 &param,
                                                 &lets,
                                                 condition,
@@ -3502,20 +3557,14 @@ fn extract_for_defer_impl(
                                         } else {
                                             let refinement_struct =
                                                 Refinement::born(Rc::new(pred_on_source));
-                                            let mut refined_prefix = source_prefix.clone();
+                                            let mut refined_prefix = source_prefix.duplicate();
                                             refine_source_domain(
                                                 &mut refined_prefix,
                                                 refinement_struct,
                                             );
-                                            let channel_lambda = contribution_lambda(
-                                                &param,
-                                                under_lets(&lets, value),
-                                                None,
-                                            );
-                                            compose_typed_or_hole(vec![
-                                                refined_prefix,
-                                                channel_lambda,
-                                            ])
+                                            under_feed_lets(&lets, value)
+                                                .lambda(&param, None)
+                                                .after(vec![refined_prefix])
                                         };
                                     feeds.push(Contribution {
                                         value: channel_expr,
@@ -3534,7 +3583,7 @@ fn extract_for_defer_impl(
                             // unrefined source to a no-op iteration.
                             let new_lambda = TypedExpr {
                                 node: TypedExprNode::Lambda {
-                                    param,
+                                    params: vec![param],
                                     body: Box::new(map_let_chain_tail(*body, lets.len(), |case| {
                                         residual_after_fanout(case, defer_name)
                                     })),
@@ -3582,18 +3631,9 @@ fn extract_for_defer_impl(
                             // type, so the companion value lambda is fully typed.
                             // The compose type is `Fun(prefix-domain, v.ty)`;
                             // a prefix that is itself a defer read carries its
-                            // handle's rigid `ChanDom` domain, closed by the
+                            // place's rigid `ChanDom` domain, closed by the
                             // final `erase_chan_domains` substitution.
-                            let channel_lambda = contribution_lambda(&param, v, None);
-                            let mut channel_elts = new_elts.clone();
-                            channel_elts.push(channel_lambda);
-                            // A single-element "compose" is just that
-                            // element; otherwise build a Compose.
-                            let channel_expr = if channel_elts.len() == 1 {
-                                channel_elts.into_iter().next().unwrap()
-                            } else {
-                                compose_typed_or_hole(channel_elts)
-                            };
+                            let channel_expr = v.lambda(&param, None).after(new_elts.duplicate());
                             // The loop keys the feed by its positions: one more level.
                             feeds.push(Contribution {
                                 value: channel_expr,
@@ -3604,7 +3644,7 @@ fn extract_for_defer_impl(
                         }
                         new_elts.push(TypedExpr {
                             node: TypedExprNode::Lambda {
-                                param,
+                                params: vec![param],
                                 body: Box::new(new_body),
                             },
                             ty: elt_ty,
@@ -3642,7 +3682,8 @@ fn extract_for_defer_impl(
             }
             TypedExprNode::Record(new_fields)
         }
-        TypedExprNode::Lambda { param, body } => {
+        TypedExprNode::Lambda { params, body } => {
+            let param = crate::ccl::into_one_param(params);
             // Lambda body is an inner scope.  Feeds extracted from inside
             // may reference the param, so each channel contribution must
             // be re-wrapped with the same Lambda before bubbling up to
@@ -3675,7 +3716,7 @@ fn extract_for_defer_impl(
                 // it is a collection or a compute function as the lambda was — `Expr::lambda`
                 // stamps `Compute`, so the incoming kind is carried back on. Its binder is
                 // one more position the contribution is keyed by.
-                let wrapped = contribution_lambda(&param, v, Some(&ty));
+                let wrapped = v.lambda(&param, Some(&ty));
                 feeds.push(Contribution {
                     value: wrapped,
                     levels: levels + 1,
@@ -3684,13 +3725,14 @@ fn extract_for_defer_impl(
                 });
             }
             TypedExprNode::Lambda {
-                param,
+                params: vec![param],
                 body: Box::new(body),
             }
         }
         TypedExprNode::Case {
             scrutinee,
             branches,
+            refuted,
         } => {
             // Case branches: each branch is an inner scope.  When *some*
             // arm contains a feed for `defer_name`, we wrap each arm's
@@ -3752,7 +3794,7 @@ fn extract_for_defer_impl(
                 for (pattern, guard, branch_feeds, _) in &per_branch {
                     let guard = match (pattern, &scrutinee) {
                         (Some(pat), Some(scrut)) => tag_test(scrut, pat.tag()),
-                        (None, _) => guard.clone(),
+                        (None, _) => guard.duplicate(),
                         (Some(_), None) => {
                             unreachable!("a pattern arm dispatches on its Case's scrutinee")
                         }
@@ -3768,7 +3810,7 @@ fn extract_for_defer_impl(
                     // gate leaves the driver unrefined (an unconditional feed).
                     // A gate reading a value the channel's type cannot state gates the fed
                     // value instead ([`gated_contribution`]).
-                    let gate = reads_any(&pred, cx.recursive_values).then(|| pred.clone());
+                    let gate = reads_any(&pred, cx.recursive_values).then(|| pred.duplicate());
                     let refined = if gate.is_some()
                         || matches!(&pred.node, TypedExprNode::Lit(Lit::Bool(true)))
                     {
@@ -3798,43 +3840,34 @@ fn extract_for_defer_impl(
                                     "__unused",
                                     Occurrence::mint(),
                                     unit_ty.clone(),
-                                    (**scrut).clone(),
+                                    (**scrut).duplicate(),
                                 )
                                 .with_ty(Type::data_fun(unit_ty.clone(), scrut.ty.clone()));
                                 let project = Expr::builtin(Builtin::VariantProject(
                                     FieldKey::Name(pat.tag()),
                                 ))
                                 .with_ty(Type::fun(scrut.ty.clone(), payload_ty));
-                                compose_typed_or_hole(vec![
-                                    one_row,
-                                    project,
-                                    contribution_lambda(&pat.binding, v.clone(), None),
-                                ])
+                                v.duplicate()
+                                    .lambda(&pat.binding, None)
+                                    .after(vec![one_row, project])
                             }
                             _ => match &gate {
-                                // The gated unit is the channel, a collection as the
-                                // refined one below is.
-                                Some(gate) => crate::ccl::ccl_utils::gate_values(
-                                    None,
-                                    &crate::ccl::mut_elim::binding(
-                                        Name::from("__unused"),
-                                        unit_ty.clone(),
-                                    ),
-                                    FunKind::Data(None),
-                                    gate.clone(),
-                                    v.clone(),
-                                    |tap| tap,
-                                ),
-                                None => {
-                                    let vty = v.ty.clone();
-                                    Expr::lambda(
-                                        "__unused",
-                                        Occurrence::mint(),
-                                        refined.clone(),
-                                        v.clone(),
-                                    )
-                                    .with_ty(Type::data_fun(refined.clone(), vty))
+                                Some(gate) => {
+                                    let row = Type::data_fun(unit_ty.clone(), v.row.clone());
+                                    let value = crate::ccl::ccl_utils::gate_values(
+                                        None,
+                                        &crate::ccl::mut_elim::binding(
+                                            Name::from("__unused"),
+                                            unit_ty.clone(),
+                                        ),
+                                        FunKind::Data(None),
+                                        gate.duplicate(),
+                                        v.value.duplicate(),
+                                        |tap| tap,
+                                    );
+                                    FeedValue::new(value, row)
                                 }
+                                None => v.duplicate().one_row(refined.clone()),
                             },
                         };
                         feeds.push(Contribution {
@@ -3859,6 +3892,7 @@ fn extract_for_defer_impl(
                         body,
                     })
                     .collect(),
+                refuted,
             }
         }
         // `Transact` is born by recognition, which runs *after* channelize
@@ -3908,8 +3942,8 @@ fn extract_for_defer_impl(
         },
         // Recognition runs after lambda_elim, so a
         // causal `LetRec` reaches feed extraction. Walk its binding bodies
-        // and continuation generically — the phase hoists every in-loop /
-        // in-block feed to the letrec *body* (`for x in tap: defer << x` ExprStmts),
+        // and continuation generically — the phase hoists every feed inside a loop
+        // or a transaction to the letrec *body* (`for x in tap: defer << x` ExprStmts),
         // so extraction finds them there; binding bodies carry no feeds but
         // are walked for totality. Binder shadowing of `defer_name` is
         // impossible post-uniquify.
@@ -3933,25 +3967,27 @@ fn extract_for_defer_impl(
                 ..
             } in feeds.iter_mut().skip(prev_len)
             {
-                let fvs = crate::ccl::ccl_utils::free_reads(feed);
-                if !channels || !bindings.iter().any(|(b, _)| fvs.contains(&b.name)) {
+                if !channels || !bindings.iter().any(|(b, _)| feed.reads(&b.name)) {
                     continue;
                 }
                 // A group is not discharged out of a type the way a `let` is, its
                 // bindings being recursive, so the contribution's type must not read them.
-                let ty_fvs = crate::ccl::subst::type_free_vars(&feed.ty);
+                let mut ty_fvs = crate::ccl::subst::type_free_vars(&feed.value.ty);
+                ty_fvs.extend(crate::ccl::subst::type_free_vars(&feed.row));
                 assert!(
                     !bindings.iter().any(|(b, _)| ty_fvs.contains(&b.name)),
-                    "a contribution's type reads a `letrec` binding it is extracted from under: {}",
-                    feed.ty
+                    "a contribution's type reads a `letrec` binding it is extracted from under: \
+                     fed value {}, row {}",
+                    feed.value.ty,
+                    feed.row
                 );
                 let _g =
                     provenance::enter(*feed_id, "channelize.feed", provenance::Nature::Expansion);
                 let placeholder = Expr::throwaway(TypedExprNode::Lit(Lit::Unit));
-                let original = std::mem::replace(feed, placeholder);
+                let original = std::mem::replace(&mut feed.value, placeholder);
                 let ty = original.ty.clone();
-                *feed = Expr::new(TypedExprNode::LetRec {
-                    bindings: bindings.clone(),
+                feed.value = Expr::new(TypedExprNode::LetRec {
+                    bindings: bindings.duplicate(),
                     body: Box::new(original),
                 })
                 .with_ty(ty);
@@ -3989,7 +4025,7 @@ mod tests {
     use crate::ccl::{Lit, symbolic::symbolic};
 
     fn lit(n: i64) -> Expr {
-        Expr::lit(Lit::Int(n))
+        Expr::lit(Lit::int(n))
     }
     fn var(s: &str) -> Expr {
         Expr::var(s)
@@ -3998,17 +4034,84 @@ mod tests {
     /// Type a hand-built fixture, so the test drives this pass at the position
     /// the pipeline runs it: after inference.
     ///
-    /// The pass reads types it cannot re-derive — a feed handle's rigid
+    /// The pass reads types it cannot re-derive — a feed place's rigid
     /// `ChanDom`, a channel's concrete domain — so an untyped fixture would
     /// exercise fallback paths that no real program reaches.
     fn typed(expr: Expr) -> Expr {
         let mut expr = crate::ccl::uniquify::run(expr);
         crate::ccl::infer::infer(
             &mut expr,
-            &mut crate::ccl::infer::TypeInferenceContext::new(),
+            &mut crate::ccl::infer::TypeInferenceContext::with_instances(
+                crate::ccl::lower::std_instances(),
+            ),
         )
         .expect("fixture should type-check");
         expr
+    }
+
+    #[test]
+    fn extraction_keeps_the_fed_value_type_apart_from_the_row() {
+        let int = Type::Base(BaseType::Int);
+        for depth in 0..=3 {
+            let fed_value = if depth == 0 {
+                lit(9)
+            } else {
+                Expr::binop(
+                    var("item"),
+                    BinOpKind::Arithmetic(crate::ccl::ArithmeticKind::AddRefined),
+                    lit(1),
+                )
+            };
+            let mut body = Expr::feed("out", Occurrence::mint(), fed_value);
+            for _ in 0..depth {
+                body = Expr::compose(vec![
+                    Expr::list(vec![lit(1), lit(2)]),
+                    Expr::lambda("item", Occurrence::mint(), int.clone(), body),
+                ])
+                .with_ty(Type::data_fun(Type::Hole, Type::Hole));
+            }
+            let expr = typed(Expr::lambda(
+                "out",
+                Occurrence::mint(),
+                Type::feed(Type::Base(BaseType::Unit), int.clone()),
+                body,
+            ));
+            let TypedExprNode::Lambda { params, body } = expr.node else {
+                panic!("the fixture is a feed parameter's lambda")
+            };
+            let param = crate::ccl::into_one_param(params);
+            let mut feeds = Vec::new();
+            extract_for_defer(
+                *body,
+                &Extract {
+                    defer_name: &param.name,
+                    recursive_values: &HashSet::new(),
+                },
+                &mut feeds,
+                &mut None,
+                false,
+            )
+            .expect("extract the parameter's contribution");
+            let [contribution]: [Contribution; 1] = feeds
+                .try_into()
+                .unwrap_or_else(|_| panic!("one contribution"));
+            let value = if depth == 0 {
+                contribution.value
+            } else {
+                contribution.value.indexed(contribution.levels)
+            }
+            .flatten(contribution.levels);
+            let fed_value = value.value.ty.codomain().expect("one flattened fed value");
+            let row = value.row.codomain().expect("one flattened row");
+            assert_eq!(row, int);
+            assert!(
+                !fed_value.refinements().is_empty(),
+                "the fed value retains its singleton type"
+            );
+            assert_ne!(fed_value, row);
+            assert!(crate::ccl::subst::type_free_vars(&value.value.ty).is_empty());
+            assert!(crate::ccl::subst::type_free_vars(&value.row).is_empty());
+        }
     }
 
     /// The lifted-prefix spine is typed, not `Hole`.
@@ -4119,9 +4222,7 @@ mod tests {
     #[should_panic(expected = "a For/MutWrite/Begin reached channelize")]
     fn marker_in_statement_effect_panics() {
         let write = Expr::new(TypedExprNode::MutWrite {
-            name_occurrence: Occurrence::mint(),
-            name: Name::raw("x"),
-            key: None,
+            place: crate::ccl::place::Place::whole(Name::raw("x"), Occurrence::mint()),
             value: Box::new(lit(1)),
         });
         let _ = run(Expr::expr_stmt(write, lit(0)));
@@ -4311,7 +4412,7 @@ mod tests {
         let pred = var("inner_k");
         let refinement = Refinement::born(Rc::new(pred));
         let typed = Expr::lit(Lit::Unit).with_ty(Type::Fun {
-            name: None,
+            binder: crate::ccl::FunBinder::None,
             fun_kind: FunKind::Compute,
             domain: Box::new(Type::refined_one(Type::Hole, refinement)),
             codomain: Box::new(Type::Hole),

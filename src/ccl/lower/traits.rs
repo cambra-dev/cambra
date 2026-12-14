@@ -13,6 +13,8 @@
 
 use crate::ccl::Annotation;
 use crate::ccl::Occurrence;
+use crate::ccl::infer::solver::Closed;
+use crate::ccl::infer::solver::Solver;
 use crate::ccl::lower::modules::{Reached, top_level_nominal_types, top_level_traits};
 use crate::ccl::module_type::AliasType;
 use std::collections::HashMap;
@@ -23,8 +25,8 @@ use smol_str::SmolStr;
 use super::*;
 use crate::ccl::infer::solver::traits::{
     Assoc, DeclaredAt, Implementation, InstanceHead, InstanceTable, ProductReading, Signature,
-    Supplier, Trait, TraitDecl, TraitFunction, TraitInstance, compares_by_value, entailed,
-    replace_params, unify_all,
+    StdTrait, StructuralReading, Supplier, Trait, TraitDecl, TraitFunction, TraitInstance,
+    compares_by_value_given, entailed, replace_params, unify_all,
 };
 use crate::ccl::nominal::WrittenOrder;
 use crate::ccl::ty::{FieldKey, PolyParam, TraitRequirement, TypeKind, TypeParam, TypeParamId};
@@ -53,6 +55,25 @@ pub(super) fn named_requirement(
     let instance = ctx
         .named_requirement(&q.qualifier[0].node)
         .expect("`reads_named_requirement` holds of `q`");
+    // A requirement under `forall` names an instance for each value of its binders, which a
+    // bound in its own `forall` reads; elsewhere no value picks one of them.
+    if !instance.binders.is_empty()
+        && !instance.binders.iter().all(|(b, _)| {
+            ctx.type_binders
+                .iter()
+                .any(|(n, _)| Name::raw(n.clone()) == *b)
+        })
+    {
+        return Err(LoweringError::unsupported(
+            q.qualifier[0].span,
+            format!(
+                "`{}` names an instance of `{}` for each value its `forall` binds, and reading \
+                 one outside that `forall` is not supported yet; a loop over the value calls \
+                 the instance at its own value",
+                q.qualifier[0].node, instance.trait_
+            ),
+        ));
+    }
     if let [first, second, ..] = q.qualifier.as_slice() {
         return Err(LoweringError::unsupported(
             first.span.join(second.span),
@@ -83,15 +104,14 @@ pub(super) fn refuse_trait_member(trait_: &Trait, q: &QualifiedName, span: Span)
 }
 
 /// The function `function` of `instance`, the instance not yet chosen: a [`TraitFn`] at the
-/// instance's types, the number of arguments the function takes, and whether one of them is
-/// passed by reference.
+/// instance's types, with the number of arguments the function takes.
 ///
 /// [`TraitFn`]: TypedExprNode::TraitFn
 fn instance_function(
     instance: &TraitRequirement,
     function: &Spanned<SmolStr>,
     ctx: &mut LoweringContext,
-) -> Result<(Expr, usize, bool), LoweringError> {
+) -> Result<(Expr, usize), LoweringError> {
     let trait_ = &instance.trait_;
     let Some(declared) = trait_.function(&function.node) else {
         return Err(LoweringError::unsupported(
@@ -103,7 +123,7 @@ fn instance_function(
     // refuses it: left to inference, it is an obligation with nothing to accept.
     if ctx.instances_declared
         && ctx.instances.instances(trait_).is_empty()
-        && !trait_.collection_rule_admits(&instance.args, &instance.assoc)
+        && !trait_.structural_rule_admits(&instance.args, &instance.assoc)
     {
         return Err(unsatisfiable_requirement(
             trait_,
@@ -112,20 +132,14 @@ fn instance_function(
         ));
     }
     let arity = declared.signature.inputs.len();
-    // A pass-by-reference argument is lowered as one, a bare mutable variable or feed, whatever
-    // the arity: a single one's application is the one a tupled call builds.
-    let by_reference = declared
-        .signature
-        .inputs
-        .iter()
-        .any(|t| t.history_parts().is_some());
     let node = Expr::new(TypedExprNode::TraitFn {
         trait_: trait_.clone(),
         function: declared.name.clone(),
         operands: instance.args.clone(),
         assoc: instance.assoc.clone(),
+        obligation: crate::ccl::expr::CallObligation::default(),
     });
-    Ok((ctx.tag_image(node, function.span), arity, by_reference))
+    Ok((ctx.tag_image(node, function.span), arity))
 }
 
 /// `i::f`, the function of an instance as a value.
@@ -145,7 +159,7 @@ pub(super) fn lower_instance_member_call(
     args: &[Spanned<ChlExpr>],
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
-    let (f, arity, by_reference) = instance_function(instance, function, ctx)?;
+    let (f, arity) = instance_function(instance, function, ctx)?;
     if arity != args.len() {
         return Err(LoweringError::unsupported(
             span,
@@ -158,35 +172,7 @@ pub(super) fn lower_instance_member_call(
             ),
         ));
     }
-    if by_reference {
-        return apply_by_reference(f, span, args, ctx);
-    }
-    apply_to_arguments(f, span, args, ctx)
-}
-
-/// `function` applied to `args`: to the one argument, or to the tuple of several, as every
-/// call lowers.
-pub(super) fn apply_to_arguments(
-    function: Expr,
-    span: Span,
-    args: &[Spanned<ChlExpr>],
-    ctx: &mut LoweringContext,
-) -> Result<Expr, LoweringError> {
-    let argument = match args {
-        [one] => lower_expr(one, ctx)?,
-        several => {
-            let parts = several
-                .iter()
-                .map(|a| lower_expr(a, ctx))
-                .collect::<Result<Vec<_>, _>>()?;
-            let args_span = several
-                .first()
-                .zip(several.last())
-                .map_or(span, |(first, last)| first.span.join(last.span));
-            ctx.tag_machinery(Expr::tuple(parts), args_span, "lower.call_tuple")
-        }
-    };
-    Ok(Expr::apply(argument, function))
+    apply_to_args(args, span, ctx, |_| Ok(f))
 }
 
 /// What lowering keeps of an instance a module declares, for its `instance` block's `def`s,
@@ -514,6 +500,9 @@ fn declare_trait(decl: &ChlTraitDecl, ctx: &mut LoweringContext) -> Result<Trait
         .labels
         .as_ref()
         .map_or_else(Vec::new, |path| path.segments().to_vec());
+    let (products, reads_collections) = builtin_trait_reading(decl, ctx)?;
+    let prelude_shadowed = crate::ccl::load::prelude_name(&module, &name.node)
+        .is_some_and(|bound| ctx.prelude_names_declared.contains(&bound));
     Ok(Trait::declared(TraitDecl {
         module,
         name: name.node.clone(),
@@ -527,9 +516,10 @@ fn declare_trait(decl: &ChlTraitDecl, ctx: &mut LoweringContext) -> Result<Trait
         functions,
         requires,
         named,
-        products: ProductReading::None,
-        reads_collections: false,
+        products,
+        structural_reading: reads_collections.then_some(StructuralReading::CollectionElements),
         method: false,
+        prelude_shadowed,
     }))
 }
 
@@ -565,6 +555,56 @@ fn clause_bound(bound: &Option<Spanned<ChlExpr>>) -> Option<bool> {
         ChlExpr::Name(n) if n == crate::ccl::nominal::EFFECT => Some(true),
         ChlExpr::Name(n) if n == crate::ccl::nominal::CONTEXT => Some(false),
         _ => None,
+    }
+}
+
+/// Whether the module being lowered is `std`, the one module that declares `@Builtin` members
+/// (`docs/chl-spec.md`, "9.16 The std root").
+fn lowering_std(ctx: &LoweringContext) -> bool {
+    ctx.module
+        .labels
+        .as_ref()
+        .is_some_and(|path| path.segments() == [chl_parser::module_path::STD_ROOT])
+}
+
+/// The refusal of `@Builtin` at `at` outside `std`.
+fn builtin_outside_std(at: Span) -> LoweringError {
+    LoweringError::unsupported(
+        at,
+        "`@Builtin` marks a declaration whose behaviour the compiler supplies, and only `std` \
+         declares one",
+    )
+}
+
+/// What the compiler answers the trait `decl` with beyond its instances: the products that
+/// satisfy it by their components and whether a structural collection does as itself. A
+/// trait does so exactly when it is `@Builtin` ([`StdTrait::builtin_reading`]).
+fn builtin_trait_reading(
+    decl: &ChlTraitDecl,
+    ctx: &LoweringContext,
+) -> Result<(ProductReading, bool), LoweringError> {
+    let named = lowering_std(ctx)
+        .then(|| StdTrait::named(&decl.name.node))
+        .flatten();
+    let reading = named.and_then(StdTrait::builtin_reading);
+    match (decl.builtin, reading) {
+        (None, None) => Ok((ProductReading::None, false)),
+        (Some(_), Some(reading)) => Ok(reading),
+        (Some(at), None) if !lowering_std(ctx) => Err(builtin_outside_std(at)),
+        (Some(at), None) => Err(LoweringError::internal(
+            at,
+            format!(
+                "the compiler answers `{}` by its instances alone, so it is not `@Builtin`",
+                decl.name.node
+            ),
+        )),
+        (None, Some(_)) => Err(LoweringError::internal(
+            decl.name.span,
+            format!(
+                "the compiler answers `{}` beyond its instances, so `std` marks it `@Builtin`",
+                decl.name.node
+            ),
+        )),
     }
 }
 
@@ -748,7 +788,7 @@ fn signature_types(
                 ),
             ));
         }
-        inputs.push(signature_input(&annotation.ty, qualified, ctx)?);
+        inputs.push(signature_input(&annotation.ty, ctx)?);
     }
     let Some(output) = output else {
         return Err(LoweringError::unsupported(
@@ -756,21 +796,18 @@ fn signature_types(
             format!("`{qualified}` declares no result type; write `=> T` after its parameters"),
         ));
     };
-    let output = signature_type(output, qualified, ctx)?;
+    let output = lower_type_expr(output, ctx)?;
     Ok((inputs, output))
 }
 
-/// A parameter's type in a trait's signature. `Mut(V)`, `Mut(V, Txn)` and `Feed(V)` state a
-/// pass-by-reference parameter, as they do on a `def`'s: the caller's variable or feed is the
-/// argument, and the function writes it (`docs/chl-spec.md`, "Declaring a trait").
+/// A parameter's type in a trait's signature. `Mut(V)` and `Feed(V)` state a
+/// borrowed parameter, as they do on a `def`'s: the caller lends its place as the argument, and
+/// the function writes it (`docs/chl-spec.md`, "Declaring a trait").
 fn signature_input(
     annotation: &Spanned<ChlExpr>,
-    qualified: &str,
     ctx: &mut LoweringContext,
 ) -> Result<Type, LoweringError> {
-    parameter_type(annotation, ctx, |ty, ctx| {
-        signature_type(ty, qualified, ctx)
-    })
+    parameter_type(annotation, ctx, lower_type_expr)
 }
 
 /// The type `annotation` gives a parameter, a `Mut` or `Feed` parameter's history among them,
@@ -780,16 +817,14 @@ fn parameter_type(
     ctx: &mut LoweringContext,
     lower: impl FnOnce(&Spanned<ChlExpr>, &mut LoweringContext) -> Result<Type, LoweringError>,
 ) -> Result<Type, LoweringError> {
-    if let Some(parts) = mut_annotation_parts(annotation, ctx) {
-        let (value, transactional) = parts?;
-        return Ok(Type::mutable(
-            if transactional { Type::Txn } else { Type::Hole },
-            value,
-        ));
+    if let Some(value) = mut_annotation_value(annotation, ctx) {
+        return Ok(Type::mutable(Type::Hole, value?));
     }
-    if is_feed_type(annotation) {
+    if matches!(&annotation.node, ChlExpr::Call { func, .. }
+        if matches!(&func.node, ChlExpr::Name(head) if head == "Feed"))
+    {
         let ChlExpr::Call { args, .. } = &annotation.node else {
-            unreachable!("`is_feed_type` matched a call")
+            unreachable!("a `Feed` annotation is a call")
         };
         let [value] = args.as_slice() else {
             return Err(LoweringError::unsupported(
@@ -797,37 +832,11 @@ fn parameter_type(
                 "`Feed` takes one type argument: `Feed(T)`",
             ));
         };
-        return Ok(Type::feed(Type::Hole, lower(value, ctx)?));
+        let value_ty = lower(value, ctx)?;
+        refuse_misplaced_place(&value_ty, false, value.span)?;
+        return Ok(Type::feed(Type::Hole, value_ty));
     }
     lower(annotation, ctx)
-}
-
-/// A type a trait's signature states, lowered.
-///
-/// A refinement is refused: every call would share its predicate's term, which inference
-/// types once per use.
-fn signature_type(
-    annotation: &Spanned<ChlExpr>,
-    qualified: &str,
-    ctx: &mut LoweringContext,
-) -> Result<Type, LoweringError> {
-    let ty = lower_type_expr(annotation, ctx)?;
-    if mentions_refinement(&ty) {
-        return Err(LoweringError::internal(
-            annotation.span,
-            format!("a refinement in the signature of `{qualified}` is not supported yet"),
-        ));
-    }
-    Ok(ty)
-}
-
-fn mentions_refinement(ty: &Type) -> bool {
-    if matches!(ty, Type::Refinement(..)) {
-        return true;
-    }
-    let mut found = false;
-    ty.walk_children(|c| found |= mentions_refinement(c));
-    found
 }
 
 /// Declare the instance each `instance` block among the module's top-level `stmts`
@@ -898,7 +907,7 @@ pub(super) fn declare_instances(
 /// of the form `bound` has. A hole or a type variable on either side could be anything. A
 /// refinement `bound` states is one `ty` must state, so an unrefined `ty` is below a refined
 /// `bound` in no case.
-fn may_be_below(ty: &Type, bound: &Type) -> bool {
+pub(super) fn may_be_below(ty: &Type, bound: &Type) -> bool {
     use crate::ccl::FunKind;
     if matches!(bound, Type::Refinement(..)) && !matches!(ty, Type::Refinement(..)) {
         return false;
@@ -937,6 +946,29 @@ fn may_be_below(ty: &Type, bound: &Type) -> bool {
         // Two types of different forms: no value of one is a value of the other.
         (a, b) => std::mem::discriminant(a) == std::mem::discriminant(b),
     }
+}
+
+/// Whether `trait_` is `std::txn`'s `Realm`.
+fn is_realm_trait(trait_: &Trait) -> bool {
+    trait_
+        .module
+        .iter()
+        .map(SmolStr::as_str)
+        .eq(crate::ccl::nominal::REALM_MODULE)
+        && trait_.name() == "Realm"
+}
+
+/// Whether `ty` is a nominal type declared as the unit type, `type R = {}`: the
+/// single-constructor form, whose one parameter is `{}`.
+fn is_unit_declaration(ty: &Type) -> bool {
+    let Type::Nominal(decl, _) = ty else {
+        return false;
+    };
+    decl.declares_extract
+        && matches!(
+            decl.body().ctors.as_slice(),
+            [ctor] if matches!(ctor.params.as_slice(), [(_, Type::Base(crate::ccl::BaseType::Unit))])
+        )
 }
 
 /// A trait at its operands, `Container(Bag(T))`, for diagnostics: an instance's head, or a
@@ -983,33 +1015,39 @@ fn declare_instance(
     }
     // The head's operands: each a base type, a nominal type applied to patterns, or a
     // type variable.
-    let mut operands: Vec<Type> = Vec::new();
-    let mut heads: Vec<InstanceHead> = Vec::new();
-    for arg in &block.args {
-        let ty = instance_pattern(arg, &written, &variables, ctx)?;
-        heads.push(InstanceHead::of_pattern(&ty));
-        operands.push(ty);
+    let mut operands = block
+        .args
+        .iter()
+        .map(|arg| instance_pattern(arg, &written, &variables, ctx))
+        .collect::<Result<Vec<_>, _>>()?;
+    // A by-value comparison names one type twice. Its omitted arguments stand
+    // for the same variables on both sides; other operand patterns each bind
+    // their own variables.
+    let same_comparison =
+        trait_.is_structural() && operands.len() == 2 && operands[0] == operands[1];
+    let explicit = variables.len();
+    let mut complete = |ty: &mut Type| {
+        nominal::complete_omitted_arguments(ty, &mut |_| {
+            let param = TypeParam::anonymous(format!("_{}", variables.len() - explicit + 1));
+            variables.push((param.spelling.clone(), Rc::clone(&param)));
+            Type::Param(param)
+        })
+    };
+    if same_comparison {
+        complete(&mut operands[0]);
+        operands[1] = operands[0].clone();
+    } else {
+        operands.iter_mut().for_each(complete);
     }
-    if !heads.iter().any(|h| matches!(h, InstanceHead::Nominal(_))) {
-        return Err(LoweringError::unsupported(
-            block.ty.span,
-            format!(
-                "`instance {}` names no nominal type; an instance is for a type the module \
-                 declares, so one of its operands names one",
-                head_spelling(&trait_, &operands)
-            ),
-        ));
-    }
+    let anonymous: HashSet<_> = variables[explicit..].iter().map(|(_, p)| p.id).collect();
+    let heads: Vec<_> = operands.iter().map(InstanceHead::of_pattern).collect();
     // An instance is declared in its trait's module or in the module of a type its head
     // names, and outside its trait's module no operand is a whole type variable
-    // (`docs/chl-spec.md`, "Traits and instances across modules [Decided]"). The compiler's
-    // traits belong to no module, so an instance of one is always outside it.
+    // (`docs/chl-spec.md`, "Traits and instances across modules [Decided]"). In its trait's
+    // module an instance may be for any types, base types included: no other module can
+    // declare one of that trait for types it does not declare, so none overlaps it.
     if !ctx.traits.contains(&trait_) {
-        let whose = if trait_.is_compiler() {
-            format!("`{trait_}` is the compiler's")
-        } else {
-            format!("`{trait_}` is module `{}`'s", trait_.module.join("::"))
-        };
+        let whose = format!("`{trait_}` is module `{}`'s", trait_.module.join("::"));
         let declares =
             |decl: &Rc<NominalDecl>| ctx.nominal_types.iter().any(|d| Rc::ptr_eq(d, decl));
         if !heads
@@ -1043,7 +1081,7 @@ fn declare_instance(
     }
     // A `**`'s exponent is a non-negative `Int` whichever instance answers it, so an instance
     // of `Exponentiable` takes `Int` there (`docs/chl-spec.md`, "Declaring an instance").
-    if trait_ == Trait::exponentiable()
+    if trait_.is_std(StdTrait::Exponentiable)
         && operands.get(1) != Some(&Type::Base(crate::ccl::BaseType::Int))
     {
         return Err(LoweringError::unsupported(
@@ -1052,6 +1090,24 @@ fn declare_instance(
                 "`instance {}` takes an exponent that is not `Int`; a `**`'s exponent is a \
                  non-negative `Int` whichever instance answers it",
                 head_spelling(&trait_, &operands)
+            ),
+        ));
+    }
+    // A realm only marks a commit order, so it has no values to tell apart: an instance of
+    // `std::txn::Realm` is for a type declared as the unit type, `type R = {}`
+    // (`docs/chl-spec.md`, "Named realms").
+    if is_realm_trait(&trait_)
+        && let Some(operand) = operands.first()
+        && !is_unit_declaration(operand)
+    {
+        return Err(LoweringError::unsupported(
+            block.args.first().map_or(block.ty.span, |a| a.span),
+            format!(
+                "`instance {}` makes `{}` a realm, which is declared as the unit type, \
+                 `type R = {{}}`: a realm only marks a commit order, so it has no values to tell \
+                 apart",
+                head_spelling(&trait_, &operands),
+                crate::ccl::chl_print::chl_type(operand)
             ),
         ));
     }
@@ -1102,7 +1158,7 @@ fn declare_instance(
         if let Err(why) = settle_written_capabilities(&mut ty) {
             return Err(LoweringError::unsupported(a.value.span, why));
         }
-        if mentions_refinement(&ty) {
+        if ty.carries_refinement() {
             return Err(LoweringError::internal(
                 a.value.span,
                 format!(
@@ -1115,7 +1171,7 @@ fn declare_instance(
         // A loop walks its source through one `elements` call to a structural collection,
         // so a nominal `Elements` would need a second instance's `elements` after it
         // (`docs/chl-spec.md`, "Trait requirements").
-        if trait_ == Trait::iterable() && matches!(ty, Type::Nominal(..)) {
+        if trait_.is_std(StdTrait::Iterable) && matches!(ty, Type::Nominal(..)) {
             return Err(LoweringError::unsupported(
                 a.value.span,
                 format!(
@@ -1131,17 +1187,7 @@ fn declare_instance(
     // and its other choices, which the bound may name. A type variable of the instance is
     // inference's question wherever the instance is used; a choice of another form than the
     // bound has no use that could satisfy it.
-    let mut at: HashMap<TypeParamId, Type> = trait_
-        .operand_params()
-        .iter()
-        .zip(&operands)
-        .map(|(p, t)| (p.id, t.clone()))
-        .collect();
-    for (name, ty) in &assoc {
-        if let Some(p) = trait_.assoc_param(name) {
-            at.insert(p.id, ty.clone());
-        }
-    }
+    let at = trait_.params_at(&operands, &assoc);
     for ((name, ty), a) in assoc.iter().zip(&block.assoc) {
         let Some(declared) = trait_.assoc_bound(name) else {
             continue;
@@ -1184,7 +1230,7 @@ fn declare_instance(
     }
     let head = head_spelling(&trait_, &operands);
     let mut members: Vec<PolyParam> = Vec::new();
-    let (requires, named) = lower_named_requirements(&block.requires, Some(&mut members), ctx)?;
+    let (mut requires, named) = lower_named_requirements(&block.requires, Some(&mut members), ctx)?;
     // The instance's functions read the requirements the trait names and those the block
     // names, by one set of names.
     if let Some((name, r)) = named
@@ -1200,13 +1246,39 @@ fn declare_instance(
         ));
     }
     check_conditions_end(&trait_, &operands, &requires, &head, block, ctx)?;
-    if trait_ == Trait::equatable() || trait_ == Trait::orderable() {
-        check_comparison_instance(&trait_, &operands, &requires, &head, block, &ctx.instances)?;
+    let written_requirements = requires.len();
+    if trait_.is_structural() {
+        check_comparison_instance(
+            &trait_,
+            &operands,
+            &mut requires,
+            &anonymous,
+            &head,
+            block,
+            &ctx.instances,
+        )?;
     }
     // What the trait requires of every instance holds at this one's types, by the instances
     // declared above it and what this one requires.
     for needed in trait_.requirements_at(&operands, &assoc) {
-        if !entailed(&needed, &requires, &ctx.instances) {
+        if !entailed(&mut Solver::new(), &needed, &requires, &ctx.instances) {
+            // Orderable's prerequisite may itself introduce a condition on an
+            // anonymous variable. An already declared comparison instance must
+            // answer it, just as for explicitly written parameters.
+            if trait_.is_structural()
+                && needed.trait_.is_structural()
+                && let [one, other] = needed.args.as_slice()
+                && one == other
+                && compares_by_value_given(
+                    &mut Solver::new(),
+                    &needed.trait_,
+                    one,
+                    &ctx.instances,
+                    &mut |tr, p| comparison_parameter(tr, p, &anonymous, &mut requires),
+                )
+            {
+                continue;
+            }
             let needed = head_spelling(&needed.trait_, &needed.args);
             return Err(LoweringError::unsupported(
                 block.ty.span,
@@ -1217,6 +1289,9 @@ fn declare_instance(
                 ),
             ));
         }
+    }
+    if requires.len() != written_requirements {
+        check_conditions_end(&trait_, &operands, &requires, &head, block, ctx)?;
     }
     // No other instance accepts what this one does: two heads overlap exactly when some
     // types are an instance of both.
@@ -1234,6 +1309,35 @@ fn declare_instance(
             Some(d) => error.with_related(d.span, "the other instance"),
             None => error,
         });
+    }
+    let declared = DeclaredAt {
+        module: ctx
+            .module
+            .labels
+            .as_ref()
+            .map_or_else(Vec::new, |path| path.segments().to_vec()),
+        head: head.clone(),
+        span: block.ty.span,
+    };
+    if let Some(at) = block.builtin {
+        let functions = builtin_instance_functions(&trait_, &operands, block, &head, at, ctx)?;
+        // Inference answers a call of a `@Builtin` instance's function by its primitive, and
+        // no `def` of it lowers.
+        ctx.instances.add(
+            trait_,
+            Rc::new(TraitInstance {
+                params: Vec::new(),
+                heads,
+                operands,
+                assoc,
+                requires,
+                bounds: Vec::new(),
+                functions,
+                effect_assocs: Vec::new(),
+                declared: Some(declared),
+            }),
+        );
+        return Ok(());
     }
     // The block defines each of the trait's functions, and nothing else.
     let mut functions: Vec<(SmolStr, Implementation)> = Vec::new();
@@ -1324,15 +1428,7 @@ fn declare_instance(
                 )
             })
             .collect(),
-        declared: Some(DeclaredAt {
-            module: ctx
-                .module
-                .labels
-                .as_ref()
-                .map_or_else(Vec::new, |path| path.segments().to_vec()),
-            head,
-            span: block.ty.span,
-        }),
+        declared: Some(declared),
     });
     ctx.instances.add(trait_.clone(), Rc::clone(&instance));
     ctx.instance_blocks.push(InstanceBlock {
@@ -1344,6 +1440,67 @@ fn declare_instance(
         members,
     });
     Ok(())
+}
+
+/// The functions of `@Builtin instance head`, the block `block` marked at `at`: the primitive
+/// the compiler runs for each function the trait declares, at the instance's base types
+/// ([`StdTrait::primitive`]). The block defines none of them.
+fn builtin_instance_functions(
+    trait_: &Trait,
+    operands: &[Type],
+    block: &ImplBlock,
+    head: &str,
+    at: Span,
+    ctx: &LoweringContext,
+) -> Result<Vec<(SmolStr, Implementation)>, LoweringError> {
+    if !lowering_std(ctx) {
+        return Err(builtin_outside_std(at));
+    }
+    let internal = |why: String| LoweringError::internal(block.ty.span, why);
+    let Some(named) = StdTrait::named(trait_.name()).filter(|t| trait_.is_std(*t)) else {
+        return Err(internal(format!(
+            "`@Builtin instance {head}` is an instance of `{trait_}`, which the compiler does not \
+             name"
+        )));
+    };
+    if let Some(def) = block.defs.first() {
+        return Err(LoweringError::unsupported(
+            def.span,
+            format!(
+                "the compiler supplies the functions of `@Builtin instance {head}`, so its block \
+                 defines none"
+            ),
+        ));
+    }
+    if trait_.functions().is_empty() {
+        return Err(internal(format!(
+            "`{trait_}` declares no function, so the compiler supplies nothing for `instance \
+             {head}`, which is not `@Builtin`"
+        )));
+    }
+    let bases: Option<Vec<crate::ccl::BaseType>> = operands
+        .iter()
+        .map(|t| match t {
+            Type::Base(b) => Some(b.clone()),
+            _ => None,
+        })
+        .collect();
+    let Some(bases) = bases else {
+        return Err(internal(format!(
+            "`@Builtin instance {head}` is for a type that is not a base type"
+        )));
+    };
+    trait_
+        .functions()
+        .iter()
+        .map(|f| match named.primitive(&f.name, &bases) {
+            Some(primitive) => Ok((f.name.clone(), Implementation::Primitive(primitive))),
+            None => Err(internal(format!(
+                "the compiler has no primitive for `{trait_}::{}` at `{head}`",
+                f.name
+            ))),
+        })
+        .collect()
 }
 
 /// Check that resolving an instance's conditions ends (`docs/chl-spec.md`, "Declaring an
@@ -1466,13 +1623,44 @@ fn deepest_written_leaf(ty: &Type, at: usize) -> Option<usize> {
     if leaf { Some(at) } else { deepest }
 }
 
+/// A declared condition, or one inferred for an anonymous variable of the instance head, which
+/// no `requires` clause can name.
+fn comparison_parameter(
+    trait_: &Trait,
+    ty: &Type,
+    anonymous: &HashSet<TypeParamId>,
+    requires: &mut Vec<Rc<TraitRequirement>>,
+) -> bool {
+    let args = vec![ty.clone(), ty.clone()];
+    if requires
+        .iter()
+        .any(|r| r.trait_ == *trait_ && r.args == args)
+    {
+        return true;
+    }
+    if !trait_.is_structural() || !matches!(ty, Type::Param(p) if anonymous.contains(&p.id)) {
+        return false;
+    }
+    requires.push(Rc::new(TraitRequirement {
+        trait_: trait_.clone(),
+        args,
+        terms: Vec::new(),
+        effect_assoc: Vec::new(),
+        assoc: Vec::new(),
+        binders: Vec::new(),
+        at: None,
+    }));
+    true
+}
+
 /// Check an instance of `Equatable` or `Orderable`, which compare by value
 /// (`docs/chl-spec.md`, "Equality and order"): the head names one nominal type twice, and
 /// each of its constructors' arguments compares by value, there and in order.
 fn check_comparison_instance(
     trait_: &Trait,
     operands: &[Type],
-    requires: &[Rc<TraitRequirement>],
+    requires: &mut Vec<Rc<TraitRequirement>>,
+    anonymous: &HashSet<TypeParamId>,
     head: &str,
     block: &ImplBlock,
     instances: &InstanceTable,
@@ -1487,11 +1675,13 @@ fn check_comparison_instance(
              instance of `{trait_}` names one type twice"
         ));
     }
+    // A base value compares by value as the compiler compares it, and only `Equatable`'s and
+    // `Orderable`'s own module, `std`, declares an instance for one.
     let Type::Nominal(decl, args) = one else {
-        unreachable!("an instance's head names a nominal type, and this one names one type")
+        return Ok(());
     };
     let ctors = &decl.body().ctors;
-    let orderable = *trait_ == Trait::orderable();
+    let orderable = trait_.is_std(StdTrait::Orderable);
     if orderable && ctors.len() != 1 {
         return refuse(format!(
             "`instance {head}`: `{}` has {} constructors, which have no order; only a type with \
@@ -1506,6 +1696,7 @@ fn check_comparison_instance(
             continue;
         }
         let payload = decl.instantiate(
+            &mut Closed::default(),
             &crate::ccl::ccl_utils::strip_refinements(&ctor.payload()),
             args,
         );
@@ -1516,7 +1707,13 @@ fn check_comparison_instance(
                 decl.name, ctor.name, decl.name
             ));
         }
-        if !compares_as_written(trait_, &payload, &ctor.payload_order(), requires, instances) {
+        if !compares_as_written(
+            trait_,
+            &payload,
+            &ctor.payload_order(),
+            instances,
+            &mut |tr, p| comparison_parameter(tr, p, anonymous, requires),
+        ) {
             return refuse(format!(
                 "`instance {head}`: `{}::{}`'s argument is `{}`, which is not `{trait_}`; a \
                  nominal type compares by its constructor's argument",
@@ -1532,15 +1729,16 @@ fn check_comparison_instance(
 /// Whether values of `ty`, a constructor's argument ordered as its declaration writes it,
 /// `order`, compare by value under `trait_`: each product the declaration writes by its
 /// components, a record among them in the order its fields are written, and every other type
-/// as [`compares_by_value`] reads it, where a record has no order.
+/// as [`compares_by_value_given`] reads it, where a record has no order.
 fn compares_as_written(
     trait_: &Trait,
     ty: &Type,
     order: &WrittenOrder,
-    requires: &[Rc<TraitRequirement>],
     instances: &InstanceTable,
+    parameter: &mut impl FnMut(&Trait, &Type) -> bool,
 ) -> bool {
-    let each = |t: &Type, o: &WrittenOrder| compares_as_written(trait_, t, o, requires, instances);
+    let mut each =
+        |t: &Type, o: &WrittenOrder| compares_as_written(trait_, t, o, instances, parameter);
     match (order, ty.peel_refinements()) {
         (WrittenOrder::Fields(fields), Type::Record(types)) => fields.iter().all(|(key, o)| {
             types
@@ -1551,7 +1749,7 @@ fn compares_as_written(
         (WrittenOrder::Fields(fields), Type::Tuple(elems)) if fields.len() == elems.len() => {
             fields.iter().zip(elems).all(|((_, o), t)| each(t, o))
         }
-        _ => compares_by_value(trait_, ty, requires, instances),
+        _ => compares_by_value_given(&mut Solver::new(), trait_, ty, instances, parameter),
     }
 }
 
@@ -1639,14 +1837,16 @@ fn applied_pattern(
     variables: &[(SmolStr, Rc<TypeParam>)],
     ctx: &mut LoweringContext,
 ) -> Result<Type, LoweringError> {
-    if args.len() != decl.params.len() {
+    let arity = nominal_written_arity(&decl, ctx);
+    let written_arity = *arity.end();
+    if !arity.contains(&args.len()) {
         return Err(LoweringError::unsupported(
             arg.span,
             format!(
                 "`{}` takes {} type parameter{}, and `instance {head}` applies it to {}",
                 decl.name,
-                decl.params.len(),
-                if decl.params.len() == 1 { "" } else { "s" },
+                written_arity,
+                if written_arity == 1 { "" } else { "s" },
                 args.len()
             ),
         ));
@@ -1682,6 +1882,10 @@ pub(super) fn lower_instance(
         .block_trait(block)
         .is_err_and(|e| e.is_unavailable_member())
     {
+        return Ok(body);
+    }
+    // A `@Builtin` instance's functions are the compiler's primitives, so no `def` binds one.
+    if block.builtin.is_some() {
         return Ok(body);
     }
     let at = ctx
@@ -1854,15 +2058,7 @@ fn lower_instance_def(
         bound_at: None,
     }));
     // The trait's signature at the instance's types.
-    let mut at_instance: HashMap<TypeParamId, Type> = HashMap::new();
-    for (p, t) in trait_.operands.iter().zip(&instance.operands) {
-        at_instance.insert(p.id, t.clone());
-    }
-    for (name, p) in &trait_.assocs {
-        if let Some((_, t)) = instance.assoc.iter().find(|(n, _)| n == name) {
-            at_instance.insert(p.id, t.clone());
-        }
-    }
+    let mut at_instance = trait_.params_at(&instance.operands, &instance.assoc);
     for (p, mine) in sig.params.iter().zip(&own) {
         at_instance.insert(p.id, Type::Param(Rc::clone(mine)));
     }
@@ -1871,6 +2067,11 @@ fn lower_instance_def(
         .iter()
         .map(|t| replace_params(t, &at_instance))
         .collect();
+    for (parameter, ty) in params.iter().zip(&inputs) {
+        ty.walk_held_terms(&mut |predicate| {
+            ctx.tag_predicate(predicate, parameter.name_span, "lower.instance_signature");
+        });
+    }
     let output_ty = replace_params(&sig.output, &at_instance);
     if params.len() != inputs.len() {
         return Err(LoweringError::unsupported(
@@ -1897,10 +2098,10 @@ fn lower_instance_def(
         match &p.annotation {
             None => {
                 let alias = signature_alias(i);
-                // A pass-by-reference parameter is recognized by its written annotation
-                // (`Mut(V, Txn)`, `Feed(V)`), so the instance's parameter states the
+                // A borrowed parameter is recognized by its written annotation
+                // (`Mut(V)`, `Feed(V)`), so the instance's parameter states the
                 // signature's history type that way, over an alias of its value type.
-                let ty = if let Some((domain, value, kind)) = stated.history_parts() {
+                let ty = if let Some((_, value, kind)) = stated.history_parts() {
                     ctx.declare_type_throughout(
                         alias.as_str(),
                         None,
@@ -1910,9 +2111,6 @@ fn lower_instance_def(
                     let name = |n: &str| Spanned::new(at, ChlExpr::Name(n.into()));
                     let (head, args) = match kind {
                         crate::ccl::ty::HistoryKind::Append => ("Feed", vec![name(alias.as_str())]),
-                        _ if matches!(domain, Type::Txn) => {
-                            ("Mut", vec![name(alias.as_str()), name("Txn")])
-                        }
                         _ => ("Mut", vec![name(alias.as_str())]),
                     };
                     Spanned::new(
@@ -2014,7 +2212,7 @@ fn lower_instance_def(
         def.span,
         declared,
         &spans,
-        &params,
+        ParameterList::new(&params),
         Some(&output),
         Some(signature_bound(
             &function.signature.capabilities,
@@ -2068,11 +2266,13 @@ fn signature_bound(
 }
 
 impl LoweringContext {
-    /// The trait `name` names: the compiler's, one the module declares, or one a `use` name
-    /// of the module reaches.
+    /// The trait `name` names: one the module declares, or one a `use` name of the module
+    /// reaches, the prelude's included.
     pub(super) fn trait_named(&self, name: &str) -> Option<Trait> {
-        Trait::compiler_named(name)
-            .or_else(|| self.traits.iter().find(|t| t.name() == name).cloned())
+        self.traits
+            .iter()
+            .find(|t| t.name() == name)
+            .cloned()
             .or_else(
                 || match self.module.uses.get(name).map(|used| &used.reached) {
                     Some(Reached::Trait(Some(trait_))) => Some(trait_.clone()),
@@ -2167,4 +2367,62 @@ impl LoweringContext {
     pub(crate) fn take_instances(&mut self) -> InstanceTable {
         std::mem::take(&mut self.instances)
     }
+
+    /// Record each trait `std` declares that the compiler names, once `std` has lowered: the
+    /// module's own traits are `ctx.traits` until the next module begins.
+    pub(super) fn declare_std_traits(&mut self) {
+        for named in StdTrait::ALL {
+            let trait_ = self
+                .traits
+                .iter()
+                .find(|t| t.is_std(named))
+                .cloned()
+                .unwrap_or_else(|| panic!("`std` declares `{}`", named.name()));
+            self.instances.declare_std(named, trait_);
+        }
+    }
+
+    /// Record `std::txn`'s `Realm` trait and its default realm, which a cell, a `with begin():`
+    /// block and a `Transaction` requirement naming no realm are in.
+    pub(super) fn declare_std_realms(&mut self) {
+        let realm = self
+            .traits
+            .iter()
+            .find(|t| is_realm_trait(t))
+            .cloned()
+            .expect("`std::txn` declares `Realm`");
+        let default = self
+            .nominal_types
+            .iter()
+            .find(|decl| decl.is_default_realm())
+            .expect("`std::txn` declares its default realm");
+        let default = Type::Nominal(Rc::clone(default), Vec::new());
+        self.instances.declare_realms(realm, default);
+    }
+
+    /// The realm a cell, a `with begin():` block or a `Transaction` requirement naming none is
+    /// in: `std::txn`'s default realm, which the prelude's import of `std::txn` lowers before
+    /// every module outside the std root.
+    pub(super) fn default_realm(&self, at: Span) -> Result<Type, LoweringError> {
+        self.instances.default_realm().cloned().ok_or_else(|| {
+            LoweringError::internal(
+                at,
+                "a cell, a transaction or a `Transaction` requirement names the default realm \
+                 before `std::txn` declares it",
+            )
+        })
+    }
+}
+
+/// The traits and instances of a program that declares nothing of its own: `std`'s, which
+/// the prelude reaches, lowered afresh on each call ([`crate::ccl::lower::modules::lower_program`]
+/// of a program of one literal).
+#[cfg(test)]
+pub fn std_instances() -> InstanceTable {
+    let mut ctx = LoweringContext::default();
+    let program = crate::ccl::load::LoadedProgram::test("1");
+    modules::lower_program(&program, &mut ctx)
+        .into_result()
+        .unwrap_or_else(|errors| panic!("`std` and a program of one literal lower: {errors:?}"));
+    ctx.take_instances()
 }

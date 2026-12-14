@@ -1,3 +1,7 @@
+use crate::interpreter::Tile;
+#[cfg(test)]
+use crate::interpreter::tile_operators::test_helpers::ReadInPipeline as _;
+use std::sync::PoisonError;
 mod cartesian;
 
 use cartesian::CartesianIteration;
@@ -8,13 +12,14 @@ use intervalsets::{
     ops::{Difference, Intersection},
 };
 use smol_str::SmolStr;
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::sync::RwLock;
+use std::{collections::HashMap, sync::Arc};
 
 use super::*;
 use crate::ccl::TagMap;
 use crate::interpreter::{
-    BaseType, ColumnValue, Consumer, DataSourceDomainExtentImpl, Extent, NotifyOrSubscribeResult,
-    Projection, Scheduler, SharedConsumer, UnionArm, Value, scheduler::shared_consumer,
+    BaseType, ColumnValue, Consumer, DataSourceDomainExtentImpl, Extent, Projection,
+    SubscribeContext, UnionArm, Value, notifications::shared_consumer,
 };
 
 /// Produces a function tile whose domain and codomain both equal `extent`.
@@ -30,16 +35,16 @@ pub struct IterateExtent {
 
 impl IterateExtent {
     pub fn new(extent: Extent) -> Self {
-        let tiling = Tiling::data_function(extent.clone(), Tiling::Scalar(extent.clone()));
+        let tiling = Tiling::data_function(extent.clone(), Tiling::cells(extent.clone()));
         Self {
             base: OperatorBase::new(tiling),
             extent,
         }
     }
 
-    fn add_all_source_handles(extent: &Extent, consumer: SharedConsumer, cx: &mut Scheduler) {
+    fn add_all_source_handles(extent: &Extent, cx: &mut SubscribeContext) {
         extent.for_each_source(&mut |source| {
-            cx.add_source_handle(source.clone(), Rc::downgrade(&consumer));
+            cx.source_registry().add_source_handle(source.clone());
         });
     }
 }
@@ -47,58 +52,48 @@ impl IterateExtent {
 impl TileOperator for IterateExtent {
     impl_operator_base!();
 
+    fn keys_arrive_by_push(&self) -> bool {
+        self.extent.reads_a_source()
+    }
+
     fn visit_inputs(&self, _visit: &mut dyn FnMut(InputEdgeSpec<'_>)) {}
 
     fn subscribe(
-        &mut self,
+        self: Arc<Self>,
         _intent_guard: TileGuard,
-        mut consumer: Box<dyn Consumer>,
-        cx: &mut Scheduler,
+        consumer: Box<dyn Consumer>,
+        cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
         if let Extent::Record(fields) = &self.extent
             && self.extent.reads_a_source()
         {
-            return cartesian::subscribe(self, fields, consumer, cx);
+            return cartesian::subscribe(self.clone(), fields, consumer, cx);
         }
-        let NotifyOrSubscribeResult { notify, subscribe } =
-            self.extent.subscribe_to_iteration_action();
-        if notify {
-            consumer.notify(&Projection::Everything);
-        }
-        // The producer owns the registration: the scheduler holds only a `Weak`, so this
-        // handle is what keeps the source waking this producer, and dropping the producer
-        // deregisters it.
-        let (source_wakeup, gate) = match subscribe {
-            true => {
-                let (wakeup, gate) = shared_consumer(consumer);
-                (Some(wakeup), Some(gate))
-            }
-            false => (None, None),
-        };
+        let leaf = shared_consumer(consumer);
         let mut producer = Box::new(IterateExtentProducer {
             base: ProducerBase::new(
                 IterateExtentProducer::alloc_id(),
                 self.tiling(),
-                &self.base,
+                self.clone(),
                 cx,
             )
-            .sharing(gate),
-            iteration: Iteration::Direct(DirectIteration {
-                extent: self.extent.clone(),
-                released: Predicate::False,
-                _source_wakeup: source_wakeup.as_ref().map(|w| w.shared().clone()),
-            }),
+            .leaf(leaf.clone()),
+            _retirements: Vec::new(),
+            iteration: Iteration::Direct(RwLock::new(self.extent.clone())),
         });
-        if let Some(source_wakeup) = source_wakeup {
-            Self::add_all_source_handles(&self.extent, source_wakeup.shared().clone(), cx);
+        if self.extent.reads_a_source() {
+            Self::add_all_source_handles(&self.extent, cx);
             let name = producer.name();
-            // Register this producer with any data sources in the extent by calling release with
-            // a false predicate.  This way the sources knows about all producers that read it
-            //before execution starts.
-            let Iteration::Direct(direct) = &mut producer.iteration else {
-                unreachable!("a source subscription iterates its extent directly")
-            };
-            release_extent(&mut direct.extent, &Predicate::False, &name);
+            // Register this producer with every source in the extent before execution starts, so
+            // each source holds what it has for this producer.
+            self.extent.for_each_source(&mut |source| {
+                producer._retirements.push(
+                    source
+                        .write()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .register_reader(&name),
+                );
+            });
             cx.note_source_producer(name);
         }
 
@@ -110,60 +105,20 @@ impl TileOperator for IterateExtent {
     }
 }
 
-/// Tell every source in `extent` that `producer` is gone, so its release record
-/// goes with it ([`DataSourceDomainExtentImpl::retire_producer`]).
-fn retire_producer_from_extent(extent: &Extent, producer: &str) {
-    extent.for_each_source(&mut |source| {
-        // A drop runs wherever the last owner goes, so the source may already
-        // be borrowed by a call further up that stack. Keeping the record is
-        // the conservative outcome — the source retains more than it must —
-        // and the borrow succeeding is the case worth knowing about.
-        match source.try_borrow_mut() {
-            Ok(mut source) => source.retire_producer(producer),
-            Err(_) => debug_assert!(
-                false,
-                "{producer} dropped while its source was borrowed, so its \
-release record outlives it",
-            ),
-        }
-    });
-}
-
 /// Producer for [`IterateExtent`]: emits an identity function tile.
 struct IterateExtentProducer {
     base: ProducerBase,
     iteration: Iteration,
+    _retirements: Vec<crate::interpreter::SourceReaderRetirement>,
 }
 
 enum Iteration {
-    Direct(DirectIteration),
-    Cartesian(Box<CartesianIteration>),
-}
-
-struct DirectIteration {
-    /// The extent being iterated.
-    ///
-    /// For `UIntRange` extents this is an `IntervalSet<u64>` that shrinks
-    /// directly as sub-intervals are released.
-    extent: Extent,
-    /// Accumulates every predicate that has been released so far.
-    ///
-    /// Used for pair-level filtering in `get_impl`: after `iterate_extent`
-    /// produces the cross-product, any row whose domain value satisfies this
-    /// predicate is removed before returning the tile.  This is necessary for
-    /// `Extent::Record` cross-products where individual source extents cannot
-    /// be safely shrunk (shrinking source2's key 0 would prevent future
-    /// cross-product pairs like (1, 0) from ever being produced).
-    released: Predicate,
-    /// The wake-up this producer registered with the scheduler, which holds only
-    /// a `Weak` to it.
-    ///
-    /// Owning it here ties the registration's lifetime to the producer's: a
-    /// producer carried across a program reload keeps waking, and one the reload
-    /// dropped is pruned on the next
-    /// [`check_for_notifications`](Scheduler::check_for_notifications).
-    /// `None` when the extent needs no source subscription.
-    _source_wakeup: Option<Rc<RefCell<dyn Consumer>>>,
+    /// The remaining extent. Releasing a range subtracts its indices here.
+    Direct(RwLock<Extent>),
+    // shared-state-ok: one producer's iteration state, shared only with that producer's own leaf
+    // consumer (`CartesianSource`), which ingests the sources' arrivals into it. The arrivals come
+    // from data sources at the I/O boundary; no other operator reaches the cell.
+    Cartesian(Arc<RwLock<CartesianIteration>>),
 }
 
 /// Convert a `IntervalSet<Value::UInt>` values into an
@@ -189,6 +144,14 @@ fn predicate_intervals_to_u64(intervals: &IntervalSet<Value>) -> IntervalSet<u64
 /// directly from the stored [`IntervalSet<u64>`], so arbitrary non-contiguous
 /// releases are handled without any external accumulator.
 fn release_extent(extent: &mut Extent, pred: &Predicate, releaser: &str) {
+    if matches!(extent, Extent::Record(_))
+        && let Some(arms) = pred.alternatives()
+    {
+        for arm in arms.iter() {
+            release_extent(extent, arm, releaser);
+        }
+        return;
+    }
     match extent {
         Extent::Record(fields) => match pred {
             p if p.as_bool().is_some_and(|p| p) => {
@@ -199,13 +162,6 @@ fn release_extent(extent: &mut Extent, pred: &Predicate, releaser: &str) {
             p if p.as_bool().is_some_and(|p| !p) => {
                 for e in fields.values_mut() {
                     release_extent(e, &Predicate::False, releaser);
-                }
-            }
-            // Or: apply each arm independently.  Each arm describes a distinct
-            // sub-region; releasing all arms releases their union.
-            Predicate::Or(arms) => {
-                for arm in arms {
-                    release_extent(extent, arm, releaser);
                 }
             }
             p => {
@@ -230,7 +186,10 @@ fn release_extent(extent: &mut Extent, pred: &Predicate, releaser: &str) {
             }
         },
         Extent::DataSourceDomain(source) => {
-            source.borrow_mut().release(releaser, pred.clone());
+            source
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .release(releaser, pred.clone());
         }
         Extent::UIntRange(remaining) => match pred {
             Predicate::True => {
@@ -276,9 +235,9 @@ fn release_extent(extent: &mut Extent, pred: &Predicate, releaser: &str) {
 }
 
 /// Produce all values for the given extent.
-fn iterate_extent(extent: &Extent, producer: &str) -> ColumnValue {
+fn iterate_extent(extent: &Extent, producer: &str) -> Tile {
     match extent {
-        Extent::Base(BaseType::Unit) => ColumnValue::Units(1),
+        Extent::Base(BaseType::Unit) => Tile::Scalar(ColumnValue::Units(1)),
         Extent::UIntRange(remaining) => {
             // Discrete intervals are normalised to closed bounds, so iterate
             // each [a, b] as a..=b to produce all remaining indices.
@@ -295,9 +254,12 @@ fn iterate_extent(extent: &Extent, producer: &str) -> ColumnValue {
                     left..=right
                 })
                 .collect();
-            ColumnValue::from_uints(values)
+            Tile::from_uints(values)
         }
-        Extent::DataSourceDomain(source_impl) => source_impl.borrow_mut().get_elements(producer),
+        Extent::DataSourceDomain(source_impl) => source_impl
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_elements(producer),
         Extent::Record(fields) => iterate_record(fields, producer),
         Extent::Union(arms) => iterate_union(arms, producer),
         Extent::Restricted { .. } => {
@@ -309,7 +271,7 @@ fn iterate_extent(extent: &Extent, producer: &str) -> ColumnValue {
 
 /// Iterate an [`Extent::Union`] by enumerating each arm in turn, laying the arms
 /// out in tag order so each occupies a contiguous run of rows.
-fn iterate_union(ext_arms: &TagMap<Extent>, producer: &str) -> ColumnValue {
+fn iterate_union(ext_arms: &TagMap<Extent>, producer: &str) -> Tile {
     let mut next_row = 0usize;
     let arms = ext_arms.map(|_, ext| {
         let values = iterate_extent(ext, producer);
@@ -317,35 +279,17 @@ fn iterate_union(ext_arms: &TagMap<Extent>, producer: &str) -> ColumnValue {
         next_row += values.len();
         UnionArm::new(rows, values)
     });
-    let cv = ColumnValue::Union(arms);
+    let cv = Tile::Union(arms);
     cv.debug_assert_union_invariants();
     cv
 }
 
-fn iterate_record(fields: &HashMap<SmolStr, Extent>, producer: &str) -> ColumnValue {
-    let data: HashMap<SmolStr, ColumnValue> = fields
+fn iterate_record(fields: &HashMap<SmolStr, Extent>, producer: &str) -> Tile {
+    let data: HashMap<SmolStr, Tile> = fields
         .iter()
         .map(|(field, field_extent)| (field.clone(), iterate_extent(field_extent, producer)))
         .collect();
-    ColumnValue::cartesian_product(data)
-}
-
-impl Drop for IterateExtentProducer {
-    /// Hand back the release record this producer registered.
-    ///
-    /// The record has to last exactly as long as the producer: a source outlives
-    /// every version reading it, and its release agreement is an intersection
-    /// over the records it holds, so one left behind pins that agreement where a
-    /// dropped producer stopped. Dropping it here rather than at the version
-    /// handover is what distinguishes the two cases — an operator the reload
-    /// rebuilt goes and takes its record with it, and one the reload carried
-    /// forward keeps both, which is what stops the source dropping data that
-    /// operator has not finished with.
-    fn drop(&mut self) {
-        if let Iteration::Direct(direct) = &self.iteration {
-            retire_producer_from_extent(&direct.extent, &self.name());
-        }
-    }
+    Tile::cartesian_product(data)
 }
 
 impl TileProducer for IterateExtentProducer {
@@ -354,27 +298,43 @@ impl TileProducer for IterateExtentProducer {
     fn state_info(&self) -> ProducerStateInfo {
         match &self.iteration {
             Iteration::Direct(_) => ProducerStateInfo::holding(0),
-            Iteration::Cartesian(cartesian) => cartesian.state_info(),
+            Iteration::Cartesian(cartesian) => cartesian
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .state_info(),
         }
     }
 
-    fn get_impl(&mut self, projection_guard: TileGuard) -> Tile {
+    fn data_sources(&self) -> Vec<Arc<RwLock<dyn DataSourceDomainExtentImpl>>> {
+        let mut sources = Vec::new();
+        self.tiling()
+            .domain_extent()
+            .expect("an iterator has a domain")
+            .for_each_source(&mut |source| sources.push(source.clone()));
+        sources
+    }
+
+    fn get_impl(&self, projection_guard: TileGuard) -> Tile {
         if matches!(&self.iteration, Iteration::Cartesian(_)) {
             let tiling = self.tiling().clone();
             let obsolete = self.obsolete_guard().clone();
-            let Iteration::Cartesian(cartesian) = &mut self.iteration else {
+            let Iteration::Cartesian(cartesian) = &self.iteration else {
                 unreachable!()
             };
-            return cartesian.get(projection_guard, &tiling, &obsolete);
+            return cartesian
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(projection_guard, &tiling, &obsolete);
         }
         let Iteration::Direct(direct) = &self.iteration else {
             unreachable!()
         };
+        let direct = direct.read().unwrap_or_else(PoisonError::into_inner);
         let projection = projection_guard.projection(&self.name());
         if projection == Projection::Nothing {
             return self.tiling().empty_tile();
         }
-        let extent = match (&direct.extent, &projection) {
+        let extent = match (&*direct, &projection) {
             (
                 Extent::UIntRange(remaining),
                 Projection::Keys {
@@ -385,34 +345,35 @@ impl TileProducer for IterateExtentProducer {
             (extent, _) => extent.clone(),
         };
         let values = iterate_extent(&extent, &self.name());
-        let domain_predicate = extent.decided_region();
+        let domain_predicate = extent.complete_region();
         let mut tile = Tile::data_function(
             values.clone(),
-            Box::new(Tile::Scalar(values)),
+            Box::new(values),
             domain_predicate,
             BitSet::new(),
         );
         tile.restrict_to(&projection, self.tiling());
-        // Filter out any domain rows that have already been released.
-        // Values may also be removed from underlying sources for efficiency, but
-        // this filter here is ultimately responsible for not returning released data.
-        tile.remove_guarded(TileGuard::Function(FunctionGuard::Domain(
-            direct.released.clone(),
-        )));
+        // A release reaches the base before it can take the extent lock and reclaim keys.
+        self.base().remove_locally_released(&mut tile);
         tile
     }
 
-    fn release_impl(&mut self, obsolete_guard: TileGuard) {
+    fn release_impl(&self, obsolete_guard: TileGuard) {
         let name = self.name();
-        let obsolete = self.obsolete_guard().clone();
-        match &mut self.iteration {
-            Iteration::Cartesian(cartesian) => cartesian.release(&obsolete),
+        match &self.iteration {
+            Iteration::Cartesian(cartesian) => {
+                let obsolete = self.obsolete_guard();
+                cartesian
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .release(&obsolete);
+            }
             Iteration::Direct(direct) => {
+                let mut direct = direct.write().unwrap_or_else(PoisonError::into_inner);
                 let TileGuard::Function(FunctionGuard::Domain(pred)) = obsolete_guard else {
                     panic!("IterateExtent::release expected Domain guard, got {obsolete_guard:?}")
                 };
-                direct.released = direct.released.union(&pred);
-                release_extent(&mut direct.extent, &pred, &name);
+                release_extent(&mut direct, &pred, &name);
             }
         }
     }
@@ -421,9 +382,53 @@ impl TileProducer for IterateExtentProducer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::interpreter::RecordPredicate;
     use crate::interpreter::{BaseType, ColumnValue, Extent, Value, tuple_field};
     use intervalsets::MaybeEmpty;
     use intervalsets::ops::Contains;
+
+    #[rstest::rstest]
+    fn dropping_a_reader_retires_it_while_another_worker_holds_the_source(
+        #[values(false, true)] product: bool,
+    ) {
+        let source = crate::interpreter::TestDataSource::new(
+            "retirement",
+            crate::ccl::Type::Base(BaseType::UInt),
+            Extent::Base(BaseType::UInt),
+        );
+        source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .release("other", Predicate::True);
+        let domain = Extent::DataSourceDomain(source.runtime());
+        let extent = if product {
+            Extent::Record(HashMap::from([
+                ("source".into(), domain),
+                ("unit".into(), Extent::Base(BaseType::Unit)),
+            ]))
+        } else {
+            domain
+        };
+        let op = Arc::new(IterateExtent::new(extent));
+        let reader = op.clone().subscribe(
+            op.tiling().universal_guard(),
+            Box::new(|| {}),
+            &mut SubscribeContext::new(),
+        );
+        let held = source.write().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(held.get_released_predicate(), Predicate::False);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            drop(reader);
+            done_tx.send(()).unwrap();
+        });
+        let retired = done_rx.recv_timeout(std::time::Duration::from_secs(5));
+        let agreement = held.get_released_predicate();
+        drop(held);
+        worker.join().unwrap();
+        retired.expect("reader retirement must not wait for the source data lock");
+        assert_eq!(agreement, Predicate::True);
+    }
 
     /// A producer's release record is retired from a source reached through a
     /// `Union` arm, not only from one reached directly or through a `Record`.
@@ -437,28 +442,41 @@ mod tests {
         use crate::ccl::FieldKey;
         use crate::interpreter::{DataSourceDomainExtentImpl, test_source::TestDataSource};
 
-        let src = Rc::new(RefCell::new(TestDataSource::new(
+        let src = TestDataSource::new(
             "s",
             crate::ccl::Type::Base(BaseType::Int),
             Extent::Base(BaseType::Int),
-        )));
-        let as_domain: Rc<RefCell<dyn DataSourceDomainExtentImpl>> = src.clone();
+        );
+        let as_domain: Arc<RwLock<dyn DataSourceDomainExtentImpl>> = src.runtime();
         let extent = Extent::Union(TagMap::from_arms(vec![(
             FieldKey::Name("only".into()),
             Extent::DataSourceDomain(as_domain),
         )]));
 
-        src.borrow_mut().release("p", Predicate::True);
+        src.write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .release("p", Predicate::True);
         assert_eq!(
-            src.borrow().get_released_predicate(),
+            src.read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_released_predicate(),
             Predicate::True,
             "`p` holds a record for the retire to find"
         );
 
-        retire_producer_from_extent(&extent, "p");
+        extent.for_each_source(&mut |source| {
+            drop(
+                source
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .producer_retirement("p"),
+            );
+        });
 
         assert_eq!(
-            src.borrow().get_released_predicate(),
+            src.read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_released_predicate(),
             Predicate::False,
             "`p` is gone, so its record is gone: an empty agreement, not `p`'s last one"
         );
@@ -512,7 +530,7 @@ mod tests {
     #[test]
     fn release_extent_bounded_intervals_predicate() {
         // Release {2, 3} ∪ {7} from [0, 9].
-        let p = Predicate::from_column_value(&ColumnValue::UInts(vec![2, 3, 7]));
+        let p = Predicate::from_column_value(&Tile::Scalar(ColumnValue::UInts(vec![2, 3, 7])));
         let mut extent = Extent::uint_range(10);
         release_extent(&mut extent, &p, "");
         let s = uint_range_set(&extent);
@@ -545,8 +563,9 @@ mod tests {
     /// extent: `[0, 3] ∪ {7}`.
     #[test]
     fn release_extent_prefix_and_point_predicate() {
-        let p = Predicate::at_or_below(Value::UInt(3))
-            .union(&Predicate::from_column_value(&ColumnValue::UInts(vec![7])));
+        let p = Predicate::at_or_below(Value::UInt(3)).union(&Predicate::from_column_value(
+            &Tile::Scalar(ColumnValue::UInts(vec![7])),
+        ));
 
         let mut extent = Extent::uint_range(10); // [0, 9]
         release_extent(&mut extent, &p, "");
@@ -571,20 +590,17 @@ mod tests {
             let to_remove = IntervalSet::from(Interval::closed(1u64, 3u64));
             *set = set.difference(&to_remove);
         }
-        let tiling = Tiling::data_function(extent.clone(), Tiling::Scalar(extent.clone()));
+        let tiling = Tiling::data_function(extent.clone(), Tiling::cells(extent.clone()));
         let mut producer = IterateExtentProducer {
             base: ProducerBase::unowned(0, &tiling),
-            iteration: Iteration::Direct(DirectIteration {
-                extent,
-                released: Predicate::False,
-                _source_wakeup: None,
-            }),
+            _retirements: Vec::new(),
+            iteration: Iteration::Direct(RwLock::new(extent)),
         };
-        let tile = producer.get(producer.tiling().universal_guard());
+        let tile = producer.read_in_pipeline(producer.tiling().universal_guard());
         let Tile::DataFunction { domain, .. } = tile else {
             panic!()
         };
-        let ColumnValue::UInts(vals) = domain else {
+        let Tile::Scalar(ColumnValue::UInts(vals)) = *domain else {
             panic!()
         };
         assert_eq!(vals, vec![0, 4]);
@@ -602,10 +618,10 @@ mod tests {
             .collect(),
         );
 
-        let predicate = extent.decided_region();
+        let predicate = extent.complete_region();
 
         match predicate {
-            Predicate::Record(fields) => {
+            Predicate::Record(RecordPredicate::Factorized(fields)) => {
                 assert_eq!(fields.len(), 2, "Record should have 2 fields");
                 assert_eq!(
                     fields.get(&tuple_field(0)),
@@ -626,7 +642,7 @@ mod tests {
                 assert!(!preds.is_empty(), "OR predicate should have terms");
                 for pred in &preds {
                     match pred {
-                        Predicate::Record(fields) => {
+                        Predicate::Record(RecordPredicate::Factorized(fields)) => {
                             assert_eq!(fields.len(), 2, "Record predicate should have all fields");
                         }
                         _ => panic!("Expected Record predicates in OR, got {pred:?}"),
@@ -647,25 +663,21 @@ mod projection_tests {
     use crate::interpreter::{DataSourceDomainExtentImpl, test_source::TestDataSource};
 
     fn head(extent: Extent) -> IterateExtentProducer {
-        let tiling = Tiling::data_function(extent.clone(), Tiling::Scalar(extent.clone()));
+        let tiling = Tiling::data_function(extent.clone(), Tiling::cells(extent.clone()));
         IterateExtentProducer {
             base: ProducerBase::unowned(0, &tiling),
-            iteration: Iteration::Direct(DirectIteration {
-                extent,
-                released: Predicate::False,
-                _source_wakeup: None,
-            }),
+            _retirements: Vec::new(),
+            iteration: Iteration::Direct(RwLock::new(extent)),
         }
     }
 
     /// The positions a head tile holds, which it keys and values alike.
     fn positions(tile: &Tile) -> Vec<u64> {
-        let Tile::DataFunction {
-            domain: ColumnValue::UInts(keys),
-            ..
-        } = tile
-        else {
+        let Tile::DataFunction { domain, .. } = tile else {
             panic!("a collection of positions, got {tile:?}")
+        };
+        let Tile::Scalar(ColumnValue::UInts(keys)) = domain.as_ref() else {
+            panic!("unexpected key type")
         };
         let mut keys = keys.clone();
         keys.sort_unstable();
@@ -696,7 +708,7 @@ mod projection_tests {
         let mut head = head(Extent::uint_range(10));
         let mut seen = Vec::new();
         for (first, last) in [(0, 3), (4, 7), (8, 9)] {
-            let morsel = head.get(keys_between(first, last));
+            let morsel = head.read_in_pipeline(keys_between(first, last));
             assert_eq!(positions(&morsel), (first..=last).collect::<Vec<_>>());
             assert_eq!(
                 completeness(&morsel),
@@ -715,7 +727,7 @@ mod projection_tests {
     #[test]
     fn a_morsel_past_the_end_holds_what_the_range_holds() {
         let mut head = head(Extent::uint_range(10));
-        let morsel = head.get(keys_between(8, 20));
+        let morsel = head.read_in_pipeline(keys_between(8, 20));
         assert_eq!(positions(&morsel), [8, 9]);
         assert_eq!(completeness(&morsel), between(8, 20));
     }
@@ -723,17 +735,45 @@ mod projection_tests {
     #[test]
     fn a_released_morsel_is_not_answered_again() {
         let mut head = head(Extent::uint_range(10));
-        head.get(keys_between(0, 3));
+        head.read_in_pipeline(keys_between(0, 3));
         head.release(keys_between(0, 3));
-        let rest = head.get(head.tiling().universal_guard());
+        let rest = head.read_in_pipeline(head.tiling().universal_guard());
         assert_eq!(positions(&rest), (4..10).collect::<Vec<_>>());
+    }
+
+    /// A pull that falls between a release's update of the base and its `release_impl` answers
+    /// none of the released positions.
+    #[test]
+    fn a_pull_inside_a_release_answers_none_of_its_positions() {
+        let head = head(Extent::uint_range(10));
+        *head
+            .base()
+            .release_record()
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = keys_between(0, 3);
+        let answer = head.get(head.tiling().universal_guard());
+        let Tile::DataFunction {
+            domain, deleted, ..
+        } = &answer
+        else {
+            panic!("a collection of positions, got {answer:?}")
+        };
+        let Tile::Scalar(ColumnValue::UInts(keys)) = domain.as_ref() else {
+            panic!("unexpected key type")
+        };
+        let mut live: Vec<u64> = (0..keys.len())
+            .filter(|at| !deleted.contains(*at))
+            .map(|at| keys[at])
+            .collect();
+        live.sort_unstable();
+        assert_eq!(live, (4..10).collect::<Vec<_>>());
     }
 
     #[test]
     fn nothing_names_no_positions() {
         let mut head = head(Extent::uint_range(10));
         assert_eq!(
-            head.get(head.tiling().empty_guard()),
+            head.read_in_pipeline(head.tiling().empty_guard()),
             head.tiling().empty_tile()
         );
     }
@@ -742,32 +782,39 @@ mod projection_tests {
     /// head says nothing about positions that may still arrive in the morsel.
     #[test]
     fn a_live_source_head_is_complete_only_over_what_has_arrived() {
-        let source = Rc::new(RefCell::new(TestDataSource::new(
+        let source = TestDataSource::new(
             "s",
             crate::ccl::Type::Base(BaseType::Int),
             Extent::Base(BaseType::Int),
-        )));
-        let as_domain: Rc<RefCell<dyn DataSourceDomainExtentImpl>> = source.clone();
+        );
+        let as_domain: Arc<RwLock<dyn DataSourceDomainExtentImpl>> = source.runtime();
         let mut head = head(Extent::DataSourceDomain(as_domain));
-        source.borrow_mut().release(&head.name(), Predicate::False);
-        source.borrow_mut().add_data(&[
-            (Value::UInt(0), Value::Int(10)),
-            (Value::UInt(1), Value::Int(20)),
-            (Value::UInt(2), Value::Int(30)),
-            (Value::UInt(3), Value::Int(40)),
-            (Value::UInt(4), Value::Int(50)),
-        ]);
         source
-            .borrow_mut()
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .release(&head.name(), Predicate::False);
+        source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .add_data(&[
+                (Value::UInt(0), Value::int(10)),
+                (Value::UInt(1), Value::int(20)),
+                (Value::UInt(2), Value::int(30)),
+                (Value::UInt(3), Value::int(40)),
+                (Value::UInt(4), Value::int(50)),
+            ]);
+        source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
             .set_yield_predicate(Predicate::at_or_below(Value::UInt(4)));
 
-        let inside = head.get(keys_between(1, 2));
+        let inside = head.read_in_pipeline(keys_between(1, 2));
         assert_eq!(positions(&inside), [1, 2]);
         assert_eq!(completeness(&inside), between(1, 2));
         head.release(keys_between(1, 2));
 
         // Positions 5 to 9 have not arrived, so the morsel is complete over 3 and 4 only.
-        let straddling = head.get(keys_between(3, 9));
+        let straddling = head.read_in_pipeline(keys_between(3, 9));
         assert_eq!(positions(&straddling), [3, 4]);
         assert_eq!(completeness(&straddling), between(3, 4));
     }
@@ -784,7 +831,7 @@ mod projection_tests {
             .collect(),
         );
         let mut head = head(extent);
-        let first_a = Predicate::Record(
+        let first_a = Predicate::record(
             [
                 (SmolStr::new("a"), Predicate::point(Value::UInt(0))),
                 (SmolStr::new("b"), Predicate::True),
@@ -792,7 +839,7 @@ mod projection_tests {
             .into_iter()
             .collect(),
         );
-        let tile = head.get(TileGuard::Function(FunctionGuard::Domain(first_a)));
+        let tile = head.read_in_pipeline(TileGuard::Function(FunctionGuard::Domain(first_a)));
         let Tile::DataFunction { domain, .. } = &tile else {
             panic!("a collection")
         };

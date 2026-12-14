@@ -12,12 +12,47 @@ use rstest_log::rstest;
 use super::helpers::check_program_scalar;
 use super::modules::{compile_errors, program, report_count};
 
+#[test]
+fn an_unresolved_public_member_is_not_exported() {
+    let program = program(
+        indoc! {"
+        param x: _
+        pub y = x
+    "},
+        &[],
+    );
+    assert!(check_program(&mut GlobalContext::default(), &program).is_err());
+}
+
+#[test]
+fn a_concrete_run_can_settle_an_abstract_modules_public_member() {
+    let module = indoc! {"
+        param x: _
+        pub y = x
+        visits: Cell(Int) := 0
+    "};
+    let root = indoc! {"
+        run m(x=3) as a
+        a::y
+    "};
+    check_program_scalar(&program(root, &[("m", module)]), Value::int(3));
+}
+
+#[rstest]
+#[case::constructor("Option::some(1) == Option::none")]
+#[case::grouping_key(r"groupby([1, 2], \x -> Option::some(x))")]
+fn module_check_reaches_prelude_constructors(#[case] code: &str) {
+    let program = program(code, &[]);
+    let mut ctx = GlobalContext::default();
+    check_program(&mut ctx, &program).unwrap_or_else(|errors| panic!("{errors:?}"));
+}
+
 /// A module that adds an `Int` to a value of its type parameter's type.
 const ADDER: &str = indoc! {"
     param T
     param x: T
     pub y = x + 1
-    visits: Mut(Int, Txn) := 0
+    visits: Cell(Int) := 0
 "};
 
 #[rstest]
@@ -390,7 +425,7 @@ fn an_argument_for_an_open_parameter_is_checked_through_its_uses() {
         param T
         param x: T
         pub y = [x, 1]
-        visits: Mut(Int, Txn) := 0
+        visits: Cell(Int) := 0
     "},
     indoc! {r#"
         run m(T=String, x="a") as a
@@ -405,7 +440,7 @@ fn an_argument_for_an_open_parameter_is_checked_through_its_uses() {
         param T
         param x: T
         pub y = x.name
-        visits: Mut(Int, Txn) := 0
+        visits: Cell(Int) := 0
     "},
     indoc! {"
         run m(T=Int, x=1) as a
@@ -466,11 +501,11 @@ fn a_checked_module_prints_its_interface() {
             param scale: Int = …
             param T <: Int
             pub Count = {Int where _ > 0}
-            pub base: {Int where _ > 0}  # a constant
+            pub base: {Int where _ > 0}
             pub double: forall (A, B) A => B ∨ Int requires r: Multipliable(A, Int), r::Output <: B
-            pub first: forall (U) {U, U} => U  # callable in a constant
-            pub keep: T => T  # callable in a constant
-            pub total: Int  # a constant
+            pub first: forall (U) (U, U) => U
+            pub keep: T => T
+            pub total: Int
         "}
     );
 }
@@ -480,8 +515,8 @@ fn a_checked_module_prints_its_interface() {
 /// modules").
 #[rstest]
 #[case::transactional(
-    "stock: Mut(Int, Txn) := 0\npub n = 1\n",
-    "module main\npub n: {Int where _ == 1}  # a constant\nrun, since its top level causes `WriteTxn(stock)`\n"
+    "stock: Cell(Int) := 0\npub n = 1\n",
+    "module main\npub n: {Int where _ == 1}\nrun, since its top level causes `WriteCell(stock)`\n"
 )]
 #[case::a_sink(
     "out = test_sink()\nout << 1\n",
@@ -504,8 +539,8 @@ fn a_checked_module_says_whether_it_is_run(#[case] module: &str, #[case] expecte
 }
 
 /// A public nominal type prints as its module declares it, with each type parameter's
-/// variance and the module's type parameters whose arguments tell its instances apart,
-/// and each public associated function prints with its contract.
+/// variance and the module's type parameters whose arguments tell its instances apart, and an
+/// abstract one as its head alone. Each public associated function prints with its contract.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 fn a_checked_module_prints_its_nominal_types() {
@@ -522,6 +557,9 @@ fn a_checked_module_prints_its_nominal_types() {
                 1
             pub type Order:
                 placed(r: Receipt, total: Price)
+            pub abstract type Token:
+                issued(Int)
+            pub abstract type Cents = Int
             impl Box(T):
                 pub def or_else(self, d: T) => T:
                     match self:
@@ -546,8 +584,24 @@ fn a_checked_module_prints_its_nominal_types() {
             pub Price::doubled: Price => Int
             pub type Order:  # one type per argument of Receipt
                 placed(r: Receipt, total: Price)
-            pub Box::or_else: forall (T) {Box(T), T} => T
+            pub abstract type Token
+            pub abstract type Cents
+            pub Box::or_else: forall (T) (Box(T), T) => T
         "}
+    );
+}
+
+/// A member bound by a re-keying constructor prints its collection as written: the
+/// A-normalization temp its collection is bound to is machinery no program mentions.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+fn a_checked_module_prints_a_re_keyed_collection_as_written() {
+    let program = program("pub m = map([((1, 2), 10), ((3, 4), 20)])\n", &[]);
+    let interface = check_program(&mut GlobalContext::default(), &program)
+        .unwrap_or_else(|errors| panic!("{errors:?}"));
+    assert!(
+        interface.contains("pub m: {{Int, Int} where _ in [(1, 2), (3, 4)]} |=> Int"),
+        "{interface}"
     );
 }
 
@@ -597,7 +651,7 @@ fn a_checked_module_prints_its_constants() {
         indoc! {"
             module main
             const param max_rate: Int = …
-            pub limit: Int  # a constant
+            pub limit: Int
             pub type Capped = {Int where _ <= max_rate * 2}  # one type per argument of max_rate
             pub type Tiered = {Int where _ <= (10 if max_rate > 3 else 1)}  # one type per argument of max_rate
         "}
@@ -629,8 +683,8 @@ fn a_contract_writes_a_parameter_with_no_kind_by_name() {
         indoc! {"
             module main
             param T
-            pub wrap: T => T  # callable in a constant
-            pub pick: forall (A) {T, A} => A  # callable in a constant
+            pub wrap: T => T
+            pub pick: forall (A) (T, A) => A
         "}
     );
 }
@@ -695,12 +749,10 @@ fn a_member_after_a_statement_has_its_contract(#[case] file: &str) {
 fn a_def_with_a_mut_parameter_is_written_uncurried() {
     let program = program(
         indoc! {"
-            pub def draw(p: Mut(Int, Txn), amt: Int):
-                with begin():
-                    p := p - amt
-            pub def reset(p: Mut(Int, Txn)):
-                with begin():
-                    p := 0
+            pub def draw(p: Mut(Int), amt: Int):
+                p := p - amt
+            pub def reset(p: Mut(Int)):
+                p := 0
         "},
         &[],
     );
@@ -710,8 +762,8 @@ fn a_def_with_a_mut_parameter_is_written_uncurried() {
         interface,
         indoc! {"
             module main
-            pub draw: {Mut(Int, Txn), Int} => {} causes RunTransaction
-            pub reset: Mut(Int, Txn) => {} causes RunTransaction
+            pub draw: forall (A) (Mut(Int), Int) => {}
+            pub reset: forall (A) Mut(Int) => {}
         "}
     );
 }
@@ -836,7 +888,7 @@ fn cambra_check_prints_an_interface_or_errors() {
         String::from_utf8_lossy(&checked.stdout),
         indoc! {"
             module lib
-            pub total: Int  # a constant
+            pub total: Int
         "}
     );
 
@@ -895,6 +947,42 @@ fn checking_a_file_reports_its_type_errors_past_another_error(
     );
 }
 
+/// Checking a file on its own reports an error in a re-keying constructor's entries at a span:
+/// every node the group-by's expansion copies traces to the call.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::mixed_values("m = map([(1, 2), (2, \"a\")])", "have no common type")]
+#[case::a_wide_entry(
+    "m = map([(1, 10, 100)])",
+    "tuples of different widths are different types"
+)]
+#[case::an_entry_that_is_no_tuple("m = map([1, 2])", "expected {‹?1›, ‹?2›}, found Int")]
+fn checking_a_file_reports_a_re_keying_constructor_s_error(
+    #[case] source: &str,
+    #[case] reported: &str,
+) {
+    let program = program(&format!("{source}\n"), &[]);
+    let Err(errors) = check_program(&mut GlobalContext::default(), &program) else {
+        panic!("expected `{source}` not to check");
+    };
+    let messages: Vec<String> = errors.errors.iter().map(|e| e.message()).collect();
+    assert!(
+        messages.iter().any(|m| m.contains(reported)),
+        "{messages:?}"
+    );
+    let root = program.sources().root();
+    let elsewhere: Vec<(String, Option<chl_parser::ast::Span>)> = errors
+        .errors
+        .iter()
+        .filter(|e| e.span().is_none_or(|span| span.file != root))
+        .map(|e| (e.message(), e.span()))
+        .collect();
+    assert!(
+        elsewhere.is_empty(),
+        "errors outside the checked file: {elsewhere:?}"
+    );
+}
+
 #[rstest]
 #[case::missing(None)]
 #[case::partial(Some("pub broken = 1 +* 2"))]
@@ -948,16 +1036,17 @@ const PRICING: &str = indoc! {"
 const LEDGER: &str = indoc! {"
     import pricing
     param fee: Int
-    pub balance: Mut(Int, Txn) := 0
+    _balance: Cell(Int) := 0
     for amount in [100, 250]:
         with begin():
-            balance += pricing::with_fee(amount, fee)
+            _balance += pricing::with_fee(amount, fee)
+    pub balance = await_final(_balance)
 "};
 
 /// A module that runs `ledger`, so that a run of it runs `ledger` in turn.
 const WALLET: &str = indoc! {"
     run ledger(fee=1) as eu
-    pub total = await_final(eu::balance)
+    pub total = eu::balance
 "};
 
 /// The modules a root reaches through `wallet` or `ledger`.
@@ -969,7 +1058,7 @@ const RUN_MODULES: [(&str, &str); 3] =
 #[rstest]
 #[case::directly(indoc! {"
     run ledger(fee=1) as eu
-    await_final(eu::balance)
+    eu::balance
 "})]
 #[case::through_another_run(indoc! {"
     run wallet as w
@@ -991,11 +1080,11 @@ fn a_check_reaches_the_imports_of_each_module_it_runs(#[case] root: &str) {
 #[case::from_a_root_with_a_parameter(indoc! {"
     param base: Int = 0
     run ledger(fee=1) as eu
-    await_final(eu::balance) + base
+    eu::balance + base
 "})]
 #[timeout(Duration::from_secs(10))]
 fn a_program_runs_a_module_that_imports_another(#[case] root: &str) {
-    check_program_scalar(&program(root, &RUN_MODULES), Value::Int(352));
+    check_program_scalar(&program(root, &RUN_MODULES), Value::int(352));
 }
 
 /// An import of a module that runs another is refused, and the refusal is the only error: the
@@ -1015,4 +1104,41 @@ fn importing_a_module_that_runs_another_reports_only_the_refusal() {
         messages[0].contains("module `wallet` is run, since it runs another module"),
         "{messages:?}"
     );
+}
+
+/// An omitted definition whose declaration leaves a position for inference establishes no
+/// contract, while a healthy export beside it keeps its own.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+fn an_omitted_definition_with_a_partial_declaration_has_no_contract() {
+    let root = indoc! {r#"
+        pub def partial(x: Int, y: _) => Int:
+            1 + "s"
+        pub healthy = 7
+    "#};
+    let result = check_program(&mut GlobalContext::default(), &program(root, &[])).unwrap_err();
+    let interface = result
+        .interface
+        .expect("healthy export establishes a contract");
+    assert!(interface.contains("pub healthy:"), "{interface}");
+    assert!(!interface.contains("pub partial:"), "{interface}");
+}
+
+/// In a failed module, a monomorphic binding whose type is still an inference variable
+/// establishes no contract.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+fn a_binding_of_an_unresolved_parameter_type_has_no_contract_in_a_failed_module() {
+    let root = indoc! {r#"
+        param x: _
+        pub y = x
+        pub healthy = 7
+        pub bad = [1, "a"]
+    "#};
+    let result = check_program(&mut GlobalContext::default(), &program(root, &[])).unwrap_err();
+    let interface = result
+        .interface
+        .expect("healthy export establishes a contract");
+    assert!(interface.contains("pub healthy:"), "{interface}");
+    assert!(!interface.contains("pub y:"), "{interface}");
 }

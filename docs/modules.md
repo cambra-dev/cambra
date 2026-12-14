@@ -44,6 +44,10 @@ member of the shared import or run passed, at the type the Module type gives it 
 not a `Type`](#a-module-type-is-not-a-type)). Specialization and planning see the member, and
 checking against the Module type costs one `let`.
 
+Mut and Feed declarations are private. A module exports a Feed's final collection with an ordinary
+value binding, `pub events = out`. Exported functions may capture and contribute to the private
+Feed. Other modules call those functions to supply input.
+
 ## Pipeline
 
 ```
@@ -84,9 +88,15 @@ each file's parse, the module graph, and the link order. Every compile entry poi
 - **Edges.** The module graph's edges are the top-level `import` and `run` statements, bare or under
   `pub`. Lowering refuses a nested one, and it names no module.
 - **Resolution.** Each module path is resolved once. A path beginning with `std` resolves against
-  the std root, which has no modules until the std root item of the
-  [Implementation stack](#implementation-stack). Any other path resolves through a `ModuleFiles`:
-  `DiskFiles` reads under the root file's directory, and `InMemory` holds text keyed by module path.
+  the std root, the sources under `stdlib/src/` the compiler embeds (`STD_MODULES`). Any other path
+  resolves through a `ModuleFiles`: `DiskFiles` reads under the root file's directory, and
+  `InMemory` holds text keyed by module path.
+- **The prelude.** Loading parses the prelude (`stdlib/prelude.cambra`) as a file of its own after
+  the files the root reaches, so their `FileId`s do not depend on it. Its `import` statements are
+  edges of every module outside the std root, beside the module's own
+  (`LoadedProgram::reaches_prelude`), and the prelude is no module: nothing links or lowers it.
+  Lowering reads its statements as imports of each module it reaches
+  ([The prelude's imports](#the-preludes-imports)).
 - **Disk.** `DiskFiles` matches the root file's name and each component of `a/b/c.cambra` against
   its directory's entries, so a file whose name differs only in case is not the root or the module
   on any file system. A file it already read for another module path, compared by canonical path, is
@@ -101,7 +111,9 @@ each file's parse, the module graph, and the link order. Every compile entry poi
   recovery does not apply, and loading follows none of that file's statements.
 - **Cycles.** Each strongly connected component with a cycle is one error. It names the shortest
   cycle through the component's least module path, with a label at each statement in it. The link
-  order exists only for an acyclic graph.
+  order exists only for an acyclic graph. Lowering still processes independently ordered std
+  modules, so the root's inference can report errors using the operators std declares. User
+  dependencies remain unavailable when a cycle prevents linking them.
 - **Compilation.** Loading's errors come first: every file's parse errors, then missing modules and
   cycles.
 
@@ -124,7 +136,7 @@ Lowering errors are reported once per module, however many runs it has.
 
 Linking creates each run from its module's lowering (`ProgramLowering::create`):
 
-1. **Copy** the chain. `Clone` mints fresh node ids and records each copy for provenance.
+1. **Copy** the chain. `duplicate` mints fresh node ids and records each copy for provenance.
 2. **Create each run it declares**, at its `Run` node, and put its chain there around the rest of
    the module (`ProgramLowering::expand_runs`).
 3. **Uniquify** the copy with the run's home, in a scope that maps each spelling through a
@@ -226,7 +238,7 @@ a user's `` `some `` builds that module's own tag.
   declares state whose type arguments are distinct types spelled alike are refused at the second
   `import` (`ProgramLowering::shared_import`).
 - **`Mut` parameters.** A call to an imported `def` with a `Mut` parameter, qualified or through
-  `use`, takes the curried shape the `def` lowers to.
+  `use`, passes a bare mutable variable as that argument, as a call to a local one does.
 - **Labels.** An unqualified label belongs to the module that writes it, `this::` spells the same
   label, and `m::` qualifies the label of the module `m` names. A nominal type's constructor is not
   a label, so `Option::some` is the same in every module
@@ -268,11 +280,13 @@ a user's `` `some `` builds that module's own tag.
 - **A run performs its module's whole top level**: its state, loops, sources, and sinks. Lowering
   declares a sink (`LoweringContext::declared_sinks`), and creating a run registers it keyed by the
   run path, `eu::out` (`LoweringContext::register_sinks`). The program's tail reads it through the
-  binder the run's chain minted (`LoweringContext::run_sink_names`). A run's mutable variables are
-  labeled by run path in history records, so two runs keep two histories.
-- **A run's feed is fed through its run name.** `a::events << e` feeds the run's public feed, as
-  `events << e` does inside it: a feed's target may be qualified (`feed_target`). Declaring a
-  public feed makes its module a run, so no import name reaches a feed.
+  compiler reference the run's chain binds. A run's mutable variables are labeled by run path
+  in history records, so two runs keep two histories.
+- **A run exports ordinary value bindings.** With a private `out: Feed(_)` and `pub events = out`,
+  `a::events` reads the run's final collection. An input function such as `a::emit(e)` contributes
+  through the private place. Exporting a writer keeps that Feed's `Append` effect beyond the
+  module's top level and requires a run. A private Feed used wholly inside the module has its
+  contributions discharged at that scope; declaring one alone does not require a run.
 - **Routes are unique across runs.** Creating a run registers its routes. A route two runs serve is
   an error at the second `run` statement, with a note at the first. A route's address is a
   constant, so a module takes it from a `const` parameter and each run serves the address its
@@ -284,6 +298,9 @@ a user's `` `some `` builds that module's own tag.
   when it has none ([ir.md, "`Abstract` — a value known only by its
   type"](../src/ccl/design/ir.md#abstract--a-value-known-only-by-its-type)). The interface records
   each parameter's annotation and whether it has a default.
+  A place parameter takes an explicit `&place` argument and borrows that place for the run
+  ([Places and values](chl-spec.md#places-and-values)). Its compiler binding retains the place;
+  an ordinary use in the module reads its value.
   A `run` statement binds each argument above its `Run` node under `argument_name`'s
   double-underscore name, `__run::eu::port`, at the parameter's annotated type spelled through the
   run name, so a mismatch is reported at the argument. Creating the run points each parameter with
@@ -310,12 +327,19 @@ a user's `` `some `` builds that module's own tag.
   binding's result, so an importer's read reports the same reason.
 - **A `def` whose body is a constant over its parameters may be called in a constant.**
   `settle_constants` reads each `def` too (`LoweringContext::const_function`): its parameters are
-  `ConstParam`s, its local `=` bindings and its value are terms over them, and it states no clause
-  and takes no `Mut` parameter. A call in a constant substitutes its arguments' terms into the
-  function's (`ConstFunction::applied`), so `plus(4)` and `5` reach one type. A call of a function
-  that may not be called reports the cached reason at the call (`Refused::of_function`), and the
-  interface records each public `def`'s result, read through `m::f` or a `use` name with the
-  importer's `const` arguments substituted.
+  `ConstParam`s, its local `=` bindings and its value are terms over them, and it takes no `Mut`
+  parameter. A call in a constant substitutes its arguments' terms into the function's
+  (`ConstFunction::applied`), so `plus(4)` and `5` reach one type. A call of a function that may
+  not be called reports the cached reason at the call (`Refused::of_function`), and the interface
+  records each public `def`'s result, read through `m::f` or a `use` name with the importer's
+  `const` arguments substituted.
+- **A function a constant calls requires and causes nothing, as inference infers it.** Lowering
+  records each read that requires a constant with every function its term calls
+  (`RequiredConstant`). Once the module's inference has run, its check refuses such a read at the
+  read when a function it calls states a requirement or an effect in its contract
+  (`constant_capability_errors`), and records what each public `def` and constant calls, for the
+  checks of the modules that read them. The root of a compiled program is checked the same way
+  against the linked program's inference.
 - **A type parameter is an alias of a declared `Type::Param`** from its statement down, as a `def`'s
   is, and binds no `let` (`LoweringContext::declare_type_parameter`). The interface records its
   bound and its default. A `run` statement's type arguments are lowered ahead of the module's
@@ -340,9 +364,9 @@ top-level member, public and private, so that `m::hidden` can say the member is 
 
 | Member | Recorded |
 | --- | --- |
-| value, `def`, mutable variable, feed | its visibility, its statement, and for a `def` whether it takes a `Mut` parameter |
+| value, `def`, mutable variable, feed | its visibility and its statement |
 | type alias | its visibility, its statement, and its type as its module lowered it |
-| nominal type | its declaration, visibility and statement, and each associated function's visibility, statement and arity, and whether it is a method (`NominalMember`) |
+| nominal type | its declaration, whose constructors are its module's alone when it is `abstract` (`NominalDecl::is_abstract`), its visibility and statement, and each associated function's visibility, statement and arity, and whether it is a method (`NominalMember`) |
 | trait | its declaration, visibility and statement (`TraitMember`) |
 | member bound to a module, `pub audit = a` | its visibility, its statement, and the module it is bound to, as its module spells it |
 | parameter | its annotation, Module type, or bound, and whether it has a default |
@@ -350,18 +374,17 @@ top-level member, public and private, so that `m::hidden` can say the member is 
 The interface holds no contract. A module's check infers its members' contracts (`check_module`),
 and `cambra check` prints them with the interface (`Interface::written`).
 
-A `def` with a `Mut(…)` or `Feed(…)` parameter lowers as a curried chain, and its call sites
-must match (`LoweringContext::history_param_fns`). The interface carries that shape so a user's call site lowers
-correctly: a qualified callee reads it from the member, and a `use` name of such a `def` is
-registered in `history_param_fns` when its module begins lowering.
+A borrow is written `&x` at the call, through a qualified name, a `use` name or a function field
+alike, so lowering a call needs no callee registry, and the interface records nothing about a
+member's parameters for its callers' lowering.
 
 Each module is lowered with fresh block state. Every spelling-keyed map in `LoweringContext`
-(`transactional_vars`, `type_aliases`, `history_param_fns`, `shadow_depth`, `nominal_types`,
+(`transactional_vars`, `type_aliases`, `shadow_depth`, `nominal_types`,
 `associated_functions`, `used_nominal`, `traits`) covers one module. The
-entries a module seeds from interfaces and from its parameters' Module types, `Txn` members in
-`transactional_vars` and `Mut`- and `Feed`-parameter functions in `history_param_fns`, are keyed
-by qualified spelling. The `MutWrite` shape a `:=` to one lowers to then applies to `eu::stock` and
-`audit::stock` exactly as it applies to `stock` inside its own module.
+transactional members a module seeds from interfaces and its parameters' Module types are keyed
+by qualified spelling in `transactional_vars`. The gate on reads outside a transaction and the
+`MutWrite` shape then apply to `eu::stock` and
+`audit::stock` exactly as they apply to `stock` inside its own module.
 
 A module with no syntax tree or an uncontained lowering error has no usable interface. A
 reference or a `use` item into it adds no error: that module's errors account for it. Contained
@@ -461,14 +484,17 @@ type parameter and `const` parameter it reaches joins the type's identity.
 `cambra check` prints each public type as its module declares it, with each type parameter's
 variance and the module's type parameters whose arguments tell its instances apart, and each
 public associated function with its contract (`NominalMember::written`). A contract writes the
-module's own nominal types by name and another module's qualified by it (`chl_type_in`).
+module's own nominal types by name and another module's qualified by it (`chl_type_in`). A nominal
+type's anonymous arguments follow its written ones past a `;`, and a type's head writes its
+anonymous parameters the same way
+([Anonymous parameters](../src/ccl/design/nominal-types.md#anonymous-parameters)).
 
 ### Traits and instances across modules
 
 A trait is a member of its module, and its declaration records the module's path
 (`TraitDecl::module`), so two modules' traits of one name are two traits. A module names a trait
-it declares, a compiler trait, one a `use` name reaches (`Reached::Trait`), or a public one of the
-module a qualifier names (`Qualifier::reach_trait`), as in `shapes::Area(S)`
+it declares, one a `use` name reaches (`Reached::Trait`), the prelude's included, or a public one
+of the module a qualifier names (`Qualifier::reach_trait`), as in `shapes::Area(S)`
 (`LoweringContext::resolve_trait`). A summon, a requirement and an instance's head name a trait the
 same way, and an `impl` head naming one is refused (`LoweringContext::names_a_trait`).
 
@@ -535,18 +561,10 @@ argument's members are those of the run or shared import it names, or, for a par
 those of that parameter's argument (`module_names`). A default names an import, checked while the
 module lowers and taken by a run that passes no argument.
 
-A polymorphic entry's `let` carries its polymorphic type, as a `def` with type parameters does. A
-feed entry, `Feed(T)`, is a feed handle with its domain left to inference, and `audit::events << e`
-feeds the argument's feed through the `let`.
-
-A transactional variable's entry, `stock: Mut(V, Txn)`, declares a variable rather than binding a
-`let`, since no `let` binds a `Mut`. Where the module is checked on its own, that declaration
-stands for the argument's variable, and the module reaches it as `p::stock`. Creating a run removes
-it and resolves the spelling `p::stock` to the argument's variable itself (`mut_entries`), so a
-write through the parameter writes the argument's history. In its place a function nothing calls
-writes and reads the variable at `V` (`rebind_mut_entry`), which checks the argument's value type
-is `V` both ways, as `Mut` is invariant. A binding exported in an interface carries its
-spelling and its view, so a module reaching `h::k` reaches what `k` does in `h`.
+A polymorphic entry's `let` carries its polymorphic type, as a `def` with type parameters does.
+Feed outputs are ordinary collection entries; input functions carry contributions into their
+module. A binding exported in an interface carries its spelling and its view, so a module
+reaching `h::k` reaches what `k` does in `h`.
 
 A type member of a Module type is a `TypeEntry`, an alias for the entries after it. An exact one,
 `Name = T`, is `T`. An abstract one, `Name <: T` or `Name: K`, is a declared `Type::Param`, and
@@ -578,21 +596,42 @@ Freshening
 `import n use T` for a type alias declares `T` in `m`'s `type_aliases` with `n`'s type spelled
 through `n`, in scope throughout `m` (`LoweringContext::begin_module`).
 
+### The prelude's imports
+
+The prelude's `import` statements are imports of every module outside the std root
+([chl-spec.md, "9.16 The std root"](chl-spec.md#916-the-std-root)). `LoadedProgram::prelude_for`
+answers them for each module the prelude reaches, and `import_keys`, `interfaces` and
+`module_scope` read them ahead of the module's own statements, so a prelude import reaches its
+shared import as any import does.
+
+- **No import name.** A prelude import binds its module under `<prelude>::std`
+  (`prelude_qualifier`). A qualifier is one identifier, so no module spells that name, and the
+  module's own names, an `import std` included, may take the module's.
+- **Shadowed `use` names.** `module_scope` adds a prelude `use` item after the module's own, and
+  only where the module binds no member, parameter, import name, run name or `use` name of its
+  spelling. A member spelled like a prelude name is therefore no error, as one spelled like a `use`
+  name is.
+- **Unread members link nothing.** Linking drops each binding of a std module's shared import that
+  the program does not read (`drop_unread_std_imports`), so a program that names no member of a
+  prelude module lowers to the tree it would have without the prelude.
+
 ### Intrinsics resolve by identity
 
 The std root ([chl-spec.md, "9.16 The std root"](chl-spec.md#916-the-std-root)) is CHL source
-embedded in the binary. A std file has a `FileId` and a path like any other, `<std>/http.cambra` for
-`std::http`, so an error inside it renders against its source. The `http` status helpers are
-ordinary CHL functions there.
+embedded in the binary. Each file has a `FileId` and a path, such as `<std>/std/http.cambra`, so
+errors inside it render against its source.
 
-A std module may bind an intrinsic, meaning a builtin source, sink constructor, or special form. The
-interface records the member as that intrinsic. Lowering recognizes a special form by what the
-callee resolves to: `reqs, resps = http::serve(…)` is the `http_serve` tuple form because
-`http::serve` resolves to the intrinsic.
+`import std::http` provides shared nominal `Header`, `Request`, and `Response` types and pure
+response helpers. `run std::http::serve(…) as server` exposes `server::Reqs`, `server::requests`,
+and `server::respond(values: server::Reqs |=> http::Response)`. The embedded run module declares
+its key type, request source and private response Feed with `@Builtin`, and the compiler supplies
+each from the run's address. `respond` defines the complete response function once; no writable
+place is exported.
 
-An address argument of `http::serve` is a constant, as of `http_serve`. Route uniqueness across
-runs is checked as linking creates each run ([Runs](#runs)), since two runs of one module may serve
-one address.
+Address arguments are constants. Linking substitutes them in route source names, including
+source-domain types in exported aliases and annotations. Nested forwarding modules preserve
+this substitution. Checking a module uses unopened sources, while each concrete root run opens
+its route and checks route uniqueness ([Runs](#runs)).
 
 ### Registries keyed by spelling
 
@@ -657,7 +696,7 @@ inlined or the run tree assembled:
 
 | Pass | What it can refuse |
 | --- | --- |
-| inlining (`Phase::Inline`), then `check_transact_rejections` | the mutable-variable checks: a nested transaction, a block that writes only induction variables, an induction variable written under a branch in a block, a reference after `await_final` |
+| inlining (`Phase::Inline`), then `check_transact_rejections` | the mutable-variable checks: a nested transaction, a transaction that writes only induction variables, an induction variable written under a branch inside a transaction, a reference after `await_final` |
 | the transaction phase (`Phase::Transact`) and `mut_elim` (`Phase::Letrec`) | recurrence shapes they do not support |
 | channelization (`Phase::Channelize`) | a feed whose contributions do not route |
 | lambda elimination, planning | shapes the planner cannot emit dataflow for |
@@ -682,8 +721,9 @@ linked as though it were the root, with its own parameters abstract:
 - **The module's chain**, copied. A value parameter, and each value entry of a Module-typed
   parameter, is a `let` of `Abstract` at its type, a value known only by its type
   ([ir.md, "`Abstract` — a value known only by its
-  type"](../src/ccl/design/ir.md#abstract--a-value-known-only-by-its-type)). A feed entry is a `let`
-  of `Defer`. A default with an annotation is checked against it.
+  type"](../src/ccl/design/ir.md#abstract--a-value-known-only-by-its-type)). A place parameter is
+  abstract at its place type. Public Module entries are values. A default with an annotation is
+  checked against it.
 - **Its type parameters** are opened for the whole check (`infer::check_module`). `T <: B`, and an
   abstract type member of a Module-typed parameter, is an opened parameter, opaque apart from its
   bound. A bare `T` is one inference variable at the module's level.
@@ -784,9 +824,7 @@ with its type, bound, or Module type, then each public member in the order decla
 prints established contracts alongside its diagnostics and exits unsuccessfully. Values whose
 omitted definitions establish no complete contract are absent from this partial interface. A value's
 contract is its annotation or the type it infers, a generalized one's written as a diagnostic writes
-an inferred polymorphic type, joins and all. A `def` with a `Mut` parameter lowers curried and is
-written as its callers apply it, one function of the tuple of its parameters
-(`Contract::uncurried`). Inference notes a generalized member's scheme while it is live
+an inferred polymorphic type, joins and all. Inference notes a generalized member's scheme while it is live
 (`Typing::note_scheme`), and a monomorphic member's type is the one its uses settled. A type
 parameter with no kind written is one inference variable for the whole check, and a contract writes
 that variable as the parameter (`write_opened`), so `def wrap(x): id(x)` over `def id(x: T) => T`
@@ -899,16 +937,20 @@ path, and text. The `file` of every `span` on the wire indexes `sources`
 at a time, with a file list. Clicking a node in another pane opens the file its span points into. A
 node of a member also names its run.
 
-This moves every golden wire fixture. The re-bless procedure is in
-[web/CLAUDE.md](../web/CLAUDE.md). Until then, a program of several modules gets the degraded
-payload, with a diagnostic saying the inspector shows one file.
+This changes the wire shape, so both validators change with it
+([web/CLAUDE.md](../web/CLAUDE.md#wire-shape-changes)). Until then, a program of several modules
+gets the degraded payload, with a diagnostic saying the inspector shows one file. The std root's
+files do not count: a program of one module and the std modules it reaches gets the full payload,
+and a node's spans in a std module's file do not ship.
 
 ---
 
 ## Worked example: two storefronts and an audit log
 
-The example uses **[Decided]** surface that is not implemented (`Feed(…)` declarations, `in`
-guards, `!`) and surface this design adds.
+The example uses private Feed declarations, exported collection reads, an input function that
+writes a root cell, and complete HTTP response comprehensions. The deployment supplies
+its order-body decoder as a function parameter; HTTP transport supplies UTF-8 Strings
+([chl-spec.md, "7.3 Sources"](chl-spec.md#73-sources)).
 
 `catalog.cambra`, a library:
 
@@ -920,86 +962,106 @@ pub def sale_price(item: Item, qty: Int) => Dollars:
     max([(item.price * qty) // 2, item.cost * qty])
 ```
 
-`audit_api.cambra`, a library holding the interface as a type:
+`audit_api.cambra`, a library holding the event type:
 
 ```python
 pub Event = {app: String, event: String}
-pub AuditLog = Module{events: Feed(Event)}
 ```
 
-`audit.cambra`, a runnable module whose Module type is a subtype of `AuditLog`:
+`audit.cambra`, a runnable module that keeps the events it receives:
 
 ```python
 import std::http
 import audit_api use Event
 
-pub events: Feed(Event)
+log: Cell(List(Event)) := []
 
-reqs, resps = http::serve("9000", "GET", "/events")
-for req in reqs:
-    resps[req.http::id] = [e.audit_api::app + ": " + e.audit_api::event for e in events]
+pub def receive(events):
+    for e in events:
+        with begin():
+            log := log ++ [e]
+
+run std::http::serve(port="9000", method="GET", path="/events") as endpoint
+
+def show(req: http::Request) => http::Response:
+    entries = with begin():
+        [e.audit_api::app + ": " + e.audit_api::event for e in log]
+    http::ok_text(str(entries))
+
+endpoint::respond([show(req) for req in endpoint::requests])
 ```
 
-`storefront.cambra`, a runnable module with parameters:
+`storefront.cambra`, a runnable module with parameters that exports its events:
 
 ```python
 import std::http
 import catalog
-import audit_api
+import audit_api use Event
 
 const param port: String
 param region: String
-param audit: audit_api::AuditLog
+param decode_order: String => {sku: String, qty: Int}
 
 items: Map(String, catalog::Item) = [
-    "tee" -> (catalog::price=25, catalog::cost=11),
-    "mug" -> (catalog::price=12, catalog::cost=5),
+    "tee": (catalog::price=25, catalog::cost=11),
+    "mug": (catalog::price=12, catalog::cost=5),
 ]
-stock: Mut(Map(String, Int), Txn) := ["tee" -> 500, "mug" -> 200]
+stock: Cell(Map(String, Int)) := ["tee": 500, "mug": 200]
+_events: Feed(Event)
+pub events = _events
 
-order_reqs, order_resps = http::serve(port, "POST", "/order")
+run std::http::serve(port=port, method="POST", path="/order") as orders
 
-for req in order_reqs:
-    order = req.http::body
+def handle(req: http::Request) => http::Response:
+    order = decode_order(req.body())
     result = with begin():
         if order.sku in items and order.sku in stock:
             s = stock[order.sku]!
             if s >= order.qty:
                 stock[order.sku] := s - order.qty
-                audit::events << (audit_api::app=region, audit_api::event="order " + order.sku)
+                _events << (audit_api::app=region, audit_api::event="order " + order.sku)
                 str(catalog::sale_price(items[order.sku]!, order.qty))
             else:
                 "out of stock"
         else:
             "unknown item"
-    order_resps[req.http::id] = result
+    http::ok_text(result)
+
+orders::respond([handle(req) for req in orders::requests])
 ```
 
 `deploy.cambra`, the root:
 
 ```python
+param decode_order: String => {sku: String, qty: Int}
 run audit
-run storefront(port="8080", region="eu", audit=audit) as eu
-run storefront(port="8081", region="us", audit=audit) as us
+run storefront(port="8080", region="eu", decode_order=decode_order) as eu
+run storefront(port="8081", region="us", decode_order=decode_order) as us
+audit::receive(eu::events ++ us::events)
 ```
 
 What each rule contributes:
 
 - `catalog` is shareable, so `storefront` imports it, and both storefront runs reach its one
   shared import.
-- `storefront` checks alone: its parameters are typed by their annotations. Each `run` checks its
-  arguments: the run `audit` has an `events` member of type `Feed(audit_api::Event)`, so its Module
-  type is a subtype of `AuditLog` by width.
-- `items` and `stock` belong to each run: `eu::stock` and `us::stock` are two variables.
-- `eu` and `us` feed one `audit::events`, because the root hands both the same run.
-- Labels from another module are qualified: `catalog::price`, `audit_api::app`, `req.http::body`.
-  The request body's `sku` and `qty` are written unqualified, which assumes the **[Open]** rule for
-  data from outside the program gives them to the handler's module ([chl-spec.md, "9.12 Field
-  labels and tags belong to a module"](chl-spec.md#912-field-labels-and-tags-belong-to-a-module)).
+- `storefront` checks alone: its parameters are typed by their annotations, and each `run` checks
+  its arguments.
+- `items`, `stock` and `_events` belong to each run: `eu::stock` and `us::stock` are two
+  variables, and `eu::events` and `us::events` two collections.
+- A module exports values and takes input through functions. Each storefront exports its events,
+  and the root passes them to `audit::receive` in a call below the runs, so no run's arguments
+  name a run below it ([chl-spec.md, "9.11 The module graph"](chl-spec.md#911-the-module-graph)).
+- An order's event is fed inside its transaction, so a denied order records none.
+- `receive` writes each event into `log` in a transaction, and the `/events` handler reads `log`
+  in a transaction of its own. A request is answered with the events committed before its
+  transaction. A handler reading the whole of `events` instead would wait for the feed to be
+  complete, which a live store never is.
+- Labels from another module are qualified: `catalog::price`, `audit_api::app`.
 - The routes are `8080 POST /order`, `8081 POST /order`, and `9000 GET /events`, distinct after
   linking binds each run's `port`.
-- A reload adding `run storefront(port="8082", region="ap", audit=audit) as ap` starts a third store
-  with its initial stock. Removing `us` needs `@Discard run storefront as us`.
+- A reload adding `run storefront(port="8082", region="ap", decode_order=decode_order) as ap`
+  starts a third store with its initial stock, and the root passes `ap::events` to
+  `audit::receive` as well. Removing `us` needs `@Discard run storefront as us`.
 
 ---
 
@@ -1015,8 +1077,9 @@ The work that remains, one PR per item, each updating the spec and design docs i
    wrote, which needs a named wrapper type that every comparison looks through, and a diagnostic
    eliding the qualifier on its own module's members, which needs a diagnostic's text formatted once
    the error has a location ([Names carry their home](#names-carry-their-home)).
-4. **The std root.** `std::http` as a std module, intrinsics recognized by identity, `http_serve`
-   removed.
+4. **The std root.** `std::http` exports shared nominal values through an import;
+   `std::http::serve` exports a route's request domain and response connection through a run.
+   Its `@Builtin` request source and response Feed stay private to the embedded run module.
 5. **Hot reload.** Bundles on the control port, the run-tree diff, `@RenamedFrom` on runs,
    qualified `@LoadFrom` loads, `@Discard`.
 6. **No trailing expressions**, once an output sink exists. The compiler's own test harness keeps
@@ -1041,7 +1104,7 @@ the [Implementation stack](#implementation-stack).
 - **Trait requirements in generalized types.** A requirement a body places on a generic parameter is
   part of the inferred type, so a use that fails it is rejected at the use.
 - **Refinements over mutable state.** A refinement whose predicate reads a mutable variable,
-  `{String where _ in stock.keys()}` over `stock: Mut(Map(String, Int), Txn)`, names a key set that
+  `{String where _ in stock.keys()}` over `stock: Cell(Map(String, Int))`, names a key set that
   changes with each commit. The compiler cannot name a mutable map's key set in a type today, in one
   file or several. Needed for a per-run type such as `InStock` ([chl-spec.md, "9.7 Importing
   asserts a shareable module"](chl-spec.md#97-importing-asserts-a-shareable-module)).
@@ -1053,9 +1116,6 @@ the [Implementation stack](#implementation-stack).
   value. Comparing an omitted argument with one equal to its default needs the default evaluated
   at link time too: until then they reach two shared imports, where chl-spec.md's
   "9.2 Imports" has them reach one ([Imports](#imports)).
-- **`Feed(…)` declarations** ([chl-spec.md, "8.4 Feeds are the second form of
-  mutability"](chl-spec.md#84-feeds-are-the-second-form-of-mutability)), for a public feed with no
-  initializer.
 - **A user-facing output sink**, since trailing expressions are removed. The spec defines no sink a
   script can write to ([chl-spec.md, "10. Sinks"](chl-spec.md#10-sinks)).
 - **`rec` bindings**, for cycles in the module graph ([chl-spec.md, "13. Reserved for future

@@ -81,6 +81,29 @@ function clamp(x: number, lo: number, hi: number): number {
   return x < lo ? lo : x > hi ? hi : x;
 }
 
+/** The source bytes `[start, end)`, as text. Spans are byte offsets. */
+export function spanText(source: string, start: number, end: number): string {
+  return new TextDecoder().decode(enc.encode(source).slice(start, end));
+}
+
+/** The byte offset at which each line of `text` starts, the first line's 0 first. */
+export function byteLineStarts(text: string): number[] {
+  const starts = [0];
+  let byte = 0;
+  for (const ch of text) {
+    byte += enc.encode(ch).length;
+    if (ch === "\n") starts.push(byte);
+  }
+  return starts;
+}
+
+/** The 0-based line holding byte `offset`, against `byteLineStarts`' answer. */
+export function lineIndexOf(offset: number, starts: readonly number[]): number {
+  let line = 0;
+  for (let i = 0; i < starts.length && starts[i] <= offset; i++) line = i;
+  return line;
+}
+
 /**
  * The word-shaped token containing `charOffset`, or that single character when
  * it is not part of one.

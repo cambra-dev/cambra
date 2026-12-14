@@ -123,7 +123,7 @@ fn await_reloaded_frame(socket: &mut WebSocket<TcpStream>, deadline: Instant) {
 
 /// A reload of `main` replaces the served payload with the new version's, and
 /// creating another branch does not.
-#[test]
+#[rstest::rstest]
 fn the_served_payload_follows_a_reload_of_main_and_no_other_branch() {
     let inspect = reserve_test_port();
     let launched = launch_under_control_with(
@@ -170,7 +170,7 @@ fn the_served_payload_follows_a_reload_of_main_and_no_other_branch() {
 /// After a reload of `main`, probe frames carry the new version, and
 /// `/api/snapshot` already serves that version when the first such frame
 /// arrives (`src/inspector_model/design.md`, "A reload of main is followed").
-#[test]
+#[rstest::rstest]
 fn probe_frames_follow_a_reload_of_main_after_the_payload_does() {
     let inspect = reserve_test_port();
     let mut launched = launch_under_control_with(
@@ -214,7 +214,7 @@ fn probe_frames_follow_a_reload_of_main_after_the_payload_does() {
 /// The first version can publish a frame of its own before the reload. Each
 /// constant's first reading carries its row, and the driver takes it with
 /// probing on when the client connects before the driver's first pass.
-#[test]
+#[rstest::rstest]
 fn a_reload_of_main_publishes_a_frame_before_any_input() {
     let inspect = reserve_test_port();
     let launched = launch_under_control_with(
@@ -395,8 +395,8 @@ fn port_zero_prints_the_port_the_os_picked() {
     std::fs::create_dir_all(&dir).expect("scratch dir");
     let source = dir.join("v1.cambra");
     std::fs::write(&source, "[line for line in stdin()]\n").expect("write v1");
-    let mut program = RunningProgram {
-        child: crate::it::cli::command()
+    let mut program = RunningProgram::from_child(
+        crate::it::cli::command()
             .args(["--inspect=0", "--control=0"])
             .arg(&source)
             .stdin(Stdio::piped())
@@ -405,7 +405,7 @@ fn port_zero_prints_the_port_the_os_picked() {
             .spawn()
             .expect("spawn cambra"),
         dir,
-    };
+    );
     let err = program.child.stderr.take().expect("piped stderr");
     let (lines, banners) = mpsc::channel();
     thread::spawn(move || {

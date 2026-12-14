@@ -1,5 +1,5 @@
 //! Generated pairs: every type-compatible (skeleton, filler) program, run through both the
-//! compiler and the differential interpreter.
+//! compiler, as a dispatched run, and the differential interpreter.
 //!
 //! A compiler defect is often one feature inside another: a collection under a feed, a
 //! record holding a collection, a comprehension inside a loop. So the unit here is a
@@ -17,21 +17,23 @@
 //!   construction, whatever the program;
 //! - a disagreement between compiler and interpreter is a wrong answer.
 //!
-//! Outcomes are classified by mechanism: any `CompileError` is a rejection, whether its
-//! message states a gap or reports a compiler bug, and a sink the compiled program could not
-//! read counts as a panic. An interpreter refusal is a gap in the differential interpreter,
-//! except where `docs/chl-spec.md` leaves the program's value undefined: there the refusal is
-//! the answer, and the compiler's is not compared. [`UNDEFINED`] names those cells.
+//! Outcomes are classified by mechanism: any `CompileError` is a rejection, whether its message
+//! states a gap or reports a compiler bug, and so is the planner's refusal of the dispatched run. A
+//! sink the compiled program could not read counts as a panic. Two dispatched runs, at morsels of
+//! one row and of every row, that answer differently are an outcome of their own, compared with no
+//! interpreted value. An interpreter refusal is a gap in the differential interpreter, except where
+//! `docs/chl-spec.md` leaves the program's value undefined: there the refusal is the answer, and
+//! the compiler's is not compared. [`UNDEFINED`] names those cells.
 //!
 //! Two tests run the grid:
 //!
-//! - `grid_agrees` runs every cell and fails on any outcome other than agreement, except at the
-//!   cells [`UNDEFINED`] lists and the cells [`BROKEN`] lists, which it holds to the outcome kind
-//!   each entry records: a fix that makes one agree removes its entry, and a change that makes
-//!   one fail another way updates its kind.
-//! - `full_grid` is ignored by default. It runs every cell and reports the failures grouped by
-//!   cause, with a count, sample cells and the first sample's detail, and lists the
-//!   [`UNDEFINED`] cells apart:
+//! - `grid_agrees` runs every cell at one morsel size and fails on any outcome other than
+//!   agreement, except at the cells [`UNDEFINED`] lists and the cells [`BROKEN`] lists, which it
+//!   holds to the outcome kind each entry records. A fix that makes a cell agree removes its
+//!   entry, and a change that makes it fail another way updates its kind.
+//! - `full_grid` is ignored by default. It runs every cell at one row and at all rows per morsel,
+//!   reports failures grouped by cause with counts and samples, and lists the [`UNDEFINED`] cells
+//!   apart:
 //!   `cargo test -p cambra --lib generated_pairs::full_grid -- --ignored --nocapture`.
 
 use crate::it::differential;
@@ -42,7 +44,7 @@ use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use chl_interp::Value;
-use differential::{Compiled, run_compiled, run_interpreted};
+use differential::{Compiled, Dispatched, dispatch, run_dispatched, run_interpreted};
 use indoc::indoc;
 use panic_message::panic_message;
 
@@ -52,14 +54,19 @@ use panic_message::panic_message;
 /// outside this list and [`UNDEFINED`] to agreement and every cell here to its kind, so a fix
 /// that makes one agree removes it, and a cell that starts failing another way fails the grid.
 const BROKEN: &[(&str, &str, &str)] = &[
-    ("loop_source_in_loop", "cond_coll", "CompilerPanics"),
+    ("groups3_source", "dup_union", "CompilerRejects"),
+    ("groups3_source", "union", "CompilerRejects"),
     ("loop_source_in_loop", "dup_union", "CompilerRejects"),
     ("loop_source_in_loop", "union", "CompilerRejects"),
-    ("nested_mut_source", "cond_coll", "CompilerPanics"),
+    ("nested3_mut_source", "dup_union", "CompilerRejects"),
+    ("nested3_mut_source", "generator_coll", "CompilerRejects"),
+    ("nested3_mut_source", "map_entry", "InterpreterGap"),
+    ("nested3_mut_source", "map_lit", "InterpreterGap"),
+    ("nested3_mut_source", "union", "CompilerRejects"),
     ("nested_mut_source", "dup_union", "CompilerRejects"),
-    ("nested_mut_source", "generator_coll", "CompilerPanics"),
-    ("nested_mut_source", "map_arrow", "CompilerPanics"),
-    ("nested_mut_source", "map_lit", "CompilerPanics"),
+    ("nested_mut_source", "generator_coll", "CompilerRejects"),
+    ("nested_mut_source", "map_entry", "InterpreterGap"),
+    ("nested_mut_source", "map_lit", "InterpreterGap"),
     ("nested_mut_source", "union", "CompilerRejects"),
     ("record_in_list", "comp_sum", "CompilerRejects"),
     ("record_in_list", "filtered_sum", "CompilerRejects"),
@@ -144,7 +151,7 @@ enum Ty {
     Rows,
     /// A function from an integer to an integer.
     IntFn,
-    /// A transactional mutable variable. Nothing evaluates to one, so it names what a binder
+    /// A root cell. Nothing evaluates to one, so it names what a binder
     /// denotes and never what a hole wants or a filler produces; `no_hole_wants_a_store`
     /// holds that.
     TxnStore,
@@ -191,7 +198,7 @@ enum Outcome {
     /// program completed with a sink that could not state a value.
     CompilerPanics(String),
     /// The compiler answered a `CompileError`, whether it states a gap or reports a compiler
-    /// bug.
+    /// bug, or the planner refused the dispatched run.
     CompilerRejects(String),
     /// The interpreter does not cover the program. Carries the interpreter's reason and the
     /// value the compiler produced, which the report shows beside the reason.
@@ -201,11 +208,14 @@ enum Outcome {
     InterpreterPanics(String),
     /// The compiled program did not complete, so its sink holds a partial value.
     DidNotFinish,
+    /// The dispatched runs at morsels of one row and of every row answered differently. Carries
+    /// both answers rendered.
+    MorselsDisagree(String),
 }
 
 impl Outcome {
     /// Every kind [`Self::kind`] answers.
-    const KINDS: [&'static str; 7] = [
+    const KINDS: [&'static str; 8] = [
         "Agrees",
         "Disagrees",
         "CompilerPanics",
@@ -213,6 +223,7 @@ impl Outcome {
         "InterpreterGap",
         "InterpreterPanics",
         "DidNotFinish",
+        "MorselsDisagree",
     ];
 
     /// The outcome without its detail, for tallying.
@@ -225,6 +236,7 @@ impl Outcome {
             Outcome::InterpreterGap(..) => "InterpreterGap",
             Outcome::InterpreterPanics(_) => "InterpreterPanics",
             Outcome::DidNotFinish => "DidNotFinish",
+            Outcome::MorselsDisagree(_) => "MorselsDisagree",
         }
     }
 
@@ -235,7 +247,8 @@ impl Outcome {
             | Outcome::CompilerPanics(d)
             | Outcome::CompilerRejects(d)
             | Outcome::InterpreterGap(d, _)
-            | Outcome::InterpreterPanics(d) => d,
+            | Outcome::InterpreterPanics(d)
+            | Outcome::MorselsDisagree(d) => d,
         }
     }
 }
@@ -512,7 +525,7 @@ fn skeletons() -> Vec<Skeleton> {
         // after the write reads its own write.
         Skeleton { name: "txn_write_rhs", hole: Ty::Int, scope: &[("pool", Ty::Int), ("r", Ty::Int)], body: indoc! {r#"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [1, 2]:
                 with begin():
                     pool := {}
@@ -521,7 +534,7 @@ fn skeletons() -> Vec<Skeleton> {
         // A guard reading the store decides on the in-context value the write replaces.
         Skeleton { name: "txn_guard", hole: Ty::Bool, scope: &[("pool", Ty::Int), ("r", Ty::Int)], body: indoc! {r#"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [1, 2]:
                 with begin():
                     if {}:
@@ -530,7 +543,7 @@ fn skeletons() -> Vec<Skeleton> {
         "#}},
         Skeleton { name: "txn_reply", hole: Ty::Int, scope: &[("pool", Ty::Int), ("r", Ty::Int)], body: indoc! {r#"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [1, 2]:
                 with begin():
                     pool := pool - r
@@ -540,7 +553,7 @@ fn skeletons() -> Vec<Skeleton> {
         // the path that writes nothing commits its reads and has a value too.
         Skeleton { name: "txn_value", hole: Ty::Int, scope: &[("pool", Ty::Int), ("r", Ty::Int)], body: indoc! {r#"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [1, 2]:
                 left = with begin():
                     if r > 1:
@@ -550,7 +563,7 @@ fn skeletons() -> Vec<Skeleton> {
         "#}},
         Skeleton { name: "txn_value_standalone", hole: Ty::Int, scope: &[("pool", Ty::Int)], body: indoc! {r#"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             x = with begin():
                 pool := pool - 1
                 {}
@@ -558,7 +571,7 @@ fn skeletons() -> Vec<Skeleton> {
         "#}},
         Skeleton { name: "txn_raise", hole: Ty::Int, scope: &[("pool", Ty::Int), ("r", Ty::Int)], body: indoc! {r#"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [1, 2]:
                 got = try:
                         with begin():
@@ -573,7 +586,7 @@ fn skeletons() -> Vec<Skeleton> {
         "#}},
         Skeleton { name: "txn_raise_standalone", hole: Ty::Int, scope: &[("pool", Ty::Int)], body: indoc! {r#"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             got = try:
                     with begin():
                         pool := pool - 1
@@ -586,8 +599,8 @@ fn skeletons() -> Vec<Skeleton> {
         "#}},
         Skeleton { name: "txn_if", hole: Ty::Int, scope: &[("r", Ty::Int)], body: indoc! {r#"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
-            misses: Mut(Int, Txn) := 0
+            pool: Cell(Int) := 100
+            misses: Cell(Int) := 0
             for r in [1, 2, 3]:
                 y = {}
                 if y > 2:
@@ -602,7 +615,7 @@ fn skeletons() -> Vec<Skeleton> {
         "#}},
         Skeleton { name: "txn_if_standalone", hole: Ty::Int, scope: &[], body: indoc! {r#"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             x = {}
             if x > 2:
                 with begin():
@@ -611,7 +624,7 @@ fn skeletons() -> Vec<Skeleton> {
         "#}},
         Skeleton { name: "txn_raise_before", hole: Ty::Int, scope: &[("r", Ty::Int)], body: indoc! {r#"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [1, 2, 3]:
                 try:
                     if r == 2:
@@ -625,8 +638,8 @@ fn skeletons() -> Vec<Skeleton> {
         "#}},
         Skeleton { name: "txn_value_then_block", hole: Ty::Int, scope: &[("pool", Ty::Int), ("r", Ty::Int)], body: indoc! {r#"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
-            log: Mut(Int, Txn) := 0
+            pool: Cell(Int) := 100
+            log: Cell(Int) := 0
             for r in [1, 2, 3]:
                 v = with begin():
                     pool := pool - r
@@ -638,8 +651,8 @@ fn skeletons() -> Vec<Skeleton> {
         "#}},
         Skeleton { name: "txn_raise_then_block", hole: Ty::Int, scope: &[("pool", Ty::Int), ("r", Ty::Int)], body: indoc! {r#"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
-            log: Mut(Int, Txn) := 0
+            pool: Cell(Int) := 100
+            log: Cell(Int) := 0
             for r in [1, 2, 3]:
                 try:
                     with begin():
@@ -688,27 +701,27 @@ fn skeletons() -> Vec<Skeleton> {
             out = test_sink()
             out << sum(ch)
         "#}},
-        // A `def` feeding a handle declared outside it feeds from each call site naming it.
+        // A `def` feeding a feed place declared outside it feeds from each call site naming it.
         Skeleton { name: "def_feed_called_twice", hole: Ty::Int, scope: &[("y", Ty::Int)], body: indoc! {r#"
             out = test_sink()
-            def feed_under_test(y):
+            def feed_under_test(y, out: Feed(_)):
                 out << {}
-            feed_under_test(1)
-            feed_under_test(2)
+            feed_under_test(1, &out)
+            feed_under_test(2, &out)
         "#}},
         Skeleton { name: "def_feed_through_a_def", hole: Ty::Int, scope: &[("y", Ty::Int)], body: indoc! {r#"
             out = test_sink()
-            def feed_under_test(y):
+            def feed_under_test(y, out: Feed(_)):
                 out << {}
-            def caller(z):
-                feed_under_test(z)
+            def caller(z, out: Feed(_)):
+                feed_under_test(z, &out)
             out << 0
-            caller(1)
+            caller(1, &out)
         "#}},
         // A `def` never called feeds from nowhere.
         Skeleton { name: "def_feed_never_called", hole: Ty::Int, scope: &[("y", Ty::Int)], body: indoc! {r#"
             out = test_sink()
-            def feed_under_test(y):
+            def feed_under_test(y, out: Feed(_)):
                 out << {}
             out << 0
         "#}},
@@ -889,10 +902,10 @@ fn skeletons() -> Vec<Skeleton> {
         "#}},
 
         // Terminal reads. Every other transactional skeleton reads the store in context, inside
-        // the block that writes it; `await_final` waits for the whole commit history.
+        // the transaction that writes it; `await_final` waits for the whole commit history.
         Skeleton { name: "terminal_read", hole: Ty::Int, scope: &[("pool", Ty::TxnStore)], body: indoc! {r#"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [1, 2]:
                 with begin():
                     pool := pool - r
@@ -900,7 +913,7 @@ fn skeletons() -> Vec<Skeleton> {
         "#}},
         Skeleton { name: "terminal_read_after_guard", hole: Ty::Int, scope: &[("pool", Ty::TxnStore)], body: indoc! {r#"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [1, 2]:
                 with begin():
                     if r > 1:
@@ -909,7 +922,7 @@ fn skeletons() -> Vec<Skeleton> {
         "#}},
         Skeleton { name: "terminal_read_guard", hole: Ty::Bool, scope: &[("pool", Ty::TxnStore)], body: indoc! {r#"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [1, 2]:
                 with begin():
                     pool := pool - r
@@ -956,6 +969,93 @@ fn skeletons() -> Vec<Skeleton> {
                     acc := acc + q
             out = test_sink()
             out << acc
+        "#}},
+        // Three levels deep: each skeleton above that nests two constructs, nested in a third, the
+        // hole reading every binder.
+        Skeleton { name: "nested3_mut_write_rhs", hole: Ty::Int, scope: &[("i", Ty::Int), ("j", Ty::Int), ("q", Ty::Int)], body: indoc! {r#"
+            acc := 0
+            for i in [1, 2]:
+                for j in [1, 2]:
+                    for q in [1, 2, 3]:
+                        acc := acc + {}
+            out = test_sink()
+            out << acc
+        "#}},
+        Skeleton { name: "nested3_mut_source", hole: Ty::IntColl, scope: &[("i", Ty::Int), ("j", Ty::Int)], body: indoc! {r#"
+            acc := 0
+            for i in [1, 2]:
+                for j in [1, 2]:
+                    for q in {}:
+                        acc := acc + q
+            out = test_sink()
+            out << acc
+        "#}},
+        Skeleton { name: "nested3_comp_sum", hole: Ty::Int, scope: &[("i", Ty::Int), ("j", Ty::Int), ("q", Ty::Int)], body: indoc! {r#"
+            out = test_sink()
+            out << sum([sum([sum([{} for q in [1, 2, 3]]) for j in [1, 2]]) for i in [1, 2]])
+        "#}},
+        Skeleton { name: "nested3_comp_source", hole: Ty::IntColl, scope: &[("i", Ty::Int), ("j", Ty::Int)], body: indoc! {r#"
+            out = test_sink()
+            out << sum([sum([sum([q for q in {}]) for j in [1, 2]]) for i in [1, 2]])
+        "#}},
+        Skeleton { name: "nested3_loop_feed", hole: Ty::Int, scope: &[("i", Ty::Int), ("j", Ty::Int), ("q", Ty::Int)], body: indoc! {r#"
+            ch: Feed(_)
+            for i in [1, 2]:
+                for j in [1, 2]:
+                    for q in [10, 20]:
+                        ch << {}
+            out = test_sink()
+            out << sum([v for v in ch])
+        "#}},
+        // Loops over the groups of a `groupby`, each binding a group the hole may read. They feed
+        // rather than accumulate, so the feed statements impose no ordering requirement
+        // (`docs/chl-spec.md`, "Ordered loops").
+        Skeleton { name: "groups1_loop", hole: Ty::Int, scope: &[("g1", Ty::IntColl)], body: indoc! {r#"
+            g = groupby([1, 2, 3, 4, 5], \x -> x > 2)
+            ch: Feed(_)
+            for g1 in g:
+                ch << {}
+            out = test_sink()
+            out << sum([v for v in ch])
+        "#}},
+        Skeleton { name: "groups2_loop", hole: Ty::Int, scope: &[("g1", Ty::IntColl), ("g2", Ty::IntColl)], body: indoc! {r#"
+            g = groupby([1, 2, 3, 4, 5], \x -> x > 2)
+            ch: Feed(_)
+            for g1 in g:
+                for g2 in g:
+                    ch << {}
+            out = test_sink()
+            out << sum([v for v in ch])
+        "#}},
+        Skeleton { name: "groups3_loop", hole: Ty::Int, scope: &[("g1", Ty::IntColl), ("g2", Ty::IntColl), ("g3", Ty::IntColl)], body: indoc! {r#"
+            g = groupby([1, 2, 3, 4, 5], \x -> x > 2)
+            ch: Feed(_)
+            for g1 in g:
+                for g2 in g:
+                    for g3 in g:
+                        ch << {}
+            out = test_sink()
+            out << sum([v for v in ch])
+        "#}},
+        Skeleton { name: "groups2_comp", hole: Ty::Int, scope: &[("g1", Ty::IntColl), ("g2", Ty::IntColl)], body: indoc! {r#"
+            g = groupby([1, 2, 3, 4, 5], \x -> x > 2)
+            out = test_sink()
+            out << sum([sum([{} for g2 in g]) for g1 in g])
+        "#}},
+        Skeleton { name: "groups3_comp", hole: Ty::Int, scope: &[("g1", Ty::IntColl), ("g2", Ty::IntColl), ("g3", Ty::IntColl)], body: indoc! {r#"
+            g = groupby([1, 2, 3, 4, 5], \x -> x > 2)
+            out = test_sink()
+            out << sum([sum([sum([{} for g3 in g]) for g2 in g]) for g1 in g])
+        "#}},
+        Skeleton { name: "groups3_source", hole: Ty::IntColl, scope: &[("g1", Ty::IntColl), ("g2", Ty::IntColl)], body: indoc! {r#"
+            g = groupby([1, 2, 3, 4, 5], \x -> x > 2)
+            ch: Feed(_)
+            for g1 in g:
+                for g2 in g:
+                    for q in {}:
+                        ch << q
+            out = test_sink()
+            out << sum([v for v in ch])
         "#}},
         // The inner source is the outer element, so each enclosing position has its own domain.
         Skeleton { name: "nested_mut_over_row", hole: Ty::Int, scope: &[("x", Ty::Int)], body: indoc! {r#"
@@ -1456,6 +1556,12 @@ fn fillers() -> Vec<Filler> {
 
         // --- integer collections, including the empty and duplicated edges
         Filler { name: "list_lit", ty: Ty::IntColl, needs: &[], decls: "", expr: "[1, 2, 3]" },
+        // Readings of a collection the skeleton binds: a group of a `groupby` a loop is over.
+        Filler { name: "coll_sum", ty: Ty::Int, needs: &[Ty::IntColl], decls: "", expr: "sum({b})" },
+        Filler { name: "coll_max", ty: Ty::Int, needs: &[Ty::IntColl], decls: "", expr: "max({b})" },
+        Filler { name: "coll_mapped", ty: Ty::IntColl, needs: &[Ty::IntColl], decls: "", expr: "[u + 1 for u in {b}]" },
+        Filler { name: "coll_filtered", ty: Ty::IntColl, needs: &[Ty::IntColl], decls: "", expr: "[u for u in {b} if u > 1]" },
+        Filler { name: "coll_boxed", ty: Ty::IntColl, needs: &[Ty::IntColl], decls: "", expr: "box({b})" },
         Filler { name: "singleton", ty: Ty::IntColl, needs: &[], decls: "", expr: "[7]" },
         Filler { name: "all_filtered", ty: Ty::IntColl, needs: &[], decls: "", expr: "[z for z in [1, 2, 3] if z > 99]" },
         Filler { name: "comp", ty: Ty::IntColl, needs: &[], decls: "", expr: "[z * 2 for z in [1, 2, 3]]" },
@@ -1483,7 +1589,7 @@ fn fillers() -> Vec<Filler> {
         Filler { name: "binder_records_compared", ty: Ty::Bool, needs: &[Ty::Int], decls: "", expr: "(z={b} * 2) == (z={b} + 1)" },
         Filler { name: "binder_comp", ty: Ty::IntColl, needs: &[Ty::Int], decls: "", expr: "[z2 * {b} for z2 in [1, 2]]" },
         Filler { name: "binder_filtered_comp", ty: Ty::IntColl, needs: &[Ty::Int], decls: "", expr: "[z2 * {b} for z2 in [1, 2, 3] if z2 > {b}]" },
-        Filler { name: "map_arrow", ty: Ty::IntColl, needs: &[], decls: "", expr: "map([\"a\" -> 1, \"b\" -> 2])" },
+        Filler { name: "map_entry", ty: Ty::IntColl, needs: &[], decls: "", expr: "map([\"a\": 1, \"b\": 2])" },
         // --- conditional collections: same-domain arms and boxed ones, chosen once or per row
         Filler { name: "cond_coll", ty: Ty::IntColl, needs: &[], decls: "", expr: "([1, 2] if 2 > 1 else [3, 4])" },
         Filler { name: "cond_boxed", ty: Ty::IntColl, needs: &[], decls: "", expr: "(box([1, 2]) if 2 > 1 else box([3, 4, 5]))" },
@@ -1668,23 +1774,35 @@ fn program(skeleton: &Skeleton, filler: &Filler, placement: &[usize]) -> String 
 /// compare the answer, so the compiler's verdict is taken first and the comparison only
 /// happens when both sides produced a value.
 fn classify(source: &str) -> Outcome {
-    compare(source, source)
+    compare(source, source, dispatch)
 }
 
 /// [`classify`] over two programs: `compiled` through the compiler and `interpreted` through
 /// the differential interpreter. [`classify`] passes one program as both.
-fn compare(compiled: &str, interpreted: &str) -> Outcome {
+fn compare(compiled: &str, interpreted: &str, run: fn(&str) -> Dispatched) -> Outcome {
     let interpreted = catch_unwind(AssertUnwindSafe(|| run_interpreted(interpreted)));
-    let compiled = catch_unwind(AssertUnwindSafe(|| run_compiled(compiled)));
+    let compiled = catch_unwind(AssertUnwindSafe(|| run(compiled)));
 
     let c = match compiled {
         Err(payload) => return Outcome::CompilerPanics(first_line(&panic_message(&*payload))),
-        Ok(Compiled::Rejected(errs)) => return Outcome::CompilerRejects(first_line(&errs)),
-        Ok(Compiled::Unreadable(e)) => {
+        Ok(Dispatched::Ran(Compiled::Rejected(errs))) => {
+            return Outcome::CompilerRejects(first_line(&errs));
+        }
+        Ok(Dispatched::Refused(why)) => {
+            return Outcome::CompilerRejects(format!("refused: {}", first_line(&why)));
+        }
+        Ok(Dispatched::Ran(Compiled::Unreadable(e))) => {
             return Outcome::CompilerPanics(format!("sink unreadable: {e}"));
         }
-        Ok(Compiled::DidNotFinish) => return Outcome::DidNotFinish,
-        Ok(Compiled::Value(c)) => c,
+        Ok(Dispatched::Ran(Compiled::DidNotFinish)) => return Outcome::DidNotFinish,
+        Ok(Dispatched::MorselsDisagree { one, every }) => {
+            return Outcome::MorselsDisagree(format!(
+                "at morsels of 1 {}, at morsels of every row {}",
+                first_line(&one),
+                first_line(&every)
+            ));
+        }
+        Ok(Dispatched::Ran(Compiled::Value(c))) => c,
     };
     match interpreted {
         Err(payload) => Outcome::InterpreterPanics(first_line(&panic_message(&*payload))),
@@ -1749,7 +1867,7 @@ fn shape(v: &Value) -> String {
             let entries: std::collections::BTreeSet<String> = c
                 .entries()
                 .iter()
-                .map(|(k, v)| format!("{} -> {}", shape(k), shape(v)))
+                .map(|(k, v)| format!("{}: {}", shape(k), shape(v)))
                 .collect();
             format!("[{}]", entries.into_iter().collect::<Vec<_>>().join(", "))
         }
@@ -2004,8 +2122,8 @@ fn a_message_stem_drops_what_varies_per_program() {
 /// Two pairs can spell one program (`feed/sum_lit` is `aggregate_arg/list_lit`); it runs once,
 /// and every cell that spells it takes its outcome. The programs are independent, so they run on
 /// a thread per core.
-fn run_cells() -> BTreeMap<String, Outcome> {
-    // A panic inside `classify` is an outcome, so the default hook's backtrace is noise
+fn run_cells(run: fn(&str) -> Dispatched) -> BTreeMap<String, Outcome> {
+    // A panic inside `compare` is an outcome, so the default hook's backtrace is noise
     // there; `quiet_panics` mutes the calling thread's panics only, so each worker mutes its
     // own and the other tests' still print.
     let show = std::env::var("PAIRS_SHOW_PANICS").is_ok();
@@ -2033,14 +2151,15 @@ fn run_cells() -> BTreeMap<String, Outcome> {
                 while let Some(source) =
                     programs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
                 {
+                    let compare_cell = || compare(source, source, run);
                     let outcome = if show {
-                        classify(source)
+                        compare_cell()
                     } else {
-                        quiet_panics::quietly(|| classify(source))
+                        quiet_panics::quietly(compare_cell)
                     };
                     outcomes
                         .lock()
-                        .expect("no worker panics outside `classify`")
+                        .expect("no worker panics outside `compare`")
                         .insert(source, outcome);
                 }
             });
@@ -2048,7 +2167,7 @@ fn run_cells() -> BTreeMap<String, Outcome> {
     });
     let outcomes = outcomes
         .into_inner()
-        .expect("no worker panics outside `classify`");
+        .expect("no worker panics outside `compare`");
 
     cells
         .iter()
@@ -2069,6 +2188,7 @@ fn the_comparison_discriminates() {
             out = test_sink()
             out << 2
         "#},
+        dispatch,
     );
     assert!(
         matches!(outcome, Outcome::Disagrees { .. }),
@@ -2126,6 +2246,12 @@ fn cell_program(name: &str) -> String {
         .find(|(s, f, p)| cell_name(s, f, p) == name)
         .map(|(s, f, p)| program(s, f, &p))
         .unwrap_or_else(|| panic!("no cell is named `{name}`"))
+}
+
+#[test]
+fn nested_comprehension_finishes_its_row_shaped_root_loops() {
+    let source = cell_program("raise_in_nested_comp/int_lit");
+    assert_eq!(classify(&source), Outcome::Agrees);
 }
 
 #[test]
@@ -2188,8 +2314,23 @@ fn broken_names_cells() {
 }
 
 #[test]
+fn a_grouping_lambda_can_filter_on_its_parameter_and_an_enclosing_loop() {
+    for cell in [
+        "lambda_body_in_loop/two_binders_both_filter[e,i]",
+        "lambda_body_in_loop/two_binders_both_filter[i,e]",
+        "lambda_body_in_loop/two_binders_corr_filter[i,e]",
+        "lambda_body_in_loop/two_binders_in_filter[e,i]",
+        "lambda_body_in_loop/two_binders_in_filter[i,e]",
+    ] {
+        assert_eq!(classify(&cell_program(cell)), Outcome::Agrees, "{cell}");
+    }
+}
+
+#[test]
 fn grid_agrees() {
-    let outcomes = run_cells();
+    // The grid checks language semantics. Focused cases above and in `differential_interp`
+    // compare one-row and whole-input morsels.
+    let outcomes = run_cells(|source| run_dispatched(source, 8));
     let failures: Vec<String> = outcomes
         .iter()
         // An undefined cell's answer is the interpreter's refusal, which its own test checks.
@@ -2221,7 +2362,7 @@ fn grid_agrees() {
 #[test]
 #[ignore = "a report for prioritizing fixes, not a check: run with --ignored --nocapture"]
 fn full_grid() {
-    let outcomes = run_cells();
+    let outcomes = run_cells(dispatch);
 
     let mut tally: BTreeMap<&str, usize> = BTreeMap::new();
     let mut by_cause: BTreeMap<(&str, String), Vec<&str>> = BTreeMap::new();

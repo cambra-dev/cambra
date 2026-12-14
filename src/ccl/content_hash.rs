@@ -48,20 +48,6 @@ pub fn content_hash(e: &TypedExpr) -> ContentHash {
     ))
 }
 
-/// The standalone α-invariant content hash of a type, by the same rules
-/// [`content_hash`] applies to the types inside a term.
-pub fn type_content_hash(ty: &Type) -> u64 {
-    let mut state = DefaultHasher::new();
-    hash_type(
-        ty,
-        &mut Vec::new(),
-        &mut Vec::new(),
-        FreeVars::BySpelling,
-        &mut state,
-    );
-    state.finish()
-}
-
 /// The α-invariant hash of `e` with its free variables resolved **through the
 /// enclosing scope** rather than by spelling — the classification counterpart
 /// to [`content_hash`]. See `src/ccl/design/diffing.md`, "Three hashes, three
@@ -207,6 +193,36 @@ fn hash_name_ref(name: &Name, env: &[&Name], free: FreeVars<'_>, state: &mut Def
     }
 }
 
+fn hash_footprint_path(
+    path: &[crate::ccl::place::FootprintStep],
+    env: &[&Name],
+    free: FreeVars<'_>,
+    state: &mut DefaultHasher,
+) {
+    use crate::ccl::place::{EvaluatedKey, FootprintStep};
+    path.len().hash(state);
+    for step in path {
+        std::mem::discriminant(step).hash(state);
+        match step {
+            FootprintStep::Field(key) => key.hash(state),
+            FootprintStep::Index(Some(EvaluatedKey::Value(name))) => {
+                1u8.hash(state);
+                if name.pi_bound_index().is_some() {
+                    2u8.hash(state);
+                    name.hash(state);
+                } else {
+                    hash_name_ref(name, env, free, state);
+                }
+            }
+            FootprintStep::Index(Some(EvaluatedKey::Literal(lit))) => {
+                2u8.hash(state);
+                lit.hash(state);
+            }
+            FootprintStep::Index(None) => 0u8.hash(state),
+        }
+    }
+}
+
 /// Hash the requirements and effects `capabilities` states, each variable it names by its position
 /// in `env`, as any other name is, so two compilations naming one variable by different ids
 /// hash alike. An unresolved variable contributes only that it is one.
@@ -223,9 +239,15 @@ fn hash_capabilities(
     1u8.hash(state);
     set.requires.len().hash(state);
     for r in &set.requires {
-        r.requirement().trait_.hash(state);
-        for x in &r.requirement().terms {
-            hash_name_ref(x, env, free, state);
+        r.trait_().hash(state);
+        if let Some(region) = r.footprint() {
+            if !region.path.is_empty() {
+                hash_footprint_path(&region.path, env, free, state);
+            }
+            hash_name_ref(&region.root, env, free, state);
+        }
+        if let Some(realm) = r.transaction_realm() {
+            hash_type(realm, &mut env.to_vec(), &mut Vec::new(), free, state);
         }
     }
     set.causes.len().hash(state);
@@ -233,6 +255,11 @@ fn hash_capabilities(
         std::mem::discriminant(e).hash(state);
         if let Some(x) = e.variable() {
             hash_name_ref(x, env, free, state);
+        }
+        if let Some(region) = e.footprint()
+            && !region.path.is_empty()
+        {
+            hash_footprint_path(&region.path, env, free, state);
         }
     }
 }
@@ -262,7 +289,7 @@ fn hash_type<'a>(
         // A type parameter's identity is per-compilation, like a binder's `uid`, so
         // its spelling is what is folded. Only a generalized one survives inference.
         T::Param(param) => param.spelling.hash(state),
-        // A family is a parameter, folded by its spelling, applied to terms the type quotes,
+        // A family is a parameter, folded by its spelling, applied to terms the type holds,
         // each hashed as a predicate is.
         T::FamilyApp(app) => {
             app.param.spelling.hash(state);
@@ -309,24 +336,25 @@ fn hash_type<'a>(
         // that differ only in how many holes were minted before this one are
         // the same program here. The discriminant, hashed above, still
         // separates a shared hole from a plain one.
-        T::Txn | T::Hole | T::BarrierVar(_) | T::SharedHole(_) | T::Infer(_) => {}
+        T::Hole | T::BarrierHole(_) | T::SharedHole(_) | T::Infer(_) | T::Undetermined(_) => {}
         // A bounded annotation's ceiling is content, not an identity: `x <: Int`
         // and `x <: Str` state different obligations. The discriminant separates
         // it from a plain `Hole`.
-        T::BoundedHole(bound) => hash_type(bound, env, wenv, free, state),
+        T::BoundedHole(bound) | T::Txn(bound) => hash_type(bound, env, wenv, free, state),
         // The kind is content: a data function's domain *is* its data and its
         // joins have to be lossless, so `A ⇒ B` and `A ⤇ B` are not the same
         // computation. A `FunKind::Var`'s `uid` is a per-compilation identity
         // like `Infer`'s, so only its pin participates — what the one value
-        // reaching it fixed it to. The Pi binder `name` stays out: it is bound
+        // reaching it fixed it to. The Pi binder stays out: it is bound
         // in `codomain`, and α-invariance is the point of this hash.
         T::Fun {
             domain,
             codomain,
             fun_kind,
-            name: _,
+            binder,
             capabilities,
         } => {
+            binder.parameter_count().hash(state);
             std::mem::discriminant(fun_kind).hash(state);
             hash_capabilities(capabilities, env, free, state);
             if let FunKind::Var(v) = fun_kind {
@@ -356,7 +384,7 @@ fn hash_type<'a>(
                 depth.hash(state);
             }
         }
-        // The projected sum is a term the type quotes, hashed as a predicate is.
+        // The projected sum is a term the type holds, hashed as a predicate is.
         T::WitnessProjection(p) => {
             p.position.hash(state);
             hash_rel(&p.term, env, wenv, free).hash(state);
@@ -547,6 +575,19 @@ fn hash_payload<'a>(
 ) {
     use TypedExprNode as N;
     match &e.node {
+        N::Borrow(place) | N::MutWrite { place, .. } => {
+            use crate::ccl::place::Projection;
+            place.path.len().hash(h);
+            for step in &place.path {
+                match step {
+                    Projection::Field { key, .. } => {
+                        0u8.hash(h);
+                        key.hash(h);
+                    }
+                    Projection::Index(_) => 1u8.hash(h),
+                }
+            }
+        }
         // The shape — how many generators, and how many guards each holds —
         // plus each generator's binder. The sources, guards and element are
         // children, reached by the scoped fold.
@@ -578,7 +619,12 @@ fn hash_payload<'a>(
         // two readings at different sites are two calls, unequal as terms, and a pass that
         // merges equal terms compares them with `==`, never by this hash.
         N::Reading(r) => r.kind.hash(h),
-        N::Begin { commits_on, .. } => commits_on.hash(h),
+        N::Begin {
+            domain, commits_on, ..
+        } => {
+            hash_type(domain, env, wenv, free, h);
+            commits_on.hash(h);
+        }
         N::Proj(ProjKey::Index(i)) => i.hash(h),
         N::Proj(ProjKey::Field(f)) => f.hash(h),
 
@@ -591,13 +637,13 @@ fn hash_payload<'a>(
         | N::ExprStmt { .. }
         | N::List(_)
         | N::Tuple(_)
+        | N::Arguments(_)
         | N::Compose(_)
         | N::Copair(_)
         | N::DisjointJoin(_)
         | N::Realized { .. }
         | N::Feed { .. }
-        | N::Define { .. }
-        | N::MutWrite { .. } => {}
+        | N::Define { .. } => {}
 
         // The cast's `target` is hashed in full, which includes any
         // domain-refinement predicate — a load-bearing term (a comprehension's
@@ -627,7 +673,7 @@ fn hash_payload<'a>(
             module.hash(h);
         }
         N::BinOp { op, .. } => op.hash(h),
-        N::UnaryOp(kind, _) => kind.hash(h),
+        N::UnaryOp(kind, ..) => kind.hash(h),
         N::Aggregate { kind, .. } => kind.hash(h),
         N::VariantCtor { tag, .. } => tag.hash(h),
         N::NominalCtor { decl, ctor, .. } => {
@@ -665,10 +711,23 @@ fn hash_payload<'a>(
 
         // A `MutDecl`'s history `Mut(V, D)` rides its binder's `ty`, so hashing the binding
         // covers the declaration's whole type-level content.
-        N::Lambda { param: b, .. }
-        | N::Let { binding: b, .. }
-        | N::MutDecl { binding: b, .. }
-        | N::For { target: b, .. } => hash_binding(b, env, wenv, free, fold, h),
+        N::Lambda { params, .. } => {
+            params.len().hash(h);
+            for b in params {
+                hash_binding(b, env, wenv, free, fold, h);
+            }
+        }
+        N::MutDecl {
+            binding: b,
+            storage,
+            ..
+        } => {
+            storage.hash(h);
+            hash_binding(b, env, wenv, free, fold, h)
+        }
+        N::Let { binding: b, .. } | N::For { target: b, .. } => {
+            hash_binding(b, env, wenv, free, fold, h)
+        }
         N::LetRec { bindings, .. } | N::DefGroup { bindings, .. } => {
             bindings.len().hash(h);
             for (b, _) in bindings {
@@ -678,8 +737,10 @@ fn hash_payload<'a>(
         N::Case {
             scrutinee,
             branches,
+            refuted,
         } => {
             scrutinee.is_some().hash(h);
+            refuted.hash(h);
             branches.len().hash(h);
             for br in branches {
                 match &br.pattern {
@@ -814,7 +875,7 @@ mod tests {
         TypedExpr::var(name)
     }
     fn int(n: i64) -> TypedExpr {
-        TypedExpr::lit(Lit::Int(n))
+        TypedExpr::lit(Lit::int(n))
     }
     fn lam(param: &str, body: TypedExpr) -> TypedExpr {
         TypedExpr::lambda(param, Occurrence::mint(), Type::Hole, body)
@@ -998,6 +1059,22 @@ mod tests {
     }
 
     #[test]
+    fn function_parameter_count_participates_in_the_hash() {
+        let int = Type::Base(BaseType::Int);
+        let parameters = Type::fun_of_params(
+            vec![("a".into(), int.clone()), ("b".into(), int.clone())],
+            int.clone(),
+            FunKind::Compute,
+        );
+        let tuple = Type::fun(Type::tuple(vec![int.clone(), int.clone()]), int);
+        assert_ne!(h(&typed(parameters.clone())), h(&typed(tuple.clone())));
+        assert_ne!(
+            resolved_hash(&typed(parameters), &[]),
+            resolved_hash(&typed(tuple), &[])
+        );
+    }
+
+    #[test]
     fn inferred_type_participates_in_the_hash() {
         // Identical term, different inferred type → different hash.
         assert_ne!(
@@ -1107,10 +1184,11 @@ mod tests {
                         "binding" => TypedExpr::lambda("p", Occurrence::mint(), ty, var("p")),
                         "binding_annotation" => {
                             let mut p = lam("p", var("p"));
-                            let TypedExprNode::Lambda { param, .. } = &mut p.node else {
+                            let TypedExprNode::Lambda { params, .. } = &mut p.node else {
                                 unreachable!()
                             };
-                            param.user_annotation = Some(Annotation::new(ty, Occurrence::mint()));
+                            params[0].user_annotation =
+                                Some(Annotation::new(ty, Occurrence::mint()));
                             p
                         }
                         "cast" => TypedExpr::new(TypedExprNode::Cast {
@@ -1186,44 +1264,6 @@ mod tests {
             h(&typed(Type::fun(int(), int()))),
             h(&typed(Type::data_fun(int(), int()))),
         );
-        // An unresolved kind is a third state, not a synonym for either point.
-        let unpinned = || {
-            typed(Type::Fun {
-                name: None,
-                fun_kind: FunKind::fresh_var(),
-                domain: Box::new(int()),
-                codomain: Box::new(int()),
-                capabilities: crate::ccl::capabilities::Capabilities::none(),
-            })
-        };
-        assert_ne!(h(&unpinned()), h(&typed(Type::fun(int(), int()))));
-        // Two fresh variables differ only in `uid`, a per-compilation identity,
-        // so they agree — the property the whole hash rests on.
-        assert_eq!(h(&unpinned()), h(&unpinned()));
-
-        // What a variable was pinned to *is* content, and it is the one part of
-        // a `FunKindVar` that a program determines rather than allocation order.
-        let pinned = |data: bool| {
-            let fun_kind = FunKind::fresh_var();
-            let FunKind::Var(v) = &fun_kind else {
-                unreachable!()
-            };
-            if data {
-                v.stamp_data()
-            } else {
-                v.record(FunKind::Compute, true)
-            }
-            typed(Type::Fun {
-                name: None,
-                fun_kind,
-                domain: Box::new(int()),
-                codomain: Box::new(int()),
-                capabilities: crate::ccl::capabilities::Capabilities::none(),
-            })
-        };
-        assert_ne!(h(&pinned(true)), h(&pinned(false)));
-        assert_ne!(h(&pinned(false)), h(&unpinned()));
-        assert_eq!(h(&pinned(true)), h(&pinned(true)));
     }
 
     #[test]

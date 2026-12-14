@@ -4,21 +4,24 @@
 use crate::ccl::Annotation;
 use crate::ccl::Occurrence;
 use crate::ccl::RecordEntry;
+use crate::ccl::infer::solver::Closed;
 use crate::ccl::module_type::{AliasType, ModuleEntry, ModuleType, TypeEntry, TypeEntryForm};
+use crate::ccl::provenance::NodeId;
 use std::{collections::HashSet, rc::Rc};
 
 use super::modules::Reached;
-use super::modules::module_body;
+use super::modules::{MODULE_BODY, fill_module_body, is_module_body, module_body};
 use super::*;
+use crate::primitive::{Primitive, ResultType};
 use crate::{
     ccl::{
-        BaseType, BindingTransparency, Branch, Expr, FieldKey, Label, Lit, Pattern, PatternHead,
-        Reading, ReadingKind, Type, TypedBinding, TypedExprNode,
+        BaseType, BindingTransparency, Branch, Builtin, Expr, FieldKey, Label, Lit, Pattern,
+        PatternHead, Reading, ReadingKind, Type, TypedBinding, TypedExprNode,
     },
     chl_parser::ast::{
         AnnotationMode, ArmPattern, AssignTarget, BinOp as ChlBinOp, Clause, EntryForm, IfBranch,
-        KindAnnotation, MatchArm, ModuleTypeEntry, PayloadPattern, Requirement, Span, Spanned,
-        Stmt as ChlStmt, TraitType, TypeAnnotation, TypeParam, is_type_name,
+        KindAnnotation, MatchArm, ModuleTypeEntry, Param, PayloadPattern, Requirement, Span,
+        Spanned, Stmt as ChlStmt, TraitType, TypeAnnotation, TypeParam, is_type_name,
     },
 };
 
@@ -39,7 +42,7 @@ pub(super) fn lower_chain_recovering(
         return None;
     }
     let outer_bindings = HashSet::new();
-    pre_register_txn_decls(stmts, ctx);
+    pre_register_cell_decls(stmts, ctx);
     let span = match (stmts.first(), stmts.last()) {
         (Some(first), Some(last)) => first.span.join(last.span),
         _ => Span::new(module.file, 0, 0),
@@ -49,16 +52,17 @@ pub(super) fn lower_chain_recovering(
     let placeholder = ctx.tag_machinery(module_body(), span, "lower.module_body");
     let body = contributing_stmts(stmts)
         .rev()
-        .fold(placeholder, |acc, (i, stmt)| {
-            let backup = acc.clone_preserving_ids();
-            match lower_middle_stmt(stmt, &stmts[..i], acc, &outer_bindings, ctx, true) {
-                Ok(e) => e,
+        .fold(
+            placeholder,
+            |acc, (i, stmt)| match lower_around_module_body(stmt, &stmts[..i], &outer_bindings, ctx)
+            {
+                Ok(e) => fill_module_body(e, acc),
                 Err(e) => {
                     errors.push(e.with_stand_in());
-                    stand_in_for_failed(stmt, &stmts[..i], &outer_bindings, backup, ctx)
+                    stand_in_for_failed(stmt, &stmts[..i], &outer_bindings, acc, ctx)
                 }
-            }
-        });
+            },
+        );
     // The program's tail reads each sink a run declares through its binding, so no other
     // top-level statement of the module binds the name, as `finish_program` holds the
     // root's.
@@ -77,6 +81,36 @@ pub(super) fn lower_chain_recovering(
     Some(body)
 }
 
+/// The top-level statement `stmt` lowered around [`MODULE_BODY`](super::modules::MODULE_BODY),
+/// which stands for the chain lowered from the statements after it.
+///
+/// Lowering places the continuation once, at the end of the statement's spine. [`Expr::new`]
+/// reads its capabilities when building a parent. Inference recomputes them on every node.
+/// On success, [`fill_module_body`] replaces the placeholder with the chain below the statement.
+/// On failure, that chain is available for recovery.
+fn lower_around_module_body(
+    stmt: &Spanned<ChlStmt>,
+    preceding: &[Spanned<ChlStmt>],
+    outer_bindings: &HashSet<String>,
+    ctx: &mut LoweringContext,
+) -> Result<Expr, LoweringError> {
+    let placeholder = Expr::throwaway(TypedExprNode::Var(Name::raw(MODULE_BODY)));
+    let lowered = lower_middle_stmt(stmt, preceding, placeholder, outer_bindings, ctx, true)?;
+    debug_assert_eq!(
+        placeholders_in(&lowered),
+        1,
+        "a statement's lowering places its continuation exactly once"
+    );
+    Ok(lowered)
+}
+
+/// How many [`MODULE_BODY`](super::modules::MODULE_BODY) placeholders `e` holds.
+fn placeholders_in(e: &Expr) -> usize {
+    let mut count = usize::from(e.node_id() == NodeId::PLACEHOLDER && is_module_body(e));
+    e.walk_children(|child| count += placeholders_in(child));
+    count
+}
+
 /// Declare the instances among a module's top-level `stmts`, then check the requirements
 /// lowered before them against the instances; `false`, with `errors` extended, where either
 /// fails. Every module declares its instances before its statements lower, the root's as any
@@ -92,8 +126,19 @@ fn declare_module_instances(
         return false;
     }
     ctx.instances_declared = true;
+    let before = errors.len();
+    let applications = std::mem::take(&mut ctx.pending_nominal_applications);
+    for (span, decl, mut args) in applications {
+        for arg in &mut args {
+            nominal::complete_omitted_arguments(arg, &mut |_| Type::Hole);
+        }
+        args.resize(decl.params().len(), Type::Hole);
+        if let Err(error) = application_may_satisfy(span, &decl, &args, ctx) {
+            errors.push(error);
+        }
+    }
     let unsatisfiable = check_pending_requirements(ctx);
-    if !unsatisfiable.is_empty() {
+    if !unsatisfiable.is_empty() || errors.len() != before {
         errors.extend(unsatisfiable);
         return false;
     }
@@ -129,21 +174,29 @@ fn declare_top_level_types(
         errors.extend(declared);
         return false;
     }
+    ctx.declaring_nominal_types = true;
     errors.extend(pre_declare_module_types(stmts, ctx));
     // A constructor's refinement reads the terms of the constants it names, and the
     // interface records which public members are constants.
     ctx.settle_constants();
     let defined = nominal::define_nominal_types(stmts, ctx);
+    ctx.declaring_nominal_types = false;
     if !defined.is_empty() {
         errors.extend(defined);
         return false;
     }
+    ctx.complete_omitted_parameter_types();
     // A trait's signatures name the module's types, and an instance names a trait and
     // shares its type's namespace with the type's own functions, so traits are declared
     // after the types and instances after the associated functions.
     let traits = traits::declare_traits(stmts, ctx);
     if !traits.is_empty() {
         errors.extend(traits);
+        return false;
+    }
+    let requirements = nominal::declare_nominal_requirements(stmts, ctx);
+    if !requirements.is_empty() {
+        errors.extend(requirements);
         return false;
     }
     let associated = nominal::declare_associated_functions(stmts, ctx);
@@ -162,8 +215,7 @@ fn declare_top_level_types(
 /// remaining statements. Each failed statement is the placeholder
 /// [`stand_in_for_failed`] builds, and inference reads the result when every error has one.
 ///
-/// The sink-bindings record-wrap from the original `lower_stmts` is still
-/// applied around the recovered tree.
+/// The sink-bindings record-wrap is still applied around the recovered tree.
 pub(super) fn lower_stmts_recovering(
     module: &ChlModule,
     ctx: &mut LoweringContext,
@@ -182,22 +234,14 @@ pub(super) fn lower_stmts_recovering(
         return None;
     }
     let outer_bindings = HashSet::new();
-    // Pre-register transactional mutable variables and `Mut`-parameter `def`s in this
-    // (top-level) block before lowering right-to-left: a call site or a
-    // variable-writing loop is lowered before the `:=` / `def` that precedes it
-    // textually. (No transactional-registry snapshot here — the top level is the
-    // outermost scope, so nothing to restore to.)
-    // Type aliases are declared in the same forward pass, and for the same
-    // reason: an annotation below an alias is lowered before it. They go first
-    // because `pre_register_txn_decls` lowers the `Mut(V, Txn)` annotations it
-    // scans — see [`with_block_type_aliases`] for the constraint.
     if !declare_top_level_types(stmts, ctx, errors) {
         return None;
     }
     if !declare_module_instances(stmts, ctx, errors) {
         return None;
     }
-    pre_register_txn_decls(stmts, ctx);
+    // A later statement can use a cell before its declaration is lowered.
+    pre_register_cell_decls(stmts, ctx);
     let ordered = value_parameters_first(stmts);
     let stmts = &ordered[..];
     // This block's value is its last *contributing* statement ([`contributing_stmts`]),
@@ -222,32 +266,20 @@ pub(super) fn lower_stmts_recovering(
         }
     };
 
-    // Middle statements: each call takes ownership of `acc` (the continuation
-    // we've built so far), so when one fails we need a snapshot to fall back
-    // to. Cloning unconditionally is fine — lowering isn't a hot path and
-    // errors are exceptional.
-    //
-    // The snapshot preserves ids, and must. It is a *rollback copy*, not a
-    // sibling: at most one of `acc` and `backup` ever reaches the tree.
-    //
-    // TODO(rollback-copy): ripe for refactoring — this is quadratic. The
-    // continuation grows with every statement and is copied whole for each one,
-    // so a clean compile of an n-statement program does O(n^2) node copies for a
-    // value the happy path drops. Preserving ids keeps it off the *id* ledger
-    // (a freshening clone would deep-mint all of it), but the copy itself
-    // remains. The fix is to stop needing a snapshot: have `lower_middle_stmt`
-    // borrow, or return the continuation back on the error path, so recovery
-    // costs nothing when nothing fails.
+    // Middle statements, each over the chain below it ([`lower_around_module_body`]); a failed one
+    // is a stand-in over that chain.
     let body = contributing_stmts(rest)
         .rev()
-        .fold(final_expr, |acc, (i, stmt)| {
-            let backup = acc.clone_preserving_ids();
-            match lower_middle_stmt(stmt, &rest[..i], acc, &outer_bindings, ctx, true) {
-                Ok(e) => e,
-                Err(e) => {
-                    errors.push(e.with_stand_in());
-                    stand_in_for_failed(stmt, &rest[..i], &outer_bindings, backup, ctx)
-                }
+        .fold(final_expr, |acc, (i, stmt)| match lower_around_module_body(
+            stmt,
+            &rest[..i],
+            &outer_bindings,
+            ctx,
+        ) {
+            Ok(e) => fill_module_body(e, acc),
+            Err(e) => {
+                errors.push(e.with_stand_in());
+                stand_in_for_failed(stmt, &rest[..i], &outer_bindings, acc, ctx)
             }
         });
     let body = bind_unreached_uses(body, ctx);
@@ -267,7 +299,7 @@ pub(super) fn lower_stmts_recovering(
 /// `ExprStmt(<body>, Record{sink: Var(sink), …})`, built from the sink-bound
 /// names in sorted order for determinism. A run's sink is read through the
 /// binder its chain minted, since its key is qualified by the run path
-/// ([`LoweringContext::run_sink_names`]).
+/// ([`LoweringContext::sink_reads`]).
 pub(super) fn finish_program(
     stmts: &[Spanned<ChlStmt>],
     body: Expr,
@@ -278,8 +310,14 @@ pub(super) fn finish_program(
     if ctx.sink_bindings.is_empty() {
         return (body, errors);
     }
-    let own: HashSet<&str> = registered.iter().map(|(key, _)| key.as_str()).collect();
+    let own: HashSet<&str> = registered.iter().map(|sink| sink.key.as_str()).collect();
     errors.extend(sink_rebindings(stmts, &own));
+    for sink in &registered {
+        ctx.sink_reads.insert(
+            sink.key.clone(),
+            (Name::raw(sink.binding.as_str()), sink.label.clone()),
+        );
+    }
 
     // The node, its output `Var`s, and the tail `ExprStmt` are program-owned
     // plumbing with no owning statement; they carry the whole-program span.
@@ -289,13 +327,11 @@ pub(super) fn finish_program(
     let outs = sink_names
         .iter()
         .map(|n| {
-            let name = ctx
-                .run_sink_names
-                .get(n)
-                .cloned()
-                .unwrap_or_else(|| Name::raw(n.as_str()));
-            // A run's sink is labeled in its run, as its mutable variables are.
-            let label = name.field_key();
+            let (name, label) = ctx.sink_reads.get(n).cloned().unwrap_or_else(|| {
+                let name = Name::raw(n.as_str());
+                let label = name.field_key();
+                (name, label)
+            });
             let var = ctx.tag_machinery(Expr::var(name), program_span, "lower.sink_outputs");
             (label, var)
         })
@@ -316,8 +352,8 @@ pub(super) fn finish_program(
 ///
 /// Recurses through each of them: a for-loop in the middle
 /// of the program produces an `ExprStmt(effect, continuation)` where the
-/// continuation may contain further `Let` bindings from later `http_serve`
-/// calls.  Stopping at the first `ExprStmt` would place the outputs `Record`
+/// continuation may contain further `Let` bindings from later
+/// statements.  Stopping at the first `ExprStmt` would place the outputs `Record`
 /// outside those inner bindings, making its names unbound.
 ///
 /// The `ExprStmt` node "drives the feed": [`crate::ccl::channelize`] collapses
@@ -347,6 +383,7 @@ fn append_outputs_at_tail(
             }
         }
         TypedExprNode::MutDecl {
+            storage,
             binding,
             init,
             body,
@@ -354,6 +391,7 @@ fn append_outputs_at_tail(
             let new_body = append_outputs_at_tail(*body, outputs, program_span, ctx);
             Expr {
                 node: TypedExprNode::MutDecl {
+                    storage,
                     binding,
                     init,
                     body: Box::new(new_body),
@@ -418,6 +456,10 @@ pub(super) fn lower_stmts_inner(
         "lower_stmts_inner: empty nested block (parser invariant violated)"
     );
 
+    if !is_top_level {
+        refuse_nested_cells(stmts)?;
+    }
+
     // Filter `pass` before selecting the result; an all-pass value block has no result.
     let Some((last_ix, last)) = contributing_stmts(stmts).next_back() else {
         return Err(block_contributes_nothing(stmts));
@@ -434,15 +476,13 @@ pub(super) fn lower_stmts_inner(
     // These registries use pre-uniquify names. Local declarations and unreadable heads
     // must stop affecting those names when the block exits, on success and error alike.
     // Induction mutability has no lowering registry; its history type is checked later.
-    let snapshot = ctx.snapshot_transactional();
-    let saved_history_param_fns = ctx.history_param_fns.clone();
+    let snapshot = ctx.snapshot_cells();
     let saved_unreadable = ctx.unreadable.clone();
     let saved_unreadable_module = ctx.unreadable_module;
 
     // Lower the terminal before wrapping preceding statements, innermost first.
-    // Alias registration must precede any annotation read by transaction registration.
     let result = with_block_type_aliases(stmts, ctx, |ctx| {
-        pre_register_txn_decls(stmts, ctx);
+        pre_register_cell_decls(stmts, ctx);
         lower_final_stmt(last, rest, outer_bindings, ctx).and_then(|final_expr| {
             contributing_stmts(rest)
                 .rev()
@@ -451,8 +491,7 @@ pub(super) fn lower_stmts_inner(
                 })
         })
     });
-    ctx.restore_transactional(snapshot);
-    ctx.history_param_fns = saved_history_param_fns;
+    ctx.restore_cells(snapshot);
     ctx.unreadable = saved_unreadable;
     ctx.unreadable_module = saved_unreadable_module;
     result
@@ -504,6 +543,11 @@ pub(super) fn lower_final_stmt(
             let mut scope = outer_bindings.clone();
             collect_stmt_names(preceding, &mut scope);
             lower_try(last.span, body, handlers, &scope, ctx)
+        }
+        ChlStmt::Define { target, value } => {
+            let value = lower_assigned_value(value, preceding, outer_bindings, ctx)?;
+            let definition = lower_define(target, value, ctx)?;
+            Ok(ctx.tag_image(definition, last.span))
         }
         ChlStmt::For {
             target,
@@ -562,7 +606,7 @@ pub(super) fn lower_final_stmt(
                 }
                 // A non-yielding, non-feeding loop whose body's terminal
                 // statement is a bare *effect* expression — a call that may hide
-                // a pass-by-reference mutable write (`for x in xs: bump(cnt)`),
+                // a write to a borrowed place (`for x in xs: bump(&cnt)`),
                 // invisible pre-inference — is a valid final statement: the loop
                 // runs and its mutable-variable value is simply unobserved (`Unit`). Mirror
                 // `lower_middle_stmt`'s hidden-writer path (with `Unit` as the
@@ -589,7 +633,7 @@ pub(super) fn lower_final_stmt(
             }
             lower_generator_for(target, iter, for_body, &scope, last.span, ctx)
         }
-        // A `+=` as the final statement is a mutable write — a pass-by-reference
+        // A `+=` as the final statement is a mutable write — a borrowing
         // writer body (`def bump(c): c += 1`) or a program ending in a mutable-variable
         // update with no trailing read. Emit a *bare* `MutWrite` (no
         // continuation) so inlining splices it into the caller's sequence and
@@ -597,15 +641,18 @@ pub(super) fn lower_final_stmt(
         // mutable variable. (A plain `=` is an immutable binding and reaches the
         // "must end in a value" error below, never this arm.)
         ChlStmt::AugAssign { target, op, value } => {
-            let name = mut_target_name(target, "augmented assignment", ctx)?;
             let rhs = lower_assigned_value(value, preceding, outer_bindings, ctx)?;
+            if let AssignTarget::Projected(path) = &target.node {
+                return lower_projected_aug_write(path, *op, rhs, last.span, ctx);
+            }
+            let name = mut_target_name(target, "augmented assignment", ctx)?;
             let val = lower_aug_binop(&name, *op, rhs, last.span, ctx)?;
             let occurrence = ctx.occurrence_at(target.span);
             Ok(ctx.tag_image(Expr::mut_write(name, occurrence, val), last.span))
         }
         // A bare `x := e` as the final statement is a mutable-variable *write* when `x` is
         // already in scope (a mutation-loop body's terminal write, an inlined
-        // pass-by-ref writer, or a program ending in a mutable-variable update): a bare
+        // borrowing writer, or a program ending in a mutable-variable update): a bare
         // `MutWrite` the letrec phase normalizes. A `:=` *introduction* (a fresh
         // name) can't be a value-producing final statement — it falls through to
         // the "must end in a value" error. Mutability is checked post-inference.
@@ -625,22 +672,19 @@ pub(super) fn lower_final_stmt(
             let occurrence = ctx.occurrence_at(target.span);
             Ok(ctx.tag_image(Expr::mut_write(name, occurrence, val), last.span))
         }
-        // A keyed write as the final statement, the `m[k] := v` sibling of the bare write
-        // above. It needs no in-scope guard: a subscript declares nothing, so the form is a
-        // write wherever it appears, and there is no introduction to fall through to the
-        // "must end in a value" error. `Unit`-valued like any write, so a program ending in
-        // one has value `unit`.
+        // A projected write declares nothing. It needs no in-scope guard and always
+        // produces `Unit`, like a whole-place write.
         ChlStmt::MutAssign {
             target,
-            annotation: None,
+            annotation,
             value,
-        } if matches!(target.node, AssignTarget::Subscript { .. }) => {
-            let AssignTarget::Subscript { target, index } = &target.node else {
+        } if matches!(target.node, AssignTarget::Projected(_)) => {
+            let AssignTarget::Projected(path) = &target.node else {
                 unreachable!("guarded by the match arm above")
             };
-            lower_keyed_write(
-                target,
-                index,
+            lower_projected_write(
+                path,
+                annotation.as_ref(),
                 value,
                 preceding,
                 outer_bindings,
@@ -735,7 +779,7 @@ pub(super) fn lower_block_value(
 /// `preceding` are the statements that come before `stmt` in the block
 /// `body` is the already-lowered expression for the rest of the block after `stmt`
 /// `outer_bindings` are the names already in scope above this block (e.g., function parameters)
-/// `is_top_level` is `false` inside if/else arms, match arms and function bodies; `http_serve`
+/// `is_top_level` is `false` inside if/else arms, match arms and function bodies; a `@Builtin`
 /// and `test_sink` are only permitted at the top level of a program.
 pub(super) fn lower_middle_stmt(
     stmt: &Spanned<ChlStmt>,
@@ -748,27 +792,46 @@ pub(super) fn lower_middle_stmt(
     match &stmt.node {
         // A statement that declares a sink binds a name the program's sink record reads, so it
         // is lowered only here, at the top level.
-        ChlStmt::Assign {
-            target,
-            value,
-            transparency,
-        } if let Some(decl) = sink_declaration(target, value) => {
+        #[cfg(test)]
+        ChlStmt::Assign { target, value, .. }
+            if let Some(SinkDecl::Test { name }) = sink_declaration(target, value) =>
+        {
             if !is_top_level {
-                return Err(sink_not_top_level(&decl, stmt.span));
+                return Err(sink_not_top_level(stmt.span));
             }
-            match decl {
-                #[cfg(test)]
-                SinkDecl::Test { name } => lower_test_sink(name, target.span, stmt.span, body, ctx),
-                SinkDecl::Http(decl) => lower_http_serve(
-                    *decl,
-                    target,
-                    *transparency,
-                    stmt.span,
-                    value.span,
-                    body,
-                    ctx,
-                ),
+            lower_test_sink(name, target.span, stmt.span, body, ctx)
+        }
+        // `@Builtin x: T` — a value the compiler supplies (`docs/chl-spec.md`, "9.16 The std
+        // root").
+        ChlStmt::Declare {
+            target,
+            annotation,
+            builtin: Some(at),
+        } => {
+            let module = builtin_module(*at, is_top_level, ctx)?;
+            let name = extract_name_target(target, "`@Builtin` declaration")?;
+            match HttpBuiltin::supplied_by(&module, &name) {
+                Some(builtin @ (HttpBuiltin::Requests | HttpBuiltin::Responses)) => {
+                    lower_http_builtin(builtin, target, annotation, stmt.span, body, ctx)
+                }
+                _ => Err(LoweringError::unsupported(
+                    *at,
+                    format!("the compiler supplies no value `{module}::{name}`"),
+                )),
             }
+        }
+        // `@Builtin type T` — `pre_declare_module_types` declared it as an alias for the whole
+        // module, or reported why it could not, and the alias is held where it is declared, as
+        // a written one's is.
+        ChlStmt::BuiltinType { builtin, .. } if !is_top_level => Err(builtin_misplaced(*builtin)),
+        ChlStmt::BuiltinType { name, .. } => {
+            Ok(match ctx.declared_type_alias(&name.node, stmt.span) {
+                Some(ty) => {
+                    let declared = Expr::let_type(name.node.as_str(), ty.clone(), body);
+                    ctx.tag_image(declared, stmt.span)
+                }
+                None => body,
+            })
         }
         // `x = e` — a plain immutable binding: a shadowing `let`. `=` is never a
         // mutable write (the mutation operators are `:=` and `+=`), so even a
@@ -817,7 +880,7 @@ pub(super) fn lower_middle_stmt(
             value,
         } => {
             let name = extract_name_target(target, "annotated assignment")?;
-            if mut_annotation_parts(&annotation.ty, ctx).is_some() {
+            if mut_annotation_value(&annotation.ty, ctx).is_some() {
                 return Err(mut_decl_with_assign_error(stmt.span, &name));
             }
             let annotation_ty = Annotation::new(
@@ -833,7 +896,11 @@ pub(super) fn lower_middle_stmt(
         }
         // `out: Feed(V)` — a feed declaration, the channel its feeds and its
         // `<<=` give a value.
-        ChlStmt::Declare { target, annotation } => {
+        ChlStmt::Declare {
+            target,
+            annotation,
+            builtin: None,
+        } => {
             let (name, occurrence, channel, ty) =
                 feed_declaration(target, annotation, stmt.span, ctx)?;
             Ok(ctx.tag_image(
@@ -860,7 +927,7 @@ pub(super) fn lower_middle_stmt(
             // `x: Mut(…) = e` is: falling through to `lower_type_annotation` reports
             // `Mut` as a type application nothing defines, which is wrong about a type
             // constructor the language has.
-            if mut_annotation_parts(&annotation.ty, ctx).is_some() {
+            if mut_annotation_value(&annotation.ty, ctx).is_some() {
                 return Err(LoweringError::unsupported(
                     stmt.span,
                     format!(
@@ -915,21 +982,13 @@ pub(super) fn lower_middle_stmt(
             target,
             annotation,
             value,
-        } if matches!(target.node, AssignTarget::Subscript { .. }) => {
-            if annotation.is_some() {
-                return Err(LoweringError::unsupported(
-                    stmt.span,
-                    "a keyed write `m[k] := …` takes no annotation: it writes one key \
-                     of an existing collection, and the type belongs on the \
-                     collection's introduction",
-                ));
-            }
-            let AssignTarget::Subscript { target, index } = &target.node else {
+        } if matches!(target.node, AssignTarget::Projected(_)) => {
+            let AssignTarget::Projected(path) = &target.node else {
                 unreachable!("guarded by the match arm above")
             };
-            let write = lower_keyed_write(
-                target,
-                index,
+            let write = lower_projected_write(
+                path,
+                annotation.as_ref(),
                 value,
                 preceding,
                 outer_bindings,
@@ -946,7 +1005,7 @@ pub(super) fn lower_middle_stmt(
             let name = mut_target_name(target, "mutable assignment", ctx)?;
             let val = lower_assigned_value(value, preceding, outer_bindings, ctx)?;
             // A bare `x := e` where `x` is already in scope, or where `x` is a
-            // transactional mutable variable a function body captures, is a *write*,
+            // root cell a function body captures, is a *write*,
             // not a declaration: emit a `MutWrite` marker (mutability checked
             // post-inference; the unified phase turns it into a recurrence in a
             // loop or a shadowing advance at the top level). A transactional write
@@ -957,7 +1016,7 @@ pub(super) fn lower_middle_stmt(
                 collect_stmt_names(preceding, &mut scope);
                 if scope.contains(&name)
                     || matches!(target.node, AssignTarget::Qualified(_))
-                    || (ctx.is_transactional_mut_var(&name) && !ctx.is_shadowed(&name))
+                    || ctx.is_root_cell(&name)
                 {
                     // The `MutWrite` is the image of `x := e`; the `ExprStmt`
                     // that sequences it onto the rest of the block is
@@ -974,42 +1033,30 @@ pub(super) fn lower_middle_stmt(
                 }
             }
             // Otherwise this is an *introduction*. Resolve the optional
-            // annotation to `(value type, transactional?)`:
-            //   (none)                → induction accumulator, value type inferred
-            //   `x: Mut(V) := e`      → induction accumulator at value type `V`
-            //   `x: Mut(V, Txn) := e` → transactional mutable variable at value type `V`
-            //
-            // Those are the only forms: an annotation on a `:=` binder is exact and
-            // is a `Mut(…)` (`check_mut_decl_annotation`).
-            let (value_ty, is_txn) = match annotation {
-                None => (Type::Hole, false),
+            // annotation to its content type and storage kind. An unannotated
+            // declaration or `Mut(V)` introduces local storage. `Cell(V)` declares run-owned storage.
+            let (value_ty, domain, storage) = match annotation {
+                None => (Type::Hole, Type::Hole, crate::ccl::StorageKind::Induction),
                 Some(ann) => check_mut_decl_annotation(&name, ann, stmt.span, ctx)?,
             };
             // Stamp the binding `Mut(V, D)` (so inference binds `x` at `Mut` and
-            // its references deref to `V`). `D = Txn` for a transactional mutable variable
+            // its references deref to `V`). `D = Txn` for a root cell
             // (fixed here, never inferred), which also registers `x` so its
             // `with begin():` writes lower to `MutWrite` and its bare reads are
             // gated. An induction accumulator gets `D = Hole` and carries *no* lowering
             // registry — its mutability is this `Mut` type, checked
             // post-inference; its domain is the loop it accumulates over, which
             // the unified phase resolves. See src/ccl/design/mutability.md.
-            if is_txn && !is_top_level {
-                return Err(LoweringError::unsupported(
-                    stmt.span,
-                    format!(
-                        "`{name}` is a transactional mutable variable, which belongs to the run, so it is declared at a module's top level"
-                    ),
-                ));
+            assert!(
+                is_top_level || !storage.is_cell(),
+                "`refuse_nested_cells` refuses a cell declared in a nested block"
+            );
+            if storage.is_cell() {
+                ctx.register_cell(name.clone());
             }
-            let domain = if is_txn {
-                ctx.register_transactional(name.clone());
-                Type::Txn
-            } else {
-                Type::Hole
-            };
             let mut_ty = Type::mutable(domain, value_ty);
             let occurrence = ctx.occurrence_at(target.span);
-            let decl = Expr::mut_decl(name, occurrence, mut_ty, val, body)
+            let decl = Expr::storage_decl(storage, name, occurrence, mut_ty, val, body)
                 .declared_at(ctx.places.site(target.span));
             Ok(ctx.tag_image(decl, stmt.span))
         }
@@ -1019,12 +1066,15 @@ pub(super) fn lower_middle_stmt(
         // (in a loop) or a shadowing advance (outside one). Only simple name
         // targets are supported; tuple-destructuring `(a, b) += …` is Unsupported.
         ChlStmt::AugAssign { target, op, value } => {
-            let name = mut_target_name(target, "augmented assignment", ctx)?;
-            // A bare mutable write, whose target-is-a-mutable check runs post-inference.
             let rhs = lower_assigned_value(value, preceding, outer_bindings, ctx)?;
-            let val = lower_aug_binop(&name, *op, rhs, stmt.span, ctx)?;
-            let occurrence = ctx.occurrence_at(target.span);
-            let write = ctx.tag_image(Expr::mut_write(name, occurrence, val), stmt.span);
+            let write = if let AssignTarget::Projected(path) = &target.node {
+                lower_projected_aug_write(path, *op, rhs, stmt.span, ctx)?
+            } else {
+                let name = mut_target_name(target, "augmented assignment", ctx)?;
+                let val = lower_aug_binop(&name, *op, rhs, stmt.span, ctx)?;
+                let occurrence = ctx.occurrence_at(target.span);
+                ctx.tag_image(Expr::mut_write(name, occurrence, val), stmt.span)
+            };
             Ok(ctx.tag_image(Expr::expr_stmt(write, body), stmt.span))
         }
         // `x <<= e` — defer-define statement, distinct from AugAssign.
@@ -1084,7 +1134,6 @@ pub(super) fn lower_middle_stmt(
             };
             Ok(ctx.tag_image(lowered, stmt.span))
         }
-        // Function definition → Let binding with curried lambda body.
         ChlStmt::FunctionDef {
             owner: None,
             name,
@@ -1098,12 +1147,19 @@ pub(super) fn lower_middle_stmt(
         } => {
             let supplied = match builtin {
                 None => None,
-                Some(at) => Some(builtin_body(*at, &name.node, is_top_level, ctx)?),
+                Some(at) => Some(builtin_body(
+                    *at,
+                    &name.node,
+                    params,
+                    output.as_ref(),
+                    is_top_level,
+                    ctx,
+                )?),
             };
-            let (func_expr, annotation) = lower_def(
+            let (mut func_expr, annotation) = lower_def(
                 stmt.span,
                 type_params,
-                params,
+                ParameterList::new(params),
                 output.as_ref(),
                 requires,
                 causes,
@@ -1113,6 +1169,24 @@ pub(super) fn lower_middle_stmt(
                 },
                 ctx,
             )?;
+            if let Some(at) = builtin
+                && let Some(primitive) = supplied.as_ref().and_then(|body| match &body.node {
+                    TypedExprNode::Apply { function, .. } => match &function.node {
+                        TypedExprNode::Builtin(Builtin::Primitive(p)) => Some(*p),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+            {
+                stamp_primitive(
+                    *at,
+                    primitive,
+                    params,
+                    output.as_ref().expect("builtin result").span,
+                    &mut func_expr,
+                    ctx,
+                )?;
+            }
             Ok(bind_lowered_function(
                 name, func_expr, annotation, body, stmt.span, ctx,
             ))
@@ -1280,22 +1354,15 @@ pub(super) fn lower_middle_stmt(
                 let lets = parameter.entry_lets();
                 return Ok(lets.into_iter().rev().fold(body, |body, (binder, ty)| {
                     let value = ctx.tag_image(Expr::new(TypedExprNode::Abstract), stmt.span);
-                    // A transactional variable's entry declares one, which stands for the
-                    // argument's where the module is checked on its own, and which each run
-                    // replaces by the argument's own (`ProgramLowering::bind_module_parameter`).
-                    // Each member is a binder the parameter's Module type names, not one the
-                    // statement writes, so it records at the statement.
-                    let bound = if is_mut_entry(&ty) {
-                        Expr::mut_decl(binder.raw(), Occurrence::mint(), ty, value, body)
-                    } else {
-                        Expr::let_bind_annotated(
-                            binder.raw(),
-                            Occurrence::mint(),
-                            value,
-                            body,
-                            Annotation::new(ty, Occurrence::mint()),
-                        )
-                    };
+                    // Each member is a binder the parameter's Module type names, not
+                    // one the statement writes, so it records at the statement.
+                    let bound = Expr::let_bind_annotated(
+                        binder.raw(),
+                        Occurrence::mint(),
+                        value,
+                        body,
+                        Annotation::new(ty, Occurrence::mint()),
+                    );
                     ctx.tag_image(bound, stmt.span)
                 }));
             }
@@ -1312,7 +1379,9 @@ pub(super) fn lower_middle_stmt(
                         .expect("each `const param` is recorded before the module lowers")
                         .clone();
                     let default = match default {
-                        Some(default) => match ctx.const_term(default, stmt.span.start) {
+                        Some(default) => match ctx.required_const(default.span, |ctx| {
+                            ctx.const_term(default, stmt.span.start)
+                        }) {
                             Ok(term) => Some(term),
                             Err(constants::Refused(Some(error))) => return Err(error),
                             // A member of a module with errors of its own: the parameter
@@ -1329,11 +1398,19 @@ pub(super) fn lower_middle_stmt(
             // polymorphic (`docs/chl-spec.md`, "Polymorphic type annotations").
             let annotation = match (annotation, default) {
                 (Some(annotation), Some(default)) => {
-                    let ty = lower_let_annotation(&name.node, annotation, default, ctx)?;
+                    let ty =
+                        match mut_parameter_type(name.node.as_str(), name.span, annotation, ctx) {
+                            Some(result) => result?,
+                            None => lower_let_annotation(&name.node, annotation, default, ctx)?,
+                        };
                     Some(Annotation::new(ty, ctx.occurrence_at(annotation.ty.span)))
                 }
                 (Some(annotation), None) => {
-                    let ty = lower_type_expr_or_poly(&annotation.ty, ctx)?;
+                    let ty =
+                        match mut_parameter_type(name.node.as_str(), name.span, annotation, ctx) {
+                            Some(result) => result?,
+                            None => lower_type_expr_or_poly(&annotation.ty, ctx)?,
+                        };
                     Some(Annotation::new(ty, ctx.occurrence_at(annotation.ty.span)))
                 }
                 (None, _) => None,
@@ -1348,6 +1425,7 @@ pub(super) fn lower_middle_stmt(
                 },
             });
             let occurrence = ctx.occurrence_at(name.span);
+            let borrows = annotation.as_ref().is_some_and(|a| a.ty.is_place());
             let bound = match annotation {
                 Some(annotation) => Expr::let_bind_annotated(
                     name.node.as_str(),
@@ -1358,7 +1436,14 @@ pub(super) fn lower_middle_stmt(
                 ),
                 None => Expr::let_bind(name.node.as_str(), occurrence, value, body),
             };
-            Ok(ctx.tag_image(bound, stmt.span))
+            Ok(ctx.tag_image(
+                if borrows {
+                    bound.binding_a_place()
+                } else {
+                    bound
+                },
+                stmt.span,
+            ))
         }
         // Parse-recovery placeholder: the statement stands in as one lowering failed in
         // does, binding the names its head does. Its parse error reports it.
@@ -1439,7 +1524,7 @@ fn stand_in_for_failed(
             if let Ok((function, annotation)) = lower_def(
                 stmt.span,
                 type_params,
-                params,
+                ParameterList::new(params),
                 output.as_ref(),
                 requires,
                 causes,
@@ -1455,7 +1540,7 @@ fn stand_in_for_failed(
             value,
         } => {
             if let Ok(name) = extract_name_target(target, "annotated assignment")
-                && mut_annotation_parts(&annotation.ty, ctx).is_none()
+                && mut_annotation_value(&annotation.ty, ctx).is_none()
                 && let Ok(ty) = lower_let_annotation(&name, annotation, value, ctx)
             {
                 let annotation = Annotation::new(ty, ctx.occurrence_at(annotation.ty.span));
@@ -1477,19 +1562,17 @@ fn stand_in_for_failed(
                     Some(annotation) => {
                         check_mut_decl_annotation(&name, annotation, stmt.span, ctx)
                     }
-                    None => Ok((Type::Hole, false)),
+                    None => Ok((Type::Hole, Type::Hole, crate::ccl::StorageKind::Induction)),
                 };
-                if let Ok((value_ty, is_txn)) = declared {
-                    let domain = if is_txn {
-                        ctx.register_transactional(name.clone());
-                        Type::Txn
-                    } else {
-                        Type::Hole
-                    };
+                if let Ok((value_ty, domain, storage)) = declared {
+                    if storage.is_cell() {
+                        ctx.register_cell(name.clone());
+                    }
                     let failed = ctx.tag_image(Expr::error(), value.span);
                     let occurrence = ctx.occurrence_at(target.span);
                     return ctx.tag_image(
-                        Expr::mut_decl(
+                        Expr::storage_decl(
+                            storage,
                             name,
                             occurrence,
                             Type::mutable(domain, value_ty),
@@ -1598,7 +1681,7 @@ pub(super) fn collect_stmt_names(stmts: &[Spanned<ChlStmt>], names: &mut HashSet
             | ChlStmt::Define { target, .. } => {
                 names.extend(target.node.bound_names().into_iter().map(|n| n.to_string()));
             }
-            ChlStmt::FunctionDef { name, .. } => {
+            ChlStmt::FunctionDef { name, .. } | ChlStmt::Param { name, .. } => {
                 names.insert(name.node.as_str().to_string());
             }
             ChlStmt::Error { binds, .. } => {
@@ -1917,14 +2000,13 @@ pub(super) fn extract_name_target(
             target.span,
             format!("{context}: only simple name targets are supported"),
         )),
-        // A keyed write is a write to one key of a mutable collection, so it has
-        // meaning only for `:=`, which `lower_mut_assign` handles before reaching
-        // here. Every other statement form binds, and a subscript names no binder.
-        AssignTarget::Subscript { .. } => Err(LoweringError::unsupported(
+        // A projected target names a place, not a binder. Only mutable assignment
+        // and compound assignment accept it.
+        AssignTarget::Projected(_) => Err(LoweringError::unsupported(
             target.span,
             format!(
-                "{context}: `m[k]` is a keyed write and only `:=` performs one \
-                 (write it as `m[k] := …`)"
+                "{context}: a projected target writes a place, not a binding; write the place \
+                 as the target of a `:=` statement"
             ),
         )),
         // Another module's public mutable variable is written only where a block's statements
@@ -1946,12 +2028,6 @@ pub(super) fn extract_name_target(
     }
 }
 
-/// Whether a Module type's entry of type `ty` is a transactional variable, `stock: Mut(V, Txn)`.
-pub(super) fn is_mut_entry(ty: &Type) -> bool {
-    ty.history_parts()
-        .is_some_and(|(_, _, kind)| kind == crate::ccl::ty::HistoryKind::Overwrite)
-}
-
 /// The variable a `:=` or a compound assignment writes: [`extract_name_target`]'s name, or
 /// another module's public mutable variable, `inv::stock`, spelled as a reference to it lowers
 /// (`docs/chl-spec.md`, "9.9 Running"). A qualified target is always a write.
@@ -1969,59 +2045,37 @@ pub(super) fn mut_target_name(
     }
 }
 
-/// The mutable variable a write targets, for either spelling: `x := v` names it
-/// directly, `m[k] := v` names it as the subscript's collection.
+/// The local root of a write target, whether whole or projected.
 ///
-/// Distinct from [`name_target_as_name`], which asks whether a target *binds* a simple
-/// name — a keyed write binds nothing, so the two questions have different answers on
-/// the same target and a single accessor would conflate them.
+/// Distinct from [`name_target_as_name`]: a projected target writes the root but
+/// binds no name.
 pub(super) fn write_target_name(target: &Spanned<AssignTarget>) -> Option<&str> {
     match &target.node {
         AssignTarget::Name(id) => Some(id.as_str()),
-        AssignTarget::Subscript { target, .. } => match &target.node {
-            ChlExpr::Name(id) => Some(id.as_str()),
-            _ => None,
-        },
+        AssignTarget::Projected(path) => path.node.place_root_name(),
         AssignTarget::Tuple(_) | AssignTarget::Constructor(_) | AssignTarget::Qualified(_) => None,
     }
 }
 
-/// Lower a **keyed write** `m[k] := v` to a keyed [`TypedExprNode::MutWrite`].
-///
-/// Always a write, never an introduction: writing one key of a collection presumes the
-/// collection, so there is no spelling of `:=` at a subscript that declares one. That is
-/// why this takes no annotation — an unbound `m` surfaces as an unbound variable from
-/// inference, where every other use of a name does.
-///
-/// The **value** is an assignment's right-hand side like any other, so it carries
-/// `preceding`/`outer_bindings` through [`lower_assigned_value`]: a block in that position
-/// reads the scope to tell a write from an introduction, and lowering it with an empty one
-/// silently turns an inner `n := n + 1` into a branch-local binding
-/// ([`super::lower_expr`] states the invariant). The **key** is an ordinary expression, not
-/// an assigned value, so it takes no scope.
-pub(super) fn lower_keyed_write(
-    target: &Spanned<ChlExpr>,
-    index: &Spanned<ChlExpr>,
+/// A projected write never introduces a variable.
+pub(super) fn lower_projected_write(
+    path: &Spanned<ChlExpr>,
+    annotation: Option<&TypeAnnotation>,
     value: &Spanned<ChlExpr>,
     preceding: &[Spanned<ChlStmt>],
     outer_bindings: &HashSet<String>,
     span: Span,
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
-    // Only a bare name resolves to a mutable variable today. A path (`a.b[k] := v`)
-    // parses, so say what is missing rather than failing on the shape.
-    let ChlExpr::Name(id) = &target.node else {
+    if annotation.is_some() {
         return Err(LoweringError::unsupported(
-            target.span,
-            "a keyed write's collection must be a variable; writing through a path \
-             (`a.b[k] := …`) is not supported",
+            span,
+            "a projected write takes no annotation: the type belongs on the place's introduction",
         ));
-    };
-    let name = id.as_str().to_string();
-    let key = lower_expr(index, ctx)?;
+    }
+    let place = lower_write_place(path, chl_parser::ast::WriteForm::Assign, ctx)?;
     let val = lower_assigned_value(value, preceding, outer_bindings, ctx)?;
-    let occurrence = ctx.occurrence_at(target.span);
-    Ok(ctx.tag_image(Expr::mut_write_keyed(name, occurrence, key, val), span))
+    Ok(ctx.tag_image(Expr::mut_write_place(place, val), span))
 }
 
 /// Infallible variant of [`extract_name_target`]: returns the name when
@@ -2036,7 +2090,7 @@ pub(super) fn name_target_as_name(target: &Spanned<AssignTarget>) -> Option<&str
     }
 }
 
-/// Rejection for `x: Mut(V) = init` / `x: Mut(V, Txn) = init` — a `Mut` annotation with
+/// Rejection for `x: Mut(V) = init`, a `Mut` annotation with
 /// the *immutable* `=` operator.
 ///
 /// Contradictory wherever it is written: `=` is a plain immutable binding, and every
@@ -2048,151 +2102,146 @@ pub(super) fn mut_decl_with_assign_error(span: Span, name: &str) -> LoweringErro
         span,
         format!(
             "`{name}: Mut(…) = …` introduces a mutable with the immutable `=` operator; \
-             use `:=` instead (e.g. `{name}: Mut(V) := init`, `{name}: Mut(V, Txn) := \
-             init`, or a bare `{name} := init` to infer the value type)"
+             use `:=` instead (e.g. `{name}: Mut(V) := init`, or a bare `{name} := init` to infer the value type)"
         ),
     )
 }
 
-/// Resolve the annotation on a `:=` **introduction** to `(value type, transactional?)`,
-/// rejecting the two forms that would have to be reinterpreted to be accepted.
-///
-/// A `:=` binder's type *is* a `Mut(V, D)`, so that is what an annotation on one
-/// names. Two consequences, and the rule is their conjunction — **an annotation on
-/// a `:=` binder is exact and is a `Mut(…)`**:
-///
-/// - A plain value type names the wrong thing. `x: Int := e` binds `x` at
-///   `Mut(Int, D)`, not at `Int`, so reading it as the value type would make `:`
-///   mean something here it means nowhere else.
-/// - `<:` claims nothing `:` does not. [`Type::History`] is invariant in both
-///   payloads (`solver::constrain`), so the only type below `Mut(V, D)` is
-///   `Mut(V, D)`.
-///
-/// Both are rejected rather than reinterpreted, and both have the same remedy, so
-/// they share one diagnostic. This leaves "a mutable whose value type is inferred
-/// under a ceiling" unspellable, which is the honest position: under invariance it
-/// is not a bound on the binder's type at all, and no syntax for a bound in the
-/// *value* position exists (`<:` does not appear inside a type literal — see
-/// `docs/chl-spec.md`, "Two annotation forms: exact and bounded").
+/// Resolve the content type, domain and storage kind of a mutable declaration.
 pub(super) fn check_mut_decl_annotation(
     name: &str,
     ann: &TypeAnnotation,
     span: Span,
     ctx: &mut LoweringContext,
-) -> Result<(Type, bool), LoweringError> {
-    let parts = mut_annotation_parts(&ann.ty, ctx).transpose()?;
-    if let (AnnotationMode::Exact, Some(parts)) = (ann.mode, parts.clone()) {
-        return Ok(parts);
+) -> Result<(Type, Type, crate::ccl::StorageKind), LoweringError> {
+    use crate::ccl::StorageKind;
+    if let Some(value) = cell_annotation_value(&ann.ty, ctx) {
+        let (value, domain) = value?;
+        if ann.mode != AnnotationMode::Exact {
+            return Err(LoweringError::unsupported(
+                span,
+                format!(
+                    "a Cell declaration has an exact type; write `{name}: Cell({value}) := init`"
+                ),
+            ));
+        }
+        return Ok((value, domain, StorageKind::Cell));
     }
-    // Not accepted. Render what was written — lowering a non-`Mut` annotation
-    // here so an annotation that is not a type at all reports *that* instead.
-    let (value, is_txn, is_mut) = match parts {
-        Some((value, is_txn)) => (value, is_txn, true),
-        None => (lower_type_expr(&ann.ty, ctx)?, false, false),
+    let content = mut_annotation_value(&ann.ty, ctx).transpose()?;
+    let (value, is_mut) = match content {
+        Some(value) if ann.mode == AnnotationMode::Exact => {
+            return Ok((value, Type::Hole, StorageKind::Induction));
+        }
+        Some(value) => (value, true),
+        None => (lower_type_expr(&ann.ty, ctx)?, false),
     };
     let op = match ann.mode {
         AnnotationMode::Exact => ":",
         AnnotationMode::Bounded => "<:",
     };
     let written = if is_mut {
-        format!("{}", MutForm(&value, is_txn))
+        format!("Mut({value})")
     } else {
         value.to_string()
     };
-    let remedy = MutForm(&value, is_txn);
     Err(LoweringError::unsupported(
         span,
         format!(
             "`{name} {op} {written} := …` is not a valid mutable-variable annotation: a \
-             `:=` binder's type is `Mut(V, D)`, and `Mut` is invariant in `V`, so the \
+             `:=` binder's type is `Mut(V)`, and `Mut` is invariant in `V`, so the \
              annotation names the whole variable and is always exact. Write \
-             `{name}: {remedy} := init`, or drop the annotation to infer the value type \
+             `{name}: Mut({value}) := init`, or drop the annotation to infer the value type \
              (`{name} := init`)"
         ),
     ))
 }
 
-/// Renders a value type back as the `Mut(…)` annotation that declares it.
-struct MutForm<'a>(&'a Type, bool);
-
-impl std::fmt::Display for MutForm<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self(value, is_txn) = self;
-        if *is_txn {
-            write!(f, "Mut({value}, Txn)")
-        } else {
-            write!(f, "Mut({value})")
-        }
-    }
-}
-
-/// If `annotation` is a `Mut(…)` form, extract its declared *value* type and
-/// whether it is **transactional** (`Mut(V, Txn)`).
-///
-/// - `Mut(V)` / `Mut(_)` → `(V, false)` — an induction-domain accumulator whose
-///   sequencing domain is inferred from its writing loop (`Mut(_)` → `(Hole,
-///   false)`, value type inferred).
-/// - `Mut(V, Txn)` → `(V, true)` — a transactional mutable variable over the commit
-///   order.
-///
-/// `Txn` is the only explicit sequencing domain supported; any other second
-/// slot is a lowering error. Returns `None` for a non-`Mut` annotation.
-pub(super) fn mut_annotation_parts(
+/// Lower the content type of a `Mut(V)` annotation.
+pub(super) fn mut_annotation_value(
     annotation: &Spanned<ChlExpr>,
     ctx: &mut LoweringContext,
-) -> Option<Result<(Type, bool), LoweringError>> {
+) -> Option<Result<Type, LoweringError>> {
     if !is_mut_type(annotation) {
         return None;
     }
     let ChlExpr::Call { args, .. } = &annotation.node else {
         unreachable!("`is_mut_type` matched a call")
     };
-    match args.as_slice() {
-        [value] => Some(lower_type_expr(value, ctx).map(|t| (t, false))),
-        [value, domain] => {
-            let value_ty = match lower_type_expr(value, ctx) {
-                Ok(t) => t,
-                Err(e) => return Some(Err(e)),
-            };
-            Some(match &domain.node {
-                ChlExpr::Name(d) if d.as_str() == "Txn" => Ok((value_ty, true)),
-                _ => Err(LoweringError::unsupported(
-                    domain.span,
-                    "the only explicit `Mut` sequencing domain is `Txn` (`Mut(V, Txn)`); \
-                     omit it (`Mut(V)`) to infer a loop's induction domain",
-                )),
-            })
-        }
-        _ => Some(Err(LoweringError::unsupported(
+    Some(match args.as_slice() {
+        [value] => place_value_type(value, ctx),
+        _ => Err(LoweringError::unsupported(
             annotation.span,
-            "`Mut` takes one or two arguments: `Mut(V)` or `Mut(V, Txn)`",
-        ))),
-    }
+            if matches!(args.as_slice(), [_, domain]
+                if matches!(&domain.node, ChlExpr::Name(name) if name.as_str() == "Txn"))
+            {
+                "a run-owned variable is declared `x: Cell(V) := init`, not `Mut(V, Txn)`"
+            } else {
+                "`Mut` takes one type argument: `Mut(V)`"
+            },
+        )),
+    })
 }
 
-/// Pre-register every `x: Mut(V, Txn) := e` transactional-variable introduction
-/// (and every pass-by-reference-`Mut` `def`) in `stmts` with the lowering
-/// context.
-///
-/// for-loop is lowered *before* the `:=` introduction that precedes it
-/// textually; pre-registering per block makes a transactional mutable variable visible
-/// (for the read/write gate) when the loop that writes it inside a `with
-/// begin():` block is lowered. Induction accumulators carry no lowering registry —
-/// their mutability is the `Type::History` on the binding, checked post-inference —
-/// so only transactional mutable variables and `Mut`-parameter `def`s are pre-registered
-/// here.
-///
-/// The `Mut`-param `def` registration is per-name and **last definition wins**:
-/// a later non-`Mut` `def` shadowing an earlier `Mut`-param one of the same name
-/// *clears* the registration, so its calls lower with the ordinary tupled shape
-/// (matching CHL's redefinition-shadows semantics). The caller
-/// ([`lower_stmts_inner`]) scopes the whole set to the block, so this only
-/// resolves same-name definitions *within* one block, never across scopes.
-pub(super) fn pre_register_txn_decls(stmts: &[Spanned<ChlStmt>], ctx: &mut LoweringContext) {
+/// Lower the content and commit domain of a cell declaration.
+fn cell_annotation_value(
+    annotation: &Spanned<ChlExpr>,
+    ctx: &mut LoweringContext,
+) -> Option<Result<(Type, Type), LoweringError>> {
+    if !is_cell_type(annotation) {
+        return None;
+    }
+    let ChlExpr::Call { args, .. } = &annotation.node else {
+        unreachable!()
+    };
+    Some((|| match args.as_slice() {
+        [value] => Ok((
+            place_value_type(value, ctx)?,
+            Type::txn(ctx.default_realm(annotation.span)?),
+        )),
+        [value, realm] => Ok((
+            place_value_type(value, ctx)?,
+            Type::txn(lower_realm(realm, ctx)?),
+        )),
+        _ => Err(LoweringError::unsupported(
+            annotation.span,
+            "`Cell` takes a content type and an optional realm: `Cell(V)` or `Cell(V, R)`",
+        )),
+    })())
+}
+
+pub(super) fn is_cell_type(ty: &Spanned<ChlExpr>) -> bool {
+    matches!(&ty.node, ChlExpr::Call { func, .. }
+        if matches!(&func.node, ChlExpr::Name(head) if head.as_str() == "Cell"))
+}
+
+/// Reject a cell declared in a nested statement block: a cell belongs to the run, so it is
+/// declared at a module's top level. Every lowerer of a nested block calls this at its entry
+/// ([`lower_stmts_inner`] and the loop-body and transaction-block lowerers), before it can
+/// mistake the annotated introduction for a local binding or a write, so no lowerer of a
+/// statement repeats the check.
+pub(super) fn refuse_nested_cells(stmts: &[Spanned<ChlStmt>]) -> Result<(), LoweringError> {
+    for stmt in stmts {
+        if let ChlStmt::MutAssign {
+            annotation: Some(annotation),
+            ..
+        } = &stmt.node
+            && is_cell_type(&annotation.ty)
+        {
+            return Err(LoweringError::unsupported(
+                stmt.span,
+                "a Cell belongs to the run and must be declared at a module's top level",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Register cell names before lowering uses of their places.
+pub(super) fn pre_register_cell_decls(stmts: &[Spanned<ChlStmt>], ctx: &mut LoweringContext) {
     for stmt in stmts {
         match &stmt.node {
-            // A statement the parser could not read may have declared a transactional
-            // variable among the names it binds.
+            // A statement the parser could not read may have declared a root
+            // cell among the names it binds.
             ChlStmt::Error {
                 binds,
                 modules,
@@ -2212,19 +2261,13 @@ pub(super) fn pre_register_txn_decls(stmts: &[Spanned<ChlStmt>], ctx: &mut Lower
                 annotation: Some(annotation),
                 ..
             }
-            | ChlStmt::Declare { target, annotation }
-                if matches!(annotation.ty.node, ChlExpr::Error) =>
-            {
+            | ChlStmt::Declare {
+                target, annotation, ..
+            } if matches!(annotation.ty.node, ChlExpr::Error) => {
                 if let AssignTarget::Name(name) = &target.node {
                     ctx.unreadable.insert(name.to_string());
                 }
             }
-            // `x: Mut(V, Txn) := e` — a transactional-variable introduction.
-            // Register `x` so a following loop's `with begin(): x := …` write is
-            // recognised as a commit and a bare read of `x` is gated. A bare
-            // `:=`, `x: T := e`, or `x: Mut(V) := e` is an induction accumulator and is
-            // intentionally *not* registered (its mutability is checked
-            // post-inference).
             ChlStmt::MutAssign {
                 target,
                 annotation: Some(annotation),
@@ -2233,33 +2276,8 @@ pub(super) fn pre_register_txn_decls(stmts: &[Spanned<ChlStmt>], ctx: &mut Lower
                 let AssignTarget::Name(id) = &target.node else {
                     continue;
                 };
-                // A malformed `Mut(…)` annotation (`Err`) surfaces its real error
-                // when the `MutAssign` itself is lowered; not registering it here
-                // is harmless.
-                if matches!(
-                    mut_annotation_parts(&annotation.ty, ctx),
-                    Some(Ok((_, true)))
-                ) {
-                    ctx.register_transactional(id.as_str());
-                }
-            }
-            // A `def` with a pass-by-reference `Mut` or `Feed` parameter is lowered
-            // and applied curried. Blocks lower right-to-left, so a call site is
-            // lowered *before* the `def` preceding it textually — pre-register
-            // the name here so [`lower_call`] picks the curried shape. Register
-            // or unregister per the definition's parameters so the last `def` of a
-            // name in the block wins (a redefinition with no such parameter clears
-            // an earlier one, so its calls lower tupled).
-            ChlStmt::FunctionDef { name, params, .. } => {
-                let has_history_param = params.iter().any(|p| {
-                    p.annotation
-                        .as_ref()
-                        .is_some_and(|a| is_mut_annotation(a) || is_feed_type(&a.ty))
-                });
-                if has_history_param {
-                    ctx.register_history_param_fn(name.node.as_str());
-                } else {
-                    ctx.unregister_history_param_fn(name.node.as_str());
+                if is_cell_type(&annotation.ty) {
+                    ctx.register_cell(id.as_str());
                 }
             }
             _ => {}
@@ -2267,12 +2285,12 @@ pub(super) fn pre_register_txn_decls(stmts: &[Spanned<ChlStmt>], ctx: &mut Lower
     }
 }
 
-/// Whether a binder annotation is a pass-by-reference `Mut(…)` form.
+/// Whether a binder annotation is the `Mut(…)` form of a borrowed parameter.
 ///
 /// Reads the annotation's *type* only. This runs during pre-registration, before
 /// the mode is validated, so a bounded `Mut(…)` still answers `true` here and is
 /// rejected where the parameter is lowered
-/// (`lower::functions::mut_param_history_type`) — registering it either way is
+/// (`lower::functions::mut_parameter_type`) — registering it either way is
 /// harmless, since the rejection is what the program sees.
 pub(super) fn is_mut_annotation(annotation: &TypeAnnotation) -> bool {
     is_mut_type(&annotation.ty)
@@ -2284,13 +2302,6 @@ pub(super) fn is_mut_annotation(annotation: &TypeAnnotation) -> bool {
 fn is_mut_type(ty: &Spanned<ChlExpr>) -> bool {
     matches!(&ty.node, ChlExpr::Call { func, .. }
         if matches!(&func.node, ChlExpr::Name(head) if head.as_str() == "Mut"))
-}
-
-/// Whether `ty` is a `Feed(…)` type, by the head it is written with, as [`is_mut_type`] reads
-/// `Mut(…)`.
-pub(super) fn is_feed_type(ty: &Spanned<ChlExpr>) -> bool {
-    matches!(&ty.node, ChlExpr::Call { func, .. }
-        if matches!(&func.node, ChlExpr::Name(head) if head.as_str() == "Feed"))
 }
 
 /// Lower a binder's type annotation, applying its [`AnnotationMode`].
@@ -2356,7 +2367,11 @@ pub(super) fn feed_declaration(
             let annotation = Annotation::new(ty?, ctx.occurrence_at(annotation.ty.span));
             Ok((name, ctx.occurrence_at(target.span), channel, annotation))
         }
-        None if mut_annotation_parts(&annotation.ty, ctx).is_some() => {
+        None if is_cell_type(&annotation.ty) => Err(LoweringError::unsupported(
+            span,
+            format!("`{name}` is a Cell and needs its initial value: `{name}: Cell(V) := init`"),
+        )),
+        None if mut_annotation_value(&annotation.ty, ctx).is_some() => {
             Err(LoweringError::unsupported(
                 span,
                 format!(
@@ -2379,19 +2394,38 @@ pub(super) fn feed_declaration(
 /// type, and then the right-hand side must be one that can be polymorphic: a
 /// lambda, or a name, which inference refuses if it names a monomorphic binding
 /// (`docs/chl-spec.md`, "Polymorphic type annotations"). A bounded
-/// polymorphic annotation, whose meaning the spec leaves open, is refused here. A
-/// `Feed(…)` annotation states a feed's history type ([`feed_annotation_type`]).
+/// polymorphic annotation, whose meaning the spec leaves open, is refused here. A place type,
+/// written or reached through an alias, is refused: an ordinary binding holds a value
+/// (`docs/chl-spec.md`, "Places and values").
 pub(super) fn lower_let_annotation(
     name: &str,
     annotation: &TypeAnnotation,
     value: &Spanned<ChlExpr>,
     ctx: &mut LoweringContext,
 ) -> Result<Type, LoweringError> {
-    // `Feed(…)` names a history carrier, which a binder states and no other type position
-    // spells ([`feed_annotation_type`]).
-    if let Some(ty) = feed_annotation_type(annotation, name, annotation.ty.span, ctx) {
-        return ty;
+    let ty = lower_let_annotation_type(annotation, value, ctx)?;
+    let stated = match &ty {
+        Type::BoundedHole(bound) => bound,
+        ty => ty,
+    };
+    if stated.is_place() {
+        return Err(LoweringError::unsupported(
+            annotation.ty.span,
+            format!(
+                "`{name}` cannot hold a `Mut` or `Feed` place: an ordinary binding holds a \
+                 value. Declare a feed with `{name}: Feed(T)` or a mutable variable with \
+                 `{name} := e`, and bind a place's value with `{name} = x`"
+            ),
+        ));
     }
+    Ok(ty)
+}
+
+fn lower_let_annotation_type(
+    annotation: &TypeAnnotation,
+    value: &Spanned<ChlExpr>,
+    ctx: &mut LoweringContext,
+) -> Result<Type, LoweringError> {
     ctx.open_tuples = match annotation.mode {
         AnnotationMode::Bounded => OpenTuples::Bound,
         AnnotationMode::Exact => OpenTuples::Refused,
@@ -2576,9 +2610,11 @@ pub(super) fn is_kind(e: &ChlExpr) -> bool {
 
 /// `ty`, a function type `T => U`, stating the clauses written after it. A function value's
 /// trait requirements are resolved where it is made, so the `requires` clause names only
-/// context.
+/// context. `params` names the parameters as the clauses spell them: a key naming one closes
+/// to its reference, whatever name the type's own binder keeps.
 fn with_written_clauses(
     ty: Type,
+    params: &crate::ccl::FunBinder,
     requires: &Clause<Requirement>,
     causes: &Clause<TraitType>,
     at: Span,
@@ -2592,7 +2628,7 @@ fn with_written_clauses(
         return Err(LoweringError::unsupported(
             item.span,
             "a function type's `requires` clause names only `Transaction`, `ObserveWorld`, \
-             `ReadTxn(x)`, `Read(x)`, the tops `Context`, `ReadTxn(*)` and `Read(*)`, \
+             `ReadCell(x)`, `Read(x)`, the tops `Context`, `ReadCell(*)` and `Read(*)`, \
              clause variables bounded by `Context` and `_`: \
              a function value's trait requirements are resolved where it is made, and a \
              polymorphic type `forall (…)` states its own",
@@ -2600,7 +2636,13 @@ fn with_written_clauses(
     }
     let written = clauses::lower_clauses(requires, causes, clauses::Site::Type, at, ctx)?
         .expect("a function type's clauses are always stated");
-    Ok(ty.with_capabilities(crate::ccl::capabilities::Capabilities::written(written)))
+    debug_assert!(
+        matches!(ty, Type::Fun { .. }),
+        "clauses annotate a function"
+    );
+    let capabilities =
+        crate::ccl::capabilities::Capabilities::written(written).close_written_keys(params);
+    Ok(ty.with_capabilities(capabilities))
 }
 
 /// Refuses a clause on a data-function type `D |=> V`, a collection, which requires and causes
@@ -2782,9 +2824,9 @@ pub(super) fn lower_named_requirements(
                 collect_params(ty, &mut used);
             }
         }
-        // A written member bound replaces its trait's default bound. Its anonymous
+        // A written member bound replaces its trait's default bound. Its bound-hole
         // parameters have no source spelling and disappear when that bound no longer uses them.
-        members.retain(|p| !p.param.anonymous || used.contains(&p.param.id));
+        members.retain(|p| !p.param.bound_hole || used.contains(&p.param.id));
         if ctx.instances_declared {
             check_bounds_satisfiable(&named, members, &ctx.instances)?;
         }
@@ -3006,6 +3048,17 @@ fn lower_requirement_item(
                      yet; only a `def`'s or an `instance`'s clause bounds one",
                 ));
             };
+            if !r.binders.is_empty() {
+                return Err(LoweringError::unsupported(
+                    req.span,
+                    format!(
+                        "`{0}` is a requirement under `forall`, whose `{0}::{1}` is a type for each \
+                         value it binds; it is bounded inside that `forall`, \
+                         `forall (…) ({0}: …, {0}::{1} <: …)`",
+                        instance.node, member.node
+                    ),
+                ));
+            }
             let Some((_, Type::Param(param))) = r.assoc.iter().find(|(n, _)| *n == assoc) else {
                 unreachable!("a named requirement gives each associated type a parameter")
             };
@@ -3037,7 +3090,7 @@ fn lower_requirement_item(
         Requirement::Forall {
             binders,
             requirements,
-        } => bound_family_values(binders, requirements, req.span, members, ctx),
+        } => lower_forall_requirement(binders, requirements, req.span, members, out, named, ctx),
         Requirement::Subtype { .. } => Err(LoweringError::unsupported(
             req.span,
             "a subtype requirement bounds a family parameter's values under a `forall` that \
@@ -3047,15 +3100,27 @@ fn lower_requirement_item(
     }
 }
 
-/// A `forall` requirement, `forall (k: K) V(k) <: U`: each requirement under it bounds the
-/// values of a family parameter of the definition, which the parameter's kind records
-/// ([`crate::ccl::ty::TypeKind::family`]). A requirement of any other form under `forall` is
-/// refused (`docs/chl-spec.md`, "Family parameters").
-fn bound_family_values(
+/// A `forall` requirement, `forall (k: K) R` or `forall (k: K) (R₀, R₁, …)`: requirements at
+/// every value of the binders (`docs/chl-spec.md`, "Family parameters").
+///
+/// - `V(k) <: U` bounds the values of a family parameter of the definition, which the
+///   parameter's kind records ([`crate::ccl::ty::TypeKind::family`]).
+/// - A trait requirement, `i: Iterable(V(k))`, is a [`TraitRequirement`] whose `binders` are
+///   the `forall`'s. Each associated type it gives a parameter is a member **family**
+///   parameter, a type for each value of the binders, applied to them, `i::Elements(k)`.
+/// - `i::Elements <: U` bounds such a member's values, as `V(k) <: U` bounds `V`'s.
+///
+/// The binders keep the spelling written, which `V(k)` reads; each use renames them apart
+/// before it proves the requirement.
+///
+/// [`TraitRequirement`]: crate::ccl::ty::TraitRequirement
+fn lower_forall_requirement(
     binders: &[(Spanned<SmolStr>, Spanned<ChlExpr>)],
     requirements: &[Spanned<Requirement>],
     span: Span,
     members: Option<&mut Vec<crate::ccl::ty::PolyParam>>,
+    out: &mut Vec<Rc<crate::ccl::ty::TraitRequirement>>,
+    named: &mut Vec<NamedRequirement>,
     ctx: &mut LoweringContext,
 ) -> Result<(), LoweringError> {
     let mut scope: Vec<(&Spanned<SmolStr>, Type)> = Vec::with_capacity(binders.len());
@@ -3072,28 +3137,353 @@ fn bound_family_values(
     let Some(members) = members else {
         return Err(LoweringError::unsupported(
             span,
-            "a `forall` requirement bounds a family parameter's values, and this clause belongs \
-             to no definition with type parameters",
+            "a `forall` requirement states requirements of a definition's family parameters, \
+             and this clause belongs to no definition with type parameters",
         ));
     };
-    for req in requirements {
-        let Requirement::Subtype { sub, sup } = &req.node else {
-            return Err(LoweringError::unsupported(
-                req.span,
-                "a requirement under `forall` bounds a family parameter's values, \
-                 `forall (k: K) V(k) <: U`; any other requirement under `forall` is not \
-                 supported yet",
-            ));
-        };
-        bound_family_value(&scope, sub, sup, members, ctx)?;
-    }
+    let written: Vec<(Name, Type)> = scope
+        .iter()
+        .map(|(n, t)| (Name::raw(n.node.clone()), t.clone()))
+        .collect();
+    let depth = ctx.type_binders.len();
+    ctx.type_binders
+        .extend(scope.iter().map(|(n, t)| (n.node.clone(), t.clone())));
+    let in_scope = ctx.named_requirements.len();
+    let mut stated: Vec<crate::ccl::ty::TraitRequirement> = Vec::new();
+    let mut group: Vec<NamedRequirement> = Vec::new();
+    let lowered = (|| {
+        for req in requirements {
+            match &req.node {
+                Requirement::Subtype { sub, sup } => {
+                    bound_family_value(&scope, sub, sup, members, ctx)?;
+                }
+                Requirement::Trait { binder, ty } => {
+                    let r = lower_quantified_trait(
+                        binder.as_ref(),
+                        ty,
+                        req.span,
+                        &written,
+                        members,
+                        &group,
+                        named,
+                        ctx,
+                    )?;
+                    if let Some(binder) = binder {
+                        let r = Rc::new(r.clone());
+                        group.push((binder.node.clone(), Rc::clone(&r)));
+                        ctx.named_requirements.push((binder.node.clone(), r));
+                    }
+                    stated.push(r);
+                }
+                Requirement::Bound {
+                    instance,
+                    member,
+                    bound,
+                } => {
+                    bound_quantified_member(&scope, &group, instance, member, bound, members, ctx)?;
+                }
+                Requirement::Forall { .. } => {
+                    return Err(LoweringError::unsupported(
+                        req.span,
+                        "a `forall` inside a `forall` is not supported; one `forall` binds every \
+                         value, `forall (a: A, b: B) …`",
+                    ));
+                }
+                Requirement::OrderableIfRequiredBy { .. } => {
+                    return Err(LoweringError::unsupported(
+                        req.span,
+                        "`OrderableIfRequiredBy` is not supported under `forall`",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    })();
+    ctx.named_requirements.truncate(in_scope);
+    ctx.type_binders.truncate(depth);
+    lowered?;
+    out.extend(stated.into_iter().map(Rc::new));
+    named.extend(group);
     Ok(())
+}
+
+/// A trait requirement under a `forall` binding `binders`, `i: Iterable(V(k))`
+/// ([`lower_forall_requirement`]). Its operands read the binders through family parameters
+/// applied to them. Each associated type its trait declares is a member family parameter of
+/// the definition, `i::Elements`, over the binders' types and applied to them, bounded at each
+/// value by the trait's bound on it at the requirement's operands; a hole in that bound is
+/// inferred at each value.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the clause's state the requirement is lowered into"
+)]
+fn lower_quantified_trait(
+    binder: Option<&Spanned<SmolStr>>,
+    ty: &TraitType,
+    span: Span,
+    binders: &[(Name, Type)],
+    members: &mut Vec<crate::ccl::ty::PolyParam>,
+    group: &[NamedRequirement],
+    named: &[NamedRequirement],
+    ctx: &mut LoweringContext,
+) -> Result<crate::ccl::ty::TraitRequirement, LoweringError> {
+    let mut stated = lower_trait_type(ty, span, ctx)?;
+    stated.binders = binders.to_vec();
+    if let Some(binder) = binder {
+        if is_type_name(&binder.node) {
+            return Err(LoweringError::unsupported(
+                binder.span,
+                format!(
+                    "`{}` is capitalized, so it names a type; a requirement's instance is named \
+                     in lowercase, as a module is",
+                    binder.node
+                ),
+            ));
+        }
+        if named.iter().chain(group).any(|(n, _)| *n == binder.node) {
+            return Err(LoweringError::unsupported(
+                binder.span,
+                format!("`{}` names two requirements of this clause", binder.node),
+            ));
+        }
+    }
+    let reads_a_binder = stated
+        .args
+        .iter()
+        .any(|a| binders.iter().any(|(b, _)| reads_name(a, b)));
+    if !reads_a_binder {
+        return Err(LoweringError::unsupported(
+            span,
+            "a requirement under `forall` reads the `forall`'s binders, as \
+             `forall (k: K) Iterable(V(k))` does; one that reads none states nothing per value \
+             and is written without the `forall`",
+        ));
+    }
+    let trait_ = stated.trait_.clone();
+    let mut in_bounds = HashSet::new();
+    for assoc in trait_.assocs() {
+        if let Some(bound) = trait_.assoc_bound(&assoc) {
+            collect_params(bound, &mut in_bounds);
+        }
+    }
+    let domains: Vec<Type> = binders.iter().map(|(_, t)| t.clone()).collect();
+    let terms: Vec<Rc<crate::ccl::TypedExpr>> = binders
+        .iter()
+        .map(|(n, t)| {
+            let term = Expr::var(n.clone()).with_ty(t.clone());
+            Rc::new(ctx.tag_machinery(term, span, "lower.quantified_member"))
+        })
+        .collect();
+    let mut declared: Vec<(
+        crate::ccl::infer::solver::traits::Assoc,
+        Rc<crate::ccl::ty::TypeParam>,
+    )> = Vec::new();
+    for assoc in trait_.assocs() {
+        let read_through_a_bound = trait_.assoc_bound(&assoc).is_some()
+            || trait_
+                .assoc_param(&assoc)
+                .is_some_and(|p| in_bounds.contains(&p.id));
+        if binder.is_none() && !read_through_a_bound {
+            continue;
+        }
+        let owner = binder.map_or("_", |b| b.node.as_str());
+        let param = crate::ccl::ty::TypeParam::declared_family(
+            format!("{owner}::{}", assoc.name()).as_str(),
+            binders.len(),
+        );
+        members.push(crate::ccl::ty::PolyParam {
+            param: Rc::clone(&param),
+            kind: crate::ccl::ty::TypeKind::family(domains.clone(), None),
+            bound_at: None,
+        });
+        stated.assoc.push((
+            assoc.clone(),
+            Type::FamilyApp(crate::ccl::ty::FamilyApp::new(
+                Rc::clone(&param),
+                terms.clone(),
+            )),
+        ));
+        declared.push((assoc, param));
+    }
+    // The trait's bound on each associated type, at the requirement's operands and members:
+    // a family over the binders, its holes inferred at each value.
+    let at = trait_.params_at(&stated.args, &stated.assoc);
+    for (assoc, param) in &declared {
+        let Some(bound) = trait_.assoc_bound(assoc) else {
+            continue;
+        };
+        let bound = crate::ccl::infer::solver::traits::replace_params(bound, &at);
+        let slot = members
+            .iter_mut()
+            .find(|m| m.param.id == param.id)
+            .expect("the member was just declared");
+        slot.kind = crate::ccl::ty::TypeKind::family(
+            domains.clone(),
+            Some(Type::family(
+                &mut Closed::default(),
+                binders.to_vec(),
+                bound,
+            )),
+        );
+    }
+    // An operand that reads no type parameter leaves the requirement nothing to state of a
+    // parameter; a family application is one.
+    let mut check = if ctx.instances_declared {
+        Satisfiable::Now(&ctx.instances)
+    } else {
+        Satisfiable::Later(&mut ctx.pending_requirements)
+    };
+    let wildcards = family_apps_as_params(&stated);
+    match &mut check {
+        Satisfiable::Now(instances) => {
+            if !requirement_satisfiable(
+                &wildcards.trait_,
+                &wildcards.args,
+                &wildcards.assoc,
+                &[],
+                instances,
+            ) {
+                return Err(unsatisfiable_requirement(
+                    &stated.trait_,
+                    &stated.args,
+                    span,
+                ));
+            }
+        }
+        Satisfiable::Later(pending) => pending.push(PendingRequirement {
+            trait_: wildcards.trait_.clone(),
+            args: wildcards.args.clone(),
+            assoc: wildcards.assoc.clone(),
+            below: Vec::new(),
+            span,
+        }),
+    }
+    if !stated.args.iter().all(is_requirement_operand) {
+        return Err(unsatisfiable_requirement(
+            &stated.trait_,
+            &stated.args,
+            span,
+        ));
+    }
+    Ok(stated)
+}
+
+/// Replace family applications by type parameters, preserving equality of repeated
+/// applications across operands and associated types. Satisfiability must require one type
+/// at every occurrence of the same application.
+#[allow(clippy::mutable_key_type)]
+// Identity and hashing skip mutable type slots: the key is the parameter and its argument terms.
+fn family_apps_as_params(
+    requirement: &crate::ccl::ty::TraitRequirement,
+) -> crate::ccl::ty::TraitRequirement {
+    fn go(ty: &Type, params: &mut HashMap<crate::ccl::ty::FamilyApp, Type>) -> Type {
+        if let Type::FamilyApp(app) = ty {
+            return params
+                .entry(app.clone())
+                .or_insert_with(|| {
+                    Type::Param(crate::ccl::ty::TypeParam::declared(
+                        app.param.spelling.as_str(),
+                    ))
+                })
+                .clone();
+        }
+        let mut out = ty.clone();
+        out.walk_children_mut(|c| *c = go(c, params));
+        out
+    }
+    let mut params = HashMap::new();
+    requirement.map_types(|t| go(t, &mut params))
+}
+
+/// Whether `ty` reads the value `name`, through a family application or a refinement.
+fn reads_name(ty: &Type, name: &Name) -> bool {
+    crate::ccl::subst::type_free_vars(ty).contains(name)
+}
+
+/// `i::Name <: U` under a `forall` binding `scope`: `i` names a requirement of the group, whose
+/// associated type `Name` is a member family parameter, and `U` bounds its values at each value
+/// of the binders, which `U` may read ([`lower_forall_requirement`]).
+fn bound_quantified_member(
+    scope: &[(&Spanned<SmolStr>, Type)],
+    group: &[NamedRequirement],
+    instance: &Spanned<SmolStr>,
+    member: &Spanned<SmolStr>,
+    bound: &Spanned<ChlExpr>,
+    members: &mut [crate::ccl::ty::PolyParam],
+    ctx: &mut LoweringContext,
+) -> Result<(), LoweringError> {
+    let Some((_, r)) = group.iter().find(|(n, _)| *n == instance.node) else {
+        return Err(LoweringError::unsupported(
+            instance.span,
+            format!(
+                "`{0}` names no requirement before this bound in its `forall`; a bound under \
+                 `forall` reads an associated type of an instance the same `forall` names, \
+                 `forall (k: K) ({0}: Trait(…), {0}::{1} <: …)`",
+                instance.node, member.node
+            ),
+        ));
+    };
+    let Some(assoc) = r.trait_.assoc_named(member.node.as_str()) else {
+        return Err(LoweringError::unsupported(
+            member.span,
+            format!("`{}` associates no type named `{}`", r.trait_, member.node),
+        ));
+    };
+    let Some((_, Type::FamilyApp(app))) = r.assoc.iter().find(|(n, _)| *n == assoc) else {
+        unreachable!("a named requirement under `forall` gives each associated type a family")
+    };
+    let slot = members
+        .iter_mut()
+        .find(|d| d.param.id == app.param.id)
+        .expect("the family of a named requirement's associated type is a member");
+    if slot.bound_at.is_some() {
+        return Err(LoweringError::unsupported(
+            bound.span,
+            format!("`{}::{}` is bounded twice", instance.node, member.node),
+        ));
+    }
+    let lowered = lower_type_expr(bound, ctx)?;
+    refuse_reading_binders(scope, &lowered, bound.span)?;
+    let binders: Vec<(Name, Type)> = scope
+        .iter()
+        .map(|(n, t)| (Name::raw(n.node.clone()), t.clone()))
+        .collect();
+    let domains: Vec<Type> = binders.iter().map(|(_, t)| t.clone()).collect();
+    slot.kind = crate::ccl::ty::TypeKind::family(
+        domains,
+        Some(Type::family(&mut Closed::default(), binders, lowered)),
+    );
+    slot.bound_at = Some(bound.span);
+    Ok(())
+}
+
+/// Refuse a bound under a `forall` binding `scope` that reads one of its binders, written at
+/// `span`.
+fn refuse_reading_binders(
+    scope: &[(&Spanned<SmolStr>, Type)],
+    bound: &Type,
+    span: Span,
+) -> Result<(), LoweringError> {
+    let free = crate::ccl::subst::type_free_vars(bound);
+    match scope
+        .iter()
+        .find(|(b, _)| free.contains(&Name::raw(b.node.clone())))
+    {
+        Some((b, _)) => Err(LoweringError::unsupported(
+            span,
+            format!(
+                "a bound that reads the `forall`'s binder `{}` is not supported yet",
+                b.node
+            ),
+        )),
+        None => Ok(()),
+    }
 }
 
 /// `sub <: sup` under a `forall` binding `scope`: `sub` is a family parameter of the definition
 /// applied to distinct binders of `scope`, each ranging over its index type, and `sup` reads
-/// none of them. A hole in `sup` stays a hole: opening the parameter mints one variable for it
-/// at each value (`src/ccl/design/type-parameters.md`, "Lowering").
+/// none of them. A hole in `sup` stays a hole: opening the parameter mints one
+/// variable for it at each value (`src/ccl/design/type-parameters.md`, "Lowering").
 fn bound_family_value(
     scope: &[(&Spanned<SmolStr>, Type)],
     sub: &Spanned<ChlExpr>,
@@ -3142,7 +3532,7 @@ fn bound_family_value(
             ),
         ));
     }
-    let mut seen: Vec<&str> = Vec::new();
+    let mut applied_to: Vec<(Name, Type)> = Vec::new();
     for (arg, domain) in args.iter().zip(&domains) {
         let ChlExpr::Name(n) = &arg.node else {
             return Err(LoweringError::unsupported(
@@ -3159,19 +3549,19 @@ fn bound_family_value(
                 format!("`{n}` is not bound by this `forall`: `forall ({n}: K) {v}({n}) <: U`"),
             ));
         };
-        if seen.contains(&n.as_str()) {
+        if applied_to.iter().any(|(b, _)| *b == Name::raw(n.clone())) {
             return Err(LoweringError::unsupported(
                 arg.span,
                 format!("`{v}` is applied to `{n}` twice; each of its values is a distinct binder"),
             ));
         }
-        seen.push(n.as_str());
         if !family_domains_agree(domain, ty) {
             return Err(LoweringError::unsupported(
                 arg.span,
                 format!("`{n}` ranges over `{ty}`, and `{v}` is a family over `{domain}`"),
             ));
         }
+        applied_to.push((Name::raw(n.clone()), ty.clone()));
     }
     if members[at].kind.family_bound().is_some() {
         return Err(LoweringError::unsupported(
@@ -3179,26 +3569,12 @@ fn bound_family_value(
             format!("`{v}`'s values are bounded twice"),
         ));
     }
-    let depth = ctx.type_binders.len();
-    ctx.type_binders
-        .extend(scope.iter().map(|(n, t)| (n.node.clone(), t.clone())));
-    let lowered = lower_type_expr(sup, ctx);
-    ctx.type_binders.truncate(depth);
-    let bound = lowered?;
-    let free = crate::ccl::subst::type_free_vars(&bound);
-    if let Some((b, _)) = scope
-        .iter()
-        .find(|(b, _)| free.contains(&Name::raw(b.node.clone())))
-    {
-        return Err(LoweringError::unsupported(
-            sup.span,
-            format!(
-                "a bound that reads the `forall`'s binder `{}` is not supported yet",
-                b.node
-            ),
-        ));
-    }
-    members[at].kind = crate::ccl::ty::TypeKind::family(domains, Some(bound));
+    let bound = lower_type_expr(sup, ctx)?;
+    refuse_reading_binders(scope, &bound, sup.span)?;
+    members[at].kind = crate::ccl::ty::TypeKind::family(
+        domains,
+        Some(Type::family(&mut Closed::default(), applied_to, bound)),
+    );
     members[at].bound_at = Some(sup.span);
     Ok(())
 }
@@ -3232,7 +3608,8 @@ pub(super) fn lower_trait_type(
             format!(
                 "`{name}` is not a trait; a requirement names a trait the module declares \
                  or one of Addable, Subtractable, Multipliable, Divisible, Exponentiable, \
-                 Negatable, Equatable, Orderable"
+                 Negatable, Equatable, Orderable, or a context requirement: `Transaction`, \
+                 `ObserveWorld`, `ReadCell(x)` or `Read(x)`"
             ),
         ));
     };
@@ -3257,6 +3634,7 @@ pub(super) fn lower_trait_type(
         terms: Vec::new(),
         effect_assoc: Vec::new(),
         assoc: Vec::new(),
+        binders: Vec::new(),
         at: Some(span),
     })
 }
@@ -3279,7 +3657,7 @@ fn holes_to_params(
 ) -> Type {
     fn go(ty: &Type, fresh: &mut Vec<crate::ccl::ty::PolyParam>, bounded: &str) -> Type {
         if let Type::Fun {
-            name,
+            binder,
             fun_kind: fun_kind @ crate::ccl::FunKind::Var(k),
             domain,
             codomain,
@@ -3289,7 +3667,7 @@ fn holes_to_params(
             && matches!(**domain, Type::Hole)
         {
             return Type::Fun {
-                name: name.clone(),
+                binder: binder.clone(),
                 fun_kind: fun_kind.clone(),
                 domain: domain.clone(),
                 codomain: Box::new(go(codomain, fresh, bounded)),
@@ -3298,7 +3676,7 @@ fn holes_to_params(
         }
         if matches!(ty, Type::Hole) {
             let spelling = format!("_{} of {bounded}", fresh.len() + 1);
-            let param = crate::ccl::ty::TypeParam::anonymous(spelling.as_str());
+            let param = crate::ccl::ty::TypeParam::bound_hole(spelling.as_str());
             fresh.push(crate::ccl::ty::PolyParam {
                 param: Rc::clone(&param),
                 kind: crate::ccl::ty::TypeKind::Type,
@@ -3328,17 +3706,7 @@ fn bound_members_by_their_trait(
 ) {
     use crate::ccl::ty::TypeKind;
     let trait_ = &requirement.trait_;
-    let mut at: HashMap<crate::ccl::ty::TypeParamId, Type> = trait_
-        .operand_params()
-        .iter()
-        .zip(&requirement.args)
-        .map(|(p, t)| (p.id, t.clone()))
-        .collect();
-    for (name, ty) in &requirement.assoc {
-        if let Some(p) = trait_.assoc_param(name) {
-            at.insert(p.id, ty.clone());
-        }
-    }
+    let at = trait_.params_at(&requirement.args, &requirement.assoc);
     for (name, ty) in &requirement.assoc {
         let (Some(bound), Type::Param(member)) = (trait_.assoc_bound(name), ty) else {
             continue;
@@ -3360,7 +3728,7 @@ fn bound_members_by_their_trait(
 /// type, or a nominal type applied to such types.
 fn is_requirement_operand(ty: &Type) -> bool {
     match ty {
-        Type::Param(_) | Type::Base(_) => true,
+        Type::Param(_) | Type::Base(_) | Type::FamilyApp(_) => true,
         Type::Nominal(_, args) => args.iter().all(is_requirement_operand),
         _ => false,
     }
@@ -3368,12 +3736,7 @@ fn is_requirement_operand(ty: &Type) -> bool {
 
 /// Whether `ty` names no type parameter.
 fn is_closed(ty: &Type) -> bool {
-    if matches!(ty, Type::Param(_)) {
-        return false;
-    }
-    let mut closed = true;
-    ty.walk_children(|c| closed &= is_closed(c));
-    closed
+    !ty.holds_type(&|t| matches!(t, Type::Param(_) | Type::FamilyApp(_)))
 }
 
 fn is_product(ty: &Type) -> bool {
@@ -3407,6 +3770,8 @@ pub(crate) struct PendingRequirement {
     trait_: crate::ccl::infer::solver::traits::Trait,
     args: Vec<Type>,
     assoc: Vec<(crate::ccl::infer::solver::traits::Assoc, Type)>,
+    /// The bounds on associated types ([`requirement_satisfiable`]).
+    below: Vec<(crate::ccl::infer::solver::traits::Assoc, Type)>,
     span: Span,
 }
 
@@ -3415,23 +3780,37 @@ pub(crate) struct PendingRequirement {
 pub(super) fn check_pending_requirements(ctx: &mut LoweringContext) -> Vec<LoweringError> {
     std::mem::take(&mut ctx.pending_requirements)
         .into_iter()
-        .filter(|r| !requirement_satisfiable(&r.trait_, &r.args, &r.assoc, &ctx.instances))
+        .filter(|r| {
+            !requirement_satisfiable(&r.trait_, &r.args, &r.assoc, &r.below, &ctx.instances)
+        })
         .map(|r| unsatisfiable_requirement(&r.trait_, &r.args, r.span))
         .collect()
 }
 
 /// Whether some instance of `trait_` can satisfy the requirement: its head and the associated
-/// types it fixes unify with the requirement's, so some types are an instance of both. The
-/// collection rule is a candidate beside the rows ([`Trait::collection_rule_admits`]).
+/// types it fixes unify with the requirement's, so some types are an instance of both, and each
+/// associated type `below` bounds, read at the types that unification gives the head's
+/// variables, may be below its bound ([`traits::may_be_below`]). The collection rule is a
+/// candidate beside the rows ([`Trait::structural_rule_admits`]), and makes the operand its own
+/// `Elements`.
 ///
-/// [`Trait::collection_rule_admits`]: crate::ccl::infer::solver::traits::Trait::collection_rule_admits
+/// [`Trait::structural_rule_admits`]: crate::ccl::infer::solver::traits::Trait::structural_rule_admits
 fn requirement_satisfiable(
     trait_: &crate::ccl::infer::solver::traits::Trait,
     args: &[Type],
     assoc: &[(crate::ccl::infer::solver::traits::Assoc, Type)],
+    below: &[(crate::ccl::infer::solver::traits::Assoc, Type)],
     instances: &crate::ccl::infer::solver::traits::InstanceTable,
 ) -> bool {
-    trait_.collection_rule_admits(args, assoc)
+    use crate::ccl::infer::solver::traits::{
+        Assoc, ITERABLE_ELEMENTS_ASSOC, apply_unifier, unifier,
+    };
+    let by_rule = trait_.structural_rule_admits(args, assoc)
+        && below.iter().all(|(name, bound)| {
+            *name != Assoc::Declared(ITERABLE_ELEMENTS_ASSOC.into())
+                || traits::may_be_below(&args[0], bound)
+        });
+    by_rule
         || instances.instances(trait_).iter().any(|row| {
             let mut stated = row.operands.clone();
             let mut wanted = args.to_vec();
@@ -3441,7 +3820,12 @@ fn requirement_satisfiable(
                     wanted.push(t.clone());
                 }
             }
-            crate::ccl::infer::solver::traits::unify_all(&stated, &wanted)
+            unifier(&stated, &wanted).is_some_and(|at| {
+                below.iter().all(|(name, bound)| {
+                    row.assoc_ty(name)
+                        .is_none_or(|t| traits::may_be_below(&apply_unifier(&t, &at), bound))
+                })
+            })
         })
 }
 
@@ -3477,7 +3861,7 @@ fn expand_requirement(
             return Err(unsatisfiable(&args));
         }
         use crate::ccl::infer::solver::traits::{product_fields, product_shape};
-        // The trait's product rule is the one instance a product satisfies it by, so a
+        // The trait's comparison rule is the one instance a product satisfies it by, so a
         // requirement between products of one shape states it of each field's components,
         // paired by field.
         if args.iter().all(is_product) {
@@ -3510,7 +3894,7 @@ fn expand_requirement(
         // A product against a type parameter: satisfiable by any use instantiating the
         // parameter at a product of that shape, unless the parameter occurs inside the
         // product, which no finite type satisfies. It is kept as written, an assumption
-        // the product rule defers to (`src/ccl/design/type-parameters.md`, "Obligations
+        // the comparison rule defers to (`src/ccl/design/type-parameters.md`, "Obligations
         // under assumptions").
         let whole: Vec<_> = args
             .iter()
@@ -3534,6 +3918,7 @@ fn expand_requirement(
                 terms: Vec::new(),
                 effect_assoc: Vec::new(),
                 assoc,
+                binders: Vec::new(),
                 at: Some(span),
             }));
             return Ok(());
@@ -3545,7 +3930,7 @@ fn expand_requirement(
     }
     match check {
         Satisfiable::Now(instances) => {
-            if !requirement_satisfiable(&trait_, &args, &assoc, instances) {
+            if !requirement_satisfiable(&trait_, &args, &assoc, &[], instances) {
                 return Err(unsatisfiable(&args));
             }
         }
@@ -3553,6 +3938,7 @@ fn expand_requirement(
             trait_: trait_.clone(),
             args: args.clone(),
             assoc: assoc.clone(),
+            below: Vec::new(),
             span,
         }),
     }
@@ -3567,6 +3953,7 @@ fn expand_requirement(
         terms: Vec::new(),
         effect_assoc: Vec::new(),
         assoc,
+        binders: Vec::new(),
         at: Some(span),
     }));
     Ok(())
@@ -3621,6 +4008,7 @@ pub(super) fn lower_try_over(
         lowered.push(crate::ccl::expr::Handler {
             catches,
             binding: TypedBinding {
+                parameter_mode: Default::default(),
                 name: binder.into(),
                 occurrence: h
                     .binding
@@ -3687,7 +4075,57 @@ pub(super) fn lower_type_expr(
 /// Every nested position lowers through `lower_type_expr`, so a
 /// polymorphic type inside another type, written or reached through an alias, is
 /// refused there.
+///
+/// A written type's root is where a place type may stand, and nowhere else: one nested in another
+/// type is refused here (`docs/chl-spec.md`, "Places and values").
 pub(super) fn lower_type_expr_or_poly(
+    annotation: &Spanned<ChlExpr>,
+    ctx: &mut LoweringContext,
+) -> Result<Type, LoweringError> {
+    ctx.type_depth += 1;
+    let lowered = lower_type_expr_inner(annotation, ctx);
+    ctx.type_depth -= 1;
+    let mut ty = lowered?;
+    if !ctx.declaring_nominal_types
+        && (ctx.type_depth == 0
+            || matches!(annotation.node, ChlExpr::Name(_) | ChlExpr::Qualified(_)))
+    {
+        nominal::complete_omitted_arguments(&mut ty, &mut |_| Type::Hole);
+    }
+    if ctx.type_depth == 0 {
+        refuse_misplaced_place(&ty, true, annotation.span)?;
+    }
+    Ok(ty)
+}
+
+/// Lower the value type of a `Mut(…)` or `Feed(…)` written apart from it, which is no place's
+/// position: a place type is part of no other type.
+pub(super) fn place_value_type(
+    value: &Spanned<ChlExpr>,
+    ctx: &mut LoweringContext,
+) -> Result<Type, LoweringError> {
+    let ty = lower_type_expr(value, ctx)?;
+    refuse_misplaced_place(&ty, false, value.span)?;
+    Ok(ty)
+}
+
+/// Refuse a place type in `ty` standing where none may ([`crate::ccl::place::misplaced`]);
+/// `at_top` says whether `ty` is itself in a place's position.
+pub(super) fn refuse_misplaced_place(
+    ty: &Type,
+    at_top: bool,
+    span: Span,
+) -> Result<(), LoweringError> {
+    match crate::ccl::place::misplaced(ty, at_top) {
+        Some(place) => Err(LoweringError::unsupported(
+            span,
+            crate::ccl::place::nested_place_message(&crate::ccl::chl_print::chl_type(place)),
+        )),
+        None => Ok(()),
+    }
+}
+
+fn lower_type_expr_inner(
     annotation: &Spanned<ChlExpr>,
     ctx: &mut LoweringContext,
 ) -> Result<Type, LoweringError> {
@@ -3892,6 +4330,16 @@ pub(super) fn lower_type_expr_or_poly(
                 }
                 Ok(Type::OpenTuple(out))
             }
+            // A product naming its components, `{(i: A), (j: B(i)), C}`: each component may
+            // read the ones named before it, a dependent tuple
+            // (`docs/chl-spec.md`, "Named components").
+            _ if parts
+                .iter()
+                .any(|p| matches!(p.node, ChlExpr::TypeBinder { .. })) =>
+            {
+                let components = lower_named_components(parts, ctx)?;
+                Ok(named_product(components))
+            }
             _ => {
                 let mut out = Vec::with_capacity(parts.len());
                 for part in parts {
@@ -3937,7 +4385,7 @@ pub(super) fn lower_type_expr_or_poly(
         // sketch)"). The arrow is the compute arrow `⇒` ([`FunKind::Compute`]) — the
         // funkind a `def`/lambda produces — so an annotated binding
         // `f: (Int => Int) = \x -> …` matches its value. `Type::fun` builds the
-        // non-dependent form (`name: None`): the surface has no binder to make it a Pi
+        // non-dependent form (`FunBinder::None`): the surface has no binder to make it a Pi
         // type.
         //
         // A function value's trait requirements are resolved where it is made, so its type's
@@ -3966,7 +4414,7 @@ pub(super) fn lower_type_expr_or_poly(
             };
             let codomain = under_type_binders(&[(name, domain.clone())], codomain, ctx)?;
             let ty = Type::Fun {
-                name: Some(Name::fresh(name.node.clone())),
+                binder: crate::ccl::FunBinder::Whole(Name::fresh(name.node.clone())),
                 fun_kind,
                 domain: Box::new(domain),
                 codomain: Box::new(codomain),
@@ -3974,7 +4422,152 @@ pub(super) fn lower_type_expr_or_poly(
             };
             match arrow {
                 chl_parser::ast::Arrow::Compute => {
-                    with_written_clauses(ty, requires, causes, annotation.span, ctx)
+                    let params = crate::ccl::FunBinder::Whole(Name::raw(name.node.clone()));
+                    with_written_clauses(ty, &params, requires, causes, annotation.span, ctx)
+                }
+                chl_parser::ast::Arrow::Data => Ok(ty),
+            }
+        }
+        // A function of a parameter list, `(a: A, B) => C(a)` or `() => C`: a function taking
+        // as many arguments as the list is long, the codomain reading each parameter the list
+        // names (`docs/chl-spec.md`, "Parameter lists"). A collection is keyed by one value.
+        ChlExpr::FunctionType {
+            domain,
+            arrow,
+            codomain,
+            requires,
+            causes,
+        } if matches!(domain.node, ChlExpr::Tuple(_)) => {
+            let ChlExpr::Tuple(entries) = &domain.node else {
+                unreachable!("matched a parameter list")
+            };
+            if entries.len() == 1 {
+                return Err(LoweringError::unsupported(
+                    domain.span,
+                    "a one-parameter type is A => C; write {A,} => C for one tuple parameter",
+                ));
+            }
+            if *arrow == chl_parser::ast::Arrow::Data {
+                return Err(LoweringError::unsupported(
+                    domain.span,
+                    "a collection is keyed by one value, not a parameter list: key it by a \
+                     tuple, `{K1, K2} |=> V`",
+                ));
+            }
+            let params: Vec<(Name, Type)> = lower_named_components(entries, ctx)?
+                .into_iter()
+                .map(|(name, ty)| {
+                    // A parameter the list does not name is read by none.
+                    let name = name.map_or_else(|| Name::fresh("_"), |n| Name::raw(n.node));
+                    (name, ty)
+                })
+                .collect();
+            let depth = ctx.type_binders.len();
+            ctx.type_binders.extend(
+                params
+                    .iter()
+                    .map(|(name, ty)| (SmolStr::from(name.base()), ty.clone())),
+            );
+            let codomain = lower_type_expr(codomain, ctx);
+            ctx.type_binders.truncate(depth);
+            let names = crate::ccl::FunBinder::Parameters(
+                params.iter().map(|(name, _)| Some(name.clone())).collect(),
+            );
+            let ty = Type::fun_of_params(params, codomain?, crate::ccl::FunKind::Compute);
+            with_written_clauses(ty, &names, requires, causes, annotation.span, ctx)
+        }
+        // A function of a product naming its components, `{(a: A), (b: B(a))} => C(a, b)`:
+        // one parameter, a tuple, whose components the codomain reads each by its name.
+        ChlExpr::FunctionType {
+            domain,
+            arrow,
+            codomain,
+            requires,
+            causes,
+        } if matches!(&domain.node, ChlExpr::BraceGroup(parts)
+            if parts.iter().any(|p| matches!(p.node, ChlExpr::TypeBinder { .. }))) =>
+        {
+            let ChlExpr::BraceGroup(parts) = &domain.node else {
+                unreachable!("matched a brace group")
+            };
+            if *arrow == chl_parser::ast::Arrow::Data {
+                refuse_collection_clauses(requires, causes)?;
+            }
+            let components = lower_named_components(parts, ctx)?;
+            let fun_kind = match arrow {
+                chl_parser::ast::Arrow::Compute => crate::ccl::FunKind::Compute,
+                chl_parser::ast::Arrow::Data => crate::ccl::FunKind::Data(None),
+            };
+            // The codomain reads the components by their names.
+            let names: Vec<Option<Name>> = components
+                .iter()
+                .map(|(n, _)| n.as_ref().map(|n| Name::raw(n.node.clone())))
+                .collect();
+            let depth = ctx.type_binders.len();
+            ctx.type_binders.extend(
+                components
+                    .iter()
+                    .filter_map(|(n, ty)| n.as_ref().map(|n| (n.node.clone(), ty.clone()))),
+            );
+            let codomain = lower_type_expr(codomain, ctx);
+            ctx.type_binders.truncate(depth);
+            let domain = named_product(components);
+            // The one input is the tuple, read whole, and a component's name reads its
+            // projection: `{(a: A), (b: B(a))} => C(a)` is `(p: {(a: A), (b: B(a))}) => C(p.0)`.
+            // Closed, a read of component `𝑗` is `PiRef { component: Some(𝑗) }` under the whole
+            // binder, which opening reads as `p.𝑗`, so the names close straight to it.
+            let names = crate::ccl::FunBinder::Parameters(names);
+            let codomain = crate::ccl::subst::close_at_binder(
+                &mut Closed::default(),
+                &names,
+                &codomain?,
+                crate::ccl::Ids::Fresh,
+            );
+            let binder = if crate::ccl::subst::references_enclosing_function(&codomain) {
+                crate::ccl::FunBinder::Whole(Name::fresh("p"))
+            } else {
+                crate::ccl::FunBinder::None
+            };
+            let ty = Type::Fun {
+                binder,
+                fun_kind,
+                domain: Box::new(domain),
+                codomain: Box::new(codomain),
+                capabilities: crate::ccl::capabilities::Capabilities::none(),
+            };
+            match arrow {
+                // A clause's key names a parameter, and this function's one parameter is the
+                // tuple: a key naming one of its components is refused, not read as a
+                // projection, as a `def`'s clause cannot key by one either.
+                chl_parser::ast::Arrow::Compute => {
+                    let ty = with_written_clauses(
+                        ty,
+                        &crate::ccl::FunBinder::None,
+                        requires,
+                        causes,
+                        annotation.span,
+                        ctx,
+                    )?;
+                    let Type::Fun { capabilities, .. } = &ty else {
+                        unreachable!("clauses annotate a function")
+                    };
+                    match capabilities
+                        .stated_set()
+                        .into_iter()
+                        .flat_map(|set| set.key_names())
+                        .find(|key| names.names().any(|n| n == *key))
+                    {
+                        Some(key) => Err(LoweringError::unsupported(
+                            annotation.span,
+                            format!(
+                                "a clause's key names a parameter, and `{0}` is a component of \
+                                 the one tuple this function takes: a parameter list \
+                                 `({0}: …, …) => …` takes `{0}` as a parameter",
+                                key.base()
+                            ),
+                        )),
+                        None => Ok(ty),
+                    }
                 }
                 chl_parser::ast::Arrow::Data => Ok(ty),
             }
@@ -3983,7 +4576,8 @@ pub(super) fn lower_type_expr_or_poly(
             annotation.span,
             format!(
                 "`{0}: K` binds a value only as a function type's domain, `({0}: K) |=> V({0})`, \
-                 or as a family's parameter, `\\{0}: K -> V`",
+                 as a component of a product, `{{({0}: K), V({0})}}`, or as a family's \
+                 parameter, `\\{0}: K -> V`",
                 name.node
             ),
         )),
@@ -4000,7 +4594,14 @@ pub(super) fn lower_type_expr_or_poly(
             causes,
         } => {
             let ty = Type::fun(lower_type_expr(domain, ctx)?, covariant(codomain, ctx)?);
-            with_written_clauses(ty, requires, causes, annotation.span, ctx)
+            with_written_clauses(
+                ty,
+                &crate::ccl::FunBinder::None,
+                requires,
+                causes,
+                annotation.span,
+                ctx,
+            )
         }
         // A data-function type `T |=> U`, a collection over `T` (`docs/chl-spec.md`,
         // "6.3 Direction: collection types [Decided]"). A sum is a data function whose
@@ -4031,14 +4632,9 @@ pub(super) fn lower_type_expr_or_poly(
                 fun_kind,
             ))
         }
-        // A parenthesised comma list `(T, U)` is a *term* product; the tuple *type* is
-        // written with braces `{T, U}` (`docs/chl-spec.md`). `->` builds the same node, so
-        // a function type written with the wrong arrow arrives here too and the message
-        // names both — nothing below the parser tells `1 -> 2` from `(1, 2)`.
         ChlExpr::Tuple(_) => Err(LoweringError::unsupported(
             annotation.span,
-            "a tuple type is written with braces: `{T, U}`, and a function type with \
-             `=>`: `T => U`. `->` pairs two *terms*, so it builds a tuple here",
+            "a tuple type is written with braces: `{T, U}`",
         )),
         // A comparison in type position is a refinement's predicate written
         // without its braces. `Int | _ >= 0` parses this way rather than as a
@@ -4189,33 +4785,20 @@ fn lower_module_type(
                 ),
             ));
         }
-        // A feed entry is a feed handle, its domain left to inference as a
-        // `Feed` parameter's is.
-        let ty = match &field.value.node {
-            ChlExpr::Call { func, args } => match (&func.node, args.as_slice()) {
-                // A public mutable variable is transactional, and an entry names one.
-                (ChlExpr::Name(head), [value, domain])
-                    if head == "Mut" && matches!(&domain.node, ChlExpr::Name(d) if d == "Txn") =>
-                {
-                    AliasType::Type(Type::mutable(Type::Txn, lower_type_expr(value, ctx)?))
-                }
-                (ChlExpr::Name(head), _) if head == "Mut" => {
-                    return Err(LoweringError::unsupported(
-                        field.value.span,
-                        format!(
-                            "`{}` is a mutable variable, which another module reaches only when it \
-                             is transactional: `{}: Mut(V, Txn)`",
-                            field.name, field.name
-                        ),
-                    ));
-                }
-                (ChlExpr::Name(head), [value]) if head == "Feed" => {
-                    AliasType::Type(Type::feed(Type::Hole, lower_type_expr(value, ctx)?))
-                }
-                _ => lower_alias_type(&field.value, ctx)?,
-            },
-            _ => lower_alias_type(&field.value, ctx)?,
-        };
+        // A place is never public, so no module could supply one for the entry.
+        if matches!(&field.value.node, ChlExpr::Call { func, .. }
+            if matches!(&func.node, ChlExpr::Name(head) if head == "Mut" || head == "Feed"))
+        {
+            return Err(LoweringError::unsupported(
+                field.value.span,
+                format!(
+                    "`{}` is a place, and a Module entry cannot be one: a module exports a \
+                     value read or an input function instead",
+                    field.name
+                ),
+            ));
+        }
+        let ty = lower_alias_type(&field.value, ctx)?;
         module.entries.push(ModuleEntry {
             name: field.name.clone(),
             ty,
@@ -4306,11 +4889,13 @@ fn describe_type_form(e: &ChlExpr) -> &'static str {
         ChlExpr::List(_) => "a list",
         ChlExpr::Record(_) => "a record value",
         ChlExpr::Subscript { .. } => "a subscript",
+        ChlExpr::Unwrap(_) => "an unwrap",
         ChlExpr::Attribute { .. } => "a field access",
         ChlExpr::IfExp { .. } => "a conditional expression",
         ChlExpr::ListComp(_) | ChlExpr::GenExp(_) => "a comprehension",
         ChlExpr::Yield(_) => "a `yield`",
         ChlExpr::Feed { .. } => "a feed",
+        ChlExpr::Borrow(_) => "a borrow",
         ChlExpr::Block(_) => "a block",
         // `Error` is a parser recovery placeholder, which the caller surfaces
         // through `ParseResult::errors` before this message is ever read.
@@ -4412,10 +4997,8 @@ fn collect_variant_arms(
 }
 
 /// The capitalized names the type language spells that are not base types: the
-/// constructors [`lower_type_application`] dispatches on, the two heads resolved
-/// ahead of it (`Mut` in [`mut_annotation_parts`], `Feed` on a `def` parameter),
-/// `Mut`'s sequencing domain `Txn`, and the compiler-provided nominal type `Option`
-/// ([`crate::ccl::nominal::builtin`]).
+/// constructors [`lower_type_application`] dispatches on, the head `Mut` resolved
+/// ahead of it in [`mut_annotation_value`].
 ///
 /// A new type constructor is added here in the same change that teaches
 /// [`lower_type_application`] its head. `builtin_type_names_are_refused` iterates
@@ -4431,9 +5014,8 @@ pub const RESERVED_TYPE_NAMES: &[&str] = &[
     "List",
     "Map",
     "Mut",
-    "Option",
+    "Cell",
     "Set",
-    "Txn",
 ];
 
 /// Whether `name` is a capitalized name the type language already spells, and so
@@ -4446,18 +5028,14 @@ pub fn is_builtin_type_name(name: &str) -> bool {
     BaseType::from_keyword(name).is_some() || RESERVED_TYPE_NAMES.contains(&name)
 }
 
-/// What a capitalized name the language already gives a meaning is, `"type"` or `"trait"`,
-/// for a declaration that would rebind it. A trait name is spelled in the type world too, in
-/// a `requires` clause and before `::`, so a type of the same name would make both ambiguous.
+/// What a capitalized name the language already gives a meaning is, `"type"`, for a
+/// declaration that would rebind it. The compiler's traits are `std`'s, and a module's own
+/// declaration of one's name shadows the prelude's (`docs/chl-spec.md`, "9.16 The std root").
 pub(super) fn reserved_name(name: &str) -> Option<&'static str> {
     if name == "OrderableIfRequiredBy" {
         Some("requirement")
-    } else if is_builtin_type_name(name) {
-        Some("type")
-    } else if crate::ccl::infer::solver::traits::Trait::compiler_named(name).is_some() {
-        Some("trait")
     } else {
-        None
+        is_builtin_type_name(name).then_some("type")
     }
 }
 
@@ -4466,7 +5044,7 @@ pub(super) fn reserved_name(name: &str) -> Option<&'static str> {
 ///
 /// `Item = {price: Int}` declares an alias and `item = …` binds a value; the case
 /// of the name is the whole discriminator (`docs/chl-spec.md`, "6.7 Type-alias
-/// statements"). A tuple or subscript target names no single type and so is never
+/// statements"). A tuple or projected target names no single type and so is never
 /// an alias.
 pub(super) fn type_alias_decl<'a>(
     target: &'a Spanned<AssignTarget>,
@@ -4592,6 +5170,9 @@ pub(super) fn pre_declare_module_types(
                     errors.extend(ctx.declare_run_types(&name, args, uses));
                 }
             }
+            ChlStmt::BuiltinType { name, builtin } => {
+                errors.extend(pre_declare_builtin_type(name, *builtin, stmt.span, ctx).err());
+            }
             _ => {
                 errors.extend(pre_declare_type_alias(stmt, &mut declared, ctx));
                 errors.extend(ctx.declare_module_binding(stmt));
@@ -4683,7 +5264,11 @@ fn sink_rebindings(stmts: &[Spanned<ChlStmt>], sinks: &HashSet<&str>) -> Vec<Low
     for stmt in stmts {
         let mut bound = Vec::new();
         match &stmt.node {
+            #[cfg(test)]
             ChlStmt::Assign { target, value, .. } if sink_declaration(target, value).is_some() => {}
+            ChlStmt::Declare {
+                builtin: Some(_), ..
+            } => {}
             ChlStmt::Assign { target, .. }
             | ChlStmt::AnnAssign { target, .. }
             | ChlStmt::MutAssign { target, .. }
@@ -4750,14 +5335,6 @@ pub(super) fn block_contributes_nothing(stmts: &[Spanned<ChlStmt>]) -> LoweringE
 /// goes through it. The block's first rejected alias short-circuits `lower`, and
 /// the restore runs on both paths.
 ///
-/// **Every block-entry pass that lowers a type annotation belongs inside `lower`.**
-/// [`pre_register_txn_decls`] is one: it reads each `Mut(V, Txn)` annotation through
-/// [`mut_annotation_parts`], which lowers the value type. Run before the aliases are
-/// declared, it sees `Mut(Cents, Txn)` as an unresolved name, declines to register
-/// the variable as transactional, and the failure surfaces phases later as
-/// "`balance` is not a transactional mutable variable" with no mention of the alias.
-/// Nothing type-enforces the order; it is held by keeping such a pass in `lower`.
-///
 /// The top-level block is the exception: it is the outermost scope, with nothing
 /// to restore to and an error sink that takes every rejected alias rather than the
 /// first ([`lower_stmts_recovering`], which runs the two passes in this order
@@ -4817,6 +5394,22 @@ pub(super) fn qualified_nominal(
     Ok(nominal::resolve_type(&path, ctx)?.map(|named| named.decl))
 }
 
+/// How many arguments an application of `decl` written in the current module supplies. The
+/// declaring module writes every declared parameter, and another module writes `decl`'s written
+/// parameters ([`NominalDecl::written_params`]).
+pub(super) fn nominal_written_arity(
+    decl: &NominalDecl,
+    ctx: &LoweringContext,
+) -> std::ops::RangeInclusive<usize> {
+    let own_module = ctx.module.labels.as_ref().map_or(&[][..], |m| m.segments());
+    let written_arity = if own_module == decl.module.as_slice() {
+        decl.declared_params().len()
+    } else {
+        decl.written_params().len()
+    };
+    written_arity..=written_arity
+}
+
 /// A nominal type applied to its arguments, one per type parameter.
 fn nominal_application(
     span: Span,
@@ -4824,14 +5417,16 @@ fn nominal_application(
     args: &[Spanned<ChlExpr>],
     ctx: &mut LoweringContext,
 ) -> Result<Type, LoweringError> {
-    if args.len() != decl.params.len() {
+    let arity = nominal_written_arity(&decl, ctx);
+    let written_arity = *arity.end();
+    if !arity.contains(&args.len()) {
         return Err(LoweringError::unsupported(
             span,
             format!(
                 "`{}` takes {} type argument{}, got {}",
                 decl.name,
-                decl.params.len(),
-                if decl.params.len() == 1 { "" } else { "s" },
+                written_arity,
+                if written_arity == 1 { "" } else { "s" },
                 args.len()
             ),
         ));
@@ -4839,7 +5434,9 @@ fn nominal_application(
     // A family parameter's argument is lowered after the others, whose arguments its index
     // types read.
     let mut lowered: Vec<Option<Type>> = Vec::with_capacity(args.len());
-    for (a, p) in args.iter().zip(&decl.params) {
+    // The written arguments are the declared parameters', which settle only once every
+    // declaration's constructors are lowered.
+    for (a, p) in args.iter().zip(decl.declared_params()) {
         lowered.push(if p.arity == 0 {
             Some(lower_type_expr(a, ctx)?)
         } else {
@@ -4850,7 +5447,7 @@ fn nominal_application(
         .iter()
         .map(|t| t.clone().unwrap_or(Type::Hole))
         .collect();
-    for (i, (a, p)) in args.iter().zip(&decl.params).enumerate() {
+    for (i, (a, p)) in args.iter().zip(decl.declared_params()).enumerate() {
         if p.arity == 0 {
             continue;
         }
@@ -4863,7 +5460,7 @@ fn nominal_application(
         };
         for (declared, (_, written)) in decl.family_domains(i).iter().zip(binders) {
             if let Type::Param(q) = declared
-                && let Some(j) = decl.params.iter().position(|r| r.id == q.id)
+                && let Some(j) = decl.declared_params().iter().position(|r| r.id == q.id)
                 && matches!(plain[j], Type::Hole)
             {
                 plain[j] = written.clone();
@@ -4872,10 +5469,13 @@ fn nominal_application(
         }
         lowered[i] = Some(family);
     }
-    let args: Vec<Type> = lowered
+    let mut args: Vec<Type> = lowered
         .into_iter()
         .map(|t| t.expect("every argument lowered"))
         .collect();
+    if !ctx.declaring_nominal_types {
+        args.resize(decl.params().len(), Type::Hole);
+    }
     for (i, arg) in args.iter().enumerate() {
         if let Type::Family { binders, .. } = arg {
             debug_assert!(
@@ -4889,7 +5489,172 @@ fn nominal_application(
             );
         }
     }
+    if ctx.instances_declared {
+        application_may_satisfy(span, &decl, &args, ctx)?;
+    } else {
+        ctx.pending_nominal_applications
+            .push((span, Rc::clone(&decl), args.clone()));
+    }
     Ok(Type::Nominal(decl, args))
+}
+
+/// Refuse an application of `decl` at `args` that no types its holes could stand for let
+/// satisfy the declaration's `requires` clause, as far as the written forms decide
+/// (`docs/chl-spec.md`, "Declaring a nominal type"): a family argument whose values are of no
+/// form below the bound on the family's values, and a requirement no instance could satisfy at
+/// the arguments, with the associated types the clause bounds below their bounds, a family
+/// argument read as its value at any value of its binders.
+///
+/// A type parameter of the definition around the application, or its family's value, could be
+/// any type here, as a hole could: a definition taking the type is given the clause of its own
+/// parameters ([`super::functions::lower_def_declared`]), and each construction checks the
+/// clause at its own types.
+fn application_may_satisfy(
+    span: Span,
+    decl: &NominalDecl,
+    written: &[Type],
+    ctx: &mut LoweringContext,
+) -> Result<(), LoweringError> {
+    let Some(stated) = decl.requirements() else {
+        return Ok(());
+    };
+    fn params_as_holes(ty: &Type) -> Type {
+        if matches!(ty, Type::Param(_) | Type::FamilyApp(_)) {
+            return Type::Hole;
+        }
+        let mut out = ty.clone();
+        out.walk_children_mut(|c| *c = params_as_holes(c));
+        out
+    }
+    let args: Vec<Type> = written.iter().map(params_as_holes).collect();
+    let args = &args[..];
+    // A type of the clause at the arguments: a parameter's argument in its place, a family's
+    // value at any value of its binders where it is applied, and a member parameter any type.
+    let at_args = |ty: &Type| -> Type {
+        fn go(ty: &Type, decl: &NominalDecl, args: &[Type]) -> Type {
+            match ty {
+                Type::Param(p) => {
+                    return match decl.params().iter().position(|q| q.id == p.id) {
+                        Some(i) => args[i].clone(),
+                        None => Type::Hole,
+                    };
+                }
+                Type::FamilyApp(app) => {
+                    return match decl.params().iter().position(|q| q.id == app.param.id) {
+                        Some(i) => match &args[i] {
+                            Type::Family { body, .. } => (**body).clone(),
+                            constant => constant.clone(),
+                        },
+                        None => Type::Hole,
+                    };
+                }
+                _ => {}
+            }
+            let mut out = ty.clone();
+            out.walk_children_mut(|c| *c = go(c, decl, args));
+            out
+        }
+        go(ty, decl, args)
+    };
+    let shown_application = || {
+        let written: Vec<String> = written
+            .iter()
+            .map(crate::ccl::chl_print::chl_type)
+            .collect();
+        format!("{}({})", decl.name, written.join(", "))
+    };
+    for (p, arg) in stated.params.iter().zip(args) {
+        let (Some(Type::Family { body: bound, .. }), Type::Family { body: value, .. }) =
+            (p.kind.family_bound(), arg)
+        else {
+            continue;
+        };
+        if !traits::may_be_below(value, &at_args(bound)) {
+            return Err(LoweringError::unsupported(
+                span,
+                format!(
+                    "`{}` passes `{}` a family whose values are not below the bound `{}`'s \
+                     `requires` clause states on them",
+                    shown_application(),
+                    p.param.spelling,
+                    decl.name,
+                ),
+            )
+            .with_related(p.bound_at.unwrap_or(decl.span), "the bound"));
+        }
+    }
+    // The bound the clause states on an associated type, a member parameter's or a member
+    // family's values, at the arguments.
+    let member_bound = |t: &Type| -> Option<Type> {
+        let id = match t {
+            Type::Param(p) => p.id,
+            Type::FamilyApp(app) => app.param.id,
+            _ => return None,
+        };
+        let member = stated.params.iter().find(|m| m.param.id == id)?;
+        match &member.kind {
+            crate::ccl::ty::TypeKind::SubtypesOf(bound) => Some(at_args(bound)),
+            kind => match kind.family_bound()? {
+                Type::Family { body, .. } => Some(at_args(body)),
+                constant => Some(at_args(constant)),
+            },
+        }
+    };
+    for r in &stated.requires {
+        let wildcard =
+            |t: &Type| holes_as_params(&crate::ccl::ccl_utils::strip_refinements(&at_args(t)));
+        let operands: Vec<Type> = r.args.iter().map(wildcard).collect();
+        let below: Vec<_> = r
+            .assoc
+            .iter()
+            .filter_map(|(name, t)| Some((name.clone(), holes_as_params(&member_bound(t)?))))
+            .collect();
+        let satisfiable = !ctx.instances_declared
+            || requirement_satisfiable(&r.trait_, &operands, &[], &below, &ctx.instances);
+        if !satisfiable {
+            let error = if requirement_satisfiable(&r.trait_, &operands, &[], &[], &ctx.instances) {
+                let shown: Vec<String> = operands
+                    .iter()
+                    .map(crate::ccl::chl_print::chl_type)
+                    .collect();
+                LoweringError::unsupported(
+                    span,
+                    format!(
+                        "`{}` passes types whose `{}` instance at ({}) associates a type not below \
+                         the bound `{}`'s `requires` clause states on it",
+                        shown_application(),
+                        r.trait_,
+                        shown.join(", "),
+                        decl.name,
+                    ),
+                )
+            } else {
+                unsatisfiable_requirement(&r.trait_, &operands, span)
+            };
+            return Err(error.with_related(r.at.unwrap_or(decl.span), "the requirement"));
+        }
+        if !ctx.instances_declared {
+            ctx.pending_requirements.push(PendingRequirement {
+                trait_: r.trait_.clone(),
+                args: operands,
+                assoc: Vec::new(),
+                below,
+                span,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// `ty` with each hole a type parameter of its own, which an instance's head unifies with
+/// anything.
+fn holes_as_params(ty: &Type) -> Type {
+    if matches!(ty, Type::Hole) {
+        return Type::Param(crate::ccl::ty::TypeParam::declared("_"));
+    }
+    let mut out = ty.clone();
+    out.walk_children_mut(|c| *c = holes_as_params(c));
+    out
 }
 
 /// The family `param`, a family parameter over `domains`, takes as the argument `arg`
@@ -4923,12 +5688,13 @@ fn family_argument(
     if let Some(PassedOnFamily { binders, app }) =
         passed_on_family(arg, domains, &format!("`{}`'s family", param.spelling), ctx)?
     {
-        return Ok(Type::family(binders, app));
+        return Ok(Type::family(&mut Closed::default(), binders, app));
     }
     let body = lower_type_expr(arg, ctx)?;
     // `_` infers the whole family, so its hole stands under the binders.
     if matches!(body, Type::Hole) {
         return Ok(Type::family(
+            &mut Closed::default(),
             domains
                 .iter()
                 .map(|d| (Name::fresh("__family_k"), d.clone()))
@@ -4948,7 +5714,7 @@ fn family_argument(
 /// domain, and a `_` domain takes the binder's.
 fn family_binders(
     of: &str,
-    params: &[chl_parser::ast::Param],
+    params: &[Param],
     domains: &[Type],
     span: Span,
     ctx: &mut LoweringContext,
@@ -5084,6 +5850,79 @@ fn family_domains_agree(declared: &Type, at: &Type) -> bool {
             == crate::ccl::ccl_utils::strip_refinements(at)
 }
 
+/// A product's components as a program writes them, outermost first: each its name, where it
+/// has one, and its type.
+type NamedComponents = Vec<(Option<Spanned<SmolStr>>, Type)>;
+
+/// The components of a product written with names, `{(i: A), (j: B(i)), C}`, outermost first:
+/// each its name, where it has one, and its type, which reads the components named before it
+/// by name.
+fn lower_named_components(
+    parts: &[Spanned<ChlExpr>],
+    ctx: &mut LoweringContext,
+) -> Result<NamedComponents, LoweringError> {
+    let depth = ctx.type_binders.len();
+    let mut components: NamedComponents = Vec::with_capacity(parts.len());
+    let lowered = parts.iter().try_for_each(|part| {
+        let (name, ty) = match &part.node {
+            ChlExpr::TypeBinder { name, ty } => {
+                refuse_misannotated_type_binder(name, ty)?;
+                (Some(name.clone()), lower_type_expr(ty, ctx)?)
+            }
+            _ => (None, lower_type_expr(part, ctx)?),
+        };
+        if let Some(name) = &name {
+            ctx.type_binders.push((name.node.clone(), ty.clone()));
+        }
+        components.push((name, ty));
+        Ok(())
+    });
+    ctx.type_binders.truncate(depth);
+    lowered.map(|()| components)
+}
+
+/// The product of `components` ([`lower_named_components`]), each later one reading the
+/// earlier ones by index. It stays dependent when a component reads an earlier name or a
+/// hole after a named component may acquire that dependency during inference.
+fn named_product(components: NamedComponents) -> Type {
+    let mut components: Vec<(Option<Name>, Type)> = components
+        .into_iter()
+        .map(|(name, ty)| (name.map(|n| Name::raw(n.node)), ty))
+        .collect();
+    crate::ccl::subst::close_tuple_components(
+        &mut Closed::default(),
+        &mut components,
+        crate::ccl::Ids::Fresh,
+    );
+    // Closed, a component's name is its spelling for display, so it is a binder of its own.
+    for (name, _) in &mut components {
+        if let Some(n) = name {
+            *n = Name::fresh(n.base());
+        }
+    }
+    // A hole after a named component is inferred, and what it is inferred to may read that
+    // component, so the tuple stays dependent for it: `{(i: _), (j: _)}` types the keys of a
+    // collection whose inner keys differ with the outer key.
+    let hole_under_a_name = components.iter().enumerate().any(|(k, (_, t))| {
+        k > 0 && components[..k].iter().any(|(n, _)| n.is_some()) && holds_hole(t)
+    });
+    if hole_under_a_name {
+        Type::DepTuple(components)
+    } else {
+        Type::closed_dep_tuple(&mut Closed::default(), components, crate::ccl::Ids::Fresh)
+    }
+}
+
+/// Whether `ty` holds a hole anywhere.
+fn holds_hole(ty: &Type) -> bool {
+    if matches!(ty, Type::Hole) {
+        return true;
+    }
+    let mut found = false;
+    ty.walk_children(|t| found |= holds_hole(t));
+    found
+}
+
 /// `body` lowered with each of `scope`'s binders in scope at its type, innermost last, and
 /// its references to them closed into indices, as the codomain of a function binding them
 /// stores them.
@@ -5104,7 +5943,12 @@ fn under_type_binders(
         .iter()
         .map(|(name, _)| Some(Name::raw(name.node.clone())))
         .collect();
-    Ok(crate::ccl::subst::close_pi_binders(&enclosing, &lowered?))
+    Ok(crate::ccl::subst::close_pi_binders(
+        &mut Closed::default(),
+        &enclosing,
+        &lowered?,
+        crate::ccl::Ids::Fresh,
+    ))
 }
 
 /// The family over `scope`'s binders whose body, closed over them, is `body`.
@@ -5227,6 +6071,12 @@ fn lower_type_application(
         )
     };
     match head {
+        "Feed" => {
+            let [value] = args else {
+                return Err(arity_err("one value type"));
+            };
+            Ok(Type::feed(Type::Hole, lower_type_expr(value, ctx)?))
+        }
         // `Array(n, T)` = `0..n ⤇ T` — a static index range. `n` is an integer
         // literal (the length is known at annotation time).
         "Array" => {
@@ -5239,8 +6089,16 @@ fn lower_type_application(
                     "`Array(n, T)` needs an integer-literal length `n`",
                 ));
             };
-            let n = u64::try_from(*n).map_err(|_| {
-                LoweringError::unsupported(n_arg.span, "`Array` length must be non-negative")
+            let n = n.to_u64().ok_or_else(|| {
+                let why = if n.is_negative() {
+                    "`Array` length must be non-negative".to_owned()
+                } else {
+                    format!(
+                        "`Array` length must be at most {}, the most elements a list holds",
+                        u64::MAX
+                    )
+                };
+                LoweringError::unsupported(n_arg.span, why)
             })?;
             Ok(Type::data_fun(
                 Type::UIntRange(n),
@@ -5294,7 +6152,7 @@ fn lower_type_application(
                 };
                 let value = under_type_binders(&[(name, key.clone())], body, ctx)?;
                 return Ok(Type::Fun {
-                    name: Some(Name::fresh(name.node.clone())),
+                    binder: crate::ccl::FunBinder::Whole(Name::fresh(name.node.clone())),
                     fun_kind: crate::ccl::FunKind::Data(None),
                     domain: Box::new(key.clone()),
                     codomain: Box::new(value),
@@ -5313,7 +6171,11 @@ fn lower_type_application(
                     crate::ccl::FunKind::Data(None),
                 ));
             }
-            Ok(Type::full_map_of(key, lower_type_expr(v, ctx)?))
+            Ok(Type::full_map_of(
+                &mut Closed::default(),
+                key,
+                lower_type_expr(v, ctx)?,
+            ))
         }
         // `Set(K)` = `Map(K, unit)` — a map whose codomain is `unit`, so the
         // key domain is the payload (`Type::set_of`).
@@ -5332,9 +6194,16 @@ fn lower_type_application(
             };
             Ok(Type::collection_of(lower_type_expr(elem, ctx)?))
         }
-        // `Mut(…)` and `Feed(…)` in a nested position are refused: a binder or a trait
-        // signature's parameter states them (`mut_annotation_parts`,
-        // `lower::traits::signature_input`), and no other type position spells them.
+        // A binder or a trait signature's parameter states a `Mut(…)` (`mut_annotation_value`,
+        // `lower::traits::signature_input`), and no other type position spells one.
+        "Cell" => Err(LoweringError::unsupported(
+            span,
+            "`Cell(V)` is only the type of a run-owned declaration: `x: Cell(V) := init`",
+        )),
+        "Mut" => Err(LoweringError::unsupported(
+            span,
+            "a `Mut(…)` type is written only as the whole type of a declaration or a parameter",
+        )),
         other => Err(LoweringError::unsupported(
             span,
             format!("unknown type application: `{other}(…)`"),
@@ -5420,12 +6289,7 @@ pub(super) fn lower_match_over(
     }
     // The type constructor arms name, checked against the arms before anything lowers.
     let nominal = if constructor_arms > 0 {
-        Some(nominal::constructor_arms_type(
-            match_span,
-            arms,
-            defaults == 1,
-            ctx,
-        )?)
+        Some(nominal::constructor_arms_type(arms, ctx)?)
     } else {
         None
     };
@@ -5514,6 +6378,7 @@ pub(super) fn lower_match_over(
                 head,
                 head_occurrence: ctx.occurrence_at(pat.tag_span),
                 binding: TypedBinding {
+                    parameter_mode: Default::default(),
                     name: binder.into(),
                     occurrence: binder_occurrence,
                     ty: Type::Hole,
@@ -5534,6 +6399,7 @@ pub(super) fn lower_match_over(
         Expr::new(TypedExprNode::Case {
             scrutinee: Some(Box::new(scrutinee_expr)),
             branches,
+            refuted: Vec::new(),
         }),
         match_span,
     ))
@@ -5630,40 +6496,316 @@ pub(super) fn lower_if(
         Expr::new(TypedExprNode::Case {
             scrutinee: None,
             branches: out_branches,
+            refuted: Vec::new(),
         }),
         if_span,
     ))
 }
 
-/// The body the compiler supplies for the `@Builtin` function `name`, marked at `at`: a reading
-/// keyed by the function's site, for a function of a std module's top level the compiler knows
-/// by its path (`docs/chl-spec.md`, "9.16 The std root").
+/// The std module that declares the `@Builtin` marked at `at`, or the refusal of one declared
+/// elsewhere ([`builtin_misplaced`]).
+pub(super) fn builtin_module(
+    at: Span,
+    is_top_level: bool,
+    ctx: &LoweringContext,
+) -> Result<String, LoweringError> {
+    match ctx.module.labels.as_ref().filter(|m| m.is_std()) {
+        Some(module) if is_top_level => Ok(module.to_string()),
+        _ => Err(builtin_misplaced(at)),
+    }
+}
+
+/// The refusal of the `@Builtin` marked at `at` outside a std module's top level, the one place
+/// a `@Builtin` stands (`docs/chl-spec.md`, "9.16 The std root").
+pub(super) fn builtin_misplaced(at: Span) -> LoweringError {
+    LoweringError::unsupported(
+        at,
+        "a `@Builtin` declaration stands only at a std module's top level, and the compiler \
+         supplies its value",
+    )
+}
+
+/// Declare the `@Builtin type` `name`, marked at `at` and declared at `span`, for the whole
+/// module.
+fn pre_declare_builtin_type(
+    name: &Spanned<SmolStr>,
+    at: Span,
+    span: Span,
+    ctx: &mut LoweringContext,
+) -> Result<(), LoweringError> {
+    let module = builtin_module(at, true, ctx)?;
+    match HttpBuiltin::supplied_by(&module, &name.node) {
+        Some(HttpBuiltin::Keys) => declare_http_keys(name, span, ctx),
+        _ => Err(LoweringError::unsupported(
+            at,
+            format!("the compiler supplies no type `{module}::{}`", name.node),
+        )),
+    }
+}
+
+/// The body the compiler supplies for the `@Builtin` function `name` of a std module's top level,
+/// marked at `at`, which the compiler knows by its path (`docs/chl-spec.md`, "9.16 The std root").
+/// A function of no parameters is a reading keyed by the function's site. A function of
+/// parameters runs a primitive, applied to its one parameter or to the tuple of its parameters,
+/// whose type is the one the declaration writes ([`stamp_primitive`]).
 fn builtin_body(
     at: Span,
     name: &str,
+    params: &[Param],
+    output: Option<&Spanned<ChlExpr>>,
     is_top_level: bool,
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
-    let module = ctx.module.labels.as_ref().filter(|m| m.is_std());
-    let (Some(module), true) = (module, is_top_level) else {
-        return Err(LoweringError::unsupported(
-            at,
-            "a `@Builtin` function is declared at a std module's top level, and the compiler \
-             supplies its body",
-        ));
-    };
-    let Some(kind) = ReadingKind::supplied_by(&module.to_string(), name) else {
+    let module = builtin_module(at, is_top_level, ctx)?;
+    if let Some(kind) = ReadingKind::supplied_by(&module, name) {
+        if let Some(param) = params.first() {
+            return Err(LoweringError::unsupported(
+                param.name_span,
+                format!("`{module}::{name}` is a reading, which takes no parameters"),
+            ));
+        }
+        let reading = Expr::new(TypedExprNode::Reading(Reading {
+            kind,
+            site: ctx.places.site(at),
+        }))
+        .with_ty(Type::Base(BaseType::Int));
+        return Ok(ctx.tag_image(reading, at));
+    }
+    let Some(primitive) = Primitive::supplied_by(&module, name) else {
         return Err(LoweringError::unsupported(
             at,
             format!("the compiler supplies no function `{module}::{name}`"),
         ));
     };
-    let reading = Expr::new(TypedExprNode::Reading(Reading {
-        kind,
-        site: ctx.places.site(at),
-    }))
-    .with_ty(Type::Base(BaseType::Int));
-    Ok(ctx.tag_image(reading, at))
+    if params.len() != primitive.arity() {
+        let count = |n: usize| match n {
+            0 => "no parameters".to_string(),
+            1 => "one parameter".to_string(),
+            2 => "two parameters".to_string(),
+            n => format!("{n} parameters"),
+        };
+        return Err(LoweringError::unsupported(
+            at,
+            format!(
+                "`{module}::{name}` takes {}, and its declaration writes {}",
+                count(primitive.arity()),
+                count(params.len())
+            ),
+        ));
+    }
+    let mut args: Vec<Expr> = params
+        .iter()
+        .map(|p| {
+            let read = Expr::var(p.name.as_str().to_string());
+            ctx.tag_machinery(read, p.name_span, "lower.builtin_def")
+        })
+        .collect();
+    let argument = match args.len() {
+        1 => args.pop().expect("one argument"),
+        _ => ctx.tag_machinery(Expr::tuple(args), at, "lower.builtin_def"),
+    };
+    for param in params {
+        if param.annotation.is_none() {
+            return Err(LoweringError::unsupported(
+                param.name_span,
+                format!(
+                    "`{module}::{name}` is a `@Builtin def`, so its declaration writes the type of each parameter, and `{}` has none",
+                    param.name
+                ),
+            ));
+        }
+    }
+    if output.is_none() {
+        return Err(LoweringError::unsupported(
+            at,
+            format!(
+                "`{module}::{name}` is a `@Builtin def`, so its declaration writes its result type"
+            ),
+        ));
+    }
+    let function = ctx.tag_machinery(
+        Expr::builtin(Builtin::Primitive(primitive)),
+        at,
+        "lower.builtin_def",
+    );
+    Ok(ctx.tag_image(Expr::apply(argument, function), at))
+}
+
+/// The nominal type `ty` names where it is the single-constructor form `type N = R` of a module
+/// with no type parameters over a base type `R`, with its declaration and `R`. A `@Builtin def`
+/// may take and answer such a type: its primitive reads and answers `R`, and the definition
+/// unwraps each such argument with `N::extract` and wraps such a result with `N::new`
+/// ([`stamp_primitive`]).
+fn scalar_nominal(ty: &Type) -> Option<(Rc<NominalDecl>, Type)> {
+    let Type::Nominal(decl, args) = ty.peel_refinements() else {
+        return None;
+    };
+    if !args.is_empty() || !decl.declares_extract {
+        return None;
+    }
+    let [ctor] = decl.body().ctors.as_slice() else {
+        return None;
+    };
+    let [(_, payload)] = ctor.params.as_slice() else {
+        return None;
+    };
+    matches!(payload.peel_refinements(), Type::Base(_)).then(|| (Rc::clone(decl), payload.clone()))
+}
+
+/// Stamp the primitive from the lowered function's declaration. The parameter and result
+/// annotations are lowered by the ordinary definition path. Their refinements are trusted;
+/// the implementation's signature checks only their underlying types.
+///
+/// A parameter or result that is a [`scalar_nominal`] declares the primitive's type at the
+/// nominal type's representation: the body reads such a parameter through `N::extract` and
+/// builds such a result with `N::new`, so the runtime still runs the primitive over base columns.
+fn stamp_primitive(
+    at: Span,
+    primitive: Primitive,
+    params: &[Param],
+    output: Span,
+    func: &mut Expr,
+    ctx: &mut LoweringContext,
+) -> Result<(), LoweringError> {
+    let (module, name) = primitive.declared_at();
+    let TypedExprNode::Lambda {
+        params: bindings,
+        body,
+    } = &mut func.node
+    else {
+        unreachable!("a definition lowers to a lambda");
+    };
+    let mut domain: Vec<Type> = bindings
+        .iter()
+        .map(|b| b.annotation_ty().expect("builtin parameter type").clone())
+        .collect();
+    let TypedExprNode::Let {
+        binding,
+        bound_expr,
+        ..
+    } = &mut body.node
+    else {
+        unreachable!("a result annotation lowers to a let");
+    };
+    let result = binding
+        .annotation_ty()
+        .expect("builtin result type")
+        .clone();
+    if let Some(param) = params
+        .iter()
+        .find(|p| crate::ccl::subst::type_free_vars(&result).contains(&Name::from(p.name.as_str())))
+    {
+        return Err(LoweringError::unsupported(
+            output,
+            format!(
+                "the result type of the `@Builtin def` `{module}::{name}` reads its parameter `{}`; a primitive's result type reads none of its parameters",
+                param.name
+            ),
+        ));
+    }
+    let written_domain = domain.clone();
+    let written_result = result.clone();
+    let unwrapped_params: Vec<Option<Rc<NominalDecl>>> = domain
+        .iter_mut()
+        .map(|ty| {
+            scalar_nominal(ty).map(|(decl, payload)| {
+                *ty = payload;
+                decl
+            })
+        })
+        .collect();
+    let (result, wrapped_result) = match scalar_nominal(&result) {
+        Some((decl, payload)) => (payload, Some(decl)),
+        None => (result, None),
+    };
+    let signature = primitive.signature();
+    let base = |t: crate::primitive::ScalarType| match t {
+        crate::primitive::ScalarType::Int => BaseType::Int,
+        crate::primitive::ScalarType::Bool => BaseType::Bool,
+        crate::primitive::ScalarType::String => BaseType::String,
+    };
+    let reads = |ty: &Type, t| matches!(ty.peel_refinements(), Type::Base(b) if *b == base(t));
+    let answers = |ty: &Type| match signature.result {
+        ResultType::Base(t) => reads(ty, t),
+        ResultType::Option(t) => ty
+            .peel_refinements()
+            .option_payload()
+            .is_some_and(|payload| reads(payload, t)),
+    };
+    let answered = match signature.result {
+        ResultType::Base(t) => base(t).to_string(),
+        ResultType::Option(t) => format!("{}({})", crate::ccl::nominal::OPTION, base(t)),
+    };
+    let agrees = domain.len() == signature.params.len()
+        && domain
+            .iter()
+            .zip(signature.params)
+            .all(|(ty, t)| reads(ty, *t))
+        && answers(&result);
+    if !agrees {
+        let written = |types: &mut dyn Iterator<Item = String>, result: String| {
+            let types: Vec<String> = types.collect();
+            match types.as_slice() {
+                [one] => format!("`{one} => {result}`"),
+                _ => format!("`({}) => {result}`", types.join(", ")),
+            }
+        };
+        return Err(LoweringError::unsupported(
+            at,
+            format!(
+                "the compiler's `{module}::{name}` is {}, and its declaration writes {}",
+                written(
+                    &mut signature.params.iter().map(|t| base(*t).to_string()),
+                    answered
+                ),
+                written(
+                    &mut written_domain
+                        .iter()
+                        .map(|ty| ty.peel_refinements().to_string()),
+                    written_result.peel_refinements().to_string()
+                ),
+            ),
+        ));
+    }
+    let domain = match domain.len() {
+        1 => domain.pop().expect("one parameter"),
+        _ => Type::Tuple(domain),
+    };
+    let TypedExprNode::Apply { function, .. } = &mut bound_expr.node else {
+        unreachable!("a primitive body applies its compiler-supplied function");
+    };
+    assert!(
+        matches!(function.node, TypedExprNode::Builtin(Builtin::Primitive(p)) if p == primitive)
+    );
+    function.ty = Type::fun(domain, result);
+    // The arguments the definition passes are its parameters, one or a tuple of them.
+    let label = "lower.builtin_def";
+    let TypedExprNode::Apply { argument, .. } = &mut bound_expr.node else {
+        unreachable!("a primitive body applies its compiler-supplied function");
+    };
+    for (param, decl) in params.iter().zip(&unwrapped_params) {
+        let Some(decl) = decl else { continue };
+        let extract = format!("{}::extract", decl.name);
+        let unwrap = |read: &mut Expr, ctx: &mut LoweringContext| {
+            let name = Name::from(param.name.as_str());
+            if matches!(&read.node, TypedExprNode::Var(n) if *n == name) {
+                let function =
+                    ctx.tag_machinery(Expr::var(extract.as_str()), param.name_span, label);
+                let argument = std::mem::replace(read, crate::ccl::ccl_utils::unit_expr());
+                *read = ctx.tag_machinery(Expr::apply(argument, function), param.name_span, label);
+            }
+        };
+        match &mut argument.node {
+            TypedExprNode::Tuple(elements) => elements.iter_mut().for_each(|e| unwrap(e, ctx)),
+            _ => unwrap(argument, ctx),
+        }
+    }
+    if let Some(decl) = wrapped_result {
+        let build = ctx.tag_machinery(Expr::var(format!("{}::new", decl.name)), output, label);
+        let payload = std::mem::replace(bound_expr.as_mut(), crate::ccl::ccl_utils::unit_expr());
+        **bound_expr = ctx.tag_machinery(Expr::apply(payload, build), output, label);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -5673,6 +6815,25 @@ mod tests {
     use crate::ccl::symbolic::symbolic;
     use indoc::indoc;
     use rstest::rstest;
+
+    #[test]
+    fn a_source_reference_with_the_module_body_spelling_survives_lowering() {
+        let module = parse_module(indoc! {"
+            x = __module_body
+            x
+        "});
+        let expr = lower_stmts(&module, &mut std_context())
+            .into_result()
+            .expect("the source reference lowers");
+        let TypedExprNode::Let {
+            bound_expr, body, ..
+        } = expr.node
+        else {
+            panic!("the assignment lowers to a let");
+        };
+        assert_eq!(symbolic(&bound_expr), "__module_body");
+        assert_eq!(symbolic(&body), "x");
+    }
 
     /// The funkind of each data-function type in `ty`, outermost first: `Some(true)` for a
     /// funkind hole, `Some(false)` for a plain collection.
@@ -5706,18 +6867,22 @@ mod tests {
         assert_eq!(out, holes, "{code}");
     }
 
-    /// Each hole in a written bound becomes an anonymous parameter, which a written member bound
-    /// replacing that bound drops where nothing uses it. Anonymity is the parameter's own, so a
+    /// Each hole in a written bound becomes a bound-hole parameter, which a written member bound
+    /// replacing that bound drops where nothing uses it. The mark is the parameter's own, so a
     /// declared parameter is never dropped that way, whatever its spelling.
     #[test]
-    fn a_hole_in_a_bound_is_an_anonymous_parameter() {
+    fn a_hole_in_a_bound_is_a_bound_hole_parameter() {
         let member = crate::ccl::ty::TypeParam::declared("r::Elements");
         let mut params = Vec::new();
         super::holes_to_params(&lower_type("{_, Int} => _"), &member, &mut params, 0);
         let spellings: Vec<&str> = params.iter().map(|p| p.param.spelling.as_str()).collect();
         assert_eq!(spellings, ["_1 of r::Elements", "_2 of r::Elements"]);
-        assert!(params.iter().all(|p| p.param.anonymous));
-        assert!(!crate::ccl::ty::TypeParam::declared("_1 of r::Elements").anonymous);
+        assert!(
+            params
+                .iter()
+                .all(|p| p.param.bound_hole && !p.param.anonymous)
+        );
+        assert!(!crate::ccl::ty::TypeParam::declared("_1 of r::Elements").bound_hole);
     }
 
     // -----------------------------------------------------------------------
@@ -5870,7 +7035,7 @@ mod tests {
     )]
     fn test_lower_stmts(#[case] code: &str, #[case] expected: &str) {
         let stmts = parse_module(code);
-        let ccl = lower_stmts(&stmts, &mut LoweringContext::default())
+        let ccl = lower_stmts(&stmts, &mut std_context())
             .into_result()
             .expect("lowering failed");
         assert_eq!(symbolic(&ccl), expected);
@@ -5904,7 +7069,7 @@ mod tests {
                 result = tmp + 2
             result"#};
         let stmts = parse_module(code);
-        let ccl = lower_stmts(&stmts, &mut LoweringContext::default())
+        let ccl = lower_stmts(&stmts, &mut std_context())
             .into_result()
             .expect("lowering failed");
         // Non-final if/else with assignment desugaring: this test remains ignored.
@@ -5927,7 +7092,7 @@ mod tests {
             x = (y := 5) + 1
             x"#};
         let stmts = parse_module(code);
-        let ccl = lower_stmts(&stmts, &mut LoweringContext::default())
+        let ccl = lower_stmts(&stmts, &mut std_context())
             .into_result()
             .expect("lowering failed");
         // Fill in the expected string when `:=` is added to the CHL grammar
@@ -5990,7 +7155,7 @@ mod tests {
     )]
     fn test_lower_if(#[case] code: &str, #[case] expected: &str) {
         let stmts = parse_module(code);
-        let ccl = lower_stmts(&stmts, &mut LoweringContext::default())
+        let ccl = lower_stmts(&stmts, &mut std_context())
             .into_result()
             .expect("lowering failed");
         assert_eq!(symbolic(&ccl), expected);
@@ -6010,7 +7175,7 @@ mod tests {
             result = x
             result"#};
         let stmts = parse_module(code);
-        let _ccl = lower_stmts(&stmts, &mut LoweringContext::default())
+        let _ccl = lower_stmts(&stmts, &mut std_context())
             .into_result()
             .expect("lowering failed");
         // Expected once implemented:
@@ -6019,10 +7184,9 @@ mod tests {
 
     #[test]
     fn test_lower_if_without_else_rejected() {
-        let stmts = parse_module(indoc::indoc! {r#"
+        let err = expect_one_lowering_error(indoc::indoc! {r#"
             if x:
                 1"#});
-        let err = expect_one_lowering_error(&stmts);
         assert!(matches!(err, LoweringError::Unsupported { .. }));
     }
 
@@ -6108,7 +7272,7 @@ mod tests {
     )]
     fn test_lower_block_value(#[case] code: &str, #[case] expected: &str) {
         let stmts = parse_module(code);
-        let ccl = lower_stmts(&stmts, &mut LoweringContext::default())
+        let ccl = lower_stmts(&stmts, &mut std_context())
             .into_result()
             .expect("lowering failed");
         assert_eq!(symbolic(&ccl), expected);
@@ -6121,7 +7285,7 @@ mod tests {
         let lower = |code: &str| {
             let stmts = parse_module(code);
             symbolic(
-                &lower_stmts(&stmts, &mut LoweringContext::default())
+                &lower_stmts(&stmts, &mut std_context())
                     .into_result()
                     .expect("lowering failed"),
             )
@@ -6154,7 +7318,7 @@ mod tests {
                 else:
                     0
             x"});
-        let ccl = lower_stmts(&stmts, &mut LoweringContext::default())
+        let ccl = lower_stmts(&stmts, &mut std_context())
             .into_result()
             .expect("lowering failed");
         let rendered = symbolic(&ccl);
@@ -6178,7 +7342,7 @@ mod tests {
                 else:
                     0
             x"});
-        let ccl = lower_stmts(&stmts, &mut LoweringContext::default())
+        let ccl = lower_stmts(&stmts, &mut std_context())
             .into_result()
             .expect("lowering failed");
         let rendered = symbolic(&ccl);
@@ -6192,11 +7356,10 @@ mod tests {
     /// else that requires one.
     #[test]
     fn test_block_right_hand_side_without_else_rejected() {
-        let stmts = parse_module(indoc! {"
+        let err = expect_one_lowering_error(indoc! {"
             x = if c:
                     1
             x"});
-        let err = expect_one_lowering_error(&stmts);
         let LoweringError::Unsupported { message, .. } = &err else {
             panic!("expected an unsupported error, got {err:?}")
         };
@@ -6211,8 +7374,7 @@ mod tests {
     /// a tuple type in annotation position — see `lower_type_annotation`).
     #[test]
     fn test_brace_group_as_value_rejected() {
-        let stmts = parse_module("{1, 2}");
-        let err = expect_one_lowering_error(&stmts);
+        let err = expect_one_lowering_error("{1, 2}");
         let LoweringError::Unsupported { message, .. } = &err else {
             panic!("expected an unsupported error, got {err:?}")
         };
@@ -6226,8 +7388,7 @@ mod tests {
     /// `(name=value)`, so the brace form is rejected in value position.
     #[test]
     fn test_brace_record_as_value_rejected() {
-        let stmts = parse_module("{name: 1}");
-        let err = expect_one_lowering_error(&stmts);
+        let err = expect_one_lowering_error("{name: 1}");
         let LoweringError::Unsupported { message, .. } = &err else {
             panic!("expected an unsupported error, got {err:?}")
         };
@@ -6278,7 +7439,7 @@ mod tests {
         use crate::ccl::{Type, TypedExprNode};
 
         let stmts = parse_module(&format!("{code}\nx"));
-        let ccl = lower_stmts(&stmts, &mut LoweringContext::default())
+        let ccl = lower_stmts(&stmts, &mut std_context())
             .into_result()
             .expect("lowering failed");
         let TypedExprNode::Let { binding, .. } = &ccl.node else {
@@ -6338,7 +7499,7 @@ mod tests {
 
         // Install the always-on lowering session, lower, then fold the log into
         // the lowering projection — the same handoff `compile_program` runs.
-        let mut ctx = LoweringContext::default();
+        let mut ctx = std_context();
         let session = LoweringSession::install();
         let lowered = lower_stmts(&module, &mut ctx)
             .into_result()

@@ -2,15 +2,15 @@
 //! that an [`Extent::DataSourceDomain`] is built around.
 
 use smol_str::SmolStr;
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::sync::PoisonError;
+use std::sync::RwLock;
+use std::{collections::HashMap, sync::Arc};
 
 use intervalsets::{Bounding, Interval, IntervalSet};
 
 use crate::ccl::TagMap;
 use crate::interpreter::{HasDifference, Predicate, Tile};
 use crate::util::fmt_record;
-
-use super::ColumnValue;
 
 /// An Extent represents the set of values a term can take on (its type).
 /// Each operator has an extent that corresponds exactly to its type.
@@ -32,13 +32,13 @@ pub enum Extent {
     /// Created from a CCL `UIntRange(n)` type as the full set `0..n`, and
     /// shrunk directly as individual elements or sub-intervals are released.
     UIntRange(IntervalSet<u64>),
-    DataSourceDomain(Rc<RefCell<dyn DataSourceDomainExtentImpl>>),
+    DataSourceDomain(Arc<RwLock<dyn DataSourceDomainExtentImpl>>),
     /// A restricted extent: wraps another extent with a restriction predicate.
     Restricted {
         base: Box<Extent>,
         // shared-state-ok: part of the extent *value*, shared with its own clones so
         // a release narrows every view of one extent. Extents are types, not operators.
-        restriction: Rc<RefCell<Restriction>>,
+        restriction: Arc<RwLock<Restriction>>,
     },
 }
 
@@ -66,12 +66,19 @@ impl PartialEq for Extent {
                     base: b2,
                     restriction: r2,
                 },
-            ) => b1 == b2 && Rc::ptr_eq(r1, r2),
+            ) => b1 == b2 && Arc::ptr_eq(r1, r2),
             // Union equality is order-sensitive (structural).
             (Extent::Union(u1), Extent::Union(u2)) => u1 == u2,
             (Extent::UIntRange(s1), Extent::UIntRange(s2)) => s1 == s2,
             (Extent::DataSourceDomain(d1), Extent::DataSourceDomain(d2)) => {
-                d1.borrow().get_id() == d2.borrow().get_id()
+                Arc::ptr_eq(d1, d2) || {
+                    let left = d1
+                        .read()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .get_id()
+                        .to_owned();
+                    left == d2.read().unwrap_or_else(PoisonError::into_inner).get_id()
+                }
             }
             _ => false,
         }
@@ -86,18 +93,34 @@ pub struct NotifyOrSubscribeResult {
 }
 
 impl Extent {
-    /// The iteration region whose presence or absence is decided by every source it reads.
-    pub(crate) fn decided_region(&self) -> Predicate {
+    /// `region`, a region of this extent's keys a source has yielded, cut into the morsels the
+    /// source queues it as (`DataSourceDomainExtentImpl::morsels`). An extent that is no source's
+    /// domain answers `region` whole.
+    pub(crate) fn morsels(&self, region: &Predicate, rows: usize) -> Vec<Predicate> {
         match self {
-            Self::DataSourceDomain(source) => source.borrow().get_yield_predicate(),
-            Self::Record(fields) => Predicate::Record(
+            Self::DataSourceDomain(source) => source
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .morsels(region, rows),
+            _ => vec![region.clone()],
+        }
+    }
+
+    /// The iteration region whose presence or absence is decided by every source it reads.
+    pub(crate) fn complete_region(&self) -> Predicate {
+        match self {
+            Self::DataSourceDomain(source) => source
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_yield_predicate(),
+            Self::Record(fields) => Predicate::record(
                 fields
                     .iter()
-                    .map(|(name, extent)| (name.clone(), extent.decided_region()))
+                    .map(|(name, extent)| (name.clone(), extent.complete_region()))
                     .collect(),
             ),
             Self::Union(arms) => {
-                Predicate::over_every_tag(arms.map(|_, extent| extent.decided_region()))
+                Predicate::over_every_tag(arms.map(|_, extent| extent.complete_region()))
             }
             _ => Predicate::True,
         }
@@ -126,6 +149,7 @@ impl Extent {
         match self {
             Extent::Function { .. } => true,
             Extent::Record(fields) => fields.values().any(Extent::holds_a_collection),
+            Extent::Union(arms) => arms.values().any(Extent::holds_a_collection),
             _ => false,
         }
     }
@@ -180,7 +204,7 @@ impl Extent {
     /// three read this one answer, so no walk can reach an arm the others miss.
     pub fn for_each_source(
         &self,
-        f: &mut impl FnMut(&Rc<RefCell<dyn DataSourceDomainExtentImpl>>),
+        f: &mut impl FnMut(&Arc<RwLock<dyn DataSourceDomainExtentImpl>>),
     ) {
         match self {
             Extent::DataSourceDomain(source) => f(source),
@@ -254,11 +278,15 @@ impl Extent {
             (Extent::UIntRange(s1), Extent::UIntRange(s2)) => !s2.has_difference(s1),
 
             // DataSourceDomain: identity check
-            (Extent::DataSourceDomain(d1), Extent::DataSourceDomain(d2)) => d1 == d2,
+            (Extent::DataSourceDomain(_d1), Extent::DataSourceDomain(_d2)) => self == other,
 
             // If self is not a DataSourceDomain, then check if it is larger than the inner extent
             // of other.
-            (_, Extent::DataSourceDomain(d2)) => self.includes(&d2.borrow().element_extent()),
+            (_, Extent::DataSourceDomain(d2)) => self.includes(
+                &d2.read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .element_extent(),
+            ),
 
             // Two restricted extents sharing the same restriction object are subsets
             // of the same predicate; inclusion then reduces to base inclusion.
@@ -271,7 +299,7 @@ impl Extent {
                     base: b2,
                     restriction: r2,
                 },
-            ) => Rc::ptr_eq(r1, r2) && b1.includes(b2),
+            ) => Arc::ptr_eq(r1, r2) && b1.includes(b2),
 
             // An unrestricted extent includes a restricted one iff it includes the
             // base, because the restricted set is always a subset of the base.
@@ -308,8 +336,13 @@ impl Restriction {
 /// Receives a full [`Tile`] so the implementation can apply its own
 /// domain/codomain extraction and deduplication logic.
 pub trait DataSink: Send + Sync {
-    /// Dispatch any not-yet-sent responses contained in `tile`.
+    /// Deliver the live rows of a package.
     fn process(&self, tile: &Tile);
+
+    /// Read and consume complete outer rows, retaining all fields of unfinished rows.
+    fn consumes_whole_rows(&self) -> bool {
+        false
+    }
 }
 
 /// The field names that lead through nested records to a leaf of a source's values.
@@ -320,7 +353,7 @@ pub type FieldPath = Vec<SmolStr>;
 /// component 𝑛 is the leaf at `paths[𝑛]`. This is
 /// [`DataSourceDomainExtentImpl::get_fields`] over a source's `get`. The paths are distinct and
 /// none lies inside another, since a leaf is moved out once.
-pub fn project_leaves(mut values: ColumnValue, paths: &[FieldPath]) -> ColumnValue {
+pub fn project_leaves(mut values: Tile, paths: &[FieldPath]) -> Tile {
     if paths.is_empty() {
         return values;
     }
@@ -328,14 +361,14 @@ pub fn project_leaves(mut values: ColumnValue, paths: &[FieldPath]) -> ColumnVal
         let (last, steps) = path.split_last().expect("a path names at least one field");
         let mut column = &mut values;
         for field in steps {
-            let ColumnValue::Records(record) = column else {
+            let Tile::Record { fields: record, .. } = column else {
                 panic!("cannot step to field {field} of source values {column:?}")
             };
             column = record
                 .get_mut(field)
                 .unwrap_or_else(|| panic!("the source's values have no field {field}"));
         }
-        let ColumnValue::Records(record) = column else {
+        let Tile::Record { fields: record, .. } = column else {
             panic!("cannot step to field {last} of source values {column:?}")
         };
         record.remove(last).unwrap_or_else(|| {
@@ -344,7 +377,7 @@ pub fn project_leaves(mut values: ColumnValue, paths: &[FieldPath]) -> ColumnVal
     };
     match paths {
         [path] => take(path),
-        paths => ColumnValue::Records(
+        paths => Tile::record(
             paths
                 .iter()
                 .enumerate()
@@ -354,24 +387,33 @@ pub fn project_leaves(mut values: ColumnValue, paths: &[FieldPath]) -> ColumnVal
     }
 }
 
-pub trait DataSourceDomainExtentImpl {
+pub trait DataSourceDomainExtentImpl: Send + Sync {
     fn get_id(&self) -> &str;
     fn check_for_new_data(&mut self) -> bool;
     /// Returns the current yield predicate: the region of domain values
     /// available to consume.
     fn get_yield_predicate(&self) -> Predicate;
-    /// Returns the current set of domain elements as a ColumnValue, according to the stored
+    /// `region`, a region of the keys this source has yielded, cut into the morsels it is queued
+    /// as: at most `rows` of the keys it holds each, in key order. The pieces partition `region`.
+    /// A source pushes each morsel separately, so the pipeline reading it takes them in parallel,
+    /// or in key order where it is ordered. The default answers `region` whole, which every source
+    /// but the test source (`TestDataSource`) does: the HTTP and stdin sources queue each arrival
+    /// as one package.
+    fn morsels(&self, region: &Predicate, _rows: usize) -> Vec<Predicate> {
+        vec![region.clone()]
+    }
+    /// Returns the current set of domain elements as a Tile, according to the stored
     /// obsolete predicate of the producer.
-    fn get_elements(&self, producer: &str) -> ColumnValue;
+    fn get_elements(&self, producer: &str) -> Tile;
     /// Returns the [`Extent`] of each individual domain element.
-    /// Used to construct a typed empty [`ColumnValue`] when the domain is empty.
+    /// Used to construct a typed empty [`Tile`] when the domain is empty.
     fn element_extent(&self) -> Extent;
     /// Returns the output value for a given domain key.
     ///
     /// Used by [`crate::interpreter::tile_operators::MapResultWithSource`] to map each domain
     /// element to its corresponding output value when building a
     /// `DataFunction { domain, codomain: Scalar(output_values) }` tile.
-    fn get(&self, keys: ColumnValue) -> ColumnValue;
+    fn get(&self, keys: Tile) -> Tile;
     /// Returns the leaves at `paths` of the output value of each domain key, for a source whose
     /// values are records. A path is the field names to step through nested records.
     ///
@@ -383,7 +425,7 @@ pub trait DataSourceDomainExtentImpl {
     /// overrides this method to read the leaves alone, where the default builds the whole
     /// record of every key and moves the leaves out of it. Used by
     /// [`crate::interpreter::tile_operators::MapResultWithSource`] for a projected source read.
-    fn get_fields(&self, keys: ColumnValue, paths: &[FieldPath]) -> ColumnValue {
+    fn get_fields(&self, keys: Tile, paths: &[FieldPath]) -> Tile {
         project_leaves(self.get(keys), paths)
     }
     /// Returns the [`Extent`] of each output value produced by this source.
@@ -393,7 +435,6 @@ pub trait DataSourceDomainExtentImpl {
     /// `Fun(DataSource(name), T)` type).  Used by
     /// [`crate::ccl::context::GlobalContext::register_source`] to build the full
     /// inference type without needing to know the concrete source type.
-    fn output_type(&self) -> crate::ccl::Type;
     /// Release the region described by `obsolete` for the given producer — those domain values no longer
     /// need to be retained by the source.
     fn release(&mut self, producer: &str, obsolete: Predicate);
@@ -464,7 +505,8 @@ pub trait DataSourceDomainExtentImpl {
     /// no client waiting on it has nothing in flight to answer.
     fn answer_in_flight(&mut self) {}
 
-    /// Forget `producer`'s release record, because that producer is gone.
+    /// Register `producer` as a reader, returning the handle whose drop forgets its release
+    /// record.
     ///
     /// A source outlives the version of the program reading it, and a producer
     /// does not: replacing a program drops the operators it rebuilt. What a
@@ -476,16 +518,25 @@ pub trait DataSourceDomainExtentImpl {
     /// predecessor had already handled — which reads as the program answering
     /// requests it answered two versions ago.
     ///
-    /// Called from the producer's own `Drop`, so the record lasts exactly as long
-    /// as the producer does. An operator carried across a reload keeps its
-    /// producer and so keeps its record, which is what stops the source dropping
-    /// data that operator has not finished with.
+    /// The producer holds the handle, so the record lasts exactly as long as the
+    /// producer does. An operator carried across a reload keeps its producer and
+    /// so keeps its record, which is what stops the source dropping data that
+    /// operator has not finished with.
     ///
-    /// There is no default, for the same reason
-    /// [`carry_release_to_new_producers`](Self::carry_release_to_new_producers)
-    /// has none: a source that silently kept the record would replay its history
-    /// into the version after next.
-    fn retire_producer(&mut self, producer: &str);
+    /// Dropping the handle must not acquire the source data lock: another worker
+    /// may be reading it, or the last reader may be destroyed by an operation
+    /// already holding it.
+    fn producer_retirement(&self, producer: &str) -> crate::interpreter::SourceReaderRetirement;
+
+    /// Register `producer` as a reader of this source and return the handle whose drop retires
+    /// the registration ([`producer_retirement`](Self::producer_retirement)). The reader starts at
+    /// the source's registration point, as a first release of nothing records it. Registering and
+    /// capturing the retirement together, under the caller's one write lock, leaves no
+    /// registration without its retirement.
+    fn register_reader(&mut self, producer: &str) -> crate::interpreter::SourceReaderRetirement {
+        self.release(producer, Predicate::False);
+        self.producer_retirement(producer)
+    }
 
     /// The half-open range of indices this source still holds, or `None` for a
     /// source that retains nothing addressable.
@@ -541,7 +592,14 @@ impl std::fmt::Display for Extent {
                 false,
             ),
             Extent::UIntRange(set) => fmt_uint_ranges(f, set),
-            Extent::DataSourceDomain(source) => write!(f, "Source({})", source.borrow().get_id()),
+            Extent::DataSourceDomain(source) => write!(
+                f,
+                "Source({})",
+                source
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get_id()
+            ),
             Extent::Restricted { base, .. } => write!(f, "Restricted({base})"),
         }
     }
@@ -627,13 +685,13 @@ impl Extent {
     pub fn restricted(base: Extent) -> Self {
         Extent::Restricted {
             base: Box::new(base),
-            restriction: Rc::new(RefCell::new(Restriction::new())),
+            restriction: Arc::new(RwLock::new(Restriction::new())),
         }
     }
 
     /// Return the restriction handle if this is an [`Extent::Restricted`] extent.
     // shared-state-ok: hands out the extent's own restriction handle (see the field).
-    pub fn restriction(&mut self) -> Option<Rc<RefCell<Restriction>>> {
+    pub fn restriction(&mut self) -> Option<Arc<RwLock<Restriction>>> {
         match self {
             Extent::Restricted { restriction, .. } => Some(restriction.clone()),
             _ => None,

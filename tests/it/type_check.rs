@@ -11,25 +11,23 @@
 //!   → Type          (test assertion here)
 //! ```
 
-use cambra::chl_parser::FileId;
 use std::collections::HashSet;
-use std::{cell::RefCell, rc::Rc};
 
+use crate::ccl::Duplicate;
 use cambra::ccl::{
     Expr, FieldKey, HistoryKind, Lit, PredicateId, Type, TypeKind, TypedExprNode, anf,
     ccl_utils::walk_refined_predicates,
     chl_print::NOT_PRINTABLE,
     comprehension,
     infer::{
-        InferError, LocatedInferError, TypeInferenceContext, check_pre_channelize, infer,
-        lit_singleton,
+        InferError, LocatedInferError, PlaceDefect, TypeInferenceContext, infer, lit_singleton,
     },
-    lower::{LoweringContext, lower_stmts},
+    load::LoadedProgram,
+    lower::{LoweringContext, modules::lower_program},
     mut_read, opaque_output,
     subst::JoinSite,
     uniquify,
 };
-use cambra::chl_parser::{self, ast as chl_ast};
 use cambra::interpreter::{BaseType, Extent, TestDataSource};
 use indoc::indoc;
 use rstest::rstest;
@@ -223,8 +221,8 @@ fn a_match_arm_s_type_joins_over_its_pattern_binder(#[case] code: &str, #[case] 
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Lower `stmts`, α-uniquify, A-normalize, name mutable reads, lower comprehensions, and
-/// bind opaque outputs — the pipeline's prefix to `infer`, in `ccl::context`'s order.
+/// Lower the program `code`, α-uniquify, A-normalize, name mutable reads, lower comprehensions,
+/// and bind opaque outputs — the pipeline's prefix to `infer`, in `ccl::context`'s order.
 ///
 /// A-normalization binds a comprehension's sources ahead of it, which its domain needs: the
 /// domain is the sources' projections, standing outside the comprehension's lambda.
@@ -240,8 +238,8 @@ fn a_match_arm_s_type_joins_over_its_pattern_binder(#[case] code: &str, #[case] 
 /// the same uid. Inferring a source-spelled tree asks those rules a question the
 /// product never asks, and shadowing — which uniquify removes — is exactly what
 /// makes the answer differ.
-fn lower_uniquified(module: &chl_ast::Module, lctx: &mut LoweringContext) -> Expr {
-    let expr = lower_stmts(module, lctx)
+fn lower_uniquified(code: &str, lctx: &mut LoweringContext) -> Expr {
+    let expr = lower_program(&LoadedProgram::test(code), lctx)
         .into_result()
         .expect("lowering failed");
     let expr = mut_read::run(anf::run(uniquify::run(expr)));
@@ -258,38 +256,27 @@ fn infer_program(code: &str) -> Type {
 /// and inference. Each entry is `(source_name, element_type)`.
 fn infer_program_with_sources(code: &str, sources: &[(&str, Type)]) -> Type {
     let mut lctx = LoweringContext::default();
-    let mut ictx = TypeInferenceContext::new();
     for (name, elem_ty) in sources {
         let output_extent = match elem_ty {
             Type::Base(bt) => Extent::Base(bt.clone()),
             _ => panic!("infer_program_with_sources: unsupported elem_ty {elem_ty:?}"),
         };
-        let stub = Rc::new(RefCell::new(TestDataSource::new(
-            name,
-            elem_ty.clone(),
-            output_extent,
-        )));
+        let stub = TestDataSource::new(name, elem_ty.clone(), output_extent);
         lctx.register_source(*name, stub);
-        // Registered by element type; the data-function type (`DataSource(name)
-        // ⤇ elem_ty`, `Data`) is constructed inside `register_source_type`.
+    }
+    let mut expr = lower_uniquified(code, &mut lctx);
+    let mut ictx = TypeInferenceContext::with_instances(lctx.take_instances());
+    for (name, elem_ty) in sources {
         ictx.register_source_type(name, elem_ty.clone());
     }
-    let stmts = parse_module(code);
-    let mut expr = lower_uniquified(&stmts, &mut lctx);
-    let out = infer(&mut expr, &mut ictx);
-    #[cfg(debug_assertions)]
-    if std::env::var_os("DUMP_KINDS").is_some() {
-        eprintln!("=== kind graph ===\n{}", cambra::ccl::dump_kind_vars());
-    }
-    out.expect("inference failed")
+    infer(&mut expr, &mut ictx).expect("inference failed")
 }
 
 /// Like [`infer_program`] but expects inference to fail and returns all errors.
 fn infer_program_err(code: &str) -> Vec<InferError> {
     let mut lctx = LoweringContext::default();
-    let mut ictx = TypeInferenceContext::new();
-    let stmts = parse_module(code);
-    let mut expr = lower_uniquified(&stmts, &mut lctx);
+    let mut expr = lower_uniquified(code, &mut lctx);
+    let mut ictx = TypeInferenceContext::with_instances(lctx.take_instances());
     infer(&mut expr, &mut ictx)
         .map_err(LocatedInferError::bare)
         .expect_err("expected inference error")
@@ -298,32 +285,22 @@ fn infer_program_err(code: &str) -> Vec<InferError> {
 /// Like [`infer_program_with_sources`] but expects inference to fail.
 fn infer_program_with_sources_err(code: &str, sources: &[(&str, Type)]) -> Vec<InferError> {
     let mut lctx = LoweringContext::default();
-    let mut ictx = TypeInferenceContext::new();
     for (name, elem_ty) in sources {
         let output_extent = match elem_ty {
             Type::Base(bt) => Extent::Base(bt.clone()),
             _ => panic!("infer_program_with_sources_err: unsupported elem_ty {elem_ty:?}"),
         };
-        let stub = Rc::new(RefCell::new(TestDataSource::new(
-            name,
-            elem_ty.clone(),
-            output_extent,
-        )));
+        let stub = TestDataSource::new(name, elem_ty.clone(), output_extent);
         lctx.register_source(*name, stub);
+    }
+    let mut expr = lower_uniquified(code, &mut lctx);
+    let mut ictx = TypeInferenceContext::with_instances(lctx.take_instances());
+    for (name, elem_ty) in sources {
         ictx.register_source_type(name, elem_ty.clone());
     }
-    let stmts = parse_module(code);
-    let mut expr = lower_uniquified(&stmts, &mut lctx);
     infer(&mut expr, &mut ictx)
         .map_err(LocatedInferError::bare)
         .expect_err("expected inference error")
-}
-
-/// Parse a CHL module string, the root of its own one-file map.
-fn parse_module(code: &str) -> chl_ast::Module {
-    chl_parser::parse_module(FileId::ROOT, code)
-        .into_result()
-        .expect("Failed to parse module")
 }
 
 /// Convenience alias for `Type::Base(BaseType::Int)`.
@@ -336,7 +313,7 @@ fn int() -> Type {
 /// merely by its base ([`lit_singleton`]), so a test that expects a program to
 /// evaluate to a known constant should say which one.
 fn int_lit(n: i64) -> Type {
-    lit_singleton(&Lit::Int(n))
+    lit_singleton(&Lit::int(n))
 }
 
 /// The type of the string literal `s` — see [`int_lit`].
@@ -432,7 +409,7 @@ fn an_operator_result_carries_no_operand_refinement(#[case] code: &str) {
 
         f
     "#},
-    "((__arg_tuple_0: (Int, Int)) ⇒ {Int | __elem == __arg_tuple_0.0 + __arg_tuple_0.1})"
+    "(((a, b): (Int, Int)) ⇒ {Int | __elem == a + b})"
 )]
 fn refining_addition_records_the_sum(#[case] code: &str, #[case] expected: &str) {
     assert_eq!(format!("{}", infer_program(code)), expected);
@@ -456,7 +433,7 @@ fn refining_addition_is_int_only() {
 /// binder's place: `=` carries its definiens, `^=` withholds it.
 ///
 /// The pair is the whole content of [`cambra::ccl::BindingTransparency`], and
-/// `^+` is what makes it visible — its result type quotes the operands.
+/// `^+` is what makes it visible — its result type holds the operands.
 #[rstest]
 #[case::transparent(
     indoc! {r#"
@@ -675,17 +652,18 @@ fn products_are_equatable_componentwise() {
     );
 }
 
-/// `unit` is comparable to nothing, because the interpreter cannot compare units —
-/// an out-of-table *base*, rejected by ordinary narrowing rather than by the
-/// composite rule above.
+/// `unit` is `Equatable`, since a `Set`'s checked lookup answers `Option(unit)`, and `Option(T)`
+/// requires `Equatable(T, T)`. It has no order, an out-of-table base for `Orderable`, rejected by
+/// ordinary narrowing rather than by the composite rule above.
 #[test]
 fn a_base_outside_the_table_is_rejected() {
-    let errs = infer_program_err("() == ()");
+    assert_eq!(infer_program("() == ()").to_string(), "Bool");
+    let errs = infer_program_err("() < ()");
     assert!(
         errs.iter().any(
-            |e| matches!(e, InferError::NoTraitInstance { trait_, .. } if trait_ == "Equatable")
+            |e| matches!(e, InferError::NoTraitInstance { trait_, .. } if trait_ == "Orderable")
         ),
-        "expected NoTraitInstance for Equatable, got {errs:?}"
+        "expected NoTraitInstance for Orderable, got {errs:?}"
     );
 }
 
@@ -847,15 +825,15 @@ fn a_concrete_operand_reaches_its_obligation(#[case] code: &str) {
 //
 // Each program below ends in a bare read of its mutable variable, and a tail position emits its
 // continuation as a *value* operand, so the program denotes the mutable variable's **value** —
-// the handle stops at the read. That makes the program type the value type directly,
+// the place type stops at the read. That makes the program type the value type directly,
 // and it is also why a `History` here is a failure rather than the expected shape: it
-// would mean a handle escaped a tail position, where the sequencing domain (an `Infer`
+// would mean a place type escaped a tail position, where the sequencing domain (an `Infer`
 // until the mutability-elimination phases resolve it) would ride along with it.
 fn mut_var_value_type(code: &str) -> Type {
     match infer_program(code) {
         ty @ Type::History { .. } => {
             panic!(
-                "a tail read must denote the mutable variable's value, got the handle {ty} for `{code}`"
+                "a tail read must denote the mutable variable's value, got the place type {ty} for `{code}`"
             )
         }
         value => value,
@@ -1102,6 +1080,27 @@ fn the_requirement_list_reads_the_same_in_both_spellings() {
         format!("{curried:?}"),
         format!("{uncurried:?}"),
         "the same conflict, spelled two ways, must read identically",
+    );
+}
+
+/// Functions are uncurried: a call passing another number of arguments than its function's
+/// parameters is refused by that count, not as a mismatch between a value and a tuple
+/// (`docs/chl-spec.md`, "3.8 Function calls").
+#[rstest]
+#[case::too_few("def add(a, b):\n    a + b\nadd(1)", "`add` takes 2 arguments, got 1")]
+#[case::too_many(
+    "def add(a, b):\n    a + b\nadd(1, 2, 3)",
+    "`add` takes 2 arguments, got 3"
+)]
+#[case::through_another_name(
+    "def add(a, b):\n    a + b\nplus = add\nplus(1)",
+    "`plus` takes 2 arguments, got 1"
+)]
+fn a_call_supplies_every_argument(#[case] code: &str, #[case] expected: &str) {
+    let errors = infer_program_err(code);
+    assert!(
+        errors.iter().any(|e| format!("{e:?}").contains(expected)),
+        "expected `{expected}`, got {errors:?}",
     );
 }
 
@@ -1406,7 +1405,8 @@ fn a_never_called_function_is_still_typechecked(#[case] defs: &str) {
         s := 0
         for i in [1, 2, 3]:
             s := s + i
-        s
+        saved = s
+        saved
 "#})]
 #[case::generator(indoc! {r#"
     def f(a):
@@ -1416,7 +1416,8 @@ fn a_never_called_function_is_still_typechecked(#[case] defs: &str) {
 #[case::mut_param(indoc! {r#"
     def f(x: Mut(Int)):
         x := 1
-        x
+        saved = x
+        saved
 "#})]
 #[case::equal_length_conditional_collections(indoc! {r#"
     def f(a):
@@ -1444,8 +1445,8 @@ fn a_live_use_sharing_a_dead_definitions_specialization_splices_it() {
         g(1)
     "#};
     let mut lctx = LoweringContext::default();
-    let mut ictx = TypeInferenceContext::new();
-    let mut expr = lower_uniquified(&parse_module(code), &mut lctx);
+    let mut expr = lower_uniquified(code, &mut lctx);
+    let mut ictx = TypeInferenceContext::with_instances(lctx.take_instances());
     infer(&mut expr, &mut ictx).expect("inference failed");
     let mut bound = HashSet::new();
     let mut e = &expr;
@@ -2026,8 +2027,8 @@ fn a_key_from_the_source_does_not_yet_carry_its_key_domain() {
 }
 
 /// A bare key does not establish membership in a group-by's present-key domain.
-/// Checked lookup can type a dependent result, but a collection-valued streamed answer
-/// still fails operator conversion. The pipeline regression is
+/// A checked lookup of a group is rejected too, since a collection has no `Equatable` instance,
+/// which `Option(V)` requires of `V`. The pipeline regression is
 /// `a_group_valued_lookup_is_rejected_by_name`.
 /// See `src/ccl/design/collections.md`, "Lookup: membership discharge".
 #[test]
@@ -2313,7 +2314,7 @@ fn test_aggregate_over_scalar_lambda_is_rejected() {
 // A `def`/lambda parameter's type annotation is a **checking-mode declaration**
 // that lowering must carry to the lambda so inference enforces it at the call
 // site — mirroring variable ascription (`x: T = e`). Regression for a
-// long-standing lowering gap: `uncurry_params` attached only `Mut(…)`
+// long-standing lowering gap: lowering attached only `Mut(…)`
 // annotations and dropped every other one, so a `def` param was inferred purely
 // from its body and any argument was accepted.
 #[test]
@@ -2513,7 +2514,7 @@ fn test_list_comp_identity() {
     assert_eq!(
         infer_program("[x for x in [1, 2]]"),
         Type::Fun {
-            name: None,
+            binder: cambra::ccl::FunBinder::None,
             fun_kind: cambra::ccl::FunKind::Data(None),
             domain: Box::new(Type::UIntRange(2)),
             codomain: Box::new(int()),
@@ -2528,7 +2529,7 @@ fn test_list_comp_arithmetic_body() {
     assert_eq!(
         infer_program("[x + 1 for x in [1, 2]]"),
         Type::Fun {
-            name: None,
+            binder: cambra::ccl::FunBinder::None,
             fun_kind: cambra::ccl::FunKind::Data(None),
             domain: Box::new(Type::UIntRange(2)),
             codomain: Box::new(int()),
@@ -2544,7 +2545,7 @@ fn test_list_comp_two_gens() {
     assert_eq!(
         ty,
         Type::Fun {
-            name: None,
+            binder: cambra::ccl::FunBinder::None,
             fun_kind: cambra::ccl::FunKind::Data(None),
             domain: Box::new(Type::Tuple(vec![Type::UIntRange(2), Type::UIntRange(2)])),
             codomain: Box::new(int()),
@@ -3127,7 +3128,7 @@ fn map_injects_into_nominal_map_annotation() {
 fn test_groupby_partition_stores_an_index_and_renders_the_binder() {
     let ty = infer_program("groupby([1, 2, 3], \\x -> x)");
     let Type::Fun {
-        name: Some(key_binder),
+        binder: cambra::ccl::FunBinder::Whole(key_binder),
         codomain,
         ..
     } = &ty
@@ -3322,7 +3323,7 @@ fn test_lambda_unapplied(
             "a single surviving instance determines the operand too",
         ),
         None => assert!(
-            matches!(**domain, Type::Infer(_)),
+            matches!(**domain, Type::Undetermined(_)),
             "an operand no single row determines stays open, got {domain}",
         ),
     }
@@ -3340,7 +3341,7 @@ fn an_undetermined_operand_stays_open() {
         panic!("expected a tuple domain, got {domain}");
     };
     assert!(
-        params.iter().all(|p| matches!(p, Type::Infer(_))),
+        params.iter().all(|p| matches!(p, Type::Undetermined(_))),
         "`a + b` leaves every Addable row standing, so neither operand is pinned; \
          got {domain}",
     );
@@ -3359,8 +3360,8 @@ fn test_generic_identity() {
         ..
     } = ty
     {
-        assert!(matches!(*dom, Type::Infer(_)));
-        assert!(matches!(*cod, Type::Infer(_)));
+        assert!(matches!(*dom, Type::Undetermined(_)));
+        assert!(matches!(*cod, Type::Undetermined(_)));
     } else {
         panic!("expected Fun type, got {ty}");
     }
@@ -3421,13 +3422,26 @@ fn test_filtered_comprehension_has_refinement_on_domain() {
 /// must also survive its own re-run in Check mode.
 fn infer_and_check(code: &str) -> Type {
     let mut lctx = LoweringContext::default();
-    let mut ictx = TypeInferenceContext::new();
-    let stmts = parse_module(code.trim());
-    let mut expr = lower_uniquified(&stmts, &mut lctx);
+    let mut expr = lower_uniquified(code.trim(), &mut lctx);
+    let mut ictx = TypeInferenceContext::with_instances(lctx.take_instances());
     let ty = infer(&mut expr, &mut ictx).expect("inference failed");
-    check_pre_channelize(&expr)
-        .expect("post-inference consistency wall must accept the inferred tree");
+    crate::ccl::infer::check_pre_channelize(
+        &expr,
+        &ictx.instances,
+        crate::ccl::infer::CheckMode::Full,
+    )
+    .expect("post-inference consistency wall must accept the inferred tree");
     ty
+}
+
+#[test]
+fn inference_and_check_use_the_programs_instance_table() {
+    let ty = infer_and_check(indoc! {r#"
+        type Money = Int
+        instance Equatable(Money, Money)
+        Money::new(1) == Money::new(2)
+    "#});
+    assert_eq!(ty.peel_refinements(), &Type::Base(BaseType::Bool));
 }
 
 /// A `Case` whose arms are *collections* survives the consistency wall, and the
@@ -3566,6 +3580,151 @@ fn test_case_arms_with_different_filters_become_sigma_candidates() {
     );
 }
 
+/// The same arms **consumed**, unboxed. The consumer's domain is a variable both arms' domains
+/// reach, and neither takes the other's filter, so the arms keep their own domains and the join
+/// reports them (`src/ccl/design/type-inference.md`, "A variable base takes a guarded bound").
+#[rstest]
+#[case::literal_sources(
+    indoc! {"
+        c = 1 > 0
+        sum([x for x in [1, 2, 3] if x > 1] if c else [x for x in [1, 2, 3] if x > 2])
+    "}
+)]
+#[case::one_source(
+    indoc! {"
+        xs = [1, 2, 3]
+        c = 1 > 0
+        sum([x for x in xs if x > 1] if c else [x for x in xs if x > 2])
+    "}
+)]
+#[case::let_bound_arms(
+    indoc! {"
+        xs = [1, 2, 3]
+        c = 1 > 0
+        a = [x for x in xs if x > 1]
+        b = [x for x in xs if x > 2]
+        sum(a if c else b)
+    "}
+)]
+#[case::in_a_definition(
+    indoc! {"
+        def f(c: Bool) => Int:
+            xs = [1, 2, 3]
+            sum([x for x in xs if x > 1] if c else [x for x in xs if x > 2])
+        f(1 > 0)
+    "}
+)]
+#[case::max(
+    indoc! {"
+        xs = [1, 2, 3]
+        c = 1 > 0
+        max([x for x in xs if x > 1] if c else [x for x in xs if x > 2])
+    "}
+)]
+fn consumed_arms_with_different_filters_have_no_join(#[case] code: &str) {
+    let rendered = format!("{:?}", infer_program_err(code));
+    assert!(
+        rendered.contains("Collection domains have no common answer")
+            && rendered.contains("> 1")
+            && rendered.contains("> 2"),
+        "expected the domain-join rejection naming both filters, got:\n{rendered}"
+    );
+}
+
+/// Arms that reach the conditional as a definition's parameters meet at one domain variable,
+/// whose merge unions their filters. The report names the two domains the program wrote, not
+/// that union.
+#[test]
+fn arms_passed_as_parameters_are_reported_with_their_own_domains() {
+    let rendered = format!(
+        "{:?}",
+        infer_program_err(indoc! {"
+            def f(c: Bool, a, b) => Int:
+                sum(a if c else b)
+            xs = [1, 2, 3]
+            f(1 > 0, [x for x in xs if x > 1], [x for x in xs if x > 2])
+        "})
+    );
+    let domains = rendered
+        .split("Conflicting Domains: ")
+        .nth(1)
+        .and_then(|rest| rest.lines().next())
+        .unwrap_or_else(|| panic!("expected the domain-join rejection, got:\n{rendered}"));
+    let written: Vec<&str> = domains.split(" vs ").collect();
+    assert_eq!(written.len(), 2, "two domains, got: {domains}");
+    assert!(
+        written
+            .iter()
+            .any(|d| d.contains("> 1") && !d.contains("> 2"))
+            && written
+                .iter()
+                .any(|d| d.contains("> 2") && !d.contains("> 1")),
+        "each domain as the program wrote it, got: {domains}"
+    );
+}
+
+/// Consumed arms under one filter are one domain, and join: written inline, bound by `let`, or
+/// passed as a definition's parameters. Each comprehension over `xs` reads one shared
+/// A-normalization temp, so the two filters are one predicate.
+#[rstest]
+#[case::inline(indoc! {"
+    xs = [1, 2, 3]
+    c = 1 > 0
+    sum([x for x in xs if x > 1] if c else [x for x in xs if x > 1])
+"})]
+#[case::let_bound(indoc! {"
+    xs = [1, 2, 3]
+    c = 1 > 0
+    a = [x for x in xs if x > 1]
+    b = [x for x in xs if x > 1]
+    sum(a if c else b)
+"})]
+#[case::parameters(indoc! {"
+    def f(c: Bool, a, b) => Int:
+        sum(a if c else b)
+    xs = [1, 2, 3]
+    f(1 > 0, [x for x in xs if x > 1], [x for x in xs if x > 1])
+"})]
+fn consumed_arms_with_one_filter_join(#[case] code: &str) {
+    assert_eq!(infer_program(code), int());
+}
+
+/// An arm over a filtered comprehension ranges over the filtered domain, and a sibling over the
+/// unfiltered source does not, though the filters the two arms add are one. The join refuses
+/// them, naming each arm's whole domain: the inner filter stays with its own arm.
+#[rstest]
+#[case::same_outer_filter(indoc! {"
+    xs = [1, 2, 3]
+    c = 1 > 2
+    t = 1 > 0
+    sum([y for y in [x for x in xs if x > 1] if t] if c else [x for x in xs if t])
+"})]
+#[case::let_bound_inner(indoc! {"
+    xs = [1, 2, 3]
+    c = 1 > 2
+    ys = [x for x in xs if x > 1]
+    sum([y for y in ys if y < 3] if c else [x for x in xs if x < 3])
+"})]
+#[case::inline_inner(indoc! {"
+    xs = [1, 2, 3]
+    c = 1 > 2
+    sum([y for y in [x for x in xs if x > 1] if y < 3] if c else [x for x in xs if x < 3])
+"})]
+fn an_inner_filter_stays_with_its_own_arm(#[case] code: &str) {
+    let rendered = format!("{:?}", infer_program_err(code));
+    let domains = rendered
+        .split("Conflicting Domains: ")
+        .nth(1)
+        .and_then(|rest| rest.lines().next())
+        .unwrap_or_else(|| panic!("expected the domain-join rejection, got:\n{rendered}"));
+    let written: Vec<&str> = domains.split(" vs ").collect();
+    assert_eq!(written.len(), 2, "the two arms' domains, got: {domains}");
+    assert!(
+        written.iter().filter(|d| d.contains("> 1")).count() == 1,
+        "the inner filter on one arm's domain only, got: {domains}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Defer / Feed / Define typing rules (pre-channelize trees)
 // ---------------------------------------------------------------------------
@@ -3574,7 +3733,7 @@ fn test_case_arms_with_different_filters_become_sigma_candidates() {
 // the `Defer`/`Feed`/`Define` typing rules directly: a defer binding types
 // as a feed history `feed(δ ⤇ value)`, feeds contribute `Fun(δ, elem)` channel
 // shapes into it, defines set the whole collection outright, and reads discharge
-// transparently through the handle as that collection. A channel's *domain* is a
+// transparently through the feed place as that collection. A channel's *domain* is a
 // rigid nominal `Type::ChanDom(d)` minted at the `let d: Feed(_)` site, so
 // reads type concretely against that name at inference (no `Infer` residue);
 // `channelize` later substitutes the assembled channel domain for `ChanDom`.
@@ -3583,11 +3742,9 @@ fn test_case_arms_with_different_filters_become_sigma_candidates() {
 /// channel's element type `value`; panics otherwise. A feed reads as its whole
 /// collection, so its element type is the history's `value` slot directly (there is
 /// no separate scalar payload to peel — scalar `<<=` is rejected by typing).
-fn feed_value(ty: &Type) -> &Type {
-    match ty {
-        Type::History { .. } => ty.as_feed().expect("a feed handle").1,
-        _ => panic!("expected a feed handle, got {ty}"),
-    }
+fn feed_value(ty: &Type) -> Type {
+    ty.codomain()
+        .unwrap_or_else(|| panic!("expected a collection value read, got {ty}"))
 }
 
 #[test]
@@ -3598,7 +3755,7 @@ fn test_defined_defer_is_feed_of_collection() {
         x: Feed(_)
         x <<= [1,2,3]
         x"#});
-    assert_eq!(*feed_value(&ty), int());
+    assert_eq!(feed_value(&ty), int());
 }
 
 #[test]
@@ -3621,7 +3778,7 @@ fn test_fed_defer_is_feed_of_channel() {
         x: Feed(_)
         [x << i for i in [1,2,3]]
         x"#});
-    assert_eq!(*feed_value(&ty), int());
+    assert_eq!(feed_value(&ty), int());
 }
 
 #[test]
@@ -3631,12 +3788,12 @@ fn test_scalar_feeds_join_in_channel() {
         x << 1
         x << 2
         x"#});
-    assert_eq!(*feed_value(&ty), int());
+    assert_eq!(feed_value(&ty), int());
 }
 
 #[test]
 fn test_defined_defer_reads_through_aggregate() {
-    // A collection define sets the channel outright; `sum` reads the handle as
+    // A collection define sets the channel outright; `sum` reads the feed as
     // that collection and aggregates it to a scalar.
     assert_eq!(
         infer_program(indoc::indoc! {r#"
@@ -3649,7 +3806,7 @@ fn test_defined_defer_reads_through_aggregate() {
 
 #[test]
 fn test_fed_defer_reads_through_aggregate() {
-    // `sum` consumes the feed handle as its read view `(α ⤇ γ)`.
+    // `sum` consumes the feed as its read view `(α ⤇ γ)`.
     assert_eq!(
         infer_program(indoc::indoc! {r#"
         x: Feed(_)
@@ -3671,7 +3828,7 @@ fn test_defer_chain_flattens_feeds() {
         x <<= y
         y <<= [0, 1]
         x"#});
-    assert_eq!(*feed_value(&ty), int());
+    assert_eq!(feed_value(&ty), int());
 }
 
 #[test]
@@ -3695,11 +3852,11 @@ fn test_feed_through_param_flows_back_to_caller() {
     // String contribution collides with the direct Int feed.
     let errs = infer_program_err(indoc::indoc! {r#"
 
-            def g(c):
+            def g(c: Feed(_)):
               c << "s"
               c
             x: Feed(_)
-            g(x)
+            g(&x)
             x << 1
             x"#});
     assert!(
@@ -3713,29 +3870,33 @@ fn test_feed_through_param_compatible_types_ok() {
     // Same shape with compatible contributions: both land in ρ_x as Int.
     let ty = infer_program(indoc::indoc! {r#"
 
-            def g(c):
+            def g(c: Feed(_)):
               c << 100
-              c
             x: Feed(_)
-            g(x)
+            g(&x)
             x << 1
             x"#});
-    assert_eq!(*feed_value(&ty), int());
+    assert_eq!(feed_value(&ty), int());
 }
 
 #[test]
 fn test_plain_value_to_feeding_param_errors() {
-    // `g(5)` where g feeds its parameter: a feed handle cannot be
-    // conjured from a plain value (`NotAFeed` at the call edge).
+    // `g(5)` where g feeds its parameter: a plain value reaches a parameter that borrows.
     let errs = infer_program_err(indoc::indoc! {r#"
 
-            def g(c):
+            def g(c: Feed(_)):
               c << 1
               c
             g(5)"#});
     assert!(
-        !errs.is_empty(),
-        "feeding through a non-feed argument must error"
+        errs.iter().any(|e| matches!(
+            e,
+            InferError::Place {
+                defect: PlaceDefect::BorrowMissing,
+                ..
+            }
+        )),
+        "a value passed to a feeding parameter must report the missing borrow, got {errs:?}"
     );
 }
 
@@ -3752,24 +3913,25 @@ fn test_unbound_feed_target_errors() {
 #[test]
 fn test_generalized_defer_function_specializes_per_element_type() {
     // A defer minted inside a generalized function instantiates a fresh
-    // feed handle (and element type) per call site — monomorphize then
+    // feed place (and element type) per call site — monomorphize then
     // specializes per resolved Feed type.
     let ty = infer_program(indoc::indoc! {r#"
 
             def make(v):
               x: Feed(_)
               x << v
-              x
+              saved = x
+              saved
             a = make(1)
             b = make("s")
             (a, b)"#});
     let Type::Tuple(elems) = &ty else {
-        panic!("expected a pair of feed handles, got {ty}");
+        panic!("expected a pair of collection values, got {ty}");
     };
-    // The contributed value's type flows into the channel whole, so each handle's
+    // The contributed value's type flows into the channel whole, so each feed's
     // element type is the literal that was fed to it.
-    assert_eq!(*feed_value(&elems[0]), int_lit(1));
-    assert_eq!(*feed_value(&elems[1]), str_lit("s"));
+    assert_eq!(feed_value(&elems[0]), int_lit(1));
+    assert_eq!(feed_value(&elems[1]), str_lit("s"));
 }
 
 // ---------------------------------------------------------------------------
@@ -4000,7 +4162,7 @@ fn projection_diagnostics_name_the_shape() {
 /// `src/ccl/design/mutability.md` lands it later).
 mod letrec_typing {
     use cambra::ccl::Occurrence;
-    use cambra::ccl::infer::{TypeInferenceContext, infer, typecheck};
+    use cambra::ccl::infer::{TypeInferenceContext, infer};
     use cambra::ccl::{
         ArithmeticKind, BinOpKind, BindingTransparency, Builtin, Expr, Lit, Type, TypedBinding,
         TypedExprNode,
@@ -4022,6 +4184,7 @@ mod letrec_typing {
 
     fn typed_binding(name: &str, ty: Type) -> TypedBinding {
         TypedBinding {
+            parameter_mode: Default::default(),
             occurrence: Occurrence::mint(),
             name: name.into(),
             ty,
@@ -4050,9 +4213,9 @@ mod letrec_typing {
             Occurrence::mint(),
             Type::UIntRange(3),
             Expr::binop(
-                get_prev_seq(Expr::var("cnt"), Expr::var("r"), Expr::lit(Lit::Int(0))),
+                get_prev_seq(Expr::var("cnt"), Expr::var("r"), Expr::lit(Lit::int(0))),
                 BinOpKind::Arithmetic(ArithmeticKind::Add),
-                Expr::lit(Lit::Int(1)),
+                Expr::lit(Lit::int(1)),
             ),
         );
         let mut expr = Expr::letrec(
@@ -4060,12 +4223,14 @@ mod letrec_typing {
             Expr::var("cnt"),
         );
 
-        let ty = infer(&mut expr, &mut TypeInferenceContext::new()).expect("inference succeeds");
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
+        let ty = infer(&mut expr, &mut ctx).expect("inference succeeds");
         assert_eq!(
             ty, cnt_ty,
             "the letrec's type is its body's (a read of cnt)"
         );
-        typecheck(&expr).expect("strict typecheck passes");
+        crate::ccl::infer::typecheck(&expr, &ctx.instances, crate::ccl::infer::CheckMode::Full)
+            .expect("strict typecheck passes");
 
         // The shape is also well-formed by the guardedness check.
         let TypedExprNode::LetRec { bindings, .. } = &expr.node else {
@@ -4086,8 +4251,11 @@ mod letrec_typing {
             )],
             Expr::var("x"),
         );
-        infer(&mut expr, &mut TypeInferenceContext::new())
-            .expect_err("String body against an Int declaration must fail");
+        infer(
+            &mut expr,
+            &mut TypeInferenceContext::with_instances(crate::ccl::lower::std_instances()),
+        )
+        .expect_err("String body against an Int declaration must fail");
     }
 
     /// Mutual scope: binding A's body references B and vice versa — both
@@ -4106,10 +4274,11 @@ mod letrec_typing {
                 Expr::var("b"),
             ),
         );
-        let ty = infer(&mut expr, &mut TypeInferenceContext::new())
-            .expect("mutually referencing bindings resolve");
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
+        let ty = infer(&mut expr, &mut ctx).expect("mutually referencing bindings resolve");
         assert_eq!(ty, int());
-        typecheck(&expr).expect("strict typecheck passes");
+        crate::ccl::infer::typecheck(&expr, &ctx.instances, crate::ccl::infer::CheckMode::Full)
+            .expect("strict typecheck passes");
     }
 }
 
@@ -4226,23 +4395,25 @@ mod binder_slot_records_the_bound_at_type {
         fn find(expr: &Expr, name: &str, out: &mut Option<TypedBinding>) {
             expr.walk_binders(|b| {
                 if b.name.base() == name {
-                    *out = Some(b.clone());
+                    *out = Some(b.duplicate());
                 }
             });
             expr.walk_children(|c| find(c, name, out));
         }
         let mut lctx = LoweringContext::default();
-        let stmts = parse_module(code);
-        let mut expr = lower_uniquified(&stmts, &mut lctx);
-        infer(&mut expr, &mut TypeInferenceContext::new()).expect("inference failed");
+        let mut expr = lower_uniquified(code, &mut lctx);
+        infer(
+            &mut expr,
+            &mut TypeInferenceContext::with_instances(lctx.take_instances()),
+        )
+        .expect("inference failed");
         let mut out = None;
         find(&expr, name, &mut out);
         out.unwrap_or_else(|| panic!("no binder named `{name}`"))
     }
 
     /// A mutable variable introduction binds at the **history**, though its initializer
-    /// is a plain value. Reading the initializer's type here is what used to make
-    /// `collect_txn_mut_vars` fall back to the annotation.
+    /// is a plain value.
     #[test]
     fn mut_var_introduction_binds_at_the_history() {
         let b = binder_of(
@@ -4371,9 +4542,13 @@ mod binder_slot_records_the_bound_at_type {
         }
 
         let mut lctx = LoweringContext::default();
-        let stmts = parse_module("[sum(g) for g in groupby([1, 1, 2], \\x -> x)]");
-        let mut expr = lower_uniquified(&stmts, &mut lctx);
-        infer(&mut expr, &mut TypeInferenceContext::new()).expect("inference failed");
+        let mut expr =
+            lower_uniquified("[sum(g) for g in groupby([1, 1, 2], \\x -> x)]", &mut lctx);
+        infer(
+            &mut expr,
+            &mut TypeInferenceContext::with_instances(lctx.take_instances()),
+        )
+        .expect("inference failed");
 
         let mut out = Vec::new();
         surviving(&expr, &mut HashSet::new(), &mut out);
@@ -4444,13 +4619,13 @@ fn a_single_type_fault_prints_no_demand() {
 }
 
 /// A mutable variable mention in an operand position yields its **value type**, never the
-/// handle — and it does so because the emitting rule derefs, not because subtyping
+/// place type — and it does so because the emitting rule derefs, not because subtyping
 /// says a mutable variable is a subtype of its value.
 ///
 /// `cnt + 1` is the case that pins the placement: `+` is `∀α. α → α → α`, so the
 /// operand meets a *fresh inference variable*. While the deref lived in the subtyping
 /// relation this worked only because that arm was ordered before the `Infer` arms — and
-/// that same ordering is what made a pass-by-reference argument indistinguishable from
+/// that same ordering is what made a borrowed argument indistinguishable from
 /// a read, since it too meets a fresh variable.
 #[test]
 fn a_mut_var_read_yields_its_value_in_a_value_position() {
@@ -4464,7 +4639,7 @@ fn a_mut_var_read_yields_its_value_in_a_value_position() {
     );
     // The value still has to satisfy the operand's demand: what reaches the operator's
     // obligation is `String`, the *value* the read yielded, so the implementation table
-    // rejects it at that operand position. A handle arriving here instead would offer no
+    // rejects it at that operand position. A place type arriving here instead would offer no
     // base at all and the obligation would have nothing to reject.
     let errs = format!(
         "{:?}",
@@ -4481,13 +4656,13 @@ fn a_mut_var_read_yields_its_value_in_a_value_position() {
 }
 
 /// A **tail** position denotes its continuation's value, so a program ending in a bare
-/// read of its mutable variable denotes that mutable variable's value rather than the handle.
+/// read of its mutable variable denotes that mutable variable's value rather than the place.
 ///
 /// The type a node reports and the type its rule derives have to agree, and a tail's
 /// rule emits its continuation in a value position (`emit_expr_stmt` / `emit_mut_decl`).
 /// A lift that copied the continuation's type verbatim would re-stamp the node with the
-/// handle the read just looked through, and the wall that re-runs the rule would then be
-/// asked to accept a value against a handle — which is not a subtyping fact.
+/// place type the read just looked through, and the wall that re-runs the rule would then be
+/// asked to accept a value against a place type — which is not a subtyping fact.
 #[test]
 fn a_tail_read_denotes_the_mut_vars_value() {
     assert_eq!(
@@ -4509,7 +4684,7 @@ fn a_tail_read_denotes_the_mut_vars_value() {
         int()
     );
     // With no write at all the value is the seed's singleton, and the tail reports
-    // *that* — still the value, not the handle.
+    // *that* — still the value, not the place.
     assert_eq!(
         infer_program(indoc! {r#"
         a := 7
@@ -4522,12 +4697,12 @@ fn a_tail_read_denotes_the_mut_vars_value() {
 
 /// A `Case` arm is a **value** position: rule 2 keeps `Mut` out of every composite and a
 /// join is one, so a conditional over two mutable variables denotes the join of their *values*.
-/// A handle surviving the join would be a `Mut` with no traceable writer — and it would
+/// A place type surviving the join would be a `Mut` with no traceable writer — and it would
 /// reach positions rule 2 exists to keep it out of, which is what the tuple here pins.
 #[test]
 fn a_conditional_over_two_mut_vars_denotes_their_values() {
     // `Int` in the first slot is the join of the two mutable variables' values (`1` ⊔ `2`); a
-    // surviving handle would render `Mut(…)` there. The literal keeps its singleton.
+    // surviving place type would render `Mut(…)` there. The literal keeps its singleton.
     assert_eq!(
         infer_program(indoc! {r#"
             x := 1
@@ -4699,9 +4874,12 @@ mod annotation_kinds {
     fn exact_param_collapses_specializations() {
         fn clones(code: &str) -> usize {
             let mut lctx = LoweringContext::default();
-            let stmts = parse_module(code);
-            let mut expr = lower_uniquified(&stmts, &mut lctx);
-            infer(&mut expr, &mut TypeInferenceContext::new()).expect("inference failed");
+            let mut expr = lower_uniquified(code, &mut lctx);
+            infer(
+                &mut expr,
+                &mut TypeInferenceContext::with_instances(lctx.take_instances()),
+            )
+            .expect("inference failed");
             symbolic(&expr).matches("let __mono").count()
         }
         let body = indoc! {r#"
@@ -4768,7 +4946,7 @@ mod annotation_kinds {
             let ty = infer_program(code);
             assert!(
                 ty.mut_value_type().is_none(),
-                "a tail read denotes the mutable variable's value, got the handle {ty}"
+                "a tail read denotes the mutable variable's value, got the place type {ty}"
             );
             ty
         };
@@ -5993,8 +6171,7 @@ fn no_sum_quantifies_an_index() {
     }
 
     let mut lctx = LoweringContext::default();
-    let mut ictx = TypeInferenceContext::new();
-    let stmts = parse_module(
+    let mut expr = lower_uniquified(
         indoc::indoc! {r#"
 
             c = 3 > 2
@@ -6003,10 +6180,16 @@ fn no_sum_quantifies_an_index() {
             b = box([10, 20]) if d else box([10, 20, 30])
             sum([x + y for x in a for y in b])"#}
         .trim(),
+        &mut lctx,
     );
-    let mut expr = lower_uniquified(&stmts, &mut lctx);
+    let mut ictx = TypeInferenceContext::with_instances(lctx.take_instances());
     infer(&mut expr, &mut ictx).expect("inference failed");
-    check_pre_channelize(&expr).expect("post-inference consistency wall must accept the tree");
+    crate::ccl::infer::check_pre_channelize(
+        &expr,
+        &ictx.instances,
+        crate::ccl::infer::CheckMode::Full,
+    )
+    .expect("post-inference consistency wall must accept the tree");
 
     let mut offenders = Vec::new();
     walk(&expr, &mut offenders);
@@ -6025,7 +6208,7 @@ fn no_sum_quantifies_an_index() {
 // Lookup: `Option`, its constructors, and the subscript pair
 // ---------------------------------------------------------------------------
 
-/// `Option(T)` is the compiler-provided nominal type, built by `Option::some` and
+/// `Option(T)` is the nominal type `std` declares, built by `Option::some` and
 /// `Option::none` (`docs/chl-spec.md`, "3.15 Variant constructors"). A structural variant
 /// with the same arms is a different type, so a backtick constructor does not build one.
 #[test]
@@ -6201,18 +6384,37 @@ fn a_checked_lookup_is_not_an_application() {
     );
 }
 
-/// Inference substitutes the lookup key into the group's dependent predicate.
-/// This does not test execution: `a_group_valued_lookup_is_rejected_by_name` covers the
-/// later operator-conversion rejection of a streamed collection-valued answer.
+/// Inference substitutes the lookup key into the group's dependent predicate. The answer, a
+/// group, has no `Equatable` instance, which `Option(V)` requires of `V`, so the lookup is
+/// rejected, and the rejection names the group's type at the key
+/// (`a_group_valued_lookup_is_rejected_by_name`).
 #[test]
 fn a_key_dependent_lookup_discharges_the_key_binder() {
-    assert_eq!(
-        infer_program(indoc::indoc! {r#"
+    // The group-by's collection is bound to an A-normalization temp, which a diagnostic spells
+    // as the term it names, as compilation does.
+    let mut lctx = LoweringContext::default();
+    let mut expr = lower_uniquified(
+        indoc::indoc! {r#"
             g = groupby([1, 2, 3], \x -> x)
-            g[1]"#})
-        .to_string(),
-        "Option(({0..3 | __elem \u{25b7} [1, 2, 3] \u{25b7} (\u{3bb} x : Int \u{2192} x) == 1} \u{2907} Int))",
-        "the group's predicate must name the key it was looked up at"
+            g[1]"#},
+        &mut lctx,
+    );
+    let mut ictx = TypeInferenceContext::with_instances(lctx.take_instances());
+    let errs = infer(&mut expr, &mut ictx).expect_err("expected inference error");
+    let temps = anf::temp_respelling(&expr, cambra::ccl::Ids::Fresh);
+    // The run closed what its errors hold, so the respelling reads no variable of it.
+    let solver = &mut cambra::ccl::infer::solver::Closed::default();
+    let errs: Vec<String> = errs
+        .into_iter()
+        .map(|mut e| {
+            e.respell(solver, &temps);
+            format!("{:?}", e.error)
+        })
+        .collect();
+    assert!(
+        errs.iter()
+            .any(|m| m.contains("Equatable") && m.contains("[1, 2, 3][_]! == 1}")),
+        "the group's predicate must name the key it was looked up at, got {errs:?}"
     );
 }
 
@@ -6289,7 +6491,8 @@ fn checked_lookup_on_a_set_is_membership_as_a_value() {
 /// morphism produces — and a group-by's key predicate compares the two, which is the
 /// `Equatable` obligation a product now answers componentwise
 /// ([`products_are_equatable_componentwise`]). Nothing else about a keyed collection reads
-/// the key's shape.
+/// the key's shape. `joins_aggregates_groupby.rs`'s `a_product_keys_a_collection` runs these
+/// programs.
 #[test]
 fn a_product_keys_a_collection() {
     assert_eq!(
@@ -6376,7 +6579,7 @@ fn checked_lookup_on_a_map_answers_an_option_of_the_value() {
     0
 "#})]
 #[case::transactional(indoc! {r#"
-    m: Mut(Map(String, Int), Txn) := box(map([("a", 1), ("b", 2)]))
+    m: Cell(Map(String, Int)) := box(map([("a", 1), ("b", 2)]))
     for r in [1, 2, 3]:
         with begin():
             m["c"] := 3
@@ -6395,7 +6598,7 @@ fn a_keyed_write_types_against_the_collection(#[case] code: &str) {
 fn a_keyed_write_checks_key_and_value_separately(#[case] write: &str, #[case] expected: &str) {
     let code = indoc::formatdoc!(
         r#"
-            m: Mut(Map(String, Int), Txn) := box(map([("a", 1), ("b", 2)]))
+            m: Cell(Map(String, Int)) := box(map([("a", 1), ("b", 2)]))
             for r in [1, 2, 3]:
                 with begin():
                     {write}

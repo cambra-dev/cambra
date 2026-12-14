@@ -2,6 +2,7 @@
 //! run of its own, with its own state and sinks, reached through its run name
 //! from its statement down (`docs/chl-spec.md`, "9.3 Runs", "9.9 Running").
 
+use std::sync::PoisonError;
 use std::time::Duration;
 
 use cambra::ccl::context::{CompileResultExt, GlobalContext, compile_program};
@@ -23,22 +24,22 @@ const COUNTER: &str = indoc! {"
     pub def item(p):
         (price=p, cost=1)
     pub Small = {Int where _ < limit}
-    visits: Mut(Int, Txn) := 0
+    visits: Cell(Int) := 0
 "};
 
 /// A module whose run folds a loop into an induction variable and publishes the
-/// result. Its transactional variable makes it a run.
+/// result. Its root cell makes it a run.
 const SUMMER: &str = indoc! {"
     total := 0
     for x in [1, 2, 3]:
         total += x
     pub sum = total
-    visits: Mut(Int, Txn) := 0
+    visits: Cell(Int) := 0
 "};
 
 /// A module whose run commits a transaction on its own variable.
 const BANK: &str = indoc! {"
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     with begin():
         pool := pool - 10
     pub left = await_final(pool)
@@ -53,16 +54,12 @@ const EMIT: &str = indoc! {"
 /// Run `program` to completion with a test sink registered under each of
 /// `sinks`, and answer what each received.
 fn observe(program: &LoadedProgram, sinks: &[&str]) -> Vec<String> {
-    const CAP: usize = 10_000;
     let mut ctx = GlobalContext::default();
     let handles: Vec<_> = sinks.iter().map(|n| ctx.register_test_sink(*n)).collect();
     let consumer: Box<dyn Consumer> = Box::new(|| {});
-    let compiled = compile_program(&mut ctx, program, consumer).unwrap_or_render(program);
-    let completed = (0..CAP).any(|_| {
-        ctx.scheduler().check_for_notifications();
-        compiled.done.try_recv().is_ok()
-    });
-    assert!(completed, "sinks did not all complete within {CAP} pulls");
+    let mut compiled = compile_program(&mut ctx, program, consumer).unwrap_or_render(program);
+    cambra::interpreter::dispatcher::run_program(&mut compiled, 1).expect("sinks dispatch");
+    assert!(compiled.done.try_recv().is_ok(), "sinks complete");
     handles
         .iter()
         .map(|s| format!("{}", s.value().expect("a value")))
@@ -113,7 +110,7 @@ fn observe(program: &LoadedProgram, sinks: &[&str]) -> Vec<String> {
 fn a_run_reaches_its_modules_public_members(#[case] root: &str, #[case] expected: i64) {
     check_program_scalar(
         &program(root, &[("counter", COUNTER)]),
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -135,7 +132,7 @@ fn two_runs_of_a_module_have_their_own_state(
         run {module} as b
         {read}
     "};
-    check_program_scalar(&program(&root, &[(module, text)]), Value::Int(expected));
+    check_program_scalar(&program(&root, &[(module, text)]), Value::int(expected));
 }
 
 /// Two runs of a module whose code holds refinements each hold their own copy of them: a
@@ -146,14 +143,14 @@ fn two_runs_of_a_module_have_their_own_state(
     indoc! {"
         pub def f(x: {Int where _ > 0}) => Int:
             x
-        visits: Mut(Int, Txn) := 0
+        visits: Cell(Int) := 0
     "},
     "a::f(1) + b::f(2)"
 )]
 #[case::constructor(
     indoc! {"
         pub type P = {Int where _ > 0}
-        visits: Mut(Int, Txn) := 0
+        visits: Cell(Int) := 0
     "},
     "a::P::new(1).extract() + b::P::new(2).extract()"
 )]
@@ -164,7 +161,7 @@ fn two_runs_of_a_module_hold_their_own_refinements(#[case] text: &str, #[case] r
         run refined as b
         {read}
     "};
-    check_program_scalar(&program(&root, &[("refined", text)]), Value::Int(3));
+    check_program_scalar(&program(&root, &[("refined", text)]), Value::int(3));
 }
 
 /// Each run's sinks are its own, named by its run path.
@@ -180,7 +177,7 @@ fn two_runs_of_a_module_have_their_own_sinks() {
     );
     assert_eq!(
         observe(&program, &["a::out", "b::out"]),
-        ["Function [ () -> 7 ]", "Function [ () -> 7 ]"]
+        ["Function [ (): 7 ]", "Function [ (): 7 ]"]
     );
 }
 
@@ -193,17 +190,23 @@ fn two_runs_of_a_module_each_read_all_of_its_source() {
     use cambra::interpreter::tile_operators::scalar_tile_to_column_value;
     use cambra::interpreter::{Extent, Predicate, TestDataSource};
     let mut ctx = GlobalContext::default();
-    let source = std::rc::Rc::new(std::cell::RefCell::new(TestDataSource::new(
+    let source = TestDataSource::new(
         "nums",
         Type::Base(BaseType::Int),
         Extent::Base(BaseType::Int),
-    )));
-    source.borrow_mut().add_data(&[
-        (Value::UInt(0), Value::Int(1)),
-        (Value::UInt(1), Value::Int(2)),
-        (Value::UInt(2), Value::Int(3)),
-    ]);
-    source.borrow_mut().set_yield_predicate(Predicate::True);
+    );
+    source
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .add_data(&[
+            (Value::UInt(0), Value::int(1)),
+            (Value::UInt(1), Value::int(2)),
+            (Value::UInt(2), Value::int(3)),
+        ]);
+    source
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set_yield_predicate(Predicate::True);
     ctx.register_source(source);
     let program = program(
         indoc! {"
@@ -216,7 +219,7 @@ fn two_runs_of_a_module_each_read_all_of_its_source() {
     let (_, result) = run_program_with_ctx(&mut ctx, &program);
     assert_eq!(
         scalar_tile_to_column_value(result).as_single().unwrap(),
-        Value::Int(66)
+        Value::int(66)
     );
 }
 
@@ -241,7 +244,7 @@ fn a_run_runs_its_own_runs() {
                 ),
             ],
         ),
-        Value::Int(7),
+        Value::int(7),
     );
     let program = program(
         "run twice as t\n",
@@ -258,7 +261,7 @@ fn a_run_runs_its_own_runs() {
     );
     assert_eq!(
         observe(&program, &["t::a::out", "t::b::out"]),
-        ["Function [ () -> 7 ]", "Function [ () -> 7 ]"]
+        ["Function [ (): 7 ]", "Function [ (): 7 ]"]
     );
 }
 
@@ -363,34 +366,41 @@ fn importing_a_module_that_runs_another_is_refused() {
     assert_eq!(report_count(&errors), 1, "{errors}");
 }
 
-/// The root serving a route a run serves is refused at the root's `http_serve`, naming
-/// the run, with a note at its `run` statement.
+/// A root HTTP run cannot serve a route already served by a nested run.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 fn the_root_serving_a_runs_route_is_refused() {
     let errors = compile_errors(&program(
         indoc! {r#"
+            import std::http as http_api
             run service as eu
-            reqs, resps = http_serve("0", "GET", "/ping")
+            run std::http::serve(port="0", method="GET", path="/ping") as http_resps
+            http_resps_replies: Feed(http_api::Response)
+            reqs = [request.body() for request in http_resps::requests]
             for r in reqs:
-                resps << "pong"
+                http_resps_replies << http_api::ok_text("pong")
+            http_resps::respond(http_resps_replies)
         "#},
         &[(
             "service",
             indoc! {r#"
-                reqs, resps = http_serve("0", "GET", "/ping")
+                import std::http as http_api
+                run std::http::serve(port="0", method="GET", path="/ping") as http_resps
+                http_resps_replies: Feed(http_api::Response)
+                reqs = [request.body() for request in http_resps::requests]
                 for r in reqs:
-                    resps << "pong"
+                    http_resps_replies << http_api::ok_text("pong")
+                http_resps::respond(http_resps_replies)
             "#},
         )],
     ));
     assert!(
         errors.contains(
-            "this program serves port=0, method=GET, path=/ping, which the run `eu` already serves"
+            "the run `http_resps` serves port=0, method=GET, path=/ping, which the run `eu::http_resps` already serves"
         ),
         "{errors}"
     );
-    assert!(errors.contains("the run that serves it"), "{errors}");
+    assert!(errors.contains("the run that serves it first"), "{errors}");
 }
 
 /// A sink's name has one binding in its module, the declaration, as in the root: a later
@@ -428,9 +438,13 @@ fn a_run_rebinding_a_sink_is_refused() {
 #[timeout(Duration::from_secs(10))]
 fn two_runs_serving_one_route_are_refused() {
     let service = indoc! {r#"
-        reqs, resps = http_serve("0", "GET", "/ping")
+        import std::http as http_api
+        run std::http::serve(port="0", method="GET", path="/ping") as http_resps
+        http_resps_replies: Feed(http_api::Response)
+        reqs = [request.body() for request in http_resps::requests]
         for r in reqs:
-            resps << "pong"
+            http_resps_replies << http_api::ok_text("pong")
+        http_resps::respond(http_resps_replies)
     "#};
     let errors = compile_errors(&program(
         indoc! {"
@@ -441,7 +455,7 @@ fn two_runs_serving_one_route_are_refused() {
     ));
     assert!(
         errors.contains(
-            "the run `us` serves port=0, method=GET, path=/ping, which the run `eu` already serves"
+            "the run `us::http_resps` serves port=0, method=GET, path=/ping, which the run `eu::http_resps` already serves"
         ),
         "{errors}"
     );
@@ -457,58 +471,104 @@ fn two_runs_serving_one_route_are_refused() {
         run service(path="/ping") as eu
         run service(path="/ping") as us
     "#},
-    "the run `us` serves port=0, method=GET, path=/ping, which the run `eu` already serves"
+    "the run `us::http_resps` serves port=0, method=GET, path=/ping, which the run `eu::http_resps` already serves"
 )]
 #[case::the_roots(
     indoc! {r#"
+        import std::http as http_api
         const param path: String = "/ping"
         run service(path="/ping") as eu
-        reqs, resps = http_serve("0", "GET", path)
+        run std::http::serve(port="0", method="GET", path=path) as http_resps
+        http_resps_replies: Feed(http_api::Response)
+        reqs = [request.body() for request in http_resps::requests]
         for r in reqs:
-            resps << "pong"
+            http_resps_replies << http_api::ok_text("pong")
+        http_resps::respond(http_resps_replies)
     "#},
-    "this program serves port=0, method=GET, path=/ping, which the run `eu` already serves"
+    "the run `http_resps` serves port=0, method=GET, path=/ping, which the run `eu::http_resps` already serves"
 )]
 #[case::not_a_port(
     "run service(path=\"/ping\", port=\"http\") as eu\n",
-    "the route declared here has no address in this run: http_serve port must be a u16, got \"http\""
+    "the route declared here has no address in this run: an HTTP port is a number below 65536, got \"http\""
+)]
+#[case::two_spellings_of_one_path(
+    indoc! {r#"
+        run service(path="/a%62/./c") as eu
+        run service(path="/ab/c") as us
+    "#},
+    "the run `us::http_resps` serves port=0, method=GET, path=/ab/c, which the run `eu::http_resps` already serves"
+)]
+#[case::not_a_path(
+    "run service(path=\"ping\") as eu\n",
+    "the route declared here has no address in this run: an HTTP path begins with `/`, got \"ping\""
+)]
+#[case::not_a_uri_path(
+    "run service(path=\"/caf\u{e9}\") as eu\n",
+    "and \"/caf\u{e9}\" holds '\u{e9}'"
+)]
+#[case::not_a_method(
+    indoc! {r#"
+        import std::http as http_api
+        run std::http::serve(port="0", method="G ET", path="/x") as http_resps
+        http_resps::respond([http_api::ok_text("x") for r in http_resps::requests])
+    "#},
+    "an HTTP method is a non-empty token"
 )]
 #[timeout(Duration::from_secs(10))]
 fn a_route_takes_its_address_from_its_run(#[case] root: &str, #[case] needle: &str) {
     let service = indoc! {r#"
+        import std::http as http_api
         const param path: String
         const param port: String = "0"
-        reqs, resps = http_serve(port, "GET", path)
+        run std::http::serve(port=port, method="GET", path=path) as http_resps
+        http_resps_replies: Feed(http_api::Response)
+        reqs = [request.body() for request in http_resps::requests]
         for r in reqs:
-            resps << "pong"
+            http_resps_replies << http_api::ok_text("pong")
+        http_resps::respond(http_resps_replies)
     "#};
     let errors = compile_errors(&program(root, &[("service", service)]));
     assert!(errors.contains(needle), "{errors}");
 }
 
 /// A route's address is a string constant: one read from a parameter without `const` is
-/// refused, and so is an argument that is no string in any run, once, at the statement.
+/// refused at its declaration. A non-String constant address is reported at each run that
+/// instantiates it.
 #[rstest]
 #[case::not_a_constant(
     indoc! {r#"
+        import std::http as http_api
         param path: String
-        reqs, resps = http_serve("0", "GET", path)
+        run std::http::serve(port="0", method="GET", path=path) as http_resps
+        http_resps_replies: Feed(http_api::Response)
+        reqs = [request.body() for request in http_resps::requests]
         for r in reqs:
-            resps << "pong"
+            http_resps_replies << http_api::ok_text("pong")
+        http_resps::respond(http_resps_replies)
     "#},
-    "`path` is a parameter without `const`"
+    "`path` is a parameter without `const`",
+    1
 )]
 #[case::not_a_string(
     indoc! {r#"
+        import std::http as http_api
         const param path: String
-        reqs, resps = http_serve(8080, "GET", path)
+        run std::http::serve(port=8080, method="GET", path=path) as http_resps
+        http_resps_replies: Feed(http_api::Response)
+        reqs = [request.body() for request in http_resps::requests]
         for r in reqs:
-            resps << "pong"
+            http_resps_replies << http_api::ok_text("pong")
+        http_resps::respond(http_resps_replies)
     "#},
-    "http_serve's arguments are strings, and one is `8080`"
+    "a route's address is a string, and this run gives `8080`",
+    2
 )]
 #[timeout(Duration::from_secs(10))]
-fn a_routes_address_is_a_string_constant(#[case] service: &str, #[case] needle: &str) {
+fn a_routes_address_is_a_string_constant(
+    #[case] service: &str,
+    #[case] needle: &str,
+    #[case] reports: usize,
+) {
     let errors = compile_errors(&program(
         indoc! {r#"
             run service(path="/eu") as eu
@@ -516,7 +576,7 @@ fn a_routes_address_is_a_string_constant(#[case] service: &str, #[case] needle: 
         "#},
         &[("service", service)],
     ));
-    assert_eq!(errors.matches(needle).count(), 1, "{errors}");
+    assert_eq!(errors.matches(needle).count(), reports, "{errors}");
 }
 
 /// A module of value parameters: `base` without a default, `step` with one.
@@ -524,7 +584,7 @@ const STEPPER: &str = indoc! {"
     param base: Int
     param step: Int = 1
     pub total = base + step
-    visits: Mut(Int, Txn) := 0
+    visits: Cell(Int) := 0
 "};
 
 /// A run's parameters take its arguments, and a parameter without one takes
@@ -574,7 +634,7 @@ fn a_runs_parameters_take_its_arguments(#[case] root: &str, #[case] expected: i6
     "};
     check_program_scalar(
         &program(root, &[("stepper", STEPPER), ("relay", relay)]),
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -605,7 +665,7 @@ fn a_runs_parameters_take_its_arguments(#[case] root: &str, #[case] expected: i6
     &[("bump", indoc! {"
         param k: _
         pub v = k + 1
-        visits: Mut(Int, Txn) := 0
+        visits: Cell(Int) := 0
     "})],
     4
 )]
@@ -615,7 +675,7 @@ fn a_parameter_without_an_argument_takes_its_default(
     #[case] modules: &[(&str, &str)],
     #[case] expected: i64,
 ) {
-    check_program_scalar(&program(root, modules), Value::Int(expected));
+    check_program_scalar(&program(root, modules), Value::int(expected));
 }
 
 #[rstest]
@@ -770,31 +830,34 @@ fn a_parameter_takes_a_polymorphic_function() {
             "},
             &[("poly", POLY)],
         ),
-        Value::Int(1),
+        Value::int(1),
     );
 }
 
-/// A module feeds a run's public feed through its run name, in a loop or once
+/// A module calls a run's input function, in a loop or once
 /// (`docs/chl-spec.md`, "9.9 Running").
 #[rstest]
 #[case::in_a_loop(indoc! {"
     run audit as a
     for x in [1, 2]:
-        a::events << x
+        a::emit(x)
     a::total
 "}, 3)]
 #[case::once(indoc! {"
     run audit as a
-    a::events << 5
+    a::emit(5)
     a::total
 "}, 5)]
 #[timeout(Duration::from_secs(10))]
 fn a_module_feeds_a_runs_feed(#[case] root: &str, #[case] expected: i64) {
     let audit = indoc! {"
-        pub events: Feed(_)
+        _events: Feed(_)
+        pub events = _events
+        pub def emit(value):
+            _events << value
         pub total = sum([e for e in events])
     "};
-    check_program_scalar(&program(root, &[("audit", audit)]), Value::Int(expected));
+    check_program_scalar(&program(root, &[("audit", audit)]), Value::int(expected));
 }
 
 /// A module whose top level requires and causes nothing is imported, so running it with
@@ -853,7 +916,7 @@ fn a_run_given_a_run_is_run() {
                     "store",
                     indoc! {"
                         pub v = 3
-                        visits: Mut(Int, Txn) := 0
+                        visits: Cell(Int) := 0
                     "},
                 ),
                 (
@@ -865,6 +928,333 @@ fn a_run_given_a_run_is_run() {
                 ),
             ],
         ),
-        Value::Int(4),
+        Value::int(4),
     );
+}
+
+#[test]
+fn module_parameters_borrow_feeds_explicitly() {
+    check_program_scalar(
+        &program(
+            indoc! {r#"
+        out: Feed(Int)
+        run sinker(sink=&out) as first
+        run sinker(sink=&out) as second
+        first::push(2)
+        second::push(3)
+        sum(out)
+    "#},
+            &[(
+                "sinker",
+                indoc! {r#"
+        param sink: Feed(Int)
+        pub def push(value):
+            sink << value
+    "#},
+            )],
+        ),
+        Value::int(5),
+    );
+}
+
+#[test]
+fn a_module_borrow_keeps_mutable_reads_at_their_source_positions() {
+    check_program_scalar(
+        &program(
+            indoc! {r#"
+        counter := 0
+        run accumulator(counter=&counter) as acc
+        acc::total + counter
+    "#},
+            &[(
+                "accumulator",
+                indoc! {r#"
+        param counter: Mut(Int)
+        for value in [1, 2, 3]:
+            counter += value
+        pub total = counter
+    "#},
+            )],
+        ),
+        Value::int(12),
+    );
+}
+
+#[test]
+fn a_run_cannot_borrow_a_cells_content() {
+    let errors = compile_errors(&program(
+        indoc! {r#"
+            counter: Cell(Int) := 0
+            run accumulator(counter=&counter)
+            await_final(counter)
+        "#},
+        &[(
+            "accumulator",
+            indoc! {r#"
+                param counter: Mut(Int)
+                counter += 1
+            "#},
+        )],
+    ));
+    assert!(
+        errors.contains("a cell's content is lent only to a call inside a transaction"),
+        "{errors}"
+    );
+    assert_eq!(report_count(&errors), 1, "{errors}");
+}
+
+#[rstest]
+#[case::missing_marker("sink=out", "Feed(Int)", "borrows a place; pass it with `&`")]
+#[case::value_parameter(
+    "sink=&out",
+    "List(Int)",
+    "receives a value, so it cannot borrow a place"
+)]
+fn module_place_arguments_require_the_borrow_mode(
+    #[case] argument: &str,
+    #[case] ty: &str,
+    #[case] needle: &str,
+) {
+    let root = formatdoc! {r#"
+        out: Feed(Int)
+        run sinker({argument})
+        0
+    "#};
+    let module = format!("param sink: {ty}");
+    assert_refused(&program(&root, &[("sinker", &module)]), needle);
+}
+
+#[test]
+fn an_unknown_module_argument_reports_no_borrow_mode() {
+    let errors = compile_errors(&program(
+        indoc! {r#"
+            out: Feed(Int)
+            run sinker(sink=&out, nope=&out)
+            0
+        "#},
+        &[("sinker", "param sink: Feed(Int)")],
+    ));
+    assert!(
+        errors.contains("module `sinker` has no parameter `nope`"),
+        "{errors}"
+    );
+    assert_eq!(report_count(&errors), 1, "{errors}");
+}
+
+#[test]
+fn a_module_borrow_cannot_escape_in_an_exported_mutable_writer() {
+    assert_refused(
+        &program(
+            indoc! {r#"
+        counter: Mut(Int) := 0
+        run holder(state=&counter) as h
+        0
+    "#},
+            &[(
+                "holder",
+                indoc! {r#"
+        param state: Mut(Int)
+        pub def deposit(value):
+            state += value
+    "#},
+            )],
+        ),
+        "a function writes the mutable variable `state` it captures",
+    );
+}
+
+#[test]
+fn a_nominal_payload_keeps_the_source_domain_of_its_const_addressed_run() {
+    let loaded = program(
+        indoc! {r#"
+            run endpoint(port="0") as route
+            n = sum([1 for x in route::b.bodies()])
+            n
+        "#},
+        &[(
+            "endpoint",
+            indoc! {r#"
+        import std::http
+        const param port: String
+        run std::http::serve(port=port, method="POST", path="/batch") as server
+        pub type Batch:
+            new(bodies: server::Reqs |=> String)
+        impl Batch:
+            pub def bodies(self) => server::Reqs |=> String:
+                match self:
+                    case Batch::new(bodies): bodies
+        pub b = Batch::new([r.body() for r in server::requests])
+        server::respond([http::ok_text(r.body()) for r in server::requests])
+    "#},
+        )],
+    );
+    let _ = compile_program(&mut GlobalContext::default(), &loaded, Box::new(|| {}))
+        .unwrap_or_render(&loaded);
+}
+
+#[test]
+fn a_route_rename_preserves_a_nominal_argument_declared_before_its_body() {
+    let loaded = program(
+        indoc! {r#"
+            type Local:
+                new(x: Int)
+            run endpoint(T=Local, port="0") as route
+            type Holder:
+                new(p: route::Same)
+            0
+        "#},
+        &[(
+            "endpoint",
+            indoc! {r#"
+            import std::http
+            param T
+            const param port: String
+            run std::http::serve(port=port, method="POST", path="/p") as server
+            pub Same = T
+            server::respond([http::ok_text(r.body()) for r in server::requests])
+        "#},
+        )],
+    );
+    let _ = compile_program(&mut GlobalContext::default(), &loaded, Box::new(|| {}))
+        .unwrap_or_render(&loaded);
+}
+
+#[test]
+fn an_http_run_exports_its_source_domain_through_a_forwarding_module() {
+    let loaded = program(
+        indoc! {r#"
+            import std::http
+            run endpoint(port="8080") as route
+            responses: route::Reqs |=> http::Response = [http::ok_text(r.body()) for r in route::requests]
+            route::respond(responses)
+        "#},
+        &[(
+            "endpoint",
+            indoc! {r#"
+            import std::http
+            const param port: String
+            run std::http::serve(port=port, method="POST", path="/forwarded") as server
+            pub Reqs = server::Reqs
+            pub requests = server::requests
+            pub def respond(values: Reqs |=> http::Response):
+                server::respond(values)
+        "#},
+        )],
+    );
+    let result = cambra::ccl::context::check_program(&mut GlobalContext::default(), &loaded);
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
+fn a_module_check_reaches_the_imports_of_its_nested_runs() {
+    let loaded = program(
+        "run endpoint; 0",
+        &[(
+            "endpoint",
+            indoc! {r#"
+            run std::http::serve(port="8080", method="POST", path="/nested") as server
+            pub requests = server::requests
+        "#},
+        )],
+    );
+    let result = cambra::ccl::context::check_program(&mut GlobalContext::default(), &loaded);
+    assert!(result.is_ok(), "{result:?}");
+}
+
+const HTTP_ENDPOINT: &str = indoc! {r#"
+    import std::http
+    const param port: String
+    const param method: String = "POST"
+    run std::http::serve(port=port, method=method, path="/forwarded") as server
+    pub Reqs = server::Reqs
+    pub requests = server::requests
+    pub def respond(values: Reqs |=> http::Response):
+        server::respond(values)
+"#};
+
+#[test]
+fn two_forwarding_modules_keep_the_complete_response_domain() {
+    let loaded = program(
+        indoc! {r#"
+            import std::http
+            run gateway(port="0") as route
+            responses: route::Reqs |=> http::Response = [http::ok_text(r.body()) for r in route::requests]
+            route::respond(responses)
+        "#},
+        &[
+            ("endpoint", HTTP_ENDPOINT),
+            (
+                "gateway",
+                indoc! {r#"
+                import std::http
+                const param port: String
+                run endpoint(port=port) as inner
+                pub Reqs = inner::Reqs
+                pub requests = inner::requests
+                pub def respond(values: Reqs |=> http::Response):
+                    inner::respond(values)
+            "#},
+            ),
+        ],
+    );
+    cambra::ccl::context::compile_to(&loaded, cambra::ccl::context::Phase::Channelize)
+        .unwrap_or_render(&loaded);
+}
+
+#[test]
+fn a_forwarded_request_domain_is_named_by_its_public_alias() {
+    let loaded = program(
+        indoc! {r#"
+            run endpoint(port="0") as route
+            values: route::Reqs |=> String = ["wrong"]
+        "#},
+        &[("endpoint", HTTP_ENDPOINT)],
+    );
+    let Err(errors) = cambra::ccl::context::check_program(&mut GlobalContext::default(), &loaded)
+    else {
+        panic!("a list has the route's source domain");
+    };
+    let text = cambra::ccl::context::render_errors(&errors.errors, loaded.sources());
+    assert!(text.contains("route::Reqs"), "{text}");
+    assert!(!text.contains("route::server::Reqs"), "{text}");
+}
+
+#[rstest]
+#[case::direct(false)]
+#[case::forwarded(true)]
+fn invalid_route_addresses_point_to_the_root_run(#[case] forwarded: bool) {
+    use cambra::chl_parser::FileId;
+    let root = if forwarded {
+        "run endpoint(port=\"0\", method=\"G T\") as route"
+    } else {
+        "run std::http::serve(port=\"0\", method=\"G T\", path=\"/x\") as route"
+    };
+    let loaded = program(root, &[("endpoint", HTTP_ENDPOINT)]);
+    let Err(errors) = cambra::ccl::context::check_program(&mut GlobalContext::default(), &loaded)
+    else {
+        panic!("invalid method compiled");
+    };
+    let text = cambra::ccl::context::render_errors(&errors.errors, loaded.sources());
+    let error = errors
+        .errors
+        .iter()
+        .find(|e| e.message().contains("an HTTP method is a non-empty token"))
+        .unwrap_or_else(|| panic!("{text}"));
+    let span = error.span().unwrap();
+    assert_eq!(span.file, FileId::ROOT, "{text}");
+    assert!(root[span.start..span.end].starts_with("run "), "{text}");
+    assert!(!text.contains("the route's address"), "{text}");
+    if forwarded {
+        assert!(
+            match error {
+                cambra::ccl::context::CompileError::Lower(error) => error.related(),
+                _ => panic!("{text}"),
+            }
+            .iter()
+            .any(|(span, message)| {
+                span.file != FileId::ROOT && message == "the nested route is run here"
+            }),
+            "{text}"
+        );
+    }
 }

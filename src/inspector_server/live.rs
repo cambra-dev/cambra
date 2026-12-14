@@ -322,7 +322,7 @@ fn websocket_key(request: &Request) -> Option<String> {
     request
         .headers()
         .iter()
-        .find(|header| header.field.equiv("Sec-WebSocket-Key"))
+        .find(|header| header.field == "Sec-WebSocket-Key")
         .map(|header| header.value.as_str().to_string())
 }
 
@@ -702,8 +702,8 @@ mod tests {
             vec![node],
             "stdin",
             2,
-            &ColumnValue::from_uints(vec![0, 1]),
-            &ColumnValue::Strings(vec!["a".into(), "b".into()]),
+            &Tile::from_uints(vec![0, 1]),
+            &Tile::Scalar(ColumnValue::Strings(vec!["a".into(), "b".into()])),
         );
         let channel = live.channel();
         thread::spawn(move || {

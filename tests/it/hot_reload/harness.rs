@@ -5,11 +5,13 @@
 //! assertion. See `tests/it/hot_reload.rs` for what the programs are and what a
 //! reload may do to them.
 
+use std::sync::PoisonError;
 use std::{
     thread,
     time::{Duration, Instant},
 };
 
+use cambra::interpreter::Value;
 use cambra::{
     ccl::context::{CompileError, GlobalContext, Phase},
     ccl::load::LoadedProgram,
@@ -193,13 +195,24 @@ pub(crate) fn launch_with(program: &str, args: &[String]) -> Spawned {
         child: crate::it::cli::command()
             .args(args)
             .arg(&v1)
+            .env("CAMBRA_MORSEL_ROWS", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .expect("spawn cambra"),
         dir,
+        stderr: None,
     };
+    let stderr = program.child.stderr.take().expect("piped stderr");
+    program.stderr = Some(thread::spawn(move || {
+        use std::io::Read;
+        let mut text = String::new();
+        BufReader::new(stderr)
+            .read_to_string(&mut text)
+            .expect("read stderr");
+        text
+    }));
 
     let input = program.child.stdin.take().expect("piped stdin");
     let out = program.child.stdout.take().expect("piped stdout");
@@ -229,9 +242,19 @@ pub(crate) fn launch_with(program: &str, args: &[String]) -> Spawned {
 pub(crate) struct RunningProgram {
     pub(crate) child: std::process::Child,
     pub(crate) dir: std::path::PathBuf,
+    stderr: Option<thread::JoinHandle<String>>,
 }
 
 impl RunningProgram {
+    /// A dispatched program a test spawned itself, reading its stderr on its own.
+    pub(crate) fn from_child(child: std::process::Child, dir: std::path::PathBuf) -> Self {
+        Self {
+            child,
+            dir,
+            stderr: None,
+        }
+    }
+
     /// Give the program `within` to exit on its own once its input has closed.
     ///
     /// Polled rather than waited on: a program that never exits fails the test
@@ -255,6 +278,9 @@ impl Drop for RunningProgram {
         let _ = self.child.kill();
         let _ = self.child.wait();
         let _ = std::fs::remove_dir_all(&self.dir);
+        if let Some(reader) = self.stderr.take() {
+            reader.join().expect("stderr reader");
+        }
     }
 }
 
@@ -283,25 +309,34 @@ pub(crate) fn assert_port_released(port: u16) {
 /// gallery directory holds a program, not a fixture set. `{PORT}` is substituted
 /// by [`source`].
 pub(crate) mod fixtures {
+
     use indoc::indoc;
 
     pub const BUMP_OVER_SOURCE: &str = indoc! {r#"
+        import std::http as http_api
         n := ""
-        reqs, resps = http_serve("{PORT}", "POST", "/bump")
+        run std::http::serve(port="{PORT}", method="POST", path="/bump") as http_resps
+        http_resps_replies: Feed(http_api::Response)
+        reqs = [request.body() for request in http_resps::requests]
         for r in reqs:
             n := n + "a"
-            resps << n + "\n"
+            http_resps_replies << http_api::ok_text(n + "\n")
+        http_resps::respond(http_resps_replies)
     "#};
 
     /// `BUMP_OVER_SOURCE` with a different declared init, and nothing else
     /// changed — for the rule that a carried value wins over the init, which is
     /// only ever read on a fresh start.
     pub const BUMP_OVER_SOURCE_RESEEDED: &str = indoc! {r#"
+        import std::http as http_api
         n := "seed"
-        reqs, resps = http_serve("{PORT}", "POST", "/bump")
+        run std::http::serve(port="{PORT}", method="POST", path="/bump") as http_resps
+        http_resps_replies: Feed(http_api::Response)
+        reqs = [request.body() for request in http_resps::requests]
         for r in reqs:
             n := n + "a"
-            resps << n + "\n"
+            http_resps_replies << http_api::ok_text(n + "\n")
+        http_resps::respond(http_resps_replies)
     "#};
 
     /// A record-valued accumulator, and the same program with one field at
@@ -309,534 +344,771 @@ pub(crate) mod fixtures {
     /// Neither program can be written with the field at two types, so the change
     /// only exists between versions.
     pub const RECORD_ACCUMULATOR: &str = indoc! {r#"
+        import std::http as http_api
         n := (a=0, b=1)
-        reqs, resps = http_serve("{PORT}", "POST", "/bump")
+        run std::http::serve(port="{PORT}", method="POST", path="/bump") as http_resps
+        http_resps_replies: Feed(http_api::Response)
+        reqs = [request.body() for request in http_resps::requests]
         for r in reqs:
             n := (a=n.a + 1, b=n.b)
-            resps << "ok\n"
+            http_resps_replies << http_api::ok_text("ok\n")
+        http_resps::respond(http_resps_replies)
     "#};
 
     pub const RECORD_ACCUMULATOR_RETYPED_FIELD: &str = indoc! {r#"
+        import std::http as http_api
         n := (a=0, b="x")
-        reqs, resps = http_serve("{PORT}", "POST", "/bump")
+        run std::http::serve(port="{PORT}", method="POST", path="/bump") as http_resps
+        http_resps_replies: Feed(http_api::Response)
+        reqs = [request.body() for request in http_resps::requests]
         for r in reqs:
             n := (a=n.a + 1, b=n.b)
-            resps << "ok\n"
+            http_resps_replies << http_api::ok_text("ok\n")
+        http_resps::respond(http_resps_replies)
     "#};
 
     pub const BUMP_OVER_A_FIXED_LIST: &str = indoc! {r#"
+        import std::http as http_api
         n := ""
-        reqs, resps = http_serve("{PORT}", "POST", "/bump")
+        run std::http::serve(port="{PORT}", method="POST", path="/bump") as http_resps
+        http_resps_replies: Feed(http_api::Response)
+        reqs = [request.body() for request in http_resps::requests]
         for x in ["y", "z"]:
             n := n + x
         for r in reqs:
-            resps << n + "\n"
+            http_resps_replies << http_api::ok_text(n + "\n")
+        http_resps::respond(http_resps_replies)
     "#};
 
     pub const BUMP_OVER_A_MARKED_LIST: &str = indoc! {r#"
+        import std::http as http_api
         n := ""
-        reqs, resps = http_serve("{PORT}", "POST", "/bump")
+        run std::http::serve(port="{PORT}", method="POST", path="/bump") as http_resps
+        http_resps_replies: Feed(http_api::Response)
+        reqs = [request.body() for request in http_resps::requests]
         for x in ["y", "z"]:
             n := n + x + "!"
         for r in reqs:
-            resps << n + "\n"
+            http_resps_replies << http_api::ok_text(n + "\n")
+        http_resps::respond(http_resps_replies)
     "#};
 
     pub const BUMP_OVER_ANOTHER_FIXED_LIST: &str = indoc! {r#"
+        import std::http as http_api
         n := ""
-        reqs, resps = http_serve("{PORT}", "POST", "/bump")
+        run std::http::serve(port="{PORT}", method="POST", path="/bump") as http_resps
+        http_resps_replies: Feed(http_api::Response)
+        reqs = [request.body() for request in http_resps::requests]
         for x in ["p", "q"]:
             n := n + x
         for r in reqs:
-            resps << n + "\n"
+            http_resps_replies << http_api::ok_text(n + "\n")
+        http_resps::respond(http_resps_replies)
     "#};
 
     pub const GUESTBOOK_ADDS_ROUTE: &str = indoc! {r#"
+        import std::http as http_api
         entries := ""
 
-        sign_reqs, sign_resps = http_serve("{PORT}", "POST", "/sign")
-        peek_reqs, peek_resps = http_serve("{PORT}", "GET", "/peek")
-        added_reqs, added_resps = http_serve("{PORT}", "GET", "/added")
+        run std::http::serve(port="{PORT}", method="POST", path="/sign") as http_sign_resps
+        http_sign_resps_replies: Feed(http_api::Response)
+        sign_reqs = [request.body() for request in http_sign_resps::requests]
+        run std::http::serve(port="{PORT}", method="GET", path="/peek") as http_peek_resps
+        http_peek_resps_replies: Feed(http_api::Response)
+        peek_reqs = [request.body() for request in http_peek_resps::requests]
+        run std::http::serve(port="{PORT}", method="GET", path="/added") as http_added_resps
+        http_added_resps_replies: Feed(http_api::Response)
+        added_reqs = [request.body() for request in http_added_resps::requests]
 
         for entry in sign_reqs:
             entries := entries + entry + "\n"
-            sign_resps << entries
+            http_sign_resps_replies << http_api::ok_text(entries)
 
         for req in peek_reqs:
-            peek_resps << "peek\n"
+            http_peek_resps_replies << http_api::ok_text("peek\n")
 
         for req in added_reqs:
-            added_resps << "added\n"
+            http_added_resps_replies << http_api::ok_text("added\n")
+        http_sign_resps::respond(http_sign_resps_replies)
+        http_peek_resps::respond(http_peek_resps_replies)
+        http_added_resps::respond(http_added_resps_replies)
     "#};
 
     pub const GUESTBOOK_DROPS_ROUTE: &str = indoc! {r#"
+        import std::http as http_api
         entries := ""
 
-        sign_reqs, sign_resps = http_serve("{PORT}", "POST", "/sign")
+        run std::http::serve(port="{PORT}", method="POST", path="/sign") as http_sign_resps
+        http_sign_resps_replies: Feed(http_api::Response)
+        sign_reqs = [request.body() for request in http_sign_resps::requests]
 
         for entry in sign_reqs:
             entries := entries + entry + "\n"
-            sign_resps << entries
+            http_sign_resps_replies << http_api::ok_text(entries)
+        http_sign_resps::respond(http_sign_resps_replies)
     "#};
 
     pub const GUESTBOOK_DROPS_STATE: &str = indoc! {r#"
-        sign_reqs, sign_resps = http_serve("{PORT}", "POST", "/sign")
-        peek_reqs, peek_resps = http_serve("{PORT}", "GET", "/peek")
+        import std::http as http_api
+        run std::http::serve(port="{PORT}", method="POST", path="/sign") as http_sign_resps
+        http_sign_resps_replies: Feed(http_api::Response)
+        sign_reqs = [request.body() for request in http_sign_resps::requests]
+        run std::http::serve(port="{PORT}", method="GET", path="/peek") as http_peek_resps
+        http_peek_resps_replies: Feed(http_api::Response)
+        peek_reqs = [request.body() for request in http_peek_resps::requests]
 
         for entry in sign_reqs:
-            sign_resps << entry + "\n"
+            http_sign_resps_replies << http_api::ok_text(entry + "\n")
 
         for req in peek_reqs:
-            peek_resps << "peek\n"
+            http_peek_resps_replies << http_api::ok_text("peek\n")
+        http_sign_resps::respond(http_sign_resps_replies)
+        http_peek_resps::respond(http_peek_resps_replies)
     "#};
 
     pub const GUESTBOOK_RETYPES_STATE: &str = indoc! {r#"
+        import std::http as http_api
         entries := 0
 
-        sign_reqs, sign_resps = http_serve("{PORT}", "POST", "/sign")
-        peek_reqs, peek_resps = http_serve("{PORT}", "GET", "/peek")
+        run std::http::serve(port="{PORT}", method="POST", path="/sign") as http_sign_resps
+        http_sign_resps_replies: Feed(http_api::Response)
+        sign_reqs = [request.body() for request in http_sign_resps::requests]
+        run std::http::serve(port="{PORT}", method="GET", path="/peek") as http_peek_resps
+        http_peek_resps_replies: Feed(http_api::Response)
+        peek_reqs = [request.body() for request in http_peek_resps::requests]
 
         for entry in sign_reqs:
             entries := entries + 1
-            sign_resps << "signed\n"
+            http_sign_resps_replies << http_api::ok_text("signed\n")
 
         for req in peek_reqs:
-            peek_resps << "peek\n"
+            http_peek_resps_replies << http_api::ok_text("peek\n")
+        http_sign_resps::respond(http_sign_resps_replies)
+        http_peek_resps::respond(http_peek_resps_replies)
     "#};
 
     pub const GUESTBOOK_RETYPES_STATE_ADDS_ROUTE: &str = indoc! {r#"
+        import std::http as http_api
         entries := 0
 
-        sign_reqs, sign_resps = http_serve("{PORT}", "POST", "/sign")
-        peek_reqs, peek_resps = http_serve("{PORT}", "GET", "/peek")
-        added_reqs, added_resps = http_serve("{PORT}", "GET", "/added")
+        run std::http::serve(port="{PORT}", method="POST", path="/sign") as http_sign_resps
+        http_sign_resps_replies: Feed(http_api::Response)
+        sign_reqs = [request.body() for request in http_sign_resps::requests]
+        run std::http::serve(port="{PORT}", method="GET", path="/peek") as http_peek_resps
+        http_peek_resps_replies: Feed(http_api::Response)
+        peek_reqs = [request.body() for request in http_peek_resps::requests]
+        run std::http::serve(port="{PORT}", method="GET", path="/added") as http_added_resps
+        http_added_resps_replies: Feed(http_api::Response)
+        added_reqs = [request.body() for request in http_added_resps::requests]
 
         for entry in sign_reqs:
             entries := entries + 1
-            sign_resps << "signed\n"
+            http_sign_resps_replies << http_api::ok_text("signed\n")
 
         for req in peek_reqs:
-            peek_resps << "peek\n"
+            http_peek_resps_replies << http_api::ok_text("peek\n")
 
         for req in added_reqs:
-            added_resps << "added\n"
+            http_added_resps_replies << http_api::ok_text("added\n")
+        http_sign_resps::respond(http_sign_resps_replies)
+        http_peek_resps::respond(http_peek_resps_replies)
+        http_added_resps::respond(http_added_resps_replies)
     "#};
 
     pub const GUESTBOOK_STATELESS_EDIT: &str = indoc! {r#"
+        import std::http as http_api
         entries := ""
 
-        sign_reqs, sign_resps = http_serve("{PORT}", "POST", "/sign")
-        peek_reqs, peek_resps = http_serve("{PORT}", "GET", "/peek")
+        run std::http::serve(port="{PORT}", method="POST", path="/sign") as http_sign_resps
+        http_sign_resps_replies: Feed(http_api::Response)
+        sign_reqs = [request.body() for request in http_sign_resps::requests]
+        run std::http::serve(port="{PORT}", method="GET", path="/peek") as http_peek_resps
+        http_peek_resps_replies: Feed(http_api::Response)
+        peek_reqs = [request.body() for request in http_peek_resps::requests]
 
         for entry in sign_reqs:
             entries := entries + entry + "\n"
-            sign_resps << entries
+            http_sign_resps_replies << http_api::ok_text(entries)
 
         for req in peek_reqs:
-            peek_resps << "peek edited\n"
+            http_peek_resps_replies << http_api::ok_text("peek edited\n")
+        http_sign_resps::respond(http_sign_resps_replies)
+        http_peek_resps::respond(http_peek_resps_replies)
     "#};
 
     pub const LATEST_WRITE: &str = indoc! {r#"
-        set_reqs, set_resps = http_serve("{PORT}", "POST", "/set")
-        get_reqs, get_resps = http_serve("{PORT}", "GET", "/get")
+        import std::http as http_api
+        run std::http::serve(port="{PORT}", method="POST", path="/set") as http_set_resps
+        http_set_resps_replies: Feed(http_api::Response)
+        set_reqs = [request.body() for request in http_set_resps::requests]
+        run std::http::serve(port="{PORT}", method="GET", path="/get") as http_get_resps
+        http_get_resps_replies: Feed(http_api::Response)
+        get_reqs = [request.body() for request in http_get_resps::requests]
 
-        latest: Mut(String, Txn) := "(none)"
+        latest: Cell(String) := "(none)"
 
         for msg in set_reqs:
             with begin():
                 latest := msg
-            set_resps << "ok\n"
+            http_set_resps_replies << http_api::ok_text("ok\n")
 
         for req in get_reqs:
             with begin():
-                get_resps << latest
+                http_get_resps_replies << http_api::ok_text(latest)
+        http_set_resps::respond(http_set_resps_replies)
+        http_get_resps::respond(http_get_resps_replies)
     "#};
 
     /// [`LATEST_WRITE`] with `latest` retired and a new variable seeded from the
     /// value it held. The one program shape the `@LoadFrom` cases vary.
     pub const LATEST_WRITE_MIGRATED: &str = indoc! {r#"
-        set_reqs, set_resps = http_serve("{PORT}", "POST", "/set")
-        get_reqs, get_resps = http_serve("{PORT}", "GET", "/get")
+        import std::http as http_api
+        run std::http::serve(port="{PORT}", method="POST", path="/set") as http_set_resps
+        http_set_resps_replies: Feed(http_api::Response)
+        set_reqs = [request.body() for request in http_set_resps::requests]
+        run std::http::serve(port="{PORT}", method="GET", path="/get") as http_get_resps
+        http_get_resps_replies: Feed(http_api::Response)
+        get_reqs = [request.body() for request in http_get_resps::requests]
 
         @LoadFrom(latest)
         held: String
 
-        marked: Mut(String, Txn) := held + "!"
+        marked: Cell(String) := held + "!"
 
         for msg in set_reqs:
             with begin():
                 marked := msg + "!"
-            set_resps << "ok\n"
+            http_set_resps_replies << http_api::ok_text("ok\n")
 
         for req in get_reqs:
             with begin():
-                get_resps << marked
+                http_get_resps_replies << http_api::ok_text(marked)
+        http_set_resps::respond(http_set_resps_replies)
+        http_get_resps::respond(http_get_resps_replies)
     "#};
 
     /// [`LATEST_WRITE_MIGRATED`] keeping `latest` as well — the declared-and-loaded
     /// case, where a version seeds a new variable from one it goes on holding.
     pub const LATEST_WRITE_MIGRATED_BESIDE: &str = indoc! {r#"
-        set_reqs, set_resps = http_serve("{PORT}", "POST", "/set")
-        get_reqs, get_resps = http_serve("{PORT}", "GET", "/get")
+        import std::http as http_api
+        run std::http::serve(port="{PORT}", method="POST", path="/set") as http_set_resps
+        http_set_resps_replies: Feed(http_api::Response)
+        set_reqs = [request.body() for request in http_set_resps::requests]
+        run std::http::serve(port="{PORT}", method="GET", path="/get") as http_get_resps
+        http_get_resps_replies: Feed(http_api::Response)
+        get_reqs = [request.body() for request in http_get_resps::requests]
 
-        latest: Mut(String, Txn) := "(none)"
+        latest: Cell(String) := "(none)"
         @LoadFrom(latest)
         held: String
 
-        marked: Mut(String, Txn) := held + "!"
+        marked: Cell(String) := held + "!"
 
         for msg in set_reqs:
             with begin():
                 latest := msg
-            set_resps << "ok\n"
+            http_set_resps_replies << http_api::ok_text("ok\n")
 
         for req in get_reqs:
             with begin():
-                get_resps << latest + "/" + marked
+                http_get_resps_replies << http_api::ok_text(latest + "/" + marked)
+        http_set_resps::respond(http_set_resps_replies)
+        http_get_resps::respond(http_get_resps_replies)
     "#};
 
     /// [`LATEST_WRITE_MIGRATED`] loading a name no version ever declared.
     pub const LATEST_WRITE_LOADS_A_STRANGER: &str = indoc! {r#"
-        set_reqs, set_resps = http_serve("{PORT}", "POST", "/set")
-        get_reqs, get_resps = http_serve("{PORT}", "GET", "/get")
+        import std::http as http_api
+        run std::http::serve(port="{PORT}", method="POST", path="/set") as http_set_resps
+        http_set_resps_replies: Feed(http_api::Response)
+        set_reqs = [request.body() for request in http_set_resps::requests]
+        run std::http::serve(port="{PORT}", method="GET", path="/get") as http_get_resps
+        http_get_resps_replies: Feed(http_api::Response)
+        get_reqs = [request.body() for request in http_get_resps::requests]
 
         @LoadFrom(nonesuch)
         held: String
 
-        marked: Mut(String, Txn) := held + "!"
+        marked: Cell(String) := held + "!"
 
         for msg in set_reqs:
             with begin():
                 marked := msg + "!"
-            set_resps << "ok\n"
+            http_set_resps_replies << http_api::ok_text("ok\n")
 
         for req in get_reqs:
             with begin():
-                get_resps << marked
+                http_get_resps_replies << http_api::ok_text(marked)
+        http_set_resps::respond(http_set_resps_replies)
+        http_get_resps::respond(http_get_resps_replies)
     "#};
 
     /// [`LATEST_WRITE_MIGRATED`] reading the loaded value as an `Int`, which is
     /// not what `latest` holds.
     pub const LATEST_WRITE_MIGRATED_RETYPED: &str = indoc! {r#"
-        set_reqs, set_resps = http_serve("{PORT}", "POST", "/set")
-        get_reqs, get_resps = http_serve("{PORT}", "GET", "/get")
+        import std::http as http_api
+        run std::http::serve(port="{PORT}", method="POST", path="/set") as http_set_resps
+        http_set_resps_replies: Feed(http_api::Response)
+        set_reqs = [request.body() for request in http_set_resps::requests]
+        run std::http::serve(port="{PORT}", method="GET", path="/get") as http_get_resps
+        http_get_resps_replies: Feed(http_api::Response)
+        get_reqs = [request.body() for request in http_get_resps::requests]
 
         @LoadFrom(latest)
         held: Int
 
-        marked: Mut(Int, Txn) := held + 1
+        marked: Cell(Int) := held + 1
 
         for msg in set_reqs:
             with begin():
                 marked := marked + 1
-            set_resps << "ok\n"
+            http_set_resps_replies << http_api::ok_text("ok\n")
 
         for req in get_reqs:
             with begin():
-                get_resps << "ok\n"
+                http_get_resps_replies << http_api::ok_text("ok\n")
+        http_set_resps::respond(http_set_resps_replies)
+        http_get_resps::respond(http_get_resps_replies)
     "#};
 
     pub const LATEST_WRITE_WRITER_EDIT: &str = indoc! {r#"
-        set_reqs, set_resps = http_serve("{PORT}", "POST", "/set")
-        get_reqs, get_resps = http_serve("{PORT}", "GET", "/get")
+        import std::http as http_api
+        run std::http::serve(port="{PORT}", method="POST", path="/set") as http_set_resps
+        http_set_resps_replies: Feed(http_api::Response)
+        set_reqs = [request.body() for request in http_set_resps::requests]
+        run std::http::serve(port="{PORT}", method="GET", path="/get") as http_get_resps
+        http_get_resps_replies: Feed(http_api::Response)
+        get_reqs = [request.body() for request in http_get_resps::requests]
 
-        latest: Mut(String, Txn) := "(none)"
+        latest: Cell(String) := "(none)"
 
         for msg in set_reqs:
             with begin():
                 latest := msg + "!"
-            set_resps << "ok\n"
+            http_set_resps_replies << http_api::ok_text("ok\n")
 
         for req in get_reqs:
             with begin():
-                get_resps << latest
+                http_get_resps_replies << http_api::ok_text(latest)
+        http_set_resps::respond(http_set_resps_replies)
+        http_get_resps::respond(http_get_resps_replies)
     "#};
 
     pub const ONE_STATEFUL_LOOP: &str = indoc! {r#"
+        import std::http as http_api
         n := ""
-        p, pr = http_serve("{PORT}", "POST", "/p")
-        q, qr = http_serve("{PORT}", "POST", "/q")
+        run std::http::serve(port="{PORT}", method="POST", path="/p") as http_pr
+        http_pr_replies: Feed(http_api::Response)
+        p = [request.body() for request in http_pr::requests]
+        run std::http::serve(port="{PORT}", method="POST", path="/q") as http_qr
+        http_qr_replies: Feed(http_api::Response)
+        q = [request.body() for request in http_qr::requests]
         for x in p:
             n := n + "a"
-            pr << n + "\n"
+            http_pr_replies << http_api::ok_text(n + "\n")
         for y in q:
-            qr << "q\n"
+            http_qr_replies << http_api::ok_text("q\n")
+        http_pr::respond(http_pr_replies)
+        http_qr::respond(http_qr_replies)
     "#};
 
     pub const ONE_STATEFUL_LOOP_BOTH: &str = indoc! {r#"
+        import std::http as http_api
         n := ""
         m := ""
-        p, pr = http_serve("{PORT}", "POST", "/p")
-        q, qr = http_serve("{PORT}", "POST", "/q")
+        run std::http::serve(port="{PORT}", method="POST", path="/p") as http_pr
+        http_pr_replies: Feed(http_api::Response)
+        p = [request.body() for request in http_pr::requests]
+        run std::http::serve(port="{PORT}", method="POST", path="/q") as http_qr
+        http_qr_replies: Feed(http_api::Response)
+        q = [request.body() for request in http_qr::requests]
         for x in p:
             n := n + "a"
-            pr << n + "\n"
+            http_pr_replies << http_api::ok_text(n + "\n")
         for y in q:
             m := m + "b"
-            qr << m + "\n"
+            http_qr_replies << http_api::ok_text(m + "\n")
+        http_pr::respond(http_pr_replies)
+        http_qr::respond(http_qr_replies)
     "#};
 
     pub const ONE_STATEFUL_LOOP_MOVED: &str = indoc! {r#"
+        import std::http as http_api
         n := ""
-        p, pr = http_serve("{PORT}", "POST", "/p")
-        q, qr = http_serve("{PORT}", "POST", "/q")
+        run std::http::serve(port="{PORT}", method="POST", path="/p") as http_pr
+        http_pr_replies: Feed(http_api::Response)
+        p = [request.body() for request in http_pr::requests]
+        run std::http::serve(port="{PORT}", method="POST", path="/q") as http_qr
+        http_qr_replies: Feed(http_api::Response)
+        q = [request.body() for request in http_qr::requests]
         for x in p:
-            pr << "p\n"
+            http_pr_replies << http_api::ok_text("p\n")
         for y in q:
             n := n + "a"
-            qr << n + "\n"
+            http_qr_replies << http_api::ok_text(n + "\n")
+        http_pr::respond(http_pr_replies)
+        http_qr::respond(http_qr_replies)
     "#};
 
     pub const RUNNING_LOG: &str = indoc! {r#"
-        set_reqs, set_resps = http_serve("{PORT}", "POST", "/set")
-        get_reqs, get_resps = http_serve("{PORT}", "GET", "/get")
+        import std::http as http_api
+        run std::http::serve(port="{PORT}", method="POST", path="/set") as http_set_resps
+        http_set_resps_replies: Feed(http_api::Response)
+        set_reqs = [request.body() for request in http_set_resps::requests]
+        run std::http::serve(port="{PORT}", method="GET", path="/get") as http_get_resps
+        http_get_resps_replies: Feed(http_api::Response)
+        get_reqs = [request.body() for request in http_get_resps::requests]
 
-        log: Mut(String, Txn) := ""
+        log: Cell(String) := ""
 
         for msg in set_reqs:
             with begin():
                 log := log + msg
-            set_resps << "ok\n"
+            http_set_resps_replies << http_api::ok_text("ok\n")
 
         for req in get_reqs:
             with begin():
-                get_resps << log
+                http_get_resps_replies << http_api::ok_text(log)
+        http_set_resps::respond(http_set_resps_replies)
+        http_get_resps::respond(http_get_resps_replies)
     "#};
 
     pub const RUNNING_LOG_WRITER_EDIT: &str = indoc! {r#"
-        set_reqs, set_resps = http_serve("{PORT}", "POST", "/set")
-        get_reqs, get_resps = http_serve("{PORT}", "GET", "/get")
+        import std::http as http_api
+        run std::http::serve(port="{PORT}", method="POST", path="/set") as http_set_resps
+        http_set_resps_replies: Feed(http_api::Response)
+        set_reqs = [request.body() for request in http_set_resps::requests]
+        run std::http::serve(port="{PORT}", method="GET", path="/get") as http_get_resps
+        http_get_resps_replies: Feed(http_api::Response)
+        get_reqs = [request.body() for request in http_get_resps::requests]
 
-        log: Mut(String, Txn) := ""
+        log: Cell(String) := ""
 
         for msg in set_reqs:
             with begin():
                 log := log + "-" + msg
-            set_resps << "ok\n"
+            http_set_resps_replies << http_api::ok_text("ok\n")
 
         for req in get_reqs:
             with begin():
-                get_resps << log
+                http_get_resps_replies << http_api::ok_text(log)
+        http_set_resps::respond(http_set_resps_replies)
+        http_get_resps::respond(http_get_resps_replies)
     "#};
 
     pub const TWO_ACCUMULATORS: &str = indoc! {r#"
+        import std::http as http_api
         left := ""
         right := ""
 
-        reqs, resps = http_serve("{PORT}", "POST", "/bump")
+        run std::http::serve(port="{PORT}", method="POST", path="/bump") as http_resps
+        http_resps_replies: Feed(http_api::Response)
+        reqs = [request.body() for request in http_resps::requests]
 
         for x in reqs:
             left := left + "a"
             right := right + "B"
-            resps << left + "|" + right + "\n"
+            http_resps_replies << http_api::ok_text(left + "|" + right + "\n")
+        http_resps::respond(http_resps_replies)
     "#};
 
     pub const TWO_ACCUMULATORS_ADDED: &str = indoc! {r#"
+        import std::http as http_api
         left := ""
         right := ""
         extra := ""
 
-        reqs, resps = http_serve("{PORT}", "POST", "/bump")
+        run std::http::serve(port="{PORT}", method="POST", path="/bump") as http_resps
+        http_resps_replies: Feed(http_api::Response)
+        reqs = [request.body() for request in http_resps::requests]
 
         for x in reqs:
             left := left + "a"
             right := right + "B"
             extra := extra + "c"
-            resps << left + "|" + right + "|" + extra + "\n"
+            http_resps_replies << http_api::ok_text(left + "|" + right + "|" + extra + "\n")
+        http_resps::respond(http_resps_replies)
     "#};
 
     pub const TWO_ACCUMULATORS_REORDERED: &str = indoc! {r#"
+        import std::http as http_api
         right := ""
         left := ""
 
-        reqs, resps = http_serve("{PORT}", "POST", "/bump")
+        run std::http::serve(port="{PORT}", method="POST", path="/bump") as http_resps
+        http_resps_replies: Feed(http_api::Response)
+        reqs = [request.body() for request in http_resps::requests]
 
         for x in reqs:
             right := right + "B"
             left := left + "a"
-            resps << left + "|" + right + "\n"
+            http_resps_replies << http_api::ok_text(left + "|" + right + "\n")
+        http_resps::respond(http_resps_replies)
     "#};
 
     pub const TWO_LOOPS: &str = indoc! {r#"
+        import std::http as http_api
         a := ""
         b := ""
 
-        a_reqs, a_resps = http_serve("{PORT}", "POST", "/a")
-        b_reqs, b_resps = http_serve("{PORT}", "POST", "/b")
+        run std::http::serve(port="{PORT}", method="POST", path="/a") as http_a_resps
+        http_a_resps_replies: Feed(http_api::Response)
+        a_reqs = [request.body() for request in http_a_resps::requests]
+        run std::http::serve(port="{PORT}", method="POST", path="/b") as http_b_resps
+        http_b_resps_replies: Feed(http_api::Response)
+        b_reqs = [request.body() for request in http_b_resps::requests]
 
         for x in a_reqs:
             a := a + x + "\n"
-            a_resps << a
+            http_a_resps_replies << http_api::ok_text(a)
 
         for y in b_reqs:
             b := b + y + "\n"
-            b_resps << b
+            http_b_resps_replies << http_api::ok_text(b)
+        http_a_resps::respond(http_a_resps_replies)
+        http_b_resps::respond(http_b_resps_replies)
     "#};
 
     pub const TWO_LOOPS_ONE_EDITED: &str = indoc! {r#"
+        import std::http as http_api
         a := ""
         b := ""
 
-        a_reqs, a_resps = http_serve("{PORT}", "POST", "/a")
-        b_reqs, b_resps = http_serve("{PORT}", "POST", "/b")
+        run std::http::serve(port="{PORT}", method="POST", path="/a") as http_a_resps
+        http_a_resps_replies: Feed(http_api::Response)
+        a_reqs = [request.body() for request in http_a_resps::requests]
+        run std::http::serve(port="{PORT}", method="POST", path="/b") as http_b_resps
+        http_b_resps_replies: Feed(http_api::Response)
+        b_reqs = [request.body() for request in http_b_resps::requests]
 
         for x in a_reqs:
             a := a + x + "\n"
-            a_resps << a
+            http_a_resps_replies << http_api::ok_text(a)
 
         for y in b_reqs:
             b := b + "* " + y + "\n"
-            b_resps << b
+            http_b_resps_replies << http_api::ok_text(b)
+        http_a_resps::respond(http_a_resps_replies)
+        http_b_resps::respond(http_b_resps_replies)
     "#};
 
     /// `TWO_LOOPS` with each loop reading the other's route, so both
     /// variables keep their values and continue on the source they moved to.
     pub const TWO_LOOPS_SWAPPED: &str = indoc! {r#"
+        import std::http as http_api
         a := ""
         b := ""
 
-        a_reqs, a_resps = http_serve("{PORT}", "POST", "/a")
-        b_reqs, b_resps = http_serve("{PORT}", "POST", "/b")
+        run std::http::serve(port="{PORT}", method="POST", path="/a") as http_a_resps
+        http_a_resps_replies: Feed(http_api::Response)
+        a_reqs = [request.body() for request in http_a_resps::requests]
+        run std::http::serve(port="{PORT}", method="POST", path="/b") as http_b_resps
+        http_b_resps_replies: Feed(http_api::Response)
+        b_reqs = [request.body() for request in http_b_resps::requests]
 
         for y in b_reqs:
             a := a + y + "\n"
-            b_resps << a
+            http_b_resps_replies << http_api::ok_text(a)
 
         for x in a_reqs:
             b := b + x + "\n"
-            a_resps << b
+            http_a_resps_replies << http_api::ok_text(b)
+        http_a_resps::respond(http_a_resps_replies)
+        http_b_resps::respond(http_b_resps_replies)
     "#};
 
     pub const ONE_TRANSACTIONAL_LOOP: &str = indoc! {r#"
-        set_a, ok_a = http_serve("{PORT}", "POST", "/a")
-        set_b, ok_b = http_serve("{PORT}", "POST", "/b")
-        get_a, out_a = http_serve("{PORT}", "GET", "/ga")
+        import std::http as http_api
+        run std::http::serve(port="{PORT}", method="POST", path="/a") as http_ok_a
+        http_ok_a_replies: Feed(http_api::Response)
+        set_a = [request.body() for request in http_ok_a::requests]
+        run std::http::serve(port="{PORT}", method="POST", path="/b") as http_ok_b
+        http_ok_b_replies: Feed(http_api::Response)
+        set_b = [request.body() for request in http_ok_b::requests]
+        run std::http::serve(port="{PORT}", method="GET", path="/ga") as http_out_a
+        http_out_a_replies: Feed(http_api::Response)
+        get_a = [request.body() for request in http_out_a::requests]
 
-        x: Mut(String, Txn) := ""
+        x: Cell(String) := ""
 
         for m in set_a:
             with begin():
                 x := x + m
-            ok_a << "ok\n"
+            http_ok_a_replies << http_api::ok_text("ok\n")
 
         for r in get_a:
             with begin():
-                out_a << x
+                http_out_a_replies << http_api::ok_text(x)
 
         for m in set_b:
-            ok_b << "b\n"
+            http_ok_b_replies << http_api::ok_text("b\n")
+        http_ok_a::respond(http_ok_a_replies)
+        http_ok_b::respond(http_ok_b_replies)
+        http_out_a::respond(http_out_a_replies)
     "#};
 
     pub const ONE_TRANSACTIONAL_LOOP_BOTH: &str = indoc! {r#"
-        set_a, ok_a = http_serve("{PORT}", "POST", "/a")
-        set_b, ok_b = http_serve("{PORT}", "POST", "/b")
-        get_a, out_a = http_serve("{PORT}", "GET", "/ga")
-        get_b, out_b = http_serve("{PORT}", "GET", "/gb")
+        import std::http as http_api
+        run std::http::serve(port="{PORT}", method="POST", path="/a") as http_ok_a
+        http_ok_a_replies: Feed(http_api::Response)
+        set_a = [request.body() for request in http_ok_a::requests]
+        run std::http::serve(port="{PORT}", method="POST", path="/b") as http_ok_b
+        http_ok_b_replies: Feed(http_api::Response)
+        set_b = [request.body() for request in http_ok_b::requests]
+        run std::http::serve(port="{PORT}", method="GET", path="/ga") as http_out_a
+        http_out_a_replies: Feed(http_api::Response)
+        get_a = [request.body() for request in http_out_a::requests]
+        run std::http::serve(port="{PORT}", method="GET", path="/gb") as http_out_b
+        http_out_b_replies: Feed(http_api::Response)
+        get_b = [request.body() for request in http_out_b::requests]
 
-        x: Mut(String, Txn) := ""
-        y: Mut(String, Txn) := ""
+        x: Cell(String) := ""
+        y: Cell(String) := ""
 
         for m in set_a:
             with begin():
                 x := x + m
-            ok_a << "ok\n"
+            http_ok_a_replies << http_api::ok_text("ok\n")
 
         for r in get_a:
             with begin():
-                out_a << x
+                http_out_a_replies << http_api::ok_text(x)
 
         for m in set_b:
             with begin():
                 y := y + m
-            ok_b << "ok\n"
+            http_ok_b_replies << http_api::ok_text("ok\n")
 
         for r in get_b:
             with begin():
-                out_b << y
+                http_out_b_replies << http_api::ok_text(y)
+        http_ok_a::respond(http_ok_a_replies)
+        http_ok_b::respond(http_ok_b_replies)
+        http_out_a::respond(http_out_a_replies)
+        http_out_b::respond(http_out_b_replies)
     "#};
 
     pub const TWO_TRANSACTIONS: &str = indoc! {r#"
-        set_a, ok_a = http_serve("{PORT}", "POST", "/a")
-        set_b, ok_b = http_serve("{PORT}", "POST", "/b")
-        get_a, out_a = http_serve("{PORT}", "GET", "/ga")
-        get_b, out_b = http_serve("{PORT}", "GET", "/gb")
+        import std::http as http_api
+        run std::http::serve(port="{PORT}", method="POST", path="/a") as http_ok_a
+        http_ok_a_replies: Feed(http_api::Response)
+        set_a = [request.body() for request in http_ok_a::requests]
+        run std::http::serve(port="{PORT}", method="POST", path="/b") as http_ok_b
+        http_ok_b_replies: Feed(http_api::Response)
+        set_b = [request.body() for request in http_ok_b::requests]
+        run std::http::serve(port="{PORT}", method="GET", path="/ga") as http_out_a
+        http_out_a_replies: Feed(http_api::Response)
+        get_a = [request.body() for request in http_out_a::requests]
+        run std::http::serve(port="{PORT}", method="GET", path="/gb") as http_out_b
+        http_out_b_replies: Feed(http_api::Response)
+        get_b = [request.body() for request in http_out_b::requests]
 
-        x: Mut(String, Txn) := ""
-        y: Mut(String, Txn) := ""
+        x: Cell(String) := ""
+        y: Cell(String) := ""
 
         for m in set_a:
             with begin():
                 x := x + m
-            ok_a << "ok\n"
+            http_ok_a_replies << http_api::ok_text("ok\n")
 
         for r in get_a:
             with begin():
-                out_a << x
+                http_out_a_replies << http_api::ok_text(x)
 
         for m in set_b:
             with begin():
                 y := y + m
-            ok_b << "ok\n"
+            http_ok_b_replies << http_api::ok_text("ok\n")
 
         for r in get_b:
             with begin():
-                out_b << y
+                http_out_b_replies << http_api::ok_text(y)
+        http_ok_a::respond(http_ok_a_replies)
+        http_ok_b::respond(http_ok_b_replies)
+        http_out_a::respond(http_out_a_replies)
+        http_out_b::respond(http_out_b_replies)
     "#};
 
     pub const TWO_TRANSACTIONS_SWAPPED: &str = indoc! {r#"
-        set_a, ok_a = http_serve("{PORT}", "POST", "/a")
-        set_b, ok_b = http_serve("{PORT}", "POST", "/b")
-        get_a, out_a = http_serve("{PORT}", "GET", "/ga")
-        get_b, out_b = http_serve("{PORT}", "GET", "/gb")
+        import std::http as http_api
+        run std::http::serve(port="{PORT}", method="POST", path="/a") as http_ok_a
+        http_ok_a_replies: Feed(http_api::Response)
+        set_a = [request.body() for request in http_ok_a::requests]
+        run std::http::serve(port="{PORT}", method="POST", path="/b") as http_ok_b
+        http_ok_b_replies: Feed(http_api::Response)
+        set_b = [request.body() for request in http_ok_b::requests]
+        run std::http::serve(port="{PORT}", method="GET", path="/ga") as http_out_a
+        http_out_a_replies: Feed(http_api::Response)
+        get_a = [request.body() for request in http_out_a::requests]
+        run std::http::serve(port="{PORT}", method="GET", path="/gb") as http_out_b
+        http_out_b_replies: Feed(http_api::Response)
+        get_b = [request.body() for request in http_out_b::requests]
 
-        x: Mut(String, Txn) := ""
-        y: Mut(String, Txn) := ""
+        x: Cell(String) := ""
+        y: Cell(String) := ""
 
         for m in set_b:
             with begin():
                 x := x + m
-            ok_b << "ok\n"
+            http_ok_b_replies << http_api::ok_text("ok\n")
 
         for r in get_a:
             with begin():
-                out_a << x
+                http_out_a_replies << http_api::ok_text(x)
 
         for m in set_a:
             with begin():
                 y := y + m
-            ok_a << "ok\n"
+            http_ok_a_replies << http_api::ok_text("ok\n")
 
         for r in get_b:
             with begin():
-                out_b << y
+                http_out_b_replies << http_api::ok_text(y)
+        http_ok_a::respond(http_ok_a_replies)
+        http_ok_b::respond(http_ok_b_replies)
+        http_out_a::respond(http_out_a_replies)
+        http_out_b::respond(http_out_b_replies)
     "#};
 
     pub const TWO_TRANSACTIONS_ONE_WRITER_EDITED: &str = indoc! {r#"
-        set_a, ok_a = http_serve("{PORT}", "POST", "/a")
-        set_b, ok_b = http_serve("{PORT}", "POST", "/b")
-        get_a, out_a = http_serve("{PORT}", "GET", "/ga")
-        get_b, out_b = http_serve("{PORT}", "GET", "/gb")
+        import std::http as http_api
+        run std::http::serve(port="{PORT}", method="POST", path="/a") as http_ok_a
+        http_ok_a_replies: Feed(http_api::Response)
+        set_a = [request.body() for request in http_ok_a::requests]
+        run std::http::serve(port="{PORT}", method="POST", path="/b") as http_ok_b
+        http_ok_b_replies: Feed(http_api::Response)
+        set_b = [request.body() for request in http_ok_b::requests]
+        run std::http::serve(port="{PORT}", method="GET", path="/ga") as http_out_a
+        http_out_a_replies: Feed(http_api::Response)
+        get_a = [request.body() for request in http_out_a::requests]
+        run std::http::serve(port="{PORT}", method="GET", path="/gb") as http_out_b
+        http_out_b_replies: Feed(http_api::Response)
+        get_b = [request.body() for request in http_out_b::requests]
 
-        x: Mut(String, Txn) := ""
-        y: Mut(String, Txn) := ""
+        x: Cell(String) := ""
+        y: Cell(String) := ""
 
         for m in set_a:
             with begin():
                 x := x + "-" + m
-            ok_a << "ok\n"
+            http_ok_a_replies << http_api::ok_text("ok\n")
 
         for r in get_a:
             with begin():
-                out_a << x
+                http_out_a_replies << http_api::ok_text(x)
 
         for m in set_b:
             with begin():
                 y := y + m
-            ok_b << "ok\n"
+            http_ok_b_replies << http_api::ok_text("ok\n")
 
         for r in get_b:
             with begin():
-                out_b << y
+                http_out_b_replies << http_api::ok_text(y)
+        http_ok_a::respond(http_ok_a_replies)
+        http_ok_b::respond(http_ok_b_replies)
+        http_out_a::respond(http_out_a_replies)
+        http_out_b::respond(http_out_b_replies)
     "#};
 
     /// A loop folding a view over its own request source: `seen` is a
@@ -844,45 +1116,63 @@ pub(crate) mod fixtures {
     /// The base for the two cases about a loop that cannot read its collection
     /// from the start.
     pub(crate) const VIEW_FOLD: &str = indoc! {r#"
-        bump_reqs, bump_resps = http_serve("{PORT}", "POST", "/bump")
+        import std::http as http_api
+        run std::http::serve(port="{PORT}", method="POST", path="/bump") as http_bump_resps
+        http_bump_resps_replies: Feed(http_api::Response)
+        bump_reqs = [request.body() for request in http_bump_resps::requests]
         seen = [r + "!" for r in bump_reqs]
         n := ""
         for x in seen:
             n := n + x
-            bump_resps << n
+            http_bump_resps_replies << http_api::ok_text(n)
+        http_bump_resps::respond(http_bump_resps_replies)
     "#};
 
     /// [`VIEW_FOLD`] with `n` moved to a loop of its own and the `seen` loop
     /// carrying a new variable instead. The `seen` loop then carries nothing, so
     /// it would read `seen` from the beginning — which is the refusal.
     pub(crate) const VIEW_FOLD_REVARIABLED: &str = indoc! {r#"
-        bump_reqs, bump_resps = http_serve("{PORT}", "POST", "/bump")
-        tick_reqs, tick_resps = http_serve("{PORT}", "POST", "/tick")
+        import std::http as http_api
+        run std::http::serve(port="{PORT}", method="POST", path="/bump") as http_bump_resps
+        http_bump_resps_replies: Feed(http_api::Response)
+        bump_reqs = [request.body() for request in http_bump_resps::requests]
+        run std::http::serve(port="{PORT}", method="POST", path="/tick") as http_tick_resps
+        http_tick_resps_replies: Feed(http_api::Response)
+        tick_reqs = [request.body() for request in http_tick_resps::requests]
         seen = [r + "!" for r in bump_reqs]
         m := ""
         for x in seen:
             m := m + x
-            bump_resps << m
+            http_bump_resps_replies << http_api::ok_text(m)
         n := ""
         for z in tick_reqs:
             n := n + z
-            tick_resps << n
+            http_tick_resps_replies << http_api::ok_text(n)
+        http_bump_resps::respond(http_bump_resps_replies)
+        http_tick_resps::respond(http_tick_resps_replies)
     "#};
 
     /// [`VIEW_FOLD`] plus a loop over a second route. The added loop reads a
     /// source rather than a collection, so it starts where that source is.
     pub(crate) const VIEW_FOLD_SECOND_ROUTE: &str = indoc! {r#"
-        bump_reqs, bump_resps = http_serve("{PORT}", "POST", "/bump")
-        tick_reqs, tick_resps = http_serve("{PORT}", "POST", "/tick")
+        import std::http as http_api
+        run std::http::serve(port="{PORT}", method="POST", path="/bump") as http_bump_resps
+        http_bump_resps_replies: Feed(http_api::Response)
+        bump_reqs = [request.body() for request in http_bump_resps::requests]
+        run std::http::serve(port="{PORT}", method="POST", path="/tick") as http_tick_resps
+        http_tick_resps_replies: Feed(http_api::Response)
+        tick_reqs = [request.body() for request in http_tick_resps::requests]
         seen = [r + "!" for r in bump_reqs]
         n := ""
         for x in seen:
             n := n + x
-            bump_resps << n
+            http_bump_resps_replies << http_api::ok_text(n)
         t := ""
         for z in tick_reqs:
             t := t + z
-            tick_resps << t
+            http_tick_resps_replies << http_api::ok_text(t)
+        http_bump_resps::respond(http_bump_resps_replies)
+        http_tick_resps::respond(http_tick_resps_replies)
     "#};
 }
 
@@ -1023,9 +1313,7 @@ pub(crate) fn int_value_across_a_reload_over_a_live_source(
     v2: &str,
     before: &[i64],
     after: &[i64],
-) -> i64 {
-    use std::{cell::RefCell, rc::Rc};
-
+) -> cambra::int::Int {
     use cambra::{
         ccl::load::LoadedProgram,
         ccl::{Type, context::GlobalContext},
@@ -1036,50 +1324,108 @@ pub(crate) fn int_value_across_a_reload_over_a_live_source(
     use super::serving::no_main;
 
     let mut ctx = GlobalContext::default();
-    let source = Rc::new(RefCell::new(TestDataSource::new(
+    let source = TestDataSource::new(
         "source1",
         Type::Base(BaseType::Int),
         Extent::Base(BaseType::Int),
-    )));
+    );
     ctx.register_source(source.clone());
     let rows = |from: usize, values: &[i64]| -> Vec<(Value, Value)> {
         values
             .iter()
             .enumerate()
-            .map(|(i, v)| (Value::uint_from_row(from + i), Value::Int(*v)))
+            .map(|(i, v)| (Value::uint_from_row(from + i), Value::int(*v)))
             .collect()
     };
-    let pull = |ctx: &mut GlobalContext, live: &mut LiveProgram| -> Tile {
-        ctx.scheduler().check_for_notifications();
-        let producer = live
-            .main_producer_mut(MAIN_BRANCH)
-            .expect("the program's value is pulled");
-        producer.get(producer.tiling().universal_guard())
+    let pull = |_ctx: &mut GlobalContext, live: &mut LiveProgram| -> Tile {
+        crate::it::serving::run_branch_to_idle(live, MAIN_BRANCH)
     };
 
     let mut live =
         LiveProgram::start(&mut ctx, &LoadedProgram::test(v1), &no_main).expect("v1 compiles");
-    source.borrow_mut().add_data(&rows(0, before));
     source
-        .borrow_mut()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .add_data(&rows(0, before));
+    source
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::at_or_below(Value::uint_from_row(
             before.len() - 1,
         )));
-    for _ in 0..20 {
-        pull(&mut ctx, &mut live);
-    }
+    pull(&mut ctx, &mut live);
     live.reload(&mut ctx, MAIN_BRANCH, &LoadedProgram::test(v2), &no_main)
         .expect("v2 replaces v1");
-    source.borrow_mut().add_data(&rows(before.len(), after));
-    source.borrow_mut().set_yield_predicate(Predicate::True);
-    for _ in 0..500 {
-        let tile = pull(&mut ctx, &mut live);
-        if tile.is_terminal() {
-            let Tile::Scalar(ColumnValue::Ints(v)) = tile else {
-                panic!("an integer value, got {tile:?}");
-            };
-            return v[0];
-        }
+    source
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .add_data(&rows(before.len(), after));
+    source
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set_yield_predicate(Predicate::True);
+    let tile = pull(&mut ctx, &mut live);
+    assert!(
+        tile.is_terminal(),
+        "the replacement settles after its source closes"
+    );
+    let Tile::Scalar(ColumnValue::Ints(v)) = tile else {
+        panic!("an integer value")
+    };
+    v.get(0).expect("the final integer")
+}
+
+pub(super) fn source_prefix(
+    ctx: &mut GlobalContext,
+    values: &[Value],
+    cut: usize,
+    ty: cambra::ccl::BaseType,
+) -> cambra::ccl::SourceDefinition<cambra::interpreter::TestDataSource> {
+    use cambra::interpreter::{BaseType, Extent, Predicate, TestDataSource};
+    let source = TestDataSource::new(
+        "source1",
+        cambra::ccl::Type::Base(ty.clone()),
+        Extent::Base(match ty {
+            BaseType::String => BaseType::String,
+            _ => BaseType::Int,
+        }),
+    );
+    ctx.register_source(source.clone());
+    let rows: Vec<_> = values[..cut]
+        .iter()
+        .enumerate()
+        .map(|(i, value)| (Value::uint_from_row(i), value.clone()))
+        .collect();
+    source
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .add_data(&rows);
+    if cut > 0 {
+        source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .set_yield_predicate(Predicate::at_or_below(Value::uint_from_row(cut - 1)));
     }
-    panic!("the replacement never settled");
+    source
+}
+
+pub(super) fn finish_source(
+    source: &cambra::ccl::SourceDefinition<cambra::interpreter::TestDataSource>,
+    values: &[Value],
+    cut: usize,
+) {
+    let rows: Vec<_> = values
+        .iter()
+        .enumerate()
+        .skip(cut)
+        .map(|(i, value)| (Value::uint_from_row(i), value.clone()))
+        .collect();
+    source
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .add_data(&rows);
+    source
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set_yield_predicate(cambra::interpreter::Predicate::True);
 }

@@ -17,31 +17,63 @@ use cambra::ccl::comprehension;
 use cambra::ccl::context::{GlobalContext, compile_program};
 use cambra::ccl::infer::{TypeInferenceContext, infer};
 use cambra::ccl::load::LoadedProgram;
-use cambra::ccl::lower::{LoweringContext, lower_stmts};
+use cambra::ccl::lower::LoweringContext;
 use cambra::ccl::opaque_output;
 use cambra::ccl::symbolic::symbolic;
 use cambra::ccl::uniquify;
 use cambra::ccl::{BaseType, Expr, Lit, Refinement, Type, TypedExprNode};
-use cambra::chl_parser;
-use cambra::chl_parser::FileId;
 use indoc::indoc;
 use std::rc::Rc;
 
-/// Parse → lower → uniquify → comprehension → opaque output → infer `code` (the
-/// pipeline prefix through type inference; comprehensions over literals need no
-/// source registration).
-fn infer_source(code: &str) -> Expr {
-    let module = chl_parser::parse_module(FileId::ROOT, code)
-        .value
-        .expect("parse should succeed");
+/// Lower `code` and return the tree at inference's input with its program's instances.
+fn lower_source(code: &str) -> (Expr, TypeInferenceContext) {
     let mut lctx = LoweringContext::default();
-    let mut expr = lower_stmts(&module, &mut lctx)
+    let expr = crate::ccl::lower::modules::lower_program(&LoadedProgram::test(code), &mut lctx)
         .value
         .expect("lowering should succeed");
-    expr = opaque_output::run(comprehension::run(uniquify::run(expr), lctx.shared_holes()));
-    let mut ictx = TypeInferenceContext::new();
+    let expr = opaque_output::run(comprehension::run(uniquify::run(expr), lctx.shared_holes()));
+    (
+        expr,
+        TypeInferenceContext::with_instances(lctx.take_instances()),
+    )
+}
+
+fn infer_source(code: &str) -> Expr {
+    let (mut expr, mut ictx) = lower_source(code);
     infer(&mut expr, &mut ictx).expect("inference should succeed");
     expr
+}
+
+/// A run that fails leaves no node's capabilities a variable, a predicate's nodes included: the
+/// passes after a failed inference still read the tree (`src/ccl/design/type-inference.md`,
+/// "Capabilities on every expression").
+#[test]
+fn a_failed_run_leaves_no_capability_variable() {
+    use cambra::ccl::capabilities::Repr;
+    fn unsettled(e: &Expr, seen: &mut std::collections::HashSet<*const Expr>) -> usize {
+        let here = [&e.capabilities, &e.own_capabilities]
+            .iter()
+            .filter(|c| matches!(c.repr(), Repr::Var(_)))
+            .count();
+        let mut below = 0;
+        e.walk_held_terms(&mut |term| {
+            if seen.insert(Rc::as_ptr(term)) {
+                below += unsettled(term, seen);
+            }
+        });
+        e.walk_children(|c| below += unsettled(c, seen));
+        here + below
+    }
+    let (mut expr, mut ictx) = lower_source(indoc! {r#"
+        ys = [a for a in [1, 2, 3, 4] if a < 3]
+        z = 1 + "a"
+        ys
+    "#});
+    assert!(
+        infer(&mut expr, &mut ictx).is_err(),
+        "`1 + \"a\"` is refused"
+    );
+    assert_eq!(unsettled(&expr, &mut std::collections::HashSet::new()), 0);
 }
 
 /// Group `expr`'s `Rc`-distinct refinements by `Refinement`'s own (structural,
@@ -235,7 +267,7 @@ fn refined_int() -> Type {
 /// conversion) reads the predicate from `target`.
 #[test]
 fn metric_counts_predicate_on_cast_target() {
-    let expr = Expr::cast(Expr::lit(Lit::Int(1)), refined_int());
+    let expr = Expr::cast(Expr::lit(Lit::int(1)), refined_int());
     assert_eq!(distinct_predicate_rcs(&expr), 1);
 }
 
@@ -257,7 +289,7 @@ fn metric_counts_predicate_on_let_binding_slot() {
     let mut expr = Expr::let_bind(
         "x",
         Occurrence::mint(),
-        Expr::lit(Lit::Int(1)).with_ty(refined_int()),
+        Expr::lit(Lit::int(1)).with_ty(refined_int()),
         Expr::var("x"),
     );
     if let TypedExprNode::Let { bound_expr, .. } = &mut expr.node {

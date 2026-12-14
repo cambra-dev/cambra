@@ -23,7 +23,7 @@ const SHOP: &str = indoc! {"
     pub type Tag = Int
     pub def Tag::rate(self) => Int:
         max_rate
-    visits: Mut(Int, Txn) := 0
+    visits: Cell(Int) := 0
 "};
 
 /// [`SHOP`] without its state, so it is imported.
@@ -41,7 +41,7 @@ const MID: &str = indoc! {"
     const param r: Int
     run shop(max_rate=r + 1) as s
     pub t = s::Tag::new(1)
-    visits: Mut(Int, Txn) := 0
+    visits: Cell(Int) := 0
 "};
 
 /// A binding whose definition is built from literals, constants, operators and the fields of
@@ -81,7 +81,47 @@ const MID: &str = indoc! {"
 )]
 #[timeout(Duration::from_secs(10))]
 fn a_constant_has_the_value_it_computes(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
+}
+
+/// A root `const` parameter's default past `i64` is that integer, and so is a constant computed
+/// from it.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+fn a_root_parameter_past_i64_has_the_value_it_computes() {
+    check_scalar(
+        indoc! {"
+            const param n: Int = 9223372036854775808
+            m = n * n
+            m
+        "},
+        Value::Int("85070591730234615865843651857942052864".parse().unwrap()),
+    );
+}
+
+/// Lowering settles a constant body for every `def`, and a call in a body stays a call. Each
+/// `def` here calls the one below twice on its result; a body that inlined each call's function
+/// over its argument would square at each level, past any memory by the sixth.
+#[test]
+fn a_def_calling_another_twice_keeps_its_constant_body_the_size_it_is_written() {
+    check_scalar(
+        indoc! {"
+            def f0(x: Int) => Int:
+                x + x
+            def f1(x: Int) => Int:
+                f0(f0(x))
+            def f2(x: Int) => Int:
+                f1(f1(x))
+            def f3(x: Int) => Int:
+                f2(f2(x))
+            def f4(x: Int) => Int:
+                f3(f3(x))
+            def f5(x: Int) => Int:
+                f4(f4(x))
+            1
+        "},
+        Value::int(1),
+    );
 }
 
 /// A binding whose definition is not a constant is an ordinary value wherever no constant is
@@ -95,15 +135,15 @@ fn a_binding_no_constant_requires_is_any_value() {
             limit = total + 1
             limit
         "},
-        Value::Int(1),
+        Value::int(1),
     );
 }
 
 /// A binding read where a constant is required is refused at the read when its definition
 /// is not a constant, with what the definition reads beside it: a value parameter without
 /// `const`, a mutable variable, a call of a function whose body reads a value the run
-/// computes, states a requirement or takes a mutable variable, a builtin's call, a
-/// comprehension, or an operation with no value.
+/// computes or takes a mutable variable, a builtin's call, a comprehension, or an operation with
+/// no value.
 #[rstest]
 #[case::parameter(
     indoc! {"
@@ -129,15 +169,6 @@ fn a_binding_no_constant_requires_is_any_value() {
     "`f` may not be called in a constant"
 )]
 #[case::call_of_a_builtin("limit = sum([1, 2])\n", "builtins are not supported yet")]
-#[case::call_of_a_function_stating_a_requirement(
-    indoc! {"
-        def f(x: Int) => Int requires Transaction:
-            x
-        limit = f(1)
-    "},
-    "this function requires what its clause states, and a function called in a constant \
-     requires and causes nothing"
-)]
 #[case::call_of_a_function_taking_a_mutable_variable(
     indoc! {"
         def f(p: Mut(Int)) => Int:
@@ -162,6 +193,96 @@ fn a_constant_reads_only_constants(#[case] binding: &str, #[case] why: &str) {
         "{errors}"
     );
     assert!(errors.contains(why), "{errors}");
+}
+
+/// A constant too large to compute is refused with its operands named by their size: printing
+/// their digits would print hundreds of kilobytes.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+fn a_constant_too_large_to_compute_names_its_operands_by_size() {
+    let errors = compile_errors(&program(
+        indoc! {"
+            a = 2 ** 524000
+            limit = a * a
+            type T = {Int where _ <= limit}
+            T::new(0).extract()
+        "},
+        &[],
+    ));
+    assert!(
+        errors.contains(
+            "`*` of an integer of 524001 bits and an integer of 524001 bits is too large to \
+             compute at compile time"
+        ),
+        "{errors}"
+    );
+    assert!(errors.len() < 4096, "{} bytes of errors", errors.len());
+}
+
+/// A function a constant calls requires and causes nothing, which inference states: a read that
+/// requires a constant is refused when its term calls a function whose clause or parameter type
+/// requires or causes something.
+#[rstest]
+#[case::an_effect_its_clause_states(
+    indoc! {"
+        out: Feed(Int)
+        def f(x: Int) => Int causes Append(out):
+            x
+        limit = f(1)
+        type T = {Int where _ <= limit}
+        T::new(0).extract()
+    "},
+    "this must be a constant, and `f`, which it calls, causes Append(out)"
+)]
+#[case::a_read_its_parameter_type_makes(
+    indoc! {"
+        t := 0
+        def f(n: {Int where _ <= t or True}) => Int:
+            n
+        limit = f(1)
+        type T = {Int where _ <= limit}
+        T::new(0).extract()
+    "},
+    "this must be a constant, and `f`, which it calls, requires Read(t)"
+)]
+#[case::a_run_argument(
+    indoc! {"
+        out: Feed(Int)
+        def f(x: Int) => Int causes Append(out):
+            x
+        run shop(max_rate=f(5)) as eu
+        1
+    "},
+    "this must be a constant, and `f`, which it calls, causes Append(out)"
+)]
+#[timeout(Duration::from_secs(10))]
+fn a_function_a_constant_calls_requires_and_causes_nothing(#[case] root: &str, #[case] why: &str) {
+    let errors = compile_errors(&program(root, &[("shop", SHOP)]));
+    assert!(errors.contains(why), "{errors}");
+}
+
+/// A function another module exports, which a constant calls through that module's interface,
+/// requires and causes nothing as the exporting module's check infers.
+#[test]
+fn another_modules_function_a_constant_calls_requires_and_causes_nothing() {
+    let cfg = indoc! {"
+        pub def g(x: Int) => Int requires Transaction:
+            x
+    "};
+    let root = indoc! {"
+        import cfg
+        run shop(max_rate=cfg::g(5)) as eu
+        1
+    "};
+    let checked = check_program(
+        &mut GlobalContext::default(),
+        &program(root, &[("shop", SHOP), ("cfg", cfg)]),
+    );
+    let errors = format!("{:?}", checked.expect_err("the run's argument is refused"));
+    assert!(
+        errors.contains("this must be a constant, and `g`, which it calls, requires Transaction"),
+        "{errors}"
+    );
 }
 
 /// `const` marks only a value parameter: not a binding, which is a constant when its
@@ -227,7 +348,7 @@ fn a_declaration_refines_by_a_constant(
     #[case] program: cambra::ccl::load::LoadedProgram,
     #[case] expected: i64,
 ) {
-    check_program_scalar(&program, Value::Int(expected));
+    check_program_scalar(&program, Value::int(expected));
 }
 
 /// A construction the constant's value refuses is refused, and so is a refinement naming an
@@ -375,8 +496,51 @@ fn a_run_gives_its_constant_a_value(#[case] root: &str, #[case] expected: i64) {
                 ),
             ],
         ),
-        Value::Int(expected),
+        Value::int(expected),
     );
+}
+
+/// A `const` argument past `i64` is the integer it writes: the type it reaches refines by it,
+/// refuses a value one past it, and is the type a run whose argument computes the same integer
+/// reaches.
+#[rstest]
+#[case::refines(
+    indoc! {"
+        run shop(max_rate=9223372036854775808) as eu
+        eu::Capped::new(18446744073709551616).extract()
+    "},
+    Ok("18446744073709551616")
+)]
+#[case::refuses_one_past(
+    indoc! {"
+        run shop(max_rate=9223372036854775808) as eu
+        eu::Capped::new(18446744073709551617).extract()
+    "},
+    Err("expected {Int where _ <= 18446744073709551616}")
+)]
+#[case::one_value(
+    indoc! {"
+        run shop(max_rate=9223372036854775808) as eu
+        run shop(max_rate=9223372036854775807 + 1) as us
+        def f(c: eu::Capped) => Int:
+            c.extract()
+        f(us::Capped::new(3))
+    "},
+    Ok("3")
+)]
+#[timeout(Duration::from_secs(10))]
+fn a_constant_past_i64_is_the_integer_it_writes(
+    #[case] root: &str,
+    #[case] expected: Result<&str, &str>,
+) {
+    let program = program(root, &[("shop", SHOP)]);
+    match expected {
+        Ok(value) => check_program_scalar(&program, Value::Int(value.parse().unwrap())),
+        Err(needle) => {
+            let errors = compile_errors(&program);
+            assert!(errors.contains(needle), "{errors}");
+        }
+    }
 }
 
 /// A construction the run's value refuses is refused, and an argument for a `const`
@@ -457,7 +621,7 @@ fn runs_with_one_value_reach_one_type(
     #[case] modules: &[(&str, &str)],
     #[case] expected: i64,
 ) {
-    check_program_scalar(&program(root, modules), Value::Int(expected));
+    check_program_scalar(&program(root, modules), Value::int(expected));
 }
 
 /// Imports and runs given different values reach different types, through a refinement or
@@ -537,7 +701,7 @@ const CALC: &str = indoc! {"
     const param d: Int
     pub q = 10 // d if d != 0 else 0
     pub big = d != 0 and 10 // d > 1
-    visits: Mut(Int, Txn) := 0
+    visits: Cell(Int) := 0
 "};
 
 /// A run's value decides a condition or a boolean operation, which leaves the other operand
@@ -562,7 +726,7 @@ const CALC: &str = indoc! {"
 )]
 #[timeout(Duration::from_secs(10))]
 fn a_runs_value_decides_what_a_constant_reads(#[case] root: &str, #[case] expected: i64) {
-    check_program_scalar(&program(root, &[("calc", CALC)]), Value::Int(expected));
+    check_program_scalar(&program(root, &[("calc", CALC)]), Value::int(expected));
 }
 
 /// The module a ternary constant's refinement is declared in.
@@ -570,7 +734,7 @@ const TIERS: &str = indoc! {"
     const param m: Int
     lim = 10 if m > 3 else 1
     pub type T = {Int where _ <= lim}
-    visits: Mut(Int, Txn) := 0
+    visits: Cell(Int) := 0
 "};
 
 /// A declaration's refinement reads a ternary over a `const` parameter, which takes the arm
@@ -592,7 +756,7 @@ const TIERS: &str = indoc! {"
 )]
 #[timeout(Duration::from_secs(10))]
 fn a_refinement_reads_a_ternary_constant(#[case] root: &str, #[case] expected: i64) {
-    check_program_scalar(&program(root, &[("tiers", TIERS)]), Value::Int(expected));
+    check_program_scalar(&program(root, &[("tiers", TIERS)]), Value::int(expected));
 }
 
 #[rstest]
@@ -658,10 +822,14 @@ fn a_refinement_reading_a_tuple_constant_is_refused(#[case] pairs: &str) {
     p
 "})]
 #[case::route(indoc! {r#"
+    import std::http as http_api
     port = 1 // 0
-    reqs, resps = http_serve(port, "GET", "/x")
+    run std::http::serve(port=port, method="GET", path="/x") as http_resps
+    http_resps_replies: Feed(http_api::Response)
+    reqs = [request.body() for request in http_resps::requests]
     for r in reqs:
-        resps << "x"
+        http_resps_replies << http_api::ok_text("x")
+    http_resps::respond(http_resps_replies)
 "#})]
 #[case::imported(indoc! {"
     import cfg
@@ -703,7 +871,7 @@ const ORDERS_RUN: &str = indoc! {"
         match o:
             case Order::placed(a):
                 a.extract()
-    visits: Mut(Int, Txn) := 0
+    visits: Cell(Int) := 0
 "};
 
 /// A type that reaches a `const` parameter through another type takes each run's value for
@@ -721,7 +889,7 @@ const ORDERS_RUN: &str = indoc! {"
 fn a_type_reaches_a_constant_through_another_type(#[case] root: &str) {
     check_program_scalar(
         &program(root, &[("orders", ORDERS), ("ledger", ORDERS_RUN)]),
-        Value::Int(5),
+        Value::int(5),
     );
 }
 

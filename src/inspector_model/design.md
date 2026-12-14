@@ -19,7 +19,11 @@ compile reads the lowering projection alone.
 | When it runs | once per compiled program, on the inspector's path only |
 | Consumer | `src/inspector_server`, which serves the payload, and the `web` frontend, which renders it |
 | Feature gate | the wire types derive `Serialize` under the default-off `serde` feature; `ci_clippy_serde` is the CI pass that compiles them |
-| `span` | throughout: `{file, start, end}`, the byte range `start..end` of the **CHL source text** of the file `file` indexes in the compilation's `SourceMap`, never an offset into a rendered pane. The payload carries one file, the root, as `source`, so every span in it names the root. A diagnostic located in another file of the compilation names that file in its message and has no span, and a program of several modules gets the degraded payload, whose one diagnostic says the inspector shows one file. Nothing in the payload addresses a pane's text |
+| `span` | throughout: `{file, start, end}`, the byte range `start..end` of the **CHL source text** of the file `file` indexes in the compilation's `SourceMap`, never an offset into a rendered pane. The payload carries one file, the root, as `source`, so every span in it names the root. A diagnostic located in another file of the compilation names that file in its message and has no span, and a program of several modules gets the degraded payload, whose one diagnostic says the inspector shows one file. The std root's files do not count as modules of the program: a node's span in a std module's file does not ship (`wire_spans`), and neither does a definition whose use or binder stands outside the root. Nothing in the payload addresses a pane's text |
+
+The one-file restriction includes embedded std modules, so HTTP module programs currently receive
+this degraded payload. The gallery test compiles these programs through planning before accepting
+that diagnostic, keeping the inspector restriction separate from compiler failures.
 
 ## The usage model
 
@@ -70,12 +74,11 @@ It does not reuse the static lookups. A live read is `node → readings` and a s
 
 ### Probing follows the live route
 
-Probing is on while at least one client holds `/api/live` open, and off otherwise. The switch is
-all or nothing: every producer holds a clone of one `ProbeSlot`, taken from the `Scheduler` it was
-subscribed under, and the driver fills or empties that slot before each pull to match
-`LiveChannel::is_watched`. While the slot is empty a `get` costs one `None` check and the driver
-samples no source windows, so an unwatched `--inspect` run costs what a run without `--inspect`
-does.
+Probing is on while at least one client holds `/api/live` open, and off otherwise. The switch is all
+or nothing: every producer holds a clone of one `ProbeSlot`, taken from the `SubscribeContext` it
+was subscribed under, and the slot is filled or emptied to match `LiveChannel::is_watched`. While the
+slot is empty a `get` costs one atomic load and no source window is sampled, so an unwatched
+`--inspect` run costs what a run without `--inspect` does.
 
 Switching off drops the table and every reading in it, and switching on starts an empty one. A
 client therefore sees what flowed while some client was connected. Switching off also clears the
@@ -84,23 +87,34 @@ nothing until the fresh table's first flow. A client that connects after the run
 receives the `final` frame. It carries readings when a client stayed connected through the end,
 and only the source windows otherwise: nothing pulls after the run.
 
+In pull mode the driver switches probing and publishes between pulls. In a dispatched run a
+publisher thread samples the probe table independently of execution. The execution thread samples
+source windows after polling and before consuming arrivals. Rendering a copied probe table does not
+hold the table lock, so producer reads wait only for the copy, not for frame rendering.
+
+Publication and control service share one boundary. A reload cannot retire producers or advance the
+served version while an earlier probe snapshot can still publish. After a reload, source windows are
+resampled against the new source anchors before publication resumes. A frame can combine readings
+from different execution passes within one version, but cannot relabel an earlier snapshot as the
+new version.
+
 ### A reload of main is followed
 
 Under `--inspect --control`, `/api/snapshot`, the source anchors and every probe frame describe the
 version `main` runs. The payload's `meta.version` and each frame's `version` carry that version's
 number from the branch table (`LiveProgram::program`), which starts at `1`. A payload no run
-produced has `meta.version` `0`: `--inspect-only`, `--dump-snapshot`, a degraded payload, and every
-committed fixture.
+produced has `meta.version` `0`: `--inspect-only`, `--dump-snapshot` and a degraded payload, so
+every payload the frontend's tests read.
 
 The driver compares `main`'s version with the one it follows after each control-port poll. On a
 change it renders the new version's payload into the served snapshot (`ServedSnapshot::replace`),
 re-derives each source's anchors (`source_nodes`), and stamps later frames with the new version
 (`LiveChannel::follow`), in that order. A frame stamped before the payload is installed would send a
-client to refetch the previous one. While probing is on, the same pass publishes a frame whether or
-not any flow arrived. Until then the newest frame carries the previous version's stamp and source
-anchors, and a client that connects is handed it.
-A request in flight finishes on the payload it started with, and the replacement does not wait for
-it, so a client that stops reading cannot stall the driver.
+client to refetch the previous one. While probing is on, the next frame is published whether or not
+any flow arrived: in the same pass in pull mode, and at the publisher's next tick in a dispatched
+run. Until then the newest frame carries the previous version's stamp and source anchors, and a
+client that connects is handed it. A request in flight finishes on the payload it started with, and
+the replacement does not wait for it, so a client that stops reading cannot stall the driver.
 
 A reload keeps some operators and rebuilds the rest. A kept operator keeps its `NodeId`. A rebuilt
 operator mints a fresh one, and the producers it replaced detach their probes at teardown, so no
@@ -122,7 +136,7 @@ it, so the pane's span lookups are off until the two agree again
 ([web/README.md](../../web/README.md#editing-the-program)).
 
 Only `main` is followed. Every branch's producers hold the same `ProbeSlot`, because every branch
-subscribes under the one `Scheduler`
+subscribes under the one `SubscribeContext`
 ([program-evolution.md](../ccl/design/program-evolution.md#the-branch-table)). An operator another
 branch built and `main` does not hold mints a `NodeId` the payload does not contain, so its entries
 arrive in every probe frame and match no pane node. Reloading another branch changes nothing the
@@ -272,7 +286,7 @@ own type, from a binder's type, and from the types of other nodes — so it is o
 table that several child edges name. A table can express that and a nested tree cannot: a tree
 carries a shared subtree once per position that reaches it.
 
-One descent reaches them. `Type::walk_quoted_terms` visits every term riding a type or its nested
+One descent reaches them. `Type::walk_held_terms` visits every term riding a type or its nested
 type children, a refinement's predicate or a witness projection's sum, and the three callers that
 need it project differently from each one: this module's predicate child edges, `collect_tree_ids`'
 id domain, and `predicate_id_collisions`' per-term `Rc` keys. Written out per caller it was the same
@@ -293,31 +307,33 @@ regardless, because the pane links name their ids.
 
 An occurrence is the id the compiler gives a name the IR holds in a field rather than as a node, and
 to the type expression a binder's annotation writes
-([provenance.md](../ccl/design/provenance.md#name-occurrences)). It is one of five kinds:
+([provenance.md](../ccl/design/provenance.md#name-occurrences)). It is one of six kinds:
 
 - a **binding occurrence**, the name a binder introduces: `p` in `def f(p)`;
 - an **applied occurrence** held as a field, a use of a binder bound elsewhere: `out` in `out << v`,
-  which a `Feed`, `Define` or `MutWrite` holds;
+  which a `Feed` or `Define` holds, and the root of the place a `MutWrite` writes or a `Borrow`
+  lends;
 - a **label occurrence**, a record literal's label or a variant constructor's tag: `x` in
   `(x=1, y=2)`;
 - a **head occurrence**, the tag or constructor a `match` arm matches: `rect` in
   `case Shape::rect(w, h)`;
+- a **projection occurrence**, the field key of a place path: `a` in `&s.a` and in `s.a := 1`;
 - an **annotation occurrence**, the type a binder's annotation writes: `String` in
   `x: String = 5`.
 
 A use held as a node, the `g` in `p + g`, is a `Var` and ships as one already, and so does the `.x`
 of a field access. Every pane ships each of its occurrences as an entry of the node table, because
 the pane links name their ids. An occurrence entry is a child of the node that holds it: the
-binding node for a binding or annotation occurrence, the `Feed`, `Define` or `MutWrite` for an
-applied occurrence, the `Record` or `VariantCtor` for a label occurrence, and the `Case` for a head
-occurrence.
+binding node for a binding or annotation occurrence, the `Feed`, `Define`, `MutWrite` or `Borrow`
+for an applied or projection occurrence, the `Record` or `VariantCtor` for a label occurrence, and
+the `Case` for a head occurrence.
 
 A child carries a `kind`:
 
 | `kind` | the child is |
 |---|---|
 | `value` | a value child |
-| `binder`, `use`, `label`, `head` or `annotation` | an occurrence the parent holds, of that kind: binding, applied, label, head or annotation |
+| `binder`, `use`, `label`, `head` or `annotation` | an occurrence the parent holds, of that kind: binding, applied, label, head or annotation; a projection occurrence ships as `label` |
 | `predicate` | a refinement predicate riding one of the parent's type slots |
 
 Children ship value children first, then occurrences in `walk_occurrences` order, then predicates
@@ -336,11 +352,12 @@ An occurrence entry carries the fields every tree node carries:
 | `children` | empty | empty |
 | edge label in a tree pane | `binder` | `use` |
 
-The other three kinds differ in `label` and `type`; every other field is as above:
+The other four kinds differ in `label` and `type`; every other field is as above:
 
 | kind | `label` | `type` | edge label |
 |---|---|---|---|
 | label occurrence (`x` in `(x=1, y=2)`) | `Label(x)` | the type of the entry's value, or of the tag's payload | `label` |
+| projection occurrence (`a` in `&s.a`) | `Projection(a)` | `_` | `label` |
 | head occurrence (`rect` in `case Shape::rect(w, h)`) | `Head(rect)` | the type of the arm's payload binding | `head` |
 | annotation occurrence (`String` in `x: String = 5`) | `Annotation` | the annotation's `Type`, rendered | `annotation` |
 
@@ -354,11 +371,11 @@ binder's type in that pane. The row's edge label is the child's `kind` (`childEd
 The positional queries (`tightestNodeAt`, `typesAt`) include occurrences; a predicate stays excluded
 from them because the tree draws no row for one. `tightestNodeAt` takes a node over an occurrence of
 equal extent. An occurrence the source writes is recorded at the name, narrower than the node
-holding it, so it wins on extent; one the source does not write, such as `__arg_tuple_0`, is
+holding it, so it wins on extent; one the source does not write, such as `__result_0`, is
 recorded at its holder's span and does not take a click on `def` from the lambda that holds it.
 
 Both wire validators check that `kind` is `value`, `predicate`, or one of the five occurrence
-kinds, that an occurrence entry has no children, and that one child edge names each occurrence.
+wire kinds, that an occurrence entry has no children, and that one child edge names each occurrence.
 `kind` replaced a boolean `predicate`, and the five occurrence kinds replaced a single `occurrence`,
 without a [schema version](#the-schema-version) bump, which the rule leaves at 1 while no durable
 consumer exists.
@@ -399,8 +416,8 @@ often as it does in the program.
 | a constructor head the source writes: `rect` in `case Shape::rect(w, h)` | its head occurrence | the constructor's declaration, `NominalCtor.span` |
 | a name lowering resolves in a type or a module path: `Shape` in `s: Shape` | the row's use span | the row's target ([lowering.md](../ccl/design/lowering.md#names-lowering-resolves)) |
 
-A multi-argument function's parameters and a constructor pattern's fields bind nothing:
-`uncurry_params` and `bind_parameters` substitute `__arg_tuple_N ▷ .i` for every use. They resolve
+A constructor pattern's fields bind nothing: `bind_parameters` substitutes a projection of the
+arm's payload, `payload ▷ .i`, for every use. They resolve
 through the projection's two spans, the use on the `Apply` and the declaration on its `Proj` child
 ([ir.md](../ccl/design/ir.md#source-locations-on-substituted-parameter-projections)). The projection is
 identified by its `lower.param_proj` tag, so an author-written `t.0` is not mistaken for one. The
@@ -469,10 +486,9 @@ No bump is due yet. Nothing durable consumes this payload — the frontend is re
 so the version stays at 1 through any change until a consumer exists that an old version could
 reach. The rule above is what a bump means once one does.
 
-The wire is pinned on both sides. The consumer's golden fixtures compare whole payload documents,
-every node id included, so any change re-blesses all of them; its wire validator pins the schema
-number and the pane list as literal lists. Both live in the wire validator, which owns the
-fixture corpus.
+The wire is checked on both sides, over the same fresh dumps of every gallery program. Each side's
+validator pins the schema number and the pane list as literal lists: `wire_check.rs` in the
+backend's tests, and `wireValidate.ts` in the frontend's.
 
 ## Cost
 

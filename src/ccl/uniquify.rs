@@ -60,27 +60,26 @@
 //! reference inference will reject as unbound, or a reserved name resolved
 //! by other means.
 //!
-//! **Mint before copy.** A copy made of a *raw* tree mints distinct uids per
-//! copy here, making α-equivalent copies structurally unequal. A copy that
-//! refinement dedup has to collapse against its origin is therefore made
-//! after this pass: [`crate::ccl::comprehension`] copies each generator source
-//! into its loop-join predicate, and runs after `uniquify`. Lowering's own
-//! copies are made before it: a chained comparison places its middle operand
-//! twice, and a group-by places its collection and key function in its key
-//! domain and its partition. A refinement nested in such a term is one shared
-//! `Rc` across the copies, which `memo` rebuilds once, against whichever copy's
-//! binders it meets first, so a raw copy would leave the others' nested
-//! refinements naming a binder they do not have. Lowering therefore places
-//! these terms through `MintedTerm` (`lower/exprs.rs`), which runs this pass on
-//! the term before taking any copy. This pass treats minted names as settled: minted
+//! **Mint before copy.** Lowering places some terms at several positions: a
+//! chained comparison places its middle operand twice, and a group-by places its
+//! collection and key function in its key domain and its partition. A
+//! refinement nested in such a term is one shared `Rc` across the copies, which
+//! `memo` rebuilds once, against whichever copy's binders it meets first, so a
+//! copy of a raw term would leave the others' nested refinements naming a
+//! binder they do not have. Lowering therefore places these terms through
+//! `MintedTerm` (`lower/exprs.rs`), which runs this pass on the term before
+//! taking any copy, and each copy then renames the binders it introduces,
+//! rebuilding the nested refinements that read them
+//! (`src/ccl/design/type-inference.md`, "Every binder is bound in one place").
+//! [`crate::ccl::comprehension`] runs after this pass and renames its filter
+//! copies the same way. This pass treats minted names as settled: minted
 //! binding sites are not re-minted and push nothing on the environment (their
 //! bound variables are already resolved; their free variables are still raw
 //! and resolve against the environment at the position of each copy), which
-//! makes the pass idempotent. A uid may legitimately occur at several binding
-//! sites — a predicate shared by `Rc` is rebuilt once, and a later copy
-//! preserves uids — so the checked invariant is "every binding site is
-//! minted", not global binder uniqueness. `uncurry_params` in `lower/functions.rs` also
-//! pre-mints tuple binders to carry the parameter spellings diagnostics need.
+//! makes the pass idempotent. A uid occurs at several binding sites only where
+//! one predicate shared by `Rc` rides several type slots, so the checked
+//! invariant here is "every binding site is minted"; inference types each such
+//! occurrence under names of its own.
 
 use std::collections::HashMap;
 
@@ -311,7 +310,7 @@ impl Uniquifier {
                 }
             }
 
-            // The target name is a use of the defer-handle binder
+            // The target name is a use of the feed-place binder
             // (Feed/Define) or of the mutable variable's `let` (MutWrite).
             TypedExprNode::Feed {
                 name_occurrence: _,
@@ -331,22 +330,25 @@ impl Uniquifier {
                 self.expr(value);
             }
 
-            TypedExprNode::MutWrite {
-                name_occurrence: _,
-                name,
-                key,
-                value,
-            } => {
-                if let Some(m) = self.resolve(name) {
-                    *name = m;
+            TypedExprNode::Borrow(place) => {
+                if let Some(m) = self.resolve(&place.root) {
+                    place.root = m;
                 }
-                if let Some(k) = key {
-                    self.expr(k);
+                for key in place.indices_mut() {
+                    self.expr(key);
+                }
+            }
+            TypedExprNode::MutWrite { place, value } => {
+                if let Some(m) = self.resolve(&place.root) {
+                    place.root = m;
+                }
+                for key in place.indices_mut() {
+                    self.expr(key);
                 }
                 self.expr(value);
             }
 
-            TypedExprNode::Lambda { param, body } => {
+            TypedExprNode::Lambda { params, body } => {
                 // The domain half is the param's declared type, so it resolves against the
                 // enclosing scope, alongside `binding_tys`. The codomain half is the body's
                 // type and resolves under the binder. Walking the whole function type before the
@@ -354,16 +356,24 @@ impl Uniquifier {
                 // rebuilt **once**, with every occurrence re-pointed at that rebuild, so a
                 // decision made here is the one the copies visited later under the binder
                 // get too.
+                //
+                // A later parameter's type reads the earlier ones, so each parameter's types
+                // resolve with the parameters before it bound.
                 if let Type::Fun { domain, .. } = &mut e_ty {
                     self.ty(domain);
                 }
-                self.binding_tys(param);
-                let base = self.bind(param);
+                let bases: Vec<_> = params
+                    .iter_mut()
+                    .map(|param| {
+                        self.binding_tys(param);
+                        self.bind(param)
+                    })
+                    .collect();
                 if let Type::Fun { codomain, .. } = &mut e_ty {
                     self.ty(codomain);
                 }
                 self.expr(body);
-                self.unbind(base);
+                bases.into_iter().rev().for_each(|base| self.unbind(base));
             }
 
             // The loop's position and target bind only in the body; the source
@@ -395,6 +405,7 @@ impl Uniquifier {
                 binding,
                 init: e,
                 body,
+                ..
             } => {
                 self.expr(e);
                 self.binding_tys(binding);
@@ -446,6 +457,7 @@ impl Uniquifier {
             TypedExprNode::Case {
                 scrutinee,
                 branches,
+                ..
             } => {
                 if let Some(s) = scrutinee {
                     self.expr(s);
@@ -746,9 +758,10 @@ fn collect_node_ids(expr: &Expr) -> Vec<crate::ccl::provenance::NodeId> {
 }
 
 /// The checked Barendregt invariant at the minting boundary: right after
-/// uniquification every binding site is a [`Name::Unique`]. `Synthetic`
-/// binders don't exist yet (later passes mint them) and the element binder is
-/// never a binding site, so `Unique` is exact here — which is the whole point
+/// uniquification every binding site is a [`Name::Unique`], or an A-normalization
+/// temp lowering binds a group-by's collection to, which is minted fresh.
+/// Other `Synthetic` binders don't exist yet (later passes mint them) and the
+/// element binder is never a binding site, so the check is exact here — which is the whole point
 /// of keeping the variants distinct. Global binder *uniqueness* is deliberately
 /// not asserted — lowering copies pre-minted subtrees (see module docs), so a
 /// uid may occur at several binding sites; the convention is "distinct
@@ -763,7 +776,7 @@ fn assert_all_binders_minted(expr: &Expr) {
         // free — it cannot fall through a wildcard arm.
         e.walk_bound_names(|name| {
             assert!(
-                matches!(name, Name::Unique { .. }),
+                matches!(name, Name::Unique { .. }) || name.is_anf_temp(),
                 "uniquify must mint every binding site to a Unique name; `{name:?}` is not",
             );
         });
@@ -775,19 +788,20 @@ fn assert_all_binders_minted(expr: &Expr) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ccl::Duplicate;
     use crate::ccl::Occurrence;
-    use crate::ccl::lower::{LoweringContext, lower_stmts};
     use crate::ccl::{Expr, Lit, Refinement};
     use crate::chl_parser::ModulePath;
 
     /// Parse and lower a CHL program, *without* uniquifying.
     fn lower_only(code: &str) -> Expr {
-        let mut ctx = LoweringContext::default();
-        let root = chl_parser::FileId::ROOT;
-        let module = chl_parser::parse_module(root, code)
+        let module = chl_parser::parse_module(chl_parser::FileId::ROOT, code)
             .into_result()
             .expect("parse failed");
-        let lowered = lower_stmts(&module, &mut ctx);
+        let lowered = crate::ccl::lower::test_helpers::lower_stmts(
+            &module,
+            &mut crate::ccl::lower::test_helpers::std_context(),
+        );
         assert!(lowered.errors.is_empty(), "{:?}", lowered.errors);
         lowered.value.expect("lowering produced no value")
     }
@@ -954,11 +968,11 @@ mod tests {
         );
     }
 
-    // Feed/Define target names are uses of the defer-handle binder.
+    // Feed/Define target names are uses of the feed-place binder.
     #[test]
     fn feed_target_resolves_to_defer_binder() {
         let inner = Expr::expr_stmt(
-            Expr::feed("d", Occurrence::mint(), Expr::lit(Lit::Int(1))),
+            Expr::feed("d", Occurrence::mint(), Expr::lit(Lit::int(1))),
             Expr::var("d"),
         );
         let expr = run(Expr::let_bind(
@@ -1111,7 +1125,7 @@ mod tests {
                 Expr::let_bind(
                     "b",
                     Occurrence::mint(),
-                    Expr::lit(Lit::Int(1)),
+                    Expr::lit(Lit::int(1)),
                     Expr::var("b"),
                 ),
                 Expr::let_bind(
@@ -1160,13 +1174,13 @@ mod tests {
             panic!("expected a var");
         };
         assert_eq!(*free, member);
-        let TypedExprNode::Lambda { param, body } = &items[1].node else {
+        let TypedExprNode::Lambda { params, body } = &items[1].node else {
             panic!("expected a lambda");
         };
         let TypedExprNode::Var(bound) = &body.node else {
             panic!("expected a var");
         };
-        assert_eq!(bound, &param.name);
+        assert_eq!(bound, &params[0].name);
         assert_ne!(*bound, member);
     }
 
@@ -1183,7 +1197,7 @@ mod tests {
         let expr = run(Expr::let_bind(
             "f",
             Occurrence::mint(),
-            Expr::lit(Lit::Int(1)),
+            Expr::lit(Lit::int(1)),
             Expr::letrec(
                 vec![
                     (
@@ -1267,6 +1281,6 @@ mod tests {
             Occurrence::mint(),
             crate::ccl::Annotation::new(ty, Occurrence::mint()),
         );
-        run(Expr::let_in(above, Expr::lit(Lit::Int(1)), expr));
+        run(Expr::let_in(above, Expr::lit(Lit::int(1)), expr));
     }
 }

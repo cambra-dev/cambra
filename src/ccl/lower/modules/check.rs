@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::ccl::Annotation;
+use crate::ccl::Duplicate;
 use crate::ccl::Occurrence;
 
 /// A type argument, or a type member of a module argument, that a module's check
@@ -115,7 +116,7 @@ pub(super) fn checked_by(
 /// is a source that opens nothing. Returns the errors found.
 pub fn lower_for_check(program: &LoadedProgram, ctx: &mut LoweringContext) -> Vec<LoweringError> {
     let mut lowering = ProgramLowering::new(program);
-    let order = program.link_order().unwrap_or_default();
+    let order = program.lowering_order();
     let mut sites = HashMap::new();
     for &file in order {
         lowering.import_keys(file, &mut sites, ctx);
@@ -244,13 +245,12 @@ impl<'a> ProgramLowering<'a> {
         self.holding_predicates.extend(shared_modules);
         let mut chain = {
             let _copy = crate::ccl::provenance::copy_frame("check.module");
-            lowered.chain.clone()
+            lowered.chain.duplicate()
         };
         let mut params = Vec::new();
         let mut modules: HashMap<SmolStr, Rc<HashMap<QualifiedName, Name>>> = HashMap::new();
         // Each transactional entry minted below, by its spelling, which the module's own
         // references reach it by.
-        let mut minted_entries: Vec<(QualifiedName, Name)> = Vec::new();
         for parameter in &lowered.interface.parameters {
             if let ParameterKind::Type { param, bound, .. } = &parameter.kind {
                 params.push(match bound {
@@ -265,30 +265,11 @@ impl<'a> ProgramLowering<'a> {
             if let Some(ty) = parameter.module() {
                 opaque_members(ty, &mut params);
                 let mut names = HashMap::new();
-                for (binder, entry) in parameter.entry_lets() {
-                    // A transactional variable's entry keeps the declaration it lowered to,
-                    // minted here: a run the module passes the parameter to has it in the scope
-                    // its own chain is uniquified in ([`mut_entries`]), where a name is minted.
-                    let name = if crate::ccl::lower::stmts::is_mut_entry(&entry) {
-                        let minted = Name::fresh(binder.to_string().as_str());
-                        let declaration = parameter_let(&mut chain, &binder.to_string());
-                        let (TypedExprNode::Let { binding, .. }
-                        | TypedExprNode::MutDecl { binding, .. }) = &mut declaration.node
-                        else {
-                            unreachable!("`parameter_let` answers a binding");
-                        };
-                        binding.name = minted.clone();
-                        minted_entries.push((binder.clone(), minted.clone()));
-                        minted
-                    } else {
-                        let node = match entry.as_feed() {
-                            Some(_) => TypedExprNode::Defer,
-                            None => TypedExprNode::Abstract,
-                        };
-                        let value = ctx.tag_image(Expr::new(node), parameter.declared);
-                        read_argument(&mut chain, &binder.to_string(), value);
-                        binder.raw()
-                    };
+                for (binder, _) in parameter.entry_lets() {
+                    let value =
+                        ctx.tag_image(Expr::new(TypedExprNode::Abstract), parameter.declared);
+                    read_argument(&mut chain, &binder.to_string(), value);
+                    let name = binder.raw();
                     let entry = binder
                         .strip_prefix(&QualifiedName::new(parameter.name.clone()))
                         .expect("a parameter's entries are spelled under it");
@@ -327,7 +308,6 @@ impl<'a> ProgramLowering<'a> {
         let imports = self.import_checks.get(&file).cloned().unwrap_or_default();
         let chain = checked_by(chain, &QualifiedName::new("import"), &imports, ctx);
         let mut qualified = self.shared_names(&lowered.scope);
-        qualified.extend(minted_entries);
         self.checking = true;
         let chain = self.expand_runs(
             chain,
@@ -369,7 +349,7 @@ impl<'a> ProgramLowering<'a> {
             let _copy = crate::ccl::provenance::copy_frame("check.module");
             for (shared, chain) in self.shared_chains.iter().rev() {
                 if reached.contains(shared) {
-                    let copy = chain.clone();
+                    let copy = chain.duplicate();
                     self.check_sites.note_clone(chain, &copy, &ctx.run_sites);
                     tree = fill_module_body(copy, tree);
                 }
@@ -640,7 +620,7 @@ fn read_through_atom(
     let atom = Name::fresh_like(&binding.name);
     let value = ctx.tag_machinery(Expr::new(TypedExprNode::Abstract), declared, LABEL);
     let parameter_binder = binding.name.clone();
-    let annotation = binding.user_annotation.clone();
+    let annotation = binding.user_annotation.duplicate();
     let inner = Expr::preserve(
         id,
         TypedExprNode::Let {

@@ -1,9 +1,6 @@
-//! Inference type variables and the per-thread inference arena.
-//!
-//! Holds the [`InferVarId`] identity machinery, the subtyping [`Bound`] /
-//! [`InferBounds`] / [`InferVar`] structures the solver mutates in
-//! place, and the thread-local [`ACTIVE_ARENA`] that owns every variable minted
-//! during an inference run so their `Rc` cycles can be broken at teardown.
+//! Inference type variables: the [`InferVarId`] identity machinery, the [`InferVar`] handle,
+//! and the subtyping [`Bound`] / [`InferBounds`] state the run's solver holds for each one
+//! (`src/ccl/design/type-inference.md`, "3.2 The solver: who owns inference variables").
 
 use std::{
     cell::RefCell,
@@ -14,6 +11,8 @@ use std::{
 
 use std::collections::{BTreeSet, HashMap};
 
+use crate::ccl::infer::solver::state::Solver;
+use crate::ccl::infer::solver::var::{Solved, SolverVar, VarState};
 use crate::ccl::{Name, Type, subst};
 
 /// A unique identifier for an inference type variable.
@@ -75,6 +74,11 @@ pub(crate) fn fresh_infer_var_id() -> InferVarId {
     InferVarId(INFER_VAR_COUNTER.fetch_add(1, Ordering::Relaxed))
 }
 
+/// The id the next variable minted will take: every variable already minted has a smaller one.
+pub(crate) fn next_infer_var_id() -> InferVarId {
+    InferVarId(INFER_VAR_COUNTER.load(Ordering::Relaxed))
+}
+
 /// Reset the inference variable counter to zero.
 ///
 /// For use in tests that need predictable `InferVarId` values in output.
@@ -83,35 +87,6 @@ pub(crate) fn fresh_infer_var_id() -> InferVarId {
 #[cfg(test)]
 pub fn reset_infer_var_counter() {
     INFER_VAR_COUNTER.store(0, Ordering::Relaxed);
-}
-
-/// Identity of a [`Type::BarrierVar`](crate::ccl::Type::BarrierVar), the
-/// counterpart of [`InferVarId`] for [`BarrierVar`].
-///
-/// The inner `u32` is `pub(crate)` for the same reason as [`InferVarId`]'s: use
-/// [`fresh_barrier_var_id`] to mint one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct BarrierVarId(pub(crate) u32);
-
-impl fmt::Display for BarrierVarId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-/// Global counter for [`BarrierVarId`] allocation.
-static BARRIER_VAR_COUNTER: AtomicU32 = AtomicU32::new(0);
-
-/// Allocate a fresh, globally-unique [`BarrierVarId`].
-pub(crate) fn fresh_barrier_var_id() -> BarrierVarId {
-    BarrierVarId(BARRIER_VAR_COUNTER.fetch_add(1, Ordering::Relaxed))
-}
-
-/// Reset the barrier-variable counter to zero. Test-only, under the same
-/// concurrency caveat as [`reset_infer_var_counter`].
-#[cfg(test)]
-pub fn reset_barrier_var_counter() {
-    BARRIER_VAR_COUNTER.store(0, Ordering::Relaxed);
 }
 
 /// Polymorphism scope level. Larger = more deeply nested. We currently keep
@@ -174,7 +149,7 @@ pub struct Bound {
 
 /// The memo of a [`Bound`]'s [`render_subst`](Bound::render_subst). A bound's two
 /// substitutions are fixed once it is built, so the composite is too. Empty in a newly built
-/// bound, and filled only where a copy mints its own ids (`provenance::ids_preserved`).
+/// bound, and filled on the first render.
 #[derive(Debug, Clone, Default)]
 pub struct RenderedSubst(std::cell::OnceCell<subst::Subst>);
 
@@ -184,9 +159,9 @@ impl Bound {
     /// change of *witness* scope is a pure α-conversion with nothing to wait for, so
     /// suspending it only lets the reference reach a position still spelled in the scope
     /// it left. The binder half stays suspended: a discharge's term is not known yet.
-    fn force_witnesses(ty: &Type, s: &subst::Subst) -> (Type, subst::Subst) {
+    fn force_witnesses(solver: &mut Solver, ty: &Type, s: &subst::Subst) -> (Type, subst::Subst) {
         match s.without_witnesses() {
-            Some(rest) => (s.apply_witnesses(ty), rest),
+            Some(rest) => (s.apply_witnesses(solver, ty), rest),
             None => (ty.clone(), s.clone()),
         }
     }
@@ -207,8 +182,8 @@ impl Bound {
     /// A bound whose *content* side carries an explicit morphism (holder side
     /// identity) — e.g. the dependent application's `result‹[x ↦ arg]›` lower
     /// edge.
-    pub fn with_subst(ty: Type, ty_subst: subst::Subst) -> Self {
-        let (ty, ty_subst) = Self::force_witnesses(&ty, &ty_subst);
+    pub fn with_subst(solver: &mut Solver, ty: Type, ty_subst: subst::Subst) -> Self {
+        let (ty, ty_subst) = Self::force_witnesses(solver, &ty, &ty_subst);
         Bound {
             origin: None,
             self_subst: subst::Subst::id(),
@@ -232,8 +207,13 @@ impl Bound {
     }
 
     /// A fully general two-sided edge.
-    pub fn edge(self_subst: subst::Subst, ty: Type, ty_subst: subst::Subst) -> Self {
-        let (ty, ty_subst) = Self::force_witnesses(&ty, &ty_subst);
+    pub fn edge(
+        solver: &mut Solver,
+        self_subst: subst::Subst,
+        ty: Type,
+        ty_subst: subst::Subst,
+    ) -> Self {
+        let (ty, ty_subst) = Self::force_witnesses(solver, &ty, &ty_subst);
         Bound {
             origin: None,
             self_subst,
@@ -264,25 +244,38 @@ impl Bound {
     /// rendered content. An elimination the holder side performs does have an
     /// inverse on what the content can say of the holder: its read-back
     /// (`subst::Elim::ReadBack`).
-    pub fn render_subst(&self) -> subst::Subst {
+    pub fn render_subst(&self, solver: &mut Solver) -> subst::Subst {
         if self.self_subst.is_id() {
             return self.ty_subst.clone();
         }
-        // A composite built while ids are preserved holds nodes that keep their originals' ids,
-        // or throwaways in a debug check, which may not outlive that scope, so it is not kept.
-        if crate::ccl::provenance::ids_preserved() {
-            return subst::Subst::then(&self.ty_subst, &self.holder_inverse());
-        }
         self.rendered
             .0
-            .get_or_init(|| subst::Subst::then(&self.ty_subst, &self.holder_inverse()))
+            .get_or_init(|| {
+                let inverse = self.holder_inverse(solver);
+                subst::Subst::then(solver, &self.ty_subst, &inverse)
+            })
             .clone()
+    }
+
+    /// The substitution a walk reading this bound's holder under `acc` carries into the bound's
+    /// type: the rendering ([`Self::render_subst`]), then `acc` without its entries for the
+    /// binders the holder side discharges. Where the holder side discharges a binder, the bound
+    /// is a fact about an instance, whose context holds the binder's image and not the binder
+    /// ([`subst::Subst::instance_telescope`]), so `acc` has nothing there to act on. A binder
+    /// the holder side renames, itself included, is still in that context, and `acc` acts on it.
+    pub(crate) fn reading_subst(&self, solver: &mut Solver, acc: &subst::Subst) -> subst::Subst {
+        let rendered = self.render_subst(solver);
+        if self.self_subst.is_id() || !acc.binders().any(|k| self.self_subst.discharges(k)) {
+            return subst::Subst::then(solver, &rendered, acc);
+        }
+        let acc = acc.without_binders(|k| self.self_subst.discharges(k));
+        subst::Subst::then(solver, &rendered, &acc)
     }
 
     /// The holder side of [`render_subst`](Self::render_subst): `self_subst` inverted where
     /// it is invertible, and otherwise its rename part inverted, its term part acting as the
     /// identity.
-    fn holder_inverse(&self) -> subst::Subst {
+    fn holder_inverse(&self, solver: &mut Solver) -> subst::Subst {
         if self.self_subst.is_id() {
             return subst::Subst::id();
         }
@@ -300,28 +293,41 @@ impl Bound {
                 {
                     // Binders the inversion does NOT transport (the term part,
                     // plus a non-injective rename remainder) must be absent
-                    // from the content (post-discharge context).
+                    // from the content (post-discharge context). The content is
+                    // read as its own side leaves it: `ty_subst` acts first, so a
+                    // binder it discharges is gone (both sides of a dependent
+                    // application discharge the parameter), and a name its terms
+                    // bring in is there.
                     let transported: BTreeSet<_> = if inv.is_id() {
                         Default::default()
                     } else {
                         ren.binders().collect()
                     };
-                    let fv = subst::type_free_vars(&self.ty);
-                    debug_assert!(
-                        self.self_subst
-                            .binders()
-                            .filter(|b| !transported.contains(b))
-                            .all(|b| !fv.contains(b)),
-                        "non-invertible holder side: bound content must not mention \
-                         the untransported binders (post-discharge context)",
-                    );
+                    // Reading the content's names walks every discharge term, and this runs on
+                    // each `rendered_names`, so it is read only when some binder is untransported.
+                    let untransported: Vec<_> = self
+                        .self_subst
+                        .binders()
+                        .filter(|b| !transported.contains(b))
+                        .collect();
+                    if !untransported.is_empty() {
+                        let fv = self.ty_subst.names_after(subst::type_free_vars(&self.ty));
+                        debug_assert!(
+                            untransported.iter().all(|b| !fv.contains(*b)),
+                            "non-invertible holder side: bound content must not mention \
+                             the untransported binders (post-discharge context)",
+                        );
+                    }
                 }
                 // **An elimination's inverse is its read-back.** The content is in the frame
                 // the holder side eliminates into, where a witness the holder's function binds
                 // is `σᵢ(𝑐)`; in the holder's own frame it is the binder. `𝑐` is spelled in the
                 // content's frame, so the read-back goes ahead of the renames' inverse, which
                 // respells it as it respells the content.
-                subst::Subst::then(&self.self_subst.read_backs(), &inv)
+                {
+                    let read_backs = self.self_subst.read_backs(solver);
+                    subst::Subst::then(solver, &read_backs, &inv)
+                }
             }
         }
     }
@@ -336,16 +342,24 @@ impl Bound {
     /// application can reach an inference variable the type holds, and then it suspends on the
     /// variable and pushes onto its `suspensions` ([`subst::Subst::suspended`]), so a scope
     /// check on that path changes solver state.
-    pub(crate) fn rendered_names(&self) -> BTreeSet<Name> {
-        let read_back = self.self_subst.read_backs();
-        let names = if read_back.is_id() && !self.ty_subst.has_witnesses() {
+    pub(crate) fn rendered_names(&self, solver: &mut Solver) -> BTreeSet<Name> {
+        let names = self.content_names(solver);
+        self.holder_inverse(solver).names_after(names)
+    }
+
+    /// [`rendered_names`](Self::rendered_names) before the holder side is inverted: the names
+    /// the bound's type names in the edge's frame, once its own substitution and the holder
+    /// side's read-backs have acted.
+    pub(crate) fn content_names(&self, solver: &mut Solver) -> BTreeSet<Name> {
+        let read_back = self.self_subst.read_backs(solver);
+        if read_back.is_id() && !self.ty_subst.has_witnesses() {
             self.ty_subst.names_after(subst::type_free_vars(&self.ty))
         } else {
             subst::type_free_vars(
-                &subst::Subst::then(&self.ty_subst, &read_back).apply_type(&self.ty),
+                &subst::Subst::then(solver, &self.ty_subst, &read_back)
+                    .apply_type_in(solver, &self.ty),
             )
-        };
-        self.holder_inverse().names_after(names)
+        }
     }
 
     /// The term names this bound can put in its holder: the names it puts there now
@@ -358,7 +372,14 @@ impl Bound {
     /// through a witness projection on a term, a join leaves that term's occurrences in place
     /// ([`subst::Mapping::Join`]), and compaction checks a joined binder in a data domain only
     /// on refinements.
-    pub(crate) fn reachable_names(&self) -> BTreeSet<Name> {
+    pub(crate) fn reachable_names(&self, solver: &mut Solver) -> BTreeSet<Name> {
+        let names = self.reachable_content_names();
+        self.holder_inverse(solver).names_after(names)
+    }
+
+    /// [`reachable_names`](Self::reachable_names) before the holder side is inverted: in the
+    /// edge's frame, as [`content_names`](Self::content_names) reads them.
+    fn reachable_content_names(&self) -> BTreeSet<Name> {
         fn scopes(ty: &Type, out: &mut BTreeSet<Name>) {
             match ty {
                 Type::Infer(v) => v.telescope.extend_with_accounted(out),
@@ -368,15 +389,54 @@ impl Bound {
         }
         let mut names = subst::type_free_vars(&self.ty);
         scopes(&self.ty, &mut names);
-        let names = self.ty_subst.names_after(names);
-        self.holder_inverse().names_after(names)
+        self.ty_subst.names_after(names)
+    }
+
+    /// The names this bound puts where it is recorded that the context there does not account
+    /// for: the gap set of the record-time closure check (`src/ccl/design/type-inference.md`,
+    /// "The invariant"). A bound on its holder is read in the holder's frame against its
+    /// telescope ([`bound_scope_gaps`]). A bound on an instance of its holder
+    /// ([`subst::Subst::states_an_instance_of`]) is read in the edge's frame
+    /// ([`content_names`](Self::content_names)) against the instance's context
+    /// ([`subst::Subst::instance_context`]).
+    pub(crate) fn scope_gaps(&self, solver: &mut Solver, holder: &InferVar) -> BTreeSet<Name> {
+        if self.self_subst.states_an_instance_of(solver, holder) {
+            self.instance_gaps(self.content_names(solver), holder)
+        } else {
+            bound_scope_gaps(solver, &holder.telescope, self)
+        }
+    }
+
+    /// The names this bound can put where it is recorded
+    /// ([`reachable_names`](Self::reachable_names)) that the context there does not account for,
+    /// read as [`scope_gaps`](Self::scope_gaps) reads the names it puts there now.
+    pub(crate) fn reachable_gaps(&self, solver: &mut Solver, holder: &InferVar) -> BTreeSet<Name> {
+        if self.self_subst.states_an_instance_of(solver, holder) {
+            self.instance_gaps(self.reachable_content_names(), holder)
+        } else {
+            self.reachable_names(solver)
+                .into_iter()
+                .filter(|n| !holder.telescope.contains(n))
+                .collect()
+        }
+    }
+
+    /// `names`, in the edge's frame, that the context of the instance this bound is on does not
+    /// account for. The context is read name by name, and only where there is a name to ask
+    /// about.
+    fn instance_gaps(&self, names: BTreeSet<Name>, holder: &InferVar) -> BTreeSet<Name> {
+        if names.is_empty() {
+            return names;
+        }
+        let context = self.self_subst.instance_context(holder);
+        names.into_iter().filter(|n| !context.contains(n)).collect()
     }
 
     /// The bound type expressed in the holder's context — see
     /// [`render_subst`](Self::render_subst).
     #[cfg(test)]
-    pub fn materialize(&self) -> Type {
-        self.render_subst().apply_type(&self.ty)
+    pub fn materialize(&self, solver: &mut Solver) -> Type {
+        self.render_subst(solver).apply_type_in(solver, &self.ty)
     }
 }
 
@@ -395,8 +455,8 @@ impl Bound {
 ///
 /// The lists are private because that read/write asymmetry is the whole point:
 /// every write goes through [`lower_mut`](Self::lower_mut) /
-/// [`set_lower`](Self::set_lower) / [`clear`](Self::clear), so "mutation is
-/// copy-on-write" is checked by the compiler rather than by convention.
+/// [`set_lower`](Self::set_lower), so "mutation is copy-on-write" is checked by
+/// the compiler rather than by convention.
 ///
 /// Writing while a reader holds the list is not hypothetical: the transitive
 /// closure in `constrain_go` walks a snapshot of one bound list while the
@@ -425,6 +485,29 @@ pub struct InferBounds {
     /// annotation is a demand, so `r: List(Int) = box(…)` records `UIntRanges` on the
     /// domain variable there.
     pub type_kinds: Vec<crate::ccl::ty::TypeKind>,
+    /// **Guarded upper bounds** — `{α | 𝑔} <: 𝑈`, an upper bound on the values of `α` that
+    /// satisfy the guard `𝑔`, stored as the edge was written.
+    ///
+    /// A refined variable meeting a refinement it lacks, `{α | 𝑝} <: {𝑇 | 𝑞}`, constrains
+    /// only the part of `α` that `𝑝` keeps. No upper bound on the whole of `α` states that:
+    /// `α <: {𝑇 | 𝑞}` narrows the values outside `𝑝` too, and the exact whole-variable form,
+    /// `α <: {𝑇 | 𝑝 ⇒ 𝑞}`, is a predicate no refinement comparison reads. So the edge is kept
+    /// in its native form, as [`Bound`] keeps its holder-side morphism rather than inverting
+    /// it, and each lower bound `𝐿` of `α` is checked as `{𝐿 | 𝑔} <: 𝑈`
+    /// (`src/ccl/design/type-inference.md`, "A variable base takes a guarded bound").
+    ///
+    /// Apart from the bounds because compaction does not read them: they decide which values
+    /// may reach `α`, and say nothing about the type `α` stands for.
+    pub guarded_upper: Vec<GuardedBound>,
+}
+
+/// One of [`InferBounds::guarded_upper`]: `{α | guard}‹bound.self_subst› <: bound.ty‹bound.ty_subst›`.
+/// The guard is stored transported through the holder side's morphism, in the frame where the
+/// two sides meet, as the refinement arm compares predicates.
+#[derive(Debug, Clone)]
+pub struct GuardedBound {
+    pub guard: crate::ccl::ty::RefinementSet,
+    pub bound: Bound,
 }
 
 thread_local! {
@@ -443,6 +526,7 @@ impl Default for InferBounds {
             lower: Rc::clone(empty),
             upper: Rc::clone(empty),
             type_kinds: Vec::new(),
+            guarded_upper: Vec::new(),
         })
     }
 }
@@ -487,25 +571,12 @@ impl InferBounds {
     pub fn set_upper(&mut self, bounds: Vec<Bound>) {
         self.upper = Rc::new(bounds);
     }
-
-    /// Sever both bound lists, releasing the [`Bound`]s they hold.
-    ///
-    /// Assignment, not `lower_mut().clear()`. On a variable that never took a
-    /// bound the list *is* the shared empty one, so `Rc::make_mut` would
-    /// allocate a copy in order to clear it — twice per variable, over the
-    /// population that dominates. And on a genuinely shared list it would clear
-    /// the copy and sever nothing, which is the opposite of what teardown wants:
-    /// dropping the `Rc` is what releases the bounds, and with them the
-    /// reference cycle, once no reader is left.
-    pub fn clear(&mut self) {
-        *self = Self::default();
-    }
 }
 
 /// The binders a bound recorded on an inference variable may close against:
-/// the ones in lexical scope at the variable's creation, innermost first, plus
-/// the walk's opaque binders. See `src/ccl/design/type-inference.md`, "Scoped
-/// inference variables: a stored bound closes against a telescope".
+/// the ones in scope at the variable's creation, innermost first. See
+/// `src/ccl/design/type-inference.md`, "Scoped inference variables: a stored bound
+/// closes against a telescope".
 ///
 /// The lexical half is a persistent cons list: extending shares the tail, so
 /// every variable minted under one scope holds the same nodes and entering a
@@ -513,71 +584,47 @@ impl InferBounds {
 /// [`Name`](Name)s — uniquified, so membership is a name lookup; a shadowing
 /// binder is a separate entry with a distinct uid and shadows nothing here.
 ///
-/// The opaque half is a set shared by every telescope derived from one root,
-/// and it only grows ([`enter_opaque`](Self::enter_opaque)). An
-/// [opaque](crate::ccl::BindingTransparency::Opaque) binder carries no
-/// definiens, so a type lifted past it keeps the name rather than reading the
-/// definiens back in its place (`Typing::close_let_type`) — the name outlives
-/// its lexical scope, and so does a bound that mentions it. Sharing is what
-/// admits the bound whose *holder* was minted before the binder was entered: a
-/// write to a mutable variable declared outside contributes
-/// `{Int | __elem == __read + 1}` to a value variable minted at the
-/// declaration. The end-of-inference check states the same rule tree-wide, by
-/// seeding its root scope with every opaque binder the tree holds
-/// (`infer::solve`'s `check_scope_valid`).
+/// An [opaque](crate::ccl::BindingTransparency::Opaque) binder is entered where its function
+/// body's walk starts, not at its `let` ([`body_opaque_binders`]).
 #[derive(Clone, Default)]
 pub struct Telescope {
     lexical: Option<Rc<TelescopeNode>>,
-    opaque: Rc<RefCell<BTreeSet<Name>>>,
 }
 
 struct TelescopeNode {
     binder: Name,
+    /// The number of lexical entries from this one outward, itself included.
+    depth: usize,
     parent: Telescope,
 }
 
 impl Telescope {
-    /// The empty scope — no binders, and an opaque set of its own. What
-    /// test-minted and solver-internal placeholder variables carry.
+    /// The empty scope, with no binders. What test-minted and solver-internal placeholder
+    /// variables carry.
     pub fn empty() -> Self {
         Telescope::default()
     }
 
     /// This scope with `binder` entered — the innermost lexical entry of the
-    /// result. The opaque set is shared, not copied.
+    /// result.
     pub fn extended(&self, binder: Name) -> Self {
         Telescope {
             lexical: Some(Rc::new(TelescopeNode {
                 binder,
+                depth: self.depth() + 1,
                 parent: self.clone(),
             })),
-            opaque: Rc::clone(&self.opaque),
         }
     }
 
-    /// Record `binder` as opaque, in this scope and in every other telescope
-    /// sharing this root — including those already stamped on variables.
-    pub fn enter_opaque(&self, binder: &Name) {
-        self.opaque.borrow_mut().insert(binder.clone());
-    }
-
-    /// Whether `name` is a binder this scope accounts for: a lexical entry, or
-    /// an opaque binder the walk has entered.
+    /// Whether `name` is one of this scope's binders.
     pub fn contains(&self, name: &Name) -> bool {
-        let mut cur = &self.lexical;
-        while let Some(node) = cur {
-            if node.binder == *name {
-                return true;
-            }
-            cur = &node.parent.lexical;
-        }
-        self.opaque.borrow().contains(name)
+        self.iter().any(|binder| binder == name)
     }
 
     /// Add to `out` every name [`contains`](Self::contains) answers for.
     pub fn extend_with_accounted(&self, out: &mut BTreeSet<Name>) {
         out.extend(self.iter().cloned());
-        out.extend(self.opaque.borrow().iter().cloned());
     }
 
     /// This scope cut at `binder`'s entry: the scope whose innermost lexical entry is
@@ -597,8 +644,7 @@ impl Telescope {
     }
 
     /// This scope without the lexical entries `dropped` names, with `added` entered innermost
-    /// (each that is not already an entry). The opaque set is shared, as [`Self::extended`]
-    /// shares it.
+    /// (each that is not already an entry).
     pub fn rescoped(
         &self,
         dropped: impl Fn(&Name) -> bool,
@@ -606,14 +652,59 @@ impl Telescope {
     ) -> Telescope {
         let mut kept: Vec<Name> = self.iter().filter(|n| !dropped(n)).cloned().collect();
         kept.reverse();
-        let root = Telescope {
-            lexical: None,
-            opaque: Rc::clone(&self.opaque),
-        };
-        let scope = kept.into_iter().fold(root, |t, n| t.extended(n));
-        added
-            .into_iter()
-            .fold(scope, |t, n| if t.contains(&n) { t } else { t.extended(n) })
+        kept.into_iter()
+            .fold(Telescope::empty(), |t, n| t.extended(n))
+            .entered(added)
+    }
+
+    /// This scope with `added` entered innermost, in order, each that is not already an entry.
+    /// The result extends this scope's own nodes.
+    pub fn entered(&self, added: impl IntoIterator<Item = Name>) -> Telescope {
+        added.into_iter().fold(
+            self.clone(),
+            |t, n| if t.contains(&n) { t } else { t.extended(n) },
+        )
+    }
+
+    /// This scope with `other`'s lexical entries entered innermost, outermost first, each that
+    /// is not already an entry: [`entered`](Self::entered) over `other`'s entries.
+    ///
+    /// The two scopes share their outer nodes when both extend one walk's scope. Every entry at
+    /// or below the innermost shared node is an entry of `self`, so only the entries `other`
+    /// holds above that node are looked up. Finding the node walks each scope down from its
+    /// innermost entry to the node's depth.
+    pub fn entered_from(&self, other: &Telescope) -> Telescope {
+        self.entered_from_as(other, |n| n.clone())
+    }
+
+    /// [`entered_from`](Self::entered_from), entering each of `other`'s entries under the name
+    /// `name` gives it: an instance of a definition binds its own copy of each binder the
+    /// definition binds.
+    pub fn entered_from_as(
+        &self,
+        other: &Telescope,
+        mut name: impl FnMut(&Name) -> Name,
+    ) -> Telescope {
+        let mut ours = self.lexical.as_ref();
+        let mut theirs = other.lexical.as_ref();
+        let mut above = Vec::new();
+        while let Some(node) = theirs {
+            match ours {
+                Some(mine) if Rc::ptr_eq(mine, node) => break,
+                Some(mine) if mine.depth > node.depth => ours = mine.parent.lexical.as_ref(),
+                _ => {
+                    above.push(name(&node.binder));
+                    theirs = node.parent.lexical.as_ref();
+                }
+            }
+        }
+        above.reverse();
+        self.entered(above)
+    }
+
+    /// The number of lexical entries.
+    fn depth(&self) -> usize {
+        self.lexical.as_ref().map_or(0, |node| node.depth)
     }
 
     /// The lexical binders, innermost first.
@@ -628,14 +719,9 @@ impl Telescope {
 }
 
 impl fmt::Debug for Telescope {
-    /// Everything [`contains`](Telescope::contains) answers for: the lexical
-    /// entries innermost first, then the opaque binders. A diagnostic naming a
-    /// gap is read against the whole account, so both halves appear.
+    /// The binders, innermost first.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list()
-            .entries(self.iter())
-            .entries(self.opaque.borrow().iter())
-            .finish()
+        f.debug_list().entries(self.iter()).finish()
     }
 }
 
@@ -646,10 +732,6 @@ impl fmt::Debug for Telescope {
 /// restoring it leaves every later variable recording a scope it does not sit in,
 /// and the closure check then admits a bound that references a binder out of scope.
 /// One implementation of the save/restore is one place that can get it wrong.
-///
-/// An opaque binder goes in through [`Telescope::enter_opaque`] instead, which has
-/// no restore: its name outlives its lexical scope, so there is no position to
-/// take it back out at.
 pub(crate) trait TelescopeWalk {
     /// The walk's live scope.
     fn telescope_mut(&mut self) -> &mut Telescope;
@@ -665,6 +747,48 @@ pub(crate) trait TelescopeWalk {
         *self.telescope_mut() = saved;
         r
     }
+
+    /// Run `f` with each of `binders` entered, outermost first, restoring the scope on the way
+    /// out.
+    fn under_binders<R>(&mut self, binders: &[Name], f: impl FnOnce(&mut Self) -> R) -> R
+    where
+        Self: Sized,
+    {
+        let extended = binders
+            .iter()
+            .fold(self.telescope_mut().clone(), |t, b| t.extended(b.clone()));
+        let saved = std::mem::replace(self.telescope_mut(), extended);
+        let r = f(self);
+        *self.telescope_mut() = saved;
+        r
+    }
+}
+
+/// The opaque binders `body` binds outside every function inside it: the binders a function
+/// body, or a run's top level, binds for the whole of itself.
+///
+/// An opaque binder carries no definiens, so a type lifted past its `let` keeps the name
+/// (`Typing::close_let_type`), and a variable minted earlier in the body can receive a bound
+/// naming it. The body's walk enters each of these binders where it starts, so every variable
+/// minted in the body stands under them; a type naming one outside the function is out of
+/// scope there. Each function body is a scope of its own, so a nested function's opaque
+/// binders are its own.
+pub(crate) fn body_opaque_binders(body: &crate::ccl::TypedExpr) -> Vec<Name> {
+    fn go(e: &crate::ccl::TypedExpr, out: &mut Vec<Name>) {
+        match &e.node {
+            crate::ccl::TypedExprNode::Lambda { .. } => {}
+            crate::ccl::TypedExprNode::Let { binding, .. }
+                if binding.transparency == crate::ccl::BindingTransparency::Opaque =>
+            {
+                out.push(binding.name.clone());
+                e.walk_children(|c| go(c, out));
+            }
+            _ => e.walk_children(|c| go(c, out)),
+        }
+    }
+    let mut out = Vec::new();
+    go(body, &mut out);
+    out
 }
 
 /// The term names a bound puts in its holder that the holder's telescope does not account
@@ -678,15 +802,19 @@ pub(crate) trait TelescopeWalk {
 /// an error. A program source is never one: a source reference is a
 /// [`crate::ccl::TypedExprNode::Source`] node, so it is not a term variable and
 /// [`subst::type_free_vars`] does not report it.
-pub(crate) fn bound_scope_gaps(telescope: &Telescope, bound: &Bound) -> BTreeSet<Name> {
+pub(crate) fn bound_scope_gaps(
+    solver: &mut Solver,
+    telescope: &Telescope,
+    bound: &Bound,
+) -> BTreeSet<Name> {
     bound
-        .rendered_names()
+        .rendered_names(solver)
         .into_iter()
         .filter(|n| !telescope.contains(n))
         .collect()
 }
 
-/// Reject a recorded bound whose free references escape the holder's telescope.
+/// Reject a recorded bound whose free references escape the holder or its instance.
 ///
 /// Runs at every recorded bound rather than once per pass, so the blame is a
 /// variable and a name rather than a tree walked after the fact. The cost is one
@@ -695,22 +823,38 @@ pub(crate) fn bound_scope_gaps(telescope: &Telescope, bound: &Bound) -> BTreeSet
 /// since an empty `BTreeSet` does not allocate. Narrowing it to a pass boundary is
 /// what `check_scope_valid` already does, and what this check exists to precede.
 ///
-/// Enforced in every build, at the cost measured above. Holding only under
-/// `debug_assertions` would make two compilers: a release build would accept a tree a
+/// The term-name check is enforced in every build, at the cost measured above. Holding only
+/// under `debug_assertions` would make two compilers: a release build would accept a tree a
 /// debug build rejects, and the trees it accepted would be exactly the ones carrying a
-/// reference some pass failed to rewrite.
-pub(crate) fn enforce_bound_scope(holder: &InferVar, side: &'static str, bound: &Bound) {
+/// reference some pass failed to rewrite. The witness check runs only under
+/// `debug_assertions`; after coalescing, `check_scope_valid` checks witness scope in every
+/// build.
+pub(crate) fn enforce_bound_scope(
+    solver: &mut Solver,
+    holder: &InferVar,
+    side: &'static str,
+    bound: &Bound,
+) {
     // The record-time closure invariant, as an internal error (see
     // `src/ccl/design/type-inference.md`, "The invariant"). Every gap is an
     // error: the names a bound puts in its holder are the telescope's entries, and a
     // program source is not among them because a source reference is a
     // [`crate::ccl::TypedExprNode::Source`] node rather than a variable.
+    let instance = bound.self_subst.states_an_instance_of(solver, holder);
     // The witness half of the same invariant: a reference to a witness is free only on a
-    // variable placed under witness binders, since anywhere else it has left its binder.
+    // variable placed under witness binders, since anywhere else it has left its binder. A
+    // bound on an instance may name the witnesses the instance may name.
     if cfg!(debug_assertions) {
+        let context = instance.then(|| bound.self_subst.instance_context(holder));
         let free: Vec<_> = crate::ccl::ty::free_witness_refs(&bound.ty, &[])
             .into_iter()
-            .filter(|w| !bound.ty_subst.maps_witness(w) && !holder.may_name_witness(w))
+            .filter(|w| {
+                !bound.ty_subst.maps_witness(w)
+                    && !match &context {
+                        Some(context) => context.may_name_witness(solver, w),
+                        None => holder.may_name_witness(solver, w),
+                    }
+            })
             .collect();
         assert!(
             free.is_empty(),
@@ -720,7 +864,20 @@ pub(crate) fn enforce_bound_scope(holder: &InferVar, side: &'static str, bound: 
             bound.ty,
         );
     }
-    let gaps = bound_scope_gaps(&holder.telescope, bound);
+    if instance {
+        let gaps = bound.instance_gaps(bound.content_names(solver), holder);
+        if let Some(open) = gaps.iter().next() {
+            panic!(
+                "open bound recorded on an instance of ?{}: `{open:?}` is free in the {side} bound \
+                 `{}` and is not in the instance's context {:?}",
+                holder.uid,
+                bound.ty,
+                bound.self_subst.instance_context(holder).telescope(),
+            );
+        }
+        return;
+    }
+    let gaps = bound_scope_gaps(solver, &holder.telescope, bound);
     if let Some(open) = gaps.iter().next() {
         panic!(
             "open bound recorded on ?{}: `{open:?}` is free in the {side} bound `{}` once \
@@ -743,27 +900,30 @@ pub enum StandsFor {
     ConstantFamily(smol_str::SmolStr),
 }
 
-/// A type inference variable: an unknown type the solver pins down by
-/// accumulating subtyping bounds.
-///
-/// Carried by [`Type::Infer`]. The `uid` is immutable and, like the `level`, lives
-/// *outside* the `RefCell`, so identity (equality, hashing, display) is
-/// borrow-free and never inspects the bound graph — which is what lets
-/// [`Type`] keep deriving `PartialEq`/`Eq`/`Hash`/`Debug` even while a
-/// variable's bounds are cyclic (a recursive type, pre-rejection) or
-/// mutably borrowed mid-constraint. Besides [`InferVar::bounds`], only the level
-/// changes, and only downward ([`InferVar::lower_level`]).
-pub struct InferVar {
-    /// Stable, globally-unique identity.
-    pub uid: InferVarId,
-    /// Scope level the variable belongs to: where it was minted, or lower once a
-    /// monomorphic binding claims it ([`InferVar::lower_level`]).
-    level: std::cell::Cell<Level>,
-    /// The binders in lexical scope at creation — immutable like `uid`, and what a
-    /// recorded bound must close against.
-    pub telescope: Telescope,
-    /// Mutable lower/upper bound lists.
-    pub bounds: RefCell<InferBounds>,
+/// A type inference variable: an unknown type the solver pins down by accumulating subtyping
+/// bounds. Carried by [`Type::Infer`]. Its identity, home, level and scope are every solver
+/// variable's ([`SolverVar`]); its funkind variable and opaque binders are its sort's
+/// ([`TypeVarFixed`]). Besides what the run records ([`InferVar::bounds`]), only the level
+/// changes, and only downward ([`SolverVar::lower_level`]).
+pub type InferVar = SolverVar<Type>;
+
+impl Solved for Type {
+    type Id = InferVarId;
+    type Fixed = TypeVarFixed;
+    fn next_id() -> InferVarId {
+        fresh_infer_var_id()
+    }
+    fn key(id: InferVarId) -> u32 {
+        id.0
+    }
+    fn fmt_var(id: InferVarId, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "?{id}")
+    }
+}
+
+/// What an inference variable carries besides what every solver variable has, fixed where it is
+/// minted.
+pub struct TypeVarFixed {
     /// **The kind of the function this variable may turn out to be.**
     ///
     /// A variable can stand for a function, and a function has a kind — so it carries one,
@@ -775,26 +935,45 @@ pub struct InferVar {
     /// It is what gives a *join* of collections a kind. Two conditional arms flowing in are
     /// two sums recorded below this one variable's kind, so the position they meet at is over
     /// one binder — its own — rather than over two binders with nothing to relate them.
-    pub fun_kind: Rc<crate::ccl::ty::FunKindVar>,
+    fun_kind: Rc<crate::ccl::ty::FunKindVar>,
+    /// For a **barrier** variable, the opaque binders its lower bounds may name and its
+    /// resolution does not: those the lambda body it annotates binds
+    /// (`src/ccl/design/type-inference.md`, "A lambda's codomain drops the body's opaque
+    /// binders"). It stands under them, so its telescope holds them. Its lower bounds are not
+    /// closed against its upper bounds: it resolves to their join with the refinements at its
+    /// positive positions dropped, and `solver::barrier::solve_barrier_vars` checks each upper
+    /// bound against that resolution. `None` for every other variable.
+    opaque: Option<Rc<[Name]>>,
+}
+
+impl TypeVarFixed {
+    /// A type variable over the funkind variable `fun_kind`, a barrier variable under the binders
+    /// `opaque` when it is `Some`.
+    pub(crate) fn new(
+        fun_kind: Rc<crate::ccl::ty::FunKindVar>,
+        opaque: Option<Rc<[Name]>>,
+    ) -> Self {
+        TypeVarFixed { fun_kind, opaque }
+    }
+}
+
+/// What a run has recorded on an [`InferVar`], held by the run's
+/// [`Solver`](crate::ccl::infer::solver::state::Solver).
+#[derive(Default)]
+pub(crate) struct InferState {
+    /// The lower and upper bounds.
+    pub(crate) bounds: InferBounds,
     /// Trait obligations this variable is an operand of, with the position it
     /// occupies in each. Every lower bound recorded here is delivered to them by
     /// `notify_lower` (`src/ccl/infer/solver/traits.rs`), which is how an operator's
     /// requirement is resolved incrementally rather than by a pass that goes
     /// looking for obligations once solving has stopped.
-    ///
-    /// The list lives on the variable rather than in a side map on the inference
-    /// context because the three places that must reach it — the bound-recording
-    /// arms, `extrude`, and `freshen_above` — are free functions with no context in
-    /// hand. Like [`bounds`](Self::bounds) it is severed at arena teardown: an
-    /// obligation holds its output `Type`, which holds a variable, which holds the
-    /// obligation.
-    pub watches: RefCell<Vec<(Rc<crate::ccl::infer::solver::traits::TraitObligation>, u8)>>,
+    pub(crate) watches: Vec<(Rc<crate::ccl::infer::solver::traits::TraitObligation>, u8)>,
     /// The variables standing for this one under a substitution, one per substitution
     /// (`Subst::suspended`): `𝛼[σ]` is one type, so every occurrence of `𝛼` under `σ` is
     /// the one variable. Two variables for it would each take their own bounds and could
-    /// resolve apart. Severed at arena teardown with [`bounds`](Self::bounds): a held
-    /// variable's bound holds this one.
-    pub suspensions: RefCell<Vec<(subst::Subst, Rc<InferVar>)>>,
+    /// resolve apart.
+    pub(crate) suspensions: Vec<(subst::Subst, Rc<InferVar>)>,
     /// Whether the variable **names one data domain**: it was minted for a
     /// [`Type::SharedHole`] written as a function annotation's domain, which is how lowering
     /// claims that the positions annotated with that id are one domain. A data domain is
@@ -802,14 +981,14 @@ pub struct InferVar {
     /// draws its domain in both directions even while neither kind is known
     /// (`constrain_go`'s invariant-domain arm). Set once, at minting, so the edge an equation
     /// takes does not depend on when it is drawn.
-    named_domain: std::cell::Cell<bool>,
+    named_domain: bool,
     /// The type chosen outside every binder that this variable stands for ([`StandsFor`]): what
     /// a bound naming a binder outside the variable's scope is reported against
     /// ([`InferVar::stands_for`]). A variable minted for a type parameter is marked at minting,
     /// a hole in a constant family when normalization reads the annotation that writes the
     /// family (`mark_constant_family_holes`), and a proxy or suspension when it is minted, with
     /// its original's mark.
-    stands_for: RefCell<Option<StandsFor>>,
+    stands_for: Option<StandsFor>,
     /// **The witness binders this variable sits under**: the functions it was minted as a part
     /// of, by their kind, or the one it copies was.
     ///
@@ -817,9 +996,25 @@ pub struct InferVar {
     /// anywhere else the reference would have left its binder — so a substitution's witness half
     /// suspends only on a variable some scope here may bind the mapped witness for
     /// ([`subst::Subst`]). Placed where the variable is minted, like the
-    /// [`telescope`](Self::telescope) the name half reads; [`enforce_bound_scope`] rejects a
+    /// [`telescope`](InferVar::telescope) the name half reads; [`enforce_bound_scope`] rejects a
     /// bound naming a witness free that no scope here binds.
-    witness_scopes: RefCell<Vec<WitnessScope>>,
+    witness_scopes: Vec<WitnessScope>,
+    /// What a barrier variable's checks read and record ([`InferVar::opaque`]).
+    barrier: BarrierRecord,
+}
+
+/// What [`solver::barrier::solve_barrier_vars`](crate::ccl::infer::solver::barrier::solve_barrier_vars)
+/// reads and records on a barrier variable.
+#[derive(Default)]
+pub(crate) struct BarrierRecord {
+    /// The report of each upper bound, by its index among the variable's upper bounds: the
+    /// error the edge that recorded it raises when it fails as it is drawn
+    /// ([`BarrierUpper::report`]).
+    reports: Vec<Option<Rc<crate::ccl::infer::solver::barrier::EdgeReport>>>,
+    /// What the last check found: `None` before the first check. A record of the checking,
+    /// which no cached answer reads, so a cell that recording moves no count in
+    /// ([`crate::ccl::infer::solver::state::Revisions`]).
+    checked: RefCell<Option<BarrierCheck>>,
 }
 
 /// A function a variable is a part of, as what binds its witnesses: a funkind variable, whose
@@ -842,50 +1037,19 @@ impl WitnessScope {
         }
     }
 
-    pub(crate) fn may_bind(&self, w: &crate::ccl::ty::WitnessId) -> bool {
+    pub(crate) fn may_bind(&self, solver: &Solver, w: &crate::ccl::ty::WitnessId) -> bool {
         match self {
-            WitnessScope::Kind(k) => k.may_bind(w),
+            WitnessScope::Kind(k) => k.may_bind(solver, w),
             WitnessScope::Binders(ws) => ws.contains(w),
         }
     }
-}
-
-thread_local! {
-    /// Storage for every inference variable minted during the active inference
-    /// run on this thread — owned directly by this slot, not shared. Installed
-    /// (as an empty `Vec`) by [`arena_enter`] on scope entry and removed by
-    /// [`arena_exit`] at teardown, which hands the variables back so their
-    /// bounds can be cleared. Inference runs one-at-a-time per thread: this is
-    /// a single slot, not a stack, because nesting an inference run inside
-    /// another on the same thread is a bug (caught by the `debug_assert!` in
-    /// [`arena_enter`]), not a supported mode. `None` outside any inference
-    /// run, in which case [`InferVar::fresh`] records nowhere (a harmless
-    /// no-op — used by unit tests that mint vars directly).
-    static ACTIVE_ARENA: RefCell<Option<Vec<Rc<InferVar>>>> =
-        const { RefCell::new(None) };
-}
-
-thread_local! {
-    /// Every [`BarrierVar`] minted during the active inference run on this thread,
-    /// with the lifetime and single-slot discipline of [`ACTIVE_ARENA`]. `None`
-    /// outside any inference run, in which case [`BarrierVar::fresh`] records
-    /// nowhere: `opaque_output` mints its placeholders before inference starts.
-    static BARRIER_ARENA: RefCell<Option<Vec<Rc<BarrierVar>>>> =
-        const { RefCell::new(None) };
-}
-
-thread_local! {
-    /// The memberships recorded on suspensions during the active inference run on this
-    /// thread, with the lifetime of [`ACTIVE_ARENA`] ([`SuspendedMembership`]).
-    static SUSPENDED_MEMBERSHIPS: RefCell<SuspendedMemberships> =
-        RefCell::new(SuspendedMemberships::default());
 }
 
 /// The recorded memberships in recording order, which is the order the coalesce pass decides
 /// them in, indexed by the suspension each is recorded on: an instantiation looks up every
 /// variable it copies.
 #[derive(Default)]
-struct SuspendedMemberships {
+pub(crate) struct SuspendedMemberships {
     recorded: Vec<SuspendedMembership>,
     by_var: HashMap<InferVarId, Vec<usize>>,
 }
@@ -902,119 +1066,69 @@ pub(crate) struct SuspendedMembership {
 }
 
 /// Record a membership on a suspension, for the coalesce pass to decide.
-pub(crate) fn record_suspended_membership(m: SuspendedMembership) {
-    SUSPENDED_MEMBERSHIPS.with(|ms| {
-        let mut ms = ms.borrow_mut();
-        let at = ms.recorded.len();
-        ms.by_var.entry(m.var.uid).or_default().push(at);
-        ms.recorded.push(m);
-    });
+pub(crate) fn record_suspended_membership(solver: &mut Solver, m: SuspendedMembership) {
+    let ms = &mut solver.suspended_memberships;
+    let at = ms.recorded.len();
+    ms.by_var.entry(m.var.uid).or_default().push(at);
+    ms.recorded.push(m);
 }
 
 /// The memberships recorded on the suspension `original`, for an instantiation to record on
 /// its copy: a copy of a suspension stands at no tree position either, so the coalesce pass
 /// decides its kinds as it decides the original's.
-pub(crate) fn suspended_memberships_of(original: &InferVar) -> Vec<SuspendedMembership> {
-    SUSPENDED_MEMBERSHIPS.with(|ms| {
-        let ms = ms.borrow();
-        let Some(at) = ms.by_var.get(&original.uid) else {
-            return Vec::new();
-        };
-        at.iter()
-            .map(|&i| {
-                let m = &ms.recorded[i];
-                SuspendedMembership {
-                    var: Rc::clone(&m.var),
-                    kind: m.kind.clone(),
-                    witnesses: m.witnesses.clone(),
-                    origin: m.origin,
-                }
-            })
-            .collect()
-    })
+pub(crate) fn suspended_memberships_of(
+    solver: &Solver,
+    original: &InferVar,
+) -> Vec<SuspendedMembership> {
+    let ms = &solver.suspended_memberships;
+    let Some(at) = ms.by_var.get(&original.uid) else {
+        return Vec::new();
+    };
+    at.iter()
+        .map(|&i| {
+            let m = &ms.recorded[i];
+            SuspendedMembership {
+                var: Rc::clone(&m.var),
+                kind: m.kind.clone(),
+                witnesses: m.witnesses.clone(),
+                origin: m.origin,
+            }
+        })
+        .collect()
+}
+
+/// The kinds recorded on the suspensions of `v`, `𝑣‹𝑠›`: each is `𝑣` read through a
+/// substitution, a bound of the suspension stands at `𝑣`, and a membership there is a demand on
+/// `𝑣`'s base type, which the substitution leaves as it is. A suspension at an outer level reads
+/// `𝑣` from outside a definition generalized over it, where each use is its own demand, so only
+/// those at `𝑣`'s level count.
+pub(crate) fn suspended_kinds_over(solver: &Solver, v: &InferVar) -> Vec<crate::ccl::ty::TypeKind> {
+    let level = v.level(solver);
+    solver
+        .suspended_memberships
+        .recorded
+        .iter()
+        .filter(|m| m.var.level(solver) >= level)
+        .filter(|m| {
+            let bounds = m.var.bounds(solver);
+            bounds
+                .lower()
+                .iter()
+                .chain(bounds.upper().iter())
+                .any(|b| matches!(&b.ty, Type::Infer(u) if u.uid == v.uid))
+        })
+        .map(|m| m.kind.clone())
+        .collect()
 }
 
 /// Is a membership recorded on the suspension `var`?
-pub(crate) fn has_suspended_memberships(var: &InferVar) -> bool {
-    SUSPENDED_MEMBERSHIPS.with(|ms| ms.borrow().by_var.contains_key(&var.uid))
+pub(crate) fn has_suspended_memberships(solver: &Solver, var: &InferVar) -> bool {
+    solver.suspended_memberships.by_var.contains_key(&var.uid)
 }
 
-/// The memberships recorded on suspensions since [`arena_enter`].
-pub(crate) fn take_suspended_memberships() -> Vec<SuspendedMembership> {
-    SUSPENDED_MEMBERSHIPS.with(|ms| std::mem::take(&mut *ms.borrow_mut()).recorded)
-}
-
-/// Begin capturing every [`InferVar::fresh`] minted on this thread.
-///
-/// Inference is non-reentrant: at most one arena may be active per thread at a
-/// time. The `debug_assert!` enforces the slot is free before installing a
-/// fresh capture buffer, so an accidental nested inference run trips loudly in
-/// debug builds.
-pub(crate) fn arena_enter() {
-    // The merge-name memo clears at the *next* run's entry rather than at exit:
-    // planning reads participants after inference tears the arena down.
-    ACTIVE_ARENA.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        debug_assert!(
-            slot.is_none(),
-            "inference is non-reentrant: an InferArena is already active on this thread",
-        );
-        *slot = Some(Vec::new());
-    });
-    BARRIER_ARENA.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
-    SUSPENDED_MEMBERSHIPS.with(|ms| *ms.borrow_mut() = SuspendedMemberships::default());
-}
-
-/// Whether an inference run is active on this thread ([`arena_enter`]).
-#[cfg(debug_assertions)]
-pub(crate) fn arena_is_active() -> bool {
-    ACTIVE_ARENA.with(|slot| slot.borrow().is_some())
-}
-
-/// Stop capturing and return every variable minted since [`arena_enter`], so
-/// the caller can clear their bounds. Yields an empty `Vec` if no run was
-/// active (which the [`InferArena`](crate::ccl::infer::InferArena) RAII guard
-/// makes unreachable in practice).
-pub(crate) fn arena_exit() -> Vec<Rc<InferVar>> {
-    ACTIVE_ARENA.with(|slot| slot.borrow_mut().take().unwrap_or_default())
-}
-
-/// Stop capturing barrier variables and return every one minted since
-/// [`arena_enter`], so the caller can clear their bounds.
-pub(crate) fn barrier_arena_exit() -> Vec<Rc<BarrierVar>> {
-    BARRIER_ARENA.with(|slot| slot.borrow_mut().take().unwrap_or_default())
-}
-
-/// Every barrier variable minted so far this run, *without* ending the arena: the
-/// enumeration `solver::barrier::solve_barrier_vars` checks. A snapshot, so a
-/// caller may mint more while iterating it.
-pub(crate) fn arena_barrier_vars() -> Vec<Rc<BarrierVar>> {
-    BARRIER_ARENA.with(|slot| slot.borrow().clone().unwrap_or_default())
-}
-
-/// Every variable minted so far this run, *without* ending the arena.
-///
-/// The enumeration a whole-graph check needs. Unlike a walk of the expression tree
-/// this reaches variables no node's type mentions any more — in particular a
-/// generalized definition's, which coalesce deliberately never visits in place. Hands
-/// back a snapshot rather than a borrow so a caller is free to touch the arena.
-pub(crate) fn arena_vars() -> Vec<Rc<InferVar>> {
-    ACTIVE_ARENA.with(|slot| slot.borrow().clone().unwrap_or_default())
-}
-
-/// The variable this run minted under `uid`, if the arena still holds it.
-///
-/// For a caller holding an id rather than the `Rc` — a compact position records which
-/// variables stood at it, and materializing one back needs the variable itself, with the
-/// level and telescope that decide whether generalization quantifies it.
-pub(crate) fn lookup(uid: &InferVarId) -> Option<Rc<InferVar>> {
-    ACTIVE_ARENA.with(|slot| {
-        slot.borrow()
-            .as_ref()?
-            .iter()
-            .find(|v| v.uid == *uid)
-            .map(Rc::clone)
-    })
+/// The memberships recorded on suspensions so far this run.
+pub(crate) fn take_suspended_memberships(solver: &mut Solver) -> Vec<SuspendedMembership> {
+    std::mem::take(&mut solver.suspended_memberships).recorded
 }
 
 /// What [`var_edges_held_elsewhere`] gives each variable: the variables recorded below it on
@@ -1028,47 +1142,41 @@ pub(crate) type HeldElsewhere = HashMap<InferVarId, (Vec<Rc<InferVar>>, Vec<Rc<I
 /// `v` needs both ends ([`crate::ccl::infer::solver::compact::compact_type_for_display`]). An
 /// edge under a substitution states a fact about an instance, not the variable, and is left
 /// out.
-pub(crate) fn var_edges_held_elsewhere() -> HeldElsewhere {
+pub(crate) fn var_edges_held_elsewhere(solver: &Solver) -> HeldElsewhere {
     let mut index = HeldElsewhere::new();
-    ACTIVE_ARENA.with(|slot| {
-        for u in slot.borrow().iter().flatten() {
-            let s = u.bounds.borrow();
-            for (holds_upper, list) in [(true, s.upper()), (false, s.lower())] {
-                for b in list.iter() {
-                    if let Type::Infer(v) = &b.ty
-                        && b.self_subst.is_id()
-                        && b.ty_subst.is_id()
-                    {
-                        let (below, above) = index.entry(v.uid).or_default();
-                        if holds_upper { below } else { above }.push(Rc::clone(u));
-                    }
+    for u in solver.infer_vars() {
+        let s = u.bounds(solver);
+        for (holds_upper, list) in [(true, s.upper()), (false, s.lower())] {
+            for b in list.iter() {
+                if let Type::Infer(v) = &b.ty
+                    && b.self_subst.is_id()
+                    && b.ty_subst.is_id()
+                {
+                    let (below, above) = index.entry(v.uid).or_default();
+                    if holds_upper { below } else { above }.push(Rc::clone(u));
                 }
             }
         }
-    });
+    }
     index
 }
 
 impl InferVar {
-    /// Mint a fresh, unconstrained inference variable at `level`.
+    /// Mint a fresh, unconstrained inference variable at `level`, owned by `solver`.
     ///
-    /// If an inference arena is active on this thread (see [`arena_enter`]),
-    /// the new variable is registered with it so the arena owns a strong
-    /// handle and can clear its bounds at teardown, breaking the `Rc` cycles
-    /// that mutual subtyping constraints create. With no active arena (e.g.
-    /// direct use in unit tests) registration is a no-op.
     /// Scope-free: the telescope is empty. For test minting and
     /// solver-internal placeholders with no lexical position; a variable
     /// proxying or freshening an existing one inherits that one's telescope
     /// via [`fresh_in`](Self::fresh_in), and emission mints through
     /// `InferCtx::fresh`, which passes the live scope.
-    pub fn fresh(level: Level) -> Rc<InferVar> {
-        Self::fresh_in(level, &Telescope::empty())
+    pub fn fresh(solver: &mut Solver, level: Level) -> Rc<InferVar> {
+        Self::fresh_in(solver, level, &Telescope::empty())
     }
 
     /// Mint a fresh variable carrying `telescope` as its scope, over a fresh kind.
-    pub fn fresh_in(level: Level, telescope: &Telescope) -> Rc<InferVar> {
-        Self::fresh_over(level, telescope, crate::ccl::ty::FunKindVar::fresh())
+    pub fn fresh_in(solver: &mut Solver, level: Level, telescope: &Telescope) -> Rc<InferVar> {
+        let kind = crate::ccl::ty::FunKindVar::fresh(solver, level, telescope);
+        Self::fresh_over(solver, level, telescope, kind)
     }
 
     /// Mint a fresh variable over a **given** kind, for a copy of an existing one.
@@ -1079,54 +1187,244 @@ impl InferVar {
     /// kind ([`crate::ccl::infer::solver::scheme`]), which shares the instantiation's cache
     /// with the copied bounds and so relates to the same positions the original did.
     pub fn fresh_over(
+        solver: &mut Solver,
         level: Level,
         telescope: &Telescope,
         fun_kind: Rc<crate::ccl::ty::FunKindVar>,
     ) -> Rc<InferVar> {
-        let var = Rc::new(InferVar {
-            uid: fresh_infer_var_id(),
-            fun_kind,
-            level: std::cell::Cell::new(level),
-            telescope: telescope.clone(),
-            bounds: RefCell::new(InferBounds::default()),
-            watches: RefCell::new(Vec::new()),
-            suspensions: RefCell::new(Vec::new()),
-            named_domain: std::cell::Cell::new(false),
-            stands_for: RefCell::new(None),
-            witness_scopes: RefCell::new(Vec::new()),
-        });
-        ACTIVE_ARENA.with(|slot| {
-            if let Some(vars) = slot.borrow_mut().as_mut() {
-                vars.push(Rc::clone(&var));
-            }
-        });
-        var
+        InferVar::mint(
+            solver,
+            level,
+            telescope.clone(),
+            TypeVarFixed {
+                fun_kind,
+                opaque: None,
+            },
+            InferState::default(),
+        )
+    }
+
+    /// Mint a barrier variable at `level`, standing in `telescope` with the binders `opaque`
+    /// entered: its lower bounds may name them, and its resolution does not
+    /// ([`InferVar::opaque`]).
+    pub fn barrier(
+        solver: &mut Solver,
+        level: Level,
+        telescope: &Telescope,
+        opaque: Rc<[Name]>,
+    ) -> Rc<InferVar> {
+        let fun_kind = crate::ccl::ty::FunKindVar::fresh(solver, level, telescope);
+        Self::barrier_over(solver, level, telescope, fun_kind, opaque)
+    }
+
+    /// [`InferVar::barrier`] over the kind `fun_kind`, as [`InferVar::fresh_over`] mints an
+    /// ordinary variable over one.
+    pub fn barrier_over(
+        solver: &mut Solver,
+        level: Level,
+        telescope: &Telescope,
+        fun_kind: Rc<crate::ccl::ty::FunKindVar>,
+        opaque: Rc<[Name]>,
+    ) -> Rc<InferVar> {
+        InferVar::mint(
+            solver,
+            level,
+            telescope.entered(opaque.iter().cloned()),
+            TypeVarFixed {
+                fun_kind,
+                opaque: Some(opaque),
+            },
+            InferState::default(),
+        )
+    }
+
+    /// The kind of the function this variable may turn out to be ([`TypeVarFixed`]).
+    pub fn fun_kind(&self) -> &Rc<crate::ccl::ty::FunKindVar> {
+        &self.fixed.fun_kind
+    }
+
+    /// The opaque binders of a barrier variable ([`TypeVarFixed`]); `None` for any other.
+    pub fn opaque(&self) -> Option<&Rc<[Name]>> {
+        self.fixed.opaque.as_ref()
+    }
+
+    /// Whether this is a barrier variable ([`TypeVarFixed`]).
+    pub fn is_barrier(&self) -> bool {
+        self.fixed.opaque.is_some()
+    }
+
+    /// A barrier variable's upper bounds, each with its report ([`BarrierRecord::reports`]).
+    pub fn barrier_uppers(&self, solver: &Solver) -> Vec<BarrierUpper> {
+        let state = solver.infer_state(self);
+        state
+            .bounds
+            .upper()
+            .iter()
+            .enumerate()
+            .map(|(i, bound)| BarrierUpper {
+                bound: bound.clone(),
+                report: state.barrier.reports.get(i).cloned().flatten(),
+            })
+            .collect()
+    }
+
+    /// Give a barrier variable's upper bound at `index` the report its edge raises.
+    pub(crate) fn report_upper(
+        &self,
+        solver: &mut Solver,
+        index: usize,
+        report: Rc<crate::ccl::infer::solver::barrier::EdgeReport>,
+    ) {
+        let reports = &mut solver.infer_state_mut(self).barrier.reports;
+        if reports.len() <= index {
+            reports.resize(index + 1, None);
+        }
+        reports[index] = Some(report);
+    }
+
+    /// What the last check of this barrier variable found ([`BarrierRecord::checked`]).
+    pub fn checked(&self, solver: &Solver) -> Option<BarrierCheck> {
+        solver.infer_state(self).barrier.checked.borrow().clone()
+    }
+
+    /// Record what a check of this barrier variable found.
+    pub fn record_check(&self, solver: &Solver, check: BarrierCheck) {
+        *solver.infer_state(self).barrier.checked.borrow_mut() = Some(check);
     }
 }
 
-// Identity-based: two inference variables are equal iff they share a `uid`.
-// Borrow-free and cycle-free (never touches `bounds`), so it's safe to call
-// on a variable whose bound graph is cyclic or currently borrowed.
+/// One entry per field of an [`InferVar`] and of the [`InferState`] a run holds for it, for a
+/// copy of a variable to name each field it carries or leaves, with why ([`InferVar::fields`]).
+/// A field added to either fails to compile in `fields`, and then at every copy that
+/// destructures this.
+pub(crate) struct InferVarFields {
+    pub(crate) uid: (),
+    pub(crate) level: (),
+    pub(crate) telescope: (),
+    pub(crate) opaque: (),
+    pub(crate) bounds: (),
+    pub(crate) fun_kind: (),
+    pub(crate) home: (),
+    pub(crate) watches: (),
+    pub(crate) suspensions: (),
+    pub(crate) named_domain: (),
+    pub(crate) stands_for: (),
+    pub(crate) witness_scopes: (),
+    pub(crate) barrier: (),
+}
+
 impl InferVar {
-    /// The scope level the variable belongs to.
-    pub fn level(&self) -> Level {
-        self.level.get()
+    /// [`InferVarFields`], listed by destructuring this variable and its state in `solver`
+    /// exhaustively. `level` stands for the initial level and the level a binding lowered it to.
+    pub(crate) fn fields(&self, solver: &Solver) -> InferVarFields {
+        let SolverVar {
+            uid: _,
+            home: _,
+            initial_level: _,
+            telescope: _,
+            fixed:
+                TypeVarFixed {
+                    fun_kind: _,
+                    opaque: _,
+                },
+        } = self;
+        let VarState {
+            lowered_to: _,
+            own: _,
+        } = solver.var_state(self);
+        let InferState {
+            bounds: _,
+            watches: _,
+            suspensions: _,
+            named_domain: _,
+            stands_for: _,
+            witness_scopes: _,
+            barrier: _,
+        } = solver.infer_state(self);
+        InferVarFields {
+            uid: (),
+            level: (),
+            telescope: (),
+            opaque: (),
+            bounds: (),
+            fun_kind: (),
+            home: (),
+            watches: (),
+            suspensions: (),
+            named_domain: (),
+            stands_for: (),
+            witness_scopes: (),
+            barrier: (),
+        }
+    }
+    /// The lower and upper bounds recorded on this variable.
+    pub fn bounds<'s>(&self, solver: &'s Solver) -> &'s InferBounds {
+        &solver.infer_state(self).bounds
+    }
+
+    /// The bounds, for recording more.
+    pub fn bounds_mut<'s>(&self, solver: &'s mut Solver) -> &'s mut InferBounds {
+        solver.note_bounds_write(self);
+        &mut solver.infer_state_mut(self).bounds
+    }
+
+    /// The trait obligations watching this variable ([`InferState::watches`]).
+    pub fn watches<'s>(
+        &self,
+        solver: &'s Solver,
+    ) -> &'s [(Rc<crate::ccl::infer::solver::traits::TraitObligation>, u8)] {
+        &solver.infer_state(self).watches
+    }
+
+    /// The watching obligations, for adding one.
+    pub fn watches_mut<'s>(
+        &self,
+        solver: &'s mut Solver,
+    ) -> &'s mut Vec<(Rc<crate::ccl::infer::solver::traits::TraitObligation>, u8)> {
+        &mut solver.infer_state_mut(self).watches
+    }
+
+    /// The variables standing for this one under a substitution ([`InferState::suspensions`]).
+    pub fn suspensions<'s>(&self, solver: &'s Solver) -> &'s [(subst::Subst, Rc<InferVar>)] {
+        &solver.infer_state(self).suspensions
+    }
+
+    /// The suspensions, for appending one. Annotation diagnostics retain the earlier prefix.
+    pub fn suspensions_mut<'s>(
+        &self,
+        solver: &'s mut Solver,
+    ) -> &'s mut Vec<(subst::Subst, Rc<InferVar>)> {
+        solver.note_bounds_write(self);
+        &mut solver.infer_state_mut(self).suspensions
     }
 
     /// Whether a witness binder this variable sits under may bind `w`.
-    pub fn may_name_witness(&self, w: &crate::ccl::ty::WitnessId) -> bool {
-        self.witness_scopes.borrow().iter().any(|s| s.may_bind(w))
+    pub fn may_name_witness(&self, solver: &Solver, w: &crate::ccl::ty::WitnessId) -> bool {
+        solver
+            .infer_state(self)
+            .witness_scopes
+            .iter()
+            .any(|s| s.may_bind(solver, w))
     }
 
     /// Whether this variable is a part of a function whose scope satisfies `f`.
-    pub fn in_witness_scope(&self, f: impl Fn(&WitnessScope) -> bool) -> bool {
-        self.witness_scopes.borrow().iter().any(f)
+    pub fn in_witness_scope(
+        &self,
+        solver: &Solver,
+        f: impl Fn(&Solver, &WitnessScope) -> bool,
+    ) -> bool {
+        solver
+            .infer_state(self)
+            .witness_scopes
+            .iter()
+            .any(|s| f(solver, s))
     }
 
     /// The funkind variables whose functions this variable is a part of.
-    pub fn witness_scope_kinds(&self) -> Vec<Rc<crate::ccl::ty::FunKindVar>> {
-        self.witness_scopes
-            .borrow()
+    pub fn witness_scope_kinds(&self, solver: &Solver) -> Vec<Rc<crate::ccl::ty::FunKindVar>> {
+        solver
+            .infer_state(self)
+            .witness_scopes
             .iter()
             .filter_map(|s| match s {
                 WitnessScope::Kind(k) => Some(Rc::clone(k)),
@@ -1136,55 +1434,72 @@ impl InferVar {
     }
 
     /// Place a freshly minted variable under `scope`'s binders: it is a part of that function.
-    pub fn place_under(&self, scope: WitnessScope) {
-        self.witness_scopes.borrow_mut().push(scope);
+    pub fn place_under(&self, solver: &mut Solver, scope: WitnessScope) {
+        solver.infer_state_mut(self).witness_scopes.push(scope);
     }
 
     /// Place every variable occurring in `ty` under the binders of a function of kind `kind`:
     /// `ty` is a part of that function, as built by a pass that copies such a function's type
     /// (an instantiation, an annotation's normalization).
-    pub fn place_parts_under(ty: &Type, kind: &crate::ccl::ty::FunKind) {
+    pub fn place_parts_under(solver: &mut Solver, ty: &Type, kind: &crate::ccl::ty::FunKind) {
+        Self::place_parts_under_where(solver, ty, kind, &|_| true);
+    }
+
+    /// Place only variables accepted by `keep` under the function's witness scope. A copy
+    /// uses this to preserve captured variables' placement while assigning its fresh parts.
+    pub fn place_parts_under_where(
+        solver: &mut Solver,
+        ty: &Type,
+        kind: &crate::ccl::ty::FunKind,
+        keep: &impl Fn(&InferVar) -> bool,
+    ) {
         let Some(scope) = WitnessScope::of_kind(kind) else {
             return;
         };
-        ty.walk_infer_vars(&mut |v| v.place_under(scope.clone()));
+        ty.walk_infer_vars(&mut |v| {
+            if keep(v) {
+                v.place_under(solver, scope.clone());
+            }
+        });
     }
 
     /// Carry `original`'s placement onto `self`, a copy of it at the same position (a proxy,
     /// a suspension).
-    pub fn inherit_witness_placement(&self, original: &InferVar) {
-        let scopes = original.witness_scopes.borrow().clone();
-        self.witness_scopes.borrow_mut().extend(scopes);
+    pub fn inherit_witness_placement(&self, solver: &mut Solver, original: &InferVar) {
+        let scopes = solver.infer_state(original).witness_scopes.clone();
+        solver.infer_state_mut(self).witness_scopes.extend(scopes);
     }
 
     /// [`Self::inherit_witness_placement`] keeping only the scopes `keep` accepts: a copy under
     /// a substitution that discharges a scope's binders has left that scope.
     pub fn inherit_witness_placement_where(
         &self,
+        solver: &mut Solver,
         original: &InferVar,
-        keep: impl Fn(&WitnessScope) -> bool,
+        keep: impl Fn(&Solver, &WitnessScope) -> bool,
     ) {
-        let scopes: Vec<WitnessScope> = original
+        let scopes: Vec<WitnessScope> = solver
+            .infer_state(original)
             .witness_scopes
-            .borrow()
             .iter()
-            .filter(|s| keep(s))
+            .filter(|s| keep(solver, s))
             .cloned()
             .collect();
-        self.witness_scopes.borrow_mut().extend(scopes);
+        solver.infer_state_mut(self).witness_scopes.extend(scopes);
     }
 
     /// [`Self::inherit_witness_placement`] for a copy whose kinds and witnesses were renamed
     /// (a freshened copy): each scope through `kind` and `witness`.
     pub fn inherit_witness_placement_renamed(
         &self,
+        solver: &mut Solver,
         original: &InferVar,
         kind: impl Fn(&Rc<crate::ccl::ty::FunKindVar>) -> Rc<crate::ccl::ty::FunKindVar>,
         witness: impl Fn(&crate::ccl::ty::WitnessId) -> crate::ccl::ty::WitnessId,
     ) {
-        let scopes: Vec<WitnessScope> = original
+        let scopes: Vec<WitnessScope> = solver
+            .infer_state(original)
             .witness_scopes
-            .borrow()
             .iter()
             .map(|s| match s {
                 WitnessScope::Kind(k) => WitnessScope::Kind(kind(k)),
@@ -1193,102 +1508,70 @@ impl InferVar {
                 }
             })
             .collect();
-        self.witness_scopes.borrow_mut().extend(scopes);
+        solver.infer_state_mut(self).witness_scopes.extend(scopes);
     }
 
-    /// Whether the variable names one data domain ([`InferVar::named_domain`]).
-    pub fn names_domain(&self) -> bool {
-        self.named_domain.get()
+    /// Whether the variable names one data domain ([`InferState::named_domain`]).
+    pub fn names_domain(&self, solver: &Solver) -> bool {
+        solver.infer_state(self).named_domain
     }
 
-    /// Mark the variable as naming one data domain ([`InferVar::named_domain`]).
-    pub(crate) fn mark_named_domain(&self) {
-        self.named_domain.set(true);
+    /// Mark the variable as naming one data domain ([`InferState::named_domain`]).
+    pub(crate) fn mark_named_domain(&self, solver: &mut Solver) {
+        solver.infer_state_mut(self).named_domain = true;
     }
 
     /// The type chosen outside every binder that this variable stands for
-    /// ([`InferVar::stands_for`]).
-    pub fn stands_for(&self) -> Option<StandsFor> {
-        self.stands_for.borrow().clone()
+    /// ([`InferState::stands_for`]).
+    pub fn stands_for(&self, solver: &Solver) -> Option<StandsFor> {
+        solver.infer_state(self).stands_for.clone()
     }
 
-    /// Record that the variable stands for `chosen` ([`InferVar::stands_for`]).
-    pub(crate) fn mark_stands_for(&self, chosen: StandsFor) {
-        *self.stands_for.borrow_mut() = Some(chosen);
+    /// Record that the variable stands for `chosen` ([`InferState::stands_for`]).
+    pub(crate) fn mark_stands_for(&self, solver: &mut Solver, chosen: StandsFor) {
+        solver.infer_state_mut(self).stands_for = Some(chosen);
     }
 
     /// Stand for what `original` stands for, if anything: for a variable that proxies or
     /// suspends on it, which resolves to what `original` does.
-    pub(crate) fn inherit_stands_for(&self, original: &InferVar) {
-        if let Some(chosen) = original.stands_for() {
-            self.mark_stands_for(chosen);
-        }
-    }
-    /// Move the variable down to `level` if it sits above it. A monomorphic binding
-    /// claims its right-hand side's variables this way
-    /// ([`lower_levels`](crate::ccl::infer::solver::constrain::lower_levels)).
-    pub(crate) fn lower_level(&self, level: Level) {
-        if self.level.get() > level {
-            self.level.set(level);
+    pub(crate) fn inherit_stands_for(&self, solver: &mut Solver, original: &InferVar) {
+        if let Some(chosen) = original.stands_for(solver) {
+            self.mark_stands_for(solver, chosen);
         }
     }
 }
 
-impl PartialEq for InferVar {
-    fn eq(&self, other: &Self) -> bool {
-        self.uid == other.uid
+/// A barrier variable over `lowers` and `uppers`, outside the binders `opaque`, at the highest
+/// level a bound reaches: what a unit test builds directly where inference would mint one at an
+/// output annotation.
+#[cfg(test)]
+pub(crate) fn test_barrier(
+    solver: &mut Solver,
+    opaque: Rc<[Name]>,
+    lowers: Vec<Bound>,
+    uppers: Vec<BarrierUpper>,
+) -> Rc<InferVar> {
+    let level = lowers
+        .iter()
+        .chain(uppers.iter().map(|u| &u.bound))
+        .map(|b| crate::ccl::infer::solver::type_level(solver, &b.ty))
+        .max()
+        .unwrap_or(0);
+    let barrier = InferVar::barrier(solver, level, &Telescope::empty(), opaque);
+    barrier.bounds_mut(solver).set_lower(lowers);
+    barrier
+        .bounds_mut(solver)
+        .set_upper(uppers.iter().map(|u| u.bound.clone()).collect());
+    for (i, u) in uppers.iter().enumerate() {
+        if let Some(report) = &u.report {
+            barrier.report_upper(solver, i, Rc::clone(report));
+        }
     }
-}
-impl Eq for InferVar {}
-impl std::hash::Hash for InferVar {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.uid.hash(state);
-    }
-}
-impl fmt::Debug for InferVar {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "?{}", self.uid)
-    }
+    barrier
 }
 
-/// An unresolved type that hides opaque variables from the outer scope,
-/// gathering its lower and upper bounds. Carried by
-/// [`Type::BarrierVar`](crate::ccl::Type::BarrierVar).
-///
-/// Identity follows [`InferVar`]: equality, hashing and `Debug` read only the
-/// immutable `uid`, never `lowers` or `uppers`, so [`Type`](crate::ccl::Type) keeps
-/// deriving `PartialEq`/`Eq`/`Hash`/`Debug` while the bounds are cyclic or
-/// mutably borrowed.
-pub struct BarrierVar {
-    /// Stable, globally-unique identity.
-    pub uid: BarrierVarId,
-    /// Set while [`BarrierVar::level`] reads this variable's bounds, so a bound that
-    /// reaches the variable again contributes 0 instead of recursing.
-    reading_level: std::cell::Cell<bool>,
-    /// The opaque binders the variable sits outside of: those the lambda body it
-    /// annotates binds. A refinement naming one cannot be read outside the body.
-    pub opaque: Rc<[Name]>,
-    /// The gathered lower bounds. The variable resolves to their join with the
-    /// refinements at its positive positions dropped (the `BarrierVar` arm of
-    /// `solver::compact::compact_go`).
-    pub lowers: RefCell<Vec<Bound>>,
-    /// The gathered upper bounds. Each is checked against the resolution from
-    /// `lowers` by `solver::barrier::solve_barrier_vars`, not closed against the
-    /// lowers as they arrive.
-    pub uppers: RefCell<Vec<BarrierUpper>>,
-    /// Trait obligations watching an inference variable this barrier variable is a lower
-    /// bound of, with the operand position each watches. Every lower bound recorded here
-    /// is delivered to them (`notify_barrier_lower` in `src/ccl/infer/solver/traits.rs`):
-    /// the resolution's base is a lower bound's base, so the watched variable resolves to
-    /// it. Severed at arena teardown, as [`InferVar::watches`] is.
-    pub watches: RefCell<Vec<(Rc<crate::ccl::infer::solver::traits::TraitObligation>, u8)>>,
-    /// What `solver::barrier::solve_barrier_vars` last checked: `None` before the
-    /// first check. Severed at arena teardown with the bounds, since the resolution
-    /// holds types that can reach this variable.
-    pub checked: RefCell<Option<BarrierCheck>>,
-}
-
-/// An upper bound of a [`BarrierVar`], with the error a failed check of it reports.
+/// An upper bound of a barrier variable ([`InferVar::opaque`]), with the error a failed check
+/// of it reports.
 #[derive(Debug, Clone)]
 pub struct BarrierUpper {
     pub bound: Bound,
@@ -1309,7 +1592,7 @@ impl BarrierUpper {
     }
 }
 
-/// The state [`BarrierVar::checked`] records after a check of a barrier variable.
+/// The state [`InferVar::checked`] records after a check of a barrier variable.
 #[derive(Debug, Clone)]
 pub enum BarrierCheck {
     /// `resolution` was checked against the first `uppers` upper bounds, each
@@ -1324,117 +1607,33 @@ pub enum BarrierCheck {
     Failed,
 }
 
-impl BarrierVar {
-    /// Mint a fresh barrier variable outside the binders `opaque`, over `lowers` and
-    /// `uppers`.
-    pub fn fresh(
-        opaque: Rc<[Name]>,
-        lowers: Vec<Bound>,
-        uppers: Vec<BarrierUpper>,
-    ) -> Rc<BarrierVar> {
-        let barrier = Rc::new(BarrierVar {
-            uid: fresh_barrier_var_id(),
-            reading_level: std::cell::Cell::new(false),
-            opaque,
-            lowers: RefCell::new(lowers),
-            uppers: RefCell::new(uppers),
-            watches: RefCell::new(Vec::new()),
-            checked: RefCell::new(None),
-        });
-        BARRIER_ARENA.with(|slot| {
-            if let Some(arena) = slot.borrow_mut().as_mut() {
-                arena.push(Rc::clone(&barrier));
-            }
-        });
-        barrier
-    }
-
-    /// The scope level the variable belongs to, with the meaning of [`InferVar`]'s: a
-    /// generalized `let` quantifies a barrier variable above its level. It is the
-    /// maximum [`type_level`](crate::ccl::infer::solver::type_level) of the bounding
-    /// types in `lowers` and `uppers`, and 0 when both are empty.
-    pub fn level(&self) -> Level {
-        if self.reading_level.replace(true) {
-            return 0;
-        }
-        let level = self
-            .lowers
-            .borrow()
-            .iter()
-            .map(|b| crate::ccl::infer::solver::type_level(&b.ty))
-            .chain(
-                self.uppers
-                    .borrow()
-                    .iter()
-                    .map(|u| crate::ccl::infer::solver::type_level(&u.bound.ty)),
-            )
-            .max()
-            .unwrap_or(0);
-        self.reading_level.set(false);
-        level
-    }
-}
-
-impl PartialEq for BarrierVar {
-    fn eq(&self, other: &Self) -> bool {
-        self.uid == other.uid
-    }
-}
-impl Eq for BarrierVar {}
-impl std::hash::Hash for BarrierVar {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.uid.hash(state);
-    }
-}
-impl fmt::Debug for BarrierVar {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, ":>{}", self.uid)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ccl::BaseType;
 
-    fn a_bound() -> Bound {
-        Bound::conc(Type::Base(BaseType::Int))
-    }
-
-    /// Teardown clears every variable in the arena, and most of them never took
-    /// a bound — so clearing must hand the list back to the shared empty `Rc`
-    /// rather than allocate a copy to clear. Pointer identity is the check: a
-    /// `Rc::make_mut` + `clear` on the shared empty list installs a *fresh* `Rc`
-    /// and fails here.
     #[test]
-    fn clearing_bounds_restores_the_shared_empty_list() {
-        let mut bounds = InferBounds::default();
-        bounds.lower_mut().push(a_bound());
-        bounds.clear();
-        NO_BOUNDS.with(|empty| {
-            assert!(Rc::ptr_eq(bounds.lower(), empty));
-            assert!(Rc::ptr_eq(bounds.upper(), empty));
-        });
-    }
+    fn entered_from_matches_entering_every_lexical_entry() {
+        let root = Telescope::empty();
+        let shared = root.extended(Name::raw("a"));
+        let left = shared.extended(Name::raw("b"));
+        let right = shared.extended(Name::raw("c"));
+        let deep = right.extended(Name::raw("b"));
+        let independent = Telescope::empty().extended(Name::raw("a"));
+        let scopes = [root, shared, left, right, deep, independent];
 
-    /// Clearing severs the holder's reference instead of emptying a copy — which
-    /// is what releases the `Bound`s (and the reference cycle through them) once
-    /// the last reader is gone.
-    #[test]
-    fn clearing_severs_a_shared_list_rather_than_emptying_a_copy() {
-        let mut bounds = InferBounds::default();
-        bounds.lower_mut().push(a_bound());
-        let reader = Rc::clone(bounds.lower());
-
-        bounds.clear();
-
-        assert!(bounds.lower().is_empty(), "the holder released its list");
-        assert_eq!(reader.len(), 1, "the reader's snapshot is untouched");
-        assert_eq!(
-            Rc::strong_count(&reader),
-            1,
-            "the holder no longer references the bounds it dropped"
-        );
+        for site in &scopes {
+            for original in &scopes {
+                let mut entries: Vec<_> = original.iter().cloned().collect();
+                entries.reverse();
+                let expected = site.entered(entries);
+                let actual = site.entered_from(original);
+                assert!(
+                    actual.iter().eq(expected.iter()),
+                    "site {site:?}, original {original:?}"
+                );
+            }
+        }
     }
 
     /// A telescope is a scope path: membership sees every enclosing entry, a
@@ -1461,6 +1660,7 @@ mod tests {
     /// [`enforce_bound_scope`] rejects a bound with a non-empty gap set.
     #[test]
     fn bound_scope_gaps_reads_the_bound_as_its_edge_leaves_it() {
+        let solver = &mut Solver::new();
         use crate::ccl::{Lit, Name, Refinement, TypedExpr, subst::Subst};
         use std::rc::Rc as StdRc;
         let dep = |referenced: &str| {
@@ -1476,36 +1676,42 @@ mod tests {
         let scope = Telescope::empty().extended(Name::raw("k"));
 
         // Covered by the telescope.
-        assert!(bound_scope_gaps(&scope, &Bound::conc(dep("k"))).is_empty());
+        assert!(bound_scope_gaps(solver, &scope, &Bound::conc(dep("k"))).is_empty());
         // Covered by the edge substitution: it discharges `x` to a term naming nothing.
         let discharged = Bound::with_subst(
+            solver,
             dep("x"),
-            Subst::discharge(Name::raw("x"), TypedExpr::lit(Lit::Int(7))),
+            Subst::discharge(Name::raw("x"), TypedExpr::lit(Lit::int(7))),
         );
-        assert!(bound_scope_gaps(&scope, &discharged).is_empty());
+        assert!(bound_scope_gaps(solver, &scope, &discharged).is_empty());
         // Discharged to a term naming a binder the holder cannot name: what lands in the holder
         // is `y`.
         let to_a_name = Bound::with_subst(
+            solver,
             dep("x"),
             Subst::discharge(Name::raw("x"), TypedExpr::var(Name::raw("y"))),
         );
         assert_eq!(
-            bound_scope_gaps(&scope, &to_a_name)
+            bound_scope_gaps(solver, &scope, &to_a_name)
                 .iter()
                 .map(|n| n.to_string())
                 .collect::<Vec<_>>(),
             ["y"]
         );
         // Covered by neither: the open bound the design retires.
-        let gaps = bound_scope_gaps(&scope, &Bound::conc(dep("y")));
+        let gaps = bound_scope_gaps(solver, &scope, &Bound::conc(dep("y")));
         assert_eq!(
             gaps.iter().map(|n| n.to_string()).collect::<Vec<_>>(),
             ["y"]
         );
         // Renamed onto a binder the holder cannot name: the edge's domain covers `y`, but what
         // lands in the holder is `z`.
-        let renamed = Bound::with_subst(dep("y"), Subst::rename(Name::raw("y"), Name::raw("z")));
-        let gaps = bound_scope_gaps(&scope, &renamed);
+        let renamed = Bound::with_subst(
+            solver,
+            dep("y"),
+            Subst::rename(Name::raw("y"), Name::raw("z")),
+        );
+        let gaps = bound_scope_gaps(solver, &scope, &renamed);
         assert_eq!(
             gaps.iter().map(|n| n.to_string()).collect::<Vec<_>>(),
             ["z"]
@@ -1513,18 +1719,20 @@ mod tests {
         // A holder side that renames `k` to `j` reads `j` in the content as the holder's `k`,
         // which the telescope holds; a content `j` standing for the holder's `m` is not held.
         let through_the_holder = Bound::edge(
+            solver,
             Subst::rename(Name::raw("k"), Name::raw("j")),
             dep("j"),
             Subst::id(),
         );
-        assert!(bound_scope_gaps(&scope, &through_the_holder).is_empty());
+        assert!(bound_scope_gaps(solver, &scope, &through_the_holder).is_empty());
         let through_the_holder = Bound::edge(
+            solver,
             Subst::rename(Name::raw("m"), Name::raw("j")),
             dep("j"),
             Subst::id(),
         );
         assert_eq!(
-            bound_scope_gaps(&scope, &through_the_holder)
+            bound_scope_gaps(solver, &scope, &through_the_holder)
                 .iter()
                 .map(|n| n.to_string())
                 .collect::<Vec<_>>(),
@@ -1532,27 +1740,38 @@ mod tests {
         );
     }
 
-    /// An opaque binder covers a reference wherever it stands, including on a
-    /// holder minted before the binder was entered — the mutable-variable write
-    /// whose contribution names a read binder
-    /// (`tests/it/compilation_pipeline/mutability.rs`,
-    /// `snapshot_write_to_an_unannotated_mut_var`).
+    /// A function body's opaque binders are its own `let`s', a definiens' included, and not a
+    /// nested function's, which binds its own.
     #[test]
-    fn an_opaque_binder_covers_a_reference_on_a_holder_minted_before_it() {
-        use crate::ccl::{Name, Refinement, TypedExpr};
-        use std::rc::Rc as StdRc;
-        let read = Name::mut_read();
-        let dep = Type::refined_one(
-            Type::Base(BaseType::Int),
-            Refinement::born(StdRc::new(TypedExpr::var(read.clone()))),
+    fn a_body_binds_the_opaque_binders_outside_its_nested_functions() {
+        use crate::ccl::{BindingTransparency, Lit, Occurrence, TypedBinding, TypedExpr};
+        let opaque_let = |name: &Name, bound: TypedExpr, body: TypedExpr| {
+            let mut binding = TypedBinding::new_unannotated(name.clone(), Occurrence::mint());
+            binding.transparency = BindingTransparency::Opaque;
+            TypedExpr::let_in(binding, bound, body)
+        };
+        let (outer, in_definiens, nested) = (
+            Name::fresh("outer"),
+            Name::fresh("in_definiens"),
+            Name::fresh("nested"),
         );
-        let root = Telescope::empty();
-        let holder = InferVar::fresh_in(0, &root);
-        assert!(!bound_scope_gaps(&holder.telescope, &Bound::conc(dep.clone())).is_empty());
-        // Entering the binder reaches the telescope already stamped on `holder`:
-        // the opaque set is shared by every telescope derived from `root`.
-        root.extended(Name::raw("elsewhere")).enter_opaque(&read);
-        assert!(bound_scope_gaps(&holder.telescope, &Bound::conc(dep)).is_empty());
+        let lambda = TypedExpr::lambda(
+            Name::fresh("y"),
+            Occurrence::mint(),
+            Type::Hole,
+            opaque_let(
+                &nested,
+                TypedExpr::lit(Lit::int(1)),
+                TypedExpr::var(nested.clone()),
+            ),
+        );
+        let definiens = opaque_let(
+            &in_definiens,
+            TypedExpr::lit(Lit::int(2)),
+            TypedExpr::var(in_definiens.clone()),
+        );
+        let body = opaque_let(&outer, definiens, lambda);
+        assert_eq!(body_opaque_binders(&body), vec![outer, in_definiens]);
     }
 
     /// The record-time closure invariant is an internal error on the live
@@ -1562,14 +1781,15 @@ mod tests {
     #[test]
     #[should_panic(expected = "open bound recorded")]
     fn recording_an_open_bound_is_an_internal_error() {
+        let solver = &mut Solver::new();
         use crate::ccl::{Name, Refinement, TypedExpr};
         use std::rc::Rc as StdRc;
         let dep = Type::refined_one(
             Type::Base(BaseType::Int),
             Refinement::born(StdRc::new(TypedExpr::var(Name::fresh("escaped")))),
         );
-        let holder = InferVar::fresh(0);
-        enforce_bound_scope(&holder, "lower", &Bound::conc(dep));
+        let holder = InferVar::fresh(solver, 0);
+        enforce_bound_scope(solver, &holder, "lower", &Bound::conc(dep));
     }
 
     /// A [`Name::Raw`] gap is an internal error like any other. The form does
@@ -1580,14 +1800,62 @@ mod tests {
     #[test]
     #[should_panic(expected = "open bound recorded")]
     fn a_raw_gap_is_an_internal_error() {
+        let solver = &mut Solver::new();
         use crate::ccl::{Name, Refinement, TypedExpr};
         use std::rc::Rc as StdRc;
         let dep = Type::refined_one(
             Type::Base(BaseType::Int),
             Refinement::born(StdRc::new(TypedExpr::var(Name::raw("a")))),
         );
-        let holder = InferVar::fresh(0);
-        enforce_bound_scope(&holder, "lower", &Bound::conc(dep));
+        let holder = InferVar::fresh(solver, 0);
+        enforce_bound_scope(solver, &holder, "lower", &Bound::conc(dep));
+    }
+
+    #[rstest::rstest]
+    #[case("lower")]
+    #[case("upper")]
+    fn an_instance_bound_checks_its_own_context(#[case] side: &'static str) {
+        use crate::ccl::{Name, Refinement, TypedExpr};
+        let solver = &mut Solver::new();
+        let x = Name::fresh("x");
+        let y = Name::fresh("y");
+        let holder = InferVar::fresh_in(solver, 0, &Telescope::empty().extended(x.clone()));
+        let subst = subst::Subst::discharge(x, TypedExpr::var(y.clone()));
+        let dep = |n| {
+            Type::refined_one(
+                Type::Base(BaseType::Int),
+                Refinement::born(Rc::new(TypedExpr::var(n))),
+            )
+        };
+        let bound = Bound::edge(solver, subst.clone(), dep(y), subst::Subst::id());
+        enforce_bound_scope(solver, &holder, side, &bound);
+        let bound = Bound::edge(
+            solver,
+            subst,
+            dep(Name::fresh("outside")),
+            subst::Subst::id(),
+        );
+        let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            enforce_bound_scope(solver, &holder, side, &bound);
+        }));
+        assert!(rejected.is_err());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "bound naming witness")]
+    fn an_instance_bound_cannot_name_an_unscoped_witness() {
+        use crate::ccl::{Name, TypedExpr};
+        let solver = &mut Solver::new();
+        let x = Name::fresh("x");
+        let holder = InferVar::fresh_in(solver, 0, &Telescope::empty().extended(x.clone()));
+        let bound = Bound::edge(
+            solver,
+            subst::Subst::discharge(x, TypedExpr::var(Name::fresh("y"))),
+            Type::WitnessRef(crate::ccl::ty::WitnessId(fresh_witness_binder_id())),
+            subst::Subst::id(),
+        );
+        enforce_bound_scope(solver, &holder, "lower", &bound);
     }
 
     /// A fresh variable's lists are the shared empty one, so minting costs no

@@ -17,7 +17,7 @@
 
 use std::time::Duration;
 
-use cambra::interpreter::Value;
+use cambra::interpreter::{ColumnValue, Tile, Value};
 use indoc::{formatdoc, indoc};
 use rstest_log::rstest;
 
@@ -64,7 +64,7 @@ use super::helpers::*;
     18
 )]
 fn a_nested_loop_accumulates(#[case] program: &str, #[case] total: i64) {
-    check_scalar(program, Value::Int(total));
+    check_scalar(program, Value::int(total));
 }
 
 // ---------------------------------------------------------------------------
@@ -112,7 +112,7 @@ fn a_nested_loop_accumulates(#[case] program: &str, #[case] total: i64) {
     36
 )]
 fn nesting_is_unbounded(#[case] program: &str, #[case] total: i64) {
-    check_scalar(program, Value::Int(total));
+    check_scalar(program, Value::int(total));
 }
 
 // ---------------------------------------------------------------------------
@@ -135,7 +135,7 @@ fn accumulators_at_two_depths_keep_their_own_domains() {
                     b += y
             a * 1000 + b
         "},
-        Value::Int(3090),
+        Value::int(3090),
     );
 }
 
@@ -154,7 +154,7 @@ fn jagged_inner_sources_range_over_each_rows_keys() {
                     total += x
             total
         "},
-        Value::Int(21),
+        Value::int(21),
     );
 }
 
@@ -175,7 +175,7 @@ fn a_mutable_variable_may_be_introduced_between_the_loops() {
                 total += inner
             total
         "},
-        Value::Int(60),
+        Value::int(60),
     );
 }
 
@@ -244,7 +244,7 @@ fn a_mutable_variable_may_be_introduced_between_the_loops() {
     60
 )]
 fn a_conditional_after_an_inner_loop(#[case] program: &str, #[case] total: i64) {
-    check_scalar(program, Value::Int(total));
+    check_scalar(program, Value::int(total));
 }
 
 /// A conditional on a loop's result in a comprehension's element, whose arms read the
@@ -296,7 +296,7 @@ fn a_conditional_after_an_inner_loop(#[case] program: &str, #[case] total: i64) 
     301
 )]
 fn a_conditional_on_a_loop_in_a_comprehension_element(#[case] program: &str, #[case] total: i64) {
-    check_scalar(program, Value::Int(total));
+    check_scalar(program, Value::int(total));
 }
 
 /// A `match` in an inner loop's body. The scrutinee stands under both loops' positions, so
@@ -354,7 +354,7 @@ fn a_conditional_on_a_loop_in_a_comprehension_element(#[case] program: &str, #[c
     40
 )]
 fn a_match_in_an_inner_loop(#[case] program: &str, #[case] total: i64) {
-    check_scalar(program, Value::Int(total));
+    check_scalar(program, Value::int(total));
 }
 
 // ---------------------------------------------------------------------------
@@ -433,7 +433,7 @@ fn a_match_in_an_inner_loop(#[case] program: &str, #[case] total: i64) {
     20
 )]
 fn a_nested_loop_carries_any_write_law(#[case] program: &str, #[case] total: i64) {
-    check_scalar(program, Value::Int(total));
+    check_scalar(program, Value::int(total));
 }
 
 // ---------------------------------------------------------------------------
@@ -501,7 +501,7 @@ fn a_nested_loop_carries_any_write_law(#[case] program: &str, #[case] total: i64
     10202040
 )]
 fn a_nested_loop_composes_with_collections(#[case] program: &str, #[case] total: i64) {
-    check_scalar(program, Value::Int(total));
+    check_scalar(program, Value::int(total));
 }
 
 /// A concatenation as the inner source. Answers 90 once it compiles.
@@ -549,6 +549,28 @@ fn a_collection_valued_field_of_differing_lengths_is_refused() {
     );
 }
 
+/// A join of two collections whose domains differ in one component of their tuple keys, `(0..1,
+/// 0..1)` and `(0..1, 0..2)`, has no common domain, directly and through a generic function. It
+/// is refused with a diagnostic where the domain comparison read the keys as one shape and
+/// post-inference panicked.
+#[rstest]
+#[case::a_conditional(indoc! {r"
+    c = 1 > 0
+    xs = [i for i in [1] for j in [1]] if c else [i for i in [1] for j in [1, 2]]
+    7
+"})]
+#[case::a_generic_function(indoc! {r"
+    def pick(a, b, c):
+        a if c else b
+
+    c = 1 > 0
+    xs = pick([i for i in [1] for j in [1]], [i for i in [1] for j in [1, 2]], c)
+    7
+"})]
+fn collections_whose_tuple_keys_differ_in_a_component_are_refused(#[case] code: &str) {
+    check_compile_error(code, "no common answer");
+}
+
 // ---------------------------------------------------------------------------
 // Crossed with the commit store
 // ---------------------------------------------------------------------------
@@ -567,7 +589,7 @@ fn a_collection_valued_field_of_differing_lengths_is_refused() {
 fn a_nested_loop_around_a_transaction_is_refused() {
     check_compile_error(
         indoc! {r"
-            t: Mut(Int, Txn) := 0
+            t: Cell(Int) := 0
             for x in [1, 2]:
                 for y in [10, 20]:
                     with begin():
@@ -585,13 +607,13 @@ fn a_nested_loop_around_a_transaction_is_refused() {
 fn a_flat_loop_around_a_transaction_still_commits() {
     check_scalar(
         indoc! {r"
-            t: Mut(Int, Txn) := 0
+            t: Cell(Int) := 0
             for y in [10, 20]:
                 with begin():
                     t := t + y
             await_final(t)
         "},
-        Value::Int(30),
+        Value::int(30),
     );
 }
 
@@ -614,7 +636,7 @@ fn a_nested_loop_inside_a_generator_yields_per_outer_row() {
                     yield total
             sum([v for v in g(0)])
         "},
-        Value::Int(90),
+        Value::int(90),
     );
 }
 
@@ -646,7 +668,7 @@ fn a_feed_inside_a_nest_taps_every_innermost_position() {
                     out << total
             sum([v for v in out])
         "},
-        Value::Int(140),
+        Value::int(140),
     );
 }
 
@@ -664,11 +686,11 @@ fn a_statement_may_follow_the_inner_loop() {
                 total += 1
             total
         "},
-        Value::Int(62),
+        Value::int(62),
     );
 }
 
-/// The commit store meeting an induction accumulator inside one nest: the block reads
+/// The commit store meeting an induction accumulator inside one nest: the transaction reads
 /// `cnt`, which advances at the outer level, so the decision needs a cross-domain read
 /// at a position the nest names rather than a single loop's. Refused with the rest of
 /// the transactional nest cases; the value is what it should answer — 100 − (10+20)·1 −
@@ -677,7 +699,7 @@ fn a_statement_may_follow_the_inner_loop() {
 fn a_commit_site_reading_an_outer_accumulator_is_refused() {
     check_compile_error(
         indoc! {r"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             cnt := 0
             for x in [1, 2]:
                 cnt += 1
@@ -717,7 +739,7 @@ fn a_write_between_the_loops_seeds_each_inner_run() {
                     total += y
             total
         "},
-        Value::Int(26),
+        Value::int(26),
     );
 }
 
@@ -738,7 +760,7 @@ fn a_write_between_the_loops_survives_a_conditional_inner() {
                         total += y
             total
         "},
-        Value::Int(30),
+        Value::int(30),
     );
 }
 
@@ -759,7 +781,7 @@ fn a_row_whose_inner_writes_nothing_keeps_its_seed() {
                         total += y
             total
         "},
-        Value::Int(22),
+        Value::int(22),
     );
 }
 
@@ -800,7 +822,7 @@ fn an_inner_source_with_no_positions_answers_from_the_seed(
     #[case] program: &str,
     #[case] total: i64,
 ) {
-    check_scalar(program, Value::Int(total));
+    check_scalar(program, Value::int(total));
 }
 
 /// The same at **depth three**, where the innermost source runs nothing. The rule is the
@@ -838,7 +860,7 @@ fn an_empty_innermost_source_answers_from_the_seed_at_depth_three(
     #[case] program: &str,
     #[case] total: i64,
 ) {
-    check_scalar(program, Value::Int(total));
+    check_scalar(program, Value::int(total));
 }
 
 /// Two nests in sequence, the first of which runs no inner position. The second is an
@@ -857,7 +879,7 @@ fn a_nest_that_runs_nothing_is_followed_by_one_that_runs() {
                     total += b
             total
         "},
-        Value::Int(60),
+        Value::int(60),
     );
 }
 
@@ -875,7 +897,7 @@ fn a_skipped_inner_loop_keeps_the_write_between_the_loops() {
                         total += y
             total
         "},
-        Value::Int(36),
+        Value::int(36),
     );
 }
 
@@ -893,7 +915,7 @@ fn a_filtered_inner_source_beside_a_write_between_the_loops() {
                     total += y
             total
         "},
-        Value::Int(210),
+        Value::int(210),
     );
 }
 
@@ -911,7 +933,7 @@ fn a_filtered_outer_source_with_a_conditional_inner_write() {
                         total += x * y
             total
         "},
-        Value::Int(25),
+        Value::int(25),
     );
 }
 
@@ -940,7 +962,7 @@ fn inner_loops_in_both_legs_of_a_conditional() {
                         total += y
             total
         "},
-        Value::Int(160),
+        Value::int(160),
     );
 }
 
@@ -961,7 +983,7 @@ fn a_branch_introduced_variable_is_accumulated_by_an_inner_loop() {
                     t += y
             t
         "},
-        Value::Int(30),
+        Value::int(30),
     );
 }
 
@@ -977,7 +999,7 @@ fn a_filtered_outer_source() {
                     total += x * y
             total
         "},
-        Value::Int(150),
+        Value::int(150),
     );
 }
 
@@ -1004,7 +1026,7 @@ fn a_per_iteration_binding_read_by_the_inner_loop() {
                     total += a + y
             total
         "},
-        Value::Int(72),
+        Value::int(72),
     );
 }
 
@@ -1023,7 +1045,7 @@ fn a_loop_over_rows_whose_domains_read_their_position() {
                     total += x
             total
         "},
-        Value::Int(8),
+        Value::int(8),
     );
 }
 
@@ -1042,7 +1064,7 @@ fn a_correlated_filter_on_the_inner_source() {
                     total += y
             total
         "},
-        Value::Int(8),
+        Value::int(8),
     );
 }
 
@@ -1057,7 +1079,7 @@ fn a_tuple_element_in_the_inner_source() {
                     total += p.0 * x
             total
         "},
-        Value::Int(90),
+        Value::int(90),
     );
 }
 
@@ -1074,7 +1096,7 @@ fn a_tuple_accumulator_across_a_nest() {
                     acc := (acc.0 + y, acc.1 + 1)
             acc.0 * 100 + acc.1
         "},
-        Value::Int(6004),
+        Value::int(6004),
     );
 }
 
@@ -1153,7 +1175,7 @@ fn a_tuple_accumulator_across_a_nest() {
     272
 )]
 fn an_empty_source_at_any_level_answers_from_the_seed(#[case] program: &str, #[case] total: i64) {
-    check_scalar(program, Value::Int(total));
+    check_scalar(program, Value::int(total));
 }
 
 /// A per-iteration binding read **further in than it was made**, at every arrangement of
@@ -1217,7 +1239,7 @@ fn an_empty_source_at_any_level_answers_from_the_seed(#[case] program: &str, #[c
     72
 )]
 fn a_binding_is_lifted_into_the_iteration_that_reads_it(#[case] program: &str, #[case] total: i64) {
-    check_scalar(program, Value::Int(total));
+    check_scalar(program, Value::int(total));
 }
 
 /// A binding made in a loop body and read inside a comprehension nested in it. The binding
@@ -1256,7 +1278,7 @@ fn a_write_between_the_loops_runs_once_per_enclosing_row() {
                     total += y
             total
         "},
-        Value::Int(39),
+        Value::int(39),
     );
 }
 
@@ -1274,7 +1296,7 @@ fn a_guard_every_row_passes_leaves_the_nest_unchanged() {
                         total += y
             total
         "},
-        Value::Int(39),
+        Value::int(39),
     );
 }
 
@@ -1325,7 +1347,7 @@ fn an_inner_loop_may_write_a_variable_it_never_reads() {
                 t += y
             t
         "},
-        Value::Int(40),
+        Value::int(40),
     );
 }
 
@@ -1361,7 +1383,7 @@ fn an_inner_loop_may_write_a_variable_it_never_reads() {
     60
 )]
 fn an_inner_loop_inside_a_branch_sees_the_branch(#[case] program: &str, #[case] total: i64) {
-    check_scalar(program, Value::Int(total));
+    check_scalar(program, Value::int(total));
 }
 
 /// A seed of the inner loop reads a binding of the enclosing body: the seed runs over the
@@ -1396,7 +1418,7 @@ fn an_inner_loop_inside_a_branch_sees_the_branch(#[case] program: &str, #[case] 
     36
 )]
 fn an_inner_seed_reads_a_binding_of_the_enclosing_body(#[case] program: &str, #[case] total: i64) {
-    check_scalar(program, Value::Int(total));
+    check_scalar(program, Value::int(total));
 }
 
 /// A collection bound in the enclosing body and read inside the inner loop: the binding is
@@ -1413,7 +1435,7 @@ fn a_collection_bound_in_the_enclosing_body_is_read_inside_the_nest() {
                     total += sum(a) + y
             total
         "},
-        Value::Int(24),
+        Value::int(24),
     );
 }
 
@@ -1429,7 +1451,7 @@ fn a_write_between_the_loops_may_read_the_enclosing_binder() {
                     total += y
             total
         "},
-        Value::Int(63),
+        Value::int(63),
     );
 }
 
@@ -1446,7 +1468,7 @@ fn a_conditional_write_between_the_loops_seeds_each_inner_run() {
                     total += y
             total
         "},
-        Value::Int(29),
+        Value::int(29),
     );
 }
 
@@ -1463,7 +1485,7 @@ fn a_conditional_value_written_between_the_loops_seeds_each_inner_run() {
                     total += y
             total
         "},
-        Value::Int(29),
+        Value::int(29),
     );
 }
 
@@ -1482,7 +1504,7 @@ fn a_seed_reading_a_chain_of_the_enclosing_body() {
                     x += j
             x
         "},
-        Value::Int(19),
+        Value::int(19),
     );
 }
 
@@ -1558,7 +1580,7 @@ fn a_conditional_write_between_the_loops_may_read_the_enclosing_binder() {
                     total += y
             total
         "},
-        Value::Int(95),
+        Value::int(95),
     );
 }
 
@@ -1576,13 +1598,13 @@ fn an_inner_seed_combines_the_carried_value_with_an_enclosing_binding() {
                     total += y * x
             total
         "},
-        Value::Int(52),
+        Value::int(52),
     );
 }
 
 /// The nested shapes lowering admits, run: a `yield` in the inner loop feeds the
 /// enclosing generator once per inner iteration (10, 30, 50, 90); each branch's own `y`;
-/// a pass-by-reference writer on a body-introduced variable (3 then 4); two sibling inner
+/// a borrowing writer on a body-introduced variable (3 then 4); two sibling inner
 /// loops; and writes on both sides of an inner loop.
 #[rstest]
 #[case::a_yield_in_the_inner_loop(indoc! {r"
@@ -1616,7 +1638,7 @@ fn an_inner_seed_combines_the_carried_value_with_an_enclosing_binding() {
     for i in [1, 2]:
         y := i
         for k in [10, 20]:
-            bump(y)
+            bump(&y)
         t += y
     t
 "}, 7)]
@@ -1639,7 +1661,7 @@ fn an_inner_seed_combines_the_carried_value_with_an_enclosing_binding() {
     s
 "}, 2063)]
 fn the_shapes_lowering_admits_run(#[case] program: &str, #[case] total: i64) {
-    check_scalar(program, Value::Int(total));
+    check_scalar(program, Value::int(total));
 }
 
 /// A feed-only loop nested in a mutation loop may filter by a match arm's binder around it, as
@@ -1660,7 +1682,7 @@ fn a_feed_only_loop_filters_by_a_match_arm_binder_around_it() {
                         n += 0
                 n += 1
         "},
-        "[(_0: 0, _1: 1) -> 2, (_0: 0, _1: 2) -> 3, (_0: 1, _1: 2) -> 3]",
+        "[(_0: 0, _1: 1): 2, (_0: 0, _1: 2): 3, (_0: 1, _1: 2): 3]",
     );
 }
 
@@ -1696,18 +1718,14 @@ fn a_match_arm_that_reads_only_the_loop_variable_keeps_its_tag() {
 #[timeout(Duration::from_secs(30))]
 fn a_long_nest_holds_the_same_store_state_at_any_length() {
     let held = |n: usize| {
-        let xs: Vec<String> = (1..=n).map(|i| i.to_string()).collect();
-        let code = format!(
-            indoc! {"
+        let code = indoc! {"
                 total := 0
-                for x in [{}]:
+                for x in source1():
                     for y in [1, 2]:
                         total += x * y
                 total
-            "},
-            xs.join(", ")
-        );
-        peak_held_values(&code)
+            "};
+        peak_held_values(code, n)
             .get("InductionStore")
             .copied()
             .expect("the nest has stores")
@@ -1727,6 +1745,72 @@ fn a_long_nest_holds_the_same_store_state_at_any_length() {
         short,
         "20 enclosing positions hold more than 5 do"
     );
+}
+
+/// A nest's inner stores hold the same state however many positions its inner loop runs. Each
+/// publication of an inner store widens the release of the slot its per-row final read reads
+/// through to the positions strictly below every row's frontier
+/// (`src/interpreter/design-operators.md`, "Reclaiming the changelog"). Over
+/// `for y in [1, …, 𝑛]` inside 5 enclosing positions, with 𝑛 of 5, 10 and 20, the stores and the
+/// fan-outs over them hold the same number of values at every length, and the total is right at
+/// each. Without that release the fan-outs hold four more values per inner position.
+#[rstest]
+#[timeout(Duration::from_secs(30))]
+fn a_long_inner_loop_holds_the_same_store_state_at_any_length() {
+    let held = |n: usize| {
+        let ys = (1..=n)
+            .map(|y| y.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let code = formatdoc! {"
+                total := 0
+                for x in source1():
+                    for y in [{ys}]:
+                        total += x * y
+                total
+            "};
+        let (peak, result) = peak_held_values_and_result(&code, 5);
+        // `source1()` delivers 1 through 5, so the total is (1 + … + 5) · (1 + … + n).
+        let expected = 15 * (n * (n + 1) / 2) as i64;
+        assert_eq!(
+            result,
+            Tile::Scalar(ColumnValue::ints(vec![expected])),
+            "the total over {n} inner positions"
+        );
+        let of = |kind: &str| peak.get(kind).copied().unwrap_or_default();
+        (of("InductionStore"), of("FanOut"))
+    };
+    let short = held(5);
+    assert_eq!(held(10), short, "10 inner positions hold more than 5 do");
+    assert_eq!(held(20), short, "20 inner positions hold more than 5 do");
+}
+
+/// A flat loop's stores hold the same state however many positions it runs. Each publication of
+/// the store widens the release of the current slot the trailing read reads through to the
+/// frontier (`src/interpreter/design-operators.md`, "Reclaiming the changelog"). Over 10, 45 and
+/// 90 positions the stores never hold more than 2 values at once.
+#[rstest]
+#[timeout(Duration::from_secs(30))]
+fn a_flat_loop_holds_the_same_store_state_at_any_length() {
+    let held = |n: usize| {
+        let code = indoc! {"
+                total := 0
+                for x in source1():
+                    total += x
+                total
+            "};
+        peak_held_values(code, n)
+            .get("InductionStore")
+            .copied()
+            .expect("the loop has a store")
+    };
+    let short = held(10);
+    assert!(
+        short <= 2,
+        "the stores held {short} values over 10 positions"
+    );
+    assert_eq!(held(45), short, "45 positions hold more than 10 do");
+    assert_eq!(held(90), short, "90 positions hold more than 10 do");
 }
 
 /// The planned tree of a nest. The inner loop is a `transact under` the `(enclosing,
@@ -1749,8 +1833,7 @@ fn a_long_nest_holds_the_same_store_state_at_any_length() {
     "#},
     indoc! {r#"
         let s : Int = 0
-        in let __hist : {s: (0..2 ⤇ Int)} = transact (s = 0) { [s]⇒[s] over iterate ≫ [1, 2] do let __hist : ((Int, Int) ⇒ {s: (0..2 ⤇ Int)}) = transact under ((Int, Int), 0..2) (s = .0) { [s]⇒[s] over iterate ▷ const ▷ strength_over ≫ (.1 ≫ [10, 20]) ▷ map do let s : ((((Int, Int), 0..2), (Int, Int)) ⇒ Int) = (.1 ≫ .0, (.1 ≫ .1, .0 ≫ .0 ≫ .1) ▷ zip ≫ mul) ▷ zip ≫ add
-        in (writes: (s: s ≫ variant_wrap(`fired)) ▷ zip) ▷ zip }
+        in let __hist : {s: (0..2 ⤇ Int)} = transact (s = 0) { [s]⇒[s] over iterate ≫ [1, 2] do let __hist : ((Int, Int) ⇒ {s: (0..2 ⤇ Int)}) = transact under ((Int, Int), 0..2) (s = .0) { [s]⇒[s] over iterate ▷ const ▷ strength_over ≫ (.1 ≫ [10, 20]) ▷ map do (writes: (s: (.1 ≫ .0, (.1 ≫ .1, .0 ≫ .0 ≫ .1) ▷ zip ≫ mul) ▷ zip ≫ add ≫ variant_wrap(`fired)) ▷ zip) ▷ zip }
         in let s : ((Int, Int) ⇒ Int) = __hist ≫ .s ≫ final_read
         in (writes: (s: s ≫ variant_wrap(`fired)) ▷ zip) ▷ zip }
         in let s : Int = __hist.s ▷ final_read
@@ -1767,8 +1850,7 @@ fn a_long_nest_holds_the_same_store_state_at_any_length() {
     "#},
     indoc! {r#"
         let s : Int = 0
-        in let __hist : {s: (0..2 ⤇ Int)} = transact (s = 0) { [s]⇒[s] over iterate ≫ [[1, 2], [3, 4]] do let __hist : ((Int, (0..2 ⤇ Int)) ⇒ {s: (0..2 ⤇ Int)}) = transact under ((Int, (0..2 ⤇ Int)), 0..2) (s = .0) { [s]⇒[s] over .1 do .1 ≫ (let s : ((Int, Int) ⇒ Int) = add
-        in (writes: (s: s ≫ variant_wrap(`fired)) ▷ zip) ▷ zip) }
+        in let __hist : {s: (0..2 ⤇ Int)} = transact (s = 0) { [s]⇒[s] over iterate ≫ [[1, 2], [3, 4]] do let __hist : ((Int, (0..2 ⤇ Int)) ⇒ {s: (0..2 ⤇ Int)}) = transact under ((Int, (0..2 ⤇ Int)), 0..2) (s = .0) { [s]⇒[s] over .1 do .1 ≫ (writes: (s: add ≫ variant_wrap(`fired)) ▷ zip) ▷ zip }
         in let s : ((Int, (0..2 ⤇ Int)) ⇒ Int) = __hist ≫ .s ≫ final_read
         in (writes: (s: s ≫ variant_wrap(`fired)) ▷ zip) ▷ zip }
         in let s : Int = __hist.s ▷ final_read
@@ -1785,8 +1867,7 @@ fn a_long_nest_holds_the_same_store_state_at_any_length() {
     "},
     indoc! {"
         let total : Int = 0
-        in let __hist : {total: (0..3 ⤇ Int)} = transact (total = 0) { [total]⇒[total] over iterate ≫ [1, 2, 3] do let total : ((Int, Int) ⇒ Int) = ((.1, 1 ▷ const) ▷ zip ≫ gt) ▷ filter_values ≫ add ⊔ ((.1, 1 ▷ const) ▷ zip ≫ gt ≫ not_fn) ▷ filter_values ≫ .0
-        in (writes: (total: ((.1, 1 ▷ const) ▷ zip ≫ gt) ▷ filter_values ≫ total ≫ variant_wrap(`fired) ⊔ ((.1, 1 ▷ const) ▷ zip ≫ gt ≫ not_fn) ▷ filter_values ≫ unit ▷ variant_wrap(`idle) ▷ const) ▷ zip) ▷ zip }
+        in let __hist : {total: (0..3 ⤇ Int)} = transact (total = 0) { [total]⇒[total] over iterate ≫ [1, 2, 3] do (writes: (total: ((.1, 1 ▷ const) ▷ zip ≫ gt) ▷ filter_values ≫ (((.1, 1 ▷ const) ▷ zip ≫ gt) ▷ filter_values ≫ add ⊔ ((.1, 1 ▷ const) ▷ zip ≫ gt ≫ not_fn) ▷ filter_values ≫ .0) ≫ variant_wrap(`fired) ⊔ ((.1, 1 ▷ const) ▷ zip ≫ gt ≫ not_fn) ▷ filter_values ≫ unit ▷ variant_wrap(`idle) ▷ const) ▷ zip) ▷ zip }
         in let total : Int = __hist.total ▷ final_read
         in total
     "}
@@ -1823,6 +1904,97 @@ fn a_constant_guard_operand_leaves_the_sum_unchanged(#[case] guard: &str, #[case
                     total += n
             total
         "},
-        Value::Int(expected),
+        Value::int(expected),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// A transaction beneath a branch of an inner loop's body
+// ---------------------------------------------------------------------------
+//
+// Lowering refuses an inner loop whose body holds a `with` block anywhere beneath it, because
+// the nested `Transact` would otherwise drop the inner iteration and answer short. These place
+// the block under a branch or an arm rather than at the body's top level, in a statement or in
+// an `if` or `match` on an assignment's right-hand side.
+
+/// A transaction under a branch or an arm of an inner loop's body is refused as one at the
+/// body's top level is, whether the `if` or `match` is a statement or a value.
+#[rstest]
+#[case::under_an_if(indoc! {r"
+    t: Cell(Int) := 0
+    for x in [1, 2]:
+        for y in [10, 20]:
+            if y > 10:
+                with begin():
+                    t := t + y
+    await_final(t)
+"})]
+#[case::under_a_match_arm(indoc! {r"
+    t: Cell(Int) := 0
+    for x in [1, 2]:
+        for y in [10, 20]:
+            match `some(y):
+                case `some(v):
+                    with begin():
+                        t := t + v
+                case `none:
+                    pass
+    await_final(t)
+"})]
+#[case::under_a_value_position_if(indoc! {r"
+    t: Cell(Int) := 0
+    cnt := 0
+    for x in [1, 2]:
+        for y in [10, 20]:
+            cnt += 1
+            z = if y > 10:
+                    with begin():
+                        t := t + y
+                    1
+                else:
+                    0
+    await_final(t)
+"})]
+#[case::under_a_value_position_match_arm(indoc! {r"
+    t: Cell(Int) := 0
+    cnt := 0
+    for x in [1, 2]:
+        for y in [10, 20]:
+            cnt += 1
+            z = match `some(y):
+                case `some(v):
+                    with begin():
+                        t := t + v
+                    1
+                case `none:
+                    0
+    await_final(t)
+"})]
+fn a_transaction_beneath_a_branch_of_a_nested_loop_is_refused(#[case] program: &str) {
+    check_compile_error(
+        program,
+        "a `with begin():` transaction inside a nested `for` is not supported",
+    );
+}
+
+/// A single loop whose body holds a transaction under a value-position `if` compiles, because the
+/// refusal above covers a nested `for` only. Only `y = 20` passes the guard, so `t` ends at 20.
+#[test]
+fn a_transaction_under_a_value_position_if_of_a_single_loop_runs() {
+    check_scalar(
+        indoc! {r"
+            t: Cell(Int) := 0
+            cnt := 0
+            for y in [10, 20]:
+                cnt += 1
+                z = if y > 10:
+                        with begin():
+                            t := t + y
+                        1
+                    else:
+                        0
+            await_final(t)
+        "},
+        Value::int(20),
     );
 }

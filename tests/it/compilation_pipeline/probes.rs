@@ -2,9 +2,9 @@
 //! `/api/live`, checked against the operator graph it serves on
 //! `/api/snapshot`.
 
-use std::cell::RefCell;
+use crate::it::serving::PublishRows as _;
 use std::collections::HashSet;
-use std::rc::Rc;
+use std::sync::PoisonError;
 
 use cambra::ccl::Type;
 use cambra::ccl::context::{CompileResultExt, GlobalContext, compile_program};
@@ -28,16 +28,22 @@ fn every_probed_node_is_an_operator_of_the_served_graph() {
         seen
     "#};
     let mut ctx = GlobalContext::default();
-    let lines = Rc::new(RefCell::new(TestDataSource::new(
+    let lines = TestDataSource::new(
         "lines",
         Type::Base(BaseType::String),
         Extent::Base(BaseType::String),
-    )));
-    lines.borrow_mut().add_data(&[
-        (Value::UInt(0), Value::String("hello".into())),
-        (Value::UInt(1), Value::String("world".into())),
-    ]);
-    lines.borrow_mut().set_yield_predicate(Predicate::True);
+    );
+    lines
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .publish_rows(&[
+            (Value::UInt(0), Value::String("hello".into())),
+            (Value::UInt(1), Value::String("world".into())),
+        ]);
+    lines
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set_yield_predicate(Predicate::True);
     ctx.register_source(lines.clone());
 
     let loaded = LoadedProgram::test(code);
@@ -45,20 +51,19 @@ fn every_probed_node_is_an_operator_of_the_served_graph() {
         compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
     // After the subscribe, as `/api/live` switches it: every producer already
     // holds the slot this fills.
-    ctx.scheduler().probes().enable();
-    let producer = compiled
-        .main_mut()
-        .and_then(|output| output.producer.as_mut())
-        .expect("the program has a `main` output");
-    for _ in 0..100 {
-        ctx.scheduler().check_for_notifications();
-        if producer
-            .get(producer.tiling().universal_guard())
-            .is_terminal()
-        {
-            break;
-        }
-    }
+    ctx.subscribe_context().probes().enable();
+    let result = cambra::interpreter::dispatcher::run_program(&mut compiled, 1)
+        .expect("the probe fixture dispatches")
+        .main
+        .expect("the program has a main output");
+    assert!(result.is_terminal(), "the fixture completes: {result:?}");
+    let values @ cambra::interpreter::Tile::Scalar(_) = result else {
+        panic!("the fixture produces a scalar")
+    };
+    assert_eq!(
+        values.as_single(),
+        Some(Value::String("hello;world;".into()))
+    );
 
     let operators: HashSet<NodeId> = compiled
         .operator_graph
@@ -70,7 +75,7 @@ fn every_probed_node_is_an_operator_of_the_served_graph() {
         })
         .collect();
     let probed: Vec<Option<NodeId>> = ctx
-        .scheduler()
+        .subscribe_context()
         .probes()
         .with_table(|table| table.probe_keys().map(|(node, _)| node).collect())
         .expect("probing is on");

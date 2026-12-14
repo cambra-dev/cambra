@@ -18,9 +18,8 @@
 //! of the port, so a case exercises every verb's status and body without a
 //! socket.
 
-use std::{cell::RefCell, rc::Rc};
-
 use indoc::indoc;
+use std::sync::PoisonError;
 
 use cambra::{
     ccl::{
@@ -28,7 +27,7 @@ use cambra::{
         context::{GlobalContext, Phase},
     },
     control_port::{ControlReply, ControlRequest, service},
-    interpreter::{BaseType, Extent, Predicate, TestDataSource, Value, pull_laps},
+    interpreter::{BaseType, Extent, Predicate, TestDataSource, Value},
     live_program::{BranchError, LiveProgram, MAIN_BRANCH},
 };
 
@@ -42,48 +41,69 @@ use super::serving::{
 /// divergent edit to the stateful loop, observable on a route `main` does not
 /// serve.
 const DASHED_LOG: &str = indoc! {r#"
-    set_reqs, set_resps = http_serve("{PORT}", "POST", "/set")
-    get_reqs, get_resps = http_serve("{PORT}", "GET", "/get2")
+    import std::http as http_api
+    run std::http::serve(port="{PORT}", method="POST", path="/set") as http_set_resps
+    http_set_resps_replies: Feed(http_api::Response)
+    set_reqs = [request.body() for request in http_set_resps::requests]
+    run std::http::serve(port="{PORT}", method="GET", path="/get2") as http_get_resps
+    http_get_resps_replies: Feed(http_api::Response)
+    get_reqs = [request.body() for request in http_get_resps::requests]
 
-    log: Mut(String, Txn) := ""
+    log: Cell(String) := ""
 
     for msg in set_reqs:
         with begin():
             log := log + "-" + msg
-        set_resps << "ok\n"
+        http_set_resps_replies << http_api::ok_text("ok\n")
 
     for req in get_reqs:
         with begin():
-            get_resps << log
+            http_get_resps_replies << http_api::ok_text(log)
+    http_set_resps::respond(http_set_resps_replies)
+    http_get_resps::respond(http_get_resps_replies)
 "#};
 
 /// A second divergent edit of the same shape, read on `/get2`.
 const PLUSSED_LOG: &str = indoc! {r#"
-    set_reqs, set_resps = http_serve("{PORT}", "POST", "/set")
-    get_reqs, get_resps = http_serve("{PORT}", "GET", "/get2")
+    import std::http as http_api
+    run std::http::serve(port="{PORT}", method="POST", path="/set") as http_set_resps
+    http_set_resps_replies: Feed(http_api::Response)
+    set_reqs = [request.body() for request in http_set_resps::requests]
+    run std::http::serve(port="{PORT}", method="GET", path="/get2") as http_get_resps
+    http_get_resps_replies: Feed(http_api::Response)
+    get_reqs = [request.body() for request in http_get_resps::requests]
 
-    log: Mut(String, Txn) := ""
+    log: Cell(String) := ""
 
     for msg in set_reqs:
         with begin():
             log := log + "+" + msg
-        set_resps << "ok\n"
+        http_set_resps_replies << http_api::ok_text("ok\n")
 
     for req in get_reqs:
         with begin():
-            get_resps << log
+            http_get_resps_replies << http_api::ok_text(log)
+    http_set_resps::respond(http_set_resps_replies)
+    http_get_resps::respond(http_get_resps_replies)
 "#};
 
 /// `running-log` with `log` dropped, which no version holding it may become.
 const LOG_DROPPED: &str = indoc! {r#"
-    set_reqs, set_resps = http_serve("{PORT}", "POST", "/set")
-    get_reqs, get_resps = http_serve("{PORT}", "GET", "/get2")
+    import std::http as http_api
+    run std::http::serve(port="{PORT}", method="POST", path="/set") as http_set_resps
+    http_set_resps_replies: Feed(http_api::Response)
+    set_reqs = [request.body() for request in http_set_resps::requests]
+    run std::http::serve(port="{PORT}", method="GET", path="/get2") as http_get_resps
+    http_get_resps_replies: Feed(http_api::Response)
+    get_reqs = [request.body() for request in http_get_resps::requests]
 
     for msg in set_reqs:
-        set_resps << "ok\n"
+        http_set_resps_replies << http_api::ok_text("ok\n")
 
     for req in get_reqs:
-        get_resps << "none\n"
+        http_get_resps_replies << http_api::ok_text("none\n")
+    http_set_resps::respond(http_set_resps_replies)
+    http_get_resps::respond(http_get_resps_replies)
 "#};
 
 fn with_port(text: &str, port: u16) -> String {
@@ -106,8 +126,8 @@ fn log_of(live: &LiveProgram, name: &str) -> String {
 /// `main` running `running-log`, with `/set a` and `/set b` committed.
 fn running_log_with_ab() -> (u16, GlobalContext, LiveProgram) {
     let port = reserve_test_port();
-    let (mut ctx, live) = start_sink(&source("running-log", port));
-    let replies = exchange(&mut ctx, move || {
+    let (ctx, mut live) = start_sink(&source("running-log", port));
+    let replies = exchange(&mut live, move || {
         vec![http_post(port, "/set", "a"), http_post(port, "/set", "b")]
     });
     assert_eq!(replies, vec!["ok\n", "ok\n"]);
@@ -160,9 +180,11 @@ fn branch_and_reload_creates_a_branch_forked_from_its_parent() {
         "{}",
         reply.body
     );
+    // A store opens once its branch runs, so the branch holds its value only after a run.
+    crate::it::serving::dispatch_until_idle(&mut live);
     assert_eq!(log_of(&live, "staging"), "ab", "forked from main's value");
 
-    let replies = exchange(&mut ctx, move || {
+    let replies = exchange(&mut live, move || {
         vec![
             http_post(port, "/set", "c"),
             http_get(port, "/get"),
@@ -256,6 +278,7 @@ fn a_duplicate_name_is_refused_and_an_unknown_parent_is_not_found() {
     assert_eq!(orphan.status, 404, "{}", orphan.body);
 
     assert_eq!(list(&mut ctx, &mut live), before);
+    crate::it::serving::dispatch_until_idle(&mut live);
     assert_eq!(
         log_of(&live, "staging"),
         "ab",
@@ -277,7 +300,7 @@ fn a_parents_reload_leaves_its_child_untouched() {
         .status,
         200
     );
-    let _ = exchange(&mut ctx, move || vec![http_post(port, "/set", "c")]);
+    let _ = exchange(&mut live, move || vec![http_post(port, "/set", "c")]);
     let staging_ops = live.held_operators("staging").expect("exists");
 
     let reply = ask(
@@ -299,7 +322,7 @@ fn a_parents_reload_leaves_its_child_untouched() {
         "every operator the child holds is alive"
     );
 
-    let replies = exchange(&mut ctx, move || {
+    let replies = exchange(&mut live, move || {
         vec![
             http_post(port, "/set", "d"),
             http_get(port, "/get"),
@@ -324,7 +347,7 @@ fn a_childs_reload_keeps_its_own_accumulated_value() {
         .status,
         200
     );
-    let _ = exchange(&mut ctx, move || vec![http_post(port, "/set", "c")]);
+    let _ = exchange(&mut live, move || vec![http_post(port, "/set", "c")]);
     assert_eq!(log_of(&live, MAIN_BRANCH), "abc");
     assert_eq!(log_of(&live, "staging"), "ab-c");
 
@@ -334,13 +357,14 @@ fn a_childs_reload_keeps_its_own_accumulated_value() {
         reload("staging", with_port(PLUSSED_LOG, port)),
     );
     assert_eq!(reply.status, 200, "{}", reply.body);
+    crate::it::serving::dispatch_until_idle(&mut live);
     assert_eq!(
         log_of(&live, "staging"),
         "ab-c",
         "seeded from its own value"
     );
 
-    let replies = exchange(&mut ctx, move || {
+    let replies = exchange(&mut live, move || {
         vec![
             http_post(port, "/set", "d"),
             http_get(port, "/get"),
@@ -631,6 +655,7 @@ fn a_recreated_name_continues_its_tombstones_numbering() {
         ["3"],
         "the tombstone's versions are not the new entry's"
     );
+    crate::it::serving::dispatch_until_idle(&mut live);
     assert_eq!(log_of(&live, "staging"), "ab", "forked afresh from main");
 }
 
@@ -671,7 +696,7 @@ fn deleting_a_branch_frees_only_what_no_other_entry_holds() {
         );
     }
     assert_eq!(live.branches()[0].shared, 0, "main now shares nothing");
-    let replies = exchange(&mut ctx, move || {
+    let replies = exchange(&mut live, move || {
         vec![http_post(port, "/set", "c"), http_get(port, "/get")]
     });
     assert_eq!(replies, vec!["ok\n", "abc"], "main keeps serving");
@@ -710,7 +735,7 @@ fn the_last_branch_cannot_be_deleted() {
         response.lines().next().unwrap_or_default().to_string()
     };
     assert_eq!(
-        exchange(&mut ctx, move || get_status(port)),
+        exchange(&mut live, move || get_status(port)),
         "HTTP/1.1 200 OK",
         "main serves `/get` while it runs"
     );
@@ -754,7 +779,7 @@ fn the_last_branch_cannot_be_deleted() {
     }
     assert!(live.program(MAIN_BRANCH).is_none());
 
-    let replies = exchange(&mut ctx, move || {
+    let replies = exchange(&mut live, move || {
         vec![http_post(port, "/set", "c"), http_get(port, "/get2")]
     });
     assert_eq!(
@@ -797,24 +822,24 @@ const FOLD_VIA_OTHER_VIEW: &str = indoc! {r#"
 "#};
 
 /// A context with a test source `src` of integers registered.
-fn with_src() -> (GlobalContext, Rc<RefCell<TestDataSource>>) {
+fn with_src() -> (GlobalContext, cambra::ccl::SourceDefinition<TestDataSource>) {
     let mut ctx = GlobalContext::default();
-    let src = Rc::new(RefCell::new(TestDataSource::new(
+    let src = TestDataSource::new(
         "src",
         Type::Base(BaseType::Int),
         Extent::Base(BaseType::Int),
-    )));
+    );
     ctx.register_source(src.clone());
     (ctx, src)
 }
 
-fn add(src: &Rc<RefCell<TestDataSource>>, from: u64, values: &[i64]) {
+fn add(src: &cambra::ccl::SourceDefinition<TestDataSource>, from: u64, values: &[i64]) {
     let rows: Vec<(Value, Value)> = (from..)
         .zip(values)
-        .map(|(i, v)| (Value::UInt(i), Value::Int(*v)))
+        .map(|(i, v)| (Value::UInt(i), Value::int(*v)))
         .collect();
     let last = from + u64::try_from(values.len()).expect("fits in u64") - 1;
-    let mut src = src.borrow_mut();
+    let mut src = src.write().unwrap_or_else(PoisonError::into_inner);
     src.add_data(&rows);
     // Every position up to the last added is complete, which is what lets a
     // drive release the position it last decided.
@@ -822,17 +847,14 @@ fn add(src: &Rc<RefCell<TestDataSource>>, from: u64, values: &[i64]) {
 }
 
 /// Deliver and pull branch `name`'s `main` output until its fold settles.
-fn pull(ctx: &mut GlobalContext, live: &mut LiveProgram, name: &str) {
-    let producer = live
-        .main_producer_mut(name)
-        .expect("the program's value is `x`");
-    pull_laps(ctx.scheduler(), &mut **producer, 8, |_| false);
+fn pull(_ctx: &mut GlobalContext, live: &mut LiveProgram, name: &str) {
+    crate::it::serving::run_branch_to_idle(live, name);
 }
 
 fn x_of(live: &LiveProgram, name: &str) -> i64 {
     let state = live.held_state(name).expect("the branch exists");
     match state.iter().find(|(p, _)| p.to_string() == "`x`") {
-        Some((_, Value::Int(n))) => *n,
+        Some((_, Value::Int(n))) => n.to_i64().unwrap(),
         other => panic!("{name}'s `x` is an int, got {other:?}"),
     }
 }
@@ -867,7 +889,10 @@ fn fold_after(with_lagging_branch: bool, install: Install) -> (i64, Predicate) {
     add(&src, 2, &[4, 8]);
     pull(&mut ctx, &mut live, MAIN_BRANCH);
     assert_eq!(x_of(&live, MAIN_BRANCH), 15);
-    let agreed = src.borrow().get_released_predicate();
+    let agreed = src
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_released_predicate();
 
     let installed = match install {
         Install::Reload => {
@@ -917,6 +942,79 @@ fn assert_lag_changes_nothing(install: Install) {
     );
 }
 
+/// A reload that rebuilds the source read drops the old version's source reads, and their records
+/// on the source with them: the source's agreement then follows the new version alone, so the
+/// position the new version releases is released at the source too. A record left behind by the
+/// old read of `src()`'s values would hold the agreement where the old version stopped.
+#[test]
+fn a_reload_leaves_no_record_of_the_old_source_reads() {
+    let (mut ctx, src) = with_src();
+    let mut live = LiveProgram::start_text(&mut ctx, FOLD, &no_main).expect("v1 compiles");
+    add(&src, 0, &[1, 2, 4, 8]);
+    pull(&mut ctx, &mut live, MAIN_BRANCH);
+    live.reload_text(&mut ctx, MAIN_BRANCH, FOLD_VIA_OTHER_VIEW, &no_main)
+        .expect("rebuilding the iteration is accepted");
+    add(&src, 4, &[16]);
+    pull(&mut ctx, &mut live, MAIN_BRANCH);
+    assert_eq!(x_of(&live, MAIN_BRANCH), RESUMED_AT_16);
+    let agreed = src
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_released_predicate();
+    assert!(
+        agreed.contains(&Value::UInt(4)),
+        "every producer still on `src()` has released position 4: {agreed:?}"
+    );
+}
+
+/// A reload that keeps the loop can retry its parked row from the retained driver window.
+#[test]
+fn a_reload_retries_a_parked_row_once_when_its_input_closes() {
+    let (mut ctx, weights) = with_src();
+    let code = indoc! {"
+        x := 0
+        for item in [7, 11]:
+            x += item * sum(src())
+        x
+    "};
+    let mut live = LiveProgram::start_text(&mut ctx, code, &no_main).expect("v1 compiles");
+    add(&weights, 0, &[3]);
+    pull(&mut ctx, &mut live, MAIN_BRANCH);
+    let store = live
+        .held_operators(MAIN_BRANCH)
+        .unwrap()
+        .into_iter()
+        .find(|fan| {
+            fan.upgrade()
+                .is_some_and(|fan| fan.with_input(|input| input.kind() == "InductionStore"))
+        })
+        .expect("the loop owns an induction store");
+    assert_eq!(x_of(&live, MAIN_BRANCH), 0, "the sum is still open");
+
+    let edited = format!("{} + 1\n", code.trim_end());
+    live.reload_text(&mut ctx, MAIN_BRANCH, &edited, &no_main)
+        .expect("only the program result changes");
+    assert!(
+        live.held_operators(MAIN_BRANCH)
+            .unwrap()
+            .iter()
+            .any(|fan| store.ptr_eq(fan)),
+        "the edited version keeps the store and its loop driver"
+    );
+    weights
+        .write()
+        .unwrap()
+        .set_yield_predicate(Predicate::True);
+    pull(&mut ctx, &mut live, MAIN_BRANCH);
+    assert_eq!(x_of(&live, MAIN_BRANCH), 54, "each row contributes once");
+    pull(&mut ctx, &mut live, MAIN_BRANCH);
+    assert_eq!(
+        x_of(&live, MAIN_BRANCH),
+        54,
+        "an idle run cannot replay the row"
+    );
+}
+
 /// A version that rebuilds a loop's iteration over a source resumes one past the
 /// last position its predecessor decided, whether a reload or branch-and-reload
 /// installs it.
@@ -953,7 +1051,7 @@ const FOLD_PLUS_ZERO: &str = indoc! {r#"
 /// with [`FOLD_TIMES_ONE`] subscribes to `main`'s kept iteration and is never
 /// pulled. `main` folds `4, 8`, reloads to [`FOLD_PLUS_ZERO`], which keeps the
 /// iteration and rebuilds the store, and folds `16`. Returns `main`'s `x`, or
-/// the reload's refusal.
+/// the reload's error.
 fn reload_over_a_kept_iteration(with_lagging_branch: bool) -> Result<i64, String> {
     let (mut ctx, src) = with_src();
     let mut live = LiveProgram::start_text(&mut ctx, FOLD, &no_main).expect("v1 compiles");
@@ -973,21 +1071,17 @@ fn reload_over_a_kept_iteration(with_lagging_branch: bool) -> Result<i64, String
     Ok(x_of(&live, MAIN_BRANCH))
 }
 
-/// A reload that keeps an iteration another branch also reads, and has read
-/// less of, is refused.
+/// A reload that keeps an iteration another branch also reads, and has read less
+/// of, resumes the rebuilt store one past where its own predecessor read, and `x`
+/// is `31` (`1 + 2 + 4 + 8 + 16`) with the lagging branch as without it.
 ///
-/// Without the lagging branch the reload is accepted and `x` is `31`
-/// (`1 + 2 + 4 + 8 + 16`). With it, the rebuilt store would resume one past the
-/// kept iteration's `FanOut::released_position`, which is read off the
-/// intersection of every live slot's release, so the lagging branch's slot
-/// would hold it at the position the branch was created at and `4` and `8`
-/// would fold twice. `LiveProgram::check` refuses that reload instead
-/// (`OperatorMap::disagreeing_kept_iterations`).
+/// The rebuilt store's drive starts at the release of the slot its predecessor
+/// read (`FanOut::released_position_of`), not at the intersection of every slot's
+/// release, which the lagging branch holds at the position it was created at.
 #[test]
-fn a_reload_over_an_iteration_a_lagging_branch_reads_is_refused() {
+fn a_reload_over_an_iteration_a_lagging_branch_reads_resumes_where_it_stopped() {
     assert_eq!(reload_over_a_kept_iteration(false), Ok(31));
-    let refusal = reload_over_a_kept_iteration(true).expect_err("refused");
-    assert!(refusal.contains("fold elements twice"), "{refusal}");
+    assert_eq!(reload_over_a_kept_iteration(true), Ok(31));
 }
 
 /// [`FOLD`] with an edited program value and the same loop, so a branch built
@@ -1081,7 +1175,7 @@ fn a_lagging_branch_does_not_make_a_new_branch_fold_twice() {
 /// The branch is created after the first line has been answered, so its new
 /// producer starts where `main`'s stopped: it transforms the second line and
 /// never the first.
-#[test]
+#[rstest::rstest]
 fn the_driver_pulls_every_branch_and_exits_when_all_have_finished() {
     use std::io::Write;
     use std::time::Duration;

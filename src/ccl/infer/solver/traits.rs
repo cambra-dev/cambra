@@ -70,9 +70,10 @@
 //! rather than an associated one, is `schemes.rs`'s business, not this module's.
 
 use crate::ccl::Occurrence;
+use crate::ccl::infer::solver::Solver;
 use crate::ccl::ty::TraitRequirement;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -83,18 +84,18 @@ use smol_str::SmolStr;
 use crate::ccl::nominal::NominalDecl;
 use crate::ccl::ty::{TypeParam, TypeParamId};
 use crate::ccl::{
-    ArithmeticKind, BarrierVar, BaseType, BinOpKind, CompareKind, FieldKey, InferVar, InferVarId,
-    Name, Type, TypedExpr, TypedExprNode, UnaryOpKind, provenance,
+    ArithmeticKind, BaseType, BinOpKind, CompareKind, FieldKey, InferVar, InferVarId, Name, Type,
+    TypedExpr, TypedExprNode, UnaryOpKind, provenance,
 };
 
 use super::constrain::{ConstrainCache, ConstrainError, constrain_subtype};
+use crate::ccl::Duplicate;
 
 /// A trait: a named requirement on types, together with any types it associates
 /// with them and the functions it declares.
 ///
-/// Every trait is a declaration ([`TraitDecl`]): the compiler builds its own here, as
-/// [`crate::ccl::nominal::option`] builds `Option` ([`Trait::addable`] and the rest), and
-/// lowering builds a module's. A program's instances of either are its [`InstanceTable`]'s.
+/// Every trait is a declaration ([`TraitDecl`]), which lowering builds, `std`'s included: the
+/// compiler's traits are `std`'s ([`StdTrait`]). A program's instances of either are its [`InstanceTable`]'s.
 ///
 /// Equality, ordering and hashing are the declaration's, by the module that declares it and
 /// its name, and a method's trait ([`Trait::method`]), which no module declares, is equal
@@ -114,8 +115,6 @@ pub struct Trait(Rc<TraitDecl>);
 /// output no one reads.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Assoc {
-    /// The type an operator's result takes.
-    Output,
     /// An associated type a declared trait names, `Elem` in `trait Container(C): Elem`.
     Declared(SmolStr),
     /// The function a method call reaches: the method its receiver's type declares, at the
@@ -124,10 +123,14 @@ pub enum Assoc {
 }
 
 impl Assoc {
+    /// An operator trait's `Output`, the type its operator's result takes ([`OUTPUT_ASSOC`]).
+    pub fn output() -> Assoc {
+        Assoc::Declared(SmolStr::new_static(OUTPUT_ASSOC))
+    }
+
     /// The name a program writes the associated type by.
     pub fn name(&self) -> &str {
         match self {
-            Assoc::Output => "Output",
             Assoc::Declared(name) => name,
             Assoc::Method => "method",
         }
@@ -138,6 +141,13 @@ impl fmt::Display for Assoc {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.name())
     }
+}
+
+/// A compiler-defined associated type obtained from its operand's structure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StructuralReading {
+    CollectionElements,
+    PlaceValue,
 }
 
 /// A trait's declaration: its operands, its associated types and its functions
@@ -184,19 +194,18 @@ pub struct TraitDecl {
     pub named: Vec<(SmolStr, Rc<TraitRequirement>)>,
     /// Which products satisfy the trait when their components do.
     pub products: ProductReading,
-    /// Whether a structural collection — a data function, a sum over one, or a feed's
-    /// collection — satisfies the trait without an instance (`src/ccl/design/type-inference.md`,
-    /// "A collection is answered off the table").
-    ///
-    /// Only `Iterable` sets it: a collection iterates itself, so its `Elements` is the
-    /// collection and `elements` is the identity, which coalescing drops.
-    pub reads_collections: bool,
+    /// A structural rule beside the instance table: collection elements or a place's value.
+    pub structural_reading: Option<StructuralReading>,
     /// Whether the trait is a method's ([`Trait::method`]): what a method call requires of
     /// its receiver, which no program names.
     pub method: bool,
+    /// Whether the prelude binds this trait under a name that some module of the program
+    /// declares itself, so that a diagnostic writes this one by its path, `std::Addable`
+    /// (`NominalDecl::prelude_shadowed` for a type).
+    pub prelude_shadowed: bool,
 }
 
-/// Which products a trait's product rule reads: a product satisfies the trait when its
+/// Which products a trait's comparison rule reads: a product satisfies the trait when its
 /// components do (`docs/chl-spec.md`, "Equality and order").
 ///
 /// The comparisons have one, being by value, which is what makes the decomposition a reading
@@ -229,7 +238,7 @@ pub enum Supplier {
     Instances,
     /// A `with begin():` block, to its body: `Transaction`.
     Transaction,
-    /// The run of the module: `ObserveWorld` and `ReadTxn(x)`.
+    /// The run of the module: `ObserveWorld` and `ReadCell(x)`.
     Run,
     /// The scope binding the requirement's term argument, to every call inside it:
     /// `Read(x)`.
@@ -269,31 +278,42 @@ impl fmt::Debug for TraitDecl {
     }
 }
 
-/// The module the compiler's traits belong to.
-const COMPILER_MODULE: &str = "std";
+/// The path of the module that declares the compiler's traits (`stdlib/src/std.cambra`).
+const STD_MODULE: &str = "std";
 
-/// The traits the compiler provides, built once per thread as `Option` is.
-struct CompilerTraits {
-    addable: Trait,
-    addable_refined: Trait,
-    subtractable: Trait,
-    multipliable: Trait,
-    divisible: Trait,
-    exponentiable: Trait,
-    equatable: Trait,
-    orderable: Trait,
-    negatable: Trait,
-    iterable: Trait,
+/// The context traits whose requirements lexical scopes and the run supply.
+struct ContextTraits {
     transaction: Trait,
     observe_world: Trait,
-    read_txn: Trait,
+    read_cell: Trait,
     read: Trait,
-    /// Every instance of these, which every program has.
-    instances: Rc<InstanceTable>,
 }
 
 thread_local! {
-    static COMPILER_TRAITS: CompilerTraits = CompilerTraits::build();
+    static PLACE_VALUE: Trait = Trait::compiler(TraitDecl {
+        module: vec![SmolStr::new_static(STD_MODULE)],
+        name: "__PlaceValue".into(),
+        span: Span::new(chl_parser::FileId::ROOT, 0, 0),
+        operands: vec![TypeParam::declared("P")],
+        term_params: Vec::new(),
+        supplied_by: Supplier::Instances,
+        effect_assocs: Vec::new(),
+        assocs: vec![(Assoc::output(), TypeParam::declared("V"))],
+        assoc_bounds: Vec::new(),
+        functions: Vec::new(),
+        requires: Vec::new(),
+        named: Vec::new(),
+        products: ProductReading::None,
+        structural_reading: Some(StructuralReading::PlaceValue),
+        method: false,
+        prelude_shadowed: false,
+    });
+    static CONTEXT_TRAITS: ContextTraits = ContextTraits {
+        transaction: context_trait("Transaction", &["R"], &[], Supplier::Transaction),
+        observe_world: context_trait("ObserveWorld", &[], &[], Supplier::Run),
+        read_cell: context_trait("ReadCell", &[], &["x"], Supplier::Run),
+        read: context_trait("Read", &[], &["x"], Supplier::Scope),
+    };
 }
 
 /// `Iterable`'s function, the collection a loop walks.
@@ -302,373 +322,136 @@ pub const ITERABLE_ELEMENTS: &str = "elements";
 /// `Iterable`'s associated type, the type of what [`ITERABLE_ELEMENTS`] returns.
 pub const ITERABLE_ELEMENTS_ASSOC: &str = "Elements";
 
-impl CompilerTraits {
-    fn build() -> CompilerTraits {
-        use BaseType::{Bool, Int, String, UInt};
-        let mut instances = InstanceTable {
-            run_modules: HashMap::new(),
-            instances: Vec::new(),
+/// An operator trait's associated type, the type its operator's result takes.
+pub const OUTPUT_ASSOC: &str = "Output";
+
+/// A trait the compiler names: one `std` declares (`stdlib/src/std.cambra`), which an
+/// operator, a loop or an aggregate requires. The compiler recognizes each by its path and
+/// name ([`Trait::is_std`]), and reaches a program's through its [`InstanceTable`]
+/// ([`InstanceTable::std_trait`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StdTrait {
+    /// `+`.
+    Addable,
+    /// `^+`, which computes what `+` computes on the numeric bases. `std` keeps it private,
+    /// so no program names it.
+    AddableRefined,
+    /// `-`.
+    Subtractable,
+    /// `*`.
+    Multipliable,
+    /// `//`.
+    Divisible,
+    /// `**`.
+    Exponentiable,
+    /// `==` and `!=`.
+    Equatable,
+    /// `<`, `<=`, `>`, `>=`, and `max`'s and `min`'s.
+    Orderable,
+    /// Unary `-`.
+    Negatable,
+    /// `for x in c` and a comprehension's `for` clause: `elements` is the collection the
+    /// loop walks, its `Elements`.
+    Iterable,
+}
+
+impl StdTrait {
+    pub const ALL: [StdTrait; 10] = [
+        StdTrait::Addable,
+        StdTrait::AddableRefined,
+        StdTrait::Subtractable,
+        StdTrait::Multipliable,
+        StdTrait::Divisible,
+        StdTrait::Exponentiable,
+        StdTrait::Equatable,
+        StdTrait::Orderable,
+        StdTrait::Negatable,
+        StdTrait::Iterable,
+    ];
+
+    /// The name `std` declares the trait by.
+    pub fn name(self) -> &'static str {
+        match self {
+            StdTrait::Addable => "Addable",
+            StdTrait::AddableRefined => "AddableRefined",
+            StdTrait::Subtractable => "Subtractable",
+            StdTrait::Multipliable => "Multipliable",
+            StdTrait::Divisible => "Divisible",
+            StdTrait::Exponentiable => "Exponentiable",
+            StdTrait::Equatable => "Equatable",
+            StdTrait::Orderable => "Orderable",
+            StdTrait::Negatable => "Negatable",
+            StdTrait::Iterable => "Iterable",
+        }
+    }
+
+    /// The trait `std` declares under `name`, if the compiler names it.
+    pub fn named(name: &str) -> Option<StdTrait> {
+        StdTrait::ALL.into_iter().find(|t| t.name() == name)
+    }
+
+    /// What the compiler answers a `@Builtin` trait with beyond its instances: the products
+    /// that satisfy it when their components do, and whether a structural collection does
+    /// as itself. `None` for a trait the compiler answers by its instances alone, which is
+    /// not `@Builtin`.
+    pub fn builtin_reading(self) -> Option<(ProductReading, bool)> {
+        match self {
+            // Comparisons are by value, so a product compares by its components: any product
+            // for equality, and a tuple, lexicographically, for order.
+            StdTrait::Equatable => Some((ProductReading::AnyProduct, false)),
+            StdTrait::Orderable => Some((ProductReading::Tuples, false)),
+            // A collection iterates itself, so its `Elements` is the collection.
+            StdTrait::Iterable => Some((ProductReading::None, true)),
+            _ => None,
+        }
+    }
+
+    /// The primitive a `@Builtin` instance of this trait runs for its function `function`
+    /// at the base types `bases`, or `None` where the compiler has none.
+    pub fn primitive(self, function: &str, bases: &[BaseType]) -> Option<InstanceBody> {
+        use BaseType::{Int, String, UInt};
+        let numeric = |kind| match bases {
+            [Int, Int] | [UInt, UInt] => Some(InstanceBody::Binary(BinOpKind::Arithmetic(kind))),
+            _ => None,
         };
-        let binary = ["A", "B"];
-        let primitive = |op| Some(InstanceBody::Binary(op));
-        // The numeric rows every arithmetic trait has, `(Int, Int) ⇝ Int` and
-        // `(UInt, UInt) ⇝ UInt`, each running the primitive `kind`.
-        let numeric = |kind| {
-            let op = primitive(BinOpKind::Arithmetic(kind));
-            vec![
-                (vec![Int, Int], Some(Int), op),
-                (vec![UInt, UInt], Some(UInt), op),
-            ]
-        };
-        // Homogeneous comparison over every base the interpreter can compare, which is also
-        // every base `max` folds (`ccl/aggregate.rs`). It associates nothing: a comparison's
-        // `Bool` is fixed by the operator's signature, the same for every pair of types the
-        // trait accepts, so recording it as an associated type would state that the trait
-        // determines something it does not. It declares no function either, a comparison
-        // being by value.
-        let comparison = || {
-            vec![
-                (vec![Int, Int], None, None),
-                (vec![UInt, UInt], None, None),
-                (vec![String, String], None, None),
-                (vec![Bool, Bool], None, None),
-            ]
-        };
-        let arithmetic = |name, function| OperatorTrait {
-            name,
-            operands: &binary,
-            function,
-            output: true,
-            products: ProductReading::None,
-            requires: Vec::new(),
-        };
-        // `+`. The `(String, String) ⇝ String` row is why surface `+` on strings types
-        // through arithmetic; its `add` is `Concat`.
-        let addable = arithmetic("Addable", Some("add")).build(
-            {
-                let mut rows = numeric(ArithmeticKind::Add);
-                rows.push((
-                    vec![String, String],
-                    Some(String),
-                    primitive(BinOpKind::Concat),
-                ));
-                rows
+        match (self, function) {
+            (StdTrait::Addable, "add") => match bases {
+                [String, String] => Some(InstanceBody::Binary(BinOpKind::Concat)),
+                _ => numeric(ArithmeticKind::Add),
             },
-            &mut instances,
-        );
-        // `^+`, which computes what `+` computes on the numeric bases: its result's
-        // refinement is the operator's to state (`emit_binop`), not the trait's. It declares no
-        // function, `^+` being its one use.
-        let addable_refined = arithmetic("AddableRefined", None).build(
-            numeric(ArithmeticKind::AddRefined)
-                .into_iter()
-                .map(|(bases, output, _)| (bases, output, None))
-                .collect(),
-            &mut instances,
-        );
-        let subtractable = arithmetic("Subtractable", Some("sub"))
-            .build(numeric(ArithmeticKind::Sub), &mut instances);
-        let multipliable = arithmetic("Multipliable", Some("mul"))
-            .build(numeric(ArithmeticKind::Mul), &mut instances);
-        let divisible = arithmetic("Divisible", Some("div"))
-            .build(numeric(ArithmeticKind::FloorDiv), &mut instances);
-        // `**`, whose rows relate the two *bases*. That the exponent is non-negative is
-        // stated where it can be discharged, as a refinement on the exponent's own binding
-        // (`src/ccl/lower/exprs.rs`'s `pow_with_checked_exponent`), because a row admits a
-        // base and not a predicate over its values. The refinement names `Int`, so the
-        // `UInt` row is unreachable for `**` while that holds.
-        let exponentiable = arithmetic("Exponentiable", Some("pow"))
-            .build(numeric(ArithmeticKind::Pow), &mut instances);
-        let equatable = OperatorTrait {
-            name: "Equatable",
-            operands: &binary,
-            function: None,
-            output: false,
-            products: ProductReading::AnyProduct,
-            requires: Vec::new(),
-        }
-        .build(comparison(), &mut instances);
-        // `Option(T)` compares by value where `T` does, its constructor and then its payload.
-        // `Option` is the compiler's, so this instance is too: no module may declare it
-        // (`docs/chl-spec.md`, "Traits and instances across modules [Decided]").
-        {
-            let t = TypeParam::declared("T");
-            let option = Type::Nominal(
-                crate::ccl::nominal::option(),
-                vec![Type::Param(Rc::clone(&t))],
-            );
-            instances.add(
-                equatable.clone(),
-                Rc::new(TraitInstance {
-                    heads: vec![InstanceHead::of_pattern(&option); 2],
-                    operands: vec![option.clone(), option],
-                    assoc: Vec::new(),
-                    requires: vec![Rc::new(TraitRequirement {
-                        trait_: equatable.clone(),
-                        args: vec![Type::Param(Rc::clone(&t)), Type::Param(Rc::clone(&t))],
-                        terms: Vec::new(),
-                        assoc: Vec::new(),
-                        effect_assoc: Vec::new(),
-                        at: None,
-                    })],
-                    params: vec![t],
-                    bounds: Vec::new(),
-                    functions: Vec::new(),
-                    effect_assocs: Vec::new(),
-                    declared: None,
-                }),
-            );
-        }
-        // `<`, `<=`, `>`, `>=`. `max` and `min` place it on their codomain twice, `(γ, γ)`: a
-        // pure requirement, since the aggregate's scheme already returns an element of what
-        // it consumes. What orders by value is equal by value, so it requires `Equatable`.
-        let orderable = OperatorTrait {
-            name: "Orderable",
-            operands: &binary,
-            function: None,
-            output: false,
-            products: ProductReading::Tuples,
-            requires: vec![equatable.clone()],
-        }
-        .build(comparison(), &mut instances);
-        // Unary `-`: one operand, and an `Output` that genuinely depends on it.
-        let negatable = OperatorTrait {
-            name: "Negatable",
-            operands: &["A"],
-            function: Some("neg"),
-            output: true,
-            products: ProductReading::None,
-            requires: Vec::new(),
-        }
-        .build(
-            vec![(
-                vec![Int],
-                Some(Int),
-                Some(InstanceBody::Unary(UnaryOpKind::Neg)),
-            )],
-            &mut instances,
-        );
-        // `for x in c` and a comprehension's `for` clause (`docs/chl-spec.md`, "4.6 `for` —
-        // iteration"): `elements` is the collection the loop walks, its `Elements`. A
-        // structural collection is answered by the collection reading and has no row; a
-        // nominal type's rows are its instances.
-        let iterable = {
-            let c = TypeParam::declared("C");
-            let elements = TypeParam::declared("Elements");
-            Trait::compiler(TraitDecl {
-                module: vec![SmolStr::new_static(COMPILER_MODULE)],
-                name: "Iterable".into(),
-                span: Span::new(chl_parser::FileId::ROOT, 0, 0),
-                operands: vec![Rc::clone(&c)],
-                term_params: Vec::new(),
-                supplied_by: Supplier::Instances,
-                effect_assocs: Vec::new(),
-                assocs: vec![(
-                    Assoc::Declared(ITERABLE_ELEMENTS_ASSOC.into()),
-                    Rc::clone(&elements),
-                )],
-                // `Elements <: _ |=> _`: a loop walks a collection.
-                assoc_bounds: vec![(
-                    Assoc::Declared(ITERABLE_ELEMENTS_ASSOC.into()),
-                    Type::Fun {
-                        name: None,
-                        fun_kind: crate::ccl::ty::FunKind::data_hole(),
-                        domain: Box::new(Type::Hole),
-                        codomain: Box::new(Type::Hole),
-                        capabilities: crate::ccl::capabilities::Capabilities::none(),
-                    },
-                )],
-                functions: vec![TraitFunction {
-                    name: ITERABLE_ELEMENTS.into(),
-                    signature: Signature {
-                        params: Vec::new(),
-                        inputs: vec![Type::Param(c)],
-                        output: Type::Param(elements),
-                        requires: Vec::new(),
-                        // Exact clauses listing nothing: walking a collection requires
-                        // nothing and causes nothing.
-                        capabilities: crate::ccl::capabilities::Capabilities::written(
-                            crate::ccl::capabilities::Written {
-                                set: crate::ccl::capabilities::CapabilitySet::default(),
-                                open_requires: false,
-                                open_causes: false,
-                                at: Span::new(chl_parser::FileId::ROOT, 0, 0),
-                                of_def: false,
-                                of_instance: None,
-                            },
-                        ),
-                    },
-                }],
-                requires: Vec::new(),
-                named: Vec::new(),
-                products: ProductReading::None,
-                reads_collections: true,
-                method: false,
-            })
-        };
-        CompilerTraits {
-            transaction: context_trait("Transaction", &[], Supplier::Transaction),
-            observe_world: context_trait("ObserveWorld", &[], Supplier::Run),
-            read_txn: context_trait("ReadTxn", &["x"], Supplier::Run),
-            read: context_trait("Read", &["x"], Supplier::Scope),
-            addable,
-            addable_refined,
-            subtractable,
-            multipliable,
-            divisible,
-            exponentiable,
-            equatable,
-            orderable,
-            negatable,
-            iterable,
-            instances: Rc::new(instances),
+            (StdTrait::Subtractable, "sub") => numeric(ArithmeticKind::Sub),
+            (StdTrait::Multipliable, "mul") => numeric(ArithmeticKind::Mul),
+            (StdTrait::Divisible, "div") => numeric(ArithmeticKind::FloorDiv),
+            (StdTrait::Exponentiable, "pow") => numeric(ArithmeticKind::Pow),
+            (StdTrait::Negatable, "neg") => match bases {
+                [Int] => Some(InstanceBody::Unary(UnaryOpKind::Neg)),
+                _ => None,
+            },
+            _ => None,
         }
     }
 }
 
-/// One instance of an operator's trait: the bases it accepts, the base it associates as
-/// `Output` where it associates one, and the primitive its function runs where the trait
-/// declares one.
-type OperatorRow = (Vec<BaseType>, Option<BaseType>, Option<InstanceBody>);
-
-/// An operator's trait, as the compiler declares it.
-struct OperatorTrait<'a> {
-    name: &'a str,
-    operands: &'a [&'a str],
-    /// The function its operator calls, over the trait's operands, whose result is `Output`.
-    function: Option<&'a str>,
-    /// Whether it associates `Output`.
-    output: bool,
-    products: ProductReading,
-    /// The traits it requires of its own operands.
-    requires: Vec<Trait>,
-}
-
-impl OperatorTrait<'_> {
-    /// The trait, with an instance in `instances` for each of `rows`. Every row has the
-    /// declaration's shape, and runs a primitive exactly where the trait declares a function.
-    fn build(self, rows: Vec<OperatorRow>, instances: &mut InstanceTable) -> Trait {
-        let name = self.name;
-        let operands: Vec<Rc<TypeParam>> = self
-            .operands
-            .iter()
-            .map(|n| TypeParam::declared(*n))
-            .collect();
-        let assocs = if self.output {
-            vec![(Assoc::Output, TypeParam::declared("Output"))]
-        } else {
-            Vec::new()
-        };
-        let operand_types: Vec<Type> = operands.iter().map(|p| Type::Param(Rc::clone(p))).collect();
-        let functions = self
-            .function
-            .map(|f| {
-                let (_, output) = assocs
-                    .first()
-                    .expect("an operator's function returns its trait's `Output`");
-                TraitFunction {
-                    name: f.into(),
-                    signature: Signature {
-                        params: Vec::new(),
-                        inputs: operand_types.clone(),
-                        output: Type::Param(Rc::clone(output)),
-                        requires: Vec::new(),
-                        // Exact clauses listing nothing: an operator's function requires
-                        // nothing and causes nothing.
-                        capabilities: crate::ccl::capabilities::Capabilities::written(
-                            crate::ccl::capabilities::Written {
-                                set: crate::ccl::capabilities::CapabilitySet::default(),
-                                open_requires: false,
-                                open_causes: false,
-                                at: Span::new(chl_parser::FileId::ROOT, 0, 0),
-                                of_def: false,
-                                of_instance: None,
-                            },
-                        ),
-                    },
-                }
-            })
-            .into_iter()
-            .collect();
-        let requires = self
-            .requires
-            .into_iter()
-            .map(|t| {
-                Rc::new(TraitRequirement {
-                    trait_: t,
-                    args: operand_types.clone(),
-                    terms: Vec::new(),
-                    assoc: Vec::new(),
-                    effect_assoc: Vec::new(),
-                    at: None,
-                })
-            })
-            .collect();
-        let trait_ = Trait::compiler(TraitDecl {
-            module: vec![SmolStr::new_static(COMPILER_MODULE)],
-            name: name.into(),
-            span: Span::new(chl_parser::FileId::ROOT, 0, 0),
-            operands,
-            term_params: Vec::new(),
-            supplied_by: Supplier::Instances,
-            effect_assocs: Vec::new(),
-            assocs,
-            functions,
-            requires,
-            named: Vec::new(),
-            products: self.products,
-            assoc_bounds: Vec::new(),
-            reads_collections: false,
-            method: false,
-        });
-        for (bases, associated, primitive) in rows {
-            assert!(
-                bases.len() == self.operands.len()
-                    && associated.is_some() == self.output
-                    && primitive.is_some() == self.function.is_some(),
-                "every instance of `{name}` has its declaration's shape"
-            );
-            let operands: Vec<Type> = bases.into_iter().map(Type::Base).collect();
-            instances.add(
-                trait_.clone(),
-                Rc::new(TraitInstance {
-                    params: Vec::new(),
-                    heads: operands.iter().map(InstanceHead::of_pattern).collect(),
-                    operands,
-                    assoc: associated
-                        .into_iter()
-                        .map(|b| (Assoc::Output, Type::Base(b)))
-                        .collect(),
-                    requires: Vec::new(),
-                    bounds: Vec::new(),
-                    functions: self
-                        .function
-                        .zip(primitive)
-                        .map(|(f, p)| (SmolStr::from(f), Implementation::Primitive(p)))
-                        .into_iter()
-                        .collect(),
-                    effect_assocs: Vec::new(),
-                    declared: None,
-                }),
-            );
-        }
-        trait_
-    }
-}
-
-/// A trait a call's context supplies, over no types: no instance is declared of it, and a
-/// requirement of it is a function type's, not a polymorphic definition's (`docs/chl-spec.md`,
-/// "Discharging requirements and effects").
-fn context_trait(name: &str, term_params: &[&str], supplied_by: Supplier) -> Trait {
+/// A trait a call's context supplies through a function type's requirements
+/// (`docs/chl-spec.md`, "Discharging requirements and effects").
+fn context_trait(
+    name: &str,
+    type_params: &[&str],
+    term_params: &[&str],
+    supplied_by: Supplier,
+) -> Trait {
     debug_assert!(
         supplied_by != Supplier::Instances,
         "a context trait is supplied by its context"
     );
     Trait::compiler(TraitDecl {
-        module: vec![SmolStr::new_static(COMPILER_MODULE)],
+        module: vec![SmolStr::new_static(STD_MODULE)],
         name: name.into(),
         span: Span::new(chl_parser::FileId::ROOT, 0, 0),
-        operands: Vec::new(),
+        operands: type_params
+            .iter()
+            .map(|param| TypeParam::declared(*param))
+            .collect(),
         term_params: term_params.iter().map(SmolStr::new).collect(),
         supplied_by,
         assocs: Vec::new(),
@@ -678,8 +461,9 @@ fn context_trait(name: &str, term_params: &[&str], supplied_by: Supplier) -> Tra
         requires: Vec::new(),
         named: Vec::new(),
         products: ProductReading::None,
-        reads_collections: false,
+        structural_reading: None,
         method: false,
+        prelude_shadowed: false,
     })
 }
 
@@ -693,51 +477,15 @@ impl Trait {
         Trait(Rc::new(decl))
     }
 
-    /// `+`'s trait.
-    pub fn addable() -> Trait {
-        COMPILER_TRAITS.with(|c| c.addable.clone())
-    }
-    /// `^+`'s trait, which no program names.
-    pub fn addable_refined() -> Trait {
-        COMPILER_TRAITS.with(|c| c.addable_refined.clone())
-    }
-    /// `-`'s trait.
-    pub fn subtractable() -> Trait {
-        COMPILER_TRAITS.with(|c| c.subtractable.clone())
-    }
-    /// `*`'s trait.
-    pub fn multipliable() -> Trait {
-        COMPILER_TRAITS.with(|c| c.multipliable.clone())
-    }
-    /// `//`'s trait.
-    pub fn divisible() -> Trait {
-        COMPILER_TRAITS.with(|c| c.divisible.clone())
-    }
-    /// `**`'s trait.
-    pub fn exponentiable() -> Trait {
-        COMPILER_TRAITS.with(|c| c.exponentiable.clone())
-    }
-    /// `==` and `!=`'s trait.
-    pub fn equatable() -> Trait {
-        COMPILER_TRAITS.with(|c| c.equatable.clone())
-    }
-    /// The orderings' trait, and `max`'s and `min`'s.
-    pub fn orderable() -> Trait {
-        COMPILER_TRAITS.with(|c| c.orderable.clone())
-    }
-
     /// Conditional ordering, answered by its position and effect operands rather than instances.
     pub fn orderable_if_required_by() -> Trait {
-        context_trait("OrderableIfRequiredBy", &[], Supplier::Conditional)
+        context_trait("OrderableIfRequiredBy", &[], &[], Supplier::Conditional)
     }
 
-    /// Unary `-`'s trait.
-    pub fn negatable() -> Trait {
-        COMPILER_TRAITS.with(|c| c.negatable.clone())
-    }
-    /// The trait a loop's source satisfies: `Iterable(C)`, whose `Elements` is what the loop walks.
-    pub fn iterable() -> Trait {
-        COMPILER_TRAITS.with(|c| c.iterable.clone())
+    /// Whether this is the trait `std` declares as `trait_` (`stdlib/src/std.cambra`), by
+    /// its identity: its module's path and its name.
+    pub fn is_std(&self, trait_: StdTrait) -> bool {
+        self.is_compiler() && self.name == trait_.name()
     }
 
     /// The trait a call of the method `name` requires of its receiver
@@ -761,8 +509,9 @@ impl Trait {
             requires: Vec::new(),
             named: Vec::new(),
             products: ProductReading::None,
-            reads_collections: false,
+            structural_reading: None,
             method: true,
+            prelude_shadowed: false,
         }))
     }
 
@@ -771,16 +520,35 @@ impl Trait {
         self.0.method
     }
 
-    /// Whether a structural collection satisfies this trait as itself.
-    pub fn reads_collections(&self) -> bool {
-        self.0.reads_collections
+    pub(crate) fn place_value() -> Trait {
+        PLACE_VALUE.with(Clone::clone)
     }
 
-    /// Whether the collection rule could answer a requirement of this trait at `args`, with
-    /// the associated types `assoc` names: the operand could be a structural collection, a
-    /// type parameter or a function, and a named `Elements` unifies with it, since the rule
-    /// makes a collection its own `Elements`.
-    pub fn collection_rule_admits(&self, args: &[Type], assoc: &[(Assoc, Type)]) -> bool {
+    fn reads_places(&self) -> bool {
+        self.0.structural_reading == Some(StructuralReading::PlaceValue)
+    }
+
+    /// Whether a structural collection satisfies this trait as itself.
+    pub fn reads_collections(&self) -> bool {
+        self.0.structural_reading == Some(StructuralReading::CollectionElements)
+    }
+
+    /// Whether the structural rule admits these operands and associated types.
+    /// A collection supplies its own `Elements`; a place supplies its read type as `Output`.
+    pub fn structural_rule_admits(&self, args: &[Type], assoc: &[(Assoc, Type)]) -> bool {
+        if self.reads_places() {
+            let [operand] = args else {
+                return false;
+            };
+            return operand.is_place()
+                && assoc.iter().all(|(name, ty)| {
+                    *name == Assoc::output()
+                        && unify_all(
+                            std::slice::from_ref(operand.read_value_type()),
+                            std::slice::from_ref(ty),
+                        )
+                });
+        }
         if !self.reads_collections() {
             return false;
         }
@@ -806,68 +574,41 @@ impl Trait {
 
     /// The snapshot of a transaction, which a `with begin():` block supplies to its body.
     pub fn transaction() -> Trait {
-        COMPILER_TRAITS.with(|c| c.transaction.clone())
+        CONTEXT_TRAITS.with(|c| c.transaction.clone())
     }
     /// An input from outside the program, which the run supplies: opening a source, or a
     /// reading.
     pub fn observe_world() -> Trait {
-        COMPILER_TRAITS.with(|c| c.observe_world.clone())
+        CONTEXT_TRAITS.with(|c| c.observe_world.clone())
     }
-    /// The history of a transactional variable, which a read of it reads and the run
+    /// The history of a root cell, which a read of it reads and the run
     /// supplies.
-    pub fn read_txn() -> Trait {
-        COMPILER_TRAITS.with(|c| c.read_txn.clone())
+    pub fn read_cell() -> Trait {
+        CONTEXT_TRAITS.with(|c| c.read_cell.clone())
     }
     /// A position in the history of an induction variable, which a read of it stands at. The
     /// scope binding the variable supplies one to every call inside it.
     pub fn read() -> Trait {
-        COMPILER_TRAITS.with(|c| c.read.clone())
+        CONTEXT_TRAITS.with(|c| c.read.clone())
     }
 
-    /// Every trait the compiler provides that instance search answers, `AddableRefined`
-    /// included.
-    pub fn compiler_traits() -> Vec<Trait> {
-        COMPILER_TRAITS.with(|c| {
-            vec![
-                c.addable.clone(),
-                c.addable_refined.clone(),
-                c.subtractable.clone(),
-                c.multipliable.clone(),
-                c.divisible.clone(),
-                c.exponentiable.clone(),
-                c.equatable.clone(),
-                c.orderable.clone(),
-                c.negatable.clone(),
-                c.iterable.clone(),
-            ]
-        })
-    }
-
-    /// The context trait a clause names by `name`: `Transaction`, `ObserveWorld`, `ReadTxn` or
+    /// The context trait a clause names by `name`: `Transaction`, `ObserveWorld`, `ReadCell` or
     /// `Read`.
     pub fn context_named(name: &str) -> Option<Trait> {
         [
             Trait::transaction(),
             Trait::observe_world(),
-            Trait::read_txn(),
+            Trait::read_cell(),
             Trait::read(),
         ]
         .into_iter()
         .find(|t| t.name == name)
     }
 
-    /// The compiler trait a `requires` clause names by `name`, or `None` for a name that
-    /// is none. `AddableRefined` has no surface name (`docs/chl-spec.md`, "Trait
-    /// requirements").
-    pub fn compiler_named(name: &str) -> Option<Trait> {
-        Trait::compiler_traits()
-            .into_iter()
-            .find(|t| t.name == name && *t != Trait::addable_refined())
-    }
-
-    /// Whether the compiler provides this trait.
+    /// Whether `std` declares this trait, as it declares the compiler's
+    /// ([`StdTrait`]).
     pub fn is_compiler(&self) -> bool {
-        self.module.len() == 1 && self.module[0] == COMPILER_MODULE
+        self.module.len() == 1 && self.module[0] == STD_MODULE
     }
 
     /// The functions this trait declares, in declaration order.
@@ -888,6 +629,32 @@ impl Trait {
                 .all(|(name, _)| assoc.iter().any(|(n, _)| n == name)),
             "an instance of `{self}` fixes each associated type its trait declares"
         );
+        let at = self.params_at(operands, assoc);
+        self.requires
+            .iter()
+            .map(|r| r.map_types(|t| replace_params(t, &at)))
+            .collect()
+    }
+
+    /// Each of this trait's own parameters mapped to its type at `operands` and at the
+    /// associated types `assoc` names; a parameter `assoc` leaves out is not mapped.
+    pub fn params_at(
+        &self,
+        operands: &[Type],
+        assoc: &[(Assoc, Type)],
+    ) -> HashMap<TypeParamId, Type> {
+        assert_eq!(
+            operands.len(),
+            self.operands.len(),
+            "`{self}` is over {} operand(s); its parameters are mapped at as many types",
+            self.operands.len()
+        );
+        debug_assert!(
+            assoc
+                .iter()
+                .all(|(name, _)| self.assocs.iter().any(|(n, _)| n == name)),
+            "`{self}` declares each associated type its parameters are mapped at"
+        );
         let mut at: HashMap<TypeParamId, Type> = self
             .operands
             .iter()
@@ -899,10 +666,7 @@ impl Trait {
                 at.insert(p.id, t.clone());
             }
         }
-        self.requires
-            .iter()
-            .map(|r| r.map_types(|t| replace_params(t, &at)))
-            .collect()
+        at
     }
 
     /// The function this trait declares by `name`.
@@ -955,7 +719,7 @@ impl Trait {
         self.products != ProductReading::None
     }
 
-    /// Whether this trait's product rule reads `product`: any product for `Equatable`, and
+    /// Whether this trait's comparison rule reads `product`: any product for `Equatable`, and
     /// only a tuple for `Orderable` ([`ProductReading`]).
     pub fn admits_product(&self, product: &Type) -> bool {
         match self.products {
@@ -963,6 +727,11 @@ impl Trait {
             ProductReading::AnyProduct => true,
             ProductReading::Tuples => matches!(product.peel_refinements(), Type::Tuple(_)),
         }
+    }
+
+    /// A variant compares by its tag and its payload. It has no order.
+    pub fn admits_variant(&self) -> bool {
+        self.is_std(StdTrait::Equatable)
     }
 
     /// The trait's name, for diagnostics.
@@ -986,6 +755,9 @@ impl fmt::Debug for Trait {
 
 impl fmt::Display for Trait {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.prelude_shadowed {
+            write!(f, "{}::", self.module.join("::"))?;
+        }
         f.write_str(self.name())
     }
 }
@@ -1038,7 +810,7 @@ impl InstanceHead {
             InstanceHead::Base(b) => Type::Base(b.clone()),
             InstanceHead::Nominal(decl) => Type::Nominal(
                 Rc::clone(decl),
-                decl.params.iter().map(|_| Type::Hole).collect(),
+                decl.params().iter().map(|_| Type::Hole).collect(),
             ),
             InstanceHead::Any => Type::Hole,
         }
@@ -1055,9 +827,9 @@ impl fmt::Display for InstanceHead {
 /// requires of them, and the function it supplies for each of its trait's functions
 /// (`docs/chl-spec.md`, "Declaring an instance").
 ///
-/// The compiler's and a module's are the same data. A compiler instance's head names base
-/// types, except `Equatable`'s for `Option(T)`; a module's,
-/// `instance Container(Bag(T)) requires …:`, is built by lowering.
+/// The compiler's and a module's are the same data, and lowering builds both. An instance's
+/// functions are primitives where it is `@Builtin`, one of `std`'s over base types, and the
+/// bindings of its `def`s otherwise ([`TraitInstance::binds_functions`]).
 #[derive(Debug)]
 pub struct TraitInstance {
     /// The head's type variables, `T` in `Bag(T)`, declared ([`TypeParam::declared`]).
@@ -1083,7 +855,8 @@ pub struct TraitInstance {
     /// list, which inference collects on one variable per entry
     /// (`docs/chl-spec.md`, "Effects in traits").
     pub effect_assocs: Vec<(TypeParamId, crate::ccl::capabilities::ClauseParam)>,
-    /// Where a module declares it; `None` for the compiler's.
+    /// Where a module declares it, `std`'s included; `None` for a row inference builds, as a
+    /// method call's ([`TraitObligation::new_method`]).
     pub declared: Option<DeclaredAt>,
 }
 
@@ -1112,10 +885,71 @@ impl TraitInstance {
             .map(|(_, t)| t.clone())
     }
 
+    /// Whether `def`s implement this instance's functions, which a call of one becomes a use
+    /// of, rather than primitives the compiler runs (`@Builtin`). An instance of a trait that
+    /// declares no function has neither.
+    pub fn binds_functions(&self) -> bool {
+        self.functions
+            .iter()
+            .any(|(_, f)| matches!(f, Implementation::Binding(_)))
+    }
+
+    /// Whether every operand of the head is a base type, so the instance states everything at
+    /// its operands.
+    fn is_over_bases(&self) -> bool {
+        self.heads
+            .iter()
+            .all(|h| matches!(h, InstanceHead::Base(_)))
+    }
+
     /// Whether the types this instance states depend on its head's type variables, so that
     /// what it associates is known only at the types an obligation's operands have.
     fn has_type_variables(&self) -> bool {
         !self.params.is_empty()
+    }
+
+    fn repeats_parameter(&self) -> bool {
+        fn repeated(ty: &Type, seen: &mut Vec<TypeParamId>) -> bool {
+            match ty {
+                Type::Param(param) if seen.contains(&param.id) => true,
+                Type::Param(param) => {
+                    seen.push(param.id);
+                    false
+                }
+                Type::Nominal(_, args) => args.iter().any(|arg| repeated(arg, seen)),
+                _ => false,
+            }
+        }
+        let mut seen = Vec::new();
+        self.has_type_variables() && self.operands.iter().any(|ty| repeated(ty, &mut seen))
+    }
+
+    /// The first operand whose head parameter has already been bound to a different type.
+    /// Delivery checks base and nominal heads separately. A path outside the matching
+    /// nominal constructor supplies no binding for a parameter below it.
+    fn conflicting_parameter(&self, solver: &mut Solver, operands: &[Type]) -> Option<usize> {
+        fn consistent(
+            solver: &mut Solver,
+            pattern: &Type,
+            ty: &Type,
+            seen: &mut HashMap<TypeParamId, Type>,
+        ) -> bool {
+            match (pattern, ty.peel_refinements()) {
+                (Type::Param(_), ty) => match_pattern(solver, pattern, ty, seen),
+                (Type::Nominal(decl, patterns), Type::Nominal(actual, args)) if decl == actual => {
+                    patterns
+                        .iter()
+                        .zip(args)
+                        .all(|(p, a)| consistent(solver, p, a, seen))
+                }
+                _ => true,
+            }
+        }
+        let mut seen = HashMap::new();
+        self.operands
+            .iter()
+            .zip(operands)
+            .position(|(p, a)| !consistent(solver, p, a, &mut seen))
     }
 
     /// Whether this instance accepts `ty` at operand position `pos`, judged on `ty`'s head
@@ -1136,20 +970,24 @@ impl TraitInstance {
     /// Whether this instance accepts `operands`, the types at every operand position: each
     /// matches the head's pattern there, with each type variable standing for one type
     /// throughout.
-    pub fn matches(&self, operands: &[Type]) -> bool {
-        self.bind(operands).is_some()
+    pub fn matches(&self, solver: &mut Solver, operands: &[Type]) -> bool {
+        self.bind(solver, operands).is_some()
     }
 
     /// What each of the head's type variables stands for where the head matches `operands`,
     /// or `None` where it does not ([`matches`](Self::matches)).
-    pub fn bind(&self, operands: &[Type]) -> Option<HashMap<TypeParamId, Type>> {
+    pub fn bind(
+        &self,
+        solver: &mut Solver,
+        operands: &[Type],
+    ) -> Option<HashMap<TypeParamId, Type>> {
         let mut bound = HashMap::new();
         (self.operands.len() == operands.len()
             && self
                 .operands
                 .iter()
                 .zip(operands)
-                .all(|(pattern, ty)| match_pattern(pattern, ty, &mut bound)))
+                .all(|(pattern, ty)| match_pattern(solver, pattern, ty, &mut bound)))
         .then_some(bound)
     }
 
@@ -1230,51 +1068,59 @@ pub enum InstanceBody {
 
 impl InstanceBody {
     /// The function as a term of `ty`, the type its call resolved to: `𝐴 ⇒ 𝑂` for one
-    /// parameter, `{𝐴, 𝐵} ⇒ 𝑂` for two. The parameters are taken out of the tuple by name,
-    /// so each operand the primitive reads is atomic.
-    pub fn build(&self, ty: &Type) -> TypedExpr {
+    /// parameter, `(𝐴, 𝐵) ⇒ 𝑂` for two, the primitive reading its parameters by name.
+    pub fn build(&self, solver: &mut Solver, ty: &Type) -> TypedExpr {
         let Type::Fun {
             domain, codomain, ..
         } = ty.peel_refinements()
         else {
             panic!("a trait function resolves to a function type, got {ty}");
         };
-        let param = Name::fresh("__op");
         let domain = (**domain).clone();
         let codomain = (**codomain).clone();
         let read = |name: &Name, ty: &Type| TypedExpr::var(name.clone()).with_ty(ty.clone());
-        let body = match (self, crate::ccl::ccl_utils::strip_refinements(&domain)) {
+        match (
+            self,
+            crate::ccl::ccl_utils::strip_refinements_in(solver, &domain),
+        ) {
             (InstanceBody::Binary(op), Type::Tuple(parts)) => {
                 let [left, right]: [Type; 2] = parts
                     .try_into()
                     .unwrap_or_else(|_| panic!("`{op:?}` is over two operands"));
-                let names = [Name::anf_temp(), Name::anf_temp()];
-                let mut body = TypedExpr::new(TypedExprNode::BinOp {
+                let names = [Name::fresh("__op"), Name::fresh("__op")];
+                let body = TypedExpr::new(TypedExprNode::BinOp {
                     left: Box::new(read(&names[0], &left)),
                     op: *op,
                     right: Box::new(read(&names[1], &right)),
+                    obligation: crate::ccl::expr::CallObligation::default(),
                 })
-                .with_ty(codomain.clone());
-                for (i, (name, part)) in names.iter().zip([left, right]).enumerate().rev() {
-                    let projection = TypedExpr::apply(
-                        read(&param, &domain),
-                        TypedExpr::proj_index(i).with_ty(super::fun(domain.clone(), part.clone())),
-                    )
-                    .with_ty(part);
-                    body = TypedExpr::let_bind(name.clone(), Occurrence::mint(), projection, body)
-                        .with_ty(codomain.clone());
-                }
-                body
+                .with_ty(codomain);
+                let params = names
+                    .into_iter()
+                    .zip([left, right])
+                    .map(|(name, part)| {
+                        let mut param =
+                            crate::ccl::TypedBinding::new_unannotated(name, Occurrence::mint());
+                        param.ty = part;
+                        param
+                    })
+                    .collect();
+                TypedExpr::lambda_of(params, body).with_ty(ty.clone())
             }
             (InstanceBody::Unary(op), _) => {
-                TypedExpr::new(TypedExprNode::UnaryOp(*op, Box::new(read(&param, &domain))))
-                    .with_ty(codomain)
+                let param = Name::fresh("__op");
+                let body = TypedExpr::new(TypedExprNode::UnaryOp(
+                    *op,
+                    Box::new(read(&param, &domain)),
+                    crate::ccl::expr::CallObligation::default(),
+                ))
+                .with_ty(codomain);
+                TypedExpr::lambda(param, Occurrence::mint(), domain, body).with_ty(ty.clone())
             }
             (InstanceBody::Binary(op), other) => {
                 panic!("`{op:?}` is over a pair of operands, got {other}")
             }
-        };
-        TypedExpr::lambda(param, Occurrence::mint(), domain, body).with_ty(ty.clone())
+        }
     }
 }
 
@@ -1290,11 +1136,16 @@ enum PatternAt {
 
 /// Whether `ty` matches `pattern`, binding each of the pattern's type variables in `bound`
 /// to the type it stands for, refinements peeled.
-fn match_pattern(pattern: &Type, ty: &Type, bound: &mut HashMap<TypeParamId, Type>) -> bool {
+fn match_pattern(
+    solver: &mut Solver,
+    pattern: &Type,
+    ty: &Type,
+    bound: &mut HashMap<TypeParamId, Type>,
+) -> bool {
     let ty = ty.peel_refinements();
     match pattern {
         Type::Param(p) => {
-            let stated = crate::ccl::ccl_utils::strip_refinements(ty);
+            let stated = crate::ccl::ccl_utils::strip_refinements_in(solver, ty);
             match bound.get(&p.id) {
                 Some(b) => *b == stated,
                 None => {
@@ -1308,7 +1159,7 @@ fn match_pattern(pattern: &Type, ty: &Type, bound: &mut HashMap<TypeParamId, Typ
             Type::Nominal(other, args) if other == decl && args.len() == pargs.len() => pargs
                 .iter()
                 .zip(args)
-                .all(|(p, a)| match_pattern(p, a, bound)),
+                .all(|(p, a)| match_pattern(solver, p, a, bound)),
             _ => false,
         },
         _ => false,
@@ -1319,6 +1170,12 @@ fn match_pattern(pattern: &Type, ty: &Type, bound: &mut HashMap<TypeParamId, Typ
 /// whether some types are an instance of both. Two instance heads overlap exactly when they
 /// unify, and a requirement can be satisfied by an instance exactly when they do.
 pub fn unify_all(a: &[Type], b: &[Type]) -> bool {
+    unifier(a, b).is_some()
+}
+
+/// The most general substitution under which `a` and `b` are equal ([`unify_all`]), applied by
+/// [`apply_unifier`]: what an instance's head variables stand for at a requirement's operands.
+pub fn unifier(a: &[Type], b: &[Type]) -> Option<HashMap<TypeParamId, Type>> {
     fn walk<'t>(ty: &'t Type, subst: &'t HashMap<TypeParamId, Type>) -> &'t Type {
         let mut ty = ty.peel_refinements();
         while let Type::Param(p) = ty {
@@ -1334,9 +1191,7 @@ pub fn unify_all(a: &[Type], b: &[Type]) -> bool {
         if let Type::Param(p) = ty {
             return p.id == id;
         }
-        let mut found = false;
-        ty.walk_children(|c| found |= occurs(id, c, subst));
-        found
+        ty.any_child(|c| occurs(id, c, subst))
     }
     fn unify(a: &Type, b: &Type, subst: &mut HashMap<TypeParamId, Type>) -> bool {
         let (a, b) = (walk(a, subst).clone(), walk(b, subst).clone());
@@ -1356,7 +1211,20 @@ pub fn unify_all(a: &[Type], b: &[Type]) -> bool {
         }
     }
     let mut subst = HashMap::new();
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| unify(x, y, &mut subst))
+    (a.len() == b.len() && a.iter().zip(b).all(|(x, y)| unify(x, y, &mut subst))).then_some(subst)
+}
+
+/// `ty` with each type parameter `subst` binds replaced by what it stands for, through any
+/// chain of others ([`unifier`]). The occurs check there keeps every chain finite.
+pub fn apply_unifier(ty: &Type, subst: &HashMap<TypeParamId, Type>) -> Type {
+    if let Type::Param(p) = ty
+        && let Some(to) = subst.get(&p.id)
+    {
+        return apply_unifier(to, subst);
+    }
+    let mut out = ty.clone();
+    out.walk_children_mut(|c| *c = apply_unifier(c, subst));
+    out
 }
 
 /// Whether values of `ty` satisfy the comparison trait `trait_`, `Equatable` or `Orderable`,
@@ -1364,34 +1232,50 @@ pub fn unify_all(a: &[Type], b: &[Type]) -> bool {
 /// compiler's instances, a product by its components, a nominal type by an instance of
 /// `instances` and that instance's conditions, and a type variable by a requirement.
 ///
-/// A product compares by its components where the trait's product rule reads it
+/// A product compares by its components where the trait's comparison rule reads it
 /// ([`Trait::admits_product`]), so a record is `Equatable` by its fields and never
 /// `Orderable`: a record has no order of its own. The order a nominal type's declaration
 /// writes for a record it writes is checked where the type's instance is declared, against
 /// that declaration.
 pub fn compares_by_value(
+    solver: &mut Solver,
     trait_: &Trait,
     ty: &Type,
     requires: &[Rc<TraitRequirement>],
     instances: &InstanceTable,
 ) -> bool {
-    let ty = crate::ccl::ccl_utils::strip_refinements(ty);
+    compares_by_value_given(solver, trait_, ty, instances, &mut |tr, p| {
+        requires
+            .iter()
+            .any(|r| r.trait_ == *tr && r.args == [p.clone(), p.clone()])
+    })
+}
+
+/// Read a comparison by value, delegating its requirements on type parameters
+/// to the enclosing declaration.
+pub(crate) fn compares_by_value_given(
+    solver: &mut Solver,
+    trait_: &Trait,
+    ty: &Type,
+    instances: &InstanceTable,
+    parameter: &mut impl FnMut(&Trait, &Type) -> bool,
+) -> bool {
+    let ty = crate::ccl::ccl_utils::strip_refinements_in(solver, ty);
     let pair = [ty.clone(), ty.clone()];
-    let each = |t: &Type| compares_by_value(trait_, t, requires, instances);
+    let mut each = |t: &Type| compares_by_value_given(solver, trait_, t, instances, parameter);
     match &ty {
         Type::Tuple(_) | Type::Record(_) if !trait_.admits_product(&ty) => false,
         Type::Tuple(elems) => elems.iter().all(each),
         Type::Record(fields) => fields.iter().all(|(_, t)| each(t)),
-        Type::Param(_) => requires
-            .iter()
-            .any(|r| r.trait_ == *trait_ && r.args == pair),
+        Type::Variant(arms, _) => trait_.admits_variant() && arms.iter().all(|(_, t)| each(t)),
+        Type::Param(_) => parameter(trait_, &ty),
         _ => instances.instances(trait_).iter().any(|i| {
-            i.bind(&pair).is_some_and(|bound| {
+            i.bind(solver, &pair).is_some_and(|bound| {
                 i.requires.iter().all(|r| {
                     let r = r.map_types(|t| replace_params(t, &bound));
                     r.args.first().is_some_and(|t| {
                         r.args.iter().all(|a| a == t)
-                            && compares_by_value(&r.trait_, t, requires, instances)
+                            && compares_by_value_given(solver, &r.trait_, t, instances, parameter)
                     })
                 })
             })
@@ -1422,36 +1306,41 @@ impl OperatorCall {
         functions.first().map(|f| &f.name)
     }
 
-    /// The call a binary operator makes, or `None` for one with a fixed signature, a
+    /// The trait a binary operator requires, or `None` for one with a fixed signature, a
     /// boolean connective or `++`.
     ///
     /// A `^` sibling makes its operator's call, except `^+`, whose trait is
     /// `AddableRefined`.
-    pub fn of_binop(op: BinOpKind) -> Option<OperatorCall> {
+    pub fn trait_of_binop(op: BinOpKind) -> Option<StdTrait> {
         if op == BinOpKind::Arithmetic(ArithmeticKind::AddRefined) {
-            return Some(OperatorCall::new(Trait::addable_refined()));
+            return Some(StdTrait::AddableRefined);
         }
         Some(match op.unrefined() {
             BinOpKind::Arithmetic(kind) => match kind {
-                ArithmeticKind::Add => OperatorCall::new(Trait::addable()),
-                ArithmeticKind::Sub => OperatorCall::new(Trait::subtractable()),
-                ArithmeticKind::Mul => OperatorCall::new(Trait::multipliable()),
-                ArithmeticKind::FloorDiv => OperatorCall::new(Trait::divisible()),
-                ArithmeticKind::Pow => OperatorCall::new(Trait::exponentiable()),
+                ArithmeticKind::Add => StdTrait::Addable,
+                ArithmeticKind::Sub => StdTrait::Subtractable,
+                ArithmeticKind::Mul => StdTrait::Multipliable,
+                ArithmeticKind::FloorDiv => StdTrait::Divisible,
+                ArithmeticKind::Pow => StdTrait::Exponentiable,
                 refined => unreachable!("`unrefined` answers no `{refined:?}`"),
             },
-            BinOpKind::Compare(CompareKind::Equals | CompareKind::NotEquals) => {
-                OperatorCall::new(Trait::equatable())
-            }
-            BinOpKind::Compare(_) => OperatorCall::new(Trait::orderable()),
+            BinOpKind::Compare(CompareKind::Equals | CompareKind::NotEquals) => StdTrait::Equatable,
+            BinOpKind::Compare(_) => StdTrait::Orderable,
             BinOpKind::BoolLogic(_) | BinOpKind::Concat => return None,
         })
     }
 
-    /// The call a unary operator makes, or `None` for `not`, whose signature is fixed.
-    pub fn of_unary(op: UnaryOpKind) -> Option<OperatorCall> {
+    /// The call a binary operator makes in a program whose table is `table`, or `None` for
+    /// one with a fixed signature, a boolean connective or `++`.
+    pub fn of_binop(op: BinOpKind, table: &InstanceTable) -> Option<OperatorCall> {
+        Self::trait_of_binop(op).map(|t| OperatorCall::new(table.std_trait(t)))
+    }
+
+    /// The call a unary operator makes in a program whose table is `table`, or `None` for
+    /// `not`, whose signature is fixed.
+    pub fn of_unary(op: UnaryOpKind, table: &InstanceTable) -> Option<OperatorCall> {
         match op {
-            UnaryOpKind::Neg => Some(OperatorCall::new(Trait::negatable())),
+            UnaryOpKind::Neg => Some(OperatorCall::new(table.std_trait(StdTrait::Negatable))),
             UnaryOpKind::Not | UnaryOpKind::NotRefined => None,
         }
     }
@@ -1483,54 +1372,120 @@ pub struct Signature {
     pub capabilities: crate::ccl::capabilities::Capabilities,
 }
 
-/// A program's instances: the compiler's, which every program has, and the instances its
-/// modules declare, of the compiler's traits and of their own.
+/// `std::txn`'s `Realm` trait and its default realm (`stdlib/src/std/txn.cambra`).
+#[derive(Debug, Clone)]
+struct StdRealms {
+    trait_: Trait,
+    default: Type,
+}
+
+/// A program's instances, which its modules declare, `std`'s among them, and the traits `std`
+/// declares that the compiler names ([`StdTrait`]).
 ///
 /// Inference reads it wherever an obligation is minted.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct InstanceTable {
     instances: Vec<(Trait, Rc<TraitInstance>)>,
+    /// The traits `std` declares that the compiler names, once `std` has lowered.
+    std_traits: HashMap<StdTrait, Trait>,
+    /// `std::txn`'s `Realm` trait and its default realm, once `std::txn` has lowered.
+    realms: Option<StdRealms>,
     /// The path of the module each run copies, by its run path: where a definition a run
     /// holds is declared, which a diagnostic compares with an instance's module
     /// ([`DeclaredAt::module`]).
     run_modules: HashMap<crate::ccl::RunPath, Vec<SmolStr>>,
+    /// The binding of a declared instance's function that each copy of it renames, by the
+    /// copy's binder. Every run or import of a module binds its own copy of the module's
+    /// instances' functions (`src/ccl/design/type-inference.md`, "Every binder is bound in one
+    /// place").
+    copies: HashMap<Name, Name>,
 }
 
-/// A program's table before it declares anything: the compiler's instances.
-impl Default for InstanceTable {
-    fn default() -> Self {
-        (*InstanceTable::builtin()).clone()
-    }
-}
-
-/// Whether a function whose parameters are passed by reference where `by_reference` says so
-/// takes them one at a time: several, one of them a `Mut` or `Feed` parameter, whose argument
-/// reaches the body only through a named binder (`lower::functions`). A `def`, a trait's
-/// signature and the type of either decide it here.
-pub fn is_curried(by_reference: &[bool]) -> bool {
-    by_reference.len() > 1 && by_reference.iter().any(|b| *b)
-}
-
-/// The type of a function over `inputs`, as a `def` over them lowers: over the one input, over
-/// the tuple of several, which for none is the unit, or one at a time where [`is_curried`].
+/// The type of a function over `inputs`, as a `def` over them lowers: a function of the one
+/// input, or of the parameter list of any other number, its domain the tuple of several or the
+/// unit for none ([`Type::fun_of_params`]).
 pub fn function_over(inputs: &[Type], output: Type) -> Type {
-    let by_reference: Vec<bool> = inputs.iter().map(|t| t.history_parts().is_some()).collect();
-    if is_curried(&by_reference) {
-        return inputs.iter().rev().fold(output, |acc, input| {
-            crate::ccl::infer::solver::fun(input.clone(), acc)
-        });
-    }
-    let domain = match inputs {
-        [one] => one.clone(),
-        several => Type::tuple(several.to_vec()),
+    let (binder, domain) = match inputs {
+        [one] => (crate::ccl::FunBinder::None, one.clone()),
+        [] => (
+            crate::ccl::FunBinder::Parameters(Vec::new()),
+            Type::Base(BaseType::Unit),
+        ),
+        several => (
+            crate::ccl::FunBinder::Parameters(vec![None; several.len()]),
+            Type::tuple(several.to_vec()),
+        ),
     };
-    crate::ccl::infer::solver::fun(domain, output)
+    let Type::Fun {
+        fun_kind,
+        domain,
+        codomain,
+        capabilities,
+        ..
+    } = crate::ccl::infer::solver::fun(domain, output)
+    else {
+        unreachable!("`fun` builds a function")
+    };
+    Type::Fun {
+        binder,
+        fun_kind,
+        domain,
+        codomain,
+        capabilities,
+    }
 }
 
 impl InstanceTable {
-    /// The table of a program that declares no instance: the compiler's alone.
-    pub fn builtin() -> Rc<InstanceTable> {
-        COMPILER_TRAITS.with(|c| Rc::clone(&c.instances))
+    /// Whether the table holds `std`'s traits: whether `std` has lowered into it.
+    #[cfg(test)]
+    pub(crate) fn has_std(&self) -> bool {
+        !self.std_traits.is_empty()
+    }
+
+    /// Record `trait_`, which `std` declares, as the trait the compiler names `named`.
+    pub fn declare_std(&mut self, named: StdTrait, trait_: Trait) {
+        debug_assert!(
+            trait_.is_std(named),
+            "`{trait_}` is not `std`'s `{}`",
+            named.name()
+        );
+        self.std_traits.insert(named, trait_);
+    }
+
+    /// The trait `std` declares as `named`. Every program holds each: the prelude imports
+    /// `std` into every module outside the std root.
+    pub fn std_trait(&self, named: StdTrait) -> Trait {
+        self.std_traits.get(&named).cloned().unwrap_or_else(|| {
+            panic!(
+                "`std` declares `{}`, and every program lowers `std` before it names one",
+                named.name()
+            )
+        })
+    }
+
+    /// Record `std::txn`'s declarations: the trait `realm` every realm has an instance of, and
+    /// the realm `default` that a cell, a block and a `Transaction` requirement naming none
+    /// are in.
+    pub fn declare_realms(&mut self, realm: Trait, default: Type) {
+        debug_assert!(
+            default.is_default_realm(),
+            "`{default}` is not `std::txn`'s default realm"
+        );
+        self.realms = Some(StdRealms {
+            trait_: realm,
+            default,
+        });
+    }
+
+    /// `std::txn`'s `Realm` trait, if `std::txn` has lowered.
+    pub(crate) fn realm_trait(&self) -> Option<Trait> {
+        self.realms.as_ref().map(|realms| realms.trait_.clone())
+    }
+
+    /// `std::txn`'s default realm, if `std::txn` has lowered. The prelude imports `std::txn`,
+    /// so it lowers before every module outside the std root.
+    pub fn default_realm(&self) -> Option<&Type> {
+        self.realms.as_ref().map(|realms| &realms.default)
     }
 
     /// Add an instance of `trait_`.
@@ -1538,11 +1493,11 @@ impl InstanceTable {
         self.instances.push((trait_, instance));
     }
 
-    /// Whether the program declares an instance of `trait_`.
-    pub fn declares(&self, trait_: &Trait) -> bool {
+    /// Whether `def`s implement some instance of `trait_` ([`TraitInstance::binds_functions`]).
+    pub fn binds_functions_of(&self, trait_: &Trait) -> bool {
         self.instances
             .iter()
-            .any(|(t, i)| t == trait_ && i.declared.is_some())
+            .any(|(t, i)| t == trait_ && i.binds_functions())
     }
 
     /// Record that the run at `run` copies the module at `module`.
@@ -1567,12 +1522,37 @@ impl InstanceTable {
         })
     }
 
+    /// Every binder of a declared instance's function: each declared binding and each copy of
+    /// one.
+    pub fn function_binders(&self) -> impl Iterator<Item = &Name> {
+        self.declared_bindings().chain(self.copies.keys())
+    }
+
+    /// Record that `copy` binds a module copy's function of the declared binding `declared`.
+    pub fn note_copy(&mut self, copy: Name, declared: Name) {
+        debug_assert!(
+            self.declared_bindings().any(|b| *b == declared),
+            "a copy renames the binding of a declared instance's function, and `{declared}` is none"
+        );
+        let previous = self.copies.insert(copy, declared);
+        debug_assert!(previous.is_none(), "each copy's binder is minted once");
+    }
+
+    /// The declared binding `binder` binds a function of: itself for a declared binding, the
+    /// binding it copies for a copy, and `None` for any other binder.
+    pub fn declared_binding<'a>(&'a self, binder: &'a Name) -> Option<&'a Name> {
+        self.copies
+            .get(binder)
+            .or_else(|| self.declared_bindings().find(|b| *b == binder))
+    }
+
     /// The trait, the declared instance and the name of the trait function whose `def` is
-    /// lowered to `binding`.
+    /// lowered to `binding`, or to the binding `binding` copies.
     pub fn declared_function(
         &self,
         binding: &Name,
     ) -> Option<(&Trait, &Rc<TraitInstance>, &SmolStr)> {
+        let binding = self.copies.get(binding).unwrap_or(binding);
         self.instances.iter().find_map(|(t, i)| {
             i.functions
                 .iter()
@@ -1587,29 +1567,21 @@ impl InstanceTable {
     /// does not have the signature's shape.
     pub fn specialization_arguments(
         &self,
+        solver: &mut Solver,
         binding: &Name,
         resolved: &Type,
     ) -> Option<Vec<(SmolStr, Type)>> {
         let (trait_, instance, function) = self.declared_function(binding)?;
         let signature = &trait_.function(function)?.signature;
-        let mut at_instance: HashMap<TypeParamId, Type> = trait_
-            .operands
-            .iter()
-            .zip(&instance.operands)
-            .map(|(p, t)| (p.id, t.clone()))
-            .collect();
-        for (name, p) in &trait_.assocs {
-            if let Some(t) = instance.assoc_ty(name) {
-                at_instance.insert(p.id, t);
-            }
-        }
+        let at_instance = trait_.params_at(&instance.operands, &instance.assoc);
         let pattern = replace_params(
             &function_over(&signature.inputs, signature.output.clone()),
             &at_instance,
         );
         let mut bound = HashMap::new();
-        if !crate::ccl::infer::solver::containment::bind_parameters(&pattern, resolved, &mut bound)
-        {
+        if !crate::ccl::infer::solver::containment::bind_parameters(
+            solver, &pattern, resolved, &mut bound,
+        ) {
             return None;
         }
         instance
@@ -1644,11 +1616,24 @@ impl InstanceTable {
     /// (`src/ccl/design/type-parameters.md`, "Specialization"). `None` where no instance
     /// accepts them or the one that does associates no `name`. No two instances accept one
     /// list of operands, so the first that accepts them is the one.
-    pub fn associated_at(&self, trait_: &Trait, args: &[Type], name: &Assoc) -> Option<Type> {
+    pub fn associated_at(
+        &self,
+        solver: &mut Solver,
+        trait_: &Trait,
+        args: &[Type],
+        name: &Assoc,
+    ) -> Option<Type> {
+        if let [operand] = args
+            && trait_.reads_places()
+            && *name == Assoc::output()
+            && operand.is_place()
+        {
+            return Some(operand.read_value_type().clone());
+        }
         // The collection rule answers a structural collection, which is its own `Elements`.
         if let [operand] = args
             && trait_.reads_collections()
-            && is_structural_collection(operand)
+            && is_structural_collection(solver, operand)
         {
             return Some(operand.clone());
         }
@@ -1685,16 +1670,35 @@ fn matches_pattern(pattern: &Type, ty: &Type, at: &mut HashMap<TypeParamId, Type
                 true
             }
         },
-        (Type::Nominal(d, ps), Type::Nominal(e, ts)) => {
-            d == e
-                && ps.len() == ts.len()
-                && ps.iter().zip(ts).all(|(p, t)| matches_pattern(p, t, at))
-        }
-        (Type::Tuple(ps), Type::Tuple(ts)) => {
-            ps.len() == ts.len() && ps.iter().zip(ts).all(|(p, t)| matches_pattern(p, t, at))
-        }
-        _ => pattern == ty,
+        // A structure matches one of its shape whose parts match.
+        _ => match crate::ccl::pairing::paired_parts(pattern, ty) {
+            Some(pairing) if pairing.exact => pairing
+                .parts
+                .iter()
+                .all(|part| matches_pattern(part.left, part.right, at)),
+            Some(_) => false,
+            None => pattern == ty,
+        },
     }
+}
+
+/// What answers a [`TraitObligation`] ([`TraitObligation::answer`]).
+#[derive(Clone, Debug)]
+pub enum Answer {
+    /// Nothing that has reached the obligation decides between its candidates yet.
+    Open,
+    /// One instance: a module's, or a compiler row.
+    Instance(Rc<TraitInstance>),
+    /// The comparison rule, componentwise over a tuple, a record or a variant
+    /// ([`ComparisonRule`]).
+    Comparison,
+    /// The collection rule: the operand is its own `Elements`.
+    Collection,
+    /// The place rule: a place's read type is its `Output`.
+    Place,
+    /// An assumption of a `requires` clause in scope, which each use of the definition
+    /// stating it answers in turn.
+    Assumption,
 }
 
 /// Stable identity of a [`TraitObligation`].
@@ -1766,19 +1770,15 @@ pub struct TraitObligation {
     /// variable — at emission and again per instantiation, so a freshened copy records the
     /// instantiation's own variables as the walk reaches them. Narrowing needs none of this:
     /// a base contribution arrives at the watch and is consumed there. A **product** does,
-    /// because the product rule bounds every operand by the product's shape
-    /// ([`apply_product_rule`](Self::apply_product_rule)).
+    /// because the comparison rule bounds every operand by the product's shape
+    /// ([`apply_comparison_rule`](Self::apply_comparison_rule)).
     operands: RefCell<Vec<Option<Type>>>,
-    /// Where the trait's **product rule** stands: the candidate beside the rows that
-    /// answers a tuple or record ([`ProductRule`]).
-    ///
-    /// Two things read it besides narrowing: a diagnostic, which names the product the
-    /// rule was applied at, and the requirement sweep, which has no base intersection to
-    /// take once an obligation is answered by the rule.
-    product_rule: RefCell<ProductRule>,
-    /// Where the trait's **collection rule** stands: the candidate beside the rows that
-    /// answers a structural collection ([`CollectionRule`]).
-    collection_rule: Cell<CollectionRule>,
+    /// The candidate beside the rows that compares products and variants by their
+    /// components ([`ComparisonRule`]). Diagnostics read its shape; the requirement
+    /// sweep skips obligations answered by its conditions.
+    comparison_rule: RefCell<ComparisonRule>,
+    /// The structural associated-type rule beside the nominal instance rows.
+    structural_rule: Cell<StructuralRule>,
     /// The type positions this obligation associates, one per name the trait
     /// declares. Empty for a trait that is a pure requirement — the mechanism then
     /// still narrows and still rejects, it simply determines nothing.
@@ -1805,6 +1805,36 @@ pub struct TraitObligation {
     /// requirement its scheme states, `r::Writes`. Each use's copy of the obligation links its
     /// copies to what it selects (`docs/chl-spec.md`, "Effects in traits").
     effects: RefCell<Vec<(TypeParamId, Rc<crate::ccl::capabilities::CapabilityVar>)>>,
+    /// For each variable a watch was carried down to, at an operand position, the substitution
+    /// taking a type in that variable's frame to the frame of the operand's own variable: the
+    /// edges' substitutions composed on the way down ([`link_watches`]). A family application
+    /// offered there reads terms, which the obligation reads where the operand stands. A
+    /// variable missing here stands in the operand's frame.
+    frames: RefCell<HashMap<(u8, InferVarId), crate::ccl::subst::Subst>>,
+    /// What applications of a bounded family it has been offered, where a quantified
+    /// assumption answers them ([`narrow_family`](Self::narrow_family)).
+    held: RefCell<BTreeMap<u8, Held>>,
+}
+
+/// An obligation's answer from a quantified assumption about a bounded family, held until
+/// its operand is settled ([`TraitObligation::narrow_family`]).
+///
+/// Applications at one set of terms are one value, which the assumption answers there.
+/// Applications at two different terms are two values, whose join is the bound on the family's
+/// values, which the assumption does not describe. Which the operand holds is known only once
+/// every application has arrived, so the answer is deposited then ([`settle_held_answers`]).
+#[derive(Clone, Default)]
+enum Held {
+    /// No application of a bounded family that an assumption answers has arrived.
+    #[default]
+    Nothing,
+    /// Applications at one set of terms, answered after every contribution has arrived.
+    AtOneKey { app: crate::ccl::ty::FamilyApp },
+    /// The answer at `app`'s terms, deposited.
+    Settled { app: crate::ccl::ty::FamilyApp },
+    /// Applications at two different terms arrived, so the operand is the bound on the
+    /// family's values, which was offered in their place.
+    AtTheBound,
 }
 
 /// What a method call `𝑥.m(𝑎…)` reaches once its receiver's type is known
@@ -1844,63 +1874,50 @@ pub enum MethodTarget {
     Member(Name),
 }
 
-/// The state of an obligation's product rule, the candidate that answers a product
-/// contribution (`src/ccl/design/type-inference.md`, "A product is answered off the
-/// table").
-///
-/// The rows accept bases only, so a contribution decides between them and the rule: a
-/// base rules the rule out, and a product leaves the rule the one candidate. Only a
-/// trait with a product reading has the rule ([`Trait::is_structural`]).
+/// The state of a comparison by components, beside the nominal and base instance rows.
+/// A base rules it out; a product or variant selects it.
 #[derive(Clone, Debug)]
-enum ProductRule {
-    /// The trait has no product reading.
+enum ComparisonRule {
+    /// The trait has no componentwise comparison.
     Absent,
-    /// No contribution has arrived to decide between the rows and the rule.
+    /// No contribution has decided between the rows and the rule.
     Open,
     /// A base arrived, so only the rows can answer.
     RuledOut,
-    /// A product arrived, recorded here with its components' refinements peeled, while an
-    /// assumption stating that product still answers the obligation. The rule waits: its
-    /// conditions would demand that every operand be a product, which an assumption
-    /// relating the product to a type parameter does not state
-    /// (`src/ccl/design/type-parameters.md`, "Obligations under assumptions").
+    /// An assumption answers the obligation at this shape. The component conditions
+    /// wait until no assumption answers it.
     Pending(Type),
-    /// A product arrived, recorded here with its components' refinements peeled, and the
-    /// rule's conditions are minted ([`TraitObligation::apply_product_rule`]).
+    /// Component conditions were minted. The type records the product shape or the
+    /// set of variant tags delivered so far.
     Applied(Type),
 }
 
-/// The state of an obligation's collection rule, the candidate that answers a structural
-/// collection (`src/ccl/design/type-inference.md`, "A collection is answered off the table").
-///
-/// The rows key on bases and nominal types, so a contribution decides between them and the
-/// rule as it does for the product rule. Only a trait with a collection reading has the rule
-/// ([`Trait::reads_collections`]).
+/// The state of a structural associated-type rule beside the nominal instance table.
+/// Collections supply their elements; places supply the type of an ordinary read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CollectionRule {
-    /// The trait has no collection reading.
+enum StructuralRule {
+    /// The trait has no structural reading.
     Absent,
     /// No contribution has arrived to decide between the rows and the rule.
     Open,
     /// A base or a nominal type arrived, so only the rows can answer.
     RuledOut,
-    /// A collection arrived, and the operand is related to `Elements`.
+    /// A structural operand arrived and supplied its associated value type.
     Applied,
 }
 
-impl CollectionRule {
+impl StructuralRule {
     fn for_trait(trait_: &Trait) -> Self {
-        if trait_.reads_collections() {
-            CollectionRule::Open
+        if trait_.reads_collections() || trait_.reads_places() {
+            StructuralRule::Open
         } else {
-            CollectionRule::Absent
+            StructuralRule::Absent
         }
     }
 }
 
 /// A refinement an operator states of the associated type it asks for, which no instance
 /// states: `^-`'s result is the difference of its operands on whichever numeric row answers.
-#[derive(Clone)]
 pub struct OutputRefinement {
     /// The associated type it refines.
     pub assoc: Assoc,
@@ -1908,6 +1925,16 @@ pub struct OutputRefinement {
     pub template: crate::ccl::RefinementTemplate,
     /// The operator's operand expressions, in argument order.
     pub operands: Vec<TypedExpr>,
+}
+
+impl Duplicate for OutputRefinement {
+    fn copied(&self, ids: crate::ccl::Ids) -> Self {
+        OutputRefinement {
+            assoc: self.assoc.clone(),
+            template: self.template,
+            operands: self.operands.copied(ids),
+        }
+    }
 }
 
 /// One associated position of an obligation: the name, the type standing in for it,
@@ -1925,25 +1952,8 @@ struct AssocPosition {
 
 impl TraitObligation {
     /// Record an instance of `trait_` whose associated names stand at the given type
-    /// positions, with every instance the compiler provides still a candidate.
-    pub fn new(
-        trait_: Trait,
-        assoc: Vec<(Assoc, Type)>,
-        operator_node_id: provenance::NodeId,
-        required_at: crate::ccl::infer_var::Origin,
-    ) -> Rc<TraitObligation> {
-        Self::new_in(
-            &InstanceTable::builtin(),
-            trait_,
-            assoc,
-            operator_node_id,
-            required_at,
-        )
-    }
-
-    /// Record an instance of `trait_` whose associated names stand at the given type
     /// positions, with every instance `table` holds of it still a candidate.
-    pub fn new_in(
+    pub fn new(
         table: &Rc<InstanceTable>,
         trait_: Trait,
         assoc: Vec<(Assoc, Type)>,
@@ -1966,6 +1976,7 @@ impl TraitObligation {
     /// `function`: an obligation of [`Trait::method`] with a candidate for each of the call's
     /// rows, which `table`'s conditions answer the selected method's requirements by.
     pub fn new_method(
+        solver: &mut Solver,
         table: &Rc<InstanceTable>,
         name: &str,
         call: MethodCall,
@@ -1981,27 +1992,26 @@ impl TraitObligation {
             "infer.method_receiver",
             provenance::Nature::Machinery,
         );
-        let candidates = call
-            .rows
-            .iter()
-            .map(|row| {
-                let operands = vec![
-                    row.decl
-                        .applied_to_params(&mut |n, ty| crate::ccl::Expr::var(n).with_ty(ty)),
-                ];
-                Rc::new(TraitInstance {
-                    params: row.decl.params.clone(),
-                    heads: operands.iter().map(InstanceHead::of_pattern).collect(),
-                    operands,
-                    assoc: Vec::new(),
-                    effect_assocs: Vec::new(),
-                    requires: Vec::new(),
-                    bounds: Vec::new(),
-                    functions: Vec::new(),
-                    declared: None,
+        let candidates =
+            call.rows
+                .iter()
+                .map(|row| {
+                    let operands = vec![row.decl.applied_to_params(solver, &mut |n, ty| {
+                        crate::ccl::Expr::var(n).with_ty(ty)
+                    })];
+                    Rc::new(TraitInstance {
+                        params: row.decl.params().to_vec(),
+                        heads: operands.iter().map(InstanceHead::of_pattern).collect(),
+                        operands,
+                        assoc: Vec::new(),
+                        effect_assocs: Vec::new(),
+                        requires: Vec::new(),
+                        bounds: Vec::new(),
+                        functions: Vec::new(),
+                        declared: None,
+                    })
                 })
-            })
-            .collect();
+                .collect();
         Self::with_candidates(
             table,
             Trait::method(name),
@@ -2036,12 +2046,12 @@ impl TraitObligation {
             failed: Cell::new(false),
             arg_slots: RefCell::new(Vec::new()),
             operands: RefCell::new(Vec::new()),
-            product_rule: RefCell::new(if trait_.is_structural() {
-                ProductRule::Open
+            comparison_rule: RefCell::new(if trait_.is_structural() {
+                ComparisonRule::Open
             } else {
-                ProductRule::Absent
+                ComparisonRule::Absent
             }),
-            collection_rule: Cell::new(CollectionRule::for_trait(&trait_)),
+            structural_rule: Cell::new(StructuralRule::for_trait(&trait_)),
             assoc: assoc
                 .into_iter()
                 .map(|(name, ty)| AssocPosition {
@@ -2054,6 +2064,8 @@ impl TraitObligation {
             operator_node_id,
             required_at,
             method,
+            frames: RefCell::new(HashMap::new()),
+            held: RefCell::new(BTreeMap::new()),
             trait_,
             effects: RefCell::default(),
         })
@@ -2072,10 +2084,13 @@ impl TraitObligation {
     /// [`set_assoc_types`](Self::set_assoc_types)). Their deposited flags copy too — a
     /// deposit already made rides the freshened bound onto the copy, so redoing it
     /// would record the same fact twice.
-    pub(super) fn new_from(original: &Rc<TraitObligation>) -> Rc<TraitObligation> {
+    pub(super) fn new_from(
+        solver: &mut Solver,
+        original: &Rc<TraitObligation>,
+    ) -> Rc<TraitObligation> {
         // A provenance recording for the cloning of the refinement's operands into the copy.
         let _f = provenance::copy_frame("infer.freshen_obligation");
-        Rc::new(TraitObligation {
+        let copy = Rc::new(TraitObligation {
             uid: TraitObligationId(OBLIGATION_COUNTER.fetch_add(1, Ordering::Relaxed)),
             copied_from: Some(Rc::clone(original)),
             trait_: original.trait_.clone(),
@@ -2088,8 +2103,8 @@ impl TraitObligation {
             failed: Cell::new(original.failed.get()),
             arg_slots: RefCell::new(original.arg_slots.borrow().clone()),
             operands: RefCell::new(Vec::new()),
-            product_rule: RefCell::new(original.product_rule.borrow().clone()),
-            collection_rule: Cell::new(original.collection_rule.get()),
+            comparison_rule: RefCell::new(original.comparison_rule.borrow().clone()),
+            structural_rule: Cell::new(original.structural_rule.get()),
             assoc: original
                 .assoc
                 .iter()
@@ -2099,23 +2114,44 @@ impl TraitObligation {
                     deposited: Cell::new(p.deposited.get()),
                 })
                 .collect(),
-            output_refinement: RefCell::new(original.output_refinement.borrow().clone()),
+            output_refinement: RefCell::new(original.output_refinement.borrow().duplicate()),
             operator_node_id: original.operator_node_id,
             required_at: original.required_at,
             method: original.method.clone(),
             // Freshening sets the copy's own ([`Self::set_effects`]).
             effects: RefCell::default(),
-        })
+            frames: RefCell::new(HashMap::new()),
+            held: RefCell::new(original.held.borrow().clone()),
+        });
+        if copy
+            .held
+            .borrow()
+            .values()
+            .any(|h| matches!(h, Held::AtOneKey { .. }))
+        {
+            hold(solver, &copy);
+        }
+        copy
     }
 
     /// Whether the operand sweep reads this position as a table requirement.
     fn is_operand_requirement(&self, pos: u8) -> bool {
-        self.answered_by_product().is_none()
-            && !self.collection_rule_can_answer()
+        self.answered_by_comparison().is_none()
+            && !self.structural_rule_can_answer()
             && !self.trait_.is_method()
             && self.assumptions.borrow().is_empty()
             && !self.is_arg_slot(pos)
             && !self.has_variable_at(pos)
+    }
+
+    /// Whether an assumption answers operand `pos` at an application of a bounded family, held
+    /// or settled ([`Held`]): the candidates are not the answer there.
+    #[cfg(debug_assertions)]
+    fn holds_answer_at(&self, pos: u8) -> bool {
+        matches!(
+            self.held.borrow().get(&pos),
+            Some(Held::AtOneKey { .. } | Held::Settled { .. })
+        )
     }
 
     /// The earliest copy with the same candidates, before this use narrowed them.
@@ -2176,7 +2212,7 @@ impl TraitObligation {
         self.output_refinement
             .borrow()
             .as_ref()
-            .map(|r| r.operands.clone())
+            .map(|r| r.operands.duplicate())
     }
 
     /// Rewrite the output refinement's operands. Freshening's second phase.
@@ -2192,7 +2228,7 @@ impl TraitObligation {
     /// `ty` must be an inference variable: an operator's rule mints one per operand
     /// precisely so the operand's *own* type flows in as a bound rather than being
     /// read at emission, when it is not yet known.
-    pub fn watch(self: &Rc<Self>, ty: &Type, pos: u8) {
+    pub fn watch(self: &Rc<Self>, solver: &mut Solver, ty: &Type, pos: u8) {
         let Type::Infer(v) = ty else {
             debug_assert!(
                 false,
@@ -2201,11 +2237,9 @@ impl TraitObligation {
             );
             return;
         };
-        {
-            let mut watches = v.watches.borrow_mut();
-            if !watches.iter().any(|(o, p)| o.uid == self.uid && *p == pos) {
-                watches.push((Rc::clone(self), pos));
-            }
+        let watches = v.watches_mut(solver);
+        if !watches.iter().any(|(o, p)| o.uid == self.uid && *p == pos) {
+            watches.push((Rc::clone(self), pos));
         }
         {
             let mut operands = self.operands.borrow_mut();
@@ -2215,7 +2249,32 @@ impl TraitObligation {
             operands[pos as usize] = Some(ty.clone());
         }
         #[cfg(debug_assertions)]
-        register_watch(self, pos, ty);
+        register_watch(solver, self, pos, ty);
+    }
+
+    /// Copy a variable's watch while retaining which variable is the obligation's operand.
+    /// Watches propagated below that operand carry a frame but do not replace the operand.
+    pub(super) fn copy_watch(
+        self: &Rc<Self>,
+        solver: &mut Solver,
+        original: &TraitObligation,
+        pos: u8,
+        from: InferVarId,
+        to: &Rc<InferVar>,
+    ) {
+        self.copy_frame(original, pos, from, to.uid);
+        let is_operand = matches!(
+            original.operands.borrow().get(pos as usize),
+            Some(Some(Type::Infer(var))) if var.uid == from
+        );
+        if is_operand {
+            self.watch(solver, &Type::Infer(Rc::clone(to)), pos);
+        } else {
+            let watches = to.watches_mut(solver);
+            if !watches.iter().any(|(o, p)| o.uid == self.uid && *p == pos) {
+                watches.push((Rc::clone(self), pos));
+            }
+        }
     }
 
     /// Where this requirement was stated: the operator that needs it, or the
@@ -2266,9 +2325,42 @@ impl TraitObligation {
     /// Rewrite every type its assumptions state through `f`: a specialization clone
     /// re-mints the type parameters of the definitions nested in it, and its copy of
     /// an obligation must name the clone's parameters, not the original's.
+    /// Rewrite the substitution each watched operand is read under through `f`: a copy's frames
+    /// spell the copy's binders ([`frames`](Self::frames)).
+    pub(crate) fn map_frames(
+        &self,
+        mut f: impl FnMut(&crate::ccl::subst::Subst) -> crate::ccl::subst::Subst,
+    ) {
+        for frame in self.frames.borrow_mut().values_mut() {
+            *frame = f(frame);
+        }
+    }
+
+    /// Rewrite the family application each held answer is at through `f`: a copy's held answers
+    /// stand at its own spelling of the terms.
+    pub(crate) fn map_held_apps(
+        &self,
+        mut f: impl FnMut(&crate::ccl::ty::FamilyApp) -> crate::ccl::ty::FamilyApp,
+    ) {
+        for held in self.held.borrow_mut().values_mut() {
+            match held {
+                Held::AtOneKey { app } | Held::Settled { app } => *app = f(app),
+                Held::Nothing | Held::AtTheBound => {}
+            }
+        }
+    }
+
     pub(crate) fn map_assumptions(&self, mut f: impl FnMut(&Type) -> Type) {
+        self.map_assumption_rows(|r| r.map_types(&mut f));
+    }
+
+    /// Rewrite each assumption and each row of the context through `f`.
+    pub(crate) fn map_assumption_rows(
+        &self,
+        mut f: impl FnMut(&TraitRequirement) -> TraitRequirement,
+    ) {
         let mut map = |rows: &[Rc<TraitRequirement>]| -> Vec<Rc<TraitRequirement>> {
-            rows.iter().map(|r| Rc::new(r.map_types(&mut f))).collect()
+            rows.iter().map(|r| Rc::new(f(r))).collect()
         };
         let assumptions = map(&self.assumptions.borrow());
         let context = map(&self.context.borrow());
@@ -2306,34 +2398,35 @@ impl TraitObligation {
         *self.context.borrow_mut() = Rc::new(context);
     }
 
-    /// Reset a specialization's copy whose rows assume one of the specialized
-    /// binding's own type parameters, `own`.
+    /// Reset a specialization's copy whose rows assume the specialized binding's own type
+    /// parameters, `own`, alone.
     ///
-    /// The copy stands where the parameter is a concrete type, so an assumption
-    /// about the parameter alone no longer describes it: the copy goes back to its
+    /// The copy stands where the parameters are concrete types, so an assumption
+    /// about them alone no longer describes it: the copy goes back to its
     /// trait's instances and the assumptions it still needs, and nothing it had
     /// deposited stands. An assumption that also names another parameter, one of a
     /// definition nested in the clone, is the only row answering that parameter, so it
     /// is kept, its own parameters becoming the clone's variables and then the use's
-    /// types ([`settle_assumptions`](Self::settle_assumptions)). Returns whether it was
-    /// reset; a reset copy is [redelivered](Self::redeliver) once the clone is pinned
-    /// (`src/ccl/design/type-parameters.md`, "Specialization").
+    /// types ([`settle_assumptions`](Self::settle_assumptions)). A copy whose rows are
+    /// all kept is not reset: they answer it as they answer the definition's obligation.
+    /// Returns whether it was reset; a reset copy is [redelivered](Self::redeliver) once
+    /// the clone is pinned (`src/ccl/design/type-parameters.md`, "Specialization").
     pub(super) fn reset_for_specialization(&self, own: &[TypeParamId]) -> bool {
         let names_own = |a: &Rc<TraitRequirement>| a.mentions_any(own);
-        if !self.assumptions.borrow().iter().any(names_own) {
+        let only_own = |a: &&Rc<TraitRequirement>| names_own(a) && !a.mentions_other_than(own);
+        if !self.assumptions.borrow().iter().any(|a| only_own(&a)) {
             return false;
         }
-        let only_own = |a: &&Rc<TraitRequirement>| names_own(a) && !a.mentions_other_than(own);
         *self.candidates.borrow_mut() = self.table.instances(&self.trait_);
         self.narrowed.set(false);
         self.selected.set(false);
-        *self.product_rule.borrow_mut() = if self.trait_.is_structural() {
-            ProductRule::Open
+        *self.comparison_rule.borrow_mut() = if self.trait_.is_structural() {
+            ComparisonRule::Open
         } else {
-            ProductRule::Absent
+            ComparisonRule::Absent
         };
-        self.collection_rule
-            .set(CollectionRule::for_trait(&self.trait_));
+        self.structural_rule
+            .set(StructuralRule::for_trait(&self.trait_));
         let kept: Vec<Rc<TraitRequirement>> = self
             .context
             .borrow()
@@ -2350,6 +2443,7 @@ impl TraitObligation {
         for position in &self.assoc {
             position.deposited.set(false);
         }
+        self.held.borrow_mut().clear();
         true
     }
 
@@ -2362,6 +2456,7 @@ impl TraitObligation {
     /// those bounds.
     pub(crate) fn redeliver(
         self: &Rc<Self>,
+        solver: &mut Solver,
         cache: &mut ConstrainCache,
     ) -> Result<(), ConstrainError> {
         let operands = self.operands.borrow().clone();
@@ -2369,22 +2464,37 @@ impl TraitObligation {
             let Some(Type::Infer(var)) = operand else {
                 continue;
             };
-            let mut stack = vec![Rc::clone(var)];
+            // Each edge's substitution is composed on the way down, so a family application
+            // is read in the operand's frame, its terms renamed as the edges rename them.
+            let mut stack = vec![(Rc::clone(var), crate::ccl::subst::Subst::id())];
             let mut seen = std::collections::HashSet::new();
             let mut contributions = Vec::new();
-            while let Some(v) = stack.pop() {
+            while let Some((v, frame)) = stack.pop() {
                 if !seen.insert(v.uid) {
                     continue;
                 }
-                for bound in v.bounds.borrow().lower().iter() {
+                let lowers = Rc::clone(v.bounds(solver).lower());
+                for bound in lowers.iter() {
                     match &bound.ty {
-                        Type::Infer(below) => stack.push(Rc::clone(below)),
+                        Type::Infer(below) => {
+                            let rendered = bound.render_subst(solver);
+                            let into = crate::ccl::subst::Subst::then(solver, &rendered, &frame);
+                            stack.push((Rc::clone(below), into));
+                        }
+                        app @ Type::FamilyApp(_) => {
+                            let rendered = bound.render_subst(solver);
+                            let into = crate::ccl::subst::Subst::then(solver, &rendered, &frame);
+                            let at = into
+                                .copying(crate::ccl::Ids::Kept)
+                                .apply_type_in(solver, app);
+                            contributions.push((at, bound.origin));
+                        }
                         other => contributions.push((other.clone(), bound.origin)),
                     }
                 }
             }
             for (contribution, origin) in contributions {
-                deliver(self, pos as u8, &contribution, origin, cache)?;
+                deliver(solver, self, pos as u8, &contribution, origin, cache)?;
             }
         }
         Ok(())
@@ -2399,16 +2509,18 @@ impl TraitObligation {
             .any(|i| i.accepts_anything_at(pos))
     }
 
-    /// Narrow by a contribution at operand `pos` that names no head, a product, a function,
-    /// a variant or a type parameter, where a candidate takes any type there: the candidates
-    /// that do stay, and so do the assumptions stating that type there.
+    /// Narrow by a contribution at operand `pos` that names no head, where a candidate takes
+    /// any type there: the candidates that do stay, and so do the assumptions stating that type
+    /// there. Such a contribution is a product, a function, a variant, a type parameter, or a
+    /// family parameter applied to terms; `offer` decides which contributions reach this.
     fn narrow_to_variables(
         self: &Rc<Self>,
+        solver: &mut Solver,
         pos: u8,
         contribution: &Type,
         cache: &mut ConstrainCache,
     ) -> Result<(), ConstrainError> {
-        let stated = crate::ccl::ccl_utils::strip_refinements(contribution);
+        let stated = crate::ccl::ccl_utils::strip_refinements_in(solver, contribution);
         self.assumptions
             .borrow_mut()
             .retain(|a| a.args.get(pos as usize) == Some(&stated));
@@ -2416,7 +2528,7 @@ impl TraitObligation {
             .borrow_mut()
             .retain(|i| i.accepts_anything_at(pos));
         self.narrowed.set(true);
-        self.try_deposit(cache)
+        self.try_deposit(solver, cache)
     }
 
     /// Whether `pos` is an argument position rather than one of the trait's operands.
@@ -2468,7 +2580,7 @@ impl TraitObligation {
         let mut at = pos;
         while at >= arity {
             let (parent, index, decl) = &slots[(at - arity) as usize];
-            let args = (0..decl.params.len())
+            let args = (0..decl.params().len())
                 .map(|i| {
                     if i == *index as usize {
                         inner.clone()
@@ -2492,6 +2604,7 @@ impl TraitObligation {
     /// type variable alone, since a pattern names no other type.
     fn narrow_arg(
         self: &Rc<Self>,
+        solver: &mut Solver,
         pos: u8,
         contribution: &Type,
         cache: &mut ConstrainCache,
@@ -2499,11 +2612,20 @@ impl TraitObligation {
         if matches!(offered(contribution), Offered::Unknown) {
             return Ok(());
         }
+        if let Offered::Family(app) = offered(contribution)
+            && self
+                .assumptions
+                .borrow()
+                .iter()
+                .any(|a| a.at_application(solver, &self.path(pos), app).is_some())
+        {
+            return self.narrow_family(solver, pos, app, cache);
+        }
         let path = self.path(pos);
         let head = offered_head(contribution);
         let (operand, around) = self.operand_around(pos, contribution);
         let accepted = self.accepted_types_at(operand);
-        let stated = crate::ccl::ccl_utils::strip_refinements(contribution);
+        let stated = crate::ccl::ccl_utils::strip_refinements_in(solver, contribution);
         self.assumptions.borrow_mut().retain(|a| {
             a.args
                 .get(path[0] as usize)
@@ -2527,9 +2649,9 @@ impl TraitObligation {
             });
         }
         if let Type::Nominal(decl, args) = contribution.peel_refinements() {
-            self.expand(pos, decl, args, cache)?;
+            self.expand(solver, pos, decl, args, cache)?;
         }
-        self.try_deposit(cache)
+        self.try_deposit(solver, cache)
     }
 
     /// Open an argument position for each argument of the nominal type `decl(args…)`
@@ -2540,6 +2662,7 @@ impl TraitObligation {
     /// reaches it later narrows the candidates too; one already determined is offered now.
     fn expand(
         self: &Rc<Self>,
+        solver: &mut Solver,
         pos: u8,
         decl: &Rc<NominalDecl>,
         args: &[Type],
@@ -2562,23 +2685,21 @@ impl TraitObligation {
             match arg.peel_refinements() {
                 Type::Infer(var) => {
                     let watched = Type::Infer(Rc::clone(var));
-                    self.watch(&watched, slot);
+                    self.watch(solver, &watched, slot);
                     // What the variable already carries arrived before the watch.
-                    let lower: Vec<Type> = var
-                        .bounds
-                        .borrow()
-                        .lower()
-                        .iter()
-                        .map(|b| b.ty.clone())
-                        .collect();
-                    for bound in lower {
+                    let lower: Vec<(Type, crate::ccl::subst::Subst)> =
+                        Rc::clone(var.bounds(solver).lower())
+                            .iter()
+                            .map(|b| (b.ty.clone(), b.render_subst(solver)))
+                            .collect();
+                    for (bound, into) in lower {
                         match &bound {
-                            Type::Infer(below) => link_watches(below, var, cache)?,
-                            other => deliver(self, slot, other, None, cache)?,
+                            Type::Infer(below) => link_watches(solver, below, var, &into, cache)?,
+                            other => deliver(solver, self, slot, other, None, cache)?,
                         }
                     }
                 }
-                other => deliver(self, slot, other, None, cache)?,
+                other => deliver(solver, self, slot, other, None, cache)?,
             }
         }
         Ok(())
@@ -2588,12 +2709,13 @@ impl TraitObligation {
     /// declares it.
     ///
     /// An assumption naming the parameter there is what answers it. The instances accept
-    /// bases only and the product rule products only, so both drop out. With no such
+    /// bases only and the comparison rule products only, so both drop out. With no such
     /// assumption, the parameter offers its bound in its place, and an unbounded
     /// parameter supports nothing (`src/ccl/design/type-parameters.md`, "Obligations
     /// under assumptions").
     fn narrow_param(
         self: &Rc<Self>,
+        solver: &mut Solver,
         pos: u8,
         param: &Rc<TypeParam>,
         cache: &mut ConstrainCache,
@@ -2606,16 +2728,16 @@ impl TraitObligation {
             .any(|a| a.args.get(pos as usize) == Some(&stated));
         if assumed {
             self.candidates.borrow_mut().clear();
-            self.rule_out_product_rule();
+            self.rule_out_comparison_rule();
             self.assumptions
                 .borrow_mut()
                 .retain(|a| a.args.get(pos as usize) == Some(&stated));
-            return self.try_deposit(cache);
+            return self.try_deposit(solver, cache);
         }
         match &param.bound {
             // The operand is this parameter, so a requirement missing further up its bound
             // chain is missing of it.
-            Some(bound) => deliver(self, pos, bound, None, cache).map_err(|e| match e {
+            Some(bound) => deliver(solver, self, pos, bound, None, cache).map_err(|e| match e {
                 ConstrainError::MissingRequirement {
                     trait_, position, ..
                 } => ConstrainError::MissingRequirement {
@@ -2633,30 +2755,216 @@ impl TraitObligation {
         }
     }
 
-    /// Rule the product rule out, unless it is absent or already applied, and the
-    /// collection rule likewise.
-    fn rule_out_product_rule(&self) {
-        let mut rule = self.product_rule.borrow_mut();
-        if matches!(*rule, ProductRule::Open | ProductRule::Pending(_)) {
-            *rule = ProductRule::RuledOut;
+    /// Narrow by a family application `app` at `pos`, inside the definition declaring its
+    /// family.
+    ///
+    /// An assumption whose operand there is the family applied to its binders, as
+    /// `forall (k: K) Iterable(V(k))` states, answers it at the application's terms: the row is
+    /// replaced by the requirement read there, whose associated types are the member families
+    /// applied to those terms ([`TraitRequirement::at_application`]). The rows and the
+    /// product and collection rules then drop out, as for a type parameter an assumption names
+    /// ([`narrow_param`](Self::narrow_param)). With no such assumption, the application
+    /// offers the bound on the family's values at its terms, and a family with none supports
+    /// nothing.
+    ///
+    /// A family with a bound on its values holds the answer instead ([`Held`]): applications at
+    /// two different terms join at the bound, so the operand is the bound, which is offered in
+    /// their place, and the answer at the first terms is deposited only once no second has
+    /// arrived ([`settle_held_answers`]).
+    fn narrow_family(
+        self: &Rc<Self>,
+        solver: &mut Solver,
+        pos: u8,
+        app: &crate::ccl::ty::FamilyApp,
+        cache: &mut ConstrainCache,
+    ) -> Result<(), ConstrainError> {
+        let bound = crate::ccl::subst::family_bound_at(solver, app);
+        if bound.is_some() {
+            let held = self.held.borrow().get(&pos).cloned().unwrap_or_default();
+            match held {
+                Held::Nothing => {}
+                Held::AtOneKey { app: first, .. } if first == *app => return Ok(()),
+                Held::Settled { app: first } if first == *app => return Ok(()),
+                Held::AtOneKey { .. } => {
+                    self.held.borrow_mut().insert(pos, Held::AtTheBound);
+                    return self.offer_family_bound(solver, pos, app, cache);
+                }
+                Held::AtTheBound => return self.offer_family_bound(solver, pos, app, cache),
+                Held::Settled { app: first } => panic!(
+                    "an obligation answered at {} was offered {} after its answer was \
+                     settled: every application of a family reaches an obligation inside the \
+                     definition declaring it, which settles its answers when it closes",
+                    Type::FamilyApp(first),
+                    Type::FamilyApp(app.clone()),
+                ),
+            }
         }
-        if self.collection_rule.get() == CollectionRule::Open {
-            self.collection_rule.set(CollectionRule::RuledOut);
+        let answering: Vec<Rc<TraitRequirement>> = self
+            .assumptions
+            .borrow()
+            .iter()
+            .filter_map(|a| a.at_application(solver, &self.path(pos), app).map(Rc::new))
+            .collect();
+        if !answering.is_empty() {
+            if bound.is_some() {
+                self.held
+                    .borrow_mut()
+                    .insert(pos, Held::AtOneKey { app: app.clone() });
+                hold(solver, self);
+                return Ok(());
+            }
+            self.candidates.borrow_mut().clear();
+            self.rule_out_comparison_rule();
+            *self.assumptions.borrow_mut() = answering;
+            return self.try_deposit(solver, cache);
+        }
+        // The rows already read a quantified assumption at the terms of an application that
+        // arrived first. One arriving at the same terms is answered there.
+        let quantified_answers = self.context.borrow().iter().any(|a| {
+            a.trait_ == self.trait_
+                && !a.binders.is_empty()
+                && a.at_application(solver, &self.path(pos), app).is_some()
+        });
+        if quantified_answers
+            && self.candidates.borrow().is_empty()
+            && !self.assumptions.borrow().is_empty()
+        {
+            let first = self
+                .assumptions
+                .borrow()
+                .iter()
+                .filter_map(|answered| {
+                    let path = self.path(pos);
+                    type_at(answered.args.get(path[0] as usize)?, &path[1..])
+                })
+                .map(|t| t.peel_refinements().clone())
+                .find(|t| !matches!(t, Type::FamilyApp(first) if *first == *app));
+            let Some(first) = first else {
+                return Ok(());
+            };
+            // An application at other terms holds another value, and the operand the join of the
+            // two, which two applications of a family with no bound on its values do not have:
+            // the program is wrong. A bounded family's are held above.
+            return Err(ConstrainError::NoJoin {
+                types: vec![first, Type::FamilyApp(app.clone())],
+            });
+        }
+        self.offer_family_bound(solver, pos, app, cache)
+    }
+
+    /// Offer the bound on the values of `app`'s family at its terms, in its place at `pos`; a
+    /// family with none supports nothing.
+    fn offer_family_bound(
+        self: &Rc<Self>,
+        solver: &mut Solver,
+        pos: u8,
+        app: &crate::ccl::ty::FamilyApp,
+        cache: &mut ConstrainCache,
+    ) -> Result<(), ConstrainError> {
+        let missing = || ConstrainError::MissingRequirement {
+            trait_: self.trait_.clone(),
+            position: pos,
+            param: Rc::clone(&app.param),
+        };
+        match crate::ccl::subst::family_bound_at(solver, app) {
+            // The operand is this application, so a requirement missing of its bound is
+            // missing of the family.
+            Some(bound) => deliver(solver, self, pos, &bound, None, cache).map_err(|e| match e {
+                ConstrainError::MissingRequirement { .. } => missing(),
+                other => other,
+            }),
+            None => Err(missing()),
         }
     }
 
-    /// Whether every candidate is gone: no row, no assumption, and no product or
-    /// collection rule that could still answer.
+    /// Deposit the answer held at one set of terms, which no application at other terms
+    /// followed ([`Held`]).
+    fn settle_held(
+        self: &Rc<Self>,
+        solver: &mut Solver,
+        cache: &mut ConstrainCache,
+    ) -> Result<(), ConstrainError> {
+        let held = self.held.borrow().clone();
+        for (pos, held) in held {
+            let Held::AtOneKey { app } = held else {
+                continue;
+            };
+            self.held
+                .borrow_mut()
+                .insert(pos, Held::Settled { app: app.clone() });
+            let answering: Vec<_> = self
+                .assumptions
+                .borrow()
+                .iter()
+                .filter_map(|a| a.at_application(solver, &self.path(pos), &app).map(Rc::new))
+                .collect();
+            if answering.is_empty() {
+                self.offer_family_bound(solver, pos, &app, cache)?;
+            } else {
+                self.candidates.borrow_mut().clear();
+                self.rule_out_comparison_rule();
+                *self.assumptions.borrow_mut() = answering;
+            }
+        }
+        self.try_deposit(solver, cache)
+    }
+
+    /// Whether every held family's declaration is among `params`.
+    fn held_families_are(&self, params: &[TypeParamId]) -> bool {
+        self.held.borrow().values().all(|h| match h {
+            Held::AtOneKey { app } => params.contains(&app.param.id),
+            _ => true,
+        })
+    }
+
+    /// Read `to` at operand `pos` in the frame `original` reads `from` in ([`frames`](Self::frames)):
+    /// `to` stands for `from` with the same binders in scope, as an extrusion proxy or a
+    /// specialization's copy does, and `original` is this obligation or the one it copies.
+    pub(super) fn copy_frame(
+        &self,
+        original: &TraitObligation,
+        pos: u8,
+        from: InferVarId,
+        to: InferVarId,
+    ) {
+        let frame = original.frames.borrow().get(&(pos, from)).cloned();
+        if let Some(frame) = frame {
+            self.frames.borrow_mut().insert((pos, to), frame);
+        }
+    }
+
+    /// The substitution taking a type in `var`'s frame to the frame of the variable standing at
+    /// operand `pos` ([`frames`](Self::frames)).
+    fn frame_of(&self, pos: u8, var: &InferVar) -> crate::ccl::subst::Subst {
+        self.frames
+            .borrow()
+            .get(&(pos, var.uid))
+            .cloned()
+            .unwrap_or_else(crate::ccl::subst::Subst::id)
+    }
+
+    /// Rule out the comparison and associated-type rules unless absent or applied.
+    fn rule_out_comparison_rule(&self) {
+        let mut rule = self.comparison_rule.borrow_mut();
+        if matches!(*rule, ComparisonRule::Open | ComparisonRule::Pending(_)) {
+            *rule = ComparisonRule::RuledOut;
+        }
+        if self.structural_rule.get() == StructuralRule::Open {
+            self.structural_rule.set(StructuralRule::RuledOut);
+        }
+    }
+
+    /// Whether no row, assumption or structural rule could still answer.
     fn exhausted(&self) -> bool {
         self.candidates.borrow().is_empty()
             && self.assumptions.borrow().is_empty()
             && !matches!(
-                *self.product_rule.borrow(),
-                ProductRule::Open | ProductRule::Pending(_) | ProductRule::Applied(_)
+                *self.comparison_rule.borrow(),
+                ComparisonRule::Open | ComparisonRule::Pending(_) | ComparisonRule::Applied(_)
             )
             && !matches!(
-                self.collection_rule.get(),
-                CollectionRule::Open | CollectionRule::Applied
+                self.structural_rule.get(),
+                StructuralRule::Open | StructuralRule::Applied
             )
     }
 
@@ -2695,8 +3003,8 @@ impl TraitObligation {
     pub(super) fn stated_requirement(&self) -> Option<TraitRequirement> {
         // A method call is no requirement: its definition resolves it, or is refused
         // (`src/ccl/design/nominal-types.md`, "Method calls").
-        if self.answered_by_product().is_some()
-            || self.answered_by_collection()
+        if self.answered_by_comparison().is_some()
+            || self.answered_structurally()
             || self.trait_.is_method()
         {
             return None;
@@ -2721,12 +3029,13 @@ impl TraitObligation {
             terms: Vec::new(),
             effect_assoc: Vec::new(),
             assoc,
+            binders: Vec::new(),
             at: None,
         })
     }
 
     /// The type standing at each operand and argument position, `None` where none is yet.
-    pub(super) fn operands(&self) -> Vec<Option<Type>> {
+    pub(crate) fn operands(&self) -> Vec<Option<Type>> {
         self.operands.borrow().clone()
     }
 
@@ -2756,7 +3065,7 @@ impl TraitObligation {
     /// outside the vocabulary the trait is defined over — or beside the product the trait
     /// has already been answered at, which is the one thing the position then accepts.
     fn reject(self: &Rc<Self>, pos: u8, found: &Type) -> Result<(), ConstrainError> {
-        let accepted = match self.answered_by_product() {
+        let accepted = match self.answered_by_comparison() {
             Some(product) => vec![product],
             None => self.accepted_types_at(pos),
         };
@@ -2789,30 +3098,32 @@ impl TraitObligation {
     /// reaching a variable and its extrusion proxy) harmless.
     fn narrow(
         self: &Rc<Self>,
+        solver: &mut Solver,
         pos: u8,
         head: &InstanceHead,
         cache: &mut ConstrainCache,
     ) -> Result<(), ConstrainError> {
-        // The product rule answers this obligation, which leaves the rows no part in it, so
-        // a base at any position contradicts the product rather than narrowing anything.
-        // Before any product, a base rules the rule out.
+        // A base contradicts an applied componentwise comparison. Before a shape
+        // arrives, a base rules the comparison rule out.
         {
-            let mut rule = self.product_rule.borrow_mut();
+            let mut rule = self.comparison_rule.borrow_mut();
             match &*rule {
-                ProductRule::Applied(_) => {
+                ComparisonRule::Applied(_) => {
                     drop(rule);
                     return self.reject(pos, &head.as_type());
                 }
-                ProductRule::Open | ProductRule::Pending(_) => *rule = ProductRule::RuledOut,
-                ProductRule::Absent | ProductRule::RuledOut => {}
+                ComparisonRule::Open | ComparisonRule::Pending(_) => {
+                    *rule = ComparisonRule::RuledOut
+                }
+                ComparisonRule::Absent | ComparisonRule::RuledOut => {}
             }
         }
         // Likewise a collection the rule answered is contradicted by a base or a nominal
         // type, which before any collection rules the rule out.
-        match self.collection_rule.get() {
-            CollectionRule::Applied => return self.reject(pos, &head.as_type()),
-            CollectionRule::Open => self.collection_rule.set(CollectionRule::RuledOut),
-            CollectionRule::Absent | CollectionRule::RuledOut => {}
+        match self.structural_rule.get() {
+            StructuralRule::Applied => return self.reject(pos, &head.as_type()),
+            StructuralRule::Open => self.structural_rule.set(StructuralRule::RuledOut),
+            StructuralRule::Absent | StructuralRule::RuledOut => {}
         }
         // A method call's receiver is one type, so a second nominal type reaching it states
         // the receiver to be two at once, as a join where the call stands does, whichever of
@@ -2854,7 +3165,7 @@ impl TraitObligation {
             // contributes, so only a shrink is worth policing.
             #[cfg(debug_assertions)]
             if candidates.len() < before {
-                assert_post_emission_narrowing_selects(self, pos, head, &accepted);
+                assert_post_emission_narrowing_selects(solver, self, pos, head, &accepted);
             }
             drop(candidates);
             self.narrowed.set(true);
@@ -2868,28 +3179,35 @@ impl TraitObligation {
                 });
             }
         }
-        self.try_deposit(cache)
+        self.try_deposit(solver, cache)
     }
 
     /// Answer a **product** contribution at `pos`: by an assumption stating that product
-    /// there, or by the trait's product rule.
+    /// there, or by the trait's comparison rule.
     ///
     /// The rule relates two products of the same shape when each field's components are
     /// related in turn: for `Equatable`, `{𝑎₁ … 𝑎ₙ}` and `{𝑏₁ … 𝑏ₙ}` when each pair `𝑎ᵢ`,
     /// `𝑏ᵢ` is `Equatable`. A product is no row's operand, so the rows drop out. The first
-    /// product to arrive applies the rule ([`apply_product_rule`]), unless an assumption
+    /// product to arrive applies the rule ([`apply_comparison_rule`]), unless an assumption
     /// stating that product still answers the obligation; the rule then waits, and applies
     /// once none does. A product arriving after it has to have the same shape. A base
     /// already delivered has ruled the rule out, and a trait with no product reading has
     /// none.
     ///
-    /// [`apply_product_rule`]: Self::apply_product_rule
+    /// [`apply_comparison_rule`]: Self::apply_comparison_rule
     fn narrow_product(
         self: &Rc<Self>,
+        solver: &mut Solver,
         pos: u8,
         product: &Type,
         cache: &mut ConstrainCache,
     ) -> Result<(), ConstrainError> {
+        if self
+            .answered_by_comparison()
+            .is_some_and(|t| matches!(t, Type::Variant(..)))
+        {
+            return self.reject(pos, product);
+        }
         let peeled = peel_components(product);
         let mut stated = peeled.canonical();
         let mut assumed = self
@@ -2906,8 +3224,8 @@ impl TraitObligation {
                 .zip(product_components(&arg))
             {
                 if matches!(component, Type::Infer(_)) {
-                    constrain_subtype(component, &stated_component, cache)?;
-                    constrain_subtype(&stated_component, component, cache)?;
+                    constrain_subtype(solver, component, &stated_component, cache)?;
+                    constrain_subtype(solver, &stated_component, component, cache)?;
                 }
             }
             stated = arg;
@@ -2916,8 +3234,8 @@ impl TraitObligation {
         // Nothing that could answer a product: reported against what the rows accept.
         if !assumed
             && (matches!(
-                *self.product_rule.borrow(),
-                ProductRule::Absent | ProductRule::RuledOut
+                *self.comparison_rule.borrow(),
+                ComparisonRule::Absent | ComparisonRule::RuledOut
             ) || !self.trait_.admits_product(&peeled))
         {
             return self.reject(pos, product);
@@ -2927,40 +3245,108 @@ impl TraitObligation {
             .retain(|a| a.args.get(pos as usize) == Some(&stated));
         self.candidates.borrow_mut().clear();
         let any_assumed = !self.assumptions.borrow().is_empty();
-        let current = self.product_rule.borrow().clone();
+        let current = self.comparison_rule.borrow().clone();
         let (next, apply) = match current {
-            ProductRule::Absent | ProductRule::RuledOut => (current, None),
-            ProductRule::Applied(settled) => {
+            ComparisonRule::Absent | ComparisonRule::RuledOut => (current, None),
+            ComparisonRule::Applied(settled) => {
                 if product_shape(&settled) != product_shape(&peeled) {
                     return self.reject(pos, product);
                 }
-                (ProductRule::Applied(settled), None)
+                (ComparisonRule::Applied(settled), None)
             }
-            ProductRule::Pending(settled) => {
+            ComparisonRule::Pending(settled) => {
                 if product_shape(&settled) != product_shape(&peeled) {
-                    (ProductRule::RuledOut, None)
+                    (ComparisonRule::RuledOut, None)
                 } else if any_assumed {
-                    (ProductRule::Pending(settled), None)
+                    (ComparisonRule::Pending(settled), None)
                 } else {
-                    (ProductRule::Applied(settled.clone()), Some(settled))
+                    (ComparisonRule::Applied(settled.clone()), Some(settled))
                 }
             }
-            ProductRule::Open => {
+            ComparisonRule::Open => {
                 if any_assumed {
-                    (ProductRule::Pending(peeled), None)
+                    (ComparisonRule::Pending(peeled), None)
                 } else {
-                    (ProductRule::Applied(peeled.clone()), Some(peeled))
+                    (ComparisonRule::Applied(peeled.clone()), Some(peeled))
                 }
             }
         };
-        *self.product_rule.borrow_mut() = next;
+        *self.comparison_rule.borrow_mut() = next;
         if self.exhausted() {
             return self.reject(pos, product);
         }
         if let Some(at) = apply {
-            self.apply_product_rule(&at, cache)?;
+            self.apply_comparison_rule(solver, &at, cache)?;
         }
-        self.try_deposit(cache)
+        self.try_deposit(solver, cache)
+    }
+
+    /// A variant's component rule extends as a new tag reaches a watched operand.
+    /// Each tag has one shared payload type for the comparison. Open variant bounds
+    /// constrain that tag without excluding tags that arrive on later edges.
+    fn narrow_variant(
+        self: &Rc<Self>,
+        solver: &mut Solver,
+        pos: u8,
+        variant: &Type,
+        cache: &mut ConstrainCache,
+    ) -> Result<(), ConstrainError> {
+        let Type::Variant(arms, _) = variant else {
+            unreachable!("a variant contribution has arms");
+        };
+        let current = self.comparison_rule.borrow().clone();
+        let (mut known, applied) = match current {
+            ComparisonRule::Open => (Vec::new(), false),
+            ComparisonRule::Pending(Type::Variant(known, _)) => (known, false),
+            ComparisonRule::Applied(Type::Variant(known, _)) => (known, true),
+            _ => return self.reject(pos, variant),
+        };
+        self.candidates.borrow_mut().clear();
+        let stated = variant.canonical();
+        self.assumptions
+            .borrow_mut()
+            .retain(|a| a.args.get(pos as usize) == Some(&stated));
+        let new: Vec<_> = arms
+            .iter()
+            .filter(|(tag, _)| !known.iter().any(|(k, _)| k == tag))
+            .cloned()
+            .collect();
+        known.extend(new.iter().cloned());
+        known.sort_by(|a, b| a.0.cmp(&b.0));
+
+        if !applied && !self.assumptions.borrow().is_empty() {
+            *self.comparison_rule.borrow_mut() = ComparisonRule::Pending(Type::variant(known));
+            return self.try_deposit(solver, cache);
+        }
+
+        *self.comparison_rule.borrow_mut() = ComparisonRule::Applied(Type::variant(known.clone()));
+        let added = if applied { new } else { known };
+        let operands = self.watched_operands();
+        if !applied {
+            for operand in &operands {
+                constrain_subtype(solver, operand, &Type::open_variant(Vec::new()), cache)?;
+            }
+        }
+        let Some(outer) = operands
+            .iter()
+            .min_by_key(|ty| super::type_level(solver, ty))
+        else {
+            unreachable!("a variant comparison has a watched operand");
+        };
+        let _f = provenance::enter(
+            self.operator_node_id,
+            "infer.apply_variant_rule",
+            provenance::Nature::Machinery,
+        );
+        for (tag, _) in added {
+            let payload = Self::component_var(solver, Some(outer));
+            self.require_components(solver, &[payload.clone(), payload.clone()]);
+            let bound = Type::open_variant(vec![(tag, payload)]);
+            for operand in &operands {
+                constrain_subtype(solver, operand, &bound, cache)?;
+            }
+        }
+        self.try_deposit(solver, cache)
     }
 
     /// The one assumption stating, at `pos`, a product of `stated`'s shape whose every
@@ -2984,7 +3370,7 @@ impl TraitObligation {
         fitting.next().is_none().then_some(first)
     }
 
-    /// Mint the product rule's conditions for `product`'s shape: one obligation of this
+    /// Mint the comparison rule's conditions for `product`'s shape: one obligation of this
     /// trait per field, over a variable per operand position that holds that operand's
     /// component at the field.
     ///
@@ -3004,15 +3390,16 @@ impl TraitObligation {
     /// "The invariant").
     ///
     /// [`narrow_product`]: Self::narrow_product
-    fn apply_product_rule(
+    fn apply_comparison_rule(
         self: &Rc<Self>,
+        solver: &mut Solver,
         product: &Type,
         cache: &mut ConstrainCache,
     ) -> Result<(), ConstrainError> {
         let operands = self.operands.borrow().clone();
         let _f = provenance::enter(
             self.operator_node_id,
-            "infer.apply_product_rule",
+            "infer.apply_comparison_rule",
             provenance::Nature::Machinery,
         );
         // `slots[f][p]`: the component operand `p` holds at the product's `f`th field, in
@@ -3022,41 +3409,44 @@ impl TraitObligation {
             .map(|_| {
                 operands
                     .iter()
-                    .map(|operand| {
-                        let level = operand.as_ref().map_or(0, super::type_level);
-                        match operand {
-                            Some(Type::Infer(v)) => {
-                                Type::Infer(InferVar::fresh_in(level, &v.telescope))
-                            }
-                            _ => crate::ccl::infer::solver::fresh_var(level),
-                        }
-                    })
+                    .map(|operand| Self::component_var(solver, operand.as_ref()))
                     .collect()
             })
             .collect();
         for at_field in &slots {
-            let condition = TraitObligation::new_in(
-                &self.table,
-                self.trait_.clone(),
-                Vec::new(),
-                self.operator_node_id,
-                self.required_at,
-            );
-            // A condition is answered by the same `requires` clauses as the product:
-            // `Equatable({T, U}, {V, W})` is stated through its components too.
-            condition.assume(&self.context.borrow());
-            for (pos, slot) in at_field.iter().enumerate() {
-                condition.watch(slot, pos as u8);
-            }
+            self.require_components(solver, at_field);
         }
         for (pos, operand) in operands.iter().enumerate() {
             let Some(operand) = operand else {
                 continue;
             };
             let shape = with_components(product, slots.iter().map(|at| at[pos].clone()));
-            constrain_subtype(operand, &shape, cache)?;
+            constrain_subtype(solver, operand, &shape, cache)?;
         }
         Ok(())
+    }
+
+    fn component_var(solver: &mut Solver, operand: Option<&Type>) -> Type {
+        let level = operand.map_or(0, |ty| super::type_level(solver, ty));
+        match operand {
+            Some(Type::Infer(v)) => Type::Infer(InferVar::fresh_in(solver, level, &v.telescope)),
+            _ => crate::ccl::infer::solver::fresh_var(solver, level),
+        }
+    }
+
+    /// A component condition inherits the enclosing comparison's requirements.
+    fn require_components(&self, solver: &mut Solver, operands: &[Type]) {
+        let condition = TraitObligation::new(
+            &self.table,
+            self.trait_.clone(),
+            Vec::new(),
+            self.operator_node_id,
+            self.required_at,
+        );
+        condition.assume(&self.context.borrow());
+        for (pos, operand) in operands.iter().enumerate() {
+            condition.watch(solver, operand, pos as u8);
+        }
     }
 
     /// Answer the obligation by the collection rule: `contribution`, arriving at `pos`, is a
@@ -3067,60 +3457,178 @@ impl TraitObligation {
     /// would lose the edge substitutions it was recorded under: a group-by's group is
     /// recorded with its key binder discharged by the edge, and the bare bound names the
     /// binder free.
-    fn narrow_collection(
+    fn narrow_structural(
         self: &Rc<Self>,
+        solver: &mut Solver,
         pos: u8,
         contribution: &Type,
         cache: &mut ConstrainCache,
     ) -> Result<(), ConstrainError> {
-        match self.collection_rule.get() {
-            CollectionRule::Absent | CollectionRule::RuledOut => {
+        match self.structural_rule.get() {
+            StructuralRule::Absent | StructuralRule::RuledOut => {
                 return self.reject(pos, contribution);
             }
-            CollectionRule::Applied => return Ok(()),
-            CollectionRule::Open => {}
+            StructuralRule::Applied => return Ok(()),
+            StructuralRule::Open => {}
         }
-        self.collection_rule.set(CollectionRule::Applied);
+        self.structural_rule.set(StructuralRule::Applied);
         self.candidates.borrow_mut().clear();
-        self.rule_out_product_rule();
+        self.rule_out_comparison_rule();
         let operand = self.operands.borrow()[pos as usize]
             .clone()
             .expect("a contribution arrives at a position `watch` has bound");
+        let (operand, associated) = if self.trait_.reads_places() {
+            (contribution.read_value_type().clone(), Assoc::output())
+        } else {
+            (operand, Assoc::Declared(ITERABLE_ELEMENTS_ASSOC.into()))
+        };
         let elements = self
             .assoc
             .iter()
-            .find(|p| p.name == Assoc::Declared(ITERABLE_ELEMENTS_ASSOC.into()))
-            .expect("a trait with a collection reading associates `Elements`")
+            .find(|p| p.name == associated)
+            .expect("a structural reading has its associated value type")
             .ty
             .borrow()
             .clone();
         let _f = provenance::enter(
             self.operator_node_id,
-            "infer.apply_collection_rule",
+            "infer.apply_structural_rule",
             provenance::Nature::Machinery,
         );
-        constrain_subtype(&operand, &elements, cache)
+        constrain_subtype(solver, &operand, &elements, cache)
     }
 
-    /// Whether the collection rule answers this obligation.
-    pub(super) fn answered_by_collection(&self) -> bool {
-        self.collection_rule.get() == CollectionRule::Applied
+    /// What answers this obligation, as far as the contributions that have reached it decide
+    /// (`src/ccl/design/type-inference.md`, "A call reads its obligation's answer").
+    ///
+    /// An instance answers once it is selected, or once contributions have narrowed the
+    /// candidates to one row and no assumption naming a variable or a type parameter still
+    /// answers the obligation. [`try_select`](Self::try_select) leaves a compiler row over
+    /// bases unselected, because the deposit settles everything it states. The only candidate
+    /// of a trait nothing has narrowed has not been chosen by any operand.
+    pub fn answer(&self) -> Answer {
+        if self.answered_structurally() {
+            return if self.trait_.reads_places() {
+                Answer::Place
+            } else {
+                Answer::Collection
+            };
+        }
+        if matches!(*self.comparison_rule.borrow(), ComparisonRule::Applied(_)) {
+            return Answer::Comparison;
+        }
+        let candidates = self.candidates.borrow();
+        let assumptions = self.assumptions.borrow();
+        // An assumption at types naming no variable and no parameter is answered by the row
+        // its types match, which narrowing leaves among the candidates.
+        let assumed = assumptions
+            .iter()
+            .any(|a| !a.args.iter().all(Type::names_no_variable));
+        match candidates.as_slice() {
+            [only] if self.selected.get() || (self.narrowed.get() && !assumed) => {
+                Answer::Instance(Rc::clone(only))
+            }
+            [] if !assumptions.is_empty() => Answer::Assumption,
+            _ => Answer::Open,
+        }
     }
 
-    /// Whether the collection rule answers this obligation or still may. Either way the
-    /// operand is no requirement of a base: the rule accepts every collection, which the
-    /// requirement sweep's intersection of bases cannot state.
-    pub(super) fn collection_rule_can_answer(&self) -> bool {
+    /// Independent argument deliveries cannot compare two occurrences of one head parameter.
+    /// Once the operands are determined, match all their positions with one parameter binding.
+    fn check_repeated_parameters(
+        self: &Rc<Self>,
+        solver: &mut Solver,
+        cache: &mut ConstrainCache,
+        resolve: &impl Fn(&mut Solver, &Type) -> Option<Type>,
+    ) -> Result<(), ConstrainError> {
+        if !self.assumptions.borrow().is_empty() || self.answered_structurally() {
+            return Ok(());
+        }
+        let operands = self.operands.borrow();
+        let Some(slots) = operands.get(..self.trait_.arity()) else {
+            return Ok(());
+        };
+        let Some(resolved) = slots
+            .iter()
+            .map(|slot| resolve(solver, slot.as_ref()?).filter(Type::names_no_variable))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(());
+        };
+        drop(operands);
+        let mut conflict = None;
+        let candidates = self.candidates.borrow();
+        let mut kept = Vec::with_capacity(candidates.len());
+        for row in candidates.iter() {
+            if row.repeats_parameter()
+                && let Some(position) = row.conflicting_parameter(solver, &resolved)
+                && !self.compares_at_common_supertype(solver, row, &resolved)
+            {
+                conflict = Some(position);
+            } else {
+                kept.push(Rc::clone(row));
+            }
+        }
+        let Some(position) = conflict else {
+            return Ok(());
+        };
+        drop(candidates);
+        let refusal = kept
+            .is_empty()
+            .then(|| self.reject(position as u8, &resolved[position]));
+        *self.candidates.borrow_mut() = kept;
+        self.narrowed.set(true);
+        if self.exhausted() {
+            self.failed.set(true);
+            cache.note_failure_with(None, Some(self.required_at()));
+            return refusal.expect("an exhausted obligation has lost its last row");
+        }
+        self.try_deposit(solver, cache)
+    }
+
+    /// Whether `row` answers this comparison at its operands' common supertype, as the
+    /// post-inference check does (`check::require_trait_now`). Two operands of a nominal
+    /// comparison can bind a repeated parameter to different subtypes in covariant argument
+    /// positions (`src/ccl/design/type-inference.md`, "A product is answered off the table").
+    fn compares_at_common_supertype(
+        &self,
+        solver: &mut Solver,
+        row: &TraitInstance,
+        resolved: &[Type],
+    ) -> bool {
+        if !self.trait_.is_structural() {
+            return false;
+        }
+        let [one, other] = resolved else {
+            return false;
+        };
+        let Ok(common) = crate::ccl::infer::join_resolved_types([one, other]) else {
+            return false;
+        };
+        row.conflicting_parameter(solver, &[common.clone(), common])
+            .is_none()
+    }
+
+    /// Whether a structural rule answers this obligation.
+    pub(super) fn answered_structurally(&self) -> bool {
+        self.structural_rule.get() == StructuralRule::Applied
+    }
+
+    /// Whether a structural rule answers this obligation or remains a candidate.
+    /// The requirement sweep's intersection of bases cannot state structural operands.
+    pub(super) fn structural_rule_can_answer(&self) -> bool {
         matches!(
-            self.collection_rule.get(),
-            CollectionRule::Open | CollectionRule::Applied
+            self.structural_rule.get(),
+            StructuralRule::Open | StructuralRule::Applied
         )
     }
 
-    /// The product the product rule was applied at, if a product has arrived.
-    pub(super) fn answered_by_product(&self) -> Option<Type> {
-        match &*self.product_rule.borrow() {
-            ProductRule::Applied(product) | ProductRule::Pending(product) => Some(product.clone()),
+    /// The shape selected for comparison, if a product or variant has arrived.
+    pub(super) fn answered_by_comparison(&self) -> Option<Type> {
+        match &*self.comparison_rule.borrow() {
+            ComparisonRule::Applied(product) | ComparisonRule::Pending(product) => {
+                Some(product.clone())
+            }
             _ => None,
         }
     }
@@ -3132,8 +3640,12 @@ impl TraitObligation {
     /// there is no stale-read hazard and no reason to defer the write to a later
     /// phase. The [`Cell`] is set before constraining, so a re-entrant narrow reached
     /// through this very edge cannot deposit twice.
-    pub fn try_deposit(self: &Rc<Self>, cache: &mut ConstrainCache) -> Result<(), ConstrainError> {
-        self.try_select(cache)?;
+    pub fn try_deposit(
+        self: &Rc<Self>,
+        solver: &mut Solver,
+        cache: &mut ConstrainCache,
+    ) -> Result<(), ConstrainError> {
+        self.try_select(solver, cache)?;
         for position in &self.assoc {
             if position.deposited.get() {
                 continue;
@@ -3149,10 +3661,12 @@ impl TraitObligation {
             );
             let target = position.ty.borrow().clone();
             let ty = match &*self.output_refinement.borrow() {
-                Some(r) if r.assoc == position.name => r.template.refine(settled, &r.operands),
+                Some(r) if r.assoc == position.name => {
+                    r.template.refine(solver, settled, &r.operands)
+                }
                 _ => settled,
             };
-            constrain_subtype(&ty, &target, cache)?;
+            constrain_subtype(solver, &ty, &target, cache)?;
         }
         Ok(())
     }
@@ -3172,7 +3686,11 @@ impl TraitObligation {
     /// only candidate before anything is known about the operands has not chosen it, and a
     /// definition that uses the trait on a parameter states the requirement rather than
     /// the instance.
-    fn try_select(self: &Rc<Self>, cache: &mut ConstrainCache) -> Result<(), ConstrainError> {
+    fn try_select(
+        self: &Rc<Self>,
+        solver: &mut Solver,
+        cache: &mut ConstrainCache,
+    ) -> Result<(), ConstrainError> {
         if self.selected.get() || !self.narrowed.get() || !self.assumptions.borrow().is_empty() {
             return Ok(());
         }
@@ -3181,10 +3699,9 @@ impl TraitObligation {
             let [only] = candidates.as_slice() else {
                 return Ok(());
             };
-            // A compiler row over bases states everything at its operands, and the deposit
-            // settles what it associates; one over type variables, `Option(T)`'s, is selected
-            // as a module's is.
-            if self.method.is_none() && only.declared.is_none() && !only.has_type_variables() {
+            // An instance over bases states everything at its operands, and the deposit settles
+            // what it associates; one over type variables or nominal types is selected.
+            if self.method.is_none() && only.is_over_bases() && !only.has_type_variables() {
                 return Ok(());
             }
             Rc::clone(only)
@@ -3196,24 +3713,24 @@ impl TraitObligation {
             provenance::Nature::Machinery,
         );
         if let Some(call) = &self.method {
-            return self.select_method(call, &declared, cache);
+            return self.select_method(solver, call, &declared, cache);
         }
         let operands = self.operands.borrow().clone();
         let level = operands
             .iter()
             .flatten()
-            .map(super::type_level)
+            .map(|x| super::type_level(solver, x))
             .max()
             .unwrap_or(0);
         let fresh: HashMap<TypeParamId, Type> = declared
             .params
             .iter()
-            .map(|p| (p.id, crate::ccl::infer::solver::fresh_var(level)))
+            .map(|p| (p.id, crate::ccl::infer::solver::fresh_var(solver, level)))
             .collect();
         let open = |ty: &Type| replace_params(ty, &fresh);
         for (operand, stated) in operands.iter().zip(&declared.operands) {
             if let Some(operand) = operand {
-                constrain_subtype(operand, &open(stated), cache)?;
+                constrain_subtype(solver, operand, &open(stated), cache)?;
             }
         }
         for position in &self.assoc {
@@ -3225,13 +3742,18 @@ impl TraitObligation {
             };
             position.deposited.set(true);
             let target = position.ty.borrow().clone();
-            constrain_subtype(&open(stated), &target, cache)?;
+            constrain_subtype(solver, &open(stated), &target, cache)?;
         }
         for requirement in &declared.requires {
-            self.require_condition(&requirement.map_types(&open), level, cache)?;
+            self.require_condition(solver, &requirement.map_types(&open), level, cache)?;
         }
         for (param, bound) in &declared.bounds {
-            constrain_subtype(&open(&Type::Param(Rc::clone(param))), &open(bound), cache)?;
+            constrain_subtype(
+                solver,
+                &open(&Type::Param(Rc::clone(param))),
+                &open(bound),
+                cache,
+            )?;
         }
         Ok(())
     }
@@ -3241,13 +3763,14 @@ impl TraitObligation {
     /// function of a block emission has yet to emit, leave that to emission.
     fn select_method(
         self: &Rc<Self>,
+        solver: &mut Solver,
         call: &MethodCall,
         selected: &TraitInstance,
         cache: &mut ConstrainCache,
     ) -> Result<(), ConstrainError> {
         match self.selected_row(selected) {
             Err(error) => Err(ConstrainError::MethodCall(error.clone())),
-            Ok(MethodTarget::Scheme(scheme)) => self.instantiate_method(scheme, cache),
+            Ok(MethodTarget::Scheme(scheme)) => self.instantiate_method(solver, scheme, cache),
             Ok(MethodTarget::Member(_)) => {
                 call.selected.borrow_mut().push(Rc::clone(self));
                 Ok(())
@@ -3293,6 +3816,7 @@ impl TraitObligation {
     /// condition, as an instance's do.
     pub fn instantiate_method(
         &self,
+        solver: &mut Solver,
         scheme: &super::scheme::PolyScheme,
         cache: &mut ConstrainCache,
     ) -> Result<(), ConstrainError> {
@@ -3301,19 +3825,25 @@ impl TraitObligation {
             .as_ref()
             .expect("only a method call's obligation instantiates a method");
         let (level, telescope) = call.at.borrow().clone();
-        let instance = scheme.instantiate_with_params(level, &telescope, self.operator_node_id);
+        let instance = scheme.instantiate_with_params(
+            solver,
+            level,
+            &telescope,
+            self.operator_node_id,
+            &self.context.borrow(),
+        );
         for (instantiation, bound, _) in &instance.bounds {
-            constrain_subtype(instantiation, bound, cache)?;
+            constrain_subtype(solver, instantiation, bound, cache)?;
         }
         for requirement in &instance.requires {
-            self.require_condition(requirement, level, cache)?;
+            self.require_condition(solver, requirement, level, cache)?;
         }
         let [position] = self.assoc.as_slice() else {
             unreachable!("a method's trait associates the function its call reaches")
         };
         position.deposited.set(true);
         let function = position.ty.borrow().clone();
-        constrain_subtype(&instance.ty, &function, cache)
+        constrain_subtype(solver, &instance.ty, &function, cache)
     }
 
     /// The function a method call reaches: the type its selected method's flows into.
@@ -3351,6 +3881,7 @@ impl TraitObligation {
     /// (`src/ccl/design/type-inference.md`, "Selecting a declared instance").
     fn require_condition(
         &self,
+        solver: &mut Solver,
         requirement: &TraitRequirement,
         level: crate::ccl::Level,
         cache: &mut ConstrainCache,
@@ -3358,14 +3889,19 @@ impl TraitObligation {
         let positions: Vec<Type> = requirement
             .args
             .iter()
-            .map(|_| crate::ccl::infer::solver::fresh_var(level))
+            .map(|_| crate::ccl::infer::solver::fresh_var(solver, level))
             .collect();
         let assoc: Vec<(Assoc, Type)> = requirement
             .assoc
             .iter()
-            .map(|(name, _)| (name.clone(), crate::ccl::infer::solver::fresh_var(level)))
+            .map(|(name, _)| {
+                (
+                    name.clone(),
+                    crate::ccl::infer::solver::fresh_var(solver, level),
+                )
+            })
             .collect();
-        let condition = TraitObligation::new_in(
+        let condition = TraitObligation::new(
             &self.table,
             requirement.trait_.clone(),
             assoc.clone(),
@@ -3374,14 +3910,14 @@ impl TraitObligation {
         );
         condition.assume(&self.context.borrow());
         for (pos, position) in positions.iter().enumerate() {
-            condition.watch(position, pos as u8);
+            condition.watch(solver, position, pos as u8);
         }
-        condition.try_deposit(cache)?;
+        condition.try_deposit(solver, cache)?;
         for (arg, position) in requirement.args.iter().zip(&positions) {
-            constrain_subtype(arg, position, cache)?;
+            constrain_subtype(solver, arg, position, cache)?;
         }
         for ((_, settled), (_, named)) in assoc.iter().zip(&requirement.assoc) {
-            constrain_subtype(settled, named, cache)?;
+            constrain_subtype(solver, settled, named, cache)?;
         }
         Ok(())
     }
@@ -3409,6 +3945,54 @@ impl TraitObligation {
             .collect()
     }
 
+    /// Whether a pin may select this position without contradicting the obligation.
+    pub(crate) fn accepts_pin(&self, solver: &mut Solver, pos: u8, ty: &Type) -> bool {
+        match ty.peel_refinements() {
+            Type::Base(b) => self.accepted_bases_at(pos).contains(b),
+            product @ (Type::Tuple(_) | Type::Record(_)) => {
+                let rule = self.comparison_rule.borrow();
+                let shape_accepted = match &*rule {
+                    ComparisonRule::Open => self.trait_.admits_product(product),
+                    ComparisonRule::Pending(Type::Variant(..))
+                    | ComparisonRule::Applied(Type::Variant(..)) => false,
+                    ComparisonRule::Pending(p) | ComparisonRule::Applied(p) => {
+                        product_shape(p) == product_shape(product)
+                    }
+                    ComparisonRule::Absent | ComparisonRule::RuledOut => false,
+                };
+                shape_accepted
+                    && compares_by_value(
+                        solver,
+                        &self.trait_,
+                        product,
+                        &self.context.borrow(),
+                        &self.table,
+                    )
+            }
+            // A variant delivered beside the ones the rule has seen adds its tags
+            // ([`Self::narrow_variant`]), so any variant fits a rule reading variants.
+            variant @ Type::Variant(..) => {
+                let rule = self.comparison_rule.borrow();
+                let accepted = match &*rule {
+                    ComparisonRule::Open => self.trait_.admits_variant(),
+                    ComparisonRule::Pending(p) | ComparisonRule::Applied(p) => {
+                        matches!(p, Type::Variant(..))
+                    }
+                    ComparisonRule::Absent | ComparisonRule::RuledOut => false,
+                };
+                accepted
+                    && compares_by_value(
+                        solver,
+                        &self.trait_,
+                        variant,
+                        &self.context.borrow(),
+                        &self.table,
+                    )
+            }
+            _ => false,
+        }
+    }
+
     /// The bases among [`accepted_at`](Self::accepted_at): the types a pin can choose
     /// for a variable at `pos`. A nominal head names no one type, so it is no choice.
     pub fn accepted_bases_at(&self, pos: u8) -> Vec<BaseType> {
@@ -3425,9 +4009,15 @@ impl TraitObligation {
     /// its `requires` clause names, and one that names none leaves the position
     /// open.
     fn agreed_assoc(&self, name: &Assoc) -> Option<Type> {
-        // The collection rule is a candidate beside the rows, and what it associates is the
-        // operand itself, which no row states.
-        if self.collection_rule.get() == CollectionRule::Open {
+        // An unanswered structural rule can supply a type that no nominal row states: what it
+        // associates is the operand itself.
+        if self.structural_rule.get() == StructuralRule::Open
+            || self
+                .held
+                .borrow()
+                .values()
+                .any(|h| matches!(h, Held::AtOneKey { .. }))
+        {
             return None;
         }
         let mut settled: Option<Type> = None;
@@ -3450,6 +4040,9 @@ impl TraitObligation {
             }
         }
         for assumption in self.assumptions.borrow().iter() {
+            if !assumption.binders.is_empty() {
+                return None;
+            }
             let ty = assumption.assoc_ty(name)?;
             if !agree(ty.clone()) {
                 return None;
@@ -3478,32 +4071,56 @@ impl fmt::Debug for TraitObligation {
     }
 }
 
+/// Record a watch in the run's audit trail ([`Solver`]'s `watch_log`), `(obligation,
+/// position, operand type)`, which [`verify_narrowing_is_complete`] checks.
+///
+/// Debug-only, and wider than [`TraitObligation::operands`], which holds the current
+/// type at each position because answering a product needs it. This keeps the whole
+/// history — every contribution at every position, in arrival order — which is what a
+/// delivery question is asked of, and which no production path may read.
 #[cfg(debug_assertions)]
-thread_local! {
-    /// Every watch established during this inference run, as `(obligation, position,
-    /// operand type)` — the audit trail [`verify_narrowing_is_complete`] checks.
-    ///
-    /// Debug-only, and wider than [`TraitObligation::operands`], which holds the current
-    /// type at each position because answering a product needs it. This keeps the whole
-    /// history — every contribution at every position, in arrival order — which is what a
-    /// delivery question is asked of, and which no production path may read.
-    static WATCH_LOG: RefCell<Vec<(Rc<TraitObligation>, u8, Type)>> =
-        const { RefCell::new(Vec::new()) };
+fn register_watch(solver: &mut Solver, obligation: &Rc<TraitObligation>, pos: u8, ty: &Type) {
+    solver
+        .watch_log
+        .push((Rc::clone(obligation), pos, ty.clone()));
 }
 
-#[cfg(debug_assertions)]
-fn register_watch(obligation: &Rc<TraitObligation>, pos: u8, ty: &Type) {
-    WATCH_LOG.with(|log| {
-        log.borrow_mut()
-            .push((Rc::clone(obligation), pos, ty.clone()))
-    });
+/// Record that `obligation` holds an answer for [`settle_held_answers`] to deposit.
+fn hold(solver: &mut Solver, obligation: &Rc<TraitObligation>) {
+    solver.held_answers.push(Rc::clone(obligation));
 }
 
-/// Discard the audit trail. Called when an inference run begins, so one run's
-/// obligations are never checked against another's graph.
-#[cfg(debug_assertions)]
-pub fn clear_watch_log() {
-    WATCH_LOG.with(|log| log.borrow_mut().clear());
+/// Forget every held answer of the run, whose emission failed.
+pub fn clear_held_answers(solver: &mut Solver) {
+    solver.held_answers.clear();
+}
+
+/// Forget the answers held at families `params` declares, whose definition was left
+/// incomplete.
+pub(crate) fn discard_held_answers(solver: &mut Solver, params: &[TypeParamId]) {
+    solver.held_answers.retain(|o| !o.held_families_are(params));
+}
+
+/// Deposit every answer held at one set of terms of a family `params` names, or of any family
+/// where `params` is `None` ([`Held`]).
+///
+/// Every application of a family parameter reaches an obligation inside the definition
+/// declaring it, so the definition settles its families' answers when it closes, before the
+/// method calls it deferred are closed. What a specialization's copy holds after its pin is
+/// settled once it has been redelivered.
+pub fn settle_held_answers(
+    solver: &mut Solver,
+    params: Option<&[TypeParamId]>,
+    cache: &mut ConstrainCache,
+) -> Result<(), ConstrainError> {
+    let (settling, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut solver.held_answers)
+        .into_iter()
+        .partition(|o| params.is_none_or(|ps| o.held_families_are(ps)));
+    solver.held_answers = kept;
+    for obligation in settling {
+        obligation.settle_held(solver, cache)?;
+    }
+    Ok(())
 }
 
 /// Check that eager narrowing saw everything the finished graph knows — the
@@ -3533,85 +4150,73 @@ pub fn clear_watch_log() {
 /// have narrowed its obligation. A fifth writer added later surfaces here, on
 /// whichever program exercises it, naming the operand and the stale candidate set.
 ///
+/// A position whose answer an assumption holds is not checked ([`Held`]). An application
+/// of a bounded family that an assumption answers leaves the candidates as they are, and
+/// the held answer is what the obligation settles on, so a base the operand resolves to is
+/// nothing narrowing owes the candidates. A use's copy of the obligation holds the answer
+/// the definition's did, while its operand reads the variable the use stands the family
+/// at, which resolves to the use's base.
+///
 /// `resolve` is passed in because resolution lives above this module; it must be a
 /// *read* of the graph (`compact` → `simplify` → `coalesce`), never something that
 /// records a bound, or the check would perturb what it is checking.
 #[cfg(debug_assertions)]
-pub fn verify_narrowing_is_complete(resolve: impl Fn(&Type) -> Option<Type>) {
-    WATCH_LOG.with(|log| {
-        for (obligation, pos, operand) in log.borrow().iter() {
-            let Some(resolved) = resolve(operand) else {
-                // A position the program left conflicting: coalesce reports it, and
-                // there is no single base narrowing could have been offered.
-                continue;
-            };
-            let Some(head) = offered_head(&resolved) else {
-                // Not a base leaf. A product owes `narrow_product`, which answers it by
-                // the product rule — it bounds every operand by the shape and mints a
-                // condition per field — rather than shrinking the candidate set this walk
-                // reads. So there is no narrowing here to check against.
-                continue;
-            };
-            let candidates = obligation.candidates();
-            let path = obligation.path(*pos);
-            debug_assert!(
-                candidates.iter().all(|i| i.admits_at(&path, &head)),
-                "trait narrowing missed a bound: operand {pos} of {obligation:?} \
-                 resolves to {head:?}, but its candidate set still holds {candidates:?} \
-                 — some path wrote this variable's lower bounds without delivering to \
-                 its watches (see `verify_narrowing_is_complete`)",
-            );
+pub fn verify_narrowing_is_complete(
+    solver: &mut Solver,
+    resolve: impl Fn(&mut Solver, &Type) -> Option<Type>,
+) {
+    let log = solver.watch_log.clone();
+    for (obligation, pos, operand) in &log {
+        if obligation.holds_answer_at(*pos) {
+            continue;
         }
-    });
-}
-
-#[cfg(debug_assertions)]
-thread_local! {
-    /// The obligation-counter high-water mark at the moment the requirement sweep
-    /// finished, or `None` before it runs.
-    ///
-    /// [`resolve_operand_requirements`] reads candidate sets as final. They are, *for
-    /// the obligations that matter*: a generalized definition's subtree is never
-    /// coalesced in place, so its variables take no new bounds afterwards, and the
-    /// narrowing that does continue during coalesce acts on the per-instantiation
-    /// clones `freshen_watches` mints — obligations that did not exist when the sweep
-    /// ran, and the one pass that does narrow an emission-era obligation afterwards only
-    /// ever *selects* from a set the sweep read. The mark is what makes that checkable
-    /// rather than merely argued: see [`assert_post_emission_narrowing_selects`].
-    static EMISSION_MARK: Cell<Option<u32>> = const { Cell::new(None) };
-}
-
-/// Open the narrowing window, discarding any previous run's mark.
-///
-/// Called from [`InferArena::new`](crate::ccl::infer::InferArena::new), which is the
-/// construct whose lifetime this state shares: the mark is per-run for the same reason
-/// the variable capture is. Resetting it is not optional bookkeeping. The mark is a
-/// high-water mark of a *process-global* counter, so a stale one left by an earlier run
-/// on this thread sits below every obligation the current run mints, and
-/// [`assert_post_emission_narrowing_selects`] would pass vacuously instead of being inert —
-/// checking nothing, and silently, which is the failure mode it exists to prevent.
-#[cfg(debug_assertions)]
-pub fn unseal_emission() {
-    EMISSION_MARK.with(|m| m.set(None));
-}
-
-/// Close it, recording which obligations existed at that point.
-///
-/// Asserts the window was open, so the pairing with [`unseal_emission`] is checked
-/// rather than remembered: a run that reached here without opening one is a run whose
-/// mark belongs to a different run.
-#[cfg(debug_assertions)]
-pub fn seal_emission() {
-    EMISSION_MARK.with(|m| {
+        let Some(resolved) = resolve(solver, operand) else {
+            // A position the program left conflicting: coalesce reports it, and
+            // there is no single base narrowing could have been offered.
+            continue;
+        };
+        let Some(head) = offered_head(&resolved) else {
+            // Not a base leaf. A product owes `narrow_product`, which answers it by
+            // the comparison rule — it bounds every operand by the shape and mints a
+            // condition per field — rather than shrinking the candidate set this walk
+            // reads. So there is no narrowing here to check against.
+            continue;
+        };
+        let candidates = obligation.candidates();
+        let path = obligation.path(*pos);
         debug_assert!(
-            m.get().is_none(),
-            "sealing a window that was never opened — this run inherited mark {:?} from \
-             an earlier run on this thread, so `unseal_emission` did not run at arena \
-             entry",
-            m.get(),
+            candidates.iter().all(|i| i.admits_at(&path, &head)),
+            "trait narrowing missed a bound: operand {pos} of {obligation:?} \
+             resolves to {head:?}, but its candidate set still holds {candidates:?} \
+             — some path wrote this variable's lower bounds without delivering to \
+             its watches (see `verify_narrowing_is_complete`)",
         );
-        m.set(Some(OBLIGATION_COUNTER.load(Ordering::Relaxed)));
-    });
+    }
+}
+
+/// Close the narrowing window: record in the run's `emission_mark` the obligation-counter
+/// high-water mark at the moment the requirement sweep finished.
+///
+/// [`resolve_operand_requirements`] reads candidate sets as final. They are, *for
+/// the obligations that matter*: a generalized definition's subtree is never
+/// coalesced in place, so its variables take no new bounds afterwards, and the
+/// narrowing that does continue during coalesce acts on the per-instantiation
+/// clones `freshen_watches` mints — obligations that did not exist when the sweep
+/// ran, and the one pass that does narrow an emission-era obligation afterwards only
+/// ever *selects* from a set the sweep read. The mark is what makes that checkable
+/// rather than merely argued: see [`assert_post_emission_narrowing_selects`].
+///
+/// The mark is a high-water mark of a process-global counter, so it is the run's own: one
+/// held over from an earlier run would sit below every obligation this run mints, and
+/// [`assert_post_emission_narrowing_selects`] would pass without checking.
+#[cfg(debug_assertions)]
+pub fn seal_emission(solver: &mut Solver) {
+    debug_assert!(
+        solver.emission_mark.is_none(),
+        "sealing a window this run already sealed, at mark {:?}",
+        solver.emission_mark,
+    );
+    solver.emission_mark = Some(OBLIGATION_COUNTER.load(Ordering::Relaxed));
 }
 
 /// After emission, a narrowing may only **select**: an obligation minted during
@@ -3642,24 +4247,23 @@ pub fn seal_emission() {
 /// — see `src/ccl/design/type-inference.md`, "Requirements are read together, once".
 #[cfg(debug_assertions)]
 fn assert_post_emission_narrowing_selects(
+    solver: &Solver,
     obligation: &Rc<TraitObligation>,
     pos: u8,
     head: &InstanceHead,
     accepted: &[InstanceHead],
 ) {
-    EMISSION_MARK.with(|m| {
-        let Some(mark) = m.get() else {
-            return;
-        };
-        debug_assert!(
-            obligation.uid.0 >= mark || accepted.contains(head),
-            "{obligation:?} was minted during emission, and narrowing it at position \
-             {pos} to `{head}` restricts a set `resolve_operand_requirements` already \
-             read as final ({accepted:?} did not accept it), so the sweep's verdict is \
-             now stale. Either the check has to move later, or this write belongs in \
-             emission.",
-        );
-    });
+    let Some(mark) = solver.emission_mark else {
+        return;
+    };
+    debug_assert!(
+        obligation.uid.0 >= mark || accepted.contains(head),
+        "{obligation:?} was minted during emission, and narrowing it at position \
+         {pos} to `{head}` restricts a set `resolve_operand_requirements` already \
+         read as final ({accepted:?} did not accept it), so the sweep's verdict is \
+         now stale. Either the check has to move later, or this write belongs in \
+         emission.",
+    );
 }
 
 /// One requirement a single operand carries: which trait asked, at which of its
@@ -3705,45 +4309,47 @@ pub struct OperandRequirement {
 /// and in the order the sweep reached them; the caller supplies blame, because node
 /// identity belongs to the tree and not to the solver. A place that fails deposits
 /// nothing, and the sweep goes on to the others.
-pub fn resolve_operand_requirements(cache: &mut ConstrainCache) -> Vec<OperandFailure> {
-    // A deposit is an ordinary `constrain_subtype`, so it can deliver a base to another
-    // variable's watches and shrink *their* candidate sets — which can determine a
-    // value that was open when this pass looked at it. So the sweep runs to a fixpoint
-    // rather than once. It terminates because candidate sets only shrink and the base
-    // vocabulary is finite; `deposited` is what makes "nothing new happened" cheap to
-    // decide, since re-depositing a bound the graph already carries is not progress.
-    let mut deposited: std::collections::HashSet<(InferVarId, BaseType)> =
-        std::collections::HashSet::new();
+pub fn resolve_operand_requirements(
+    solver: &mut Solver,
+    cache: &mut ConstrainCache,
+) -> Vec<OperandFailure> {
+    // Narrowing an obligation can determine another operand, so repeat the sweep while
+    // it attempts new (variable, base) pairs. Base deposits may mint suspended views of
+    // earlier variables (checked by OperandDeposits::ensure); instance selection can
+    // introduce new requirements. A view covered by an earlier attempt takes no new
+    // deposit. With B bases and V distinct eligible variables throughout the run, at
+    // most B * V + 1 passes occur. A bound on V requires termination of ordinary
+    // substitution-bearing constraint closure and instance selection.
+    let mut deposits = OperandDeposits::default();
     // Each failing place's variables, so a place reached again, from another root or on a
     // later pass, reports once.
     let mut failed: std::collections::HashSet<Vec<InferVarId>> = std::collections::HashSet::new();
     let mut failures = Vec::new();
     let mut reported = HashMap::new();
     loop {
-        let before = deposited.len();
-        // Re-read the arena every pass rather than snapshotting once. Every variable
-        // being a root is what makes the sweep complete — it is why a function's domain
-        // needs no traversal of its own — and a deposit is an ordinary
-        // `constrain_subtype`, which is entitled to mint variables (an extrusion proxy,
-        // which `copy_watches` gives the original's requirements). Measured, the arena
-        // does not currently grow here; re-reading makes that irrelevant instead of
-        // load-bearing.
+        let before = deposits.attempt_count();
+        // Re-read the variables every pass: narrowing can introduce new operand requirements.
+        // Every variable being a root is what makes the sweep complete, without traversing a
+        // function's domain from another place.
+        let vars = solver.infer_vars().to_vec();
         resolve_pass(
-            &crate::ccl::infer_var::arena_vars(),
+            solver,
+            &vars,
             cache,
-            &mut deposited,
+            &mut deposits,
             &mut failed,
             &mut failures,
             &mut reported,
         );
-        if deposited.len() == before {
+        if deposits.attempt_count() == before {
             return group_operand_failures(failures, reported);
         }
     }
 }
 
 /// A carried conflict reports nothing when it contains every requirement of an earlier
-/// conflict. Process smaller sets first so a carrier cannot hide its cause by arena order.
+/// conflict. Process smaller sets first so a carrier cannot hide its cause by the order the
+/// solver minted its variables in.
 fn group_operand_failures(
     mut failures: Vec<OperandFailure>,
     reported: HashMap<Vec<(TraitObligationId, u8)>, usize>,
@@ -3781,8 +4387,8 @@ fn group_operand_failures(
         .collect()
 }
 
-/// Offer each watched variable that no contribution reached the type it resolves to, and
-/// answer the first obligation that refuses it with the node that placed it.
+/// Offer each of `vars` that is watched and that no contribution reached the type it resolves
+/// to, and answer the first obligation that refuses it with the node that placed it.
 ///
 /// **The check delivery cannot make.** Narrowing acts on what flows into an operand, so an
 /// operand bounded only from above is never offered anything and its obligations stay
@@ -3793,27 +4399,61 @@ fn group_operand_failures(
 /// offered it here as a contribution, and the obligation judges it as it would one that
 /// arrived; one that stays a variable is offered nothing.
 ///
-/// Runs after [`resolve_operand_requirements`], whose deposits are upper bounds too, and before
-/// the emission seal, since it narrows a definition's obligations.
-pub fn deliver_resolutions(
+/// Runs over the program's variables after [`resolve_operand_requirements`], whose deposits are
+/// upper bounds too, and before the emission seal, since it narrows a definition's
+/// obligations. It runs again over a specialization clone's variables once the pin has tied
+/// them to the use's types (`infer::solve::specialize_use`), since coalescing reads the
+/// answers of the clone's obligations.
+pub fn deliver_resolutions<'v>(
+    solver: &mut Solver,
+    vars: impl IntoIterator<Item = &'v Rc<InferVar>>,
     cache: &mut ConstrainCache,
-    resolve: impl Fn(&Type) -> Option<Type>,
+    resolve: impl Fn(&mut Solver, &Type) -> Option<Type>,
 ) -> Result<(), (ConstrainError, provenance::NodeId)> {
-    for var in crate::ccl::infer_var::arena_vars() {
-        let watches = var.watches.borrow().clone();
-        if watches.is_empty() || !var.bounds.borrow().lower().is_empty() {
-            continue;
+    let mut repeated = BTreeMap::new();
+    for var in vars {
+        deliver_resolution(solver, var, cache, &resolve)?;
+        for (obligation, _) in var.watches(solver) {
+            if obligation
+                .candidates
+                .borrow()
+                .iter()
+                .any(|row| row.repeats_parameter())
+            {
+                repeated
+                    .entry(obligation.uid)
+                    .or_insert_with(|| Rc::clone(obligation));
+            }
         }
-        let Some(resolved) = resolve(&Type::Infer(Rc::clone(&var))) else {
-            continue;
-        };
-        if matches!(offered(&resolved), Offered::Unknown) {
-            continue;
-        }
-        for (obligation, pos) in watches {
-            deliver(&obligation, pos, &resolved, None, cache)
-                .map_err(|e| (e, obligation.operator_node_id))?;
-        }
+    }
+    for obligation in repeated.into_values() {
+        obligation
+            .check_repeated_parameters(solver, cache, &resolve)
+            .map_err(|e| (e, obligation.operator_node_id))?;
+    }
+    Ok(())
+}
+
+/// Offer `var`'s resolution to every obligation watching it, if no contribution reached it.
+fn deliver_resolution(
+    solver: &mut Solver,
+    var: &Rc<InferVar>,
+    cache: &mut ConstrainCache,
+    resolve: &impl Fn(&mut Solver, &Type) -> Option<Type>,
+) -> Result<(), (ConstrainError, provenance::NodeId)> {
+    let watches = var.watches(solver).to_vec();
+    if watches.is_empty() || !var.bounds(solver).lower().is_empty() {
+        return Ok(());
+    }
+    let Some(resolved) = resolve(solver, &Type::Infer(Rc::clone(var))) else {
+        return Ok(());
+    };
+    if matches!(offered(&resolved), Offered::Unknown) {
+        return Ok(());
+    }
+    for (obligation, pos) in watches {
+        deliver(solver, &obligation, pos, &resolved, None, cache)
+            .map_err(|e| (e, obligation.operator_node_id))?;
     }
     Ok(())
 }
@@ -3833,7 +4473,7 @@ enum Step {
     /// A function's result. Its *domain* is deliberately not a step — see
     /// [`places_under`].
     Result,
-    /// A history's value (the cell or element a `Mut`/`Feed` handle carries).
+    /// A history's value (the cell or element a `Mut`/`Feed` place carries).
     HistoryValue,
 }
 
@@ -3902,8 +4542,8 @@ fn peel_refinements(ty: &Type) -> &Type {
 /// inference (a self-call is an unbound variable) and `LetRec` is born after it — so
 /// this is a precondition to re-check when recursive definitions arrive, not a live
 /// hazard.
-fn places_under(root: &Rc<InferVar>) -> std::collections::BTreeMap<StepPath, Place> {
-    let mut out: std::collections::BTreeMap<StepPath, Place> = Default::default();
+fn places_under(solver: &mut Solver, root: &Rc<InferVar>) -> BTreeMap<StepPath, Place> {
+    let mut out: BTreeMap<StepPath, Place> = Default::default();
     let mut seen: std::collections::HashSet<(InferVarId, StepPath)> = Default::default();
     let mut frontier = vec![(Rc::clone(root), StepPath::new())];
     while let Some((var, path)) = frontier.pop() {
@@ -3912,7 +4552,7 @@ fn places_under(root: &Rc<InferVar>) -> std::collections::BTreeMap<StepPath, Pla
         }
         let entry = out.entry(path.clone()).or_default();
         entry.vars.push(Rc::clone(&var));
-        for (obligation, pos) in var.watches.borrow().iter() {
+        for (obligation, pos) in var.watches(solver).iter() {
             // An obligation answered by a product is answered off the table, so its
             // `accepted_at` is the untouched row set and intersecting it would deposit a
             // base at a place holding a product ([`TraitObligation::narrow_product`]).
@@ -3935,7 +4575,7 @@ fn places_under(root: &Rc<InferVar>) -> std::collections::BTreeMap<StepPath, Pla
                 entry.reqs.push((Rc::clone(obligation), *pos));
             }
         }
-        for bound in var.bounds.borrow().upper().iter() {
+        for bound in var.bounds(solver).upper().iter() {
             // Refinements are peeled at every step, for the same reason `offered` peels
             // them: `{𝑇 | 𝑝}` constrains a place exactly as `𝑇` does, so a refined
             // bound must not hide the structure underneath it.
@@ -3998,12 +4638,13 @@ fn places_under(root: &Rc<InferVar>) -> std::collections::BTreeMap<StepPath, Pla
                 | Type::Base(_)
                 | Type::UIntRange(_)
                 | Type::Hole
-                | Type::BarrierVar(_)
+                | Type::BarrierHole(_)
                 | Type::SharedHole(_)
                 | Type::DataSource(_)
+                | Type::Undetermined(_)
                 | Type::ChanDom(_, _)
                 | Type::Param(_)
-                | Type::Txn => {}
+                | Type::Txn(_) => {}
                 // A nominal value is opaque: no operation reaches a component of it, so
                 // its arguments name no place inside it.
                 Type::Nominal(..) | Type::Split { .. } => {}
@@ -4033,10 +4674,15 @@ fn places_under(root: &Rc<InferVar>) -> std::collections::BTreeMap<StepPath, Pla
 /// distinct base ceilings have no common value under them. Either way the requirement
 /// cannot be satisfied, and one of the two is what the lattice would have reported.
 ///
-/// Bases only. A structural bound is a different mistake (a tuple where a trait wants a
-/// base) and belongs to `Offered::NotABase`, which narrowing already rejects on arrival.
-fn conflicting_base(var: &Rc<InferVar>, required: &BaseType) -> Option<BaseType> {
-    let bounds = var.bounds.borrow();
+/// Bases only. A non-base lower bound reaches the obligation through `deliver`, which
+/// narrows by it or rejects it ([`Offered`]); this function does not read a non-base upper
+/// bound.
+fn conflicting_base(
+    solver: &mut Solver,
+    var: &Rc<InferVar>,
+    required: &BaseType,
+) -> Option<BaseType> {
+    let bounds = var.bounds(solver);
     bounds
         .lower()
         .iter()
@@ -4044,6 +4690,107 @@ fn conflicting_base(var: &Rc<InferVar>, required: &BaseType) -> Option<BaseType>
         .filter_map(|b| offered_base(&b.ty))
         .find(|base| *base != required)
         .cloned()
+}
+
+/// Base-deposit attempts in the operand sweep, including conflicting attempts.
+#[derive(Default)]
+struct OperandDeposits {
+    attempted: std::collections::HashSet<(InferVarId, BaseType)>,
+}
+
+impl OperandDeposits {
+    fn attempt_count(&self) -> usize {
+        self.attempted.len()
+    }
+
+    /// Ensure the operand takes the base demand at most once, directly or through an upper path.
+    /// An upper variable covers a deposit only after its own attempt; visiting its lower first
+    /// can add a redundant deposit. A failed attempt reports its conflict and covers that path
+    /// as well.
+    fn ensure(
+        &mut self,
+        solver: &mut Solver,
+        var: &Rc<InferVar>,
+        base: &BaseType,
+        cache: &mut ConstrainCache,
+    ) -> Result<(), ConstrainError> {
+        let pair = (var.uid, base.clone());
+        if self.attempted.contains(&pair) || self.entails(solver, var, base) {
+            return Ok(());
+        }
+        self.attempted.insert(pair);
+        let before = solver.infer_vars().len();
+        let result = constrain_subtype(
+            solver,
+            &Type::Infer(Rc::clone(var)),
+            &Type::Base(base.clone()),
+            cache,
+        );
+        if cfg!(debug_assertions) {
+            check_base_deposit_growth(solver, before);
+        }
+        result
+    }
+
+    /// Whether `var` is covered by an attempt on a variable it reaches through upper bounds:
+    /// `var <: 𝑢‹σ›` and `𝑢 <: base` give `var <: base‹σ›`, which is `var <: base`,
+    /// since a substitution leaves a base as it is. Only an edge with nothing on `var`'s side: under
+    /// an elimination there, what lies below the base is the collection's codomain, not `var`.
+    /// Every edge in the path must meet this condition.
+    ///
+    /// Depositing anyway is not just redundant. A suspension `𝑣‹σ›` stands at `𝑣`'s place, so it is
+    /// offered `𝑣`'s deposit, and recording it carries the base down the suspension's lower bound
+    /// under `σ` composed with that bound's own substitutions. The composition suspends on the
+    /// variables its terms' types hold and mints the suspensions, which the next pass finds at the
+    /// same places and deposits on in turn: one more pass per level of a chain of comprehensions,
+    /// each over every variable.
+    fn entails(&self, solver: &Solver, var: &Rc<InferVar>, base: &BaseType) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        let mut pending = vec![Rc::clone(var)];
+        while let Some(current) = pending.pop() {
+            if !seen.insert(current.uid) {
+                continue;
+            }
+            for bound in current.bounds(solver).upper().iter() {
+                if bound.self_subst.is_id()
+                    && let Type::Infer(up) = peel_refinements(&bound.ty)
+                {
+                    if self.attempted.contains(&(up.uid, base.clone())) {
+                        return true;
+                    }
+                    pending.push(Rc::clone(up));
+                }
+            }
+        }
+        false
+    }
+}
+
+/// A bare-base upper constraint can mint suspensions, but not new operand places.
+/// A new suspension has one defining edge in each direction to an older variable,
+/// no watches of its own, and no additional upper bounds except bases.
+fn check_base_deposit_growth(solver: &Solver, before: usize) {
+    for var in &solver.infer_vars()[before..] {
+        let bounds = var.bounds(solver);
+        let mut nonbase_uppers = bounds
+            .upper()
+            .iter()
+            .filter(|b| !matches!(b.ty, Type::Base(_)));
+        let valid = var.watches(solver).is_empty()
+            && matches!(bounds.lower().as_slice(), [lower]
+                if lower.self_subst.is_id()
+                    && matches!(&lower.ty, Type::Infer(source) if source.uid < var.uid)
+                    && nonbase_uppers.next().is_some_and(|upper|
+                        upper.self_subst.is_id()
+                            && upper.ty == lower.ty
+                            && upper.ty_subst == lower.ty_subst)
+                    && nonbase_uppers.next().is_none());
+        assert!(
+            valid,
+            "a base deposit minted an independent operand variable {:?}",
+            var.uid
+        );
+    }
 }
 
 /// Queue `ty` one `step` below `path`, if it is a variable once refinements are peeled.
@@ -4056,15 +4803,16 @@ fn descend(ty: &Type, path: &StepPath, step: Step, frontier: &mut Vec<(Rc<InferV
 }
 
 fn resolve_pass(
+    solver: &mut Solver,
     vars: &[Rc<InferVar>],
     cache: &mut ConstrainCache,
-    deposited: &mut std::collections::HashSet<(InferVarId, BaseType)>,
+    deposits: &mut OperandDeposits,
     failed: &mut std::collections::HashSet<Vec<InferVarId>>,
     failures: &mut Vec<OperandFailure>,
     reported: &mut HashMap<Vec<(TraitObligationId, u8)>, usize>,
 ) {
     for root in vars {
-        for place in places_under(root).into_values() {
+        for place in places_under(solver, root).into_values() {
             if place.reqs.is_empty() {
                 continue;
             }
@@ -4157,6 +4905,10 @@ fn resolve_pass(
                         failures.push(OperandFailure::Unsatisfiable { vars, requirements });
                     }
                 }
+                // A nominal type at any arguments determines no one type, so there is nothing
+                // to deposit; the instance an obligation selects states its own types
+                // ([`TraitObligation::try_select`]).
+                [InstanceHead::Nominal(_)] => {}
                 // Exactly one base left: the requirements *determine* this value, so say
                 // so on the lattice rather than keeping it to ourselves. This is the
                 // write-back that makes `λ 𝑥 → 𝑥 + 1` infer `Int ⇒ Int` instead of
@@ -4169,10 +4921,6 @@ fn resolve_pass(
                 // it states what may flow in, which is exactly what the requirement
                 // says. It adds no lower bound, so a genuinely under-connected value is
                 // still under-determined afterwards.
-                // A nominal type at any arguments determines no one type, so there is nothing
-                // to deposit; the instance an obligation selects states its own types
-                // ([`TraitObligation::try_select`]).
-                [InstanceHead::Nominal(_)] => {}
                 [InstanceHead::Base(only)] => {
                     // Read the lattice before writing to it, for every variable at the
                     // place. `constrain_subtype` *records* a bound rather than checking it
@@ -4184,7 +4932,7 @@ fn resolve_pass(
                     if let Some(found) = place
                         .vars
                         .iter()
-                        .find_map(|var| conflicting_base(var, only))
+                        .find_map(|var| conflicting_base(solver, var, only))
                     {
                         failed.insert(key);
                         failures.push(OperandFailure::ContradictsBound {
@@ -4196,13 +4944,7 @@ fn resolve_pass(
                         continue;
                     }
                     for var in &place.vars {
-                        if !deposited.insert((var.uid, (*only).clone())) {
-                            continue;
-                        }
-                        let deposit = Type::Base((*only).clone());
-                        if let Err(error) =
-                            constrain_subtype(&Type::Infer(Rc::clone(var)), &deposit, cache)
-                        {
+                        if let Err(error) = deposits.ensure(solver, var, only, cache) {
                             failures.push(OperandFailure::Conflict {
                                 vars: blame(),
                                 error,
@@ -4222,7 +4964,7 @@ fn resolve_pass(
                     // with one row, which determines `𝑏` next round.
                     for (obligation, pos) in &place.reqs {
                         let head = InstanceHead::Base(only.clone());
-                        if let Err(error) = obligation.narrow(*pos, &head, cache) {
+                        if let Err(error) = obligation.narrow(solver, *pos, &head, cache) {
                             debug_assert!(
                                 false,
                                 "narrowing by a base the intersection just proved \
@@ -4296,26 +5038,24 @@ pub enum OperandFailure {
 
 /// What a bound contribution tells a trait about the position it landed on.
 ///
-/// The distinction between the last two variants is the whole point. Both narrow
-/// nothing, but for opposite reasons: one is a position the program has not
-/// determined *yet*, and one is determined, at a type no instance accepts.
-/// Treating them alike is what let `(1, 2) == (3, 4)` type-check — a tuple narrows
-/// nothing, and a trait with no associated type has nothing left unresolved for a
-/// later wall to catch, so the program passed.
+/// `offer` is the one place that picks the narrowing for a contribution. `Unknown` narrows
+/// nothing. At an operand position where a candidate takes any type ([`InstanceHead::Any`]), a
+/// `Product`, `NotABase`, `Param` or `Family` contribution keeps those candidates and the
+/// assumptions stating that type (`TraitObligation::narrow_to_variables`). An argument position
+/// is narrowed by `TraitObligation::narrow_arg` instead.
 pub enum Offered<'a> {
     /// A base leaf, with refinements peeled — the fact narrowing consumes.
     Base(&'a BaseType),
-    /// Nothing known here yet: an inference variable, a hole, or a transient handle
+    /// Nothing known here yet: an inference variable, a hole, or a transient place type
     /// whose payload arrives separately (a `Feed`; a `Mut` is dereferenced before the
     /// variable arms, so it never reaches a watch).
     Unknown,
     /// A determined **product** — a tuple or a record.
     ///
-    /// No instance keys on one ([`TraitInstance::heads`] are bases and nominal types), so a
-    /// product is
-    /// answered structurally or not at all: a
-    /// [structural](Trait::is_structural) trait decomposes it into one obligation per
-    /// component, and every other trait rejects it as [`NotABase`](Self::NotABase) does.
+    /// At an operand position where no candidate takes any type,
+    /// `TraitObligation::narrow_product` answers it by an assumption stating that product or
+    /// by the comparison rule of a [structural](Trait::is_structural) trait, and rejects it in
+    /// every other case.
     Product(&'a Type),
     /// A determined nominal type. A row keys on its declaration as
     /// [`InstanceHead::Nominal`].
@@ -4323,18 +5063,22 @@ pub enum Offered<'a> {
     /// A determined type that is neither a base leaf, a product nor a nominal type — a
     /// variant or a function.
     ///
-    /// Every instance is keyed on a base or a nominal type ([`TraitInstance::heads`]), so
-    /// nothing in
-    /// any table accepts it and the requirement fails here rather than silently
-    /// going unresolved. That the tables hold only bases is their *content*, not a
-    /// property of resolution: giving `Equatable` a variant would add rows, and
-    /// would split this variant into the shapes a row can key on — it would not
-    /// change how narrowing works.
+    /// At an operand position where no candidate takes any type, the requirement fails here
+    /// (`TraitObligation::reject`) rather than going unresolved. The exception is a data
+    /// function, which is a structural collection that [`offered`] maps to `NotABase`. For a
+    /// trait that [reads collections](Trait::reads_collections), `offer` sends a structural
+    /// collection to `TraitObligation::narrow_collection` before reading `offered`, and the
+    /// collection rule answers it there.
     NotABase,
     /// A type parameter, inside the definition that declares it. It supports what
     /// its bound supports, and nothing if it has none
     /// (`src/ccl/design/type-parameters.md`, "Obligations under assumptions").
     Param(&'a Rc<TypeParam>),
+    /// A family parameter applied to terms, `V(k)`, inside the definition that declares it. It
+    /// supports what a requirement under `forall` states of its values, read at its terms, and
+    /// otherwise what the bound on its values supports
+    /// (`src/ccl/design/type-parameters.md`, "Obligations under assumptions").
+    Family(&'a crate::ccl::ty::FamilyApp),
 }
 
 /// `product` with every component's refinements peeled, recursively through nested products.
@@ -4423,6 +5167,37 @@ pub(crate) fn product_components(product: &Type) -> Vec<Type> {
     }
 }
 
+/// The payload comparisons a pair of variants requires. A tag present in only one
+/// operand needs an equatable payload all the same.
+pub(in crate::ccl::infer) fn variant_payload_pairs<'a>(
+    a: &'a Type,
+    b: &'a Type,
+) -> Option<Vec<[&'a Type; 2]>> {
+    let (Type::Variant(left, _), Type::Variant(right, _)) =
+        (a.peel_refinements(), b.peel_refinements())
+    else {
+        return None;
+    };
+    let pairs = left
+        .iter()
+        .map(|(tag, payload)| {
+            let other = right
+                .iter()
+                .find(|(k, _)| k == tag)
+                .map(|(_, t)| t)
+                .unwrap_or(payload);
+            [payload, other]
+        })
+        .chain(
+            right
+                .iter()
+                .filter(|(tag, _)| !left.iter().any(|(k, _)| k == tag))
+                .map(|(_, payload)| [payload, payload]),
+        )
+        .collect();
+    Some(pairs)
+}
+
 /// What `ty` offers a trait.
 ///
 /// Refinements are peeled here and nowhere else, which is the whole of "a refinement
@@ -4444,6 +5219,7 @@ pub fn offered(ty: &Type) -> Offered<'_> {
         // A nominal type satisfies the traits its module's instances name.
         Type::Nominal(decl, _) => Offered::Nominal(decl),
         Type::Param(param) => Offered::Param(param),
+        Type::FamilyApp(app) => Offered::Family(app),
         // Everything else is either a variable, a placeholder, or a carrier whose
         // payload reaches the watch by another route.
         _ => Offered::Unknown,
@@ -4463,7 +5239,11 @@ pub fn offered_head(ty: &Type) -> Option<InstanceHead> {
     match offered(ty) {
         Offered::Base(b) => Some(InstanceHead::Base(b.clone())),
         Offered::Nominal(decl) => Some(InstanceHead::Nominal(Rc::clone(decl))),
-        Offered::Unknown | Offered::Product(_) | Offered::NotABase | Offered::Param(_) => None,
+        Offered::Unknown
+        | Offered::Product(_)
+        | Offered::NotABase
+        | Offered::Param(_)
+        | Offered::Family(_) => None,
     }
 }
 
@@ -4483,27 +5263,31 @@ pub fn offered_head(ty: &Type) -> Option<InstanceHead> {
 /// So the watch follows the edge, in the direction information flows: down, to the
 /// variables feeding the watched one. This is what a var-var kind edge does
 /// (`constrain_fun_kind`, recorded on both sides) — a kind force propagates along stored
-/// links for the same
-/// reason, and for kinds it is the only mechanism because a force is a flag rather
-/// than a bound.
+/// links for the same reason, and for kinds it is the only mechanism because a force is
+/// a flag rather than a bound.
 ///
 /// Recursion is bounded by the watch set only ever growing: a variable that gains
 /// nothing new stops the walk, which is what makes this safe on the cyclic bound
 /// graph a recurrence produces.
+///
+/// `into` takes a type in `lower`'s frame to `upper`'s, the edge's substitution: a family
+/// application `lower` carries reads terms, which the obligation reads where `upper` stands.
 pub(super) fn link_watches(
+    solver: &mut Solver,
     lower: &Rc<InferVar>,
     upper: &Rc<InferVar>,
+    into: &crate::ccl::subst::Subst,
     cache: &mut ConstrainCache,
 ) -> Result<(), ConstrainError> {
     let incoming = {
-        let watches = upper.watches.borrow();
+        let watches = upper.watches(solver);
         if watches.is_empty() {
             return Ok(());
         }
-        watches.clone()
+        watches.to_vec()
     };
     let added: Vec<(Rc<TraitObligation>, u8)> = {
-        let mut watches = lower.watches.borrow_mut();
+        let watches = lower.watches_mut(solver);
         incoming
             .into_iter()
             .filter(|(ob, pos)| {
@@ -4518,104 +5302,84 @@ pub(super) fn link_watches(
     if added.is_empty() {
         return Ok(());
     }
+    for (obligation, pos) in &added {
+        let frame = crate::ccl::subst::Subst::then(solver, into, &obligation.frame_of(*pos, upper));
+        if !frame.is_id() {
+            obligation
+                .frames
+                .borrow_mut()
+                .insert((*pos, lower.uid), frame);
+        }
+    }
 
     // Whatever `lower` already carries is information the obligation has not been
-    // offered — it arrived before the edge existed. A type parameter is replayed
-    // with the bases: missing one would leave an operator on an unbounded parameter
-    // unchecked.
-    let (known, params, products, collections, nominal_above, below, barriers_below) = {
-        let bounds = lower.bounds.borrow();
-        let known: Vec<(Type, Option<crate::ccl::infer_var::Origin>)> = bounds
-            .lower()
+    // offered — it arrived before the edge existed. Each lower bound that is not a variable
+    // is delivered as `notify_lower` delivers one arriving later, and `offer` decides what
+    // it says to the obligation. A variable below `lower` gains the watch in turn.
+    let (contributions, above, below, barriers_below) = {
+        let (lowers, uppers) = {
+            let bounds = lower.bounds(solver);
+            (Rc::clone(bounds.lower()), Rc::clone(bounds.upper()))
+        };
+        let contributions: Vec<(Type, Option<crate::ccl::infer_var::Origin>)> = lowers
             .iter()
-            .filter(|b| offered_head(&b.ty).is_some())
-            .map(|b| (b.ty.clone(), b.origin))
+            .filter(|b| !matches!(b.ty, Type::Infer(_)))
+            // A family application reads terms, rendered where `lower` stands and read by each
+            // obligation in its operand's frame ([`deliver_in_frame`]).
+            .map(|b| match &b.ty {
+                Type::FamilyApp(_) => (
+                    b.render_subst(solver)
+                        .copying(crate::ccl::Ids::Kept)
+                        .apply_type_in(solver, &b.ty),
+                    b.origin,
+                ),
+                _ => (b.ty.clone(), b.origin),
+            })
             .collect();
-        let params: Vec<(Type, Option<crate::ccl::infer_var::Origin>)> = bounds
-            .lower()
-            .iter()
-            .filter(|b| matches!(offered(&b.ty), Offered::Param(_)))
-            .map(|b| (b.ty.clone(), b.origin))
-            .collect();
-        // A product no product rule reads is refused as it is when it arrives after the edge: a
-        // record reaching `Orderable`, the keys of a map an ordered loop runs over.
-        let products: Vec<(Type, Option<crate::ccl::infer_var::Origin>)> = bounds
-            .lower()
-            .iter()
-            .filter(|b| matches!(offered(&b.ty), Offered::Product(_)))
-            .map(|b| (b.ty.clone(), b.origin))
-            .collect();
-        // A collection offers no head, and the collection rule reads it all the same, from
-        // either side ([`notify_upper`]).
-        let collections: Vec<(Type, Option<crate::ccl::infer_var::Origin>)> = bounds
-            .lower()
-            .iter()
-            .chain(bounds.upper().iter())
-            .filter(|b| is_structural_collection(&b.ty))
-            .map(|b| (b.ty.clone(), b.origin))
-            .collect();
-        // A method call reads a nominal type from above too ([`notify_upper`]).
-        let nominal_above: Vec<(Type, Option<crate::ccl::infer_var::Origin>)> = bounds
-            .upper()
-            .iter()
-            .filter(|b| matches!(b.ty.peel_refinements(), Type::Nominal(..)))
-            .map(|b| (b.ty.clone(), b.origin))
-            .collect();
-        let below: Vec<Rc<InferVar>> = bounds
-            .lower()
+        // An obligation that reads upper bounds reads `lower`'s as [`notify_upper`] delivers
+        // them.
+        let above: Vec<(Type, Option<crate::ccl::infer_var::Origin>)> =
+            uppers.iter().map(|b| (b.ty.clone(), b.origin)).collect();
+        let below: Vec<(Rc<InferVar>, crate::ccl::subst::Subst)> = lowers
             .iter()
             .filter_map(|b| match &b.ty {
-                Type::Infer(v) => Some(Rc::clone(v)),
+                Type::Infer(v) if !v.is_barrier() => Some((Rc::clone(v), b.render_subst(solver))),
                 _ => None,
             })
             .collect();
-        let barriers_below: Vec<Rc<BarrierVar>> = bounds
-            .lower()
+        let barriers_below: Vec<Rc<InferVar>> = lowers
             .iter()
             .filter_map(|b| match &b.ty {
-                Type::BarrierVar(barrier) => Some(Rc::clone(barrier)),
+                Type::Infer(barrier) if barrier.is_barrier() => Some(Rc::clone(barrier)),
                 _ => None,
             })
             .collect();
-        (
-            known,
-            params,
-            products,
-            collections,
-            nominal_above,
-            below,
-            barriers_below,
-        )
+        (contributions, above, below, barriers_below)
     };
     for (obligation, pos) in &added {
-        for (known, origin) in &known {
-            deliver(obligation, *pos, known, *origin, cache)?;
+        for (contribution, origin) in &contributions {
+            deliver_in_frame(
+                solver,
+                obligation,
+                *pos,
+                lower,
+                contribution,
+                *origin,
+                cache,
+            )?;
         }
-        for (param, origin) in &params {
-            deliver(obligation, *pos, param, *origin, cache)?;
-        }
-        for (product, origin) in &products {
-            if !obligation.trait_.admits_product(product) {
-                deliver(obligation, *pos, product, *origin, cache)?;
-            }
-        }
-        if obligation.trait_.reads_collections() {
-            for (collection, origin) in &collections {
-                deliver(obligation, *pos, collection, *origin, cache)?;
-            }
-        }
-        if obligation.trait_.is_method() {
-            for (nominal, origin) in &nominal_above {
-                deliver(obligation, *pos, nominal, *origin, cache)?;
+        for (bound, origin) in &above {
+            if reads_upper(solver, obligation, bound) {
+                deliver(solver, obligation, *pos, bound, *origin, cache)?;
             }
         }
     }
     // Transitivity: anything flowing into `lower` flows into `upper` too.
-    for v in below {
-        link_watches(&v, lower, cache)?;
+    for (v, into) in below {
+        link_watches(solver, &v, lower, &into, cache)?;
     }
     for barrier in barriers_below {
-        link_barrier_watches(&barrier, lower, cache)?;
+        link_barrier_watches(solver, &barrier, lower, cache)?;
     }
     Ok(())
 }
@@ -4631,13 +5395,14 @@ pub(super) fn link_watches(
 /// obligations. Lower bounds arriving after the edge are delivered by
 /// [`notify_barrier_lower`].
 pub(super) fn link_barrier_watches(
-    lower: &Rc<BarrierVar>,
+    solver: &mut Solver,
+    lower: &Rc<InferVar>,
     upper: &Rc<InferVar>,
     cache: &mut ConstrainCache,
 ) -> Result<(), ConstrainError> {
-    let incoming = upper.watches.borrow().clone();
+    let incoming = upper.watches(solver).to_vec();
     let added: Vec<(Rc<TraitObligation>, u8)> = {
-        let mut watches = lower.watches.borrow_mut();
+        let watches = lower.watches_mut(solver);
         incoming
             .into_iter()
             .filter(|(ob, pos)| {
@@ -4653,10 +5418,10 @@ pub(super) fn link_barrier_watches(
         return Ok(());
     }
     // Snapshot: a delivery re-enters `constrain_go`, which can add a lower bound here.
-    let lowers = lower.lowers.borrow().clone();
+    let lowers = lower.bounds(solver).lower().to_vec();
     for (obligation, pos) in &added {
         for bound in &lowers {
-            deliver(obligation, *pos, &bound.ty, bound.origin, cache)?;
+            deliver(solver, obligation, *pos, &bound.ty, bound.origin, cache)?;
         }
     }
     Ok(())
@@ -4666,14 +5431,15 @@ pub(super) fn link_barrier_watches(
 /// it: the counterpart of [`notify_lower`] for the barrier variable's lower-bound arm in
 /// `constrain_go`.
 pub(super) fn notify_barrier_lower(
-    barrier: &Rc<BarrierVar>,
+    solver: &mut Solver,
+    barrier: &Rc<InferVar>,
     contribution: &Type,
     cache: &mut ConstrainCache,
 ) -> Result<(), ConstrainError> {
     // Snapshot: a deposit re-enters `constrain_go`, which can append watches.
-    let watches = barrier.watches.borrow().clone();
+    let watches = barrier.watches(solver).to_vec();
     for (obligation, pos) in watches {
-        deliver(&obligation, pos, contribution, None, cache)?;
+        deliver(solver, &obligation, pos, contribution, None, cache)?;
     }
     Ok(())
 }
@@ -4687,22 +5453,47 @@ pub(super) fn notify_barrier_lower(
 /// morphism the solver can compose. Materializing the bound into the holder's frame
 /// would cost a walk and change nothing.
 pub(super) fn notify_lower(
+    solver: &mut Solver,
     var: &Rc<InferVar>,
     contribution: &Type,
     cache: &mut ConstrainCache,
 ) -> Result<(), ConstrainError> {
     // Snapshot: a deposit re-enters `constrain_go`, which can append watches.
     let watches = {
-        let watches = var.watches.borrow();
+        let watches = var.watches(solver);
         if watches.is_empty() {
             return Ok(());
         }
-        watches.clone()
+        watches.to_vec()
     };
     for (obligation, pos) in watches {
-        deliver(&obligation, pos, contribution, None, cache)?;
+        deliver_in_frame(solver, &obligation, pos, var, contribution, None, cache)?;
     }
     Ok(())
+}
+
+/// [`deliver`] `contribution`, a type in `var`'s frame, read in the frame of the operand at
+/// `pos`: a family application's terms are renamed by the edges the watch was carried down
+/// ([`TraitObligation::frames`]). Every other contribution offers what it offers in any frame.
+fn deliver_in_frame(
+    solver: &mut Solver,
+    obligation: &Rc<TraitObligation>,
+    pos: u8,
+    var: &InferVar,
+    contribution: &Type,
+    value: Option<crate::ccl::infer_var::Origin>,
+    cache: &mut ConstrainCache,
+) -> Result<(), ConstrainError> {
+    if let Type::FamilyApp(_) = contribution.peel_refinements() {
+        let frame = obligation.frame_of(pos, var);
+        if !frame.is_id() {
+            let at = frame
+                .copying(crate::ccl::Ids::Kept)
+                .apply_type_in(solver, contribution);
+            return deliver(solver, obligation, pos, &at, value, cache);
+        }
+    }
+    deliver(solver, obligation, pos, contribution, value, cache)
 }
 
 /// Deliver an upper bound to every obligation watching `var` that reads it: one that reads
@@ -4716,28 +5507,30 @@ pub(super) fn notify_lower(
 /// above the receiver settles that the same way: only a nominal type is below it
 /// (`src/ccl/design/nominal-types.md`, "Method calls").
 pub(super) fn notify_upper(
+    solver: &mut Solver,
     var: &Rc<InferVar>,
     bound: &Type,
     cache: &mut ConstrainCache,
 ) -> Result<(), ConstrainError> {
-    let reads = if is_structural_collection(bound) {
-        Trait::reads_collections
-    } else if matches!(bound.peel_refinements(), Type::Nominal(..)) {
-        Trait::is_method
-    } else {
-        return Ok(());
-    };
     let watches: Vec<(Rc<TraitObligation>, u8)> = var
-        .watches
-        .borrow()
+        .watches(solver)
         .iter()
-        .filter(|(obligation, _)| reads(&obligation.trait_))
+        .filter(|(obligation, _)| reads_upper(solver, obligation, bound))
         .cloned()
         .collect();
     for (obligation, pos) in watches {
-        deliver(&obligation, pos, bound, None, cache)?;
+        deliver(solver, &obligation, pos, bound, None, cache)?;
     }
     Ok(())
+}
+
+/// Whether `obligation` reads the upper bound `bound` of a variable it watches: a structural
+/// collection or a place where it reads collections or places, and a nominal type where it is
+/// a method call ([`notify_upper`]).
+fn reads_upper(solver: &Solver, obligation: &TraitObligation, bound: &Type) -> bool {
+    (obligation.trait_.reads_collections() && is_structural_collection(solver, bound))
+        || (obligation.trait_.reads_places() && bound.is_place())
+        || (obligation.trait_.is_method() && matches!(bound.peel_refinements(), Type::Nominal(..)))
 }
 
 /// Offer `contribution` to `obligation` at position `pos`.
@@ -4745,13 +5538,14 @@ pub(super) fn notify_upper(
 /// A type parameter offers its bound: a value of a bounded parameter's type is a
 /// value of its bound's type. An unbounded parameter supports no trait.
 fn deliver(
+    solver: &mut Solver,
     obligation: &Rc<TraitObligation>,
     pos: u8,
     contribution: &Type,
     value: Option<crate::ccl::infer_var::Origin>,
     cache: &mut ConstrainCache,
 ) -> Result<(), ConstrainError> {
-    let delivered = offer(obligation, pos, contribution, cache);
+    let delivered = offer(solver, obligation, pos, contribution, cache);
     // The obligation is the demand a contribution failed: an edge a deposit drew
     // further in, failing first, has already recorded its own.
     if delivered.is_err() {
@@ -4763,53 +5557,62 @@ fn deliver(
 
 /// [`deliver`]'s reading of `contribution` at position `pos`.
 fn offer(
+    solver: &mut Solver,
     obligation: &Rc<TraitObligation>,
     pos: u8,
     contribution: &Type,
     cache: &mut ConstrainCache,
 ) -> Result<(), ConstrainError> {
     if obligation.is_arg_slot(pos) {
-        return obligation.narrow_arg(pos, contribution, cache);
+        return obligation.narrow_arg(solver, pos, contribution, cache);
     }
-    if obligation.trait_.reads_collections()
-        && !obligation.has_variable_at(pos)
-        && is_structural_collection(contribution)
+    if !obligation.has_variable_at(pos)
+        && ((obligation.trait_.reads_collections()
+            && is_structural_collection(solver, contribution))
+            || (obligation.trait_.reads_places() && contribution.is_place()))
     {
-        return obligation.narrow_collection(pos, contribution, cache);
+        return obligation.narrow_structural(solver, pos, contribution, cache);
     }
     match offered(contribution) {
         // A type variable standing as a candidate's whole operand takes what no head names.
-        Offered::Product(_) | Offered::NotABase | Offered::Param(_)
+        Offered::Product(_) | Offered::NotABase | Offered::Param(_) | Offered::Family(_)
             if obligation.has_variable_at(pos) =>
         {
-            obligation.narrow_to_variables(pos, contribution, cache)
+            obligation.narrow_to_variables(solver, pos, contribution, cache)
         }
-        Offered::Base(base) => obligation.narrow(pos, &InstanceHead::Base(base.clone()), cache),
+        Offered::Base(base) => {
+            obligation.narrow(solver, pos, &InstanceHead::Base(base.clone()), cache)
+        }
         // A nominal type narrows by its declaration, then by its arguments where the
         // instances left tell apart by them.
         Offered::Nominal(decl) => obligation
-            .narrow(pos, &InstanceHead::Nominal(Rc::clone(decl)), cache)
+            .narrow(solver, pos, &InstanceHead::Nominal(Rc::clone(decl)), cache)
             .and_then(|()| match contribution.peel_refinements() {
-                Type::Nominal(decl, args) => obligation.expand(pos, decl, args, cache),
+                Type::Nominal(decl, args) => obligation.expand(solver, pos, decl, args, cache),
                 _ => Ok(()),
             }),
-        Offered::Product(product) => obligation.narrow_product(pos, product, cache),
+        Offered::Product(product) => obligation.narrow_product(solver, pos, product, cache),
+        Offered::NotABase
+            if obligation.trait_.admits_variant()
+                && matches!(contribution.peel_refinements(), Type::Variant(..)) =>
+        {
+            obligation.narrow_variant(solver, pos, contribution.peel_refinements(), cache)
+        }
         Offered::NotABase => obligation.reject(pos, contribution),
-        Offered::Param(param) => obligation.narrow_param(pos, param, cache),
+        Offered::Param(param) => obligation.narrow_param(solver, pos, param, cache),
+        Offered::Family(app) => obligation.narrow_family(solver, pos, app, cache),
         Offered::Unknown => Ok(()),
     }
 }
 
 /// Whether `ty`, refinements peeled, is a structural collection: a data function, a sum over
-/// one, or a feed handle, which reads as its collection. A function whose kind is not settled
+/// one. A function whose kind is not settled
 /// yet counts, and a compute function does not: a function that is only called is no collection.
-pub fn is_structural_collection(ty: &Type) -> bool {
+pub fn is_structural_collection(solver: &Solver, ty: &Type) -> bool {
     match ty.peel_refinements() {
-        Type::Fun { fun_kind, .. } => fun_kind.resolved() != crate::ccl::ty::KindPin::Compute,
-        Type::History {
-            history_kind: crate::ccl::HistoryKind::Append,
-            ..
-        } => true,
+        Type::Fun { fun_kind, .. } => {
+            fun_kind.resolved_in(solver) != crate::ccl::ty::KindPin::Compute
+        }
         _ => false,
     }
 }
@@ -4836,6 +5639,7 @@ fn type_at<'t>(ty: &'t Type, path: &[u8]) -> Option<&'t Type> {
 /// conditions are no deeper than its head and shallower unless they name an earlier trait
 /// (`src/ccl/design/type-inference.md`, "An instance's conditions end").
 pub fn entailed(
+    solver: &mut Solver,
     requirement: &TraitRequirement,
     assumptions: &[Rc<TraitRequirement>],
     table: &InstanceTable,
@@ -4843,13 +5647,13 @@ pub fn entailed(
     let args: Vec<Type> = requirement
         .args
         .iter()
-        .map(crate::ccl::ccl_utils::strip_refinements)
+        .map(|x| crate::ccl::ccl_utils::strip_refinements_in(solver, x))
         .collect();
-    let assoc_agrees = |stated: &dyn Fn(&Assoc) -> Option<Type>| {
+    let assoc_agrees = |solver: &mut Solver, stated: &dyn Fn(&Assoc) -> Option<Type>| {
         requirement.assoc.iter().all(|(name, t)| {
             stated(name).is_none_or(|s| {
-                crate::ccl::ccl_utils::strip_refinements(&s)
-                    == crate::ccl::ccl_utils::strip_refinements(t)
+                crate::ccl::ccl_utils::strip_refinements_in(solver, &s)
+                    == crate::ccl::ccl_utils::strip_refinements_in(solver, t)
             })
         })
     };
@@ -4857,11 +5661,28 @@ pub fn entailed(
         a.trait_ == requirement.trait_
             && a.args
                 .iter()
-                .map(crate::ccl::ccl_utils::strip_refinements)
+                .map(|x| crate::ccl::ccl_utils::strip_refinements_in(solver, x))
                 .eq(args.iter().cloned())
-            && assoc_agrees(&|n| a.assoc_ty(n).cloned())
+            && assoc_agrees(solver, &|n| a.assoc_ty(n).cloned())
     }) {
         return true;
+    }
+    if requirement.trait_.admits_variant()
+        && let [a, b] = args.as_slice()
+        && let Some(pairs) = variant_payload_pairs(a, b)
+    {
+        return pairs.into_iter().all(|pair| {
+            let at_payload = TraitRequirement {
+                trait_: requirement.trait_.clone(),
+                args: pair.into_iter().cloned().collect(),
+                terms: Vec::new(),
+                effect_assoc: Vec::new(),
+                assoc: Vec::new(),
+                binders: Vec::new(),
+                at: requirement.at,
+            };
+            entailed(solver, &at_payload, assumptions, table)
+        });
     }
     if let Some(first) = args.first()
         && matches!(first, Type::Tuple(_) | Type::Record(_))
@@ -4885,18 +5706,20 @@ pub fn entailed(
                 terms: Vec::new(),
                 effect_assoc: Vec::new(),
                 assoc: Vec::new(),
+                binders: Vec::new(),
                 at: requirement.at,
             };
-            entailed(&at_field, assumptions, table)
+            entailed(solver, &at_field, assumptions, table)
         });
     }
     table.instances(&requirement.trait_).iter().any(|i| {
-        i.bind(&args).is_some_and(|bound| {
-            assoc_agrees(&|n| i.assoc_ty(n).map(|t| replace_params(&t, &bound)))
-                && i.requires.iter().all(|r| {
-                    let r = r.map_types(|t| replace_params(t, &bound));
-                    entailed(&r, assumptions, table)
-                })
+        i.bind(solver, &args).is_some_and(|bound| {
+            assoc_agrees(solver, &|n| {
+                i.assoc_ty(n).map(|t| replace_params(&t, &bound))
+            }) && i.requires.iter().all(|r| {
+                let r = r.map_types(|t| replace_params(t, &bound));
+                entailed(solver, &r, assumptions, table)
+            })
         })
     })
 }
@@ -4927,33 +5750,32 @@ mod tests {
     /// refinement template.
     fn operands() -> Vec<TypedExpr> {
         vec![
-            TypedExpr::lit(crate::ccl::Lit::Int(1)),
-            TypedExpr::lit(crate::ccl::Lit::Int(2)),
+            TypedExpr::lit(crate::ccl::Lit::int(1)),
+            TypedExpr::lit(crate::ccl::Lit::int(2)),
         ]
     }
 
     #[test]
-    fn copied_requirements_release_their_ancestors_with_the_arena() {
+    fn copied_requirements_release_their_ancestors_with_the_solver() {
         let (original, copied) = {
-            let _arena = crate::ccl::infer::InferArena::new();
+            let solver = &mut Solver::new();
             let node = provenance::NodeId::fresh();
-            let original_value = fresh_var(0);
-            let copied_value = fresh_var(0);
+            let original_value = fresh_var(solver, 0);
+            let copied_value = fresh_var(solver, 0);
+            let instances = Rc::new(crate::ccl::lower::std_instances());
             let original = TraitObligation::new(
-                Trait::addable(),
-                vec![(Assoc::Output, original_value.clone())],
+                &instances,
+                instances.std_trait(StdTrait::Addable),
+                vec![(Assoc::output(), original_value.clone())],
                 node,
                 crate::ccl::infer_var::Origin::Node(node),
             );
-            original.watch(&original_value, 0);
-            let copied = TraitObligation::new_from(&original);
+            original.watch(solver, &original_value, 0);
+            let copied = TraitObligation::new_from(solver, &original);
             copied.set_assoc_types(vec![copied_value.clone()]);
-            copied.watch(&copied_value, 0);
+            copied.watch(solver, &copied_value, 0);
             (Rc::downgrade(&original), Rc::downgrade(&copied))
         };
-        // The debug audit retains its own handles until the next run starts.
-        #[cfg(debug_assertions)]
-        clear_watch_log();
         assert!(original.upgrade().is_none());
         assert!(copied.upgrade().is_none());
     }
@@ -4964,26 +5786,28 @@ mod tests {
     #[case(&[(0, BaseType::Int), (1, BaseType::Int)])]
     #[case(&[(1, BaseType::Int), (0, BaseType::Int)])]
     fn narrowing_is_order_independent(#[case] steps: &[(u8, BaseType)]) {
+        let solver = &mut Solver::new();
         let node_id = provenance::NodeId::fresh();
-        let out = fresh_var(0);
+        let out = fresh_var(solver, 0);
+        let instances = Rc::new(crate::ccl::lower::std_instances());
         let ob = TraitObligation::new(
-            Trait::addable(),
-            vec![(Assoc::Output, out.clone())],
+            &instances,
+            instances.std_trait(StdTrait::Addable),
+            vec![(Assoc::output(), out.clone())],
             node_id,
             crate::ccl::infer_var::Origin::Node(node_id),
         );
         let mut cache = ConstrainCache::new();
 
         for (pos, base) in steps {
-            ob.narrow(*pos, &InstanceHead::Base(base.clone()), &mut cache)
+            ob.narrow(solver, *pos, &InstanceHead::Base(base.clone()), &mut cache)
                 .expect("Int + Int is addable");
         }
 
         assert_eq!(ob.candidates().len(), 1);
         let Type::Infer(v) = &out else { unreachable!() };
         assert!(
-            v.bounds
-                .borrow()
+            v.bounds(solver)
                 .lower()
                 .iter()
                 .any(|b| b.ty.peel_refinements() == &Type::Base(BaseType::Int)),
@@ -4996,22 +5820,25 @@ mod tests {
     /// operand, which stays open for a future heterogeneous instance.
     #[test]
     fn one_known_operand_settles_an_agreed_output() {
+        let solver = &mut Solver::new();
         let node_id = provenance::NodeId::fresh();
-        let out = fresh_var(0);
+        let out = fresh_var(solver, 0);
+        let instances = Rc::new(crate::ccl::lower::std_instances());
         let ob = TraitObligation::new(
-            Trait::addable(),
-            vec![(Assoc::Output, out.clone())],
+            &instances,
+            instances.std_trait(StdTrait::Addable),
+            vec![(Assoc::output(), out.clone())],
             node_id,
             crate::ccl::infer_var::Origin::Node(node_id),
         );
         let mut cache = ConstrainCache::new();
 
-        ob.narrow(1, &InstanceHead::Base(BaseType::Int), &mut cache)
+        ob.narrow(solver, 1, &InstanceHead::Base(BaseType::Int), &mut cache)
             .expect("Int is addable");
 
         assert!(
             matches!(
-                ob.agreed_assoc(&Assoc::Output),
+                ob.agreed_assoc(&Assoc::output()),
                 Some(Type::Base(BaseType::Int))
             ),
             "(Int, Int) ⇝ Int is the only row left, so its Output is settled, and \
@@ -5028,10 +5855,80 @@ mod tests {
                 InstanceHead::Base(BaseType::Int)
             ]
         );
-        assert!(matches!(
-            only.assoc.as_slice(),
-            [(Assoc::Output, Type::Base(BaseType::Int))]
-        ));
+        assert_eq!(only.assoc, [(Assoc::output(), Type::Base(BaseType::Int))]);
+    }
+
+    /// The sweep deposits the base its requirements determine on the variable they land on, and
+    /// not on a suspension of it, which the deposit already bounds: recording it there would
+    /// compose the suspension's substitution and mint more suspensions to deposit on.
+    #[test]
+    fn a_suspension_of_a_deposited_variable_takes_no_deposit() {
+        let solver = &mut Solver::new();
+        let node_id = provenance::NodeId::fresh();
+        let x = Name::raw("x");
+        let telescope = crate::ccl::infer_var::Telescope::empty().extended(x.clone());
+        let kind = crate::ccl::ty::FunKindVar::fresh(
+            solver,
+            0,
+            &crate::ccl::infer_var::Telescope::empty(),
+        );
+        let v = InferVar::fresh_over(solver, 0, &telescope, kind);
+        let operand = Type::Infer(Rc::clone(&v));
+        let instances = Rc::new(crate::ccl::lower::std_instances());
+        let ob = TraitObligation::new(
+            &instances,
+            instances.std_trait(StdTrait::Addable),
+            vec![(Assoc::output(), fresh_var(solver, 0))],
+            node_id,
+            crate::ccl::infer_var::Origin::Node(node_id),
+        );
+        let mut cache = ConstrainCache::new();
+        ob.narrow(solver, 1, &InstanceHead::Base(BaseType::Int), &mut cache)
+            .expect("Int is addable");
+        ob.watch(solver, &operand, 0);
+        let Type::Infer(held) =
+            crate::ccl::subst::Subst::rename(x, Name::raw("y")).apply_type_in(solver, &operand)
+        else {
+            panic!("a renaming of a binder the variable may read suspends on it");
+        };
+        assert!(!Rc::ptr_eq(&held, &v));
+        let held_uppers = held.bounds(solver).upper().len();
+
+        let failures = resolve_operand_requirements(solver, &mut cache);
+
+        assert!(failures.is_empty());
+        let int = Type::Base(BaseType::Int);
+        assert!(
+            v.bounds(solver).upper().iter().any(|b| b.ty == int),
+            "the requirement determines Int, so the operand is bounded by it",
+        );
+        assert_eq!(
+            held.bounds(solver).upper().len(),
+            held_uppers,
+            "the suspension is below Int through the operand, and takes no bound of its own",
+        );
+    }
+
+    #[test]
+    fn a_chain_of_suspensions_entails_the_original_deposit() {
+        let solver = &mut Solver::new();
+        let x = Name::raw("x");
+        let telescope = crate::ccl::infer_var::Telescope::empty().extended(x.clone());
+        let kind = crate::ccl::ty::FunKindVar::fresh(solver, 0, &telescope);
+        let original = InferVar::fresh_over(solver, 0, &telescope, kind);
+        let y = Name::raw("y");
+        let first = crate::ccl::subst::Subst::rename(x, y.clone())
+            .apply_type_in(solver, &Type::Infer(Rc::clone(&original)));
+        let Type::Infer(second) =
+            crate::ccl::subst::Subst::rename(y, Name::raw("z")).apply_type_in(solver, &first)
+        else {
+            panic!("the second renaming also suspends");
+        };
+        let deposits = OperandDeposits {
+            attempted: [(original.uid, BaseType::Int)].into_iter().collect(),
+        };
+        assert!(deposits.entails(solver, &second, &BaseType::Int));
+        assert!(!deposits.entails(solver, &second, &BaseType::Bool));
     }
 
     /// `^+`'s obligation deposits the sum on its output; `+`'s deposits a bare `Int`. The
@@ -5039,18 +5936,21 @@ mod tests {
     /// pins it.
     #[test]
     fn only_the_refining_addition_carries_a_predicate() {
-        let deposited = |trait_: Trait, refined: bool| {
+        let solver = &mut Solver::new();
+        let instances = Rc::new(crate::ccl::lower::std_instances());
+        let mut deposited = |trait_: Trait, refined: bool| {
             let node_id = provenance::NodeId::fresh();
-            let out = fresh_var(0);
+            let out = fresh_var(solver, 0);
             let ob = TraitObligation::new(
+                &instances,
                 trait_,
-                vec![(Assoc::Output, out.clone())],
+                vec![(Assoc::output(), out.clone())],
                 node_id,
                 crate::ccl::infer_var::Origin::Node(node_id),
             );
             if refined {
                 ob.refine_output(OutputRefinement {
-                    assoc: Assoc::Output,
+                    assoc: Assoc::output(),
                     template: crate::ccl::RefinementTemplate::BinOp(BinOpKind::Arithmetic(
                         ArithmeticKind::AddRefined,
                     )),
@@ -5058,13 +5958,14 @@ mod tests {
                 });
             }
             ob.narrow(
+                solver,
                 0,
                 &InstanceHead::Base(BaseType::Int),
                 &mut ConstrainCache::new(),
             )
             .expect("Int adds to Int under either trait");
             let Type::Infer(v) = &out else { unreachable!() };
-            let bounds = v.bounds.borrow();
+            let bounds = v.bounds(solver);
             bounds
                 .lower()
                 .iter()
@@ -5072,9 +5973,12 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        assert_eq!(deposited(Trait::addable(), false), vec!["Int"]);
         assert_eq!(
-            deposited(Trait::addable_refined(), true),
+            deposited(instances.std_trait(StdTrait::Addable), false),
+            vec!["Int"]
+        );
+        assert_eq!(
+            deposited(instances.std_trait(StdTrait::AddableRefined), true),
             vec!["{Int | __elem == 1 + 2}"],
         );
     }
@@ -5088,23 +5992,27 @@ mod tests {
     /// not just here.
     #[test]
     fn a_comparison_associates_nothing() {
+        let solver = &mut Solver::new();
         let node_id = provenance::NodeId::fresh();
+        let instances = Rc::new(crate::ccl::lower::std_instances());
         let ob = TraitObligation::new(
-            Trait::equatable(),
+            &instances,
+            instances.std_trait(StdTrait::Equatable),
             Vec::new(),
             node_id,
             crate::ccl::infer_var::Origin::Node(node_id),
         );
         let mut cache = ConstrainCache::new();
 
-        ob.try_deposit(&mut cache).expect("nothing to deposit");
-        assert_eq!(ob.agreed_assoc(&Assoc::Output), None);
+        ob.try_deposit(solver, &mut cache)
+            .expect("nothing to deposit");
+        assert_eq!(ob.agreed_assoc(&Assoc::output()), None);
 
         // The requirement half is untouched.
-        ob.narrow(0, &InstanceHead::Base(BaseType::Int), &mut cache)
+        ob.narrow(solver, 0, &InstanceHead::Base(BaseType::Int), &mut cache)
             .expect("Int is equatable");
         assert!(
-            ob.narrow(1, &InstanceHead::Base(BaseType::String), &mut cache)
+            ob.narrow(solver, 1, &InstanceHead::Base(BaseType::String), &mut cache)
                 .is_err(),
             "nothing equates an Int to a String",
         );
@@ -5114,20 +6022,23 @@ mod tests {
     /// says what the position could still have taken.
     #[test]
     fn incompatible_operands_have_no_instance() {
+        let solver = &mut Solver::new();
         let node_id = provenance::NodeId::fresh();
-        let out = fresh_var(0);
+        let out = fresh_var(solver, 0);
+        let instances = Rc::new(crate::ccl::lower::std_instances());
         let ob = TraitObligation::new(
-            Trait::orderable(),
-            vec![(Assoc::Output, out)],
+            &instances,
+            instances.std_trait(StdTrait::Orderable),
+            vec![(Assoc::output(), out)],
             node_id,
             crate::ccl::infer_var::Origin::Node(node_id),
         );
         let mut cache = ConstrainCache::new();
 
-        ob.narrow(0, &InstanceHead::Base(BaseType::Int), &mut cache)
+        ob.narrow(solver, 0, &InstanceHead::Base(BaseType::Int), &mut cache)
             .expect("Int is orderable");
         let err = ob
-            .narrow(1, &InstanceHead::Base(BaseType::String), &mut cache)
+            .narrow(solver, 1, &InstanceHead::Base(BaseType::String), &mut cache)
             .expect_err("nothing compares an Int to a String");
 
         let ConstrainError::NoTraitInstance {
@@ -5140,39 +6051,52 @@ mod tests {
         else {
             panic!("expected NoTraitInstance, got {err:?}");
         };
-        assert_eq!(trait_, Trait::orderable());
+        assert_eq!(trait_, instances.std_trait(StdTrait::Orderable));
         assert_eq!(position, 1);
         assert_eq!(found, Type::Base(BaseType::String));
         assert_eq!(accepted, vec![Type::Base(BaseType::Int)]);
     }
 
-    /// The product rule pairs components by field, one condition position per operand:
+    /// The comparison rule pairs components by field, one condition position per operand:
     /// each operand is bounded above by the shape over variables of its own, and the
     /// variables at one field stand at different positions of the same condition.
     #[test]
-    fn the_product_rule_pairs_components_by_field() {
+    fn the_comparison_rule_pairs_components_by_field() {
+        let solver = &mut Solver::new();
         use crate::ccl::infer::solver::constrain_subtype;
         let node_id = provenance::NodeId::fresh();
+        let instances = Rc::new(crate::ccl::lower::std_instances());
         let ob = TraitObligation::new(
-            Trait::equatable(),
+            &instances,
+            instances.std_trait(StdTrait::Equatable),
             Vec::new(),
             node_id,
             crate::ccl::infer_var::Origin::Node(node_id),
         );
-        let (a, b) = (fresh_var(1), fresh_var(1));
-        ob.watch(&a, 0);
-        ob.watch(&b, 1);
+        let (a, b) = (fresh_var(solver, 1), fresh_var(solver, 1));
+        ob.watch(solver, &a, 0);
+        ob.watch(solver, &b, 1);
         let mut cache = ConstrainCache::new();
         let pair = |x: BaseType, y: BaseType| Type::Tuple(vec![Type::Base(x), Type::Base(y)]);
-        constrain_subtype(&pair(BaseType::Int, BaseType::String), &a, &mut cache)
-            .expect("a pair of equatable bases is a product the rule answers");
-        constrain_subtype(&pair(BaseType::Int, BaseType::String), &b, &mut cache)
-            .expect("the same shape over the same bases");
+        constrain_subtype(
+            solver,
+            &pair(BaseType::Int, BaseType::String),
+            &a,
+            &mut cache,
+        )
+        .expect("a pair of equatable bases is a product the rule answers");
+        constrain_subtype(
+            solver,
+            &pair(BaseType::Int, BaseType::String),
+            &b,
+            &mut cache,
+        )
+        .expect("the same shape over the same bases");
 
         // The variables each operand's upper bound holds, by field.
         let slots = |v: &Type| -> Vec<Rc<InferVar>> {
             let Type::Infer(v) = v else { unreachable!() };
-            let upper = Rc::clone(v.bounds.borrow().upper());
+            let upper = Rc::clone(v.bounds(solver).upper());
             let tuples: Vec<Vec<Rc<InferVar>>> = upper
                 .iter()
                 .filter_map(|bound| match &bound.ty {
@@ -5200,11 +6124,7 @@ mod tests {
                 "field {field}: each operand has its own slot"
             );
             let watched = |s: &Rc<InferVar>| -> Vec<(TraitObligationId, u8)> {
-                s.watches
-                    .borrow()
-                    .iter()
-                    .map(|(o, p)| (o.uid, *p))
-                    .collect()
+                s.watches(solver).iter().map(|(o, p)| (o.uid, *p)).collect()
             };
             let (wa, wb) = (watched(sa), watched(sb));
             let [(ca, 0)] = wa.as_slice() else {
@@ -5220,9 +6140,47 @@ mod tests {
             assert_eq!(ca, cb, "field {field}: both slots belong to one condition");
         }
         assert_ne!(
-            ob.answered_by_product(),
+            ob.answered_by_comparison(),
             None,
             "the rule was applied at the first product"
+        );
+    }
+
+    #[test]
+    fn variant_comparison_receives_existing_and_later_tags() {
+        let solver = &mut Solver::new();
+        let node_id = provenance::NodeId::fresh();
+        let instances = Rc::new(crate::ccl::lower::std_instances());
+        let ob = TraitObligation::new(
+            &instances,
+            instances.std_trait(StdTrait::Equatable),
+            Vec::new(),
+            node_id,
+            crate::ccl::infer_var::Origin::Node(node_id),
+        );
+        let (a, b, lower) = (
+            fresh_var(solver, 1),
+            fresh_var(solver, 1),
+            fresh_var(solver, 1),
+        );
+        let mut cache = ConstrainCache::new();
+        let tag = |name: &str, payload| {
+            Type::variant(vec![(FieldKey::Name(name.into()), Type::Base(payload))])
+        };
+        constrain_subtype(solver, &tag("first", BaseType::Int), &lower, &mut cache)
+            .expect("existing variant contribution");
+        ob.watch(solver, &a, 0);
+        ob.watch(solver, &b, 1);
+        constrain_subtype(solver, &lower, &a, &mut cache)
+            .expect("comparison reaches the existing lower bound");
+        constrain_subtype(solver, &tag("second", BaseType::String), &b, &mut cache)
+            .expect("comparison accepts another tag");
+        let Some(Type::Variant(arms, _)) = ob.answered_by_comparison() else {
+            panic!("comparison answered by the combined variant");
+        };
+        assert_eq!(arms.len(), 2);
+        assert!(
+            constrain_subtype(solver, &tag("first", BaseType::String), &b, &mut cache).is_err()
         );
     }
 
@@ -5232,26 +6190,29 @@ mod tests {
     #[case::base_then_product(true)]
     #[case::product_then_base(false)]
     fn a_base_and_a_product_exclude_each_other(#[case] base_first: bool) {
+        let solver = &mut Solver::new();
         let node_id = provenance::NodeId::fresh();
+        let instances = Rc::new(crate::ccl::lower::std_instances());
         let ob = TraitObligation::new(
-            Trait::equatable(),
+            &instances,
+            instances.std_trait(StdTrait::Equatable),
             Vec::new(),
             node_id,
             crate::ccl::infer_var::Origin::Node(node_id),
         );
-        let (a, b) = (fresh_var(1), fresh_var(1));
-        ob.watch(&a, 0);
-        ob.watch(&b, 1);
+        let (a, b) = (fresh_var(solver, 1), fresh_var(solver, 1));
+        ob.watch(solver, &a, 0);
+        ob.watch(solver, &b, 1);
         let mut cache = ConstrainCache::new();
         let product = Type::Tuple(vec![Type::Base(BaseType::Int)]);
         let result = if base_first {
-            ob.narrow(0, &InstanceHead::Base(BaseType::Int), &mut cache)
+            ob.narrow(solver, 0, &InstanceHead::Base(BaseType::Int), &mut cache)
                 .expect("Int is equatable");
-            ob.narrow_product(1, &product, &mut cache)
+            ob.narrow_product(solver, 1, &product, &mut cache)
         } else {
-            ob.narrow_product(0, &product, &mut cache)
+            ob.narrow_product(solver, 0, &product, &mut cache)
                 .expect("a tuple of Int is equatable");
-            ob.narrow(1, &InstanceHead::Base(BaseType::Int), &mut cache)
+            ob.narrow(solver, 1, &InstanceHead::Base(BaseType::Int), &mut cache)
         };
         assert!(
             matches!(result, Err(ConstrainError::NoTraitInstance { .. })),
@@ -5259,14 +6220,14 @@ mod tests {
         );
     }
 
-    /// Every compiler instance of a trait agrees with its declaration's **shape** — how
-    /// many types it is over, and which types it associates — which building the compiler's
-    /// traits asserts row by row.
+    /// Every `std` instance of a compiler trait agrees with its declaration's **shape** — how
+    /// many types it is over, and which types it associates.
     #[test]
     fn every_trait_has_a_consistent_shape() {
-        for trait_ in Trait::compiler_traits() {
+        let instances = crate::ccl::lower::std_instances();
+        for trait_ in StdTrait::ALL.map(|named| instances.std_trait(named)) {
             let (arity, assocs) = (trait_.arity(), trait_.assocs());
-            for row in &InstanceTable::builtin().instances(&trait_) {
+            for row in &instances.instances(&trait_) {
                 assert_eq!(
                     row.operands.len(),
                     arity,
@@ -5297,8 +6258,9 @@ mod tests {
     /// [`offered_base`].
     #[test]
     fn a_non_base_shape_offers_nothing() {
+        let solver = &mut Solver::new();
         assert_eq!(offered_base(&Type::UIntRange(3)), None);
-        assert_eq!(offered_base(&Type::Txn), None);
-        assert_eq!(offered_base(&fresh_var(0)), None);
+        assert_eq!(offered_base(&Type::default_txn_for_tests()), None);
+        assert_eq!(offered_base(&fresh_var(solver, 0)), None);
     }
 }

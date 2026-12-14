@@ -6,7 +6,6 @@
 //! ([`plan_loop_join`] / [`convert_loop_join`]) and emits a [`JoinPlan`] tree
 //! ([`join_plan_to_expr`]) whose leaves are iteration-bearing.
 
-use crate::ccl::Occurrence;
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fmt::Debug;
 use std::mem::take;
@@ -16,6 +15,7 @@ use crate::ccl::provenance::NodeId;
 use super::iterate::extent_overstates_keys;
 
 use super::*;
+use crate::ccl::Duplicate;
 
 /// Splits a (pointful) join predicate into equality join conditions and
 /// residual predicates, each compiled to a point-free morphism over the tuple
@@ -37,7 +37,7 @@ fn split_join_conditions(refinement: &Expr, rec_ty: &Type) -> (Vec<(Expr, Expr)>
     // decomposable join predicate, so treat the whole thing as one residual (no
     // join forms — plan_loop_join then bails on the empty equality set).
     if refinement.ty.domain().is_some() {
-        other_preds.push(refinement.clone());
+        other_preds.push(refinement.duplicate());
         return (eq_conds, other_preds);
     }
     // env: element binder name → its extraction morphism `rec.i ▷ li` (over rec).
@@ -60,27 +60,25 @@ fn split_join_conditions(refinement: &Expr, rec_ty: &Type) -> (Vec<(Expr, Expr)>
             let read_ty = source.ty.codomain().unwrap_or(Type::Hole);
             env.push((
                 element,
-                Expr::apply(position, source.clone()).with_ty(read_ty),
+                Expr::apply(position, source.duplicate()).with_ty(read_ty),
             ));
         }
         cur = inner;
     }
     while let TypedExprNode::Apply { argument, function } = &cur.node
         && let TypedExprNode::Lambda {
-            param, body: inner, ..
+            params,
+            body: inner,
+            ..
         } = &function.node
     {
-        env.push((param.name.clone(), (**argument).clone()));
+        env.push((
+            crate::ccl::one_param(params).name.clone(),
+            (**argument).duplicate(),
+        ));
         cur = inner.as_ref();
     }
-    decompose_join_bool(
-        cur,
-        &env,
-        &Name::elem(),
-        rec_ty,
-        &mut eq_conds,
-        &mut other_preds,
-    );
+    decompose_join_bool(cur, &env, rec_ty, &mut eq_conds, &mut other_preds);
     (eq_conds, other_preds)
 }
 
@@ -109,12 +107,13 @@ fn filter_nest_levels(predicate: &Expr) -> Option<(Vec<(Name, &Expr)>, &Expr)> {
     let mut level: &Expr = nest;
     for i in 0..n {
         let TypedExprNode::Lambda {
-            param: position,
+            params: positions,
             body,
         } = &level.node
         else {
             return None;
         };
+        let position = crate::ccl::one_param(positions);
         let TypedExprNode::Apply {
             argument: read,
             function: per_element,
@@ -133,12 +132,13 @@ fn filter_nest_levels(predicate: &Expr) -> Option<(Vec<(Name, &Expr)>, &Expr)> {
             return None;
         }
         let TypedExprNode::Lambda {
-            param: element,
+            params: elements,
             body: inner,
         } = &per_element.node
         else {
             return None;
         };
+        let element = crate::ccl::one_param(elements);
         levels.push((element.name.clone(), source.as_ref()));
         level = inner;
         if i + 1 == n {
@@ -154,41 +154,36 @@ fn filter_nest_levels(predicate: &Expr) -> Option<(Vec<(Name, &Expr)>, &Expr)> {
 fn decompose_join_bool(
     e: &Expr,
     env: &[(Name, Expr)],
-    rec_name: &Name,
     rec_ty: &Type,
     eq_conds: &mut Vec<(Expr, Expr)>,
     other_preds: &mut Vec<Expr>,
 ) {
     match &e.node {
-        TypedExprNode::BinOp { left, op, right }
-            if op.unrefined() == BinOpKind::BoolLogic(LogicKind::And) =>
-        {
-            decompose_join_bool(left, env, rec_name, rec_ty, eq_conds, other_preds);
-            decompose_join_bool(right, env, rec_name, rec_ty, eq_conds, other_preds);
+        TypedExprNode::BinOp {
+            left, op, right, ..
+        } if op.unrefined() == BinOpKind::BoolLogic(LogicKind::And) => {
+            decompose_join_bool(left, env, rec_ty, eq_conds, other_preds);
+            decompose_join_bool(right, env, rec_ty, eq_conds, other_preds);
         }
-        TypedExprNode::BinOp { left, op, right }
-            if op.unrefined() == BinOpKind::Compare(CompareKind::Equals) =>
-        {
-            let ka = compile_join_side(left, env, rec_name, rec_ty);
-            let kb = compile_join_side(right, env, rec_name, rec_ty);
+        TypedExprNode::BinOp {
+            left, op, right, ..
+        } if op.unrefined() == BinOpKind::Compare(CompareKind::Equals) => {
+            let ka = compile_join_side(left, env, rec_ty);
+            let kb = compile_join_side(right, env, rec_ty);
             eq_conds.push((ka, kb));
         }
-        _ => other_preds.push(compile_join_side(e, env, rec_name, rec_ty)),
+        _ => other_preds.push(compile_join_side(e, env, rec_ty)),
     }
 }
 
-/// Substitute the element-binder environment into `side` (an expression over
-/// the element binders) and lambda-eliminate `λ rec → side` to the point-free
-/// morphism over the tuple domain.
-fn compile_join_side(side: &Expr, env: &[(Name, Expr)], rec_name: &Name, rec_ty: &Type) -> Expr {
-    let mut body = side.clone();
+/// Substitute the element-binder environment into `side`, then compile the bare predicate
+/// as a morphism over the tuple domain through [`predicates::fn_of_bare_predicate`].
+fn compile_join_side(side: &Expr, env: &[(Name, Expr)], rec_ty: &Type) -> Expr {
+    let mut body = side.duplicate();
     for (var, morph) in env {
         body = lambda_elim::substitute(body, var, morph);
     }
-    let side_ty = body.ty.clone();
-    let lam = Expr::lambda(rec_name, Occurrence::mint(), rec_ty.clone(), body)
-        .with_ty(Type::fun(rec_ty.clone(), side_ty));
-    predicates::eliminate_lifted(lam).expect("lambda-elim of join-condition side")
+    fn_of_bare_predicate(rec_ty, &body, &[])
 }
 
 /// Collects the original arm indices accessed by `expr` at domain-accessing positions.
@@ -257,7 +252,7 @@ fn reindex_for_domain(expr: &mut Expr, new_domain_ty: &Type, arm_order: &[usize]
                 function.node
             );
             reindex_for_domain(argument, new_domain_ty, arm_order);
-            let arg = argument.clone();
+            let arg = argument.duplicate();
             *expr = apply_primitive(*arg, Builtin::Zip, output_ty);
         }
         TypedExprNode::Tuple(elts) => {
@@ -464,11 +459,11 @@ fn build_residual_predicate(
 
             let proj_a =
                 Expr::proj_index(pos_a).with_ty(Type::fun(flat_domain_ty.clone(), arm_ty_a));
-            let lhs = typed_compose(vec![proj_a, key_a.clone()]);
+            let lhs = typed_compose(vec![proj_a, key_a.duplicate()]);
 
             let proj_b =
                 Expr::proj_index(pos_b).with_ty(Type::fun(flat_domain_ty.clone(), arm_ty_b));
-            let rhs = typed_compose(vec![proj_b, key_b.clone()]);
+            let rhs = typed_compose(vec![proj_b, key_b.duplicate()]);
 
             // (lhs, rhs) ▷ zip ≫ eq : flat_domain_ty → Bool
             let zip_input_ty = Type::Tuple(vec![
@@ -548,7 +543,10 @@ fn build_join_plan(
         predicate: None,
     };
     let mut probe_arms = vec![node];
-    let mut remaining_preds: Vec<(Expr, BTreeSet<usize>)> = other_predicates.to_vec();
+    let mut remaining_preds: Vec<(Expr, BTreeSet<usize>)> = other_predicates
+        .iter()
+        .map(|(e, arms)| (e.duplicate(), arms.clone()))
+        .collect();
 
     // Build a left-deep sequence of hash joins: for each BFS child, hash-join its subtree
     // (build side) onto the accumulated probe side.  The first straddling condition drives
@@ -562,7 +560,7 @@ fn build_join_plan(
         let mut child_preds: Vec<(Expr, BTreeSet<usize>)> = Vec::new();
         remaining_preds.retain(|(pred, arms_used)| {
             if !arms_used.is_empty() && arms_used.iter().all(|a| build_arms.contains(a)) {
-                child_preds.push((pred.clone(), arms_used.clone()));
+                child_preds.push((pred.duplicate(), arms_used.clone()));
                 false
             } else {
                 true
@@ -586,9 +584,9 @@ fn build_join_plan(
 
         // Orient so that probe_arm is on the probe side.
         let (probe_arm, build_arm, probe_key_expr, build_key_expr) = if probe_arms.contains(arm_a) {
-            (*arm_a, *arm_b, key_a.clone(), key_b.clone())
+            (*arm_a, *arm_b, key_a.duplicate(), key_b.duplicate())
         } else {
-            (*arm_b, *arm_a, key_b.clone(), key_a.clone())
+            (*arm_b, *arm_a, key_b.duplicate(), key_a.duplicate())
         };
 
         let probe_key_idx = probe_arms.iter().position(|&a| a == probe_arm)?;
@@ -614,7 +612,7 @@ fn build_join_plan(
             let mut app = Vec::new();
             remaining_preds.retain(|(pred, arms_used)| {
                 if arms_used.iter().all(|a| probe_arms.contains(a)) {
-                    let mut adapted = pred.clone();
+                    let mut adapted = pred.duplicate();
                     reindex_for_domain(&mut adapted, &flat_domain_ty, &probe_arms);
                     app.push(adapted);
                     false
@@ -656,7 +654,7 @@ fn build_join_plan(
         let mut leaf_pred: Option<Expr> = None;
         remaining_preds.retain(|(pred, arms_used)| {
             if arms_used.iter().all(|a| probe_arms.contains(a)) {
-                let mut adapted = pred.clone();
+                let mut adapted = pred.duplicate();
                 replace_tuple_project_with_id(&mut adapted, &leaf_ty);
                 leaf_pred = combine_predicates(leaf_pred.take(), Some(adapted));
                 false
@@ -726,8 +724,8 @@ fn plan_loop_join(
             return None;
         }
 
-        let mut key_a = raw_a.clone();
-        let mut key_b = raw_b.clone();
+        let mut key_a = raw_a.duplicate();
+        let mut key_b = raw_b.duplicate();
         replace_tuple_project_with_id(&mut key_a, &arm_types[arm_a]);
         checker.check(&key_a).ok()?;
         replace_tuple_project_with_id(&mut key_b, &arm_types[arm_b]);
@@ -966,7 +964,7 @@ fn join_plan_to_expr(
                     Expr::list(
                         indices_to_flatten
                             .iter()
-                            .map(|i| Expr::lit(Lit::Int(*i)).with_ty(Type::Base(BaseType::Int)))
+                            .map(|i| Expr::lit(Lit::int(*i)).with_ty(Type::Base(BaseType::Int)))
                             .collect(),
                     )
                     // A list literal is a collection, and the kinds are
@@ -1047,7 +1045,7 @@ fn extent_iteration(ty: Type) -> Result<Expr, String> {
 
 /// A copy of `term` for the join to place, its id recorded in `lifted`.
 fn lifted_copy(term: &Expr, lifted: &mut Vec<NodeId>) -> Expr {
-    let copy = term.clone();
+    let copy = term.duplicate();
     lifted.push(copy.node_id());
     copy
 }
@@ -1115,7 +1113,11 @@ fn convert_loop_join(
     // output domain matches the original tuple type expected by the caller.
     let canonical: Vec<usize> = (0..arm_types.len()).collect();
     if arm_order == canonical {
-        return Ok(Some(refine_extent(expr, refinement)));
+        return Ok(Some(refine_extent(
+            &mut crate::ccl::infer::solver::Closed::default(),
+            expr,
+            refinement,
+        )));
     }
 
     // perm[j] = position of canonical arm j in arm_order (i.e. where to find it in actual).
@@ -1129,7 +1131,7 @@ fn convert_loop_join(
 
     let perm_arg = Expr::list(
         perm.iter()
-            .map(|&i| Expr::lit(Lit::Int(i)).with_ty(Type::Base(BaseType::Int)))
+            .map(|&i| Expr::lit(Lit::int(i)).with_ty(Type::Base(BaseType::Int)))
             .collect(),
     )
     // A list literal is a collection (`emit_list`), and the kinds are
@@ -1168,21 +1170,22 @@ fn convert_loop_join(
         Builtin::MapDomain,
         Type::data_fun(canonical_ty.clone(), canonical_ty.clone()),
     );
-    let result = refine_extent(result, refinement);
+    let result = refine_extent(
+        &mut crate::ccl::infer::solver::Closed::default(),
+        result,
+        refinement,
+    );
     checker.check(&result).expect("Bad permute_domain expr");
     Ok(Some(result))
 }
 
-/// Compile **one** of a refined domain's refinements into a join, leaving the others
-/// as ordinary restrictions on the domain the join reads.
+/// Compile a refined domain's refinement into a join.
 ///
-/// Any refinement may be the join condition — the set is unordered, so there is no
-/// "the" predicate to read — and the first that [`convert_loop_join`] accepts
-/// wins. That also gives planning latitude it could not have while refinements were
-/// a chain: when several are joinable, which one becomes the join is a free
-/// choice a cost model may later make, and the rest remain filters either way.
-/// `None` for an unrefined domain or when no refinement forms a join, and an error for a join
-/// that cannot be planned ([`extent_iteration`]).
+/// A join reads the bare product of its arms ([`convert_loop_join`]), so only a domain with one
+/// refinement forms one: beside a second, the domain the join would read is still refined. Such
+/// a site iterates and restricts instead, in [`application_order`](crate::ccl::application_order).
+/// `None` for an unrefined domain, one with more than one refinement, or one whose refinement
+/// forms no join, and an error for a join that cannot be planned ([`extent_iteration`]).
 fn convert_refinement_to_join(
     domain_ty: &Type,
     checker: &FragmentChecker,
@@ -1191,24 +1194,13 @@ fn convert_refinement_to_join(
     let Type::Refinement(base, refinements) = domain_ty else {
         return Ok(None);
     };
+    let [refinement] = refinements.as_slice() else {
+        return Ok(None);
+    };
     trace!("Attempting loop join conversion inside iteration");
-    for (i, r) in refinements.iter().enumerate() {
-        let rest = Type::refined(
-            (**base).clone(),
-            refinements
-                .iter()
-                .enumerate()
-                .filter(|(j, _)| *j != i)
-                .map(|(_, c)| c.clone())
-                .collect(),
-        );
-        // `convert_loop_join` only reads the predicate (it builds a new expr),
-        // so borrow the immutable term rather than clone it.
-        if let Some(joined) = convert_loop_join(&rest, &r.predicate, checker, lifted)? {
-            return Ok(Some(joined));
-        }
-    }
-    Ok(None)
+    // `convert_loop_join` only reads the predicate (it builds a new expr),
+    // so borrow the immutable term rather than clone it.
+    convert_loop_join(base, &refinement.predicate, checker, lifted)
 }
 
 /// Try the hash-join rewrite at an iteration site whose domain is `domain_ty`.
@@ -1256,9 +1248,10 @@ pub(super) fn try_hash_join_rewrite(
     // `Expansion` because its bucketize chain is what `groupby` denotes.
     //
     // The domain's refinement predicates are blamed rather than consumed. They
-    // are the terms the plan is read out of — the accepted one decomposes into
-    // the join conditions, the rest ride into the plan's base type as leaf
-    // refinements and residual `restrict`s — and this rewrite leaves them alive:
+    // are the terms the plan is read out of — the domain's refinement decomposes
+    // into the join conditions and a residual `restrict`, and the arms' own
+    // refinements ride into the plan's base type as leaf refinements — and this
+    // rewrite leaves them alive:
     // the site's original value-producer is spliced into the compose below with
     // its id and its refined type intact, and `predicate.rebuild` consumes them
     // later in this same phase. Naming them parents here would have one node
@@ -1267,19 +1260,14 @@ pub(super) fn try_hash_join_rewrite(
     // and each clone carries the subterm it was freshened from; blame is the only
     // edge the scaffolding around those keys has to a predicate.
     //
-    // The recording spans the attempts, as simplify's rule combinator does:
-    // `convert_refinement_to_join` tries each refinement in turn, and both a
-    // rejected refinement and a wholly unmatched domain return through this one
-    // guard's `Drop`. What a half-built plan minted before bailing — the key
-    // copies `plan_loop_join` freshens before `spanning_tree_children` refuses
-    // the condition graph — composes away as a transient: a copy that never
-    // reaches the output tree is not `Unrecorded`, that class being found by
-    // walking that tree, and its parent is this site, so it is no
-    // `DanglingParent` either. How many transients a compile writes depends on
-    // the order the refinement set is iterated in, and stays unobservable for
-    // the same reason they compose away: the rejected attempts reach no pane,
-    // and the accepted plan is the same whichever refinement supplied it. Naming
-    // the firing instead would mean threading the site id down through
+    // The recording spans the attempt, as simplify's rule combinator does: a
+    // rejected refinement returns through this guard's `Drop`. What a half-built
+    // plan minted before bailing — the key copies `plan_loop_join` freshens
+    // before `spanning_tree_children` refuses the condition graph — composes away
+    // as a transient: a copy that never reaches the output tree is not
+    // `Unrecorded`, that class being found by walking that tree, and its parent
+    // is this site, so it is no `DanglingParent` either. Naming the firing
+    // instead would mean threading the site id down through
     // `convert_refinement_to_join` into `convert_loop_join`.
     let g = provenance::enter(
         expr.node_id(),
@@ -1351,6 +1339,7 @@ mod tests {
 
     use super::super::test_helpers::*;
     use super::*;
+    use crate::ccl::Occurrence;
     use crate::ccl::symbolic::symbolic;
     // `super::*` also glob-imports `lambda_elim::compose`; name the test-helper
     // `compose` (`Expr::compose`) explicitly so it wins over the glob.
@@ -1363,12 +1352,7 @@ mod tests {
         let refinement = var("ref").with_ty(int_ty_val.clone());
 
         // Base type is not a tuple, should return None
-        let result = planned_loop_join(
-            &int_ty_val,
-            &refinement,
-            &FragmentChecker::default(),
-            &mut Vec::new(),
-        );
+        let result = planned_loop_join(&int_ty_val, &refinement, &std_checker(), &mut Vec::new());
         assert_eq!(result, None);
     }
 
@@ -1383,12 +1367,7 @@ mod tests {
         let refinement = var("ref").with_ty(int_ty_val.clone());
 
         // Refinement is not a valid join condition, should return None
-        let result = planned_loop_join(
-            &triple_tuple,
-            &refinement,
-            &FragmentChecker::default(),
-            &mut Vec::new(),
-        );
+        let result = planned_loop_join(&triple_tuple, &refinement, &std_checker(), &mut Vec::new());
         assert_eq!(result, None);
     }
 
@@ -1399,12 +1378,7 @@ mod tests {
         let refinement = var("ref").with_ty(int_ty_val.clone());
 
         // Refinement is not a compose, should return None
-        let result = planned_loop_join(
-            &tuple_ty_val,
-            &refinement,
-            &FragmentChecker::default(),
-            &mut Vec::new(),
-        );
+        let result = planned_loop_join(&tuple_ty_val, &refinement, &std_checker(), &mut Vec::new());
         assert_eq!(result, None);
     }
 
@@ -1423,12 +1397,7 @@ mod tests {
         ])
         .with_ty(ref_ty);
 
-        let result = planned_loop_join(
-            &tuple_ty_val,
-            &refinement,
-            &FragmentChecker::default(),
-            &mut Vec::new(),
-        );
+        let result = planned_loop_join(&tuple_ty_val, &refinement, &std_checker(), &mut Vec::new());
         assert_eq!(result, None);
     }
 
@@ -1446,12 +1415,7 @@ mod tests {
         ])
         .with_ty(ref_ty);
 
-        let result = planned_loop_join(
-            &tuple_ty_val,
-            &refinement,
-            &FragmentChecker::default(),
-            &mut Vec::new(),
-        );
+        let result = planned_loop_join(&tuple_ty_val, &refinement, &std_checker(), &mut Vec::new());
         assert_eq!(result, None);
     }
 
@@ -1470,12 +1434,7 @@ mod tests {
         ])
         .with_ty(ref_ty);
 
-        let result = planned_loop_join(
-            &tuple_ty_val,
-            &refinement,
-            &FragmentChecker::default(),
-            &mut Vec::new(),
-        );
+        let result = planned_loop_join(&tuple_ty_val, &refinement, &std_checker(), &mut Vec::new());
         assert_eq!(result, None);
     }
 
@@ -1503,12 +1462,7 @@ mod tests {
         ])
         .with_ty(ref_ty);
 
-        let result = planned_loop_join(
-            &tuple_ty_val,
-            &refinement,
-            &FragmentChecker::default(),
-            &mut Vec::new(),
-        );
+        let result = planned_loop_join(&tuple_ty_val, &refinement, &std_checker(), &mut Vec::new());
         assert_eq!(result, None);
     }
 
@@ -1532,12 +1486,7 @@ mod tests {
         ])
         .with_ty(ref_ty);
 
-        let result = planned_loop_join(
-            &tuple_ty_val,
-            &refinement,
-            &FragmentChecker::default(),
-            &mut Vec::new(),
-        );
+        let result = planned_loop_join(&tuple_ty_val, &refinement, &std_checker(), &mut Vec::new());
         assert_eq!(result, None);
     }
 
@@ -1562,12 +1511,7 @@ mod tests {
         ])
         .with_ty(ref_ty);
 
-        let result = planned_loop_join(
-            &tuple_ty_val,
-            &refinement,
-            &FragmentChecker::default(),
-            &mut Vec::new(),
-        );
+        let result = planned_loop_join(&tuple_ty_val, &refinement, &std_checker(), &mut Vec::new());
         assert_eq!(result, None);
     }
 
@@ -1601,12 +1545,7 @@ mod tests {
         ])
         .with_ty(ref_ty);
 
-        let result = planned_loop_join(
-            &tuple_ty_val,
-            &refinement,
-            &FragmentChecker::default(),
-            &mut Vec::new(),
-        );
+        let result = planned_loop_join(&tuple_ty_val, &refinement, &std_checker(), &mut Vec::new());
         assert_eq!(result, None);
     }
 
@@ -1648,12 +1587,7 @@ mod tests {
         });
 
         // Should successfully convert
-        let result = planned_loop_join(
-            &tuple_ty_val,
-            &refinement,
-            &FragmentChecker::default(),
-            &mut Vec::new(),
-        );
+        let result = planned_loop_join(&tuple_ty_val, &refinement, &std_checker(), &mut Vec::new());
         assert!(
             result.is_some(),
             "convert_loop_join should succeed with valid hash join pattern"
@@ -1971,6 +1905,37 @@ mod tests {
     // `test_new_compile`), which run it on real inferred predicates rather than
     // hand-built combinator ASTs.
 
+    #[test]
+    fn a_join_side_binds_the_element_its_result_type_reads() {
+        use crate::ccl::{BaseType, Refinement};
+        use std::rc::Rc;
+
+        let scalar = int_ty();
+        let tuple = tuple_ty(vec![scalar.clone(), scalar.clone()]);
+        let project = |name| {
+            Expr::apply(
+                Expr::var(name).with_ty(tuple.clone()),
+                Expr::proj_index(0).with_ty(Type::fun(tuple.clone(), scalar.clone())),
+            )
+            .with_ty(scalar.clone())
+        };
+        let result = Type::refined_one(
+            scalar.clone(),
+            Refinement::born(Rc::new(
+                Expr::binop(
+                    Expr::var(Name::elem()).with_ty(scalar.clone()),
+                    BinOpKind::Compare(CompareKind::Equals),
+                    project(Name::elem_at(1)),
+                )
+                .with_ty(Type::Base(BaseType::Bool)),
+            )),
+        );
+        let side = project(Name::elem()).with_ty(result);
+        let compiled = compile_join_side(&side, &[], &tuple);
+        assert_eq!(compiled.ty.domain(), Some(tuple));
+        assert!(crate::ccl::subst::free_elem_indices(&compiled).is_empty());
+    }
+
     // --- collect_arms_used ---
 
     #[test]
@@ -2015,7 +1980,7 @@ mod tests {
         // Pointful: λ rec → rec.0 ▷ (λ x → rec.1 ▷ (λ y → x == y and x ▷ some_filter)).
         // The equality drives the join; `x ▷ some_filter` is a residual on arm 0.
         let refinement = pointful_2arm_pred(&i, |x, y| {
-            let eq = Expr::binop(x.clone(), BinOpKind::Compare(CompareKind::Equals), y)
+            let eq = Expr::binop(x.duplicate(), BinOpKind::Compare(CompareKind::Equals), y)
                 .with_ty(b.clone());
             let filt = Expr::apply(x, var("some_filter").with_ty(fun_ty(i.clone(), b.clone())))
                 .with_ty(b.clone());
@@ -2023,12 +1988,7 @@ mod tests {
         });
 
         // Should succeed: eq condition drives the hash join, filter becomes a predicate.
-        let result = planned_loop_join(
-            &t,
-            &refinement,
-            &FragmentChecker::default(),
-            &mut Vec::new(),
-        );
+        let result = planned_loop_join(&t, &refinement, &std_checker(), &mut Vec::new());
         assert!(
             result.is_some(),
             "convert_loop_join should succeed when eq conditions + extra filter are present"
@@ -2058,7 +2018,7 @@ mod tests {
         .with_ty(fun_ty(t.clone(), bool_ty_val));
 
         assert_eq!(
-            planned_loop_join(&t, &filter, &FragmentChecker::default(), &mut Vec::new()),
+            planned_loop_join(&t, &filter, &std_checker(), &mut Vec::new()),
             None,
             "should return None when no equality conditions are present"
         );

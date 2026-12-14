@@ -62,19 +62,17 @@
 //! ```
 
 use std::{
-    cell::RefCell,
     io::Write,
     panic::{self, AssertUnwindSafe},
+    path::Path,
     process::Stdio,
-    rc::Rc,
 };
 
 use cambra::ccl::load::LoadedProgram;
 use cambra::{
     ccl::context::{CompileResultExt, GlobalContext, compile_program},
     interpreter::{
-        ColumnValue, Consumer, FuncBinding, Tile, Value, bindings_are_list,
-        tile_operators::scalar_tile_to_column_value,
+        FuncBinding, Tile, Value, bindings_are_list, tile_operators::scalar_tile_to_column_value,
     },
 };
 
@@ -94,11 +92,22 @@ use super::panic_message::panic_message;
 /// brief:
 /// - Scalars: `10`, `"hello"`, `true`, `()`.
 /// - Lists (sequential-UInt-domain functions): `Function [ a, b, c ]`.
-/// - GroupBy-style maps: `Function [ k0 -> v0, k1 -> v1 ]`, sorted by key.
+/// - GroupBy-style maps: `Function [ k0: v0, k1: v1 ]`, sorted by key.
 /// - Joins (Record-domain functions): `Function [ r0, r1, … ]`, sorted by
 ///   the codomain record's natural order (alphabetical fields).
 pub fn expect_scalar(source: &str, expected: &str) {
-    let tile = run_to_tile(source);
+    expect_loaded_scalar(&LoadedProgram::test(source), expected);
+}
+
+/// As [`expect_scalar`], for the program whose root file is `root`, with the modules it names
+/// loaded from beside it.
+pub fn expect_scalar_file(root: &Path, expected: &str) {
+    let loaded = LoadedProgram::read(root).unwrap_or_else(|e| panic!("{e}"));
+    expect_loaded_scalar(&loaded, expected);
+}
+
+fn expect_loaded_scalar(loaded: &LoadedProgram, expected: &str) {
+    let tile = run_loaded_to_tile(loaded);
     let actual = tile_to_canonical(tile);
     assert_eq!(
         actual.trim(),
@@ -191,7 +200,7 @@ pub fn expect_scalar_currently_buggy(source: &str, current_buggy_output: &str) {
 /// descriptor.
 ///
 /// `program_name` is the test-programs subdirectory name (e.g.
-/// `"streaming_echo"`).  The command line runs as the test executable
+/// `"streaming_echo"`).  The command line runs as the `cambra` executable
 /// ([`crate::it::cli`]).
 ///
 /// Output verification is substring-based because the binary prints
@@ -203,9 +212,13 @@ pub fn expect_scalar_currently_buggy(source: &str, current_buggy_output: &str) {
 pub fn expect_stdin_program(program_name: &str, stdin_input: &str, expected_substrings: &[&str]) {
     let manifest = env!("CARGO_MANIFEST_DIR");
     let program_path = format!("{manifest}/tests/programs/{program_name}/program.cambra");
+    expect_stdin_file(Path::new(&program_path), stdin_input, expected_substrings);
+}
 
+/// As [`expect_stdin_program`], for the program at `program_path`.
+pub fn expect_stdin_file(program_path: &Path, stdin_input: &str, expected_substrings: &[&str]) {
     let mut child = crate::it::cli::command()
-        .arg(&program_path)
+        .arg(program_path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -252,32 +265,16 @@ pub fn expect_stdin_program(program_name: &str, stdin_input: &str, expected_subs
 /// `main`-output [`Tile`].  Panics if the program has no `main` output
 /// (e.g. a sink-only program — those use [`compile_sink`] instead).
 pub(crate) fn run_to_tile(source: &str) -> Tile {
-    let mut ctx = GlobalContext::default();
-    let notified = Rc::new(RefCell::new(false));
-    let notified_clone = notified.clone();
-    let consumer: Box<dyn Consumer> = Box::new(move || {
-        *notified_clone.borrow_mut() = true;
-    });
-    let loaded = LoadedProgram::test(source);
-    let mut compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
-    ctx.scheduler().check_for_notifications();
-    assert!(
-        *notified.borrow(),
-        "expected consumer notification after compile_program"
-    );
-    let producer = compiled
-        .main_mut()
-        .and_then(|o| o.producer.as_mut())
-        .expect("program has no `main` output — use `compile_sink` for sink programs");
-    let mut result = producer.tiling().empty_tile();
-    for _ in 0..100 {
-        result = producer.get(producer.tiling().universal_guard());
-        if result.is_terminal() {
-            break;
-        }
-        ctx.scheduler().check_for_notifications();
-    }
+    run_loaded_to_tile(&LoadedProgram::test(source))
+}
 
+fn run_loaded_to_tile(loaded: &LoadedProgram) -> Tile {
+    let mut ctx = GlobalContext::default();
+    let mut compiled = compile_program(&mut ctx, loaded, Box::new(|| {})).unwrap_or_render(loaded);
+    let mut result = cambra::interpreter::dispatcher::run_program(&mut compiled, 1)
+        .expect("program dispatches")
+        .main
+        .expect("program has a main output");
     result.compact();
     result
 }
@@ -291,7 +288,7 @@ pub(crate) fn run_to_tile(source: &str) -> Tile {
 /// - `Tile::DataFunction` with a scalar or record codomain →
 ///   `Function [ … ]`.  The list contents depend on the domain shape:
 ///   - Sequential UInt domain (plain list): `[v0, v1, …]` in domain order.
-///   - Scalar non-sequential domain (GroupBy key column): `[k -> v, …]`
+///   - Scalar non-sequential domain (GroupBy key column): `[k: v, …]`
 ///     sorted by key.  GroupBy emits in HashMap iteration order, which
 ///     varies run-to-run.
 ///   - Record domain (synthetic join cross-product index, opaque to the
@@ -302,7 +299,7 @@ pub(crate) fn run_to_tile(source: &str) -> Tile {
 /// shape.
 pub fn tile_to_canonical(tile: Tile) -> String {
     match tile {
-        Tile::Scalar(cv) => {
+        cv @ Tile::Scalar(_) => {
             let v = cv
                 .as_single()
                 .unwrap_or_else(|| panic!("scalar tile must hold exactly one element, got {cv:?}"));
@@ -328,7 +325,7 @@ pub fn tile_to_canonical(tile: Tile) -> String {
                 })
                 .collect();
 
-            let domain_is_opaque = matches!(domain, ColumnValue::Records(_));
+            let domain_is_opaque = matches!(*domain, Tile::Record { .. });
             if domain_is_opaque {
                 // Join output: drop the synthetic Record key, sort codomain
                 // values for stability, and present as a sequential list.

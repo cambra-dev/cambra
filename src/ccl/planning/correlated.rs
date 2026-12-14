@@ -49,6 +49,7 @@ use crate::ccl::TypedExpr;
 use crate::ccl::lambda_elim::strength_over;
 
 use super::predicates::fn_of_bare_predicate;
+use crate::ccl::Duplicate;
 
 /// Emit the filter riding every correlated `curry` site's pair ([`emit_pair_filter`]).
 ///
@@ -198,18 +199,28 @@ fn through_strength(expr: &Expr, ctx: &mut PlanningCtx) -> Result<Option<Expr>, 
     let keys = match inner_source(g, &inner_domain) {
         Some(source) => {
             // A **recorded copy**: the source stays where it is inside `𝑔`, which applies it
-            // at each element, and this second occurrence re-views it at its domain. `Clone`
-            // re-mints the ids and the frame records the parentage, as entry iteration's kept
-            // collection does.
+            // at each element, and this second occurrence re-views it at its domain. A
+            // duplicate re-mints the ids and the frame records the parentage, as entry
+            // iteration's kept collection does.
             let copy = {
                 let _frame = provenance::copy_frame("planning.correlated_source");
-                source.clone()
+                source.duplicate()
             };
             apply_primitive(
                 copy,
                 Builtin::MapDomain,
                 Type::data_fun(inner_domain.clone(), inner_domain.clone()),
             )
+        }
+        // **A membership's keys are its collection's image**, as an iteration site's are
+        // (`iterate::membership_keys`): a body that never applies the collection still ranges
+        // over the keys it holds. Only a collection the row does not read is one set of keys
+        // every row shares; one that reads it is a dependent tuple's, which `keys_family` reads.
+        None if let [membership] = inner_domain.refinements()
+            && let Some(collection) = membership.membership_collection()
+            && ccl_utils::free_names(collection).is_empty() =>
+        {
+            iterate::membership_keys(collection, &inner_domain, ctx)?
         }
         None if inner_domain
             .refinements()
@@ -218,8 +229,8 @@ fn through_strength(expr: &Expr, ctx: &mut PlanningCtx) -> Result<Option<Expr>, 
         {
             return Err(format!(
                 "a correlated inner comprehension over a collection its body never applies is \
-                 not supported yet: its domain {inner_domain} is a membership refinement over \
-                 the whole key type, which nothing enumerates"
+                 not supported yet: its domain {inner_domain} carries a membership whose \
+                 collection reads the enclosing row, or refinements besides the membership"
             ));
         }
         // A generalized parameter is a domain that differs per row; `iterate` would enumerate its
@@ -311,7 +322,9 @@ pub(super) fn keys_family(
     let x = name.clone().unwrap_or_else(|| Name::fresh("__x"));
     let component = crate::ccl::subst::open_pi_binder(
         &crate::ccl::subst::Mapping::Rename(x.clone()),
+        enclosing,
         component,
+        crate::ccl::Ids::Fresh,
     );
     // **A projection through the row**: the inner collection is a sum the row holds, whose
     // keys are its own, so the family is that collection unboxed and re-viewed at its keys,
@@ -328,7 +341,7 @@ pub(super) fn keys_family(
         .find_map(|r| {
             r.membership_collection()
                 .filter(|collection| ccl_utils::is_free(&x, collection))
-                .cloned()
+                .map(Duplicate::duplicate)
         })
         .ok_or_else(|| {
             format!(
@@ -442,7 +455,7 @@ fn row_keys_family(
             .ok_or_else(|| format!("a projected value has a sum type, got {}", row.ty))?;
         let term = {
             let _frame = provenance::copy_frame("planning.row_keys_term");
-            (**row).clone()
+            (**row).duplicate()
         };
         let unboxed = Expr::apply(term, Expr::builtin(Builtin::Unbox).with_ty(stamp))
             .with_ty(unboxed_ty.clone());
@@ -565,7 +578,7 @@ fn row_collection(g: &Expr, incoming: &Type, inner_domain: &Type) -> Option<Vec<
         {
             // A recorded copy: the path stays where it is inside `𝑔`.
             let _frame = provenance::copy_frame("planning.correlated_source");
-            return Some(rest.iter().map(|s| (*s).clone()).collect());
+            return Some(rest.iter().map(|s| (*s).duplicate()).collect());
         }
     }
     let mut found = None;
@@ -678,7 +691,7 @@ fn emit_pair_filter(g: &mut Expr, ctx: &mut PlanningCtx) -> Result<bool, String>
         return Ok(true);
     }
     let Type::Fun {
-        name,
+        binder,
         fun_kind,
         domain,
         codomain,
@@ -694,20 +707,16 @@ fn emit_pair_filter(g: &mut Expr, ctx: &mut PlanningCtx) -> Result<bool, String>
         return Ok(false);
     }
     let pair_ty = (**bare).clone();
-    let predicates: Vec<Rc<TypedExpr>> = filters
-        .as_slice()
-        .iter()
-        .map(|r| Rc::clone(&r.predicate))
-        .collect();
+    let predicates = applied_last_first(filters.as_slice(), &pair_ty);
     let old_domain = (**domain).clone();
     // The binder stays: a row whose keys depend on the pair reads it in the codomain, which
     // is stored closed against it.
-    let name = name.clone();
+    let binder = binder.clone();
     let fun_kind = fun_kind.clone();
     let codomain = (**codomain).clone();
     retype_subtree(g, &old_domain, &pair_ty);
     g.ty = Type::Fun {
-        name: name.clone(),
+        binder: binder.clone(),
         fun_kind,
         domain: Box::new(pair_ty.clone()),
         codomain: codomain.clone().into(),
@@ -726,7 +735,7 @@ fn emit_pair_filter(g: &mut Expr, ctx: &mut PlanningCtx) -> Result<bool, String>
             Type::fun(pair_ty.clone(), pair_ty.clone()),
         );
         chain = compose(filter, chain).with_ty(Type::Fun {
-            name: name.clone(),
+            binder: binder.clone(),
             fun_kind: crate::ccl::FunKind::Compute,
             domain: Box::new(pair_ty.clone()),
             codomain: Box::new(codomain.clone()),
@@ -735,6 +744,18 @@ fn emit_pair_filter(g: &mut Expr, ctx: &mut PlanningCtx) -> Result<bool, String>
     }
     *g = chain;
     Ok(true)
+}
+
+/// The predicates of `filters` on `base`, the one applied last first: each is composed in
+/// front of the chain built so far, which puts the first one applied at the chain's head. The
+/// order is [`application_order`](crate::ccl::application_order)'s, so a filter reading a value
+/// another narrowed, as a group read at a key is defined only at its group's keys, runs after it.
+fn applied_last_first(filters: &[crate::ccl::Refinement], base: &Type) -> Vec<Rc<TypedExpr>> {
+    let mut ordered: Vec<Rc<TypedExpr>> = crate::ccl::application_order(filters, base)
+        .map(|(r, _)| Rc::clone(&r.predicate))
+        .collect();
+    ordered.reverse();
+    ordered
 }
 
 /// Emit the filter a dependent pair's second component carries: `(𝑎 : 𝐴) × {𝐾 | 𝑝(𝑎, ·)}`, a
@@ -752,13 +773,17 @@ fn emit_component_filter(g: &mut Expr, ctx: &mut PlanningCtx) -> Result<bool, St
         return Ok(false);
     };
     let a = first_name.clone().unwrap_or_else(|| Name::fresh("__x"));
-    let second =
-        crate::ccl::subst::open_pi_binder(&crate::ccl::subst::Mapping::Rename(a.clone()), second);
-    let filters: Vec<Rc<TypedExpr>> = second
+    let second = crate::ccl::subst::open_pi_binder(
+        &crate::ccl::subst::Mapping::Rename(a.clone()),
+        first,
+        second,
+        crate::ccl::Ids::Fresh,
+    );
+    let filters: Vec<crate::ccl::Refinement> = second
         .refinements()
         .iter()
         .filter(|r| !r.is_collection_membership())
-        .map(|r| Rc::clone(&r.predicate))
+        .cloned()
         .collect();
     if filters.is_empty()
         || second
@@ -818,15 +843,13 @@ fn emit_component_filter(g: &mut Expr, ctx: &mut PlanningCtx) -> Result<bool, St
     // codomain, which is stored closed against it. A generic type is read at its body
     // (`crate::ccl::generalize::close_free_params` closes what is built from it).
     let Type::Fun {
-        name: binder,
-        codomain,
-        ..
+        binder, codomain, ..
     } = crate::ccl::generalize::opened(&chain.ty).clone()
     else {
         unreachable!("matched a function")
     };
     let mut kept = Type::fun(product.clone(), dependent.clone());
-    for predicate in filters {
+    for predicate in applied_last_first(&filters, &keys) {
         // The element read first, then `𝑎`, which a nested refinement reads as `__elem^1.0`
         // (`src/ccl/design/type-inference.md`, "Lifting a filter onto the pair").
         let on_element =
@@ -840,7 +863,7 @@ fn emit_component_filter(g: &mut Expr, ctx: &mut PlanningCtx) -> Result<bool, St
         )?;
         let filter = apply_primitive(p, Builtin::FilterValues, kept.clone());
         chain = compose(filter, chain).with_ty(Type::Fun {
-            name: binder.clone(),
+            binder: binder.clone(),
             fun_kind: crate::ccl::FunKind::Compute,
             domain: Box::new(product.clone()),
             codomain: codomain.clone(),
@@ -895,14 +918,9 @@ fn mentions_type(e: &Expr, old: &Type) -> bool {
                 .refinements()
                 .iter()
                 .any(|r| mentions_type(&r.predicate, old))
-            || {
-                let mut found = false;
-                ty.walk_children(|c| found |= in_type(c, old));
-                found
-            }
+            || ty.any_child(|c| in_type(c, old))
     }
     let mut found = false;
-    e.walk_type_slots(|ty| found |= in_type(ty, old));
-    e.walk_children(|c| found |= mentions_type(c, old));
-    found
+    e.walk_type_slots(|ty| found = found || in_type(ty, old));
+    found || e.any_child(|c| mentions_type(c, old))
 }

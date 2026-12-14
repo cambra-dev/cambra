@@ -41,7 +41,18 @@ Programs are run on the Cambra engine, which compiles and executes CHL programs.
 
 CHL supports full type inference, so all type annotations are optional. Its type system brings together **structural subtyping** ("if it has the right shape, it works"), [**nominal types**](../src/ccl/design/nominal-types.md) ("types are the same only if they're the same-named thing"), and **refinement types** ("a type such that its terms satisfy a given predicate"). The type checker is a constraint-based inference engine over the whole program — emission, solving, and coalescing are described in [src/ccl/design/type-inference.md](../src/ccl/design/type-inference.md). Base vocabulary: `Int`, `Bool`, `String`, unit, `List(T)`, tuples, records, variants (AKA "sum types" or "enums" — written `` {`some{Int} | `none} ``, constructed `` `tag(payload) ``, matched with `match` — [docs/chl-spec.md](chl-spec.md#65-variants)), and functions. A capitalized `=` binding is a **type alias** — `Cents = Int` — which names an existing type rather than making a new one, so it is interchangeable with what it names in every position ([docs/chl-spec.md](chl-spec.md#67-type-alias-statements)).
 
-**Refinement types** look like this: `{𝑥: 𝑇 | 𝑝(𝑥)}` — a value of the base type for which a predicate holds. The machinery is implemented inside the checker today — basic refinement inference, constraint solving over refined subtyping, explicit refinement acquisition, and specialization of polymorphic call sites — and built-ins like `groupby` produce refined types internally. The surface syntax exists: the CHL spelling is `{T where p(_)}`, which drops the named binder in favour of `_` for the refined value ([docs/chl-spec.md](chl-spec.md#64-refinement-syntax)). It parses, lowers, and is enforced against a body — `def f(a) => {Int where _ == 9}: 9` typechecks and `: 8` does not. What does **not** exist yet is discharge over anything but a singleton: `{Int where _ == 9}` is satisfied by the literal `9`, whose type is `Int@9`, while `{Int where _ >= 0}` against the literal `7` fails subsumption. Verifiable, whole-application contracts expressed through refinements are the driving design direction rather than a current capability. The `{𝑥: 𝑇 | 𝑝(𝑥)}` form above stays the *internal* notation — a dependent codomain refinement has to name the binder it closes over — so it is what compiler output and the CCL design docs show.
+**Refinement types** look like this: `{𝑥: 𝑇 | 𝑝(𝑥)}` — a value of the base type for which a
+predicate holds. The CHL spelling is `{T where p(_)}`, which drops the named binder in favour of
+`_` for the refined value ([docs/chl-spec.md](chl-spec.md#64-refinement-syntax)). It parses,
+lowers, and is checked against the value it annotates. The checker discharges a predicate over a
+literal: `x: {Int where _ >= 0} = 7` compiles and `= -7` does not. A parameter's refinement is
+discharged at each call (`tests/programs/refinement/`). Arithmetic carries no refinement, so
+`a + 1` is an `Int` whatever `a`'s refinement is, and an annotation that needs a predicate of it
+fails (`pi_type_scope` in `tests/it/compilation_pipeline/type_annotations.rs`). Built-ins like
+`groupby` produce refined types internally. Verifiable, whole-application contracts expressed
+through refinements are the driving design direction rather than a current capability. The
+`{𝑥: 𝑇 | 𝑝(𝑥)}` form above is the internal notation, because a dependent codomain refinement names
+the binder it closes over, so compiler output and the CCL design docs show it.
 
 ### Functions
 
@@ -50,23 +61,25 @@ Functions are defined like in Python, with optional type annotations. They are f
 For example:
 
 ```python
-def repeat(n: Int, y: String) => String: # return type syntax is [Sketched]
-  z := "" # Muts inside fn bodies are [Planned]
-  for i in range(n): # range is [Planned]
-    z += y
-  return z
+def repeat(xs, y: String) => String:
+    z := ""
+    for x in xs:
+        z += y
+    z  # the body's last expression is its value; `return` is [Planned]
+
+repeat([1, 2, 3], "ab")  # "ababab"
 ```
 
 A `Mut(_)` parameter gives a function access to its caller's mutable variable. Mutable variables
 flow into calls but cannot be returned or stored in data structures
-([mutability](../src/ccl/design/mutability.md)). A function may capture a transactional variable and
+([mutability](../src/ccl/design/mutability.md)). A function may capture a root cell and
 write it inside a `with begin():` block, or require the transaction of its caller.
 
 ### Function requirements and effects
 
 A function's type records what a call requires from its context and what it causes besides its
 result. `requires Transaction` permits a function to read or write transactional state in its
-caller's block. `causes WriteTxn(stock)` names a write to `stock`; `Raise(NotFound)` names an
+caller's transaction. `causes WriteCell(stock)` names a write to `stock`; `Raise(NotFound)` names an
 exception. Inference propagates these capabilities through calls and discharges them at the
 construct that supplies the context or handles the effect. They determine transaction footprints,
 whether a module can be imported, and whether loop iterations need an order. The [capability
@@ -81,12 +94,20 @@ Lists do carry an integer *addressing* structure (`xs[i]` is well-defined), but 
 
 > **Direction [Decided].** The target collections model is more nuanced: `Array` and `List` are genuinely ordered — their domain *is* a range, a sequencing domain totally ordered by construction — while `Set`, `Map`, and `Collection` stay unordered, and an order-dependent operation over them takes its ordering explicitly as a contextual `Ord` instance rather than fabricating one. Ordering is therefore derived from the domain's species, not stored per collection. Design of record: [src/ccl/design/collections.md](../src/ccl/design/collections.md).
 
+> **Direction [Decided] — sequential and concurrent contexts.** Under
+> [chl-proposal-sequencing.md](chl-proposal-sequencing.md#sequential-and-concurrent-contexts), a
+> write to a `Mut` no longer orders a loop by itself. The context decides whether statements and
+> loop iterations written one after another run in written order or concurrently. A module's top
+> level is a concurrent context, and a function body is a sequential one.
+> `with concurrency::sequential():` and `with concurrency::unlimited():` change the context of their
+> bodies. A loop that writes a `Mut` declared outside it is an error in a concurrent context.
+
 ### Comprehensions and generators are the query language
 
 Comprehensions and generators are CHL's primary collection-level construct — what `SELECT … FROM … WHERE …` is to SQL:
 
 ```python
-[ (customer=u.name, total=o.amount) # `(=,)` record syntax is [Decided], currently `{:,}`
+[ (customer=u.name, total=o.amount)
   for u in users
   for o in orders
   if u.id == o.user_id ]
@@ -101,19 +122,25 @@ The compiler recognises comprehension shapes and emits specialised dataflow: an 
 
 ### Sources, sinks, and feeds
 
-Programs interact with the world through **sources** (`stdin`, `http_serve(...)`) and through **sinks** (`stdout`, http responses).
+Programs interact with the world through **sources** (`stdin`, `std::http` requests) and through
+**sinks** (`stdout`, http responses).
 
 Sources are simply collections of data that comes in from outside of the program.
 As more data comes in to a source, its corresponding collection grows, and expressions defined over that collection can proceed with their computation.
 
 Sinks are collections of data that go out of the program. They are defined as expressions over sources, and eventually compiled into terminal nodes in the program's dataflow graph.
 
-CHL provides a primitive called **feeds** to make it ergonomic to define append-only collections (such as sinks). Given a feed variable `d`, you can append
-data to it using `d << data`. Generators (`yield`) are syntax sugar over feeds:
-a function with `yield`s has a hidden result-collection variable, and each
-`yield` translates exactly to a feed append into that collection — so the
-compiler query-plans generators and feeds uniformly.
-A feed is declared with no value, `out: Feed(_)`, or arrives from a builtin like `http_serve`.
+CHL provides a primitive called **feeds** to make it ergonomic to define append-only collections
+(such as sinks). Given a feed variable `d`, you can append data to it using `d << data`. Generators
+(`yield`) are syntax sugar over feeds: a function with `yield`s has a hidden result-collection
+variable, and each `yield` translates exactly to a feed append into that collection — so the
+compiler query-plans generators and feeds uniformly. A feed is declared with no value,
+`out: Feed(_)`. Place declarations are private; a module exports an ordinary read explicitly,
+`pub values = out`. Feed and Mut are places. Places do not move or occur in stored data. Ordinary
+value positions read their contents. `&` borrows a place for a call, and parameter modes infer from
+writes, contributions and forwarding. Mutable borrows are exclusive; deferred borrows are shared. A
+callback cannot outlive a captured place. The compiler checks this discipline before inlining
+([Places](../src/ccl/design/mutability.md#feed-is-a-ccl-type)).
 
 The APIs of library sources and sinks are **[Open]**.
 
@@ -125,15 +152,23 @@ Mutability has two forms:
 - **Inductive** mutability is an exclusive mutable variable over a statically-determined time domain. The time domain is all of the writes to that variable.
 - **Transactional** mutability is the _only_ mechanism for shared, mutable state. The time domain is defined by an external oracle (the transaction engine), which establishes an atomic, serializable order of transactions at runtime.
 
+At the CCL boundary, [places](../src/ccl/design/ir.md#borrow--a-place-argument) distinguish
+references to mutable declarations from reads of the values they hold. A write or a call-duration
+borrow carries a declaration root and a path of projections. Ordinary arguments read values.
+
 The implemented surface:
 
 ```python
 cnt := 0                       # mutable by the introducing operator; := writes, += is shorthand
 cnt: Mut(Int) := 0             # optional annotation; value type inferred if omitted
-balance: Mut(Int, Txn) := 0    # transactional variable over the commit order — Txn is never inferred
+balance: Cell(Int) := 0         # transactional storage over the commit order
 ```
 
-`:=` is imperative assignment (in the Algol tradition); plain `=` is an immutable binding and never mutates. Transactions are `with begin():` blocks: writes to `Txn`-domain variables are legal only inside one, all writes in a block commit atomically on exit, and reads inside a block see one snapshot-consistent view. Sharing state across concurrent writers is a semantic commitment the program must spell (`Mut(V, Txn)`). It's never inferred.
+`:=` is imperative assignment (in the Algol tradition); plain `=` is an immutable binding and never
+mutates. Transactions are `with begin():` blocks: writes to root cells are legal only inside one,
+all writes in a transaction commit atomically on exit, and reads inside a transaction see one
+snapshot-consistent view. Sharing state across concurrent writers is a semantic commitment the
+program must spell (`Cell(V)`). It's never inferred.
 
 Mutability is still being implemented. See the [not-yet-implemented list](../src/ccl/design/mutability.md#not-yet-implemented) for the authoritative list.
 
@@ -223,14 +258,17 @@ The connections between the layers above and the capabilities Cambra claims:
 | Feature | Status |
 | --- | --- |
 | Comprehensions, with hash-join and keyed-aggregate planning | Implemented |
-| Streaming sources and sinks (`stdin`, `http_serve`) | Implemented |
+| Streaming sources and sinks (`stdin`, `std::http`) | Implemented |
 | Generator functions | Implemented (single-`for` bodies; general shapes **[Planned]**) |
 | `:=` mutation and loop accumulators (induction histories) | Implemented |
-| Transactions: `with begin():` over `Mut(V, Txn)` variables | Implemented; naming a transaction, `with txn = begin():`, **[Decided]** |
+| Transactions: `with begin():` over `Cell(V)` variables | Implemented; naming a transaction, `with t = begin():`, **[Decided]** |
 | Aggregates | `sum`, `max`, `min` implemented; `count`/`avg`/`len` **[Planned]** |
-| Refinement typing | Machinery implemented (internal); surface syntax **[Decided]** |
-| Feed channels | `Feed(_)` declarations, `Feed(_)` parameters and `http_serve` implemented |
+| Refinement typing | `{T where p(_)}` annotations implemented; `assert` contracts **[Decided]** |
+| Feed channels | `Feed(_)` declarations, `Feed(_)` parameters and `std::http` implemented |
 | Function requirements and effects (`requires` / `causes`) | Implemented |
+| Nominal types (`type`, constructors, methods), traits and instances | Implemented; recursive types, `@RenamedFrom` and nominal state across a reload **[Decided]** |
+| Exceptions (`raise`, `try`/`except`) | Implemented |
+| Modules (`import`, `run`, `param`, `pub`) and the std root | Implemented |
 | `rec` fixpoint bindings | **[Decided]** |
 | Collections-as-functions model | **[Decided]** — one representation (the data function `D ⤇ V`), five surface kinds; `Array`/`List`/`Collection` types implemented, `Map`/`Set` types and the operation layer landing (see [src/ccl/design/collections.md](../src/ccl/design/collections.md)) |
 | `match` / `case` | Tag dispatch implemented; deeper patterns **[Tentative]** |
@@ -267,6 +305,7 @@ The two arrows are deliberately distinct: `⇒` is the type arrow, `→` is the 
 - [chl-spec.md](chl-spec.md) — the surface language, construct by construct, with the full status-marker discipline.
 - [operational-semantics/summary.md](operational-semantics/summary.md) — the runtime model in two pages; [semantics.md](operational-semantics/semantics.md) for the formal definitions.
 - [demo-programs.md](demo-programs.md) — runnable programs mapped to status: what works, what's blocked, and on what.
+- [configuration.md](configuration.md) — how configuration and secrets reach a program, as keys in a config realm that every version reads and only the control port writes. *[Sketched]*
 - [src/design.md](../src/design.md) — source layout and the index of per-module design docs.
 - [editors/README.md](../editors/README.md) — syntax highlighting for `.cambra` files in VS Code
   and Neovim.

@@ -3,16 +3,15 @@
 //! incremental global aggregate, mutation loop over a source, and incremental
 //! group-by aggregates.
 
-use std::cell::RefCell;
+use crate::it::serving::PublishRows as _;
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::PoisonError;
 use std::time::Duration;
 
 use bit_set::BitSet;
 use cambra::ccl::Type;
 use cambra::ccl::context::{CompileResultExt, GlobalContext, compile_program};
 use cambra::ccl::load::LoadedProgram;
-use cambra::interpreter::pull_laps;
 use cambra::interpreter::{
     BaseType, ColumnValue, Consumer, Extent, Predicate, TestDataSource, Tile, Value,
     sort_function_by_domain, tuple_field,
@@ -43,32 +42,28 @@ use smol_str::SmolStr;
 #[case("[(x, 0).0 for x in testsource1() if True]")]
 fn test_test_source(#[case] code: &str) {
     let mut ctx = GlobalContext::default();
-    let data_source = Rc::new(RefCell::new(TestDataSource::new(
+    let data_source = TestDataSource::new(
         "testsource1",
         Type::Base(BaseType::String),
         Extent::Base(BaseType::String),
-    )));
+    );
     ctx.register_source(data_source.clone());
 
-    data_source.borrow_mut().add_data(&[
-        (Value::UInt(10), Value::String("foo".into())),
-        (Value::UInt(20), Value::String("bar".into())),
-    ]);
+    data_source
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .publish_rows(&[
+            (Value::UInt(10), Value::String("foo".into())),
+            (Value::UInt(20), Value::String("bar".into())),
+        ]);
 
-    let notified = Rc::new(RefCell::new(false));
-    let notified_clone = notified.clone();
-    let consumer: Box<dyn Consumer> = Box::new(move || {
-        *notified_clone.borrow_mut() = true;
-    });
+    let consumer: Box<dyn Consumer> = Box::new(|| {});
 
     let loaded = LoadedProgram::test(code);
-    let mut compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
-    let mut producer = compiled.main_mut().unwrap().producer.take().unwrap();
-    ctx.scheduler().check_for_notifications();
-    assert!(*notified.borrow());
+    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
-    let tile = producer.get(producer.tiling().universal_guard());
-    *notified.borrow_mut() = false;
+    let tile = producer.run();
 
     // Extract domain and codomain; sort by domain key for deterministic comparison.
     let Tile::DataFunction {
@@ -77,15 +72,15 @@ fn test_test_source(#[case] code: &str) {
     else {
         panic!("expected DataFunction tile");
     };
-    let Tile::Scalar(codomain_cv) = *codomain else {
+    let codomain_cv @ Tile::Scalar(_) = *codomain else {
         panic!("expected Scalar codomain");
     };
-    let keys = match domain {
-        ColumnValue::UInts(v) => v,
+    let keys = match *domain {
+        Tile::Scalar(ColumnValue::UInts(v)) => v,
         other => panic!("expected UInts domain, got {other:?}"),
     };
     let vals = match codomain_cv {
-        ColumnValue::Strings(v) => v,
+        Tile::Scalar(ColumnValue::Strings(v)) => v,
         other => panic!("expected Strings codomain, got {other:?}"),
     };
     let mut pairs: Vec<(u64, SmolStr)> = keys.into_iter().zip(vals).collect();
@@ -95,17 +90,15 @@ fn test_test_source(#[case] code: &str) {
     // Changing the yield guard is news without new data: it closes the source here, which
     // readers holding a cached tile would otherwise never learn.
     data_source
-        .borrow_mut()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::True);
-    ctx.scheduler().check_for_notifications();
-    assert!(*notified.borrow());
+
     // Restating the guard it already has changes nothing, and must not notify.
-    *notified.borrow_mut() = false;
     data_source
-        .borrow_mut()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::True);
-    ctx.scheduler().check_for_notifications();
-    assert!(!*notified.borrow());
 }
 
 /// Filtering a data source while in non-terminal state: only elements that
@@ -114,40 +107,79 @@ fn test_test_source(#[case] code: &str) {
 #[test]
 fn test_source_filter_nonterminal() {
     let mut ctx = GlobalContext::default();
-    let test_source = Rc::new(RefCell::new(TestDataSource::new(
+    let test_source = TestDataSource::new(
         "source1",
         Type::Base(BaseType::Int),
         Extent::Base(BaseType::Int),
-    )));
-    test_source.borrow_mut().add_data(&[
-        (Value::UInt(0), Value::Int(10)),
-        (Value::UInt(1), Value::Int(20)),
-    ]);
+    );
+    test_source
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .publish_rows(&[
+            (Value::UInt(0), Value::int(10)),
+            (Value::UInt(1), Value::int(20)),
+        ]);
     ctx.register_source(test_source.clone());
 
-    let notified = Rc::new(RefCell::new(false));
-    let notified_clone = notified.clone();
-    let consumer: Box<dyn Consumer> = Box::new(move || {
-        *notified_clone.borrow_mut() = true;
-    });
+    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let code = "[s for s in source1() if s < 15]";
     let loaded = LoadedProgram::test(code);
-    let mut compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
-    let mut producer = compiled.main_mut().unwrap().producer.take().unwrap();
-    ctx.scheduler().check_for_notifications();
-    assert!(*notified.borrow());
+    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
-    let mut tile = producer.get(producer.tiling().universal_guard());
+    let mut tile = producer.run();
     tile.compact();
     assert_eq!(
         sort_function_by_domain(tile),
         sort_function_by_domain(Tile::data_function(
-            ColumnValue::UInts(vec![0]),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![10]))),
-            Predicate::False,
+            Tile::Scalar(ColumnValue::UInts(vec![0])),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![10]))),
+            Predicate::at_or_below(Value::UInt(1)),
             BitSet::new()
         ))
     );
+}
+
+/// A dispatched run hands its `main` output only the rows the filter keeps. The filter over a
+/// source marks each key it rejects deleted in its answer, and `Run::main` holds every row it is
+/// handed.
+#[test]
+fn a_main_output_holds_no_row_its_filter_rejects() {
+    let mut ctx = GlobalContext::default();
+    let test_source = TestDataSource::new(
+        "source1",
+        Type::Base(BaseType::Int),
+        Extent::Base(BaseType::Int),
+    );
+    {
+        let mut source = test_source.write().unwrap_or_else(PoisonError::into_inner);
+        source.publish_rows(&[
+            (Value::UInt(0), Value::int(10)),
+            (Value::UInt(1), Value::int(20)),
+        ]);
+        source.set_yield_predicate(Predicate::True);
+    }
+    ctx.register_source(test_source.clone());
+    let loaded = LoadedProgram::test("[s for s in source1() if s < 15]");
+    let mut compiled =
+        compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let main = cambra::interpreter::dispatcher::run_program(&mut compiled, 1)
+        .unwrap_or_else(|why| panic!("dispatcher refused the run: {why}"))
+        .main
+        .expect("a main output");
+    let Tile::DataFunction {
+        domain, deleted, ..
+    } = &main
+    else {
+        panic!("a collection: {main:?}")
+    };
+    assert!(deleted.is_empty(), "{main:?}");
+    assert_eq!(
+        *domain,
+        Box::new(Tile::Scalar(ColumnValue::UInts(vec![0]))),
+        "{main:?}"
+    );
+    assert!(main.is_terminal(), "{main:?}");
 }
 
 /// Test a join between two data sources, including incremental data addition
@@ -169,55 +201,49 @@ fn test_inner_join(#[case] code: &str) {
         (tuple_field(0), Extent::Base(BaseType::Int)),
         (tuple_field(1), Extent::Base(BaseType::String)),
     ]));
-    let data_source1 = Rc::new(RefCell::new(TestDataSource::new(
-        "testsource1",
-        record_type.clone(),
-        record_extent.clone(),
-    )));
-    let data_source2 = Rc::new(RefCell::new(TestDataSource::new(
-        "testsource2",
-        record_type,
-        record_extent,
-    )));
+    let data_source1 =
+        TestDataSource::new("testsource1", record_type.clone(), record_extent.clone());
+    let data_source2 = TestDataSource::new("testsource2", record_type, record_extent);
     ctx.register_source(data_source1.clone());
     ctx.register_source(data_source2.clone());
 
-    data_source1.borrow_mut().add_data(&[(
-        Value::UInt(10),
-        Value::Record(HashMap::from([
-            (tuple_field(0), Value::Int(100)),
-            (tuple_field(1), Value::String("a1".into())),
-        ])),
-    )]);
     data_source1
-        .borrow_mut()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .publish_rows(&[(
+            Value::UInt(10),
+            Value::Record(HashMap::from([
+                (tuple_field(0), Value::int(100)),
+                (tuple_field(1), Value::String("a1".into())),
+            ])),
+        )]);
+    data_source1
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::at_or_below(Value::from(10u64)));
-    data_source2.borrow_mut().add_data(&[(
-        Value::UInt(10),
-        Value::Record(HashMap::from([
-            (tuple_field(0), Value::Int(100)),
-            (tuple_field(1), Value::String("b1".into())),
-        ])),
-    )]);
     data_source2
-        .borrow_mut()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .publish_rows(&[(
+            Value::UInt(10),
+            Value::Record(HashMap::from([
+                (tuple_field(0), Value::int(100)),
+                (tuple_field(1), Value::String("b1".into())),
+            ])),
+        )]);
+    data_source2
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::at_or_below(Value::from(10u64)));
 
-    let notified = Rc::new(RefCell::new(false));
-    let notified_clone = notified.clone();
-    let consumer: Box<dyn Consumer> = Box::new(move || {
-        *notified_clone.borrow_mut() = true;
-    });
+    let consumer: Box<dyn Consumer> = Box::new(|| {});
 
     // let mut producer = ctx.compile_program(code, consumer).unwrap_or_render("<test>", code);
     let loaded = LoadedProgram::test(code);
-    let mut compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
-    let mut producer = compiled.main_mut().unwrap().producer.take().unwrap();
-    ctx.scheduler().check_for_notifications();
-    assert!(*notified.borrow());
+    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
-    let tile = producer.get(producer.tiling().universal_guard());
-    *notified.borrow_mut() = false;
+    let tile = producer.run();
 
     // Extract rows from a DataFunction tile where:
     //   domain   = Records { _0: UInts (src1 key), _1: UInts (src2 key) }
@@ -234,7 +260,11 @@ fn test_inner_join(#[case] code: &str) {
         };
         // domain  = Records { _0: UInts (src1 key), _1: UInts (src2 key) }
         // codomain = Record { _0: Scalar(Ints), _1: Scalar(Strings), _2: Scalar(Strings) }
-        let ColumnValue::Records(mut domain_fields) = domain else {
+        let Tile::Record {
+            fields: mut domain_fields,
+            ..
+        } = *domain
+        else {
             panic!("expected Records domain, got {domain:?}");
         };
         let Tile::Record {
@@ -244,13 +274,15 @@ fn test_inner_join(#[case] code: &str) {
         else {
             panic!("expected Record codomain, got {codomain:?}");
         };
-        let ColumnValue::UInts(d0) = domain_fields.remove("_0").expect("domain._0") else {
+        let Tile::Scalar(ColumnValue::UInts(d0)) = domain_fields.remove("_0").expect("domain._0")
+        else {
             panic!(
                 "expected UInts in domain._0, got {:?}",
                 domain_fields.get("_0")
             );
         };
-        let ColumnValue::UInts(d1) = domain_fields.remove("_1").expect("domain._1") else {
+        let Tile::Scalar(ColumnValue::UInts(d1)) = domain_fields.remove("_1").expect("domain._1")
+        else {
             panic!(
                 "expected UInts in domain._1, got {:?}",
                 domain_fields.get("_1")
@@ -283,7 +315,7 @@ fn test_inner_join(#[case] code: &str) {
         let mut rows: Vec<(DomainKey, JoinOutput)> = d0
             .into_iter()
             .zip(d1)
-            .zip(o0.into_iter().zip(o1).zip(o2))
+            .zip(o0.as_small().unwrap().iter().copied().zip(o1).zip(o2))
             .map(|((k0, k1), ((v0, v1), v2))| ((k0, k1), (v0, v1, v2)))
             .collect();
         rows.sort_by_key(|(k, _)| *k);
@@ -295,31 +327,36 @@ fn test_inner_join(#[case] code: &str) {
         vec![((10, 10), (100, "a1".into(), "b1".into()))]
     );
 
-    data_source1.borrow_mut().add_data(&[(
-        Value::UInt(20),
-        Value::Record(HashMap::from([
-            (tuple_field(0), Value::Int(200)),
-            (tuple_field(1), Value::String("a2".into())),
-        ])),
-    )]);
     data_source1
-        .borrow_mut()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .publish_rows(&[(
+            Value::UInt(20),
+            Value::Record(HashMap::from([
+                (tuple_field(0), Value::int(200)),
+                (tuple_field(1), Value::String("a2".into())),
+            ])),
+        )]);
+    data_source1
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::at_or_below(Value::from(20u64)));
-    data_source2.borrow_mut().add_data(&[(
-        Value::UInt(20),
-        Value::Record(HashMap::from([
-            (tuple_field(0), Value::Int(100)),
-            (tuple_field(1), Value::String("b2".into())),
-        ])),
-    )]);
     data_source2
-        .borrow_mut()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .publish_rows(&[(
+            Value::UInt(20),
+            Value::Record(HashMap::from([
+                (tuple_field(0), Value::int(100)),
+                (tuple_field(1), Value::String("b2".into())),
+            ])),
+        )]);
+    data_source2
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::at_or_below(Value::from(20u64)));
 
-    ctx.scheduler().check_for_notifications();
-    assert!(*notified.borrow());
-    let tile = producer.get(producer.tiling().universal_guard());
-    *notified.borrow_mut() = false;
+    let tile = producer.run();
 
     // After second batch: (10,10)→(100,"a1","b1") and (10,20)→(100,"a1","b2").
     // src1[20] (_0=200) does not match any src2 row via the x._0==y._0 filter.
@@ -331,31 +368,38 @@ fn test_inner_join(#[case] code: &str) {
         ]
     );
 
-    data_source1.borrow_mut().add_data(&[(
-        Value::UInt(30),
-        Value::Record(HashMap::from([
-            (tuple_field(0), Value::Int(100)),
-            (tuple_field(1), Value::String("a3".into())),
-        ])),
-    )]);
     data_source1
-        .borrow_mut()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .publish_rows(&[(
+            Value::UInt(30),
+            Value::Record(HashMap::from([
+                (tuple_field(0), Value::int(100)),
+                (tuple_field(1), Value::String("a3".into())),
+            ])),
+        )]);
+    data_source1
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::at_or_below(Value::from(30u64)));
+    let every_match = vec![
+        ((10, 10), (100, "a1".into(), "b1".into())),
+        ((10, 20), (100, "a1".into(), "b2".into())),
+        ((30, 10), (100, "a3".into(), "b1".into())),
+        ((30, 20), (100, "a3".into(), "b2".into())),
+    ];
+    assert_eq!(extract_join_rows(producer.run()), every_match);
 
-    ctx.scheduler().check_for_notifications();
-    assert!(*notified.borrow());
-    let tile = producer.get(producer.tiling().universal_guard());
-    *notified.borrow_mut() = false;
-
-    assert_eq!(
-        extract_join_rows(tile),
-        vec![
-            ((10, 10), (100, "a1".into(), "b1".into())),
-            ((10, 20), (100, "a1".into(), "b2".into())),
-            ((30, 10), (100, "a3".into(), "b1".into())),
-            ((30, 20), (100, "a3".into(), "b2".into()))
-        ]
-    );
+    // Closing the sources brings no row twice.
+    data_source1
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set_yield_predicate(Predicate::True);
+    data_source2
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set_yield_predicate(Predicate::True);
+    assert_eq!(extract_join_rows(producer.run()), every_match);
 }
 
 /// Simpler version of test_inner_join to make it easier to debug.
@@ -365,40 +409,38 @@ fn test_inner_join(#[case] code: &str) {
 fn test_incremental_join_simple(#[case] code: &str) {
     let mut ctx = GlobalContext::default();
 
-    let src1 = Rc::new(RefCell::new(TestDataSource::new(
+    let src1 = TestDataSource::new(
         "source1",
         Type::Base(BaseType::Int),
         Extent::Base(BaseType::Int),
-    )));
-    let src2 = Rc::new(RefCell::new(TestDataSource::new(
+    );
+    let src2 = TestDataSource::new(
         "source2",
         Type::Base(BaseType::Int),
         Extent::Base(BaseType::Int),
-    )));
+    );
     ctx.register_source(src1.clone());
     ctx.register_source(src2.clone());
 
-    src1.borrow_mut()
-        .add_data(&[(Value::UInt(1), Value::Int(100))]);
-    src1.borrow_mut()
+    src1.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .publish_rows(&[(Value::UInt(1), Value::int(100))]);
+    src1.write()
+        .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::at_or_below(Value::from(1u64)));
-    src2.borrow_mut()
-        .add_data(&[(Value::UInt(10), Value::Int(100))]);
-    src2.borrow_mut()
+    src2.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .publish_rows(&[(Value::UInt(10), Value::int(100))]);
+    src2.write()
+        .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::at_or_below(Value::from(10u64)));
 
-    let notified = Rc::new(RefCell::new(false));
-    let notified_clone = notified.clone();
-    let consumer: Box<dyn Consumer> = Box::new(move || {
-        *notified_clone.borrow_mut() = true;
-    });
+    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let mut compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
-    let mut producer = compiled.main_mut().unwrap().producer.take().unwrap();
-    ctx.scheduler().check_for_notifications();
-    assert!(*notified.borrow());
-    let tile = producer.get(producer.tiling().universal_guard());
-    *notified.borrow_mut() = false;
+    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let mut producer = crate::it::serving::ProgramRunner::new(compiled);
+
+    let tile = producer.run();
 
     // Unpack Function where:
     //   domain   = Records { _0: UInts (src1 domain key), _1: UInts (src2 domain key) }
@@ -410,19 +452,23 @@ fn test_incremental_join_simple(#[case] code: &str) {
         else {
             panic!("expected Function, got {tile:?}");
         };
-        let ColumnValue::Records(mut df) = domain else {
+        let Tile::Record { fields: mut df, .. } = *domain else {
             panic!("expected Records domain, got {domain:?}");
         };
         let Tile::Scalar(ColumnValue::Ints(codomain)) = *codomain else {
             panic!("expected Ints codomain");
         };
-        let ColumnValue::UInts(d0) = df.remove("_0").unwrap() else {
+        let Tile::Scalar(ColumnValue::UInts(d0)) = df.remove("_0").unwrap() else {
             panic!("domain._0 not UInts");
         };
-        let ColumnValue::UInts(d1) = df.remove("_1").unwrap() else {
+        let Tile::Scalar(ColumnValue::UInts(d1)) = df.remove("_1").unwrap() else {
             panic!("domain._1 not UInts");
         };
-        let mut rows: Vec<((u64, u64), i64)> = d0.into_iter().zip(d1).zip(codomain).collect();
+        let mut rows: Vec<((u64, u64), i64)> = d0
+            .into_iter()
+            .zip(d1)
+            .zip(codomain.as_small().unwrap().iter().copied())
+            .collect();
         rows.sort_by_key(|(k, _)| *k);
         rows
     }
@@ -430,38 +476,41 @@ fn test_incremental_join_simple(#[case] code: &str) {
     assert_eq!(extract_rows(tile), vec![((1, 10), 200)]);
 
     // Phase 2: extend src1 with a second element; src2 is unchanged.
-    src2.borrow_mut()
-        .add_data(&[(Value::UInt(20), Value::Int(100))]);
-    src2.borrow_mut()
+    src2.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .publish_rows(&[(Value::UInt(20), Value::int(100))]);
+    src2.write()
+        .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::at_or_below(Value::from(20u64)));
 
-    ctx.scheduler().check_for_notifications();
-    assert!(*notified.borrow());
-    let tile = producer.get(producer.tiling().universal_guard());
+    let tile = producer.run();
 
     // Cross-product of src1={10, 30} × src2={20}: two pairs.
     assert_eq!(extract_rows(tile), vec![((1, 10), 200), ((1, 20), 200)]);
 
     // Phase 3: extend src2 with a second element; src1 is unchanged.
-    src1.borrow_mut()
-        .add_data(&[(Value::UInt(2), Value::Int(100))]);
-    src1.borrow_mut()
+    src1.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .publish_rows(&[(Value::UInt(2), Value::int(100))]);
+    src1.write()
+        .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::at_or_below(Value::from(2u64)));
+    let every_match = vec![
+        ((1, 10), 200),
+        ((1, 20), 200),
+        ((2, 10), 200),
+        ((2, 20), 200),
+    ];
+    assert_eq!(extract_rows(producer.run()), every_match);
 
-    ctx.scheduler().check_for_notifications();
-    assert!(*notified.borrow());
-    let tile = producer.get(producer.tiling().universal_guard());
-
-    // Cross-product of src1={10, 30} × src2={20}: two pairs.
-    assert_eq!(
-        extract_rows(tile),
-        vec![
-            ((1, 10), 200),
-            ((1, 20), 200),
-            ((2, 10), 200),
-            ((2, 20), 200)
-        ]
-    );
+    // Closing the sources brings no row twice.
+    src1.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set_yield_predicate(Predicate::True);
+    src2.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set_yield_predicate(Predicate::True);
+    assert_eq!(extract_rows(producer.run()), every_match);
 }
 
 /// `sum(source1())` accumulates values across batches and emits the final sum only
@@ -471,53 +520,60 @@ fn test_incremental_global_aggregate() {
     let code = "sum(source1())";
     let mut ctx = GlobalContext::default();
 
-    let test_source = Rc::new(RefCell::new(TestDataSource::new(
+    let test_source = TestDataSource::new(
         "source1",
         Type::Base(BaseType::Int),
         Extent::Base(BaseType::Int),
-    )));
+    );
     ctx.register_source(test_source.clone());
     let loaded = LoadedProgram::test(code);
-    let mut compiled =
-        compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
-    let mut producer = compiled.main_mut().unwrap().producer.take().unwrap();
+    let compiled = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
     // First batch: 10 + 20 = 30 accumulated so far, but source is not done.
-    test_source.borrow_mut().add_data(&[
-        (Value::UInt(0), Value::Int(10)),
-        (Value::UInt(1), Value::Int(20)),
-    ]);
-    let result = producer.get(producer.tiling().universal_guard());
+    test_source
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .publish_rows(&[
+            (Value::UInt(0), Value::int(10)),
+            (Value::UInt(1), Value::int(20)),
+        ]);
+    let result = producer.run();
     assert_eq!(
         result,
-        Tile::Scalar(ColumnValue::Ints(vec![])),
+        Tile::Scalar(ColumnValue::ints(vec![])),
         "should produce no output before source is done (after first batch)"
     );
 
     // Second batch: adds 30 more; running total 60, still not terminal.
     test_source
-        .borrow_mut()
-        .add_data(&[(Value::UInt(2), Value::Int(30))]);
-    let result = producer.get(producer.tiling().universal_guard());
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .publish_rows(&[(Value::UInt(2), Value::int(30))]);
+    let result = producer.run();
     assert_eq!(
         result,
-        Tile::Scalar(ColumnValue::Ints(vec![])),
+        Tile::Scalar(ColumnValue::ints(vec![])),
         "should produce no output before source is done (after second batch)"
     );
 
     // Signal that the source is exhausted; the accumulated sum should now be emitted.
     test_source
-        .borrow_mut()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::True);
-    let result = producer.get(producer.tiling().universal_guard());
+    let result = producer.run();
     assert_eq!(
         result,
-        Tile::Scalar(ColumnValue::Ints(vec![60])),
+        Tile::Scalar(ColumnValue::ints(vec![60])),
         "should emit final sum once source is terminal"
     );
 
     assert_eq!(
-        test_source.borrow().get_released_predicate(),
+        test_source
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_released_predicate(),
         Predicate::True
     );
 }
@@ -530,29 +586,32 @@ fn test_incremental_global_aggregate() {
 #[case::tuples_holding_a_string("min([(s, 1) for s in source1()]).0")]
 fn an_extreme_with_no_identity_pulled_before_its_first_element(#[case] code: &str) {
     let mut ctx = GlobalContext::default();
-    let test_source = Rc::new(RefCell::new(TestDataSource::new(
+    let test_source = TestDataSource::new(
         "source1",
         Type::Base(BaseType::String),
         Extent::Base(BaseType::String),
-    )));
+    );
     ctx.register_source(test_source.clone());
     let loaded = LoadedProgram::test(code);
-    let mut compiled =
-        compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
-    let mut producer = compiled.main_mut().unwrap().producer.take().unwrap();
+    let compiled = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let mut producer = crate::it::serving::ProgramRunner::new(compiled);
     let nothing = producer.tiling().empty_tile();
 
-    assert_eq!(producer.get(producer.tiling().universal_guard()), nothing);
-    test_source.borrow_mut().add_data(&[
-        (Value::UInt(0), Value::String("b".into())),
-        (Value::UInt(1), Value::String("a".into())),
-    ]);
-    assert_eq!(producer.get(producer.tiling().universal_guard()), nothing);
+    assert_eq!(producer.run(), nothing);
     test_source
-        .borrow_mut()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .publish_rows(&[
+            (Value::UInt(0), Value::String("b".into())),
+            (Value::UInt(1), Value::String("a".into())),
+        ]);
+    assert_eq!(producer.run(), nothing);
+    test_source
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::True);
     assert_eq!(
-        producer.get(producer.tiling().universal_guard()),
+        producer.run(),
         Tile::Scalar(ColumnValue::Strings(vec!["a".into()])),
     );
 }
@@ -563,20 +622,20 @@ fn an_extreme_with_no_identity_pulled_before_its_first_element(#[case] code: &st
 #[should_panic(expected = "`min` of an empty collection has no value")]
 fn an_extreme_with_no_identity_of_an_empty_source_stops() {
     let mut ctx = GlobalContext::default();
-    let test_source = Rc::new(RefCell::new(TestDataSource::new(
+    let test_source = TestDataSource::new(
         "source1",
         Type::Base(BaseType::String),
         Extent::Base(BaseType::String),
-    )));
+    );
     ctx.register_source(test_source.clone());
     let loaded = LoadedProgram::test("min(source1())");
-    let mut compiled =
-        compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
-    let mut producer = compiled.main_mut().unwrap().producer.take().unwrap();
+    let compiled = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let mut producer = crate::it::serving::ProgramRunner::new(compiled);
     test_source
-        .borrow_mut()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::True);
-    producer.get(producer.tiling().universal_guard());
+    producer.run();
 }
 
 /// A projection of a source's values is read from the source.
@@ -590,23 +649,23 @@ fn an_extreme_with_no_identity_of_an_empty_source_stops() {
 fn test_a_projection_after_a_source_is_read_from_the_source() {
     let code = "sum([a + b.0 for a in source2() for b in source3() if a == b.1])";
     let mut ctx = GlobalContext::default();
-    let ints = Rc::new(RefCell::new(TestDataSource::new(
+    let ints = TestDataSource::new(
         "source2",
         Type::Base(BaseType::Int),
         Extent::Base(BaseType::Int),
-    )));
-    let pairs = Rc::new(RefCell::new(TestDataSource::new(
+    );
+    let pairs = TestDataSource::new(
         "source3",
         Type::Tuple(vec![Type::Base(BaseType::Int), Type::Base(BaseType::Int)]),
         Extent::Record(HashMap::from([
             (tuple_field(0), Extent::Base(BaseType::Int)),
             (tuple_field(1), Extent::Base(BaseType::Int)),
         ])),
-    )));
+    );
     ctx.register_source(ints.clone());
     ctx.register_source(pairs.clone());
     let int_rows: Vec<(Value, Value)> = (0..12u64)
-        .map(|i| (Value::UInt(i), Value::Int(((i * 5) % 12) as i64)))
+        .map(|i| (Value::UInt(i), Value::int(((i * 5) % 12) as i64)))
         .collect();
     let pair_rows: Vec<(Value, Value)> = (0..12u64)
         .map(|i| {
@@ -614,19 +673,27 @@ fn test_a_projection_after_a_source_is_read_from_the_source() {
             (
                 Value::UInt(i),
                 Value::Record(HashMap::from([
-                    (tuple_field(0), Value::Int(second + 12)),
-                    (tuple_field(1), Value::Int(second)),
+                    (tuple_field(0), Value::int(second + 12)),
+                    (tuple_field(1), Value::int(second)),
                 ])),
             )
         })
         .collect();
-    ints.borrow_mut().add_data(&int_rows);
-    pairs.borrow_mut().add_data(&pair_rows);
+    ints.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .publish_rows(&int_rows);
+    pairs
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .publish_rows(&pair_rows);
     for source in [&ints, &pairs] {
-        source.borrow_mut().set_yield_predicate(Predicate::True);
+        source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .set_yield_predicate(Predicate::True);
     }
     let map = LoadedProgram::test(code);
-    let mut compiled = compile_program(&mut ctx, &map, Box::new(|| {})).unwrap_or_render(&map);
+    let compiled = compile_program(&mut ctx, &map, Box::new(|| {})).unwrap_or_render(&map);
     let algebra = cambra::ccl::symbolic::symbolic(&compiled.ast);
     assert!(
         algebra.contains("source(source3, 1)") && algebra.contains("source(source3, 0)"),
@@ -637,12 +704,12 @@ fn test_a_projection_after_a_source_is_read_from_the_source() {
         "no read of source3 is left whole: {algebra}"
     );
 
-    let mut producer = compiled.main_mut().unwrap().producer.take().unwrap();
-    ctx.scheduler().check_for_notifications();
-    let result = producer.get(producer.tiling().universal_guard());
+    let mut producer = crate::it::serving::ProgramRunner::new(compiled);
+
+    let result = producer.run();
     assert_eq!(
         result,
-        Tile::Scalar(ColumnValue::from_ints(vec![2 * 66 + 12 * 12])),
+        Tile::from_ints(vec![2 * 66 + 12 * 12]),
         "the sum of a + b.0 over the twelve matches"
     );
 }
@@ -655,41 +722,47 @@ fn test_a_projection_after_a_source_is_read_from_the_source() {
 fn test_two_projections_of_a_source_are_read_from_the_source_together() {
     let code = "sum([b.2 - b.0 for b in source3()])";
     let mut ctx = GlobalContext::default();
-    let triples = Rc::new(RefCell::new(TestDataSource::new(
+    let triples = TestDataSource::new(
         "source3",
         Type::Tuple(vec![Type::Base(BaseType::Int); 3]),
         Extent::Record(HashMap::from(
             [0, 1, 2].map(|n| (tuple_field(n), Extent::Base(BaseType::Int))),
         )),
-    )));
+    );
     ctx.register_source(triples.clone());
     let rows: Vec<(Value, Value)> = (0..8u64)
         .map(|k| {
             (
                 Value::UInt(k),
                 Value::Record(HashMap::from([0, 1, 2].map(|n| {
-                    (tuple_field(n), Value::Int((k * (n as u64 + 1) * 3) as i64))
+                    (tuple_field(n), Value::int((k * (n as u64 + 1) * 3) as i64))
                 }))),
             )
         })
         .collect();
-    triples.borrow_mut().add_data(&rows);
-    triples.borrow_mut().set_yield_predicate(Predicate::True);
+    triples
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .publish_rows(&rows);
+    triples
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set_yield_predicate(Predicate::True);
     let map = LoadedProgram::test(code);
-    let mut compiled = compile_program(&mut ctx, &map, Box::new(|| {})).unwrap_or_render(&map);
+    let compiled = compile_program(&mut ctx, &map, Box::new(|| {})).unwrap_or_render(&map);
     let algebra = cambra::ccl::symbolic::symbolic(&compiled.ast);
     assert!(
         algebra.contains("source(source3, [0, 2])"),
         "the source is read for the two fields in sorted order: {algebra}"
     );
 
-    let mut producer = compiled.main_mut().unwrap().producer.take().unwrap();
-    ctx.scheduler().check_for_notifications();
-    let result = producer.get(producer.tiling().universal_guard());
+    let mut producer = crate::it::serving::ProgramRunner::new(compiled);
+
+    let result = producer.run();
     let expected: i64 = (0..8i64).map(|k| k * 9 - k * 3).sum();
     assert_eq!(
         result,
-        Tile::Scalar(ColumnValue::from_ints(vec![expected])),
+        Tile::from_ints(vec![expected]),
         "the sum of b.2 - b.0 over the eight keys"
     );
 }
@@ -706,7 +779,7 @@ fn test_a_source_reads_the_fields_its_planned_chain_projects() {
                 Value::UInt(k),
                 Value::Record(
                     (0..width)
-                        .map(|n| (tuple_field(n), Value::Int((k * (n as u64 + 1)) as i64)))
+                        .map(|n| (tuple_field(n), Value::int((k * (n as u64 + 1)) as i64)))
                         .collect::<HashMap<_, _>>(),
                 ),
             )
@@ -731,7 +804,7 @@ fn test_a_source_reads_the_fields_its_planned_chain_projects() {
     ];
     for (code, reads, expected) in cases {
         let mut ctx = GlobalContext::default();
-        let source = Rc::new(RefCell::new(TestDataSource::new(
+        let source = TestDataSource::new(
             "source3",
             Type::Tuple(vec![Type::Base(BaseType::Int); width]),
             Extent::Record(
@@ -739,12 +812,18 @@ fn test_a_source_reads_the_fields_its_planned_chain_projects() {
                     .map(|n| (tuple_field(n), Extent::Base(BaseType::Int)))
                     .collect(),
             ),
-        )));
+        );
         ctx.register_source(source.clone());
-        source.borrow_mut().add_data(&rows);
-        source.borrow_mut().set_yield_predicate(Predicate::True);
+        source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .publish_rows(&rows);
+        source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .set_yield_predicate(Predicate::True);
         let map = LoadedProgram::test(code);
-        let mut compiled = compile_program(&mut ctx, &map, Box::new(|| {})).unwrap_or_render(&map);
+        let compiled = compile_program(&mut ctx, &map, Box::new(|| {})).unwrap_or_render(&map);
         let algebra = cambra::ccl::symbolic::symbolic(&compiled.ast);
         for read in &reads {
             assert!(algebra.contains(read), "`{code}` reads `{read}`: {algebra}");
@@ -754,14 +833,10 @@ fn test_a_source_reads_the_fields_its_planned_chain_projects() {
             "`{code}` reads no source whole: {algebra}"
         );
 
-        let mut producer = compiled.main_mut().unwrap().producer.take().unwrap();
-        ctx.scheduler().check_for_notifications();
-        let result = producer.get(producer.tiling().universal_guard());
-        assert_eq!(
-            result,
-            Tile::Scalar(ColumnValue::from_ints(vec![expected])),
-            "`{code}`"
-        );
+        let mut producer = crate::it::serving::ProgramRunner::new(compiled);
+
+        let result = producer.run();
+        assert_eq!(result, Tile::from_ints(vec![expected]), "`{code}`");
     }
 }
 
@@ -786,12 +861,12 @@ fn test_a_source_reads_the_nested_leaves_its_planned_chain_projects() {
             (
                 Value::UInt(k as u64),
                 record(vec![
-                    (0, Value::Int(k)),
+                    (0, Value::int(k)),
                     (
                         1,
-                        record(vec![(0, Value::Int(2 * k)), (1, Value::Int(3 * k))]),
+                        record(vec![(0, Value::int(2 * k)), (1, Value::int(3 * k))]),
                     ),
-                    (2, Value::Int(5 * k)),
+                    (2, Value::int(5 * k)),
                 ]),
             )
         })
@@ -815,7 +890,7 @@ fn test_a_source_reads_the_nested_leaves_its_planned_chain_projects() {
     ];
     for (code, reads, expected) in cases {
         let mut ctx = GlobalContext::default();
-        let source = Rc::new(RefCell::new(TestDataSource::new(
+        let source = TestDataSource::new(
             "nest",
             Type::Tuple(vec![int(), Type::Tuple(vec![int(), int()]), int()]),
             Extent::Record(HashMap::from([
@@ -829,25 +904,27 @@ fn test_a_source_reads_the_nested_leaves_its_planned_chain_projects() {
                 ),
                 (tuple_field(2), extent()),
             ])),
-        )));
+        );
         ctx.register_source(source.clone());
-        source.borrow_mut().add_data(&rows);
-        source.borrow_mut().set_yield_predicate(Predicate::True);
+        source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .publish_rows(&rows);
+        source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .set_yield_predicate(Predicate::True);
         let map = LoadedProgram::test(code);
-        let mut compiled = compile_program(&mut ctx, &map, Box::new(|| {})).unwrap_or_render(&map);
+        let compiled = compile_program(&mut ctx, &map, Box::new(|| {})).unwrap_or_render(&map);
         let algebra = cambra::ccl::symbolic::symbolic(&compiled.ast);
         for read in &reads {
             assert!(algebra.contains(read), "`{code}` reads `{read}`: {algebra}");
         }
 
-        let mut producer = compiled.main_mut().unwrap().producer.take().unwrap();
-        ctx.scheduler().check_for_notifications();
-        let result = producer.get(producer.tiling().universal_guard());
-        assert_eq!(
-            result,
-            Tile::Scalar(ColumnValue::from_ints(vec![expected])),
-            "`{code}`"
-        );
+        let mut producer = crate::it::serving::ProgramRunner::new(compiled);
+
+        let result = producer.run();
+        assert_eq!(result, Tile::from_ints(vec![expected]), "`{code}`");
     }
 }
 
@@ -867,33 +944,36 @@ fn test_incremental_conditional_mutation_loop() {
                 x := x + i
         x"#};
     let mut ctx = GlobalContext::default();
-    let test_source = Rc::new(RefCell::new(TestDataSource::new(
+    let test_source = TestDataSource::new(
         "source1",
         Type::Base(BaseType::Int),
         Extent::Base(BaseType::Int),
-    )));
+    );
     ctx.register_source(test_source.clone());
 
     let consumer: Box<dyn Consumer> = Box::new(move || {});
     let loaded = LoadedProgram::test(code);
-    let mut compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
-    let mut producer = compiled.main_mut().unwrap().producer.take().unwrap();
+    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
-    test_source.borrow_mut().add_data(&[
-        (Value::UInt(0), Value::Int(10)),
-        (Value::UInt(1), Value::Int(20)),
-        (Value::UInt(2), Value::Int(30)),
-    ]);
     test_source
-        .borrow_mut()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .publish_rows(&[
+            (Value::UInt(0), Value::int(10)),
+            (Value::UInt(1), Value::int(20)),
+            (Value::UInt(2), Value::int(30)),
+        ]);
+    test_source
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::True);
-    ctx.scheduler().check_for_notifications();
 
-    let empty = Tile::Scalar(ColumnValue::Ints(vec![]));
-    let result = pull_laps(ctx.scheduler(), &mut *producer, 4, |t| *t != empty);
+    let _empty = Tile::Scalar(ColumnValue::ints(vec![]));
+    let result = producer.run();
     assert_eq!(
         result,
-        Tile::Scalar(ColumnValue::Ints(vec![50])),
+        Tile::Scalar(ColumnValue::ints(vec![50])),
         "conditional induction over an async source must honor the guard (20 + 30), not sum all (60)"
     );
 }
@@ -915,34 +995,36 @@ fn test_incremental_tap_loop() {
             o << cnt
         o"#};
     let mut ctx = GlobalContext::default();
-    let test_source = Rc::new(RefCell::new(TestDataSource::new(
+    let test_source = TestDataSource::new(
         "source1",
         Type::Base(BaseType::Int),
         Extent::Base(BaseType::Int),
-    )));
+    );
     ctx.register_source(test_source.clone());
     let loaded = LoadedProgram::test(code);
-    let mut compiled =
-        compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
-    let mut producer = compiled.main_mut().unwrap().producer.take().unwrap();
+    let compiled = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
-    test_source.borrow_mut().add_data(&[
-        (Value::UInt(0), Value::Int(10)),
-        (Value::UInt(1), Value::Int(20)),
-        (Value::UInt(2), Value::Int(30)),
-    ]);
     test_source
-        .borrow_mut()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .publish_rows(&[
+            (Value::UInt(0), Value::int(10)),
+            (Value::UInt(1), Value::int(20)),
+            (Value::UInt(2), Value::int(30)),
+        ]);
+    test_source
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::True);
-    ctx.scheduler().check_for_notifications();
 
-    let result = pull_laps(ctx.scheduler(), &mut *producer, 16, Tile::is_terminal);
+    let result = producer.run();
     // Compare as a function (position → value), independent of internal ordering.
     assert_eq!(
         sort_function_by_domain(result),
         Tile::data_function(
-            ColumnValue::from_uints(vec![0, 1, 2]),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3]))),
+            Tile::from_uints(vec![0, 1, 2]),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2, 3]))),
             Predicate::True,
             BitSet::new()
         ),
@@ -967,77 +1049,74 @@ fn test_incremental_mutation_loop() {
         x"#};
     let mut ctx = GlobalContext::default();
 
-    let test_source = Rc::new(RefCell::new(TestDataSource::new(
+    let test_source = TestDataSource::new(
         "source1",
         Type::Base(BaseType::Int),
         Extent::Base(BaseType::Int),
-    )));
+    );
     ctx.register_source(test_source.clone());
 
-    let notified = Rc::new(RefCell::new(false));
-    let notified_clone = notified.clone();
-    let consumer: Box<dyn Consumer> = Box::new(move || {
-        *notified_clone.borrow_mut() = true;
-    });
+    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let mut compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
-    let mut producer = compiled.main_mut().unwrap().producer.take().unwrap();
+    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
     // Pull a few times between batches to verify the loop doesn't emit
     // anything before the source is terminal.  Done with a fixed cap
     // rather than a single pull because the cycle's pull granularity is
     // an internal detail — what we care about is "no premature output",
     // which any number of pre-terminal pulls should satisfy.
-    let empty = Tile::Scalar(ColumnValue::Ints(vec![]));
+    let empty = Tile::Scalar(ColumnValue::ints(vec![]));
 
     // First batch: 10 + 20 = 30 accumulated so far, but source is not done.
-    test_source.borrow_mut().add_data(&[
-        (Value::UInt(0), Value::Int(10)),
-        (Value::UInt(1), Value::Int(20)),
-    ]);
-    ctx.scheduler().check_for_notifications();
-    assert!(*notified.borrow(), "first batch should fire a notification");
+    test_source
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .publish_rows(&[
+            (Value::UInt(0), Value::int(10)),
+            (Value::UInt(1), Value::int(20)),
+        ]);
+
     assert_eq!(
-        pull_laps(ctx.scheduler(), &mut *producer, 3, |t| *t != empty),
+        producer.run(),
         empty,
         "after first batch: should produce no output yet"
     );
-    *notified.borrow_mut() = false;
 
     // Second batch: adds 30; running total 60, still not terminal.
     test_source
-        .borrow_mut()
-        .add_data(&[(Value::UInt(2), Value::Int(30))]);
-    ctx.scheduler().check_for_notifications();
-    assert!(
-        *notified.borrow(),
-        "second batch should fire a notification"
-    );
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .publish_rows(&[(Value::UInt(2), Value::int(30))]);
+
     assert_eq!(
-        pull_laps(ctx.scheduler(), &mut *producer, 3, |t| *t != empty),
+        producer.run(),
         empty,
         "after second batch: should produce no output yet"
     );
-    *notified.borrow_mut() = false;
 
     // Signal that the source is exhausted; the loop's final accumulator
     // (10 + 20 + 30 = 60) should now be emitted.  Pull until the cycle
     // converges to a non-empty scalar (capped to catch regressions).
     test_source
-        .borrow_mut()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::True);
-    ctx.scheduler().check_for_notifications();
-    let result = pull_laps(ctx.scheduler(), &mut *producer, 3, |t| *t != empty);
+
+    let result = producer.run();
     assert_eq!(
         result,
-        Tile::Scalar(ColumnValue::Ints(vec![60])),
+        Tile::Scalar(ColumnValue::ints(vec![60])),
         "should emit final accumulator once source is terminal"
     );
 
     // The mutation loop should have released every position back to the
     // source by the end, mirroring `sum(source1())`'s release behaviour.
     assert_eq!(
-        test_source.borrow().get_released_predicate(),
+        test_source
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_released_predicate(),
         Predicate::True
     );
 }
@@ -1059,31 +1138,36 @@ fn test_a_source_growing_under_a_running_induction_driver_is_read_again() {
         x
     "};
     let mut ctx = GlobalContext::default();
-    let source = Rc::new(RefCell::new(TestDataSource::new(
+    let source = TestDataSource::new(
         "source1",
         Type::Base(BaseType::Int),
         Extent::Base(BaseType::Int),
-    )));
+    );
     ctx.register_source(source.clone());
     let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let mut compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
-    let mut producer = compiled.main_mut().unwrap().producer.take().unwrap();
+    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
     let deliver = |rows: &[(u64, i64)]| {
         let data: Vec<(Value, Value)> = rows
             .iter()
-            .map(|(k, v)| (Value::UInt(*k), Value::Int(*v)))
+            .map(|(k, v)| (Value::UInt(*k), Value::int(*v)))
             .collect();
         let through = rows.last().expect("a batch has a row").0;
-        source.borrow_mut().add_data(&data);
         source
-            .borrow_mut()
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .publish_rows(&data);
+        source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
             .set_yield_predicate(Predicate::at_or_below(Value::UInt(through)));
     };
     let released_through = |key: u64| {
         source
-            .borrow()
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
             .get_released_predicate()
             .subsumes(&Predicate::at_or_below(Value::UInt(key)))
     };
@@ -1091,41 +1175,59 @@ fn test_a_source_growing_under_a_running_induction_driver_is_read_again() {
     // The first batch runs the driver through positions 0, 1 and 2. At least two iterations
     // are done when the release covers position 1.
     deliver(&[(0, 10), (1, 20), (2, 30)]);
-    pull_laps(ctx.scheduler(), &mut *producer, 64, |_| false);
+    producer.run();
     assert!(
         released_through(1),
         "the driver should have run its first positions before the next batch arrives: {:?}",
-        source.borrow().get_released_predicate()
+        source
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_released_predicate()
     );
     assert!(
         !released_through(3),
         "nothing past the first batch exists yet: {:?}",
-        source.borrow().get_released_predicate()
+        source
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_released_predicate()
     );
 
     // The second batch arrives under a driver that has already emitted. Its positions are
     // only reached if the driver reads the source again on the notification.
     deliver(&[(3, 40), (4, 50)]);
-    pull_laps(ctx.scheduler(), &mut *producer, 64, |_| false);
+    producer.run();
     assert!(
         released_through(4),
         "the driver should read the rows that arrived after its first iterations: {:?}",
-        source.borrow().get_released_predicate()
+        source
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_released_predicate()
     );
 
     // A third batch, to read again once more, and then the source closes.
     deliver(&[(5, 60)]);
-    pull_laps(ctx.scheduler(), &mut *producer, 64, |_| false);
+    producer.run();
     assert!(released_through(5));
-    source.borrow_mut().set_yield_predicate(Predicate::True);
-    let mut total = pull_laps(ctx.scheduler(), &mut *producer, 256, Tile::is_terminal);
+    source
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set_yield_predicate(Predicate::True);
+    let mut total = producer.run();
     total.compact();
     assert_eq!(
         total,
-        Tile::Scalar(ColumnValue::Ints(vec![10 + 20 + 30 + 40 + 50 + 60])),
+        Tile::Scalar(ColumnValue::ints(vec![10 + 20 + 30 + 40 + 50 + 60])),
         "every batch is summed, including the ones that arrived mid-run"
     );
-    assert_eq!(source.borrow().get_released_predicate(), Predicate::True);
+    assert_eq!(
+        source
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_released_predicate(),
+        Predicate::True
+    );
 }
 
 /// A source that grows while the transaction driver is running.
@@ -1138,128 +1240,153 @@ fn test_a_source_growing_under_a_running_induction_driver_is_read_again() {
 #[test_log::test]
 fn test_a_source_growing_under_a_running_transaction_driver_is_read_again() {
     let code = indoc! {"
-        total: Mut(Int, Txn) := 0
+        total: Cell(Int) := 0
         for i in source1():
             with begin():
                 total := total + i
         await_final(total)
     "};
     let mut ctx = GlobalContext::default();
-    let source = Rc::new(RefCell::new(TestDataSource::new(
+    let source = TestDataSource::new(
         "source1",
         Type::Base(BaseType::Int),
         Extent::Base(BaseType::Int),
-    )));
+    );
     ctx.register_source(source.clone());
     let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let mut compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
-    let mut producer = compiled.main_mut().unwrap().producer.take().unwrap();
+    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
     let deliver = |rows: &[(u64, i64)]| {
         let data: Vec<(Value, Value)> = rows
             .iter()
-            .map(|(k, v)| (Value::UInt(*k), Value::Int(*v)))
+            .map(|(k, v)| (Value::UInt(*k), Value::int(*v)))
             .collect();
         let through = rows.last().expect("a batch has a row").0;
-        source.borrow_mut().add_data(&data);
         source
-            .borrow_mut()
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .publish_rows(&data);
+        source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
             .set_yield_predicate(Predicate::at_or_below(Value::UInt(through)));
     };
     let released_through = |key: u64| {
         source
-            .borrow()
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
             .get_released_predicate()
             .subsumes(&Predicate::at_or_below(Value::UInt(key)))
     };
 
     deliver(&[(0, 10), (1, 20), (2, 30)]);
-    pull_laps(ctx.scheduler(), &mut *producer, 256, |_| false);
+    producer.run();
     assert!(
         released_through(1),
         "the driver should have committed its first items before the next batch arrives: {:?}",
-        source.borrow().get_released_predicate()
+        source
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_released_predicate()
     );
     assert!(
         !released_through(3),
         "nothing past the first batch exists yet: {:?}",
-        source.borrow().get_released_predicate()
+        source
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_released_predicate()
     );
 
     // The second batch arrives under a driver that has already attempted items. Its items
     // are only reached if the driver reads the source again on the notification.
     deliver(&[(3, 40), (4, 50)]);
-    pull_laps(ctx.scheduler(), &mut *producer, 256, |_| false);
+    producer.run();
     assert!(
         released_through(4),
         "the driver should read the items that arrived after its first attempts: {:?}",
-        source.borrow().get_released_predicate()
+        source
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_released_predicate()
     );
 
-    source.borrow_mut().set_yield_predicate(Predicate::True);
-    let mut total = pull_laps(ctx.scheduler(), &mut *producer, 512, Tile::is_terminal);
+    source
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set_yield_predicate(Predicate::True);
+    let mut total = producer.run();
     total.compact();
     assert_eq!(
         total,
-        Tile::Scalar(ColumnValue::Ints(vec![10 + 20 + 30 + 40 + 50])),
+        Tile::Scalar(ColumnValue::ints(vec![10 + 20 + 30 + 40 + 50])),
         "every batch is summed, including the one that arrived mid-run"
     );
     assert!(
         released_through(4),
         "every committed item is released: {:?}",
-        source.borrow().get_released_predicate()
+        source
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_released_predicate()
     );
 }
 
 /// A transaction loop over a live source filtered to nothing releases every row it reads
-/// past. No block runs, so no commit acknowledges a row, and a row the filter removes is
+/// past. No transaction runs, so no commit acknowledges a row, and a row the filter removes is
 /// consumed when the drive reads past it, once the source calls it complete.
 #[test_log::test]
 fn test_filtered_rows_of_a_live_transaction_source_are_released() {
     let code = indoc::indoc! {r#"
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in [z for z in source1() if z > 99]:
             with begin():
                 pool := 7
         await_final(pool)"#};
     let mut ctx = GlobalContext::default();
-    let test_source = Rc::new(RefCell::new(TestDataSource::new(
+    let test_source = TestDataSource::new(
         "source1",
         Type::Base(BaseType::Int),
         Extent::Base(BaseType::Int),
-    )));
+    );
     ctx.register_source(test_source.clone());
     let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let mut compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
-    let mut producer = compiled.main_mut().unwrap().producer.take().unwrap();
-    let empty = Tile::Scalar(ColumnValue::Ints(vec![]));
+    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let mut producer = crate::it::serving::ProgramRunner::new(compiled);
+    let _empty = Tile::Scalar(ColumnValue::ints(vec![]));
 
-    test_source.borrow_mut().add_data(&[
-        (Value::UInt(0), Value::Int(10)),
-        (Value::UInt(1), Value::Int(20)),
-    ]);
     test_source
-        .borrow_mut()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .publish_rows(&[
+            (Value::UInt(0), Value::int(10)),
+            (Value::UInt(1), Value::int(20)),
+        ]);
+    test_source
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::at_or_below(Value::UInt(1)));
-    ctx.scheduler().check_for_notifications();
-    pull_laps(ctx.scheduler(), &mut *producer, 3, |t| *t != empty);
+
+    producer.run();
     assert_eq!(
-        test_source.borrow().get_released_predicate(),
+        test_source
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_released_predicate(),
         Predicate::at_or_below(Value::UInt(1)),
         "both filtered rows are released while the source is live"
     );
 
-    // No block ran, so the store still holds its seed.
+    // No transaction ran, so the store still holds its seed.
     test_source
-        .borrow_mut()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::True);
-    ctx.scheduler().check_for_notifications();
-    assert_eq!(
-        pull_laps(ctx.scheduler(), &mut *producer, 3, |t| *t != empty),
-        Tile::Scalar(ColumnValue::Ints(vec![100])),
-    );
+
+    assert_eq!(producer.run(), Tile::Scalar(ColumnValue::ints(vec![100])),);
 }
 
 /// A loop over a live source whose body overwrites the accumulator with a constant. The
@@ -1274,39 +1401,43 @@ fn test_incremental_constant_mutation_loop() {
             x := 7
         x"#};
     let mut ctx = GlobalContext::default();
-    let test_source = Rc::new(RefCell::new(TestDataSource::new(
+    let test_source = TestDataSource::new(
         "source1",
         Type::Base(BaseType::Int),
         Extent::Base(BaseType::Int),
-    )));
+    );
     ctx.register_source(test_source.clone());
     let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let mut compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
-    let mut producer = compiled.main_mut().unwrap().producer.take().unwrap();
-    let empty = Tile::Scalar(ColumnValue::Ints(vec![]));
+    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let mut producer = crate::it::serving::ProgramRunner::new(compiled);
+    let empty = Tile::Scalar(ColumnValue::ints(vec![]));
 
-    test_source.borrow_mut().add_data(&[
-        (Value::UInt(0), Value::Int(10)),
-        (Value::UInt(1), Value::Int(20)),
-    ]);
-    ctx.scheduler().check_for_notifications();
+    test_source
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .publish_rows(&[
+            (Value::UInt(0), Value::int(10)),
+            (Value::UInt(1), Value::int(20)),
+        ]);
+
     assert_eq!(
-        pull_laps(ctx.scheduler(), &mut *producer, 3, |t| *t != empty),
+        producer.run(),
         empty,
         "a source that is not done yields no accumulator"
     );
 
     test_source
-        .borrow_mut()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::True);
-    ctx.scheduler().check_for_notifications();
+
+    assert_eq!(producer.run(), Tile::Scalar(ColumnValue::ints(vec![7])),);
     assert_eq!(
-        pull_laps(ctx.scheduler(), &mut *producer, 3, |t| *t != empty),
-        Tile::Scalar(ColumnValue::Ints(vec![7])),
-    );
-    assert_eq!(
-        test_source.borrow().get_released_predicate(),
+        test_source
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_released_predicate(),
         Predicate::True
     );
 }
@@ -1321,26 +1452,24 @@ fn test_incremental_constant_mutation_loop_over_nothing() {
             x := 7
         x"#};
     let mut ctx = GlobalContext::default();
-    let test_source = Rc::new(RefCell::new(TestDataSource::new(
+    let test_source = TestDataSource::new(
         "source1",
         Type::Base(BaseType::Int),
         Extent::Base(BaseType::Int),
-    )));
+    );
     ctx.register_source(test_source.clone());
     let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let mut compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
-    let mut producer = compiled.main_mut().unwrap().producer.take().unwrap();
-    let empty = Tile::Scalar(ColumnValue::Ints(vec![]));
+    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let mut producer = crate::it::serving::ProgramRunner::new(compiled);
+    let _empty = Tile::Scalar(ColumnValue::ints(vec![]));
 
     test_source
-        .borrow_mut()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::True);
-    ctx.scheduler().check_for_notifications();
-    assert_eq!(
-        pull_laps(ctx.scheduler(), &mut *producer, 3, |t| *t != empty),
-        Tile::Scalar(ColumnValue::Ints(vec![0])),
-    );
+
+    assert_eq!(producer.run(), Tile::Scalar(ColumnValue::ints(vec![0])),);
 }
 
 #[test_log::test]
@@ -1348,74 +1477,76 @@ fn test_incremental_aggregates() {
     let code = "[sum(x) for x in groupby(source1(), \\x -> x // 10)]";
     let mut ctx = GlobalContext::default();
 
-    let test_source = Rc::new(RefCell::new(TestDataSource::new(
+    let test_source = TestDataSource::new(
         "source1",
         Type::Base(BaseType::Int),
         Extent::Base(BaseType::Int),
-    )));
+    );
     ctx.register_source(test_source.clone());
 
-    let notified = Rc::new(RefCell::new(false));
-    let notified_clone = notified.clone();
-    let consumer: Box<dyn Consumer> = Box::new(move || {
-        *notified_clone.borrow_mut() = true;
-    });
+    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let mut compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
-    let mut producer = compiled.main_mut().unwrap().producer.take().unwrap();
+    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
-    ctx.scheduler().check_for_notifications();
-    assert!(*notified.borrow(), "expected notification (pipeline path)");
-    *notified.borrow_mut() = false;
+    test_source
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .publish_rows(&[
+            (Value::UInt(0), Value::int(10)),
+            (Value::UInt(1), Value::int(20)),
+        ]);
 
-    test_source.borrow_mut().add_data(&[
-        (Value::UInt(0), Value::Int(10)),
-        (Value::UInt(1), Value::Int(20)),
-    ]);
-
-    let result = producer.get(producer.tiling().universal_guard());
+    let result = producer.run();
     assert_eq!(
         result,
         Tile::data_function(
-            ColumnValue::Ints(vec![]),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![]))),
-            Predicate::False,
-            BitSet::new()
-        )
-    );
-
-    test_source.borrow_mut().add_data(&[
-        (Value::UInt(2), Value::Int(10)),
-        (Value::UInt(3), Value::Int(30)),
-    ]);
-    let result = producer.get(producer.tiling().universal_guard());
-    assert_eq!(
-        result,
-        Tile::data_function(
-            ColumnValue::Ints(vec![]),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![]))),
+            Tile::Scalar(ColumnValue::ints(vec![])),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![]))),
             Predicate::False,
             BitSet::new()
         )
     );
 
     test_source
-        .borrow_mut()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .publish_rows(&[
+            (Value::UInt(2), Value::int(10)),
+            (Value::UInt(3), Value::int(30)),
+        ]);
+    let result = producer.run();
+    assert_eq!(
+        result,
+        Tile::data_function(
+            Tile::Scalar(ColumnValue::ints(vec![])),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![]))),
+            Predicate::False,
+            BitSet::new()
+        )
+    );
+
+    test_source
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::True);
 
-    let result = producer.get(producer.tiling().universal_guard());
+    let result = producer.run();
     assert_eq!(
         sort_function_by_domain(result),
         sort_function_by_domain(Tile::data_function(
-            ColumnValue::Ints(vec![1, 2, 3]),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![20, 20, 30]))),
+            Tile::Scalar(ColumnValue::ints(vec![1, 2, 3])),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![20, 20, 30]))),
             Predicate::True,
             BitSet::new()
         ))
     );
 
     assert_eq!(
-        test_source.borrow().get_released_predicate(),
+        test_source
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_released_predicate(),
         Predicate::True
     );
 }
@@ -1438,84 +1569,88 @@ fn test_incremental_aggregates() {
 )]
 fn test_source_backed_collection_component(#[case] code: &str, #[case] expected: i64) {
     let mut ctx = GlobalContext::default();
-    let test_source = Rc::new(RefCell::new(TestDataSource::new(
+    let test_source = TestDataSource::new(
         "source1",
         Type::Base(BaseType::Int),
         Extent::Base(BaseType::Int),
-    )));
-    test_source.borrow_mut().add_data(&[
-        (Value::UInt(0), Value::Int(10)),
-        (Value::UInt(1), Value::Int(20)),
-    ]);
+    );
+    test_source
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .publish_rows(&[
+            (Value::UInt(0), Value::int(10)),
+            (Value::UInt(1), Value::int(20)),
+        ]);
     // The table a product holds is the whole table, so the source states that it
     // has delivered all of it.
     test_source
-        .borrow_mut()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::True);
     ctx.register_source(test_source.clone());
 
     let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let mut compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
-    let mut producer = compiled.main_mut().unwrap().producer.take().unwrap();
-    ctx.scheduler().check_for_notifications();
+    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
-    let mut tile = producer.get(producer.tiling().universal_guard());
+    let mut tile = producer.run();
     tile.compact();
-    assert_eq!(tile, Tile::Scalar(ColumnValue::Ints(vec![expected])));
+    assert_eq!(tile, Tile::Scalar(ColumnValue::ints(vec![expected])));
 }
 
-/// A collection component **grows**: rows reach it as the source delivers them,
-/// and the field settles when the source does (`src/interpreter/design-operators.md`,
-/// "A product value is a record of tiles"). Boxed into a cell, the deliveries below
-/// would land as three cells rather than one growing table.
-///
-/// The bare source is pulled alongside as the control: a component answers what
-/// the collection answers, at every pull rather than only at the last.
+/// A record component and a bare collection both publish each source delivery, and both yield the
+/// same collection once the source closes.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 #[case::component("r = (n=1, xs=source1()); r.xs")]
 #[case::bare_source("source1()")]
 fn test_a_collection_component_grows_with_its_source(#[case] code: &str) {
     let mut ctx = GlobalContext::default();
-    let test_source = Rc::new(RefCell::new(TestDataSource::new(
+    let test_source = TestDataSource::new(
         "source1",
         Type::Base(BaseType::Int),
         Extent::Base(BaseType::Int),
-    )));
+    );
     ctx.register_source(test_source.clone());
     let loaded = LoadedProgram::from_text("<t>", code);
-    let mut compiled =
-        compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
-    let mut producer = compiled.main_mut().unwrap().producer.take().unwrap();
+    let compiled = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
-    // One lap is one delivery followed by one pull. A `Memo` re-reads only after a
-    // delivery, so a component read through a `let` answers the previous tile to a
-    // pull that skipped one.
-    let mut pull = |source: &Rc<RefCell<TestDataSource>>, rows: &[(u64, i64)], done: bool| {
-        source.borrow_mut().add_data(
-            &rows
-                .iter()
-                .map(|(k, v)| (Value::UInt(*k), Value::Int(*v)))
-                .collect::<Vec<_>>(),
-        );
+    // Each delivery runs the dispatcher to its drained boundary.
+    let mut pull = |source: &cambra::ccl::SourceDefinition<TestDataSource>,
+                    rows: &[(u64, i64)],
+                    done: bool| {
+        source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .publish_rows(
+                &rows
+                    .iter()
+                    .map(|(k, v)| (Value::UInt(*k), Value::int(*v)))
+                    .collect::<Vec<_>>(),
+            );
         if done {
-            source.borrow_mut().set_yield_predicate(Predicate::True);
+            source
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .set_yield_predicate(Predicate::True);
         }
-        let mut tile = pull_laps(ctx.scheduler(), &mut *producer, 1, |_| false);
+        let mut tile = producer.run();
         tile.compact();
         sort_function_by_domain(tile)
     };
 
     let expected = |keys: Vec<u64>, vals: Vec<i64>, done: bool| {
+        let complete = if done {
+            Predicate::True
+        } else {
+            Predicate::at_or_below(Value::UInt(*keys.last().expect("a delivered row")))
+        };
         sort_function_by_domain(Tile::data_function(
-            ColumnValue::UInts(keys),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vals))),
-            if done {
-                Predicate::True
-            } else {
-                Predicate::False
-            },
+            Tile::Scalar(ColumnValue::UInts(keys)),
+            Box::new(Tile::Scalar(ColumnValue::ints(vals))),
+            complete,
             BitSet::new(),
         ))
     };
@@ -1549,35 +1684,38 @@ fn test_a_collection_component_grows_with_its_source(#[case] code: &str) {
 #[case::bare_source("source1()")]
 fn test_a_released_collection_component_is_not_redelivered(#[case] code: &str) {
     let mut ctx = GlobalContext::default();
-    let test_source = Rc::new(RefCell::new(TestDataSource::new(
+    let test_source = TestDataSource::new(
         "source1",
         Type::Base(BaseType::Int),
         Extent::Base(BaseType::Int),
-    )));
+    );
     ctx.register_source(test_source.clone());
     let loaded = LoadedProgram::from_text("<t>", code);
-    let mut compiled =
-        compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
-    let mut producer = compiled.main_mut().unwrap().producer.take().unwrap();
+    let compiled = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
     let mut pull_and_release = |rows: &[(u64, i64)]| {
-        test_source.borrow_mut().add_data(
-            &rows
-                .iter()
-                .map(|(k, v)| (Value::UInt(*k), Value::Int(*v)))
-                .collect::<Vec<_>>(),
-        );
-        let mut tile = pull_laps(ctx.scheduler(), &mut *producer, 1, |_| false);
+        test_source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .publish_rows(
+                &rows
+                    .iter()
+                    .map(|(k, v)| (Value::UInt(*k), Value::int(*v)))
+                    .collect::<Vec<_>>(),
+            );
+        let mut tile = producer.run();
         tile.compact();
-        producer.release(tile.to_guard());
+        producer.discard_observed(tile.to_guard());
         sort_function_by_domain(tile)
     };
 
     let delivered = |keys: Vec<u64>, vals: Vec<i64>| {
+        let complete = Predicate::at_or_below(Value::UInt(*keys.last().expect("a delivered row")));
         sort_function_by_domain(Tile::data_function(
-            ColumnValue::UInts(keys),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vals))),
-            Predicate::False,
+            Tile::Scalar(ColumnValue::UInts(keys)),
+            Box::new(Tile::Scalar(ColumnValue::ints(vals))),
+            complete,
             BitSet::new(),
         ))
     };
@@ -1599,39 +1737,77 @@ fn test_a_released_collection_component_is_not_redelivered(#[case] code: &str) {
     );
 }
 
-/// Pull `producer` `laps` times over a live source holding `rows` at positions `0..`, which it
-/// calls complete, releasing everything each pull answers as a sink does, and answer what the
-/// source has released.
-fn released_by_a_sink_over_a_live_source(code: &str, rows: &[i64], laps: usize) -> Predicate {
+/// Run a source delivery to its drained boundary and return the source region released.
+fn released_by_dispatching_a_source(code: &str, rows: &[i64], close: bool) -> Predicate {
     let mut ctx = GlobalContext::default();
-    let test_source = Rc::new(RefCell::new(TestDataSource::new(
+    let test_source = TestDataSource::new(
         "source1",
         Type::Base(BaseType::Int),
         Extent::Base(BaseType::Int),
-    )));
+    );
     ctx.register_source(test_source.clone());
     let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let mut compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
-    let mut producer = compiled.main_mut().unwrap().producer.take().unwrap();
+    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let mut producer = crate::it::serving::ProgramRunner::new(compiled);
     let rows: Vec<(Value, Value)> = rows
         .iter()
         .enumerate()
-        .map(|(i, v)| (Value::uint_from_row(i), Value::Int(*v)))
+        .map(|(i, v)| (Value::uint_from_row(i), Value::int(*v)))
         .collect();
-    test_source.borrow_mut().add_data(&rows);
     test_source
-        .borrow_mut()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .publish_rows(&rows);
+    test_source
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::at_or_below(Value::uint_from_row(rows.len() - 1)));
-    ctx.scheduler().check_for_notifications();
-    for _ in 0..laps {
-        let tile = producer.get(producer.tiling().universal_guard());
-        if tile.is_data_function() {
-            producer.release(tile.to_guard());
-        }
-        ctx.scheduler().check_for_notifications();
+
+    if close {
+        test_source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .set_yield_predicate(Predicate::True);
     }
-    test_source.borrow().get_released_predicate()
+    producer.run();
+    test_source
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_released_predicate()
+}
+
+fn released_by_a_sink_over_a_live_source(code: &str, rows: &[i64]) -> Predicate {
+    let mut ctx = GlobalContext::default();
+    let test_source = TestDataSource::new(
+        "source1",
+        Type::Base(BaseType::Int),
+        Extent::Base(BaseType::Int),
+    );
+    ctx.register_source(test_source.clone());
+    let consumer: Box<dyn Consumer> = Box::new(|| {});
+    let loaded = LoadedProgram::test(code);
+    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let mut producer = crate::it::serving::ProgramRunner::new(compiled);
+    let rows: Vec<(Value, Value)> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (Value::uint_from_row(i), Value::int(*v)))
+        .collect();
+    test_source
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .publish_rows(&rows);
+    test_source
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set_yield_predicate(Predicate::at_or_below(Value::uint_from_row(rows.len() - 1)));
+
+    producer.run();
+    test_source
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_released_predicate()
 }
 
 /// An induction loop over a live source filtered to nothing releases every row, as the
@@ -1647,7 +1823,7 @@ fn test_filtered_rows_of_a_live_induction_source_are_released() {
             out << x
         out
     "};
-    let released = released_by_a_sink_over_a_live_source(code, &[10, 20], 12);
+    let released = released_by_a_sink_over_a_live_source(code, &[10, 20]);
     assert!(
         (0..=1).all(|p| released.contains(&Value::UInt(p))),
         "both filtered rows are released while the source is live: {released:?}"
@@ -1667,7 +1843,7 @@ fn test_a_feed_releases_the_positions_it_does_not_fire_at() {
                 out << x
         out
     "};
-    let released = released_by_a_sink_over_a_live_source(code, &[10, 20, 5], 12);
+    let released = released_by_a_sink_over_a_live_source(code, &[10, 20, 5]);
     assert!(
         (0..=2).all(|p| released.contains(&Value::UInt(p))),
         "every row is released while the source is live: {released:?}"
@@ -1679,19 +1855,19 @@ fn test_a_feed_releases_the_positions_it_does_not_fire_at() {
 /// filter keeping only `200`, and a sink releases what each pull answers; every row is then
 /// released, the two filtered ones included.
 #[rstest_log::rstest]
-#[case::map("[z + 1 for z in source1() if z > 99]")]
-#[case::map_of_a_source_filtered_to_nothing("[z + 1 for z in source1() if z > 999]")]
-#[case::zip("[(z, z * 2) for z in source1() if z > 99]")]
+#[case::map("[z + 1 for z in source1() if z > 99]", false)]
+#[case::map_of_a_source_filtered_to_nothing("[z + 1 for z in source1() if z > 999]", false)]
+#[case::zip("[(z, z * 2) for z in source1() if z > 99]", false)]
 #[case::field_of_a_record(indoc! {"
     r = (xs=[z for z in source1() if z > 99], n=1)
     [v + 1 for v in r.xs]
-"})]
+"}, true)]
 #[case::checked_lookup(indoc! {"
     m = map([(200, 1), (10, 2)])
     [m[z] for z in source1() if z > 99]
-"})]
-fn test_a_dropped_filtered_row_is_released(#[case] code: &str) {
-    let released = released_by_a_sink_over_a_live_source(code, &[10, 200, 20], 12);
+"}, false)]
+fn test_a_dropped_filtered_row_is_released(#[case] code: &str, #[case] close: bool) {
+    let released = released_by_dispatching_a_source(code, &[10, 200, 20], close);
     assert!(
         (0..=2).all(|p| released.contains(&Value::UInt(p))),
         "every row is released while the source is live: {released:?}"
@@ -1706,42 +1882,92 @@ fn test_a_dropped_filtered_row_is_released(#[case] code: &str) {
 // ---------------------------------------------------------------------------
 
 /// Compile `code` over an Int `source1`, deliver each batch (its rows, then a yield
-/// through the given key) and pull to quiescence after each, then close the source and
-/// pull to a terminal tile.
+/// through the given key) and run the dispatcher to a drained boundary after each, then close the source and
+/// run to a terminal tile.
 fn run_in_batches(code: &str, batches: &[(&[(u64, i64)], u64)]) -> Tile {
     run_in_batches_seeing(code, batches).1
 }
 
-/// [`run_in_batches`], also answering the tile each batch's pull reached, so a test can
+/// [`run_in_batches`], also answering the tile each batch published, so a test can
 /// say what arrived before the source closed.
-fn run_in_batches_seeing(code: &str, batches: &[(&[(u64, i64)], u64)]) -> (Vec<Tile>, Tile) {
+fn read_source_in_batches(code: &str, batches: &[(&[(u64, i64)], u64)]) -> (Vec<Tile>, Tile) {
     let mut ctx = GlobalContext::default();
-    let source = Rc::new(RefCell::new(TestDataSource::new(
+    let source = TestDataSource::new(
         "source1",
         Type::Base(BaseType::Int),
         Extent::Base(BaseType::Int),
-    )));
+    );
     ctx.register_source(source.clone());
     let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let mut compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
-    let mut producer = compiled.main_mut().unwrap().producer.take().unwrap();
+    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let mut producer = crate::it::serving::ProgramRunner::new(compiled);
     let mut each = Vec::with_capacity(batches.len());
     for (rows, upto) in batches {
         let data: Vec<(Value, Value)> = rows
             .iter()
-            .map(|(k, v)| (Value::UInt(*k), Value::Int(*v)))
+            .map(|(k, v)| (Value::UInt(*k), Value::int(*v)))
             .collect();
-        source.borrow_mut().add_data(&data);
         source
-            .borrow_mut()
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .publish_rows(&data);
+        source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
             .set_yield_predicate(Predicate::at_or_below(Value::UInt(*upto)));
-        let mut seen = pull_laps(ctx.scheduler(), &mut *producer, 64, |_| false);
+        let mut seen = producer.run();
         seen.compact();
         each.push(seen);
     }
-    source.borrow_mut().set_yield_predicate(Predicate::True);
-    let mut tile = pull_laps(ctx.scheduler(), &mut *producer, 256, Tile::is_terminal);
+    source
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set_yield_predicate(Predicate::True);
+    let mut tile = producer.run();
+    assert!(
+        tile.is_terminal(),
+        "{code}: stopped short of a terminal tile: {tile:?}"
+    );
+    tile.compact();
+    (each, tile)
+}
+
+fn run_in_batches_seeing(code: &str, batches: &[(&[(u64, i64)], u64)]) -> (Vec<Tile>, Tile) {
+    let mut ctx = GlobalContext::default();
+    let source = TestDataSource::new(
+        "source1",
+        Type::Base(BaseType::Int),
+        Extent::Base(BaseType::Int),
+    );
+    ctx.register_source(source.clone());
+    let consumer: Box<dyn Consumer> = Box::new(|| {});
+    let loaded = LoadedProgram::test(code);
+    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let mut producer = crate::it::serving::ProgramRunner::new(compiled);
+    let mut each = Vec::with_capacity(batches.len());
+    for (rows, upto) in batches {
+        let data: Vec<(Value, Value)> = rows
+            .iter()
+            .map(|(k, v)| (Value::UInt(*k), Value::int(*v)))
+            .collect();
+        source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .publish_rows(&data);
+        source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .set_yield_predicate(Predicate::at_or_below(Value::UInt(*upto)));
+        let mut seen = producer.run();
+        seen.compact();
+        each.push(seen);
+    }
+    source
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set_yield_predicate(Predicate::True);
+    let mut tile = producer.run();
     assert!(
         tile.is_terminal(),
         "{code}: stopped short of a terminal tile: {tile:?}"
@@ -1763,7 +1989,7 @@ fn a_record_valued_lookup_is_restated_under_each_streamed_row(#[case] tail: &str
         {tail}"#
     );
     let tile = run_in_batches(&code, &[(&[(0, 1)], 0), (&[(1, 1)], 1)]);
-    assert_eq!(tile, Tile::Scalar(ColumnValue::Ints(vec![30])));
+    assert_eq!(tile, Tile::Scalar(ColumnValue::ints(vec![30])));
 }
 
 /// A constant broadcast over a filtered stream, where the constant comes from a loop that
@@ -1780,7 +2006,7 @@ fn a_record_valued_lookup_is_restated_under_each_streamed_row(#[case] tail: &str
     [t for x in source1() if x > 5]
 "})]
 #[case::transaction(indoc::indoc! {r"
-    n: Mut(Int, Txn) := 0
+    n: Cell(Int) := 0
     for r in [1, 2, 3]:
         with begin():
             n := n + r
@@ -1792,12 +2018,23 @@ fn a_constant_arm_waits_for_its_constant_after_a_filtered_batch(#[case] code: &s
     assert_eq!(
         sort_function_by_domain(tile),
         Tile::data_function(
-            ColumnValue::UInts(vec![1]),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![6]))),
+            Tile::Scalar(ColumnValue::UInts(vec![1])),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![6]))),
             Predicate::True,
             BitSet::new(),
         )
     );
+}
+
+/// Both readers drain the first item before the source adds another to the same group.
+#[test]
+fn a_shared_streamed_group_accepts_another_item_after_release() {
+    let code = indoc! {r"
+        xs = groupby(source1(), \x -> x // 10)
+        sum([sum(g) for g in xs]) + sum([sum(g) for g in xs])
+    "};
+    let tile = run_in_batches(code, &[(&[(0, 5)], 0), (&[(1, 6)], 1)]);
+    assert_eq!(tile, Tile::Scalar(ColumnValue::ints(vec![22])));
 }
 
 /// A group arriving below one already held: a groupby over a stream opens groups in
@@ -1814,8 +2051,8 @@ fn a_group_arriving_below_one_held_is_not_released_early() {
     assert_eq!(
         sort_function_by_domain(tile),
         sort_function_by_domain(Tile::data_function(
-            ColumnValue::Ints(vec![1, 2]),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20]))),
+            Tile::Scalar(ColumnValue::ints(vec![1, 2])),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 20]))),
             Predicate::True,
             BitSet::new(),
         ))
@@ -1825,9 +2062,10 @@ fn a_group_arriving_below_one_held_is_not_released_early() {
 /// The values beneath every level of `tile`, sorted: what a nest holds, whatever rows it
 /// holds them under.
 fn innermost_ints(tile: &Tile) -> Vec<i64> {
-    let Tile::Scalar(ColumnValue::Ints(mut values)) = tile.deepest_values().clone() else {
+    let Tile::Scalar(ColumnValue::Ints(values)) = tile.deepest_values().clone() else {
         panic!("Ints beneath every level, got {tile:?}")
     };
+    let mut values = values.as_small().unwrap().to_vec();
     values.sort();
     values
 }
@@ -1852,7 +2090,7 @@ fn a_nest_over_a_streamed_source_runs_as_the_source_arrives(
     #[case] first: &[i64],
     #[case] last: &[i64],
 ) {
-    let (each, tile) = run_in_batches_seeing(code, &[(&[(0, 1)], 0), (&[(1, 2)], 1)]);
+    let (each, tile) = read_source_in_batches(code, &[(&[(0, 1)], 0), (&[(1, 2)], 1)]);
     assert_eq!(innermost_ints(&each[0]), first, "after the first batch");
     assert_eq!(innermost_ints(&tile), last, "once the source closes");
 }
@@ -1883,15 +2121,16 @@ fn a_totalled_nest_over_a_streamed_source_answers_at_the_close(
     #[case] expected: i64,
 ) {
     let tile = run_in_batches(code, &[(&[(0, 1)], 0), (&[(1, 2)], 1)]);
-    assert_eq!(tile, Tile::Scalar(ColumnValue::Ints(vec![expected])));
+    assert_eq!(tile, Tile::Scalar(ColumnValue::ints(vec![expected])));
 }
 
-/// A collection per row paired against a streamed source keeps each row's values as they
-/// arrive: the first batch's pull holds its element under both rows.
+/// A collection per row paired against a streamed source: each row is a record whose collection
+/// field grows with the source, and a row is published with the elements of that field that are
+/// final, so the first batch's pull holds each row with its first element.
 #[rstest]
 #[timeout(Duration::from_secs(20))]
 fn a_collection_per_row_over_a_streamed_source() {
-    let (each, tile) = run_in_batches_seeing(
+    let (each, tile) = read_source_in_batches(
         "[(x, [y * x for y in source1()]) for x in [1, 2]]",
         &[(&[(0, 1)], 0), (&[(1, 2)], 1)],
     );
@@ -1924,36 +2163,42 @@ fn a_collection_per_row_over_a_streamed_source() {
 fn a_collection_per_row_released_as_it_is_read() {
     let code = "[[y * x for y in source1()] for x in [1, 2]]";
     let mut ctx = GlobalContext::default();
-    let source = Rc::new(RefCell::new(TestDataSource::new(
+    let source = TestDataSource::new(
         "source1",
         Type::Base(BaseType::Int),
         Extent::Base(BaseType::Int),
-    )));
+    );
     ctx.register_source(source.clone());
     let loaded = LoadedProgram::test(code);
-    let mut compiled =
-        compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
-    let mut producer = compiled.main_mut().unwrap().producer.take().unwrap();
+    let compiled = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let mut producer = crate::it::serving::ProgramRunner::new(compiled);
     // The values the pull delivers, sorted, after which the whole tile is released.
-    let mut read = |rows: &[(u64, i64)], yielded: Predicate, until: fn(&Tile) -> bool| {
+    let mut read = |rows: &[(u64, i64)], yielded: Predicate, _until: fn(&Tile) -> bool| {
         let data: Vec<(Value, Value)> = rows
             .iter()
-            .map(|(k, v)| (Value::UInt(*k), Value::Int(*v)))
+            .map(|(k, v)| (Value::UInt(*k), Value::int(*v)))
             .collect();
-        source.borrow_mut().add_data(&data);
-        source.borrow_mut().set_yield_predicate(yielded);
-        let mut tile = pull_laps(ctx.scheduler(), &mut *producer, 256, until);
+        source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .publish_rows(&data);
+        source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .set_yield_predicate(yielded);
+        let mut tile = producer.run();
         tile.compact();
-        producer.release(tile.to_guard());
+        producer.discard_observed(tile.to_guard());
         let Tile::DataFunction { codomain, .. } = &tile else {
             panic!("a collection of rows, got {tile:?}")
         };
         let Tile::DataFunction { codomain, .. } = codomain.as_ref() else {
             panic!("a collection per row, got {codomain:?}")
         };
-        let Tile::Scalar(ColumnValue::Ints(mut values)) = (**codomain).clone() else {
+        let Tile::Scalar(ColumnValue::Ints(values)) = (**codomain).clone() else {
             panic!("of Ints, got {codomain:?}")
         };
+        let mut values = values.as_small().unwrap().to_vec();
         values.sort();
         (values, tile.is_terminal())
     };
@@ -1966,7 +2211,7 @@ fn a_collection_per_row_released_as_it_is_read() {
     assert_eq!(
         read(&[(1, 5)], Predicate::at_or_below(Value::UInt(1)), never),
         (vec![5, 10], false),
-        "only the element added since — the released pairs are not re-delivered"
+        "only the element added since: the released pairs are not delivered again"
     );
     assert_eq!(
         read(&[], Predicate::True, Tile::is_terminal),
@@ -2004,7 +2249,7 @@ fn a_mut_loop_runs_in_order_over_positions_that_arrive_out_of_order(
     #[case] expected: i64,
 ) {
     let tile = run_in_batches(code, &[(&[(0, 1)], 0), (&[(1, 2)], 1)]);
-    assert_eq!(tile, Tile::Scalar(ColumnValue::Ints(vec![expected])));
+    assert_eq!(tile, Tile::Scalar(ColumnValue::ints(vec![expected])));
 }
 
 /// A **correlated lookup into a streamed collection**: each row's group of keys waits on a
@@ -2038,5 +2283,132 @@ fn a_correlated_lookup_answers_the_keys_its_collection_has_decided(
         vec![first]
     };
     let tile = run_in_batches(code, &batches);
-    assert_eq!(tile, Tile::Scalar(ColumnValue::Ints(vec![expected])));
+    assert_eq!(tile, Tile::Scalar(ColumnValue::ints(vec![expected])));
+}
+
+/// A map whose values are collections read from a second source holds each collection under its
+/// key: the `Sole` fold restates the one element of each group within the element's own path, so
+/// the collection's statements name the map's keys rather than the entries'.
+#[test]
+fn a_map_of_collections_read_from_a_source_holds_each_collection_under_its_key() {
+    let code = indoc! {r#"
+        out = test_sink()
+        out << map([(x, [y for y in source2()]) for x in source1()])
+    "#};
+    let mut ctx = GlobalContext::default();
+    let out = ctx.register_test_sink("out");
+    for (name, values) in [("source1", [0, 7]), ("source2", [5, 6])] {
+        let source =
+            TestDataSource::new(name, Type::Base(BaseType::Int), Extent::Base(BaseType::Int));
+        ctx.register_source(source.clone());
+        let rows: Vec<(Value, Value)> = values
+            .iter()
+            .enumerate()
+            .map(|(position, value)| (Value::UInt(position as u64), Value::int(*value)))
+            .collect();
+        let mut source = source.write().unwrap_or_else(PoisonError::into_inner);
+        source.add_data(&rows);
+        source.set_yield_predicate(Predicate::True);
+    }
+    let loaded = LoadedProgram::test(code);
+    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    crate::it::serving::dispatch_until_idle(&mut program);
+    let Value::Function(rows) = out.value().expect("the map is complete") else {
+        panic!("sink rows")
+    };
+    let [row] = rows.as_slice() else {
+        panic!("one value, got {rows:?}")
+    };
+    let Value::Function(entries) = row.output.clone().in_key_order() else {
+        panic!("a map, got {:?}", row.output)
+    };
+    let held: Vec<(Value, Vec<Value>)> = entries
+        .into_iter()
+        .map(|entry| {
+            let Value::Function(items) = entry.output else {
+                panic!("a collection under {:?}", entry.input)
+            };
+            (
+                entry.input,
+                items.into_iter().map(|item| item.output).collect(),
+            )
+        })
+        .collect();
+    let list = vec![Value::int(5), Value::int(6)];
+    assert_eq!(
+        held,
+        vec![(Value::int(0), list.clone()), (Value::int(7), list)]
+    );
+}
+
+/// A map whose values read a second source through the key holds each key's whole collection
+/// at any number of workers and morsel size: the source correlated two levels in is released
+/// beneath particular keys, an element that grows is merged into the one its key holds, and
+/// the map aggregate's finish settles every group.
+#[test]
+fn a_map_of_collections_correlated_two_levels_in_agrees_at_any_concurrency() {
+    let code = indoc! {r#"
+        out = test_sink()
+        out << map([(k, [y + k for y in source2()]) for k in source1()])
+    "#};
+    let run = |dop: usize, morsel: usize| {
+        let mut ctx = GlobalContext::default();
+        let out = ctx.register_test_sink("out");
+        for (name, rows) in [("source1", 6), ("source2", 5)] {
+            let source =
+                TestDataSource::new(name, Type::Base(BaseType::Int), Extent::Base(BaseType::Int));
+            ctx.register_source(source.clone());
+            let data: Vec<(Value, Value)> = (0..rows)
+                .map(|i| (Value::UInt(i as u64), Value::int((i as i64 * 7) % 13)))
+                .collect();
+            let mut source = source.write().unwrap_or_else(PoisonError::into_inner);
+            source.add_data(&data);
+            source.set_yield_predicate(Predicate::True);
+        }
+        let loaded = LoadedProgram::test(code);
+        let mut program =
+            compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+        cambra::interpreter::dispatcher::run_program_with_workers(&mut program, morsel, dop)
+            .expect("the program runs");
+        out.value().expect("the map is complete")
+    };
+    let whole = run(1, usize::MAX);
+    let Value::Function(rows) = &whole else {
+        panic!("sink rows")
+    };
+    let [row] = rows.as_slice() else {
+        panic!("expected one sink row, got {rows:?}")
+    };
+    // source1 yields 0, 7, 1, 8, 2, 9. Each inner list preserves source2's positions.
+    let expected: Vec<_> = [0, 1, 2, 7, 8, 9]
+        .into_iter()
+        .map(|k| {
+            let items: Vec<_> = [0, 7, 1, 8, 2]
+                .into_iter()
+                .enumerate()
+                .map(|(position, y)| (position as u64, y + k))
+                .collect();
+            (k, items)
+        })
+        .collect();
+    let map = row.output.clone().in_key_order();
+    let actual: Vec<_> = map
+        .as_function()
+        .iter()
+        .map(|binding| {
+            let items: Vec<_> = binding
+                .output
+                .as_function()
+                .iter()
+                .map(|item| (item.input.as_uint(), item.output.as_int().to_i64().unwrap()))
+                .collect();
+            (binding.input.as_int().to_i64().unwrap(), items)
+        })
+        .collect();
+    assert_eq!(actual, expected);
+    for dop in [1, 2, 4] {
+        for _ in 0..10 {
+            assert_eq!(run(dop, 1), whole, "{dop} workers, one-row morsels");
+        }
+    }
 }

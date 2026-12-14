@@ -11,6 +11,8 @@
 //! The public entry point is [`symbolic`].
 
 use crate::ccl::module_type::AliasType;
+use crate::ccl::place::Place;
+use crate::ccl::ty::RenderCtx;
 use crate::ccl::{
     ArithmeticKind, BinOpKind, BindingTransparency, Branch, Builtin, Expr, Lit, LogicKind, Type,
     TypedExprNode, UnaryOpKind, ccl_utils::is_trivially_true_predicate, source_projection_label,
@@ -109,36 +111,67 @@ impl Precedence {
 /// unnamed function is an entry with no name: it counts as a crossing, because
 /// the index counts crossings.
 pub(crate) struct PiBinderEnv<'a> {
-    binder: Option<&'a crate::ccl::Name>,
+    binder: Crossed<'a>,
     outer: Option<&'a PiBinderEnv<'a>>,
 }
 
+/// What one crossing binds: one name (or none), or the components of a function's input.
+#[derive(Clone, Copy)]
+enum Crossed<'a> {
+    One(Option<&'a crate::ccl::Name>),
+    Components(&'a [Option<crate::ccl::Name>]),
+}
+
 impl<'a> PiBinderEnv<'a> {
-    /// This environment with `binder`'s function crossed — the innermost entry of
+    /// This environment with `binder`'s crossing crossed — the innermost entry of
     /// the result.
     pub(crate) fn crossing(
         outer: Option<&'a PiBinderEnv<'a>>,
         binder: Option<&'a crate::ccl::Name>,
     ) -> Self {
+        PiBinderEnv {
+            binder: Crossed::One(binder),
+            outer,
+        }
+    }
+
+    /// This environment with a function's codomain crossed, under its binder.
+    pub(crate) fn crossing_fun(
+        outer: Option<&'a PiBinderEnv<'a>>,
+        binder: &'a crate::ccl::FunBinder,
+    ) -> Self {
+        let binder = match binder {
+            crate::ccl::FunBinder::None => Crossed::One(None),
+            crate::ccl::FunBinder::Whole(n) => Crossed::One(Some(n)),
+            crate::ccl::FunBinder::Parameters(names) => Crossed::Components(names),
+        };
         PiBinderEnv { binder, outer }
     }
 
-    /// The name of the binder `index` crossings out, if the environment reaches
-    /// that far and that function names its binder. `None` leaves the reference to
-    /// render as the bare index: the type is being shown detached from the
-    /// function that binds it, and no spelling is available.
-    fn lookup(env: Option<&Self>, index: u32) -> Option<&crate::ccl::Name> {
+    /// The spelling of the binder `index` crossings out (of its component `component`, if
+    /// one), if the environment reaches that far and that crossing names it: a component of
+    /// a whole binder `p` reads `p.j`. `None` leaves the reference to render as its
+    /// display: the type is being shown detached from the function that binds it, and no
+    /// spelling is available.
+    fn lookup(env: Option<&Self>, index: u32, component: Option<u32>) -> Option<String> {
         let mut cur = env?;
         for _ in 0..index {
             cur = cur.outer?;
         }
-        cur.binder
+        match (cur.binder, component) {
+            (Crossed::One(name), None) => name.map(ToString::to_string),
+            (Crossed::One(name), Some(j)) => name.map(|n| format!("{n}.{j}")),
+            (Crossed::Components(names), Some(j)) => {
+                names.get(j as usize)?.as_ref().map(ToString::to_string)
+            }
+            (Crossed::Components(_), None) => None,
+        }
     }
 }
 
-/// Options for configuring the output of `symbolic`
-#[derive(Default)]
-struct SymbolicOpts<'a> {
+/// Options for configuring the output of `symbolic`, and what it reads variables through.
+struct SymbolicOpts<'a, 'r> {
+    ctx: &'a RenderCtx<'r>,
     show_types: bool,
     /// The Pi binders the enclosing type rendering is inside of. Set only when
     /// [`Display for Type`](crate::ccl::Type) reaches a refinement predicate
@@ -147,43 +180,58 @@ struct SymbolicOpts<'a> {
     pi_binders: Option<&'a PiBinderEnv<'a>>,
 }
 
-/// Render a CCL expression as a symbolic string.
-pub fn symbolic(expr: &Expr) -> String {
-    fmt(expr, Precedence::Lowest, &SymbolicOpts::default())
-}
-
-/// [`symbolic`], with a statement (`let`, `letrec`, `x := …`, …) rendered without its
-/// continuation: the node a diagnostic blames, not the rest of the program after it.
-pub fn symbolic_head(expr: &Expr) -> String {
-    let opts = SymbolicOpts::default();
-    match statement_head(expr, &opts) {
-        Some((head, _)) => head,
-        None => fmt(expr, Precedence::Lowest, &opts),
+impl<'a, 'r> SymbolicOpts<'a, 'r> {
+    fn new(ctx: &'a RenderCtx<'r>) -> Self {
+        SymbolicOpts {
+            ctx,
+            show_types: false,
+            pi_binders: None,
+        }
     }
 }
 
-/// Render a CCL expression as a symbolic string.
+/// Render a CCL expression as a symbolic string, outside every run: a variable reads as
+/// minted ([`RenderCtx::detached`]).
+pub fn symbolic(expr: &Expr) -> String {
+    symbolic_in(&RenderCtx::detached(), expr)
+}
+
+/// [`symbolic`], reading variables through `ctx`.
+pub fn symbolic_in(ctx: &RenderCtx<'_>, expr: &Expr) -> String {
+    fmt(expr, Precedence::Lowest, &SymbolicOpts::new(ctx))
+}
+
+/// Render a CCL expression as a symbolic string, with each node's type.
 pub fn symbolic_typed(expr: &Expr) -> String {
+    symbolic_typed_in(&RenderCtx::detached(), expr)
+}
+
+/// [`symbolic_typed`], reading variables through `ctx`.
+pub fn symbolic_typed_in(ctx: &RenderCtx<'_>, expr: &Expr) -> String {
     fmt(
         expr,
         Precedence::Lowest,
         &SymbolicOpts {
             show_types: true,
-            ..SymbolicOpts::default()
+            ..SymbolicOpts::new(ctx)
         },
     )
 }
 
 /// [`symbolic`] for a refinement predicate reached through `binders` functions,
 /// so a reference to one of them prints as that function's binder name rather than as
-/// its index. Called by `Display for Type`.
-pub(crate) fn symbolic_under(expr: &Expr, binders: Option<&PiBinderEnv<'_>>) -> String {
+/// its index. Called by `Display for Type`, with the context it renders in.
+pub(crate) fn symbolic_under(
+    expr: &Expr,
+    binders: Option<&PiBinderEnv<'_>>,
+    ctx: &RenderCtx<'_>,
+) -> String {
     fmt(
         expr,
         Precedence::Lowest,
         &SymbolicOpts {
-            show_types: false,
             pi_binders: binders,
+            ..SymbolicOpts::new(ctx)
         },
     )
 }
@@ -195,8 +243,11 @@ pub(crate) fn symbolic_under(expr: &Expr, binders: Option<&PiBinderEnv<'_>>) -> 
 /// A type slot inside a term, rendered in the term's binder environment. The
 /// slot may itself carry a reference to a function the enclosing type rendering
 /// descended through, so it takes the same environment the predicate does.
-fn ty_at<'a>(ty: &'a Type, opts: &'a SymbolicOpts<'a>) -> crate::ccl::ty::TypeUnder<'a, 'a> {
-    crate::ccl::ty::TypeUnder(ty, opts.pi_binders)
+fn ty_at<'a, 'r>(
+    ty: &'a Type,
+    opts: &'a SymbolicOpts<'a, 'r>,
+) -> crate::ccl::ty::TypeUnder<'a, 'a, 'r> {
+    crate::ccl::ty::TypeUnder(ty, opts.pi_binders, opts.ctx)
 }
 
 /// What a type alias names, rendered as [`ty_at`] renders a type, a Module
@@ -237,7 +288,7 @@ fn fmt_transact_writer(w: &crate::ccl::WriterSite, opts: &SymbolicOpts) -> Strin
 /// rendering puts after `in` on the next line. `None` for a node that is not a statement.
 fn statement_head<'e>(expr: &'e Expr, opts: &SymbolicOpts) -> Option<(String, &'e Expr)> {
     let binder_ty = |ty: &Type| {
-        if matches!(ty, Type::Hole | Type::Infer(_)) {
+        if matches!(ty, Type::Hole | Type::Infer(_) | Type::Undetermined(_)) {
             String::new()
         } else {
             format!(" : {}", ty_at(ty, opts))
@@ -247,18 +298,27 @@ fn statement_head<'e>(expr: &'e Expr, opts: &SymbolicOpts) -> Option<(String, &'
         // `x := init` — the mutable variable introduction, rendered with the operator
         // that produced it so it is distinguishable from a `let` at a glance.
         TypedExprNode::MutDecl {
+            storage,
             binding,
             init,
             body,
-        } => (
-            format!(
-                "{}{} := {}",
-                binding.name,
-                binder_ty(&binding.ty),
-                fmt(init, Precedence::Lowest, opts)
-            ),
-            body,
-        ),
+        } => {
+            let annotation = if *storage == crate::ccl::StorageKind::Cell {
+                let content = binding.ty.mut_value_type().unwrap_or(&Type::Hole);
+                format!(" : Cell({})", ty_at(content, opts))
+            } else {
+                binder_ty(&binding.ty)
+            };
+            (
+                format!(
+                    "{}{} := {}",
+                    binding.name,
+                    annotation,
+                    fmt(init, Precedence::Lowest, opts)
+                ),
+                body,
+            )
+        }
         TypedExprNode::Run {
             name, module, body, ..
         } => (format!("run {name} = {module}"), body),
@@ -316,17 +376,35 @@ fn statement_head<'e>(expr: &'e Expr, opts: &SymbolicOpts) -> Option<(String, &'
 
 /// Render `expr`, wrapping in `( )` if its precedence is below `min_prec`.
 fn fmt(expr: &Expr, min_prec: Precedence, opts: &SymbolicOpts) -> String {
-    let (self_prec, text) = fmt_inner(expr, opts);
-    if self_prec < min_prec {
-        format!("({text})")
-    } else {
-        text
+    crate::util::ensure_sufficient_stack(|| {
+        let (self_prec, text) = fmt_inner(expr, opts);
+        if self_prec < min_prec {
+            format!("({text})")
+        } else {
+            text
+        }
+    })
+}
+
+/// The root followed by each projection, `.field` or `[index]`.
+fn fmt_place(place: &Place, opts: &SymbolicOpts) -> String {
+    use crate::ccl::place::Projection;
+    let mut target = place.root.to_string();
+    for step in &place.path {
+        match step {
+            Projection::Field { key, .. } => target.push_str(&format!(".{key}")),
+            Projection::Index(key) => {
+                target.push_str(&format!("[{}]", fmt(key, Precedence::Lowest, opts)))
+            }
+        }
     }
+    target
 }
 
 /// Returns `(self_prec, rendered_text)` without outer parentheses.
 fn fmt_inner(expr: &Expr, opts: &SymbolicOpts) -> (Precedence, String) {
     let res = match &expr.node {
+        TypedExprNode::Borrow(place) => (Precedence::Unary, format!("&{}", fmt_place(place, opts))),
         // Surface form: the element, then each generator followed by its
         // guards, which is CHL's own spelling. The comprehension phase turns
         // this into the `cast`/`λ`/`▷` encoding, so a tree that still carries
@@ -356,8 +434,8 @@ fn fmt_inner(expr: &Expr, opts: &SymbolicOpts) -> (Precedence, String) {
         // [`PiBinderEnv`]), and as the bare index when it did not.
         TypedExprNode::Var(name) => {
             let spelling = match name.pi_bound_index() {
-                Some(k) => PiBinderEnv::lookup(opts.pi_binders, k)
-                    .map_or_else(|| name.to_string(), |b| b.to_string()),
+                Some(k) => PiBinderEnv::lookup(opts.pi_binders, k, name.pi_bound_component())
+                    .unwrap_or_else(|| name.to_string()),
                 None => name.to_string(),
             };
             (Precedence::Atom, spelling)
@@ -379,6 +457,16 @@ fn fmt_inner(expr: &Expr, opts: &SymbolicOpts) -> (Precedence, String) {
             (Precedence::Atom, format!("uncurry({n})"))
         }
 
+        TypedExprNode::Builtin(Builtin::CtorIs(c)) => (
+            Precedence::Atom,
+            format!("ctor_is({}::{})", c.decl.name, c.ctor),
+        ),
+
+        TypedExprNode::Builtin(Builtin::CtorPayload(c)) => (
+            Precedence::Atom,
+            format!("ctor_payload({}::{})", c.decl.name, c.ctor),
+        ),
+
         TypedExprNode::Builtin(Builtin::VariantIs(tag)) => {
             (Precedence::Atom, format!("variant_is(`{tag})"))
         }
@@ -387,12 +475,16 @@ fn fmt_inner(expr: &Expr, opts: &SymbolicOpts) -> (Precedence, String) {
             (Precedence::Atom, format!("reading({})", reading.kind))
         }
 
+        TypedExprNode::Builtin(Builtin::Primitive(p)) => (Precedence::Atom, p.spelling()),
+
         TypedExprNode::Builtin(b) => (Precedence::Atom, b.name().to_string()),
         TypedExprNode::TraitFn {
             trait_, function, ..
         } => (Precedence::Atom, format!("{trait_}::{function}")),
 
-        TypedExprNode::BinOp { left, op, right } => {
+        TypedExprNode::BinOp {
+            left, op, right, ..
+        } => {
             let Binding {
                 own,
                 left: l,
@@ -404,7 +496,7 @@ fn fmt_inner(expr: &Expr, opts: &SymbolicOpts) -> (Precedence, String) {
             (own, format!("{l} {sym} {r}"))
         }
 
-        TypedExprNode::UnaryOp(op, operand) => match op {
+        TypedExprNode::UnaryOp(op, operand, _) => match op {
             UnaryOpKind::Neg => {
                 let s = format!("-{}", fmt(operand, Precedence::Unary, opts));
                 (Precedence::Unary, s)
@@ -457,7 +549,7 @@ fn fmt_inner(expr: &Expr, opts: &SymbolicOpts) -> (Precedence, String) {
         TypedExprNode::Cast { value, target } => {
             let rendered_arg = fmt(value, Precedence::Lowest, opts);
             let text = match &expr.ty {
-                Type::Hole | Type::Infer(_) => {
+                Type::Hole | Type::Infer(_) | Type::Undetermined(_) => {
                     format!("cast({}, {rendered_arg})", ty_at(target, opts))
                 }
                 _ => format!("cast({rendered_arg})"),
@@ -465,12 +557,19 @@ fn fmt_inner(expr: &Expr, opts: &SymbolicOpts) -> (Precedence, String) {
             (Precedence::Atom, text)
         }
 
-        TypedExprNode::Lambda { param, body } => {
+        TypedExprNode::Lambda { params, body } => {
             // Domain refinements ride the type lattice, so they render as part
-            // of `param.ty` (a `Type::Refinement`) via `Display for Type`.
-            let header = match &param.ty {
-                Type::Hole | Type::Infer(_) => format!("λ {}", param.name),
-                ty => format!("λ {} : {}", param.name, ty_at(ty, opts)),
+            // of each param's `ty` (a `Type::Refinement`) via `Display for Type`.
+            let param = |p: &crate::ccl::TypedBinding| match &p.ty {
+                Type::Hole | Type::Infer(_) | Type::Undetermined(_) => p.name.to_string(),
+                ty => format!("{} : {}", p.name, ty_at(ty, opts)),
+            };
+            let header = match params.as_slice() {
+                [one] => format!("λ {}", param(one)),
+                many => format!(
+                    "λ ({})",
+                    many.iter().map(param).collect::<Vec<_>>().join(", ")
+                ),
             };
             let body_str = fmt(body, Precedence::Lowest, opts);
             (Precedence::Lowest, format!("{header} → {body_str}"))
@@ -510,6 +609,14 @@ fn fmt_inner(expr: &Expr, opts: &SymbolicOpts) -> (Precedence, String) {
             (Precedence::Atom, format!("({})", items.join(", ")))
         }
 
+        TypedExprNode::Arguments(elts) => {
+            let items: Vec<_> = elts
+                .iter()
+                .map(|e| fmt(e, Precedence::Lowest, opts))
+                .collect();
+            (Precedence::Atom, format!("args({})", items.join(", ")))
+        }
+
         TypedExprNode::Record(fields) => {
             let items: Vec<_> = fields
                 .iter()
@@ -524,6 +631,7 @@ fn fmt_inner(expr: &Expr, opts: &SymbolicOpts) -> (Precedence, String) {
         TypedExprNode::Case {
             scrutinee,
             branches,
+            ..
         } => {
             let arms: Vec<_> = branches
                 .iter()
@@ -698,23 +806,13 @@ fn fmt_inner(expr: &Expr, opts: &SymbolicOpts) -> (Precedence, String) {
 
         // Mutable-variable write: `x := e` — distinct from let-binding `=`
         // (the name references its introduction; it is not a fresh binder).
-        TypedExprNode::MutWrite {
-            name_occurrence: _,
-            name,
-            key,
-            value,
-        } => (
-            Precedence::Lowest,
-            match key {
-                Some(k) => format!(
-                    "{}[{}] := {}",
-                    name,
-                    fmt(k, Precedence::Lowest, opts),
-                    fmt(value, Precedence::Lowest, opts)
-                ),
-                None => format!("{} := {}", name, fmt(value, Precedence::Lowest, opts)),
-            },
-        ),
+        TypedExprNode::MutWrite { place, value } => {
+            let target = fmt_place(place, opts);
+            (
+                Precedence::Lowest,
+                format!("{target} := {}", fmt(value, Precedence::Lowest, opts)),
+            )
+        }
 
         TypedExprNode::Source(name, keys) if keys.is_empty() => {
             (Precedence::Atom, format!("source({name})"))
@@ -783,14 +881,23 @@ fn fmt_inner(expr: &Expr, opts: &SymbolicOpts) -> (Precedence, String) {
         TypedExprNode::Abstract => (Precedence::Atom, "abstract".to_string()),
 
         TypedExprNode::Begin {
-            body, commits_on, ..
+            domain,
+            body,
+            commits_on,
         } => {
             let body_str = fmt(body, Precedence::Lowest, opts);
+            let realm = match domain.transaction_realm() {
+                Some(realm) if !realm.is_default_realm() => format!("({})", ty_at(realm, opts)),
+                _ => String::new(),
+            };
             let on = match commits_on {
                 Some(tag) => format!(" on `{tag}"),
                 None => String::new(),
             };
-            (Precedence::Atom, format!("begin{on} {{ {body_str} }}"))
+            (
+                Precedence::Atom,
+                format!("begin{realm}{on} {{ {body_str} }}"),
+            )
         }
 
         TypedExprNode::Error => (Precedence::Atom, "<error>".to_string()),
@@ -930,6 +1037,7 @@ mod tests {
     use crate::ccl::BaseType;
     use crate::ccl::Occurrence;
     use crate::ccl::RecordEntry;
+    use crate::ccl::infer::solver::Solver;
     use crate::ccl::{
         AggregateKind, ArithmeticKind, BinOpKind, BindingTransparency, Branch, Expr, Lit,
         LogicKind, Refinement, TransactKey, Type, TypedBinding, TypedExpr, TypedExprNode,
@@ -944,7 +1052,7 @@ mod tests {
 
     #[rstest]
     // Literals
-    #[case(Expr::lit(Lit::Int(42)), "42")]
+    #[case(Expr::lit(Lit::int(42)), "42")]
     #[case(Expr::lit(Lit::String("hi".into())), r#""hi""#)]
     #[case(Expr::lit(Lit::Bool(true)), "true")]
     #[case(Expr::lit(Lit::Unit), "unit")]
@@ -1115,7 +1223,7 @@ mod tests {
     #[case(
         Expr::apply(
             Expr::var("v"),
-            Expr::lambda("x", Occurrence::mint(), Type::infer(), Expr::var("x")),
+            Expr::lambda("x", Occurrence::mint(), Type::infer(&mut Solver::new()), Expr::var("x")),
         ),
         "v ▷ (λ x → x)"
     )]
@@ -1171,12 +1279,12 @@ mod tests {
     // `▷` does not re-associate across the `≫`.
     #[case(
         Expr::apply(
-            Expr::tuple(vec![Expr::lit(Lit::Int(3)), Expr::lit(Lit::Int(4))]),
+            Expr::tuple(vec![Expr::lit(Lit::int(3)), Expr::lit(Lit::int(4))]),
             Expr::compose(vec![
                 Expr::apply(
                     Expr::tuple(vec![
                         Expr::var("mul"),
-                        Expr::apply(Expr::lit(Lit::Int(1)), Expr::var("const")),
+                        Expr::apply(Expr::lit(Lit::int(1)), Expr::var("const")),
                     ]),
                     Expr::var("zip"),
                 ),
@@ -1211,7 +1319,7 @@ mod tests {
     )]
     // Lambda (unannotated)
     #[case(
-        Expr::lambda("x", Occurrence::mint(), Type::infer(), Expr::var("x")),
+        Expr::lambda("x", Occurrence::mint(), Type::infer(&mut Solver::new()), Expr::var("x")),
         "λ x → x"
     )]
     // Lambda (annotated)
@@ -1224,14 +1332,14 @@ mod tests {
         Expr::lambda(
             "x",
             Occurrence::mint(),
-            Type::Fun { name: None, fun_kind: crate::ccl::ty::FunKind::Compute, domain: Box::new(Type::Base(BaseType::Int)), codomain: Box::new(Type::Base(BaseType::Bool)) , capabilities: crate::ccl::capabilities::Capabilities::none() },
+            Type::Fun { binder: crate::ccl::FunBinder::None, fun_kind: crate::ccl::ty::FunKind::Compute, domain: Box::new(Type::Base(BaseType::Int)), codomain: Box::new(Type::Base(BaseType::Bool)) , capabilities: crate::ccl::capabilities::Capabilities::none() },
             Expr::var("x"),
         ),
         "λ x : (Int ⇒ Bool) → x"
     )]
     // Let (unannotated — bound_expr.ty is Unknown so no annotation printed)
     #[case(
-        Expr::let_bind("x", Occurrence::mint(), Expr::lit(Lit::Int(1)), Expr::var("x")),
+        Expr::let_bind("x", Occurrence::mint(), Expr::lit(Lit::int(1)), Expr::var("x")),
         indoc::indoc! {r#"
             let x = 1
             in x"#}
@@ -1246,19 +1354,19 @@ mod tests {
     // List (empty and non-empty)
     #[case(Expr::list(vec![]), "[]")]
     #[case(
-        Expr::list(vec![Expr::lit(Lit::Int(1)), Expr::lit(Lit::Int(2))]),
+        Expr::list(vec![Expr::lit(Lit::int(1)), Expr::lit(Lit::int(2))]),
         "[1, 2]"
     )]
     // Tuple
     #[case(
-        Expr::tuple(vec![Expr::lit(Lit::Int(1)), Expr::lit(Lit::Int(2))]),
+        Expr::tuple(vec![Expr::lit(Lit::int(1)), Expr::lit(Lit::int(2))]),
         "(1, 2)"
     )]
     // Record
     #[case(
         TypedExpr::new(TypedExprNode::Record(vec![
-            RecordEntry::new("a", Occurrence::mint(), Expr::lit(Lit::Int(1))),
-            RecordEntry::new("b", Occurrence::mint(), Expr::lit(Lit::Int(2))),
+            RecordEntry::new("a", Occurrence::mint(), Expr::lit(Lit::int(1))),
+            RecordEntry::new("b", Occurrence::mint(), Expr::lit(Lit::int(2))),
         ])),
         "(a: 1, b: 2)"
     )]
@@ -1266,8 +1374,8 @@ mod tests {
     #[case(
         TypedExpr::new(TypedExprNode::Case {
             scrutinee: None,
-            branches: vec![Branch { pattern: None, guard: Expr::lit(Lit::Bool(true)), body: Expr::lit(Lit::Int(0)) }],
-        }),
+            branches: vec![Branch { pattern: None, guard: Expr::lit(Lit::Bool(true)), body: Expr::lit(Lit::int(0)) }],
+         refuted: Vec::new(), }),
         "{ true → 0 }"
     )]
     // Case: two guards (if/else pattern)
@@ -1275,10 +1383,10 @@ mod tests {
         TypedExpr::new(TypedExprNode::Case {
             scrutinee: None,
             branches: vec![
-                Branch { pattern: None, guard: Expr::var("x"), body: Expr::lit(Lit::Int(1)) },
-                Branch { pattern: None, guard: Expr::lit(Lit::Bool(true)), body: Expr::lit(Lit::Int(0)) },
+                Branch { pattern: None, guard: Expr::var("x"), body: Expr::lit(Lit::int(1)) },
+                Branch { pattern: None, guard: Expr::lit(Lit::Bool(true)), body: Expr::lit(Lit::int(0)) },
             ],
-        }),
+         refuted: Vec::new(), }),
         "{ x → 1; true → 0 }"
     )]
     // Lambda whose parameter carries a domain refinement (refinements ride the
@@ -1302,7 +1410,7 @@ mod tests {
         TypedExpr::new(TypedExprNode::Transact {
             keys: vec![TransactKey {
                 name: "i".into(),
-                init: Expr::lit(Lit::Int(0)), site: None, }],
+                init: Expr::lit(Lit::int(0)), site: None, }],
             writers: vec![WriterSite {
                 read_keys: vec!["i".into()],
                 write_keys: vec!["i".into()],
@@ -1321,10 +1429,10 @@ mod tests {
             keys: vec![
                 TransactKey {
                     name: "x".into(),
-                    init: Expr::lit(Lit::Int(0)), site: None, },
+                    init: Expr::lit(Lit::int(0)), site: None, },
                 TransactKey {
                     name: "y".into(),
-                    init: Expr::lit(Lit::Int(1)), site: None, },
+                    init: Expr::lit(Lit::int(1)), site: None, },
             ],
             writers: vec![WriterSite {
                 read_keys: vec!["x".into(), "y".into()],
@@ -1364,7 +1472,7 @@ mod tests {
     #[case(
         Expr::letrec(
             vec![
-                (TypedBinding::new_unannotated("x", Occurrence::mint()), Expr::lit(Lit::Int(0))),
+                (TypedBinding::new_unannotated("x", Occurrence::mint()), Expr::lit(Lit::int(0))),
                 (TypedBinding::new_unannotated("y", Occurrence::mint()), Expr::var("x")),
             ],
             Expr::var("y"),
@@ -1378,11 +1486,13 @@ mod tests {
         Expr::letrec(
             vec![(
                 TypedBinding { occurrence: Occurrence::mint(),
+                    parameter_mode: Default::default(),
                     name: "x".into(),
                     ty: Type::Base(BaseType::Int),
                     user_annotation: None,
-                    transparency: BindingTransparency::Transparent, site: None, },
-                Expr::lit(Lit::Int(0)),
+                    transparency: BindingTransparency::Transparent, site: None,
+                },
+                Expr::lit(Lit::int(0)),
             )],
             Expr::var("x"),
         ),
@@ -1448,14 +1558,14 @@ mod tests {
                 Expr::lambda(
                     "y",
                     Occurrence::mint(),
-                    Type::infer(),
+                    Type::infer(&mut Solver::new()),
                     Expr::binop(
                         Expr::var("y"),
                         BinOpKind::Arithmetic(ArithmeticKind::Add),
                         Expr::binop(
-                            Expr::lit(Lit::Int(1)),
+                            Expr::lit(Lit::int(1)),
                             BinOpKind::Arithmetic(ArithmeticKind::Mul),
-                            Expr::lit(Lit::Int(2)),
+                            Expr::lit(Lit::int(2)),
                         ),
                     ),
                 ),

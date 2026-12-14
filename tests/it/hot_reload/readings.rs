@@ -5,8 +5,6 @@
 //! Each program's value is a collection over the live source `source1()`, which no consumer
 //! releases, so the replacement pulls again every position its predecessor delivered.
 
-use std::{cell::RefCell, rc::Rc};
-
 use cambra::{
     ccl::{
         Type,
@@ -17,6 +15,7 @@ use cambra::{
     live_program::{LiveProgram, MAIN_BRANCH},
 };
 use indoc::indoc;
+use std::sync::PoisonError;
 
 use super::serving::no_main;
 
@@ -27,7 +26,7 @@ fn program(text: &str) -> LoadedProgram {
         module: None,
         text: text.to_owned(),
     };
-    crate::it::std_root::load_against_std(root, &mut InMemory::default())
+    LoadedProgram::load(root, &mut InMemory::default())
 }
 
 /// The values of a collection of integers, by key.
@@ -42,7 +41,7 @@ fn values(tile: &Tile) -> Vec<i64> {
         panic!("integers, got {codomain:?}");
     };
     let mut keyed: Vec<(Value, i64)> = (0..domain.len())
-        .map(|row| (domain.index_at(row), values[row]))
+        .map(|row| (domain.index_at(row), values.as_small().unwrap()[row]))
         .collect();
     keyed.sort_by(|a, b| a.0.partial_cmp(&b.0).expect("keys are ordered"));
     keyed.into_iter().map(|(_, v)| v).collect()
@@ -52,40 +51,39 @@ fn values(tile: &Tile) -> Vec<i64> {
 /// and answer the program's value before the reload and after it.
 fn across_a_reload(v1: &str, v2: &str) -> (Vec<i64>, Vec<i64>) {
     let mut ctx = GlobalContext::default();
-    let source = Rc::new(RefCell::new(TestDataSource::new(
+    let source = TestDataSource::new(
         "source1",
         Type::Base(BaseType::Int),
         Extent::Base(BaseType::Int),
-    )));
+    );
     ctx.register_source(source.clone());
-    let pull = |ctx: &mut GlobalContext, live: &mut LiveProgram| -> Tile {
-        let mut tile = None;
-        for _ in 0..20 {
-            ctx.scheduler().check_for_notifications();
-            let producer = live
-                .main_producer_mut(MAIN_BRANCH)
-                .expect("the program's value is pulled");
-            tile = Some(producer.get(producer.tiling().universal_guard()));
-        }
-        tile.expect("pulled")
-    };
     let mut live = LiveProgram::start(&mut ctx, &program(v1), &no_main).expect("v1 compiles");
     source
-        .borrow_mut()
-        .add_data(&[(Value::uint_from_row(0), Value::Int(1))]);
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .add_data(&[(Value::uint_from_row(0), Value::int(1))]);
     source
-        .borrow_mut()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::at_or_below(Value::uint_from_row(0)));
-    let before = values(&pull(&mut ctx, &mut live));
+    let before = values(&crate::it::serving::run_branch_to_idle(
+        &mut live,
+        MAIN_BRANCH,
+    ));
     live.reload(&mut ctx, MAIN_BRANCH, &program(v2), &no_main)
         .expect("v2 replaces v1");
     source
-        .borrow_mut()
-        .add_data(&[(Value::uint_from_row(1), Value::Int(2))]);
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .add_data(&[(Value::uint_from_row(1), Value::int(2))]);
     source
-        .borrow_mut()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::at_or_below(Value::uint_from_row(1)));
-    let after = values(&pull(&mut ctx, &mut live));
+    let after = values(&crate::it::serving::run_branch_to_idle(
+        &mut live,
+        MAIN_BRANCH,
+    ));
     (before, after)
 }
 
@@ -106,7 +104,7 @@ fn a_reading_keeps_its_value() {
         "},
     );
     let t = before[0] - 1;
-    assert_eq!(after, [t + 10, t + 20], "before: {before:?}");
+    assert_eq!(after, [t + 20], "before: {before:?}");
 }
 
 /// A reading keeps its value across a reload that edits the expression holding its call.
@@ -130,10 +128,18 @@ fn a_reading_keeps_its_value_when_the_code_around_it_changes() {
             [t + x * 10 for x in source1()]
         "},
     );
+    // The run after the reload answers only the row it emits, as `a_reading_keeps_its_value`'s
+    // does. The row count is checked first, under its own message, so the pin's expected panic
+    // comes from the reading's value alone, and a fix to the reading makes the pin fail.
+    assert_eq!(
+        after.len(),
+        1,
+        "the reload emits one row: before: {before:?}, after: {after:?}"
+    );
     let t = before[0] - 1;
     assert_eq!(
         after,
-        [t + 10, t + 20],
+        [t + 20],
         "the reload took the reading again: before: {before:?}, after: {after:?}"
     );
 }
@@ -148,23 +154,19 @@ fn a_loop_whose_step_reads_its_item_keeps_its_rows() {
         [sum([x * y for y in [1, 2]]) for x in source1()]
     "};
     let (before, after) = across_a_reload(program, program);
-    assert_eq!((before, after), (vec![3], vec![3, 6]));
+    assert_eq!((before, after), (vec![3], vec![6]));
 }
 
-/// A reading in a loop keeps the value it took at each position across a reload of the same
-/// program, and the loop keeps every position.
+/// A resumed loop emits only the new source position; its prior output has been released.
 #[test]
-fn a_reading_in_a_loop_keeps_its_values() {
+fn a_reading_in_a_loop_advances_after_a_reload() {
     let program = indoc! {"
         import std::random
         [random::next() for x in source1()]
     "};
     let (before, after) = across_a_reload(program, program);
-    assert!(
-        after.len() == 2 && after[0] == before[0],
-        "the reload lost a position or took the reading again: before: {before:?}, after: \
-         {after:?}"
-    );
+    assert_eq!(before.len(), 1);
+    assert_eq!(after.len(), 1);
 }
 
 /// A mutable variable holding a reading keeps it across a reload, whatever else the reload
@@ -234,7 +236,7 @@ fn a_top_level_mutable_variable_keeps_its_reading() {
     );
 }
 
-/// A transactional variable holding a reading keeps it across a reload that edits its
+/// A root cell holding a reading keeps it across a reload that edits its
 /// initializer: the declaration already ran, so the new initializer is not evaluated. A block
 /// that only reads `t` is a transaction of its store, so `t` is a key the reload carries.
 #[test]
@@ -242,7 +244,7 @@ fn a_transactional_variable_keeps_its_reading() {
     let (before, after) = across_a_reload(
         indoc! {"
             import std::random
-            t: Mut(Int, Txn) := random::next()
+            t: Cell(Int) := random::next()
             ys: Feed(_)
             for x in source1():
                 with begin():
@@ -251,7 +253,7 @@ fn a_transactional_variable_keeps_its_reading() {
         "},
         indoc! {"
             import std::random
-            t: Mut(Int, Txn) := random::next() + 1
+            t: Cell(Int) := random::next() + 1
             ys: Feed(_)
             for x in source1():
                 with begin():

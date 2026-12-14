@@ -7,6 +7,7 @@
 //! the domains of two data functions. See `src/ccl/design/optimization.md`, "Refinement Erasure
 //! (`ccl/erase_refinements.rs`)".
 
+use crate::ccl::infer::solver::Closed;
 use crate::ccl::{Expr, Type, TypedExprNode};
 
 /// Run the phase over a post-`mut_elim` tree.
@@ -22,13 +23,13 @@ pub fn run(mut expr: Expr) -> Expr {
 /// the parameter's and asserts the two agree.
 fn erase_refinements(expr: &mut Expr) {
     expr.walk_type_slots_mut(erase_in_type);
-    if let TypedExprNode::Lambda { param, .. } = &mut expr.node
+    if let TypedExprNode::Lambda { params, .. } = &mut expr.node
         && let Type::Fun {
             fun_kind, domain, ..
         } = expr.ty.peel_refinements()
         && fun_kind.resolved().is_data()
     {
-        param.ty = (**domain).clone();
+        crate::ccl::one_param_mut(params).ty = (**domain).clone();
     }
     expr.walk_children_mut(erase_refinements);
 }
@@ -68,7 +69,8 @@ fn erase_in_type(ty: &mut Type) {
             for (_, component) in &mut components {
                 erase_in_type(component);
             }
-            *ty = Type::closed_dep_tuple(components);
+            *ty =
+                Type::closed_dep_tuple(&mut Closed::default(), components, crate::ccl::Ids::Fresh);
         }
         other => other.walk_children_mut(erase_in_type),
     }

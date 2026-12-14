@@ -2,10 +2,7 @@
 //!
 //! Every program here observes through a sink rather than through a trailing bare
 //! expression, so it compiles down the sink-record path (`convert_record_fields_to_operators`),
-//! which a program otherwise reaches only through `http_serve`.
-
-use std::cell::RefCell;
-use std::rc::Rc;
+//! which a program otherwise reaches only through an HTTP route.
 
 use cambra::ccl::Type;
 use cambra::ccl::context::{GlobalContext, compile_program, render_errors};
@@ -15,31 +12,23 @@ use cambra::interpreter::{
 };
 use cambra::live_program::{LiveProgram, MAIN_BRANCH};
 use indoc::{formatdoc, indoc};
+use std::sync::PoisonError;
 
 /// Run `source` to completion and answer what it wrote to each named sink.
 ///
 /// The drive loop is capped so a program that never completes fails the test rather than
 /// hanging it.
 fn observe(source: &str, names: &[&str]) -> Vec<Result<Value, SinkReadError>> {
-    const CAP: usize = 10_000;
-
     let mut ctx = GlobalContext::default();
     let sinks: Vec<_> = names.iter().map(|n| ctx.register_test_sink(*n)).collect();
     let consumer: Box<dyn Consumer> = Box::new(|| {});
-    let program = match compile_program(&mut ctx, &LoadedProgram::test(source), consumer) {
+    let mut program = match compile_program(&mut ctx, &LoadedProgram::test(source), consumer) {
         Ok(p) => p,
         Err(e) => panic!("compile failed: {e:?}"),
     };
 
-    let mut completed = false;
-    for _ in 0..CAP {
-        ctx.scheduler().check_for_notifications();
-        if program.done.try_recv().is_ok() {
-            completed = true;
-            break;
-        }
-    }
-    assert!(completed, "sinks did not all complete within {CAP} pulls");
+    cambra::interpreter::dispatcher::run_program(&mut program, 1).expect("sink program dispatches");
+    assert!(program.done.try_recv().is_ok(), "all sinks completed");
 
     sinks.iter().map(|s| s.value()).collect()
 }
@@ -71,7 +60,18 @@ fn a_scalar_feed_is_one_contribution_keyed_by_unit() {
         out = test_sink()
         out << 1 + 2
     "#});
-    assert_eq!(format!("{}", v.expect("a value")), "Function [ () -> 3 ]");
+    assert_eq!(format!("{}", v.expect("a value")), "Function [ (): 3 ]");
+}
+
+#[test]
+fn reading_a_sink_feed_leaves_its_registered_output_writable() {
+    let value = observe_one(indoc! {r#"
+        out = test_sink()
+        packet = (channel=out, label=7)
+        moved = packet.channel
+        out << packet.label
+    "#});
+    assert_eq!(value.expect("a value").to_string(), "Function [ (): 7 ]");
 }
 
 /// A collection fed at a site that does not iterate is one contribution keyed by unit, holding
@@ -85,7 +85,7 @@ fn a_collection_feed_is_one_contribution_keyed_by_unit() {
     "#});
     assert_eq!(
         format!("{}", v.expect("a value")),
-        "Function [ () -> Function [ 2, 4, 6 ] ]"
+        "Function [ (): Function [ 2, 4, 6 ] ]"
     );
 }
 
@@ -104,7 +104,7 @@ fn two_sinks_are_observed_independently() {
         .into_iter()
         .map(|v| format!("{}", v.expect("a value")))
         .collect();
-    assert_eq!(rendered, ["Function [ () -> 1 ]", "Function [ () -> 2 ]"]);
+    assert_eq!(rendered, ["Function [ (): 1 ]", "Function [ (): 2 ]"]);
 }
 
 /// A sink nobody wrote and an empty collection must not read alike: a registered sink the
@@ -121,7 +121,7 @@ fn an_unwritten_sink_says_so_rather_than_answering_empty() {
     assert_eq!(observed[0], Err(SinkReadError::NothingWritten));
     assert_eq!(
         format!("{}", observed[1].clone().expect("a value")),
-        "Function [ () -> Function [  ] ]"
+        "Function [ (): Function [  ] ]"
     );
 }
 
@@ -135,7 +135,7 @@ fn a_filtered_collection_keeps_the_keys_of_its_survivors() {
     "#});
     assert_eq!(
         format!("{}", v.expect("a value")),
-        "Function [ () -> Function [ u2 -> 3, u3 -> 4 ] ]"
+        "Function [ (): Function [ u2: 3, u3: 4 ] ]"
     );
 }
 
@@ -152,7 +152,7 @@ fn a_record_feed() {
     "#});
     assert_eq!(
         format!("{}", v.expect("a value")),
-        "Function [ () -> {a: 1, b: 2} ]"
+        "Function [ (): {a: 1, b: 2} ]"
     );
 }
 
@@ -164,7 +164,7 @@ fn a_collection_of_records() {
     "#});
     assert_eq!(
         format!("{}", v.expect("a value")),
-        "Function [ () -> Function [ {id: 1, sq: 1}, {id: 2, sq: 4} ] ]"
+        "Function [ (): Function [ {id: 1, sq: 1}, {id: 2, sq: 4} ] ]"
     );
 }
 
@@ -178,7 +178,7 @@ fn a_record_holding_a_collection() {
     "#});
     assert_eq!(
         format!("{}", v.expect("a value")),
-        "Function [ () -> {n: 3, xs: Function [ 1, 2 ]} ]"
+        "Function [ (): {n: 3, xs: Function [ 1, 2 ]} ]"
     );
 }
 
@@ -192,7 +192,7 @@ fn a_collection_of_collections() {
     "#});
     assert_eq!(
         format!("{}", v.expect("a value")),
-        "Function [ () -> Function [ Function [ 1, 2 ], Function [ 2, 4 ] ] ]"
+        "Function [ (): Function [ Function [ 1, 2 ], Function [ 2, 4 ] ] ]"
     );
 }
 
@@ -205,7 +205,7 @@ fn an_empty_collection_is_a_value() {
     "#});
     assert_eq!(
         format!("{}", v.expect("a value")),
-        "Function [ () -> Function [  ] ]"
+        "Function [ (): Function [  ] ]"
     );
 }
 
@@ -217,7 +217,7 @@ fn a_string_feed() {
     "#});
     assert_eq!(
         format!("{}", v.expect("a value")),
-        r#"Function [ () -> "hi" ]"#
+        r#"Function [ (): "hi" ]"#
     );
 }
 
@@ -227,10 +227,7 @@ fn a_bool_feed() {
         out = test_sink()
         out << 1 < 2
     "#});
-    assert_eq!(
-        format!("{}", v.expect("a value")),
-        "Function [ () -> true ]"
-    );
+    assert_eq!(format!("{}", v.expect("a value")), "Function [ (): true ]");
 }
 
 /// One contribution per iteration, keyed by the loop's index — the shape a handler loop
@@ -256,7 +253,7 @@ fn a_variant_feed() {
     "#});
     assert_eq!(
         format!("{}", v.expect("a value")),
-        "Function [ () -> `some(1) ]"
+        "Function [ (): `some(1) ]"
     );
 }
 
@@ -298,7 +295,7 @@ fn test_sink_outside_the_top_level_is_rejected() {
     0
 "#})]
 #[case::with_block(indoc! {r#"
-    pool: Mut(Int, Txn) := 0
+    pool: Cell(Int) := 0
     for x in [1, 2]:
         with begin():
             out = test_sink()
@@ -473,17 +470,19 @@ fn a_collection_keyed_by_strings() {
 #[test]
 fn a_sink_accumulates_across_two_deliveries() {
     let mut ctx = GlobalContext::default();
-    let src = Rc::new(RefCell::new(TestDataSource::new(
+    let src = TestDataSource::new(
         "nums",
         Type::Base(BaseType::Int),
         Extent::Base(BaseType::Int),
-    )));
+    );
     ctx.register_source(src.clone());
     let sink = ctx.register_test_sink("out");
 
-    src.borrow_mut()
-        .add_data(&[(Value::UInt(0), Value::Int(1))]);
-    src.borrow_mut()
+    src.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .add_data(&[(Value::UInt(0), Value::int(1))]);
+    src.write()
+        .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::at_or_below(Value::UInt(0)));
 
     let consumer: Box<dyn Consumer> = Box::new(|| {});
@@ -492,32 +491,26 @@ fn a_sink_accumulates_across_two_deliveries() {
         for x in nums():
             out << x * 10
     "#};
-    let program = match compile_program(&mut ctx, &LoadedProgram::test(code), consumer) {
+    let mut program = match compile_program(&mut ctx, &LoadedProgram::test(code), consumer) {
         Ok(p) => p,
         Err(e) => panic!("compile failed: {e:?}"),
     };
 
-    for _ in 0..200 {
-        ctx.scheduler().check_for_notifications();
-    }
+    crate::it::serving::dispatch_until_idle(&mut program);
     assert_eq!(
         sink.value(),
         Err(SinkReadError::Incomplete),
         "the first delivery is not the whole value"
     );
 
-    src.borrow_mut()
-        .add_data(&[(Value::UInt(1), Value::Int(2))]);
-    src.borrow_mut().set_yield_predicate(Predicate::True);
-    let mut completed = false;
-    for _ in 0..200 {
-        ctx.scheduler().check_for_notifications();
-        if program.done.try_recv().is_ok() {
-            completed = true;
-            break;
-        }
-    }
-    assert!(completed, "the program did not complete within 200 pulls");
+    src.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .add_data(&[(Value::UInt(1), Value::int(2))]);
+    src.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set_yield_predicate(Predicate::True);
+    crate::it::serving::dispatch_until_idle(&mut program);
+    assert!(program.done.try_recv().is_ok(), "the program completes");
 
     assert_eq!(
         format!("{}", sink.value().expect("a value")),
@@ -531,11 +524,11 @@ fn a_sink_accumulates_across_two_deliveries() {
 #[test]
 fn a_sink_accumulates_across_a_reload() {
     let mut ctx = GlobalContext::default();
-    let src = Rc::new(RefCell::new(TestDataSource::new(
+    let src = TestDataSource::new(
         "nums",
         Type::Base(BaseType::Int),
         Extent::Base(BaseType::Int),
-    )));
+    );
     ctx.register_source(src.clone());
     let sink = ctx.register_test_sink("out");
     let consumer = || -> Box<dyn Consumer> { Box::new(|| {}) };
@@ -546,21 +539,19 @@ fn a_sink_accumulates_across_a_reload() {
                 out << x * {factor}
         "#}
     };
-    let pump = |ctx: &mut GlobalContext| {
-        for _ in 0..200 {
-            ctx.scheduler().check_for_notifications();
-        }
-    };
 
     let mut live = LiveProgram::start(&mut ctx, &LoadedProgram::test(version(10)), &consumer)
         .expect("v1 compiles");
-    src.borrow_mut().add_data(&[
-        (Value::UInt(0), Value::Int(1)),
-        (Value::UInt(1), Value::Int(2)),
-    ]);
-    src.borrow_mut()
+    src.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .add_data(&[
+            (Value::UInt(0), Value::int(1)),
+            (Value::UInt(1), Value::int(2)),
+        ]);
+    src.write()
+        .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::at_or_below(Value::UInt(1)));
-    pump(&mut ctx);
+    crate::it::serving::dispatch_until_idle(&mut live);
 
     live.reload(
         &mut ctx,
@@ -569,23 +560,17 @@ fn a_sink_accumulates_across_a_reload() {
         &consumer,
     )
     .expect("v2 replaces v1");
-    src.borrow_mut().add_data(&[
-        (Value::UInt(2), Value::Int(3)),
-        (Value::UInt(3), Value::Int(4)),
-    ]);
-    src.borrow_mut().set_yield_predicate(Predicate::True);
-    let mut completed = false;
-    for _ in 0..200 {
-        ctx.scheduler().check_for_notifications();
-        if live.poll_finished() {
-            completed = true;
-            break;
-        }
-    }
-    assert!(
-        completed,
-        "the replacement did not complete within 200 pulls"
-    );
+    src.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .add_data(&[
+            (Value::UInt(2), Value::int(3)),
+            (Value::UInt(3), Value::int(4)),
+        ]);
+    src.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set_yield_predicate(Predicate::True);
+    crate::it::serving::dispatch_until_idle(&mut live);
+    assert!(live.poll_finished(), "the replacement completes");
 
     // The value is a function of its keys, so its bindings compare in key order.
     let Value::Function(bindings) = sink.value().expect("a value") else {
@@ -593,12 +578,12 @@ fn a_sink_accumulates_across_a_reload() {
     };
     let mut bindings: Vec<String> = bindings
         .iter()
-        .map(|b| format!("{} -> {}", b.input, b.output))
+        .map(|b| format!("({}, {})", b.input, b.output))
         .collect();
     bindings.sort();
     assert_eq!(
         bindings,
-        ["u0 -> 10", "u1 -> 20", "u2 -> 300", "u3 -> 400"],
+        ["(u0, 10)", "(u1, 20)", "(u2, 300)", "(u3, 400)"],
         "the sink holds v1's writes and then v2's"
     );
 }
@@ -638,17 +623,19 @@ fn a_collection_fed_from_inside_a_loop_does_not_compile() {
 #[test]
 fn a_correlated_loop_over_a_streaming_source_waits_for_both_deliveries() {
     let mut ctx = GlobalContext::default();
-    let src = Rc::new(RefCell::new(TestDataSource::new(
+    let src = TestDataSource::new(
         "nums",
         Type::Base(BaseType::Int),
         Extent::Base(BaseType::Int),
-    )));
+    );
     ctx.register_source(src.clone());
     let sink = ctx.register_test_sink("out");
 
-    src.borrow_mut()
-        .add_data(&[(Value::UInt(0), Value::Int(1))]);
-    src.borrow_mut()
+    src.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .add_data(&[(Value::UInt(0), Value::int(1))]);
+    src.write()
+        .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::at_or_below(Value::UInt(0)));
 
     let consumer: Box<dyn Consumer> = Box::new(|| {});
@@ -657,32 +644,29 @@ fn a_correlated_loop_over_a_streaming_source_waits_for_both_deliveries() {
         for i in [1, 2]:
             out << sum([x + i for x in nums()])
     "#};
-    let program = match compile_program(&mut ctx, &LoadedProgram::test(code), consumer) {
+    let mut program = match compile_program(&mut ctx, &LoadedProgram::test(code), consumer) {
         Ok(p) => p,
         Err(e) => panic!("compile failed: {e:?}"),
     };
 
-    for _ in 0..200 {
-        ctx.scheduler().check_for_notifications();
-    }
+    crate::it::serving::dispatch_until_idle(&mut program);
+    // A sum over a source that may still deliver is not complete, so no row of the feed is, and
+    // the sink is written nothing.
     assert_eq!(
-        sink.value(),
-        Err(SinkReadError::Incomplete),
-        "a sum over a source that may still deliver is not complete"
+        sink.written_so_far().map(|written| written.to_string()),
+        Err(SinkReadError::NothingWritten),
+        "a sum over a source that may still deliver writes no value"
     );
+    assert_eq!(sink.value(), Err(SinkReadError::NothingWritten));
 
-    src.borrow_mut()
-        .add_data(&[(Value::UInt(1), Value::Int(2))]);
-    src.borrow_mut().set_yield_predicate(Predicate::True);
-    let mut completed = false;
-    for _ in 0..400 {
-        ctx.scheduler().check_for_notifications();
-        if program.done.try_recv().is_ok() {
-            completed = true;
-            break;
-        }
-    }
-    assert!(completed, "the program did not complete within 400 pulls");
+    src.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .add_data(&[(Value::UInt(1), Value::int(2))]);
+    src.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set_yield_predicate(Predicate::True);
+    crate::it::serving::dispatch_until_idle(&mut program);
+    assert!(program.done.try_recv().is_ok(), "the program completes");
 
     // i = 1: (1 + 1) + (2 + 1) = 5; i = 2: (1 + 2) + (2 + 2) = 7.
     assert_eq!(
@@ -701,5 +685,51 @@ fn a_sink_below_a_type_alias_is_read() {
         x: Small = 3
         out << x
     "#});
-    assert_eq!(format!("{}", v.expect("a value")), "Function [ () -> 3 ]");
+    assert_eq!(format!("{}", v.expect("a value")), "Function [ (): 3 ]");
+}
+
+/// A `LiveProgram` run that unwinds puts each branch's `main` producer back into its branch, where
+/// a later run takes it again: here the observer panics once the run's first pass drains.
+#[test]
+fn a_run_that_unwinds_keeps_the_main_producer() {
+    use cambra::interpreter::dispatcher::RunObserver;
+    use cambra::interpreter::{DataSink, Tile};
+    use std::ops::ControlFlow;
+    use std::sync::Arc;
+
+    struct Ignored;
+    impl DataSink for Ignored {
+        fn process(&self, _tile: &Tile) {}
+    }
+    struct PanicsWhenDrained;
+    impl RunObserver for PanicsWhenDrained {
+        fn drained(&mut self, _changed: bool) -> ControlFlow<()> {
+            panic!("the observer panics mid-run")
+        }
+    }
+
+    let mut ctx = GlobalContext::default();
+    // A source that has yielded nothing keeps the run open, so its first pass drains.
+    let src = TestDataSource::new(
+        "nums",
+        Type::Base(BaseType::Int),
+        Extent::Base(BaseType::Int),
+    );
+    ctx.register_source(src);
+    let consumer = || -> Box<dyn Consumer> { Box::new(|| {}) };
+    let program = indoc! {"
+        [x * 2 for x in nums()]
+    "};
+    let mut live = LiveProgram::start(&mut ctx, &LoadedProgram::test(program), &consumer)
+        .expect("the program compiles");
+    assert!(live.main_producer_mut(MAIN_BRANCH).is_some());
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let print = |_: &str| -> Arc<dyn DataSink> { Arc::new(Ignored) };
+        let _ = live.run(usize::MAX, &print, &mut PanicsWhenDrained);
+    }));
+    assert!(unwound.is_err(), "the observer panics");
+    assert!(
+        live.main_producer_mut(MAIN_BRANCH).is_some(),
+        "the run put the branch's `main` producer back"
+    );
 }

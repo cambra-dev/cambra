@@ -154,8 +154,6 @@ impl LoweringContext {
         self.used_nominal.clear();
         self.nominal_types.clear();
         self.associated_functions.clear();
-        self.builtin_members_used.clear();
-        self.history_param_fns.clear();
         self.declared_sinks.clear();
         self.parameters.clear();
         self.constants = Default::default();
@@ -163,9 +161,7 @@ impl LoweringContext {
         self.run_const_arguments.clear();
         self.run_type_checks.clear();
         // A `use` type name is in scope throughout its module. One whose module
-        // has no usable lowering names no type, and stands for any. A `use` name
-        // for a function with a `Mut` or `Feed` parameter takes the curried call shape
-        // the function was lowered with.
+        // has no usable lowering names no type, and stands for any.
         for (name, used) in &scope.uses {
             match &used.reached {
                 Reached::Type { ty, name_span } => {
@@ -176,9 +172,6 @@ impl LoweringContext {
                             self.declare_type_alias(name.as_str(), used.item, *name_span, ty)
                         }
                     }
-                }
-                Reached::Value(Some(reference)) if reference.history_param => {
-                    self.register_history_param_fn(name.as_str());
                 }
                 Reached::Unavailable { .. }
                 | Reached::Module
@@ -191,7 +184,7 @@ impl LoweringContext {
             }
         }
         self.module = scope;
-        self.transactional_vars.clear();
+        self.root_cells.clear();
         self.unreadable.clear();
         self.unreadable_module = false;
         self.in_tx_body = false;
@@ -635,7 +628,6 @@ impl Qualifier {
             return match view.values.get(member) {
                 Some(spelling) => Ok(Some(Reference {
                     name: self.view_base.then(spelling),
-                    history_param: false,
                 })),
                 None if view.modules.contains_key(member) => Err(is_module(name, member)),
                 None => Err(LoweringError::unsupported(
@@ -670,7 +662,6 @@ impl Qualifier {
         }
         Ok(Some(Reference {
             name: self.name.child(member),
-            history_param: found.history_param.is_some(),
         }))
     }
 
@@ -713,7 +704,7 @@ impl Qualifier {
         if interface.nominal.contains_key(member)
             && let Some(nominal) = self.reach_nominal(name, member, span)?
         {
-            if !nominal.decl.params.is_empty() {
+            if !nominal.decl.written_params().is_empty() {
                 return Err(LoweringError::unsupported(
                     span,
                     format!(
@@ -743,7 +734,17 @@ impl Qualifier {
             .with_related(found.declared, "declared here without `pub`"));
         }
         let mut ty = reroot_alias(&found.ty, &self.name);
-        ty.walk_types_mut(&mut |ty| substitute(ty, &self.types));
+        let qualifier = self.name.to_string();
+        let sources = interface.source_renames(&self.types.consts, &qualifier);
+        ty.walk_types_mut(&mut |ty| {
+            substitute(ty, &self.types);
+            super::super::http::rename_source_type(ty, &sources);
+        });
+        // A direct alias of the domain is written through this public member, even where
+        // its underlying source is declared by a private nested run.
+        if let AliasType::Type(Type::DataSource(source)) = &mut ty {
+            source.set_spelling(self.name.child(member).to_string());
+        }
         Ok(Some(ty))
     }
 
@@ -1050,13 +1051,25 @@ pub(super) fn member_path(
 }
 
 /// The import name `stmt` binds, if it is an `import` whose path the parser
-/// accepted.
-pub(super) fn import_name(stmt: &Spanned<ChlStmt>) -> Option<SmolStr> {
+/// accepted. A prelude import binds a name no module can spell ([`prelude_qualifier`]).
+pub(super) fn import_name(program: &LoadedProgram, stmt: &Spanned<ChlStmt>) -> Option<SmolStr> {
     let ChlStmt::Import { path, alias, .. } = &stmt.node else {
         return None;
     };
     let module = path.to_path()?;
-    Some(bound_name(&module, alias.as_ref()))
+    Some(if program.in_prelude(stmt.span) {
+        prelude_qualifier(&module)
+    } else {
+        bound_name(&module, alias.as_ref())
+    })
+}
+
+/// The name a prelude import binds its module under, `<prelude>::std` for `std`. A module
+/// spells a qualifier with one identifier, so no module names it, and the module's own names,
+/// an `import std` included, are free to take the module's (`docs/chl-spec.md`, "9.16 The std
+/// root").
+pub(super) fn prelude_qualifier(module: &ModulePath) -> SmolStr {
+    SmolStr::from(format!("<prelude>::{module}"))
 }
 
 /// One error per argument in `args`, of a `run` or an `import` of `module`,
@@ -1112,7 +1125,7 @@ pub(super) fn bound_name(module: &ModulePath, alias: Option<&Spanned<SmolStr>>) 
 /// is an import name, a run name, another `use` name, a builtin's, or a
 /// built-in type's.
 pub(super) fn module_scope(
-    module: &ChlModule,
+    file: FileId,
     labels: Option<ModulePath>,
     program: &LoadedProgram,
     interfaces: &HashMap<Span, Option<Rc<Interface>>>,
@@ -1120,18 +1133,23 @@ pub(super) fn module_scope(
     ctx: &LoweringContext,
     errors: &mut Vec<LoweringError>,
 ) -> ModuleScope {
+    let module = program
+        .ast(file)
+        .expect("a module whose scope is built has a tree");
+    let prelude = program.prelude_for(file);
     let mut qualifiers: HashMap<SmolStr, Qualifier> = HashMap::new();
     let mut use_items = Vec::new();
-    for stmt in &module.body {
+    let mut prelude_items = Vec::new();
+    for stmt in prelude.iter().chain(&module.body) {
         let (name, qualifier, uses) = match &stmt.node {
-            ChlStmt::Import {
-                path, alias, uses, ..
-            } => {
+            ChlStmt::Import { path, uses, .. } => {
                 // A segment the parser refused names no module.
                 let Some(module) = path.to_path() else {
                     continue;
                 };
-                let name = bound_name(&module, alias.as_ref());
+                let Some(name) = import_name(program, stmt) else {
+                    continue;
+                };
                 let file = program.file_of(&module);
                 let interface = interfaces.get(&stmt.span).cloned().flatten();
                 let qualifier = Qualifier {
@@ -1200,13 +1218,41 @@ pub(super) fn module_scope(
             continue;
         }
         let run = (qualifier.kind == QualifierKind::Run).then(|| name.clone());
-        use_items.extend(uses.iter().map(|item| (name.clone(), run.clone(), item)));
+        let items = uses.iter().map(|item| (name.clone(), run.clone(), item));
+        if program.in_prelude(stmt.span) {
+            prelude_items.extend(items);
+        } else {
+            use_items.extend(items);
+        }
         qualifiers.insert(name, qualifier);
     }
 
+    // A prelude name the module binds itself, by a member, a parameter, an import, a run or a
+    // `use` item, is the module's: the prelude's `use` item binds nothing there.
+    let declared: HashSet<SmolStr> = top_level_bindings(&module.body)
+        .into_iter()
+        .chain(top_level_aliases(&module.body))
+        .chain(top_level_nominal_types(&module.body))
+        .chain(top_level_traits(&module.body))
+        .map(|binding| binding.name)
+        .chain(module.body.iter().filter_map(|stmt| match &stmt.node {
+            ChlStmt::Param { name, .. } => Some(name.node.clone()),
+            _ => None,
+        }))
+        .collect();
+    let own_names: HashSet<SmolStr> = use_items
+        .iter()
+        .map(|(_, _, item)| item.alias.as_ref().unwrap_or(&item.name).node.clone())
+        .chain(qualifiers.keys().cloned())
+        .collect();
+    prelude_items.retain(|(_, _, item)| {
+        let bound = &item.alias.as_ref().unwrap_or(&item.name).node;
+        !declared.contains(bound) && !own_names.contains(bound)
+    });
+
     let mut uses: HashMap<SmolStr, Use> = HashMap::new();
     let mut module_uses: HashMap<SmolStr, Qualifier> = HashMap::new();
-    for (qualifier_name, run, item) in use_items {
+    for (qualifier_name, run, item) in use_items.into_iter().chain(prelude_items) {
         let bound = item.alias.as_ref().unwrap_or(&item.name);
         let qualifier = &qualifiers[&qualifier_name];
         // A member bound to a module makes its `use` name a name of that module.

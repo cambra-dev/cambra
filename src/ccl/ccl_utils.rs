@@ -1,17 +1,22 @@
 //! Miscellaneous utilities for working with CCL.
 
 use crate::ccl::Label;
+use crate::ccl::infer::solver::Closed;
+use crate::ccl::infer::solver::Solver;
+use crate::ccl::infer::solver::Vars;
 use crate::ccl::{Occurrence, RecordEntry};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
+use crate::ccl::feed_nest::FeedValue;
 use crate::ccl::subst::Subst;
 use crate::ccl::{
-    BaseType, BinOpKind, BindingTransparency, Branch, Builtin, Expr, F_WRITES, FieldKey, Lit,
-    LogicKind, Name, PredicateId, ProjKey, QuotedTerm, Refinement, RefinementSet, Type,
-    TypedBinding, TypedExprNode, UnaryOpKind, V_FIRED, V_IDLE,
+    BaseType, BinOpKind, BindingTransparency, Branch, Builtin, Expr, F_ENTRY_ACCESSES, F_WRITES,
+    FieldKey, HeldTerm, Lit, LogicKind, Name, PredicateId, ProjKey, Refinement, RefinementSet,
+    Type, TypedBinding, TypedExprNode, UnaryOpKind, V_FIRED, V_IDLE,
 };
+use crate::ccl::{Duplicate, Ids};
 
 /// Disjoin control-flow `paths` into one boolean gate: where a write or a feed fires, true
 /// exactly where some path reaches it. Short-circuits a literal `true` path and skips a
@@ -84,11 +89,12 @@ pub(crate) fn unit_expr() -> Expr {
 /// puts its name in the write set, where it escapes the writer lambda. A loop's
 /// `match` scrutinee is the iteration variable or a projection of it, so the
 /// copies are reads.
-pub(crate) fn tag_case_to_guard_case(case: Expr) -> Expr {
+pub(crate) fn tag_case_to_guard_case_in(vars: &mut dyn Vars, case: Expr) -> Expr {
     let case_ty = case.ty.clone();
     let TypedExprNode::Case {
         scrutinee,
         branches,
+        refuted,
     } = case.node
     else {
         unreachable!("caller guarantees a Case")
@@ -112,14 +118,14 @@ pub(crate) fn tag_case_to_guard_case(case: Expr) -> Expr {
         let guard = tag_test(&scrut, pat.tag());
         let payload_ty = pat.binding.ty.clone();
         let mut payload = Expr::apply(
-            scrut.clone(),
+            scrut.duplicate(),
             Expr::builtin(Builtin::VariantProject(FieldKey::Name(pat.tag())))
                 .with_ty(Type::fun(scrut.ty.clone(), payload_ty.clone())),
         );
         payload.ty = payload_ty;
         // In place: the arm is the same arm, so its nodes keep their ids.
         let mut body = br.body;
-        Subst::discharge_in_place(&mut body, &pat.binding.name, &payload);
+        Subst::discharge_in_place_in(vars, &mut body, &pat.binding.name, &payload);
         out.push(Branch {
             pattern: None,
             guard,
@@ -138,16 +144,41 @@ pub(crate) fn tag_case_to_guard_case(case: Expr) -> Expr {
     let mut rebuilt = Expr::new(TypedExprNode::Case {
         scrutinee: None,
         branches: out,
+        refuted,
     });
     rebuilt.ty = case_ty;
     rebuilt
 }
 
+/// [`tag_case_to_guard_case_in`] outside every typing run, through
+/// [`Closed`](crate::ccl::infer::solver::Closed).
+pub(crate) fn tag_case_to_guard_case(case: Expr) -> Expr {
+    tag_case_to_guard_case_in(&mut Closed::default(), case)
+}
+
+/// [`tag_case_to_guard_case`] for a `match` that selects a value. Its tags are exhaustive, so
+/// the last arm needs no test, and it becomes the trailing `true` arm in place of the `unit`
+/// arm a statement's `match` falls through to.
+pub(crate) fn value_tag_case_to_guard_case(case: Expr) -> Expr {
+    let has_default = matches!(&case.node, TypedExprNode::Case { branches, .. }
+        if branches.last().is_some_and(|b| b.pattern.is_none()));
+    let mut guarded = tag_case_to_guard_case(case);
+    if !has_default {
+        let TypedExprNode::Case { branches, .. } = &mut guarded.node else {
+            unreachable!("tag_case_to_guard_case builds a Case")
+        };
+        let fallthrough = branches
+            .pop()
+            .expect("tag_case_to_guard_case appends the fall-through arm");
+        branches.last_mut().expect("a match has an arm").guard = fallthrough.guard;
+    }
+    guarded
+}
 /// `scrut ▷ variant_is(tag)`: the guard a tag-dispatching arm reads as.
 pub(crate) fn tag_test(scrut: &Expr, tag: Label) -> Expr {
     let bool_ty = Type::Base(BaseType::Bool);
     let mut test = Expr::apply(
-        scrut.clone(),
+        scrut.duplicate(),
         Expr::builtin(Builtin::VariantIs(FieldKey::Name(tag)))
             .with_ty(Type::fun(scrut.ty.clone(), bool_ty.clone())),
     );
@@ -161,10 +192,11 @@ pub(crate) fn tag_test(scrut: &Expr, tag: Label) -> Expr {
 /// same `body_decision_at` decoder, so the shape is built in exactly one place.
 ///
 /// `writes` are `(key, value, fire, declared)` in write-set order, each written at its variable's
-/// declared type, and `feeds` `(field, value, 𝑉, fire)` in tap order, each fed at its row type
-/// `𝑉`. Each entry holds `` {`fired{𝑉} | `idle} `` ([`V_FIRED`](crate::ccl::V_FIRED)): the value
-/// at the positions its `fire` path admits, and `` `idle `` elsewhere, so a write holds a value
-/// only where the decision writes it and a reply only where it is sent. A decision that fires
+/// declared type. `feeds` are `(field, value, fire)` in tap order, each fed at its
+/// [`FeedValue`]'s row type `𝑉`. Each entry holds `` {`fired{𝑉} | `idle} ``
+/// ([`V_FIRED`](crate::ccl::V_FIRED)): the value at the positions its `fire` path admits, and
+/// `` `idle `` elsewhere, so a write holds a value only where the decision writes it and a reply
+/// only where it is sent. A decision that fires
 /// nothing writes nothing: a transaction that denies, or an induction position that carries
 /// every accumulator. An empty write set is the empty product, `unit`.
 ///
@@ -172,25 +204,26 @@ pub(crate) fn tag_test(scrut: &Expr, tag: Label) -> Expr {
 /// beside a same-position value obliges the value to answer wherever the record exists, and
 /// an arm's `variant_project` answers only on its own arm's positions; under the tag, the
 /// non-firing positions are `` `idle `` and the value is asked for nowhere else.
-pub fn writer_decision(
+pub(crate) fn writer_decision(
     writes: &[(Label, Expr, Expr, Type)],
-    feeds: &[(Label, Expr, Type, Expr)],
+    feeds: &[(Label, FeedValue, Expr)],
+    entry_accesses: Option<Expr>,
 ) -> Expr {
     let written: Vec<(Label, Expr)> = writes
         .iter()
         .map(|(key, value, fire, declared)| {
             (
                 key.clone(),
-                tap_gated(fire.clone(), value.clone(), declared.clone()),
+                tap_gated(fire.duplicate(), value.duplicate(), declared.clone()),
             )
         })
         .collect();
     let fed: Vec<(Label, Expr)> = feeds
         .iter()
-        .map(|(field, value, value_ty, fire)| {
+        .map(|(field, value, fire)| {
             (
                 field.clone(),
-                tap_gated(fire.clone(), value.clone(), value_ty.clone()),
+                tap_gated(fire.duplicate(), value.value.duplicate(), value.row.clone()),
             )
         })
         .collect();
@@ -207,8 +240,17 @@ pub fn writer_decision(
         Expr::new(TypedExprNode::Record(RecordEntry::minted(fields))).with_ty(ty)
     };
     let mut fields = vec![(F_WRITES, record(written))];
+    if let Some(entries) = entry_accesses {
+        fields.push((F_ENTRY_ACCESSES, entries));
+    }
     fields.extend(fed);
     record(fields)
+}
+
+/// Whether `label` names a tap of a [`writer_decision`]: any field but the two it builds from
+/// the writer's own operands, `writes` and `entry_accesses`.
+pub(crate) fn is_decision_tap(label: &Label) -> bool {
+    label != F_WRITES && label != F_ENTRY_ACCESSES
 }
 
 /// The type of field `field` of a writer decision's record type `decision_ty`, peeling its
@@ -298,23 +340,26 @@ pub(crate) fn tap_gated(fire: Expr, value: Expr, value_ty: Type) -> Expr {
                 body: tap_idle(value_ty),
             },
         ],
+        refuted: Vec::new(),
     });
     case.ty = ty;
     case
 }
 
 /// `value` kept at the positions where `condition` holds, over an unrefined domain:
-/// `` source ≫ (λ binder → {condition → `fired(value); true → `idle}) ≫ variant_project(`fired) ``,
-/// or the step and the projection alone where there is no `source`. `around` wraps the tap in
+/// `` source ≫ (λ binder → {condition → `fired(value); true → `idle} ▷ variant_project(`fired)) ``,
+/// or `` step ≫ variant_project(`fired) `` where there is no `source`. `around` wraps the tap in
 /// what the step binds ahead of it, such as the `let`s ahead of a feed, and `fun_kind` is the
-/// step's kind.
+/// step's kind. The projection stays inside the step, so loop extraction can bind the source's
+/// position around a step whose input type depends on it.
 ///
 /// The form a condition takes where a refinement of the domain would state it in a type that
 /// cannot: a site in a branch, whose condition reads the bindings around it
 /// (`transact_phase`'s `gated_source`), and a feed whose condition reads a value a recursive
 /// group computes (`channelize`'s `gated_contribution`; `src/ccl/design/mutability.md`, "A
 /// condition the channel's type cannot state").
-pub(crate) fn gate_values(
+pub(crate) fn gate_values_in(
+    vars: &mut dyn Vars,
     source: Option<Expr>,
     binder: &TypedBinding,
     fun_kind: crate::ccl::ty::FunKind,
@@ -325,12 +370,18 @@ pub(crate) fn gate_values(
     let value_ty = value.ty.clone();
     assert!(
         !crate::ccl::subst::type_free_vars(&value_ty).contains(&binder.name),
-        "a gated value's type reads the gate's binder `{}`, which the projection out of the \
-         gate cannot state: {value_ty}",
+        "a gated value's type reads the gate's binder `{}`; value gating currently requires \
+         a uniform payload type: {value_ty}",
         binder.name
     );
     let body = around(tap_gated(condition, value, value_ty.clone()));
-    let ty = Type::pi_if_dependent(
+    let body = if source.is_some() {
+        Expr::apply(body, fired_project(value_ty.clone())).with_ty(value_ty.clone())
+    } else {
+        body
+    };
+    let ty = Type::fun_over_in(
+        vars,
         binder.name.clone(),
         binder.ty.clone(),
         body.ty.clone(),
@@ -338,16 +389,37 @@ pub(crate) fn gate_values(
     );
     let step = Expr::lambda(
         &binder.name,
-        binder.occurrence.clone(),
+        binder.occurrence.duplicate(),
         binder.ty.clone(),
         body,
     )
     .with_ty(ty);
-    compose_typed_or_hole(
-        source
-            .into_iter()
-            .chain([step, fired_project(value_ty)])
-            .collect(),
+    match source {
+        Some(source) => compose_typed_or_hole_in(vars, vec![source, step]),
+        // The source-less data lambda lifts one total row. Projection then filters that
+        // collection, rather than making its row's value partial.
+        None => compose_typed_or_hole_in(vars, vec![step, fired_project(value_ty)]),
+    }
+}
+
+/// [`gate_values_in`] outside every typing run, through
+/// [`Closed`](crate::ccl::infer::solver::Closed).
+pub(crate) fn gate_values(
+    source: Option<Expr>,
+    binder: &TypedBinding,
+    fun_kind: crate::ccl::ty::FunKind,
+    condition: Expr,
+    value: Expr,
+    around: impl FnOnce(Expr) -> Expr,
+) -> Expr {
+    gate_values_in(
+        &mut Closed::default(),
+        source,
+        binder,
+        fun_kind,
+        condition,
+        value,
+        around,
     )
 }
 
@@ -383,9 +455,9 @@ pub fn history_ty(domain_ty: &Type, value_ty: &Type) -> Type {
 /// without a `case _:` gains a `true → unit` arm in the rewrite, which types only
 /// against arms that are themselves `unit`. A value-position `match` keeps the
 /// projection fan-out `lambda_elim` compiles it to.
-pub(crate) fn statement_tag_cases_to_guards(expr: Expr) -> Expr {
+pub(crate) fn statement_tag_cases_to_guards(vars: &mut dyn Vars, expr: Expr) -> Expr {
     let mut expr = expr;
-    expr.map_children(statement_tag_cases_to_guards);
+    expr.map_children(|x| statement_tag_cases_to_guards(vars, x));
     if matches!(
         &expr.node,
         TypedExprNode::Case {
@@ -394,7 +466,7 @@ pub(crate) fn statement_tag_cases_to_guards(expr: Expr) -> Expr {
         }
     ) && matches!(expr.ty, Type::Base(BaseType::Unit))
     {
-        return tag_case_to_guard_case(expr);
+        return tag_case_to_guard_case_in(vars, expr);
     }
     expr
 }
@@ -445,9 +517,12 @@ pub(crate) fn is_iterate_marker(e: &Expr) -> bool {
 /// a real filter and part of the denotation; a filtered source reaching a
 /// predicate is an unsupported case caught loudly by
 /// [`debug_assert_no_iteration_markers_in_type`] rather than silently mis-stripped.
-pub(crate) fn strip_iterate_markers(e: &Expr) -> Expr {
-    let mut out = e.clone();
-    out.map_children(|c| strip_iterate_markers(&c));
+///
+/// The copies it makes keep or freshen ids as `ids` says: it runs on a predicate a substitution
+/// just rewrote, and copies as that substitution does.
+pub(crate) fn strip_iterate_markers(e: &Expr, ids: Ids) -> Expr {
+    let mut out = e.copied(ids);
+    out.map_children(|c| strip_iterate_markers(&c, ids));
     if let TypedExprNode::Compose(elts) = &out.node {
         let mut flat: Vec<Expr> = Vec::new();
         for elt in elts {
@@ -457,8 +532,8 @@ pub(crate) fn strip_iterate_markers(e: &Expr) -> Expr {
             match &elt.node {
                 // Splice a nested compose the substitution created (e.g.
                 // `(a ≫ f)[a ↦ iterate ≫ xs]` = `(iterate ≫ xs) ≫ f`).
-                TypedExprNode::Compose(inner) => flat.extend(inner.iter().cloned()),
-                _ => flat.push(elt.clone()),
+                TypedExprNode::Compose(inner) => flat.extend(inner.iter().map(|e| e.copied(ids))),
+                _ => flat.push(elt.copied(ids)),
             }
         }
         return match flat.len() {
@@ -523,7 +598,7 @@ fn binds_a_transparent_let(e: &Expr) -> bool {
 /// because the definiens does not determine the value — a mutable-variable read
 /// is the case (`src/ccl/mut_read.rs`) — so substituting one back names a
 /// variable holding no single value in a position that must denote one.
-pub(crate) fn discharge_transparent_lets(r: &Refinement) -> Refinement {
+pub(crate) fn discharge_transparent_lets_in(vars: &mut dyn Vars, r: &Refinement) -> Refinement {
     if !binds_a_transparent_let(&r.predicate) {
         return r.clone();
     }
@@ -535,29 +610,42 @@ pub(crate) fn discharge_transparent_lets(r: &Refinement) -> Refinement {
         "predicate.discharge_transparent_lets",
         crate::ccl::provenance::Nature::Machinery,
     );
-    Refinement::born(Rc::new(discharge_transparent_lets_in_term(&r.predicate)))
+    Refinement::born(Rc::new(discharge_transparent_lets_in_term(
+        vars,
+        &r.predicate,
+    )))
+}
+
+/// [`discharge_transparent_lets_in`] outside every typing run, through
+/// [`Closed`](crate::ccl::infer::solver::Closed).
+pub(crate) fn discharge_transparent_lets(r: &Refinement) -> Refinement {
+    discharge_transparent_lets_in(&mut Closed::default(), r)
 }
 
 /// `term` in the spelling a predicate states it in, its transparent `let`s discharged
 /// ([`discharge_transparent_lets`]): the form for a term a substitution puts into a type, a
 /// `let`'s definition or an application's argument, so the predicate that results needs no
 /// normalizing before it is compared.
-pub(crate) fn predicate_term(term: &Expr) -> Expr {
-    if !binds_a_transparent_let(term) {
-        return term.clone_preserving_ids();
-    }
-    let _g = crate::ccl::provenance::enter(
-        term.node_id(),
-        "predicate.discharge_transparent_lets",
-        crate::ccl::provenance::Nature::Machinery,
-    );
-    discharge_transparent_lets_in_term(term)
+pub(crate) fn predicate_term(vars: &mut dyn Vars, term: &Expr) -> Expr {
+    // A call's argument list is read as the value it passes ([`Expr::erase_argument_lists`]).
+    let mut out = if !binds_a_transparent_let(term) {
+        term.clone_preserving_ids()
+    } else {
+        let _g = crate::ccl::provenance::enter(
+            term.node_id(),
+            "predicate.discharge_transparent_lets",
+            crate::ccl::provenance::Nature::Machinery,
+        );
+        discharge_transparent_lets_in_term(vars, term)
+    };
+    out.erase_argument_lists();
+    out
 }
 
 /// The normal form of a predicate term, the form refinements are compared and hashed in
 /// (`src/ccl/design/type-inference.md`, "Predicates are compared by normal form").
 ///
-/// Passes rewrite the terms a predicate quotes: A-normalization names operands, and lambda
+/// Passes rewrite the terms a predicate holds: A-normalization names operands, and lambda
 /// elimination spells a definition point-free while a type's copy of it keeps the lambdas. Each
 /// spelling denotes one value, and the normal form is the spelling they share:
 ///
@@ -576,13 +664,38 @@ pub(crate) fn predicate_term(term: &Expr) -> Expr {
 ///   `𝑥 ▷ (𝑘 ▷ (𝑓 ▷ converse))` as `𝑥`; a chain `iterate ≫ 𝑓` as `𝑓`;
 ///   `𝑎 ▷ (𝑓 ▷ strength_over)` as `λ 𝑘 → (𝑎, 𝑘 ▷ (𝑎 ▷ 𝑓))`; `𝑥 ▷ (𝑐 ▷ map(𝑔))` as `(𝑥 ▷ 𝑐) ▷ 𝑔`;
 ///   and a `Realize` as the conditional it stages;
-/// - a projection out of a tuple or record former reads the component.
+/// - a projection out of a tuple or record former reads the component;
+/// - a `match` over a constructor's value reads the arm it selects ([`known_constructor`]); a
+///   variant projection reads as the one-arm `match` it compiles ([`projection_as_match`]), and
+///   `𝑥 ▷ variant_wrap(𝑡)` as the constructor `` `𝑡(𝑥) ``.
 ///
-/// Type-blind, as predicate equality is: type slots ride along, and the nodes the rewrite
-/// builds carry none it needs. It mints no node identity, so an equality can run it.
-pub(crate) fn normal_form(term: &Expr) -> Expr {
+/// The result is compared without type slots. Read-back keeps a collection's domain filter as
+/// a cast, since its keys are part of its value; other type slots ride along as metadata.
+/// It mints no node identity, so an equality can run it. A reduction that shifts a term whose
+/// type slots hold a variable records the shifted variable's suspension in `vars`' run.
+pub(crate) fn normal_form_in(vars: &mut dyn Vars, term: &Expr) -> Expr {
     let mut fuel = NORMAL_FORM_STEPS;
-    normalize(term.clone_preserving_ids(), &mut fuel)
+    normalize(vars, term.clone_preserving_ids(), &mut fuel)
+}
+
+/// [`normal_form_in`] outside every typing run, with whether the result is the same in every run.
+/// It reduces `term` as its run closes it ([`crate::ccl::infer::close_term`]), each variable it
+/// holds read as the run leaves it, through [`Closed`](crate::ccl::infer::solver::Closed). Comparisons read the result
+/// without its type slots, so it serves them in any run; a reader of the type slots takes it
+/// only where `term` held no variable, and otherwise reduces in its run
+/// ([`normal_refinement_in`]).
+pub(crate) fn normal_form_detached(term: &Expr) -> (Expr, bool) {
+    let mut closed = term.clone_preserving_ids();
+    let held_variables = crate::ccl::infer::close_term(&mut closed);
+    (
+        normal_form_in(&mut Closed::default(), &closed),
+        !held_variables,
+    )
+}
+
+/// [`normal_form_detached`]'s normal form.
+pub(crate) fn normal_form(term: &Expr) -> Expr {
+    normal_form_detached(term).0
 }
 
 /// The reduction steps [`normal_form`] takes before it gives up. A typed predicate's reduction
@@ -590,7 +703,7 @@ pub(crate) fn normal_form(term: &Expr) -> Expr {
 /// a program here builds.
 const NORMAL_FORM_STEPS: usize = 100_000;
 
-fn normalize(mut e: Expr, fuel: &mut usize) -> Expr {
+fn normalize(vars: &mut dyn Vars, mut e: Expr, fuel: &mut usize) -> Expr {
     *fuel = fuel.checked_sub(1).unwrap_or_else(|| {
         panic!(
             "normalizing a predicate took more than {NORMAL_FORM_STEPS} reduction steps: \
@@ -600,29 +713,44 @@ fn normalize(mut e: Expr, fuel: &mut usize) -> Expr {
     // A realized conditional reads as the conditional it stages. Its gated legs are a change of
     // representation, not a respelling, so they are not read back.
     if let TypedExprNode::Realized { staged, .. } = &e.node {
-        return normalize(staged.clone_preserving_ids(), fuel);
+        return normalize(vars, staged.clone_preserving_ids(), fuel);
     }
-    e.map_children(|c| normalize(c, fuel));
-    reduce_head(e, fuel)
+    e.map_children(|c| normalize(vars, c, fuel));
+    reduce_head(vars, e, fuel)
 }
 
 /// A node whose children are normal, reduced at its head.
-fn reduce_head(e: Expr, fuel: &mut usize) -> Expr {
+fn reduce_head(vars: &mut dyn Vars, e: Expr, fuel: &mut usize) -> Expr {
     match &e.node {
         TypedExprNode::Let {
             binding,
             bound_expr,
             body,
-        } if binding.transparency == BindingTransparency::Transparent => normalize(
-            substitute_term(body.clone_preserving_ids(), &binding.name, bound_expr),
-            fuel,
-        ),
+        } if binding.transparency == BindingTransparency::Transparent => {
+            let substituted = substitute_term(
+                vars,
+                body.as_ref().clone_preserving_ids(),
+                &binding.name,
+                bound_expr,
+            );
+            // A handle's target holds only a name, so a discharge leaves a feed's target naming
+            // the binder. The let is then a handle's declaration rather than a definition, and
+            // discharging it is no equivalence: it stays. Type slots are not read, as the
+            // comparison the normal form serves does not read them.
+            if is_free_in_value(&binding.name, &substituted) {
+                return e;
+            }
+            normalize(vars, substituted, fuel)
+        }
         TypedExprNode::Apply { argument, function } => {
-            reduce_application(argument, function, &e.ty, fuel).unwrap_or(e)
+            reduce_application(vars, argument, function, &e.ty, fuel).unwrap_or(e)
         }
         TypedExprNode::Case {
             scrutinee: Some(_), ..
-        } => match_by_tags(e),
+        } => {
+            let e = match_by_tags(e);
+            known_constructor(vars, &e, fuel).unwrap_or(e)
+        }
         // A chain headed by planning's `iterate` is the rest of the chain: `iterate` maps each
         // key to itself, as it does applied.
         TypedExprNode::Compose(steps) if steps.len() > 1 && is_iterate(&steps[0]) => {
@@ -647,18 +775,248 @@ fn is_iterate(e: &Expr) -> bool {
     }
 }
 
+/// A `match` over a value its constructor builds where it stands, `match C(𝑥) { C(𝑝) → body }`,
+/// read as the arm that constructor selects: `body` with `𝑝` bound to `𝑥`. `None` where the
+/// scrutinee is no constructor's value or no arm is known to select it.
+fn known_constructor(vars: &mut dyn Vars, e: &Expr, fuel: &mut usize) -> Option<Expr> {
+    let TypedExprNode::Case {
+        scrutinee: Some(scrutinee),
+        branches,
+        ..
+    } = &e.node
+    else {
+        return None;
+    };
+    let (tag, payload) = match &scrutinee.node {
+        TypedExprNode::NominalCtor {
+            decl,
+            ctor,
+            payload,
+            ..
+        } => (decl.tag(ctor), payload),
+        TypedExprNode::VariantCtor { tag, payload, .. } => (tag.clone(), payload),
+        _ => return None,
+    };
+    // The first arm that matches, which needs a guard known to hold.
+    for branch in branches {
+        if !matches!(branch.guard.node, TypedExprNode::Lit(Lit::Bool(true))) {
+            return None;
+        }
+        match &branch.pattern {
+            Some(pattern) if pattern.tag() == tag => {
+                let selected = substitute_term(
+                    vars,
+                    branch.body.clone_preserving_ids(),
+                    &pattern.binding.name,
+                    payload,
+                );
+                return Some(normalize(vars, selected, fuel));
+            }
+            Some(_) => continue,
+            None => return Some(branch.body.clone_preserving_ids()),
+        }
+    }
+    None
+}
+
 /// `argument ▷ function` built without an identity, then reduced.
-fn applied(argument: Expr, function: Expr, ty: Type, fuel: &mut usize) -> Expr {
+fn applied(
+    vars: &mut dyn Vars,
+    argument: Expr,
+    function: Expr,
+    ty: Type,
+    fuel: &mut usize,
+) -> Expr {
     let node = TypedExprNode::Apply {
         argument: Box::new(argument),
         function: Box::new(function),
     };
-    reduce_head(Expr::throwaway(node).with_ty(ty), fuel)
+    reduce_head(vars, Expr::throwaway(node).with_ty(ty), fuel)
+}
+
+/// `argument ▷ (inner ▷ combinator)` reduced at its head, for [`reduce_application`]. A
+/// separate function because the reduction recurses through it: in a debug build every arm's
+/// temporaries share one frame, and the combinators' arms would otherwise ride on every level
+/// of a deep reduction.
+fn reduce_combinator_application(
+    vars: &mut dyn Vars,
+    argument: &Expr,
+    function: &Expr,
+    inner: &Expr,
+    combinator: &Expr,
+    ty: &Type,
+    fuel: &mut usize,
+) -> Option<Expr> {
+    let a = || argument.clone_preserving_ids();
+    let codomain = |f: &Expr| f.ty.codomain().unwrap_or(Type::Hole);
+    let pair = |e: &Expr| match &e.node {
+        TypedExprNode::Tuple(parts) if parts.len() == 2 => Some((
+            parts[0].clone_preserving_ids(),
+            parts[1].clone_preserving_ids(),
+        )),
+        _ => None,
+    };
+    match &combinator.node {
+        TypedExprNode::Builtin(Builtin::Const) => Some(inner.clone_preserving_ids()),
+        TypedExprNode::Builtin(Builtin::Converse) => {
+            let position = Name::fresh("__fiber_position");
+            let read = Expr::throwaway(TypedExprNode::Var(position.clone())).with_ty(Type::Hole);
+            let element = Expr::throwaway(TypedExprNode::Var(Name::elem())).with_ty(Type::Hole);
+            let (key_function, at_key) = (
+                crate::ccl::subst::shift_elems(vars, inner, 1, Ids::Kept),
+                crate::ccl::subst::shift_elems(vars, argument, 1, Ids::Kept),
+            );
+            let key = applied(vars, element, key_function, Type::Hole, fuel);
+            let predicate = Expr::throwaway(TypedExprNode::BinOp {
+                left: Box::new(key),
+                op: BinOpKind::Compare(crate::ccl::CompareKind::Equals),
+                right: Box::new(at_key),
+                obligation: crate::ccl::expr::CallObligation::default(),
+            })
+            .with_ty(Type::Base(BaseType::Bool));
+            let domain = Type::refined_one(
+                inner.ty.domain().unwrap_or(Type::Hole),
+                Refinement::born(Rc::new(predicate)),
+            );
+            let lambda = normal_lambda(position, read, ty);
+            Some(normal_cast_collection(lambda, domain, ty))
+        }
+        TypedExprNode::Builtin(Builtin::Map) => {
+            let position = Name::fresh("__mapped_position");
+            let read = Expr::throwaway(TypedExprNode::Var(position.clone())).with_ty(Type::Hole);
+            let value = applied(vars, read, a(), Type::Hole, fuel);
+            let body = applied(vars, value, inner.clone_preserving_ids(), Type::Hole, fuel);
+            let mapped = normal_function_value(vars, function, argument, ty, position, body);
+            Some(if let TypedExprNode::Cast { target, .. } = &argument.node {
+                let lambda = match mapped.node {
+                    TypedExprNode::Cast { value, .. } => *value,
+                    _ => mapped,
+                };
+                normal_cast_collection(lambda, target.domain().unwrap_or(Type::Hole), ty)
+            } else {
+                mapped
+            })
+        }
+        // `zip` fans its input out to each component, of a tuple or of a record.
+        TypedExprNode::Builtin(Builtin::Zip) => {
+            let mut at = |f: &Expr| applied(vars, a(), f.clone_preserving_ids(), codomain(f), fuel);
+            let node = match &inner.node {
+                TypedExprNode::Tuple(parts) => {
+                    TypedExprNode::Tuple(parts.iter().map(&mut at).collect())
+                }
+                TypedExprNode::Record(fields) => TypedExprNode::Record(
+                    fields
+                        .iter()
+                        .map(|entry| {
+                            RecordEntry::new(
+                                entry.label.clone(),
+                                Occurrence::PLACEHOLDER,
+                                at(&entry.value),
+                            )
+                        })
+                        .collect(),
+                ),
+                _ => return None,
+            };
+            Some(Expr::throwaway(node).with_ty(ty.clone()))
+        }
+        // A staged form reads as what it stages
+        // (`src/ccl/design/type-inference.md`, "Predicates are compared by normal form").
+        // `𝑚 ▷ filter_values` is the identity on the elements `𝑚` keeps. Its stamped type
+        // is the unrefined `𝐷 ⤇ 𝐷`, so the reading holds where the enclosing refinement
+        // keeps the argument among them.
+        TypedExprNode::Builtin(Builtin::FilterValues) => Some(a()),
+        // `iterate` and `map_domain` map each key of their domain to itself.
+        TypedExprNode::Builtin(Builtin::Iterate | Builtin::MapDomain) => Some(a()),
+        // `𝑢 ▷ (𝑝 ▷ restrict)` maps each key it keeps to itself, as its upstream does, and
+        // `𝑘 ▷ (𝑓 ▷ converse)` maps each key of `𝑘`'s fiber under `𝑓` to itself. Each one's
+        // type states the domain it is the identity on.
+        TypedExprNode::Apply {
+            function: transformer,
+            ..
+        } if matches!(
+            transformer.node,
+            TypedExprNode::Builtin(Builtin::Restrict | Builtin::Converse)
+        ) =>
+        {
+            Some(a())
+        }
+        TypedExprNode::Builtin(Builtin::StrengthOver) => {
+            let k = Name::fresh("__strength_key");
+            let k_var = Expr::throwaway(TypedExprNode::Var(k.clone())).with_ty(Type::Hole);
+            // A strength with a part pairs each value with what its second operand takes of the
+            // input, and reads the collection through its first.
+            let (source, paired) = match pair(inner) {
+                Some((source, part)) => (source, applied(vars, a(), part, Type::Hole, fuel)),
+                None => (inner.clone_preserving_ids(), a()),
+            };
+            let collection = applied(vars, a(), source, Type::Hole, fuel);
+            let element = applied(vars, k_var, collection, Type::Hole, fuel);
+            let body =
+                Expr::throwaway(TypedExprNode::Tuple(vec![paired, element])).with_ty(Type::Hole);
+            let param = TypedBinding {
+                parameter_mode: Default::default(),
+                name: k,
+                occurrence: Occurrence::PLACEHOLDER,
+                ty: Type::Hole,
+                user_annotation: None,
+                transparency: BindingTransparency::Transparent,
+                site: None,
+            };
+            Some(
+                Expr::throwaway(TypedExprNode::Lambda {
+                    params: vec![param],
+                    body: Box::new(body),
+                })
+                .with_ty(ty.clone()),
+            )
+        }
+        // `map(𝑔)` keeps a collection's keys and maps its values by `𝑔`.
+        TypedExprNode::Apply {
+            argument: g,
+            function: map,
+        } if matches!(map.node, TypedExprNode::Builtin(Builtin::Map)) => {
+            let at = applied(vars, a(), inner.clone_preserving_ids(), Type::Hole, fuel);
+            Some(applied(
+                vars,
+                at,
+                g.as_ref().clone_preserving_ids(),
+                ty.clone(),
+                fuel,
+            ))
+        }
+        TypedExprNode::Builtin(Builtin::Curry | Builtin::CurryOver) => {
+            let inner = match &combinator.node {
+                TypedExprNode::Builtin(Builtin::CurryOver) => pair(inner)?.1,
+                _ => inner.clone_preserving_ids(),
+            };
+            let y = Name::fresh("__curried");
+            let y_var = Expr::throwaway(TypedExprNode::Var(y.clone())).with_ty(Type::Hole);
+            let both = Expr::throwaway(TypedExprNode::Tuple(vec![a(), y_var])).with_ty(Type::Hole);
+            let body = applied(vars, both, inner, Type::Hole, fuel);
+            Some(normal_function_value(vars, function, argument, ty, y, body))
+        }
+        // At a tuple `(𝑘₁, …, 𝑘ₙ)`, `uncurry(𝑛)` of `𝑔` reads `𝑘ₙ ▷ (… ▷ (𝑘₁ ▷ 𝑔))`.
+        TypedExprNode::Builtin(Builtin::Uncurry(n)) => {
+            let project = |k: usize| {
+                Expr::throwaway(TypedExprNode::Proj(ProjKey::Index(k))).with_ty(Type::Hole)
+            };
+            let mut level = inner.clone_preserving_ids();
+            for k in 0..*n {
+                let key = applied(vars, a(), project(k), Type::Hole, fuel);
+                let at = if k + 1 == *n { ty.clone() } else { Type::Hole };
+                level = applied(vars, key, level, at, fuel);
+            }
+            Some(level)
+        }
+        _ => None,
+    }
 }
 
 /// `argument ▷ function` reduced at its head, for normal `argument` and `function`; `None`
 /// where it is already normal.
 fn reduce_application(
+    vars: &mut dyn Vars,
     argument: &Expr,
     function: &Expr,
     ty: &Type,
@@ -674,150 +1032,60 @@ fn reduce_application(
         _ => None,
     };
     match &function.node {
-        TypedExprNode::Lambda { param, body } => Some(normalize(
-            substitute_term(body.clone_preserving_ids(), &param.name, argument),
+        // Several parameters take the components of a tuple; a tuple named rather than built
+        // has none to take, and stays applied.
+        TypedExprNode::Lambda { params, body } => {
+            let parts: Vec<&Expr> = match (params.as_slice(), &argument.node) {
+                ([_], _) => vec![argument],
+                (params, TypedExprNode::Tuple(parts)) if parts.len() == params.len() => {
+                    parts.iter().collect()
+                }
+                _ => return None,
+            };
+            let body = params.iter().zip(parts).fold(
+                body.as_ref().clone_preserving_ids(),
+                |body, (param, part)| substitute_term(vars, body, &param.name, part),
+            );
+            Some(normalize(vars, body, fuel))
+        }
+        TypedExprNode::Cast { value, .. } => Some(applied(
+            vars,
+            a(),
+            value.as_ref().clone_preserving_ids(),
+            ty.clone(),
             fuel,
         )),
-        TypedExprNode::Cast { value, .. } => {
-            Some(applied(a(), value.clone_preserving_ids(), ty.clone(), fuel))
-        }
         // `unbox` is the identity on the map: it re-types a sum's keys by its projected domain
         // and changes no key or value.
         TypedExprNode::Builtin(Builtin::Id | Builtin::Unbox) => Some(a()),
         TypedExprNode::Compose(steps) => Some(steps.iter().fold(a(), |acc, step| {
-            applied(acc, step.clone_preserving_ids(), codomain(step), fuel)
+            applied(vars, acc, step.clone_preserving_ids(), codomain(step), fuel)
         })),
         TypedExprNode::Apply {
             argument: inner,
             function: combinator,
-        } => match &combinator.node {
-            TypedExprNode::Builtin(Builtin::Const) => Some(inner.clone_preserving_ids()),
-            // `zip` fans its input out to each component, of a tuple or of a record.
-            TypedExprNode::Builtin(Builtin::Zip) => {
-                let mut at = |f: &Expr| applied(a(), f.clone_preserving_ids(), codomain(f), fuel);
-                let node = match &inner.node {
-                    TypedExprNode::Tuple(parts) => {
-                        TypedExprNode::Tuple(parts.iter().map(&mut at).collect())
-                    }
-                    TypedExprNode::Record(fields) => TypedExprNode::Record(
-                        fields
-                            .iter()
-                            .map(|entry| {
-                                RecordEntry::new(
-                                    entry.label.clone(),
-                                    Occurrence::PLACEHOLDER,
-                                    at(&entry.value),
-                                )
-                            })
-                            .collect(),
-                    ),
-                    _ => return None,
-                };
-                Some(Expr::throwaway(node).with_ty(ty.clone()))
-            }
-            // A staged form reads as what it stages
-            // (`src/ccl/design/type-inference.md`, "Predicates are compared by normal form").
-            // `𝑚 ▷ filter_values` is the identity on the elements `𝑚` keeps. Its stamped type
-            // is the unrefined `𝐷 ⤇ 𝐷`, so the reading holds where the enclosing refinement
-            // keeps the argument among them.
-            TypedExprNode::Builtin(Builtin::FilterValues) => Some(a()),
-            // `iterate` and `map_domain` map each key of their domain to itself.
-            TypedExprNode::Builtin(Builtin::Iterate | Builtin::MapDomain) => Some(a()),
-            // `𝑢 ▷ (𝑝 ▷ restrict)` maps each key it keeps to itself, as its upstream does, and
-            // `𝑘 ▷ (𝑓 ▷ converse)` maps each key of `𝑘`'s fiber under `𝑓` to itself. Each one's
-            // type states the domain it is the identity on.
-            TypedExprNode::Apply {
-                function: transformer,
-                ..
-            } if matches!(
-                transformer.node,
-                TypedExprNode::Builtin(Builtin::Restrict | Builtin::Converse)
-            ) =>
-            {
-                Some(a())
-            }
-            TypedExprNode::Builtin(Builtin::StrengthOver) => {
-                let k = Name::fresh("__strength_key");
-                let k_var = Expr::throwaway(TypedExprNode::Var(k.clone())).with_ty(Type::Hole);
-                let collection = applied(a(), inner.clone_preserving_ids(), Type::Hole, fuel);
-                let element = applied(k_var, collection, Type::Hole, fuel);
-                let body =
-                    Expr::throwaway(TypedExprNode::Tuple(vec![a(), element])).with_ty(Type::Hole);
-                let param = TypedBinding {
-                    name: k,
-                    occurrence: Occurrence::PLACEHOLDER,
-                    ty: Type::Hole,
-                    user_annotation: None,
-                    transparency: BindingTransparency::Transparent,
-                    site: None,
-                };
-                Some(
-                    Expr::throwaway(TypedExprNode::Lambda {
-                        param,
-                        body: Box::new(body),
-                    })
-                    .with_ty(ty.clone()),
-                )
-            }
-            // `map(𝑔)` keeps a collection's keys and maps its values by `𝑔`.
-            TypedExprNode::Apply {
-                argument: g,
-                function: map,
-            } if matches!(map.node, TypedExprNode::Builtin(Builtin::Map)) => {
-                let at = applied(a(), inner.clone_preserving_ids(), Type::Hole, fuel);
-                Some(applied(at, g.clone_preserving_ids(), ty.clone(), fuel))
-            }
-            TypedExprNode::Builtin(Builtin::Curry | Builtin::CurryOver) => {
-                let inner = match &combinator.node {
-                    TypedExprNode::Builtin(Builtin::CurryOver) => pair(inner)?.1,
-                    _ => inner.clone_preserving_ids(),
-                };
-                let y = Name::fresh("__curried");
-                let y_var = Expr::throwaway(TypedExprNode::Var(y.clone())).with_ty(Type::Hole);
-                let both =
-                    Expr::throwaway(TypedExprNode::Tuple(vec![a(), y_var])).with_ty(Type::Hole);
-                let body = applied(both, inner, Type::Hole, fuel);
-                let param = TypedBinding {
-                    name: y,
-                    occurrence: Occurrence::PLACEHOLDER,
-                    ty: Type::Hole,
-                    user_annotation: None,
-                    transparency: BindingTransparency::Transparent,
-                    site: None,
-                };
-                Some(
-                    Expr::throwaway(TypedExprNode::Lambda {
-                        param,
-                        body: Box::new(body),
-                    })
-                    .with_ty(ty.clone()),
-                )
-            }
-            // At a tuple `(𝑘₁, …, 𝑘ₙ)`, `uncurry(𝑛)` of `𝑔` reads `𝑘ₙ ▷ (… ▷ (𝑘₁ ▷ 𝑔))`.
-            TypedExprNode::Builtin(Builtin::Uncurry(n)) => {
-                let project = |k: usize| {
-                    Expr::throwaway(TypedExprNode::Proj(ProjKey::Index(k))).with_ty(Type::Hole)
-                };
-                let mut level = inner.clone_preserving_ids();
-                for k in 0..*n {
-                    let key = applied(a(), project(k), Type::Hole, fuel);
-                    let at = if k + 1 == *n { ty.clone() } else { Type::Hole };
-                    level = applied(key, level, at, fuel);
-                }
-                Some(level)
-            }
-            _ => None,
-        },
+        } => reduce_combinator_application(vars, argument, function, inner, combinator, ty, fuel),
         TypedExprNode::Builtin(Builtin::Apply) => {
             let (x, f) = pair(argument)?;
-            Some(applied(x, f, ty.clone(), fuel))
+            Some(applied(vars, x, f, ty.clone(), fuel))
         }
         TypedExprNode::Builtin(Builtin::NotFn) => Some(unary(UnaryOpKind::Not, a(), ty)),
         TypedExprNode::Builtin(Builtin::Neg) => Some(unary(UnaryOpKind::Neg, a(), ty)),
-        TypedExprNode::DisjointJoin(legs) => read_fan_out(argument, legs, ty, fuel),
+        TypedExprNode::DisjointJoin(legs) => read_fan_out(vars, argument, legs, ty, fuel),
         TypedExprNode::Builtin(Builtin::FinalOrDefault) => {
-            read_eliminated_match(argument, ty, fuel)
+            read_eliminated_match(vars, argument, ty, fuel).map(|m| reduce_head(vars, m, fuel))
         }
+        TypedExprNode::Builtin(Builtin::VariantProject(FieldKey::Name(tag))) => {
+            Some(reduce_head(vars, projection_as_match(a(), tag, ty), fuel))
+        }
+        TypedExprNode::Builtin(Builtin::VariantWrap(FieldKey::Name(tag))) => Some(
+            Expr::throwaway(TypedExprNode::VariantCtor {
+                tag: tag.clone(),
+                tag_occurrence: Occurrence::PLACEHOLDER,
+                payload: Box::new(a()),
+            })
+            .with_ty(ty.clone()),
+        ),
         TypedExprNode::Builtin(Builtin::BinOp(op)) => {
             // A binary operation's argument is a pair, so one that is not a pair former
             // reads as its two components (tuple η).
@@ -839,6 +1107,7 @@ fn reduce_application(
                     left: Box::new(left),
                     op: *op,
                     right: Box::new(right),
+                    obligation: crate::ccl::expr::CallObligation::default(),
                 })
                 .with_ty(ty.clone()),
             )
@@ -858,9 +1127,95 @@ fn reduce_application(
     }
 }
 
+/// A function-valued application read as a lambda. A collection's filtered domain is data,
+/// so its normal form keeps that filter as a cast rather than dropping it with type slots.
+fn normal_function_value(
+    vars: &mut dyn Vars,
+    function: &Expr,
+    argument: &Expr,
+    ty: &Type,
+    name: Name,
+    body: Expr,
+) -> Expr {
+    let lambda = normal_lambda(name, body, ty);
+    // The codomain is the function's own, read here, so opening it keeps the ids it copies.
+    let (binder, mut result_ty) = match function.ty.peel_refinements() {
+        Type::Fun {
+            binder: binder @ crate::ccl::FunBinder::Whole(b),
+            domain,
+            codomain,
+            ..
+        } => (
+            Some(b.clone()),
+            crate::ccl::subst::open_at_binder_in(vars, binder, domain, codomain, Ids::Kept),
+        ),
+        Type::Fun { codomain, .. } => (None, (**codomain).clone()),
+        _ => (None, ty.clone()),
+    };
+    if result_ty
+        .fun_kind()
+        .is_some_and(|k| k.resolved_in(vars).is_data())
+        && cast_target_refinement(&result_ty).is_some()
+    {
+        // Normalization creates untyped intermediate terms. Only the domain's predicates
+        // denote data here; transport their values without traversing inference metadata.
+        if let Some(binder) = binder
+            && let Type::Fun { domain, .. } = &mut result_ty
+            && let Type::Refinement(_, refinements) = domain.as_mut()
+        {
+            let mut substitution = Substitution {
+                vars,
+                x: &binder,
+                replacement: argument,
+                free: None,
+                elem_depth: 0,
+                rewritten: HashMap::new(),
+            };
+            refinements.rewrite_each(|_, r| *r = substitution.refinement(r));
+        }
+        Expr::throwaway(TypedExprNode::Cast {
+            value: Box::new(lambda),
+            target: result_ty,
+        })
+        .with_ty(ty.clone())
+    } else {
+        lambda
+    }
+}
+
+fn normal_lambda(name: Name, body: Expr, ty: &Type) -> Expr {
+    let param = TypedBinding {
+        parameter_mode: Default::default(),
+        name,
+        occurrence: Occurrence::PLACEHOLDER,
+        ty: Type::Hole,
+        user_annotation: None,
+        transparency: BindingTransparency::Transparent,
+        site: None,
+    };
+    Expr::throwaway(TypedExprNode::Lambda {
+        params: vec![param],
+        body: Box::new(body),
+    })
+    .with_ty(ty.clone())
+}
+
+fn normal_cast_collection(value: Expr, domain: Type, ty: &Type) -> Expr {
+    Expr::throwaway(TypedExprNode::Cast {
+        value: Box::new(value),
+        target: Type::data_fun(domain, Type::Hole),
+    })
+    .with_ty(ty.clone())
+}
+
 /// `op operand`, built without an identity.
 fn unary(op: UnaryOpKind, operand: Expr, ty: &Type) -> Expr {
-    Expr::throwaway(TypedExprNode::UnaryOp(op, Box::new(operand))).with_ty(ty.clone())
+    Expr::throwaway(TypedExprNode::UnaryOp(
+        op,
+        Box::new(operand),
+        crate::ccl::expr::CallObligation::default(),
+    ))
+    .with_ty(ty.clone())
 }
 
 /// A `match` with each arm's head spelled by its tag, the one [`read_eliminated_match`] reads
@@ -882,7 +1237,12 @@ fn match_by_tags(mut e: Expr) -> Expr {
 /// `case _:` arm is the default of the tupled form `(arms, 𝑑) ▷ final_or_default`
 /// (`lambda_elim`'s scrutinee `Case`). Arm `𝑖` reads back as `𝑇ᵢ(𝑝) → 𝑝 ▷ 𝑓ᵢ`, its payload bound
 /// fresh: a payload binder compares by its position in the term, not its spelling.
-fn read_eliminated_match(argument: &Expr, ty: &Type, fuel: &mut usize) -> Option<Expr> {
+fn read_eliminated_match(
+    vars: &mut dyn Vars,
+    argument: &Expr,
+    ty: &Type,
+    fuel: &mut usize,
+) -> Option<Expr> {
     let (stream, default) = match &argument.node {
         TypedExprNode::Tuple(parts) if parts.len() == 2 => (&parts[0], Some(&parts[1])),
         _ => (argument, None),
@@ -922,13 +1282,14 @@ fn read_eliminated_match(argument: &Expr, ty: &Type, fuel: &mut usize) -> Option
         let payload = Name::fresh("__match_payload");
         let read = Expr::throwaway(TypedExprNode::Var(payload.clone())).with_ty(Type::Hole);
         let body = rest.iter().fold(read, |acc, step| {
-            applied(acc, step.clone_preserving_ids(), Type::Hole, fuel)
+            applied(vars, acc, step.clone_preserving_ids(), Type::Hole, fuel)
         });
         branches.push(Branch {
             pattern: Some(crate::ccl::Pattern {
                 head: crate::ccl::PatternHead::Tag(tag.clone()),
                 head_occurrence: Occurrence::PLACEHOLDER,
                 binding: TypedBinding {
+                    parameter_mode: Default::default(),
                     name: payload,
                     occurrence: Occurrence::PLACEHOLDER,
                     ty: Type::Hole,
@@ -953,6 +1314,7 @@ fn read_eliminated_match(argument: &Expr, ty: &Type, fuel: &mut usize) -> Option
         Expr::throwaway(TypedExprNode::Case {
             scrutinee: Some(Box::new(scrutinee?.clone_preserving_ids())),
             branches,
+            refuted: Vec::new(),
         })
         .with_ty(ty.clone()),
     )
@@ -974,15 +1336,16 @@ fn read_eliminated_match(argument: &Expr, ty: &Type, fuel: &mut usize) -> Option
 /// - **Projected legs.** A scrutinee-`Case`'s fan-out projects a distinct tag of one scrutinee
 ///   in each leg ([`ProjectedTag`]). A leg that projects a tag the scrutinee's closed type does
 ///   not carry holds no row, and the legs beside it need no tag of their own.
-pub(crate) fn disjoint_join_gap(legs: &[Expr]) -> Option<String> {
-    let projections: Vec<Option<ProjectedTag<'_>>> = legs.iter().map(projected_tag).collect();
+pub(crate) fn disjoint_join_gap(vars: &mut dyn Vars, legs: &[Expr]) -> Option<String> {
+    let projections: Vec<Vec<ProjectedTag<'_>>> =
+        legs.iter().map(|x| projected_tags(vars, x)).collect();
     let live: Vec<usize> = (0..legs.len())
-        .filter(|&i| !projections[i].as_ref().is_some_and(|p| p.absent))
+        .filter(|&i| !projections[i].iter().any(|p| p.absent))
         .collect();
     if live.len() <= 1 {
         return None;
     }
-    let projected = live.iter().all(|&i| projections[i].is_some());
+    let projected = live.iter().all(|&i| !projections[i].is_empty());
     let projection_gap = projected
         .then(|| projection_gap(&projections, &live))
         .flatten();
@@ -990,40 +1353,48 @@ pub(crate) fn disjoint_join_gap(legs: &[Expr]) -> Option<String> {
         return None;
     }
     // Legs that gate by first-match are disjoint by their gates, whatever they also project.
-    let gate_gap = gate_gap(legs, &live)?;
+    let gate_gap = gate_gap(vars, legs, &live)?;
     Some(projection_gap.unwrap_or(gate_gap))
 }
 
-/// Why the live legs, each of which projects a tag, project no distinct tags of one scrutinee.
-fn projection_gap(projections: &[Option<ProjectedTag<'_>>], live: &[usize]) -> Option<String> {
-    let first = projections[live[0]]
-        .as_ref()
-        .expect("every live leg projects");
-    let mut tags: Vec<&FieldKey> = Vec::with_capacity(live.len());
-    for &i in live {
-        let projection = projections[i].as_ref().expect("every live leg projects");
-        let same_scrutinee = projection.scrutinee.len() == first.scrutinee.len()
-            && projection
-                .scrutinee
+/// Why the live legs, each of which projects some tag, project no distinct tags of one
+/// scrutinee: `None` when a projection of the first live leg has a projection of its scrutinee
+/// in every other live leg, each of a tag no leg before it projects.
+fn projection_gap(projections: &[Vec<ProjectedTag<'_>>], live: &[usize]) -> Option<String> {
+    let same_scrutinee = |a: &ProjectedTag<'_>, b: &ProjectedTag<'_>| {
+        a.scrutinee.len() == b.scrutinee.len()
+            && a.scrutinee
                 .iter()
-                .zip(&first.scrutinee)
-                .all(|(a, b)| crate::ccl::eq_term_modulo_ty_slots(a, b));
-        if !same_scrutinee {
-            return Some(format!(
-                "legs {} and {i} project tags of different scrutinees",
-                live[0]
-            ));
+                .zip(&b.scrutinee)
+                .all(|(a, b)| crate::ccl::eq_term_modulo_ty_slots(a, b))
+    };
+    let gap_at = |first: &ProjectedTag<'_>| -> Option<String> {
+        let mut tags: Vec<&FieldKey> = vec![first.tag];
+        for &i in &live[1..] {
+            let mut of_scrutinee = projections[i]
+                .iter()
+                .filter(|p| same_scrutinee(p, first))
+                .peekable();
+            if of_scrutinee.peek().is_none() {
+                return Some(format!(
+                    "legs {} and {i} project tags of different scrutinees",
+                    live[0]
+                ));
+            }
+            let Some(fresh) = of_scrutinee.find(|p| !tags.contains(&p.tag)) else {
+                return Some(format!("two legs project the tag {:?}", first.tag));
+            };
+            tags.push(fresh.tag);
         }
-        if tags.contains(&projection.tag) {
-            return Some(format!("two legs project the tag {:?}", projection.tag));
-        }
-        tags.push(projection.tag);
-    }
-    None
+        None
+    };
+    let mut gaps = projections[live[0]].iter().map(gap_at);
+    let first_gap = gaps.next().expect("every live leg projects")?;
+    gaps.all(|gap| gap.is_some()).then_some(first_gap)
 }
 
 /// Why the gates of the live legs do not each exclude the others.
-fn gate_gap(legs: &[Expr], live: &[usize]) -> Option<String> {
+fn gate_gap(vars: &mut dyn Vars, legs: &[Expr], live: &[usize]) -> Option<String> {
     let mut collection: Option<&Expr> = None;
     let mut kinds = (false, false);
     let mut fuel = usize::MAX;
@@ -1059,15 +1430,16 @@ fn gate_gap(legs: &[Expr], live: &[usize]) -> Option<String> {
         let guard = match gate {
             None => Expr::throwaway(TypedExprNode::Lit(Lit::Bool(true)))
                 .with_ty(Type::Base(BaseType::Bool)),
-            Some(gate) => normalize(
-                applied(
+            Some(gate) => {
+                let at = applied(
+                    vars,
                     element.clone_preserving_ids(),
                     gate.clone_preserving_ids(),
                     Type::Base(BaseType::Bool),
                     &mut fuel,
-                ),
-                &mut fuel,
-            ),
+                );
+                normalize(vars, at, &mut fuel)
+            }
         };
         if matches!(guard.node, TypedExprNode::Lit(Lit::Bool(false))) {
             continue;
@@ -1098,6 +1470,7 @@ fn conjuncts_of(guard: Expr, into: &mut Vec<Expr>) {
             left,
             op: BinOpKind::BoolLogic(LogicKind::And),
             right,
+            ..
         } => {
             conjuncts_of(*left, into);
             conjuncts_of(*right, into);
@@ -1111,11 +1484,11 @@ fn conjuncts_of(guard: Expr, into: &mut Vec<Expr>) {
 /// conjunction, so the negation names several conjuncts at once.
 fn excludes(negating: &[Expr], negated: &[Expr]) -> bool {
     negating.iter().any(|conjunct| {
-        let TypedExprNode::UnaryOp(UnaryOpKind::Not, inner) = &conjunct.node else {
+        let TypedExprNode::UnaryOp(UnaryOpKind::Not, inner, _) = &conjunct.node else {
             return false;
         };
         let mut denied = Vec::new();
-        conjuncts_of(inner.clone_preserving_ids(), &mut denied);
+        conjuncts_of(inner.as_ref().clone_preserving_ids(), &mut denied);
         denied.iter().all(|denied| {
             negated
                 .iter()
@@ -1124,7 +1497,7 @@ fn excludes(negating: &[Expr], negated: &[Expr]) -> bool {
     })
 }
 
-/// The tag a leg of a scrutinee-`Case`'s fan-out projects, the steps that compute its
+/// A tag a leg of a scrutinee-`Case`'s fan-out projects, the steps that compute its
 /// scrutinee, and whether the scrutinee's closed type carries no such tag.
 struct ProjectedTag<'e> {
     scrutinee: Vec<&'e Expr>,
@@ -1132,63 +1505,64 @@ struct ProjectedTag<'e> {
     absent: bool,
 }
 
-/// The [`ProjectedTag`] of `leg`; `None` for a leg that projects no tag. A projection narrows
-/// the whole leg from a step of its composition or from a component of a `zip` that is one,
-/// since a `zip` inner-joins its components on their keys: the arm that reads the outer binder,
-/// `⟨id, 𝑠 ≫ variant_project(𝑐)⟩ ≫ 𝑒`, keeps only the keys tagged `𝑐`. The steps before such
-/// a `zip` are part of the scrutinee, since the component reads what they computed. Planning's
-/// `iterate` only narrows the keys and changes no value, so it does not change which tag a key
-/// carries, and it is no part of one.
-fn projected_tag(leg: &Expr) -> Option<ProjectedTag<'_>> {
+/// Every [`ProjectedTag`] of `leg`, outermost first; empty for a leg that projects no tag.
+///
+/// Each projection narrows the whole leg, from a step of its composition or from a component of
+/// a `zip` that is one, since a `zip` inner-joins its components on their keys: the arm that
+/// reads the outer binder, `⟨id, 𝑠 ≫ variant_project(𝑐)⟩ ≫ 𝑒`, keeps only the keys tagged `𝑐`.
+/// The steps before such a `zip` are part of the scrutinee, since the component reads what they
+/// computed. A leg holds the projections of every `match` it is nested in: `o!` inside the
+/// `some` arm of `match o` projects `o ≫ variant_project(some)` both as the outer arm's `zip`
+/// component and as the inner `match`'s scrutinee, which reads `o` again after that `zip`.
+/// Planning's `iterate` only narrows the keys and changes no value, so it does not change which
+/// tag a key carries, and it is no part of one.
+fn projected_tags<'a>(vars: &mut dyn Vars, leg: &'a Expr) -> Vec<ProjectedTag<'a>> {
     let steps = composed(leg);
-    if let Some(found) = tag_in(steps) {
-        return Some(found);
-    }
-    steps.iter().enumerate().find_map(|(at, step)| {
-        let TypedExprNode::Apply { argument, function } = &step.node else {
-            return None;
-        };
-        if !matches!(function.node, TypedExprNode::Builtin(Builtin::Zip)) {
-            return None;
-        }
-        let TypedExprNode::Tuple(parts) = &argument.node else {
-            return None;
-        };
-        let mut found = parts.iter().find_map(projected_tag)?;
-        found
-            .scrutinee
-            .splice(0..0, steps[..at].iter().filter(|step| !is_iterate(step)));
-        Some(found)
-    })
-}
-
-/// The first `variant_project` among `steps`, with the steps before it.
-fn tag_in<'e>(steps: &'e [Expr]) -> Option<ProjectedTag<'e>> {
-    let at = steps.iter().position(|step| {
-        matches!(
-            step.node,
-            TypedExprNode::Builtin(Builtin::VariantProject(_))
-        )
-    })?;
-    let TypedExprNode::Builtin(Builtin::VariantProject(tag)) = &steps[at].node else {
-        unreachable!("found as a variant projection")
-    };
-    let absent = steps[at].ty.domain().is_some_and(|scrutinee| {
-        match strip_refinements(&scrutinee).structure().as_ref() {
-            Type::Variant(arms, crate::ccl::Openness::Closed) => {
-                arms.iter().all(|(arm, _)| arm != tag)
-            }
-            _ => false,
-        }
-    });
-    Some(ProjectedTag {
-        scrutinee: steps[..at]
+    let prefix = |at: usize| -> Vec<&Expr> {
+        steps[..at]
             .iter()
             .filter(|step| !is_iterate(step))
-            .collect(),
-        tag,
-        absent,
-    })
+            .collect()
+    };
+    let mut found = Vec::new();
+    for (at, step) in steps.iter().enumerate() {
+        match &step.node {
+            TypedExprNode::Builtin(Builtin::VariantProject(tag)) => {
+                let absent =
+                    step.ty.domain().is_some_and(|scrutinee| {
+                        match strip_refinements_in(vars, &scrutinee)
+                            .structure_in(vars)
+                            .as_ref()
+                        {
+                            Type::Variant(arms, crate::ccl::Openness::Closed) => {
+                                arms.iter().all(|(arm, _)| arm != tag)
+                            }
+                            _ => false,
+                        }
+                    });
+                found.push(ProjectedTag {
+                    scrutinee: prefix(at),
+                    tag,
+                    absent,
+                });
+            }
+            TypedExprNode::Apply { argument, function }
+                if matches!(function.node, TypedExprNode::Builtin(Builtin::Zip)) =>
+            {
+                let TypedExprNode::Tuple(parts) = &argument.node else {
+                    continue;
+                };
+                for part in parts {
+                    for mut inner in projected_tags(vars, part) {
+                        inner.scrutinee.splice(0..0, prefix(at));
+                        found.push(inner);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    found
 }
 
 /// The steps of `e`: its own where it is a composition, and `e` alone otherwise.
@@ -1230,6 +1604,31 @@ fn gate_of(leg: &Expr) -> Gate<'_> {
     }
 }
 
+/// `𝑥 ▷ variant_project(𝑡)` read back as the one-arm `match 𝑥 { 𝑡(𝑝) → 𝑝 }` lambda elimination
+/// compiles to it, the arm's head spelled by its tag ([`match_by_tags`]): a `match` over a
+/// one-constructor type, a `std` collection's representation read out of its constructor.
+fn projection_as_match(scrutinee: Expr, tag: &Label, ty: &Type) -> Expr {
+    let payload = Name::fresh("__match_payload");
+    let read = Expr::throwaway(TypedExprNode::Var(payload.clone())).with_ty(ty.clone());
+    Expr::throwaway(TypedExprNode::Case {
+        scrutinee: Some(Box::new(scrutinee)),
+        branches: vec![Branch {
+            pattern: Some(crate::ccl::Pattern {
+                head: crate::ccl::PatternHead::Tag(tag.clone()),
+                head_occurrence: Occurrence::PLACEHOLDER,
+                binding: TypedBinding::new_unannotated(payload, Occurrence::PLACEHOLDER),
+                empty_payload: false,
+            }),
+            guard: Expr::throwaway(TypedExprNode::Lit(Lit::Bool(true)))
+                .with_ty(Type::Base(BaseType::Bool)),
+            body: read,
+        }],
+        // A one-constructor type has no other constructor to refute.
+        refuted: Vec::new(),
+    })
+    .with_ty(ty.clone())
+}
+
 /// `argument ▷ (⊔ᵢ (π̂ᵢ ▷ filter_values ≫ 𝑒ᵢ))` read back as the value `Case` lambda elimination
 /// built it from, `{ 𝑔ᵢ → argument ▷ 𝑒ᵢ }`; `None` for any other disjoint join.
 ///
@@ -1239,7 +1638,13 @@ fn gate_of(leg: &Expr) -> Gate<'_> {
 /// conjunction, is read back where only the first guard's negation remains. A predicate that
 /// does not peel to the earlier guards is not this shape. An `elif` chain's trailing `Case` is eliminated inside its own leg, so it
 /// reads back nested, as it was written.
-fn read_fan_out(argument: &Expr, legs: &[Expr], ty: &Type, fuel: &mut usize) -> Option<Expr> {
+fn read_fan_out(
+    vars: &mut dyn Vars,
+    argument: &Expr,
+    legs: &[Expr],
+    ty: &Type,
+    fuel: &mut usize,
+) -> Option<Expr> {
     let mut branches: Vec<Branch> = Vec::with_capacity(legs.len());
     for leg in legs {
         let TypedExprNode::Compose(steps) = &leg.node else {
@@ -1258,8 +1663,9 @@ fn read_fan_out(argument: &Expr, legs: &[Expr], ty: &Type, fuel: &mut usize) -> 
         }
         let bool_ty = Type::Base(BaseType::Bool);
         let mut guard = applied(
+            vars,
             argument.clone_preserving_ids(),
-            gate.clone_preserving_ids(),
+            gate.as_ref().clone_preserving_ids(),
             bool_ty,
             fuel,
         );
@@ -1268,7 +1674,7 @@ fn read_fan_out(argument: &Expr, legs: &[Expr], ty: &Type, fuel: &mut usize) -> 
             // folding reduces to `¬𝑔₀` (`planning::const_fold`), so the bare negation of the
             // first guard reads back as the guard `true`.
             if i == 0
-                && let TypedExprNode::UnaryOp(UnaryOpKind::Not, negated) = &guard.node
+                && let TypedExprNode::UnaryOp(UnaryOpKind::Not, negated, _) = &guard.node
                 && crate::ccl::eq_term_modulo_ty_slots(negated, &earlier.guard)
             {
                 guard = Expr::throwaway(TypedExprNode::Lit(Lit::Bool(true)))
@@ -1279,22 +1685,23 @@ fn read_fan_out(argument: &Expr, legs: &[Expr], ty: &Type, fuel: &mut usize) -> 
                 left,
                 op: BinOpKind::BoolLogic(LogicKind::And),
                 right,
+                ..
             } = &guard.node
             else {
                 return None;
             };
             match &right.node {
-                TypedExprNode::UnaryOp(UnaryOpKind::Not, negated)
+                TypedExprNode::UnaryOp(UnaryOpKind::Not, negated, _)
                     if crate::ccl::eq_term_modulo_ty_slots(negated, &earlier.guard) => {}
                 _ => return None,
             }
-            guard = left.clone_preserving_ids();
+            guard = left.as_ref().clone_preserving_ids();
         }
         let body = values
             .iter()
             .fold(argument.clone_preserving_ids(), |acc, step| {
                 let codomain = step.ty.codomain().unwrap_or(Type::Hole);
-                applied(acc, step.clone_preserving_ids(), codomain, fuel)
+                applied(vars, acc, step.clone_preserving_ids(), codomain, fuel)
             });
         branches.push(Branch {
             pattern: None,
@@ -1306,6 +1713,7 @@ fn read_fan_out(argument: &Expr, legs: &[Expr], ty: &Type, fuel: &mut usize) -> 
         Expr::throwaway(TypedExprNode::Case {
             scrutinee: None,
             branches,
+            refuted: Vec::new(),
         })
         .with_ty(ty.clone()),
     )
@@ -1321,11 +1729,13 @@ fn read_fan_out(argument: &Expr, legs: &[Expr], ty: &Type, fuel: &mut usize) -> 
 /// substitution beneath it, which keeps two spellings apart and never merges two predicates. A
 /// binder that would capture a free name of `replacement` panics: names are unique, so one is a
 /// broken invariant, as in [`crate::ccl::subst::Subst`]'s capture check.
-fn substitute_term(body: Expr, x: &Name, replacement: &Expr) -> Expr {
+fn substitute_term(vars: &mut dyn Vars, body: Expr, x: &Name, replacement: &Expr) -> Expr {
     Substitution {
+        vars,
         x,
         replacement,
         free: None,
+        elem_depth: 0,
         rewritten: HashMap::new(),
     }
     .term(body)
@@ -1333,22 +1743,33 @@ fn substitute_term(body: Expr, x: &Name, replacement: &Expr) -> Expr {
 
 /// One [`substitute_term`] call.
 struct Substitution<'a> {
+    /// The variables the replacement's types hold, where shifting them may record a suspension.
+    vars: &'a mut dyn Vars,
     x: &'a Name,
     replacement: &'a Expr,
     /// The names `replacement` reads, which no binder the walk enters may bind; computed when
     /// the walk first meets a binder.
     free: Option<BTreeSet<Name>>,
+    /// Refinements crossed since the replacement was read.
+    elem_depth: u32,
     /// The cast-target predicates rewritten so far, by allocation, so a predicate shared
     /// across occurrences is rewritten once and stays shared. Each entry holds its origin,
     /// so the address it is keyed by is not reused while the walk lasts.
-    rewritten: HashMap<PredicateId, (Rc<Expr>, Refinement)>,
+    rewritten: HashMap<(PredicateId, u32), (Rc<Expr>, Refinement)>,
 }
 
 impl Substitution<'_> {
     fn term(&mut self, mut body: Expr) -> Expr {
         let x = self.x;
         match &mut body.node {
-            TypedExprNode::Var(n) if n == x => return self.replacement.clone_preserving_ids(),
+            TypedExprNode::Var(n) if n == x => {
+                return crate::ccl::subst::shift_elems(
+                    self.vars,
+                    self.replacement,
+                    self.elem_depth,
+                    Ids::Kept,
+                );
+            }
             // A `let` binding `x` shadows it in its body only.
             TypedExprNode::Let {
                 binding,
@@ -1396,12 +1817,15 @@ impl Substitution<'_> {
     /// `r` with the substitution applied to its predicate, the same allocation where the
     /// predicate does not read `x`.
     fn refinement(&mut self, r: &Refinement) -> Refinement {
-        let key = Rc::as_ptr(&r.predicate);
+        let key = (Rc::as_ptr(&r.predicate), self.elem_depth);
         if let Some((_, done)) = self.rewritten.get(&key) {
             return done.clone();
         }
         let done = if count_free(self.x, &r.predicate) > 0 {
-            Refinement::born(Rc::new(self.term(r.predicate.clone_preserving_ids())))
+            self.elem_depth += 1;
+            let term = self.term(r.predicate.clone_preserving_ids());
+            self.elem_depth -= 1;
+            Refinement::born(Rc::new(term))
         } else {
             r.clone()
         };
@@ -1414,8 +1838,11 @@ impl Substitution<'_> {
 /// `r` over its normal form ([`normal_form`]), for a consumer that reads the predicate as a term
 /// rather than comparing it: the SMT encoder's fragment has no `let`, eliminated combinator,
 /// or unreduced application.
-pub(crate) fn normal_refinement(r: &Refinement) -> Refinement {
-    Refinement::born(r.normal())
+pub(crate) fn normal_refinement_in(solver: &mut Solver, r: &Refinement) -> Refinement {
+    Refinement::born(
+        r.normal_in_every_run()
+            .unwrap_or_else(|| Rc::new(normal_form_in(solver, &r.predicate))),
+    )
 }
 
 /// `input ▷ f` as a term, the combinator shapes elimination writes read back to the term they
@@ -1428,28 +1855,26 @@ pub(crate) fn normal_refinement(r: &Refinement) -> Refinement {
 ///
 /// A type stating `input ▷ f` then spells the value as the program did before elimination,
 /// which is the spelling its other copies keep: types compare predicates structurally.
-pub(crate) fn read_at(input: &Expr, f: &Expr) -> Expr {
+pub(crate) fn read_at(vars: &mut dyn Vars, input: &Expr, f: &Expr) -> Expr {
     let cod = match f.ty.peel_refinements() {
         Type::Fun {
-            name: Some(b),
-            codomain,
-            ..
-        } => crate::ccl::subst::discharge_codomain(b, input, codomain),
+            binder, codomain, ..
+        } => crate::ccl::subst::discharge_at_binder_in(vars, binder, input, codomain),
         _ => f.ty.codomain().unwrap_or(Type::Hole),
     };
-    read_back_application(input, f, &cod)
-        .unwrap_or_else(|| Expr::apply(input.clone(), f.clone()).with_ty(cod))
+    read_back_application(vars, input, f, &cod)
+        .unwrap_or_else(|| Expr::apply(input.duplicate(), f.duplicate()).with_ty(cod))
 }
 
 /// [`read_at`]'s reading of `input ▷ f`, typed `ty`, or `None` where `f` is no shape it reads.
-fn read_back_application(input: &Expr, f: &Expr, ty: &Type) -> Option<Expr> {
+fn read_back_application(vars: &mut dyn Vars, input: &Expr, f: &Expr, ty: &Type) -> Option<Expr> {
     let zipped = |e: &Expr| match &e.node {
         TypedExprNode::Apply { argument, function }
             if matches!(function.node, TypedExprNode::Builtin(Builtin::Zip)) =>
         {
             match &argument.node {
                 TypedExprNode::Tuple(parts) if parts.len() == 2 => {
-                    Some((parts[0].clone(), parts[1].clone()))
+                    Some((parts[0].duplicate(), parts[1].duplicate()))
                 }
                 _ => None,
             }
@@ -1457,18 +1882,19 @@ fn read_back_application(input: &Expr, f: &Expr, ty: &Type) -> Option<Expr> {
         _ => None,
     };
     match &f.node {
-        TypedExprNode::Builtin(Builtin::Id) => Some(input.clone()),
+        TypedExprNode::Builtin(Builtin::Id) => Some(input.duplicate()),
         TypedExprNode::Apply { argument, function }
             if matches!(function.node, TypedExprNode::Builtin(Builtin::Const)) =>
         {
-            Some(argument.as_ref().clone())
+            Some(argument.as_ref().duplicate())
         }
         TypedExprNode::Builtin(Builtin::BinOp(op)) => match &input.node {
             TypedExprNode::Tuple(parts) if parts.len() == 2 => Some(
                 Expr::new(TypedExprNode::BinOp {
-                    left: Box::new(parts[0].clone()),
+                    left: Box::new(parts[0].duplicate()),
                     op: *op,
-                    right: Box::new(parts[1].clone()),
+                    right: Box::new(parts[1].duplicate()),
+                    obligation: crate::ccl::expr::CallObligation::default(),
                 })
                 .with_ty(ty.clone()),
             ),
@@ -1476,23 +1902,23 @@ fn read_back_application(input: &Expr, f: &Expr, ty: &Type) -> Option<Expr> {
         },
         TypedExprNode::Builtin(Builtin::Apply) => match &input.node {
             TypedExprNode::Tuple(parts) if parts.len() == 2 => Some(
-                read_back_application(&parts[0], &parts[1], ty).unwrap_or_else(|| {
-                    Expr::apply(parts[0].clone(), parts[1].clone()).with_ty(ty.clone())
+                read_back_application(vars, &parts[0], &parts[1], ty).unwrap_or_else(|| {
+                    Expr::apply(parts[0].duplicate(), parts[1].duplicate()).with_ty(ty.clone())
                 }),
             ),
             _ => None,
         },
         // A chain reads one step at a time, each step's reading the next one's input.
         TypedExprNode::Compose(elts) => {
-            let mut read = input.clone();
+            let mut read = input.duplicate();
             for step in elts {
-                read = read_at(&read, step);
+                read = read_at(vars, &read, step);
             }
             (read.ty != Type::Hole).then_some(read)
         }
         _ => {
             let (g, h) = zipped(f)?;
-            let (g, h) = (read_at(input, &g), read_at(input, &h));
+            let (g, h) = (read_at(vars, input, &g), read_at(vars, input, &h));
             let pair_ty = Type::Tuple(vec![g.ty.clone(), h.ty.clone()]);
             Some(Expr::new(TypedExprNode::Tuple(vec![g, h])).with_ty(pair_ty))
         }
@@ -1501,9 +1927,9 @@ fn read_back_application(input: &Expr, f: &Expr, ty: &Type) -> Option<Expr> {
 
 /// [`discharge_transparent_lets`] on a bare term, bottom-up so a chain of
 /// bindings collapses in one pass.
-fn discharge_transparent_lets_in_term(e: &Expr) -> Expr {
-    let mut out = e.clone();
-    out.map_children(|c| discharge_transparent_lets_in_term(&c));
+fn discharge_transparent_lets_in_term(vars: &mut dyn Vars, e: &Expr) -> Expr {
+    let mut out = e.duplicate();
+    out.map_children(|c| discharge_transparent_lets_in_term(vars, &c));
     if let TypedExprNode::Let {
         binding,
         bound_expr,
@@ -1511,8 +1937,8 @@ fn discharge_transparent_lets_in_term(e: &Expr) -> Expr {
     } = &out.node
         && binding.transparency == BindingTransparency::Transparent
     {
-        let mut body = body.as_ref().clone();
-        Subst::discharge_in_place(&mut body, &binding.name, bound_expr);
+        let mut body = body.as_ref().duplicate();
+        Subst::discharge_in_place_in(vars, &mut body, &binding.name, bound_expr);
         return body;
     }
     out
@@ -1526,7 +1952,12 @@ fn discharge_transparent_lets_in_term(e: &Expr) -> Expr {
 /// The post-pass check reconstructs a `let`'s type with this, and [`Expr::let_in`] and
 /// [`Expr::let_in_preserving`] stamp it, so a `let` a pass builds through them carries the type
 /// the check expects.
-pub(crate) fn closed_let_type(binding: &TypedBinding, bound_expr: &Expr, body_ty: Type) -> Type {
+pub(crate) fn closed_let_type(
+    vars: &mut dyn Vars,
+    binding: &TypedBinding,
+    bound_expr: &Expr,
+    body_ty: Type,
+) -> Type {
     if binding.transparency == BindingTransparency::Opaque
         || !crate::ccl::subst::type_free_vars(&body_ty).contains(&binding.name)
     {
@@ -1534,19 +1965,29 @@ pub(crate) fn closed_let_type(binding: &TypedBinding, bound_expr: &Expr, body_ty
     }
     // A type-level discharge. The template keeps its ids because a template is not a tree
     // node — it is cloned again at every read, and that read is where the sibling is minted.
-    Subst::discharge(&binding.name, predicate_term(bound_expr)).apply_type(&body_ty)
+    Subst::discharge(&binding.name, predicate_term(vars, bound_expr)).apply_type_in(vars, &body_ty)
 }
 
 /// Rename `binding` to a fresh binder of its kind ([`Name::refreshed`]) and rewrite the reads
 /// of it in `body`, the scope it binds, in terms and in type slots alike. A rewrite that moves
 /// a `let` binder into a scope another copy of it may already bind takes this step
 /// (`src/ccl/design/ir.md`, "Structured names and α-uniquification (Barendregt convention)").
-pub(crate) fn refresh_let_binder(binding: &mut TypedBinding, mut body: Expr) -> Expr {
+pub(crate) fn refresh_let_binder_in(
+    vars: &mut dyn Vars,
+    binding: &mut TypedBinding,
+    mut body: Expr,
+) -> Expr {
     let fresh = binding.name.refreshed();
     let old = std::mem::replace(&mut binding.name, fresh.clone());
     let read = Expr::var(fresh).with_ty(binding.ty.clone());
-    Subst::discharge_in_place(&mut body, &old, &read);
+    Subst::discharge_in_place_in(vars, &mut body, &old, &read);
     body
+}
+
+/// [`refresh_let_binder_in`] outside every typing run, through
+/// [`Closed`](crate::ccl::infer::solver::Closed).
+pub(crate) fn refresh_let_binder(binding: &mut TypedBinding, body: Expr) -> Expr {
+    refresh_let_binder_in(&mut Closed::default(), binding, body)
 }
 
 /// Debug-only invariant: no refinement predicate embedded in `ty` contains an
@@ -1626,9 +2067,9 @@ pub fn apply_function(expr: Expr, function: Expr, output_ty: Type) -> Expr {
 /// fan-out in the pipeline partitions its domain with the same encoding.
 pub fn synthesize_arm_predicate(guard: &Expr, prior: &[Expr]) -> Expr {
     let bool_ty = Type::Base(BaseType::Bool);
-    let mut pred = guard.clone();
+    let mut pred = guard.duplicate();
     for g in prior {
-        let mut neg = Expr::unary(UnaryOpKind::Not, g.clone());
+        let mut neg = Expr::unary(UnaryOpKind::Not, g.duplicate());
         neg.ty = bool_ty.clone();
         let mut conj = Expr::binop(pred, BinOpKind::BoolLogic(LogicKind::And), neg);
         conj.ty = bool_ty.clone();
@@ -1645,7 +2086,7 @@ fn is_trailing_nested_case(b: &Branch) -> bool {
         && matches!(&b.guard.node, TypedExprNode::Lit(Lit::Bool(true)))
         && matches!(
             &b.body.node,
-            TypedExprNode::Case { scrutinee: None, branches }
+            TypedExprNode::Case { scrutinee: None, branches, .. }
                 if branches.iter().all(|ib| ib.pattern.is_none())
         )
 }
@@ -1675,35 +2116,53 @@ pub fn flatten_trailing_value_case(mut branches: Vec<Branch>) -> Vec<Branch> {
 /// (`emit_compose`): a chain's domain is the head's domain, so the chain denotes
 /// a collection exactly when the head does. Mapping a function over a collection
 /// (`xs ≫ f`) leaves a collection; a chain of compute functions stays a compute function.
-pub fn typed_compose(elts: Vec<Expr>) -> Expr {
+pub fn typed_compose_in(vars: &mut dyn Vars, elts: Vec<Expr>) -> Expr {
     let fun_kind = match &elts[0].ty {
         Type::Fun { fun_kind, .. } => fun_kind.clone(),
         _ => crate::ccl::ty::FunKind::Compute,
     };
-    let ty = chain_type(&elts, fun_kind);
+    let ty = chain_type_in(vars, &elts, fun_kind);
     Expr::compose(elts).with_ty(ty)
+}
+
+/// [`typed_compose_in`] outside every typing run, through
+/// [`Closed`](crate::ccl::infer::solver::Closed).
+pub fn typed_compose(elts: Vec<Expr>) -> Expr {
+    typed_compose_in(&mut Closed::default(), elts)
 }
 
 /// The type of the chain `elts` at `fun_kind`, after inference, where every element's type is
 /// resolved: the head's domain, and the last morphism's codomain read at each position
 /// ([`chain_type_of`]).
-pub(crate) fn chain_type(elts: &[Expr], fun_kind: crate::ccl::ty::FunKind) -> Type {
+pub(crate) fn chain_type_in(
+    vars: &mut dyn Vars,
+    elts: &[Expr],
+    fun_kind: crate::ccl::ty::FunKind,
+) -> Type {
     let head_domain = elts[0].ty.domain().expect("a chain's head is a function");
     // Each morphism is read at what the one before it hands it: a generalized type is instantiated
     // there (`src/ccl/design/type-parameters.md`, "Generalized types").
     let mut reaching = head_domain.clone();
-    let mut last = elts[0].ty.clone();
+    let mut instances = Vec::with_capacity(elts.len());
     for e in elts {
-        last = crate::ccl::generalize::instantiate(&e.ty, &reaching);
-        reaching = last.codomain().expect("a chain's element is a function");
+        let instance = crate::ccl::generalize::instantiate(&e.ty, &reaching);
+        // Handed on by name: a dependent morphism's codomain reads its binder by index, which
+        // under the next morphism would read that one instead. The name is the position
+        // [`chain_type_at`] reads at the chain's input.
+        let morphism = crate::ccl::generalize::opened(&instance);
+        let codomain = morphism
+            .codomain()
+            .expect("a chain's element is a function");
+        reaching = crate::ccl::subst::open_codomain_in(vars, morphism, &codomain);
+        instances.push(instance);
     }
-    let last_codomain = last
-        .codomain()
-        .expect("a chain's last element is a function");
-    chain_type_of(
+    let last_codomain = reaching;
+    chain_type_at(
+        vars,
         elts,
+        &instances,
         Type::Fun {
-            name: None,
+            binder: crate::ccl::FunBinder::None,
             fun_kind,
             domain: Box::new(head_domain),
             codomain: Box::new(last_codomain),
@@ -1712,15 +2171,21 @@ pub(crate) fn chain_type(elts: &[Expr], fun_kind: crate::ccl::ty::FunKind) -> Ty
     )
 }
 
+/// [`chain_type_in`] outside every typing run, through
+/// [`Closed`](crate::ccl::infer::solver::Closed).
+pub(crate) fn chain_type(elts: &[Expr], fun_kind: crate::ccl::ty::FunKind) -> Type {
+    chain_type_in(&mut Closed::default(), elts, fun_kind)
+}
+
 /// `λ 𝑟 → 𝑟 ▷ head ▷ 𝑠₁ ▷ … ▷ 𝑠ₙ`: the value `head` holds at each position with `steps`
 /// applied, a collection over `head`'s domain at `head`'s kind. A view is written with its
 /// position bound, so a step whose type reads the position, as a history's does where the
 /// value it records depends on it, reads the lambda's binder
 /// (`src/ccl/design/ir.md`, "Every stored type is well-scoped"). The steps' types read the
 /// position by the name `head`'s type gives it. [`pointwise_view_parts`] reads one back.
-pub(crate) fn pointwise_view(head: Expr, steps: Vec<Expr>) -> Expr {
+pub(crate) fn pointwise_view(vars: &mut dyn Vars, head: Expr, steps: Vec<Expr>) -> Expr {
     let Type::Fun {
-        name,
+        binder,
         fun_kind,
         domain,
         codomain,
@@ -1729,25 +2194,26 @@ pub(crate) fn pointwise_view(head: Expr, steps: Vec<Expr>) -> Expr {
     else {
         panic!("a view reads a collection, got {}", head.ty)
     };
+    let name = binder.whole().cloned();
     let position = name
         .as_ref()
         .map_or_else(|| Name::fresh("__pos"), Name::refreshed);
-    let at_position = |ty: &Type| match &name {
-        Some(b) => Subst::rename(b.clone(), position.clone()).apply_type(ty),
+    let at_position = |vars: &mut dyn Vars, ty: &Type| match &name {
+        Some(b) => Subst::rename(b.clone(), position.clone()).apply_type_in(vars, ty),
         None => ty.clone(),
     };
     let named = Type::Fun {
-        name: Some(position.clone()),
+        binder: crate::ccl::FunBinder::Whole(position.clone()),
         fun_kind: fun_kind.clone(),
         domain: domain.clone(),
         codomain: codomain.clone(),
         capabilities: capabilities.clone(),
     };
-    let value = crate::ccl::subst::open_codomain(&named, &codomain);
+    let value = crate::ccl::subst::open_codomain_in(vars, &named, &codomain);
     let mut body =
         Expr::apply(Expr::var(&position).with_ty((*domain).clone()), head).with_ty(value);
     for mut step in steps {
-        step.ty = at_position(&step.ty);
+        step.ty = at_position(vars, &step.ty);
         let out = step
             .ty
             .codomain()
@@ -1758,11 +2224,11 @@ pub(crate) fn pointwise_view(head: Expr, steps: Vec<Expr>) -> Expr {
     // reads state a value that depends on the position alike.
     let ty = if crate::ccl::subst::type_free_vars(&body.ty).contains(&position) {
         let b = name.clone().unwrap_or_else(|| position.clone());
-        let value = Subst::rename(position.clone(), b.clone()).apply_type(&body.ty);
-        Type::pi_kinded(b, (*domain).clone(), value, fun_kind)
+        let value = Subst::rename(position.clone(), b.clone()).apply_type_in(vars, &body.ty);
+        Type::pi_kinded_in(vars, b, (*domain).clone(), value, fun_kind)
     } else {
         Type::Fun {
-            name: None,
+            binder: crate::ccl::FunBinder::None,
             fun_kind,
             domain: domain.clone(),
             codomain: Box::new(body.ty.clone()),
@@ -1775,7 +2241,10 @@ pub(crate) fn pointwise_view(head: Expr, steps: Vec<Expr>) -> Expr {
 /// The collection a [`pointwise_view`] reads and the steps it applies, in order; `None` where
 /// `e` is not one.
 pub(crate) fn pointwise_view_parts(e: &Expr) -> Option<(&Expr, Vec<&Expr>)> {
-    let TypedExprNode::Lambda { param, body } = &e.node else {
+    let TypedExprNode::Lambda { params, body } = &e.node else {
+        return None;
+    };
+    let [param] = params.as_slice() else {
         return None;
     };
     let mut steps = Vec::new();
@@ -1808,10 +2277,13 @@ pub(crate) struct LoopParts<'a> {
 /// The parts of the loop `e` is ([`LoopParts`]); `None` where it is not one.
 pub(crate) fn loop_parts(e: &Expr) -> Option<LoopParts<'_>> {
     let TypedExprNode::Lambda {
-        param: position,
+        params: positions,
         body: step_at,
     } = &e.node
     else {
+        return None;
+    };
+    let [position] = positions.as_slice() else {
         return None;
     };
     let TypedExprNode::Apply {
@@ -1822,10 +2294,13 @@ pub(crate) fn loop_parts(e: &Expr) -> Option<LoopParts<'_>> {
         return None;
     };
     let TypedExprNode::Lambda {
-        param: element,
+        params: elements,
         body,
     } = &step.node
     else {
+        return None;
+    };
+    let [element] = elements.as_slice() else {
         return None;
     };
     let TypedExprNode::Apply {
@@ -1849,7 +2324,12 @@ pub(crate) fn loop_parts(e: &Expr) -> Option<LoopParts<'_>> {
 /// `source` and `step`: a collection over `source`'s domain at `source`'s kind, its position
 /// named `position` or freshly and typed at that domain, and dependent where the value `step`
 /// makes reads it.
-pub(crate) fn indexed_loop(position: Option<Name>, source: Expr, step: Expr) -> Expr {
+pub(crate) fn indexed_loop_in(
+    vars: &mut dyn Vars,
+    position: Option<Name>,
+    source: Expr,
+    step: Expr,
+) -> Expr {
     // A channel is read through its read view, the collection it assembles to.
     let Type::Fun {
         fun_kind,
@@ -1861,6 +2341,7 @@ pub(crate) fn indexed_loop(position: Option<Name>, source: Expr, step: Expr) -> 
         panic!("a loop runs over a collection, got {}", source.ty)
     };
     let position = TypedBinding {
+        parameter_mode: Default::default(),
         name: position.unwrap_or_else(Name::iter_record),
         occurrence: Occurrence::mint(),
         ty: (*domain).clone(),
@@ -1869,53 +2350,66 @@ pub(crate) fn indexed_loop(position: Option<Name>, source: Expr, step: Expr) -> 
         site: None,
     };
     let named = Type::Fun {
-        name: Some(position.name.clone()),
+        binder: crate::ccl::FunBinder::Whole(position.name.clone()),
         fun_kind: fun_kind.clone(),
         domain: domain.clone(),
         codomain: codomain.clone(),
         capabilities: crate::ccl::capabilities::Capabilities::none(),
     };
-    let item = crate::ccl::subst::open_codomain(&named, &codomain);
+    let item = crate::ccl::subst::open_codomain_in(vars, &named, &codomain);
     let read = Expr::apply(
         Expr::var(&position.name).with_ty(position.ty.clone()),
         source,
     )
     .with_ty(item);
-    let value = match step.ty.peel_refinements() {
-        Type::Fun {
-            name: Some(x),
-            codomain,
-            ..
-        } => crate::ccl::subst::discharge_codomain(x, &read, codomain),
-        Type::Fun { codomain, .. } => (**codomain).clone(),
-        other => panic!("a loop's step is a function, got {other}"),
-    };
-    let ty = Type::pi_if_dependent(position.name.clone(), *domain, value.clone(), fun_kind);
+    let value = applied_type_in(vars, &step.ty, &read);
+    let ty = Type::fun_over_in(
+        vars,
+        position.name.clone(),
+        *domain,
+        value.clone(),
+        fun_kind,
+    );
     let body = Expr::apply(read, step).with_ty(value);
-    let TypedExprNode::Lambda { param, body } =
+    let TypedExprNode::Lambda { mut params, body } =
         Expr::lambda(position.name, position.occurrence, Type::Hole, body).node
     else {
         unreachable!("Expr::lambda builds a Lambda")
     };
-    Expr::new(TypedExprNode::Lambda {
-        param: TypedBinding {
-            ty: position.ty,
-            ..param
-        },
-        body,
-    })
-    .with_ty(ty)
+    params[0].ty = position.ty;
+    Expr::new(TypedExprNode::Lambda { params, body }).with_ty(ty)
 }
 
+/// The result of a function at `argument`, including its dependent codomain.
+pub(crate) fn applied_type(function: &Type, argument: &Expr) -> Type {
+    applied_type_in(&mut Closed::default(), function, argument)
+}
+
+/// [`applied_type`], reading the variables the function's type holds through `vars`.
+pub(crate) fn applied_type_in(vars: &mut dyn Vars, function: &Type, argument: &Expr) -> Type {
+    match function.read_view().peel_refinements() {
+        Type::Fun {
+            binder, codomain, ..
+        } => crate::ccl::subst::discharge_at_binder_in(vars, binder, argument, codomain),
+        other => panic!("an applied value is a function, got {other}"),
+    }
+}
+
+/// [`indexed_loop_in`] outside every typing run, through
+/// [`Closed`](crate::ccl::infer::solver::Closed).
+pub(crate) fn indexed_loop(position: Option<Name>, source: Expr, step: Expr) -> Expr {
+    indexed_loop_in(&mut Closed::default(), position, source, step)
+}
 /// The loop `e` ([`loop_parts`]) taken apart: its position binder, its source and its step,
 /// with `e`'s own node otherwise dropped. `Err(e)` where `e` is not a loop.
 pub(crate) fn into_loop(e: Expr) -> Result<(TypedBinding, Expr, Expr), Box<Expr>> {
     if loop_parts(&e).is_none() {
         return Err(Box::new(e));
     }
-    let TypedExprNode::Lambda { param, body } = e.node else {
+    let TypedExprNode::Lambda { params, body } = e.node else {
         unreachable!("loop_parts matched a Lambda")
     };
+    let [param] = <[TypedBinding; 1]>::try_from(params).expect("loop_parts matched one position");
     let TypedExprNode::Apply { argument, function } = body.node else {
         unreachable!("loop_parts matched an Apply")
     };
@@ -1930,9 +2424,15 @@ pub(crate) fn into_loop(e: Expr) -> Result<(TypedBinding, Expr, Expr), Box<Expr>
 
 /// The chain `elts` typed `ty`, where `ty` is the type a site states for it
 /// ([`chain_type_of`]).
-pub(crate) fn chain_typed(elts: Vec<Expr>, ty: Type) -> Expr {
-    let ty = chain_type_of(&elts, ty);
+pub(crate) fn chain_typed_in(vars: &mut dyn Vars, elts: Vec<Expr>, ty: Type) -> Expr {
+    let ty = chain_type_of(vars, &elts, ty);
     Expr::compose(elts).with_ty(ty)
+}
+
+/// [`chain_typed_in`] outside every typing run, through
+/// [`Closed`](crate::ccl::infer::solver::Closed).
+pub(crate) fn chain_typed(elts: Vec<Expr>, ty: Type) -> Expr {
+    chain_typed_in(&mut Closed::default(), elts, ty)
 }
 
 /// `stated`, the type a site gives the chain `elts` from its ends, unless the last morphism is
@@ -1945,55 +2445,77 @@ pub(crate) fn chain_typed(elts: Vec<Expr>, ty: Type) -> Expr {
 /// Leading steps that map each position to itself drop out of the read; where every step of
 /// the prefix does, the chain keeps `𝑓`'s binder and codomain. Every other chain is typed by
 /// its ends, so `stated` stands.
-pub(crate) fn chain_type_of(elts: &[Expr], stated: Type) -> Type {
-    let Some(last) = elts.last() else {
+pub(crate) fn chain_type_of(vars: &mut dyn Vars, elts: &[Expr], stated: Type) -> Type {
+    let types: Vec<Type> = elts
+        .iter()
+        .map(|e| crate::ccl::generalize::opened(&e.ty).clone())
+        .collect();
+    chain_type_at(vars, elts, &types, stated)
+}
+
+/// The chain's type with its last morphism stated at `last_type`. A contribution's
+/// fed value and row share the prefix but can state different codomains.
+pub(crate) fn chain_type_with_last(elts: &[Expr], last_type: &Type, stated: Type) -> Type {
+    let mut types: Vec<Type> = elts
+        .iter()
+        .map(|e| crate::ccl::generalize::opened(&e.ty).clone())
+        .collect();
+    if let Some(last) = types.last_mut() {
+        *last = crate::ccl::generalize::opened(last_type).clone();
+    }
+    chain_type_at(&mut Closed::default(), elts, &types, stated)
+}
+
+/// [`chain_type_of`] with each morphism read at `types`, one per element: what it is where the
+/// chain applies it, a generalized type instantiated at what the morphism before it hands it.
+fn chain_type_at(vars: &mut dyn Vars, elts: &[Expr], types: &[Type], stated: Type) -> Type {
+    let (Some(last), Some(last_ty)) = (elts.last(), types.last()) else {
         return stated;
     };
+    let last_ty = crate::ccl::generalize::opened(last_ty);
     let (
         Type::Fun {
-            name: stated_name,
+            binder: stated_name,
             fun_kind,
             domain,
             ..
         },
         Some(last_cod),
-    ) = (
-        stated.peel_refinements(),
-        last.ty.peel_refinements().codomain(),
-    )
+    ) = (stated.peel_refinements(), last_ty.codomain())
     else {
         return stated;
     };
-    let named: Vec<Option<(Name, Type)>> = elts
+    let named: Vec<Option<(Name, Type)>> = types
         .iter()
-        .map(|e| match e.ty.peel_refinements() {
+        .map(|t| match crate::ccl::generalize::opened(t) {
             Type::Fun {
-                name: Some(b),
+                binder: crate::ccl::FunBinder::Whole(b),
                 domain,
                 ..
             } => Some((b.clone(), (**domain).clone())),
             _ => None,
         })
         .collect();
-    let opened = crate::ccl::subst::open_codomain(&last.ty, &last_cod);
+    let opened = crate::ccl::subst::open_codomain_in(vars, last_ty, &last_cod);
     let reads_a_position = named
         .iter()
         .flatten()
         .any(|(b, _)| crate::ccl::subst::type_free_vars(&opened).contains(b));
     if !reads_a_position {
-        return without_unread_binder(stated, elts);
+        return without_unread_binder(stated, elts, types);
     }
-    let position = chain_input_binder(elts, stated_name.as_ref(), &named);
+    let position = chain_input_binder(elts, stated_name.whole(), &named);
     // The reads are minted for the last morphism, whose codomain they restate.
     let _g = crate::ccl::provenance::enter(
         last.node_id(),
         "ccl_utils.chain_type",
         crate::ccl::provenance::Nature::Machinery,
     );
-    let cod = over_input(elts, &named, &position, domain, opened);
+    let cod = over_input(vars, elts, &named, &position, domain, opened);
     without_unread_binder(
-        Type::pi_kinded(position, (**domain).clone(), cod, fun_kind.clone()),
+        Type::pi_kinded_in(vars, position, (**domain).clone(), cod, fun_kind.clone()),
         elts,
+        types,
     )
 }
 
@@ -2025,9 +2547,9 @@ pub(crate) fn chain_input_binder(
 /// `stated` without its binder where nothing reads it: not its codomain, which reads it by
 /// index, and not the chain's morphisms, typed under it by name where the head does not bind
 /// that name itself. A binder no type reads is no part of the chain's type.
-fn without_unread_binder(stated: Type, elts: &[Expr]) -> Type {
+fn without_unread_binder(stated: Type, elts: &[Expr], types: &[Type]) -> Type {
     let Type::Fun {
-        name: Some(k),
+        binder: crate::ccl::FunBinder::Whole(k),
         fun_kind,
         domain,
         codomain,
@@ -2036,8 +2558,8 @@ fn without_unread_binder(stated: Type, elts: &[Expr]) -> Type {
     else {
         return stated;
     };
-    let head_binds = elts.first().is_some_and(
-        |head| matches!(head.ty.peel_refinements(), Type::Fun { name: Some(h), .. } if h == k),
+    let head_binds = types.first().is_some_and(
+        |head| matches!(crate::ccl::generalize::opened(head), Type::Fun { binder: crate::ccl::FunBinder::Whole(h), .. } if h == k),
     );
     if crate::ccl::subst::references_enclosing_function(codomain)
         || (!head_binds && elts.iter().any(|e| is_free(k, e)))
@@ -2045,7 +2567,7 @@ fn without_unread_binder(stated: Type, elts: &[Expr]) -> Type {
         return stated;
     }
     Type::Fun {
-        name: None,
+        binder: crate::ccl::FunBinder::None,
         fun_kind: fun_kind.clone(),
         domain: domain.clone(),
         codomain: codomain.clone(),
@@ -2059,6 +2581,7 @@ fn without_unread_binder(stated: Type, elts: &[Expr]) -> Type {
 /// (`src/ccl/design/type-inference.md`, "A chain names each position"). A codomain not
 /// resolved yet reads them inside a variable, and the discharge suspends on it.
 pub(crate) fn over_input(
+    vars: &mut dyn Vars,
     elts: &[Expr],
     binders: &[Option<(Name, Type)>],
     position: &Name,
@@ -2074,8 +2597,11 @@ pub(crate) fn over_input(
             continue;
         }
         // In the spelling a term a substitution puts into a type takes ([`predicate_term`]).
-        let at = predicate_term(&read_at_position(&elts[..i], position, first_dom, dom));
-        cod = Subst::discharge(b.clone(), at).apply_type(&cod);
+        let at = {
+            let read = read_at_position(vars, &elts[..i], position, first_dom, dom);
+            predicate_term(vars, &read)
+        };
+        cod = Subst::discharge(b.clone(), at).apply_type_in(vars, &cod);
     }
     cod
 }
@@ -2085,6 +2611,7 @@ pub(crate) fn over_input(
 /// each position"). Leading steps that map each position to itself drop out
 /// ([`maps_each_position_to_itself`]); where every step does, the input is `position`.
 pub(crate) fn read_at_position(
+    vars: &mut dyn Vars,
     prefix: &[Expr],
     position: &Name,
     first_dom: &Type,
@@ -2105,15 +2632,15 @@ pub(crate) fn read_at_position(
             // morphism's own binder, the head's when the prefix starts at it, that read would be
             // captured. Closing `item` over the binder leaves the name a spelling, so a fresh
             // one keeps the type it states.
-            let stated = match Type::fun_like(&many[0].ty, head_domain, item.clone()) {
+            let stated = match Type::fun_like_in(vars, &many[0].ty, head_domain, item.clone()) {
                 Type::Fun {
-                    name: Some(b),
+                    binder: crate::ccl::FunBinder::Whole(b),
                     fun_kind,
                     domain,
                     codomain,
                     capabilities,
                 } => Type::Fun {
-                    name: Some(b.refreshed()),
+                    binder: crate::ccl::FunBinder::Whole(b.refreshed()),
                     fun_kind,
                     domain,
                     codomain,
@@ -2145,24 +2672,30 @@ pub(crate) fn maps_each_position_to_itself(e: &Expr) -> bool {
 }
 
 /// Build a [`TypedExprNode::Compose`] typed `Fun(first-domain, last-codomain)`, reading each
-/// end through its read view ([`Type::read_view`]), so a chain headed by a feed handle types as
-/// the collection the handle reads as. A `Hole` here means a genuinely untyped input (the
+/// end through its read view ([`Type::read_view`]), so a chain headed by a feed place types as
+/// the collection the place reads as. A `Hole` here means a genuinely untyped input (the
 /// untyped-mode pipeline); `channelize`'s debug residue assert and the strict wall backstop the
 /// typed mode.
-pub(crate) fn compose_typed_or_hole(elts: Vec<Expr>) -> Expr {
+pub(crate) fn compose_typed_or_hole_in(vars: &mut dyn Vars, elts: Vec<Expr>) -> Expr {
     let d = elts.first().and_then(|e| e.ty.read_view().domain());
     let c = elts.last().and_then(|e| e.ty.read_view().codomain());
     // `fun_like`, not `Type::fun`: the chain is the head read through the rest, so it is a
-    // collection exactly when the head is. The head is routinely a feed handle that
+    // collection exactly when the head is. The head is routinely a feed place that
     // `channelize` has not yet turned into a `Type::Fun`, which `fun_like` reads as the read
     // view it states.
     match (d, c) {
         (Some(d), Some(c)) => {
-            let stated = Type::fun_like(&elts[0].ty, d, c);
-            chain_typed(elts, stated)
+            let stated = Type::fun_like_in(vars, &elts[0].ty, d, c);
+            chain_typed_in(vars, elts, stated)
         }
         _ => Expr::compose(elts).with_ty(Type::Hole),
     }
+}
+
+/// [`compose_typed_or_hole_in`] outside every typing run, through
+/// [`Closed`](crate::ccl::infer::solver::Closed).
+pub(crate) fn compose_typed_or_hole(elts: Vec<Expr>) -> Expr {
+    compose_typed_or_hole_in(&mut Closed::default(), elts)
 }
 
 /// Construct the trivially-true predicate `λ _ → true` over the given domain,
@@ -2258,8 +2791,14 @@ pub fn make_iterate(predicate: Expr) -> Expr {
 /// Chain-head iteration is the separate [`make_iterate`] form.
 ///
 /// [`typecheck`]: crate::ccl::infer::typecheck
+pub fn make_restrict_in(vars: &mut dyn Vars, predicate: Expr, upstream: Expr) -> Expr {
+    make_restrict_stating(vars, predicate.duplicate(), predicate, upstream)
+}
+
+/// [`make_restrict_in`] outside every typing run, through
+/// [`Closed`](crate::ccl::infer::solver::Closed).
 pub fn make_restrict(predicate: Expr, upstream: Expr) -> Expr {
-    make_restrict_stating(predicate.clone(), predicate, upstream)
+    make_restrict_in(&mut Closed::default(), predicate, upstream)
 }
 
 /// [`make_restrict`] applying `predicate` while the refinement states `stated`.
@@ -2267,7 +2806,12 @@ pub fn make_restrict(predicate: Expr, upstream: Expr) -> Expr {
 /// Planning applies a predicate it has planned and states it as compiled
 /// (`src/ccl/design/optimization.md`, "Planning a lifted term"). The two denote one function,
 /// so `stated` also supplies the domain.
-pub fn make_restrict_stating(stated: Expr, predicate: Expr, upstream: Expr) -> Expr {
+pub fn make_restrict_stating(
+    vars: &mut dyn Vars,
+    stated: Expr,
+    predicate: Expr,
+    upstream: Expr,
+) -> Expr {
     let domain = stated
         .ty
         .domain()
@@ -2285,7 +2829,10 @@ pub fn make_restrict_stating(stated: Expr, predicate: Expr, upstream: Expr) -> E
         {
             // A binder name is a spelling, as a dependent tuple's component names are, so two
             // domains spelled under different binders are one domain.
-            let (u, d) = (strip_refinements(&upstream_dom), strip_refinements(&domain));
+            let (u, d) = (
+                strip_refinements_in(vars, &upstream_dom),
+                strip_refinements_in(vars, &domain),
+            );
             u.without_pi_names() == d.without_pi_names()
                 || (matches!(u, Type::WitnessRef(_)) && matches!(d, Type::WitnessRef(_)))
         },
@@ -2306,7 +2853,7 @@ pub fn make_restrict_stating(stated: Expr, predicate: Expr, upstream: Expr) -> E
         domain.clone(),
         Refinement::born(Rc::new(bare_predicate_of_fn(&domain, stated))),
     );
-    let refined_collection = Type::fun_like(&upstream_ty, refined_dom, value_ty);
+    let refined_collection = Type::fun_like_in(vars, &upstream_ty, refined_dom, value_ty);
     // The transformer node `restrict(p) : (D ⤇ T) ⇒ ({d : D | p(d)} ⤇ T)`.
     let restrict = apply_primitive(
         predicate,
@@ -2335,7 +2882,7 @@ pub fn make_restrict_stating(stated: Expr, predicate: Expr, upstream: Expr) -> E
 /// rather than replacing them; see there for how the rewrite is threaded down the
 /// combinator's function spine so the post-planning `typecheck` reconstructs it.
 /// No runtime node is added (the combinators are type-level).
-pub fn refine_extent(morphism: Expr, bare_predicate: &Expr) -> Expr {
+pub fn refine_extent(vars: &mut dyn Vars, morphism: Expr, bare_predicate: &Expr) -> Expr {
     let Type::Fun {
         domain, codomain, ..
     } = &morphism.ty
@@ -2351,7 +2898,7 @@ pub fn refine_extent(morphism: Expr, bare_predicate: &Expr) -> Expr {
         refine_with_bare((**domain).clone(), bare_predicate),
         refine_with_bare((**codomain).clone(), bare_predicate),
     );
-    set_extent(morphism, d, c)
+    set_extent(vars, morphism, d, c)
 }
 
 /// Re-stamp a morphism `D ⇒ _`'s codomain to `new_codomain`, yielding
@@ -2367,23 +2914,28 @@ pub fn refine_extent(morphism: Expr, bare_predicate: &Expr) -> Expr {
 /// the new result must be threaded all the way down the spine, not just onto
 /// the outermost node — otherwise the post-planning `typecheck` sees an
 /// internally-inconsistent node it cannot reconstruct.
-pub fn set_codomain(morphism: Expr, new_codomain: Type) -> Expr {
+pub fn set_codomain(vars: &mut dyn Vars, morphism: Expr, new_codomain: Type) -> Expr {
     let domain = morphism
         .ty
         .domain()
         .expect("morphism must be a function type")
         .clone();
-    set_extent(morphism, domain, new_codomain)
+    set_extent(vars, morphism, domain, new_codomain)
 }
 
 /// Re-stamp a morphism's whole extent — domain and codomain — threading the new
 /// type down the combinator's function spine. See [`set_codomain`], which fixes
 /// the domain, and [`refine_extent`], which refines both.
-pub fn set_extent(mut morphism: Expr, domain: Type, new_codomain: Type) -> Expr {
+pub fn set_extent(
+    vars: &mut dyn Vars,
+    mut morphism: Expr,
+    domain: Type,
+    new_codomain: Type,
+) -> Expr {
     // `fun_like`: a codomain-only rewrite must not flip the kind or drop
     // its Pi binder — restamping an iteration source's codomain leaves it the
     // same collection.
-    let new_ty = Type::fun_like(&morphism.ty, domain, new_codomain);
+    let new_ty = Type::fun_like_in(vars, &morphism.ty, domain, new_codomain);
     // Construction-time contract, not a user error: a non-`Apply` morphism
     // has no spine to restamp, and silently restamping only the outer type
     // would hand the post-planning typecheck an internally-inconsistent node
@@ -2391,7 +2943,7 @@ pub fn set_extent(mut morphism: Expr, domain: Type, new_codomain: Type) -> Expr 
     let TypedExprNode::Apply { function, .. } = &mut morphism.node else {
         unreachable!("set_codomain: morphism must be an applied combinator");
     };
-    restamp_spine_result(function, new_ty.clone());
+    restamp_spine_result(vars, function, new_ty.clone());
     morphism.ty = new_ty;
     morphism
 }
@@ -2400,15 +2952,15 @@ pub fn set_extent(mut morphism: Expr, domain: Type, new_codomain: Type) -> Expr 
 /// `new_result` (the rewritten morphism type), recursing down the function
 /// spine of an applied combinator so the leaf builtin — which the Check pass
 /// rebuilds from — agrees. See [`set_codomain`].
-fn restamp_spine_result(node: &mut Expr, new_result: Type) {
+fn restamp_spine_result(vars: &mut dyn Vars, node: &mut Expr, new_result: Type) {
     let domain = node
         .ty
         .domain()
         .expect("combinator node must be a function type")
         .clone();
-    let new_ty = Type::fun_like(&node.ty, domain, new_result);
+    let new_ty = Type::fun_like_in(vars, &node.ty, domain, new_result);
     if let TypedExprNode::Apply { function, .. } = &mut node.node {
-        restamp_spine_result(function, new_ty.clone());
+        restamp_spine_result(vars, function, new_ty.clone());
     }
     node.ty = new_ty;
 }
@@ -2499,7 +3051,7 @@ pub fn refined_data_fun(
     // source, so nothing ever told it whether it was a sum and materialization decided from
     // the domain.
     Type::Fun {
-        name: None,
+        binder: crate::ccl::FunBinder::None,
         fun_kind,
         domain: Box::new(Type::refined_one(
             base_domain,
@@ -2535,12 +3087,12 @@ pub fn refined_data_fun(
 /// - "look *past* the outer layers" — what a shape test wants, since a refinement is
 ///   not part of the shape: [`Type::peel_refinements`](crate::ccl::Type::peel_refinements),
 ///   which borrows rather than dropping.
-pub(crate) fn strip_refinements(ty: &Type) -> Type {
+pub(crate) fn strip_refinements_in(vars: &mut dyn Vars, ty: &Type) -> Type {
     match ty {
         // Annotation-position only, and structural: keep the wrapper and strip
         // inside it, so a bounded annotation's bound is stripped like any other.
-        Type::BoundedHole(t) => Type::BoundedHole(Box::new(strip_refinements(t))),
-        Type::Refinement(base, _) => strip_refinements(base),
+        Type::BoundedHole(t) => Type::BoundedHole(Box::new(strip_refinements_in(vars, t))),
+        Type::Refinement(base, _) => strip_refinements_in(vars, base),
         // The **witnesses' type kinds are left alone** (they ride the `kind` `fun_like`
         // copies).
         // A sum's candidates are domains, and the Σ rules match them by value, so two
@@ -2551,60 +3103,77 @@ pub(crate) fn strip_refinements(ty: &Type) -> Type {
         // incidental spelling.
         Type::Fun {
             domain, codomain, ..
-        } => Type::fun_like(ty, strip_refinements(domain), strip_refinements(codomain)),
-        Type::Tuple(ts) => Type::Tuple(ts.iter().map(strip_refinements).collect()),
-        Type::OpenTuple(ts) => Type::OpenTuple(ts.iter().map(strip_refinements).collect()),
+        } => {
+            let domain = strip_refinements_in(vars, domain);
+            let codomain = strip_refinements_in(vars, codomain);
+            Type::fun_like_in(vars, ty, domain, codomain)
+        }
+        Type::Tuple(ts) => Type::Tuple(ts.iter().map(|x| strip_refinements_in(vars, x)).collect()),
+        Type::OpenTuple(ts) => {
+            Type::OpenTuple(ts.iter().map(|x| strip_refinements_in(vars, x)).collect())
+        }
         // Stripping may remove every reference back, and the constructor then gives
         // the plain tuple.
-        Type::DepTuple(cs) => Type::dep_tuple(
-            cs.iter()
-                .map(|(n, t)| (n.clone(), strip_refinements(t)))
-                .collect(),
-        ),
+        Type::DepTuple(cs) => {
+            let components = cs
+                .iter()
+                .map(|(n, t)| (n.clone(), strip_refinements_in(vars, t)))
+                .collect();
+            Type::dep_tuple_in(vars, components)
+        }
         Type::Family { binders, body } => Type::Family {
             binders: binders
                 .iter()
-                .map(|(n, t)| (n.clone(), strip_refinements(t)))
+                .map(|(n, t)| (n.clone(), strip_refinements_in(vars, t)))
                 .collect(),
-            body: Box::new(strip_refinements(body)),
+            body: Box::new(strip_refinements_in(vars, body)),
         },
         Type::Record(fs) => Type::Record(
             fs.iter()
-                .map(|(n, t)| (n.clone(), strip_refinements(t)))
+                .map(|(n, t)| (n.clone(), strip_refinements_in(vars, t)))
                 .collect(),
         ),
         Type::Variant(tags, openness) => Type::Variant(
             tags.iter()
-                .map(|(k, t)| (k.clone(), strip_refinements(t)))
+                .map(|(k, t)| (k.clone(), strip_refinements_in(vars, t)))
                 .collect(),
             *openness,
         ),
         Type::History {
             function,
             history_kind,
-        } => Type::history_over(strip_refinements(function), *history_kind),
+        } => Type::history_over(strip_refinements_in(vars, function), *history_kind),
         Type::Base(_)
         | Type::UIntRange(_)
         | Type::Hole
         | Type::SharedHole(_)
-        | Type::BarrierVar(_)
+        | Type::BarrierHole(_)
         | Type::Infer(_)
         | Type::DataSource(_)
+        | Type::Undetermined(_)
         | Type::ChanDom(..)
         | Type::WitnessRef(_)
         | Type::WitnessProjection(_)
         | Type::Param(_)
         | Type::FamilyApp(_)
-        | Type::Txn => ty.clone(),
-        Type::Poly(poly) => Type::Poly(Rc::new(poly.map_types(strip_refinements))),
-        Type::Nominal(decl, args) => {
-            Type::Nominal(decl.clone(), args.iter().map(strip_refinements).collect())
-        }
+        | Type::Txn(_) => ty.clone(),
+        Type::Poly(poly) => Type::Poly(Rc::new(poly.map_types(|x| strip_refinements_in(vars, x)))),
+        Type::Nominal(decl, args) => Type::Nominal(
+            decl.clone(),
+            args.iter().map(|x| strip_refinements_in(vars, x)).collect(),
+        ),
         // Stripped, the two sides may agree, and then they are one argument.
-        Type::Split { input, output } => {
-            crate::ccl::nominal::split(strip_refinements(input), strip_refinements(output))
-        }
+        Type::Split { input, output } => crate::ccl::nominal::split(
+            strip_refinements_in(vars, input),
+            strip_refinements_in(vars, output),
+        ),
     }
+}
+
+/// [`strip_refinements_in`] outside every typing run, through
+/// [`Closed`](crate::ccl::infer::solver::Closed).
+pub(crate) fn strip_refinements(ty: &Type) -> Type {
+    strip_refinements_in(&mut Closed::default(), ty)
 }
 
 /// The **bare** boolean form of a point-free predicate function `p : D ⇒ Bool`:
@@ -2635,15 +3204,15 @@ pub fn bare_predicate_of_fn(base: &Type, predicate: Expr) -> Expr {
 /// left the recorded type disagreeing with the post-pass typecheck's
 /// reconstruction (value-refinements ∪ target-refinements). Deriving both slots from
 /// the term repairs both at once.
-pub fn canonicalize_cast_types(expr: &mut Expr) {
-    expr.walk_children_mut(canonicalize_cast_types);
+pub fn canonicalize_cast_types(vars: &mut dyn Vars, expr: &mut Expr) {
+    expr.walk_children_mut(|x| canonicalize_cast_types(vars, x));
     match &expr.node {
         TypedExprNode::Cast { .. } => {
             let view = expr.ty.clone();
             if let TypedExprNode::Cast { value, target } = &mut expr.node {
-                let born = std::mem::replace(target, Type::Hole);
-                *target = canonical_cast_ty(&born, None, view.clone());
-                expr.ty = canonical_cast_ty(&born, Some(&value.ty), view);
+                let (born, result) = canonical_cast_types(vars, target, &value.ty, view);
+                *target = born;
+                expr.ty = result;
             }
         }
         // A chain's type is derived from its ends (`emit_compose`): the domain
@@ -2678,6 +3247,20 @@ pub fn canonicalize_cast_types(expr: &mut Expr) {
     }
 }
 
+/// A cast's target and result at `view`'s shape, with the target's own filter and the
+/// value's preceding restrictions retained in their respective slots.
+pub(crate) fn canonical_cast_types(
+    vars: &mut dyn Vars,
+    born: &Type,
+    value: &Type,
+    view: Type,
+) -> (Type, Type) {
+    (
+        canonical_cast_ty(vars, born, None, view.clone()),
+        canonical_cast_ty(vars, born, Some(value), view),
+    )
+}
+
 /// The canonical type of a `Cast` node: the `view`'s shape and bases (the
 /// coalesced view at inference time; the rebuilt type after a rebuild pass),
 /// carrying the refinements the **term** determines — the value's own domain refinements
@@ -2688,7 +3271,7 @@ pub fn canonicalize_cast_types(expr: &mut Expr) {
 /// top of whatever its value already established, and both parts are fixed by
 /// the term — the born refinements when the cast was written (lowering's filter, a
 /// group-by's key equation), the value's refinements by the value's own type, which
-/// is already canonical by induction (both callers walk bottom-up). The graph
+/// is already canonical by induction (callers walk bottom-up). The graph
 /// view of the same position accumulates the same union on the ordinary route
 /// — `emit_cast` rebuilds the value's own domain, which is how the value's
 /// refinements flow in — but
@@ -2714,12 +3297,17 @@ pub fn canonicalize_cast_types(expr: &mut Expr) {
 /// type's own domain position
 /// (`src/ccl/design/type-inference.md`, "4.6 Data vs compute functions"), so a view keeps
 /// the slot it has.
-pub(crate) fn canonical_cast_ty(born: &Type, value_ty: Option<&Type>, view: Type) -> Type {
-    let at_born_answer = |mut t: Type| {
+pub(crate) fn canonical_cast_ty(
+    vars: &mut dyn Vars,
+    born: &Type,
+    value_ty: Option<&Type>,
+    view: Type,
+) -> Type {
+    let at_born_answer = |vars: &dyn Vars, mut t: Type| {
         if let (Some(b), Type::Fun { fun_kind, .. }) = (born.fun_kind(), &mut t)
-            && b.resolved().is_data() != fun_kind.resolved().is_data()
+            && b.resolved_in(vars).is_data() != fun_kind.resolved_in(vars).is_data()
         {
-            *fun_kind = if b.resolved().is_data() {
+            *fun_kind = if b.resolved_in(vars).is_data() {
                 crate::ccl::ty::FunKind::Data(None)
             } else {
                 crate::ccl::ty::FunKind::Compute
@@ -2729,10 +3317,10 @@ pub(crate) fn canonical_cast_ty(born: &Type, value_ty: Option<&Type>, view: Type
     };
     let born_refinements = match born.domain() {
         Some(d) => d.refinements().to_vec(),
-        None => return at_born_answer(view),
+        None => return at_born_answer(vars, view),
     };
     let Some(view_dom) = view.domain() else {
-        return at_born_answer(view);
+        return at_born_answer(vars, view);
     };
     // The term-determined refinement set: value's domain refinements (type position
     // only) ∪ born refinements.
@@ -2749,16 +3337,18 @@ pub(crate) fn canonical_cast_ty(born: &Type, value_ty: Option<&Type>, view: Type
             .iter()
             .all(|r| canon_refinements.contains(r));
     if same {
-        return at_born_answer(view);
+        return at_born_answer(vars, view);
     }
     let cod = view
         .codomain()
         .expect("a type with a domain has a codomain");
-    at_born_answer(Type::fun_like(
+    let rebuilt = Type::fun_like_in(
+        vars,
         &view,
         Type::refined(view_dom.peel_refinements().clone(), canon_refinements),
         cod,
-    ))
+    );
+    at_born_answer(vars, rebuilt)
 }
 
 /// Wrap `base` in a fresh `Type::Refinement` whose bare predicate filters the
@@ -2769,7 +3359,7 @@ pub(crate) fn refine_with(base: Type, predicate: &Expr) -> Type {
     if is_trivially_true_predicate(predicate) {
         return base;
     }
-    let bare = bare_predicate_of_fn(&base, predicate.clone());
+    let bare = bare_predicate_of_fn(&base, predicate.duplicate());
     Type::refined_one(base, Refinement::born(Rc::new(bare)))
 }
 
@@ -2781,6 +3371,17 @@ pub fn is_trivially_true_bare_predicate(bare: &Expr) -> bool {
     matches!(&bare.node, TypedExprNode::Apply { argument, function }
         if matches!(&argument.node, TypedExprNode::Var(n) if n.is_elem())
             && is_trivially_true_predicate(function))
+}
+
+/// Is `bare` constant in the element, `__elem ▷ (𝑔 ▷ const)`? A domain refined by one keeps
+/// every element or none, which is how a branch condition restricts its collection.
+pub fn is_element_constant_bare_predicate(bare: &Expr) -> bool {
+    let TypedExprNode::Apply { argument, function } = &bare.node else {
+        return false;
+    };
+    matches!(&argument.node, TypedExprNode::Var(n) if n.is_elem())
+        && matches!(&function.node, TypedExprNode::Apply { function, .. }
+            if matches!(&function.node, TypedExprNode::Builtin(Builtin::Const)))
 }
 
 /// Refine `base` by an already-**bare** predicate (`__elem ▷ p`), degenerating to
@@ -2796,7 +3397,7 @@ pub fn refine_with_bare(base: Type, bare_predicate: &Expr) -> Type {
     if is_trivially_true_bare_predicate(bare_predicate) {
         return base;
     }
-    Type::refined_one(base, Refinement::born(Rc::new(bare_predicate.clone())))
+    Type::refined_one(base, Refinement::born(Rc::new(bare_predicate.duplicate())))
 }
 
 /// Count free occurrences of `name` in `expr`, including occurrences in
@@ -2807,7 +3408,7 @@ pub fn refine_with_bare(base: Type, bare_predicate: &Expr) -> Type {
 /// number of such free uses ([`crate::ccl::free_names`], which states the binding rules
 /// once). [`TypedExprNode::Feed`] / [`TypedExprNode::Define`] /
 /// [`TypedExprNode::MutWrite`] target names count as occurrences (they are *uses* of the
-/// handle / mutable variable), while a [`TypedExprNode::Transact`] mutable variable key does
+/// feed place / mutable variable), while a [`TypedExprNode::Transact`] mutable variable key does
 /// not (it is a field label). A predicate shared by `Rc` across slots counts once.
 ///
 /// Several passes skip work when [`is_free`] says no (`inline_in_type_predicates`' early
@@ -2974,6 +3575,17 @@ pub fn free_names_in_value(expr: &Expr) -> BTreeSet<Name> {
     crate::ccl::free_names::names(expr, crate::ccl::free_names::VALUE_READS)
 }
 
+/// Whether a refinement on `ty` reads a name besides an element it refines, `__elem` or an outer
+/// one's `__elem^𝑛`: a domain that a binding outside it narrows, as a group's keys read the
+/// group's key, or a filter over a let-bound list reads the list.
+pub fn refinement_reads_its_scope(ty: &Type) -> bool {
+    ty.refinements().iter().any(|r| {
+        free_names(&r.predicate)
+            .iter()
+            .any(|name| name.elem_index().is_none())
+    })
+}
+
 /// Every name free in `expr`, in its term structure **and** inside the
 /// refinement predicates riding its type slots — the set counterpart of
 /// [`is_free`], as [`free_names_in_value`] is of [`is_free_in_value`].
@@ -2996,8 +3608,8 @@ pub fn free_names(expr: &Expr) -> BTreeSet<Name> {
 }
 
 /// [`free_names`] without the names a `Feed`, `Define` or `MutWrite` writes: the variables
-/// `expr` reads. A write's target is a handle bound elsewhere, which a caller copying the
-/// bindings a term reads must not copy.
+/// `expr` reads. A projected write reads its root to retain the parts it does not replace;
+/// a whole write names its target without reading it.
 pub fn free_reads(expr: &Expr) -> BTreeSet<Name> {
     crate::ccl::free_names::names(
         expr,
@@ -3096,16 +3708,26 @@ impl<C> Default for PredMemo<C> {
 }
 
 impl<C> PredMemo<C> {
-    /// Rebuild with identity-preserving expression clones.
+    /// Rebuild keeping the ids of the predicates it copies ([`Ids::Kept`]).
     ///
     /// The traversal must replace every occurrence of each rebuilt predicate.
-    /// Otherwise old and new terms can coexist with the same IDs. `uniquify`
-    /// uses this mode and separately checks ID preservation. Other callers use
-    /// the default deriving mode; see `src/ccl/design/provenance.md`, "Walking the ids".
+    /// Otherwise old and new terms can coexist with the same IDs, which debug builds report at
+    /// the next pipeline boundary (`assert_unique_node_ids`). `uniquify` also checks ID
+    /// preservation itself. The default mode derives each copy from its origin instead; see
+    /// `src/ccl/design/provenance.md`, "Walking the ids".
     pub fn replacing() -> Self {
         let m = Self::default();
         m.0.borrow_mut().replacing = true;
         m
+    }
+
+    /// The memo for a rewrite whose copies of predicates follow `ids`: replacing for
+    /// [`Ids::Kept`], deriving for [`Ids::Fresh`].
+    pub(crate) fn copying(ids: Ids) -> Self {
+        match ids {
+            Ids::Kept => Self::replacing(),
+            Ids::Fresh => Self::default(),
+        }
     }
 
     fn is_replacing(&self) -> bool {
@@ -3145,12 +3767,12 @@ struct Entry<C> {
 }
 
 impl<C> MemoStore<C> {
-    /// Point `quoted` at `to`, counting it when the `Rc` actually changes.
-    fn point_at(&mut self, quoted: &mut (impl QuotedTerm + ?Sized), to: Rc<Expr>) {
-        if !Rc::ptr_eq(quoted.quoted(), &to) {
+    /// Point `held` at `to`, counting it when the `Rc` actually changes.
+    fn point_at(&mut self, held: &mut (impl HeldTerm + ?Sized), to: Rc<Expr>) {
+        if !Rc::ptr_eq(held.held(), &to) {
             self.revision += 1;
         }
-        quoted.requote(to);
+        held.replace_held(to);
     }
 }
 
@@ -3174,7 +3796,7 @@ impl<C: PartialEq + Clone> PredMemo<C> {
     /// See `src/ccl/design/type-inference.md`, "Predicate rebuild completion".
     pub fn rebuild(
         &self,
-        refinement: &mut (impl QuotedTerm + ?Sized),
+        refinement: &mut (impl HeldTerm + ?Sized),
         context: &C,
         f: impl FnOnce(&mut Expr) -> bool,
     ) -> bool {
@@ -3182,7 +3804,7 @@ impl<C: PartialEq + Clone> PredMemo<C> {
             let mut store = self.0.borrow_mut();
             let hit = store
                 .entries
-                .get(&Rc::as_ptr(refinement.quoted()))
+                .get(&Rc::as_ptr(refinement.held()))
                 .and_then(|es| es.iter().find(|e| e.context == *context))
                 .map(|e| Rc::clone(&e.rebuilt));
             match hit {
@@ -3191,27 +3813,25 @@ impl<C: PartialEq + Clone> PredMemo<C> {
                     return false;
                 }
                 None => {
-                    let keepalive = Rc::clone(refinement.quoted());
+                    let keepalive = Rc::clone(refinement.held());
                     let rev = store.revision;
                     (keepalive, rev)
                 }
             }
         };
-        // The scope covers both copying and callback work. Replacing mode requires
-        // the full-traversal obligation; deriving mode records against the origin.
+        // Replacing mode copies the predicate at its own ids and carries the full-traversal
+        // obligation; deriving mode records the copy against the origin.
         let (pred, reported) = if self.is_replacing() {
-            crate::ccl::provenance::preserving_ids(|| {
-                let mut pred = (*keepalive).clone();
-                let reported = f(&mut pred);
-                (pred, reported)
-            })
+            let mut pred = keepalive.clone_preserving_ids();
+            let reported = f(&mut pred);
+            (pred, reported)
         } else {
             let _g = crate::ccl::provenance::enter(
                 keepalive.node_id(),
                 "predicate.rebuild",
                 crate::ccl::provenance::Nature::Machinery,
             );
-            let mut pred = (*keepalive).clone();
+            let mut pred = (*keepalive).duplicate();
             let reported = f(&mut pred);
             (pred, reported)
         };
@@ -3246,22 +3866,20 @@ impl TermMemo {
     /// Ordinary callback return completes installation; unwinding does not.
     /// Later copies are discarded after their callbacks, retaining per-occurrence
     /// effects without splitting the shared allocation.
-    pub fn rebuild_always(&self, refinement: &mut impl QuotedTerm, f: impl FnOnce(&mut Expr)) {
-        let keepalive = Rc::clone(refinement.quoted());
+    pub fn rebuild_always(&self, refinement: &mut impl HeldTerm, f: impl FnOnce(&mut Expr)) {
+        let keepalive = Rc::clone(refinement.held());
         // Copy and rewrite under the memo's declared intent; see `rebuild`.
         let pred = if self.0.is_replacing() {
-            crate::ccl::provenance::preserving_ids(|| {
-                let mut pred = (*keepalive).clone();
-                f(&mut pred);
-                pred
-            })
+            let mut pred = keepalive.clone_preserving_ids();
+            f(&mut pred);
+            pred
         } else {
             let _g = crate::ccl::provenance::enter(
                 keepalive.node_id(),
                 "predicate.rebuild",
                 crate::ccl::provenance::Nature::Machinery,
             );
-            let mut pred = (*keepalive).clone();
+            let mut pred = (*keepalive).duplicate();
             f(&mut pred);
             pred
         };
@@ -3295,60 +3913,30 @@ impl TermMemo {
 /// (`src/ccl/design/type-inference.md`, "Copies of one predicate share after coalesce").
 /// Keyed by the derived predicate's allocation; each entry keeps both terms alive, so neither
 /// address is reused while the run lasts.
-type Derivations = HashMap<PredicateId, (Rc<Expr>, Rc<Expr>)>;
+pub(crate) type Derivations = HashMap<PredicateId, (Rc<Expr>, Rc<Expr>)>;
 
-thread_local! {
-    static DERIVATIONS: RefCell<Option<Derivations>> = const { RefCell::new(None) };
-}
-
-/// Records derivations ([`record_derivation`]) until dropped. One per inference run, held by
-/// [`crate::ccl::infer::InferArena`].
-pub(crate) struct RecordingDerivations(());
-
-impl RecordingDerivations {
-    pub(crate) fn start() -> Self {
-        DERIVATIONS.with(|d| *d.borrow_mut() = Some(HashMap::new()));
-        RecordingDerivations(())
-    }
-
-    /// Forget every derivation recorded so far, for a run that starts over.
-    pub(crate) fn restart(&mut self) {
-        DERIVATIONS.with(|d| *d.borrow_mut() = Some(HashMap::new()));
-    }
-}
-
-impl Drop for RecordingDerivations {
-    fn drop(&mut self) {
-        DERIVATIONS.with(|d| d.borrow_mut().take());
-    }
-}
-
-/// Record that `to` was derived from `from`, while a run records derivations.
-pub(crate) fn record_derivation(from: &Rc<Expr>, to: &Rc<Expr>) {
+/// Record in `solver`'s run that `to` was derived from `from`.
+pub(crate) fn record_derivation(vars: &mut dyn Vars, from: &Rc<Expr>, to: &Rc<Expr>) {
     if Rc::ptr_eq(from, to) {
         return;
     }
-    DERIVATIONS.with(|d| {
-        if let Some(d) = d.borrow_mut().as_mut() {
-            d.entry(Rc::as_ptr(to))
-                .or_insert_with(|| (Rc::clone(to), Rc::clone(from)));
-        }
-    });
+    // Only a run reads derivations ([`derivation_origin`]); closed types belong to none.
+    if let Some(solver) = vars.run_mut() {
+        solver
+            .derivations
+            .entry(Rc::as_ptr(to))
+            .or_insert_with(|| (Rc::clone(to), Rc::clone(from)));
+    }
 }
 
-/// The predicate `predicate` was derived from, through every recorded derivation: itself
-/// where none is recorded.
-pub(crate) fn derivation_origin(predicate: &Rc<Expr>) -> Rc<Expr> {
-    DERIVATIONS.with(|d| {
-        let d = d.borrow();
-        let mut at = Rc::clone(predicate);
-        if let Some(d) = d.as_ref() {
-            while let Some((_, from)) = d.get(&Rc::as_ptr(&at)) {
-                at = Rc::clone(from);
-            }
-        }
-        at
-    })
+/// The predicate `predicate` was derived from, through every derivation `solver`'s run
+/// recorded: itself where none is recorded.
+pub(crate) fn derivation_origin(solver: &Solver, predicate: &Rc<Expr>) -> Rc<Expr> {
+    let mut at = Rc::clone(predicate);
+    while let Some((_, from)) = solver.derivations.get(&Rc::as_ptr(&at)) {
+        at = Rc::clone(from);
+    }
+    at
 }
 
 /// Reachable refinements in walk order, deduplicated by predicate allocation.
@@ -3414,19 +4002,14 @@ where
     changed
 }
 
-/// [`walk_refined_predicates_mut`] over every term `ty` quotes: each refinement's predicate
-/// and each witness projection's sum ([`Type::walk_quoted_terms`]).
+/// [`walk_refined_predicates_mut`] over every term `ty` holds: each refinement's predicate
+/// and each witness projection's sum ([`Type::walk_held_terms`]).
 ///
 /// For a rewrite that keeps a term's type, which a projection's term owes as a predicate
 /// does: substituting a binder's definition, simplifying, eliminating lambdas. A rewrite that
 /// changes a sum's type (erasing a determined `box`) takes the refinement-only walk and
 /// replaces the projection whole.
-pub fn walk_quoted_terms_mut<C, F>(
-    ty: &mut Type,
-    memo: &PredMemo<C>,
-    context: &C,
-    f: &mut F,
-) -> bool
+pub fn walk_held_terms_mut<C, F>(ty: &mut Type, memo: &PredMemo<C>, context: &C, f: &mut F) -> bool
 where
     C: PartialEq + Clone,
     F: FnMut(&mut Expr, &PredMemo<C>) -> bool,
@@ -3437,13 +4020,56 @@ where
             changed |= memo.rebuild(refinement, context, |pred| f(pred, memo));
         }),
         _ => {
-            for quoted in ty.quoted_terms_mut() {
-                changed |= memo.rebuild(quoted, context, |term| f(term, memo));
+            for held in ty.held_terms_mut() {
+                changed |= memo.rebuild(held, context, |term| f(term, memo));
             }
         }
     }
-    ty.walk_children_mut(|child| changed |= walk_quoted_terms_mut(child, memo, context, f));
+    ty.walk_children_mut(|child| changed |= walk_held_terms_mut(child, memo, context, f));
     changed
+}
+
+/// Apply `f` to `e`, to every node below it and to every node of a term held there, each node
+/// after everything below it. A held term is one a type slot holds ([`walk_held_terms_mut`]) or a
+/// `Realized` node's staged form, the terms [`crate::ccl::TypedExpr::walk_held_terms`] reaches.
+/// Each is rebuilt through `memo`, so a term several slots share is rebuilt once. A node
+/// `enters` refuses is left as it is, and nothing below it is visited. Whether `f` changed
+/// anything.
+pub(crate) fn walk_nodes_mut(
+    e: &mut Expr,
+    memo: &PredMemo,
+    enters: &impl Fn(&Expr) -> bool,
+    f: &mut impl FnMut(&mut Expr) -> bool,
+) -> bool {
+    if !enters(e) {
+        return false;
+    }
+    let mut changed = false;
+    e.walk_children_mut(|child| changed |= walk_nodes_mut(child, memo, enters, &mut *f));
+    e.walk_type_slots_mut(|ty| {
+        changed |= walk_held_terms_mut(ty, memo, &(), &mut |term, memo| {
+            walk_nodes_mut(term, memo, enters, &mut *f)
+        });
+    });
+    if let TypedExprNode::Realized { staged, .. } = &mut e.node {
+        changed |= memo.rebuild(&mut Staged(staged), &(), |term| {
+            walk_nodes_mut(term, memo, enters, &mut *f)
+        });
+    }
+    let here = f(e);
+    changed || here
+}
+
+/// A `Realized` node's staged form, as a held term [`PredMemo`] rebuilds.
+struct Staged<'a>(&'a mut Rc<Expr>);
+
+impl HeldTerm for Staged<'_> {
+    fn held(&self) -> &Rc<Expr> {
+        self.0
+    }
+    fn replace_held(&mut self, to: Rc<Expr>) {
+        *self.0 = to;
+    }
 }
 
 /// `e` as the element it projects, when it projects one out of a tuple of values written
@@ -3488,6 +4114,44 @@ mod tests {
     use crate::ccl::ty::TypeKind;
     use crate::ccl::{AggregateKind, CompareKind};
 
+    #[test]
+    fn normalization_keeps_an_outer_element_outside_a_nested_filter() {
+        let uint = Type::Base(BaseType::UInt);
+        let limit = Name::fresh("limit");
+        let predicate = Expr::binop(
+            Expr::var(Name::elem()).with_ty(uint.clone()),
+            BinOpKind::Compare(CompareKind::Greater),
+            Expr::var(&limit).with_ty(uint.clone()),
+        )
+        .with_ty(Type::Base(BaseType::Bool));
+        let target = Type::data_fun(
+            Type::refined_one(Type::UIntRange(3), Refinement::born(Rc::new(predicate))),
+            uint.clone(),
+        );
+        let identity = Expr::lambda(
+            "i",
+            Occurrence::mint(),
+            Type::UIntRange(3),
+            Expr::var("i").with_ty(uint.clone()),
+        )
+        .with_ty(Type::data_fun(Type::UIntRange(3), uint.clone()));
+        let body = Expr::cast(identity, target.clone());
+        let function = Expr::lambda(&limit, Occurrence::mint(), uint.clone(), body)
+            .with_ty(Type::pi(&limit, uint.clone(), target));
+        let normalized = normal_form(&Expr::apply(
+            Expr::var(Name::elem()).with_ty(uint),
+            function,
+        ));
+        let TypedExprNode::Cast { target, .. } = &normalized.node else {
+            panic!("the filtered collection keeps its cast");
+        };
+        let refinements = cast_target_refinement(target).expect("the domain is filtered");
+        assert_eq!(
+            crate::ccl::subst::free_elem_indices(&refinements.as_slice()[0].predicate),
+            [0, 1].into_iter().collect(),
+        );
+    }
+
     /// A cast target's predicate reading a `let` is compared at the `let`'s definition, so two
     /// refinements filtering one collection by different bounds stay apart.
     #[test]
@@ -3510,7 +4174,7 @@ mod tests {
             let filtered = Expr::let_bind(
                 t,
                 Occurrence::mint(),
-                Expr::lit(Lit::Int(bound)).with_ty(int()),
+                Expr::lit(Lit::int(bound)).with_ty(int()),
                 make_cast(xs, target),
             );
             let sum = Expr::aggregate(filtered, AggregateKind::Sum).with_ty(int());
@@ -3562,6 +4226,7 @@ mod tests {
     /// stronger claim than "these two spellings of one predicate are the same".
     #[test]
     fn strip_refinements_keeps_a_sum_s_candidates_distinct() {
+        let solver = &mut Solver::new();
         let int = Type::Base(BaseType::Int);
         let filtered = Type::sum_over(
             TypeKind::Enumerated(vec![refined(Type::UIntRange(3), "p")]),
@@ -3569,8 +4234,11 @@ mod tests {
             int.clone(),
         );
         let bare = Type::sum_over(TypeKind::Enumerated(vec![Type::UIntRange(3)]), None, int);
-        assert_ne!(strip_refinements(&filtered), strip_refinements(&bare));
-        assert_eq!(strip_refinements(&filtered), filtered);
+        assert_ne!(
+            strip_refinements_in(solver, &filtered),
+            strip_refinements_in(solver, &bare)
+        );
+        assert_eq!(strip_refinements_in(solver, &filtered), filtered);
     }
 
     /// A composition's fun kind comes from the element whose domain it inherits — the first.
@@ -3579,11 +4247,12 @@ mod tests {
     /// rebuild, which is exactly what [`Type::fun_like`] exists to prevent.
     #[test]
     fn typed_compose_keeps_the_chain_s_kind() {
+        let solver = &mut Solver::new();
         let int = Type::Base(BaseType::Int);
         let coll =
             Expr::var(Name::from("xs")).with_ty(Type::data_fun(Type::UIntRange(2), int.clone()));
         let map = Expr::var(Name::from("f")).with_ty(Type::fun(int.clone(), int.clone()));
-        let composed = typed_compose(vec![coll, map]);
+        let composed = typed_compose_in(solver, vec![coll, map]);
         assert!(
             matches!(
                 &composed.ty,
@@ -3602,6 +4271,7 @@ mod tests {
     /// collapsed term.
     #[test]
     fn a_transparent_binding_is_discharged_into_the_predicate() {
+        let solver = &mut Solver::new();
         let elem = || Expr::var(Name::elem()).with_ty(Type::Base(BaseType::Int));
         let sum = || {
             Expr::aggregate(
@@ -3629,7 +4299,7 @@ mod tests {
         // normal forms ([`normal_form`]).
         assert_eq!(named, collapsed);
         assert_eq!(
-            discharge_transparent_lets(&named).predicate,
+            discharge_transparent_lets_in(solver, &named).predicate,
             collapsed.predicate
         );
     }
@@ -3639,6 +4309,7 @@ mod tests {
     /// mutable variable in a position that must denote one.
     #[test]
     fn an_opaque_binding_is_left_standing() {
+        let solver = &mut Solver::new();
         let read = Expr::let_bind_with(
             Name::from("__read"),
             Occurrence::mint(),
@@ -3653,14 +4324,14 @@ mod tests {
         )
         .with_ty(Type::Base(BaseType::Bool));
         let r = Refinement::born(Rc::new(pred));
-        assert_eq!(discharge_transparent_lets(&r), r);
+        assert_eq!(discharge_transparent_lets_in(solver, &r), r);
     }
 
     /// `x ▷ (gate₀ ▷ filter_values ≫ 10 ▷ const ⊔ gate₁ ▷ filter_values ≫ 20 ▷ const)`, the
     /// fan-out lambda elimination writes for `{ x > 1 → 10; true → 20 }` over `x`, with
     /// `second_gate` in place of the second leg's first-match predicate.
     fn fan_out(second_gate: Expr) -> Expr {
-        let int = |n| Expr::lit(Lit::Int(n));
+        let int = |n: i64| Expr::lit(Lit::int(n));
         let constant = |e: Expr| Expr::apply(e, Expr::builtin(Builtin::Const));
         let greater = Expr::builtin(Builtin::BinOp(BinOpKind::Compare(CompareKind::Greater)));
         let first_gate = Expr::compose(vec![
@@ -3681,7 +4352,7 @@ mod tests {
                 Expr::apply(
                     Expr::tuple(vec![
                         constant(Expr::lit(Lit::Bool(true))),
-                        Expr::compose(vec![first_gate.clone(), Expr::builtin(Builtin::NotFn)]),
+                        Expr::compose(vec![first_gate.duplicate(), Expr::builtin(Builtin::NotFn)]),
                     ]),
                     Expr::builtin(Builtin::Zip),
                 ),
@@ -3700,16 +4371,17 @@ mod tests {
         let branch = |guard: Expr, value: i64| Branch {
             pattern: None,
             guard,
-            body: Expr::lit(Lit::Int(value)),
+            body: Expr::lit(Lit::int(value)),
         };
         let greater = Expr::binop(
             Expr::var("x"),
             BinOpKind::Compare(CompareKind::Greater),
-            Expr::lit(Lit::Int(1)),
+            Expr::lit(Lit::int(1)),
         );
         Expr::new(TypedExprNode::Case {
             scrutinee: None,
             branches: vec![branch(greater, 10), branch(Expr::lit(Lit::Bool(true)), 20)],
+            refuted: Vec::new(),
         })
     }
 
@@ -3756,19 +4428,21 @@ mod tests {
     /// construction.
     #[test]
     fn a_case_fan_out_is_disjoint_by_construction() {
+        let solver = &mut Solver::new();
         let join = fan_out(Expr::lit(Lit::Unit));
-        assert_eq!(disjoint_join_gap(legs_of(&join)), None);
+        assert_eq!(disjoint_join_gap(solver, legs_of(&join)), None);
     }
 
     /// Two filters whose second gate is not the first-match conjunction over the first are not
     /// disjoint by construction, whatever rows they keep.
     #[test]
     fn unrelated_filters_are_not_disjoint_by_construction() {
+        let solver = &mut Solver::new();
         let join = fan_out(Expr::apply(
             Expr::lit(Lit::Bool(true)),
             Expr::builtin(Builtin::Const),
         ));
-        let gap = disjoint_join_gap(legs_of(&join));
+        let gap = disjoint_join_gap(solver, legs_of(&join));
         assert!(
             gap.as_deref()
                 .is_some_and(|gap| gap.contains("no conjunct one negates")),
@@ -3780,6 +4454,7 @@ mod tests {
     /// project one tag, or tags of different scrutinees, are not.
     #[test]
     fn legs_projecting_tags_of_one_scrutinee_are_disjoint_by_distinct_tags() {
+        let solver = &mut Solver::new();
         let leg = |scrutinee: &str, tag: &str| {
             Expr::compose(vec![
                 Expr::var(scrutinee),
@@ -3787,15 +4462,15 @@ mod tests {
             ])
         };
         assert_eq!(
-            disjoint_join_gap(&[leg("s", "some"), leg("s", "none")]),
+            disjoint_join_gap(solver, &[leg("s", "some"), leg("s", "none")]),
             None
         );
         assert!(
-            disjoint_join_gap(&[leg("s", "some"), leg("s", "some")])
+            disjoint_join_gap(solver, &[leg("s", "some"), leg("s", "some")])
                 .is_some_and(|gap| gap.starts_with("two legs project the tag"))
         );
         assert!(
-            disjoint_join_gap(&[leg("s", "some"), leg("t", "none")])
+            disjoint_join_gap(solver, &[leg("s", "some"), leg("t", "none")])
                 .is_some_and(|gap| gap.contains("different scrutinees"))
         );
     }
@@ -3805,6 +4480,7 @@ mod tests {
     /// joins any other. A per-row gate over another collection does not.
     #[test]
     fn restricted_legs_are_disjoint_by_their_values() {
+        let solver = &mut Solver::new();
         let by_value = |value: Expr| Expr::apply(value, Expr::builtin(Builtin::Const));
         let leg = |collection: &str, gate: Expr| {
             Expr::compose(vec![
@@ -3818,12 +4494,15 @@ mod tests {
         let c = || Expr::var("c");
         let not_c = Expr::apply(c(), Expr::builtin(Builtin::NotFn));
         assert_eq!(
-            disjoint_join_gap(&[leg("xs", by_value(c())), leg("ys", by_value(not_c))]),
+            disjoint_join_gap(
+                solver,
+                &[leg("xs", by_value(c())), leg("ys", by_value(not_c))]
+            ),
             None
         );
         let never = by_value(Expr::lit(Lit::Bool(false)));
         assert_eq!(
-            disjoint_join_gap(&[leg("xs", by_value(c())), leg("xs", never)]),
+            disjoint_join_gap(solver, &[leg("xs", by_value(c())), leg("xs", never)]),
             None
         );
         // A realized product of two conditionals: one first-match choice of each per leg.
@@ -3842,11 +4521,14 @@ mod tests {
             and(not(a()), not(b())),
         ]
         .map(|gate| leg("xs", by_value(gate)));
-        assert_eq!(disjoint_join_gap(&product), None);
+        assert_eq!(disjoint_join_gap(solver, &product), None);
         let per_row = Expr::builtin(Builtin::Id);
         assert!(
-            disjoint_join_gap(&[leg("xs", per_row.clone()), leg("ys", per_row)])
-                .is_some_and(|gap| gap.contains("restricts another collection"))
+            disjoint_join_gap(
+                solver,
+                &[leg("xs", per_row.duplicate()), leg("ys", per_row)]
+            )
+            .is_some_and(|gap| gap.contains("restricts another collection"))
         );
     }
 
@@ -3854,6 +4536,7 @@ mod tests {
     /// scrutinee: legs over different steps project tags of different scrutinees.
     #[test]
     fn a_projection_in_a_zip_reads_the_steps_before_it() {
+        let solver = &mut Solver::new();
         let leg = |before: &str, tag: &str| {
             Expr::compose(vec![
                 Expr::var(before),
@@ -3869,9 +4552,12 @@ mod tests {
                 ),
             ])
         };
-        assert_eq!(disjoint_join_gap(&[leg("p", "a"), leg("p", "b")]), None);
+        assert_eq!(
+            disjoint_join_gap(solver, &[leg("p", "a"), leg("p", "b")]),
+            None
+        );
         assert!(
-            disjoint_join_gap(&[leg("p", "a"), leg("q", "b")])
+            disjoint_join_gap(solver, &[leg("p", "a"), leg("q", "b")])
                 .is_some_and(|gap| gap.contains("different scrutinees"))
         );
     }

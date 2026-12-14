@@ -4,9 +4,12 @@
 
 use crate::ccl::Label;
 use crate::ccl::RecordEntry;
+use crate::ccl::expr::CallObligation;
+use crate::ccl::infer::solver::Solver;
 use std::collections::BTreeMap;
 
 use crate::ccl::FieldKey;
+use crate::ccl::FunBinder;
 use crate::ccl::capabilities::{Capability, Effect, Requirement};
 use crate::ccl::ccl_utils::cast_target_refinement;
 use crate::ccl::chl_print::chl_type;
@@ -22,13 +25,15 @@ use crate::ccl::{
 
 use super::context::InferCtx;
 use super::schemes::{OpSignature, OperatorResult};
-use super::typing::{LetScheme, MethodCallsEnd, TempNames, Typing};
+use super::typing::{LetScheme, MethodCallsEnd, Typing};
 use super::{product, variant_type};
+use crate::ccl::Duplicate;
 use crate::ccl::infer::solver::traits::{
-    Assoc, MethodRow, MethodTarget, Signature, Trait, function_over, replace_params,
+    Assoc, MethodRow, MethodTarget, Signature, StdTrait, Trait, function_over, replace_params,
 };
 use crate::ccl::infer_var::Origin;
-use crate::ccl::ty::{TraitRequirement, TypeParamId};
+use crate::ccl::mut_read::selections::Selecting;
+use crate::ccl::ty::TraitRequirement;
 use std::collections::HashMap;
 
 /// Walk one expression node, emit constraints for it, write its inferred
@@ -54,14 +59,33 @@ use std::collections::HashMap;
 /// a later constraint over one of them is skipped, which can hide a second error
 /// in an already rejected program and cannot accept a program.
 pub(super) fn emit_node(expr: &mut Expr, ctx: &mut InferCtx) -> Result<Type, LocatedInferError> {
+    emit_node_reading(expr, false, ctx)
+}
+
+/// [`emit_node`] in a position that reads the node's value where `reads` holds
+/// ([`Typing::subexpr_reading`]).
+pub(super) fn emit_node_reading(
+    expr: &mut Expr,
+    reads: bool,
+    ctx: &mut InferCtx,
+) -> Result<Type, LocatedInferError> {
     let prev = ctx.enter_node(expr.node_id());
-    // The node's capabilities, and what it does of its own, which coalesce resolves in their slots
-    // as it resolves `ty` (`src/ccl/design/type-inference.md`, "4.9 Capabilities").
-    (expr.capabilities, expr.own_capabilities) = ctx.enter_node_capabilities(&expr.node);
+    ctx.enter_node_capabilities(&expr.node);
+    // A read's region is what its uses select (`super::selection`): a type naming a copy of one
+    // takes it whole, and a node selecting from an operand takes the operand's selection.
+    let operand = ctx.enter_selecting(expr);
+    let outer = ctx.selection.take();
     // One stack frame per node over the whole tree; grow on demand, as the other
     // pass-level walks do.
-    let result = stacker::maybe_grow(512 * 1024, 1024 * 1024, || emit_node_inner(expr, ctx));
-    ctx.leave_node_capabilities();
+    let result = crate::util::ensure_sufficient_stack(|| emit_node_inner(expr, reads, ctx));
+    let taken = operand.and_then(|_| ctx.selection_taken());
+    let began = std::mem::replace(&mut ctx.selection, outer);
+    if result.is_ok() {
+        ctx.yield_selection(expr, began, taken);
+    }
+    // The node's capabilities, and what it does of its own, which coalesce resolves in their slots
+    // as it resolves `ty` (`src/ccl/design/type-inference.md`, "4.9 Capabilities").
+    (expr.capabilities, expr.own_capabilities) = ctx.leave_node_capabilities();
     ctx.leave_node(prev);
     if result.is_err() {
         // A failed rule's selected calls report nothing, as a failed statement's waiting
@@ -75,12 +99,24 @@ pub(super) fn emit_node(expr: &mut Expr, ctx: &mut InferCtx) -> Result<Type, Loc
 
 /// The body of [`emit_node`]: the actual per-node constraint emission. See the
 /// wrapper for the `current_node_id` bookkeeping.
-fn emit_node_inner(expr: &mut Expr, ctx: &mut InferCtx) -> Result<Type, LocatedInferError> {
+fn emit_node_inner(
+    expr: &mut Expr,
+    reads: bool,
+    ctx: &mut InferCtx,
+) -> Result<Type, LocatedInferError> {
+    // An annotation names the value at this position unless it is itself a place type, so a
+    // mutable variable mention under one reads (`src/ccl/design/mutability.md`, "A
+    // mutable variable read is an explicit operation"). The condition is the
+    // annotation's own shape and nothing narrower: reading the generator-source stamp
+    // off the term instead would make the rule depend on which stamp lowering used.
+    let reads = reads || expr.user_annotation.as_ref().is_some_and(|a| !a.is_place());
     // Compute the label before the mutable borrow so Case can pass it to emit_case. Only
     // the rule that reads it pays for it: a label spells the node's whole subtree, so one per
     // node is quadratic in the tree.
     let label = match &expr.node {
-        TypedExprNode::Case { .. } => symbolic(expr),
+        TypedExprNode::Case { .. } => {
+            crate::ccl::symbolic::symbolic_in(&crate::ccl::ty::RenderCtx::new(ctx.solver()), expr)
+        }
         _ => String::new(),
     };
     // The literal's own id, taken before the walk borrows the node — the node the
@@ -91,6 +127,7 @@ fn emit_node_inner(expr: &mut Expr, ctx: &mut InferCtx) -> Result<Type, LocatedI
     let recorded_ty = expr.ty.clone();
     let has_ann = expr.user_annotation.is_some();
     let mut ty = match &mut expr.node {
+        TypedExprNode::Borrow(place) => emit_borrow(place, ctx)?,
         TypedExprNode::Comprehension { .. } => {
             unreachable!("a Comprehension reached inference; the comprehension phase eliminates it")
         }
@@ -99,7 +136,9 @@ fn emit_node_inner(expr: &mut Expr, ctx: &mut InferCtx) -> Result<Type, LocatedI
         // Lowering builds a `Method` only as an application's function, which
         // `emit_apply` resolves before emitting it, or defers, typing it as the variable
         // the selected method's type flows into ([`defer_method`]).
-        TypedExprNode::Method { deferred, .. } if deferred.is_some() => recorded_ty.clone(),
+        TypedExprNode::Method { obligation, .. } if obligation.get().is_some() => {
+            recorded_ty.clone()
+        }
         TypedExprNode::Method { name, .. } => {
             unreachable!("method `{name}` reached emission outside the application it resolves in")
         }
@@ -108,7 +147,16 @@ fn emit_node_inner(expr: &mut Expr, ctx: &mut InferCtx) -> Result<Type, LocatedI
             function,
             operands,
             assoc,
-        } => emit_trait_fn(trait_.clone(), function, operands, assoc, node_id, ctx)?,
+            obligation,
+        } => emit_trait_fn(
+            trait_.clone(),
+            function,
+            operands,
+            assoc,
+            obligation,
+            node_id,
+            ctx,
+        )?,
         TypedExprNode::Lit(lit) => {
             // A literal's type is its singleton, `{Int | __elem == n}`, and the
             // three nodes of that `__elem == n` term are minted *here* — the
@@ -144,21 +192,28 @@ fn emit_node_inner(expr: &mut Expr, ctx: &mut InferCtx) -> Result<Type, LocatedI
             match ctx.scopes.lookup(name) {
                 None => return Err(ctx.raise(InferError::UnboundVariable(name.to_string()))),
                 Some(binding) => {
-                    let instance =
-                        binding
-                            .scheme
-                            .instantiate_with_params(ctx.level, &ctx.telescope, node_id);
-                    // The specialization this use mints takes its copies of the definition's
-                    // capability variables (`capabilities::UseCapabilities`).
-                    ctx.use_capabilities
-                        .record_use(node_id, &instance.capability_copies);
+                    let instance = if binding.generalized {
+                        binding.scheme.instantiate_with_params(
+                            &mut ctx.solver,
+                            ctx.level,
+                            &ctx.telescope,
+                            node_id,
+                            &ctx.assumptions,
+                        )
+                    } else {
+                        super::solver::scheme::Instance {
+                            ty: binding.scheme.body.clone(),
+                            bounds: Vec::new(),
+                            requires: Vec::new(),
+                            capability_copies: Default::default(),
+                            obligations: Vec::new(),
+                        }
+                    };
                     // A block's bound copied with the definition is failed by what this use
                     // passes, so it is reported here.
                     for copy in instance.capability_copies.values() {
-                        copy.note_use(node_id);
+                        copy.note_use(ctx.solver(), node_id);
                     }
-                    ctx.record_order_assumptions(&instance.capability_copies);
-                    ctx.assume_at_use(&instance.obligations);
                     for (instantiation, bound, bound_at) in instance.bounds {
                         let check = |ctx: &mut InferCtx| {
                             ctx.require_sub(&instantiation, &bound, &|| {
@@ -184,7 +239,19 @@ fn emit_node_inner(expr: &mut Expr, ctx: &mut InferCtx) -> Result<Type, LocatedI
                             ctx.link_effect(copy, assoc, var);
                         }
                     }
-                    instance.ty
+                    // A read inside a `match` arm over this name knows what the arm matched
+                    // (`src/ccl/design/type-inference.md`, "Arm facts").
+                    let narrowing: Vec<Refinement> = ctx
+                        .narrowed
+                        .iter()
+                        .filter(|(narrowed, _)| narrowed == name)
+                        .flat_map(|(_, refinements)| refinements.iter().cloned())
+                        .collect();
+                    if narrowing.is_empty() {
+                        instance.ty
+                    } else {
+                        Type::refined(instance.ty, narrowing.into_iter().collect())
+                    }
                 }
             }
         }
@@ -209,15 +276,16 @@ fn emit_node_inner(expr: &mut Expr, ctx: &mut InferCtx) -> Result<Type, LocatedI
             let c = Name::fresh("__boxed");
             let arg = ctx.fresh();
             if let Type::Infer(v) = &arg {
-                v.fun_kind.stamp_data();
+                v.fun_kind().stamp_data(ctx.solver());
             }
             let term = std::rc::Rc::new(Expr::var(c.clone()).with_ty(arg.clone()));
-            let result = crate::ccl::subst::Subst::eliminating(term).apply_type(&arg);
-            Type::pi(c, arg, result)
+            let result =
+                crate::ccl::subst::Subst::eliminating(term).apply_type_in(ctx.solver(), &arg);
+            Type::pi_in(ctx.solver(), c, arg, result)
         }
 
         TypedExprNode::Builtin(b) => {
-            if let Some(scheme) = ctx.schemes.builtin(b.clone()) {
+            if let Some(scheme) = ctx.schemes.builtin(&mut ctx.solver, b.clone()) {
                 // Through [`Typing::instantiate`], which stamps the *use site's*
                 // telescope: an operator template's variables stand nowhere, and a
                 // refinement flowing into an operand variable (a filtered
@@ -228,20 +296,28 @@ fn emit_node_inner(expr: &mut Expr, ctx: &mut InferCtx) -> Result<Type, LocatedI
                 match b {
                     crate::ccl::Builtin::Uncurry(_) => {
                         crate::ccl::infer::schemes::uncurried_value_at_its_tuple(
+                            ctx.solver(),
                             instantiated,
                             expr.node_id(),
                         )
                     }
                     _ => instantiated,
                 }
+            } else if let crate::ccl::Builtin::Primitive(_) = b {
+                // A primitive's stamped type is the one its `@Builtin def` writes, so its
+                // predicates are typed as a written annotation's. The compiler builds every other
+                // stamped type with its predicates already typed, as `int_to_uint_type` does.
+                let mut ty = expr.ty.clone();
+                ctx.type_annotation_predicates(&mut ty)?;
+                ctx.normalize_annotation(&ty)
             } else {
                 ctx.normalize_annotation(&expr.ty)
             }
         }
 
-        TypedExprNode::Lambda { param, body } => {
+        TypedExprNode::Lambda { params, body } => {
             let stamped = expr.user_annotation.clone();
-            emit_lambda(param, body, &recorded_ty, stamped.as_ref(), ctx)?
+            emit_lambda(params, body, &recorded_ty, stamped.as_ref(), ctx)?
         }
 
         // Cast: rebuild `value`'s function type with `target`'s domain refinements.
@@ -254,14 +330,23 @@ fn emit_node_inner(expr: &mut Expr, ctx: &mut InferCtx) -> Result<Type, LocatedI
         // instantiable scheme to the shared rule. Cloning releases the `ctx`
         // borrow on the registry so the rule can take `ctx` mutably; schemes
         // are `Rc`-shaped, so the clone is cheap.
-        TypedExprNode::BinOp { left, op, right } => {
+        TypedExprNode::BinOp {
+            left,
+            op,
+            right,
+            obligation,
+        } => {
             let sig = ctx.schemes.binop(*op);
-            emit_binop(node_id, *op, left, right, &sig, ctx)?
+            let (ty, placed) = emit_binop(node_id, *op, left, right, &sig, ctx)?;
+            *obligation = placed;
+            ty
         }
 
-        TypedExprNode::UnaryOp(op, inner) => {
+        TypedExprNode::UnaryOp(op, inner, obligation) => {
             let sig = ctx.schemes.unary(*op);
-            emit_unary(*op, inner, node_id, &sig, ctx)?
+            let (ty, placed) = emit_unary(*op, inner, node_id, &sig, ctx)?;
+            *obligation = placed;
+            ty
         }
 
         TypedExprNode::Aggregate { input, kind } => {
@@ -273,26 +358,44 @@ fn emit_node_inner(expr: &mut Expr, ctx: &mut InferCtx) -> Result<Type, LocatedI
             binding,
             bound_expr,
             body,
-        } => emit_let(binding, bound_expr, body, ctx)?,
+        } => {
+            presence_of_compound_target(body, ctx)?;
+            emit_let(binding, bound_expr, body, reads, ctx)?
+        }
 
         TypedExprNode::LetType { .. } => {
             unreachable!("uniquify removes every `LetType`")
         }
         TypedExprNode::Run { .. } => unreachable!("linking expands every `Run`"),
         TypedExprNode::MutDecl {
+            storage,
             binding,
             init,
             body,
-        } => emit_mut_decl(binding, init, body, ctx)?,
+        } => emit_mut_decl(*storage, binding, init, body, ctx)?,
 
         TypedExprNode::Tuple(elts) => emit_tuple(elts, ctx)?,
+
+        // A call's argument list passes the tuple of its arguments, and the empty one unit;
+        // the call checks it against the callee's parameter list (`emit_apply`).
+        TypedExprNode::Arguments(elts) if elts.is_empty() => Type::Base(BaseType::Unit),
+        TypedExprNode::Arguments(elts) => emit_tuple(elts, ctx)?,
 
         TypedExprNode::Record(fs) => emit_record(fs, ctx)?,
 
         TypedExprNode::Proj(key) => {
             // The projection's function type is built here: seed it with a
-            // fresh var that `emit_proj` ties to `domain ⇒ codomain`.
-            let seed = ctx.fresh();
+            // fresh var that `emit_proj` ties to `domain ⇒ codomain`, or with the
+            // function of the dependent tuple its application found it projecting
+            // (`emit_apply`).
+            let seed = match recorded_ty.peel_refinements() {
+                Type::Fun {
+                    binder: FunBinder::Whole(_),
+                    domain,
+                    ..
+                } if matches!(domain.peel_refinements(), Type::DepTuple(_)) => recorded_ty.clone(),
+                _ => ctx.fresh(),
+            };
             emit_proj(key, &seed, expr.node_id, ctx)?
         }
 
@@ -301,7 +404,8 @@ fn emit_node_inner(expr: &mut Expr, ctx: &mut InferCtx) -> Result<Type, LocatedI
         TypedExprNode::Case {
             scrutinee,
             branches,
-        } => emit_case(scrutinee.as_deref_mut(), branches, &label, ctx)?,
+            refuted,
+        } => emit_case(scrutinee.as_deref_mut(), branches, refuted, &label, ctx)?,
 
         TypedExprNode::VariantCtor {
             tag_occurrence: _,
@@ -319,8 +423,10 @@ fn emit_node_inner(expr: &mut Expr, ctx: &mut InferCtx) -> Result<Type, LocatedI
             // them; a node built anywhere else would have its refinements never discharged.
             // Inference meets the node as lowering built it; the post-inference check meets
             // it after inlining has substituted the argument, which is already checked.
+            let parameter = |e: &Expr| matches!(&e.node, TypedExprNode::Var(n) if n.base().starts_with("__ctor_arg"));
             debug_assert!(
-                matches!(&payload.node, TypedExprNode::Var(n) if n.base() == "__ctor_arg")
+                parameter(payload)
+                    || matches!(&payload.node, TypedExprNode::Tuple(parts) if parts.iter().all(parameter))
                     || matches!(&payload.node, TypedExprNode::Lit(crate::ccl::Lit::Unit)),
                 "a NominalCtor is built only as its constructor function's body or as a \
                  nullary constructor's value; anywhere else its refinements are never \
@@ -390,10 +496,10 @@ fn emit_node_inner(expr: &mut Expr, ctx: &mut InferCtx) -> Result<Type, LocatedI
         // A value known only by its type, which the `let` binding it states.
         TypedExprNode::Abstract => ctx.fresh(),
 
-        TypedExprNode::Begin { body, .. } => emit_begin(body, ctx)?,
+        TypedExprNode::Begin { domain, body, .. } => emit_begin(domain, body, ctx)?,
 
         // The feed/define target lookup is Emit-specific (Check maintains no
-        // scope): resolve the feed handle's type from the environment exactly
+        // scope): resolve the feed place's type from the environment exactly
         // as a `Var` use would. Instantiation is a no-op for the common
         // monomorphic defer binding; for a feed-typed lambda param it
         // returns the param type verbatim.
@@ -406,12 +512,14 @@ fn emit_node_inner(expr: &mut Expr, ctx: &mut InferCtx) -> Result<Type, LocatedI
         } => {
             let target_ty = ctx.instantiate_binding(name)?;
             ctx.record_capability(Capability::Causes(Effect::Append(name.clone())));
-            ctx.note_handed_out(name, &target_ty, true);
-            emit_feed(name, &target_ty, value, row, &feed_role(name), ctx).map_err(|e| {
-                e.with_escape_target(EscapeTarget::Feed {
-                    channel: name.to_string(),
-                })
-            })?
+            let ty =
+                emit_feed(name, &target_ty, value, row, &feed_role(name), ctx).map_err(|e| {
+                    e.with_escape_target(EscapeTarget::Feed {
+                        channel: name.to_string(),
+                    })
+                })?;
+            ctx.note_handed_out(name, &value.ty, true);
+            ty
         }
 
         TypedExprNode::Define {
@@ -425,8 +533,9 @@ fn emit_node_inner(expr: &mut Expr, ctx: &mut InferCtx) -> Result<Type, LocatedI
                 None => "this definition".to_string(),
             };
             ctx.record_capability(Capability::Causes(Effect::Append(name.clone())));
-            ctx.note_handed_out(name, &target_ty, true);
-            emit_define(name, &target_ty, value, &label, ctx)?
+            let ty = emit_define(name, &target_ty, value, &label, ctx)?;
+            ctx.note_handed_out(name, &value.ty, true);
+            ty
         }
 
         TypedExprNode::Copair(exprs) => emit_copair(exprs, &recorded_ty, ctx)?,
@@ -469,58 +578,48 @@ fn emit_node_inner(expr: &mut Expr, ctx: &mut InferCtx) -> Result<Type, LocatedI
         // Instantiation is a no-op for the monomorphic accumulator bindings
         // lowering produces (a polymorphic init would under-constrain the
         // write and surface as `UnresolvedInfer`).
-        TypedExprNode::MutWrite {
-            name_occurrence: _,
-            name,
-            key,
-            value,
-        } => {
+        TypedExprNode::MutWrite { place, value } => {
+            let name = &place.root;
             let var_ty = ctx.instantiate_binding(name)?;
-            ctx.record_capability(Capability::Causes(Effect::Write(name.clone())));
-            ctx.record_transactional_access(name);
-            ctx.note_handed_out(name, &var_ty, false);
+            ctx.record_capability(Capability::Causes(Effect::Write(place.footprint())));
+            ctx.record_cell_access(name);
             // The written value flows into the mutable variable's *value* type, not
-            // the `Mut` handle itself — which is what a write means: it updates `V`.
+            // the `Mut` place itself — which is what a write means: it updates `V`.
             // Nothing would deref it on the way in, since the relation holds no
             // mutable variable rule; naming `V` here is the whole of it.
             let mut_value = var_ty.mut_value_type();
             // A write's target is a mutable variable: a binder bound at its history, which a
-            // `:=` introduction and a pass-by-reference parameter are and nothing else is
-            // (`src/ccl/design/mutability.md`, "Mutability is the type (no lowering
-            // registry)"). `x = 0; x += 1` writes a value.
+            // `:=` introduction and a borrowed parameter are and nothing else is
+            // (`src/ccl/design/mutability.md`, "Mutable declarations and writes").
+            // `x = 0; x += 1` writes a value.
             let Some(mut_val) = mut_value else {
                 return Err(ctx.raise(InferError::MutWriteToNonMutable {
                     name: name.base().to_string(),
                 }));
             };
-            // The *target* is a handle, resolved by name above. The written **value** is
+            // The *target* is a place, resolved by name above. The written **value** is
             // an ordinary value position, so a mutable variable mention there reads: `b := a`
             // between two mutable variables writes `a`'s current value into `b`.
             // The key is an ordinary value position, like the written value: a mutable
-            // variable mentioned there reads rather than passing its handle along.
-            let key_ty = match key {
-                Some(k) => Some(emit_value_read(k, ctx)?),
-                None => None,
+            // variable mentioned there reads rather than lending its place along.
+            let access = if place.reads_entry {
+                PathAccess::Compound
+            } else {
+                PathAccess::Write
             };
+            let target = emit_place_path(&mut place.path, mut_val, &place.root, access, ctx)?;
             let value_ty = emit_value_read(value, ctx)?;
-            let write_label = name.clone();
-            // The written value flows in as one contribution to the mutable variable's
-            // value type. A refinement is a fact about *a value*, and a mutable variable is
-            // not one value — it is the sequence its seed and every write produce — so its
-            // value type is the join over all of them. Across writes the lattice already
-            // *is* that join: every contribution is a lower bound of the mutable variable's
-            // value variable, and a positive-position read intersects refinement sets.
-            // Across the values one write takes — a write in a loop, once per iteration —
-            // the edge joins over the binders it crosses (`require_contribution`).
-            match key {
-                None => ctx.require_contribution(name, &value_ty, mut_val, &|| {
-                    format!("write to mutable variable `{write_label}`")
-                })?,
-                // The key *term* is not needed: a write states its obligation on the
-                // value, and the one shape that would discharge against the key — a
-                // key-dependent codomain — has no write.
-                Some(_) => emit_keyed_write(mut_val, &key_ty, &value_ty, &write_label, ctx)?,
-            }
+            ctx.note_handed_out(name, &value_ty, false);
+            ctx.require_contribution(name, &value_ty, &target, &|| {
+                if matches!(
+                    place.path.last(),
+                    Some(crate::ccl::place::Projection::Index(_))
+                ) {
+                    format!("keyed write to mutable variable `{name}`")
+                } else {
+                    format!("write to mutable variable `{name}`")
+                }
+            })?;
             Type::Base(BaseType::Unit)
         }
 
@@ -529,6 +628,15 @@ fn emit_node_inner(expr: &mut Expr, ctx: &mut InferCtx) -> Result<Type, LocatedI
         // over the placeholder (`Typing::stand_in`).
         TypedExprNode::Error => ctx.fresh(),
     };
+    // A mention of a mutable variable in a position that reads it records the read while it is
+    // under emission, on its own variable.
+    if let TypedExprNode::Var(name) = &expr.node {
+        if reads && ty.mut_value_type().is_some() {
+            ctx.record_read(name);
+        } else if let Some(copy) = ctx.use_copy(name) {
+            ctx.selection = Some(copy);
+        }
+    }
 
     // User-annotation check: constrain_subtype the inferred type to the user's
     // annotation. Annotation wins on success; on conflict we surface
@@ -549,20 +657,17 @@ fn emit_node_inner(expr: &mut Expr, ctx: &mut InferCtx) -> Result<Type, LocatedI
             .user_annotation
             .clone()
             .expect("user_annotation is present");
-        // An annotation names the value at this position unless it is itself a handle, so a
-        // mutable variable mention under one reads (`src/ccl/design/mutability.md`, "A
-        // mutable variable read is an explicit operation"). The condition is the
-        // annotation's own shape and nothing narrower: reading the generator-source stamp
-        // off the term instead would make the rule depend on which stamp lowering used.
-        if !annotation.is_handle() {
-            ty = read_value(expr, &ty, ctx);
+        // A non-place annotation reads the value, which the mention it names recorded through
+        // `reads` above.
+        if !annotation.is_place() {
+            ty = ctx.read_value_type(&ty);
         }
         // A **concrete** function kind on the annotation is a *provenance stamp*:
         // lowering marks a data collection (a comprehension / `groupby`) with a
         // `data_fun(_, _)` annotation, and here we set that kind concretely on the
         // node's own type (see `stamp_fun_kind_from`). `bind_annotation` below still
         // reconciles the domain/codomain.
-        stamp_fun_kind_from(&mut ty, &annotation);
+        stamp_fun_kind_from(ctx.solver(), &mut ty, &annotation);
         ctx.bind_annotation(&ty, &annotation)?;
     }
 
@@ -589,7 +694,7 @@ fn emit_node_inner(expr: &mut Expr, ctx: &mut InferCtx) -> Result<Type, LocatedI
 /// a coercion). A concrete `Data` kind here is always lowering-internal or a
 /// declared carrier type — user function annotations are `Compute`/unkinded — so
 /// this never silently relabels a user's kind.
-fn stamp_fun_kind_from(target: &mut Type, reference: &Type) {
+fn stamp_fun_kind_from(solver: &mut Solver, target: &mut Type, reference: &Type) {
     use crate::ccl::ty::FunKind;
     if let Some(ref_kind) = reference.fun_kind()
         && let Type::Fun { fun_kind, .. } = target
@@ -605,14 +710,13 @@ fn stamp_fun_kind_from(target: &mut Type, reference: &Type) {
         // A target already carrying a **concrete data kind** is already what the stamp
         // would say, and overwriting it loses what it says: a sum loses its binders, and a
         // plain collection loses the one fact that would have reached the annotation's kind
-        // variable as an edge — leaving that variable's width unknown, and a comprehension
-        // built over it binding nothing.
+        // variable as an edge — leaving that variable's width unknown.
         if matches!(fun_kind, FunKind::Data(_)) {
             return;
         }
         *fun_kind = match ref_kind {
             FunKind::Data(_) => FunKind::Data(None),
-            FunKind::Var(v) if v.resolved().is_data() => ref_kind.clone(),
+            FunKind::Var(v) if v.resolved_in(solver).is_data() => ref_kind.clone(),
             FunKind::Var(_) => return,
             other => other.clone(),
         };
@@ -646,41 +750,73 @@ pub(super) fn emit_annotation_predicates<C: Typing>(
             // check `Bool`. The base can name a declared type parameter, which the
             // element sees as the opened one.
             let domain = ctx.refinement_domain(inner);
-            refinements.try_rewrite_each(|_, r| emit_bare_predicate(r, &domain, ctx))?;
+            refinements.try_rewrite_each(|_, r| {
+                ctx.in_written_type(|ctx| emit_bare_predicate(r, &domain, ctx))
+            })?;
             emit_annotation_predicates(inner, ctx)
         }
         // A codomain reading the binder is typed opened, with the binder in scope at the
         // domain, and closed again.
         Type::Fun {
-            name,
+            binder,
             fun_kind,
             domain: d,
             codomain: c,
             capabilities,
             ..
         } => {
-            ctx.check_written(capabilities)?;
             for w in fun_kind.witnesses_mut() {
                 for t in w.types_mut() {
                     emit_annotation_predicates(t, ctx)?;
                 }
             }
             emit_annotation_predicates(d, ctx)?;
-            match name {
-                Some(b) if crate::ccl::subst::references_enclosing_function(c) => {
-                    let bound = ctx.normalize(&ctx.refinement_domain(d));
-                    let mut opened = crate::ccl::subst::open_pi_binder(
-                        &crate::ccl::subst::Mapping::Rename(b.clone()),
-                        c,
-                    );
-                    ctx.scoped(b, &bound, |ctx| {
-                        emit_annotation_predicates(&mut opened, ctx)
-                    })?;
-                    **c = crate::ccl::subst::close_pi_binder(b, &opened);
-                    Ok(())
-                }
-                _ => emit_annotation_predicates(c, ctx),
+            let of_def = matches!(capabilities.repr(), crate::ccl::capabilities::Repr::Written(w) if w.of_def);
+            // A definition's stamp has holes for its domain. Its actual parameters are
+            // checked while emitting the body.
+            if of_def {
+                return emit_annotation_predicates(c, ctx);
             }
+            let own_keys = capabilities.stated_set().is_some_and(|set| {
+                set.key_names()
+                    .iter()
+                    .any(|n| n.pi_bound_index() == Some(0))
+            });
+            let reads_binder =
+                !binder.is_none() && crate::ccl::subst::references_enclosing_function(c);
+            if !own_keys && !reads_binder {
+                ctx.check_written(capabilities, binder)?;
+                return emit_annotation_predicates(c, ctx);
+            }
+            let b = crate::ccl::subst::named_binder(binder);
+            let scope: Vec<(Name, Type)> =
+                crate::ccl::subst::binder_scope(ctx.solver(), &b, d, crate::ccl::Ids::Fresh)
+                    .into_iter()
+                    .map(|(n, t)| (n, ctx.normalize(&ctx.refinement_domain(&t))))
+                    .collect();
+            in_scope(&scope, ctx, |ctx| {
+                ctx.check_written(capabilities, &b)?;
+                if reads_binder {
+                    let mut opened = crate::ccl::subst::open_at_binder_in(
+                        ctx.solver(),
+                        &b,
+                        d,
+                        c,
+                        crate::ccl::Ids::Fresh,
+                    );
+                    emit_annotation_predicates(&mut opened, ctx)?;
+                    **c = crate::ccl::subst::close_at_binder(
+                        ctx.solver(),
+                        &b,
+                        &opened,
+                        crate::ccl::Ids::Fresh,
+                    );
+                    Ok(())
+                } else {
+                    emit_annotation_predicates(c, ctx)
+                }
+            })?;
+            Ok(())
         }
         // The body is typed opened, with each binder in scope at its domain, and closed again.
         Type::Family { binders, body } => {
@@ -702,24 +838,22 @@ pub(super) fn emit_annotation_predicates<C: Typing>(
                 .iter()
                 .map(|(_, t)| ctx.normalize(&ctx.refinement_domain(t)))
                 .collect();
-            let mut opened = crate::ccl::subst::opened_family_body(binders, body)
-                .unwrap_or_else(|| (**body).clone());
-            fn under<C: Typing>(
-                scope: &[(Name, Type)],
-                body: &mut Type,
-                ctx: &mut C,
-            ) -> Result<(), LocatedInferError> {
-                match scope.split_first() {
-                    None => emit_annotation_predicates(body, ctx),
-                    Some(((name, bound), rest)) => {
-                        ctx.scoped(name, bound, |ctx| under(rest, body, ctx))
-                    }
-                }
-            }
+            let mut opened = crate::ccl::subst::opened_family_body(
+                ctx.solver(),
+                binders,
+                body,
+                crate::ccl::Ids::Fresh,
+            )
+            .unwrap_or_else(|| (**body).clone());
             let scope: Vec<(Name, Type)> = names.iter().cloned().zip(bounds).collect();
-            under(&scope, &mut opened, ctx)?;
+            under_scope(&scope, &mut opened, ctx)?;
             let enclosing: Vec<Option<Name>> = names.into_iter().map(Some).collect();
-            **body = crate::ccl::subst::close_pi_binders(&enclosing, &opened);
+            **body = crate::ccl::subst::close_pi_binders(
+                ctx.solver(),
+                &enclosing,
+                &opened,
+                crate::ccl::Ids::Fresh,
+            );
             Ok(())
         }
         // A family's arguments are terms the declaration writes, typed where they stand.
@@ -728,6 +862,7 @@ pub(super) fn emit_annotation_predicates<C: Typing>(
             let mut typed = Ok(());
             for arg in &mut app.args {
                 memo.rebuild_always(arg, |term| {
+                    crate::ccl::scope::freshen_bound_names(term, crate::ccl::Ids::Fresh);
                     if typed.is_ok() {
                         typed = ctx.subexpr(term).map(|_| ());
                     }
@@ -745,10 +880,32 @@ pub(super) fn emit_annotation_predicates<C: Typing>(
             emit_annotation_predicates(input, ctx)?;
             emit_annotation_predicates(output, ctx)
         }
+        // Each component is typed opened, with the components before it in scope at their
+        // types, and closed again, as a family's body is.
         Type::DepTuple(cs) => {
-            for (_, t) in cs.iter_mut() {
-                emit_annotation_predicates(t, ctx)?;
+            let names = crate::ccl::subst::tuple_component_names(cs);
+            let mut opened = crate::ccl::subst::open_tuple_components(
+                ctx.solver(),
+                cs,
+                |j, _| crate::ccl::subst::Mapping::Rename(names[j].clone()),
+                crate::ccl::Ids::Fresh,
+            );
+            let mut scope: Vec<(Name, Type)> = Vec::with_capacity(cs.len());
+            for (name, component) in names.iter().zip(opened.iter_mut()) {
+                under_scope(&scope, component, ctx)?;
+                scope.push((
+                    name.clone(),
+                    ctx.normalize(&ctx.refinement_domain(component)),
+                ));
             }
+            let mut closed: Vec<(Option<Name>, Type)> =
+                names.into_iter().map(Some).zip(opened).collect();
+            crate::ccl::subst::close_tuple_components(
+                ctx.solver(),
+                &mut closed,
+                crate::ccl::Ids::Fresh,
+            );
+            *cs = closed;
             Ok(())
         }
         Type::Record(fs) => {
@@ -770,16 +927,34 @@ pub(super) fn emit_annotation_predicates<C: Typing>(
         | Type::ChanDom(..)
         | Type::WitnessRef(_)
         | Type::WitnessProjection(_)
-        | Type::Txn
+        | Type::Txn(_)
         | Type::Hole
-        | Type::BarrierVar(_)
+        | Type::BarrierHole(_)
         | Type::SharedHole(_)
         | Type::Param(_)
-        | Type::Infer(_) => Ok(()),
+        | Type::Infer(_)
+        | Type::Undetermined(_) => Ok(()),
         // Reached only after `emit_let` has opened the `Poly`, so its parameters
         // are registered when a predicate in the body mentions one. The bounds were
         // typed as they were opened (`Typing::open_poly`).
         Type::Poly(poly) => emit_annotation_predicates(&mut std::rc::Rc::make_mut(poly).body, ctx),
+    }
+}
+
+/// [`emit_annotation_predicates`] on `body`, with each binder of `scope`, outermost first, in
+/// scope at its type.
+fn under_scope<C: Typing>(
+    scope: &[(Name, Type)],
+    body: &mut Type,
+    ctx: &mut C,
+) -> Result<(), LocatedInferError> {
+    in_scope(scope, ctx, |ctx| emit_annotation_predicates(body, ctx))
+}
+
+fn in_scope<C: Typing, R>(scope: &[(Name, Type)], ctx: &mut C, f: impl FnOnce(&mut C) -> R) -> R {
+    match scope.split_first() {
+        None => f(ctx),
+        Some(((name, bound), rest)) => ctx.scoped(name, bound, |ctx| in_scope(rest, ctx, f)),
     }
 }
 
@@ -830,6 +1005,10 @@ fn emit_bare_predicate<C: Typing>(
     // installed rather than skipping the install.
     let mut typed = Ok(());
     memo.rebuild_always(r, |pred| {
+        // Each occurrence is its own typing problem, so it binds names of its own: every
+        // binder is bound in one place
+        // (`src/ccl/design/type-inference.md`, "Every binder is bound in one place").
+        crate::ccl::scope::freshen_bound_names(pred, crate::ccl::Ids::Fresh);
         typed = ctx
             .scoped(&Name::elem(), domain, |ctx| ctx.subexpr(pred))
             .and_then(|pred_ty| {
@@ -907,7 +1086,7 @@ fn apply_unary_scheme<C: Typing>(
 /// cannot flow into its annotation at all is already an `AnnotationMismatch`, so
 /// there is no second diagnosis to make here.
 ///
-fn complete_annotation(ann: &Type, inferred: &Type) -> Type {
+fn complete_annotation(solver: &mut Solver, ann: &Type, inferred: &Type) -> Type {
     match (ann, inferred) {
         (Type::Hole, _) => inferred.clone(),
         // A refinement's base can be the unspecified part (`{_ | p}`); the
@@ -915,80 +1094,221 @@ fn complete_annotation(ann: &Type, inferred: &Type) -> Type {
         // on the inferred side because its own refinements describe the *value*,
         // and this is filling in a *shape*.
         (Type::Refinement(base, refinements), _) => Type::refined(
-            complete_annotation(base, inferred.peel_refinements()),
+            complete_annotation(solver, base, inferred.peel_refinements()),
             refinements.clone(),
         ),
-        // The binder and kind come from the *annotation*, per the rule
-        // above: a kind is something an annotation can state (`List(T)` is a data
-        // function by construction), so it is a claim to keep rather than a shape to
-        // fill in.
+        // Kind and capabilities are the annotation's claims. Completion chooses a binder
+        // presentation for its result without changing those claims.
         (
             Type::Fun {
-                name: an,
+                binder: an,
+                fun_kind,
                 domain: ad,
                 codomain: ac,
-                ..
+                capabilities,
             },
             Type::Fun {
-                name: inn,
+                binder: inn,
                 domain: id,
                 codomain: ic,
                 ..
             },
         ) => {
-            // The codomain is filled under `an`, so the initializer's binder aligns to
-            // it first ([`Subst::aligned`], the alignment `constrain_go` draws its own
-            // codomain edge under). `fun_like` then closes over `an`, which reaches only
-            // a reference already spelled `an` — so an unaligned copy would leave the
-            // initializer's name free rather than bound. Binders are uid-unique, so a
-            // nested arm's alignment targets a disjoint name and the two commute.
-            let aligned = crate::ccl::subst::Subst::id().aligned(inn, an);
-            let cod = complete_annotation(ac, &aligned.apply_type(ic));
-            debug_assert!(
-                inn.as_ref()
-                    .is_none_or(|i| !crate::ccl::subst::type_free_vars(&cod).contains(i)),
-                "a filled codomain still references the initializer's binder {inn:?}, so \
-                 the alignment did not reach it: {cod}",
+            // An annotation writing its domain states its parameter list, and one of another
+            // length fails the initializer's edge, so it is kept as written. One leaving its
+            // domain to inference takes the initializer's binder, as a `def`'s clauses do.
+            if an.parameter_count() != inn.parameter_count() && !matches!(**ad, Type::Hole) {
+                return ann.clone();
+            }
+            let domain = complete_annotation(solver, ad, id);
+            let annotated = crate::ccl::subst::named_binder(if an.is_none() { inn } else { an });
+            let alignment = crate::ccl::subst::Subst::id().aligned_binders(inn, &annotated);
+            let inferred =
+                crate::ccl::subst::open_at_binder_in(solver, inn, id, ic, crate::ccl::Ids::Fresh);
+            // Preserve the annotation's binder when the initializer's variables can be
+            // transported by an invertible correspondence. A product reindexing maps names
+            // to terms, so completion stays in the initializer's scope there.
+            let (target, inferred) = if alignment.invert().is_some() {
+                (annotated, alignment.apply_type_in(solver, &inferred))
+            } else {
+                (crate::ccl::subst::named_binder(inn), inferred)
+            };
+            let declared =
+                crate::ccl::subst::close_at_binder(solver, an, ac, crate::ccl::Ids::Fresh);
+            let declared = crate::ccl::subst::open_at_binder_in(
+                solver,
+                &target,
+                &domain,
+                &declared,
+                crate::ccl::Ids::Fresh,
             );
-            Type::fun_like(ann, complete_annotation(ad, id), cod)
+            let cod = complete_annotation(solver, &declared, &inferred);
+            Type::Fun {
+                codomain: Box::new(crate::ccl::subst::close_at_binder(
+                    solver,
+                    &target,
+                    &cod,
+                    crate::ccl::Ids::Fresh,
+                )),
+                binder: target,
+                fun_kind: fun_kind.clone(),
+                domain: Box::new(domain),
+                capabilities: capabilities.clone(),
+            }
         }
-        (Type::Tuple(ats), Type::Tuple(its)) if ats.len() == its.len() => Type::Tuple(
-            ats.iter()
-                .zip(its)
-                .map(|(a, i)| complete_annotation(a, i))
-                .collect(),
-        ),
-        // Records match by *name*, not position, and width-subtyping means the
-        // inferred record may carry fields the annotation does not mention. Those
-        // are exactly what an exact annotation discards, so only the annotated
-        // fields are completed.
-        (Type::Record(afs), Type::Record(ifs)) => Type::Record(
-            afs.iter()
-                .map(|(n, a)| {
-                    let i = ifs.iter().find(|(m, _)| m == n).map(|(_, t)| t);
-                    (
-                        n.clone(),
-                        i.map_or_else(|| a.clone(), |i| complete_annotation(a, i)),
-                    )
-                })
-                .collect(),
-        ),
-        (
-            Type::History {
-                function: av,
-                history_kind,
-            },
-            Type::History { function: iv, .. },
-        ) => Type::history_over(complete_annotation(av, iv), *history_kind),
-        _ => ann.clone(),
+        // A nominal type's arguments are left to normalization, which makes each hole a
+        // variable the initializer bounds. Filled from the initializer here, a family argument
+        // would carry the binders its inferred form opens into the annotation, outside the
+        // family that binds them (`two_applications_relate_their_families`).
+        (Type::Nominal(..), _) => ann.clone(),
+        // Every other shape is filled position by position. Records pair by *name*, and
+        // width-subtyping means the inferred record may carry fields the annotation does not
+        // mention; those are exactly what an exact annotation discards, so only the annotated
+        // positions are completed. A position under a binder the initializer names and the
+        // annotation does not keeps the annotation's: filled from the initializer, it could
+        // read that binder outside anything binding it, as a dependent tuple's component reads
+        // the components before it where a plain tuple annotation names none.
+        (ann, inferred) => crate::ccl::pairing::rebuilt(ann, inferred, &mut |part| {
+            if part.binders.iter().any(|(a, i)| i.is_some() && a != i) {
+                part.left.clone()
+            } else {
+                complete_annotation(solver, part.left, part.right)
+            }
+        }),
     }
 }
 
 pub(super) fn emit_lambda<C: Typing>(
-    param: &mut TypedBinding,
+    params: &mut [TypedBinding],
     body: &mut Expr,
     recorded: &Type,
     stamped: Option<&Type>,
+    ctx: &mut C,
+) -> Result<Type, LocatedInferError> {
+    // The first parameter's annotation is read in the scope enclosing the lambda; a later
+    // one's is read with the parameters before it bound, as a dependent tuple's component
+    // reads the components before it.
+    let first = match params.first_mut() {
+        Some(first) => Some(bind_parameter(first, ctx)?),
+        None => None,
+    };
+    // All of a lambda's parameters are one signature, which a contribution through any of
+    // them crosses whole (`InferCtx::contribution_crossing`); the first names it.
+    let group = params.first().map(|p| p.name.clone());
+    // A lambda's result passes its value along, as a statement's continuation does: a
+    // mutable variable or a feed it ends in is read, since a function never returns a place
+    // (`docs/chl-spec.md`, "8.3 Reads").
+    // Where the body's labels go depends on the lambda's kind, which a lowering stamp
+    // states where there is one, as `emit_node` applies to this result.
+    let signature = FunBinder::of_parameters(params.iter().map(|p| &p.name));
+    let ((domain, body_ty), capabilities) =
+        ctx.function_body(stamped.unwrap_or(recorded), &signature, |ctx| {
+            let mut domain = Vec::with_capacity(params.len());
+            let written = match stamped.unwrap_or(recorded) {
+                Type::Fun { capabilities, .. } if matches!(capabilities.repr(), crate::ccl::capabilities::Repr::Written(w) if w.of_def) => Some((capabilities, &signature)),
+                _ => None,
+            };
+            let body_ty = emit_under_params(params, first, group.as_ref(), &mut domain, body, written, ctx)?;
+            Ok::<_, LocatedInferError>((domain, body_ty))
+        })?;
+    ctx.note_result(&body_ty, returned_node(body));
+
+    // Emit a *named* Pi: the parameter binds in the codomain, so a refinement
+    // predicate nested in `body_ty` that closes over the parameter (the
+    // dependent-refinement case) stays bound. The binder is cosmetic for
+    // ordinary functions — coalesce strips it when the codomain does not
+    // reference it (see `coalesce_compact_go`) — so monomorphic output is
+    // unchanged. Any other number of parameters binds their list, each by its own name
+    // ([`FunBinder::Parameters`]).
+    //
+    // The rule derives the domain and the codomain; the **kind is inferred**. A
+    // `λ` node is the same node whether it denotes a collection or a compute function —
+    // a comprehension's `λ __iter_record → __iter_record ▷ xs ▷ f` and a plain
+    // `λ x → x + 1` are indistinguishable *here* — so the rule says what it
+    // knows: a function of some kind. What decides it is everywhere the lambda is
+    // used or declared, and those are ordinary constraints: a `data_fun`
+    // annotation from lowering, a declared `Data` recurrence carrier, an
+    // aggregate's `Data` demand, a `Compute` parameter position. Each pins the
+    // variable at the edge where the claim is actually made
+    // (`constrain_fun_kind`), and an unconstrained kind resolves to the compute-function
+    // default at coalesce (`FunKind::resolved`).
+    //
+    // In Check mode `recorded` is the node's resolved type, so reading the kind
+    // back reproduces what inference settled instead of minting a second
+    // variable that nothing would constrain.
+    // A lambda of any other number of parameters than one takes their list
+    // ([`FunBinder::Parameters`]), the empty one included.
+    let domain = match (&signature, domain.as_slice()) {
+        (FunBinder::Whole(_), [ty]) => ty.clone(),
+        (FunBinder::Parameters(names), []) if names.is_empty() => Type::Base(BaseType::Unit),
+        (FunBinder::Parameters(names), tys) => {
+            let mut components: Vec<(Option<Name>, Type)> =
+                names.iter().cloned().zip(tys.iter().cloned()).collect();
+            crate::ccl::subst::close_tuple_components(
+                ctx.solver(),
+                &mut components,
+                crate::ccl::Ids::Fresh,
+            );
+            Type::DepTuple(components)
+        }
+        _ => unreachable!("a signature binds the emitted parameter types"),
+    };
+    let ty = Type::Fun {
+        binder: signature,
+        fun_kind: match recorded {
+            Type::Fun { fun_kind, .. } => fun_kind.clone(),
+            _ => FunKind::Compute,
+        },
+        domain: Box::new(domain),
+        codomain: Box::new(body_ty),
+        capabilities,
+    };
+    if stamped
+        .unwrap_or(recorded)
+        .fun_kind()
+        .is_some_and(|k| k.resolved_in(ctx.solver()).is_data())
+    {
+        ctx.note_data_loop(ctx.current_node(), &ty);
+    }
+    Ok(ty)
+}
+
+/// Emit `body` under `params`, entering each in turn: `first`, the type the first was bound at
+/// outside the function body, and each later one bound ([`bind_parameter`]) under the ones
+/// before it. Pushes each parameter's type onto `domain`, and returns the body's type.
+fn emit_under_params<C: Typing>(
+    params: &mut [TypedBinding],
+    first: Option<Type>,
+    group: Option<&Name>,
+    domain: &mut Vec<Type>,
+    body: &mut Expr,
+    written: Option<(&crate::ccl::capabilities::Capabilities, &FunBinder)>,
+    ctx: &mut C,
+) -> Result<Type, LocatedInferError> {
+    let Some((param, rest)) = params.split_first_mut() else {
+        if let Some((capabilities, binder)) = written {
+            ctx.check_written(capabilities, binder)?;
+        }
+        let opaque = crate::ccl::infer_var::body_opaque_binders(body);
+        return ctx.under_opaque_binders(&opaque, |ctx| emit_value_read(body, ctx));
+    };
+    let ty = match first {
+        Some(ty) => ty,
+        None => bind_parameter(param, ctx)?,
+    };
+    domain.push(ty.clone());
+    let group = group.expect("a lambda with parameters has a signature");
+    // The param is bound in scope under the *unrefined* simple type, so `Var(param)` body
+    // references stay bare; restriction refinements decorate only the function boundary.
+    ctx.scoped_parameter(param, group, &ty, |ctx| {
+        emit_under_params(rest, None, Some(group), domain, body, written, ctx)
+    })
+}
+
+/// The type `param` binds at, written to its slot: its **declared** type when it has one, and
+/// its slot otherwise.
+fn bind_parameter<C: Typing>(
+    param: &mut TypedBinding,
     ctx: &mut C,
 ) -> Result<Type, LocatedInferError> {
     // User annotation on the param might contain a predicate, so we
@@ -1019,7 +1339,7 @@ pub(super) fn emit_lambda<C: Typing>(
     // the type lattice (introduced by `cast`), not the lambda node, so the param
     // binds under its bare type here.
     let declared = param.annotation_ty().unwrap_or(&param.ty).clone();
-    let mut param_simple = ctx.normalize(&declared);
+    let mut simple = ctx.normalize(&declared);
     // A refinement riding `param.ty` rather than a `user_annotation` — the shape
     // lowering gives a re-keying producer's key binder,
     // `{K | __elem ▷ ((c ≫ key) ▷ collection_contains)}` — has its predicate typed
@@ -1033,65 +1353,11 @@ pub(super) fn emit_lambda<C: Typing>(
     // resolved predicate and would mistype planning's function predicates (`D ⇒ Bool`)
     // as bare `__elem`-Bool ones. A no-op for the ordinary unrefined param.
     if param.user_annotation.is_none() {
-        ctx.type_annotation_predicates(&mut param_simple)?;
+        ctx.type_annotation_predicates(&mut simple)?;
     }
-    param.ty = param_simple.clone();
-    // The param is bound in scope under the *unrefined* `param_simple`, so
-    // `Var(param)` body references stay bare; restriction refinements decorate only
-    // the function boundary.
-    // A lambda's result passes its value along, as a statement's continuation does: a
-    // mutable variable it ends in is read, and a feed stays the handle the function hands
-    // back (`docs/chl-spec.md`, "8.3 Reads").
-    // Where the body's labels go depends on the lambda's kind, which a lowering stamp
-    // states where there is one, as `emit_node` applies to this result.
-    let (body_ty, capabilities) = ctx.function_body(stamped.unwrap_or(recorded), |ctx| {
-        ctx.scoped(&param.name, &param_simple, |ctx| {
-            emit_passed_read(body, ctx)
-        })
-    });
-    let body_ty = body_ty?;
-    ctx.note_result(&body_ty, returned_node(body));
-
-    // Emit a *named* Pi: the parameter binds in the codomain, so a refinement
-    // predicate nested in `body_ty` that closes over the parameter (the
-    // dependent-refinement case) stays bound. The binder is cosmetic for
-    // ordinary functions — coalesce strips it when the codomain does not
-    // reference it (see `coalesce_compact_go`) — so monomorphic output is
-    // unchanged.
-    //
-    // The rule derives the domain and the codomain; the **kind is inferred**. A
-    // `λ` node is the same node whether it denotes a collection or a compute function —
-    // a comprehension's `λ __iter_record → __iter_record ▷ xs ▷ f` and a plain
-    // `λ x → x + 1` are indistinguishable *here* — so the rule says what it
-    // knows: a function of some kind. What decides it is everywhere the lambda is
-    // used or declared, and those are ordinary constraints: a `data_fun`
-    // annotation from lowering, a declared `Data` recurrence carrier, an
-    // aggregate's `Data` demand, a `Compute` parameter position. Each pins the
-    // variable at the edge where the claim is actually made
-    // (`constrain_fun_kind`), and an unconstrained kind resolves to the compute-function
-    // default at coalesce (`FunKind::resolved`).
-    //
-    // In Check mode `recorded` is the node's resolved type, so reading the kind
-    // back reproduces what inference settled instead of minting a second
-    // variable that nothing would constrain.
-    let ty = Type::Fun {
-        name: Some(param.name.clone()),
-        fun_kind: match recorded {
-            Type::Fun { fun_kind, .. } => fun_kind.clone(),
-            _ => FunKind::Compute,
-        },
-        domain: Box::new(param_simple),
-        codomain: Box::new(body_ty),
-        capabilities,
-    };
-    if stamped
-        .unwrap_or(recorded)
-        .fun_kind()
-        .is_some_and(|k| k.resolved().is_data())
-    {
-        ctx.note_data_loop(ctx.current_node(), &ty);
-    }
-    Ok(ty)
+    param.ty = simple.clone();
+    ctx.prepare_place_read(param, &simple)?;
+    Ok(simple)
 }
 
 /// Type a [`TypedExprNode::Cast`]: `cast(value, target)` re-views `value` at
@@ -1171,29 +1437,29 @@ pub(super) fn emit_cast<C: Typing>(
     // Peel refinements: a target that is a *refined function* (`{Fun | p}`)
     // still carries its kind, which a match on the raw target would drop
     // to the `Compute` default.
-    let fun_kind = target.fun_kind().cloned().unwrap_or(FunKind::Compute);
+    let fun_kind = match target.fun_kind() {
+        Some(fun_kind) => ctx.normalize_fun_kind(fun_kind),
+        None => FunKind::Compute,
+    };
     // Preserve the value's Pi binder so the cast result stays a *named* function.
     // A dependent application of the cast then reconciles binders by the identity
     // correspondence (reusing the binder rather than minting a fresh `__arg`),
     // which is what keeps the O8 contravariant-domain discharge from leaving an
     // undischarged binder in the domain's refinement predicate (design §5.2, O8).
-    let name = match value_ty.peel_refinements() {
-        Type::Fun { name: Some(k), .. } => Some(k.clone()),
-        _ => None,
+    let binder = match value_ty.peel_refinements() {
+        Type::Fun { binder, .. } => binder.clone(),
+        _ => FunBinder::None,
     };
     // Construction closes (see `Type::pi`): re-viewing the value at the
     // target rebuilds a function around the value's codomain, so references to
     // the preserved binder close here. Idempotent when `v` came out of a
     // closed function (its references are already indices).
-    let v = match &name {
-        Some(k) => crate::ccl::subst::close_pi_binder(k, &v),
-        None => v,
-    };
+    let v = crate::ccl::subst::close_at_binder(ctx.solver(), &binder, &v, crate::ccl::Ids::Fresh);
     // The re-viewed value does what the value does, settled by the target's kind: a
     // function re-viewed as a collection runs where the cast stands.
     let capabilities = ctx.composed_capabilities(target, std::slice::from_ref(&value_ty));
     Ok(Type::Fun {
-        name,
+        binder,
         fun_kind,
         domain: Box::new(domain),
         codomain: Box::new(v),
@@ -1231,7 +1497,8 @@ pub(super) fn emit_apply<C: Typing>(
             ))));
         };
         let collection = match &argument.node {
-            TypedExprNode::Tuple(pair) if pair.len() == 2 => read_value(&pair[0], collection, ctx),
+            // The tuple's rule recorded reading the collection, or borrowing it.
+            TypedExprNode::Tuple(pair) if pair.len() == 2 => ctx.read_value_type(collection),
             _ => read_through(collection),
         };
         let key_ty = key_ty.clone();
@@ -1253,137 +1520,101 @@ pub(super) fn emit_apply<C: Typing>(
         let key = key.clone_preserving_ids();
         return emit_lookup_checked(function, &collection, &key, &key_ty, ctx);
     }
-    let raw_arg_ty = ctx.subexpr(argument)?;
-    // A method call's function is resolved here, the argument now typed: the receiver's
-    // type picks the candidate that replaces the placeholder.
-    if matches!(function.node, TypedExprNode::Method { .. }) {
-        resolve_method(function, &raw_arg_ty, ctx)?;
-    }
-    // A lambda applied where it stands, `𝑎 ▷ (λ 𝑥 → body)`, binds `𝑥` to `𝑎` as
-    // `let 𝑥 = 𝑎 in body` does, so the argument reaches the parameter's slot before the
-    // body is emitted. A comprehension's generator is one: its element then reads the
-    // binder's type from the source, as a method call in it needs. The application edge
-    // below states the same relation again (`src/ccl/design/type-inference.md`, "A lambda
-    // applied where it stands binds its parameter first").
-    if let TypedExprNode::Lambda { param, .. } = &mut function.node
-        && param.user_annotation.is_none()
-        && matches!(param.ty, Type::Hole)
-    {
-        let slot = ctx.binding_slot(&mut param.ty);
-        let read = read_value(argument, &raw_arg_ty, ctx);
-        ctx.require_sub(&read, &slot, &|| "this argument".to_string())?;
-    }
-    // `(𝑟 ▷ 𝑠) ▷ (λ 𝑥 → body)` is a loop's step at the position `𝑟`, the form a `for` loop
-    // lowers to (`lower::loops::tagged_for_loop`): `𝑥` is `𝑠`'s value at `𝑟`.
-    if let TypedExprNode::Lambda { param, .. } = &function.node
-        && let TypedExprNode::Apply {
-            argument: position,
-            function: source,
-        } = &argument.node
-        && let TypedExprNode::Var(r) = &position.node
-    {
-        ctx.note_loop_source(&param.name, r, source, &position.ty, &raw_arg_ty);
-    }
-    // A function position is a value position, so a mutable variable mention there reads
-    // (`src/ccl/design/mutability.md`, "A mutable variable read is an explicit operation").
-    // Undereffed it meets the demand `fn_ty <: (x: d) ⇒ result` as a mismatch, the relation
-    // relating a mutable variable only to another.
-    let fn_ty = ctx.subexpr(function)?;
-    let fn_ty = read_value(function, &fn_ty, ctx);
-    // **The one position where a mutable variable's handle survives.** If the parameter is a
-    // mutable variable the argument is passed *by reference* and the handle must reach the
-    // parameter, so the invariance rule relates the two value types directly — that is
-    // what makes the callee's writes and the caller's declaration one constraint rather
-    // than two edges that have to agree. Every other argument is a value position, so a
-    // mutable variable mention there reads.
+    // The arguments of a call with several are a tuple, which A-normalization may have put
+    // under `let`s naming its operands, and each component passes to one parameter: a borrowed
+    // place as itself, a value read ([`emit_tuple`]). The callee is emitted first, since its
+    // domain's later components may read the arguments before them. A method and a lambda
+    // applied where it stands read their argument's type, so they are
+    // emitted after it.
     //
-    // Deciding it here is sound because the parameter is read off the *head of the
-    // spine* (`parameter_type`) rather than off the immediately-applied type — a call is
-    // curried, so the applied type says nothing about an argument past the first — and
-    // because a pass-by-reference parameter is bound at its `Mut(V, D)` by the only code
-    // that mints one (`lower::functions::uncurry_params`). Rule 2 guarantees the
-    // mutable variable is the parameter itself and never nested inside it, so there is no
-    // composite to walk.
-    let param_ty = parameter_type(function, &fn_ty).cloned();
-    // A node under an annotation that is not a handle reads (`emit_node`), which here would
-    // read the handle this position has to pass. Only lowering annotates an expression (a
-    // source `x: T = e` annotates the binding), and it annotates generator sources, the
-    // kind stamps on `Compose` and lambda nodes, and a `**` exponent, none of which is a
-    // pass-by-reference argument.
-    debug_assert!(
-        param_ty
-            .as_ref()
-            .is_none_or(|param| param.mut_value_type().is_none())
-            || argument.user_annotation.is_none(),
-        "a pass-by-reference argument carries no annotation, got {:?}",
-        argument.user_annotation
-    );
-    // A pass-by-reference parameter's argument names a mutable variable where it is passed
-    // (`src/ccl/design/mutability.md`, "No aliasing: `Mut` values are second-class
-    // (downward-only)"): a bare variable whose own type is `Mut`, read through the
-    // A-normalization temps naming it ([`written_variable`]). A computed argument
-    // (`bump(x if c else y)`) has no one introduction to write, and a plain `x` holds no
-    // mutable variable for the caller to observe the write through.
-    if param_ty
-        .as_ref()
-        .is_some_and(|param| param.mut_value_type().is_some())
-    {
-        let refused = match written_variable(argument, ctx) {
-            TempNames::Computed => Some(InferError::MutNotBareVariable {
-                at: symbolic(argument),
-            }),
-            TempNames::Variable(_, ty) if ty.mut_value_type().is_none() => {
-                Some(InferError::MutArgNotMutable {
-                    at: symbolic(argument),
-                })
-            }
-            // The callee may read and write the variable, so the call does, whether or not the
-            // callee does (`docs/chl-spec.md`, "Discharging requirements and effects"). Passing
-            // a transactional variable needs no transaction: the callee writes it in a block of
-            // its own, or requires one.
-            TempNames::Variable(variable, _) => {
-                ctx.record_capability(Capability::Requires(Requirement::read(variable.clone())));
-                ctx.record_capability(Capability::Causes(Effect::Write(variable)));
-                None
-            }
+    // A call passing other than one argument passes a list of them, which only a function of a
+    // parameter list that long takes (`docs/chl-spec.md`, "Parameter lists"). A builtin takes
+    // the tuple of its operands as one argument.
+    let list = argument_tuple(argument, false)
+        .map(|(_, n)| n)
+        .filter(|_| !matches!(function.node, TypedExprNode::Builtin(_)));
+    let arguments = argument_tuple(argument, !ctx.reads_argument_lists()).filter(|_| {
+        !matches!(
+            function.node,
+            TypedExprNode::Method { .. } | TypedExprNode::Lambda { .. }
+        )
+    });
+    let (fn_ty, arg_ty) = if arguments.is_some() {
+        let fn_ty = emit_function(function, ctx)?;
+        // Each component is typed by the tuple's rule: a borrowed place keeps its place type,
+        // and a value is read ([`emit_tuple`]).
+        (fn_ty, ctx.subexpr(argument)?)
+    } else {
+        // A borrowed place passes as itself; `await_final` takes the variable whose final
+        // value it awaits; every other argument is a value, which reads a place.
+        let reads = !matches!(argument.node, TypedExprNode::Borrow(_))
+            && !matches!(
+                function.node,
+                TypedExprNode::Builtin(crate::ccl::Builtin::AwaitFinal)
+            );
+        let raw_arg_ty = ctx.subexpr_reading(argument, reads)?;
+        let arg_ty = if reads {
+            ctx.read_value_type(&raw_arg_ty)
+        } else {
+            raw_arg_ty.clone()
         };
-        if let Some(error) = refused {
-            return Err(LocatedInferError::new(error, argument.node_id()));
+        // A method call's function is resolved here, the argument now typed: the receiver's
+        // type picks the candidate that replaces the placeholder.
+        if matches!(function.node, TypedExprNode::Method { .. }) {
+            resolve_method(function, &raw_arg_ty, ctx)?;
         }
-    }
-    let arg_ty = match (param_ty, raw_arg_ty.mut_value_type()) {
-        // A handle reaching its pass-by-reference parameter: invariance relates the two
-        // value types directly, in both directions.
-        (Some(param), Some(_)) if param.mut_value_type().is_some() => raw_arg_ty,
-        // A mutable variable an A-normalization temp names, which the check above passed:
-        // the temp holds the variable's value. So the value edge is emitted here, against
-        // the parameter's value, rather than left to the relation. A value meeting a handle
-        // is not a subtyping fact, and making it one is what put a coercion back in the
-        // lattice: the rule that knows this position is pass-by-reference is the rule that
-        // should read through the handle. The application edge below then relates handle
-        // to handle.
-        (Some(param), None) if param.mut_value_type().is_some() => {
-            let value = param
-                .mut_value_type()
-                .expect("guarded by the match arm")
-                .clone();
-            let read = read_value(argument, &raw_arg_ty, ctx);
-            ctx.require_sub(&read, &value, &|| "pass-by-reference argument".to_string())?;
-            param
+        // A lambda of one parameter applied where it stands, `𝑎 ▷ (λ 𝑥 → body)`, binds `𝑥`
+        // to `𝑎` as `let 𝑥 = 𝑎 in body` does, so the argument reaches the parameter's slot
+        // before the body is emitted. A comprehension's generator is one: its element then
+        // reads the binder's type from the source, as a method call in it needs. The
+        // application edge below states the same relation again
+        // (`src/ccl/design/type-inference.md`, "A lambda applied where it stands binds its
+        // parameter first").
+        if let TypedExprNode::Lambda { params, .. } = &mut function.node
+            && let [param] = params.as_mut_slice()
+            && param.user_annotation.is_none()
+            && matches!(param.ty, Type::Hole)
+        {
+            let slot = ctx.binding_slot(&mut param.ty);
+            ctx.require_sub(&arg_ty, &slot, &|| "this argument".to_string())?;
         }
-        // A feed reaching a `Feed` parameter: the callee may feed it, so the call does, as
-        // for a `Mut` parameter.
-        (Some(param), None) if param.as_feed().is_some() && raw_arg_ty.as_feed().is_some() => {
-            if let TypedExprNode::Var(a) = &argument.node {
-                ctx.record_capability(Capability::Causes(Effect::Append(a.clone())));
+        // `(𝑟 ▷ 𝑠) ▷ (λ 𝑥 → body)` is a loop's step at the position `𝑟`, the form a `for`
+        // loop lowers to (`lower::loops::tagged_for_loop`): `𝑥` is `𝑠`'s value at `𝑟`.
+        if let TypedExprNode::Lambda { params, .. } = &function.node
+            && let [param] = params.as_slice()
+            && let TypedExprNode::Apply {
+                argument: position,
+                function: source,
+            } = &argument.node
+            && let TypedExprNode::Var(r) = &position.node
+        {
+            ctx.note_loop_source(&param.name, r, source, &position.ty, &raw_arg_ty);
+        }
+        // `.𝑘` out of a dependent tuple reads its component at the projected value, which the
+        // projection's own type binds: seeded so before the projection is emitted, since an
+        // open tuple's positions stand outside the components a later one reads.
+        if let TypedExprNode::Proj(ProjKey::Index(_)) = &function.node
+            && matches!(function.ty, Type::Hole | Type::Infer(_))
+        {
+            let tuple = read_through(&raw_arg_ty);
+            if let Type::DepTuple(_) = tuple.peel_refinements() {
+                let b = Name::fresh("__tuple");
+                let codomain = ctx.scoped(&b, &tuple, |ctx| ctx.fresh());
+                function.ty = Type::Fun {
+                    binder: FunBinder::Whole(b),
+                    fun_kind: FunKind::Compute,
+                    domain: Box::new(tuple),
+                    codomain: Box::new(codomain),
+                    capabilities: crate::ccl::capabilities::Capabilities::none(),
+                };
             }
-            raw_arg_ty
         }
-        // Every other position is a value position, so a mutable variable mention reads. A
-        // feed is passed as the handle it is: the parameter's constraints decide whether
-        // the callee feeds it or reads it.
-        _ => read_passed(argument, &raw_arg_ty, ctx),
+        (emit_function(function, ctx)?, arg_ty)
     };
+    if ctx.reads_argument_lists() {
+        call_arity(function, &fn_ty, list)?;
+    }
+    borrowed_arguments(function, &fn_ty, argument, ctx)?;
     // The application's type is the function's codomain with its Pi binder
     // discharged to the argument (dependent application, design §5). `apply`
     // also pins the function/argument shapes with the one-way Apply edges
@@ -1407,9 +1638,25 @@ pub(super) fn emit_apply<C: Typing>(
         TypedExprNode::Proj(key @ ProjKey::Index(_)) => projection(key),
         _ => "this call".to_string(),
     };
-    let applied = ctx.apply(&fn_ty, &arg_ty, argument, declared.as_ref(), &|| at.clone());
+    // A borrow's place is what a dependent codomain reads.
+    let borrowed_term;
+    let argument_term = match &argument.node {
+        TypedExprNode::Borrow(place) => {
+            borrowed_term = place.read_term(&argument.ty, crate::ccl::Ids::Kept);
+            &borrowed_term
+        }
+        _ => argument,
+    };
+    let applied = ctx.apply(
+        &fn_ty,
+        &arg_ty,
+        argument_term,
+        declared.as_ref(),
+        list,
+        &|| at.clone(),
+    );
     if applied.is_ok() && matches!(function.node, TypedExprNode::TraitFn { .. }) {
-        ctx.bind_instance_function_called(function.node_id())?;
+        ctx.bind_instance_function_called(function)?;
     }
     // A call that fails against a generalized definition the definition alone already
     // rejects is the definition's error, reported at the definition rather than at a
@@ -1424,6 +1671,205 @@ pub(super) fn emit_apply<C: Typing>(
             })
         }),
         _ => applied,
+    }
+}
+
+/// Refuse a call whose function is known to take a parameter list of another length than the
+/// arguments it passes: `list` is the length of the call's argument list, or `None` for one
+/// argument. Functions are never partially applied, and a tuple passed as one argument does not
+/// spread over a parameter list (`docs/chl-spec.md`, "Parameter lists"). A function known only
+/// once inference solves it fails its application's function edge instead
+/// as a type mismatch if its parameter count differs.
+fn call_arity(function: &Expr, fn_ty: &Type, list: Option<usize>) -> Result<(), LocatedInferError> {
+    if matches!(
+        function.node,
+        TypedExprNode::Builtin(_) | TypedExprNode::Method { .. }
+    ) {
+        return Ok(());
+    }
+    let Type::Fun { binder, .. } = fn_ty.peel_refinements() else {
+        return Ok(());
+    };
+    let params = binder.parameter_count();
+    if params == list {
+        return Ok(());
+    }
+    let function_name = match &function.node {
+        TypedExprNode::Var(name) => name.source_spelling().map(str::to_string),
+        _ => None,
+    };
+    Err(LocatedInferError::new(
+        InferError::CallArity {
+            function: function_name,
+            params: params.unwrap_or(1),
+            args: list.unwrap_or(1),
+        },
+        function.node_id(),
+    ))
+}
+
+fn emit_borrow(
+    place: &mut crate::ccl::place::Place,
+    ctx: &mut InferCtx,
+) -> Result<Type, LocatedInferError> {
+    let root = &place.root;
+    let ty = ctx.instantiate_binding(root)?;
+    if !ty.is_place() && !(matches!(ty, Type::Infer(_)) && ctx.binds_place(root)) {
+        return Err(LocatedInferError::new(
+            InferError::Place {
+                name: root.source_spelling().unwrap_or_default().to_string(),
+                defect: crate::ccl::infer::PlaceDefect::BorrowsAValue,
+            },
+            place.occurrence.id(),
+        ));
+    }
+    let cell = ctx.is_root_cell(root);
+    if cell {
+        ctx.record_cell_access(root);
+    }
+    let borrowed = loan_type(place, &ty, ctx)?;
+    if cell || !place.is_whole() {
+        place.root_ty = Some(Box::new(ty));
+    }
+    Ok(borrowed)
+}
+
+/// The type of a loan of `place`, whose root has type `root_ty`. A cell lends one version of its
+/// content inside one commit, so the loan has a domain of its own, a fresh variable, and no
+/// position in the cell's history over `Txn`. The place retains the type of its storage root.
+pub(super) fn loan_type<C: Typing>(
+    place: &mut crate::ccl::place::Place,
+    root_ty: &Type,
+    ctx: &mut C,
+) -> Result<Type, LocatedInferError> {
+    let cell = ctx.is_root_cell(&place.root);
+    if !cell && place.is_whole() {
+        return Ok(root_ty.clone());
+    }
+    let Some((domain, content, kind)) = root_ty.history_parts() else {
+        return Err(ctx.raise(InferError::Unsupported(
+            "a projected loan requires a mutable variable with a known content type".to_string(),
+        )));
+    };
+    if kind != crate::ccl::HistoryKind::Overwrite {
+        return Err(ctx.raise(InferError::Unsupported(
+            "a feed is lent whole: write `&feed`, not a path into it".to_string(),
+        )));
+    }
+    let selected = emit_place_path(&mut place.path, content, &place.root, PathAccess::Loan, ctx)?;
+    let domain = if cell { ctx.fresh() } else { domain.clone() };
+    Ok(Type::mutable(domain, selected))
+}
+
+/// Check a call's borrows against its parameters, one argument per parameter: the argument
+/// itself, or each component of the tuple of several. A place passed without `&` to a
+/// parameter that borrows is refused, naming the missing `&`, rather than reported as a place
+/// meeting a value. A borrowed place records what the callee may do with it: read and write a
+/// `Mut`, append to a `Feed` (`docs/chl-spec.md`, "Discharging requirements and effects").
+fn borrowed_arguments<C: Typing>(
+    function: &Expr,
+    fn_ty: &Type,
+    argument: &Expr,
+    ctx: &mut C,
+) -> Result<(), LocatedInferError> {
+    if matches!(function.node, TypedExprNode::Builtin(_)) {
+        return Ok(());
+    }
+    let parts: Vec<&Expr> = match argument_parts(argument) {
+        Some(parts) => parts.iter().collect(),
+        None => vec![argument],
+    };
+    let params: Option<Vec<Type>> = match fn_ty.peel_refinements() {
+        Type::Fun { domain, .. } if parts.len() == 1 => Some(vec![(**domain).clone()]),
+        Type::Fun { domain, .. } => param_components(domain, parts.len()),
+        _ => None,
+    };
+    for (j, part) in parts.into_iter().enumerate() {
+        let param = params.as_ref().and_then(|ps| ps.get(j));
+        match &part.node {
+            TypedExprNode::Borrow(place) => {
+                // A parameter typed as a value cannot take a place, and says so rather than
+                // failing the application as a type mismatch.
+                if param.is_some_and(|param| {
+                    !param.is_place()
+                        && !matches!(param.peel_refinements(), Type::Hole | Type::Infer(_))
+                }) {
+                    let Type::Fun { binder, .. } = fn_ty.peel_refinements() else {
+                        unreachable!("parameters come from a function type");
+                    };
+                    let parameter = match binder {
+                        FunBinder::Whole(name) => Some(name),
+                        FunBinder::Parameters(names) => names.get(j).and_then(Option::as_ref),
+                        FunBinder::None => None,
+                    };
+                    return Err(LocatedInferError::new(
+                        InferError::Place {
+                            name: parameter
+                                .and_then(|name| name.source_spelling())
+                                .unwrap_or_default()
+                                .to_string(),
+                            defect: crate::ccl::infer::PlaceDefect::ValueParameterBorrowed,
+                        },
+                        part.node_id(),
+                    ));
+                }
+                let name = &place.root;
+                // A declared place's type is known where it is borrowed. One still unknown
+                // here is a borrowed parameter forwarded before inference settles its kind,
+                // and a parameter's reads and writes are its caller's, so the forwarding call
+                // records none.
+                let borrowed = part
+                    .ty
+                    .as_place()
+                    .or_else(|| param.and_then(Type::as_place));
+                if let Some(borrowed) = borrowed {
+                    match borrowed.kind {
+                        crate::ccl::place::PlaceKind::Mutable
+                        | crate::ccl::place::PlaceKind::Cell => {
+                            ctx.record_capability(Capability::Requires(Requirement::read_region(
+                                place.footprint(),
+                            )));
+                            ctx.record_capability(Capability::Causes(Effect::Write(
+                                place.footprint(),
+                            )));
+                        }
+                        crate::ccl::place::PlaceKind::Deferred => {
+                            ctx.record_capability(Capability::Causes(Effect::Append(name.clone())));
+                        }
+                    }
+                }
+            }
+            TypedExprNode::Builtin(_) => {}
+            _ if param.is_some_and(Type::is_place) => {
+                // A read A-normalization named has no source spelling of its own.
+                let name = match &part.node {
+                    TypedExprNode::Var(name) => {
+                        name.source_spelling().unwrap_or_default().to_string()
+                    }
+                    _ => String::new(),
+                };
+                return Err(LocatedInferError::new(
+                    InferError::Place {
+                        name,
+                        defect: crate::ccl::infer::PlaceDefect::BorrowMissing,
+                    },
+                    part.node_id(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The arguments of the list `argument` is, under the `let`s A-normalization puts around a
+/// call's argument ([`argument_tuple`]); a check meets the list as the tuple inference rewrote
+/// it to.
+fn argument_parts(argument: &Expr) -> Option<&[Expr]> {
+    match &argument.node {
+        TypedExprNode::Arguments(components) | TypedExprNode::Tuple(components) => Some(components),
+        TypedExprNode::Let { body, .. } => argument_parts(body),
+        _ => None,
     }
 }
 
@@ -1461,7 +1907,7 @@ fn emit_lookup_checked<C: Typing>(
     key_ty: &Type,
     ctx: &mut C,
 ) -> Result<Type, LocatedInferError> {
-    let (keys, binder, codomain) = keyed_access_types(collection)
+    let (keys, binder, codomain) = keyed_access_types(ctx.solver(), collection)
         .ok_or_else(|| not_a_keyed_access(collection, "checked lookup `c[k]`"))
         .map_err(|e| ctx.raise(e))?;
     let value = ctx.keyed_value_at(&codomain, binder.as_ref(), key, &function.ty);
@@ -1472,7 +1918,17 @@ fn emit_lookup_checked<C: Typing>(
         &|| "checked lookup key".to_string(),
         ctx,
     )?;
-    let result = Type::option_of(at_key);
+    // `Option(V)` requires `Equatable(V, V)`, which no constructor call checks here (`std`'s
+    // `type Option(T) requires Equatable(T, T)`, `stdlib/src/std.cambra`).
+    ctx.require_trait(
+        ctx.std_trait(StdTrait::Equatable),
+        function.node_id(),
+        &[&at_key, &at_key],
+        None,
+        &|| "the value a checked lookup answers".to_string(),
+    )?;
+    let option = stamped_option(&function.ty);
+    let result = Type::option_of(&option, at_key);
     // Stamp the builtin with the concrete instance at this site, as `reify` does, so later
     // passes read a consistent type off the node. The domain is the pair the operator is
     // applied to, which is what op-conversion reads to size its output.
@@ -1483,34 +1939,226 @@ fn emit_lookup_checked<C: Typing>(
     Ok(result)
 }
 
-/// Type a **keyed write** `m[k] := v`: check `k` against the collection's key type and
-/// `v` against the value type at that key.
-///
-/// One rule with the checked lookup ([`keyed_access_value`]), so `m[k]` names the same
-/// value type whether it is being read or written. Neither is an application: a read is
-/// reached when the key is not known to be present, and a write is what *makes* it
-/// present, so demanding a presence proof of the key being written would be backwards.
-fn emit_keyed_write(
-    collection: &Type,
-    key_ty: &Option<Type>,
-    value_ty: &Type,
-    label: &Name,
+/// The `Option` declaration lowering stamped on `lookup?` as its answer's head,
+/// `(_ ⇒ Option(_))` (`lower_subscript` in `src/ccl/lower/exprs.rs`), or that an earlier
+/// emission of the same node stamped with the concrete instance.
+fn stamped_option(ty: &Type) -> std::rc::Rc<crate::ccl::nominal::NominalDecl> {
+    match ty.peel_refinements() {
+        Type::Fun { codomain, .. } => match codomain.peel_refinements() {
+            Type::Nominal(decl, _) if decl.is_option() => std::rc::Rc::clone(decl),
+            other => panic!("`lookup?` answers `Option`, stamped `{other}`"),
+        },
+        other => {
+            panic!("`lookup?` is stamped with a function type answering `Option`, got `{other}`")
+        }
+    }
+}
+
+/// A compound write `p op= v` reads the entry it replaces through a binding emitted before the
+/// write, so a key a partial map cannot show present is refused here, with the message the
+/// write's own path gives (`emit_write_path`), before that read fails as a type mismatch.
+fn presence_of_compound_target(
+    mut body: &Expr,
     ctx: &mut InferCtx,
 ) -> Result<(), LocatedInferError> {
-    let key_ty = key_ty
-        .as_ref()
-        .expect("a keyed write emits its key's type alongside the key");
-    let (keys, binder, value) = keyed_access_types(collection)
+    use crate::ccl::place::Projection;
+    while let TypedExprNode::Let { body: inner, .. } = &body.node {
+        body = inner;
+    }
+    let TypedExprNode::MutWrite { place, .. } = &body.node else {
+        return Ok(());
+    };
+    if !place.reads_entry {
+        return Ok(());
+    }
+    let root_ty = ctx.instantiate_binding(&place.root)?;
+    let Some(mut content) = root_ty.mut_value_type().cloned() else {
+        return Ok(());
+    };
+    for step in &place.path {
+        match step {
+            Projection::Field { key, .. } => match field_of(&content, key) {
+                Ok(field) => content = field.clone(),
+                Err(_) => return Ok(()),
+            },
+            Projection::Index(key) => {
+                if content.sum().is_some() {
+                    return Err(LocatedInferError::new(
+                        InferError::Unsupported(PRESENCE_NEEDED.to_string()),
+                        key.node_id(),
+                    ));
+                }
+                let Some((_, _, value)) = keyed_access_types(ctx.solver(), &content) else {
+                    return Ok(());
+                };
+                content = value;
+            }
+        }
+    }
+    Ok(())
+}
+
+const PRESENCE_NEEDED: &str =
+    "a path through a map entry needs a proof that the key is present in this map";
+
+/// How a path from a mutable variable is accessed, which decides what its keys may select.
+#[derive(Clone, Copy)]
+pub(super) enum PathAccess {
+    /// A write, whose terminal index may introduce a map entry.
+    Write,
+    /// A compound write, which reads the entry it replaces: its terminal index must be present.
+    Compound,
+    /// A loan, which selects only parts that exist.
+    Loan,
+    /// A written capability's region, whose terminal index may name an entry a write would
+    /// introduce.
+    Capability,
+}
+
+impl PathAccess {
+    /// The access at a key of `label`, as a message names it.
+    fn keyed(self, label: &Name) -> String {
+        match self {
+            Self::Write | Self::Compound => format!("keyed write `{label}[k] := …`"),
+            Self::Loan => format!("keyed loan `&{label}[k]`"),
+            Self::Capability => format!("written capability on `{label}[k]`"),
+        }
+    }
+
+    /// The key of such an access, as a message names it.
+    fn key_of(self, label: &Name) -> String {
+        match self {
+            Self::Write | Self::Compound => format!("keyed write key of `{label}`"),
+            Self::Loan => format!("keyed loan key of `{label}`"),
+            Self::Capability => format!("written capability key of `{label}`"),
+        }
+    }
+}
+
+/// Check the selected content type of a writable path. Each enclosing value must
+/// permit replacement of the selected part. Only a terminal write may insert a map entry.
+fn emit_place_path<C: Typing>(
+    path: &mut [crate::ccl::place::Projection],
+    content: &Type,
+    root: &Name,
+    access: PathAccess,
+    ctx: &mut C,
+) -> Result<Type, LocatedInferError> {
+    use crate::ccl::place::Projection;
+    let Some((step, rest)) = path.split_first_mut() else {
+        return Ok(content.clone());
+    };
+    let at = match step {
+        Projection::Field { occurrence, .. } => occurrence.id(),
+        Projection::Index(key) => key.node_id(),
+    };
+    check_projected_container(content, at)?;
+    let child = match step {
+        Projection::Field { key, .. } => projected_field_type(content, root, key, at)?,
+        Projection::Index(key) => {
+            let key_ty = emit_value_read(key, ctx)?;
+            projected_entry_type(content, &key_ty, root, access, rest.is_empty(), at, ctx)?
+        }
+    };
+    emit_place_path(rest, &child, root, access, ctx)
+}
+
+pub(super) fn check_projected_container(
+    content: &Type,
+    at: NodeId,
+) -> Result<(), LocatedInferError> {
+    if matches!(content, Type::Refinement(..)) {
+        return Err(LocatedInferError::new(
+            InferError::Unsupported(
+                "a projected access must preserve the containing value's refinement".to_string(),
+            ),
+            at,
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn projected_field_type(
+    content: &Type,
+    root: &Name,
+    key: &ProjKey,
+    at: NodeId,
+) -> Result<Type, LocatedInferError> {
+    if matches!(content, Type::Infer(_) | Type::Hole) {
+        return Err(LocatedInferError::new(
+            InferError::Unsupported(format!(
+                "projected access to `{root}` needs the product's type at this point — annotate its introduction"
+            )),
+            at,
+        ));
+    }
+    if matches!(content, Type::DepTuple(..)) {
+        return Err(LocatedInferError::new(
+            InferError::Unsupported("a projected access must preserve the containing product's refinement or dependent field types".to_string()), at));
+    }
+    field_of(content, key).map_err(|(key, found)| {
+        LocatedInferError::new(
+            InferError::MissingField {
+                key,
+                found: Box::new(found),
+                at: format!("access to `{root}`"),
+            },
+            at,
+        )
+    })
+}
+
+/// The type of the entry `key_ty` selects in `content`, the collection a path through `root`
+/// reaches. Only a terminal write or written capability may name an entry the map lacks.
+pub(super) fn projected_entry_type<C: Typing>(
+    content: &Type,
+    key_ty: &Type,
+    root: &Name,
+    access: PathAccess,
+    terminal: bool,
+    at: NodeId,
+    ctx: &mut C,
+) -> Result<Type, LocatedInferError> {
+    let allow_missing = terminal && matches!(access, PathAccess::Write | PathAccess::Capability);
+    if !allow_missing && content.sum().is_some() {
+        return Err(LocatedInferError::new(
+            InferError::Unsupported(PRESENCE_NEEDED.to_string()),
+            at,
+        ));
+    }
+    keyed_access_type(content, key_ty, root, access, ctx)
+}
+
+fn keyed_access_type<C: Typing>(
+    collection: &Type,
+    key_ty: &Type,
+    label: &Name,
+    access: PathAccess,
+    ctx: &mut C,
+) -> Result<Type, LocatedInferError> {
+    if matches!(
+        collection.peel_refinements(),
+        Type::Fun {
+            fun_kind: FunKind::Compute,
+            ..
+        }
+    ) {
+        return Err(ctx.raise(InferError::Unsupported(format!(
+            "{} on a function: a function is written only whole, so no entry of it is a place",
+            access.keyed(label)
+        ))));
+    }
+    let (keys, binder, value) = keyed_access_types(ctx.solver(), collection)
         .ok_or_else(|| {
             if matches!(collection, Type::Infer(_) | Type::Hole) {
                 return InferError::Unsupported(format!(
-                    "keyed write `{label}[k] := …` needs the collection's type at this \
-                     point, but `{}` is not resolved yet — annotate the introduction \
-                     (`{label}: Mut(Map(K, V), Txn) := …`)",
+                    "{} needs the collection's type at this point, but `{}` is not resolved \
+                     yet — annotate the introduction with its collection type",
+                    access.keyed(label),
                     chl_type(collection)
                 ));
             }
-            not_a_keyed_access(collection, &format!("keyed write `{label}[k] := …`"))
+            not_a_keyed_access(collection, &access.keyed(label))
         })
         .map_err(|e| ctx.raise(e))?;
     // A **dependent** codomain has no write. The read discharges the key binder to the key
@@ -1521,24 +2169,20 @@ fn emit_keyed_write(
         && crate::ccl::subst::codomain_depends_on(binder, &value)
     {
         return Err(ctx.raise(InferError::Unsupported(format!(
-            "keyed write `{label}[k] := …` on a collection whose values depend on the \
-             key: `{}`'s codomain names its key binder, so the value written at one key is \
-             a different type from the value written at another",
+            "{} on a collection whose values depend on the key: `{}`'s codomain names its \
+             key binder, so the value written at one key is a different type from the value \
+             written at another",
+            access.keyed(label),
             chl_type(collection)
         ))));
     }
     // A write is `Unit`-valued, so nothing downstream would resolve a fresh variable
     // standing in for the value type; the obligation is stated here directly.
-    let expected = keyed_access_value(
-        &keys,
-        value,
-        key_ty,
-        &|| format!("keyed write key of `{label}`"),
-        ctx,
-    )?;
-    ctx.require_contribution(label, value_ty, &expected, &|| {
-        format!("keyed write to mutable variable `{label}`")
-    })
+    // The instantiated domain of an abstract map is its declared key type.
+    // An explicit domain is the set of existing keys. Inserting outside that
+    // domain would change the collection's type.
+    ctx.require_sub(key_ty, &keys, &|| access.key_of(label))?;
+    Ok(value)
 }
 
 /// Describe a target that `keyed_access_types` could not expose.
@@ -1573,19 +2217,22 @@ fn not_a_keyed_access(collection: &Type, what: &str) -> InferError {
 /// Return the binder without discharging it: `Typing::keyed_value_at` owns that step.
 /// This helper checks the function shape, not the function kind or runtime answer extent.
 /// See `src/ccl/design/collections.md`, "The checked lookup `𝑐[𝑘]`".
-fn keyed_access_types(collection: &Type) -> Option<(Type, Option<Name>, Type)> {
+fn keyed_access_types(
+    solver: &mut Solver,
+    collection: &Type,
+) -> Option<(Type, Option<Name>, Type)> {
     let collection = collection.peel_refinements();
     let viewed = match collection.sum() {
         Some([witness, ..]) => {
             let crate::ccl::ty::TypeKind::SubtypesOf(key) = witness.type_kind() else {
                 return None;
             };
-            collection.instantiate_sum(&key)
+            collection.instantiate_sum_in(solver, &key)
         }
         _ => collection.clone(),
     };
     let Type::Fun {
-        name,
+        binder,
         domain,
         codomain,
         ..
@@ -1597,22 +2244,28 @@ fn keyed_access_types(collection: &Type) -> Option<(Type, Option<Name>, Type)> {
     // discharge is computed or read back is the context's call. A codomain that names it in
     // neither reference form makes the discharge vacuous, so this needs no dependence test
     // of its own ([`crate::ccl::subst::discharge_codomain`]).
-    Some(((**domain).clone(), name.clone(), (**codomain).clone()))
+    Some((
+        (**domain).clone(),
+        binder.whole().cloned(),
+        (**codomain).clone(),
+    ))
 }
 
-/// Record an operator's single obligation and give back its result type.
+/// Record an operator's single obligation and give back its result type, with the obligation
+/// for the operator's node to hold.
 ///
 /// The translation between the two halves of the contract: [`OperatorResult`] is what
 /// the *operator* declares, [`Typing::require_trait`] speaks only of associations.
 fn require_single_obligation<C: Typing>(
     ctx: &mut C,
-    trait_: Trait,
+    trait_: StdTrait,
     operator_node_id: NodeId,
     operand_types: &[&Type],
     operand_exprs: &[&Expr],
     result: &OperatorResult,
     at: &dyn Fn() -> String,
-) -> Result<Type, LocatedInferError> {
+) -> Result<(Type, CallObligation), LocatedInferError> {
+    let trait_ = ctx.std_trait(trait_);
     match result {
         OperatorResult::Associated(name, Some(refinement)) => ctx.require_trait_refined(
             trait_,
@@ -1624,24 +2277,28 @@ fn require_single_obligation<C: Typing>(
             at,
         ),
         OperatorResult::Associated(name, None) => {
-            let ty = ctx.require_trait(
+            let (ty, obligation) = ctx.require_trait(
                 trait_,
                 operator_node_id,
                 operand_types,
                 Some(name.clone()),
                 at,
             )?;
-            Ok(ty.expect("an operator asking for an association gets its position back"))
+            let ty = ty.expect("an operator asking for an association gets its position back");
+            Ok((ty, obligation))
         }
         OperatorResult::Fixed(base, refinement) => {
-            ctx.require_trait(trait_, operator_node_id, operand_types, None, at)?;
+            let (_, obligation) =
+                ctx.require_trait(trait_, operator_node_id, operand_types, None, at)?;
             let result = Type::Base(base.clone());
-            Ok(refine_result(
+            let ty = refine_result(
+                ctx.solver(),
                 operator_node_id,
                 *refinement,
                 result,
                 operand_exprs,
-            ))
+            );
+            Ok((ty, obligation))
         }
     }
 }
@@ -1653,6 +2310,7 @@ fn require_single_obligation<C: Typing>(
 /// scheme stating a refinement is monomorphic (`and`, `or`, `not`), so its result base is the
 /// innermost codomain of its body.
 fn refine_scheme_result(
+    solver: &mut Solver,
     operator_node_id: NodeId,
     scheme: &PolyScheme,
     result: Type,
@@ -1670,12 +2328,19 @@ fn refine_scheme_result(
         matches!(base, Type::Base(_)),
         "a scheme stating a refinement of its result has a base result, not `{base}`"
     );
-    refine_result(operator_node_id, refinement, base.clone(), operand_exprs)
+    refine_result(
+        solver,
+        operator_node_id,
+        refinement,
+        base.clone(),
+        operand_exprs,
+    )
 }
 
 /// `result` refined by `refinement` applied to the operand terms, under a recording naming the
 /// operator: the predicate copies the operand nodes.
 fn refine_result(
+    solver: &mut Solver,
     operator_node_id: NodeId,
     refinement: Option<crate::ccl::RefinementTemplate>,
     result: Type,
@@ -1689,41 +2354,77 @@ fn refine_result(
         "infer.refine_result",
         crate::ccl::provenance::Nature::Machinery,
     );
-    let operands: Vec<crate::ccl::TypedExpr> = operand_exprs.iter().map(|e| (*e).clone()).collect();
-    refinement.refine(result, &operands)
+    let operands: Vec<crate::ccl::TypedExpr> =
+        operand_exprs.iter().map(|e| (*e).duplicate()).collect();
+    refinement.refine(solver, result, &operands)
 }
 
-/// The declared parameter type an argument is passed at, or `None` when the callee is
-/// opaque here.
-///
-/// An n-ary surface call lowers to a **curried** `Apply` spine — `f(a, b)` is
-/// `Apply(Apply(f, a), b)` — and [`Typing::apply`] types every application as a *fresh
-/// variable*, so the type of the function being applied is a bare `Infer` for every
-/// argument after the first. The head of the spine is the only node whose type spells
-/// the parameters out, so the spine's length is this argument's position and its
-/// parameter is the domain reached by peeling that many codomains.
-///
-/// `fn_ty` is the applied function's freshly-emitted type, used when `function` *is*
-/// the head, so this does not depend on the writeback having landed.
-fn parameter_type<'t>(function: &'t Expr, fn_ty: &'t Type) -> Option<&'t Type> {
-    let mut head = function;
-    let mut applied = 0usize;
-    while let TypedExprNode::Apply {
-        function: inner, ..
-    } = &head.node
-    {
-        head = inner;
-        applied += 1;
+/// Type the function of an application: a function position is a value position, so a
+/// mutable variable mention there reads (`src/ccl/design/mutability.md`, "A mutable variable
+/// read is an explicit operation"). Undereffed it meets the demand `fn_ty <: (x: d) ⇒
+/// result` as a mismatch, the relation relating a mutable variable only to another.
+fn emit_function<C: Typing>(function: &mut Expr, ctx: &mut C) -> Result<Type, LocatedInferError> {
+    emit_value_read(function, ctx)
+}
+
+/// `domain`, a dependent tuple, read at `value`: the tuple whose component `𝑘` is read with each
+/// earlier component at `value.𝑗`, the part a tuple built in place has in hand. Any other type is
+/// unchanged. Mints the projections, so the caller opens a recording.
+fn dep_tuple_at(solver: &mut Solver, domain: &Type, value: &Expr) -> Type {
+    let Type::DepTuple(components) = domain.peel_refinements() else {
+        return domain.clone();
+    };
+    let mut tuple = crate::ccl::ccl_utils::predicate_term(solver, value);
+    tuple.ty = domain.clone();
+    // A tuple built in place has its components in hand; any other is read by projection.
+    let part = |j: usize| match &tuple.node {
+        TypedExprNode::Tuple(parts) if parts.len() == components.len() => {
+            parts[j].clone_preserving_ids()
+        }
+        _ => Expr::projection_of(&tuple, j),
+    };
+    let opened: Vec<Type> = (0..components.len())
+        .map(|k| {
+            domain
+                .component_type_in(solver, k, |j, _| part(j))
+                .expect("a component of the dependent tuple")
+        })
+        .collect();
+    Type::tuple(opened)
+}
+
+/// Whether `value` is a tuple built in place, under the `let`s A-normalization puts around it
+/// to name its parts.
+fn built_tuple(value: &Expr) -> bool {
+    match &value.node {
+        TypedExprNode::Tuple(_) => true,
+        TypedExprNode::Let { body, .. } => built_tuple(body),
+        _ => false,
     }
-    let mut ty = if applied == 0 { fn_ty } else { &head.ty };
-    for _ in 0..applied {
-        let Type::Fun { codomain, .. } = ty.peel_refinements() else {
-            return None;
-        };
-        ty = codomain;
+}
+
+/// The argument list `argument` is ([`TypedExprNode::Arguments`]), under the `let`s
+/// A-normalization puts around a call's argument to name its operands, with its length. A check
+/// meets every list as the tuple inference rewrote it to (`erased`), whose components pass to
+/// the callee's parameters alike.
+fn argument_tuple(argument: &Expr, erased: bool) -> Option<(NodeId, usize)> {
+    match &argument.node {
+        TypedExprNode::Arguments(components) => Some((argument.node_id(), components.len())),
+        TypedExprNode::Tuple(components) if erased => Some((argument.node_id(), components.len())),
+        TypedExprNode::Let { body, .. } => argument_tuple(body, erased),
+        _ => None,
     }
-    match ty.peel_refinements() {
-        Type::Fun { domain, .. } => Some(domain),
+}
+
+/// The types of the `width` parameters a domain `param` is the product of, when it is one
+/// (`Type::params_domain`). A dependent tuple's components read the ones before them by
+/// index, which a by-reference test of their head does not open.
+fn param_components(param: &Type, width: usize) -> Option<Vec<Type>> {
+    match param.peel_refinements() {
+        Type::Tuple(ts) if ts.len() == width => Some(ts.clone()),
+        Type::DepTuple(cs) if cs.len() == width => {
+            Some(cs.iter().map(|(_, t)| t.clone()).collect())
+        }
         _ => None,
     }
 }
@@ -1735,24 +2436,26 @@ pub(super) fn emit_binop<C: Typing>(
     right: &mut Expr,
     sig: &OpSignature,
     ctx: &mut C,
-) -> Result<Type, LocatedInferError> {
+) -> Result<(Type, CallObligation), LocatedInferError> {
     let left_ty = emit_value_read(left, ctx)?;
     let right_ty = emit_value_read(right, ctx)?;
     let at = || crate::ccl::chl_print::chl_operator(&op);
     match sig {
         OpSignature::Scheme(scheme, refinement) => {
             let result = apply_binary_scheme(ctx, scheme, &left_ty, &right_ty, &at)?;
-            Ok(refine_scheme_result(
+            let ty = refine_scheme_result(
+                ctx.solver(),
                 operator_node_id,
                 scheme,
                 result,
                 *refinement,
                 &[left, right],
-            ))
+            );
+            Ok((ty, CallObligation::default()))
         }
         OpSignature::SingleObligation { trait_, result } => require_single_obligation(
             ctx,
-            trait_.clone(),
+            *trait_,
             operator_node_id,
             &[&left_ty, &right_ty],
             &[left, right],
@@ -1768,7 +2471,7 @@ pub(super) fn emit_unary<C: Typing>(
     operator_node_id: NodeId,
     sig: &OpSignature,
     ctx: &mut C,
-) -> Result<Type, LocatedInferError> {
+) -> Result<(Type, CallObligation), LocatedInferError> {
     let inner_ty = emit_value_read(inner, ctx)?;
     let at = || match op {
         UnaryOpKind::Neg => "`-`".to_string(),
@@ -1778,17 +2481,19 @@ pub(super) fn emit_unary<C: Typing>(
     match sig {
         OpSignature::Scheme(scheme, refinement) => {
             let result = apply_unary_scheme(ctx, scheme, &inner_ty, &at)?;
-            Ok(refine_scheme_result(
+            let ty = refine_scheme_result(
+                ctx.solver(),
                 operator_node_id,
                 scheme,
                 result,
                 *refinement,
                 &[inner],
-            ))
+            );
+            Ok((ty, CallObligation::default()))
         }
         OpSignature::SingleObligation { trait_, result } => require_single_obligation(
             ctx,
-            trait_.clone(),
+            *trait_,
             operator_node_id,
             &[&inner_ty],
             &[inner],
@@ -1805,15 +2510,15 @@ pub(super) fn emit_tuple<C: Typing>(
 ) -> Result<Type, LocatedInferError> {
     let mut fields = BTreeMap::new();
     for (i, e) in elts.iter_mut().enumerate() {
-        // A bare mutable read in a tuple denotes its *value* (reads deref, design
-        // doc "a bare reference denotes the value"), so the product field takes
-        // the dereferenced element type. The element node stays a bare `Var`
-        // carrying `Mut` (rule 1 accepts it; the phase erases the type later) —
-        // only the *composite type* is dereferenced, so a `Mut` never appears
-        // nested in it. A non-`Mut` element is unchanged, a feed included: a tuple passes
-        // its elements along (a function's arguments travel in one), and a reader of the
-        // element reads it.
-        fields.insert(FieldKey::Index(i), emit_passed_read(e, ctx)?);
+        // Product fields store values read through either history kind. A call's argument
+        // tuple is the one product a component may be a borrowed place in, which passes as
+        // itself.
+        let field = if matches!(e.node, TypedExprNode::Borrow(_)) {
+            ctx.subexpr(e)?
+        } else {
+            emit_value_read(e, ctx)?
+        };
+        fields.insert(FieldKey::Index(i), field);
     }
     Ok(product(fields))
 }
@@ -1827,10 +2532,8 @@ pub(super) fn emit_record<C: Typing>(
     for entry in fs.iter_mut() {
         // Deref a bare mutable read to its value, as in `emit_tuple`: the field
         // takes the dereferenced type so no `Mut` appears in the record type.
-        fields.insert(
-            FieldKey::Name(entry.label.clone()),
-            emit_passed_read(&mut entry.value, ctx)?,
-        );
+        let field = emit_value_read(&mut entry.value, ctx)?;
+        fields.insert(FieldKey::Name(entry.label.clone()), field);
     }
     Ok(product(fields))
 }
@@ -1863,31 +2566,16 @@ pub(super) fn emit_expr_stmt<C: Typing>(
         }
         Ok(())
     })?;
-    // The continuation's value is passed along: a mutable variable reads, and a feed stays
-    // the handle a function hands back (`x: Feed(_); x << n; x`).
-    emit_passed_read(body, ctx)
+    // A statement continuation produces a value read.
+    emit_value_read(body, ctx)
 }
 
-/// The type of the variable `argument` is as the program wrote it, read through the
-/// A-normalization temps naming it ([`Typing::note_temp`]): a temp bound to a mutable
-/// variable holds that variable's value, and the variable is what the program passed.
-/// [`TempNames::Computed`] for a computed argument.
-pub(super) fn written_variable<C: Typing>(argument: &Expr, ctx: &C) -> TempNames {
-    match &argument.node {
-        TypedExprNode::Var(name) if name.is_anf_temp() => ctx
-            .temp_written(name)
-            .expect("an A-normalization temp is recorded by its let before its body is emitted"),
-        TypedExprNode::Var(name) => TempNames::Variable(name.clone(), argument.ty.clone()),
-        _ => TempNames::Computed,
-    }
-}
-
-/// Type a `Defer` node: a fresh feed handle. `let d = Defer in body` binds
+/// Type a `Defer` node: a fresh feed place. `let d = Defer in body` binds
 /// `d : Feed(ρ)`, with `ρ` accumulating the channel's eventual type from
 /// the feeds/defines targeting `d` and discharging into the reads of `d`.
 ///
 /// A bare `Defer` RHS is never generalized (`should_generalize` requires a
-/// lambda RHS), so every use of the binding shares one handle — feeds and
+/// lambda RHS), so every use of the binding shares one place — feeds and
 /// reads of the same defer meet in one `ρ`. A defer minted *inside* a
 /// generalized function body (`λn → let x = Defer in …`) generalizes with
 /// the function and instantiates a fresh `ρ` per call site — exactly the
@@ -1903,116 +2591,19 @@ pub(super) fn emit_defer<C: Typing>(ctx: &mut C) -> Type {
     Type::feed(ctx.fresh(), ctx.fresh())
 }
 
-/// Deref a handle to what a read of it yields: a mutable variable to its value
-/// ([`Type::mut_value_type`]), a feed to the collection `domain ⤇ value` it accumulates, its
-/// binder included where a row reads its position ([`Type::read_view`]). A no-op on every
-/// other type.
+/// Read a state reference in a value position. Mutable variables yield their
+/// current value; Feeds yield their collection. Non-reference values retain
+/// their refinements. Both history kinds use the same rule and call sites.
 pub(super) fn read_through(ty: &Type) -> Type {
-    if ty.as_feed().is_some() {
-        return ty.read_view().into_owned();
-    }
-    read_mut(ty)
+    ty.read_value_type().clone()
 }
 
-/// Deref a mutable variable reference to its value type, leaving a feed the handle it is:
-/// the read of a position that passes its value along rather than consuming it — a `let`
-/// initializer, an argument, a tuple element or record field, a statement's continuation.
-/// A feed passed along stays a feed, and wherever it lands, the constraints there decide
-/// whether it is fed (a feed meets a feed) or read (a feed is below its collection).
-pub(super) fn read_mut(ty: &Type) -> Type {
-    ty.mut_value_type().unwrap_or(ty).clone()
-}
-
-/// The expression a body ultimately **denotes**, seen through the tail positions that
-/// carry their continuation's value.
-///
-/// A tail position reports a value where a mutable variable is read — a program ending in a
-/// read of its accumulator has that accumulator's *value* — so the handle is no longer
-/// visible in the enclosing node's type. Anything that must reason about the handle
-/// rather than the value asks the term instead, which is what this walks to.
-///
-/// Every tail is walked, [`TypedExprNode::MutDecl`] included: a mutable variable does not
-/// escape its introduction either, so a function whose body ends in a read of a
-/// mutable variable it declared is the same escape as one that returns a parameter. Each of
-/// these nodes reports its continuation's value, and none of them is a place a
-/// handle stops being one.
-///
-/// The `let __output : 𝑇 = body in __output` binding [`opaque_output`] puts at a lambda's
-/// tail denotes `body`, so the walk continues into `body` rather than stopping at the
-/// `__output` read, whose type is the definiens' already-dereffed value.
-///
-/// [`opaque_output`]: crate::ccl::opaque_output
-fn denoted_expr(e: &Expr) -> &Expr {
-    if let Some(body) = crate::ccl::opaque_output::output_body(e) {
-        return denoted_expr(body);
-    }
-    match &e.node {
-        TypedExprNode::Let { body, .. }
-        | TypedExprNode::MutDecl { body, .. }
-        | TypedExprNode::ExprStmt { body, .. } => denoted_expr(body),
-        _ => e,
-    }
-}
-
-/// Emit a **value read**: a mutable variable or feed mention here is a *read*, so its handle
-/// derefs to the value it holds, or for a feed to its collection ([`read_through`]).
-///
-/// This is the ordinary case. A mutable variable's handle survives in exactly three
-/// positions — a pass-by-reference argument (see [`emit_apply`]), a `MutWrite` target, which
-/// is resolved by name rather than as a subexpression, and `await_final`'s operand, which
-/// `emit_apply` reads off the head of the spine as the first of those
-/// (`src/ccl/design/mutability.md`, "A mutable variable read is an explicit operation") —
-/// and the mutability discipline is
-/// what makes that enumerable: rule 1 forces a `Mut`-typed value to be a bare `Var`,
-/// and rule 2 keeps `Mut` out of every composite, so a parent always knows whether the
-/// operand it is about to constrain is a handle position without inspecting it.
-///
-/// Dereffing *here* rather than inside the subtyping relation is the point. A rule
-/// `Mut(V) <: V` reads as "a mutable variable is a subtype of its value", which is a coercion
-/// wearing a subtyping rule's clothes: it makes `Mut(V)` sit below `V` while `Mut` is
-/// invariant in `V`, and it fires against a fresh inference variable, so it cannot tell
-/// a read from a handle being passed along.
-///
-/// A feed is not second-class: it passes along through the positions [`read_mut`] names and
-/// out of a function as its result. So a feed can reach a reader as an inference variable
-/// (a call's result), where the relation's rule that a feed is below its collection reads
-/// it; a reader whose operand is typed as a feed derefs it here.
+/// Type a value position using the common history read. Writable argument positions
+/// and write targets preserve references; subtype constraints never perform the read. A
+/// mutable variable `e` names is read, which its mention records ([`Typing::subexpr_reading`]).
 fn emit_value_read<C: Typing>(e: &mut Expr, ctx: &mut C) -> Result<Type, LocatedInferError> {
-    let ty = ctx.subexpr(e)?;
-    Ok(read_value(e, &ty, ctx))
-}
-
-/// `ty`, the type of `e`, read as a value: a mutable variable's handle becomes its value
-/// ([`read_through`]). A read of the mutable variable `x` requires `Read(x)`, and of a
-/// transactional one `Transaction` too (`src/ccl/design/type-inference.md`, "Capability
-/// variables"), so this records them; a mention that stays a handle, passed by reference or to
-/// `await_final`, reads nothing.
-fn read_value<C: Typing>(e: &Expr, ty: &Type, ctx: &mut C) -> Type {
-    record_value_read(e, ty, ctx);
-    read_through(ty)
-}
-
-/// Type `e` at a position that passes its value along ([`read_mut`]): a mutable variable
-/// reads, as in [`emit_value_read`], and a feed stays the handle it is.
-fn emit_passed_read<C: Typing>(e: &mut Expr, ctx: &mut C) -> Result<Type, LocatedInferError> {
-    let ty = ctx.subexpr(e)?;
-    Ok(read_passed(e, &ty, ctx))
-}
-
-/// `ty`, the type of `e`, read as [`read_mut`] reads it, recording the read as [`read_value`]
-/// does.
-fn read_passed<C: Typing>(e: &Expr, ty: &Type, ctx: &mut C) -> Type {
-    record_value_read(e, ty, ctx);
-    read_mut(ty)
-}
-
-/// Record the read of the mutable variable `e` names, when `ty` is its handle.
-fn record_value_read<C: Typing>(e: &Expr, ty: &Type, ctx: &mut C) {
-    if ty.mut_value_type().is_some()
-        && let TypedExprNode::Var(name) = &denoted_expr(e).node
-    {
-        ctx.record_read(name, e);
-    }
+    let ty = ctx.subexpr_reading(e, true)?;
+    Ok(ctx.read_value_type(&ty))
 }
 
 /// A feed into `target` as a diagnostic names it: by the target's name, or as
@@ -2025,12 +2616,12 @@ fn feed_role(target: &Name) -> String {
 }
 
 /// Type a `Feed { name, value }`: the fed value contributes one element to
-/// the target handle's channel; the feed expression itself is `Unit` (it is
+/// the target place's channel; the feed expression itself is `Unit` (it is
 /// statement-positioned — channelize extracts the value into a channel and
 /// leaves `Unit` residue).
 ///
 /// The contribution is `Fun(fresh δ, value_ty)`, constrained into the target
-/// handle whose domain is the rigid `ChanDom(d)` — so `δ` pins to that name
+/// place whose domain is the rigid `ChanDom(d)` — so `δ` pins to that name
 /// rather than a free `Infer`, and `channelize` erases `ChanDom(d)` to the
 /// concrete channel domain (a source domain, or a `Variant` union of feed
 /// sites) by substitution.
@@ -2049,24 +2640,16 @@ pub(super) fn emit_feed(
     // site that shows why no later fixup could: the payload is wrapped into a `Fun`
     // codomain, and two contributions to one channel become `Fun` lower bounds that
     // are *joined* (codomains lub'd) rather than constrained against a demand. There
-    // is no demand for a handle to be reconciled against — an undereferenced
+    // is no demand for a place to be reconciled against — an undereferenced
     // `Mut(V, D)` would simply collide with a plain-`V` feed to the same channel.
     let value_ty = emit_value_read(value, ctx)?;
-    let channel = feed_channel(target_ty, label, ctx)?;
+    let channel = feed_channel(target, target_ty, label, ctx)?;
     *row = ctx.feed_row(target, &value_ty, &channel);
-    // A lexically visible channel takes the value as one row of its collection, keyed
-    // where the feed stands ([`InferCtx::require_feed`]).
-    if target_ty.as_feed().is_some() {
-        ctx.require_feed(target, &value_ty, &channel, &|| label.to_string())?;
-        return Ok(prim(BaseType::Unit));
-    }
-    // A **data** function: the contribution is one row of the channel's collection.
-    let contribution = Type::data_fun(ctx.fresh(), value_ty);
-    ctx.require_contribution(target, &contribution, &channel, &|| label.to_string())?;
+    ctx.require_feed(target, &value_ty, &channel, &|| label.to_string())?;
     Ok(prim(BaseType::Unit))
 }
 
-/// Type a `Define { name, value }`: the defined value *is* the handle's
+/// Type a `Define { name, value }`: the defined value *is* the place's
 /// eventual payload (`x <<= v` sets the whole channel); the define
 /// expression itself is `Unit`, like `Feed`.
 pub(super) fn emit_define(
@@ -2080,7 +2663,7 @@ pub(super) fn emit_define(
     constrain_into_feed(target, target_ty, &value_ty, label, ctx)
 }
 
-/// Land `payload_sub` inside the feed handle `target_ty`, returning `Unit`
+/// Land `payload_sub` inside the feed place `target_ty`, returning `Unit`
 /// (the type of the feed/define expression itself).
 fn constrain_into_feed(
     target: &Name,
@@ -2089,35 +2672,47 @@ fn constrain_into_feed(
     label: &str,
     ctx: &mut InferCtx,
 ) -> Result<Type, LocatedInferError> {
-    let channel = feed_channel(target_ty, label, ctx)?;
+    let channel = feed_channel(target, target_ty, label, ctx)?;
     ctx.require_contribution(target, payload_sub, &channel, &|| label.to_string())?;
     Ok(prim(BaseType::Unit))
 }
 
-/// The channel a feed or define into a handle of type `target_ty` flows into: the history's
+/// The channel a feed or define into a place of type `target_ty` flows into: the history's
 /// data function `domain ⤇ value`, its read view. A **data** function, so a collection defined
 /// into it meets a collection.
 ///
-/// A target that is structurally a feed handle, a lexically visible `let d = Defer` binding
-/// possibly closure-captured, has its read view as the channel. Any other target is opaque, a
-/// lambda parameter receiving the handle (the ParamAsTarget pattern). It is demanded to be a feed
-/// by the upper bound `target <: Feed(ρf)`, whose read view is the channel. The call-site
-/// argument edge `Feed(ρ_arg) <: param` meets that bound, and the invariant Feed/Feed rule carries
-/// the contribution back into the caller's channel. A non-feed argument fails the same meeting
-/// with `NotAFeed`.
+/// A declaration or annotated parameter supplies its contract, including its key binder.
+/// A write cannot infer Feed capability for an unresolved ordinary parameter.
 fn feed_channel(
+    target: &Name,
     target_ty: &Type,
     label: &str,
     ctx: &mut InferCtx,
 ) -> Result<Type, LocatedInferError> {
+    if let Some(contract) = ctx.feed_contract(target) {
+        ctx.require_sub(target_ty, &contract, &|| format!("the target of {label}"))?;
+        return Ok(contract.read_view().into_owned());
+    }
     if target_ty.as_feed().is_some() {
         return Ok(target_ty.read_view().into_owned());
     }
-    let rho_value = ctx.fresh();
-    let rho_domain = ctx.fresh();
-    let required = Type::feed(rho_domain.clone(), rho_value.clone());
-    ctx.require_sub(target_ty, &required, &|| format!("the target of {label}"))?;
-    Ok(Type::data_fun(rho_domain, rho_value))
+    let error = if matches!(target_ty.peel_refinements(), Type::Infer(_)) {
+        InferError::Place {
+            name: target.base().to_string(),
+            defect: crate::ccl::infer::PlaceDefect::FeedTargetNotAPlace,
+        }
+    } else {
+        let required = Type::feed(ctx.fresh(), ctx.fresh());
+        super::map_constrain_err(
+            &mut ctx.solver,
+            super::solver::ConstrainError::NotAFeed {
+                found: Box::new(target_ty.clone()),
+                required: Box::new(required),
+            },
+            &format!("the target of {label}"),
+        )
+    };
+    Err(ctx.raise(error))
 }
 
 pub(super) fn emit_copair<C: Typing>(
@@ -2204,7 +2799,10 @@ pub(super) fn emit_disjoint_join<C: Typing>(
     // opened at that one name and related under it, so the joined codomain is minted where
     // the binder is in scope.
     let binder = match recorded.peel_refinements() {
-        Type::Fun { name: Some(b), .. } => Some(b.clone()),
+        Type::Fun {
+            binder: FunBinder::Whole(b),
+            ..
+        } => Some(b.clone()),
         _ => None,
     };
     let dom_var = ctx.fresh();
@@ -2230,9 +2828,12 @@ pub(super) fn emit_disjoint_join<C: Typing>(
         })?;
         let cod = match &binder {
             Some(b) if crate::ccl::subst::references_enclosing_function(&cod) => {
-                crate::ccl::subst::open_pi_binder(
+                crate::ccl::subst::open_pi_binder_in(
+                    ctx.solver(),
                     &crate::ccl::subst::Mapping::Rename(b.clone()),
+                    &dom,
                     &cod,
+                    crate::ccl::Ids::Fresh,
                 )
             }
             _ => cod,
@@ -2260,7 +2861,7 @@ pub(super) fn emit_disjoint_join<C: Typing>(
     // read is a collection: the node *is* the merged map.
     let fun_kind = recorded.fun_kind().cloned().unwrap_or(FunKind::Data(None));
     Ok(ctx.requantify_opened(Type::Fun {
-        name: binder,
+        binder: binder.into(),
         fun_kind,
         domain: Box::new(dom_var),
         codomain: Box::new(cod_var),
@@ -2294,7 +2895,7 @@ pub(super) fn emit_aggregate<C: Typing>(
     // the result type stays the scheme's.
     if kind == AggregateKind::Max || kind == AggregateKind::Min {
         ctx.require_trait(
-            Trait::orderable(),
+            ctx.std_trait(StdTrait::Orderable),
             operator_node_id,
             &[&result, &result],
             None,
@@ -2313,14 +2914,21 @@ pub(super) fn emit_aggregate<C: Typing>(
 /// monomorphically and shared (the pre-let-poly behavior). Generalization
 /// carries no use-count or generator condition — see
 /// [`should_generalize`](super::context::should_generalize).
+///
+/// A position reading the `let`'s value reads its body, which carries that value.
 pub(super) fn emit_let<C: Typing>(
     binding: &mut TypedBinding,
     bound_expr: &mut Expr,
     body: &mut Expr,
+    reads: bool,
     ctx: &mut C,
 ) -> Result<Type, LocatedInferError> {
     let recoveries_before = ctx.recoveries();
-    let (scheme, defined) = emit_let_definition(binding, bound_expr, Some(body), ctx)?;
+    // The binder copies the read selection the right-hand side yields (`super::selection`).
+    ctx.take_selection_from(bound_expr.node_id());
+    let definition = emit_let_definition(binding, bound_expr, Some(body), ctx);
+    let selection = ctx.taken_selection();
+    let (scheme, defined) = definition?;
     ctx.note_binding(&binding.name, &bound_expr.ty, bound_expr.node_id());
     // An annotation states what the binding's type is, which other modules see.
     if binding.user_annotation.is_some() {
@@ -2329,20 +2937,12 @@ pub(super) fn emit_let<C: Typing>(
     // A right-hand side holding a statement recovered from has untyped nodes, so, like one
     // that did not type, it has no value to discharge.
     let defined = defined && ctx.recoveries() == recoveries_before;
-    if binding.name.is_anf_temp() {
-        let written = written_variable(bound_expr, ctx);
-        ctx.note_temp(&binding.name, written);
-    }
-    // A feed declaration (`Defer`) declares the feed the `let` binds. Any other `let` of a feed
-    // names one declared elsewhere, a parameter's or another module's, which is not this scope's.
     let declares_feed = matches!(bound_expr.node, TypedExprNode::Defer);
-    // The body passes its value along, as every tail does: a mutable variable it ends in is
-    // read.
     let body_ty = ctx.scoped_let(binding, defined.then_some(&*bound_expr), scheme, |ctx| {
         if declares_feed {
-            ctx.declare_mutable(&binding.name, &binding.ty);
+            ctx.declare_mutable(&binding.name, &binding.ty, None);
         }
-        emit_passed_read(body, ctx)
+        ctx.with_read_copy(binding, selection, |ctx| ctx.subexpr_reading(body, reads))
     })?;
     // Lifting the body type out of the binder's scope must close it over the
     // binding (design §6.2) — see [`Typing::close_let_type`] for the per-mode
@@ -2372,6 +2972,7 @@ fn emit_let_definition_inner<C: Typing>(
     ctx: &mut C,
 ) -> Result<(LetScheme, bool), LocatedInferError> {
     let reads_before = ctx.poisoned_reads();
+    let recoveries_before = ctx.recoveries();
     // Emit the RHS at a deeper level so its locally-minted variables can be
     // generalized at the binding site (`scoped_let`). A polymorphic annotation is
     // opened at that level first, so its type parameters sit with the right-hand
@@ -2393,9 +2994,13 @@ fn emit_let_definition_inner<C: Typing>(
         reads_before,
         ctx,
     );
-    if let Some(poly) = &poly {
-        ctx.close_poly(poly);
-    }
+    let bound = if let Some(poly) = &poly {
+        let complete = bound.is_ok() && ctx.recoveries() == recoveries_before;
+        let closed = ctx.close_poly(poly, complete);
+        bound.and_then(|bound| closed.map(|()| bound))
+    } else {
+        bound
+    };
     let LetBound {
         ty: scheme_ty,
         at_annotation,
@@ -2692,14 +3297,23 @@ fn emit_let_bound<C: Typing>(
     reads_before: usize,
     ctx: &mut C,
 ) -> Result<LetBound, LocatedInferError> {
+    // Source initializers read values before checking annotations. Declaration and
+    // compiler parameter bindings retain the reference being introduced or borrowed.
+    let binds_value = !matches!(
+        bound_expr.node,
+        TypedExprNode::Defer | TypedExprNode::Abstract
+    ) && !binding.ty.is_place()
+        && binding.parameter_mode != crate::ccl::place::ParameterMode::Borrow;
     let opening = ctx.in_let_rhs(|ctx| {
         let opened = poly.map(|poly| ctx.open_poly(poly)).transpose()?;
         let assumptions = opened.as_ref().map_or(&[][..], |o| o.requires.as_slice());
         let rhs = if matches!(bound_expr.node, TypedExprNode::Error) {
             Err(None)
         } else {
-            ctx.with_assumptions(assumptions, |ctx| ctx.subexpr(bound_expr))
-                .map_err(Some)
+            ctx.with_assumptions(assumptions, |ctx| {
+                ctx.subexpr_reading(bound_expr, binds_value)
+            })
+            .map_err(Some)
         };
         Ok((rhs, opened))
     });
@@ -2729,7 +3343,7 @@ fn emit_let_bound<C: Typing>(
         }
     };
     // A `let d = Defer` binding names its channel's domain rigidly — replace
-    // the handle's (fresh, otherwise-unconstrained) domain var with the
+    // the place's (fresh, otherwise-unconstrained) domain var with the
     // literal nominal `ChanDom(d)`, so every consumer of a read of `d` types
     // concretely against the rigid name (no `Infer` channel-domain residue).
     // The slot must hold the *literal* rigid type, not a var pinned to it: a
@@ -2748,7 +3362,7 @@ fn emit_let_bound<C: Typing>(
     {
         // The value variable is minted again here, at the binding's level rather than the
         // right-hand side's: a `let` of a `Defer` binds monomorphically, so the channel's
-        // element type stands where the handle is bound. A contribution from a generalized
+        // element type stands where the place is bound. A contribution from a generalized
         // `def` then lowers the variables it carries to this level, so `def f(y): out << y`
         // leaves `y` monomorphic; at the right-hand side's level `y` would be quantified,
         // and the channel would receive the generic variable rather than what each call
@@ -2762,40 +3376,48 @@ fn emit_let_bound<C: Typing>(
         // where the element reads it (`src/ccl/design/type-inference.md`, "A history's
         // value may depend on its position").
         let key = Name::fresh("__key");
-        let domain = Type::ChanDom(binding.name.clone(), crate::ccl::ChanLevel(dv.level()));
+        let domain = Type::ChanDom(
+            binding.name.clone(),
+            crate::ccl::ChanLevel(dv.level(ctx.solver())),
+        );
         let element = ctx.scoped(&key, &domain, |ctx| ctx.fresh());
-        let handle = Type::history_keyed(key, domain, element, crate::ccl::HistoryKind::Append);
+        let place_ty = Type::history_keyed(
+            ctx.solver(),
+            key,
+            domain,
+            element,
+            crate::ccl::HistoryKind::Append,
+        );
         let body = body.expect("a `defer` is bound by a `let`, which has a body");
         ctx.note_feed_places(&binding.name, feed_places(&binding.name, body));
-        bound_expr.ty = handle.clone();
-        handle
+        bound_expr.ty = place_ty.clone();
+        place_ty
     } else {
         bound_ty
     };
-    // An initializer that is a mutable variable **reads**: `b = a` off a mutable `a` binds `b`
-    // at `a`'s *value*, a snapshot, exactly as `a + 1` or `f(a)` read it — the same
-    // rule [`read_mut`] applies to a tuple element, a record field, and an argument. That is the whole reason a `Let` can never bind a mutable variable: the alias
-    // `b = a` would otherwise create is unrepresentable rather than merely
-    // forbidden, so no discipline rule has to reject it.
-    //
-    // [`read_mut`] leaves a **feed** the handle it is, which is what a `Let` needs: a feed
-    // channel stays a handle here (`let d = Defer in …`, the `Append` arm above, and an
-    // alias `log = out`).
-    //
-    // Applying it *before* the annotation arms is what leaves `_` needing no
-    // special case: `b: _ = a` completes its unspecified position from an already
-    // deref'd `bound_ty`, so it means what `b = a` means.
-    let bound_ty = read_passed(bound_expr, &bound_ty, ctx);
+    let bound_ty = if binds_value {
+        ctx.read_value_type(&bound_ty)
+    } else {
+        bound_ty
+    };
     // An exact annotation *is* what the binder binds at (below), so its refinement
     // predicates ride `binding.ty` to the post-inference wall. Type them here —
     // the predicates mention the enclosing scope's bindings, not the binder's own
     // name, so this is the scope they belong in.
     let mut annotation_typed = true;
-    if let Some(ann) = &mut binding.user_annotation
-        && let Err(error) = emit_annotation_predicates(&mut ann.ty, ctx)
-    {
-        ctx.recover(error, reads_before)?;
-        annotation_typed = false;
+    if let Some(ann) = &mut binding.user_annotation {
+        // The Poly's parameters are open at the right-hand side's level. A predicate
+        // naming one must mint its operand variables there too; the element binding
+        // is monomorphic and reads the opened parameter, not a new instantiation.
+        let typed = if poly.is_some() {
+            ctx.in_let_rhs(|ctx| emit_annotation_predicates(&mut ann.ty, ctx))
+        } else {
+            emit_annotation_predicates(&mut ann.ty, ctx)
+        };
+        if let Err(error) = typed {
+            ctx.recover(error, reads_before)?;
+            annotation_typed = false;
+        }
     }
     // Whether the variable is bound at a poison rather than at a type the program
     // states.
@@ -2804,6 +3426,11 @@ fn emit_let_bound<C: Typing>(
     let mut at_annotation = false;
     // The type the variable is bound at over the body.
     let annotation = binding.user_annotation.as_ref();
+    let _completion = crate::ccl::provenance::enter(
+        bound_expr.node_id(),
+        "infer.annotation_completion",
+        crate::ccl::provenance::Nature::Machinery,
+    );
     let scheme_ty = match annotation.map(|a| &a.ty) {
         // An annotation whose predicates did not type declares nothing usable.
         Some(_) if !annotation_typed => {
@@ -2844,7 +3471,7 @@ fn emit_let_bound<C: Typing>(
         Some(Type::Poly(poly)) => {
             poisoned = false;
             at_annotation = true;
-            let declared = complete_annotation(&poly.body, &bound_ty);
+            let declared = complete_annotation(ctx.solver(), &poly.body, &bound_ty);
             // The annotation as written, over the completed body, for a mismatch.
             let shown = Type::Poly(std::rc::Rc::new(crate::ccl::ty::PolyType {
                 body: declared.clone(),
@@ -2876,10 +3503,36 @@ fn emit_let_bound<C: Typing>(
                 _ => {
                     // An annotation that is all hole declares the right-hand side's type.
                     at_annotation = !matches!(ann, Type::Hole);
-                    complete_annotation(ann, &bound_ty)
+                    complete_annotation(ctx.solver(), ann, &bound_ty)
                 }
             };
-            match ctx.bind_annotation(&bound_ty, &declared) {
+            // A tuple built in place meets a written dependent tuple with each later
+            // component read at the parts before it, as a call's arguments meet a dependent
+            // domain; the binder keeps the dependent tuple ([`dep_tuple_at`]).
+            let bound = match (declared.peel_refinements(), built_tuple(bound_expr)) {
+                (Type::DepTuple(_), true) => {
+                    let _g = crate::ccl::provenance::enter(
+                        bound_expr.node_id(),
+                        "infer.annotation_components",
+                        crate::ccl::provenance::Nature::Machinery,
+                    );
+                    let at_parts = dep_tuple_at(ctx.solver(), &declared, bound_expr);
+                    // A mismatch names the annotation as written.
+                    match ctx.bind_annotation(&bound_ty, &at_parts) {
+                        Ok(_) => Ok(ctx.normalize(&declared)),
+                        Err(mut error) => {
+                            if let InferError::AnnotationMismatch { annotation, .. } =
+                                &mut error.error
+                            {
+                                **annotation = declared.clone();
+                            }
+                            Err(error)
+                        }
+                    }
+                }
+                _ => ctx.bind_annotation(&bound_ty, &declared),
+            };
+            match bound {
                 Ok(ty) => ty,
                 Err(error) => {
                     ctx.recover(error.at_annotation(annotation), reads_before)?;
@@ -2928,9 +3581,17 @@ fn scoped_group<C: Typing, R>(
     }
 }
 
-/// The places in `body` that feed the channel `defer`: each `<<` naming it, each `<<=`
-/// defining it, and each call it is passed to, which could feed it from another place.
+/// The places in `body` that feed `defer`: each `<<` and `<<=` naming it, and each call
+/// lending it with `&`. A place has one name, so no alias or product reaches it.
 fn feed_places(defer: &Name, body: &Expr) -> Vec<NodeId> {
+    fn lends(defer: &Name, argument: &Expr) -> bool {
+        match &argument.node {
+            TypedExprNode::Borrow(place) => &place.root == defer,
+            TypedExprNode::Tuple(parts) => parts.iter().any(|part| lends(defer, part)),
+            TypedExprNode::Let { body, .. } => lends(defer, body),
+            _ => false,
+        }
+    }
     fn walk(defer: &Name, e: &Expr, places: &mut Vec<NodeId>) {
         match &e.node {
             TypedExprNode::Feed { name, .. } | TypedExprNode::Define { name, .. }
@@ -2938,12 +3599,7 @@ fn feed_places(defer: &Name, body: &Expr) -> Vec<NodeId> {
             {
                 places.push(e.node_id())
             }
-            // A loop reads its source through `Iterable::elements`, which feeds nothing.
-            TypedExprNode::Apply { argument, function }
-                if !matches!(function.node, TypedExprNode::Builtin(_))
-                    && !is_iterable_elements(function)
-                    && crate::ccl::ccl_utils::is_free(defer, argument) =>
-            {
+            TypedExprNode::Apply { argument, .. } if lends(defer, argument) => {
                 places.push(e.node_id())
             }
             _ => {}
@@ -2953,13 +3609,6 @@ fn feed_places(defer: &Name, body: &Expr) -> Vec<NodeId> {
     let mut places = Vec::new();
     walk(defer, body, &mut places);
     places
-}
-
-/// Whether `function` is `Iterable::elements`, the call a loop reads its source through.
-fn is_iterable_elements(function: &Expr) -> bool {
-    use crate::ccl::infer::solver::traits::{ITERABLE_ELEMENTS, Trait};
-    matches!(&function.node, TypedExprNode::TraitFn { trait_, function, .. }
-        if *trait_ == Trait::iterable() && function.as_str() == ITERABLE_ELEMENTS)
 }
 
 /// Emit/check a `letrec` group (design doc `src/ccl/design/mutability.md`,
@@ -3005,8 +3654,8 @@ pub(super) fn emit_letrec<C: Typing>(
             // domain), it declares the value lambda's kind by provenance — stamp
             // it, so a `Compute`-by-construction accumulator body reconciles rather
             // than tripping the kind-mismatch reject in `require_sub`.
-            stamp_fun_kind_from(&mut def_ty, &declared[i].1);
-            stamp_fun_kind_from(&mut def.ty, &declared[i].1);
+            stamp_fun_kind_from(ctx.solver(), &mut def_ty, &declared[i].1);
+            stamp_fun_kind_from(ctx.solver(), &mut def.ty, &declared[i].1);
             let label = b.name.clone();
             ctx.require_sub(&def_ty, &declared[i].1, &|| {
                 format!("LetRec binding `{label}`")
@@ -3035,11 +3684,21 @@ pub(super) fn emit_letrec<C: Typing>(
 /// The node's own type is its body's: a mutable variable introduction scopes a mutable variable
 /// over `body` and yields whatever `body` yields, exactly as a `let` does.
 pub(super) fn emit_mut_decl<C: Typing>(
+    storage: crate::ccl::StorageKind,
     binding: &mut TypedBinding,
     init: &mut Expr,
     body: &mut Expr,
     ctx: &mut C,
 ) -> Result<Type, LocatedInferError> {
+    if let Some(realm) = binding
+        .ty
+        .history_parts()
+        .and_then(|(domain, _, _)| domain.transaction_realm())
+    {
+        ctx.require_realm(realm, init.node_id(), &|| {
+            format!("a cell in realm `{realm}`")
+        })?;
+    }
     let history = ctx.in_statement(init.node_id(), |ctx| {
         // A failed initializer is recovered from: the variable is bound at its
         // declared history all the same, so its writes still constrain one value type,
@@ -3099,8 +3758,8 @@ pub(super) fn emit_mut_decl<C: Typing>(
     // object with one writer set, so there is nothing to generalize and
     // specializing it would duplicate the mutable variable.
     let body_ty = ctx.scoped_mut(&binding.name, &history, |ctx| {
-        ctx.declare_mutable(&binding.name, &history);
-        emit_passed_read(body, ctx)
+        ctx.declare_mutable(&binding.name, &history, Some(storage));
+        emit_value_read(body, ctx)
     })?;
     // The body type is returned as-is, *not* through `close_let_type`. A `let`'s
     // binder can be discharged into the lifted type because the binder simply *is*
@@ -3178,7 +3837,7 @@ pub(super) fn emit_for<C: Typing>(
     })?;
     if ordered {
         let required = ctx.require_trait(
-            Trait::orderable(),
+            ctx.std_trait(StdTrait::Orderable),
             node,
             &[&position_ty, &position_ty],
             None,
@@ -3198,20 +3857,24 @@ pub(super) fn emit_for<C: Typing>(
 /// body chain and give the block its body's type — `Unit` for a block in statement
 /// position, the value of its last statement for one in value position. A mutable variable
 /// there is read, as a passed value is: the block's value is the value the variable holds in
-/// the block's snapshot, not the variable. The block introduces no binder or scope —
-/// in-block mutable variable reads/writes/feeds are typed by their own `Var`/`MutWrite`/`Feed`
-/// rules. Shared by Emit and Check via [`Typing`], like [`emit_for`].
+/// the transaction's snapshot, not the variable. The block introduces no binder or scope —
+/// the mutable variable reads/writes/feeds inside it are typed by their own
+/// `Var`/`MutWrite`/`Feed` rules. Shared by Emit and Check via [`Typing`], like [`emit_for`].
 pub(super) fn emit_begin<C: Typing>(
+    domain: &Type,
     body: &mut Expr,
     ctx: &mut C,
 ) -> Result<Type, LocatedInferError> {
+    let realm = domain
+        .transaction_realm()
+        .expect("a block's domain is a commit domain");
+    ctx.require_realm(realm, body.node_id(), &|| {
+        format!("a `begin({realm})` block")
+    })?;
     ctx.record_capability(Capability::Causes(Effect::RunTransaction));
     let valued = !ends_in_unit(body);
-    ctx.transaction_body(valued, |ctx| {
-        ctx.in_transaction(|ctx| {
-            let ty = ctx.subexpr(body)?;
-            Ok(read_passed(body, &ty, ctx))
-        })
+    ctx.transaction_body(domain, valued, |ctx| {
+        ctx.in_transaction(|ctx| emit_value_read(body, ctx))
     })
 }
 
@@ -3250,14 +3913,13 @@ fn projection(key: &ProjKey) -> String {
     format!("projection `.{key}`")
 }
 
-/// `Proj(k) : ∀α. {k: α, …} ⇒ α`. The node's own type *is* that function, so
+/// `Proj(k) : ∀α. {k: α, …} ⇒ α`. The node's own type is that function, so
 /// we decompose it into `(domain, codomain)` and require the domain to carry
 /// field `k` typed at the codomain.
 ///
-/// `node_ty` is the projection's function type: a fresh seed in Emit (which
-/// `provide_function` lower-bounds with `domain ⇒ codomain`, so it coalesces
-/// to the built function) and the recorded type in Check (destructured
-/// directly — no inference vars).
+/// Emit seeds `node_ty` from a known dependent input in `emit_apply`. Otherwise
+/// `provide_function` lower-bounds a fresh seed with `domain ⇒ codomain`.
+/// Check reads the recorded function type directly.
 ///
 /// A **dependent** projection reaches here: `lambda_elim`'s pairing rule carries a
 /// refinement that reads one component into the other's type, so `.k`'s codomain
@@ -3270,27 +3932,18 @@ pub(super) fn emit_proj<C: Typing>(
     node_id: NodeId,
     ctx: &mut C,
 ) -> Result<Type, LocatedInferError> {
-    let (domain, codomain) = ctx.provide_function(node_ty, &|| projection(key))?;
-    let codomain = crate::ccl::subst::open_codomain(node_ty, &codomain);
-    // A dependent tuple's component is its type opened at the earlier components
-    // of the projected value (`src/ccl/design/type-inference.md`, "Projection"),
-    // and the projection's Pi binder names that value.
+    // A projection seeded as a function of the dependent tuple it projects (`emit_apply`)
+    // already has its shape; any other node supplies one.
+    let (domain, codomain) = match node_ty.peel_refinements() {
+        Type::Fun {
+            domain, codomain, ..
+        } if matches!(domain.peel_refinements(), Type::DepTuple(_)) => {
+            ((**domain).clone(), (**codomain).clone())
+        }
+        _ => ctx.provide_function(node_ty, &|| projection(key))?,
+    };
+    let codomain = crate::ccl::subst::open_codomain_in(ctx.solver(), node_ty, &codomain);
     if let (ProjKey::Index(k), Type::DepTuple(components)) = (key, domain.peel_refinements()) {
-        // A component that reads no earlier one opens at nothing, so an unnamed projection
-        // needs no binder for it; one that does needs the projection's.
-        let binder = match node_ty.peel_refinements() {
-            Type::Fun { name: Some(b), .. } => b.clone(),
-            _ => {
-                assert!(
-                    !components.get(*k).is_some_and(|(_, c)| {
-                        crate::ccl::subst::references_binder_within(c, *k as u32)
-                    }),
-                    "`.{k}` out of the dependent tuple {domain} reads earlier components, but \
-                     its type {node_ty} names no binder for the tuple"
-                );
-                Name::fresh("__proj")
-            }
-        };
         let _g = crate::ccl::provenance::enter(
             node_id,
             "check.dependent_projection",
@@ -3298,14 +3951,33 @@ pub(super) fn emit_proj<C: Typing>(
         );
         // An index past the last component has no type; it falls to the plain tuple's
         // requirement below, which reports it as it does an index past a `Tuple`'s end.
-        if let Some(component) = domain.component_type(*k, |j, ty| {
-            Expr::apply(
-                Expr::var(&binder).with_ty(domain.clone()),
-                Expr::proj_index(j).with_ty(Type::fun(domain.clone(), ty.clone())),
-            )
-            .with_ty(ty.clone())
+        let binder = match node_ty.peel_refinements() {
+            Type::Fun {
+                binder: FunBinder::Whole(b),
+                ..
+            } => b.clone(),
+            // An independent unary result has no input binder, even when the tuple’s
+            // components depend on earlier ones. Compare its component under a fresh input.
+            Type::Fun {
+                binder: FunBinder::None,
+                ..
+            } => Name::fresh("__proj"),
+            _ => {
+                debug_assert!(
+                    components.get(*k).is_none_or(|(_, component)| {
+                        !crate::ccl::subst::references_binder_within(component, *k as u32)
+                    }),
+                    "a projection without a whole-input binder has a component independent of earlier components"
+                );
+                Name::fresh("__proj")
+            }
+        };
+        if let Some(component) = domain.component_type_in(ctx.solver(), *k, |j, _| {
+            Expr::projection(&binder, &domain, j)
         }) {
-            ctx.require_sub(&component, &codomain, &|| projection(key))?;
+            ctx.scoped(&binder, &domain, |ctx| {
+                ctx.require_sub(&component, &codomain, &|| projection(key))
+            })?;
             return Ok(node_ty.clone());
         }
     }
@@ -3328,7 +4000,7 @@ pub(super) fn emit_list<C: Typing>(
     // `Data` over it.
     let fun_kind = recorded.fun_kind().cloned().unwrap_or(FunKind::Data(None));
     let fun_ty = |domain, codomain| Type::Fun {
-        name: None,
+        binder: FunBinder::None,
         fun_kind: fun_kind.clone(),
         domain: Box::new(domain),
         codomain: Box::new(codomain),
@@ -3364,7 +4036,7 @@ pub(super) fn emit_list<C: Typing>(
     // appears in the list type. A list literal is a **data** function — its
     // domain is the index set, so a join with another collection may not narrow
     // it — see `src/ccl/design/type-inference.md`, "The domain join needs `box`".
-    Ok(fun_ty(Type::index_range(n), read_through(&elem_ty)))
+    Ok(fun_ty(Type::index_range(n), ctx.read_value_type(&elem_ty)))
 }
 
 /// Emit constraints for a [`TypedExprNode::Case`] — the unified
@@ -3380,6 +4052,7 @@ pub(super) fn emit_list<C: Typing>(
 pub(super) fn emit_case<C: Typing>(
     mut scrutinee: Option<&mut Expr>,
     branches: &mut [Branch],
+    refuted: &mut Vec<Label>,
     label: &str,
     ctx: &mut C,
 ) -> Result<Type, LocatedInferError> {
@@ -3413,8 +4086,16 @@ pub(super) fn emit_case<C: Typing>(
         "a `Case` names the constructors of one nominal type, or tags only (`lower_match` \
          refuses any other arms)"
     );
+    // A `match` over a nominal value whose scrutinee a fact can name: each arm knows which
+    // constructor built the value (`src/ccl/design/type-inference.md`, "Arm facts").
+    let mut matched: Option<(
+        Expr,
+        std::rc::Rc<crate::ccl::nominal::NominalDecl>,
+        Vec<Type>,
+    )> = None;
     if let (Some(scrut), Some(decl)) = (scrutinee.as_deref_mut(), nominal) {
-        emit_nominal_scrutinee(scrut, &decl, branches, ctx)?;
+        let args = emit_nominal_scrutinee(scrut, &decl, branches, refuted, ctx)?;
+        matched = Some((scrut.clone_preserving_ids(), decl, args));
     } else if let Some(scrut) = scrutinee {
         let scrut_ty = emit_value_read(scrut, ctx)?;
         let mut expected_tags: BTreeMap<FieldKey, Type> = BTreeMap::new();
@@ -3478,24 +4159,205 @@ pub(super) fn emit_case<C: Typing>(
     // See `src/ccl/design/type-inference.md`, "Case inference" and
     // "The domain join needs box".
     //
-    // Mutable-variable arms contribute values, not handles. Writable-argument validation
+    // Mutable-variable arms contribute values, not places. Writable-argument validation
     // still examines the argument node; selecting a value here does not create an alias.
     let result_ty = ctx.fresh();
+    // The constructors the arms so far name, which a default arm knows did not build the value.
+    let mut named = Vec::new();
     for b in branches.iter_mut() {
         let scope_info = b
             .pattern
             .as_ref()
             .map(|p| (p.binding.name.clone(), p.binding.ty.clone()));
-        let body_ty = match scope_info {
+        let facts = match (&matched, &b.pattern) {
+            (Some((scrut, decl, args)), Some(p)) => {
+                let PatternHead::Constructor { ctor, .. } = &p.head else {
+                    unreachable!("a `Case` names constructors of one nominal type or tags only")
+                };
+                named.push(ctor.clone());
+                let _g = arm_facts_recording(scrut);
+                crate::ccl::nominal::arm_facts(
+                    ctx.solver(),
+                    scrut,
+                    decl,
+                    args,
+                    ctor,
+                    Some(&p.binding),
+                )
+                .unwrap_or_default()
+            }
+            (Some((scrut, decl, args)), None) => {
+                let _g = arm_facts_recording(scrut);
+                crate::ccl::nominal::default_arm_facts(ctx.solver(), scrut, decl, args, &named)
+                    .unwrap_or_default()
+            }
+            (None, _) => Vec::new(),
+        };
+        let narrowing = matched
+            .as_ref()
+            .and_then(|(scrut, ..)| narrowing_of(ctx.solver(), scrut, &facts));
+        let emit_arm = |ctx: &mut C| match scope_info {
             Some((name, ty)) => {
                 let body_ty = ctx.scoped(&name, &ty, |ctx| emit_case_branch(b, ctx))?;
-                ctx.close_pattern_type(&name, body_ty)
+                Ok(ctx.close_pattern_type(&name, body_ty))
             }
-            None => emit_case_branch(b, ctx)?,
+            None => emit_case_branch(b, ctx),
         };
+        let body_ty = ctx.assuming(facts, |ctx| match narrowing {
+            Some((root, refinements)) => ctx.narrowing(&root, refinements, emit_arm),
+            None => emit_arm(ctx),
+        })?;
         ctx.require_sub(&body_ty, &result_ty, &|| "this branch".to_string())?;
     }
-    Ok(result_ty)
+    let derived = matched
+        .as_ref()
+        .filter(|(_, decl, _)| crate::ccl::nominal::states_constructors(decl))
+        .and_then(|(scrut, decl, args)| {
+            let _g = arm_facts_recording(scrut);
+            derived_case_refinement(ctx.solver(), scrut, decl, args, branches, &result_ty)
+        });
+    Ok(match derived {
+        Some(refinement) => Type::refined_one(result_ty, refinement),
+        None => result_ty,
+    })
+}
+
+/// The narrowing an arm's `facts` about `scrut` give `scrut`, a name: the facts, each with the
+/// name read as `__elem`. `None` when `scrut` is no name, or no fact is stated.
+///
+/// A scrutinee read through a projection, `𝑝.0`, narrows nothing: a refinement of `𝑝`'s type
+/// would ride the projection's recorded domain, and a call inlined later replaces `𝑝` with a
+/// term whose type a check derives without it. The arm's facts still hold in `Γ`.
+fn narrowing_of(
+    solver: &mut Solver,
+    scrut: &Expr,
+    facts: &[Expr],
+) -> Option<(Name, Vec<Refinement>)> {
+    let TypedExprNode::Var(root) = &scrut.node else {
+        return None;
+    };
+    let root = root.clone();
+    if facts.is_empty() {
+        return None;
+    }
+    let _g = arm_facts_recording(scrut);
+    let elem = Expr::var(Name::elem()).with_ty(scrut.ty.clone());
+    let refinements = facts
+        .iter()
+        .map(|fact| {
+            // Through this run's solver, as the facts' types hold its variables.
+            let mut about_elem = fact.clone_preserving_ids();
+            crate::ccl::subst::Subst::discharge_in_place_in(solver, &mut about_elem, &root, &elem);
+            Refinement::born(std::rc::Rc::new(about_elem))
+        })
+        .collect();
+    Some((root, refinements))
+}
+
+/// The recording the nodes of a `match`'s arm facts and its derived refinement are minted
+/// under: machinery of the scrutinee they read.
+fn arm_facts_recording(scrut: &Expr) -> crate::ccl::provenance::RecordingGuard {
+    crate::ccl::provenance::enter(
+        scrut.node_id(),
+        "infer.arm_facts",
+        crate::ccl::provenance::Nature::Machinery,
+    )
+}
+
+/// What a `match` over `scrut`, a value of the nominal type `decl`, states of its result: the
+/// disjunction over its arms of the arm's facts and `__elem == body`, the binder of the arm's
+/// pattern read as the payload it binds (`src/ccl/design/type-inference.md`, "Arm facts").
+/// For `unwrap_or`'s `match 𝑝.0 { Option::some(𝑣) → 𝑣; Option::none → 𝑝.1 }` it is
+/// `(𝑝.0 ▷ ctor_is(Option::some) and __elem == 𝑝.0 ▷ ctor_payload(Option::some)) or
+/// (𝑝.0 ▷ ctor_is(Option::none) and __elem == 𝑝.1)`.
+///
+/// `None` when some arm's body is not a term ([`is_term`]): copying an arbitrary body into a
+/// type would copy a program into it, and an arm that writes or feeds is no term, which keeps
+/// the refinement off the `match`es the mutability phases rewrite into guards.
+///
+/// `None` also when the scrutinee is no term, which [`arm_facts`] states no fact of.
+///
+/// [`is_term`]: crate::ccl::infer::solver::smt::is_term
+/// [`arm_facts`]: crate::ccl::nominal::arm_facts
+fn derived_case_refinement(
+    solver: &mut Solver,
+    scrut: &Expr,
+    decl: &std::rc::Rc<crate::ccl::nominal::NominalDecl>,
+    args: &[Type],
+    branches: &[Branch],
+    result_ty: &Type,
+) -> Option<Refinement> {
+    use crate::ccl::{BinOpKind, CompareKind, LogicKind};
+    let bool_ty = Type::Base(BaseType::Bool);
+    let and = |l: Expr, r: Expr| {
+        Expr::binop(l, BinOpKind::BoolLogic(LogicKind::And), r).with_ty(bool_ty.clone())
+    };
+    let elem = || Expr::var(Name::elem()).with_ty(result_ty.clone());
+    let mut named = Vec::new();
+    let mut disjuncts = Vec::new();
+    for b in branches {
+        let (facts, body) = match &b.pattern {
+            Some(p) => {
+                let PatternHead::Constructor { ctor, .. } = &p.head else {
+                    unreachable!("a `Case` names constructors of one nominal type or tags only")
+                };
+                named.push(ctor.clone());
+                let mut facts =
+                    crate::ccl::nominal::arm_facts(solver, scrut, decl, args, ctor, None)?;
+                let payload = crate::ccl::nominal::arm_facts(
+                    solver,
+                    scrut,
+                    decl,
+                    args,
+                    ctor,
+                    Some(&p.binding),
+                )?
+                .into_iter()
+                .nth(1)
+                .and_then(|fact| match fact.node {
+                    TypedExprNode::BinOp { left, .. } => Some(*left),
+                    _ => None,
+                });
+                // Discharged through this run's solver: the body's types hold its variables, and
+                // a suspension minted for one belongs with them.
+                let mut body = b.body.clone_preserving_ids();
+                if let Some(payload) = payload {
+                    crate::ccl::subst::Subst::discharge_in_place_in(
+                        solver,
+                        &mut body,
+                        &p.binding.name,
+                        &payload,
+                    );
+                }
+                (std::mem::take(&mut facts), body)
+            }
+            // A default arm: no named constructor built the value.
+            None => (
+                crate::ccl::nominal::default_arm_facts(solver, scrut, decl, args, &named)?,
+                b.body.clone_preserving_ids(),
+            ),
+        };
+        if !crate::ccl::infer::solver::smt::is_term(&body) {
+            return None;
+        }
+        let mut conjuncts = facts;
+        conjuncts.push(
+            Expr::binop(elem(), BinOpKind::Compare(CompareKind::Equals), body)
+                .with_ty(bool_ty.clone()),
+        );
+        let disjunct = conjuncts
+            .into_iter()
+            .reduce(&and)
+            .unwrap_or_else(|| Expr::lit(crate::ccl::Lit::Bool(true)).with_ty(bool_ty.clone()));
+        disjuncts.push(disjunct);
+    }
+    let predicate = disjuncts
+        .into_iter()
+        .reduce(|l, r| {
+            Expr::binop(l, BinOpKind::BoolLogic(LogicKind::Or), r).with_ty(bool_ty.clone())
+        })
+        .expect("a `Case` has at least one branch");
+    Some(Refinement::born(std::rc::Rc::new(predicate)))
 }
 
 /// The scrutinee of a `Case` whose patterns name constructors of the nominal type `decl`.
@@ -3509,12 +4371,48 @@ fn emit_nominal_scrutinee<C: Typing>(
     scrut: &mut Expr,
     decl: &std::rc::Rc<crate::ccl::nominal::NominalDecl>,
     branches: &mut [Branch],
+    refuted: &mut Vec<Label>,
     ctx: &mut C,
-) -> Result<(), LocatedInferError> {
+) -> Result<Vec<Type>, LocatedInferError> {
     let scrut_ty = emit_value_read(scrut, ctx)?;
     let args = fresh_nominal_args(decl, ctx);
     let expected = Type::Nominal(decl.clone(), args.clone());
     ctx.require_sub(&scrut_ty, &expected, &|| "the matched value".to_string())?;
+    // A constructor no arm names is one the scrutinee's refinement rules out: its arm is
+    // unreachable (`src/ccl/design/type-inference.md`, "Unreachable arms"). The `Case` records
+    // each one proved, which is what later passes read in place of the proof.
+    let recorded = std::mem::take(refuted);
+    if branches.iter().all(|b| b.pattern.is_some()) {
+        let named: Vec<&str> = branches
+            .iter()
+            .filter_map(|b| match &b.pattern.as_ref()?.head {
+                PatternHead::Constructor { ctor, .. } => Some(ctor.as_str()),
+                PatternHead::Tag(_) => None,
+            })
+            .collect();
+        let mut unhandled: Vec<String> = Vec::new();
+        for c in decl.body().ctors.iter() {
+            if named.contains(&c.name.as_str()) {
+                continue;
+            }
+            let tag = decl.tag(&c.name);
+            let facts = {
+                let _g = arm_facts_recording(scrut);
+                crate::ccl::nominal::arm_facts(ctx.solver(), scrut, decl, &args, &c.name, None)
+            };
+            if facts.is_some_and(|facts| ctx.refutes(facts, recorded.contains(&tag))) {
+                refuted.push(tag);
+            } else {
+                unhandled.push(format!("`{}::{}`", decl.name, c.name));
+            }
+        }
+        if !unhandled.is_empty() {
+            return Err(ctx.raise(InferError::UnhandledConstructors {
+                ty: decl.name.to_string(),
+                ctors: unhandled,
+            }));
+        }
+    }
     for b in branches.iter_mut() {
         let Some(p) = &mut b.pattern else {
             continue;
@@ -3534,7 +4432,7 @@ fn emit_nominal_scrutinee<C: Typing>(
                 decl.name
             )
         });
-        let mut payload = decl.instantiate(&ctor.destructured(), &args);
+        let mut payload = decl.instantiate(ctx.solver(), &ctor.destructured(), &args);
         ctx.type_annotation_predicates(&mut payload)?;
         let payload = ctx.normalize(&payload);
         let slot = ctx.binding_slot(&mut p.binding.ty);
@@ -3543,7 +4441,7 @@ fn emit_nominal_scrutinee<C: Typing>(
             format!("the parameters of `{ty}::{ctor_name}`")
         })?;
     }
-    Ok(())
+    Ok(args)
 }
 
 /// Type a function of an instance by its trait's signature, at the operands the trait type
@@ -3551,8 +4449,9 @@ fn emit_nominal_scrutinee<C: Typing>(
 /// settles for the trait's associated types (`src/ccl/design/type-inference.md`, "Trait
 /// functions").
 ///
-/// The operands are written back into the node's slots, so coalescing reads what each
-/// resolved to and chooses the instance there; the obligation's narrowing is what rejects an
+/// The node holds the obligation, whose answer coalescing carries out
+/// (`src/ccl/design/type-inference.md`, "A call reads its obligation's answer"), and the
+/// operands are written back into its slots. The obligation's narrowing is what rejects an
 /// argument no instance accepts, here or at a use of a generalized definition. An associated
 /// type the trait type states bounds the one the obligation settles, as a requirement's does.
 ///
@@ -3563,6 +4462,7 @@ fn emit_trait_fn(
     function: &str,
     operands: &mut [Type],
     assoc: &mut [(Assoc, Type)],
+    placed: &mut CallObligation,
     node_id: NodeId,
     ctx: &mut InferCtx,
 ) -> Result<Type, LocatedInferError> {
@@ -3586,14 +4486,7 @@ fn emit_trait_fn(
     // reference to a member does. A call whose argument has not reached it yet is asked again by
     // the application that passes it (`Typing::bind_instance_function_called`).
     bind_selected_instance_function(&obligation, function, operands, ctx)?;
-    ctx.trait_calls.insert(
-        node_id,
-        (
-            std::rc::Rc::clone(&obligation),
-            function.into(),
-            operands.to_vec(),
-        ),
-    );
+    *placed = CallObligation::placed(std::rc::Rc::clone(&obligation));
     for (name, stated) in assoc.iter_mut() {
         let at_name = trait_
             .assocs()
@@ -3610,13 +4503,8 @@ fn emit_trait_fn(
         requires,
         capabilities,
     } = &declared.signature;
-    let mut opened: HashMap<TypeParamId, Type> = HashMap::new();
-    for (param, operand) in trait_.operands.iter().zip(operands.iter()) {
-        opened.insert(param.id, operand.clone());
-    }
-    for ((_, param), assoc) in trait_.assocs.iter().zip(&settled) {
-        opened.insert(param.id, assoc.clone());
-    }
+    let settled: Vec<(Assoc, Type)> = trait_.assocs().into_iter().zip(settled).collect();
+    let mut opened = trait_.params_at(operands, &settled);
     for param in params {
         opened.insert(param.id, ctx.fresh());
     }
@@ -3659,9 +4547,12 @@ pub(super) fn bind_selected_instance_function(
     else {
         return Ok(());
     };
-    let gathered: Option<Vec<Type>> = operands.iter().map(gathered_type).collect();
+    let gathered: Option<Vec<Type>> = operands
+        .iter()
+        .map(|x| gathered_type(ctx.solver(), x))
+        .collect();
     let at_own_types = gathered
-        .and_then(|operands| instance.bind(&operands))
+        .and_then(|operands| instance.bind(ctx.solver(), &operands))
         .is_some_and(|bound| {
             instance.params.iter().all(|p| {
                 bound
@@ -3669,17 +4560,30 @@ pub(super) fn bind_selected_instance_function(
                     .is_some_and(|t| ctx.opened_param(p.id).is_some_and(|opened| opened == *t))
             })
         });
-    if at_own_types {
-        emit_group_member_for(binding, ctx)?;
+    if !at_own_types {
+        return Ok(());
+    }
+    // The open group binding the instance's functions binds one copy of them: the module's
+    // own, or a run's or an import's.
+    let copy = ctx.groups.iter().rev().find_map(|group| {
+        group
+            .members
+            .iter()
+            .map(|m| &m.binding.name)
+            .find(|name| ctx.instances.declared_binding(name) == Some(binding))
+            .cloned()
+    });
+    if let Some(copy) = copy {
+        emit_group_member_for(&copy, ctx)?;
     }
     Ok(())
 }
 
 /// The type `ty` states: itself, or the first bound its variable has gathered.
-fn gathered_type(ty: &Type) -> Option<Type> {
+fn gathered_type(solver: &mut Solver, ty: &Type) -> Option<Type> {
     use std::ops::ControlFlow;
     match ty.peel_refinements() {
-        Type::Infer(var) => for_each_gathered_bound(var, |b| ControlFlow::Break(b.clone())),
+        Type::Infer(var) => for_each_gathered_bound(solver, var, |b| ControlFlow::Break(b.clone())),
         Type::Hole | Type::SharedHole(_) => None,
         other => Some(other.clone()),
     }
@@ -3694,6 +4598,26 @@ fn require_stated(
     at: &dyn Fn() -> String,
     ctx: &mut InferCtx,
 ) -> Result<std::rc::Rc<crate::ccl::infer::solver::traits::TraitObligation>, LocatedInferError> {
+    // A quantified requirement holds at every value of its binders, so the use proves it at
+    // binders of its own, which nothing it passes constrains (`docs/chl-spec.md`, "Family
+    // parameters").
+    if !r.binders.is_empty() {
+        let fresh: Vec<Name> = r.binders.iter().map(|(n, _)| Name::fresh_like(n)).collect();
+        let at_fresh = {
+            let _g = crate::ccl::provenance::enter(
+                node_id,
+                "infer.quantified_requirement",
+                crate::ccl::provenance::Nature::Machinery,
+            );
+            TraitRequirement {
+                binders: Vec::new(),
+                ..r.with_binders_named(&mut ctx.solver, &fresh)
+            }
+        };
+        return under_binders(&fresh, ctx, &mut |ctx: &mut InferCtx| {
+            require_stated(&at_fresh, node_id, at, ctx)
+        });
+    }
     let names: Vec<Assoc> = r.assoc.iter().map(|(n, _)| n.clone()).collect();
     let require = |ctx: &mut InferCtx| {
         ctx.require_trait_obligation(
@@ -3710,6 +4634,19 @@ fn require_stated(
         ctx.require_sub(settled, named, at)?;
     }
     Ok(obligation)
+}
+
+/// Run `f` with each of `names` entered, outermost first.
+fn under_binders<R>(
+    names: &[Name],
+    ctx: &mut InferCtx,
+    f: &mut dyn FnMut(&mut InferCtx) -> R,
+) -> R {
+    use crate::ccl::infer_var::TelescopeWalk;
+    match names.split_first() {
+        None => f(ctx),
+        Some((first, rest)) => ctx.under_binder(first, |ctx| under_binders(rest, ctx, f)),
+    }
 }
 
 /// Replace the `Method` placeholder `function` with the candidate its receiver's type names
@@ -3729,7 +4666,7 @@ fn resolve_method<C: Typing>(
         unreachable!("`resolve_method` is called on a `Method`")
     };
     let receiver_ty = if *args > 0 {
-        first_component(arg_ty)
+        first_component(ctx.solver(), arg_ty)
     } else {
         Some(arg_ty.clone())
     };
@@ -3740,9 +4677,10 @@ fn resolve_method<C: Typing>(
     let Some(receiver_ty) = receiver_ty else {
         return Err(ctx.raise(unresolved(None)));
     };
-    let decl = match nominal_head(&read_through(&receiver_ty)) {
+    let receiver = ctx.read_value_type(&receiver_ty);
+    let decl = match nominal_head(ctx.solver(), &receiver) {
         Head::Nominal(decl) => decl,
-        Head::Unknown => return ctx.defer_method(function, &receiver_ty),
+        Head::Unknown => return ctx.defer_method(function, &receiver),
         Head::Other(ty) => return Err(ctx.raise(unresolved(Some(ty)))),
         Head::Two(a, b) => {
             return Err(ctx.raise(InferError::AmbiguousReceiver {
@@ -3761,9 +4699,10 @@ fn resolve_method<C: Typing>(
         unreachable!("`resolve_method` is called on a `Method`")
     };
     let Some(at) = reached_candidate(candidates, &decl, ctx) else {
+        let receiver = method_receiver(ctx.solver(), &decl, node);
         return Err(ctx.raise(InferError::UnresolvedMethod {
             method: name.clone(),
-            receiver: Some(method_receiver(&decl, node)),
+            receiver: Some(receiver),
         }));
     };
     let chosen = candidates.swap_remove(at);
@@ -3774,7 +4713,9 @@ fn resolve_method<C: Typing>(
             args: *args,
         }));
     }
+    let site = function.site.take();
     *function = chosen.function;
+    function.site = site;
     Ok(())
 }
 
@@ -3797,13 +4738,17 @@ fn reached_candidate<C: Typing>(
 /// `decl` applied to its own type parameters, the receiver an unresolved method call on it
 /// names. A family parameter is applied to terms naming its binders, which mint under the
 /// call's node.
-fn method_receiver(decl: &std::rc::Rc<crate::ccl::nominal::NominalDecl>, call: NodeId) -> Type {
+fn method_receiver(
+    solver: &mut Solver,
+    decl: &std::rc::Rc<crate::ccl::nominal::NominalDecl>,
+    call: NodeId,
+) -> Type {
     let _g = crate::ccl::provenance::enter(
         call,
         "infer.method_receiver",
         crate::ccl::provenance::Nature::Machinery,
     );
-    decl.applied_to_params(&mut |n, ty| Expr::var(n).with_ty(ty))
+    decl.applied_to_params(solver, &mut |n, ty| Expr::var(n).with_ty(ty))
 }
 
 /// Defer the method call whose placeholder is `function` until its receiver's type,
@@ -3845,7 +4790,7 @@ pub(super) fn defer_method(
             Some(at) => reached_target(&candidates[at], &name, args, ctx),
             None => Err(Box::new(InferError::UnresolvedMethod {
                 method: name.clone(),
-                receiver: Some(method_receiver(&decl, node)),
+                receiver: Some(method_receiver(ctx.solver(), &decl, node)),
             })),
         };
         reached_at.extend(at);
@@ -3860,14 +4805,14 @@ pub(super) fn defer_method(
     let obligation = ctx.require_method(&name, rows, &function_ty, receiver, node)?;
     let TypedExprNode::Method {
         candidates,
-        deferred,
+        obligation: placed,
         ..
     } = &mut function.node
     else {
         unreachable!("`defer_method` is called on a `Method`")
     };
     *candidates = reached;
-    *deferred = Some(obligation);
+    *placed = CallObligation::placed(obligation);
     function.ty = function_ty;
     Ok(())
 }
@@ -3943,6 +4888,7 @@ pub(super) fn instantiate_selected_methods(ctx: &mut InferCtx) -> Result<(), Loc
 /// refinements peeled. `f` sees every bound that is not a variable, and ends the walk with
 /// `Break`.
 fn for_each_gathered_bound<B>(
+    solver: &mut Solver,
     var: &std::rc::Rc<crate::ccl::InferVar>,
     mut f: impl FnMut(&Type) -> std::ops::ControlFlow<B>,
 ) -> Option<B> {
@@ -3952,7 +4898,7 @@ fn for_each_gathered_bound<B>(
         if !seen.insert(v.uid) {
             continue;
         }
-        let bounds = v.bounds.borrow();
+        let bounds = v.bounds(solver);
         for b in bounds.lower().iter().chain(bounds.upper().iter()) {
             match b.ty.peel_refinements() {
                 Type::Infer(next) => stack.push(std::rc::Rc::clone(next)),
@@ -3970,11 +4916,11 @@ fn for_each_gathered_bound<B>(
 /// The first component of the tuple `ty` is: directly, or through the bounds its variable
 /// has gathered, as when the argument tuple is named by a binding. `None` where nothing
 /// states a tuple yet.
-fn first_component(ty: &Type) -> Option<Type> {
+fn first_component(solver: &mut Solver, ty: &Type) -> Option<Type> {
     use std::ops::ControlFlow;
     match ty.peel_refinements() {
         Type::Tuple(elts) => elts.first().cloned(),
-        Type::Infer(var) => for_each_gathered_bound(var, |b| match b {
+        Type::Infer(var) => for_each_gathered_bound(solver, var, |b| match b {
             Type::Tuple(elts) => ControlFlow::Break(elts.first().cloned()),
             _ => ControlFlow::Continue(()),
         })
@@ -3999,13 +4945,13 @@ enum Head {
 
 /// The nominal type `ty` names: directly, or through the bounds its variable has
 /// gathered.
-fn nominal_head(ty: &Type) -> Head {
+fn nominal_head(solver: &mut Solver, ty: &Type) -> Head {
     use std::ops::ControlFlow;
     match ty.peel_refinements() {
         Type::Nominal(decl, _) => Head::Nominal(decl.clone()),
         Type::Infer(var) => {
             let mut found: Option<std::rc::Rc<crate::ccl::nominal::NominalDecl>> = None;
-            let two = for_each_gathered_bound(var, |b| match (b, &found) {
+            let two = for_each_gathered_bound(solver, var, |b| match (b, &found) {
                 (Type::Nominal(decl, _), Some(first)) if first != decl => {
                     ControlFlow::Break(Head::Two(first.clone(), decl.clone()))
                 }
@@ -4032,9 +4978,9 @@ fn emit_case_branch<C: Typing>(b: &mut Branch, ctx: &mut C) -> Result<Type, Loca
         "Case guard".to_string()
     })?;
     // A **value** operand: the arms join, and rule 2 keeps `Mut` out of every
-    // composite, so a mutable variable mention in an arm is a read. Letting the handle
+    // composite, so a mutable variable mention in an arm is a read. Letting the place
     // through instead makes the join itself `Mut`-typed — `x if c else y` over two
-    // mutable variables would denote a handle whose writer the compiler cannot trace, and
+    // mutable variables would denote a place whose writer the compiler cannot trace, and
     // the position that catches that (`bump(x if c else y)`) reads the argument
     // *node*, not its type, precisely because the type is a value.
     emit_value_read(&mut b.body, ctx)
@@ -4115,13 +5061,36 @@ pub(super) fn emit_nominal_ctor<C: Typing>(
         )
     });
     let args = fresh_nominal_args(decl, ctx);
-    let expected =
-        crate::ccl::ccl_utils::strip_refinements(&decl.instantiate(&declared.payload(), &args));
+    let instantiated = decl.instantiate(ctx.solver(), &declared.payload(), &args);
+    let expected = crate::ccl::ccl_utils::strip_refinements_in(ctx.solver(), &instantiated);
     let expected = ctx.normalize(&expected);
     ctx.require_sub(&payload_ty, &expected, &|| {
         format!("the argument of constructor `{}::{ctor}`", decl.name)
     })?;
-    Ok(Type::Nominal(decl.clone(), args))
+    if !crate::ccl::nominal::states_constructors(decl) {
+        return Ok(Type::Nominal(decl.clone(), args));
+    }
+    // A constructed value states which constructor built it and what its payload is
+    // (`docs/chl-spec.md`, "Constructors state what they build"), whatever the payload's form.
+    let _g = crate::ccl::provenance::enter(
+        payload.node_id(),
+        "infer.ctor_refinements",
+        crate::ccl::provenance::Nature::Machinery,
+    );
+    let ctor = crate::ccl::CtorRef {
+        decl: decl.clone(),
+        ctor: ctor.into(),
+    };
+    let refinements = crate::ccl::nominal::ctor_refinements(
+        ctx.solver(),
+        &ctor,
+        &args,
+        payload.clone_preserving_ids(),
+    );
+    Ok(Type::refined(
+        Type::Nominal(decl.clone(), args),
+        refinements,
+    ))
 }
 
 /// A fresh argument for each parameter of `decl`: a variable, and for a family parameter the
@@ -4139,7 +5108,7 @@ fn fresh_nominal_args<C: Typing>(
         }
     }
     let mut args: Vec<Type> = decl
-        .params
+        .params()
         .iter()
         .map(|p| {
             if p.arity == 0 {
@@ -4149,7 +5118,7 @@ fn fresh_nominal_args<C: Typing>(
             }
         })
         .collect();
-    for (i, p) in decl.params.iter().enumerate() {
+    for (i, p) in decl.params().iter().enumerate() {
         if p.arity == 0 {
             continue;
         }
@@ -4161,7 +5130,7 @@ fn fresh_nominal_args<C: Typing>(
             .map(|d| (Name::fresh("__family_k"), d))
             .collect();
         let body = under(&binders, ctx);
-        args[i] = Type::family(binders, body);
+        args[i] = Type::family(ctx.solver(), binders, body);
     }
     args
 }
@@ -4232,9 +5201,9 @@ fn compose_chain<C: Typing>(
             format!("Compose[{i}]")
         })?;
     }
-    let cod = crate::ccl::subst::open_codomain(&ty, &cod);
+    let cod = crate::ccl::subst::open_codomain_in(ctx.solver(), &ty, &cod);
     let own = match ty.peel_refinements() {
-        Type::Fun { name, .. } => name.clone(),
+        Type::Fun { binder, .. } => binder.whole().cloned(),
         _ => None,
     };
     let here = own.clone().map(|b| (b, dom.clone()));
@@ -4269,7 +5238,7 @@ pub(super) fn emit_compose<C: Typing>(
 ) -> Result<Type, LocatedInferError> {
     assert!(elts.len() >= 2, "Compose requires at least two elements");
     let recorded_binder = match recorded.peel_refinements() {
-        Type::Fun { name, .. } => name.clone(),
+        Type::Fun { binder, .. } => binder.whole().cloned(),
         _ => None,
     };
     let ChainEnds {
@@ -4316,20 +5285,30 @@ pub(super) fn emit_compose<C: Typing>(
     let last = elts.len() - 1;
     let cod = match &binders[last] {
         Some((x, item)) if *x != position => {
-            let at =
-                crate::ccl::ccl_utils::predicate_term(&crate::ccl::ccl_utils::read_at_position(
-                    &elts[..last],
-                    &position,
-                    &first_dom,
-                    item,
-                ));
+            let read = crate::ccl::ccl_utils::read_at_position(
+                ctx.solver(),
+                &elts[..last],
+                &position,
+                &first_dom,
+                item,
+            );
+            let at = crate::ccl::ccl_utils::predicate_term(ctx.solver(), &read);
             ctx.scoped(&position, &first_dom, |ctx| {
-                ctx.apply(&last_ty, item, &at, None, &|| "this expression".to_string())
+                ctx.apply(&last_ty, item, &at, None, None, &|| {
+                    "this expression".to_string()
+                })
             })?
         }
         _ => cod,
     };
-    let cod = crate::ccl::ccl_utils::over_input(elts, &binders[..last], &position, &first_dom, cod);
+    let cod = crate::ccl::ccl_utils::over_input(
+        ctx.solver(),
+        elts,
+        &binders[..last],
+        &position,
+        &first_dom,
+        cod,
+    );
     let names_position = crate::ccl::subst::type_free_vars(&cod).contains(&position)
         || (read && crate::ccl::subst::type_contains_infer(&cod));
     // A sum's binders are what its domain is under, and the chain's domain is its head's, so
@@ -4372,10 +5351,11 @@ pub(super) fn emit_compose<C: Typing>(
     let parts: Vec<Type> = elts.iter().map(|e| e.ty.clone()).collect();
     let capabilities = ctx.composed_capabilities(stamped.unwrap_or(recorded), &parts);
     let chain = if names_position {
-        Type::pi_kinded(position, first_dom, cod, fun_kind).with_capabilities(capabilities)
+        Type::pi_kinded_in(ctx.solver(), position, first_dom, cod, fun_kind)
+            .with_capabilities(capabilities)
     } else {
         Type::Fun {
-            name: None,
+            binder: FunBinder::None,
             fun_kind,
             domain: Box::new(first_dom),
             codomain: Box::new(cod),
@@ -4385,11 +5365,13 @@ pub(super) fn emit_compose<C: Typing>(
     Ok(ctx.requantify_opened(chain))
 }
 
-/// The body domain for a mutation loop accumulator step and a transaction
-/// writer: `Tuple(slot_0, …, slot_{n-1}, item)` — the read-set snapshot slots
-/// followed by the iteration item, matching the body lambda's `let s_i = p.i …
-/// let item = p.n` destructuring.
-fn accumulator_body_domain(slots: impl IntoIterator<Item = Type>, item: Type) -> Type {
+/// The body domain of a transaction writer: `Tuple(slot_0, …, slot_{n-1}, item)` — the
+/// read-set snapshot slots followed by the iteration item, matching the body lambda's
+/// `let s_i = p.i … let item = p.n` destructuring. The drive's row also carries the item's source
+/// position after the item, for the writer to copy into its proposal
+/// (`src/interpreter/design-operators.md`, "Ready transaction decisions"). The body reads no position,
+/// and a tuple's width is part of its type, so the domain lists only what the body reads.
+fn transaction_body_domain(slots: impl IntoIterator<Item = Type>, item: Type) -> Type {
     let mut dom: BTreeMap<FieldKey, Type> = BTreeMap::new();
     for (i, slot) in slots.into_iter().enumerate() {
         dom.insert(FieldKey::Index(i), slot);
@@ -4414,9 +5396,10 @@ fn accumulator_body_domain(slots: impl IntoIterator<Item = Type>, item: Type) ->
 /// position"). A tap reading a slot, the value a variable held entering the position, would
 /// read the history that holds it, and is refused.
 ///
-/// The terms the history types quote are minted for the `Transact` at `node_id`, whose type
+/// The terms the history types hold are minted for the `Transact` at `node_id`, whose type
 /// carries them into the tree.
 pub(super) fn writer_tap_histories(
+    solver: &mut Solver,
     domain: &Type,
     body_ty: &Type,
     source: &Expr,
@@ -4424,7 +5407,7 @@ pub(super) fn writer_tap_histories(
     node_id: NodeId,
 ) -> Vec<(Label, Type)> {
     let Type::Fun {
-        name: binder,
+        binder,
         domain: body_dom,
         codomain,
         ..
@@ -4432,7 +5415,7 @@ pub(super) fn writer_tap_histories(
     else {
         return Vec::new();
     };
-    let codom = crate::ccl::subst::open_codomain(body_ty, codomain);
+    let codom = crate::ccl::subst::open_codomain_in(solver, body_ty, codomain);
     let Type::Record(fields) = codom.peel_refinements() else {
         return Vec::new();
     };
@@ -4446,10 +5429,10 @@ pub(super) fn writer_tap_histories(
         |argument: Expr, function: Expr, t: Type| Expr::apply(argument, function).with_ty(t);
     fields
         .iter()
-        .filter(|(f, _)| f != crate::ccl::F_WRITES)
+        .filter(|(f, _)| crate::ccl::ccl_utils::is_decision_tap(f))
         .map(|(f, t)| {
             let item_domain;
-            let domain = if matches!(domain, Type::Txn) {
+            let domain = if domain.is_txn() {
                 item_domain = source
                     .ty
                     .domain()
@@ -4459,7 +5442,7 @@ pub(super) fn writer_tap_histories(
                 domain
             };
             let Some(p) = binder
-                .as_ref()
+                .whole()
                 .filter(|p| crate::ccl::subst::type_free_vars(t).contains(*p))
             else {
                 return (f.clone(), crate::ccl::ccl_utils::history_ty(domain, t));
@@ -4479,14 +5462,14 @@ pub(super) fn writer_tap_histories(
             let position = Name::fresh("__pos");
             let at = var(&position, domain);
             let item = match enclosing {
-                None => applied(at.clone(), source.clone_preserving_ids(), item_ty),
+                None => applied(at.duplicate(), source.clone_preserving_ids(), item_ty),
                 Some((e, e_ty)) => {
                     let family = source
                         .ty
                         .codomain()
                         .expect("a nested writer's source is a family of collections");
                     let row = applied(var(e, e_ty), source.clone_preserving_ids(), family);
-                    applied(at.clone(), row, item_ty)
+                    applied(at.duplicate(), row, item_ty)
                 }
             };
             // Each slot before the item is the value a variable held entering the position.
@@ -4533,7 +5516,7 @@ pub(super) fn writer_tap_histories(
             );
             (
                 f.clone(),
-                Type::pi_kinded(position, domain.clone(), t, FunKind::Data(None)),
+                Type::pi_kinded_in(solver, position, domain.clone(), t, FunKind::Data(None)),
             )
         })
         .collect()
@@ -4553,6 +5536,39 @@ fn emit_transact_writer<C: Typing>(
     ctx: &mut C,
 ) -> Result<(), LocatedInferError> {
     let s_ty = ctx.subexpr(&mut writer.source)?;
+    // A nested writer's body takes the `(enclosing, position)` pair, which an item read at the
+    // pair reads by its halves: the source's enclosing binder is the pair's first and the
+    // collection's own key its second.
+    let pair = parameter.map(|p| (Name::fresh("__pair"), p));
+    let body = writer.body.node_id();
+    let half = |ctx: &mut C, i: usize| -> Option<std::rc::Rc<Expr>> {
+        let (pair, p) = pair.as_ref()?;
+        // The reads are minted for the writer's body, whose input they type.
+        let _g = crate::ccl::provenance::enter(
+            body,
+            "infer.nested_writer_pair",
+            crate::ccl::provenance::Nature::Machinery,
+        );
+        let whole = Expr::var(pair.clone()).with_ty((*p).clone());
+        let ty = match (i, p.peel_refinements()) {
+            (0, _) => enclosing_component(p),
+            (_, Type::DepTuple(parts)) => {
+                let first =
+                    std::rc::Rc::new(projected(whole.duplicate(), 0, enclosing_component(p)));
+                crate::ccl::subst::open_tuple_components(
+                    ctx.solver(),
+                    parts,
+                    |_, _| crate::ccl::subst::Mapping::Discharge(std::rc::Rc::clone(&first)),
+                    crate::ccl::Ids::Fresh,
+                )
+                .pop()
+                .unwrap_or_else(|| unreachable!("the pair has two components"))
+            }
+            (_, Type::Tuple(parts)) => parts[1].clone(),
+            _ => panic!("a nested `Transact`'s parameter is the (enclosing, position) pair: {p}"),
+        };
+        Some(std::rc::Rc::new(projected(whole, i, ty)))
+    };
     // A nested `Transact`'s components are lifted pointwise over its enclosing context,
     // so the source is an iteration source under that context: peel the context function
     // and the iteration source is what a top-level `Transact`'s is.
@@ -4561,12 +5577,33 @@ fn emit_transact_writer<C: Typing>(
         // parameter states (`src/ccl/design/type-parameters.md`, "Generalized types").
         Some(p) => {
             let s_ty = ctx.instantiate_generalized(&s_ty, &enclosing_component(p));
-            ctx.as_function(&s_ty, &|| "the transaction's source".to_string())?
-                .1
+            let codomain = ctx
+                .as_function(&s_ty, &|| "the transaction's source".to_string())?
+                .1;
+            match (s_ty.peel_refinements(), half(ctx, 0)) {
+                (
+                    Type::Fun {
+                        binder: FunBinder::Whole(e),
+                        ..
+                    },
+                    Some(first),
+                ) => crate::ccl::subst::discharge_codomain_in(ctx.solver(), e, &first, &codomain),
+                _ => codomain,
+            }
         }
         None => s_ty,
     };
     let (_d, item) = ctx.as_function(&s_ty, &|| "the transaction's source".to_string())?;
+    let item = match (s_ty.peel_refinements(), half(ctx, 1)) {
+        (
+            Type::Fun {
+                binder: FunBinder::Whole(k),
+                ..
+            },
+            Some(second),
+        ) => crate::ccl::subst::discharge_codomain_in(ctx.solver(), k, &second, &item),
+        _ => item,
+    };
 
     let mut snaps: Vec<Type> = Vec::with_capacity(writer.read_keys.len());
     for rk in &writer.read_keys {
@@ -4577,7 +5614,7 @@ fn emit_transact_writer<C: Typing>(
         })?;
         snaps.push(snap);
     }
-    let body_dom = accumulator_body_domain(snaps, item);
+    let body_dom = transaction_body_domain(snaps, item);
 
     // One fresh `new_j` per write key, bounded above by `write_keys[j]`'s value
     // type. They become the `writes: {k_j: new_j…}` field of the decision
@@ -4620,8 +5657,14 @@ fn emit_transact_writer<C: Typing>(
     let body_ty = ctx.subexpr(&mut writer.body)?;
     // A nested writer's body takes the pair `lambda_elim` merged its binders into
     // alongside the slots, which is the term as elimination leaves it.
-    let expected = match parameter {
-        Some(p) => fun(Type::Tuple(vec![p.clone(), body_dom]), decision_codom),
+    let expected = match &pair {
+        Some((pair, p)) => fun(
+            Type::dep_tuple_in(
+                ctx.solver(),
+                vec![(Some(pair.clone()), (*p).clone()), (None, body_dom)],
+            ),
+            decision_codom,
+        ),
         None => fun(body_dom, decision_codom),
     };
     ctx.require_sub(&body_ty, &expected, &|| {
@@ -4663,7 +5706,7 @@ pub(super) fn emit_transact<C: Typing>(
     // parameter's position component, which reads the enclosing value by the parameter's name.
     let (enclosing, domain) = match parameter {
         Some(p) => {
-            let (name, position) = nested_parameter_parts(p);
+            let (name, position) = nested_parameter_parts(ctx.solver(), p);
             (name.unwrap_or_else(|| Name::fresh("__enclosing")), position)
         }
         None => (Name::fresh("__enclosing"), domain.clone()),
@@ -4681,7 +5724,7 @@ pub(super) fn emit_transact<C: Typing>(
         let read_ty = crate::ccl::ccl_utils::history_ty(domain, &value_ty);
         let init_ty = ctx.subexpr(&mut k.init)?;
         // The seed is one contribution to the mutable variable's value type, same as on the
-        // `MutWrite` path, and flows in verbatim. A transactional mutable variable's writes
+        // `MutWrite` path, and flows in verbatim. A root cell's writes
         // reach this variable too — each `with begin(): flag := True` is an ordinary
         // `MutWrite` against it — so `flag := False` written `True` joins to `Bool`
         // rather than claiming `False`.
@@ -4705,6 +5748,7 @@ pub(super) fn emit_transact<C: Typing>(
         // writer's item for a transaction and by the loop's position for an induction.
         let enclosing_value = parameter.map(|p| (&enclosing, enclosing_component(p)));
         fields.extend(writer_tap_histories(
+            ctx.solver(),
             domain,
             &w.body.ty,
             &w.source,
@@ -4720,18 +5764,20 @@ pub(super) fn emit_transact<C: Typing>(
         None => Type::Record(fields),
         Some(p) => {
             let record = Type::Record(fields);
-            if crate::ccl::subst::type_free_vars(&record).contains(&enclosing) {
-                Type::pi(enclosing, enclosing_component(p), record)
-            } else {
-                fun(enclosing_component(p), record)
-            }
+            Type::fun_over_in(
+                ctx.solver(),
+                enclosing,
+                enclosing_component(p),
+                record,
+                FunKind::Compute,
+            )
         }
     })
 }
 
 /// The name a nested `Transact`'s `(enclosing, position)` parameter gives its enclosing value,
 /// if the position reads it, and the position's domain, reading it by that name.
-fn nested_parameter_parts(parameter: &Type) -> (Option<Name>, Type) {
+fn nested_parameter_parts(solver: &mut Solver, parameter: &Type) -> (Option<Name>, Type) {
     match parameter.peel_refinements() {
         Type::Tuple(parts) => (None, parts[1].clone()),
         Type::DepTuple(parts) => {
@@ -4739,9 +5785,12 @@ fn nested_parameter_parts(parameter: &Type) -> (Option<Name>, Type) {
                 .0
                 .clone()
                 .unwrap_or_else(|| Name::fresh("__enclosing"));
-            let position = crate::ccl::subst::open_tuple_components(parts, |_, _| {
-                crate::ccl::subst::Mapping::Rename(enclosing.clone())
-            })
+            let position = crate::ccl::subst::open_tuple_components(
+                solver,
+                parts,
+                |_, _| crate::ccl::subst::Mapping::Rename(enclosing.clone()),
+                crate::ccl::Ids::Fresh,
+            )
             .pop()
             .unwrap_or_else(|| unreachable!("the pair has two components"));
             (Some(enclosing), position)
@@ -4750,6 +5799,12 @@ fn nested_parameter_parts(parameter: &Type) -> (Option<Name>, Type) {
             panic!("a nested `Transact`'s parameter is the (enclosing, position) pair: {parameter}")
         }
     }
+}
+
+/// `whole ▷ .i`, typed `ty`: a component of a tuple read in a type.
+fn projected(whole: Expr, i: usize, ty: Type) -> Expr {
+    let proj = Expr::proj_index(i).with_ty(Type::fun(whole.ty.clone(), ty.clone()));
+    Expr::apply(whole, proj).with_ty(ty)
 }
 
 /// The enclosing half of a nested `Transact`'s `(enclosing, position)` parameter.
@@ -4782,6 +5837,7 @@ pub(super) fn paths_are_canonical(paths: &[Vec<ProjKey>]) -> bool {
 /// several. An empty list is the registered type. The error is the key a path steps through
 /// that the type it steps from does not carry, with that type.
 pub(super) fn projected_source_type(
+    solver: &mut Solver,
     registered: &Type,
     paths: &[Vec<ProjKey>],
 ) -> Result<Type, (FieldKey, Type)> {
@@ -4806,23 +5862,17 @@ pub(super) fn projected_source_type(
         [only] => only.clone(),
         _ => Type::Tuple(leaves),
     };
-    Ok(Type::fun_like(registered, (**domain).clone(), value))
+    Ok(Type::fun_like_in(
+        solver,
+        registered,
+        (**domain).clone(),
+        value,
+    ))
 }
 
 /// The type of the field `key` of a tuple or a record of type `ty`.
 fn field_of(ty: &Type, key: &ProjKey) -> Result<Type, (FieldKey, Type)> {
-    let found = match (ty.peel_refinements(), key) {
-        (Type::Tuple(fields), ProjKey::Index(i)) => fields.get(*i),
-        (Type::Record(fields), ProjKey::Field(name)) => {
-            fields.iter().find(|(n, _)| n == name).map(|(_, t)| t)
-        }
-        (Type::Tuple(fields), ProjKey::Field(name)) => name
-            .name()
-            .strip_prefix('_')
-            .and_then(|n| n.parse::<usize>().ok())
-            .and_then(|i| fields.get(i)),
-        _ => None,
-    };
+    let found = ty.product_field(key).map(|(_, field)| field);
     found.cloned().ok_or_else(|| {
         let key = match key {
             ProjKey::Index(i) => FieldKey::Index(*i),
@@ -4846,6 +5896,7 @@ fn returned_node(e: &Expr) -> NodeId {
 #[cfg(test)]
 mod review_tests {
     use super::*;
+    use crate::ccl::capabilities::{Capabilities, CapabilitySet, Repr};
     use crate::ccl::{BinOpKind, CompareKind, Lit, TypedExpr};
     use std::rc::Rc;
 
@@ -4862,14 +5913,15 @@ mod review_tests {
         let shared = Rc::new(TypedExpr::binop(
             TypedExpr::var(Name::elem()),
             BinOpKind::Compare(CompareKind::Greater),
-            TypedExpr::lit(Lit::Int(0)),
+            TypedExpr::lit(Lit::int(0)),
         ));
         let mut r1 = Refinement::sharing(&shared);
         let mut r2 = Refinement::sharing(&shared);
 
         // Our stack seeds the blame cursor at construction; this unit test has no
         // enclosing tree, so the predicate term itself is the root to blame.
-        let mut ctx = InferCtx::new(HashMap::new(), shared.node_id());
+        let mut ctx = InferCtx::new(Solver::new(), HashMap::new(), shared.node_id());
+        ctx.instances = Rc::new(crate::ccl::lower::std_instances());
         let d1 = ctx.fresh();
         let d2 = ctx.fresh();
         emit_bare_predicate(&mut r1, &d1, &mut ctx).expect("first occurrence types");
@@ -4879,7 +5931,7 @@ mod review_tests {
             let Type::Infer(v) = t else {
                 panic!("fresh() yields a variable");
             };
-            let b = v.bounds.borrow();
+            let b = v.bounds(&ctx.solver);
             b.lower().len() + b.upper().len()
         };
         assert!(
@@ -4890,6 +5942,85 @@ mod review_tests {
             bound_count(&d2) > 0,
             "the second occurrence's domain must be constrained by the predicate \
              too — the memo hit skipped emission and left `d2` unbounded",
+        );
+    }
+
+    /// Whether a node's slot holds the empty set rather than a capability variable.
+    fn holds_empty_set(slot: &Capabilities) -> bool {
+        matches!(slot.repr(), Repr::Known(set) if set == &CapabilitySet::default())
+    }
+
+    /// A node nothing flows into holds the empty set and no capability variable: a literal under
+    /// a comparison records nothing, receives no call's edge and has no child holding a variable,
+    /// and the comparison over them, the root, holds none either, so the top level does nothing.
+    #[test]
+    fn a_node_nothing_reaches_holds_no_capability_variable() {
+        let mut expr = TypedExpr::binop(
+            TypedExpr::lit(Lit::int(1)),
+            BinOpKind::Compare(CompareKind::Greater),
+            TypedExpr::lit(Lit::int(0)),
+        );
+        let mut ctx = InferCtx::new(Solver::new(), HashMap::new(), expr.node_id());
+        ctx.instances = Rc::new(crate::ccl::lower::std_instances());
+        emit_node(&mut expr, &mut ctx).expect("`1 > 0` types");
+        let empty =
+            |e: &Expr| holds_empty_set(&e.capabilities) && holds_empty_set(&e.own_capabilities);
+        assert!(
+            empty(&expr),
+            "the comparison holds the empty set, not a variable"
+        );
+        let mut children = 0;
+        expr.walk_children(|child| {
+            children += 1;
+            assert!(
+                empty(child),
+                "a literal holds the empty set, not a variable"
+            );
+        });
+        assert_eq!(children, 2);
+        assert!(ctx.top_level_capabilities().is_empty());
+    }
+
+    /// A mutable variable's mention records reading it while it is under emission, on its own
+    /// variables, and a mention no position reads holds none: a declaration reads its body `x`,
+    /// and `await_final` takes the variable whose final value it awaits.
+    #[test]
+    fn a_mention_holds_a_variable_only_where_a_position_reads_it() {
+        let emitted = |body: TypedExpr| {
+            let mut expr = TypedExpr::mut_decl(
+                "x",
+                crate::ccl::Occurrence::mint(),
+                Type::mutable(Type::default_txn_for_tests(), Type::Base(BaseType::Int)),
+                TypedExpr::lit(Lit::int(0)),
+                body,
+            );
+            let mut ctx = InferCtx::new(Solver::new(), HashMap::new(), expr.node_id());
+            ctx.instances = Rc::new(crate::ccl::lower::std_instances());
+            // A root cell is run-owned: the root scope binds it, as a run does.
+            ctx.enter_run_owned(&expr);
+            emit_node(&mut expr, &mut ctx).expect("the declaration types");
+            let TypedExprNode::MutDecl { body, .. } = expr.node else {
+                unreachable!("a declaration stays one")
+            };
+            *body
+        };
+        let read = emitted(TypedExpr::var("x"));
+        for slot in [&read.capabilities, &read.own_capabilities] {
+            assert!(
+                matches!(slot.repr(), Repr::Var(_)),
+                "a mention a position reads holds its variables"
+            );
+        }
+        let awaited = emitted(TypedExpr::apply(
+            TypedExpr::var("x"),
+            TypedExpr::builtin(crate::ccl::Builtin::AwaitFinal),
+        ));
+        let TypedExprNode::Apply { argument, .. } = &awaited.node else {
+            unreachable!("an application stays one")
+        };
+        assert!(
+            holds_empty_set(&argument.capabilities) && holds_empty_set(&argument.own_capabilities),
+            "a mention no position reads holds the empty set"
         );
     }
 }

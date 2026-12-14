@@ -3,9 +3,11 @@
 //! application), unary ops, feeds, defines, and literal constants.
 
 use crate::ccl::Occurrence;
+use crate::ccl::infer::solver::Closed;
 use std::rc::Rc;
 
 use super::*;
+use crate::ccl::Duplicate;
 use crate::{
     ccl::{
         AggregateKind, ArithmeticKind, BaseType, BinOpKind, BindingTransparency, Builtin,
@@ -22,7 +24,7 @@ use crate::{
 
 pub(super) fn lower_constant(constant: &ChlLit) -> Result<Expr, LoweringError> {
     let lit = match constant {
-        ChlLit::Int(n) => Lit::Int(*n),
+        ChlLit::Int(n) => Lit::Int(n.clone()),
         ChlLit::String(s) => Lit::String(s.clone()),
         ChlLit::Bool(b) => Lit::Bool(*b),
     };
@@ -73,9 +75,6 @@ pub(super) fn lower_call(
             let Some(member) = ctx.member(q, func.span)? else {
                 return Ok(Expr::error());
             };
-            if member.history_param {
-                return lower_curried_call(member.name.raw(), func.span, args, ctx);
-            }
             return lower_application(member.name.raw(), func.span, args, ctx);
         }
         _ => return lower_expression_call(func, args, ctx),
@@ -95,9 +94,15 @@ pub(super) fn lower_call(
                 ));
             }
             let collection = lower_expr(&args[0], ctx)?;
-            let key_fn = lower_expr(&args[1], ctx)?;
-            let (keyed, _key_domain) = lower_groupby(collection, key_fn, func.span, ctx);
-            Ok(keyed)
+            // The expansion copies the key function into the key domain and the groups'
+            // refinement.
+            let key_fn = ctx.with_copied_term(|ctx| lower_expr(&args[1], ctx))?;
+            Ok(bind_grouped(
+                collection,
+                func.span,
+                ctx,
+                |collection, ctx| lower_groupby(collection, key_fn, func.span, ctx).0,
+            ))
         }
         // set(xs) is a re-keying constructor ([`lower_rekeyed`];
         // `src/ccl/design/collections.md`, "Constructor lowering: runtime `groupby` now,
@@ -160,13 +165,26 @@ pub(super) fn lower_call(
             let entries = lower_expr(&args[0], ctx)?;
             // The key morphism is the first projection, written as a λ for the same
             // reason `set`'s identity is: a bare `Proj` would leave the key type to be
-            // pinned from outside.
+            // pinned from outside. Its parameter is declared a pair: an entry is a key and a
+            // value, and the projections alone would read only an open tuple, which a wider
+            // entry fits and an empty literal leaves at no width. The declaration stands in
+            // for `map`'s own parameter type (`src/ccl/design/collections.md`, "A map's entry
+            // is declared a pair by lowering [Interim]").
             let sc = "lower.map";
             let kv_var = ctx.tag_machinery(Expr::var("__map_kv"), func.span, sc);
             let key_proj = ctx.tag_machinery(Expr::proj_index(0), func.span, sc);
             let key_read = ctx.tag_machinery(Expr::apply(kv_var, key_proj), func.span, sc);
             let fst_key = ctx.tag_machinery(
-                Expr::lambda("__map_kv", Occurrence::mint(), Type::Hole, key_read),
+                Expr::lambda_declared(
+                    "__map_kv",
+                    Occurrence::mint(),
+                    Type::Hole,
+                    crate::ccl::Annotation::new(
+                        Type::tuple(vec![Type::Hole, Type::Hole]),
+                        Occurrence::mint(),
+                    ),
+                    key_read,
+                ),
                 func.span,
                 sc,
             );
@@ -201,17 +219,17 @@ pub(super) fn lower_call(
             let input = lower_expr(&args[0], ctx)?;
             Ok(Expr::aggregate(input, kind))
         }
-        // `await_final(x)` — the terminal read of a transactional mutable variable: `x`'s
+        // `await_final(x)` — the terminal read of a root cell: `x`'s
         // final committed value once its whole commit history completes (CHL spec,
-        // "`await_final`"). Lowers to `x ▷ await_final` — the handle applied to the
+        // "`await_final`"). Lowers to `x ▷ await_final` — the place applied to the
         // reducing builtin; `transact_phase` replaces it with `final_or_default`
         // over the mutable variable's history binding.
         //
         // The argument is resolved **by name**, like a write's target and unlike an
         // ordinary call argument: `await_final` reduces the mutable variable's history rather
-        // than consuming a value, so the operand is a handle position and never goes
-        // through the value-reading `lower_expr` (whose out-of-block read gate would
-        // reject the very read this is).
+        // than consuming a value, so the operand is a place position and never goes
+        // through the value-reading `lower_expr` (whose gate on reads outside a
+        // transaction would reject the very read this is).
         Some(SurfaceBuiltin::AwaitFinal) => {
             // The slice pattern below states await_final's arity.
             const _: () = assert!(matches!(
@@ -228,13 +246,14 @@ pub(super) fn lower_call(
                 ));
             };
             // Another module's public mutable variable is named through its qualifier, and its
-            // type, `Mut(V, Txn)`, is checked where the await's scheme is instantiated.
+            // history type is checked where the await's scheme is instantiated.
             if let ChlExpr::Qualified(q) = &arg.node {
                 if ctx.in_tx_body {
                     return Err(LoweringError::unsupported(
                         func.span,
                         "await_final inside a `with begin():` block would wait on the commit \
-                         history that block extends; a block reads a variable bare, as a snapshot",
+                         history that transaction extends; a transaction reads a variable bare, \
+                         as a snapshot",
                     ));
                 }
                 let Some(member) = ctx.member(q, arg.span)? else {
@@ -247,33 +266,34 @@ pub(super) fn lower_call(
             let ChlExpr::Name(id) = &arg.node else {
                 return Err(LoweringError::unsupported(
                     arg.span,
-                    "await_final takes a transactional mutable variable by name",
+                    "await_final takes a root cell by name",
                 ));
             };
             let name = id.as_str();
-            if ctx.unreadable.contains(name) && !ctx.is_transactional_mut_var(name) {
+            if ctx.unreadable.contains(name) && !ctx.root_cells.contains(name) {
                 return Err(LoweringError::parse_hole(arg.span));
             }
-            if !ctx.is_transactional_mut_var(name) || ctx.is_shadowed(name) {
+            if !ctx.is_root_cell(name) {
                 return Err(LoweringError::unsupported(
                     arg.span,
                     format!(
-                        "`{name}` is not a transactional mutable variable, so it has no commit history to \
-                         await. `await_final` applies to a `{name}: Mut(V, Txn) := …` mutable variable; an \
+                        "`{name}` is not declared as a root cell, so it has no commit history to \
+                         await. `await_final` applies to a `{name}: Cell(V) := …` declaration; an \
                          induction accumulator's final value is read by naming it after its loop"
                     ),
                 ));
             }
-            // Inside a block the await would be a read of the very history that
-            // block extends — a transaction waiting on its own completion. The
-            // snapshot read (a bare `x`) is the only mutable variable read a block has.
+            // Inside a `with begin():` block the await would be a read of the very
+            // history that transaction extends — a transaction waiting on its own
+            // completion. The snapshot read (a bare `x`) is the only mutable variable read a
+            // transaction has.
             if ctx.in_tx_body {
                 return Err(LoweringError::unsupported(
                     func.span,
                     format!(
                         "await_final(`{name}`) inside a `with begin():` block would wait on the \
-                         commit history that block extends; a block reads `{name}` bare, as a \
-                         snapshot"
+                         commit history that transaction extends; a transaction reads `{name}` \
+                         bare, as a snapshot"
                     ),
                 ));
             }
@@ -325,7 +345,7 @@ pub(super) fn lower_call(
                 func.span,
                 "lower.int_to_uint",
             );
-            let stamp = crate::ccl::ty::int_to_uint_type(|predicate| {
+            let stamp = crate::ccl::ty::int_to_uint_type(&mut Closed::default(), |predicate| {
                 ctx.tag_predicate(predicate, func.span, "lower.int_to_uint")
             });
             let op = op.with_ty(stamp);
@@ -359,32 +379,12 @@ pub(super) fn lower_call(
         // A transaction marker or a sink declaration is recognized by the statement that
         // holds it, and a source by its registration rather than by this table. Called
         // anywhere else, each of these lowers as an ordinary call.
-        Some(
-            SurfaceBuiltin::Begin
-            | SurfaceBuiltin::HttpServe
-            | SurfaceBuiltin::TestSink
-            | SurfaceBuiltin::Stdin,
-        )
-        | None => {
+        Some(SurfaceBuiltin::Begin | SurfaceBuiltin::TestSink | SurfaceBuiltin::Stdin) | None => {
             if ctx.sources.contains_key(name) {
                 return Ok(Expr::new(TypedExprNode::Source(
                     name.to_string(),
                     Vec::new(),
                 )));
-            }
-            // `http_serve` opens a route once, when the program starts, so its call is the
-            // whole value of a top-level statement (`lower_http_serve`), never part of an
-            // expression. A call with an argument that is not a string literal arrives here
-            // too.
-            if builtin == Some(SurfaceBuiltin::HttpServe) {
-                return Err(LoweringError::unsupported(
-                    func.span,
-                    format!(
-                        "`{name}(…)` takes three string literals and is only supported as the \
-                         whole right-hand side of a top-level `=`, `requests, responses = \
-                         {name}(\"8080\", \"GET\", \"/path\")`"
-                    ),
-                ));
             }
             // `defer()` was how a program introduced a feed before declarations replaced it.
             if args.is_empty() && name == "defer" {
@@ -394,57 +394,9 @@ pub(super) fn lower_call(
                      `x: Feed(T)`, or `x: Feed(_)` to infer its value type",
                 ));
             }
-            // A `def` with a pass-by-reference `Mut` or `Feed` parameter is lowered
-            // curried (named lambdas), so its call is a curried application:
-            // `f(a, b, c)` → `c ▷ (b ▷ (a ▷ f))` (forward-apply, outermost
-            // parameter first). Beta-reduction on inlining then substitutes each
-            // argument variable into the named parameter — the route by which a
-            // `MutWrite` to a `Mut` parameter lands on the caller's mutable variable,
-            // and a feed of a `Feed` parameter on the caller's channel.
-            if ctx.is_history_param_fn(name) {
-                return lower_curried_call(Name::raw(name), func.span, args, ctx);
-            }
             lower_application(Name::raw(name), func.span, args, ctx)
         }
     }
-}
-
-/// The function `callee` names, a `def` with a `Mut` parameter written at
-/// `func_span`, applied to `args` as a curried application, the shape the `def`
-/// lowers to.
-fn lower_curried_call(
-    callee: Name,
-    func_span: Span,
-    args: &[Spanned<ChlExpr>],
-    ctx: &mut LoweringContext,
-) -> Result<Expr, LoweringError> {
-    // The callee `Var` images the function name the user wrote; the intermediate
-    // curried `Apply`s are manufactured (the outermost `Apply` is the call's
-    // image, tagged by `lower_expr`, whose entry overwrites the interim machinery
-    // tag).
-    let site = ctx.places.site(func_span);
-    let mut reference = ctx.reference(callee, func_span);
-    reference.site = Some(site);
-    let callee = ctx.tag_image(reference, func_span);
-    apply_by_reference(callee, func_span, args, ctx)
-}
-
-/// `callee`, a function with a pass-by-reference parameter, applied to `args` one at a time,
-/// each lowered as an argument that may be a bare mutable variable or feed
-/// ([`lower_call_arg`]): `f(a, b, c)` → `c ▷ (b ▷ (a ▷ f))`. For one argument it is the
-/// application a tupled call builds.
-pub(super) fn apply_by_reference(
-    callee: Expr,
-    span: Span,
-    args: &[Spanned<ChlExpr>],
-    ctx: &mut LoweringContext,
-) -> Result<Expr, LoweringError> {
-    let mut acc = callee;
-    for arg in args {
-        let applied = Expr::apply(lower_call_arg(arg, ctx)?, acc);
-        acc = ctx.tag_machinery(applied, span, "lower.curried_call");
-    }
-    Ok(acc)
 }
 
 /// Lower a call whose callee is an expression rather than a name.
@@ -456,11 +408,8 @@ pub(super) fn apply_by_reference(
 /// inliner leaves that call unresolved, and `inline::check_calls_resolved` refuses it
 /// (`src/ccl/design/optimization.md`, "Functions held in products").
 ///
-/// Builtins, sources, and the curried call shape of a `Mut`-parameter `def` are
-/// all decided by the callee's spelling, so none of them applies here: the
-/// arguments are tupled as a named call's are. A `Mut`-parameter function reached
-/// through a field is therefore called with a tuple its curried type does not
-/// accept, and inference refuses the call.
+/// A borrow is written `&x` at the call whatever the callee is, so a function reached
+/// through a field takes its arguments as a named one does.
 fn lower_expression_call(
     func: &Spanned<ChlExpr>,
     args: &[Spanned<ChlExpr>],
@@ -506,16 +455,15 @@ fn lower_expression_call(
     })
 }
 
-/// Apply the callee `callee` builds to a call's arguments: `f()` → `() ▷ f`, the one empty
-/// product, `f(a)` → `a ▷ f`, and `f(a, b, …)` → `(a, b, …) ▷ f`. The arguments lower first.
+/// Apply the callee `callee` builds to a call's arguments: `f(a)` → `a ▷ f`, and any other
+/// number as their argument list ([`TypedExprNode::Arguments`]), `f(a, b, …)` →
+/// `args(a, b, …) ▷ f` and `f()` → `args() ▷ f`. The arguments lower first.
 ///
-/// The tupled form pairs with the uncurried multi-arg lambda lowering in
-/// [`lower_lambda`], so syntactic multi-arg functions compile without any
-/// `curry` combinator appearing in the tree. Every argument is an ordinary
-/// value, so it lowers through `lower_expr`, where the out-of-block
-/// transactional read gate applies. (Only a `Mut`-param callee, applied by
-/// [`lower_curried_call`], accepts a bare mutable variable and bypasses the gate.)
-fn apply_to_args(
+/// The list pairs with a lambda's parameter list ([`lower_lambda`]), and a tuple passed as one
+/// argument, `f((a, b))`, is not one. An argument lowers through [`lower_call_arg`]: a value
+/// through `lower_expr`, where the gate on transactional reads outside a transaction applies, and
+/// an explicit `&` operand as the place it lends, which bypasses the gate.
+pub(super) fn apply_to_args(
     args: &[Spanned<ChlExpr>],
     call_span: Span,
     ctx: &mut LoweringContext,
@@ -523,25 +471,25 @@ fn apply_to_args(
 ) -> Result<Expr, LoweringError> {
     match args {
         [] => {
-            let unit = ctx.tag_machinery(Expr::lit(Lit::Unit), call_span, "lower.call_unit");
-            Ok(Expr::apply(unit, callee(ctx)?))
+            let none = ctx.tag_machinery(Expr::arguments(Vec::new()), call_span, "lower.call_unit");
+            Ok(Expr::apply(none, callee(ctx)?))
         }
         [arg] => {
-            let arg = lower_expr(arg, ctx)?;
+            let arg = lower_call_arg(arg, ctx)?;
             Ok(Expr::apply(arg, callee(ctx)?))
         }
         _ => {
-            let tupled: Result<Vec<_>, _> = args.iter().map(|a| lower_expr(a, ctx)).collect();
-            // The tuple is manufactured packing: there is no tuple in the source call.
+            let lowered: Result<Vec<_>, _> = args.iter().map(|a| lower_call_arg(a, ctx)).collect();
+            // The list is manufactured packing: the source call writes its arguments only.
             let args_span = args[0].span.join(args[args.len() - 1].span);
-            let arg_tuple = ctx.tag_machinery(Expr::tuple(tupled?), args_span, "lower.call_tuple");
-            Ok(Expr::apply(arg_tuple, callee(ctx)?))
+            let list = ctx.tag_machinery(Expr::arguments(lowered?), args_span, "lower.call_tuple");
+            Ok(Expr::apply(list, callee(ctx)?))
         }
     }
 }
 
-/// The function `callee` names, written at `func_span`, applied to `args` as an ordinary
-/// call ([`apply_to_args`]). The callee images the function the user named.
+/// The function `callee` names, written at `func_span`, applied to `args`
+/// ([`apply_to_args`]). The callee images the function the user named.
 pub(super) fn lower_application(
     callee: Name,
     func_span: Span,
@@ -560,10 +508,11 @@ pub(super) fn lower_application(
 /// A lowered term that lowering places at more than one position.
 ///
 /// [`MintedTerm::mint`] mints its binders before any copy is taken ("Mint before copy",
-/// `crate::ccl::uniquify`), so every copy names the same binders. A copy of a raw term would
-/// mint binders of its own at the program's `uniquify`, while a refinement nested in the
-/// term is one `Rc` that every copy shares and that pass rebuilds once, against the first
-/// copy's binders; the other copies' refinement would name a binder they do not have.
+/// `crate::ccl::uniquify`). A copy of a raw term would mint binders of its own at the program's
+/// `uniquify`, while a refinement nested in the term is one `Rc` that every copy shares and that
+/// pass rebuilds once, against the first copy's binders; the other copies' refinement would name
+/// a binder they do not have. A copy of the minted term renames the binders it introduces,
+/// nested refinements included, so every copy binds names of its own.
 struct MintedTerm(Expr);
 
 impl MintedTerm {
@@ -594,8 +543,9 @@ impl MintedTerm {
                 record(o, c);
             }
         }
-        let copy = self.0.clone();
+        let mut copy = self.0.duplicate();
         record(&self.0, &copy);
+        crate::ccl::scope::freshen_bound_names(&mut copy, crate::ccl::Ids::Fresh);
         copy
     }
 
@@ -605,8 +555,45 @@ impl MintedTerm {
     }
 }
 
+/// `let __anf = collection in build(__anf)`, or `build(collection)` where the collection is a
+/// variable or the group-by stands in a term copied into a type
+/// ([`LoweringContext::in_copied_term`]): a group-by's collection bound once, so the copies
+/// of it its expansion places in the key domain, in the groups' refinement and in the groups are
+/// one variable. The binder is an A-normalization temp, which that pass floats ahead of the
+/// statement as it floats its own, so the binding scopes over every use of the group-by's value.
+/// Every pass keeps a variable as it stands, so the copies stay one term, and the site's domain is
+/// its own (`src/ccl/design/collections.md`, "A group-by's collection is bound once").
+fn bind_grouped(
+    collection: Expr,
+    span: Span,
+    ctx: &mut LoweringContext,
+    build: impl FnOnce(Expr, &mut LoweringContext) -> Expr,
+) -> Expr {
+    // A variable is one term wherever it is copied already. Any other term is copied before the
+    // passes that rewrite it, a comprehension before its encoding mints binders, so each copy
+    // would be rewritten apart. Inside a term a later pass copies into a type, the binding would
+    // stand inside a refinement predicate, where A-normalization never floats it: the group-by
+    // is written out there, as it is in every copy of that term.
+    if matches!(collection.node, TypedExprNode::Var(_))
+        || ctx.in_copied_term > 0
+        || ctx.in_refinement_predicate
+    {
+        return build(collection, ctx);
+    }
+    let sc = "lower.groupby_collection";
+    let name = Name::anf_temp();
+    let read = ctx.tag_machinery(Expr::var(name.clone()), span, sc);
+    let body = build(read, ctx);
+    ctx.tag_machinery(
+        Expr::let_bind(name, Occurrence::mint(), collection, body),
+        span,
+        sc,
+    )
+}
+
 /// Lower group-by and return its present-key domain for re-keying callers.
 /// Reuse the returned domain: it shares both the key-type hole and the predicate allocation.
+/// `collection` is the variable [`bind_grouped`] binds the group-by's collection to.
 /// See `src/ccl/design/collections.md`, "`groupby`'s exact type".
 fn lower_groupby(
     collection: Expr,
@@ -625,7 +612,7 @@ fn lower_groupby(
     // refinement predicate — a type slot outside the `walk_children` domain, swept by
     // `tag_predicate` below because `collect_tree_ids` reaches refinement predicates and
     // the lowering fold therefore has to explain them. The `collection` clone is what
-    // makes that load-bearing here: `Clone` freshens, so the clone does not alias an
+    // makes that load-bearing here: `duplicate` freshens, so the copy does not alias an
     // already-tagged main-tree id. Everything on the main tree below is recorded — an
     // unrecorded lowering mint is a `Leak::Unrecorded` at the boundary.
     let bare_pred = Expr::binop(
@@ -678,6 +665,21 @@ fn lower_groupby(
 /// See `src/ccl/design/collections.md`,
 /// "Constructor lowering: runtime `groupby` now, constant-folding later".
 fn lower_rekeyed(
+    elements: Expr,
+    key_fn: Expr,
+    group_binder: &'static str,
+    collapse: impl FnOnce(Expr, Span, &mut LoweringContext) -> Expr,
+    span: Span,
+    sc: &'static str,
+    ctx: &mut LoweringContext,
+) -> Expr {
+    bind_grouped(elements, span, ctx, |elements, ctx| {
+        rekeyed(elements, key_fn, group_binder, collapse, span, sc, ctx)
+    })
+}
+
+/// [`lower_rekeyed`] over `elements`, the variable [`bind_grouped`] binds the collection to.
+fn rekeyed(
     elements: Expr,
     key_fn: Expr,
     group_binder: &'static str,
@@ -750,8 +752,18 @@ pub(super) fn lower_subscript(
         // Pair collection and key so point-free conversion can treat lookup as a morphism
         // from a zip. Record both manufactured nodes; the caller tags the Apply root.
         // See `src/ccl/design/provenance.md`, "The recorder".
+        // The lookup answers `std`'s `Option`, which inference reads off the stamp
+        // (`emit_lookup_checked`). A module the prelude reaches lowers after `std`.
+        let option = ctx.std_option.clone().ok_or_else(|| {
+            LoweringError::internal(
+                span,
+                "a checked lookup answers `std`'s `Option`, and this module lowers \
+                 before `std`: a std module that writes `c[k]` imports `std`",
+            )
+        })?;
+        let answer = Type::fun(Type::Hole, Type::Nominal(option, vec![Type::Hole]));
         let op = ctx.tag_machinery(
-            Expr::builtin(Builtin::LookupChecked),
+            Expr::builtin(Builtin::LookupChecked).with_ty(answer),
             span,
             "lower.lookup_checked",
         );
@@ -766,25 +778,77 @@ pub(super) fn lower_subscript(
     Ok(Expr::apply(key, collection))
 }
 
-/// Lower a user-function call argument. A **bare variable** argument is the only
-/// shape a pass-by-reference `Mut` parameter accepts (design doc
-/// `src/ccl/design/mutability.md`, rule 1: "a `Mut`-typed value must be a bare
-/// variable reference"), so it is lowered directly to a `Var` — bypassing the
-/// out-of-block transactional read gate in [`super::lower_expr`]. Whether it is
-/// a by-reference mutable-variable pass (e.g. `transfer(a, b, amt)` for
-/// `a: Mut(_, Txn)`) or an ordinary value read is decided downstream by the
-/// callee's inferred parameter type; lowering cannot know the signature (it runs
-/// before inference). A non-bare argument is a computed value expression and
-/// lowers through [`super::lower_expr`], where the gate still applies.
+/// Preserve an explicit borrow's operand; ordinary arguments use value lowering.
 pub(super) fn lower_call_arg(
     arg: &Spanned<ChlExpr>,
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
-    if let ChlExpr::Name(id) = &arg.node {
-        Ok(ctx.tag_image(Expr::var(id.as_str().to_string()), arg.span))
-    } else {
-        lower_expr(arg, ctx)
+    if !arg.node.is_borrowed_path() {
+        return lower_expr(arg, ctx);
     }
+    let place = lower_place(
+        arg,
+        ctx,
+        true,
+        "`&` lends a place, a place variable or a path from one such as `s.items` or `xs[i]`, and a call or an operation yields a value",
+        lower_expr,
+    )?;
+    Ok(ctx.tag_image(Expr::borrow(place), arg.span))
+}
+
+/// Lower a name and its syntactic projections as a place, without lowering the
+/// projections as applications of value functions.
+pub(super) fn lower_place(
+    expr: &Spanned<ChlExpr>,
+    ctx: &mut LoweringContext,
+    allow_borrow: bool,
+    invalid_root: &str,
+    lower_key: fn(&Spanned<ChlExpr>, &mut LoweringContext) -> Result<Expr, LoweringError>,
+) -> Result<crate::ccl::place::Place, LoweringError> {
+    use crate::ccl::place::{Place, Projection};
+    match &expr.node {
+        ChlExpr::Name(id) => Ok(Place::whole(id.as_str(), ctx.occurrence_at(expr.span))),
+        ChlExpr::Borrow(place) if allow_borrow => {
+            lower_place(place, ctx, false, invalid_root, lower_key)
+        }
+        ChlExpr::Attribute {
+            target,
+            attr,
+            attr_span,
+            attr_qualifier,
+        } => {
+            let mut place = lower_place(target, ctx, allow_borrow, invalid_root, lower_key)?;
+            place.path.push(Projection::Field {
+                key: ctx.projection_key(attr_qualifier, attr, *attr_span)?,
+                occurrence: ctx.occurrence_at(*attr_span),
+            });
+            Ok(place)
+        }
+        ChlExpr::Subscript { target, index, .. } => {
+            let mut place = lower_place(target, ctx, allow_borrow, invalid_root, lower_key)?;
+            place
+                .path
+                .push(Projection::Index(Box::new(lower_key(index, ctx)?)));
+            Ok(place)
+        }
+        _ => Err(LoweringError::unsupported(expr.span, invalid_root)),
+    }
+}
+
+pub(super) fn lower_write_place(
+    path: &Spanned<ChlExpr>,
+    form: chl_parser::ast::WriteForm,
+    ctx: &mut LoweringContext,
+) -> Result<crate::ccl::place::Place, LoweringError> {
+    chl_parser::ast::check_write_spelling(path, form)
+        .map_err(|(span, message)| LoweringError::unsupported(span, message))?;
+    lower_place(
+        path,
+        ctx,
+        false,
+        "a projected write must name a place variable or a path from one, not a computed value",
+        lower_expr,
+    )
 }
 
 pub(super) fn lower_binop(
@@ -817,14 +881,6 @@ pub(super) fn lower_binop(
 /// give `a ** -n` one, the exponent has to carry `{Int | __elem >= 0}` and a program that
 /// cannot show it is rejected where it is written.
 ///
-/// TODO(pow-signature): stated on the exponent rather than in the operator's own signature,
-/// which needs two things this head has neither of. `Check` decides refinements structurally
-/// (`constrain_subtype`'s `SkipSmtScope`), so it cannot discharge `{Int | __elem == 3} <:
-/// {Int | __elem >= 0}` the way inference does through the semantic fallback; an annotation
-/// is narrowed by inference, so `Check` compares the refinement against itself and matches.
-/// And an instance states each operand's type and no predicate over its values, so an
-/// `Exponentiable` row carries a base and no predicate. Fold this back into the signature once
-/// `Check` raises its own queries and a trait row can carry a predicate.
 fn pow_with_checked_exponent(
     base: Expr,
     mut exponent: Expr,
@@ -835,7 +891,7 @@ fn pow_with_checked_exponent(
     let predicate = Expr::binop(
         Expr::var(Name::elem()),
         BinOpKind::Compare(CompareKind::GreaterOrEq),
-        Expr::lit(Lit::Int(0)),
+        Expr::lit(Lit::int(0)),
     );
     // Every node of the predicate, before it is sealed into a type slot where the tree walk
     // no longer reaches it.
@@ -908,17 +964,69 @@ pub(super) fn lower_aug_binop(
         stmt_span,
         "lower.aug_binop",
     );
+    Ok(aug_binop(left_expr, op, right_expr, stmt_span, ctx))
+}
+
+fn aug_binop(
+    left_expr: Expr,
+    op: AugOp,
+    right_expr: Expr,
+    stmt_span: Span,
+    ctx: &mut LoweringContext,
+) -> Expr {
     let kind = match op {
         AugOp::Add => BinOpKind::Arithmetic(ArithmeticKind::Add),
         AugOp::Sub => BinOpKind::Arithmetic(ArithmeticKind::Sub),
         AugOp::Mul => BinOpKind::Arithmetic(ArithmeticKind::Mul),
         AugOp::FloorDiv => BinOpKind::Arithmetic(ArithmeticKind::FloorDiv),
     };
-    Ok(ctx.tag_machinery(
+    ctx.tag_machinery(
         Expr::binop(left_expr, kind, right_expr),
         stmt_span,
         "lower.aug_binop",
-    ))
+    )
+}
+
+/// A compound write reads the same place it writes. Bind each computed index
+/// once, for the value read and the write. The bindings are A-normalization's own, so the
+/// indices stay operands of the write beside its right-hand side
+/// ([`crate::ccl::infer::check_places`]).
+pub(super) fn lower_projected_aug_write(
+    path: &Spanned<ChlExpr>,
+    op: AugOp,
+    rhs: Expr,
+    span: Span,
+    ctx: &mut LoweringContext,
+) -> Result<Expr, LoweringError> {
+    let mut place = lower_write_place(path, chl_parser::ast::WriteForm::Compound, ctx)?;
+    place.reads_entry = true;
+    let mut bindings = Vec::new();
+    for key in place.indices_mut() {
+        let name = Name::anf_temp();
+        let init = std::mem::replace(
+            key,
+            ctx.tag_machinery(Expr::var(&name), span, "lower.place_key"),
+        );
+        bindings.push((name, init));
+    }
+    let read = place.read_path(Expr::var(&place.root), |key| {
+        let TypedExprNode::Var(name) = &key.node else {
+            unreachable!("all compound-write indices have a binding");
+        };
+        Expr::var(name)
+    });
+    let read = ctx.tag_machinery_tree(read, span, "lower.place_read");
+    let value = aug_binop(read, op, rhs, span, ctx);
+    let mut write = ctx.tag_image(Expr::mut_write_place(place, value), span);
+    for (name, init) in bindings.into_iter().rev() {
+        let occurrence = ctx.occurrence_at(span);
+        write = ctx.tag_machinery(
+            Expr::let_bind(name, occurrence, init, write),
+            span,
+            "lower.place_key",
+        );
+    }
+    Ok(write)
 }
 
 pub(super) fn lower_feed(
@@ -926,7 +1034,7 @@ pub(super) fn lower_feed(
     value: &Spanned<ChlExpr>,
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
-    let Some(name) = feed_target(target, "handle binding", ctx)? else {
+    let Some(name) = feed_target(target, ctx)? else {
         return Ok(Expr::error());
     };
     let occurrence = ctx.occurrence_at(feed_target_span(target));
@@ -951,11 +1059,11 @@ pub(super) fn feed_target_span(target: &Spanned<ChlExpr>) -> Span {
 /// The feed `target` names: a name, or another module's member, `a::events`
 /// (`docs/chl-spec.md`, "9.9 Running"), or `None` when that module has errors of
 /// its own. `x << v` is an expression form, so the target is parsed as an
-/// `Expr` rather than an `AssignTarget`; `context` names the position in the
-/// error for any other form.
+/// `Expr` rather than an `AssignTarget`. Any other form is refused: a place is part of no
+/// value, so a component or a call's result names no feed (`docs/chl-spec.md`, "Places and
+/// values").
 pub(super) fn feed_target(
     target: &Spanned<ChlExpr>,
-    context: &str,
     ctx: &LoweringContext,
 ) -> Result<Option<Name>, LoweringError> {
     match &target.node {
@@ -963,7 +1071,8 @@ pub(super) fn feed_target(
         ChlExpr::Qualified(q) => Ok(ctx.member(q, target.span)?.map(|member| member.name.raw())),
         _ => Err(LoweringError::unsupported(
             target.span,
-            format!("{context}: only a name or a qualified name is a feed target"),
+            "`<<` appends to a feed named by itself, `out`, or as another module's member, \
+             `m::events`: a feed is part of no value, so no component or call result is one",
         )),
     }
 }
@@ -973,7 +1082,7 @@ pub(super) fn lower_define(
     value: Expr,
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
-    let name = extract_name_target(target, "handle defining")?;
+    let name = extract_name_target(target, "feed definition")?;
     let occurrence = ctx.occurrence_at(target.span);
     Ok(Expr::define(name, occurrence, value))
 }
@@ -1003,7 +1112,7 @@ pub(super) fn lower_unaryop(
     if let UnaryOpKind::Neg = kind
         && let TypedExprNode::Lit(Lit::Int(n)) = &inner.node
     {
-        return Ok(Expr::lit(Lit::Int(-*n)));
+        return Ok(Expr::lit(Lit::Int(-n)));
     }
     Ok(Expr::unary(kind, inner))
 }
@@ -1170,26 +1279,13 @@ mod tests {
     #[case("a or b or c", "a or b or c")]
     // Mixed: `x == 1 and y == 2`
     #[case("x == 1 and y == 2", "x == 1 and y == 2")]
-    // Lambdas — single-arg emits `λ x → body` directly; multi-arg uncurries
-    // to a tupled-parameter lambda whose body binds each name to a
-    // projection, keeping the tree free of nested `Lambda` chains.
+    // Lambdas: one lambda over the parameter list, each parameter a named binder.
     #[case("\\x -> x + 1", "λ x → x + 1")]
-    #[case(
-        "\\x, y -> x + y",
-        "λ __arg_tuple_0 : (_, _) → __arg_tuple_0.0 + __arg_tuple_0.1"
-    )]
-    // Nested multi-arg lambdas: the outer lambda's substitution inserts a
-    // reference to its tuple parameter into the inner lambda's body.  Each
-    // multi-arg lambda mints a fresh `__arg_tuple_<N>` via `fresh_tuple_arg`,
-    // so the inserted reference does not collide with the inner binder.  The
-    // outer takes id 1 because the inner is lowered first and consumes id 0.
-    #[case(
-        "\\x, y -> \\a, b -> x + a",
-        "λ __arg_tuple_1 : (_, _) → λ __arg_tuple_0 : (_, _) → __arg_tuple_1.0 + __arg_tuple_0.0"
-    )]
+    #[case("\\x, y -> x + y", "λ (x, y) → x + y")]
+    #[case("\\x, y -> \\a, b -> x + a", "λ (x, y) → λ (a, b) → x + a")]
     fn test_lower_expr(#[case] code: &str, #[case] expected: &str) {
         let expr = parse_expr(code);
-        let ccl = lower_expr(&expr, &mut LoweringContext::default()).expect("lowering failed");
+        let ccl = lower_expr(&expr, &mut std_context()).expect("lowering failed");
         assert_eq!(symbolic(&ccl), expected);
     }
 
@@ -1205,7 +1301,7 @@ mod tests {
         use crate::ccl::provenance::{LoweringSession, fold_lowering};
 
         let expr = parse_expr("1 < x < 3");
-        let mut ctx = LoweringContext::default();
+        let mut ctx = std_context();
         let session = LoweringSession::install();
         let ccl = lower_expr(&expr, &mut ctx).expect("lowering failed");
         let log = session.into_log();
@@ -1252,7 +1348,7 @@ mod tests {
     )]
     fn test_lower_aggregate(#[case] code: &str, #[case] expected: &str) {
         let expr = parse_expr(code);
-        let ccl = lower_expr(&expr, &mut LoweringContext::default()).expect("lowering failed");
+        let ccl = lower_expr(&expr, &mut std_context()).expect("lowering failed");
         assert_eq!(symbolic(&ccl), expected);
     }
 
@@ -1271,7 +1367,7 @@ mod tests {
     // List literal collection with a more complex key
     #[case(
         "groupby([1, 2, 3], \\x -> x // 2)",
-        "λ __gb_k : {_#0 | __elem ▷ (([1, 2, 3] ≫ (λ x → x // 2)) ▷ collection_contains)} → cast(({_ | __elem ▷ [1, 2, 3] ▷ (λ x → x // 2) == __gb_k} ⤇ _), λ __gb_i → __gb_i ▷ [1, 2, 3])"
+        "let __anf = [1, 2, 3]\nin λ __gb_k : {_#0 | __elem ▷ ((__anf ≫ (λ x → x // 2)) ▷ collection_contains)} → cast(({_ | __elem ▷ __anf ▷ (λ x → x // 2) == __gb_k} ⤇ _), λ __gb_i → __gb_i ▷ __anf)"
     )]
     // Key is a variable reference (pre-defined function)
     #[case(
@@ -1285,7 +1381,7 @@ mod tests {
     )]
     fn test_lower_groupby(#[case] code: &str, #[case] expected: &str) {
         let expr = parse_expr(code);
-        let mut ctx = LoweringContext::default();
+        let mut ctx = std_context();
         let ccl = lower_expr(&expr, &mut ctx).expect("lowering failed");
         assert_eq!(symbolic(&ccl), expected);
     }
@@ -1295,12 +1391,12 @@ mod tests {
     fn test_lower_groupby_wrong_arity() {
         let one_arg = parse_expr("groupby(xs)");
         assert!(matches!(
-            lower_expr(&one_arg, &mut LoweringContext::default()),
+            lower_expr(&one_arg, &mut std_context()),
             Err(LoweringError::Unsupported { .. })
         ));
         let three_args = parse_expr("groupby(xs, f, extra)");
         assert!(matches!(
-            lower_expr(&three_args, &mut LoweringContext::default()),
+            lower_expr(&three_args, &mut std_context()),
             Err(LoweringError::Unsupported { .. })
         ));
     }
@@ -1308,7 +1404,7 @@ mod tests {
     /// A context holding the places of `expr`, as a module's lowering names them before it
     /// lowers a call ([`crate::ccl::site::Naming`]).
     fn placing(expr: &Spanned<ChlExpr>) -> LoweringContext {
-        let mut ctx = LoweringContext::default();
+        let mut ctx = std_context();
         let stmt = Spanned::new(expr.span, chl_parser::ast::Stmt::Expr(expr.clone()));
         ctx.places.add_module(&[], std::slice::from_ref(&stmt));
         ctx
@@ -1324,12 +1420,12 @@ mod tests {
         assert_eq!(symbolic(&ccl), "x ▷ foo");
     }
 
-    /// A zero-argument call to a name that is no source applies it to the unit.
+    /// A zero-argument call to a name that is no source passes it the empty argument list.
     #[test]
-    fn test_lower_unknown_zero_arg_applies_the_unit() {
+    fn test_lower_unknown_zero_arg_passes_the_empty_list() {
         let expr = parse_expr("foo()");
         let ccl = lower_expr(&expr, &mut placing(&expr)).expect("expected lowering to succeed");
-        assert_eq!(symbolic(&ccl), "unit ▷ foo");
+        assert_eq!(symbolic(&ccl), "args() ▷ foo");
     }
 
     // -----------------------------------------------------------------------
@@ -1339,7 +1435,7 @@ mod tests {
     /// A zero-argument call whose name is registered lowers to `Expr::Source`.
     #[test]
     fn test_lower_registered_source_becomes_source_node() {
-        let mut ctx = LoweringContext::default();
+        let mut ctx = std_context();
         ctx.register_source("mystream", stub_source("mystream"));
         let expr = parse_expr("mystream()");
         let ccl = lower_expr(&expr, &mut ctx).expect("lowering failed");
@@ -1357,7 +1453,7 @@ mod tests {
         use chl_parser::{Arity, SurfaceBuiltinKind};
 
         for row in SURFACE_BUILTINS {
-            let mut ctx = LoweringContext::default();
+            let mut ctx = std_context();
             for other in SURFACE_BUILTINS {
                 ctx.register_source(other.spelling, stub_source(other.spelling));
             }
@@ -1386,7 +1482,7 @@ mod tests {
     /// lowers to `Expr::Var`, not `Expr::Source` — the call syntax is required.
     #[test]
     fn test_lower_source_name_without_call_is_var() {
-        let mut ctx = LoweringContext::default();
+        let mut ctx = std_context();
         ctx.register_source("mystream", stub_source("mystream"));
         let expr = parse_expr("mystream");
         let ccl = lower_expr(&expr, &mut ctx).expect("lowering failed");
@@ -1403,7 +1499,7 @@ mod tests {
     #[case("\"yes\" if flag else \"no\"", "{ flag → \"yes\"; true → \"no\" }")]
     fn test_lower_if_expr(#[case] code: &str, #[case] expected: &str) {
         let expr = parse_expr(code);
-        let ccl = lower_expr(&expr, &mut LoweringContext::default()).expect("lowering failed");
+        let ccl = lower_expr(&expr, &mut std_context()).expect("lowering failed");
         assert_eq!(symbolic(&ccl), expected);
     }
 }

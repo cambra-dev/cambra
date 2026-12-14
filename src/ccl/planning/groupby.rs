@@ -20,6 +20,7 @@
 //! recognizer stops matching bucketizes none.
 
 use super::*;
+use crate::ccl::Duplicate;
 use crate::ccl::ty::FunKind;
 
 /// Recognize group-by sites and rewrite them to the bucketize chain.
@@ -158,7 +159,10 @@ struct PartitionKey<'a> {
 /// `cast`, or `Compose` — matching the term a site is spelled in is
 /// [`match_pointful_site`]'s job.
 fn partition_key_of(predicate: &Expr) -> Option<PartitionKey<'_>> {
-    let TypedExprNode::BinOp { left, op, right } = &predicate.node else {
+    let TypedExprNode::BinOp {
+        left, op, right, ..
+    } = &predicate.node
+    else {
         return None;
     };
     if op.unrefined() != BinOpKind::Compare(CompareKind::Equals) {
@@ -261,7 +265,7 @@ fn match_pointful_site(head: &Expr) -> Option<PointfulSite> {
     // `src/ccl/design/collections.md`.)
     let head_ty = crate::ccl::generalize::opened(&head.ty);
     let Type::Fun {
-        name: key_binder,
+        binder: key_binder,
         domain: key_ty,
         codomain: inner,
         ..
@@ -315,15 +319,15 @@ fn match_pointful_site(head: &Expr) -> Option<PointfulSite> {
     if !matches!(&elem.node, TypedExprNode::Var(n) if n.is_elem()) {
         return None;
     }
-    let path_pf = predicates::eliminate_lifted((**path_of).clone()).ok()?;
+    let path_pf = predicates::eliminate_lifted((**path_of).duplicate()).ok()?;
     if !crate::ccl::eq_term_modulo_ty_slots(&path_pf, collection) {
         return None;
     }
 
     Some(PointfulSite {
         collection: collection.clone_preserving_ids(),
-        key_binder: key_binder.clone(),
-        key_fn: partition.key_fn.clone(),
+        key_binder: key_binder.whole().cloned(),
+        key_fn: partition.key_fn.duplicate(),
         key_ty: ccl_utils::strip_refinements(key_ty),
         key_dom: (**key_ty).clone(),
         value_idx_ty: Type::refined(
@@ -356,7 +360,7 @@ fn convert_groupby_pointful(expr: &Expr, ctx: &mut PlanningCtx) -> Result<Option
                 return Ok(None);
             };
             let mut new_elts = vec![grouped];
-            new_elts.extend(elts.iter().skip(1).cloned());
+            new_elts.extend(elts.iter().skip(1).map(Duplicate::duplicate));
             Ok(Some(typed_compose(new_elts).with_ty(expr.ty.clone())))
         }
         // **Not** consumed in place — a `let`-bound grouping, whose uses are per-key
@@ -391,7 +395,7 @@ fn rewrite_groupby_source(head: &Expr, ctx: &mut PlanningCtx) -> Result<Option<E
     // keeps every refinement except the consumed grouping equation — dropping them here
     // would silently discard a filter.
     let keys = ccl_utils::chain_typed(
-        vec![site.collection.clone(), key_pf],
+        vec![site.collection.duplicate(), key_pf],
         Type::fun_like(
             &site.collection.ty,
             site.value_idx_ty.clone(),
@@ -400,7 +404,7 @@ fn rewrite_groupby_source(head: &Expr, ctx: &mut PlanningCtx) -> Result<Option<E
     );
     Ok(Some(emit_groupby(
         keys,
-        site.collection.clone(),
+        site.collection.duplicate(),
         site.group_idx_ty,
         site.key_binder,
         site.key_dom,
@@ -432,7 +436,7 @@ mod tests {
     #[test]
     fn test_recognize_groupby_sites_on_var() {
         let mut expr = var("x");
-        recognize_groupby_sites(&mut expr, &mut PlanningCtx::default()).unwrap();
+        recognize_groupby_sites(&mut expr, &mut PlanningCtx::of(std_checker())).unwrap();
         // Should remain unchanged
         assert!(matches!(expr.node, TypedExprNode::Var(ref v) if v.base() == "x"));
     }
@@ -452,8 +456,8 @@ mod tests {
 
         // pred = (__elem ▷ c ▷ key) == k
         let elem = Expr::var(Name::elem()).with_ty(idx.clone());
-        let elem_c = Expr::apply(elem, c.clone()).with_ty(int.clone());
-        let extract = Expr::apply(elem_c, key.clone()).with_ty(int.clone());
+        let elem_c = Expr::apply(elem, c.duplicate()).with_ty(int.clone());
+        let extract = Expr::apply(elem_c, key.duplicate()).with_ty(int.clone());
         let pred = Expr::binop(
             extract,
             BinOpKind::Compare(CompareKind::Equals),
@@ -464,12 +468,12 @@ mod tests {
         let head_ty = fun_ty(int.clone(), fun_ty(refined_ty(idx, pred), int.clone()));
         let pairs = Expr::compose(vec![
             Expr::new(TypedExprNode::Proj(ProjKey::Index(1))).with_ty(Type::Hole),
-            c.clone(),
+            c.duplicate(),
         ])
         .with_ty(Type::Hole);
         let head = apply_builtin(pairs, Builtin::Curry, Type::Hole, head_ty.clone());
         // The tail stands in for the live main-tree occurrence of the shared key.
-        Expr::compose(vec![head, key.clone()]).with_ty(head_ty)
+        Expr::compose(vec![head, key.duplicate()]).with_ty(head_ty)
     }
 
     /// Recognition lifts the key extraction out of a *type* and into the term
@@ -481,7 +485,7 @@ mod tests {
     fn groupby_recognition_lifts_the_key_without_aliasing() {
         let key = var("key").with_ty(fun_ty(int_ty(), int_ty()));
         let mut expr = groupby_source_sharing_its_key(&key);
-        recognize_groupby_sites(&mut expr, &mut PlanningCtx::default()).unwrap();
+        recognize_groupby_sites(&mut expr, &mut PlanningCtx::of(std_checker())).unwrap();
 
         assert!(
             !matches!(&expr.node, TypedExprNode::Compose(elts)
@@ -541,7 +545,7 @@ mod tests {
                 Expr::binop(
                     Expr::var(Name::elem()),
                     BinOpKind::Compare(CompareKind::Less),
-                    Expr::lit(Lit::Int(2)),
+                    Expr::lit(Lit::int(2)),
                 ),
             ),
             (
@@ -586,7 +590,7 @@ mod tests {
 
         let mut expr = Expr::compose(vec![head, var("agg")]);
         let before = symbolic(&expr);
-        recognize_groupby_sites(&mut expr, &mut PlanningCtx::default()).unwrap();
+        recognize_groupby_sites(&mut expr, &mut PlanningCtx::of(std_checker())).unwrap();
         assert_eq!(
             symbolic(&expr),
             before,

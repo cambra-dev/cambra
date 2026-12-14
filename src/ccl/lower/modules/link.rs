@@ -3,14 +3,16 @@
 
 use super::*;
 use crate::ccl::Annotation;
+use crate::ccl::Duplicate;
 use crate::ccl::Occurrence;
 use crate::ccl::capabilities::Owner;
 use crate::ccl::provenance::NodeId;
 use crate::ccl::{BaseType, BinOpKind, CompareKind, PredicateId, Refinement};
 
 /// The spelling of the placeholder a module's chain holds where the code below
-/// a run of it goes. User code cannot bind a double-underscore name, so no
-/// reference in the module resolves to it.
+/// a run of it goes. While the chain is built, a statement is lowered around it,
+/// where the chain below the statement goes (`lower_around_module_body`, in `lower/stmts.rs`).
+/// The linker finds the placeholder at the end of the spine.
 pub const MODULE_BODY: &str = "__module_body";
 
 /// The placeholder [`MODULE_BODY`] as an expression.
@@ -283,21 +285,50 @@ pub(super) fn settle_const_params(
 fn fold(expr: &mut Expr) -> bool {
     let mut changed = false;
     expr.walk_children_mut(|child| changed |= fold(child));
-    if let TypedExprNode::BinOp { left, op, right } = &expr.node
+    if let TypedExprNode::BinOp {
+        left, op, right, ..
+    } = &expr.node
         && let (TypedExprNode::Lit(l), TypedExprNode::Lit(r)) = (&left.node, &right.node)
         && let Some(value) = crate::ccl::constant::fold_binop(*op, l, r)
     {
         expr.node = TypedExprNode::Lit(value);
         changed = true;
     }
+    if let TypedExprNode::Apply { argument, function } = &expr.node
+        && let TypedExprNode::Builtin(crate::ccl::Builtin::Primitive(p)) = &function.node
+    {
+        let args = if p.arity() == 1 {
+            vec![argument.as_ref()]
+        } else if let TypedExprNode::Tuple(items) = &argument.node {
+            items.iter().collect()
+        } else {
+            Vec::new()
+        };
+        let args = args
+            .into_iter()
+            .map(|arg| match &arg.node {
+                TypedExprNode::Lit(lit) => Some(ConstTerm::Lit(lit.clone())),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>();
+        if let Some(args) = args
+            && args.len() == p.arity()
+            && let Some(primitive) = crate::ccl::constant::ConstPrimitive::new(*p, None)
+            && let Ok(ConstTerm::Lit(lit)) = ConstTerm::Primitive(primitive, args).normalized()
+        {
+            expr.node = TypedExprNode::Lit(lit);
+            changed = true;
+        }
+    }
     let negated = match &expr.node {
-        TypedExprNode::UnaryOp(crate::ccl::UnaryOpKind::Neg, operand) => match operand.node {
-            TypedExprNode::Lit(Lit::Int(n)) => n.checked_neg().map(Lit::Int),
+        TypedExprNode::UnaryOp(crate::ccl::UnaryOpKind::Neg, operand, _) => match operand.node {
+            TypedExprNode::Lit(Lit::Int(ref n)) => Some(Lit::Int(-n)),
             _ => None,
         },
         TypedExprNode::UnaryOp(
             crate::ccl::UnaryOpKind::Not | crate::ccl::UnaryOpKind::NotRefined,
             operand,
+            _,
         ) => match operand.node {
             TypedExprNode::Lit(Lit::Bool(b)) => Some(Lit::Bool(!b)),
             _ => None,
@@ -312,6 +343,7 @@ fn fold(expr: &mut Expr) -> bool {
     if let TypedExprNode::Case {
         scrutinee: None,
         branches,
+        ..
     } = &mut expr.node
     {
         while branches.len() > 1
@@ -409,7 +441,7 @@ fn copy_predicates(expr: &mut Expr, copies: &mut HashMap<PredicateId, (Rc<Expr>,
                 let copy = match copies.get(&id) {
                     Some((_, copy)) => Rc::clone(copy),
                     None => {
-                        let mut copy = (*refinement.predicate).clone();
+                        let mut copy = (*refinement.predicate).duplicate();
                         copy_predicates(&mut copy, copies);
                         let copy = Rc::new(copy);
                         let original = Rc::clone(&refinement.predicate);
@@ -427,7 +459,7 @@ fn copy_predicates(expr: &mut Expr, copies: &mut HashMap<PredicateId, (Rc<Expr>,
 }
 
 /// `chain`, a copy of the module that lowered in `scope` at `path`, with each top over a run's
-/// state, `WriteTxn(inv::*)`, holding the run its qualifier reaches in this copy: a run the
+/// state, `WriteCell(inv::*)`, holding the run its qualifier reaches in this copy: a run the
 /// module declares, at its path, or the run a Module-typed parameter takes, among `modules`. A
 /// parameter of the module being checked on its own takes none and stays abstract.
 pub(super) fn resolve_owners(
@@ -515,10 +547,10 @@ pub(super) fn in_source_order(errors: Vec<LoweringError>) -> Vec<LoweringError> 
 pub fn lower_program(program: &LoadedProgram, ctx: &mut LoweringContext) -> LoweringResult {
     let sources = program.sources();
     let root = sources.root();
+    ctx.prelude_names_declared = program.prelude_names_declared();
     let mut lowering = ProgramLowering::new(program);
-    // With a cycle there is no link order, and the root lowers with no module to
-    // reach: loading has reported the cycle.
-    let order = program.link_order().unwrap_or_default();
+    // A cycle leaves user dependencies unavailable; std still supplies the root's operators.
+    let order = program.lowering_order();
     // Each import's shared import is decided once the module it imports has
     // lowered, and before its importer lowers, so the importer reaches the
     // types its arguments give.
@@ -540,7 +572,7 @@ pub fn lower_program(program: &LoadedProgram, ctx: &mut LoweringContext) -> Lowe
             errors: lowering.errors,
         };
     };
-    let scope = lowering.scope(ast, None, ctx);
+    let scope = lowering.scope(root, ast, None, ctx);
     ctx.begin_module(scope.clone());
     let lowered = lower_root(ast, ctx);
     // The root has one run, which no `run` statement supplies arguments.
@@ -638,6 +670,7 @@ pub fn lower_program(program: &LoadedProgram, ctx: &mut LoweringContext) -> Lowe
                     ast,
                     chain,
                     ctx.parameters.clone(),
+                    &sinks,
                     ctx,
                 )),
                 scope: scope.clone(),
@@ -655,8 +688,6 @@ pub fn lower_program(program: &LoadedProgram, ctx: &mut LoweringContext) -> Lowe
             let names = Rc::new(names_under(&qualified, &default));
             let at = (declared, declared);
             chain = lowering.bind_module_parameter(chain, &name, &ty, &names, at, ctx);
-            let entries = mut_entries(&name, &ty, &names);
-            qualified.extend(entries);
             modules.insert(name, names);
         }
         let program_span = ast
@@ -667,6 +698,7 @@ pub fn lower_program(program: &LoadedProgram, ctx: &mut LoweringContext) -> Lowe
             &sinks,
             &defaults.consts,
             &mut chain,
+            None,
             program_span,
             &mut lowering.errors,
         );
@@ -702,7 +734,9 @@ pub fn lower_program(program: &LoadedProgram, ctx: &mut LoweringContext) -> Lowe
         settle_const_params(&mut program, &lowering.const_values, &HashMap::new(), ctx);
         let refused = compound_const_reads(&program, &lowering.const_compounds);
         lowering.errors.extend(refused);
-        program
+        let instance_functions: HashSet<Name> =
+            ctx.instances.declared_bindings().cloned().collect();
+        drop_unread_std_imports(program, &instance_functions)
     });
     let mut errors = std::mem::take(&mut lowering.errors);
     // Each `import` reaching a shared import brings its copy in.
@@ -757,6 +791,72 @@ pub fn lower_program(program: &LoadedProgram, ctx: &mut LoweringContext) -> Lowe
     }
 }
 
+/// `program` without each `let` and `defs` group of a std module's shared import that nothing
+/// in the program reads. A shared import holds no state and performs no IO, so its bindings are
+/// values, and an unread one changes nothing. The prelude reaches every program, and a program
+/// that reads no member of a std module links none of its chain. Each function of a declared
+/// instance stays, in `instance_functions`: inference reads it through the instance, not
+/// through a name in the tree.
+///
+/// A user module's shared import keeps every binding, and inference types each one at the
+/// types its import passes.
+fn drop_unread_std_imports(program: Expr, instance_functions: &HashSet<Name>) -> Expr {
+    // The spine, top first, each node with the placeholder in place of its body.
+    let mut nodes = Vec::new();
+    let mut at = program;
+    while let Some(body) = spine_body_mut(&mut at) {
+        let rest = std::mem::replace(body, module_body());
+        nodes.push(at);
+        at = rest;
+    }
+    let mut live = free_names(&at);
+    let mut kept = at;
+    let unread = |name: &Name, live: &std::collections::BTreeSet<Name>| {
+        matches!(name.home(), Some(Home::Import(shared)) if shared.module.is_std())
+            && !live.contains(name)
+            && !instance_functions.contains(name)
+    };
+    for node in nodes.into_iter().rev() {
+        let dropped = match &node.node {
+            TypedExprNode::Let { binding, .. } => unread(&binding.name, &live),
+            TypedExprNode::DefGroup { bindings, .. } => bindings
+                .iter()
+                .all(|(binding, _)| unread(&binding.name, &live)),
+            _ => false,
+        };
+        if !dropped {
+            live.extend(free_names(&node));
+            kept = fill_module_body(node, kept);
+        }
+    }
+    kept
+}
+
+/// `option`, `std`'s `Option`, checked against what the runtime builds: a checked
+/// lookup's answer carries the tags [`V_NONE`](crate::ccl::V_NONE) and
+/// [`V_SOME`](crate::ccl::V_SOME), so the declaration's constructors are `none` and `some(T)`.
+fn declared_option(
+    option: &Rc<crate::ccl::nominal::NominalDecl>,
+) -> Rc<crate::ccl::nominal::NominalDecl> {
+    let ctors: Vec<(&str, usize)> = option
+        .body()
+        .ctors
+        .iter()
+        .map(|ctor| (ctor.name.as_str(), ctor.params.len()))
+        .collect();
+    assert!(
+        option.params().len() == 1
+            && ctors
+                == [
+                    (crate::ccl::V_NONE.name(), 0),
+                    (crate::ccl::V_SOME.name(), 1)
+                ],
+        "`std` declares `Option(T): none, some(T)`, which the runtime's checked lookup \
+         builds, and declares {ctors:?}"
+    );
+    Rc::clone(option)
+}
+
 /// The lowering of a program's modules: each module lowered once, the shared
 /// import each `import` reaches, the names each shared import reaches, and the errors
 /// found.
@@ -796,10 +896,10 @@ pub(super) struct ProgramLowering<'a> {
     /// interface it runs alone, so its module's own check raises them
     /// ([`ProgramLowering::create`]).
     pub(super) nested: bool,
-    /// The run whose copy's runs are being created, with its statement. An error that a
-    /// copy's arguments give rise to carries a label at it
+    /// The runs whose nested copies are being created, outermost first. An error from a
+    /// copy's arguments carries a label at the innermost run
     /// ([`ProgramLowering::at_enclosing_run`]).
-    pub(super) enclosing: Option<(RunPath, Span)>,
+    pub(super) enclosing: Vec<(RunPath, Span)>,
     /// The checks of each module's imports' type arguments, by the importer
     /// ([`ProgramLowering::import_keys`]).
     pub(super) import_checks: HashMap<FileId, Vec<TypeCheck>>,
@@ -877,7 +977,7 @@ fn method_copy(
             (function.arity - 1, function.declared)
         }
         Some(_) => return None,
-        None if method == "extract" && member.decl.declares_extract => (0, member.declared),
+        None if method == "extract" && member.decl.exports_extract() => (0, member.declared),
         None => return None,
     };
     let mut decl = Rc::clone(&member.decl);
@@ -1021,7 +1121,7 @@ impl<'a> ProgramLowering<'a> {
             shared_reached: HashMap::new(),
             checking: false,
             nested: false,
-            enclosing: None,
+            enclosing: Vec::new(),
             import_checks: HashMap::new(),
             errors: Vec::new(),
             method_copies: Vec::new(),
@@ -1073,7 +1173,7 @@ impl<'a> ProgramLowering<'a> {
     /// at the run whose copy that is, when there is one. Each copy of the statement raises
     /// it, and [`in_source_order`] merges them into one error with a label at each.
     fn at_enclosing_run(&self, error: LoweringError) -> LoweringError {
-        match &self.enclosing {
+        match self.enclosing.last() {
             Some((path, statement)) => {
                 error.with_related(*statement, format!("the run `{path}`, whose copy fails"))
             }
@@ -1110,7 +1210,7 @@ impl<'a> ProgramLowering<'a> {
     }
 
     /// The shared imports a copy of the module in `file` reads: those of its own `import`
-    /// statements and of each module it runs, at any depth through runs. The walk stops at
+    /// statements, the prelude's included, and of each module it runs, at any depth through runs. The walk stops at
     /// imports; the shared imports those imports reach are in `shared_reached`. A created run
     /// reads its module's shared imports ([`ProgramLowering::create`]).
     pub(super) fn imports_reached(&self, file: FileId) -> Vec<SharedImport> {
@@ -1124,7 +1224,7 @@ impl<'a> ProgramLowering<'a> {
             let Some(ast) = self.program.ast(at) else {
                 continue;
             };
-            for stmt in &ast.body {
+            for stmt in self.program.prelude_for(at).iter().chain(&ast.body) {
                 match &stmt.node {
                     ChlStmt::Import { .. } => {
                         if let Some(imported) = self.imports.get(&stmt.span) {
@@ -1168,7 +1268,7 @@ impl<'a> ProgramLowering<'a> {
                 .unwrap_or("main");
             ModulePath::new([SmolStr::from(stem)])
         });
-        let scope = self.scope(ast, Some(module.clone()), ctx);
+        let scope = self.scope(file, ast, Some(module.clone()), ctx);
         ctx.begin_module(scope.clone());
         ctx.places.add_module(module.segments(), &ast.body);
         ctx.root_value = self
@@ -1179,6 +1279,15 @@ impl<'a> ProgramLowering<'a> {
             .map(|last| last.span);
         let lowered = lower_module_body(ast, ctx);
         ctx.root_value = None;
+        if let Some(option) = ctx.nominal_types.iter().find(|decl| decl.is_option()) {
+            ctx.std_option = Some(declared_option(option));
+        }
+        if module.segments() == [chl_parser::module_path::STD_ROOT] && lowered.errors.is_empty() {
+            ctx.declare_std_traits();
+        }
+        if module.segments() == crate::ccl::nominal::REALM_MODULE && lowered.errors.is_empty() {
+            ctx.declare_std_realms();
+        }
         let sinks = std::mem::take(&mut ctx.declared_sinks);
         let run_checks = std::mem::take(&mut ctx.run_type_checks);
         // A recovery placeholder contains every lowering error (`LoweringError::has_stand_in`),
@@ -1191,6 +1300,7 @@ impl<'a> ProgramLowering<'a> {
             ast,
             &chain,
             std::mem::take(&mut ctx.parameters),
+            &sinks,
             ctx,
         );
         interface.incomplete = !self.program.parsed_cleanly(file);
@@ -1339,10 +1449,24 @@ impl<'a> ProgramLowering<'a> {
         let first = self.holding_predicates.insert(file);
         let mut chain = {
             let _copy = crate::ccl::provenance::copy_frame("link.run");
-            let mut chain = lowered.chain.clone();
+            let mut chain = lowered.chain.duplicate();
             if !first {
                 copy_predicates(&mut chain, &mut HashMap::new());
             }
+            // Every binder is bound in one place (`src/ccl/design/type-inference.md`), and each
+            // run is a copy of its module's definitions.
+            crate::ccl::scope::freshen_definitions(&mut chain, crate::ccl::Ids::Fresh);
+            // The copy binds its own copy of each function of the module's instances.
+            let mut copies = HashMap::new();
+            each_instance_binder(&chain, &ctx.instances, &mut |declared| {
+                copies
+                    .entry(declared.clone())
+                    .or_insert_with(|| Name::fresh_like(declared));
+            });
+            for (declared, copy) in &copies {
+                ctx.instances.note_copy(copy.clone(), declared.clone());
+            }
+            crate::ccl::scope::rename_binders(&mut chain, &copies, crate::ccl::Ids::Fresh);
             chain
         };
         let path = place
@@ -1359,7 +1483,6 @@ impl<'a> ProgramLowering<'a> {
         };
         let own = self.shared_names(&lowered.scope);
         // The argument's variable each transactional entry reaches, spelled as the entry.
-        let mut entry_vars: Vec<(QualifiedName, Name)> = Vec::new();
         let mut modules: HashMap<SmolStr, Rc<HashMap<QualifiedName, Name>>> = HashMap::new();
         // A type parameter's default is its module's own type, so it takes the
         // run's names. An argument is its declaring module's, so it replaces the
@@ -1450,7 +1573,6 @@ impl<'a> ProgramLowering<'a> {
                     };
                     let at = (span, parameter.declared);
                     chain = self.bind_module_parameter(chain, &parameter.name, ty, &names, at, ctx);
-                    entry_vars.extend(mut_entries(&parameter.name, ty, &names));
                     modules.insert(parameter.name.clone(), names);
                     continue;
                 }
@@ -1597,21 +1719,36 @@ impl<'a> ProgramLowering<'a> {
         substitute_in(&mut chain, &defaults);
         // A route takes the address its run gives it. A module's check keeps the name the
         // module's chain gives its source, which it reads the requests' type off.
-        let declared = if self.checking {
-            Vec::new()
-        } else {
-            sinks_at(
-                &lowered.sinks,
-                &arguments.consts,
-                &mut chain,
-                statement,
-                &mut self.errors,
-            )
-        };
+        super::super::http::rename_source_expr(
+            &mut chain,
+            &lowered.interface.source_renames(&arguments.consts, &prefix),
+        );
+        let address_statement = self
+            .enclosing
+            .iter()
+            .find_map(|(_, at)| (at.file == self.program.sources().root()).then_some(*at))
+            .unwrap_or(statement);
+        let mut address_errors = Vec::new();
+        let declared = sinks_at(
+            &lowered.sinks,
+            &arguments.consts,
+            &mut chain,
+            Some(&prefix),
+            address_statement,
+            &mut address_errors,
+        );
+        self.errors.extend(address_errors.into_iter().map(|error| {
+            if address_statement == statement {
+                error
+            } else {
+                error.with_related(statement, "the nested route is run here")
+            }
+        }));
+        ctx.declare_unopened_routes(&declared);
         let mut qualified = own;
-        qualified.extend(entry_vars);
         let outer = std::mem::replace(&mut self.nested, true);
-        let enclosing = std::mem::replace(&mut self.enclosing, place.clone());
+        let enclosing_depth = self.enclosing.len();
+        self.enclosing.extend(place.clone());
         let copies = self.method_copies.len();
         let chain = self.expand_runs(
             chain,
@@ -1622,13 +1759,17 @@ impl<'a> ProgramLowering<'a> {
             ctx,
         );
         self.nested = outer;
-        self.enclosing = enclosing;
+        self.enclosing.truncate(enclosing_depth);
         // A copy that a run this one declares recorded reaches this module's type
         // parameters wherever that run's arguments name them, so it takes this run's
         // arguments as its chain does.
         for copy in &mut self.method_copies[copies..] {
             substitute_decl(&mut copy.decl, &defaults);
             substitute_decl(&mut copy.decl, &arguments);
+            super::super::http::rename_source_decl(
+                &mut copy.decl,
+                &lowered.interface.source_renames(&arguments.consts, &prefix),
+            );
         }
         let (sinks, refused) = match &place {
             Some(place) if !self.checking => ctx.register_sinks(&declared, Some(place)),
@@ -1671,6 +1812,11 @@ impl<'a> ProgramLowering<'a> {
             if name.home() == home.as_ref() {
                 names.insert(QualifiedName::new(name.base()), name.clone());
                 if let Some(copy) = method_copy(&lowered.interface, name, &defaults, &arguments) {
+                    let mut copy = copy;
+                    super::super::http::rename_source_decl(
+                        &mut copy.decl,
+                        &lowered.interface.source_renames(&arguments.consts, &prefix),
+                    );
                     self.method_copies.push(copy);
                 }
             }
@@ -1696,11 +1842,16 @@ impl<'a> ProgramLowering<'a> {
         }
         // Each sink the run declares is read at the program's tail through the
         // binder its chain minted.
-        for (key, binder) in sinks {
+        for sink in sinks {
             let name = names
-                .get(&QualifiedName::new(binder.as_str()))
-                .unwrap_or_else(|| panic!("the run `{path}`'s chain binds its sink `{binder}`"));
-            ctx.run_sink_names.insert(key, name.clone());
+                .get(&QualifiedName::new(sink.binding.as_str()))
+                .unwrap_or_else(|| {
+                    panic!("the run `{path}`'s chain binds its sink `{}`", sink.binding)
+                });
+            if let Some(subject) = sink.subject {
+                ctx.sink_subjects.insert(name.clone(), subject);
+            }
+            ctx.sink_reads.insert(sink.key, (name.clone(), sink.label));
         }
         Some(Created {
             chain: uniquified,
@@ -1724,17 +1875,11 @@ impl<'a> ProgramLowering<'a> {
         let parameter = QualifiedName::new(parameter);
         let mut lets = Vec::new();
         ModuleView::of(&parameter, ty, &mut lets);
-        for (binder, entry_ty) in lets {
+        for (binder, _) in lets {
             let entry = binder
                 .strip_prefix(&parameter)
                 .expect("a parameter's entries are spelled under it");
             match names.get(&entry) {
-                Some(_) if crate::ccl::lower::stmts::is_mut_entry(&entry_ty) => {
-                    let (_, value, _) = entry_ty
-                        .history_parts()
-                        .expect("a transactional variable's entry is a history");
-                    rebind_mut_entry(&mut chain, &binder, value.clone(), span, ctx);
-                }
                 Some(member) => rebind_entry(&mut chain, &binder, member.clone(), span, ctx),
                 // `uncovered` reports known missing members, but creation can continue
                 // for diagnostics. Recovery entries retain their declared constraints;
@@ -1881,14 +2026,16 @@ impl<'a> ProgramLowering<'a> {
         qualified
     }
 
-    /// The interface each `import` and `run` statement of `module` reaches, by
-    /// the statement, or `None` where there is none.
+    /// The interface each `import` and `run` statement of `module`, the module in
+    /// `file`, reaches, by the statement, or `None` where there is none. The prelude's
+    /// imports are statements of each module it reaches.
     pub(super) fn interfaces(
         &mut self,
+        file: FileId,
         module: &ChlModule,
     ) -> HashMap<Span, Option<Rc<Interface>>> {
         let mut interfaces = HashMap::new();
-        for stmt in &module.body {
+        for stmt in self.program.prelude_for(file).iter().chain(&module.body) {
             let path = match &stmt.node {
                 ChlStmt::Import { path, .. } | ChlStmt::Run { path, .. } => path,
                 _ => continue,
@@ -1910,16 +2057,17 @@ impl<'a> ProgramLowering<'a> {
         interfaces
     }
 
-    /// The scope `module` lowers in ([`module_scope`]).
+    /// The scope `module`, the module in `file`, lowers in ([`module_scope`]).
     pub(super) fn scope(
         &mut self,
+        file: FileId,
         module: &ChlModule,
         labels: Option<ModulePath>,
         ctx: &LoweringContext,
     ) -> ModuleScope {
-        let interfaces = self.interfaces(module);
+        let interfaces = self.interfaces(file, module);
         module_scope(
-            module,
+            file,
             labels,
             self.program,
             &interfaces,
@@ -2018,6 +2166,20 @@ pub(super) fn use_names(
         }
     }
     names
+}
+
+/// Call `f` on each binder in `e` of a declared instance's function.
+fn each_instance_binder(
+    e: &crate::ccl::TypedExpr,
+    instances: &crate::ccl::infer::solver::traits::InstanceTable,
+    f: &mut dyn FnMut(&Name),
+) {
+    e.walk_binders(|b| {
+        if instances.declared_binding(&b.name) == Some(&b.name) {
+            f(&b.name);
+        }
+    });
+    e.walk_children(|c| each_instance_binder(c, instances, f));
 }
 
 #[cfg(test)]

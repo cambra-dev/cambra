@@ -1,7 +1,9 @@
-//! A scripted input that grows, drops what it holds released, and notifies, with the regions,
-//! steps and generator the consuming-mode tests of the pipeline breakers share.
+//! A scripted input that grows and drops what it holds released, with the regions, steps and
+//! generator the dispatcher tests of the pipeline breakers share.
 
+use crate::interpreter::Tile;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::PoisonError;
 
 use bit_set::BitSet;
 
@@ -15,7 +17,7 @@ pub(crate) const KEYS: u64 = 12;
 pub(crate) fn ints() -> Tiling {
     Tiling::data_function(
         Extent::uint_range(KEYS),
-        Tiling::Scalar(Extent::Base(BaseType::Int)),
+        Tiling::cells(Extent::Base(BaseType::Int)),
     )
 }
 
@@ -47,9 +49,9 @@ impl Source {
     /// it is closed or when it does not grow.
     fn statement(&self) -> Predicate {
         match self.growing && !self.closed {
-            true => Predicate::from_column_value(&ColumnValue::UInts(
+            true => Predicate::from_column_value(&Tile::Scalar(ColumnValue::UInts(
                 self.rows.keys().copied().collect(),
-            )),
+            ))),
             false => Predicate::True,
         }
     }
@@ -59,12 +61,15 @@ impl Source {
 /// is spelled in full like the other test doubles' cells in `test_helpers`, which the
 /// shared-state check reads.
 #[allow(unused_qualifications)]
-pub(crate) type Shared = std::rc::Rc<std::cell::RefCell<Source>>;
+pub(crate) type Shared = std::sync::Arc<std::sync::RwLock<Source>>;
 
 /// A source that grows: it states complete only the keys it holds until it is closed.
 pub(crate) fn growing_source(keys: impl IntoIterator<Item = u64>) -> Shared {
     let source = source(keys);
-    source.borrow_mut().growing = true;
+    source
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .growing = true;
     source
 }
 
@@ -72,7 +77,11 @@ pub(crate) fn growing_source(keys: impl IntoIterator<Item = u64>) -> Shared {
 pub(crate) fn source_of(keys: impl IntoIterator<Item = u64>, value: fn(u64) -> i64) -> Shared {
     let source = Shared::default();
     for key in keys {
-        source.borrow_mut().rows.insert(key, value(key));
+        source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .rows
+            .insert(key, value(key));
     }
     source
 }
@@ -80,7 +89,11 @@ pub(crate) fn source_of(keys: impl IntoIterator<Item = u64>, value: fn(u64) -> i
 pub(crate) fn source(keys: impl IntoIterator<Item = u64>) -> Shared {
     let source = Shared::default();
     for key in keys {
-        source.borrow_mut().rows.insert(key, value(key));
+        source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .rows
+            .insert(key, value(key));
     }
     source
 }
@@ -106,22 +119,37 @@ impl Input {
 impl TileProducer for Input {
     impl_producer_base!();
 
-    fn add_inspect_children(&self, node: InspectNode, _opts: &VizOptions) -> InspectNode {
+    fn add_inspect_children(&self, node: InspectNode, _walk: &mut Inspection<'_>) -> InspectNode {
         node
     }
 
-    fn get_impl(&mut self, guard: TileGuard) -> Tile {
-        self.source.borrow_mut().pulled.push(guard.clone());
-        if released_whole(&guard, self.obsolete_guard()) {
-            self.source.borrow_mut().wasted += 1;
+    fn get_impl(&self, guard: TileGuard) -> Tile {
+        self.source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pulled
+            .push(guard.clone());
+        if released_whole(&guard, &self.obsolete_guard()) {
+            self.source
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .wasted += 1;
         }
-        let rows = self.source.borrow().rows.clone();
+        let rows = self
+            .source
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .rows
+            .clone();
         let mut tile = Tile::data_function(
-            ColumnValue::UInts(rows.keys().copied().collect()),
-            Box::new(Tile::Scalar(ColumnValue::Ints(
+            Tile::Scalar(ColumnValue::UInts(rows.keys().copied().collect())),
+            Box::new(Tile::Scalar(ColumnValue::ints(
                 rows.values().copied().collect(),
             ))),
-            self.source.borrow().statement(),
+            self.source
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .statement(),
             BitSet::new(),
         );
         tile.remove_guarded(self.obsolete_guard().clone());
@@ -130,8 +158,12 @@ impl TileProducer for Input {
         tile
     }
 
-    fn release_impl(&mut self, guard: TileGuard) {
-        self.source.borrow_mut().released.push(guard);
+    fn release_impl(&self, guard: TileGuard) {
+        self.source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .released
+            .push(guard);
     }
 }
 
@@ -151,8 +183,7 @@ pub(crate) fn released_whole(guard: &TileGuard, released: &TileGuard) -> bool {
     }
 }
 
-/// A region of the universe: the guard a consumer hands a breaker, the projection an input
-/// notifies, and the keys a model counts.
+/// A region of the universe: the guard a consumer hands a breaker, and the keys a model counts.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Region {
     Keys(u64, u64),
@@ -214,7 +245,6 @@ pub(crate) fn keys_predicate(first: u64, last: u64) -> Predicate {
 pub(crate) enum Step {
     /// A row arrives at the input, which drops it when it holds the key's region released.
     Add(u64),
-    Notify(Region),
     Consume(Region),
     /// The breaker's consumer releases a region of the breaker's output.
     Release(Region),
@@ -249,12 +279,10 @@ impl Rng {
     }
 
     /// A step of a random run. A release names one of `names` half the time, the keys consumed
-    /// so far or the groups they fall in, so that it reaches what the breaker holds. A breaker
-    /// that listens to no notification draws none.
-    pub(crate) fn step_among(&mut self, names: &BTreeSet<u64>, notify: bool) -> Step {
+    /// so far or the groups they fall in, so that it reaches what the breaker holds.
+    pub(crate) fn step_among(&mut self, names: &BTreeSet<u64>) -> Step {
         match self.below(20) {
             0..=5 => Add(self.below(KEYS)),
-            6..=7 if notify => Notify(self.region()),
             8 => Close,
             9..=13 => Consume(self.region()),
             _ => Release(self.release_region(names)),
@@ -273,7 +301,7 @@ impl Rng {
 }
 
 use Region::{All, Keys};
-use Step::{Add, Close, Consume, Notify, Release};
+use Step::{Add, Close, Consume, Release};
 
 /// The keys a guard has been released at: those of the universe, and whether the keys beyond it,
 /// which only the universal guard names.
@@ -284,8 +312,7 @@ pub(crate) struct Released {
 }
 
 impl Released {
-    /// Whether releasing `region` adds nothing: the release wrapper passes a release on only when
-    /// it grows what is released.
+    /// Whether every key `region` names has been released.
     pub(crate) fn covers(&self, region: Region) -> bool {
         region.keys().is_subset(&self.keys) && (!matches!(region, All) || self.beyond)
     }
@@ -298,7 +325,9 @@ impl Released {
 
 /// The predicate naming exactly `keys`.
 pub(crate) fn points(keys: impl IntoIterator<Item = u64>) -> Predicate {
-    Predicate::from_column_value(&ColumnValue::UInts(keys.into_iter().collect()))
+    Predicate::from_column_value(&Tile::Scalar(ColumnValue::UInts(
+        keys.into_iter().collect(),
+    )))
 }
 
 /// A model of a growing [`Input`]: the rows it holds, whether it is closed, what it has been
@@ -331,7 +360,8 @@ impl InputModel {
     }
 
     /// A pull at `region`: the keys it answers, and what the answer states complete, which the
-    /// breaker releases the input at.
+    /// breaker releases the input at. That release reaches the input even where it releases
+    /// nothing new: the release wrapper passes every release on.
     pub(crate) fn pull(&mut self, region: Region) -> (BTreeSet<u64>, Predicate) {
         if self.released.covers(region) {
             self.wasted += 1;
@@ -352,29 +382,40 @@ impl InputModel {
             true => predicate(&region.guard()),
             false => points(held.iter().copied()),
         };
-        let grows = match self.closed {
-            true => !self.released.covers(region),
-            false => !held.is_subset(&self.released.keys),
-        };
-        if grows {
-            self.releases.push(stated.clone());
-        }
         match self.closed {
             true => self.released.add(region),
-            false => self.released.keys.extend(held),
+            false => self.released.keys.extend(held.iter().copied()),
         }
+        self.record(stated.clone());
         (answered, stated)
     }
 
-    /// The input is released at `region`.
+    /// The input is released at `region`, which reaches it even where it releases nothing new.
     pub(crate) fn release(&mut self, region: Region) {
-        if !self.released.covers(region) {
-            self.releases.push(predicate(&region.guard()));
-        }
         self.released.add(region);
+        self.record(predicate(&region.guard()));
     }
 
-    /// Whether the input has been released whole, which a pipeline finalizes after.
+    /// The release that followed the last pull also names `keys`, which earlier pulls' releases
+    /// already cover: the breaker releases the two as one.
+    pub(crate) fn widen_last_release(&mut self, keys: &Predicate) {
+        let last = self
+            .releases
+            .last_mut()
+            .expect("a pull recorded its release");
+        *last = last.union(keys);
+    }
+
+    /// A release at `keys` reaches the input, as the universal guard once the input is released
+    /// whole.
+    fn record(&mut self, keys: Predicate) {
+        self.releases.push(match self.drained() {
+            true => Predicate::True,
+            false => keys,
+        });
+    }
+
+    /// Whether the input has been released whole, which a pipeline finishes after.
     pub(crate) fn drained(&self) -> bool {
         self.released.covers(All)
     }
@@ -382,7 +423,7 @@ impl InputModel {
     /// The releases that reached `source`, and its pulls of a region it had been released at
     /// whole, against the model.
     pub(crate) fn check(&self, source: &Shared, trace: &str) {
-        let source = source.borrow();
+        let source = source.read().unwrap_or_else(PoisonError::into_inner);
         assert_eq!(
             source.wasted, self.wasted,
             "{trace}: pulls of a region released whole"
@@ -408,7 +449,7 @@ pub(crate) fn nested_tiling() -> Tiling {
         Extent::uint_range(KEYS),
         Tiling::data_function(
             Extent::Base(BaseType::UInt),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         ),
     )
 }
@@ -455,16 +496,23 @@ impl NestedInput {
 impl TileProducer for NestedInput {
     impl_producer_base!();
 
-    fn add_inspect_children(&self, node: InspectNode, _opts: &VizOptions) -> InspectNode {
+    fn add_inspect_children(&self, node: InspectNode, _walk: &mut Inspection<'_>) -> InspectNode {
         node
     }
 
-    fn get_impl(&mut self, guard: TileGuard) -> Tile {
-        self.source.borrow_mut().pulled.push(guard.clone());
-        if released_whole(&guard, self.obsolete_guard()) {
-            self.source.borrow_mut().wasted += 1;
+    fn get_impl(&self, guard: TileGuard) -> Tile {
+        self.source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pulled
+            .push(guard.clone());
+        if released_whole(&guard, &self.obsolete_guard()) {
+            self.source
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .wasted += 1;
         }
-        let source = self.source.borrow();
+        let source = self.source.read().unwrap_or_else(PoisonError::into_inner);
         let keys: Vec<u64> = source.rows.keys().copied().collect();
         let counts: Vec<usize> = keys
             .iter()
@@ -501,11 +549,11 @@ impl TileProducer for NestedInput {
         };
         drop(source);
         let mut tile = Tile::data_function(
-            ColumnValue::UInts(keys),
+            Tile::Scalar(ColumnValue::UInts(keys)),
             Box::new(Tile::grouped(
                 starts,
-                ColumnValue::UInts(inner),
-                Box::new(Tile::Scalar(ColumnValue::Ints(values))),
+                Tile::Scalar(ColumnValue::UInts(inner)),
+                Box::new(Tile::Scalar(ColumnValue::ints(values))),
                 beneath,
                 BitSet::new(),
             )),
@@ -518,7 +566,44 @@ impl TileProducer for NestedInput {
         tile
     }
 
-    fn release_impl(&mut self, guard: TileGuard) {
-        self.source.borrow_mut().released.push(guard);
+    fn release_impl(&self, guard: TileGuard) {
+        self.source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .released
+            .push(guard);
+    }
+}
+
+/// An input that reads a breaker through its handle, as the chain of a reading pipeline reads the
+/// breaker of a pipeline it reads.
+pub(crate) struct ReadsBreaker {
+    base: ProducerBase,
+    breaker: crate::interpreter::dispatcher::BreakerHandle,
+}
+
+impl ReadsBreaker {
+    pub(crate) fn of(breaker: &crate::interpreter::dispatcher::BreakerHandle) -> Self {
+        let tiling = breaker.tiling().clone();
+        Self {
+            base: ProducerBase::unowned(Self::alloc_id(), &tiling),
+            breaker: breaker.clone(),
+        }
+    }
+}
+
+impl TileProducer for ReadsBreaker {
+    impl_producer_base!();
+
+    fn add_inspect_children(&self, node: InspectNode, _walk: &mut Inspection<'_>) -> InspectNode {
+        node
+    }
+
+    fn get_impl(&self, guard: TileGuard) -> Tile {
+        self.breaker.get(guard)
+    }
+
+    fn release_impl(&self, guard: TileGuard) {
+        self.breaker.release(guard);
     }
 }

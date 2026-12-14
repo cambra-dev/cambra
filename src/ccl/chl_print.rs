@@ -16,6 +16,7 @@
 //! the written type as [`OUTER_ARGUMENT`], and
 //! anything else as [`NOT_PRINTABLE`].
 
+use crate::ccl::infer::solver::Closed;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fmt;
@@ -27,7 +28,7 @@ use crate::ccl::infer::solver::display::InferredPoly;
 use crate::ccl::names::SyntheticKind;
 use crate::ccl::ty::{FunKind, PolyType, TypeKind, TypeParamId};
 use crate::ccl::{BaseType, BinOpKind, Builtin, Expr, HistoryKind, Lit, Name, Type, TypedExprNode};
-use crate::ccl::{FieldKey, ProjKey, UnaryOpKind};
+use crate::ccl::{FieldKey, FunBinder, ProjKey, UnaryOpKind};
 
 /// What a written type says for a part CHL has no spelling for and no description fits.
 pub const NOT_PRINTABLE: &str = "‹not printable yet›";
@@ -43,6 +44,11 @@ pub const OUTER_KEYS: &str = "‹outer keys›";
 /// writing several types uses one [`Writer`] to keep their numbering consistent.
 pub fn chl_type(ty: &Type) -> String {
     Writer::default().ty(ty)
+}
+
+/// Write a type whose variables belong to an active inference run.
+pub(crate) fn chl_type_in_run(solver: &mut crate::ccl::infer::solver::Solver, ty: &Type) -> String {
+    Writer::default().ty_with(&crate::ccl::ty::RenderCtx::new(solver), ty)
 }
 
 /// Types written for one message. Each inference variable is numbered `‹?1›`, `‹?2›`, … in
@@ -69,7 +75,20 @@ impl Writer {
         .annotation(ty)
     }
 
-    /// An inferred polymorphic type written in CHL ([`chl_inferred_poly`]).
+    /// `ty` written in CHL, reading its variables through `ctx`: a type a run renders while
+    /// it holds the run's variables.
+    pub fn ty_with(&self, ctx: &crate::ccl::ty::RenderCtx<'_>, ty: &Type) -> String {
+        Printer {
+            ctx: Some(ctx),
+            variables: Rc::clone(&self.variables),
+            ..Printer::for_type(ty)
+        }
+        .annotation(ty)
+    }
+
+    /// An inferred polymorphic type written in CHL: its `Poly`, or its body alone when it
+    /// has no parameters, with each join or meet the notation cannot write written as its
+    /// operands, `A ∨ Int`.
     pub fn inferred_poly(&self, inferred: &InferredPoly) -> String {
         self.inferred_poly_in(inferred, None)
     }
@@ -91,7 +110,7 @@ impl Writer {
 
 /// An operator as a diagnostic names it: its CHL spelling, in backticks.
 pub fn chl_operator(op: &BinOpKind) -> String {
-    format!("`{}`", binop_text(op))
+    format!("`{}`", op.chl_sym())
 }
 
 /// Whether two types have the same diagnostic text, including any descriptions that hide
@@ -112,8 +131,8 @@ pub fn chl_predicate(predicate: &Expr) -> String {
     .expr(predicate, Prec::Lowest, &Vec::new())
 }
 
-/// `ty` written in CHL as the module at `home` writes it: its own nominal types by their
-/// names alone.
+/// `ty` written in the interface of the module at `home`: its own nominal types by their names
+/// alone, and each nominal type's anonymous arguments after its written ones, past a `;`.
 pub fn chl_type_in(ty: &Type, home: &[SmolStr]) -> String {
     written_in(ty, Some(home))
 }
@@ -122,26 +141,22 @@ fn written_in(ty: &Type, home: Option<&[SmolStr]>) -> String {
     Writer::default().ty_in(ty, home)
 }
 
-/// An inferred polymorphic type written in CHL: its `Poly`, or its body alone when it
-/// has no parameters, with each join or meet the notation cannot write written as its
-/// operands, `A ∨ Int`.
-pub fn chl_inferred_poly(inferred: &InferredPoly) -> String {
-    chl_inferred_poly_in(inferred, None)
-}
-
-/// [`chl_inferred_poly`], written as the module at `home` writes it when there is one
+/// [`Writer::inferred_poly`], written as the module at `home` writes it when there is one
 /// ([`chl_type_in`]).
 pub fn chl_inferred_poly_in(inferred: &InferredPoly, home: Option<&[SmolStr]>) -> String {
     Writer::default().inferred_poly_in(inferred, home)
 }
 
 #[derive(Default)]
-struct Printer {
+struct Printer<'c, 'r> {
+    /// What the text reads a variable through: a run's solver, or a scratch one outside every
+    /// run ([`crate::ccl::ty::RenderCtx`]).
+    ctx: Option<&'c crate::ccl::ty::RenderCtx<'r>>,
     /// The functions the walk has descended into the codomain of, innermost last: the
     /// spelling of each one's binder, or `None` for one that names none. A reference
     /// `index` crossings out reads entry `len - 1 - index`, as
     /// `symbolic::PiBinderEnv` does.
-    binders: Vec<Option<String>>,
+    binders: Vec<Crossing>,
     /// Every binder the printed text introduces and is inside of, innermost last, with
     /// the spelling it is written with. A reference by name reads its spelling here.
     spelled: Vec<(Name, String)>,
@@ -152,13 +167,71 @@ struct Printer {
     /// given one that no other name in the text reads as.
     taken: HashSet<String>,
     /// The text of each parameter that stands for a join or meet
-    /// ([`chl_inferred_poly`]).
+    /// ([`Writer::inferred_poly`]).
     joins: Vec<(TypeParamId, String)>,
     /// The path of the module the text is written in, whose own nominal types are written
-    /// by their names alone ([`chl_type_in`]).
+    /// by their names alone ([`chl_type_in`]). A module's interface is written there, and it
+    /// writes each nominal type's anonymous arguments after its written ones, past a `;`
+    /// (`src/ccl/design/nominal-types.md`, "Anonymous parameters"). Elsewhere a nominal type's
+    /// anonymous arguments are left out.
     home: Option<Vec<SmolStr>>,
     /// The variables of the message the text is part of ([`Writer`]).
     variables: Rc<RefCell<Vec<String>>>,
+}
+
+/// What one crossing of [`Printer::binders`] binds, as the text spells it.
+enum Crossing {
+    /// The whole input, by its spelling, or `None` for a binder that names none.
+    Whole(Option<String>),
+    /// Each component of a product input, by its spelling where it has one.
+    Components(Vec<Option<String>>),
+}
+
+impl Crossing {
+    /// Whether the crossing spells `candidate`.
+    fn spells(&self, candidate: &str) -> bool {
+        match self {
+            Crossing::Whole(s) => s.as_deref() == Some(candidate),
+            Crossing::Components(cs) => cs.iter().flatten().any(|s| s == candidate),
+        }
+    }
+
+    /// How a reference to this crossing's input, or its component `component`, reads.
+    fn reference(&self, component: Option<u32>) -> Option<String> {
+        match (self, component) {
+            (Crossing::Whole(s), None) => s.clone(),
+            (Crossing::Whole(s), Some(j)) => s.as_ref().map(|s| format!("{s}.{j}")),
+            (Crossing::Components(cs), Some(j)) => cs.get(j as usize).cloned().flatten(),
+            (Crossing::Components(_), None) => None,
+        }
+    }
+}
+
+/// The number of components of `ty`, a product.
+fn product_width(ty: &Type) -> Option<usize> {
+    match ty.peel_refinements() {
+        Type::Tuple(ts) => Some(ts.len()),
+        Type::DepTuple(cs) => Some(cs.len()),
+        _ => None,
+    }
+}
+
+/// Whether a component after component `k` of a dependent tuple reads it: closed, component
+/// `𝑗` reaches component `𝑘` at index `𝑗 − 1 − 𝑘`, and open, by its name.
+fn read_by_later(components: &[(Option<Name>, Type)], k: usize) -> bool {
+    let name = &components[k].0;
+    components
+        .iter()
+        .enumerate()
+        .skip(k + 1)
+        .any(|(j, (_, t))| {
+            let at = (j - k) as u32;
+            (crate::ccl::subst::references_binder_within(t, at)
+                && !crate::ccl::subst::references_binder_within(t, at - 1))
+                || name
+                    .as_ref()
+                    .is_some_and(|n| crate::ccl::subst::type_free_vars(t).contains(n))
+        })
 }
 
 /// Binding tightness of a CHL expression, loosest first.
@@ -182,9 +255,18 @@ enum Prec {
 /// depth of the environment that expression is written in.
 type Env<'a> = Vec<(&'a Name, &'a Expr, usize)>;
 
-impl Printer {
+impl Printer<'_, '_> {
+    /// Ask the context's rendering questions, or a detached context's where there is none
+    /// ([`RenderCtx::detached`](crate::ccl::ty::RenderCtx::detached)).
+    fn with_ctx<R>(&self, f: impl FnOnce(&crate::ccl::ty::RenderCtx<'_>) -> R) -> R {
+        match self.ctx {
+            Some(ctx) => f(ctx),
+            None => f(&crate::ccl::ty::RenderCtx::detached()),
+        }
+    }
+
     /// A printer for `ty`, holding the spellings its names have.
-    fn for_type(ty: &Type) -> Printer {
+    fn for_type(ty: &Type) -> Self {
         let mut taken = HashSet::new();
         type_spellings(ty, &mut taken);
         Printer {
@@ -210,7 +292,7 @@ impl Printer {
             !self.taken.contains(candidate)
                 && !self.spelled.iter().any(|(_, s)| s == candidate)
                 && !self.free_spelled.iter().any(|(_, s)| s == candidate)
-                && !self.binders.iter().flatten().any(|s| s == candidate)
+                && !self.binders.iter().any(|c| c.spells(candidate))
         };
         std::iter::once(preferred.to_string())
             .chain((1..).map(|i| format!("{preferred}{i}")))
@@ -276,12 +358,15 @@ impl Printer {
                             .zip(&shown)
                             .map(|(k, d)| format!("{k}: {d}"))
                             .collect();
+                        let at: Vec<Name> = names.iter().map(|n| Name::raw(n.as_str())).collect();
+                        let bound =
+                            crate::ccl::subst::family_at_names(&mut Closed::default(), bound, &at);
                         family_bounds.push(format!(
                             "forall ({}) {}({}) <: {}",
                             binders.join(", "),
                             p.param.spelling,
                             names.join(", "),
-                            self.ty(bound)
+                            self.ty(&bound)
                         ));
                     }
                     format!("{}: {kind}", p.param.spelling)
@@ -291,7 +376,7 @@ impl Printer {
                         "{} <: {}{}",
                         p.param.spelling,
                         self.component(bound),
-                        crate::ccl::capabilities::except_text(&p.param.clause_except)
+                        self.with_ctx(|ctx| ctx.except_text(&p.param.clause_except))
                     ),
                     None => p.param.spelling.to_string(),
                 },
@@ -311,15 +396,17 @@ impl Printer {
         // parenthesized where they follow.
         let closed = !family_bounds.is_empty()
             || !poly.requires.is_empty()
-            || !capabilities.to_string().is_empty();
+            || !self
+                .with_ctx(|ctx| ctx.clauses(Vec::new(), &capabilities))
+                .is_empty();
         let body = match &body {
             Type::Fun {
-                name,
+                binder,
                 fun_kind,
                 domain,
                 codomain,
                 ..
-            } => self.fun(name.as_ref(), fun_kind, domain, codomain, closed),
+            } => self.fun(binder, fun_kind, domain, codomain, closed),
             body => self.ty(body),
         };
         let mut requires = family_bounds;
@@ -327,7 +414,7 @@ impl Printer {
         format!(
             "forall ({}) {body}{}",
             params.join(", "),
-            crate::ccl::capabilities::clauses(requires, &capabilities)
+            self.with_ctx(|ctx| ctx.clauses(requires, &capabilities))
         )
     }
 
@@ -337,7 +424,11 @@ impl Printer {
     fn component(&mut self, ty: &Type) -> String {
         let text = self.ty(ty);
         match ty {
-            Type::Fun { capabilities, .. } if !capabilities.to_string().is_empty() => {
+            Type::Fun { capabilities, .. }
+                if !self
+                    .with_ctx(|ctx| ctx.clauses(Vec::new(), capabilities))
+                    .is_empty() =>
+            {
                 format!("({text})")
             }
             _ => text,
@@ -349,10 +440,16 @@ impl Printer {
             Type::Base(BaseType::Unit) => "{}".to_string(),
             Type::Base(b) => b.keyword().to_string(),
             Type::UIntRange(n) => format!("{{UInt where _ < {n}}}"),
-            Type::DataSource(name) => format!("Source({name})"),
-            Type::Txn => "Txn".to_string(),
+            // A key type a declaration names prints as the program reaches it, `server::Reqs`.
+            Type::DataSource(name) => name
+                .spelling()
+                .map_or_else(|| format!("Source({name})"), str::to_string),
+            Type::Txn(realm) if realm.is_default_realm() => "Txn".to_string(),
+            Type::Txn(realm) => format!("Txn({})", self.ty(realm)),
             Type::Hole => "_".to_string(),
-            Type::SharedHole(_) | Type::BarrierVar(_) | Type::Infer(_) => self.variable(ty),
+            Type::SharedHole(_) | Type::BarrierHole(_) | Type::Infer(_) | Type::Undetermined(_) => {
+                self.variable(ty)
+            }
             Type::Param(p) => match self.joins.iter().find(|(id, _)| *id == p.id) {
                 Some((_, text)) => text.clone(),
                 None => p.spelling.to_string(),
@@ -426,20 +523,14 @@ impl Printer {
                 }
             }
             Type::Fun {
-                name,
+                binder,
                 fun_kind,
                 domain,
                 codomain,
                 capabilities,
             } => {
-                let capabilities = capabilities.to_string();
-                let fun = self.fun(
-                    name.as_ref(),
-                    fun_kind,
-                    domain,
-                    codomain,
-                    !capabilities.is_empty(),
-                );
+                let capabilities = self.with_ctx(|ctx| ctx.clauses(Vec::new(), capabilities));
+                let fun = self.fun(binder, fun_kind, domain, codomain, !capabilities.is_empty());
                 format!("{fun}{capabilities}")
             }
             Type::History {
@@ -449,18 +540,14 @@ impl Printer {
                 // A value that reads its position has no spelling: `Mut` and `Feed` name
                 // one value type for every position.
                 Type::Fun {
-                    name: Some(key),
+                    binder: FunBinder::Whole(key),
                     codomain,
                     ..
                 } if crate::ccl::subst::codomain_depends_on(key, codomain) => {
                     NOT_PRINTABLE.to_string()
                 }
-                Type::Fun {
-                    domain, codomain, ..
-                } => match history_kind {
-                    HistoryKind::Overwrite => {
-                        format!("Mut({}, {})", self.ty(codomain), self.ty(domain))
-                    }
+                Type::Fun { codomain, .. } => match history_kind {
+                    HistoryKind::Overwrite => format!("Mut({})", self.ty(codomain)),
                     _ => format!("Feed({})", self.ty(codomain)),
                 },
                 _ => NOT_PRINTABLE.to_string(),
@@ -472,11 +559,19 @@ impl Printer {
                 } else {
                     decl.spelled()
                 };
-                if args.is_empty() {
+                let (written, anonymous) =
+                    args.split_at(args.len().min(decl.written_params().len()));
+                let written: Vec<String> = written.iter().map(|t| self.component(t)).collect();
+                let mut text = written.join(", ");
+                if self.home.is_some() && !anonymous.is_empty() {
+                    let anonymous: Vec<String> =
+                        anonymous.iter().map(|t| self.component(t)).collect();
+                    text = format!("{text}; {}", anonymous.join(", "));
+                }
+                if text.is_empty() {
                     return name;
                 }
-                let args: Vec<String> = args.iter().map(|t| self.component(t)).collect();
-                format!("{name}({})", args.join(", "))
+                format!("{name}({text})")
             }
             // No program writes one; this names both sides.
             Type::Split { input, output } => {
@@ -525,7 +620,7 @@ impl Printer {
                 None => "_".to_string(),
             };
             shown.push(format!("{spelled}: {}", self.ty(domain)));
-            self.binders.push(Some(spelled.clone()));
+            self.binders.push(Crossing::Whole(Some(spelled.clone())));
             if let Some(n) = name {
                 self.spelled.push((n.clone(), spelled));
             }
@@ -549,7 +644,7 @@ impl Printer {
     /// function codomain.
     fn fun(
         &mut self,
-        name: Option<&Name>,
+        binder: &FunBinder,
         fun_kind: &FunKind,
         domain: &Type,
         codomain: &Type,
@@ -557,24 +652,59 @@ impl Printer {
     ) -> String {
         let witnesses = fun_kind.witnesses();
         if !witnesses.is_empty() {
-            return self.sum(name, witnesses, domain, codomain);
+            return self.sum(binder.whole(), witnesses, domain, codomain);
+        }
+        let is_data = self.with_ctx(|ctx| ctx.is_data(fun_kind));
+        let arrow = if is_data { "|=>" } else { "=>" };
+        // A function of a parameter list writes the list, naming each parameter the codomain
+        // reads: `(a: A, B) => C(a)`.
+        if let Some(names) = binder.parameters()
+            && (product_width(domain) == Some(names.len())
+                || (names.is_empty() && matches!(domain, Type::Base(BaseType::Unit))))
+        {
+            let written: Vec<Option<String>> = names
+                .iter()
+                .map(|n| n.as_ref().map(|n| self.binder(n, "x")))
+                .collect();
+            let dom = self.parameter_list(domain, &written);
+            let spelled = self.spelled.len();
+            for (name, written) in names.iter().zip(&written) {
+                if let (Some(n), Some(s)) = (name, written) {
+                    self.spelled.push((n.clone(), s.clone()));
+                }
+            }
+            self.binders.push(Crossing::Components(written));
+            let cod = self.ty(codomain);
+            self.binders.pop();
+            self.spelled.truncate(spelled);
+            let cod = if clauses_follow && matches!(codomain, Type::Fun { .. }) {
+                format!("({cod})")
+            } else {
+                cod
+            };
+            return format!("{dom} {arrow} {cod}");
         }
         // A function whose codomain names its binder: CHL writes the binder only in a
         // `def`'s signature, so a type spells it as the parameter of the arrow.
-        let dependent = name.filter(|n| crate::ccl::subst::codomain_depends_on(n, codomain));
+        let dependent = binder
+            .whole()
+            .filter(|n| crate::ccl::subst::codomain_depends_on(n, codomain));
         // The domain is written only where the form shows it: `Array` and `Source` name
         // theirs by a length and a source.
-        let shown_domain = !(fun_kind.resolved().is_data()
+        let shown_domain = !(is_data
             && dependent.is_none()
-            && matches!(domain, Type::UIntRange(_) | Type::DataSource(_)));
+            && (matches!(domain, Type::UIntRange(_))
+                || matches!(domain, Type::DataSource(source) if source.spelling().is_none())));
         let dom = if shown_domain {
             self.ty(domain)
         } else {
             String::new()
         };
-        let is_data = fun_kind.resolved().is_data();
-        let binder = name.map(|n| (n, self.binder(n, if is_data { "k" } else { "x" })));
-        self.binders.push(binder.as_ref().map(|(_, s)| s.clone()));
+        let binder = binder
+            .whole()
+            .map(|n| (n, self.binder(n, if is_data { "k" } else { "x" })));
+        self.binders
+            .push(Crossing::Whole(binder.as_ref().map(|(_, s)| s.clone())));
         if let Some((n, s)) = &binder {
             self.spelled.push(((*n).clone(), s.clone()));
         }
@@ -591,10 +721,11 @@ impl Printer {
         }
         self.binders.pop();
         let binder = binder.map(|(_, s)| s).unwrap_or_default();
-        let arrow = if is_data { "|=>" } else { "=>" };
         match (dependent, domain) {
             (None, Type::UIntRange(n)) if is_data => format!("Array({n}, {cod})"),
-            (None, Type::DataSource(source)) if is_data => format!("Source({source}, {cod})"),
+            (None, Type::DataSource(source)) if is_data && source.spelling().is_none() => {
+                format!("Source({source}, {cod})")
+            }
             // `_ |=> V` lowers to a funkind hole, which admits a sum; a plain collection over
             // a hole domain is written `FullMap(_, V)`, which lowers back to it.
             (None, Type::Hole) if matches!(fun_kind, FunKind::Data(None)) => {
@@ -628,9 +759,10 @@ impl Printer {
             let alternatives: Vec<String> = candidates
                 .iter()
                 .map(|candidate| {
-                    let values = crate::ccl::ty::instantiate_witness(codomain, w.id(), candidate);
+                    let values =
+                        self.with_ctx(|ctx| ctx.instantiate_witness(codomain, w.id(), candidate));
                     let alternative = Type::Fun {
-                        name: name.cloned(),
+                        binder: name.cloned().into(),
                         fun_kind: FunKind::Data(None),
                         domain: Box::new(candidate.clone()),
                         codomain: Box::new(values),
@@ -643,7 +775,8 @@ impl Printer {
         }
         // The collection type names no key, so a value reading it reads a key outside
         // the written value type.
-        self.binders.push(Some(OUTER_ARGUMENT.to_string()));
+        self.binders
+            .push(Crossing::Whole(Some(OUTER_ARGUMENT.to_string())));
         let cod = self.ty(codomain);
         self.binders.pop();
         match w.type_kind() {
@@ -665,23 +798,76 @@ impl Printer {
         }
     }
 
-    /// A dependent tuple as the tuple of its components, each reference to an earlier
-    /// component described by its position: CHL has no binder in a tuple type.
+    /// A dependent tuple, each component a later one reads written with its name,
+    /// `{(i: A), (j: B(i)), C}` (`docs/chl-spec.md`, "Named components").
     fn dep_tuple(&mut self, components: &[(Option<Name>, Type)]) -> String {
+        let names: Vec<Option<String>> = components
+            .iter()
+            .enumerate()
+            .map(|(k, (name, _))| {
+                read_by_later(components, k).then(|| match name {
+                    Some(n) => self.binder(n, "c"),
+                    None => self.fresh("c"),
+                })
+            })
+            .collect();
+        self.written_components(components, &names)
+    }
+
+    /// The parameter list a function's `domain` is the product of, each parameter written
+    /// `name: T` where `names` gives it one and `T` otherwise: `(a: A, B)`, or `()` for none.
+    fn parameter_list(&mut self, domain: &Type, names: &[Option<String>]) -> String {
+        let parameters = if names.is_empty() {
+            Vec::new()
+        } else {
+            product_components(domain, names.len())
+        };
+        let parts = self.written_parts(&parameters, names, |n, ty| format!("{n}: {ty}"));
+        format!("({})", parts.join(", "))
+    }
+
+    /// The components of a tuple, each written `(name: T)` where `names` gives it one and `T`
+    /// otherwise; a later component's reference to an earlier one reads its name.
+    fn written_components(
+        &mut self,
+        components: &[(Option<Name>, Type)],
+        names: &[Option<String>],
+    ) -> String {
+        match self
+            .written_parts(components, names, |n, ty| format!("({n}: {ty})"))
+            .as_slice()
+        {
+            [one] => format!("{{{one},}}"),
+            parts => format!("{{{}}}", parts.join(", ")),
+        }
+    }
+
+    /// Each of `components` written as `named` writes a component `names` gives a name, and
+    /// as its type otherwise; a later component's reference to an earlier one reads its name.
+    fn written_parts(
+        &mut self,
+        components: &[(Option<Name>, Type)],
+        names: &[Option<String>],
+        named: impl Fn(&str, &str) -> String,
+    ) -> Vec<String> {
         let mut parts = Vec::with_capacity(components.len());
         let spelled = self.spelled.len();
-        for (position, (name, component)) in components.iter().enumerate() {
-            parts.push(self.ty(component));
-            let described = format!("‹position {position}›");
+        for ((name, component), written) in components.iter().zip(names) {
+            let ty = self.component(component);
+            parts.push(match written {
+                Some(written) => named(written, &ty),
+                None => ty,
+            });
             // A later component reads this one by index in a type and by name in a term.
+            let described = written.clone().unwrap_or_else(|| NOT_PRINTABLE.to_string());
             if let Some(name) = name {
                 self.spelled.push((name.clone(), described.clone()));
             }
-            self.binders.push(Some(described));
+            self.binders.push(Crossing::Whole(Some(described)));
         }
         self.binders.truncate(self.binders.len() - components.len());
         self.spelled.truncate(spelled);
-        format!("{{{}}}", parts.join(", "))
+        parts
     }
 
     /// A refinement predicate, at least as tight as `min`.
@@ -708,7 +894,7 @@ impl Printer {
                 if let Some(index) = name.pi_bound_index() {
                     let text = match (self.binders.len() as u32).checked_sub(index + 1) {
                         Some(i) => self.binders[i as usize]
-                            .clone()
+                            .reference(name.pi_bound_component())
                             .unwrap_or_else(|| NOT_PRINTABLE.to_string()),
                         None => OUTER_ARGUMENT.to_string(),
                     };
@@ -716,33 +902,39 @@ impl Printer {
                 }
                 let text = match (spelling(name), name) {
                     (Some(s), _) => s,
-                    // A `def`'s parameters, which it binds as one tuple.
-                    (None, _) if let Some(positions) = name.positions() => {
-                        format!("({})", positions.join(", "))
-                    }
                     // The binder the solver gives an application's expected function, which
-                    // the written type is the result of.
+                    // the written type is the result of: the variable the application passes,
+                    // where it passes one.
                     (
                         None,
                         Name::Synthetic {
-                            kind: SyntheticKind::SolverArg,
+                            kind: SyntheticKind::SolverArg(passed),
                             ..
                         },
-                    ) => OUTER_ARGUMENT.to_string(),
+                    ) => passed
+                        .as_deref()
+                        .and_then(spelling)
+                        .unwrap_or_else(|| OUTER_ARGUMENT.to_string()),
                     (None, _) => NOT_PRINTABLE.to_string(),
                 };
                 (Prec::Atom, text)
             }
-            TypedExprNode::BinOp { left, op, right } => {
+            TypedExprNode::BinOp {
+                left, op, right, ..
+            } => {
                 let l = self.expr_inner(left, env);
                 let r = self.expr_inner(right, env);
                 infix(op, l, r)
             }
-            TypedExprNode::UnaryOp(UnaryOpKind::Neg, operand) => (
+            TypedExprNode::UnaryOp(UnaryOpKind::Neg, operand, _) => (
                 Prec::Unary,
                 format!("-{}", self.expr(operand, Prec::Unary, env)),
             ),
-            TypedExprNode::UnaryOp(op @ (UnaryOpKind::Not | UnaryOpKind::NotRefined), operand) => (
+            TypedExprNode::UnaryOp(
+                op @ (UnaryOpKind::Not | UnaryOpKind::NotRefined),
+                operand,
+                _,
+            ) => (
                 Prec::Not,
                 format!("{} {}", unary_text(*op), self.expr(operand, Prec::Not, env)),
             ),
@@ -772,7 +964,7 @@ impl Printer {
             }
             TypedExprNode::Compose(stages) => match stages.as_slice() {
                 [source, stage] => match &stage.node {
-                    TypedExprNode::Lambda { param, body } => {
+                    TypedExprNode::Lambda { params, body } if let [param] = params.as_slice() => {
                         (Prec::Atom, self.comprehension(source, param, body, env))
                     }
                     _ => (Prec::Atom, NOT_PRINTABLE.to_string()),
@@ -799,6 +991,7 @@ impl Printer {
             TypedExprNode::Case {
                 scrutinee: None,
                 branches,
+                refuted,
             } if let [then, otherwise] = branches.as_slice()
                 && then.pattern.is_none()
                 && otherwise.pattern.is_none()
@@ -835,19 +1028,44 @@ impl Printer {
                     let outer: Env<'a> = env[..depth].to_vec();
                     return self.expr_inner(field, &outer);
                 }
-                // A position of a `def`'s parameter tuple is the parameter.
-                if let (TypedExprNode::Var(tuple), ProjKey::Index(i)) = (&argument.node, key)
-                    && let Some(parameter) = tuple.positions().and_then(|ps| ps.get(*i))
-                {
-                    return (Prec::Atom, parameter.to_string());
-                }
                 let target = self.expr(argument, Prec::Postfix, env);
                 (Prec::Postfix, format!("{target}.{key}"))
             }
-            TypedExprNode::Lambda { param, body } => {
+            // Each parameter reads its component of a built tuple, and one parameter the
+            // argument whole.
+            TypedExprNode::Lambda { params, body } => {
+                let parts: Vec<&'a Expr> = match (params.as_slice(), &argument.node) {
+                    ([_], _) => vec![argument],
+                    (params, TypedExprNode::Tuple(parts)) if parts.len() == params.len() => {
+                        parts.iter().collect()
+                    }
+                    _ => return (Prec::Atom, NOT_PRINTABLE.to_string()),
+                };
                 let mut inner = env.clone();
-                inner.push((&param.name, argument, env.len()));
+                for (param, part) in params.iter().zip(parts) {
+                    inner.push((&param.name, part, env.len()));
+                }
                 self.expr_inner(body, &inner)
+            }
+            // A method call inference has not resolved yet, as a predicate lowers one:
+            // `𝑥.m(𝑎…)`, its argument the receiver or the tuple of the receiver and the rest.
+            TypedExprNode::Method { name, args, .. } => {
+                let (receiver, rest) = match (&argument.node, *args) {
+                    (_, 0) => (argument, &[][..]),
+                    (TypedExprNode::Tuple(parts), _) if parts.len() == args + 1 => {
+                        (&parts[0], &parts[1..])
+                    }
+                    _ => return (Prec::Atom, NOT_PRINTABLE.to_string()),
+                };
+                let target = self.expr(receiver, Prec::Postfix, env);
+                let rest: Vec<String> = rest
+                    .iter()
+                    .map(|a| self.expr(a, Prec::Lowest, env))
+                    .collect();
+                (
+                    Prec::Postfix,
+                    format!("{target}.{name}({})", rest.join(", ")),
+                )
             }
             TypedExprNode::Apply {
                 function: contains,
@@ -920,6 +1138,24 @@ impl Printer {
                 Prec::Not,
                 format!("not {}", at_least(argument.written(), Prec::Not)),
             )),
+            // A constructor's observers, as a predicate writes them: `Option`'s by its methods
+            // `is_none` and `value`. Another type's constructors have no surface spelling.
+            TypedExprNode::Builtin(Builtin::CtorIs(c)) if c.decl.is_option() => {
+                let target = at_least(argument.written(), Prec::Postfix);
+                let is_none = format!("{target}.is_none()");
+                written(if c.ctor == crate::ccl::V_NONE.name() {
+                    (Prec::Postfix, is_none)
+                } else {
+                    (Prec::Not, format!("not {is_none}"))
+                })
+            }
+            TypedExprNode::Builtin(Builtin::CtorPayload(c)) if c.decl.is_option() => {
+                let target = at_least(argument.written(), Prec::Postfix);
+                written((Prec::Postfix, format!("{target}.value()")))
+            }
+            TypedExprNode::Builtin(Builtin::CtorIs(_) | Builtin::CtorPayload(_)) => {
+                written((Prec::Atom, NOT_PRINTABLE.to_string()))
+            }
             TypedExprNode::Proj(key) => match (argument, key) {
                 (Val::Tuple(mut parts), ProjKey::Index(i)) if *i < parts.len() => {
                     Some(parts.swap_remove(*i))
@@ -957,6 +1193,19 @@ impl Printer {
                 let (_, arg) = argument.written();
                 written((Prec::Postfix, format!("box({arg})")))
             }
+            // A primitive reads as a call of the `@Builtin def` that runs it, its argument the
+            // one parameter or the tuple of the parameters.
+            TypedExprNode::Builtin(Builtin::Primitive(p)) => {
+                let args = match argument {
+                    Val::Tuple(parts) => parts
+                        .into_iter()
+                        .map(|v| v.written().1)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    one @ Val::Written(..) => one.written().1,
+                };
+                written((Prec::Postfix, format!("{}({args})", p.spelling())))
+            }
             TypedExprNode::Builtin(_) => None,
             // A trait function that reads a collection as itself, as a loop source's
             // `elements` call does, is the collection the program wrote.
@@ -979,7 +1228,7 @@ impl Printer {
         };
         let target = self.expr(f, Prec::Postfix, env);
         let (_, arg) = argument.written();
-        let text = if fun_kind.resolved().is_data() {
+        let text = if self.with_ctx(|ctx| ctx.is_data(fun_kind)) {
             format!("{target}[{arg}]!")
         } else {
             format!("{target}({arg})")
@@ -1064,7 +1313,7 @@ fn infix(op: &BinOpKind, l: (Prec, String), r: (Prec, String)) -> (Prec, String)
     }
     let (own, lmin, rmin) = binop_prec(op);
     let (l, r) = (at_least(l, lmin), at_least(r, rmin));
-    (own, format!("{l} {} {r}", binop_text(op)))
+    (own, format!("{l} {} {r}", op.chl_sym()))
 }
 
 impl Prec {
@@ -1115,16 +1364,6 @@ fn unary_text(op: UnaryOpKind) -> &'static str {
     }
 }
 
-/// An operator's CHL spelling: [`BinOpKind::sym`], except xor, which CHL writes `^`, and
-/// string concatenation, which it writes `+`.
-fn binop_text(op: &BinOpKind) -> &'static str {
-    match op {
-        BinOpKind::BoolLogic(crate::ccl::LogicKind::Xor) => "^",
-        BinOpKind::Concat => "+",
-        _ => op.sym(),
-    }
-}
-
 /// `e` with the variables an environment binds followed to what they stand for, and the
 /// depth of the environment that is written in.
 fn resolve<'a>(mut e: &'a Expr, env: &Env<'a>) -> (&'a TypedExprNode, usize) {
@@ -1162,6 +1401,20 @@ fn project<'a>(
 fn spelling(name: &Name) -> Option<String> {
     let base = name.base();
     (!base.starts_with("__")).then(|| match name.home() {
+        // A member of a name the prelude binds is written through that name, as a module
+        // outside the std root writes it: `Option::some`, not `std::Option::some`.
+        Some(crate::ccl::names::Home::Import(shared))
+            if shared.arguments.is_empty()
+                && let (head, rest) = base.split_once("::").unwrap_or((base, ""))
+                && let Some(bare) =
+                    crate::ccl::load::prelude_name(shared.module.segments(), head) =>
+        {
+            if rest.is_empty() {
+                bare.to_string()
+            } else {
+                format!("{bare}::{rest}")
+            }
+        }
         Some(home) => format!("{home}::{base}"),
         None => base.to_string(),
     })
@@ -1174,7 +1427,10 @@ fn type_spellings(ty: &Type, out: &mut HashSet<String>) {
         Type::Param(p) => {
             out.insert(p.spelling.to_string());
         }
-        Type::Fun { name: Some(n), .. } => out.extend(spelling(n)),
+        Type::Fun {
+            binder: FunBinder::Whole(n),
+            ..
+        } => out.extend(spelling(n)),
         Type::Refinement(_, refinements) => {
             for r in refinements.iter() {
                 expr_spellings(&r.predicate, out);
@@ -1193,9 +1449,10 @@ fn expr_spellings(e: &Expr, out: &mut HashSet<String>) {
     match &e.node {
         TypedExprNode::Var(n) => {
             out.extend(spelling(n));
-            out.extend(n.positions().into_iter().flatten().map(ToString::to_string));
         }
-        TypedExprNode::Lambda { param, .. } => out.extend(spelling(&param.name)),
+        TypedExprNode::Lambda { params, .. } => {
+            out.extend(params.iter().flat_map(|p| spelling(&p.name)));
+        }
         _ => {}
     }
     e.walk_children(|c| expr_spellings(c, out));
@@ -1220,15 +1477,26 @@ impl fmt::Display for VariantArms {
     }
 }
 
+/// The `width` components of the product `domain`, each with the name a dependent tuple gives it.
+fn product_components(domain: &Type, width: usize) -> Vec<(Option<Name>, Type)> {
+    match domain.peel_refinements() {
+        Type::Tuple(ts) => ts.iter().map(|t| (None, t.clone())).collect(),
+        Type::DepTuple(cs) => cs.clone(),
+        other => unreachable!("a product of {width} components, got {other}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
     use std::rc::Rc;
 
-    use super::{NOT_PRINTABLE, OUTER_ARGUMENT, chl_type};
+    use super::{Closed, NOT_PRINTABLE, OUTER_ARGUMENT, chl_type};
+    use crate::ccl::Duplicate;
     use crate::ccl::lower::test_helpers::lower_type;
     use crate::ccl::{
-        BaseType, BinOpKind, Builtin, ChanLevel, CompareKind, Lit, LogicKind, Name, Refinement,
-        Type, TypedExpr,
+        BaseType, BinOpKind, Builtin, ChanLevel, CompareKind, FunKind, Lit, LogicKind, Name,
+        Refinement, Type, TypedExpr,
     };
 
     /// A type an annotation writes prints as an annotation, and that annotation lowers
@@ -1242,6 +1510,15 @@ mod tests {
     #[case("{a: Int, b: Bool}", "{a: Int, b: Bool}")]
     #[case("{`a{Int} | `b}", "{`a{Int} | `b}")]
     #[case("Option(Int)", "Option(Int)")]
+    #[case("{Option(Int) where _.is_none()}", "{Option(Int) where _.is_none()}")]
+    #[case(
+        "{Option(Int) where not _.is_none()}",
+        "{Option(Int) where not _.is_none()}"
+    )]
+    #[case(
+        "{Option(Int) where _.value() == 3}",
+        "{Option(Int) where _.value() == 3}"
+    )]
     #[case("{Int where _ > 0}", "{Int where _ > 0}")]
     #[case("{Int where _ > 0 and _ < 10}", "{Int where _ > 0 and _ < 10}")]
     // Two refinements of one base are one set, written nested in a fixed order.
@@ -1278,6 +1555,17 @@ mod tests {
         "forall (T) {T, T} => T requires r: Addable(T, T), r::Output <: T",
         "forall (T) {T, T} => T requires r: Addable(T, T), r::Output <: T"
     )]
+    // A parameter list is not a tuple, so each prints as written.
+    #[case("forall (T) (T, T) => T", "forall (T) (T, T) => T")]
+    #[case("() => Int", "() => Int")]
+    #[case(
+        "((Int => Int causes AffectWorld), Int) => Int",
+        "((Int => Int causes AffectWorld), Int) => Int"
+    )]
+    #[case(
+        "(a: Int, b: {Int where _ >= a}) => Int",
+        "(a: Int, b: {Int where _ >= a}) => Int"
+    )]
     fn a_written_type_prints_as_an_annotation_that_lowers_back(
         #[case] annotation: &str,
         #[case] printed: &str,
@@ -1291,6 +1579,21 @@ mod tests {
             ty.without_pi_names().to_string(),
             "{printed} lowers to the type it was printed from",
         );
+        let parameters = |t: &Type| {
+            let t = match t {
+                Type::Poly(p) => &p.body,
+                t => t,
+            };
+            match t.peel_refinements() {
+                Type::Fun { binder, .. } => binder.parameter_count(),
+                _ => None,
+            }
+        };
+        assert_eq!(
+            parameters(&again),
+            parameters(&ty),
+            "{printed} keeps its parameter list"
+        );
     }
 
     /// A form CHL has no spelling for is marked, never written in the checker's notation.
@@ -1300,6 +1603,13 @@ mod tests {
             chl_type(&Type::ChanDom(Name::raw("d"), ChanLevel(0))),
             NOT_PRINTABLE
         );
+    }
+
+    #[test]
+    fn a_collection_names_its_written_source_domain() {
+        let source = Type::DataSource(crate::ccl::SourceName::spelled("internal", "route::Reqs"));
+        let ty = Type::full_map_of(&mut Closed::default(), source, Type::Base(BaseType::String));
+        assert_eq!(chl_type(&ty), "route::Reqs |=> String");
     }
 
     fn int() -> Type {
@@ -1315,7 +1625,7 @@ mod tests {
     }
 
     fn int_lit(n: i64) -> TypedExpr {
-        TypedExpr::lit(Lit::Int(n)).with_ty(int())
+        TypedExpr::lit(Lit::int(n)).with_ty(int())
     }
 
     /// A predicate `λ` elimination wrote point-free reads as the expression it came from.
@@ -1363,10 +1673,10 @@ mod tests {
         );
     }
 
-    /// A dependent tuple is the tuple of its components, a read of an earlier one
-    /// described by its position.
+    /// A dependent tuple names each component a later one reads, as a program writes it
+    /// (`docs/chl-spec.md`, "Named components").
     #[test]
-    fn a_dependent_tuple_names_the_positions_it_reads() {
+    fn a_dependent_tuple_names_the_components_it_reads() {
         let i = Name::fresh("i");
         let at_i = TypedExpr::binop(
             elem(),
@@ -1375,7 +1685,40 @@ mod tests {
         );
         let ty = Type::dep_tuple(vec![(Some(i), int()), (None, refined(at_i))]);
         assert!(matches!(ty, Type::DepTuple(_)), "the premise: {ty}");
-        assert_eq!(chl_type(&ty), "{Int, {Int where _ == ‹position 0›}}");
+        assert_eq!(chl_type(&ty), "{(i: Int), {Int where _ == i}}");
+    }
+
+    /// A function of several parameters whose result reads them names them in its domain,
+    /// and a projection of the parameter tuple is the parameter it is.
+    #[test]
+    fn a_function_of_several_parameters_names_the_ones_its_result_reads() {
+        let (lo, x) = (Name::fresh("lo"), Name::fresh("x"));
+        let at_least_lo = TypedExpr::binop(
+            elem(),
+            BinOpKind::Compare(CompareKind::GreaterOrEq),
+            TypedExpr::var(lo.clone()).with_ty(int()),
+        );
+        let independent = Type::fun_of_params(
+            vec![
+                (lo.clone(), int()),
+                (x.clone(), refined(at_least_lo.duplicate())),
+            ],
+            int(),
+            FunKind::Compute,
+        );
+        assert_eq!(
+            chl_type(&independent),
+            "(lo: Int, x: {Int where _ >= lo}) => Int"
+        );
+        let ty = Type::fun_of_params(
+            vec![(lo, int()), (x, refined(at_least_lo.duplicate()))],
+            refined(at_least_lo),
+            FunKind::Compute,
+        );
+        assert_eq!(
+            chl_type(&ty),
+            "(lo: Int, x: {Int where _ >= lo}) => {Int where _ >= lo}"
+        );
     }
 
     /// A form only a diagnostic writes reads as CHL.

@@ -1,0 +1,47 @@
+# Integer functions beyond the operators: absolute value, sign, the larger and smaller of two `Int`s,
+# clamping, and the remainder of floor division.
+#
+# `std::math` declares no state and opens no source, so a module imports it
+# (docs/chl-spec.md, "9.7 Importing asserts a shareable module").
+#
+# Each function answers every argument of its parameter types, except `abs` of the least
+# `Int`: its absolute value is not representable
+# (docs/chl-spec.md, "Partiality is not yet defined [Open]").
+#
+# Example, the position of a value among `n` buckets, from `0` through `n - 1`:
+#
+#     import std::math
+#
+#     def bucket(value: Int, n: {Int where _ > 0}) => Int:
+#         math::mod(value, n)
+#
+# Status: implemented (docs/chl-spec.md, "7.10 Math").
+
+# Returns `n` without its sign: `abs(-3)` is `3`.
+@Builtin
+pub def abs(n: Int) => {Int where _ >= 0}
+
+# Returns `1` where `n` is positive, `-1` where it is negative, and `0` where it is `0`.
+pub def sign(n: Int) => {Int where _ >= -1 and _ <= 1}:
+    1 if n > 0 else (-1 if n < 0 else 0)
+
+# Returns the larger of `a` and `b`. `max` is the aggregate over a collection's elements, so the
+# function of two `Int`s is `max_of`.
+pub def max_of(a: Int, b: Int) => Int:
+    a if a >= b else b
+
+# Returns the smaller of `a` and `b`. `min` is the aggregate over a collection's elements, so the
+# function of two `Int`s is `min_of`.
+pub def min_of(a: Int, b: Int) => Int:
+    a if a <= b else b
+
+# Returns `n` where it is from `low` through `high`, `low` where `n` is below `low`, and `high`
+# where `n` is above `high`. Where `low` is above `high`, the result is `low`.
+pub def clamp(n: Int, low: Int, high: Int) => Int:
+    max_of(low, min_of(n, high))
+
+# Returns the remainder of floor division, as Python's `a % b`: the remainder is `0` or has
+# `b`'s sign, and its magnitude is less than `b`'s magnitude.
+# `mod(-7, 3)` is `2`; `mod(7, -3)` is `-2`. The result is representable for every nonzero divisor.
+@Builtin
+pub def mod(a: Int, b: {Int where _ != 0}) => Int

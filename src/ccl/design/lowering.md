@@ -9,42 +9,48 @@ subsequent `uniquify` pass assigns distinct identities to binders; see
 
 ## Lambda expressions and function definitions
 
-A one-parameter lambda lowers to one `Lambda`, such as `λ x → body`. An ordinary multi-parameter
-lambda or `def` also lowers to one `Lambda`. Its parameter is a fresh synthetic tuple name, and
-each use of a source parameter becomes a projection of that tuple. For a two-parameter function
-whose body is `x + y`, the result is `λ __arg_tuple_0 → __arg_tuple_0.0 + __arg_tuple_0.1`.
-A call `f(a, b)` packs its arguments and applies once: `(a, b) ▷ f`. A single-argument call
-applies its argument directly. Ordinary call targets must be names.
+A lambda or a `def` lowers to one `Lambda` over its parameter list, each parameter a named binder:
+`\x, y -> x + y` is `λ (x, y) → x + y` (`lower_params` in `lower/functions.rs`). The argument is the
+product of the parameters' types (`Type::params_domain`): one parameter binds the whole argument,
+several bind the components of a tuple, and none binds the unit. A call `f(a, b)` packs its
+arguments and applies once, `(a, b) ▷ f`; a single-argument call applies its argument directly, and
+a call with none applies the unit. A tuple holding the arguments is one value, so `f(p)` for a pair
+`p` is the same call. Ordinary call targets must be names.
 
-`LoweringContext::fresh_tuple_arg` gives each tuple parameter a distinct reserved name. The
-projection substitution traverses expression and type slots, including refinement predicates, and
-respects inner binders. Distinct reserved names prevent an outer tuple reference from being captured
-by a nested multi-parameter lambda. Substitution preserves each parameter occurrence's source site.
-Direct projection substitution avoids introducing `Let` bindings under the lambda. Such bindings
-would be lifted by `lambda_elim` into morphisms that current simplification does not reduce to the
-required bare projections.
+A parameter's annotation stays on its binding, and a later parameter's annotation may read an
+earlier parameter, which `uniquify` resolves with the parameters before it bound. A `def` output
+annotation inserts an annotated binding for `__output` inside the lambda body, so its refinement
+predicate can refer to the parameters. `opaque_output` renames the binder to the synthetic result
+binder it mints itself, so later passes read a lambda's result through one binder
+(`opaque_output::output_body`).
 
-Parameters with ordinary annotations retain those annotations on the lambda binding. For a tupled
-function, the binding carries a tuple of parameter annotations, with `Type::Hole` in unannotated
-positions. A `def` output annotation inserts an annotated binding for `__output` inside the lambda
-body. Its refinement predicate can therefore refer to function parameters. `opaque_output` renames
-the binder to the synthetic result binder it mints itself, so later passes read a lambda's result
-through one binder (`opaque_output::output_body`).
+A parameter the body writes, feeds or passes on with `&` borrows a place, which a `Mut(…)` or
+`Feed(…)` annotation states and the body's uses otherwise infer (`lower_params`). A mutable write
+and a feed keep the parameter
+name as their target, and inlining substitutes the place the caller lent for it from the call's
+argument list. A call lowers each argument as a value, except one written `&x`, which lowers to a
+`Borrow` of the place and bypasses the gate on reads outside a transaction that a value read takes
+(`lower_call_arg`).
 
-A function with a `Mut(…)` or `Feed(…)` parameter uses named, curried lambdas instead. A mutable
-write and a feed each keep the parameter name as their target; a tuple projection cannot be a
-`MutWrite` or `Feed` target. Calls to these functions use successive applications, so inlining can
-substitute the caller's mutable variable or channel at each named binder before lambda elimination.
-`Mut(…)` and `Feed(…)` parameter annotations stamp history types with inferred domains; a
-transactional `Mut(…, Txn)` parameter fixes its domain to `Txn`. Other parameters retain their
-annotations.
+Parameters with ordinary annotations retain those annotations on their binders. A `def` output
+annotation inserts an annotated binding for `__output` inside the lambda body. Its refinement
+predicate can therefore refer to function parameters. Once inference has checked the annotation,
+it renames the binding to a compiler output name
+(`opaque_output::canonicalize_written_result`), so `opaque_output::output_body` peels a written
+result as it peels the result binding `opaque_output` mints.
 
-The ordinary tuple shape prevents syntactic multi-argument functions from producing a nested
-lambda chain that `lambda_elim` would turn into `curry`. Explicitly nested lambdas can still
-produce that internal combinator and are not generally compilable through operator conversion.
-CHL has no built-in surface `curry` function.
-Function and lambda parameters must be nonempty. The parser rejects variadic, keyword-only, and
-default parameters.
+A call passing other than one argument lowers them as its argument list
+(`TypedExprNode::Arguments`), `f()` included, so that inference can tell it from a tuple passed as
+one argument (`docs/chl-spec.md`, "Parameter lists"). Inference types a lambda of other than one
+parameter as a function of their parameter list, its codomain reading each parameter by its name
+(`Type::fun_of_params`), and inlining substitutes the arguments of each call for them, so a lambda
+left past inlining binds one parameter, the form `lambda_elim` eliminates.
+The borrow checks after inference ([mutability.md](mutability.md#feed-is-a-ccl-type)) reject
+overlapping mutable borrows and callbacks that outlive their places. Deferred borrows are shared.
+
+Explicitly nested lambdas can still produce the internal `curry` combinator and are not generally
+compilable through operator conversion. CHL has no built-in surface `curry` function.
+The parser rejects variadic, keyword-only, and default parameters.
 
 ## Builtin calls
 
@@ -55,10 +61,14 @@ arity is refused. A call of the `Qualifier`-kind `summon` is refused: the parser
 `summon(T)::f` itself. Any other name, including a builtin of another kind, lowers as a call to a
 registered source when one has that name and as an ordinary application otherwise. An ordinary
 application with no arguments applies the callee to the unit, `f()` → `unit ▷ f`, and a function of
-no parameters binds the unit (`uncurry_params`). A `@Builtin` function of a std module's top level
-takes the body the compiler supplies for its path, a `Reading` node (`builtin_body`). The `with`
-block recognizes `begin`, and `sink_declaration` recognizes `http_serve` and `test_sink`, both
-through the same table.
+no parameters binds nothing of the unit (`lower_params`). A `@Builtin` function of a std module's
+top level takes the body the compiler supplies for its path (`builtin_body`): a `Reading` node for a
+function of no parameters ([ir.md, "Readings"](ir.md#readings)), and a primitive applied to the
+parameters for a function of one or more, typed by the declaration
+([ir.md, "Primitives"](ir.md#primitives)). The `with`
+block recognizes `begin`, and `sink_declaration` recognizes `test_sink`, both through the same
+table. A `@Builtin` type or value of `std::http::serve` takes what the compiler supplies for its
+path (`HttpBuiltin::supplied_by`).
 
 ## Generator functions and feed-only loops
 
@@ -74,8 +84,8 @@ it reads its source as a comprehension does, through `unbox`
 ([Projecting a sum's witness](collections.md#projecting-a-sums-witness)). The composition carries
 a data-function annotation. The comprehension phase indexes it by its position before inference,
 `λ 𝑟 → (𝑟 ▷ (source ▷ unbox)) ▷ (λ x → body)`, the form a comprehension's generator takes, so an
-element whose type reads its position, a group of a group-by, is typed under the loop's binder. A loop that feeds an existing defer handle needs no result binding. A loop with `yield`
-creates a result defer handle and replaces each `yield 𝑒` with a feed to that handle:
+element whose type reads its position, a group of a group-by, is typed under the loop's binder. A loop that feeds an existing feed place needs no result binding. A loop with `yield`
+creates a result feed place and replaces each `yield 𝑒` with a feed to that place:
 
 ```text
 def f(xs):
@@ -135,14 +145,15 @@ nested inside such a conditional is unsupported.
 bound to a minted name, and only then does each component pattern bind from the name its value
 is under, so `b, a = (a, b)` reads both old values.
 
-A tuple literal under a tuple pattern of the same length binds each element directly, at every
-depth of nesting, so the statement builds no tuple it only takes apart. Any other value is bound
-once to a minted name, and component `𝑖` reads its projection `.𝑖`. A feed handle projected out of
-a bound tuple literal whose every element is a literal, a source or a handle reaches `channelize`
-as an alias of its channel through the inline pass's tuple-projection rule (the module docs of
-`src/ccl/inline.rs`). A handle in any other tuple does not reach it
+A tuple literal under a tuple pattern of the same length binds each element directly, at every depth
+of nesting, so the statement builds no tuple it only takes apart. Any other value is bound once to a
+minted name, and component `𝑖` reads its projection `.𝑖`. A source product stores collection reads
+of Feeds. The inline pass splits a static product containing these reads into component bindings,
+retaining computed siblings once and keeping unrelated fields independent of a Feed's contents
+([optimization.md, "Functions held in products"](optimization.md#functions-held-in-products)).
+Writable references cannot be stored in source data structures
 ([mutability.md, "`Feed` is a CCL type"](mutability.md#feed-is-a-ccl-type);
-[chl-spec.md, "A deferred collection inside a data structure [Open]"](../../../docs/chl-spec.md#a-deferred-collection-inside-a-data-structure-open)).
+[chl-spec.md, "A deferred collection inside a data structure"](../../../docs/chl-spec.md#a-deferred-collection-inside-a-data-structure)).
 
 A `for` binder that is a pattern or `_` lowers as the loop over a minted name whose body starts
 with the assignment `𝑝 = 𝑒` (`ForPattern` in `lower/loops.rs`), so every loop site lowers a binder
@@ -160,25 +171,35 @@ the two is an error. Feed and define expressions have type `Unit`.
 
 | CHL | Lowered role |
 |---|---|
-| `x: Feed(V)` | Bind a `Defer` handle |
+| `x: Feed(V)` | Bind the feed place a `Defer` declares |
 | `x << value` | Add a `Feed(x, value)` contribution |
 | `x <<= value` | Add the sole `Define(x, value)` contribution |
 
-`x: Feed(V)` becomes `let x : Feed(V) = Defer in body`, the `Defer` imaging the annotation
-(`feed_declaration` in `lower/stmts.rs`). A declaration with any other annotation is refused, since
-only a feed is introduced with no value. A feed or define in statement position is sequenced through
-`ExprStmt`. A function of several parameters substitutes a projection of its argument tuple for each
-parameter, but binds one its body feeds to that projection (`uncurry_params`), since a feed targets
-a name. Inlining folds a projection of a tuple literal holding a feed handle to its element, so the
-binding becomes an alias of the handle the caller passed. A top-level
-`𝑝 = http_serve(port, method, path)` binds `𝑝` to the tuple `(Source(requests), responses)`, where
-`responses` names a `Defer` that a `let` around the statement binds. Both names are minted from the
-route, and `responses` is the sink's name for compilation, so the program's sink record reads the
-channel whatever `𝑝` binds.
+`x: Feed(V)` becomes `let x : Feed(V) = Defer in body`, the `Defer` imaging the annotation.
+A declaration with any other annotation requires an initializer. Feed and define statements
+sequence through `ExprStmt`. A borrowed parameter is a named binder, so inlining substitutes the
+place the caller lent for it.
+
+`run std::http::serve(…) as server` instantiates the embedded route module. Its `@Builtin`
+declarations read the route's address off the module's `const` parameters `port`, `method` and
+`path`: `@Builtin type Reqs` is an alias of the route's source-domain type, spelled `Reqs`,
+`_requests` binds a `Source`, and `_responses` a response `Defer`. Sink registration records the
+response declaration. `respond(values: Reqs |=> http::Response)` defines
+that response data function with `<<=`. The importable `std::http` module declares the shared
+nominal values and pure helpers.
+
+Linking instantiates route source names in expressions and types, including exported aliases
+and quoted predicates. Module interfaces retain route templates for that substitution. A nested
+run over outer constant parameters retains a symbolic template until its enclosing run supplies
+the address. Checking a module uses unopened sources; only linking a concrete root opens routes.
+The exported `Reqs` alias consequently names the same source domain as the run's requests.
+Renaming a source for a run prefixes its type's spelling with the run's name, so a diagnostic
+prints `server::Reqs` (`SourceName`).
 
 `out = test_sink()` binds a response `Defer` to a `TestSink` registered by the test through
-`GlobalContext::register_test_sink`. This form exists only under `cfg(test)`. `sink_declaration` in `lower/sinks.rs` recognizes both sink declarations; non-top-level
-blocks reject them because the program's sink record reads only top-level bindings.
+`GlobalContext::register_test_sink`. This form exists only under `cfg(test)`. `sink_declaration`
+in `lower/sinks.rs` recognizes it; non-top-level blocks reject it, and a nested `@Builtin`, because
+the program's sink record reads only top-level bindings.
 
 ### The `channelize` step (feed channelization)
 
@@ -188,18 +209,18 @@ loops, so channelization handles them like feeds from other expressions. It elim
 `Feed`, `Define`, and `ExprStmt` before downstream passes run.
 
 For each cluster of consecutive defer bindings, channelization extracts its feeds or define from the
-cluster body and builds a channel expression for each handle. Multiple feeds combine with `Copair`
-(`++`), each contribution under its feed's site's tag ([sites.md](sites.md#channel-tags)). Feeds
-inside iteration retain their iteration context. An extracted feed takes a copy of each binding it
-reads in the scope it leaves: a `let`, or a channel group, which is what a feed declared beneath the
-extracted one, as in a loop body, has become by then. A recurrence group is not copied. A multi-arm
-feeding `Case` inside a loop produces a refined-source channel for each feeding arm. A guarded
-feeding `Case` outside iteration uses a one-shot lift, and a feeding `match` arm there feeds through
-its tag's projection of the scrutinee. The cluster becomes a mutually scoped `Feed`-kind `LetRec`.
-Recognition later orders an acyclic group as `Let` bindings; an unguarded cycle between channels is
-rejected.
+cluster body and builds a channel expression for each feed place. Multiple feeds combine with
+`Copair` (`++`), each contribution under its feed's site's tag ([sites.md](sites.md#channel-tags)).
+Feeds inside iteration retain their iteration context. An extracted feed takes a copy of each
+binding it reads in the scope it leaves: a `let`, or a channel group, which is what a feed declared
+beneath the extracted one, as in a loop body, has become by then. A recurrence group is not copied.
+A multi-arm feeding `Case` inside a loop produces a refined-source channel for each feeding arm. A
+guarded feeding `Case` outside iteration uses a one-shot lift, and a feeding `match` arm there feeds
+through its tag's projection of the scrutinee. The cluster becomes a mutually scoped `Feed`-kind
+`LetRec`. Recognition later orders an acyclic group as `Let` bindings; an unguarded cycle between
+channels is rejected.
 
-`channelize` also lifts defer-returning bindings and substitutes aliases that carry defer handles.
+`channelize` also lifts defer-returning bindings and substitutes aliases that carry feed places.
 It drops the `ExprStmt` nodes after their feed contributions have been extracted. The
 [mutability design](mutability.md) records the phase order; `channelize.rs` documents its
 extraction cases and structural errors.
@@ -208,11 +229,11 @@ extraction cases and structural errors.
 
 Inference checks `Defer`, `Feed`, and `Define` on the source-shaped tree. A defer has a transient
 `Feed` history type with rigid domain `ChanDom(d)`, and each contribution is constrained to its
-handle. The domain name lets consumers type against the handle before the channel is assembled.
+feed place. The domain name lets consumers type against the place before the channel is assembled.
 Channelization stamps constructed nodes from their typed children, then substitutes each rigid
 name with its assembled domain and erases the `Feed` history wrapper. This does not require a
 second inference pass. The strict post-channelization type check verifies the result. See
-[Feed handles as invariant histories](type-inference.md#feed-handles-as-invariant-histories).
+[Feed places as invariant histories](type-inference.md#feed-places-as-invariant-histories).
 
 For a structured mutation loop, `emit_for` checks that the source is a function, binds its domain to
 the loop's position and its codomain at the position to the loop target, and checks the body as a
@@ -252,9 +273,9 @@ exception elimination can give the loop state it adds ([ir.md](ir.md#exceptions)
 
 A variant constructor becomes `VariantCtor(tag, payload)`. A bare `` `tag `` and `` `tag() ``
 both supply a `unit` payload. The payload can be a tuple or record, using ordinary term syntax.
-`Option(T)` names the compiler-provided nominal type, built by `Option::some` and `Option::none`
-([nominal-types.md](nominal-types.md#the-compiler-provided-option)); the backtick tags `` `some ``
-and `` `none `` are ordinary tags that build a structural variant.
+`Option(T)` names the nominal type `std` declares, built by `Option::some` and
+`Option::none` ([nominal-types.md](nominal-types.md#option-in-std)). The backtick tags
+`` `some `` and `` `none `` are ordinary tags that build a structural variant.
 
 `match 𝑠` becomes a `Case` with a scrutinee and one `Branch` per arm. Tagged branches carry a
 `Pattern(tag, binding, empty_payload)` and a literal `true` guard. A named payload binds its name.
@@ -278,6 +299,8 @@ scrutinee tags to arm tags; surplus arm tags are valid. The fan-out for a `match
 combines restrictions on the same domain with
 `DisjointJoin`, as distinguished from `Copair` in
 [ir.md](ir.md#copair-and-disjointjoin--two-collection-combining-operations-not-one).
+Each restriction reads the scrutinee. With more than one arm, a scrutinee other than the lambda's
+parameter or a variable is first bound to a variable, `let 𝑠 = scrut in …`, so it is computed once.
 
 Pruning against the scrutinee read alone can remove tags still present in the enclosing lambda's
 domain: specialization may narrow the read without narrowing that parameter. The resulting body
@@ -291,6 +314,8 @@ A scalar `match` in value position compiles to a one-shot driver. Each tagged ar
 driver through `variant_project(tag)`, evaluates its body on the surviving payload, and combines
 the arms with `Copair`. `final_or_default` extracts the resulting scalar. The scrutinee enters
 each arm through `const(𝑠)`; it is not the input to the `iterate` driver, which accepts no input.
+With more than one tagged arm, a scrutinee that is not a variable is first bound to one, so the
+arms read one computation of it.
 The corresponding scalar guarded `if` uses guard restrictions and first-match complements instead of
 tag projections. A single tagged arm needs no union. `variant_project` takes its payload extent
 from its own type, which is available even when the scrutinee cannot carry that tag.
@@ -351,9 +376,7 @@ declared"](ir.md#type-aliases-resolve-where-they-are-declared)).
 
 `with_block_type_aliases` snapshots and restores the alias map around nested blocks. Top-level
 recovery declares aliases directly and collects their errors so other statements can still be
-checked; nested block lowering stops at the first alias error. The declaration scan precedes any
-block-entry pass that lowers an annotation, including `pre_register_txn_decls`. This order lets a
-transactional `Mut(Cents, Txn)` declaration resolve `Cents` before transaction registration.
+checked. Nested block lowering stops at the first alias error.
 
 ## Names lowering resolves
 
@@ -373,9 +396,8 @@ as written there, and the span of the declaration the name resolves to.
 | a type a `use` item brings in: `T` in `x: T` after `use m::T`, and `F` after `use m::T as F` | `T`'s declaration in `m` | `type_alias`, from the `name_span` `Reached::Type` carries, or `resolved_nominal`, from `used_nominal`'s `NominalDecl.span` |
 
 A span names its file, so a target in another module's file resolves there. A name with no
-declaration in any source has no row: `Int` and the other built-in types, the compiler-provided
-`Option`, whose `NominalDecl.span` is empty, and a type parameter or alias the compiler declares
-for itself, such as a trait instance's variables.
+declaration in any source has no row: `Int` and the other built-in types, and a type parameter or
+alias the compiler declares for itself, such as a trait instance's variables.
 
 A `use` type name resolves into the module that declares the type, for an import's `use` clause
 and a run's alike. `TypeMember.name_span` is where a module writes an alias's name, and
@@ -458,6 +480,15 @@ module's member. `refuse_module_syntax` (`ccl/lower/module_syntax.rs`) walks the
 every block and every expression, and reports one `LoweringError::Unsupported` per construct, and
 the module lowers nothing when it reports. A path with a capitalized qualifier segment,
 `Price::discounted`, is refused as a method reference rather than as module syntax
-([chl-spec.md](../../../docs/chl-spec.md), "6.8 Nominal types and methods [Decided]"). A module that
+([chl-spec.md](../../../docs/chl-spec.md), "6.8 Nominal types and methods"). A module that
 uses refused syntax therefore reports only those refusals, and none of the lowering errors its
 other statements would raise.
+
+### Sink domain contracts
+
+A sink retains its required input domain independently of the inferred response expression.
+Inference defers comparisons against rigid Feed channel domains until channelization assembles
+their contributions. After that substitution, the compiler compares the sink's actual and
+required domains in both directions using the existing subtype solver. A partial Feed cannot
+satisfy an HTTP route's complete response contract by passing through the deferred comparison.
+A domain mismatch is a source-attributed compilation error before operator conversion.

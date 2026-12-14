@@ -3,9 +3,10 @@
 // ---------------------------------------------------------------------------
 
 use crate::ccl::ccl_utils::TermMemo;
-use crate::ccl::infer::api::RelatedPositions;
+use crate::ccl::expr::CallObligation;
 use crate::ccl::infer::solver::PolyScheme;
-use crate::ccl::infer::solver::traits::{Assoc, Trait};
+use crate::ccl::infer::solver::Solver;
+use crate::ccl::infer::solver::traits::{Assoc, StdTrait, Trait};
 use crate::ccl::infer::{InferError, LocatedInferError};
 use crate::ccl::provenance::NodeId;
 use crate::ccl::{Expr, Name, Type, TypedBinding};
@@ -45,15 +46,6 @@ pub(super) enum MethodCallsEnd {
     Failed,
 }
 
-/// The written argument an A-normalization temp names, before reading mutable variables.
-#[derive(Clone)]
-pub(super) enum TempNames {
-    /// A source variable, by name and at its own type rather than the type of its read value.
-    Variable(Name, Type),
-    /// A computed expression, which supplies no variable to pass by reference.
-    Computed,
-}
-
 /// The operations a typing rule needs from its surrounding pass.
 ///
 /// Each per-node rule (`emit_apply`, `emit_let`, …) is written once against
@@ -66,7 +58,7 @@ pub(super) enum TempNames {
 ///
 /// Implemented by [`InferCtx`](super::context::InferCtx) (Emit)
 /// and [`CheckCtx`](super::check::CheckCtx) (Check).
-pub(super) trait Typing {
+pub(super) trait Typing: crate::ccl::infer_var::TelescopeWalk + Sized {
     /// The node whose typing rule is currently running — the blame for any error
     /// raised under it. Emit maintains it in
     /// [`emit_node`](super::emit::emit_node), Check in `check_node`; both set it
@@ -88,12 +80,7 @@ pub(super) trait Typing {
     /// being fail-fast — an accumulating pass gets the same per-error blame for
     /// free (this is how the coalesce walk and Check mode both get theirs).
     fn raise(&self, error: InferError) -> LocatedInferError {
-        LocatedInferError {
-            error,
-            node_id: self.current_node(),
-            also: Box::default(),
-            related: RelatedPositions::default(),
-        }
+        LocatedInferError::new(error, self.current_node())
     }
 
     /// Record `error` and continue past the statement that raised it, or return
@@ -121,15 +108,6 @@ pub(super) trait Typing {
         reads_before: usize,
     ) -> Result<(), LocatedInferError>;
 
-    /// Record what the A-normalization temp `temp` names ([`super::emit::written_variable`]),
-    /// for a pass-by-reference argument the temp is.
-    fn note_temp(&mut self, temp: &Name, written: TempNames);
-
-    /// What [`Self::note_temp`] recorded for `temp`. Every A-normalization temp is recorded
-    /// by its `let` before its body is emitted, in both Emit and Check mode. A missing
-    /// record violates that ordering invariant.
-    fn temp_written(&self, temp: &Name) -> Option<TempNames>;
-
     /// Pass over a statement whose expression is the [`Error`](crate::ccl::TypedExprNode::Error)
     /// stand-in for one that failed in an earlier run ([`super::run_with_params`]): it is
     /// typed as a failed statement is, reporting nothing, and counts toward
@@ -145,6 +123,13 @@ pub(super) trait Typing {
     /// resolves no method calls, so it answers `false`.
     fn binds(&self, name: &Name) -> bool;
 
+    /// Whether `name` is a place variable, a declared `Mut` or `Feed` or a parameter that
+    /// borrows, which a borrow of a path from it asks before the path is typed. Check meets no
+    /// such borrow, since emission refuses it, so it answers `false`.
+    fn binds_place(&self, name: &Name) -> bool;
+
+    fn is_root_cell(&self, name: &Name) -> bool;
+
     /// How many errors emission has recovered from so far ([`Self::recover`]), reported
     /// or not. A statement recovered from leaves its nodes untyped. Check returns the
     /// error rather than recovering, so it answers `0`.
@@ -155,6 +140,33 @@ pub(super) trait Typing {
     /// constraints and writing its inferred type onto the child node.
     fn subexpr(&mut self, child: &mut Expr) -> Result<Type, LocatedInferError>;
 
+    /// [`Self::subexpr`] in a position that reads `child`'s value where `reads` holds. A `let`
+    /// passes the read on to its body ([`emit_let`](super::emit::emit_let)), so it reaches the
+    /// mention whose value the position reads, which records the read while it is under emission
+    /// ([`Self::record_read`]). Check records no read.
+    fn subexpr_reading(
+        &mut self,
+        child: &mut Expr,
+        _reads: bool,
+    ) -> Result<Type, LocatedInferError> {
+        self.subexpr(child)
+    }
+
+    fn read_value_type(&self, ty: &Type) -> Type {
+        ty.read_value_type().clone()
+    }
+
+    fn prepare_place_read(
+        &mut self,
+        _parameter: &TypedBinding,
+        _ty: &Type,
+    ) -> Result<(), LocatedInferError> {
+        Ok(())
+    }
+
+    /// The solver of this typing run: what is recorded on the variables it mints.
+    fn solver(&mut self) -> &mut Solver;
+
     /// A fresh existential type variable at the current level.
     fn fresh(&mut self) -> Type;
 
@@ -162,7 +174,7 @@ pub(super) trait Typing {
     /// binders that kind may have ([`crate::ccl::InferVar::may_name_witness`]).
     fn fresh_part(&mut self, kind: &crate::ccl::ty::FunKind) -> Type {
         let t = self.fresh();
-        crate::ccl::InferVar::place_parts_under(&t, kind);
+        crate::ccl::InferVar::place_parts_under(self.solver(), &t, kind);
         t
     }
 
@@ -193,9 +205,10 @@ pub(super) trait Typing {
     /// whole reason this is a `Typing` method rather than a shared rule body. Emit's
     /// operands are usually still unresolved variables, so it records an obligation
     /// that discharges as bounds arrive. Check runs after inference on concrete
-    /// types, so it decides immediately — and must, because there is no
-    /// [`InferArena`](super::api::InferArena) there to break an obligation's
-    /// reference cycle.
+    /// types, so it decides immediately.
+    ///
+    /// Also gives back the obligation recorded, for the operator's node to hold; Check
+    /// records none.
     fn require_trait(
         &mut self,
         trait_: Trait,
@@ -203,7 +216,22 @@ pub(super) trait Typing {
         operand_types: &[&Type],
         assoc: Option<Assoc>,
         at: &dyn Fn() -> String,
-    ) -> Result<Option<Type>, LocatedInferError>;
+    ) -> Result<(Option<Type>, CallObligation), LocatedInferError>;
+
+    /// The trait `std` declares as `named`, in the program being typed.
+    fn std_trait(&self, named: StdTrait) -> Trait;
+
+    /// Require `std::txn::Realm(realm)` of a cell's or a block's realm, the default realm's
+    /// included. `at` names the cell or the block, the subject of a failed obligation's message.
+    /// Check reads the realm inference already established.
+    fn require_realm(
+        &mut self,
+        _realm: &Type,
+        _node: NodeId,
+        _at: &dyn Fn() -> String,
+    ) -> Result<(), LocatedInferError> {
+        Ok(())
+    }
 
     /// [`require_trait`](Self::require_trait) for an operator whose result is the associated
     /// type `assoc` refined by a predicate built from its operands: the type deposited there
@@ -218,12 +246,17 @@ pub(super) trait Typing {
         assoc: Assoc,
         refinement: crate::ccl::RefinementTemplate,
         at: &dyn Fn() -> String,
-    ) -> Result<Type, LocatedInferError>;
+    ) -> Result<(Type, CallObligation), LocatedInferError>;
 
     /// Normalize a user annotation / binder type into a solver-ready `Type`
     /// (holes → fresh vars; refinements kept). See
     /// [`InferCtx::normalize_annotation`](super::context::InferCtx::normalize_annotation).
     fn normalize(&mut self, ann: &Type) -> Type;
+
+    /// Normalize a function kind lowering wrote, as [`Self::normalize`] normalizes a function
+    /// annotation's: what a cast's target states.
+    fn normalize_fun_kind(&mut self, fun_kind: &crate::ccl::ty::FunKind)
+    -> crate::ccl::ty::FunKind;
 
     /// Emit constraints for any refinement predicate carried on a binder/param
     /// annotation, so a **fresh bare** predicate (`{D | __elem …}` from lowering —
@@ -234,6 +267,17 @@ pub(super) trait Typing {
     /// `restrict`/`iterate`) as bare `__elem`-Bool ones. Mirrors the Emit-only
     /// node-annotation predicate handling in [`emit_node`](super::emit::emit_node).
     fn type_annotation_predicates(&mut self, ty: &mut Type) -> Result<(), LocatedInferError>;
+
+    /// Run `f`, which types a refinement predicate of a written type. What the predicate requires
+    /// is required wherever the type stands, and it causes nothing
+    /// (`src/ccl/design/type-inference.md`, "Capabilities on every expression"). Check records
+    /// no capabilities.
+    fn in_written_type<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R
+    where
+        Self: Sized,
+    {
+        f(self)
+    }
 
     /// The type a refinement's element is bound at while its predicate is typed:
     /// `base` with each declared type parameter replaced by the one the open `Poly`
@@ -274,9 +318,14 @@ pub(super) trait Typing {
     where
         Self: Sized;
 
-    /// Close the innermost `Poly` [`open_poly`](Self::open_poly) opened, once its
-    /// binding's right-hand side and annotation are checked.
-    fn close_poly(&mut self, poly: &crate::ccl::ty::PolyType);
+    /// Close the innermost `Poly` after checking its definition. A complete definition
+    /// deposits its families' held answers. A failed definition discards them
+    /// (`src/ccl/design/type-parameters.md`, "Obligations under assumptions").
+    fn close_poly(
+        &mut self,
+        poly: &crate::ccl::ty::PolyType,
+        complete: bool,
+    ) -> Result<(), LocatedInferError>;
 
     /// Run `f` with the demand of every edge it draws stated at `origin`, when there is
     /// one, rather than at the node under emission: a type parameter's bound or a
@@ -316,6 +365,64 @@ pub(super) trait Typing {
     where
         Self: Sized;
 
+    /// Run `f` over a function body, or a run's top level, with the opaque binders it binds
+    /// entered ([`crate::ccl::infer_var::body_opaque_binders`]). A type crossing one of them keeps
+    /// its name, as it crosses the opaque binder's own `let`.
+    fn under_opaque_binders<R>(&mut self, names: &[Name], f: impl FnOnce(&mut Self) -> R) -> R {
+        self.under_binders(names, f)
+    }
+
+    /// Run `f` with `facts` holding in the scope, in addition to those already there: what a
+    /// refinement query under them assumes ([`ScopeEnv::facts`]). A `match` arm's facts about
+    /// the value it matched are the case (`src/ccl/design/type-inference.md`, "Arm facts").
+    ///
+    /// [`ScopeEnv::facts`]: crate::ccl::infer::solver::smt::ScopeEnv::facts
+    fn assuming<R>(&mut self, facts: Vec<Expr>, f: impl FnOnce(&mut Self) -> R) -> R
+    where
+        Self: Sized;
+
+    /// Run `f` with every read of `name` typed at its type refined by `refinements`: a
+    /// `match` arm's narrowing of the value it matched (`src/ccl/design/type-inference.md`,
+    /// "Arm facts"). Check reads the type inference recorded on each read, so it narrows
+    /// nothing itself.
+    fn narrowing<R>(
+        &mut self,
+        name: &Name,
+        refinements: Vec<crate::ccl::Refinement>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R
+    where
+        Self: Sized,
+    {
+        let _ = (name, refinements);
+        f(self)
+    }
+
+    /// Whether the scope's binders and facts, with `facts` added, are contradictory: whether
+    /// no value reaches a position where `facts` hold. An arm of a `match` the value's
+    /// refinement rules out is such a position (`src/ccl/design/type-inference.md`,
+    /// "Unreachable arms").
+    ///
+    /// `recorded` is whether the `Case` records the arm as refuted. A derivation that decides
+    /// no refinement answers it in place of a proof.
+    fn refutes(&mut self, facts: Vec<Expr>, recorded: bool) -> bool;
+
+    /// Enter one parameter of the lambda whose parameters `group` names, the first of them:
+    /// a contribution through any parameter crosses the whole signature. Ordinary lexical
+    /// binders use `scoped` directly.
+    fn scoped_parameter<R>(
+        &mut self,
+        parameter: &TypedBinding,
+        _group: &Name,
+        ty: &Type,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R
+    where
+        Self: Sized,
+    {
+        self.scoped(&parameter.name, ty, f)
+    }
+
     /// `ty`, a morphism reached with an input of type `incoming`, instantiated for it where
     /// it is a generalized type (`src/ccl/design/type-parameters.md`, "Generalized types").
     /// Emission runs before any pass lifts a use, so it meets none.
@@ -353,8 +460,9 @@ pub(super) trait Typing {
     fn function_body<R>(
         &mut self,
         recorded: &Type,
-        f: impl FnOnce(&mut Self) -> R,
-    ) -> (R, crate::ccl::capabilities::Capabilities)
+        _binder: &crate::ccl::FunBinder,
+        f: impl FnOnce(&mut Self) -> Result<R, LocatedInferError>,
+    ) -> Result<(R, crate::ccl::capabilities::Capabilities), LocatedInferError>
     where
         Self: Sized,
     {
@@ -362,7 +470,7 @@ pub(super) trait Typing {
             Type::Fun { capabilities, .. } => capabilities.clone(),
             _ => crate::ccl::capabilities::Capabilities::none(),
         };
-        (f(self), capabilities)
+        Ok((f(self)?, capabilities))
     }
 
     /// The capabilities of the composition of `parts`, a chain whose own type is `recorded`.
@@ -385,9 +493,10 @@ pub(super) trait Typing {
     fn note_result(&mut self, _ty: &Type, _returned: NodeId) {}
 
     /// Note that a write (or, with `appends`, an append) of the node being emitted hands a
-    /// value to `target`, whose type is `ty`: a function `target` holds may not require or
-    /// cause anything naming a variable whose scope ends before `target`'s. Check notes
-    /// nothing.
+    /// value of type `ty` to `target`: a function the value holds may not require or cause
+    /// anything naming a variable whose scope ends before `target`'s. The value's type, not the
+    /// target's: a capability naming a variable stops at a capability variable minted outside
+    /// its scope, which the target's are. Check notes nothing.
     fn note_handed_out(&mut self, _target: &Name, _ty: &Type, _appends: bool) {}
 
     /// How many links of associated effect types wait on their obligations
@@ -413,8 +522,9 @@ pub(super) trait Typing {
     /// scope: a mutable variable for `Write` and `Read`, a feed for `Append`. Check has refused
     /// nothing by then.
     fn check_written(
-        &self,
+        &mut self,
         _effects: &crate::ccl::capabilities::Capabilities,
+        _binder: &crate::ccl::FunBinder,
     ) -> Result<(), LocatedInferError> {
         Ok(())
     }
@@ -424,14 +534,38 @@ pub(super) trait Typing {
     /// nothing.
     fn record_capability(&mut self, _item: crate::ccl::capabilities::Capability) {}
 
-    /// Record that writing `name` requires `Transaction`, when it is a transactional
-    /// mutable variable. Check records nothing.
-    fn record_transactional_access(&mut self, _name: &Name) {}
+    /// Record that writing `name` requires `Transaction`, when it is a root
+    /// cell. Check records nothing.
+    fn record_cell_access(&mut self, _name: &Name) {}
 
-    /// Record what reading the mutable variable `name` as a value requires, on `mention`, the
-    /// variable's mention: a position in its history, `Read(name)`, and `Transaction` too for a
-    /// transactional one. Check records nothing.
-    fn record_read(&mut self, _name: &Name, _mention: &Expr) {}
+    /// Record what reading the mutable variable `name` as a value requires, on the node under
+    /// emission, the variable's mention: `Transaction` for a transactional one, and the region
+    /// of `Read(name)` its uses select, once they are emitted ([`super::selection`]). Check
+    /// records nothing.
+    fn record_read(&mut self, _name: &Name) {}
+
+    /// Take the read selection the node with id `operand` yields as it leaves emission, until
+    /// [`Self::taken_selection`] ([`super::selection`]). Check follows no reads.
+    fn take_selection_from(&mut self, _operand: NodeId) {}
+
+    /// The selection taken since the matching [`Self::take_selection_from`].
+    fn taken_selection(&mut self) -> Option<super::selection::Selection> {
+        None
+    }
+
+    /// Run `f`, which emits the body of a `let` of `binding`, with `binding` a copy of
+    /// `selection`, the read selection its right-hand side yielded. Check follows no reads.
+    fn with_read_copy<R>(
+        &mut self,
+        _binding: &TypedBinding,
+        _selection: Option<super::selection::Selection>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R
+    where
+        Self: Sized,
+    {
+        f(self)
+    }
 
     /// Record that the `Defer` whose rule is running binds a sink, when lowering marked it
     /// one, which causes `AffectWorld` (`docs/chl-spec.md`, "Output outside the program"). Check
@@ -444,7 +578,13 @@ pub(super) trait Typing {
 
     /// Record that `name`, just bound at `ty`, is a mutable variable its scope declares
     /// rather than a parameter, whose history would be its argument's.
-    fn declare_mutable(&mut self, _name: &Name, _ty: &Type) {}
+    fn declare_mutable(
+        &mut self,
+        _name: &Name,
+        _ty: &Type,
+        _storage: Option<crate::ccl::StorageKind>,
+    ) {
+    }
 
     /// Run `f` as the expression of the statement `node`, whose value is discarded. Emit
     /// collects what the expression causes, the enclosing function's own variables included,
@@ -484,7 +624,7 @@ pub(super) trait Typing {
     /// `positions` have no order, or `None` to keep the error inference raised. Check keeps
     /// it.
     fn unordered_loop(
-        &self,
+        &mut self,
         _node: NodeId,
         _source: NodeId,
         _positions: &Type,
@@ -516,7 +656,12 @@ pub(super) trait Typing {
     /// Run `f` as the body of a `with begin():` block, which supplies `Transaction` to
     /// what it calls. A block in value position (`valued`) is not inert when it causes nothing:
     /// its value is the snapshot it reads.
-    fn transaction_body<R>(&mut self, _valued: bool, f: impl FnOnce(&mut Self) -> R) -> R
+    fn transaction_body<R>(
+        &mut self,
+        _domain: &Type,
+        _valued: bool,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R
     where
         Self: Sized,
     {
@@ -535,14 +680,14 @@ pub(super) trait Typing {
     /// [`should_generalize`](super::context::should_generalize)).
     /// Emit answers from the definition and level; Check always returns `false`
     /// (it never generalizes).
-    fn is_generalizable(&self, def: &Expr) -> bool;
+    fn is_generalizable(&mut self, def: &Expr) -> bool;
 
     /// The error a generalized definition named `name` raises on its own, blamed on the
     /// `let` that binds it: its type does not resolve, whatever any use supplies
     /// (`src/ccl/design/type-inference.md`, "Checking a definition alone"). Asked where a
     /// call of it fails, so the definition's error is reported rather than the call's.
     /// Check has none to report.
-    fn definition_alone_error(&self, name: &Name) -> Option<LocatedInferError>;
+    fn definition_alone_error(&mut self, name: &Name) -> Option<LocatedInferError>;
 
     /// Note `ty`, the type the generalized binding `name` is bound at, while its
     /// scheme is live, for a module check that reports its public members'
@@ -554,10 +699,7 @@ pub(super) trait Typing {
     /// call's obligation now selects an instance whose functions are a group being emitted,
     /// emit that function first, so the group binds it before the function calling it
     /// (`src/ccl/design/type-inference.md`, "Trait functions"). Check has no group.
-    fn bind_instance_function_called(
-        &mut self,
-        _function: NodeId,
-    ) -> Result<(), LocatedInferError> {
+    fn bind_instance_function_called(&mut self, _function: &Expr) -> Result<(), LocatedInferError> {
         Ok(())
     }
 
@@ -821,6 +963,12 @@ pub(super) trait Typing {
         at: &dyn Fn() -> String,
     ) -> Result<(), LocatedInferError>;
 
+    /// Whether a call's argument list is in hand to check against its function's parameter
+    /// list: emission reads it off the call, and a check runs over the tree inference left,
+    /// whose lists are tuples by then (`TypedExpr::erase_argument_lists`), against types whose
+    /// lists already met their calls.
+    fn reads_argument_lists(&self) -> bool;
+
     /// Type an application `function(argument)`.
     ///
     /// The result is the function's codomain with its Pi binder *discharged* to
@@ -842,12 +990,19 @@ pub(super) trait Typing {
     /// that never meet: a collection reaching both mints its own index at each
     /// ([`crate::ccl::ty::FunKindVar::binder_ids`]), every arm renames onto both, and the
     /// two names arrive at one position with nothing relating them.
+    ///
+    /// `list` is the length of the call's argument list ([`TypedExprNode::Arguments`]), or
+    /// `None` for a call passing one argument: the function applied takes a parameter list
+    /// exactly that long, or one parameter ([`crate::ccl::ty::FunBinder::Parameters`]).
+    ///
+    /// [`TypedExprNode::Arguments`]: crate::ccl::TypedExprNode::Arguments
     fn apply(
         &mut self,
         fn_ty: &Type,
         arg_ty: &Type,
         argument: &Expr,
         kind: Option<&crate::ccl::ty::FunKind>,
+        list: Option<usize>,
         at: &dyn Fn() -> String,
     ) -> Result<Type, LocatedInferError>;
 

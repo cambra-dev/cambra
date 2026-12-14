@@ -3,7 +3,7 @@
 //!
 //! [`refuse_module_syntax`] finds every such construct in a module, at any
 //! depth, and the module lowers nothing when it finds one. It refuses
-//! `@RenamedFrom`, `@Discard`, `pub` on a mutable variable, a write to another
+//! `@RenamedFrom`, `@Discard`, `pub` on a place declaration, a write to another
 //! module's member, and a method named through an attribute's qualifier,
 //! `x.mod::Price::discounted`. A qualified value, type, label, or tag reaches
 //! lowering, which resolves it against the module's names that denote a module
@@ -48,17 +48,6 @@ pub(super) fn refuse_module_syntax(module: &ChlModule) -> ModuleSyntax {
 }
 
 /// Spell a qualified name as written: `shop::eu::stock`.
-/// Whether `annotation` is `Mut(V, Txn)`, a transactional mutable variable's.
-fn is_txn_annotation(annotation: &TypeAnnotation) -> bool {
-    matches!(
-        &annotation.ty.node,
-        ChlExpr::Call { func, args }
-            if matches!(&func.node, ChlExpr::Name(head) if head == "Mut")
-                && matches!(args.as_slice(), [_, domain]
-                    if matches!(&domain.node, ChlExpr::Name(d) if d == "Txn"))
-    )
-}
-
 fn spell(qualifier: &[Spanned<SmolStr>], name: &str) -> String {
     let mut out = String::new();
     for segment in qualifier {
@@ -71,7 +60,7 @@ fn spell(qualifier: &[Spanned<SmolStr>], name: &str) -> String {
 
 /// Whether a `::` path names a method rather than a module member: a capitalized
 /// qualifier segment is the type the method belongs to (`docs/chl-spec.md`, "6.8
-/// Nominal types and methods \[Decided\]").
+/// Nominal types and methods").
 fn names_a_method(qualifier: &[Spanned<SmolStr>]) -> bool {
     qualifier.iter().any(|segment| is_type_name(&segment.node))
 }
@@ -106,19 +95,15 @@ impl Refusals {
         // (`docs/chl-spec.md`, "8.9 `@Discard` \[Decided\]"). Loading follows only
         // top-level `import` and `run` statements, so a nested one names no module.
         if self.depth > 0 {
-            let keyword = match &stmt.node {
-                ChlStmt::Import { .. } => Some("import"),
-                ChlStmt::Run { .. } => Some("run"),
-                ChlStmt::Param { .. } => Some("param"),
-                ChlStmt::Pub { .. } => Some("pub"),
-                ChlStmt::Discard(DiscardHead::Run { .. }) => Some("@Discard run"),
+            let refused = match &stmt.node {
+                ChlStmt::Import { .. } => Some(("import", stmt.span)),
+                ChlStmt::Run { .. } => Some(("run", stmt.span)),
+                ChlStmt::Param { .. } => Some(("param", stmt.span)),
+                ChlStmt::Pub { keyword, .. } => Some(("pub", *keyword)),
+                ChlStmt::Discard(DiscardHead::Run { .. }) => Some(("@Discard run", stmt.span)),
                 _ => None,
             };
-            if let Some(keyword) = keyword {
-                let span = match &stmt.node {
-                    ChlStmt::Pub { keyword, .. } => *keyword,
-                    _ => stmt.span,
-                };
+            if let Some((keyword, span)) = refused {
                 return self.refuse(
                     span,
                     format!("`{keyword}` stands only at a module's top level"),
@@ -174,27 +159,18 @@ impl Refusals {
             }
             ChlStmt::Discard(_) => self.refuse(stmt.span, "`@Discard` is not supported yet"),
             ChlStmt::Pub { keyword, stmt } => {
-                match &stmt.node {
-                    ChlStmt::Assign { .. }
-                    | ChlStmt::AnnAssign { .. }
-                    | ChlStmt::FunctionDef { .. } => {}
-                    // A public mutable variable is a transactional one: an induction
-                    // variable stays in its module (`docs/chl-spec.md`, "9.10 Induction
-                    // variables stay in their module").
-                    ChlStmt::MutAssign { annotation, .. }
-                        if annotation.as_ref().is_some_and(is_txn_annotation) => {}
-                    ChlStmt::MutAssign { .. } => self.refuse(
+                // The parser accepts `pub` only on the statements `pub_refusal` admits and
+                // on a loaded declaration (`load_from_tail`), both in
+                // `chl-parser/src/parser.rs`; of those, a place declaration (an annotation
+                // with no value, a `:=`, or a `@LoadFrom`) cannot be public.
+                if matches!(
+                    stmt.node,
+                    ChlStmt::Declare { .. } | ChlStmt::MutAssign { .. } | ChlStmt::LoadFrom { .. }
+                ) {
+                    self.refuse(
                         *keyword,
-                        "a public mutable variable is transactional, `pub x: Mut(V, Txn) := …`: \
-                         an induction variable stays in its module",
-                    ),
-                    ChlStmt::LoadFrom { .. } => self.refuse(
-                        *keyword,
-                        "a public `@LoadFrom` declaration is not supported yet",
-                    ),
-                    // `pub` on a `type` exports it, and on any other statement it is a
-                    // parse error.
-                    _ => {}
+                        "a place declaration cannot be public; export a value read or a function instead",
+                    );
                 }
                 // The statement `pub` marks is checked as any other.
                 self.stmt(stmt);
@@ -245,7 +221,9 @@ impl Refusals {
             ChlStmt::LoadFrom {
                 target, annotation, ..
             }
-            | ChlStmt::Declare { target, annotation } => {
+            | ChlStmt::Declare {
+                target, annotation, ..
+            } => {
                 self.target(target);
                 self.annotation(Some(annotation));
             }
@@ -344,16 +322,10 @@ impl Refusals {
                     }
                 }
             }
-            ChlStmt::TypeDecl(decl) => match &decl.body {
-                TypeDeclBody::Constructors(ctors) => {
-                    for ctor in ctors {
-                        for param in &ctor.params {
-                            self.expr(&param.ty);
-                        }
-                    }
-                }
-                TypeDeclBody::Single(ty) => self.expr(ty),
-            },
+            ChlStmt::TypeDecl(decl) => {
+                self.requires(&decl.requires);
+                self.type_decl_body(&decl.body);
+            }
             // An import's module, arguments, and `use` items resolve against
             // the program (`super::modules`).
             ChlStmt::Import { args, .. } => {
@@ -361,7 +333,10 @@ impl Refusals {
                     self.expr(&arg.value);
                 }
             }
-            ChlStmt::Return(None) | ChlStmt::Pass | ChlStmt::Error { .. } => {}
+            ChlStmt::Return(None)
+            | ChlStmt::Pass
+            | ChlStmt::BuiltinType { .. }
+            | ChlStmt::Error { .. } => {}
         }
     }
 
@@ -393,6 +368,19 @@ impl Refusals {
                 Some(KindAnnotation::Kind(ty) | KindAnnotation::Bound(ty)) => self.expr(ty),
                 None => {}
             }
+        }
+    }
+
+    fn type_decl_body(&mut self, body: &TypeDeclBody) {
+        match body {
+            TypeDeclBody::Constructors(ctors) => {
+                for ctor in ctors {
+                    for param in &ctor.params {
+                        self.expr(&param.ty);
+                    }
+                }
+            }
+            TypeDeclBody::Single(ty) => self.expr(ty),
         }
     }
 
@@ -460,10 +448,7 @@ impl Refusals {
                     self.target(target);
                 }
             }
-            AssignTarget::Subscript { target, index } => {
-                self.expr(target);
-                self.expr(index);
-            }
+            AssignTarget::Projected(path) => self.expr(path),
             AssignTarget::Qualified(q) => {
                 let spelled = spell(&q.qualifier, &q.name.node);
                 if names_a_method(&q.qualifier) {
@@ -564,7 +549,9 @@ impl Refusals {
                 self.expr(left);
                 self.expr(right);
             }
-            ChlExpr::UnaryOp { operand, .. } => self.expr(operand),
+            ChlExpr::Borrow(operand)
+            | ChlExpr::UnaryOp { operand, .. }
+            | ChlExpr::Unwrap(operand) => self.expr(operand),
             ChlExpr::BoolOp { operands, .. } => {
                 for operand in operands {
                     self.expr(operand);
@@ -650,13 +637,13 @@ impl Refusals {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{LoweringContext, lower_stmts, test_helpers::parse_module};
+    use super::super::test_helpers::{lower_stmts, parse_module, std_context};
     use indoc::indoc;
 
     /// Each refusal of `src`, as the source text its span covers and its
     /// message.
     fn refusals(src: &str) -> Vec<(String, String)> {
-        let result = lower_stmts(&parse_module(src), &mut LoweringContext::default());
+        let result = lower_stmts(&parse_module(src), &mut std_context());
         assert!(
             result.value.is_none(),
             "a module using module syntax lowers nothing"
@@ -709,10 +696,27 @@ mod tests {
         assert_eq!(refused[0].0, "pub");
         assert_eq!(
             refused[0].1,
-            "a public mutable variable is transactional, `pub x: Mut(V, Txn) := …`: an \
-             induction variable stays in its module"
+            "a place declaration cannot be public; export a value read or a function instead"
         );
         assert_eq!(refused[1].0, "mod::Price::zero");
+    }
+
+    #[test]
+    fn public_place_declarations_are_refused_at_the_keyword() {
+        for source in [
+            "pub events: Feed(Int)",
+            "pub events: Feed(_)",
+            "pub stock: Mut(Int) := 0",
+            "pub stock: Cell(Int) := 0",
+        ] {
+            let refused = refusals(source);
+            assert_eq!(refused.len(), 1, "{source}: {refused:#?}");
+            assert_eq!(refused[0].0, "pub");
+            assert_eq!(
+                refused[0].1,
+                "a place declaration cannot be public; export a value read or a function instead"
+            );
+        }
     }
 
     /// A value binding, a `def` and a type alias take `pub`, and a qualified

@@ -1,17 +1,18 @@
+use crate::interpreter::Tile;
 use bit_set::BitSet;
+use std::sync::PoisonError;
+use std::sync::RwLock;
 use std::{
-    cell::RefCell,
     collections::HashMap,
     hash::BuildHasher,
-    rc::Rc,
-    sync::atomic::{AtomicI64, Ordering},
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use super::*;
 use crate::ccl::ReadingKind;
 use crate::interpreter::operator_graph::value;
-use crate::interpreter::{BaseType, ColumnValue, Consumer, Extent, Scheduler, Value};
+use crate::interpreter::{BaseType, ColumnValue, Consumer, Extent, Value};
 
 /// What the run has read at one site ([`Reading::site`](crate::ccl::Reading::site)):
 /// one value per position, taken the first time any reader asks for the position and returned
@@ -208,7 +209,7 @@ impl Extensions {
                     spelled.insert(name.clone(), value);
                 }
                 match partial {
-                    true => (Value::Unit, Some(Predicate::record(parts))),
+                    true => (Value::Unit, Some(Predicate::normalized_record(parts))),
                     false => (Value::Record(spelled), None),
                 }
             }
@@ -269,6 +270,9 @@ fn covers_part(guard: &TileGuard, whole: &[Value], part: &Predicate, level: usiz
         TileGuard::Record(fields) => fields
             .values()
             .all(|field| covers_part(field, whole, part, level)),
+        TileGuard::Union(_) => {
+            unreachable!("a reading's Int output has no variant payload guard")
+        }
         TileGuard::Scalar(pred) | TileGuard::Aggregation(pred) => {
             let rows = TileGuard::leaf_rows(pred);
             rows.is_true() || (level <= whole.len() && rows.contains_path(&whole[..level]))
@@ -284,15 +288,18 @@ fn take(kind: ReadingKind) -> i64 {
     }
 }
 
-/// The later of the system wall clock and the latest reading handed out, in nanoseconds since
-/// the Unix epoch, so readings never decrease within one process (`docs/chl-spec.md`,
-/// "`time::now()`").
+/// The system wall clock, in signed nanoseconds since the Unix epoch, without correction
+/// (`docs/chl-spec.md`, "`time::now()`").
 fn clock() -> i64 {
-    static LATEST: AtomicI64 = AtomicI64::new(i64::MIN);
-    let system = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX));
-    LATEST.fetch_max(system, Ordering::Relaxed).max(system)
+    epoch_nanoseconds(SystemTime::now())
+}
+
+fn epoch_nanoseconds(sample: SystemTime) -> i64 {
+    let nanos = match sample.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_nanos() as i128,
+        Err(e) => -(e.duration().as_nanos() as i128),
+    };
+    i64::try_from(nanos).expect("system clock reading is outside the Int range in nanoseconds")
 }
 
 /// A reading at each of its positions: outside every loop, the one position with no keys; in a
@@ -306,17 +313,17 @@ pub struct Readings {
     /// Output tiling: an `Int`, or `input`'s tiling with an `Int` at `level`.
     base: OperatorBase,
     /// The positions, one at each value at `level`, or `None` outside every loop.
-    input: Option<Box<dyn TileOperator>>,
-    source: Rc<RefCell<ReadingSource>>,
+    input: Option<std::sync::Arc<dyn TileOperator>>,
+    source: Arc<RwLock<ReadingSource>>,
     /// The level whose values the reading replaces.
     level: CurryLevel,
 }
 
 impl Readings {
     /// The reading at the one position outside every loop.
-    pub fn once(source: Rc<RefCell<ReadingSource>>) -> Self {
+    pub fn once(source: Arc<RwLock<ReadingSource>>) -> Self {
         Self {
-            base: OperatorBase::new(Tiling::Scalar(Extent::Base(BaseType::Int))),
+            base: OperatorBase::new(Tiling::cells(Extent::Base(BaseType::Int))),
             input: None,
             source,
             level: CurryLevel::OUTERMOST,
@@ -325,14 +332,14 @@ impl Readings {
 
     /// The reading at the position of each of `input`'s values at `level`.
     pub fn at(
-        input: Box<dyn TileOperator>,
-        source: Rc<RefCell<ReadingSource>>,
+        input: std::sync::Arc<dyn TileOperator>,
+        source: Arc<RwLock<ReadingSource>>,
         level: CurryLevel,
     ) -> Self {
         let tiling = with_values_at(
             input.tiling(),
             level,
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         Self {
             base: OperatorBase::new(tiling),
@@ -353,25 +360,30 @@ impl TileOperator for Readings {
     }
 
     fn subscribe(
-        &mut self,
+        self: std::sync::Arc<Self>,
         _intent_guard: TileGuard,
         consumer: Box<dyn Consumer>,
-        scheduler: &mut Scheduler,
+        cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
-        let reader = self.source.borrow_mut().join();
-        let input = self
-            .input
-            .as_mut()
-            .map(|input| input.subscribe(input.tiling().universal_guard(), consumer, scheduler));
+        let reader = self
+            .source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .join();
+        let input = self.input.as_ref().map(|input| {
+            input
+                .clone()
+                .subscribe(input.tiling().universal_guard(), consumer, cx)
+        });
         Box::new(ReadingsProducer {
             base: ProducerBase::new(
                 ReadingsProducer::alloc_id(),
                 self.tiling(),
-                &self.base,
-                scheduler,
+                self.clone(),
+                cx,
             ),
             input,
-            source: Rc::clone(&self.source),
+            source: Arc::clone(&self.source),
             reader,
             level: self.level,
         })
@@ -381,7 +393,7 @@ impl TileOperator for Readings {
 struct ReadingsProducer {
     base: ProducerBase,
     input: Option<Box<dyn TileProducer>>,
-    source: Rc<RefCell<ReadingSource>>,
+    source: Arc<RwLock<ReadingSource>>,
     /// This producer's index among the source's readers.
     reader: usize,
     level: CurryLevel,
@@ -389,7 +401,10 @@ struct ReadingsProducer {
 
 impl Drop for ReadingsProducer {
     fn drop(&mut self) {
-        self.source.borrow_mut().leave(self.reader);
+        self.source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .leave(self.reader);
     }
 }
 
@@ -402,13 +417,17 @@ impl TileProducer for ReadingsProducer {
         }
     }
 
-    fn get_impl(&mut self, projection_guard: TileGuard) -> Tile {
-        let Some(input) = &mut self.input else {
-            if self.base.obsolete_guard.is_universal() {
+    fn get_impl(&self, projection_guard: TileGuard) -> Tile {
+        let Some(input) = &self.input else {
+            if self.obsolete_guard().is_universal() {
                 return self.tiling().empty_tile();
             }
-            let reading = self.source.borrow_mut().at(self.reader, Vec::new(), &[]);
-            let mut output = Tile::Scalar(ColumnValue::Ints(vec![reading]));
+            let reading = self
+                .source
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .at(self.reader, Vec::new(), &[]);
+            let mut output = Tile::Scalar(ColumnValue::ints(vec![reading]));
             output.remove_guarded(self.obsolete_guard().clone());
             return output;
         };
@@ -432,8 +451,8 @@ impl TileProducer for ReadingsProducer {
                 BitSet::new(),
             ),
         };
-        let operands = scalar_tile_to_column_value(output.values_at(self.level).clone());
-        let mut source = self.source.borrow_mut();
+        let operands = output.values_at(self.level);
+        let mut source = self.source.write().unwrap_or_else(PoisonError::into_inner);
         let readings: Vec<i64> = rows
             .iter()
             .enumerate()
@@ -452,7 +471,7 @@ impl TileProducer for ReadingsProducer {
             readings.len(),
             "each value of the input stands at one position"
         );
-        *slot = Tile::Scalar(ColumnValue::Ints(readings));
+        *slot = Tile::Scalar(ColumnValue::ints(readings));
         output.remove_guarded(self.obsolete_guard().clone());
         output
     }
@@ -460,11 +479,12 @@ impl TileProducer for ReadingsProducer {
     /// The output is rebuilt from the input's keys on every pull, so only a release naming a
     /// whole value at `level` reaches the input, as for [`MapResultToConst`]. The source drops
     /// every position all its readers have released.
-    fn release_impl(&mut self, obsolete_guard: TileGuard) {
+    fn release_impl(&self, obsolete_guard: TileGuard) {
         self.source
-            .borrow_mut()
-            .release(self.reader, self.base.obsolete_guard.clone());
-        if let Some(input) = &mut self.input {
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .release(self.reader, self.obsolete_guard());
+        if let Some(input) = &self.input {
             let upstream = crate::interpreter::tiling::through_shared_levels(
                 obsolete_guard,
                 self.level.index(),
@@ -478,6 +498,22 @@ impl TileProducer for ReadingsProducer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clock_samples_are_signed_and_uncorrected() {
+        use std::time::Duration;
+        let offset = Duration::from_nanos(123);
+        assert_eq!(epoch_nanoseconds(UNIX_EPOCH + offset), 123);
+        assert_eq!(epoch_nanoseconds(UNIX_EPOCH), 0);
+        assert_eq!(epoch_nanoseconds(UNIX_EPOCH - offset), -123);
+    }
+
+    #[test]
+    #[should_panic(expected = "system clock reading is outside the Int range")]
+    fn clock_samples_outside_int_range_are_rejected() {
+        let offset = std::time::Duration::from_nanos(i64::MAX as u64 + 1);
+        epoch_nanoseconds(UNIX_EPOCH + offset);
+    }
 
     fn exactly(path: &[Value]) -> TileGuard {
         TileGuard::Function(FunctionGuard::Domain(Predicate::exactly(path)))
@@ -530,7 +566,7 @@ mod tests {
         let first = source.at(reader, outer.to_vec(), &[pair(0, 0)]);
         assert_eq!(source.at(reader, outer.to_vec(), &[pair(0, 1)]), first);
         let row = |outer: u64, inner| {
-            Predicate::record(HashMap::from([
+            Predicate::normalized_record(HashMap::from([
                 (
                     crate::interpreter::tuple_field(0),
                     Predicate::point(Value::UInt(outer)),

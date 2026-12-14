@@ -5,6 +5,7 @@
 //! [`wrap_with_iterate`] to the hash-join strategy ([`super::join::try_hash_join_rewrite`])
 //! when applicable, else the uniform iterate-then-restricts chain.
 
+use crate::ccl::infer::solver::Closed;
 use std::mem::take;
 
 use super::join::try_hash_join_rewrite;
@@ -13,6 +14,7 @@ use crate::ccl::provenance;
 
 use super::predicates::{compile_refinement_predicates, fn_of_bare_predicate};
 use super::*;
+use crate::ccl::Duplicate;
 
 /// Walks `expr` and materializes every iteration site, choosing the best
 /// available implementation strategy at each one.
@@ -258,13 +260,21 @@ pub(super) fn insert_iterate_recurse(
         // mutable variable engine (the induction store for an accumulator); op-conversion
         // compiles it with `input=None`, so wrap it like a loop source.
         // A top-level `Transact`'s source is one collection the engine sweeps, so it is an
-        // iteration site. A nested `Transact`'s is a **family** — one collection per
+        // iteration site. A key's seed is an unfed value component, as a tuple's is: an
+        // `Array` cell's `[1, 2]` reaches op-conversion as a list literal, which needs its own
+        // iteration source. A nested `Transact`'s source is a family: one collection per
         // enclosing position — whose site is the collection under the enclosing level,
         // named where the family is built rather than here.
         TypedExprNode::Transact {
-            writers, parameter, ..
+            keys,
+            writers,
+            parameter,
+            ..
         } => {
             if parameter.is_none() {
+                for key in keys {
+                    mark_component_source(&mut key.init, ctx, memo)?;
+                }
                 for w in writers.iter_mut() {
                     wrap_with_iterate(&mut w.source, ctx, memo, "transact-source")?;
                 }
@@ -642,7 +652,12 @@ pub(super) fn planned_restrict(
     ctx: &mut PlanningCtx,
 ) -> Result<Expr, String> {
     let planned = plan_lifted(lifted, PlanningPhase::MarkIterationSites, ctx)?;
-    Ok(make_restrict_stating(stated, planned, upstream))
+    Ok(make_restrict_stating(
+        &mut Closed::default(),
+        stated,
+        planned,
+        upstream,
+    ))
 }
 
 /// The morphism a `Compose` chain leads with, or the expression itself when it is
@@ -742,6 +757,17 @@ pub(super) fn is_iteration_bearing(expr: &Expr) -> bool {
         {
             is_iteration_bearing(argument)
         }
+        // A collection projected out of one variant value is the payload it holds, keys and
+        // all, as `unbox`'s is: an `iterate` over its type's domain would rebuild what the
+        // value already carries.
+        TypedExprNode::Apply { function, argument }
+            if matches!(
+                builtin_at_function_position(function),
+                Some(Builtin::VariantProject(_))
+            ) && !matches!(argument.ty.peel_refinements(), Type::Fun { .. }) =>
+        {
+            true
+        }
         TypedExprNode::Apply { function, .. } => match builtin_at_function_position(function) {
             // `Iterate` is the canonical head marker; `Restrict` heads a
             // refined site whose upstream is itself iteration-bearing
@@ -779,12 +805,12 @@ fn is_filter_values_led(leg: &Expr) -> bool {
 ///
 /// `𝑚` is a term lifted out of a type into the tree, so it is planned as every such term is
 /// (`src/ccl/design/optimization.md`, "Planning a lifted term").
-fn membership_keys(
+pub(super) fn membership_keys(
     collection: &Expr,
     present: &Type,
     ctx: &mut PlanningCtx,
 ) -> Result<Expr, String> {
-    let image = predicates::eliminate_lifted(collection.clone())
+    let image = predicates::eliminate_lifted(collection.duplicate())
         .map_err(|e| format!("eliminating a membership's collection: {e:?}"))?;
     let indices = image
         .ty
@@ -802,15 +828,15 @@ fn membership_keys(
 fn keys_of(term: &Expr, ctx: &mut PlanningCtx) -> Result<Expr, String> {
     let stamp = crate::ccl::ty::unbox_type(&term.ty)
         .ok_or_else(|| format!("a projected value has a sum type, got {}", term.ty))?;
-    let (copy, quoted) = {
+    let (copy, held) = {
         let _frame = provenance::copy_frame("planning.projected_keys");
-        (term.clone(), Rc::new(term.clone()))
+        (term.duplicate(), Rc::new(term.duplicate()))
     };
     // The copy is a term lifted out of a type into the tree, so it is planned as every such
     // term is (`src/ccl/design/optimization.md`, "Planning a lifted term"): a conditional it
-    // quoted is realized, and its legs iterated.
+    // held is realized, and its legs iterated.
     let copy = plan_lifted(copy, PlanningPhase::MarkIterationSites, ctx)?;
-    let unboxed_ty = crate::ccl::ty::unboxed_type(&term.ty, &quoted)
+    let unboxed_ty = crate::ccl::ty::unboxed_type(&term.ty, &held)
         .ok_or_else(|| format!("a projected value has a sum type, got {}", term.ty))?;
     let unboxed =
         Expr::apply(copy, Expr::builtin(Builtin::Unbox).with_ty(stamp)).with_ty(unboxed_ty.clone());
@@ -907,7 +933,7 @@ fn domain_keys(
     // `domain` rather than the built source's domain, because `make_restrict` drops a
     // trivially-true layer (`if True`) that the consumer's type still states.
     Ok(if matches!(domain, Type::Refinement(..)) {
-        set_codomain(source, domain.clone())
+        set_codomain(&mut Closed::default(), source, domain.clone())
     } else {
         source
     })
@@ -1011,7 +1037,7 @@ fn base_keys(
             let uncompiled_pair = pair_of(uncompiled, uncompiled_components);
             let paired = domain_keys(&pair, &uncompiled_pair, ctx, site)?;
             let indices = Expr::list(vec![
-                Expr::lit(Lit::Int(0)).with_ty(Type::Base(BaseType::Int)),
+                Expr::lit(Lit::int(0)).with_ty(Type::Base(BaseType::Int)),
             ])
             .with_ty(Type::data_fun(
                 Type::index_range(1),
@@ -1048,11 +1074,14 @@ fn base_keys(
             };
             let outer = domain_keys(first, uncompiled_first, ctx, site)?;
             let family = correlated::keys_family(components, ctx)?;
-            let Type::Fun { name, codomain, .. } = family.ty.peel_refinements().clone() else {
+            let Type::Fun {
+                binder, codomain, ..
+            } = family.ty.peel_refinements().clone()
+            else {
                 return Err(format!("a key family is a function, got {}", family.ty));
             };
             let nested_ty = Type::Fun {
-                name,
+                binder,
                 fun_kind: crate::ccl::FunKind::Data(None),
                 domain: Box::new(first.clone()),
                 codomain,
@@ -1088,8 +1117,7 @@ fn component_of(tuple: &Type, of: &Expr, j: usize, opened: &Type) -> Expr {
     let at_own = tuple
         .component_type(j, |i, ty| component_of(tuple, &of_own, i, ty))
         .expect("a projected component exists");
-    let projection_ty =
-        Type::pi_if_dependent(own, tuple.clone(), at_own, crate::ccl::FunKind::Compute);
+    let projection_ty = Type::fun_over(own, tuple.clone(), at_own, crate::ccl::FunKind::Compute);
     Expr::apply(
         of.clone_preserving_ids(),
         Expr::proj_index(j).with_ty(projection_ty),
@@ -1154,7 +1182,12 @@ mod tests {
         // And that domain is exactly what disqualifies it as an iteration source.
         let mut expr = Expr::var(Name::from("xs")).with_ty(sum);
         let before = symbolic(&expr);
-        insert_iterate_markers(&mut expr, &mut Default::default(), &PredMemo::new()).unwrap();
+        insert_iterate_markers(
+            &mut expr,
+            &mut PlanningCtx::of(std_checker()),
+            &PredMemo::new(),
+        )
+        .unwrap();
         assert_eq!(
             symbolic(&expr),
             before,
@@ -1242,7 +1275,7 @@ mod tests {
         // iteration source.
         let int = int_ty();
         let const_apply = apply_builtin(
-            Expr::lit(Lit::Int(5)).with_ty(int.clone()),
+            Expr::lit(Lit::int(5)).with_ty(int.clone()),
             Builtin::Const,
             fun_ty(int.clone(), fun_ty(int.clone(), int.clone())),
             fun_ty(int.clone(), int),
@@ -1328,7 +1361,7 @@ mod tests {
                 Expr::tuple(vec![
                     Expr::builtin(Builtin::Id).with_ty(fun_ty(int.clone(), int.clone())),
                     apply_builtin(
-                        Expr::lit(Lit::Int(10)).with_ty(int.clone()),
+                        Expr::lit(Lit::int(10)).with_ty(int.clone()),
                         Builtin::Const,
                         fun_ty(int.clone(), fun_ty(int.clone(), int.clone())),
                         fun_ty(int.clone(), int.clone()),
@@ -1363,7 +1396,13 @@ mod tests {
     #[test]
     fn test_wrap_with_iterate_unrefined_list_prepends_trivial_iterate() {
         let mut expr = list_123();
-        wrap_with_iterate(&mut expr, &mut Default::default(), &PredMemo::new(), "test").unwrap();
+        wrap_with_iterate(
+            &mut expr,
+            &mut PlanningCtx::of(std_checker()),
+            &PredMemo::new(),
+            "test",
+        )
+        .unwrap();
         let head = chain_head(&expr);
         assert!(
             is_iterate_apply(head),
@@ -1387,10 +1426,16 @@ mod tests {
         //   (iterate(true) ▷ some_pred ▷ restrict) ≫ [1, 2, 3].
         let int = int_ty();
         let pred = var("some_pred").with_ty(fun_ty(Type::UIntRange(3), bool_ty()));
-        let refined_domain = refined_ty(Type::UIntRange(3), pred.clone());
+        let refined_domain = refined_ty(Type::UIntRange(3), pred.duplicate());
 
         let mut expr = list_123().with_ty(data_fun_ty(refined_domain, int));
-        wrap_with_iterate(&mut expr, &mut Default::default(), &PredMemo::new(), "test").unwrap();
+        wrap_with_iterate(
+            &mut expr,
+            &mut PlanningCtx::of(std_checker()),
+            &PredMemo::new(),
+            "test",
+        )
+        .unwrap();
 
         let TypedExprNode::Compose(elts) = &expr.node else {
             panic!("expected Compose, got: {}", symbolic(&expr));
@@ -1443,7 +1488,13 @@ mod tests {
         let outer_refined = refined_ty(inner_refined, outer_pred);
 
         let mut expr = list_123().with_ty(data_fun_ty(outer_refined, int));
-        wrap_with_iterate(&mut expr, &mut Default::default(), &PredMemo::new(), "test").unwrap();
+        wrap_with_iterate(
+            &mut expr,
+            &mut PlanningCtx::of(std_checker()),
+            &PredMemo::new(),
+            "test",
+        )
+        .unwrap();
 
         let TypedExprNode::Compose(elts) = &expr.node else {
             panic!("expected Compose, got: {}", symbolic(&expr));
@@ -1477,7 +1528,13 @@ mod tests {
         let pred = trivially_true_predicate(int_ty());
         let mut expr = make_iterate(pred);
         let before = symbolic(&expr);
-        wrap_with_iterate(&mut expr, &mut Default::default(), &PredMemo::new(), "test").unwrap();
+        wrap_with_iterate(
+            &mut expr,
+            &mut PlanningCtx::of(std_checker()),
+            &PredMemo::new(),
+            "test",
+        )
+        .unwrap();
         assert_eq!(
             symbolic(&expr),
             before,
@@ -1503,7 +1560,13 @@ mod tests {
         )
         .with_ty(list_ty);
 
-        wrap_with_iterate(&mut expr, &mut Default::default(), &PredMemo::new(), "test").unwrap();
+        wrap_with_iterate(
+            &mut expr,
+            &mut PlanningCtx::of(std_checker()),
+            &PredMemo::new(),
+            "test",
+        )
+        .unwrap();
 
         // Outer Let stays as a Let — no wrap inserted at the program root.
         let TypedExprNode::Let {
@@ -1534,7 +1597,7 @@ mod tests {
             RecordEntry::new(
                 "constant",
                 Occurrence::mint(),
-                Expr::lit(Lit::Int(42)).with_ty(int.clone()),
+                Expr::lit(Lit::int(42)).with_ty(int.clone()),
             ),
         ]))
         .with_ty(Type::Record(vec![
@@ -1543,7 +1606,13 @@ mod tests {
         ]));
 
         let before = symbolic(&expr);
-        wrap_with_iterate(&mut expr, &mut Default::default(), &PredMemo::new(), "test").unwrap();
+        wrap_with_iterate(
+            &mut expr,
+            &mut PlanningCtx::of(std_checker()),
+            &PredMemo::new(),
+            "test",
+        )
+        .unwrap();
         assert_eq!(
             symbolic(&expr),
             before,
@@ -1556,9 +1625,15 @@ mod tests {
     fn test_wrap_with_iterate_scalar_is_noop() {
         // Top-level scalars (e.g. an aggregate result) have no domain
         // to iterate; the helper bails without modifying anything.
-        let mut expr = Expr::lit(Lit::Int(5)).with_ty(int_ty());
+        let mut expr = Expr::lit(Lit::int(5)).with_ty(int_ty());
         let before = symbolic(&expr);
-        wrap_with_iterate(&mut expr, &mut Default::default(), &PredMemo::new(), "test").unwrap();
+        wrap_with_iterate(
+            &mut expr,
+            &mut PlanningCtx::of(std_checker()),
+            &PredMemo::new(),
+            "test",
+        )
+        .unwrap();
         assert_eq!(symbolic(&expr), before);
     }
 
@@ -1577,7 +1652,12 @@ mod tests {
             fun_ty(fun_ty(Type::UIntRange(3), int.clone()), int.clone()),
             int,
         );
-        insert_iterate_recurse(&mut expr, &mut Default::default(), &PredMemo::new()).unwrap();
+        insert_iterate_recurse(
+            &mut expr,
+            &mut PlanningCtx::of(std_checker()),
+            &PredMemo::new(),
+        )
+        .unwrap();
         let TypedExprNode::Apply { argument, .. } = &expr.node else {
             panic!("expected Apply, got: {}", symbolic(&expr));
         };
@@ -1602,7 +1682,12 @@ mod tests {
             ),
             fun_ty(int, fun_ty(Type::UIntRange(3), Type::UIntRange(3))),
         );
-        insert_iterate_recurse(&mut expr, &mut Default::default(), &PredMemo::new()).unwrap();
+        insert_iterate_recurse(
+            &mut expr,
+            &mut PlanningCtx::of(std_checker()),
+            &PredMemo::new(),
+        )
+        .unwrap();
         let TypedExprNode::Apply { argument, .. } = &expr.node else {
             panic!("expected Apply, got: {}", symbolic(&expr));
         };
@@ -1625,10 +1710,11 @@ mod tests {
             Type::Tuple(vec![int.clone(), int.clone()]),
             int.clone(),
         ));
-        let tuple_arg = Expr::tuple(vec![proj0.clone(), proj0.clone()]).with_ty(Type::Tuple(vec![
-            fun_ty(Type::Tuple(vec![int.clone(), int.clone()]), int.clone()),
-            fun_ty(Type::Tuple(vec![int.clone(), int.clone()]), int.clone()),
-        ]));
+        let tuple_arg =
+            Expr::tuple(vec![proj0.duplicate(), proj0.duplicate()]).with_ty(Type::Tuple(vec![
+                fun_ty(Type::Tuple(vec![int.clone(), int.clone()]), int.clone()),
+                fun_ty(Type::Tuple(vec![int.clone(), int.clone()]), int.clone()),
+            ]));
         let mut expr = apply_builtin(
             tuple_arg,
             Builtin::Zip,
@@ -1648,7 +1734,12 @@ mod tests {
             ),
         );
         let before = symbolic(&expr);
-        insert_iterate_recurse(&mut expr, &mut Default::default(), &PredMemo::new()).unwrap();
+        insert_iterate_recurse(
+            &mut expr,
+            &mut PlanningCtx::of(std_checker()),
+            &PredMemo::new(),
+        )
+        .unwrap();
         assert_eq!(
             symbolic(&expr),
             before,
@@ -1670,7 +1761,12 @@ mod tests {
                 ]),
                 int,
             ));
-        insert_iterate_recurse(&mut expr, &mut Default::default(), &PredMemo::new()).unwrap();
+        insert_iterate_recurse(
+            &mut expr,
+            &mut PlanningCtx::of(std_checker()),
+            &PredMemo::new(),
+        )
+        .unwrap();
         let TypedExprNode::Copair(operands) = &expr.node else {
             panic!("expected Copair, got: {}", symbolic(&expr));
         };
@@ -1698,7 +1794,12 @@ mod tests {
         // Same shape as the collection case above, differing only in kind.
         let mut expr = Expr::new(TypedExprNode::DisjointJoin(vec![list_123(), list_123()]))
             .with_ty(Type::fun(int.clone(), int));
-        insert_iterate_recurse(&mut expr, &mut Default::default(), &PredMemo::new()).unwrap();
+        insert_iterate_recurse(
+            &mut expr,
+            &mut PlanningCtx::of(std_checker()),
+            &PredMemo::new(),
+        )
+        .unwrap();
         let TypedExprNode::DisjointJoin(operands) = &expr.node else {
             panic!("expected DisjointJoin, got: {}", symbolic(&expr));
         };
@@ -1730,7 +1831,7 @@ mod tests {
         let mut expr = Expr::new(TypedExprNode::Transact {
             keys: vec![TransactKey {
                 name: "acc".into(),
-                init: Expr::lit(Lit::Int(0)).with_ty(int.clone()),
+                init: Expr::lit(Lit::int(0)).with_ty(int.clone()),
                 site: None,
             }],
             writers: vec![WriterSite {
@@ -1745,7 +1846,12 @@ mod tests {
         })
         .with_ty(hist_ty);
 
-        insert_iterate_recurse(&mut expr, &mut Default::default(), &PredMemo::new()).unwrap();
+        insert_iterate_recurse(
+            &mut expr,
+            &mut PlanningCtx::of(std_checker()),
+            &PredMemo::new(),
+        )
+        .unwrap();
 
         let TypedExprNode::Transact { writers, .. } = &expr.node else {
             panic!("expected Transact, got: {}", symbolic(&expr));
@@ -1776,7 +1882,12 @@ mod tests {
             component,
         )]))
         .with_ty(Type::Record(vec![("out".into(), component_ty.clone())]));
-        insert_iterate_recurse(&mut expr, &mut Default::default(), &PredMemo::new()).unwrap();
+        insert_iterate_recurse(
+            &mut expr,
+            &mut PlanningCtx::of(std_checker()),
+            &PredMemo::new(),
+        )
+        .unwrap();
         let TypedExprNode::Record(fields) = &expr.node else {
             panic!("still a record: {}", symbolic(&expr));
         };
@@ -1797,14 +1908,19 @@ mod tests {
             RecordEntry::new(
                 "n",
                 Occurrence::mint(),
-                Expr::lit(Lit::Int(0)).with_ty(int.clone()),
+                Expr::lit(Lit::int(0)).with_ty(int.clone()),
             ),
         ]))
         .with_ty(Type::Record(vec![
             ("xs".into(), fun_ty(Type::UIntRange(3), int.clone())),
             ("n".into(), int),
         ]));
-        insert_iterate_recurse(&mut expr, &mut Default::default(), &PredMemo::new()).unwrap();
+        insert_iterate_recurse(
+            &mut expr,
+            &mut PlanningCtx::of(std_checker()),
+            &PredMemo::new(),
+        )
+        .unwrap();
         let TypedExprNode::Record(fields) = &expr.node else {
             panic!("expected Record, got: {}", symbolic(&expr));
         };

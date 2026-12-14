@@ -24,6 +24,20 @@ serves.
   selection, so the pane keeps showing a construct while the reader reads
   elsewhere. A line per producer, because one operator builds one per `FanOut`
   branch.
+- **Operator pane** — the dataflow graph the program runs, drawn left to right, full width under the
+  other panes and as tall as its drawing and key, at least 260px. The row of panes takes the rest of
+  the screen, and at least half of it, unless the divider under the row sets the row's height.
+  Neither is taller than a screen less a pane's title bar. When the two are taller than the screen,
+  the page scrolls, from the header or the strip down its right edge. The header's **Graph below**
+  button puts the graph back in the row of panes, and the choice persists. A box holds a square for
+  the operator's family, the operator's kind and id, its tiling wrapped to the box's width, and a
+  line per constant it reads, named by the input the constant fills. An edge enters its consumer at
+  a port of its own, in the order the consumer holds its inputs, and carries its role (`input`,
+  `fn`, `0`) where the consumer has two or more. A key under the graph explains its families, edges,
+  marks and highlights, and folds to its title. Selecting an operator opens a panel beside the
+  graph, or under it in the row of panes, with its full tiling, the source it came from, its inputs
+  and consumers, and, under `--inspect`, the rows it last produced. Probing runs only while a page
+  is connected, so a program that finishes before the page loads shows no rows.
 - **IR panes** — one collapsible tree per pipeline pane, ordered
   upstream → downstream: **pre-inference**, **post-inference**,
   **post-channelize**, **post-lambda-elim** and
@@ -62,7 +76,7 @@ inspected is the compiler:
 - The **transport and delivery vehicle** is `src/inspector_server/`: it turns
   the model into JSON (`snapshot_json`), serves it over HTTP (`serve.rs`), and
   embeds the built frontend bundle. `wire_check.rs` is the structural validator
-  both those tests and `tests/it/inspector_goldens.rs` assert the wire against.
+  both those tests and `tests/it/inspector_wire.rs` assert the wire against.
 
 ```
 browser ──HTTP──> cambra --inspect-only ──> inspector_server ──> inspector_model ──> compile_program
@@ -75,9 +89,7 @@ browser ──HTTP──> cambra --inspect-only ──> inspector_server ──>
 |---|---|
 | `web/` | The CodeMirror 6 / TypeScript frontend. **Has its own [README](../web/README.md)** — build, tests, module layout, and the byte↔char bridge. |
 | `web/dist/index.html` | The built, self-contained single-file bundle, committed and `include_str!`-embedded by the server (so `cargo build` needs no Node). |
-| `web/src/__fixtures__/` | The golden snapshot corpus the frontend's tests read, blessed by `scripts/regen-fixtures.sh`. |
-| `scripts/fixtures.manifest` | Which gallery program each committed fixture is dumped from. |
-| `scripts/regen-fixtures.sh` | The re-bless path, and the `ci.sh` drift gate's regenerator. |
+| `web/src/__fixtures__/` | The frontend tests' helpers, and their setup (`dumps.ts`), which dumps every gallery program's payload before they run. |
 
 The programs are the demo gallery's (`tests/programs/`, tabulated in
 [docs/demo-programs.md](../docs/demo-programs.md)) — the inspector has no
@@ -136,20 +148,15 @@ starting the (never-exiting) server**:
 cargo run -q -- tests/programs/list_min/program.cambra --dump-snapshot
 ```
 
-Use this for inspecting the payload or regenerating the frontend's golden test
-fixtures (see the README in the web frontend's `__fixtures__` directory).
-
-A dump is always the whole payload. `scripts/fixtures.manifest` maps each
-committed fixture to the gallery program it is dumped from, and a program whose
-payload is too large to commit is asserted structurally in
-`tests/it/inspector_goldens.rs` instead of being pinned as a document.
+The frontend's tests read this dump of every gallery program. Their setup writes the dumps through
+`write_gallery_snapshots` in `tests/it/inspector_wire.rs` before any test runs.
 
 ## Testing
 
 **Backend (Rust):** `cargo test -p cambra` — the model and provenance substrate
 (`src/inspector_model/`), the JSON shape and server bodies
-(`src/inspector_server/`), and the golden corpus
-(`tests/it/inspector_goldens.rs`).
+(`src/inspector_server/`), and the wire over fresh dumps of the gallery programs
+(`tests/it/inspector_wire.rs`).
 
 **Frontend (TypeScript):** see [`web/README.md`](../web/README.md). In short, from
 `web/`: `npm run typecheck`, `npm run test` (vitest), `npm run build`. The source

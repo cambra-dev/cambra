@@ -82,34 +82,16 @@
 //!
 //! # What ends a segment
 //!
-//! A statement ends the segment of every mutable variable it still mentions once
-//! its own reads have been rewritten. Two mentions survive the rewrite, and a
-//! write may happen at either:
-//!
-//! - a [`TypedExprNode::MutWrite`]'s target, which is the write itself; and
-//! - a `Var` in an [`TypedExprNode::Apply`]'s function or argument position,
-//!   which this pass leaves alone (below) and which is where a pass-by-reference
-//!   writer takes its handle.
-//!
-//! The mention is what this pass can read. Whether `f(x)` writes `x` is a
-//! question about `f`'s parameter, and before inference neither that type nor —
-//! for a call to a `def` — the body behind it is in hand.
-//!
-//! Which mentions can be a write rests on the CHL rule that captured names are
-//! read-only (`docs/chl-spec.md`, "4.1 `def` — function definition"): a call
-//! whose argument list does not mention `x` cannot write `x`. No pass enforces
-//! that rule today, so a `def` writing a captured mutable variable compiles and
-//! the write ends no segment.
+//! A write or an explicit borrow ends the segment of its mutable variable. A call whose
+//! effects are not known yet may write captured transactional state, so it ends those
+//! variables' segments. Induction variables cannot be written through captures, so their
+//! segments remain open unless they are written or explicitly borrowed. An unresolved
+//! borrowed parameter may be transactional and is handled conservatively.
 //!
 //! # Positions this pass does not rewrite
 //!
-//! **An application's function and argument.** A `Mut` handle survives into
-//! three positions (`src/ccl/design/mutability.md`, "A mutable variable read is
-//! an explicit operation"), and two of them — a pass-by-reference argument and
-//! `await_final`'s operand — are an application's argument, which `emit_apply`
-//! relates to the parameter by reading a bare reference there. A proven keyed read of a
-//! mutable collection, `m[k]!`, puts the handle in the function position of the
-//! same node.
+//! A borrow's root and `await_final`'s operand retain their place identity. Place indices and
+//! ordinary arguments read values, including a mutable collection used as a function.
 //!
 //! **A refined cast's value.** A cast target that refines its domain holds a
 //! copy of the term being cast, and inference dedups the two by structural
@@ -154,14 +136,18 @@
 //! starts fresh, so a read in a `with begin():` body stays inside the
 //! transaction that performs it.
 
+pub(crate) mod selections;
+
 use crate::ccl::Occurrence;
+use crate::ccl::place::Place;
 use std::collections::{HashMap, HashSet};
 
+use crate::ccl::Duplicate;
 use crate::ccl::{
     BindingTransparency, Branch, Expr, Name, Type, TypedBinding, TypedExprNode,
     ccl_utils::{free_names_in_value, spelled_in_a_type},
     lambda_elim::substitute,
-    mut_scope::{Muts, is_mut_var, under_param, with},
+    mut_scope::{Muts, is_mut_var, under_params, with_storage},
     provenance::{self, Nature},
     subst::Subst,
     symbolic::symbolic,
@@ -174,7 +160,8 @@ pub fn run(expr: Expr) -> Expr {
     // narrower scope.
     let root_id = expr.node_id();
     let _g = provenance::enter(root_id, "mut_read.bind", Nature::Machinery);
-    block(expr, &Muts::new())
+    let muts = Muts::new();
+    block(expr, &muts)
 }
 
 /// The immutable binder each mutable variable currently reads through, over the
@@ -194,138 +181,152 @@ fn block(expr: Expr, muts: &Muts) -> Expr {
 /// Walk the spine of a block, statement by statement, carrying the segment
 /// binders open at this point.
 fn spine(expr: Expr, muts: &Muts, open: &mut Open) -> Expr {
-    let rebuild = rebuilder(&expr);
-    match expr.node {
-        TypedExprNode::Let {
-            mut binding,
-            bound_expr,
-            body,
-        } => {
-            // A-normalization has already put a binding at this read's source
-            // position (`crate::ccl::anf`, "A mutable-variable read is not
-            // atomic"), and that binding is what holds the read there — it
-            // stays. The segment's first read makes it the segment binder by
-            // sealing it; a later read in the same segment names the value the
-            // open binder already holds, so its binding is an alias and drops
-            // out. Either way the mention is the read this binding holds, so it
-            // ends no segment.
-            if binding.name.is_anf_temp() && is_mut_var(&bound_expr, muts) {
-                let TypedExprNode::Var(source) = &bound_expr.node else {
-                    unreachable!("is_mut_var matched a Var")
-                };
-                if let Some(open_binder) = open.get(source).cloned() {
+    crate::util::ensure_sufficient_stack(|| {
+        let rebuild = rebuilder(&expr);
+        match expr.node {
+            TypedExprNode::Let {
+                mut binding,
+                bound_expr,
+                body,
+            } => {
+                // A-normalization has already put a binding at this read's source
+                // position (`crate::ccl::anf`, "A mutable-variable read is not
+                // atomic"), and that binding is what holds the read there — it
+                // stays. The segment's first read makes it the segment binder by
+                // sealing it; a later read in the same segment names the value the
+                // open binder already holds, so its binding is an alias and drops
+                // out. Either way the mention is the read this binding holds, so it
+                // ends no segment.
+                if binding.name.is_anf_temp() && is_mut_var(&bound_expr, muts) {
+                    let TypedExprNode::Var(source) = &bound_expr.node else {
+                        unreachable!("is_mut_var matched a Var")
+                    };
+                    if let Some(open_binder) = open.get(source).cloned() {
+                        let body = spine(*body, muts, open);
+                        return substitute(body, &binding.name, &Expr::var(open_binder));
+                    }
+                    binding.transparency = BindingTransparency::Opaque;
+                    open.insert(source.clone(), binding.name.clone());
                     let body = spine(*body, muts, open);
-                    return substitute(body, &binding.name, &Expr::var(open_binder));
+                    return rebuild(TypedExprNode::Let {
+                        binding,
+                        bound_expr,
+                        body: Box::new(body),
+                    });
                 }
-                binding.transparency = BindingTransparency::Opaque;
-                open.insert(source.clone(), binding.name.clone());
+                // `await_final(x)` reads `x`, so its binding is sealed for the reason a read's
+                // is: a transparent binder reads `x` back into a type lifted out of its scope.
+                // The bound expression decides this, so a source-written binding is sealed as an
+                // A-normalization temp is. It opens no segment. Its value is the one the writes
+                // settle to, not the one this point of the block holds.
+                if is_await_final_of_mut(&bound_expr, muts) {
+                    binding.transparency = BindingTransparency::Opaque;
+                    let body = spine(*body, muts, open);
+                    return rebuild(TypedExprNode::Let {
+                        binding,
+                        bound_expr,
+                        body: Box::new(body),
+                    });
+                }
+                let mut minted = Minted::new();
+                let bound_expr =
+                    if binding.parameter_mode == crate::ccl::place::ParameterMode::Borrow {
+                        place_operand(*bound_expr, muts, open, &mut minted)
+                    } else {
+                        operand(*bound_expr, muts, open, &mut minted)
+                    };
+                close_written(&bound_expr, muts, open);
+                let inner = if binding.parameter_mode == crate::ccl::place::ParameterMode::Borrow {
+                    under_params(muts, std::slice::from_ref(&binding))
+                } else {
+                    std::borrow::Cow::Borrowed(muts)
+                };
+                let body = spine(*body, &inner, open);
+                wrap(
+                    minted,
+                    rebuild(TypedExprNode::Let {
+                        binding,
+                        bound_expr: Box::new(bound_expr),
+                        body: Box::new(body),
+                    }),
+                )
+            }
+
+            TypedExprNode::ExprStmt { expr: effect, body } => {
+                let mut minted = Minted::new();
+                let effect = operand(*effect, muts, open, &mut minted);
+                close_written(&effect, muts, open);
                 let body = spine(*body, muts, open);
-                return rebuild(TypedExprNode::Let {
-                    binding,
-                    bound_expr,
-                    body: Box::new(body),
-                });
+                wrap(
+                    minted,
+                    rebuild(TypedExprNode::ExprStmt {
+                        expr: Box::new(effect),
+                        body: Box::new(body),
+                    }),
+                )
             }
-            // `await_final(x)` reads `x`, so its binding is sealed for the reason a read's
-            // is: a transparent binder reads `x` back into a type lifted out of its scope.
-            // The bound expression decides this, so a source-written binding is sealed as an
-            // A-normalization temp is. It opens no segment. Its value is the one the writes
-            // settle to, not the one this point of the block holds.
-            if is_await_final_of_mut(&bound_expr, muts) {
-                binding.transparency = BindingTransparency::Opaque;
+
+            // An `impl` or `instance` block's functions are a statement as a `let` is, each
+            // definition evaluated at it, and the body continues the same block.
+            TypedExprNode::DefGroup { bindings, body } => {
+                let mut minted = Minted::new();
+                let bindings = bindings
+                    .into_iter()
+                    .map(|(binding, def)| {
+                        let def = operand(def, muts, open, &mut minted);
+                        close_written(&def, muts, open);
+                        (binding, def)
+                    })
+                    .collect();
                 let body = spine(*body, muts, open);
-                return rebuild(TypedExprNode::Let {
-                    binding,
-                    bound_expr,
-                    body: Box::new(body),
-                });
+                wrap(
+                    minted,
+                    rebuild(TypedExprNode::DefGroup {
+                        bindings,
+                        body: Box::new(body),
+                    }),
+                )
             }
-            let mut minted = Minted::new();
-            let bound_expr = operand(*bound_expr, muts, open, &mut minted);
-            close_written(&bound_expr, open);
-            let body = spine(*body, muts, open);
-            wrap(
-                minted,
-                rebuild(TypedExprNode::Let {
-                    binding,
-                    bound_expr: Box::new(bound_expr),
-                    body: Box::new(body),
-                }),
-            )
-        }
 
-        TypedExprNode::ExprStmt { expr: effect, body } => {
-            let mut minted = Minted::new();
-            let effect = operand(*effect, muts, open, &mut minted);
-            close_written(&effect, open);
-            let body = spine(*body, muts, open);
-            wrap(
-                minted,
-                rebuild(TypedExprNode::ExprStmt {
-                    expr: Box::new(effect),
-                    body: Box::new(body),
-                }),
-            )
-        }
-
-        // An `impl` or `instance` block's functions are a statement as a `let` is, each
-        // definition evaluated at it, and the body continues the same block.
-        TypedExprNode::DefGroup { bindings, body } => {
-            let mut minted = Minted::new();
-            let bindings = bindings
-                .into_iter()
-                .map(|(binding, def)| {
-                    let def = operand(def, muts, open, &mut minted);
-                    close_written(&def, open);
-                    (binding, def)
-                })
-                .collect();
-            let body = spine(*body, muts, open);
-            wrap(
-                minted,
-                rebuild(TypedExprNode::DefGroup {
-                    bindings,
-                    body: Box::new(body),
-                }),
-            )
-        }
-
-        // The introduction is a spine statement like any other, and its body
-        // continues the same block — with one more mutable variable in scope.
-        TypedExprNode::MutDecl {
-            binding,
-            init,
-            body,
-        } => {
-            let mut minted = Minted::new();
-            let init = operand(*init, muts, open, &mut minted);
-            close_written(&init, open);
-            let inner = with(muts, &binding.name);
-            let body = spine(*body, &inner, open);
-            wrap(
-                minted,
-                rebuild(TypedExprNode::MutDecl {
-                    binding,
-                    init: Box::new(init),
-                    body: Box::new(body),
-                }),
-            )
-        }
-
-        // The block's terminal expression: an operand whose bindings seal around
-        // it, since there is no statement after it to scope them over. A bare
-        // reference there is left alone — the tail is the third handle position
-        // (module docs, "Positions this pass does not rewrite").
-        node => {
-            let terminal = rebuild(node);
-            if is_mut_var(&terminal, muts) {
-                return terminal;
+            // The introduction is a spine statement like any other, and its body
+            // continues the same block — with one more mutable variable in scope.
+            TypedExprNode::MutDecl {
+                storage,
+                binding,
+                init,
+                body,
+            } => {
+                let mut minted = Minted::new();
+                let init = operand(*init, muts, open, &mut minted);
+                close_written(&init, muts, open);
+                let inner = with_storage(muts, &binding, storage);
+                let body = spine(*body, &inner, open);
+                wrap(
+                    minted,
+                    rebuild(TypedExprNode::MutDecl {
+                        storage,
+                        binding,
+                        init: Box::new(init),
+                        body: Box::new(body),
+                    }),
+                )
             }
-            let mut minted = Minted::new();
-            let out = operand(terminal, muts, open, &mut minted);
-            wrap(minted, out)
+
+            // The block's terminal expression: an operand whose bindings seal around
+            // it, since there is no statement after it to scope them over. A bare
+            // reference there is left alone — the tail is the third place position
+            // (module docs, "Positions this pass does not rewrite").
+            node => {
+                let terminal = rebuild(node);
+                if is_mut_var(&terminal, muts) {
+                    return terminal;
+                }
+                let mut minted = Minted::new();
+                let out = operand(terminal, muts, open, &mut minted);
+                wrap(minted, out)
+            }
         }
-    }
+    })
 }
 
 /// Whether `e` is `x ▷ await_final` for a mutable variable `x` in `muts`.
@@ -335,132 +336,145 @@ fn is_await_final_of_mut(e: &Expr, muts: &Muts) -> bool {
             && is_mut_var(argument, muts))
 }
 
+/// A place position retains a bare mutable reference; other expressions remain operands.
+fn place_operand(expr: Expr, muts: &Muts, open: &mut Open, minted: &mut Minted) -> Expr {
+    if is_mut_var(&expr, muts) {
+        expr
+    } else {
+        operand(expr, muts, open, minted)
+    }
+}
+
 /// Rewrite an expression evaluated at one point of the enclosing block: replace
 /// each read of a mutable variable with its segment binder, minting one (into
 /// `minted`, for the caller to seal ahead of the statement) at the segment's
 /// first read.
 fn operand(mut expr: Expr, muts: &Muts, open: &mut Open, minted: &mut Minted) -> Expr {
-    match &mut expr.node {
-        // The read. The node keeps its identity: it is the same reference,
-        // resolved to a name that denotes the value rather than the variable.
-        TypedExprNode::Var(name) if muts.contains(name) => {
-            *name = read_binder(name, open, minted);
-            expr
-        }
-
-        // A handle position on both sides — see the module docs. Neither child
-        // is descended into when it is a bare reference; anything else in those
-        // positions is an ordinary operand.
-        TypedExprNode::Apply { function, argument } => {
-            if !is_mut_var(function, muts) {
-                **function = operand(std::mem::take(function), muts, open, minted);
+    crate::util::ensure_sufficient_stack(|| {
+        match &mut expr.node {
+            // The read. The node keeps its identity: it is the same reference,
+            // resolved to a name that denotes the value rather than the variable.
+            TypedExprNode::Var(name) if muts.contains(name) => {
+                *name = read_binder(name, open, minted);
+                expr
             }
-            if !is_mut_var(argument, muts) {
-                **argument = operand(std::mem::take(argument), muts, open, minted);
+
+            // A place position on both sides — see the module docs. Neither child
+            // is descended into when it is a bare reference; anything else in those
+            // positions is an ordinary operand. A borrow retains its operand explicitly.
+            TypedExprNode::Apply { function, argument } => {
+                **function = place_operand(std::mem::take(function), muts, open, minted);
+                if !matches!(
+                    function.node,
+                    TypedExprNode::Builtin(crate::ccl::Builtin::AwaitFinal)
+                ) {
+                    **argument = operand(std::mem::take(argument), muts, open, minted);
+                }
+                expr
             }
-            expr
-        }
 
-        // Each of these bodies is its own block (module docs, "Blocks nest").
-        // What sits beside the body — a loop's source, a match's scrutinee and
-        // guards — is evaluated in the enclosing block and stays an operand of
-        // the statement carrying it.
-        TypedExprNode::Lambda { param, body } => {
-            let inner = under_param(muts, param);
-            **body = block(std::mem::take(body), &inner);
-            expr
-        }
-
-        TypedExprNode::For { iter, body, .. } => {
-            **iter = operand(std::mem::take(iter), muts, open, minted);
-            **body = loop_body(std::mem::take(body), muts, open, minted);
-            expr
-        }
-
-        // A loop that writes no mutable variable declared before it, lowered as
-        // `source ≫ (λ target → body)` (`Expr::for_loop`). Lowering builds no
-        // other `Compose` in a term, so the lambda is a loop body rather than a
-        // function value.
-        TypedExprNode::Compose(stages) => {
-            let [source, stage] = stages.as_mut_slice() else {
-                panic!(
-                    "a `Compose` before inference is a for loop's `source ≫ λ`, got {} stages",
-                    stages.len()
-                )
-            };
-            let TypedExprNode::Lambda { body, .. } = &mut stage.node else {
-                panic!(
-                    "a `Compose` before inference is a for loop's `source ≫ λ`, got stage {}",
-                    symbolic(stage)
-                )
-            };
-            *source = operand(std::mem::take(source), muts, open, minted);
-            **body = loop_body(std::mem::take(body), muts, open, minted);
-            expr
-        }
-
-        TypedExprNode::Begin { body, .. } => {
-            **body = block(std::mem::take(body), muts);
-            expr
-        }
-
-        // A comprehension is still in surface form here
-        // (`crate::ccl::comprehension` builds its `cast` after this pass), so
-        // each part is treated as the position it becomes.
-        //
-        // **The element is its own block**: it becomes the per-element lambda's
-        // body, and a read there names a binding of its own, per position,
-        // exactly as a lambda body's does.
-        //
-        // **A generator source and a guard arrive named.** Both reach the cast's
-        // refinement predicate, and A-normalization renames their reads to a
-        // binding ahead of the comprehension (`crate::ccl::anf`, `name_reads`),
-        // which this pass seals like any other.
-        TypedExprNode::Comprehension { element, .. } => {
-            **element = block(std::mem::take(element), muts);
-            expr
-        }
-
-        TypedExprNode::Case {
-            scrutinee,
-            branches,
-        } => {
-            if let Some(scrutinee) = scrutinee {
-                **scrutinee = operand(std::mem::take(scrutinee), muts, open, minted);
+            // Each of these bodies is its own block (module docs, "Blocks nest").
+            // What sits beside the body — a loop's source, a match's scrutinee and
+            // guards — is evaluated in the enclosing block and stays an operand of
+            // the statement carrying it.
+            TypedExprNode::Lambda { params, body } => {
+                let inner = under_params(muts, params);
+                **body = block(std::mem::take(body), &inner);
+                expr
             }
-            for Branch {
-                pattern: _,
-                guard,
-                body,
-            } in branches.iter_mut()
-            {
-                *guard = operand(std::mem::take(guard), muts, open, minted);
-                *body = block(std::mem::take(body), muts);
+
+            TypedExprNode::For { iter, body, .. } => {
+                **iter = operand(std::mem::take(iter), muts, open, minted);
+                **body = loop_body(std::mem::take(body), muts, open, minted);
+                expr
             }
-            expr
+
+            // A loop that writes no mutable variable declared before it, lowered as
+            // `source ≫ (λ target → body)` (`Expr::for_loop`). Lowering builds no
+            // other `Compose` in a term, so the lambda is a loop body rather than a
+            // function value.
+            TypedExprNode::Compose(stages) => {
+                let [source, stage] = stages.as_mut_slice() else {
+                    panic!(
+                        "a `Compose` before inference is a for loop's `source ≫ λ`, got {} stages",
+                        stages.len()
+                    )
+                };
+                let TypedExprNode::Lambda { body, .. } = &mut stage.node else {
+                    panic!(
+                        "a `Compose` before inference is a for loop's `source ≫ λ`, got stage {}",
+                        symbolic(stage)
+                    )
+                };
+                *source = operand(std::mem::take(source), muts, open, minted);
+                **body = loop_body(std::mem::take(body), muts, open, minted);
+                expr
+            }
+
+            TypedExprNode::Begin { body, .. } => {
+                **body = block(std::mem::take(body), muts);
+                expr
+            }
+
+            // A comprehension is still in surface form here
+            // (`crate::ccl::comprehension` builds its `cast` after this pass), so
+            // each part is treated as the position it becomes.
+            //
+            // **The element is its own block**: it becomes the per-element lambda's
+            // body, and a read there names a binding of its own, per position,
+            // exactly as a lambda body's does.
+            //
+            // **A generator source and a guard arrive named.** Both reach the cast's
+            // refinement predicate, and A-normalization renames their reads to a
+            // binding ahead of the comprehension (`crate::ccl::anf`, `name_reads`),
+            // which this pass seals like any other.
+            TypedExprNode::Comprehension { element, .. } => {
+                **element = block(std::mem::take(element), muts);
+                expr
+            }
+
+            TypedExprNode::Case {
+                scrutinee,
+                branches,
+                ..
+            } => {
+                if let Some(scrutinee) = scrutinee {
+                    **scrutinee = operand(std::mem::take(scrutinee), muts, open, minted);
+                }
+                for Branch {
+                    pattern: _,
+                    guard,
+                    body,
+                } in branches.iter_mut()
+                {
+                    *guard = operand(std::mem::take(guard), muts, open, minted);
+                    *body = block(std::mem::take(body), muts);
+                }
+                expr
+            }
+
+            // **A refined cast's value.** The predicate on the target is a *copy* of
+            // the term below it, and inference dedups the two by structural
+            // equality (`crate::ccl::anf`, "Five recognition contracts"). This
+            // pass cannot rewrite the copy — it never descends into a type — so it
+            // rewrites neither, and the mention ends the segment as any other does.
+            TypedExprNode::Cast { target, .. } if target.carries_refinement() => expr,
+
+            // A statement spine met in a value position (a plan bound to a name, a
+            // branch that computes before it answers) is a block of its own, for the
+            // reason a nested block is one: its statements' writes are not the
+            // enclosing block's.
+            TypedExprNode::Let { .. }
+            | TypedExprNode::DefGroup { .. }
+            | TypedExprNode::ExprStmt { .. }
+            | TypedExprNode::MutDecl { .. } => block(expr, muts),
+
+            _ => {
+                expr.map_children(|child| operand(child, muts, open, minted));
+                expr
+            }
         }
-
-        // **A refined cast's value.** The predicate on the target is a *copy* of
-        // the term below it, and inference dedups the two by structural
-        // equality (`crate::ccl::anf`, "Five recognition contracts"). This
-        // pass cannot rewrite the copy — it never descends into a type — so it
-        // rewrites neither, and the mention ends the segment as any other does.
-        TypedExprNode::Cast { target, .. } if target.carries_refinement() => expr,
-
-        // A statement spine met in a value position (a plan bound to a name, a
-        // branch that computes before it answers) is a block of its own, for the
-        // reason a nested block is one: its statements' writes are not the
-        // enclosing block's.
-        TypedExprNode::Let { .. }
-        | TypedExprNode::DefGroup { .. }
-        | TypedExprNode::ExprStmt { .. }
-        | TypedExprNode::MutDecl { .. } => block(expr, muts),
-
-        _ => {
-            expr.map_children(|child| operand(child, muts, open, minted));
-            expr
-        }
-    }
+    })
 }
 
 /// The binder standing for `name`'s value over the open segment, minting one at
@@ -515,23 +529,21 @@ fn loop_body(body: Expr, muts: &Muts, open: &mut Open, minted: &mut Minted) -> E
 }
 
 /// Collect the mutable variables `expr` may write: a [`TypedExprNode::MutWrite`]'s
-/// target, and a bare reference in an application's function or argument, the
-/// positions a pass-by-reference writer takes its handle from (module docs,
-/// "What ends a segment"). The walk reaches every child, nested blocks
-/// included.
+/// target, and a place a call borrows (module docs, "What ends a segment"). The walk reaches
+/// every child, nested blocks included.
 fn writes(expr: &Expr, muts: &Muts, out: &mut HashSet<Name>) {
+    if crate::ccl::mut_scope::may_call_writer(expr) {
+        out.extend(muts.captured_writers().cloned());
+    }
     match &expr.node {
-        TypedExprNode::MutWrite { name, .. } => {
+        TypedExprNode::MutWrite {
+            place: Place { root: name, .. },
+            ..
+        } => {
             out.insert(name.clone());
         }
-        TypedExprNode::Apply { function, argument } => {
-            for handle in [function, argument] {
-                if let TypedExprNode::Var(name) = &handle.node
-                    && muts.contains(name)
-                {
-                    out.insert(name.clone());
-                }
-            }
+        TypedExprNode::Borrow(place) if muts.contains(&place.root) => {
+            out.insert(place.root.clone());
         }
         _ => {}
     }
@@ -552,14 +564,22 @@ fn writes(expr: &Expr, muts: &Muts, out: &mut HashSet<Name>) {
 /// reads the same variable opens a fresh segment — `a = x ^+ 0; ys = [… x …]; b
 /// = x ^+ 0` gets two binders, and `a == b` is not provable. Conservative, not
 /// wrong: the sub-block's own statements may write.
-fn close_written(stmt: &Expr, open: &mut Open) {
+fn close_written(stmt: &Expr, muts: &Muts, open: &mut Open) {
+    if crate::ccl::mut_scope::may_call_writer(stmt) {
+        open.retain(|name, _| !muts.can_be_written_by_capture(name));
+    }
     match &stmt.node {
-        TypedExprNode::Var(name) | TypedExprNode::MutWrite { name, .. } => {
+        TypedExprNode::Var(name)
+        | TypedExprNode::Borrow(Place { root: name, .. })
+        | TypedExprNode::MutWrite {
+            place: Place { root: name, .. },
+            ..
+        } => {
             open.remove(name);
         }
         _ => {}
     }
-    stmt.walk_children(|child| close_written(child, open));
+    stmt.walk_children(|child| close_written(child, muts, open));
 }
 
 /// Seal `minted`'s bindings around `body`, outermost first, so a later read's
@@ -606,49 +626,52 @@ fn rebuilder(e: &Expr) -> impl Fn(TypedExprNode) -> Expr + use<> {
 /// and respelling it `x` reports a name the program does not use at that point,
 /// so the rename covers the binders [`run`] and [`crate::ccl::anf`] mint — those
 /// with no source spelling.
-pub fn read_respelling(expr: &Expr) -> Subst {
-    let mut out = Subst::id();
+pub fn read_respelling(expr: &Expr, ids: crate::ccl::Ids) -> Subst {
+    let mut out = Subst::id().copying(ids);
     respell(expr, &Muts::new(), &mut out);
     out
 }
 
 /// Walk for read-segment bindings, carrying the mutable variables in scope.
 fn respell(expr: &Expr, muts: &Muts, out: &mut Subst) {
-    match &expr.node {
-        // The two binders that put a mutable variable in scope, each over its
-        // own sub-tree: a declaration over its body, a pass-by-reference
-        // parameter over the lambda's.
-        TypedExprNode::MutDecl {
-            binding,
-            init,
-            body,
-        } => {
-            respell(init, muts, out);
-            respell(body, &with(muts, &binding.name), out);
-            return;
-        }
-        TypedExprNode::Lambda { param, body } => {
-            respell(body, &under_param(muts, param), out);
-            return;
-        }
-        // A read-segment binding: opaque, bound to a bare read, and named by a
-        // binder a pass minted.
-        TypedExprNode::Let {
-            binding,
-            bound_expr,
-            ..
-        } if binding.transparency == BindingTransparency::Opaque
-            && binding.name.source_spelling().is_none() =>
-        {
-            if let TypedExprNode::Var(source) = &bound_expr.node
-                && muts.contains(source)
-            {
-                *out = out.extended_rename(binding.name.clone(), source.clone());
+    crate::util::ensure_sufficient_stack(|| {
+        match &expr.node {
+            // The two binders that put a mutable variable in scope, each over its
+            // own sub-tree: a declaration over its body, a borrowed
+            // parameter over the lambda's.
+            TypedExprNode::MutDecl {
+                storage,
+                binding,
+                init,
+                body,
+            } => {
+                respell(init, muts, out);
+                respell(body, &with_storage(muts, binding, *storage), out);
+                return;
             }
+            TypedExprNode::Lambda { params, body } => {
+                respell(body, &under_params(muts, params), out);
+                return;
+            }
+            // A read-segment binding: opaque, bound to a bare read, and named by a
+            // binder a pass minted.
+            TypedExprNode::Let {
+                binding,
+                bound_expr,
+                ..
+            } if binding.transparency == BindingTransparency::Opaque
+                && binding.name.source_spelling().is_none() =>
+            {
+                if let TypedExprNode::Var(source) = &bound_expr.node
+                    && muts.contains(source)
+                {
+                    *out = out.extended_rename(binding.name.clone(), source.clone());
+                }
+            }
+            _ => {}
         }
-        _ => {}
-    }
-    expr.walk_children(|child| respell(child, muts, out));
+        expr.walk_children(|child| respell(child, muts, out));
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -797,7 +820,7 @@ fn number(e: &mut Expr, loops: &HashSet<Name>, definiens: &mut Definiens, last: 
         } if !loops.contains(&binding.name) => Some((
             binding.name.clone(),
             e.node_id(),
-            bound_expr.clone_preserving_ids(),
+            bound_expr.as_ref().clone_preserving_ids(),
         )),
         _ => None,
     };
@@ -833,8 +856,8 @@ fn letrec_binders(e: &Expr, out: &mut HashSet<Name>) {
 /// the value refines is a collection over some subset of the domain's base, which only a term
 /// builds (`src/ccl/design/type-inference.md`, "Only a term builds a sum"). Two values carry
 /// such a type out: a `letrec`'s or `let`'s own result, and a value fed to a channel declared
-/// outside the scope. `channels` holds the channels whose handle type changed, by name, with
-/// that handle type: every handle of the channel in its scope is stated at it.
+/// outside the scope. `channels` holds the channels whose place type changed, by name, with
+/// that place type: every reference to the channel's place in its scope is stated at it.
 fn hide_at_loop_exits(
     e: &mut Expr,
     scope: &mut Vec<Name>,
@@ -844,7 +867,7 @@ fn hide_at_loop_exits(
     let mut changed = false;
     e.walk_type_slots_mut(|ty| {
         if !channels.is_empty() {
-            *ty = handles_restated(ty, channels);
+            *ty = places_restated(ty, channels);
         }
         let out_of_scope = |n: &Name| loops.contains(n) && !scope.contains(n);
         if crate::ccl::subst::type_free_vars(ty)
@@ -905,15 +928,24 @@ fn reads_any(ty: &Type, names: &[Name]) -> bool {
     names.iter().any(|n| free.contains(n))
 }
 
-/// `ty` with each handle of a channel `channels` holds stated at the handle type it holds.
-fn handles_restated(ty: &Type, channels: &HashMap<Name, Type>) -> Type {
-    if let Some((Type::ChanDom(name, _), _)) = ty.as_feed()
-        && let Some(handle) = channels.get(name)
+/// Restate a channel's references and collection reads at its assembled row type.
+fn places_restated(ty: &Type, channels: &HashMap<Name, Type>) -> Type {
+    if let Type::Fun {
+        domain,
+        fun_kind: crate::ccl::FunKind::Data(_),
+        ..
+    } = ty.read_value_type().peel_refinements()
+        && let Type::ChanDom(name, _) = domain.peel_refinements()
+        && let Some(place_ty) = channels.get(name)
     {
-        return handle.clone();
+        return if ty.is_place() {
+            place_ty.clone()
+        } else {
+            place_ty.read_value_type().clone()
+        };
     }
     let mut out = ty.clone();
-    out.walk_children_mut(|c| *c = handles_restated(c, channels));
+    out.walk_children_mut(|c| *c = places_restated(c, channels));
     out
 }
 
@@ -1009,7 +1041,7 @@ fn hidden(ty: &Type, out_of_scope: &dyn Fn(&Name) -> bool) -> Type {
     };
     match ty {
         Type::Fun {
-            name,
+            binder,
             fun_kind,
             domain,
             codomain,
@@ -1023,7 +1055,7 @@ fn hidden(ty: &Type, out_of_scope: &dyn Fn(&Name) -> bool) -> Type {
             let base = Type::refined(hidden(base, out_of_scope), kept(rs));
             Type::sum_over(
                 crate::ccl::ty::TypeKind::SubtypesOf(Box::new(base)),
-                name.clone(),
+                binder.clone(),
                 hidden(codomain, out_of_scope),
             )
         }
@@ -1073,7 +1105,7 @@ fn reveal_go(
                 break;
             }
             for (n, d) in escaped {
-                // The terms the restated type quotes are minted for the `let` whose definiens
+                // The terms the restated type holds are minted for the `let` whose definiens
                 // they copy.
                 let _g = provenance::enter(d.at, "mut_read.reveal", Nature::Machinery);
                 *ty = Subst::discharge(n, d.value.clone_preserving_ids()).apply_type(ty);
@@ -1108,13 +1140,13 @@ mod tests {
             name.clone(),
             Occurrence::mint(),
             Type::mutable(Type::Hole, Type::Base(BaseType::Int)),
-            Expr::lit(Lit::Int(0)),
+            Expr::lit(Lit::int(0)),
             body,
         )
     }
 
     fn lit(n: i64) -> Expr {
-        Expr::lit(Lit::Int(n))
+        Expr::lit(Lit::int(n))
     }
 
     /// `x := x + 1; x := x + 2; unit` — a write between two reads.
@@ -1134,6 +1166,21 @@ mod tests {
                 Expr::lit(Lit::Unit),
             ),
         )
+    }
+
+    #[test]
+    fn a_deep_statement_spine_fits_the_stack() {
+        let mut expression = Expr::lit(Lit::Unit);
+        for _ in 0..20_000 {
+            expression = Expr::expr_stmt(lit(1), expression);
+        }
+        let mut rewritten = run(expression);
+        let mut statements = 0;
+        while let TypedExprNode::ExprStmt { body, .. } = rewritten.node {
+            statements += 1;
+            rewritten = *body;
+        }
+        assert_eq!(statements, 20_000);
     }
 
     /// Each segment gets its own binder, and the second one sits after the write
@@ -1254,7 +1301,7 @@ mod tests {
     fn unbinding_restores_the_input() {
         let x = Name::fresh("x");
         let input = accumulator(&x, two_segments(&x));
-        let named = run(input.clone());
+        let named = run(input.duplicate());
         assert_ne!(symbolic(&named), symbolic(&input));
         assert_eq!(symbolic(&unbind(named)), symbolic(&input));
     }

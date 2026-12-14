@@ -1,7 +1,7 @@
-//! Transactional stores (`Mut(V, Txn)` + `with begin():`) — the commit-operator
+//! Transactional stores (`Cell(V)` + `with begin():`) — the commit-operator
 //! path. Batch (finite-loop and standalone) single-variable transactions run
-//! end-to-end: `x: Mut(V, Txn)` folds into a commit store shared with the mutable variables
-//! some block relates it to, and each `with begin():` block is a writer.
+//! end-to-end: `x: Cell(V)` folds into a commit store shared with the mutable variables
+//! some transaction relates it to, and each `with begin():` block is a writer.
 //!
 //! **Reading a mutable variable: two constructs, and the difference is what these tests assert.** A
 //! mutable variable read inside a `with begin():` block, a block that only reads included, is a
@@ -13,10 +13,9 @@
 //! scalar-valued expected tile a *semantic* assertion.
 //!
 //! Translated from the prototype's transaction suite (its `txn x = e` introducer
-//! is the `x: Mut(V, Txn) := e` annotation here).
+//! is the `x: Cell(V) := e` annotation here).
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::PoisonError;
 use std::time::Duration;
 
 use bit_set::BitSet;
@@ -30,7 +29,6 @@ use rstest_log::rstest;
 use smol_str::SmolStr;
 
 use super::helpers::*;
-use cambra::interpreter::pull_laps;
 use indoc::{formatdoc, indoc};
 
 /// Assert `code` fails to compile with an error whose rendering contains
@@ -57,9 +55,9 @@ fn check_compile_error(code: &str, needle: &str) {
 // leaves the order to the engine's serialization
 // (`drain_start`). The only context that pins commit order is a loop over a live
 // external stream (a `DataSource`), where real arrival order is a denotational
-// anchor. These blocks depend only on program start (no source arrival, no
+// anchor. These transactions depend only on program start (no source arrival, no
 // cross-transaction data dependence), and program start is a single event that
-// imposes no order *among* the blocks it triggers — so the event model *defines*
+// imposes no order *among* the transactions it triggers — so the event model *defines*
 // their commit order as mutually unordered, and the engine may serialize them any
 // way, correct under all of them. That is the contract, not a defect; see
 // `src/ccl/design/mutability.md` "Ordering and concurrency".
@@ -74,7 +72,7 @@ fn check_compile_error(code: &str, needle: &str) {
 // Single writer draws down a pool: 100 − 10 − 20 − 30 = 40.
 #[case::counter(
     indoc! {r#"
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in [10, 20, 30]:
             with begin():
                 pool := pool - r
@@ -83,7 +81,7 @@ fn check_compile_error(code: &str, needle: &str) {
     40
 )]
 // TODO(refined-txn-body): a transaction body writing a *refined* mutable variable
-// (`pool: Mut({Int where _ >= 0}, Txn)`) has no case here, blocked twice over.
+// (`pool: Cell({Int where _ >= 0})`) has no case here, blocked twice over.
 //
 // A `^+` write records its sum, so `pool := pool ^+ 1` types the written value
 // `{Int | __elem == pool + 1}` — a predicate naming the mutable binder.
@@ -100,7 +98,7 @@ fn check_compile_error(code: &str, needle: &str) {
 // total: 100 − 30 − 40 = 30.
 #[case::two_writers(
     indoc! {r#"
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in [30]:
             with begin():
                 pool := pool - r
@@ -115,7 +113,7 @@ fn check_compile_error(code: &str, needle: &str) {
 // = 67; B: 67 ≥ 44 → 67 − 44 = 23.
 #[case::multi_stmt(
     indoc! {r#"
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in [30]:
             with begin():
                 fee = r // 10
@@ -134,7 +132,7 @@ fn check_compile_error(code: &str, needle: &str) {
 // operator at tick 0; one writer draws 60 → 40.
 #[case::computed_init(
     indoc! {r#"
-        pool: Mut(Int, Txn) := sum([40, 30, 30])
+        pool: Cell(Int) := sum([40, 30, 30])
         for r in [60]:
             with begin():
                 pool := pool - r
@@ -148,7 +146,7 @@ fn check_compile_error(code: &str, needle: &str) {
 // unrecognised-variable error. 100 − 10 − 20 − 30 = 40.
 #[case::source_bound_after_store(
     indoc! {r#"
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         reqs = [10, 20, 30]
         for r in reqs:
             with begin():
@@ -161,7 +159,7 @@ fn check_compile_error(code: &str, needle: &str) {
 // synthesized singleton source: 100 − 10 = 90.
 #[case::standalone_single(
     indoc! {r#"
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         with begin():
             pool := pool - 10
         await_final(pool)
@@ -171,7 +169,7 @@ fn check_compile_error(code: &str, needle: &str) {
 // Two standalone transactions in sequence: two commits on one clock → 70.
 #[case::standalone_sequential(
     indoc! {r#"
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         with begin():
             pool := pool - 10
         with begin():
@@ -184,7 +182,7 @@ fn check_compile_error(code: &str, needle: &str) {
 // 100 − 1 − 10 − 20 = 69.
 #[case::standalone_then_loop(
     indoc! {r#"
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         with begin():
             pool := pool - 1
         for r in [10, 20]:
@@ -199,7 +197,7 @@ fn check_compile_error(code: &str, needle: &str) {
 // total regardless of interleaving: 100 − 10 − 20 − 5 − 15 = 50.
 #[case::multi_writer_contention(
     indoc! {r#"
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in [10, 20]:
             with begin():
                 pool := pool - r
@@ -213,7 +211,7 @@ fn check_compile_error(code: &str, needle: &str) {
 // Three writers on one mutable variable compose the same as one: 100 − 10 − 20 − 30 = 40.
 #[case::three_writers(
     indoc! {r#"
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in [10]:
             with begin():
                 pool := pool - r
@@ -232,7 +230,7 @@ fn check_compile_error(code: &str, needle: &str) {
 // `40 >= 60`, and denies. Order-independent final: 40.
 #[case::multi_writer_grant_deny(
     indoc! {r#"
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in [60]:
             with begin():
                 if pool >= r:
@@ -253,7 +251,7 @@ fn check_compile_error(code: &str, needle: &str) {
 // transaction and left x = 100.
 #[case::spine_write_commits_beside_false_guard(
     indoc! {r#"
-        x: Mut(Int, Txn) := 100
+        x: Cell(Int) := 100
         with begin():
             x := x + 1
             if x > 1000:
@@ -265,7 +263,7 @@ fn check_compile_error(code: &str, needle: &str) {
 // A transaction per position of a product, whose positions are records.
 #[case::over_a_product(
     indoc! {r#"
-        t: Mut(Int, Txn) := 0
+        t: Cell(Int) := 0
         for y in [a + b for a in [1] for b in [9, 19]]:
             with begin():
                 t := t * 100 + y
@@ -276,7 +274,7 @@ fn check_compile_error(code: &str, needle: &str) {
 // A tuple pattern binds inside a transaction block as it does anywhere.
 #[case::a_tuple_pattern_in_the_block(
     indoc! {r#"
-        t: Mut(Int, Txn) := 0
+        t: Cell(Int) := 0
         with begin():
             a, b = (1, 2)
             t := a * 10 + b
@@ -285,7 +283,7 @@ fn check_compile_error(code: &str, needle: &str) {
     12
 )]
 fn test_transactional_stores(#[case] code: &str, #[case] expected: i64) {
-    check_tile(code, Tile::Scalar(ColumnValue::Ints(vec![expected])));
+    check_tile(code, Tile::Scalar(ColumnValue::ints(vec![expected])));
 }
 
 /// A binding whose value is a conditional, reading an earlier binding inside an arm. The
@@ -294,7 +292,7 @@ fn test_transactional_stores(#[case] code: &str, #[case] expected: i64) {
 #[test]
 fn a_binding_read_inside_a_conditional_binding_s_arm() {
     let source = indoc! {r#"
-        m: Mut(Int, Txn) := 0
+        m: Cell(Int) := 0
         out = test_sink()
         for r in [1, 2, 3, 4]:
             with begin():
@@ -311,7 +309,7 @@ fn a_binding_read_inside_a_conditional_binding_s_arm() {
 #[test]
 fn a_nested_guard_is_evaluated_only_under_its_enclosing_guard() {
     let source = indoc! {r#"
-        pool: Mut(Int, Txn) := 0
+        pool: Cell(Int) := 0
         out = test_sink()
         for i in [0, 1, 2, 3]:
             with begin():
@@ -320,14 +318,14 @@ fn a_nested_guard_is_evaluated_only_under_its_enclosing_guard() {
                         pool := pool + 1
                         out << pool
     "#};
-    check_sink(source, "[1 -> 1, 2 -> 2]");
+    check_sink(source, "[1: 1, 2: 2]");
 }
 
 /// The value of an `if` or `match` whose branches write merges as a written variable does,
 /// and the write commits only where its branch runs.
 #[rstest]
 #[case::if_value(indoc! {r#"
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     out = test_sink()
     for i in [1, 2, 3]:
         with begin():
@@ -339,7 +337,7 @@ fn a_nested_guard_is_evaluated_only_under_its_enclosing_guard() {
             out << t
 "#}, "[0, 204, 210]")]
 #[case::match_value(indoc! {r#"
-    pool: Mut(Int, Txn) := 0
+    pool: Cell(Int) := 0
     out = test_sink()
     for i in [1, 2, 3]:
         with begin():
@@ -361,13 +359,31 @@ fn a_writing_branch_value_merges_as_a_variable(#[case] source: &str, #[case] exp
 #[test]
 fn a_binding_read_inside_a_match_arm_that_ignores_its_payload() {
     let source = indoc! {r#"
-        m: Mut(Int, Txn) := 0
+        m: Cell(Int) := 0
         out = test_sink()
         for r in [1, 2, 3, 4]:
             with begin():
                 a = r * 10
                 o = Option::some(r)
                 b = (match o: case Option::some(v): v + a case Option::none: a)
+                m := b
+                out << b
+    "#};
+    check_sink(source, "[11, 22, 33, 44]");
+}
+
+/// A fed value whose type reads the loop variable, `r ^+ a`. The transaction stores the row
+/// outside the writer, where the loop variable is not bound, so the stored type keeps no
+/// refinement that reads it.
+#[test]
+fn a_fed_value_refined_by_the_loop_variable() {
+    let source = indoc! {r#"
+        m: Cell(Int) := 0
+        out = test_sink()
+        for r in [1, 2, 3, 4]:
+            with begin():
+                a = r * 10
+                b = r ^+ a
                 m := b
                 out << b
     "#};
@@ -386,8 +402,8 @@ fn a_binding_read_inside_a_match_arm_that_ignores_its_payload() {
 // squares = 14 → a*100 + b := 614.
 #[case::multi_var(
     indoc! {r#"
-        a: Mut(Int, Txn) := 0
-        b: Mut(Int, Txn) := 0
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
         for x in [1, 2, 3]:
             with begin():
                 a := a + x
@@ -400,8 +416,8 @@ fn a_binding_read_inside_a_match_arm_that_ignores_its_payload() {
 // runs 5,6,8 → b := 19, a ends 11 → 1119.
 #[case::multi_var_cross_read(
     indoc! {r#"
-        a: Mut(Int, Txn) := 5
-        b: Mut(Int, Txn) := 0
+        a: Cell(Int) := 5
+        b: Cell(Int) := 0
         for x in [1, 2, 3]:
             with begin():
                 b := b + a
@@ -414,8 +430,8 @@ fn a_binding_read_inside_a_match_arm_that_ignores_its_payload() {
 // 0→1→3→6, b: 1,3,6 → final a=6, b=6 → 606.
 #[case::read_your_writes_cross_key(
     indoc! {r#"
-        a: Mut(Int, Txn) := 0
-        b: Mut(Int, Txn) := 0
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
         for x in [1, 2, 3]:
             with begin():
                 a := a + x
@@ -428,7 +444,7 @@ fn a_binding_read_inside_a_match_arm_that_ignores_its_payload() {
 // x=10: 0→10→11; x=20: 11→31→32 → 32.
 #[case::read_your_writes_same_key(
     indoc! {r#"
-        a: Mut(Int, Txn) := 0
+        a: Cell(Int) := 0
         for x in [10, 20]:
             with begin():
                 a := a + x
@@ -441,8 +457,8 @@ fn a_binding_read_inside_a_match_arm_that_ignores_its_payload() {
 // commits (10 ≤ 25); 20/30 denied → total := 10.
 #[case::multi_var_readonly_key(
     indoc! {r#"
-        limit: Mut(Int, Txn) := 25
-        total: Mut(Int, Txn) := 0
+        limit: Cell(Int) := 25
+        total: Cell(Int) := 0
         for x in [10, 20, 30]:
             with begin():
                 if total + x <= limit:
@@ -455,8 +471,8 @@ fn a_binding_read_inside_a_match_arm_that_ignores_its_payload() {
 // invalidates the other. `a` = 1+2 = 3, `b` = 10+20 = 30 → 3*100 + 30 = 330.
 #[case::multi_writer_disjoint_keys(
     indoc! {r#"
-        a: Mut(Int, Txn) := 0
-        b: Mut(Int, Txn) := 0
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
         for x in [1, 2]:
             with begin():
                 a := a + x
@@ -473,9 +489,9 @@ fn a_binding_read_inside_a_match_arm_that_ignores_its_payload() {
 // = 33330.
 #[case::multi_writer_overlapping_keys(
     indoc! {r#"
-        a: Mut(Int, Txn) := 0
-        b: Mut(Int, Txn) := 0
-        c: Mut(Int, Txn) := 0
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
+        c: Cell(Int) := 0
         for x in [1, 2]:
             with begin():
                 a := a + x
@@ -493,9 +509,9 @@ fn a_binding_read_inside_a_match_arm_that_ignores_its_payload() {
 // 14*100 + 3 = 61403.
 #[case::read_three_vars_one_snapshot(
     indoc! {r#"
-        a: Mut(Int, Txn) := 0
-        b: Mut(Int, Txn) := 0
-        c: Mut(Int, Txn) := 0
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
+        c: Cell(Int) := 0
         for x in [1, 2, 3]:
             with begin():
                 a := a + x
@@ -506,11 +522,11 @@ fn a_binding_read_inside_a_match_arm_that_ignores_its_payload() {
     61403
 )]
 fn test_multi_variable_transactions(#[case] code: &str, #[case] expected: i64) {
-    check_tile(code, Tile::Scalar(ColumnValue::Ints(vec![expected])));
+    check_tile(code, Tile::Scalar(ColumnValue::ints(vec![expected])));
 }
 
 // ---------------------------------------------------------------------------
-// Per-commit progress feeds (`out << e` *inside* the block)
+// Per-commit progress feeds (`out << e` *inside* the transaction)
 // ---------------------------------------------------------------------------
 
 /// A reply stream: `values` keyed by the positions of the items that replied. A feed inside
@@ -518,8 +534,8 @@ fn test_multi_variable_transactions(#[case] code: &str, #[case] expected: i64) {
 /// transaction ran for, so a denied transaction contributes no entry.
 fn reply_stream(positions: &[u64], values: &[i64]) -> Tile {
     Tile::data_function(
-        ColumnValue::UInts(positions.to_vec()),
-        Box::new(Tile::Scalar(ColumnValue::Ints(values.to_vec()))),
+        Tile::Scalar(ColumnValue::UInts(positions.to_vec())),
+        Box::new(Tile::Scalar(ColumnValue::ints(values.to_vec()))),
         Predicate::True,
         BitSet::new(),
     )
@@ -560,9 +576,9 @@ fn final_mut_var_value(code: &str) -> Value {
 }
 
 // ---------------------------------------------------------------------------
-// Compound (tuple / record) transactional mutable variables
+// Compound (tuple / record) root cells
 //
-// A `Mut({Int, Int}, Txn)` / `Mut({x: Int}, Txn)` mutable variable holds one compound
+// A `Cell({Int, Int})` / `Cell({x: Int})` mutable variable holds one compound
 // `Value`; the commit-store path already threads it (it decodes its seed through the same
 // `seed_value` the induction path does, and materializes and opens at the value-Case
 // decision merge). Enabling it needed only the tuple/record type annotation
@@ -573,25 +589,25 @@ fn final_mut_var_value(code: &str) -> Value {
 #[timeout(Duration::from_secs(10))]
 // Unconditional tuple mutable variable: (100,0) −10/+10 → (90,10) −20/+20 → (70,30).
 #[case(indoc! {r#"
-    p: Mut({Int, Int}, Txn) := (100, 0)
+    p: Cell({Int, Int}) := (100, 0)
     for r in [10, 20]:
         with begin():
             p := (p.0 - r, p.1 + r)
     await_final(p)
-"#}, make_tuple(&[Value::Int(70), Value::Int(30)]))]
+"#}, make_tuple(&[Value::int(70), Value::int(30)]))]
 // Conditional tuple write with a deny: r=60 commits (100≥60 → (40,60)); r=60 again
 // denies (40≥60 false) → stays (40,60).
 #[case(indoc! {r#"
-    p: Mut({Int, Int}, Txn) := (100, 0)
+    p: Cell({Int, Int}) := (100, 0)
     for r in [60, 60]:
         with begin():
             if p.0 >= r:
                 p := (p.0 - r, p.1 + r)
     await_final(p)
-"#}, make_tuple(&[Value::Int(40), Value::Int(60)]))]
+"#}, make_tuple(&[Value::int(40), Value::int(60)]))]
 // if/else both arms write a tuple: r=3 → r>2 arm → (3, 30).
 #[case(indoc! {r#"
-    p: Mut({Int, Int}, Txn) := (0, 0)
+    p: Cell({Int, Int}) := (0, 0)
     for r in [1, 2, 3]:
         with begin():
             if r > 2:
@@ -599,26 +615,26 @@ fn final_mut_var_value(code: &str) -> Value {
             else:
                 p := (r, r)
     await_final(p)
-"#}, make_tuple(&[Value::Int(3), Value::Int(30)]))]
+"#}, make_tuple(&[Value::int(3), Value::int(30)]))]
 // Named record mutable variable.
 #[case(indoc::indoc! {r#"
 
-    p: Mut({x: Int, y: Int}, Txn) := (x=100, y=0)
+    p: Cell({x: Int, y: Int}) := (x=100, y=0)
     for r in [10, 20]:
         with begin():
             p := (x=p.x - r, y=p.y + r)
-    await_final(p)"#}, make_record(&[("x", Value::Int(70)), ("y", Value::Int(30))]))]
+    await_final(p)"#}, make_record(&[("x", Value::int(70)), ("y", Value::int(30))]))]
 // Mixed multi-key store: a scalar key `s` and a tuple key `p`, atomic per commit.
 // s = 10+20 = 30; p = (70, 30); both read at completion.
 #[case(indoc! {r#"
-    s: Mut(Int, Txn) := 0
-    p: Mut({Int, Int}, Txn) := (100, 0)
+    s: Cell(Int) := 0
+    p: Cell({Int, Int}) := (100, 0)
     for r in [10, 20]:
         with begin():
             s := s + r
             p := (p.0 - r, p.1 + r)
     (await_final(s), await_final(p))
-"#}, make_tuple(&[Value::Int(30), make_tuple(&[Value::Int(70), Value::Int(30)])]))]
+"#}, make_tuple(&[Value::int(30), make_tuple(&[Value::int(70), Value::int(30)])]))]
 fn test_compound_txn_mut_var(#[case] code: &str, #[case] expected: Value) {
     assert_eq!(final_mut_var_value(code), expected);
 }
@@ -633,8 +649,8 @@ fn test_compound_txn_mut_var(#[case] code: &str, #[case] expected: Value) {
 #[timeout(Duration::from_secs(10))]
 #[case::record_seed(
     indoc! {r#"
-        s: Mut({a: Int, b: Map(String, Int)}, Txn) := (a=5, b=box(map([("x", 1), ("y", 2)])))
-        n: Mut(Int, Txn) := 0
+        s: Cell({a: Int, b: Map(String, Int)}) := (a=5, b=box(map([("x", 1), ("y", 2)])))
+        n: Cell(Int) := 0
         for r in [1, 2, 3]:
             with begin():
                 n := n + s.a
@@ -644,8 +660,8 @@ fn test_compound_txn_mut_var(#[case] code: &str, #[case] expected: Value) {
 )]
 #[case::tuple_seed(
     indoc! {r#"
-        s: Mut({Int, Map(String, Int)}, Txn) := (5, box(map([("x", 1), ("y", 2)])))
-        n: Mut(Int, Txn) := 0
+        s: Cell({Int, Map(String, Int)}) := (5, box(map([("x", 1), ("y", 2)])))
+        n: Cell(Int) := 0
         for r in [1, 2, 3]:
             with begin():
                 n := n + s.0
@@ -656,8 +672,8 @@ fn test_compound_txn_mut_var(#[case] code: &str, #[case] expected: Value) {
 #[case::bound_record_seed(
     indoc! {r#"
         init = (a=5, b=box(map([("x", 1), ("y", 2)])))
-        s: Mut({a: Int, b: Map(String, Int)}, Txn) := init
-        n: Mut(Int, Txn) := 0
+        s: Cell({a: Int, b: Map(String, Int)}) := init
+        n: Cell(Int) := 0
         for r in [1, 2, 3]:
             with begin():
                 n := n + s.a
@@ -667,7 +683,7 @@ fn test_compound_txn_mut_var(#[case] code: &str, #[case] expected: Value) {
 )]
 #[case::record_write(
     indoc! {r#"
-        s: Mut({a: Int, b: Map(String, Int)}, Txn) := (a=5, b=box(map([("x", 1), ("y", 2)])))
+        s: Cell({a: Int, b: Map(String, Int)}) := (a=5, b=box(map([("x", 1), ("y", 2)])))
         for r in [1, 2, 3]:
             with begin():
                 s := (a=s.a + 1, b=box(map([("z", 3), ("w", 4)])))
@@ -676,7 +692,7 @@ fn test_compound_txn_mut_var(#[case] code: &str, #[case] expected: Value) {
     8
 )]
 fn a_sum_inside_a_product_enters_its_declared_sum(#[case] code: &str, #[case] expected: i64) {
-    check_tile(code, Tile::Scalar(ColumnValue::Ints(vec![expected])));
+    check_tile(code, Tile::Scalar(ColumnValue::ints(vec![expected])));
 }
 
 /// The same shape over a **one-key** map. Its key domain keeps the literal's singleton
@@ -689,13 +705,13 @@ fn a_sum_inside_a_product_enters_its_declared_sum(#[case] code: &str, #[case] ex
 fn a_one_key_map_inside_a_product() {
     check_tile(
         indoc! {r#"
-            s: Mut({a: Int, b: Map(String, Int)}, Txn) := (a=5, b=box(map([("x", 1)])))
+            s: Cell({a: Int, b: Map(String, Int)}) := (a=5, b=box(map([("x", 1)])))
             for r in [1, 2, 3]:
                 with begin():
                     s := (a=s.a + 1, b=box(map([("z", 3)])))
             await_final(s).a
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![8])),
+        Tile::Scalar(ColumnValue::ints(vec![8])),
     );
 }
 
@@ -705,7 +721,7 @@ fn a_one_key_map_inside_a_product() {
 fn a_boxed_write_enters_its_declared_sum() {
     assert_eq!(
         final_mut_var_value(indoc! {r#"
-            m: Mut(Map(String, Int), Txn) := box(map([("x", 1)]))
+            m: Cell(Map(String, Int)) := box(map([("x", 1)]))
             for r in [1, 2, 3]:
                 with begin():
                     m := box(map([("z", 3)]))
@@ -713,27 +729,27 @@ fn a_boxed_write_enters_its_declared_sum() {
         "#}),
         Value::Function(vec![cambra::interpreter::FuncBinding {
             input: Value::String("z".into()),
-            output: Value::Int(3),
+            output: Value::int(3),
         }]),
     );
 }
 
-/// A field projected off a tuple transactional mutable variable's completion read.
+/// A field projected off a tuple root cell's completion read.
 #[test]
 fn test_compound_txn_mut_var_field() {
     assert_eq!(
         final_mut_var_value(indoc! {r#"
-                p: Mut({Int, Int}, Txn) := (100, 0)
+                p: Cell({Int, Int}) := (100, 0)
                 for r in [10, 20]:
                     with begin():
                         p := (p.0 - r, p.1 + r)
                 await_final(p).0
             "#}),
-        Value::Int(70),
+        Value::int(70),
     );
 }
 
-/// `out << pool` *inside* the block reports each transaction's committed
+/// `out << pool` *inside* the transaction reports each transaction's committed
 /// (read-your-writes) value: `pool - r` after the write — 90, 70, 40 for items 0, 1, 2. The
 /// feed rides the writer decision as a `to_out` tap, committed atomically with the mutable
 /// variable write and keyed by the item. Contrast `await_final(pool)` (one scalar, the
@@ -744,7 +760,7 @@ fn progress_feed_inside_tx() {
     check_tile(
         indoc! {r#"
             out: Feed(_)
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [10, 20, 30]:
                 with begin():
                     pool := pool - r
@@ -762,14 +778,14 @@ fn progress_feed_inside_tx() {
 fn a_reply_over_a_concatenation_is_keyed_by_its_item() {
     check_sink(
         indoc! {r#"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             out = test_sink()
             for r in [10, 20] ++ [30]:
                 with begin():
                     pool := pool - r
                     out << r
         "#},
-        "[`0(0) -> 10, `0(1) -> 20, `1(0) -> 30]",
+        "[`0(0): 10, `0(1): 20, `1(0): 30]",
     );
 }
 
@@ -785,7 +801,7 @@ fn progress_feed_grant_deny() {
         &mut ctx,
         indoc! {r#"
             out: Feed(_)
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [70, 50]:
                 with begin():
                     if pool >= r:
@@ -807,7 +823,7 @@ fn reply_union_over_two_sites_is_keyed_by_item() {
         &mut ctx,
         indoc! {r#"
             out: Feed(_)
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [10, 20]:
                 with begin():
                     if pool >= r:
@@ -826,16 +842,16 @@ fn reply_union_over_two_sites_is_keyed_by_item() {
 }
 
 // ---------------------------------------------------------------------------
-// Value types: a transactional mutable variable holds any base value, not just int
+// Value types: a root cell holds any base value, not just int
 // ---------------------------------------------------------------------------
 
-/// A `bool`-valued transactional mutable variable: both writers set `flag = True`, so the
+/// A `bool`-valued root cell: both writers set `flag = True`, so the
 /// completion read reports `True`.
 #[test]
 fn bool_valued_store() {
     check_tile(
         indoc! {r#"
-            flag: Mut(Bool, Txn) := False
+            flag: Cell(Bool) := False
             for x in [1, 2]:
                 with begin():
                     flag := True
@@ -845,12 +861,12 @@ fn bool_valued_store() {
     );
 }
 
-/// A `str`-valued transactional mutable variable: the final commit sets `name = "bob"`.
+/// A `str`-valued root cell: the final commit sets `name = "bob"`.
 #[test]
 fn string_valued_store() {
     check_tile(
         indoc! {r#"
-            name: Mut(String, Txn) := "init"
+            name: Cell(String) := "init"
             for x in [1, 2]:
                 with begin():
                     name := "bob"
@@ -864,7 +880,7 @@ fn string_valued_store() {
 // Multiple reply feeds from one transaction
 // ---------------------------------------------------------------------------
 
-/// One writer feeds *two* distinct reply streams inside the same block; the
+/// One writer feeds *two* distinct reply streams inside the same transaction; the
 /// program returns both as a tuple. Each rides the writer decision as its own
 /// `__to_<defer>` tap and is read back keyed by item: `a` = 1,3,6 and `b` (sum
 /// of squares) = 1,5,14 over items 0,1,2.
@@ -878,8 +894,8 @@ fn two_reply_feeds_one_transaction() {
         indoc! {r#"
             outa: Feed(_)
             outb: Feed(_)
-            a: Mut(Int, Txn) := 0
-            b: Mut(Int, Txn) := 0
+            a: Cell(Int) := 0
+            b: Cell(Int) := 0
             for x in [1, 2, 3]:
                 with begin():
                     a := a + x
@@ -892,14 +908,14 @@ fn two_reply_feeds_one_transaction() {
         // collection of pairs, which is what zipping the two would have made.
         Tile::tuple(vec![
             Tile::data_function(
-                ColumnValue::UInts(vec![0, 1, 2]),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 3, 6]))),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 3, 6]))),
                 Predicate::True,
                 BitSet::new(),
             ),
             Tile::data_function(
-                ColumnValue::UInts(vec![0, 1, 2]),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 5, 14]))),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 5, 14]))),
                 Predicate::True,
                 BitSet::new(),
             ),
@@ -918,8 +934,8 @@ fn two_reply_feeds_one_transaction() {
 fn reply_feed_under_one_route_does_not_overfire() {
     check_tile(
         indoc! {r#"
-            a: Mut(Int, Txn) := 0
-            b: Mut(Int, Txn) := 0
+            a: Cell(Int) := 0
+            b: Cell(Int) := 0
             out: Feed(_)
             for x in [1, 2, 3]:
                 with begin():
@@ -931,24 +947,24 @@ fn reply_feed_under_one_route_does_not_overfire() {
             out
         "#},
         Tile::data_function(
-            ColumnValue::UInts(vec![1, 2]),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![2, 3]))),
+            Tile::Scalar(ColumnValue::UInts(vec![1, 2])),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![2, 3]))),
             Predicate::True,
             BitSet::new(),
         ),
     );
 }
 
-/// **Both arms feed** in a *committing* block: each arm writes the mutable variable `a`
+/// **Both arms feed** in a *committing* transaction: each arm writes the mutable variable `a`
 /// and replies on `out`. Both taps ride the same commit but must fire only on
 /// their own route — each carries its own `__fire` gate. x=1 → else (a += 100,
 /// out << 0); x=2 → if (a += 2, out << 2); x=3 → if (a += 3, out << 3). Every
 /// position commits (both arms write), so `out` is [0, 2, 3] keyed by item.
 #[test]
-fn both_arms_feed_in_committing_block() {
+fn both_arms_feed_in_committing_transaction() {
     check_tile(
         indoc! {r#"
-            a: Mut(Int, Txn) := 0
+            a: Cell(Int) := 0
             out: Feed(_)
             for x in [1, 2, 3]:
                 with begin():
@@ -963,14 +979,17 @@ fn both_arms_feed_in_committing_block() {
         // Both taps fan out into a tagged-union channel (each fires on its own
         // route): arm `out<<` is the `if` arm (x=2,3 → 2,3), arm `out<<#1` the
         // `else` (x=1 → 0). Same union shape as the read-only both-arms reply, over the
-        // committing-block feed indexing (cf. `reply_feed_under_one_route`).
+        // feed indexing of a committing transaction (cf. `reply_feed_under_one_route`).
         Tile::data_function(
             channel_union(
                 &["out<<", "out<<#1"],
                 &[0, 0, 1],
-                vec![ColumnValue::UInts(vec![1, 2]), ColumnValue::UInts(vec![0])],
+                vec![
+                    Tile::Scalar(ColumnValue::UInts(vec![1, 2])),
+                    Tile::Scalar(ColumnValue::UInts(vec![0])),
+                ],
             ),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![2, 3, 0]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![2, 3, 0]))),
             channel_predicate(&["out<<", "out<<#1"]),
             BitSet::new(),
         ),
@@ -986,7 +1005,7 @@ fn both_arms_feed_in_committing_block() {
 fn ryw_of_conditionally_written_key_after_case() {
     check_tile(
         indoc! {r#"
-            a: Mut(Int, Txn) := 0
+            a: Cell(Int) := 0
             out: Feed(_)
             for x in [1, 2, 3]:
                 with begin():
@@ -996,8 +1015,8 @@ fn ryw_of_conditionally_written_key_after_case() {
             out
         "#},
         Tile::data_function(
-            ColumnValue::UInts(vec![0, 1, 2]),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![0, 10, 20]))),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![0, 10, 20]))),
             Predicate::True,
             BitSet::new(),
         ),
@@ -1005,16 +1024,16 @@ fn ryw_of_conditionally_written_key_after_case() {
 }
 
 /// A **conditional feed in a `with begin():` block that only reads** — a conditional
-/// reply that reads a mutable variable (`if r > 1: resp << pool`). The block writes no
+/// reply that reads a mutable variable (`if r > 1: resp << pool`). The transaction writes no
 /// mutable variable, and its reply tap fires on the guard's path. `pool` is never written, so
 /// every snapshot holds its init (100), replied at the guard-passing positions (r = 2, 3 →
 /// domain 1, 2).
 #[test]
-fn conditional_reply_in_readonly_block() {
+fn conditional_reply_in_readonly_transaction() {
     check_tile(
         indoc! {r#"
             resp: Feed(_)
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [1, 2, 3]:
                 with begin():
                     if r > 1:
@@ -1022,20 +1041,20 @@ fn conditional_reply_in_readonly_block() {
             resp
         "#},
         Tile::data_function(
-            ColumnValue::UInts(vec![1, 2]),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![100, 100]))),
+            Tile::Scalar(ColumnValue::UInts(vec![1, 2])),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![100, 100]))),
             Predicate::True,
             BitSet::new(),
         ),
     );
 }
 
-/// An `if/else` conditional reply in a read-only `with begin():` block: both arms
+/// An `if/else` conditional reply in a read-only transaction: both arms
 /// feed, so the fan-out refines the source on each arm (the `else` with predicate
-/// `¬(r > 1)`) — the read-only-block counterpart of the pure-feed `if/else`
+/// `¬(r > 1)`) — the read-only-transaction counterpart of the pure-feed `if/else`
 /// fan-out. As a function: r=1 → 0 (else), r=2 → 2, r=3 → 3 (both variants).
 #[test]
-fn conditional_if_else_reply_in_readonly_block() {
+fn conditional_if_else_reply_in_readonly_transaction() {
     check_tile(
         indoc! {r#"
             resp: Feed(_)
@@ -1052,9 +1071,12 @@ fn conditional_if_else_reply_in_readonly_block() {
             channel_union(
                 &["resp<<", "resp<<#1"],
                 &[0, 0, 1],
-                vec![ColumnValue::UInts(vec![1, 2]), ColumnValue::UInts(vec![0])],
+                vec![
+                    Tile::Scalar(ColumnValue::UInts(vec![1, 2])),
+                    Tile::Scalar(ColumnValue::UInts(vec![0])),
+                ],
             ),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![2, 3, 0]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![2, 3, 0]))),
             channel_predicate(&["resp<<", "resp<<#1"]),
             BitSet::new(),
         ),
@@ -1081,7 +1103,7 @@ fn assert_drawdown_replies(tile: &Tile, initial: i64, draws: &[i64]) {
         panic!("expected an Ints reply codomain, got {codomain:?}");
     };
     assert_eq!(vals.len(), draws.len(), "one reply per committed draw");
-    let mut sorted = vals.clone();
+    let mut sorted = vals.as_small().unwrap().to_vec();
     sorted.sort_unstable_by(|a, b| b.cmp(a)); // descending = running pool in commit order
     let mut decrements = Vec::with_capacity(sorted.len());
     let mut prev = initial;
@@ -1111,7 +1133,7 @@ fn multi_writer_single_defer_feed() {
     // pool is conserved (final 70).
     let tile = run_pipeline(indoc! {r#"
             out: Feed(_)
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [10]:
                 with begin():
                     pool := pool - r
@@ -1134,7 +1156,7 @@ fn three_writers_single_defer_feed() {
     // (final 40 = 100 − 10 − 20 − 30).
     let tile = run_pipeline(indoc! {r#"
             out: Feed(_)
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [10]:
                 with begin():
                     pool := pool - r
@@ -1164,7 +1186,7 @@ fn three_writers_single_defer_feed() {
 #[test]
 fn grant_deny_two_writers_single_commit() {
     let tile = run_pipeline(indoc! {r#"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [70]:
                 with begin():
                     if pool >= r:
@@ -1178,6 +1200,7 @@ fn grant_deny_two_writers_single_commit() {
     let Tile::Scalar(ColumnValue::Ints(vals)) = &tile else {
         panic!("expected a scalar final value, got {tile:?}");
     };
+    let vals = vals.as_small().unwrap();
     assert_eq!(vals.len(), 1, "one final value");
     assert!(
         vals[0] == 30 || vals[0] == 50,
@@ -1201,7 +1224,7 @@ fn grant_deny_two_writers_single_commit() {
 fn sustained_contention_conserves_pool() {
     let ones = "[1, 1, 1, 1, 1, 1, 1, 1, 1, 1]";
     let code = formatdoc! {"
-        pool: Mut(Int, Txn) := 1000
+        pool: Cell(Int) := 1000
         for r in {ones}:
             with begin():
                 pool := pool - r
@@ -1210,7 +1233,88 @@ fn sustained_contention_conserves_pool() {
                 pool := pool - r
         await_final(pool)
     "};
-    check_tile(&code, Tile::Scalar(ColumnValue::Ints(vec![980])));
+    check_tile(&code, Tile::Scalar(ColumnValue::ints(vec![980])));
+}
+
+/// A writer whose unfired arm carries a key does not overwrite another writer's commit to
+/// that key.
+///
+/// Each carrying writer's decision writes `b` and its own counter on every route: `b := 0`
+/// never fires, so each commit writes `b` back at the snapshot value. That carry is sound only
+/// because `collect_footprint` puts every key written inside an `if` arm into the read set,
+/// so a carry whose snapshot an increment of `b` has since passed goes stale and retries.
+/// Without the read, a carry committing after an increment from an older snapshot overwrites
+/// it, and `b` finishes below 10.
+///
+/// Within one pull the commit drain serializes writers in index order from a rotating start,
+/// and each writer's proposal is built against the frontier from before the pull. A carry
+/// overwrites an increment only when it drains after one, so the incrementing writer comes
+/// before both carrying ones: in each round it commits first, and the carries that follow
+/// propose from the snapshot before it.
+#[test]
+fn an_unfired_arm_carries_its_key_past_a_concurrent_write() {
+    let xs = "[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]";
+    let carry = |counter: &str| {
+        formatdoc! {"
+            for x in {xs}:
+                with begin():
+                    if x > 100:
+                        b := 0
+                    else:
+                        {counter} := {counter} + x
+        "}
+    };
+    let (carry_a, carry_c) = (carry("a"), carry("c"));
+    let code = formatdoc! {"
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
+        c: Cell(Int) := 0
+        for r in {xs}:
+            with begin():
+                b := b + 1
+        {carry_a}\
+        {carry_c}\
+        (await_final(a), await_final(b), await_final(c))
+    "};
+    let Tile::Record { fields, .. } = run_pipeline(&code) else {
+        panic!("expected a record of the three final reads")
+    };
+    assert_eq!(
+        fields.get("_1"),
+        Some(&Tile::Scalar(ColumnValue::ints(vec![10]))),
+        "every increment of `b` survives the carrying writers' commits"
+    );
+    for counter in ["_0", "_2"] {
+        assert_eq!(
+            fields.get(counter),
+            Some(&Tile::Scalar(ColumnValue::ints(vec![55])))
+        );
+    }
+}
+
+/// Two writer sites writing distinct keys of one map both land.
+///
+/// `keyed_writes_at_distinct_keys_compose_across_transactions` covers one site, whose
+/// transactions never overlap. Here the sites run concurrently, and each `m[k] := v` commits
+/// the whole collection as `m := insert(m, k, v)`. Every key lands only because each write
+/// reads `m` and goes stale when the other site commits after its snapshot. A footprint
+/// narrowed to the written key loses the keys the other site committed in between.
+#[test]
+fn keyed_writes_from_two_sites_at_distinct_keys_both_land() {
+    let value = final_mut_var_value(indoc! {r#"
+        m: Cell(Map(Int, Int)) := box(map([(0, 0)]))
+        for x in [1, 2, 3, 4, 5]:
+            with begin():
+                m[x] := x
+        for y in [6, 7, 8, 9, 10]:
+            with begin():
+                m[y] := y
+        await_final(m)
+    "#});
+    assert_eq!(
+        map_entries_int(&value),
+        (0..=10).map(|k| (k, k)).collect::<Vec<_>>()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1218,7 +1322,7 @@ fn sustained_contention_conserves_pool() {
 //
 // The cases above use it as their result, so its ordinary path is covered
 // throughout. What is pinned here is what makes it a different read from a
-// block's snapshot read, and the rules that make "final" well-defined.
+// transaction's snapshot read, and the rules that make "final" well-defined.
 // ---------------------------------------------------------------------------
 
 /// **The point of the primitive.** The same mutable variable, read both ways in one program:
@@ -1232,7 +1336,7 @@ fn sustained_contention_conserves_pool() {
 fn await_final_and_a_snapshot_read_the_same_mut_var() {
     let code = indoc! {r#"
         out: Feed(_)
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in [10, 20]:
             with begin():
                 pool := pool - r
@@ -1246,7 +1350,7 @@ fn await_final_and_a_snapshot_read_the_same_mut_var() {
     // 100 − 10 − 20 = 70, and it is the *completed* value, not a sample of it.
     assert_eq!(
         fields.get("_1"),
-        Some(&Tile::Scalar(ColumnValue::Ints(vec![70])))
+        Some(&Tile::Scalar(ColumnValue::ints(vec![70])))
     );
     assert!(
         fields.get("_0").is_some_and(|t| !t.is_empty()),
@@ -1262,7 +1366,7 @@ fn await_final_broadcast_over_a_reading_loop_stays_final() {
     check_tile(
         indoc! {r#"
             out: Feed(_)
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [10, 20]:
                 with begin():
                     pool := pool - r
@@ -1282,7 +1386,7 @@ fn await_final_bound_then_read_in_a_feed_loop_stays_final() {
     check_tile(
         indoc! {r#"
             out: Feed(_)
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [10]:
                 with begin():
                     pool := pool - r
@@ -1302,14 +1406,14 @@ fn await_final_bound_then_read_in_a_feed_loop_stays_final() {
 fn await_final_bound_then_computed_with() {
     check_tile(
         indoc! {r#"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [10, 20, 30]:
                 with begin():
                     pool := pool - r
             final = await_final(pool)
             final * 2
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![80])),
+        Tile::Scalar(ColumnValue::ints(vec![80])),
     );
 }
 
@@ -1320,14 +1424,14 @@ fn await_final_bound_then_computed_with() {
 #[case::named("final = await_final(a)\nfinal ^+ 1")]
 fn refined_op_over_await_final(#[case] tail: &str) {
     let code = indoc! {r#"
-        a: Mut(Int, Txn) := 0
+        a: Cell(Int) := 0
         for x in [1, 2]:
             with begin():
                 a := a ^+ x
     "#};
     check_tile(
         &format!("{code}{tail}\n"),
-        Tile::Scalar(ColumnValue::Ints(vec![4])),
+        Tile::Scalar(ColumnValue::ints(vec![4])),
     );
 }
 
@@ -1338,14 +1442,14 @@ fn refined_op_over_await_final(#[case] tail: &str) {
 fn await_final_of_an_all_deny_history_is_the_seed() {
     check_tile(
         indoc! {r#"
-            pool: Mut(Int, Txn) := 5
+            pool: Cell(Int) := 5
             for r in [10, 20]:
                 with begin():
                     if pool >= r:
                         pool := pool - r
             await_final(pool)
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![5])),
+        Tile::Scalar(ColumnValue::ints(vec![5])),
     );
 }
 
@@ -1356,10 +1460,10 @@ fn await_final_of_an_all_deny_history_is_the_seed() {
 fn await_final_of_a_writer_free_mut_var_is_the_seed() {
     check_tile(
         indoc! {r#"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             await_final(pool)
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![100])),
+        Tile::Scalar(ColumnValue::ints(vec![100])),
     );
 }
 
@@ -1371,26 +1475,26 @@ fn await_final_of_a_writer_free_mut_var_is_the_seed() {
 fn await_final_mixes_a_writer_free_mut_var_with_a_written_one() {
     check_tile(
         indoc! {r#"
-            pool: Mut(Int, Txn) := 100
-            spare: Mut(Int, Txn) := 7
+            pool: Cell(Int) := 100
+            spare: Cell(Int) := 7
             for r in [10]:
                 with begin():
                     pool := pool - r
             await_final(pool) * 100 + await_final(spare)
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![9007])),
+        Tile::Scalar(ColumnValue::ints(vec![9007])),
     );
 }
 
-/// A later block that **writes the awaited mutable variable** extends a history the await
-/// already reduced. This is the linearity rule reaching a `MutWrite` target, not a
+/// A later block that **writes the awaited mutable variable** extends a history the
+/// await already reduced. This is the linearity rule reaching a `MutWrite` target, not a
 /// blanket ban on blocks after an await — see
 /// `await_final_permits_a_later_block_on_another_mut_var` for the shape that is fine.
 #[test]
 fn write_to_awaited_mut_var_in_a_later_block_rejected() {
     check_compile_error(
         indoc! {r#"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [10]:
                 with begin():
                     pool := pool - r
@@ -1410,8 +1514,8 @@ fn write_to_awaited_mut_var_in_a_later_block_rejected() {
 fn read_of_awaited_mut_var_in_a_later_block_rejected() {
     check_compile_error(
         indoc! {r#"
-            a: Mut(Int, Txn) := 100
-            b: Mut(Int, Txn) := 0
+            a: Cell(Int) := 100
+            b: Cell(Int) := 0
             for r in [10]:
                 with begin():
                     a := a - r
@@ -1425,15 +1529,15 @@ fn read_of_awaited_mut_var_in_a_later_block_rejected() {
     );
 }
 
-/// **A block after an await is otherwise fine.** It commits another mutable variable, so
+/// **A block after an await is otherwise fine.** It writes another mutable variable, so
 /// it touches nothing the await consumed; it joins the same store, which the
 /// await was always going to wait for. `a` = 100 - 10 = 90, `b` = 5 -> 9005.
 #[test]
 fn await_final_permits_a_later_block_on_another_mut_var() {
     check_tile(
         indoc! {r#"
-            a: Mut(Int, Txn) := 100
-            b: Mut(Int, Txn) := 0
+            a: Cell(Int) := 100
+            b: Cell(Int) := 0
             for r in [10]:
                 with begin():
                     a := a - r
@@ -1443,7 +1547,7 @@ fn await_final_permits_a_later_block_on_another_mut_var() {
                     b := b + r
             fa * 100 + await_final(b)
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![9005])),
+        Tile::Scalar(ColumnValue::ints(vec![9005])),
     );
 }
 
@@ -1453,8 +1557,8 @@ fn await_final_permits_a_later_block_on_another_mut_var() {
 fn await_final_permits_a_later_writer_source_binding() {
     check_tile(
         indoc! {r#"
-            a: Mut(Int, Txn) := 100
-            b: Mut(Int, Txn) := 0
+            a: Cell(Int) := 100
+            b: Cell(Int) := 0
             for r in [10]:
                 with begin():
                     a := a - r
@@ -1465,7 +1569,7 @@ fn await_final_permits_a_later_writer_source_binding() {
                     b := b + r
             fa * 100 + await_final(b)
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![9003])),
+        Tile::Scalar(ColumnValue::ints(vec![9003])),
     );
 }
 
@@ -1475,7 +1579,7 @@ fn await_final_permits_a_later_writer_source_binding() {
 fn induction_accumulator_seeded_from_an_await() {
     check_tile(
         indoc! {r#"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [10, 20]:
                 with begin():
                     pool := pool - r
@@ -1484,7 +1588,7 @@ fn induction_accumulator_seeded_from_an_await() {
                 x := x + i
             x
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![73])),
+        Tile::Scalar(ColumnValue::ints(vec![73])),
     );
 }
 
@@ -1495,7 +1599,7 @@ fn induction_accumulator_seeded_from_an_await() {
 fn awaiting_a_mut_var_twice_rejected() {
     check_compile_error(
         indoc! {r#"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [10]:
                 with begin():
                     pool := pool - r
@@ -1505,36 +1609,38 @@ fn awaiting_a_mut_var_twice_rejected() {
     );
 }
 
-/// Consumption also covers a **pass-by-reference argument**, the one mutable variable mention
+/// Consumption also covers a **borrowed argument**, the one mutable variable mention
 /// lowering's read gate lets through (a `Mut`-typed argument is a bare `Var` by rule).
 /// Inlining beta-reduces it into the callee body, where it becomes the write the
 /// occurrence check finds — which is why that check runs post-inline.
 #[test]
-fn by_ref_pass_after_await_final_rejected() {
+fn borrow_after_await_final_rejected() {
     check_compile_error(
         indoc! {r#"
-            def draw(p: Mut(Int, Txn), amt: Int):
-                with begin():
-                    p := p - amt
+            def draw(p: Mut(Int), amt: Int):
+                p := p - amt
 
-            pool: Mut(Int, Txn) := 100
-            draw(pool, 10)
+            pool: Cell(Int) := 100
+            with begin():
+                draw(&pool, 10)
             f = await_final(pool)
-            draw(pool, 20)
+            with begin():
+                draw(&pool, 20)
             f
         "#},
         "unreferenceable after `await_final(pool)`",
     );
 }
 
-/// Inside a block, the await would wait on the very history that block extends. A
-/// block's mutable variable read is the bare snapshot, and that is its only read.
+/// Inside a `with begin():` block, the await would wait on the very history that transaction
+/// extends. A transaction's mutable variable read is the bare snapshot, and that is its only
+/// read.
 #[test]
 fn await_final_inside_a_block_rejected() {
     check_compile_error(
         indoc! {r#"
             out: Feed(_)
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [10]:
                 with begin():
                     pool := pool - r
@@ -1542,7 +1648,7 @@ fn await_final_inside_a_block_rejected() {
                 out << await_final(pool)
             out
         "#},
-        "would wait on the commit history that block extends",
+        "would wait on the commit history that transaction extends",
     );
 }
 
@@ -1557,7 +1663,7 @@ fn await_final_of_an_induction_accumulator_rejected() {
                 x := x + i
             await_final(x)
         "#},
-        "is not a transactional mutable variable",
+        "is not declared as a root cell",
     );
 }
 
@@ -1598,7 +1704,7 @@ fn load_from_with_a_mut_annotation_rejected() {
     check_compile_error(
         indoc! {r#"
             @LoadFrom(n)
-            held: Mut(Int, Txn)
+            held: Mut(Int)
             held
         "#},
         "declares a mutable, but a load binds a plain value",
@@ -1654,7 +1760,7 @@ fn a_bare_annotation_without_a_value_rejected() {
 fn load_in_a_loop_body_rejected() {
     check_compile_error(
         indoc! {r#"
-            m: Mut(Int, Txn) := 0
+            m: Cell(Int) := 0
             for k in [1]:
                 @LoadFrom(n)
                 held: Int
@@ -1672,7 +1778,7 @@ fn load_in_a_loop_body_rejected() {
 fn load_in_a_transaction_block_rejected() {
     check_compile_error(
         indoc! {r#"
-            m: Mut(Int, Txn) := 0
+            m: Cell(Int) := 0
             for k in [1]:
                 with begin():
                     @LoadFrom(n)
@@ -1693,7 +1799,7 @@ fn load_from_without_a_predecessor_rejected() {
         indoc! {r#"
             @LoadFrom(m)
             seed: Int
-            n: Mut(Int, Txn) := seed + 1
+            n: Cell(Int) := seed + 1
             for r in [1]:
                 with begin():
                     n := n + r
@@ -1706,25 +1812,25 @@ fn load_from_without_a_predecessor_rejected() {
 /// **Phase separation** — drain one transaction, seed the next from its final value.
 /// The shape a single program-wide store made impossible: `b`'s seed names `a`'s
 /// completion, so with one store `b`'s tick-0 value would await the store `b` itself
-/// writes. No block mentions `a` and `b` together, so they partition into two stores
+/// writes. No transaction mentions `a` and `b` together, so they partition into two stores
 /// and the dependency is an ordinary one-way edge between two letrecs — `hist_a` bound
 /// outside, `hist_b`'s seed reading it. `a` reaches 1 + 1 = 2, seeding `b`, which
 /// reaches 3.
 #[test]
 fn a_mut_var_seeded_from_another_store_s_final_value() {
     let code = indoc! {r#"
-        a: Mut(Int, Txn) := 1
+        a: Cell(Int) := 1
         for r in [1]:
             with begin():
                 a := a + r
-        b: Mut(Int, Txn) := await_final(a)
+        b: Cell(Int) := await_final(a)
         for r in [1]:
             with begin():
                 b := b + r
         await_final(b)
     "#};
     assert_eq!(commit_stores(code), vec!["Txn[a]", "Txn[b]"]);
-    check_tile(code, Tile::Scalar(ColumnValue::Ints(vec![3])));
+    check_tile(code, Tile::Scalar(ColumnValue::ints(vec![3])));
 }
 
 /// Phase separation through a writer's **iteration source** rather than a seed: the
@@ -1734,8 +1840,8 @@ fn a_mut_var_seeded_from_another_store_s_final_value() {
 #[test]
 fn a_writer_source_computed_from_another_store_s_final_value() {
     let code = indoc! {r#"
-        a: Mut(Int, Txn) := 100
-        b: Mut(Int, Txn) := 0
+        a: Cell(Int) := 100
+        b: Cell(Int) := 0
         for r in [10]:
             with begin():
                 a := a - r
@@ -1747,26 +1853,26 @@ fn a_writer_source_computed_from_another_store_s_final_value() {
         await_final(b)
     "#};
     assert_eq!(commit_stores(code), vec!["Txn[a]", "Txn[b]"]);
-    check_tile(code, Tile::Scalar(ColumnValue::Ints(vec![183])));
+    check_tile(code, Tile::Scalar(ColumnValue::ints(vec![183])));
 }
 
 /// A refusal, and what reaching one takes: the await must reach a writer of its **own**
 /// store. The first block relates `a` and `b` (it writes both), so they share a store, and
-/// the second block commits into that same store while its decision depends on `a`'s
-/// completion. One store is one recurrence, so the value cannot re-enter it.
+/// the second block's transactions commit into that same store while its decision depends on
+/// `a`'s completion. One store is one recurrence, so the value cannot re-enter it.
 ///
 /// Note the shape the sibling key is doing work for: `b := b + fa` cannot name `a`
 /// directly, because `await_final` consumes its mutable variable (`check_await_final_linearity`)
 /// and would reject the mention first. A store-mate is the only way to reach back in, which
 /// is why the check is wider than the rule it enforces —
 /// `a_block_writing_only_a_read_only_store_mate_of_an_await_rejected` is that width at its
-/// widest, with no block writing both variables at all.
+/// widest, with no transaction writing both variables at all.
 #[test]
 fn writer_body_depending_on_its_own_store_s_await_rejected() {
     check_compile_error(
         indoc! {r#"
-            a: Mut(Int, Txn) := 100
-            b: Mut(Int, Txn) := 0
+            a: Cell(Int) := 100
+            b: Cell(Int) := 0
             for r in [10]:
                 with begin():
                     a := a - r
@@ -1781,14 +1887,14 @@ fn writer_body_depending_on_its_own_store_s_await_rejected() {
     );
 }
 
-/// The same cycle through a writer's **iteration source** — the block's extent, rather
-/// than its decision, would await the store it commits into.
+/// The same cycle through a writer's **iteration source** — the writer's extent, rather than
+/// its decision, would await the store it commits into.
 #[test]
 fn writer_source_depending_on_its_own_store_s_await_rejected() {
     check_compile_error(
         indoc! {r#"
-            a: Mut(Int, Txn) := 100
-            b: Mut(Int, Txn) := 0
+            a: Cell(Int) := 100
+            b: Cell(Int) := 0
             for r in [10]:
                 with begin():
                     a := a - r
@@ -1804,25 +1910,25 @@ fn writer_source_depending_on_its_own_store_s_await_rejected() {
     );
 }
 
-/// And through a **seed**: `c` joins `a`'s store (its block reads store-mate `b`) while
+/// And through a **seed**: `c` joins `a`'s store (its transaction reads store-mate `b`) while
 /// its tick-0 value awaits that store's completion.
 #[test]
 fn a_seed_depending_on_its_own_store_s_await_rejected() {
     check_compile_error(
         indoc! {r#"
-            a: Mut(Int, Txn) := 100
-            b: Mut(Int, Txn) := 0
+            a: Cell(Int) := 100
+            b: Cell(Int) := 0
             for r in [10]:
                 with begin():
                     a := a - r
                     b := b + r
-            c: Mut(Int, Txn) := await_final(a)
+            c: Cell(Int) := await_final(a)
             for r in [1]:
                 with begin():
                     c := c + b
             await_final(c)
         "#},
-        "seed of transactional mutable variable `c` depends on `await_final(a)`",
+        "seed of root cell `c` depends on `await_final(a)`",
     );
 }
 
@@ -1834,8 +1940,8 @@ fn a_seed_depending_on_its_own_store_s_await_rejected() {
 fn writer_body_depending_on_an_await_laundered_through_an_accumulator_rejected() {
     check_compile_error(
         indoc! {r#"
-            a: Mut(Int, Txn) := 100
-            b: Mut(Int, Txn) := 0
+            a: Cell(Int) := 100
+            b: Cell(Int) := 0
             for r in [10]:
                 with begin():
                     a := a - r
@@ -1853,14 +1959,14 @@ fn writer_body_depending_on_an_await_laundered_through_an_accumulator_rejected()
     );
 }
 
-/// **The refusal is checked per store; the rule it enforces is stated per variable.**
-/// Nothing a writer of `a` needs may depend on `await_final(a)`; what is checked is that
-/// nothing a writer of `a`'s store needs does. No block here writes both variables. The
-/// one thing relating them is a block that reads `a` while writing `b`, the partition
-/// being over `reads ∪ writes`, and `a`'s only writer drains before the await, so per-key
-/// closure settles `await_final(a)` and the last block writes `b` alone. The per-variable
-/// rule permits this program; the check refuses it, because one store is one recurrence
-/// and a value read out of it cannot feed a writer back into it.
+/// **The refusal is checked per store; the rule it enforces is stated per variable.** Nothing a
+/// writer of `a` needs may depend on `await_final(a)`; what is checked is that nothing a writer of
+/// `a`'s store needs does. No transaction here writes both variables. The one thing relating them
+/// is a transaction that reads `a` while writing `b`, the partition being over `reads ∪ writes`,
+/// and `a`'s only writer drains before the await, so per-key closure settles `await_final(a)` and
+/// the last transaction writes `b` alone. The per-variable rule permits this program; the check
+/// refuses it, because one store is one recurrence and a value read out of it cannot feed a writer
+/// back into it.
 ///
 /// Splitting a store at a key's closure point would lift the refusal, so this test fails
 /// when it narrows. The mechanism is in `src/ccl/design/mutability.md`, "`await_final`".
@@ -1868,8 +1974,8 @@ fn writer_body_depending_on_an_await_laundered_through_an_accumulator_rejected()
 fn a_block_writing_only_a_read_only_store_mate_of_an_await_rejected() {
     check_compile_error(
         indoc! {r#"
-            a: Mut(Int, Txn) := 100
-            b: Mut(Int, Txn) := 0
+            a: Cell(Int) := 100
+            b: Cell(Int) := 0
             for r in [10]:
                 with begin():
                     a := a - r
@@ -1889,8 +1995,8 @@ fn a_block_writing_only_a_read_only_store_mate_of_an_await_rejected() {
 // ---------------------------------------------------------------------------
 // Commit-store partitioning
 //
-// A program gets one commit store per set of mutable variables some `with begin():`
-// block relates — not one store for the whole program. These assert the
+// A program gets one commit store per set of mutable variables some transaction
+// relates — not one store for the whole program. These assert the
 // partition end to end, on the planned graph rather than only on values: two
 // programs can agree on every number and differ in how many stores they built.
 // ---------------------------------------------------------------------------
@@ -1949,7 +2055,7 @@ fn writer_footprints(code: &str) -> Vec<String> {
     out
 }
 
-/// A key a block writes on some paths and never reads is not in its read set: a path that
+/// A key a transaction writes on some paths and never reads is not in its read set: a path that
 /// leaves it alone writes nothing to it, so no snapshot stands in for it there, and a commit
 /// to it elsewhere does not make the transaction stale. Each case is the footprint and the
 /// final value.
@@ -2004,21 +2110,21 @@ fn a_key_written_on_some_paths_and_never_read_is_not_read(
     #[case] footprint: &str,
     #[case] expected: i64,
 ) {
-    let code = format!("x: Mut(Int, Txn) := 0\ny: Mut(Int, Txn) := 0\n{body}\nawait_final(x)\n");
+    let code = format!("x: Cell(Int) := 0\ny: Cell(Int) := 0\n{body}\nawait_final(x)\n");
     assert_eq!(writer_footprints(&code), vec![footprint]);
-    check_scalar(&code, Value::Int(expected));
+    check_scalar(&code, Value::int(expected));
 }
 
-/// Two mutable variables written by separate blocks, with no block mentioning them
-/// together, have no operation relating them — so they get their own stores, and their
+/// Two mutable variables written by separate transactions, with no transaction mentioning
+/// them together, have no operation relating them — so they get their own stores, and their
 /// own commit clocks, and their own completion.
 /// `mut_vars_read_together_share_a_store` is this program plus the one thing that does
-/// relate them: a block reading both.
+/// relate them: a transaction reading both.
 #[test]
 fn unrelated_mut_vars_get_separate_stores() {
     let code = indoc! {r#"
-        a: Mut(Int, Txn) := 0
-        b: Mut(Int, Txn) := 0
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
         for x in [1, 2]:
             with begin():
                 a := a + x
@@ -2031,8 +2137,8 @@ fn unrelated_mut_vars_get_separate_stores() {
     check_tile(
         code,
         Tile::record(std::collections::HashMap::from([
-            ("_0".into(), Tile::Scalar(ColumnValue::Ints(vec![3]))),
-            ("_1".into(), Tile::Scalar(ColumnValue::Ints(vec![30]))),
+            ("_0".into(), Tile::Scalar(ColumnValue::ints(vec![3]))),
+            ("_1".into(), Tile::Scalar(ColumnValue::ints(vec![30]))),
         ])),
     );
 }
@@ -2040,12 +2146,12 @@ fn unrelated_mut_vars_get_separate_stores() {
 /// **A block's store follows its type.** A block in a polymorphic definition takes, in each
 /// specialization, the footprint its use's arguments give it, so `atomically` passed `bump_a`
 /// and `bump_b` is two specializations whose blocks write `a` and `b` apart, and the stores
-/// stay separate (`src/ccl/design/type-inference.md`, "Block footprints").
+/// stay separate (`src/ccl/design/type-inference.md`, "Transaction footprints").
 #[test]
 fn a_block_in_a_polymorphic_definition_takes_each_uses_footprint() {
     let code = indoc! {r#"
-        a: Mut(Int, Txn) := 0
-        b: Mut(Int, Txn) := 0
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
         def atomically(f):
             with begin():
                 _ = f(1)
@@ -2060,21 +2166,21 @@ fn a_block_in_a_polymorphic_definition_takes_each_uses_footprint() {
         await_final(a) * 10 + await_final(b)
     "#};
     assert_eq!(commit_stores(code), vec!["Txn[a]", "Txn[b]"]);
-    check_tile(code, Tile::Scalar(ColumnValue::Ints(vec![12])));
+    check_tile(code, Tile::Scalar(ColumnValue::ints(vec![12])));
 }
 
 /// A block mentions what its type states, a write a function's clause declares and its body
-/// does not perform included, and a top `WriteTxn(*)` holds every variable: either puts the
+/// does not perform included, and a top `WriteCell(*)` holds every variable: either puts the
 /// block in a store with what it names, though no statement of it writes there
 /// (`docs/chl-spec.md`, "Discharging requirements and effects").
 #[rstest]
-#[case::a_declared_write("causes WriteTxn(b)")]
-#[case::a_top("causes only WriteTxn(*)")]
+#[case::a_declared_write("causes WriteCell(b)")]
+#[case::a_top("causes only WriteCell(*)")]
 #[timeout(Duration::from_secs(10))]
 fn a_declared_capability_puts_a_block_in_its_store(#[case] clause: &str) {
     let code = indoc! {r#"
-        a: Mut(Int, Txn) := 0
-        b: Mut(Int, Txn) := 0
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
         def bump_a(n: Int) => Int {clause}:
             a := a + n
             n
@@ -2091,20 +2197,52 @@ fn a_declared_capability_puts_a_block_in_its_store(#[case] clause: &str) {
     check_tile(
         &code,
         Tile::record(std::collections::HashMap::from([
-            ("_0".into(), Tile::Scalar(ColumnValue::Ints(vec![3]))),
-            ("_1".into(), Tile::Scalar(ColumnValue::Ints(vec![30]))),
+            ("_0".into(), Tile::Scalar(ColumnValue::ints(vec![3]))),
+            ("_1".into(), Tile::Scalar(ColumnValue::ints(vec![30]))),
         ])),
     );
 }
 
-/// **Atomicity holds the store together.** One block writing both keys means they
+/// A block calling a callback whose clauses are the tops `requires Context` and `causes
+/// Effect` (less a nested commit and a raise) cannot know which cells the callback reaches, so it
+/// plans every cell as read and written: it joins the store of a variable only another
+/// transaction writes, and both commits still land.
+#[test]
+fn a_block_calling_an_effect_callback_reaches_every_cell() {
+    let code = indoc! {r#"
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
+        def atomically(f: (Int => Int requires Context causes Effect except (RunTransaction, Raise(*)))):
+            with begin():
+                _ = f(1)
+        def bump_a(n: Int) => Int:
+            a := a + n
+            n
+        atomically(bump_a)
+        for y in [10, 20]:
+            with begin():
+                b := b + y
+        (await_final(a), await_final(b))
+    "#};
+    assert_eq!(writer_footprints(code)[0], "[a,b]⇒[a,b]");
+    assert_eq!(commit_stores(code), vec!["Txn[a,b]"]);
+    check_tile(
+        code,
+        Tile::record(std::collections::HashMap::from([
+            ("_0".into(), Tile::Scalar(ColumnValue::ints(vec![1]))),
+            ("_1".into(), Tile::Scalar(ColumnValue::ints(vec![30]))),
+        ])),
+    );
+}
+
+/// **Atomicity holds the store together.** One transaction writing both keys means they
 /// advance at one commit tick, so they stay one store however the program is
 /// otherwise shaped.
 #[test]
-fn registers_written_in_one_block_share_a_store() {
+fn registers_written_in_one_transaction_share_a_store() {
     let code = indoc! {r#"
-        a: Mut(Int, Txn) := 0
-        b: Mut(Int, Txn) := 0
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
         for x in [1, 2]:
             with begin():
                 a := a + x
@@ -2112,18 +2250,18 @@ fn registers_written_in_one_block_share_a_store() {
         await_final(a) * 100 + await_final(b)
     "#};
     assert_eq!(commit_stores(code), vec!["Txn[a,b]"]);
-    check_tile(code, Tile::Scalar(ColumnValue::Ints(vec![297])));
+    check_tile(code, Tile::Scalar(ColumnValue::ints(vec![297])));
 }
 
 /// A block that only reads reads every variable it names at one snapshot, its transaction's,
 /// while another loop's transactions write them: each writing transaction keeps `a + b` at
 /// zero, so every read sees zero, wherever the engine places it among the writes.
 #[test]
-fn a_reading_block_sees_one_snapshot_of_two_variables_a_writer_moves_together() {
+fn a_reading_transaction_sees_one_snapshot_of_two_variables_a_writer_moves_together() {
     check_sink(
         indoc! {r#"
-            a: Mut(Int, Txn) := 0
-            b: Mut(Int, Txn) := 0
+            a: Cell(Int) := 0
+            b: Cell(Int) := 0
             out = test_sink()
             for i in [1, 2, 3, 4, 5]:
                 with begin():
@@ -2138,8 +2276,8 @@ fn a_reading_block_sees_one_snapshot_of_two_variables_a_writer_moves_together() 
 }
 
 /// **Snapshot consistency** holds a store together too, and writes alone do not show it:
-/// nothing writes both mutable variables, but one block reads both at one snapshot, so they
-/// must come from one history record. The writers are
+/// nothing writes both mutable variables, but one transaction reads both at one snapshot, so
+/// they must come from one history record. The writers are
 /// exactly those of `unrelated_mut_vars_get_separate_stores` — only this read is added.
 ///
 /// The read stays a `with begin():` block because it *is* the subject; what is dropped is
@@ -2150,8 +2288,8 @@ fn a_reading_block_sees_one_snapshot_of_two_variables_a_writer_moves_together() 
 fn mut_vars_read_together_share_a_store() {
     let code = indoc! {r#"
         out: Feed(_)
-        a: Mut(Int, Txn) := 0
-        b: Mut(Int, Txn) := 0
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
         for x in [1, 2]:
             with begin():
                 a := a + x
@@ -2165,15 +2303,15 @@ fn mut_vars_read_together_share_a_store() {
     assert_eq!(commit_stores(code), vec!["Txn[a,b]"]);
 }
 
-/// A mutable variable a *writing* block reads to decide its commit is read at that commit's
+/// A mutable variable a *writing* transaction reads to decide its commit is read at that commit's
 /// snapshot, so the read alone pulls it into the store — no write to `limit` is
 /// needed. (`limit` is never written, so it is a read-only key of the store. Keys are in
 /// declaration order.)
 #[test]
-fn a_mut_var_read_by_a_writing_block_joins_its_store() {
+fn a_mut_var_read_by_a_writing_transaction_joins_its_store() {
     let code = indoc! {r#"
-        limit: Mut(Int, Txn) := 25
-        total: Mut(Int, Txn) := 0
+        limit: Cell(Int) := 25
+        total: Cell(Int) := 0
         for x in [10, 20]:
             with begin():
                 if total + x <= limit:
@@ -2181,18 +2319,18 @@ fn a_mut_var_read_by_a_writing_block_joins_its_store() {
         await_final(total)
     "#};
     assert_eq!(commit_stores(code), vec!["Txn[limit,total]"]);
-    check_tile(code, Tile::Scalar(ColumnValue::Ints(vec![10])));
+    check_tile(code, Tile::Scalar(ColumnValue::ints(vec![10])));
 }
 
-/// A mutable variable a block that only reads it reads at that block's snapshot, as a writing
-/// block's does: the block is a transaction of the store, so the read pulls `lim` into `tot`'s
-/// store though nothing writes it.
+/// A mutable variable a block that only reads it reads at its transaction's snapshot, as a
+/// writing transaction's does: the block is a transaction of the store, so the read pulls `lim`
+/// into `tot`'s store though nothing writes it.
 #[test]
-fn a_mut_var_read_by_a_reading_block_joins_its_store() {
+fn a_mut_var_read_by_a_reading_transaction_joins_its_store() {
     let code = indoc! {r#"
         out: Feed(_)
-        lim: Mut(Int, Txn) := 5
-        tot: Mut(Int, Txn) := 0
+        lim: Cell(Int) := 5
+        tot: Cell(Int) := 0
         for x in [1, 2]:
             with begin():
                 tot := tot + x
@@ -2212,7 +2350,7 @@ fn a_mut_var_read_by_a_reading_block_joins_its_store() {
 fn a_defer_fed_inside_a_store_is_consumed_inside_it() {
     let code = indoc! {r#"
         out: Feed(_)
-        a: Mut(Int, Txn) := 0
+        a: Cell(Int) := 0
         for x in [1, 2]:
             with begin():
                 a := a + x
@@ -2220,7 +2358,7 @@ fn a_defer_fed_inside_a_store_is_consumed_inside_it() {
         t = sum(out)
         t
     "#};
-    check_tile(code, Tile::Scalar(ColumnValue::Ints(vec![4])));
+    check_tile(code, Tile::Scalar(ColumnValue::ints(vec![4])));
 }
 
 /// The same, for the feed of a block that only reads. That block is a site of the store
@@ -2228,12 +2366,12 @@ fn a_defer_fed_inside_a_store_is_consumed_inside_it() {
 /// is carried into the store.
 ///
 /// Compiling and evaluating is the assertion; the fed value is read at the place the engine
-/// gives the block in the commit order and is not pinned.
+/// gives the transaction in the commit order and is not pinned.
 #[test]
-fn a_defer_fed_by_a_read_only_block_is_consumed_inside_its_store() {
+fn a_defer_fed_by_a_read_only_transaction_is_consumed_inside_its_store() {
     let code = indoc! {r#"
         out: Feed(_)
-        a: Mut(Int, Txn) := 0
+        a: Cell(Int) := 0
         for x in [1, 2]:
             with begin():
                 a := a + x
@@ -2255,8 +2393,8 @@ fn a_defer_fed_by_a_read_only_block_is_consumed_inside_its_store() {
 fn a_cross_domain_read_coexists_with_a_second_store() {
     let code = indoc! {r#"
         cnt := 0
-        a: Mut(Int, Txn) := 0
-        b: Mut(Int, Txn) := 0
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
         for x in [1, 2]:
             cnt := cnt + 1
             with begin():
@@ -2270,8 +2408,8 @@ fn a_cross_domain_read_coexists_with_a_second_store() {
     check_tile(
         code,
         Tile::record(std::collections::HashMap::from([
-            ("_0".into(), Tile::Scalar(ColumnValue::Ints(vec![3]))),
-            ("_1".into(), Tile::Scalar(ColumnValue::Ints(vec![30]))),
+            ("_0".into(), Tile::Scalar(ColumnValue::ints(vec![3]))),
+            ("_1".into(), Tile::Scalar(ColumnValue::ints(vec![30]))),
         ])),
     );
 }
@@ -2288,7 +2426,7 @@ fn a_cross_domain_read_coexists_with_a_second_store() {
 fn a_cross_domain_read_carries_across_the_positions_that_did_not_write_it() {
     let code = indoc! {r#"
         cnt := 0
-        a: Mut(Int, Txn) := 0
+        a: Cell(Int) := 0
         for x in [1, 2, 3, 4]:
             if x > 2:
                 cnt := cnt + 1
@@ -2297,10 +2435,10 @@ fn a_cross_domain_read_carries_across_the_positions_that_did_not_write_it() {
         await_final(a)
     "#};
     assert_eq!(commit_stores(code), vec!["0..4[cnt]", "Txn[a]"]);
-    check_tile(code, Tile::Scalar(ColumnValue::Ints(vec![3])));
+    check_tile(code, Tile::Scalar(ColumnValue::ints(vec![3])));
 }
 
-/// **Phase separation through a writer's iteration source.** The extent of `b`'s block
+/// **Phase separation through a writer's iteration source.** The extent of `b`'s writer
 /// is computed from `a`'s final value, so the source binding is carried into `a`'s store
 /// and `b`'s letrec — nested inside it — reads it there. Legal, and the shape the
 /// nesting order exists for: `a`'s writers all precede the await, so `a`'s store is
@@ -2308,20 +2446,20 @@ fn a_cross_domain_read_carries_across_the_positions_that_did_not_write_it() {
 #[test]
 fn a_writer_source_may_be_computed_from_an_earlier_store_s_await() {
     let code = indoc! {r#"
-        a: Mut(Int, Txn) := 100
+        a: Cell(Int) := 100
         for r in [10]:
             with begin():
                 a := a - r
         fa = await_final(a)
         reqs = [x + fa for x in [1, 2]]
-        b: Mut(Int, Txn) := 0
+        b: Cell(Int) := 0
         for r in reqs:
             with begin():
                 b := b + r
         await_final(b)
     "#};
     assert_eq!(commit_stores(code), vec!["Txn[a]", "Txn[b]"]);
-    check_tile(code, Tile::Scalar(ColumnValue::Ints(vec![183])));
+    check_tile(code, Tile::Scalar(ColumnValue::ints(vec![183])));
 }
 
 /// A cross-domain accumulator that itself **depends on an await** does not go
@@ -2337,21 +2475,21 @@ fn a_writer_source_may_be_computed_from_an_earlier_store_s_await() {
 #[test]
 fn a_cross_domain_accumulator_depending_on_an_await_nests_inside_that_store() {
     let code = indoc! {r#"
-        a: Mut(Int, Txn) := 100
+        a: Cell(Int) := 100
         for r in [10]:
             with begin():
                 a := a - r
         acc := await_final(a)
         for x in [1, 2]:
             acc := acc + 1
-        b: Mut(Int, Txn) := 0
+        b: Cell(Int) := 0
         for r in [1]:
             with begin():
                 b := b + acc
         await_final(b)
     "#};
     assert_eq!(commit_stores(code), vec!["Txn[a]", "0..2[acc]", "Txn[b]"]);
-    check_tile(code, Tile::Scalar(ColumnValue::Ints(vec![92])));
+    check_tile(code, Tile::Scalar(ColumnValue::ints(vec![92])));
 }
 
 /// A finite mutable variable completes even though an unrelated one never does.
@@ -2359,7 +2497,7 @@ fn a_cross_domain_accumulator_depending_on_an_await_nests_inside_that_store() {
 /// `b` is driven by a live source that never ends, so `await_final(b)` cannot resolve —
 /// correctly, since there is no final value to report. `a`'s writers are a finite loop,
 /// so its completion read resolves, unlike `b`'s. The companion
-/// `a_finite_mut_var_completes_despite_a_live_writer_it_shares_a_block_with` is the
+/// `a_finite_mut_var_completes_despite_a_live_writer_it_shares_a_transaction_with` is the
 /// same claim where the two are keys of one store, which is the harder half.
 ///
 /// The two halves of the reply are the assertion: one settles, the other stays
@@ -2367,8 +2505,8 @@ fn a_cross_domain_accumulator_depending_on_an_await_nests_inside_that_store() {
 #[test]
 fn a_finite_mut_var_completes_despite_a_live_unrelated_writer() {
     let code = indoc! {r#"
-        a: Mut(Int, Txn) := 0
-        b: Mut(Int, Txn) := 0
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
         for x in [1, 2]:
             with begin():
                 a := a + x
@@ -2379,31 +2517,32 @@ fn a_finite_mut_var_completes_despite_a_live_unrelated_writer() {
     "#};
 
     let mut ctx = GlobalContext::default();
-    let src = Rc::new(RefCell::new(TestDataSource::new(
+    let src = TestDataSource::new(
         "source1",
         Type::Base(BaseType::Int),
         Extent::Base(BaseType::Int),
-    )));
+    );
     ctx.register_source(src.clone());
     let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let mut compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
     assert_eq!(stores_in(&compiled.ast), vec!["Txn[a]", "Txn[b]"]);
-    let mut producer = compiled.main_mut().unwrap().producer.take().unwrap();
+    let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
     // One request arrives, and the source is left **open** — no
     // terminal yield predicate — so `b`'s writer never drains.
-    src.borrow_mut()
-        .add_data(&[(Value::UInt(0), Value::Int(100))]);
-    ctx.scheduler().check_for_notifications();
-    let result = pull_laps(ctx.scheduler(), &mut *producer, 65, |_| false);
+    src.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .add_data(&[(Value::UInt(0), Value::int(100))]);
+
+    let result = producer.run();
 
     let Tile::Record { fields, .. } = &result else {
         panic!("expected a record of both replies, got {result:?}");
     };
     assert_eq!(
         fields.get("_0"),
-        Some(&Tile::Scalar(ColumnValue::Ints(vec![3]))),
+        Some(&Tile::Scalar(ColumnValue::ints(vec![3]))),
         "the finite mutable variable's completion read must settle; got {result:?}"
     );
     assert!(
@@ -2412,7 +2551,7 @@ fn a_finite_mut_var_completes_despite_a_live_unrelated_writer() {
     );
 }
 
-/// The same claim where the two variables are **keys of one store**: a block writes both,
+/// The same claim where the two variables are **keys of one store**: a transaction writes both,
 /// so they share a commit clock, and `b` then gets a second writer off a live source.
 /// Nothing can write `a` after the finite loop drains, so `await_final(a)` settles —
 /// completion is a property of `a`'s own writers, not of every writer that commits
@@ -2423,10 +2562,10 @@ fn a_finite_mut_var_completes_despite_a_live_unrelated_writer() {
 /// store-count assertion is what pins the two variables together — without it the
 /// program could pass by being partitioned rather than by closing per key.
 #[test]
-fn a_finite_mut_var_completes_despite_a_live_writer_it_shares_a_block_with() {
+fn a_finite_mut_var_completes_despite_a_live_writer_it_shares_a_transaction_with() {
     let code = indoc! {r#"
-        a: Mut(Int, Txn) := 0
-        b: Mut(Int, Txn) := 0
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
         for x in [1, 2]:
             with begin():
                 a := a + x
@@ -2438,33 +2577,34 @@ fn a_finite_mut_var_completes_despite_a_live_writer_it_shares_a_block_with() {
     "#};
 
     let mut ctx = GlobalContext::default();
-    let src = Rc::new(RefCell::new(TestDataSource::new(
+    let src = TestDataSource::new(
         "source1",
         Type::Base(BaseType::Int),
         Extent::Base(BaseType::Int),
-    )));
+    );
     ctx.register_source(src.clone());
     let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let mut compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
     assert_eq!(
         stores_in(&compiled.ast),
         vec!["Txn[a,b]"],
-        "the shared block must put both keys in one store, or this tests nothing"
+        "the shared transaction must put both keys in one store, or this tests nothing"
     );
-    let mut producer = compiled.main_mut().unwrap().producer.take().unwrap();
+    let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
-    src.borrow_mut()
-        .add_data(&[(Value::UInt(0), Value::Int(100))]);
-    ctx.scheduler().check_for_notifications();
-    let result = pull_laps(ctx.scheduler(), &mut *producer, 65, |_| false);
+    src.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .add_data(&[(Value::UInt(0), Value::int(100))]);
+
+    let result = producer.run();
 
     let Tile::Record { fields, .. } = &result else {
         panic!("expected a record of both replies, got {result:?}");
     };
     assert_eq!(
         fields.get("_0"),
-        Some(&Tile::Scalar(ColumnValue::Ints(vec![3]))),
+        Some(&Tile::Scalar(ColumnValue::ints(vec![3]))),
         "`a`'s writers have all drained, so its completion read must settle even though \
          its store-mate `b` is still committing; got {result:?}"
     );
@@ -2474,7 +2614,67 @@ fn a_finite_mut_var_completes_despite_a_live_writer_it_shares_a_block_with() {
     );
 }
 
-/// A key a block only **reads** has a statically empty write history, so its terminal read
+/// Completing one key emits its scalar reply while a reply requiring both keys remains pending.
+#[test]
+fn final_key_notifications_wait_for_every_requested_key() {
+    let code = indoc! {r#"
+        finite = test_sink()
+        pair = test_sink()
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
+        for x in [1, 2]:
+            with begin():
+                a += x
+                b += x
+        for x in source1():
+            with begin():
+                b += x
+        final_a = await_final(a)
+        finite << final_a
+        pair << (final_a, await_final(b))
+    "#};
+    let mut ctx = GlobalContext::default();
+    let finite = ctx.register_test_sink("finite");
+    let pair = ctx.register_test_sink("pair");
+    let source = TestDataSource::new(
+        "source1",
+        Type::Base(BaseType::Int),
+        Extent::Base(BaseType::Int),
+    );
+    ctx.register_source(source.clone());
+    let loaded = LoadedProgram::test(code);
+    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    source
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .add_data(&[(Value::UInt(0), Value::int(100))]);
+    source
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set_yield_predicate(Predicate::at_or_below(Value::UInt(0)));
+    crate::it::serving::dispatch_until_idle(&mut program);
+    let Value::Function(rows) = finite.value().expect("a is complete") else {
+        panic!("sink rows")
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].output, Value::int(3));
+    assert!(pair.value().is_err(), "b is still live");
+    source
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set_yield_predicate(Predicate::True);
+    crate::it::serving::dispatch_until_idle(&mut program);
+    let Value::Function(rows) = pair.value().expect("both keys are complete") else {
+        panic!("sink rows")
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].output,
+        make_tuple(&[Value::int(3), Value::int(103)])
+    );
+}
+
+/// A key a transaction only **reads** has a statically empty write history, so its terminal read
 /// is its seed — settled even while a live writer keeps that store open.
 ///
 /// `{reads ∪ writes}` is one store (`src/ccl/design/mutability.md`, "How many commit stores
@@ -2486,8 +2686,8 @@ fn a_finite_mut_var_completes_despite_a_live_writer_it_shares_a_block_with() {
 #[test]
 fn a_read_only_mentioned_key_completes_while_a_live_writer_runs() {
     let code = indoc! {r#"
-        total: Mut(Int, Txn) := 0
-        limit: Mut(Int, Txn) := 100
+        total: Cell(Int) := 0
+        limit: Cell(Int) := 100
         for req in source1():
             with begin():
                 total := total + req + limit
@@ -2495,29 +2695,30 @@ fn a_read_only_mentioned_key_completes_while_a_live_writer_runs() {
     "#};
 
     let mut ctx = GlobalContext::default();
-    let src = Rc::new(RefCell::new(TestDataSource::new(
+    let src = TestDataSource::new(
         "source1",
         Type::Base(BaseType::Int),
         Extent::Base(BaseType::Int),
-    )));
+    );
     ctx.register_source(src.clone());
     let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let mut compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
     assert_eq!(
         stores_in(&compiled.ast),
         vec!["Txn[total,limit]"],
         "the read must put both keys in one store, or this tests nothing"
     );
-    let mut producer = compiled.main_mut().unwrap().producer.take().unwrap();
+    let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
-    src.borrow_mut()
-        .add_data(&[(Value::UInt(0), Value::Int(5))]);
-    ctx.scheduler().check_for_notifications();
-    let result = pull_laps(ctx.scheduler(), &mut *producer, 65, |_| false);
+    src.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .add_data(&[(Value::UInt(0), Value::int(5))]);
+
+    let result = producer.run();
     assert_eq!(
         result,
-        Tile::Scalar(ColumnValue::Ints(vec![100])),
+        Tile::Scalar(ColumnValue::ints(vec![100])),
         "nothing writes `limit`, so its terminal read is its initializer even though \
          `total`'s live writer keeps the store open; got {result:?}"
     );
@@ -2527,7 +2728,7 @@ fn a_read_only_mentioned_key_completes_while_a_live_writer_runs() {
 // Read rules and rejected shapes
 // ---------------------------------------------------------------------------
 
-/// A transactional mutable variable may be read only inside a `with begin():` block, and
+/// A root cell may be read only inside a `with begin():` block, and
 /// that is permanent rather than a current limitation (the CHL spec, "8.3 Reads"): reading
 /// it requires `Transaction`, which only a block's body supplies. The diagnostic names both
 /// legal reads: in a block, or with `await_final`.
@@ -2535,32 +2736,28 @@ fn a_read_only_mentioned_key_completes_while_a_live_writer_runs() {
 fn bare_txn_read_outside_tx_rejected() {
     check_compile_error(
         indoc! {r#"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             with begin():
                 pool := pool - 10
             pool
         "#},
         "this requires `Transaction` outside a `with begin():` block, whose body is what \
-         supplies one: it reads or writes a transactional variable, or calls a function that \
+         supplies one: it reads or writes a root cell, or calls a function that \
          does; `await_final(x)` reads `x`'s final committed value outside a block",
     );
 }
 
-/// The rule follows a `Mut(_, Txn)` **parameter** into the callee: a by-reference pass hands
-/// the callee a mutable variable in its own right, so a read of it outside the callee's
-/// block requires `Transaction`, and so does a call of the callee, which no block encloses
-/// here. Reading only inside a block is permanent (the CHL spec, "8.3 Reads"), so it holds
-/// through a function boundary as well as at the top level.
+/// A captured cell read outside a function's transaction requires a transaction of its caller.
 #[test]
-fn bare_read_of_a_mut_param_outside_a_block_rejected() {
+fn captured_read_outside_a_transaction_requires_the_callers() {
     check_compile_error(
         indoc! {r#"
-            def draw(p: Mut(Int, Txn), amt):
-                before = p
+            pool: Cell(Int) := 100
+            def draw(amt):
+                before = pool
                 with begin():
-                    p := p - amt
-            pool: Mut(Int, Txn) := 100
-            draw(pool, 10)
+                    pool := pool - amt
+            draw(10)
             await_final(pool)
         "#},
         "this requires `Transaction` outside a `with begin():` block",
@@ -2572,21 +2769,28 @@ fn bare_read_of_a_mut_param_outside_a_block_rejected() {
 #[test]
 fn computed_live_cross_endpoint_read_compiles() {
     let code = indoc! {r#"
-        set_reqs, set_resps = http_serve("0", "POST", "/s")
-        get_reqs, get_resps = http_serve("0", "GET", "/g")
-        latest: Mut(Int, Txn) := 0
+        import std::http as http_api
+        run std::http::serve(port="0", method="POST", path="/s") as http_set_resps
+        http_set_resps_replies: Feed(http_api::Response)
+        set_reqs = [request.body() for request in http_set_resps::requests]
+        run std::http::serve(port="0", method="GET", path="/g") as http_get_resps
+        http_get_resps_replies: Feed(http_api::Response)
+        get_reqs = [request.body() for request in http_get_resps::requests]
+        latest: Cell(String) := ""
         for msg in set_reqs:
             with begin():
-                latest := latest + 1
-            set_resps << "ok"
+                latest := msg
+            http_set_resps_replies << http_api::ok_text("ok")
         for req in get_reqs:
             with begin():
-                get_resps << latest + 1
+                http_get_resps_replies << http_api::ok_text(latest + "!")
+        http_set_resps::respond(http_set_resps_replies)
+        http_get_resps::respond(http_get_resps_replies)
 
     "#};
     let mut ctx = GlobalContext::default();
     let consumer: Box<dyn Consumer> = Box::new(|| {});
-    compile_program(&mut ctx, &LoadedProgram::test(code), consumer)
+    let _ = compile_program(&mut ctx, &LoadedProgram::test(code), consumer)
         .expect("a computed live cross-endpoint read should compile");
 }
 
@@ -2597,21 +2801,28 @@ fn computed_live_cross_endpoint_read_compiles() {
 #[test]
 fn live_read_combining_request_and_store_compiles() {
     let code = indoc! {r#"
-        set_reqs, set_resps = http_serve("0", "POST", "/set")
-        get_reqs, get_resps = http_serve("0", "GET", "/get")
-        a: Mut(String, Txn) := "a0"
+        import std::http as http_api
+        run std::http::serve(port="0", method="POST", path="/set") as http_set_resps
+        http_set_resps_replies: Feed(http_api::Response)
+        set_reqs = [request.body() for request in http_set_resps::requests]
+        run std::http::serve(port="0", method="GET", path="/get") as http_get_resps
+        http_get_resps_replies: Feed(http_api::Response)
+        get_reqs = [request.body() for request in http_get_resps::requests]
+        a: Cell(String) := "a0"
         for msg in set_reqs:
             with begin():
                 a := msg
-            set_resps << "ok\n"
+            http_set_resps_replies << http_api::ok_text("ok\n")
         for req in get_reqs:
             with begin():
-                get_resps << a + req
+                http_get_resps_replies << http_api::ok_text(a + req)
+        http_set_resps::respond(http_set_resps_replies)
+        http_get_resps::respond(http_get_resps_replies)
 
     "#};
     let mut ctx = GlobalContext::default();
     let consumer: Box<dyn Consumer> = Box::new(|| {});
-    compile_program(&mut ctx, &LoadedProgram::test(code), consumer)
+    let _ = compile_program(&mut ctx, &LoadedProgram::test(code), consumer)
         .expect("a live reply combining the request with a mutable variable read should compile");
 }
 
@@ -2628,12 +2839,10 @@ fn live_reply_combines_request_and_store() {
     use cambra::ccl::context::CompileResultExt;
     use cambra::ccl::{BaseType, Type};
     use cambra::interpreter::{Extent, TestDataSource, Value, sort_function_by_domain};
-    use std::cell::RefCell;
-    use std::rc::Rc;
 
     let code = indoc! {r#"
         resps: Feed(_)
-        store: Mut(Int, Txn) := 0
+        store: Cell(Int) := 0
         for r in [10, 20, 30]:
             with begin():
                 store := store + r
@@ -2643,32 +2852,34 @@ fn live_reply_combines_request_and_store() {
         resps
     "#};
     let mut ctx = GlobalContext::default();
-    let src = Rc::new(RefCell::new(TestDataSource::new(
+    let src = TestDataSource::new(
         "source1",
         Type::Base(BaseType::Int),
         Extent::Base(BaseType::Int),
-    )));
+    );
     ctx.register_source(src.clone());
     let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let mut compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
-    let mut producer = compiled.main_mut().unwrap().producer.take().unwrap();
+    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
     // Drain the commit store first, with no request present: the reader pulls the
     // store on every `get`, and the writer's self-re-arm steps one commit per pull.
     for _ in 0..16 {
-        producer.get(producer.tiling().universal_guard());
-        ctx.scheduler().check_for_notifications();
+        producer.run();
     }
 
-    src.borrow_mut().add_data(&[
-        (Value::UInt(0), Value::Int(5)),
-        (Value::UInt(1), Value::Int(15)),
-    ]);
-    src.borrow_mut().set_yield_predicate(Predicate::True);
-    ctx.scheduler().check_for_notifications();
+    src.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .add_data(&[
+            (Value::UInt(0), Value::int(5)),
+            (Value::UInt(1), Value::int(15)),
+        ]);
+    src.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set_yield_predicate(Predicate::True);
 
-    let mut result = pull_laps(ctx.scheduler(), &mut *producer, 65, Tile::is_terminal);
+    let mut result = producer.run();
     result.compact();
     assert_eq!(
         sort_function_by_domain(result),
@@ -2681,7 +2892,7 @@ fn live_reply_combines_request_and_store() {
 fn old_tx_marker_rejected() {
     check_compile_error(
         indoc! {r#"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             with tx():
                 pool := pool - 10
         "#},
@@ -2694,7 +2905,7 @@ fn old_tx_marker_rejected() {
 fn nested_transactions_rejected() {
     check_compile_error(
         indoc! {r#"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             with begin():
                 with begin():
                     pool := pool - 1
@@ -2712,8 +2923,8 @@ fn nested_transactions_rejected() {
 fn tx_if_else_routes_across_keys() {
     check_tile(
         indoc! {r#"
-            a: Mut(Int, Txn) := 0
-            b: Mut(Int, Txn) := 0
+            a: Cell(Int) := 0
+            b: Cell(Int) := 0
             for x in [1, 2, 3]:
                 with begin():
                     if x >= 2:
@@ -2722,13 +2933,13 @@ fn tx_if_else_routes_across_keys() {
                         b := b + x
             await_final(a) + await_final(b)
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![6])),
+        Tile::Scalar(ColumnValue::ints(vec![6])),
     );
 }
 
 /// **Absolute** (non-RMW) conditional writes routing across keys: each arm sets
 /// its key outright (`a := 5`, not `a := a + x`), so neither key is read in the
-/// block. The key an arm does *not* write must still **carry** its prior
+/// transaction. The key an arm does *not* write must still **carry** its prior
 /// committed value — which is only expressible as that key's read snapshot, so
 /// `collect_footprint` finalizes each conditionally-written key into the read set
 /// (a plain write-only key would have no snapshot to carry). Over `[1, 2, 3]`:
@@ -2738,8 +2949,8 @@ fn tx_if_else_routes_across_keys() {
 fn tx_if_else_absolute_writes_route_across_keys() {
     check_tile(
         indoc! {r#"
-            a: Mut(Int, Txn) := 0
-            b: Mut(Int, Txn) := 0
+            a: Cell(Int) := 0
+            b: Cell(Int) := 0
             for x in [1, 2, 3]:
                 with begin():
                     if x >= 2:
@@ -2748,7 +2959,7 @@ fn tx_if_else_absolute_writes_route_across_keys() {
                         b := 6
             await_final(a) + await_final(b)
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![11])),
+        Tile::Scalar(ColumnValue::ints(vec![11])),
     );
 }
 
@@ -2761,7 +2972,7 @@ fn tx_if_else_absolute_writes_route_across_keys() {
 fn tx_if_elif_first_match() {
     check_tile(
         indoc! {r#"
-            a: Mut(Int, Txn) := 0
+            a: Cell(Int) := 0
             for x in [3, 2, 1]:
                 with begin():
                     if x >= 3:
@@ -2770,7 +2981,7 @@ fn tx_if_elif_first_match() {
                         a := a + 1
             await_final(a)
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![4])),
+        Tile::Scalar(ColumnValue::ints(vec![4])),
     );
 }
 
@@ -2782,7 +2993,7 @@ fn tx_if_elif_first_match() {
 fn tx_if_elif_leading_deny() {
     check_tile(
         indoc! {r#"
-            a: Mut(Int, Txn) := 0
+            a: Cell(Int) := 0
             for x in [1, 2, 3]:
                 with begin():
                     if x >= 3:
@@ -2791,7 +3002,7 @@ fn tx_if_elif_leading_deny() {
                         a := a + 1
             await_final(a)
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![4])),
+        Tile::Scalar(ColumnValue::ints(vec![4])),
     );
 }
 
@@ -2804,8 +3015,8 @@ fn tx_if_elif_leading_deny() {
 fn multiple_if_guards_route_independently() {
     check_tile(
         indoc! {r#"
-            a: Mut(Int, Txn) := 0
-            b: Mut(Int, Txn) := 0
+            a: Cell(Int) := 0
+            b: Cell(Int) := 0
             for r in [5]:
                 with begin():
                     if a >= 0:
@@ -2814,12 +3025,12 @@ fn multiple_if_guards_route_independently() {
                         b := b + r
             await_final(a)
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![5])),
+        Tile::Scalar(ColumnValue::ints(vec![5])),
     );
 }
 
-/// `Txn` is never inferred: a transactional mutable variable must be spelled
-/// `Mut(V, Txn)`. A fully-inferred bare `:=` mutable variable is an *induction* accumulator, so
+/// `Txn` is never inferred: a root cell must be spelled
+/// `Cell(V)`. A fully-inferred bare `:=` mutable variable is an *induction* accumulator, so
 /// writing it inside a `with begin():` block is rejected — the block did not
 /// silently promote it to a `Txn` mutable variable.
 #[test]
@@ -2831,7 +3042,7 @@ fn txn_domain_never_inferred() {
                 x := x + 1
             x
         "#},
-        "`x` is written inside a `with begin():` block that commits no transactional mutable variable",
+        "`x` is written inside a `with begin():` block whose transaction commits no root cell",
     );
 }
 
@@ -2848,20 +3059,20 @@ fn induction_write_inside_begin_block_rejected() {
                 cnt := cnt + 1
             cnt
         "#},
-        "`cnt` is written inside a `with begin():` block that commits no transactional mutable variable",
+        "`cnt` is written inside a `with begin():` block whose transaction commits no root cell",
     );
 }
 
-/// A *guarded* induction write in a **mixed** block — one that *does* commit a
-/// transactional mutable variable — is rejected. `check_no_induction_only_transactions`
-/// passes (the block commits `total`), but the guarded `cnt += 1` is not liftable
+/// A *guarded* induction write in a **mixed** block — one whose transaction *does* commit a
+/// root cell — is rejected. `check_no_induction_only_transactions`
+/// passes (the transaction commits `total`), but the guarded `cnt += 1` is not liftable
 /// by `partition_spine` and would be silently dropped from the decision record.
-/// A dedicated pre-check (`check_no_guarded_induction_write_in_block`) catches it.
+/// A dedicated pre-check (`check_no_guarded_induction_write_in_txn`) catches it.
 #[test]
 fn guarded_induction_write_in_mixed_block_rejected() {
     check_compile_error(
         indoc! {r#"
-            total: Mut(Int, Txn) := 0
+            total: Cell(Int) := 0
             cnt: Mut(Int) := 0
             for x in [1, 2, 3]:
                 with begin():
@@ -2870,7 +3081,7 @@ fn guarded_induction_write_in_mixed_block_rejected() {
                         cnt := cnt + 1
             cnt
         "#},
-        "guarded induction write in a transaction block is not supported",
+        "guarded induction write inside a transaction is not supported",
     );
 }
 
@@ -2884,7 +3095,7 @@ fn guarded_induction_write_in_mixed_block_rejected() {
 fn induction_write_reading_past_a_lifted_write_rejected() {
     check_compile_error(
         indoc! {r#"
-            store: Mut(Int, Txn) := 0
+            store: Cell(Int) := 0
             cnt: Mut(Int) := 0
             cnt2: Mut(Int) := 0
             for r in [10, 20, 30]:
@@ -2906,7 +3117,7 @@ fn induction_write_reading_past_a_lifted_write_rejected() {
 fn induction_keyed_write_reading_past_a_lifted_write_rejected() {
     check_compile_error(
         indoc! {r#"
-            store: Mut(Int, Txn) := 0
+            store: Cell(Int) := 0
             cnt: Mut(Int) := 5
             m: Mut(Map(Int, Int)) := box(map([(0, 0)]))
             for x in [1, 2]:
@@ -2921,13 +3132,13 @@ fn induction_keyed_write_reading_past_a_lifted_write_rejected() {
     );
 }
 
-/// C3: a write to a transactional mutable variable *outside* any `with begin():` block
+/// C3: a write to a root cell *outside* any `with begin():` block
 /// is rejected, as a read is: it requires `Transaction`, which nothing there supplies.
 #[test]
-fn out_of_block_txn_write_rejected() {
+fn txn_write_outside_a_transaction_rejected() {
     check_compile_error(
         indoc! {r#"
-            store: Mut(Int, Txn) := 100
+            store: Cell(Int) := 100
             store := 50
             0
         "#},
@@ -2935,39 +3146,37 @@ fn out_of_block_txn_write_rejected() {
     );
 }
 
-/// C3, by-reference flavor: a `Mut(_, Txn)` writer body that assigns its mutable variable
-/// *without* a `with begin():` block requires `Transaction`, so a call of it that no block
-/// encloses is rejected.
+/// A loan of a cell requires the transaction that supplies its content.
 #[test]
-fn by_ref_txn_write_without_block_rejected() {
+fn borrowed_txn_write_without_block_rejected() {
     check_compile_error(
         indoc! {r#"
-            store: Mut(Int, Txn) := 0
-            def w(p: Mut(Int, Txn)):
+            store: Cell(Int) := 0
+            def w(p: Mut(Int)):
                 p := 50
-            w(store)
+            w(&store)
             0
         "#},
         "this requires `Transaction` outside a `with begin():` block",
     );
 }
 
-/// C4: a by-reference transactional writer *called inside* a `with begin():`
+/// C4: a function that opens a transaction *called inside* a `with begin():`
 /// block is a nested transaction: the call commits, and a block's body may not.
 /// Inference refuses it at the call (the textual nested-`with` check cannot see a
 /// transaction reached via a call).
 #[test]
-fn txn_writer_called_inside_block_rejected() {
+fn txn_writer_called_inside_a_transaction_rejected() {
     check_compile_error(
         indoc! {r#"
             out: Feed(_)
-            pool: Mut(Int, Txn) := 100
-            def do_it(p: Mut(Int, Txn)):
+            pool: Cell(Int) := 100
+            def do_it():
                 with begin():
-                    p := p - 10
+                    pool := pool - 10
             with begin():
                 pool := pool - 5
-                y = do_it(pool)
+                y = do_it()
             with begin():
                 out << pool
             out
@@ -2976,18 +3185,18 @@ fn txn_writer_called_inside_block_rejected() {
     );
 }
 
-/// A transactional variable belongs to the run, so one declared in a `def` body is refused.
+/// A cell belongs to the run, so one declared in a `def` body is refused.
 #[test]
 fn txn_mut_var_in_def_body_is_refused() {
     check_compile_error(
         indoc! {r#"
             def f(x):
-                v: Mut(Int, Txn) := 0
+                v: Cell(Int) := 0
                 x
             v = 5
             v
         "#},
-        "is a transactional mutable variable, which belongs to the run",
+        "a Cell belongs to the run and must be declared at a module's top level",
     );
 }
 
@@ -2998,7 +3207,7 @@ fn txn_mut_var_in_def_body_is_refused() {
 fn transaction_handle_binding_rejected() {
     check_compile_error(
         indoc! {r#"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [10]:
                 with t = begin():
                     pool := pool - r
@@ -3007,17 +3216,17 @@ fn transaction_handle_binding_rejected() {
     );
 }
 
-/// A function that reads or writes a transactional mutable variable outside a block of its
+/// A function that reads or writes a root cell outside a block of its
 /// own requires `Transaction`, and the block it is called in supplies it: its writes join
-/// that block's commit, and its reads see the block's writes before it (`docs/chl-spec.md`,
-/// "8.7 Transactions as contextual parameters"). The call may stand as a
+/// that block's transaction, and its reads see the transaction's writes before it
+/// (`docs/chl-spec.md`, "8.7 Transactions as contextual parameters"). The call may stand as a
 /// statement, as a binding's definition, as an operand, in the order it is written, as a
 /// guard's condition, or under `and`, which calls it only where its left operand holds; it may
 /// be passed to another function that calls it; the variable may be one the function
-/// captures or a `Mut(_, Txn)` parameter; and the requirement may be written as a clause.
+/// captures or a reference parameter; and the requirement may be written as a clause.
 #[rstest]
 #[case::a_call_statement(indoc! {r#"
-    stock: Mut(Int, Txn) := 100
+    stock: Cell(Int) := 100
     def take(n: Int) => Int:
         stock := stock - n
         n
@@ -3027,8 +3236,8 @@ fn transaction_handle_binding_rejected() {
     await_final(stock)
 "#}, 94)]
 #[case::a_bound_call_then_a_guard(indoc! {r#"
-    stock: Mut(Int, Txn) := 100
-    log: Mut(Int, Txn) := 0
+    stock: Cell(Int) := 100
+    log: Cell(Int) := 0
     def take(n: Int) => Int:
         stock := stock - n
         log := log + 1
@@ -3040,49 +3249,54 @@ fn transaction_handle_binding_rejected() {
                 stock := stock + 100
     await_final(stock) * 10 + await_final(log)
 "#}, 1943)]
-#[case::calls_as_operands_in_order(indoc! {r#"
-    stock: Mut(Int, Txn) := 100
+#[case::calls_in_written_order(indoc! {r#"
+    stock: Cell(Int) := 100
     def take(n: Int) => Int:
         stock := stock - n
         stock
     with begin():
-        stock := stock + take(1) * 100 + take(2)
+        before = stock
+        first = take(1)
+        stock := before + first * 100 + take(2)
     await_final(stock)
 "#}, 100 + 99 * 100 + 97)]
 #[case::a_read_after_a_call_writing_it(indoc! {r#"
-    stock: Mut(Int, Txn) := 100
+    stock: Cell(Int) := 100
     def take(n: Int) => Int:
         stock := stock - n
         stock
     with begin():
-        stock := take(1) + stock
+        taken = take(1)
+        stock := taken + stock
     await_final(stock)
 "#}, 99 + 99)]
 #[case::a_read_after_a_call_writing_it_in_a_loop(indoc! {r#"
-    stock: Mut(Int, Txn) := 100
+    stock: Cell(Int) := 100
     def take(n: Int) => Int:
         stock := stock - n
         stock
     for q in [1, 2]:
         with begin():
-            stock := take(q) + stock
+            taken = take(q)
+            stock := taken + stock
     await_final(stock)
 "#}, 2 * (198 - 2))]
 #[case::through_a_function_that_calls_it(indoc! {r#"
-    stock: Mut(Int, Txn) := 100
+    stock: Cell(Int) := 100
     def take(n: Int) => Int:
         stock := stock - n
         n
     def twice(f, x):
-        f(x) + f(x)
+        first = f(x)
+        first + f(x)
     for q in [1, 2]:
         with begin():
             twice(take, q)
     await_final(stock)
 "#}, 100 - 2 * (1 + 2))]
 #[case::a_guards_condition(indoc! {r#"
-    stock: Mut(Int, Txn) := 100
-    log: Mut(Int, Txn) := 0
+    stock: Cell(Int) := 100
+    log: Cell(Int) := 0
     def take(n: Int) => Int:
         stock := stock - n
         stock
@@ -3093,8 +3307,8 @@ fn transaction_handle_binding_rejected() {
     await_final(stock) * 10 + await_final(log)
 "#}, 97 * 10 + 1)]
 #[case::under_and(indoc! {r#"
-    stock: Mut(Int, Txn) := 100
-    log: Mut(Int, Txn) := 0
+    stock: Cell(Int) := 100
+    log: Cell(Int) := 0
     def take(n: Int) => Int:
         stock := stock - n
         stock
@@ -3106,8 +3320,8 @@ fn transaction_handle_binding_rejected() {
     await_final(stock) * 10 + await_final(log)
 "#}, 98 * 10 + 1)]
 #[case::left_of_and(indoc! {r#"
-    stock: Mut(Int, Txn) := 100
-    log: Mut(Int, Txn) := 0
+    stock: Cell(Int) := 100
+    log: Cell(Int) := 0
     def take(n: Int) => Int:
         stock := stock - n
         stock
@@ -3119,7 +3333,7 @@ fn transaction_handle_binding_rejected() {
     await_final(stock) * 10 + await_final(log)
 "#}, 97 * 10 + 1)]
 #[case::a_read(indoc! {r#"
-    stock: Mut(Int, Txn) := 100
+    stock: Cell(Int) := 100
     def less(n: Int) => Int:
         stock - n
     with begin():
@@ -3127,17 +3341,17 @@ fn transaction_handle_binding_rejected() {
     await_final(stock)
 "#}, 99)]
 #[case::a_parameter(indoc! {r#"
-    store: Mut(Int, Txn) := 0
-    def add(p: Mut(Int, Txn)) => Int:
+    store: Cell(Int) := 0
+    def add(p: Mut(Int)) => Int:
         p := p + 50
         1
     for q in [1, 2]:
         with begin():
-            add(store)
+            add(&store)
     await_final(store)
 "#}, 100)]
 #[case::a_written_clause(indoc! {r#"
-    stock: Mut(Int, Txn) := 100
+    stock: Cell(Int) := 100
     def double(n: Int) => Int requires Transaction:
         n * 2
     with begin():
@@ -3145,7 +3359,7 @@ fn transaction_handle_binding_rejected() {
     await_final(stock)
 "#}, 90)]
 #[case::ending_in_a_write(indoc! {r#"
-    stock: Mut(Int, Txn) := 100
+    stock: Cell(Int) := 100
     def take(n: Int):
         stock -= n
     with begin():
@@ -3153,8 +3367,8 @@ fn transaction_handle_binding_rejected() {
     await_final(stock)
 "#}, 95)]
 #[case::a_top_clause(indoc! {r#"
-    stock: Mut(Int, Txn) := 100
-    def take(n: Int) => Int causes only WriteTxn(*):
+    stock: Cell(Int) := 100
+    def take(n: Int) => Int causes only WriteCell(*):
         stock := stock - n
         n
     with begin():
@@ -3162,20 +3376,20 @@ fn transaction_handle_binding_rejected() {
     await_final(stock)
 "#}, 95)]
 #[timeout(Duration::from_secs(10))]
-fn a_function_requiring_a_transaction_runs_in_its_callers_block(
+fn a_function_requiring_a_transaction_runs_in_its_callers_transaction(
     #[case] code: &str,
     #[case] expected: i64,
 ) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
-/// A run's public function requiring `Transaction` runs in the block of the module calling it,
-/// writing the run's variable in that block's commit (`docs/chl-spec.md`, "9.7 Importing
+/// A run's public function requiring `Transaction` runs in the transaction of the module calling
+/// it, writing the run's variable in that transaction's commit (`docs/chl-spec.md`, "9.7 Importing
 /// asserts a shareable module", whose `inventory` declares `reserve` so).
 #[test]
-fn a_runs_function_requiring_a_transaction_runs_in_its_callers_block() {
+fn a_runs_function_requiring_a_transaction_runs_in_its_callers_transaction() {
     let inventory = indoc! {r#"
-        stock: Mut(Int, Txn) := 100
+        stock: Cell(Int) := 100
         pub def reserve(qty: Int) => Int requires Transaction:
             stock := stock - qty
             qty
@@ -3184,15 +3398,16 @@ fn a_runs_function_requiring_a_transaction_runs_in_its_callers_block() {
     "#};
     let root = indoc! {r#"
         run inventory as inv
-        total: Mut(Int, Txn) := 0
+        total: Cell(Int) := 0
         for q in [3, 4]:
             with begin():
-                total := total + inv::reserve(q) + inv::left(0) * 1000
+                reserved = inv::reserve(q)
+                total := total + reserved + inv::left(0) * 1000
         await_final(total)
     "#};
     check_program_scalar(
         &super::modules::program(root, &[("inventory", inventory)]),
-        Value::Int(3 + 97 * 1000 + 4 + 93 * 1000),
+        Value::int(3 + 97 * 1000 + 4 + 93 * 1000),
     );
 }
 
@@ -3200,7 +3415,7 @@ fn a_runs_function_requiring_a_transaction_runs_in_its_callers_block() {
 /// call, whether it reads, writes, or states the requirement.
 #[rstest]
 #[case::a_write(indoc! {r#"
-    stock: Mut(Int, Txn) := 100
+    stock: Cell(Int) := 100
     def take(n: Int) => Int:
         stock := stock - n
         n
@@ -3220,24 +3435,1218 @@ fn a_function_requiring_a_transaction_outside_a_block_is_refused(#[case] code: &
     );
 }
 
-/// A parameter written `Mut(V)` takes a mutable variable and not a transactional one, whose
-/// type is `Mut(V, Txn)`: refused at the argument that passes one.
+/// A store clash names the record cell the author wrote, not the internal key of its component.
 #[test]
-fn a_transactional_variable_passed_to_a_mut_parameter_is_refused() {
-    let errors = super::modules::compile_errors(&LoadedProgram::test(indoc! {r#"
-        store: Mut(Int, Txn) := 0
-        def w(p: Mut(Int)) => Int:
-            p := 50
-            1
-        w(store)
-    "#}));
+fn a_store_clash_names_the_record_cell() {
+    let code = indoc! {r#"
+        stock: Cell({a: Int, b: Int}) := (a=100, b=0)
+        b: Cell(Int) := 0
+        for r in [10]:
+            with begin():
+                stock.a := stock.a - r
+                b := b + r
+        fa = await_final(stock)
+        for r in [1]:
+            with begin():
+                b := b + fa.a
+        await_final(b)
+    "#};
+    let errors = super::modules::compile_errors(&LoadedProgram::test(code));
     assert!(
-        errors.contains(
-            "`p` is written `Mut(…)`, a mutable variable, and is passed a transactional one"
-        ),
+        errors.contains("depends on `await_final(stock)`"),
         "{errors}"
     );
-    assert!(errors.contains("<test>:5:3"), "{errors}");
+    assert!(!errors.contains("__cell"), "{errors}");
+}
+
+/// A root cell's content is lent to a regular mutable parameter in a transaction,
+/// never its history. The same function can borrow local mutable storage.
+#[rstest]
+#[case::direct(indoc! {r#"
+    counter: Cell(Int) := 0
+    for n in [1, 2, 3]:
+        with begin():
+            counter += n
+    await_final(counter)
+"#}, 6)]
+#[case::mut_parameter(indoc! {r#"
+    def add(p: Mut(Int), n: Int):
+        p += n
+    counter: Cell(Int) := 0
+    for n in [1, 2, 3]:
+        with begin():
+            add(&counter, n)
+    await_final(counter)
+"#}, 6)]
+#[case::projected_parameter(indoc! {r#"
+    def add(p: Mut(Int), n: Int):
+        p += n
+    counter: Cell({left: Int, right: Int}) := (left=0, right=10)
+    for n in [1, 2, 3]:
+        with begin():
+            add(&counter.left, n)
+    final = await_final(counter)
+    final.left + final.right
+"#}, 16)]
+#[case::forwarded_parameter(indoc! {r#"
+    def add(p: Mut(Int), n: Int):
+        p += n
+    def forward(p: Mut(Int), n: Int):
+        add(&p, n)
+    counter: Cell(Int) := 0
+    with begin():
+        forward(&counter, 3)
+        counter += 2
+    await_final(counter)
+"#}, 5)]
+#[case::local_and_cell(indoc! {r#"
+    def add(p: Mut(Int), n: Int):
+        p += n
+    counter: Cell(Int) := 0
+    local: Mut(Int) := 0
+    for n in [1, 2, 3]:
+        add(&local, n)
+        with begin():
+            add(&counter, n)
+    local + await_final(counter)
+"#}, 12)]
+#[case::one_helper_for_a_local_and_a_cell(indoc! {r#"
+    c: Cell(Int) := 0
+    def add(p: Mut(Int), n: Int):
+        p += n
+    def run_both(n: Int) => Int:
+        local := 0
+        add(&local, n)
+        with begin():
+            add(&c, 1)
+        local
+    run_both(5) + await_final(c)
+"#}, 6)]
+#[case::one_function_value_for_a_local_and_a_cell(indoc! {r#"
+    c: Cell(Int) := 0
+    def add(p: Mut(Int), n: Int):
+        p += n
+    def run_both(f, n: Int) => Int:
+        local := 0
+        f(&local, n)
+        with begin():
+            f(&c, 1)
+        local
+    run_both(add, 5) + await_final(c)
+"#}, 6)]
+#[case::a_loop_accumulator_lent_then_read_in_a_block(indoc! {r#"
+    def add(p: Mut(Int), n: Int):
+        p += n
+    c: Cell(Int) := 0
+    total := 0
+    for n in [1, 2, 3]:
+        add(&total, n)
+        with begin():
+            c += total
+    await_final(c) * 100 + total
+"#}, 1006)]
+#[case::a_loop_accumulator_lent_then_lent_in_a_block(indoc! {r#"
+    def add(p: Mut(Int), n: Int):
+        p += n
+    c: Cell(Int) := 0
+    total := 0
+    for n in [1, 2, 3]:
+        add(&total, n)
+        with begin():
+            add(&c, total)
+    await_final(c) * 100 + total
+"#}, 1006)]
+#[case::method(indoc! {r#"
+    type Counter = Int
+    def Counter::inc(self: Mut(Counter)):
+        self := Counter::new(self.extract() + 1)
+    counter: Cell(Counter) := Counter::new(2)
+    with begin():
+        &counter.inc()
+    await_final(counter).extract()
+"#}, 3)]
+#[case::disjoint_fields(indoc! {r#"
+    def f(a: Mut(Int), b: Mut(Int)):
+        a += 1
+        b += 3
+    counter: Cell({a: Int, b: Int}) := (a=0, b=10)
+    with begin():
+        f(&counter.a, &counter.b)
+    result = await_final(counter)
+    result.a * 10 + result.b
+"#}, 23)]
+#[timeout(Duration::from_secs(10))]
+fn root_cells_lend_content(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::int(expected));
+}
+
+#[test]
+fn a_cell_loan_is_not_the_cells_history() {
+    use cambra::ccl::{
+        Expr, TypedExprNode,
+        context::{Phase, compile_to},
+    };
+
+    let code = indoc! {"
+        import std::txn
+        type Billing = {}
+        instance txn::Realm(Billing)
+        a: Cell(Int, Billing) := 0
+        b: Cell({n: Int}) := (n=0)
+        def bump(p: Mut(Int)):
+            p += 1
+        with begin(Billing):
+            bump(&a)
+        with begin():
+            bump(&b.n)
+        await_final(a) + await_final(b).n
+    "};
+    let inferred = compile_to(&LoadedProgram::test(code), Phase::Infer).unwrap();
+    fn check_loans(expr: &Expr, count: &mut usize) {
+        if let TypedExprNode::Borrow(place) = &expr.node {
+            let (domain, value, _) = expr.ty.history_parts().expect("typed loan");
+            assert!(!domain.is_txn(), "a loan is not the cell's history");
+            assert_eq!(value, &Type::Base(BaseType::Int));
+            let root = place
+                .root_ty
+                .as_deref()
+                .expect("loan retains its storage root");
+            assert!(root.history_parts().unwrap().0.is_txn());
+            *count += 1;
+        }
+        expr.walk_children(|child| check_loans(child, count));
+    }
+    let mut count = 0;
+    check_loans(&inferred, &mut count);
+    assert_eq!(count, 2);
+    check_scalar(code, Value::int(2));
+}
+
+#[rstest]
+#[case::outside_transaction(indoc! {r#"
+    store: Cell(Int) := 0
+    def w(p: Mut(Int)) => Int:
+        p := 50
+        1
+    w(&store)
+"#}, "requires `Transaction` outside")]
+#[case::even_an_unused_loan(indoc! {r#"
+    store: Cell(Int) := 0
+    def w(p: Mut(Int)) => Int:
+        1
+    w(&store)
+"#}, "requires `Transaction` outside")]
+#[case::local_cell(indoc! {r#"
+    def f(n: Int):
+        store: Cell(Int) := 0
+        n
+    f(1)
+"#}, "belongs to the run")]
+#[case::transaction_local_cell(indoc! {r#"
+    with begin():
+        store: Cell(Int) := 0
+    0
+"#}, "belongs to the run")]
+#[case::parameter_cell(indoc! {r#"
+    def f(p: Cell(Int)):
+        1
+    f(1)
+"#}, "run-owned declaration")]
+#[case::overlapping_loans(indoc! {r#"
+    def f(a: Mut(Int), b: Mut(Int)):
+        a += 1
+        b += 2
+    store: Cell(Int) := 0
+    with begin():
+        f(&store, &store)
+    await_final(store)
+"#}, "reached twice")]
+#[case::no_initializer(indoc! {r#"
+    store: Cell(Int)
+    0
+"#}, "needs its initial value")]
+#[case::immutable_binding(indoc! {r#"
+    store: Cell(Int) = 0
+    0
+"#}, "run-owned declaration")]
+#[case::composite_cell(indoc! {r#"
+    thing: {nested: Cell(Int)} = (nested=0)
+    0
+"#}, "run-owned declaration")]
+#[case::captured_mut_loan(indoc! {r#"
+    def f(p: Mut(Int)):
+        def increment(n: Int):
+            p += n
+        increment(1)
+    store: Cell(Int) := 0
+    with begin():
+        f(&store)
+    await_final(store)
+"#}, "it captures")]
+#[case::loop_local_cell(indoc! {r#"
+    out: Feed(Int)
+    for n in [1, 2]:
+        local: Cell(Int) := 0
+        out << n
+    sum(out)
+"#}, "belongs to the run")]
+#[case::bounds(indoc! {r#"
+    store <: Cell(Int) := 0
+    0
+"#}, "exact type")]
+#[case::unmarked_realm(indoc! {r#"
+    type Other = Int
+    store: Cell(Int, Other) := 0
+    0
+"#}, "No Realm instance for a cell in realm `")]
+#[case::unmarked_block_realm(indoc! {r#"
+    type Other = {}
+    with begin(Other):
+        0
+"#}, "No Realm instance for a `begin(")]
+#[case::realm_with_values(indoc! {r#"
+    import std::txn
+    type Other = Int
+    instance txn::Realm(Other)
+    0
+"#}, "declared as the unit type")]
+#[case::realm_of_constructors(indoc! {r#"
+    import std::txn
+    type Other:
+        first
+        second
+    instance txn::Realm(Other)
+    0
+"#}, "declared as the unit type")]
+#[case::realm_of_a_unit_constructor(indoc! {r#"
+    import std::txn
+    type Other:
+        one({})
+    instance txn::Realm(Other)
+    0
+"#}, "declared as the unit type")]
+fn root_cell_diagnostics(#[case] code: &str, #[case] expected: &str) {
+    check_compile_error(code, expected);
+}
+
+#[test]
+fn named_realm_cells_compile_and_run() {
+    check_scalar(
+        indoc! {"
+            import std::txn
+            type Billing = {}
+            type Audit = {}
+            instance txn::Realm(Billing)
+            instance txn::Realm(Audit)
+            stock: Cell({n: Int, held: Int}, Billing) := (n=0, held=10)
+            log: Cell(Int, Audit) := 0
+            def bump(p: Mut(Int), by: Int):
+                p += by
+            def charge(by: Int) requires Transaction(Billing):
+                bump(&stock.n, by)
+            for n in [1, 2]:
+                with begin(Billing):
+                    charge(n)
+                with begin(Audit):
+                    log += n
+            final = await_final(stock)
+            final.held + final.n * 10 + await_final(log)
+        "},
+        Value::int(43),
+    );
+}
+
+#[rstest]
+#[case::generic(indoc! {"
+    import std::txn
+    type Billing = {}
+    type Audit = {}
+    instance txn::Realm(Billing)
+    instance txn::Realm(Audit)
+    def count(R, realm: R, n: Int) => Int requires txn::Realm(R), Transaction(R):
+        n + 1
+    a = with begin(Billing):
+        count(Billing::new(()), 2)
+    b = with begin(Audit):
+        count(Audit::new(()), 3)
+    a * 10 + b
+"}, 34)]
+fn generic_transaction_realms(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::int(expected));
+}
+
+#[rstest]
+#[case::generic_wrong_realm(indoc! {"
+    import std::txn
+    type Billing = {}
+    type Audit = {}
+    instance txn::Realm(Billing)
+    instance txn::Realm(Audit)
+    def count(R, realm: R, n: Int) => Int requires txn::Realm(R), Transaction(R):
+        n + 1
+    with begin(Audit):
+        count(Billing::new(()), 2)
+"}, "requires `Transaction(Billing)`")]
+#[case::generic_realm_without_instance(indoc! {"
+    def count(R, realm: R, n: Int) => Int requires Transaction(R):
+        n + 1
+    0
+"}, "No requirement states that `R` is Realm, which a `Transaction(R)` clause needs")]
+// `docs/chl-spec.md`, "Inferred realms": not built yet.
+#[case::inferred_realm_not_built(indoc! {"
+    stock: Cell(Int) := 1
+    def bump(n: Int) requires Transaction(_):
+        stock += n
+    0
+"}, "inferring a written realm, `Transaction(_)`, is not built yet")]
+fn generic_transaction_realm_diagnostics(#[case] code: &str, #[case] needle: &str) {
+    check_compile_error(code, needle);
+}
+
+#[rstest]
+#[case::write("with begin(Audit):\n    stock := 1\n0")]
+#[case::loan("with begin(Audit):\n    bump(&stock)\n0")]
+#[case::valued("with begin(Audit):\n    stock")]
+#[case::declared("with begin(Audit):\n    charge()\n0")]
+#[case::default_block("with begin():\n    stock := 1\n0")]
+#[case::outside_block("charge()\n0")]
+fn named_realm_requires_matching_transaction(#[case] use_cell: &str) {
+    let prefix = indoc! {"
+        import std::txn
+        type Billing = {}
+        type Audit = {}
+        instance txn::Realm(Billing)
+        instance txn::Realm(Audit)
+        stock: Cell(Int, Billing) := 0
+        def bump(p: Mut(Int)):
+            p += 1
+        def charge() requires Transaction(Billing):
+            stock := 1
+    "};
+    check_compile_error(
+        &format!("{prefix}{use_cell}\n"),
+        "requires `Transaction(Billing)`",
+    );
+}
+
+/// The default realm is `std::txn::Default`: naming it is the same realm as naming none, so a
+/// cell declared in it commits through both a `begin(txn::Default)` block and a bare `begin()`.
+#[test]
+fn the_default_realm_is_the_one_std_txn_declares() {
+    check_scalar(
+        indoc! {"
+            import std::txn
+            stock: Cell(Int, txn::Default) := 0
+            def add(n: Int) requires Transaction:
+                stock += n
+            with begin(txn::Default):
+                add(2)
+            with begin():
+                stock += 3
+            await_final(stock)
+        "},
+        Value::int(5),
+    );
+}
+
+#[test]
+fn named_realm_valued_block_reads_the_committed_domain() {
+    check_scalar(
+        indoc! {"
+            import std::txn
+            type Inventory = {}
+            instance txn::Realm(Inventory)
+            stock: Cell(Int, Inventory) := 0
+            current = with begin(Inventory):
+                stock += 2
+                stock
+            current + await_final(stock)
+        "},
+        Value::int(4),
+    );
+}
+
+/// A declared `WriteCell(*)` names every cell, but a block reaches only its own realm's: each
+/// access requires its cell's `Transaction(R)`, which only that realm's block discharges. So a
+/// top naming another realm's cell neither refuses the block nor joins that cell to its store.
+#[rstest]
+#[case::named_block(indoc! {"
+    import std::txn
+    type Inventory = {}
+    instance txn::Realm(Inventory)
+    stock: Cell(Int, Inventory) := 0
+    other: Cell(Int) := 0
+    def add(n: Int) causes WriteCell(*):
+        stock += n
+    with begin(Inventory):
+        add(1)
+    await_final(stock) + await_final(other)
+"}, 1)]
+#[case::default_block(indoc! {"
+    import std::txn
+    type Inventory = {}
+    instance txn::Realm(Inventory)
+    stock: Cell(Int, Inventory) := 0
+    other: Cell(Int) := 0
+    def add(n: Int) causes WriteCell(*):
+        other += n
+    with begin():
+        add(1)
+    await_final(other) * 10 + await_final(stock)
+"}, 10)]
+#[case::both_realms(indoc! {"
+    import std::txn
+    type Inventory = {}
+    instance txn::Realm(Inventory)
+    stock: Cell(Int, Inventory) := 0
+    other: Cell(Int) := 0
+    def add_stock(n: Int) causes WriteCell(*):
+        stock += n
+    def add_other(n: Int) causes WriteCell(*):
+        other += n
+    for n in [1, 2]:
+        with begin(Inventory):
+            add_stock(n)
+        with begin():
+            add_other(n * 10)
+    await_final(stock) + await_final(other)
+"}, 33)]
+fn a_declared_top_reaches_only_its_blocks_realm(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::int(expected));
+}
+
+/// A transaction's disjoint captured write and explicit loan share one root
+/// but reach distinct fields. Whole-cell storage still commits both writes.
+#[rstest]
+#[case::direct(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def update(other: Mut(Int)):
+        stock.a := 7
+        other := 9
+    with begin():
+        update(&stock.b)
+    final = await_final(stock)
+    final.a * 10 + final.b
+"#})]
+#[case::forwarded(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def set_a(n: Int):
+        stock.a := n
+    def update(other: Mut(Int)):
+        set_a(7)
+        other := 9
+    with begin():
+        update(&stock.b)
+    final = await_final(stock)
+    final.a * 10 + final.b
+"#})]
+#[case::callback(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def set_a(n: Int):
+        stock.a := n
+    def update(other: Mut(Int), callback):
+        callback(7)
+        other := 9
+    with begin():
+        update(&stock.b, set_a)
+    final = await_final(stock)
+    final.a * 10 + final.b
+"#})]
+#[case::declared_root_bound(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def update(n: Int) causes only WriteCell(stock):
+        stock.a := n
+    with begin():
+        update(7)
+        stock.b := 9
+    final = await_final(stock)
+    final.a * 10 + final.b
+"#})]
+#[case::nested_lent_region(indoc! {r#"
+    stock: Cell({a: Int, pair: {b: Int, c: Int}}) := (a=1, pair=(b=2, c=3))
+    def update(other: Mut({b: Int, c: Int})):
+        stock.a := 7
+        other.b := 9
+    with begin():
+        update(&stock.pair)
+    final = await_final(stock)
+    final.a * 10 + final.pair.b
+"#})]
+#[case::declared_field_bound(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def update(other: Mut(Int), n: Int) requires Transaction, ReadCell(stock.a) causes only WriteCell(stock.a):
+        stock.a += n
+        other := 9
+    with begin():
+        update(&stock.b, 6)
+    final = await_final(stock)
+    final.a * 10 + final.b
+"#})]
+#[case::declared_field_exclusion(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def set_a(n: Int) causes only (WriteCell(*) except WriteCell(stock.b)):
+        stock.a := n
+    with begin():
+        set_a(7)
+        stock.b := 9
+    final = await_final(stock)
+    final.a * 10 + final.b
+"#})]
+#[case::declared_list(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def update(n: Int) requires Transaction, ReadCell(stock.a, stock.b) causes only WriteCell(stock.a, stock.b):
+        stock.a += n
+        stock.b += n + 1
+    with begin():
+        update(6)
+    final = await_final(stock)
+    final.a * 10 + final.b
+"#})]
+fn footprint_disjoint_capture(#[case] code: &str) {
+    check_scalar(code, Value::int(79));
+}
+
+#[test]
+fn footprint_overlapping_capture_is_rejected() {
+    check_compile_error(
+        indoc! {r#"
+        stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+        def update(other: Mut(Int)):
+            stock.a := 7
+            other := 9
+        with begin():
+            update(&stock.a)
+        await_final(stock)
+    "#},
+        "reached twice",
+    );
+}
+
+/// A captured access and an explicit loan may use distinct symbolic keys.
+#[rstest]
+#[case::write(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    a = int_to_uint(0)
+    b = int_to_uint(1)
+    def update(other: Mut(Int)):
+        stock[a] := 7
+        other := 9
+    with begin():
+        update(&stock[b])
+    await_final(stock)
+"#})]
+#[case::callback(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    a = int_to_uint(0)
+    b = int_to_uint(1)
+    def set_a(n: Int):
+        stock[a] := n
+    def update(other: Mut(Int), callback):
+        callback(7)
+        other := 9
+    with begin():
+        update(&stock[b], set_a)
+    await_final(stock)
+"#})]
+#[case::compound_varying_source(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    a = int_to_uint(0)
+    b = int_to_uint(1)
+    def update(other: Mut(Int), n: Int):
+        stock[a]! += n
+        other := 9
+    for n in [2, 4]:
+        with begin():
+            update(&stock[b], n)
+    await_final(stock)
+"#})]
+#[case::compound_unused_source_item(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    a = int_to_uint(0)
+    b = int_to_uint(1)
+    def update(other: Mut(Int)):
+        stock[a]! += 2
+        other := 9
+    for n in [1, 2, 3]:
+        with begin():
+            update(&stock[b])
+    await_final(stock)
+"#})]
+#[case::compound_write_beside_a_captured_write(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [6, 2]
+    a = int_to_uint(0)
+    b = int_to_uint(1)
+    def set_b() => Int:
+        stock[b] := 9
+        1
+    with begin():
+        stock[a]! += set_b()
+    await_final(stock)
+"#})]
+#[case::formal_key(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    a = int_to_uint(0)
+    b = int_to_uint(1)
+    def update(k, other: Mut(Int)):
+        stock[k] := 7
+        other := 9
+    with begin():
+        update(a, &stock[b])
+    await_final(stock)
+"#})]
+#[case::forwarded_formal_key(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    a = int_to_uint(0)
+    b = int_to_uint(1)
+    def set_at(k):
+        stock[k] := 7
+    def update(k, other: Mut(Int)):
+        set_at(k)
+        other := 9
+    with begin():
+        update(a, &stock[b])
+    await_final(stock)
+"#})]
+#[case::second_formal_key(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    a = int_to_uint(0)
+    b = int_to_uint(1)
+    def update(other: Mut(Int), k):
+        stock[k]! += 6
+        other := 9
+    with begin():
+        update(&stock[b], a)
+    await_final(stock)
+"#})]
+#[case::formal_key_through_callback(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    a = int_to_uint(0)
+    b = int_to_uint(1)
+    def set_at(k):
+        stock[k] := 7
+    def invoke(f, k):
+        f(k)
+    def update(k, other: Mut(Int)):
+        invoke(set_at, k)
+        other := 9
+    with begin():
+        update(a, &stock[b])
+    await_final(stock)
+"#})]
+#[case::factory_parameter(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    a = int_to_uint(0)
+    b = int_to_uint(1)
+    def factory(k):
+        def update(other: Mut(Int)):
+            stock[k] := 7
+            other := 9
+        update
+    update = factory(a)
+    with begin():
+        update(&stock[b])
+    await_final(stock)
+"#})]
+#[case::factory_parameter_list(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    a = int_to_uint(0)
+    b = int_to_uint(1)
+    def factory(n: Int, k):
+        def update(other: Mut(Int)):
+            stock[k]! += n
+            other := 9
+        update
+    update = factory(6, a)
+    with begin():
+        update(&stock[b])
+    await_final(stock)
+"#})]
+#[case::compound_write_beside_a_write_at_a_formal_key(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [6, 2]
+    a = int_to_uint(0)
+    b = int_to_uint(1)
+    def set_at(k) => Int:
+        stock[k] := 9
+        1
+    with begin():
+        stock[a]! += set_at(b)
+    await_final(stock)
+"#})]
+#[case::declared_formal_key(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    a = int_to_uint(0)
+    b = int_to_uint(1)
+    def update(k, other: Mut(Int)) causes only WriteCell(stock[k]):
+        stock[k] := 7
+        other := 9
+    with begin():
+        update(a, &stock[b])
+    await_final(stock)
+"#})]
+#[case::declared_captured_key(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    a = int_to_uint(0)
+    alias = a
+    b = int_to_uint(1)
+    def update(other: Mut(Int)) causes only WriteCell(stock[alias]):
+        stock[a] := 7
+        other := 9
+    with begin():
+        update(&stock[b])
+    await_final(stock)
+"#})]
+#[case::declared_shadowing_key(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    k: Cell(UInt) := int_to_uint(0)
+    a = int_to_uint(0)
+    b = int_to_uint(1)
+    def update(k, other: Mut(Int)) causes only WriteCell(stock[k]):
+        stock[k] := 7
+        other := 9
+    with begin():
+        update(a, &stock[b])
+    await_final(stock)
+"#})]
+fn footprint_symbolic_disjoint_capture(#[case] code: &str) {
+    assert_eq!(
+        uint_int_entries(final_mut_var_value(code)),
+        [(0, 7), (1, 9)]
+    );
+}
+
+/// An `Array(_, Int)` value's entries, in key order.
+fn uint_int_entries(value: Value) -> Vec<(u64, i64)> {
+    let Value::Function(bindings) = value else {
+        panic!("expected a collection, got {value:?}")
+    };
+    let mut entries: Vec<_> = bindings
+        .into_iter()
+        .map(|b| match (b.input, b.output) {
+            (Value::UInt(k), Value::Int(v)) => (k, v.to_i64().unwrap()),
+            pair => panic!("expected UInt and Int, got {pair:?}"),
+        })
+        .collect();
+    entries.sort();
+    entries
+}
+
+/// A function parameter has one type for all its calls, so the callbacks passed at both calls
+/// reach each call's footprint: each call is refused for the entry the other call's callback
+/// writes, though its own does not. The refusal over-approximates; no access is missed. An
+/// unannotated parameter's binder is not named, so its keys are not restated at its formals,
+/// and CHL has no written function type with a loan parameter to name one.
+#[test]
+fn footprint_callbacks_through_one_parameter_share_its_effects() {
+    check_compile_error(
+        indoc! {r#"
+        stock: Cell(Array(2, Int)) := [1, 2]
+        a = int_to_uint(0)
+        b = int_to_uint(1)
+        def set_a():
+            stock[a] := 7
+        def set_b():
+            stock[b] := 8
+        def apply(k, cb, other: Mut(Int)):
+            cb()
+            other := 9
+        def twice(f):
+            f(a, set_a, &stock[b])
+            f(b, set_b, &stock[a])
+        with begin():
+            twice(apply)
+        await_final(stock)
+    "#},
+        "reached twice",
+    );
+}
+
+/// Indexed writes in a block that involve no capture or loan.
+#[rstest]
+#[case::compound_in_a_loop(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    a = int_to_uint(0)
+    for n in [1, 2]:
+        with begin():
+            stock[a]! += n
+    sum(await_final(stock))
+"#}, 6)]
+#[case::entry_from_an_entry(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 5]
+    a = int_to_uint(0)
+    b = int_to_uint(1)
+    with begin():
+        stock[b] := stock[a]! + 1
+    sum(await_final(stock))
+"#}, 3)]
+#[case::guarded_read_and_two_cells(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    other: Cell(Int) := 0
+    a = int_to_uint(0)
+    for n in [1, 2]:
+        with begin():
+            if stock[a]! < 10:
+                stock[a] := stock[a]! + n
+            other := n
+    sum(await_final(stock)) * 10 + await_final(other)
+"#}, 62)]
+fn indexed_block_writes_without_a_capture(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::int(expected));
+}
+
+const SYMBOLIC_COMPOUND_CAPTURE: &str = indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    a = int_to_uint(0)
+    b = int_to_uint(1)
+    def update(other: Mut(Int)):
+        stock[a]! += 6
+        other := 9
+    with begin():
+        update(&stock[b])
+    await_final(stock)
+"#};
+
+#[test]
+fn footprint_symbolic_compound_capture_typechecks() {
+    use cambra::ccl::context::{Phase, compile_to};
+    let inferred = compile_to(
+        &LoadedProgram::test(SYMBOLIC_COMPOUND_CAPTURE),
+        Phase::Infer,
+    )
+    .expect("the immutable alias of the compound-write key remains in scope");
+    fn block(e: &cambra::ccl::Expr) -> Option<String> {
+        if matches!(e.node, cambra::ccl::TypedExprNode::Begin { .. }) {
+            return Some(e.capabilities.to_string());
+        }
+        let mut found = None;
+        e.walk_children(|c| {
+            if found.is_none() {
+                found = block(c);
+            }
+        });
+        found
+    }
+    let clauses = block(&inferred).expect("a transaction block");
+    assert!(clauses.contains("ReadCell(stock[a])"), "{clauses}");
+    assert!(clauses.contains("WriteCell(stock[a])"), "{clauses}");
+}
+
+/// Indexed writes in a block that involve no capture or loan.
+#[rstest]
+#[case::compound_in_a_loop(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    a = int_to_uint(0)
+    for n in [1, 2]:
+        with begin():
+            stock[a]! += n
+    sum(await_final(stock))
+"#}, 6)]
+#[case::write_from_a_read(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    a = int_to_uint(0)
+    b = int_to_uint(1)
+    with begin():
+        stock[b] := stock[a]! + 1
+    sum(await_final(stock))
+"#}, 3)]
+#[case::read_in_an_if_then_two_cells(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    log: Cell(Int) := 0
+    a = int_to_uint(0)
+    for n in [1, 2]:
+        with begin():
+            if stock[a]! >= 1:
+                log += 1
+            stock[a] := n
+            log += 10
+    sum(await_final(stock)) * 100 + await_final(log)
+"#}, 422)]
+#[timeout(Duration::from_secs(10))]
+fn indexed_writes_in_a_block(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::int(expected));
+}
+
+#[test]
+fn footprint_symbolic_compound_capture_commits() {
+    footprint_symbolic_disjoint_capture(SYMBOLIC_COMPOUND_CAPTURE);
+}
+
+/// A parameter key discharges at the actual argument of its call.
+#[test]
+fn footprint_formal_key_reaches_the_transaction_at_its_actual() {
+    use cambra::ccl::context::{Phase, compile_to};
+    let code = indoc! {r#"
+        stock: Cell(Array(2, Int)) := [1, 2]
+        a = int_to_uint(0)
+        def set_at(k):
+            stock[k]! += 6
+        def forward(i):
+            set_at(i)
+        with begin():
+            forward(a)
+        await_final(stock)
+    "#};
+    assert_eq!(
+        uint_int_entries(final_mut_var_value(code)),
+        [(0, 7), (1, 2)]
+    );
+    let inferred = compile_to(&LoadedProgram::test(code), Phase::Infer)
+        .expect("the parameter key discharges at the call");
+    fn check(e: &cambra::ccl::Expr) -> bool {
+        if matches!(e.node, cambra::ccl::TypedExprNode::Begin { .. }) {
+            let clauses = e.capabilities.to_string();
+            assert!(clauses.contains("ReadCell(stock[a])"), "{clauses}");
+            assert!(clauses.contains("WriteCell(stock[a])"), "{clauses}");
+            return true;
+        }
+        e.any_child(check)
+    }
+    assert!(check(&inferred), "a transaction block");
+}
+
+/// A guard proves a formal's actual key distinct from a lent one. The planner does not yet order
+/// a write reached through a call under the guard, so this checks inference only.
+#[test]
+fn footprint_symbolic_guarded_formal_key() {
+    use cambra::ccl::context::{Phase, compile_to};
+    let code = indoc! {r#"
+        stock: Cell(Array(2, Int)) := [1, 2]
+        def update(k, other: Mut(Int)):
+            stock[k] := 7
+            other := 9
+        def edit(i: {Int where 0 <= _ and _ < 2}, j: {Int where 0 <= _ and _ < 2}):
+            a = int_to_uint(i)
+            b = int_to_uint(j)
+            if a != b:
+                update(a, &stock[b])
+            0
+        with begin():
+            edit(0, 1)
+        await_final(stock)
+    "#};
+    compile_to(&LoadedProgram::test(code), Phase::Infer)
+        .expect("guard proves the actual keys disjoint");
+}
+
+/// A guard proves two keys distinct where their values are unknown. The keys must be local to
+/// `edit`, so `update` captures them as a closure; the planner does not yet order a write
+/// reached through a function value, so this checks inference only.
+#[test]
+fn footprint_symbolic_guarded_capture() {
+    use cambra::ccl::context::{Phase, compile_to};
+    let code = indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    def edit(i: {Int where 0 <= _ and _ < 2}, j: {Int where 0 <= _ and _ < 2}):
+        a = int_to_uint(i)
+        b = int_to_uint(j)
+        def update(other: Mut(Int)):
+            stock[a] := 7
+            other := 9
+        if a != b:
+            update(&stock[b])
+        0
+    with begin():
+        edit(0, 1)
+    await_final(stock)
+"#};
+    compile_to(&LoadedProgram::test(code), Phase::Infer)
+        .expect("the guard proves the keys disjoint");
+}
+
+#[rstest]
+#[case::same_key(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    a = int_to_uint(0)
+    def update(other: Mut(Int)):
+        stock[a] := 7
+        other := 9
+    with begin():
+        update(&stock[a])
+    await_final(stock)
+"#})]
+#[case::unknown_key(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    def edit(i: {Int where 0 <= _ and _ < 2}, j: {Int where 0 <= _ and _ < 2}):
+        a = int_to_uint(i)
+        b = int_to_uint(j)
+        def update(other: Mut(Int)):
+            stock[a] := 7
+            other := 9
+        update(&stock[b])
+    with begin():
+        edit(0, 1)
+    await_final(stock)
+"#})]
+#[case::callee_local_key(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    def update(k: {Int where 0 <= _ and _ < 2}, other: Mut(Int)):
+        a = int_to_uint(k)
+        stock[a] := 7
+        other := 9
+    b = int_to_uint(1)
+    with begin():
+        update(0, &stock[b])
+    await_final(stock)
+"#})]
+#[case::same_formal_key(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    a = int_to_uint(0)
+    def update(k, other: Mut(Int)):
+        stock[k] := 7
+        other := 9
+    with begin():
+        update(a, &stock[a])
+    await_final(stock)
+"#})]
+#[case::unknown_formal_key(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    def update(k, other: Mut(Int)):
+        stock[k] := 7
+        other := 9
+    def edit(i: {Int where 0 <= _ and _ < 2}, j: {Int where 0 <= _ and _ < 2}):
+        a = int_to_uint(i)
+        b = int_to_uint(j)
+        update(a, &stock[b])
+    with begin():
+        edit(0, 1)
+    await_final(stock)
+"#})]
+#[case::same_factory_parameter(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    a = int_to_uint(0)
+    def factory(k):
+        def update(other: Mut(Int)):
+            stock[k] := 7
+            other := 9
+        update
+    update = factory(a)
+    with begin():
+        update(&stock[a])
+    await_final(stock)
+"#})]
+#[case::factory_local_key(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    b = int_to_uint(1)
+    def factory(k: {Int where 0 <= _ and _ < 2}):
+        a = int_to_uint(k)
+        def update(other: Mut(Int)):
+            stock[a] := 7
+            other := 9
+        update
+    update = factory(0)
+    with begin():
+        update(&stock[b])
+    await_final(stock)
+"#})]
+fn footprint_symbolic_overlap_is_refused(#[case] code: &str) {
+    check_compile_error(code, "reached twice");
+}
+
+/// A captured read-modify-write reads as well as writes its field. It does
+/// not reach a disjoint lent field.
+#[rstest]
+#[case::compound(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def update(other: Mut(Int)):
+        stock.a += 6
+        other += 7
+    with begin():
+        update(&stock.b)
+    final = await_final(stock)
+    final.a * 10 + final.b
+"#}, 79)]
+#[case::read_only_capture(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=7, b=2)
+    def update(other: Mut(Int)):
+        other := stock.a + 2
+    with begin():
+        update(&stock.b)
+    final = await_final(stock)
+    final.a * 10 + final.b
+"#}, 79)]
+#[case::before_and_after_a_write(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def advance(p: Mut(Int)) => Int:
+        p := 7
+        0
+    out: Feed(Int)
+    with begin():
+        before = stock.a
+        moved = advance(&stock.a)
+        out << before * 100 + moved + stock.a
+    sum(out)
+"#}, 107)]
+/// A copy of a read selects from it as the read would: `update` reads only `stock.a`.
+#[case::copy_selecting_another_field(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def update(other: Mut(Int)):
+        snapshot = stock
+        other := snapshot.a + 1
+    with begin():
+        update(&stock.b)
+    final = await_final(stock)
+    final.a * 10 + final.b
+"#}, 12)]
+fn footprint_projected_read_and_write(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::int(expected));
+}
+
+#[rstest]
+#[case::same_field(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def update(other: Mut(Int)):
+        other := stock.a + 1
+    with begin():
+        update(&stock.a)
+    await_final(stock)
+"#})]
+#[case::copy_used_whole(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def total(p: {a: Int, b: Int}) => Int:
+        p.a + p.b
+    def update(other: Mut(Int)):
+        snapshot = stock
+        other := total(snapshot)
+    with begin():
+        update(&stock.b)
+    await_final(stock)
+"#})]
+#[case::place_declared_from_a_read(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def update(other: Mut(Int)):
+        local: Mut({a: Int, b: Int}) := stock
+        other := local.a + 1
+    with begin():
+        update(&stock.b)
+    await_final(stock)
+"#})]
+fn footprint_projected_read_overlap_is_rejected(#[case] code: &str) {
+    check_compile_error(code, "reached twice");
+}
+
+/// Each run owns a separate cell. A function crossing a module boundary can lend
+/// its private cell's content to an ordinary Mut helper in the caller's transaction.
+#[test]
+fn root_cells_belong_to_each_run() {
+    let inventory = indoc! {r#"
+        stock: Cell(Int) := 100
+        def adjust(p: Mut(Int), qty: Int) => Int:
+            p -= qty
+            p
+        pub def reserve(qty: Int) => Int requires Transaction:
+            adjust(&stock, qty)
+    "#};
+    let root = indoc! {r#"
+        run inventory as a
+        run inventory as b
+        total: Cell(Int) := 0
+        with begin():
+            total := a::reserve(3) * 1000 + b::reserve(4)
+        await_final(total)
+    "#};
+    check_program_scalar(
+        &super::modules::program(root, &[("inventory", inventory)]),
+        Value::int(97096),
+    );
 }
 
 /// A write a call brings into a block where the block cannot order it among its own, a later
@@ -3245,8 +4654,8 @@ fn a_transactional_variable_passed_to_a_mut_parameter_is_refused() {
 #[test]
 fn a_write_in_a_later_conditions_call_is_refused() {
     let errors = super::modules::compile_errors(&LoadedProgram::test(indoc! {r#"
-        stock: Mut(Int, Txn) := 100
-        log: Mut(Int, Txn) := 0
+        stock: Cell(Int) := 100
+        log: Cell(Int) := 0
         def take(n: Int) => Int:
             stock := stock - n
             stock
@@ -3274,7 +4683,7 @@ fn a_write_in_a_later_conditions_call_is_refused() {
 #[test]
 fn a_block_calling_only_what_does_nothing_is_refused() {
     let errors = super::modules::compile_errors(&LoadedProgram::test(indoc! {r#"
-        stock: Mut(Int, Txn) := 100
+        stock: Cell(Int) := 100
         def peek(n: Int) => Int:
             stock + n
         with begin():
@@ -3295,7 +4704,7 @@ fn a_block_calling_only_what_does_nothing_is_refused() {
 fn bare_mut_var_arg_to_ordinary_fn_is_gated() {
     check_compile_error(
         indoc! {r#"
-            store: Mut(Int, Txn) := 0
+            store: Cell(Int) := 0
             def f(x):
                 x + 1
             f(store)
@@ -3305,7 +4714,7 @@ fn bare_mut_var_arg_to_ordinary_fn_is_gated() {
 }
 
 // ---------------------------------------------------------------------------
-// A variable's identity is the `Mut(_, Txn)` type on the α-unique binding, not the
+// A variable's identity is the storage declaration on the α-unique binding, not the
 // surface base name — so a local variable merely *spelled* like a mutable variable is
 // not confused for it (A1: a compiler panic; A2: a spurious rejection).
 // ---------------------------------------------------------------------------
@@ -3321,19 +4730,19 @@ fn bare_mut_var_arg_to_ordinary_fn_is_gated() {
 fn like_named_comprehension_var_does_not_panic() {
     check_tile(
         indoc! {r#"
-            store: Mut(Int, Txn) := 100
+            store: Cell(Int) := 100
             for r in [10]:
                 with begin():
                     store := store - sum([store for store in [1, 2, 3]])
             await_final(store)
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![94])),
+        Tile::Scalar(ColumnValue::ints(vec![94])),
     );
 }
 
 /// A2 regression (no false rejection): a loop target *spelled* like a mutable variable
-/// (`for store in [1, 2, 3]`) is a genuine local, not an out-of-block store
-/// read. Before the fix, the base-name read gate rejected `store` inside the
+/// (`for store in [1, 2, 3]`) is a genuine local, not a read of the store outside a
+/// transaction. Before the fix, the base-name read gate rejected `store` inside the
 /// loop even though no transaction is present. The loop feeds `store + 1` per
 /// iteration → `[2, 3, 4]` at loop positions `[0, 1, 2]`; the mutable variable itself is
 /// never written, so `transact_phase` is a no-op on it.
@@ -3342,7 +4751,7 @@ fn like_named_loop_var_is_not_a_store_read() {
     check_tile(
         indoc! {r#"
             out: Feed(_)
-            store: Mut(Int, Txn) := 0
+            store: Cell(Int) := 0
             for store in [1, 2, 3]:
                 out << store + 1
             out
@@ -3362,7 +4771,7 @@ fn mixed_txn_and_induction_reply_reads_accumulator() {
     check_tile(
         indoc! {r#"
             resps: Feed(_)
-            store: Mut(Int, Txn) := 0
+            store: Cell(Int) := 0
             cnt: Mut(Int) := 0
             for r in [10, 20, 30]:
                 with begin():
@@ -3383,7 +4792,7 @@ fn mixed_txn_and_induction_reply_reads_accumulator() {
 fn mixed_txn_and_induction_store_accumulates() {
     check_tile(
         indoc! {r#"
-            store: Mut(Int, Txn) := 0
+            store: Cell(Int) := 0
             cnt: Mut(Int) := 0
             for r in [10, 20, 30]:
                 with begin():
@@ -3391,13 +4800,13 @@ fn mixed_txn_and_induction_store_accumulates() {
                 cnt := cnt + 1
             await_final(store)
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![60])),
+        Tile::Scalar(ColumnValue::ints(vec![60])),
     );
 }
 
 /// Stage-2 interop: the induction write sits *physically inside* the `with
 /// begin():` block (`store := store + r; cnt := cnt + 1`), the literal
-/// worked-example form. `transact_phase` partitions the block by mutable variable domain —
+/// worked-example form. `transact_phase` partitions the transaction by mutable variable domain —
 /// the mutable variable write forms the commit decision; the induction `cnt` write is
 /// lifted onto the enclosing loop as its own recurrence — so the result matches
 /// the sibling form: `resps << cnt` yields the request-indexed running total.
@@ -3406,7 +4815,7 @@ fn mixed_txn_and_induction_write_inside_block() {
     check_tile(
         indoc! {r#"
             resps: Feed(_)
-            store: Mut(Int, Txn) := 0
+            store: Cell(Int) := 0
             cnt: Mut(Int) := 0
             for r in [10, 20, 30]:
                 with begin():
@@ -3426,7 +4835,7 @@ fn mixed_txn_and_induction_write_inside_block() {
 fn mixed_txn_and_induction_write_inside_block_store_accumulates() {
     check_tile(
         indoc! {r#"
-            store: Mut(Int, Txn) := 0
+            store: Cell(Int) := 0
             cnt: Mut(Int) := 0
             for r in [10, 20, 30]:
                 with begin():
@@ -3434,23 +4843,22 @@ fn mixed_txn_and_induction_write_inside_block_store_accumulates() {
                     cnt := cnt + 1
             await_final(store)
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![60])),
+        Tile::Scalar(ColumnValue::ints(vec![60])),
     );
 }
 
-/// The block that lifts `cnt := cnt + 1` keeps no read of `cnt`. A-normalization
-/// binds the read (`let __anf ^= cnt in cnt := __anf + 1`) and the lift carries
-/// that value out with the write, so leaving the binding behind would make the
-/// transactional remainder claim a read it no longer makes, and
-/// `fold_cross_domain_loops` would fold every loop writing `cnt` into a
-/// cross-domain letrec for an accumulator no commit decision reads.
-/// `partition_spine` drops the binding instead. `cnt` counts 2 in-block
-/// increments and 2 from the sibling loop.
+/// Lifting `cnt := cnt + 1` out of a transaction leaves the transaction no read of `cnt`.
+/// A-normalization binds the read (`let __anf ^= cnt in cnt := __anf + 1`) and the lift carries
+/// that value out with the write, so leaving the binding behind would make the transactional
+/// remainder claim a read it no longer makes, and `fold_cross_domain_loops` would fold every loop
+/// writing `cnt` into a cross-domain letrec for an accumulator no commit decision reads.
+/// `partition_spine` drops the binding instead. `cnt` counts 2 increments written inside the
+/// `with begin():` block and 2 from the sibling loop.
 #[test]
 fn induction_write_in_block_leaves_no_read_of_its_accumulator() {
     check_tile(
         indoc! {r#"
-            store: Mut(Int, Txn) := 0
+            store: Cell(Int) := 0
             cnt: Mut(Int) := 0
             for r in [1, 2]:
                 with begin():
@@ -3460,12 +4868,12 @@ fn induction_write_in_block_leaves_no_read_of_its_accumulator() {
                 cnt := cnt + 1
             cnt
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![4])),
+        Tile::Scalar(ColumnValue::ints(vec![4])),
     );
 }
 
 /// The same drop with the sibling loop's own `with begin():` block: each loop
-/// lifts a write to the shared `cnt`, and neither block reads it. Both folds
+/// lifts a write to the shared `cnt`, and neither transaction reads it. Both folds
 /// name the one accumulator, so a stale read-binding leaves `cnt` free at the
 /// top and `splice_stores`' escape check reports it. `store` accumulates
 /// 1 + 2 + 3 + 4 = 10.
@@ -3473,7 +4881,7 @@ fn induction_write_in_block_leaves_no_read_of_its_accumulator() {
 fn two_txn_loops_lifting_writes_to_one_accumulator() {
     check_tile(
         indoc! {r#"
-            store: Mut(Int, Txn) := 0
+            store: Cell(Int) := 0
             cnt: Mut(Int) := 0
             for r in [1, 2]:
                 with begin():
@@ -3485,7 +4893,7 @@ fn two_txn_loops_lifting_writes_to_one_accumulator() {
                     cnt := cnt + 1
             await_final(store)
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![10])),
+        Tile::Scalar(ColumnValue::ints(vec![10])),
     );
 }
 
@@ -3499,7 +4907,7 @@ fn two_txn_loops_lifting_writes_to_one_accumulator() {
 fn induction_write_reads_a_binding_made_after_the_write() {
     check_tile(
         indoc! {r#"
-            store: Mut(Int, Txn) := 0
+            store: Cell(Int) := 0
             cnt: Mut(Int) := 0
             cnt2: Mut(Int) := 0
             for r in [10, 20, 30]:
@@ -3510,7 +4918,7 @@ fn induction_write_reads_a_binding_made_after_the_write() {
                     cnt2 := cnt2 + y
             cnt2
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![60])),
+        Tile::Scalar(ColumnValue::ints(vec![60])),
     );
 }
 
@@ -3524,7 +4932,7 @@ fn induction_write_reads_a_binding_made_after_the_write() {
 fn commit_decision_reads_induction_accumulator() {
     check_tile(
         indoc! {r#"
-            store: Mut(Int, Txn) := 0
+            store: Cell(Int) := 0
             cnt: Mut(Int) := 0
             for r in [10, 20, 30]:
                 cnt := cnt + 1
@@ -3532,7 +4940,7 @@ fn commit_decision_reads_induction_accumulator() {
                     store := store + cnt
             await_final(store)
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![6])),
+        Tile::Scalar(ColumnValue::ints(vec![6])),
     );
 }
 
@@ -3541,13 +4949,13 @@ fn commit_decision_reads_induction_accumulator() {
 /// `[1,2,3]` → 3; the txn loop over `[10,20]` reads it). Unlike the co-indexed
 /// case above (same loop → request-indexed `zip`), a different loop's accumulator
 /// has no per-request correspondence, so its final value is broadcast into every
-/// transaction. Observed via an **in-block** (commit-ordered) reply — not a trailing
+/// transaction. Observed via a reply **inside the transaction** (commit-ordered) — not a trailing
 /// block's read, which reads at whatever place the engine gives it — so the committed
 /// values are deterministic: `pool` draws down `100 → 97 → 94` over items 0, 1.
 /// Exercises the writer's deferred-wakeup convergence: the broadcast `cnt`'s
 /// `ExtractFinal` is empty until its loop's own cycle drains, so the writer
 /// re-arms itself on the wakeup queue each not-ready pull rather than deadlocking
-/// on the stalled commit frontier; the in-block reply demands each commit and
+/// on the stalled commit frontier; the reply inside the transaction demands each commit and
 /// drives that convergence.
 #[test]
 fn commit_decision_reads_cross_loop_accumulator_broadcast() {
@@ -3557,7 +4965,7 @@ fn commit_decision_reads_cross_loop_accumulator_broadcast() {
             for i in [1, 2, 3]:
                 cnt := cnt + 1
             out: Feed(_)
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [10, 20]:
                 with begin():
                     pool := pool - cnt
@@ -3575,7 +4983,7 @@ fn commit_decision_reads_cross_loop_accumulator_broadcast() {
 /// body-input row was pushed at the pre-commit frontier, so on the advanced
 /// frontier the writer re-pushes at the new snapshot and the stale row is orphaned
 /// (compacted on commit) — the value read is the *current* snapshot, not the stale
-/// one. Observed via in-block replies (which serialization commits first is
+/// one. Observed via replies inside the transactions (which serialization commits first is
 /// arbitrary), so asserted as a valid drawdown: both draws — `cnt`(3) and 5 —
 /// commit exactly once, conserving the pool (final 92).
 #[test]
@@ -3585,7 +4993,7 @@ fn broadcast_read_races_a_second_writer() {
             for i in [1, 2, 3]:
                 cnt := cnt + 1
             out: Feed(_)
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [10]:
                 with begin():
                     pool := pool - cnt
@@ -3602,11 +5010,11 @@ fn broadcast_read_races_a_second_writer() {
 /// Broadcast off a finite **async** (data-source) sibling loop. `cnt` counts a
 /// `TestDataSource`'s three elements — a loop that converges only as
 /// the source's data arrives (via scheduler notifications), not synchronously.
-/// The txn decision reads `cnt`'s value (broadcast, 3), observed via an in-block
-/// reply — one commit, `pool = 100 − 3 = 97` at item 0. This is the case
+/// The txn decision reads `cnt`'s value (broadcast, 3), observed via a reply inside the
+/// transaction — one commit, `pool = 100 − 3 = 97` at item 0. This is the case
 /// the old in-`get` pump could not handle (it spun without yielding to the
 /// scheduler); the deferred-wakeup path drives it — each not-ready pull re-arms
-/// the writer, and `check_for_notifications` delivers both the source's data and
+/// the writer, and the dispatcher polls both the source's data and
 /// the writer's wakeups until the sibling loop (and the commit) resolve. Driven
 /// exactly as `src/main.rs` does — notification-gated, re-pull to terminal.
 #[test]
@@ -3616,7 +5024,7 @@ fn broadcast_off_async_source_sibling_loop() {
         for x in src():
             cnt := cnt + 1
         out: Feed(_)
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in [10]:
             with begin():
                 pool := pool - cnt
@@ -3624,53 +5032,53 @@ fn broadcast_off_async_source_sibling_loop() {
         out
     "#};
     let mut ctx = GlobalContext::default();
-    let src = Rc::new(RefCell::new(TestDataSource::new(
+    let src = TestDataSource::new(
         "src",
         Type::Base(BaseType::Int),
         Extent::Base(BaseType::Int),
-    )));
-    src.borrow_mut().add_data(&[
-        (Value::UInt(0), Value::Int(1)),
-        (Value::UInt(1), Value::Int(2)),
-        (Value::UInt(2), Value::Int(3)),
-    ]);
+    );
+    src.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .add_data(&[
+            (Value::UInt(0), Value::int(1)),
+            (Value::UInt(1), Value::int(2)),
+            (Value::UInt(2), Value::int(3)),
+        ]);
     // A *complete* finite source: all keys available, no more coming — so the
     // sibling loop terminates and `cnt`'s final (3) is decided.
-    src.borrow_mut().set_yield_predicate(Predicate::True);
+    src.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set_yield_predicate(Predicate::True);
     ctx.register_source(src.clone());
 
     let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let mut compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
-    let mut producer = compiled
-        .main_mut()
-        .and_then(|o| o.producer.take())
-        .expect("program has a `main` output");
-    let universal = producer.tiling().universal_guard();
+    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
     // Notification-gated re-pull to terminal, bounded so a lost-wakeup regression
     // fails loudly instead of hanging.
-    let mut result = producer.get(universal.clone());
+    let mut result = producer.run();
     let mut iters = 0usize;
     while !result.is_terminal() {
         iters += 1;
         assert!(iters < 1024, "async-source broadcast did not converge");
-        ctx.scheduler().check_for_notifications();
-        result = producer.get(universal.clone());
+
+        result = producer.run();
     }
     result.compact();
     assert_eq!(result, reply_stream(&[0], &[97]));
 }
 
 /// Stage-3 cross-domain read, reply side: the same loop reads `cnt` in the commit
-/// decision *and* replies with it outside the block. The reply rides the induction
+/// decision *and* replies with it outside the transaction. The reply rides the induction
 /// domain (request-indexed → `[1,2,3]`) while the mutable variable accumulates to 6.
 #[test]
 fn commit_decision_reads_induction_accumulator_with_reply() {
     check_tile(
         indoc! {r#"
             resps: Feed(_)
-            store: Mut(Int, Txn) := 0
+            store: Cell(Int) := 0
             cnt: Mut(Int) := 0
             for r in [10, 20, 30]:
                 cnt := cnt + 1
@@ -3683,8 +5091,8 @@ fn commit_decision_reads_induction_accumulator_with_reply() {
     );
 }
 
-/// Stage-3 commit-ordered/gated reply (in-block feed): a reply *inside* the block
-/// rides the commit record as a tap (keyed by item, like `progress_feed_inside_tx`),
+/// Stage-3 commit-ordered/gated reply (a feed inside the transaction): a reply *inside* the
+/// transaction rides the commit record as a tap (keyed by item, like `progress_feed_inside_tx`),
 /// so it is sequenced after the commit and — the gating half — a *denied*
 /// transaction replies nothing. Here `pool` starts at 100 and `r = 70, 50, 20`
 /// draws down; `r = 50` fails `pool >= r` (pool is 30) so its transaction denies.
@@ -3696,7 +5104,7 @@ fn commit_gated_reply_reading_induction_counter() {
     check_tile(
         indoc! {r#"
             resps: Feed(_)
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             cnt: Mut(Int) := 0
             for r in [70, 50, 20]:
                 cnt := cnt + 1
@@ -3710,7 +5118,7 @@ fn commit_gated_reply_reading_induction_counter() {
     );
 }
 
-/// Stage-3 commit-ordered reply that commits every iteration: the in-block reply
+/// Stage-3 commit-ordered reply that commits every iteration: the reply inside the transaction
 /// reads the induction counter `cnt` (cross-domain, via the writer co-iteration)
 /// and — since no transaction denies — every request replies, values `[1, 2, 3]`
 /// at items 0, 1, 2. The mutable variable accumulates alongside; this is the worked
@@ -3721,7 +5129,7 @@ fn commit_ordered_reply_reading_induction_counter() {
     check_tile(
         indoc! {r#"
             resps: Feed(_)
-            store: Mut(Int, Txn) := 0
+            store: Cell(Int) := 0
             cnt: Mut(Int) := 0
             for r in [10, 20, 30]:
                 cnt := cnt + 1
@@ -3734,18 +5142,18 @@ fn commit_ordered_reply_reading_induction_counter() {
     );
 }
 
-/// In-block reply with an interspersed deny: the reply tap `resp << q` rides the
+/// A reply inside a transaction with an interspersed deny: the reply tap `resp << q` rides the
 /// writer *decision*, so a denied transaction (`r == 0`, guard false) contributes
 /// no reply, while each committing position emits its read-your-writes value. This is
 /// the exact reply-path contract (a read-your-writes stream, not a read at an engine-chosen
 /// place) and must be preserved exactly under the consumer-driven store: r=0 denies,
 /// r=1 commits q:=2, r=2 commits q:=3 → `resp` = [2, 3] over items [1, 2].
 #[test]
-fn in_block_reply_with_deny_replies_at_committing_items() {
+fn reply_inside_a_transaction_with_deny_replies_at_committing_items() {
     check_tile(
         indoc! {r#"
             resp: Feed(_)
-            q: Mut(Int, Txn) := 0
+            q: Cell(Int) := 0
             for r in [0, 1, 2]:
                 with begin():
                     if r != 0:
@@ -3779,7 +5187,7 @@ fn live_read_progresses_past_deny() {
 
     let code = indoc! {r#"
         resps: Feed(_)
-        total: Mut(Int, Txn) := 0
+        total: Cell(Int) := 0
         for r in [10, 0, 20]:
             with begin():
                 if r != 0:
@@ -3790,30 +5198,35 @@ fn live_read_progresses_past_deny() {
         resps
     "#};
     let mut ctx = GlobalContext::default();
-    let src = Rc::new(RefCell::new(TestDataSource::new(
+    let src = TestDataSource::new(
         "source1",
         Type::Base(BaseType::Int),
         Extent::Base(BaseType::Int),
-    )));
+    );
     ctx.register_source(src.clone());
     let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let mut compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
-    let mut producer = compiled.main_mut().unwrap().producer.take().unwrap();
+    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
     // Request 0 (req = 100) arrives first and latches whatever the store has then.
-    src.borrow_mut()
-        .add_data(&[(Value::UInt(0), Value::Int(100))]);
-    src.borrow_mut()
+    src.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .add_data(&[(Value::UInt(0), Value::int(100))]);
+    src.write()
+        .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::at_or_below(Value::from(0u64)));
     // Drive the cyclic store — with its interior deny — to completion, then deliver
     // request 1 (req = 200). Arrival order is what makes its observation assertable:
     // it latches after the writer has drained.
-    let _ = pull_laps(ctx.scheduler(), &mut *producer, 32, |_| false);
-    src.borrow_mut()
-        .add_data(&[(Value::UInt(1), Value::Int(200))]);
-    src.borrow_mut().set_yield_predicate(Predicate::True);
-    let mut result = pull_laps(ctx.scheduler(), &mut *producer, 32, |_| false);
+    let _ = producer.run();
+    src.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .add_data(&[(Value::UInt(1), Value::int(200))]);
+    src.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set_yield_predicate(Predicate::True);
+    let mut result = producer.run();
     result.compact();
 
     let result = sort_function_by_domain(result);
@@ -3831,6 +5244,7 @@ fn live_read_progresses_past_deny() {
     assert_eq!(vals.len(), 2);
     // The observed `total` per request (reply − its req value). Requests carried
     // req = 100 at position 0 and req = 200 at position 1.
+    let vals = vals.as_small().unwrap();
     let observed_total: Vec<i64> = vec![vals[0] - 100, vals[1] - 200];
     // Every observed total is a committed member of {0, 10, 30}.
     for t in &observed_total {
@@ -3853,32 +5267,26 @@ fn live_read_progresses_past_deny() {
     );
 }
 
-/// Cross-function transactional writer: `def transfer(src, dst, amt)` writes two
-/// `Mut(_, Txn)` mutable variables inside one `with begin():` block. Inlining
-/// beta-reduces the call so the writes name the caller's `a`/`b` bindings, which
-/// `collect_txn_mut_vars` finds on the inlined, typed tree (the whole point of
-/// keying mutable variable identity by the `Mut(_, Txn)` type, not a base name). After
-/// `transfer(a, b, 30)`: `a` = 100 − 30 = 70, `b` = 0 + 30 = 30 — the trailing
-/// read-only transaction reads `a + b` = 100, the conserved total.
+/// A transaction can lend two cells to a function.
 #[test]
 fn cross_function_transfer_conserves_total() {
     check_tile(
         indoc! {r#"
-            def transfer(src: Mut(Int, Txn), dst: Mut(Int, Txn), amt):
-                with begin():
-                    src := src - amt
-                    dst := dst + amt
-            a: Mut(Int, Txn) := 100
-            b: Mut(Int, Txn) := 0
-            transfer(a, b, 30)
+            def transfer(src: Mut(Int), dst: Mut(Int), amt):
+                src := src - amt
+                dst := dst + amt
+            a: Cell(Int) := 100
+            b: Cell(Int) := 0
+            with begin():
+                transfer(&a, &b, 30)
             await_final(a) + await_final(b)
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![100])),
+        Tile::Scalar(ColumnValue::ints(vec![100])),
     );
 }
 
-// A heterogeneous multi-key mutable variable: a `Mut(String, Txn)` and a
-// `Mut(Int, Txn)` committed together in one block. Regression for the
+// A heterogeneous multi-key mutable variable: a `Cell(String)` and a
+// `Cell(Int)` committed together in one transaction. Regression for the
 // variable-wide value extent (`build_commit_store`), which is the union of the
 // distinct per-key extents rather than whichever key was iterated last —
 // reading either key returns its own type. `label` is declared first, so a
@@ -3888,8 +5296,8 @@ fn cross_function_transfer_conserves_total() {
 fn heterogeneous_multi_key_store_reads_string_key() {
     check_tile(
         indoc! {r#"
-            label: Mut(String, Txn) := "init"
-            count: Mut(Int, Txn) := 0
+            label: Cell(String) := "init"
+            count: Cell(Int) := 0
             for x in [1, 2, 3]:
                 with begin():
                     count := count + x
@@ -3925,8 +5333,8 @@ fn heterogeneous_multi_key_store_reads_string_key() {
 fn txn_off_path_guarded_division_does_not_fault() {
     check_tile(
         indoc! {r#"
-            d: Mut(Int, Txn) := 3
-            acc: Mut(Int, Txn) := 100
+            d: Cell(Int) := 3
+            acc: Cell(Int) := 100
             for r in [1, 2]:
                 with begin():
                     if d != 0:
@@ -3934,7 +5342,7 @@ fn txn_off_path_guarded_division_does_not_fault() {
                         d := d - 3
             await_final(acc)
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![33])),
+        Tile::Scalar(ColumnValue::ints(vec![33])),
     );
 }
 
@@ -3952,7 +5360,7 @@ fn txn_off_path_guarded_division_does_not_fault() {
 fn interleaved_two_writer_commit_abort_through_store() {
     check_tile(
         indoc! {r#"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [10, 200]:
                 with begin():
                     if pool >= r:
@@ -3963,7 +5371,7 @@ fn interleaved_two_writer_commit_abort_through_store() {
                         pool := pool - r
             await_final(pool)
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![70])),
+        Tile::Scalar(ColumnValue::ints(vec![70])),
     );
 }
 
@@ -3986,16 +5394,16 @@ fn a_variant_match_inside_a_block_releases_per_commit() {
                     v
                 case Option::none:
                     0
-        n: Mut(Int, Txn) := 0
+        n: Cell(Int) := 0
         for r in [1, 2]:
             with begin():
                 n := n + or_zero(Option::some(r))
         await_final(n)
     "#});
-    assert_eq!(value, Value::Int(3));
+    assert_eq!(value, Value::int(3));
 }
 
-/// A `Map`-valued transactional mutable variable, read inside a block and never written.
+/// A `Map`-valued root cell, read inside a block and never written.
 ///
 /// The mutable variable's value type is the abstract map `Σ (𝐷 : SubtypesOf(𝐾)). 𝐷 ⤇ 𝑉`, so the
 /// whole path from seed to store runs on a sum: the seed's introduction states that type and
@@ -4004,15 +5412,15 @@ fn a_variant_match_inside_a_block_releases_per_commit() {
 #[test]
 fn a_map_valued_mut_var_reads_inside_a_block() {
     let value = final_mut_var_value(indoc! {r#"
-        m: Mut(Map(String, Int), Txn) := box(map([("a", 1), ("b", 2)]))
-        n: Mut(Int, Txn) := 0
+        m: Cell(Map(String, Int)) := box(map([("a", 1), ("b", 2)]))
+        n: Cell(Int) := 0
         for r in [1, 2, 3]:
             with begin():
                 hit = m["a"]
                 n := n + 1
         await_final(n)
     "#});
-    assert_eq!(value, Value::Int(3));
+    assert_eq!(value, Value::int(3));
 }
 
 /// A keyed write `m[k] := v` reaching a transactional store.
@@ -4025,7 +5433,7 @@ fn a_map_valued_mut_var_reads_inside_a_block() {
 #[test]
 fn a_keyed_write_reaches_a_transactional_store() {
     let value = final_mut_var_value(indoc! {r#"
-        m: Mut(Map(String, Int), Txn) := box(map([("a", 1), ("b", 2)]))
+        m: Cell(Map(String, Int)) := box(map([("a", 1), ("b", 2)]))
         for r in [1, 2, 3]:
             with begin():
                 m["c"] := 3
@@ -4056,7 +5464,7 @@ fn a_keyed_write_reaches_a_transactional_store() {
 #[test]
 fn keyed_writes_at_distinct_keys_compose_across_transactions() {
     let value = final_mut_var_value(indoc! {r#"
-        m: Mut(Map(Int, Int), Txn) := box(map([(1, 10), (2, 20)]))
+        m: Cell(Map(Int, Int)) := box(map([(1, 10), (2, 20)]))
         for x in [3, 4]:
             with begin():
                 m[x] := 99
@@ -4107,7 +5515,7 @@ fn a_one_entry_seed_reads_as_a_map() {
             m: Mut(Map(String, Int)) := box(map([("a", 1)]))
             sum(m)
         "#},
-        Value::Int(1),
+        Value::int(1),
     );
 }
 
@@ -4132,7 +5540,7 @@ fn a_one_entry_seed_reaches_a_keyed_write() {
 #[test]
 fn a_one_entry_seed_reaches_a_transactional_keyed_write() {
     let value = final_mut_var_value(indoc! {r#"
-        m: Mut(Map(String, Int), Txn) := box(map([("a", 1)]))
+        m: Cell(Map(String, Int)) := box(map([("a", 1)]))
         for r in [1, 2]:
             with begin():
                 m["c"] := 3
@@ -4145,7 +5553,7 @@ fn a_one_entry_seed_reaches_a_transactional_keyed_write() {
 }
 
 /// A keyed write through a `Mut` **parameter**: `fw(m, x)` writes one key of the caller's
-/// mutable variable, the pass-by-reference shape `def fw(c: Mut(Int))` already supports for a
+/// mutable variable, the borrowed-parameter shape `def fw(c: Mut(Int))` already supports for a
 /// scalar accumulator.
 ///
 /// The write crosses a function boundary, so the mutable variable's own value type is what the
@@ -4160,7 +5568,7 @@ fn a_one_entry_seed_reaches_a_transactional_keyed_write() {
 ///
 /// Two adjacent shapes are absent. A constant whole-collection write through a parameter
 /// (`m := box(map(…))`) is not keyed; `a_constant_whole_map_write_through_a_mut_parameter` in
-/// `tests/it/differential_interp.rs` covers it. Transactional pass-by-reference is refused at
+/// `tests/it/differential_interp.rs` covers it. Transactional borrowing is refused at
 /// lowering: a `with begin():` block takes writes, bindings, guards and feeds, not a call.
 #[test]
 fn a_keyed_write_through_a_mut_parameter() {
@@ -4169,7 +5577,7 @@ fn a_keyed_write_through_a_mut_parameter() {
             m[k] := 1
         m: Mut(Map(Int, Int)) := box(map([(1, 10), (2, 20)]))
         for x in [3, 4]:
-            fw(m, x)
+            fw(&m, x)
         m
     "#});
     assert_eq!(
@@ -4181,14 +5589,14 @@ fn a_keyed_write_through_a_mut_parameter() {
 /// A transactional map seeded **empty** and filled by its writers — the shape a request
 /// handler takes, where no key is known until a request names one.
 ///
-/// The seed carries no key or value type of its own; `Mut(Map(String, Int), Txn)` supplies
+/// The seed carries no key or value type of its own; `Cell(Map(String, Int))` supplies
 /// both ([`cambra::ccl::Builtin::EmptyMap`]). Asserting the entries is what makes this more
 /// than a compile check: each write joins a map that started with nothing, so the writes
 /// alone account for every entry.
 #[test]
 fn an_empty_map_seeds_a_transactional_store() {
     let value = final_mut_var_value(indoc! {r#"
-        m: Mut(Map(String, Int), Txn) := empty_map()
+        m: Cell(Map(String, Int)) := empty_map()
         for k in ["a", "b", "c"]:
             with begin():
                 m[k] := 1
@@ -4209,7 +5617,7 @@ fn an_empty_map_seeds_a_transactional_store() {
 #[test]
 fn an_empty_map_takes_repeated_writes_to_one_key() {
     let value = final_mut_var_value(indoc! {r#"
-        m: Mut(Map(String, Int), Txn) := empty_map()
+        m: Cell(Map(String, Int)) := empty_map()
         for n in [1, 2, 3]:
             with begin():
                 m["c"] := n
@@ -4227,7 +5635,7 @@ fn map_entries(v: &Value) -> Vec<(String, i64)> {
     let mut out: Vec<(String, i64)> = bindings
         .iter()
         .map(|b| match (&b.input, &b.output) {
-            (Value::String(k), Value::Int(n)) => (k.to_string(), *n),
+            (Value::String(k), Value::Int(n)) => (k.to_string(), n.to_i64().unwrap()),
             other => panic!("expected String ↦ Int, got {other:?}"),
         })
         .collect();
@@ -4243,7 +5651,7 @@ fn map_entries_int(v: &Value) -> Vec<(i64, i64)> {
     let mut out: Vec<(i64, i64)> = bindings
         .iter()
         .map(|b| match (&b.input, &b.output) {
-            (Value::Int(k), Value::Int(n)) => (*k, *n),
+            (Value::Int(k), Value::Int(n)) => (k.to_i64().unwrap(), n.to_i64().unwrap()),
             other => panic!("expected Int ↦ Int, got {other:?}"),
         })
         .collect();
@@ -4262,7 +5670,7 @@ fn map_entries_int(v: &Value) -> Vec<(i64, i64)> {
 fn a_keyed_write_reads_back_through_a_checked_lookup() {
     check_scalar(
         indoc! {r#"
-            m: Mut(Map(String, Int), Txn) := box(map([("a", 1), ("b", 2)]))
+            m: Cell(Map(String, Int)) := box(map([("a", 1), ("b", 2)]))
             for r in [1, 2, 3]:
                 with begin():
                     m["c"] := 3
@@ -4273,7 +5681,7 @@ fn a_keyed_write_reads_back_through_a_checked_lookup() {
                 case Option::none:
                     0
         "#},
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -4287,7 +5695,7 @@ fn a_keyed_write_reads_back_through_a_checked_lookup() {
 fn a_product_keys_a_mutable_collection() {
     check_scalar(
         indoc! {r#"
-            m: Mut(Map({Int, Int}, Int), Txn) := box(map([((1, 1), 1)]))
+            m: Cell(Map({Int, Int}, Int)) := box(map([((1, 1), 1)]))
             for r in [1, 2, 3]:
                 with begin():
                     m[(r, r)] := r
@@ -4298,7 +5706,7 @@ fn a_product_keys_a_mutable_collection() {
                 case Option::none:
                     0
         "#},
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -4314,7 +5722,7 @@ fn a_product_keys_a_mutable_collection() {
 fn a_shared_key_component_keys_a_mutable_collection() {
     check_scalar(
         indoc! {r#"
-            m: Mut(Map({Int, String}, Int), Txn) := box(map([((1, "BTC"), 5)]))
+            m: Cell(Map({Int, String}, Int)) := box(map([((1, "BTC"), 5)]))
             for r in [1, 2]:
                 with begin():
                     m[(1, "BTC")] := r
@@ -4325,7 +5733,7 @@ fn a_shared_key_component_keys_a_mutable_collection() {
                 case Option::none:
                     0
         "#},
-        Value::Int(2),
+        Value::int(2),
     );
 }
 
@@ -4335,7 +5743,7 @@ fn a_shared_key_component_keys_a_mutable_collection() {
 fn a_checked_lookup_on_a_mut_var_answers_none_for_an_absent_key() {
     check_scalar(
         indoc! {r#"
-            m: Mut(Map(String, Int), Txn) := box(map([("a", 1), ("b", 2)]))
+            m: Cell(Map(String, Int)) := box(map([("a", 1), ("b", 2)]))
             for r in [1, 2, 3]:
                 with begin():
                     m["c"] := 3
@@ -4346,7 +5754,7 @@ fn a_checked_lookup_on_a_mut_var_answers_none_for_an_absent_key() {
                 case Option::none:
                     0
         "#},
-        Value::Int(0),
+        Value::int(0),
     );
 }
 
@@ -4367,14 +5775,14 @@ fn a_keyed_read_at_the_loop_item_reads_the_snapshot() {
                     v
                 case Option::none:
                     0
-        m: Mut(Map(Int, Int), Txn) := box(map([(1, 10), (2, 20)]))
-        n: Mut(Int, Txn) := 0
+        m: Cell(Map(Int, Int)) := box(map([(1, 10), (2, 20)]))
+        n: Cell(Int) := 0
         for r in [1, 2]:
             with begin():
                 n := n + or_zero(m[r])
         await_final(n)
     "#});
-    assert_eq!(value, Value::Int(30));
+    assert_eq!(value, Value::int(30));
 }
 
 /// A keyed write whose **key and value are both computed**, on the transactional domain.
@@ -4398,8 +5806,8 @@ fn a_keyed_read_at_the_loop_item_reads_the_snapshot() {
 #[test]
 fn a_keyed_write_commits_a_computed_value_at_a_computed_key() {
     let value = final_mut_var_value(indoc! {r#"
-        m: Mut(Map(Int, Int), Txn) := box(map([(1, 10), (2, 20)]))
-        n: Mut(Int, Txn) := 0
+        m: Cell(Map(Int, Int)) := box(map([(1, 10), (2, 20)]))
+        n: Cell(Int) := 0
         for x in [3, 4]:
             with begin():
                 n := n + 1
@@ -4420,10 +5828,10 @@ fn a_keyed_write_commits_a_computed_value_at_a_computed_key() {
 /// `m` has no writer, so every transaction reads its seed and the replies are independent of
 /// commit order.
 #[test]
-fn a_checked_lookup_of_an_absent_key_in_a_read_only_block_answers_none() {
+fn a_checked_lookup_of_an_absent_key_in_a_read_only_transaction_answers_none() {
     check_scalar(
         indoc! {r#"
-            m: Mut(Map(Int, Int), Txn) := box(map([(1, 10)]))
+            m: Cell(Map(Int, Int)) := box(map([(1, 10)]))
             out: Feed(_)
             for r in [1, 2, 1]:
                 with begin():
@@ -4432,17 +5840,17 @@ fn a_checked_lookup_of_an_absent_key_in_a_read_only_block_answers_none() {
                         case Option::none: 0)
             sum(out)
         "#},
-        Value::Int(20),
+        Value::int(20),
     );
 }
 
-/// A checked lookup of an absent key inside a block that writes answers `Option::none`: the
-/// block's snapshot of `m` is complete for its row, so the key it lacks is decided absent.
+/// A checked lookup of an absent key inside a writing transaction answers `Option::none`: the
+/// transaction's snapshot of `m` is complete for its row, so the key it lacks is decided absent.
 ///
-/// The block writes `n`, not `m`, and a lookup of a present key in a writing block commits too
-/// (`a_keyed_read_at_the_loop_item_reads_the_snapshot`).
+/// The transaction writes `n`, not `m`, and a lookup of a present key in a writing transaction
+/// commits too (`a_keyed_read_at_the_loop_item_reads_the_snapshot`).
 #[test]
-fn a_checked_lookup_of_an_absent_key_in_a_writing_block() {
+fn a_checked_lookup_of_an_absent_key_in_a_writing_transaction() {
     check_scalar(
         indoc! {r#"
             def or_zero(o: Option(Int)) => Int:
@@ -4451,23 +5859,23 @@ fn a_checked_lookup_of_an_absent_key_in_a_writing_block() {
                         v
                     case Option::none:
                         0
-            m: Mut(Map(Int, Int), Txn) := box(map([(1, 10), (2, 20)]))
-            n: Mut(Int, Txn) := 0
+            m: Cell(Map(Int, Int)) := box(map([(1, 10), (2, 20)]))
+            n: Cell(Int) := 0
             for r in [3]:
                 with begin():
                     n := n + or_zero(m[r])
             await_final(n)
         "#},
-        Value::Int(0),
+        Value::int(0),
     );
 }
 
-/// A checked lookup in a writing block at keys a data source delivers, the storefront's
+/// A checked lookup in a writing transaction at keys a data source delivers, the storefront's
 /// `inventory[req.body.sku]` shape: the absent key `2` answers `none` against its own
 /// transaction's snapshot rather than waiting for every transaction's, and the replies at the
 /// present key `1` around it go out too.
 #[test]
-fn a_checked_lookup_at_keys_off_a_source_in_a_writing_block() {
+fn a_checked_lookup_at_keys_off_a_source_in_a_writing_transaction() {
     let code = indoc! {r#"
         def or_zero(o: Option(Int)) => Int:
             match o:
@@ -4475,8 +5883,8 @@ fn a_checked_lookup_at_keys_off_a_source_in_a_writing_block() {
                     v
                 case Option::none:
                     0
-        m: Mut(Map(Int, Int), Txn) := box(map([(1, 10)]))
-        n: Mut(Int, Txn) := 0
+        m: Cell(Map(Int, Int)) := box(map([(1, 10)]))
+        n: Cell(Int) := 0
         out: Feed(_)
         for k in src():
             with begin():
@@ -4485,37 +5893,35 @@ fn a_checked_lookup_at_keys_off_a_source_in_a_writing_block() {
         out
     "#};
     let mut ctx = GlobalContext::default();
-    let src = Rc::new(RefCell::new(TestDataSource::new(
+    let src = TestDataSource::new(
         "src",
         Type::Base(BaseType::Int),
         Extent::Base(BaseType::Int),
-    )));
-    src.borrow_mut().add_data(&[
-        (Value::UInt(0), Value::Int(1)),
-        (Value::UInt(1), Value::Int(2)),
-        (Value::UInt(2), Value::Int(1)),
-    ]);
-    src.borrow_mut().set_yield_predicate(Predicate::True);
+    );
+    src.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .add_data(&[
+            (Value::UInt(0), Value::int(1)),
+            (Value::UInt(1), Value::int(2)),
+            (Value::UInt(2), Value::int(1)),
+        ]);
+    src.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set_yield_predicate(Predicate::True);
     ctx.register_source(src.clone());
 
     let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let mut compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
-    let mut producer = compiled
-        .main_mut()
-        .and_then(|o| o.producer.take())
-        .expect("program has a `main` output");
-    let universal = producer.tiling().universal_guard();
-    let mut result = producer.get(universal.clone());
-    let mut iters = 0usize;
-    while !result.is_terminal() {
-        iters += 1;
-        assert!(iters < 1024, "a lookup at a source's keys did not converge");
-        ctx.scheduler().check_for_notifications();
-        result = producer.get(universal.clone());
-    }
+    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let mut producer = crate::it::serving::ProgramRunner::new(compiled);
+    let mut result = producer.run();
     result.compact();
-    assert_eq!(result, reply_stream(&[0, 1, 2], &[10, 0, 10]));
+    // The live `main` output hands each package's answer as it lands, so the rows arrive in
+    // package order.
+    assert_eq!(
+        result.in_key_order(),
+        reply_stream(&[0, 1, 2], &[10, 0, 10])
+    );
 }
 
 /// A checked lookup answers against its own transaction's snapshot: the first transaction's
@@ -4524,7 +5930,7 @@ fn a_checked_lookup_at_keys_off_a_source_in_a_writing_block() {
 fn a_checked_lookup_reads_its_own_transactions_snapshot() {
     check_sink(
         indoc! {r#"
-            m: Mut(Map(Int, Int), Txn) := box(map([(1, 10)]))
+            m: Cell(Map(Int, Int)) := box(map([(1, 10)]))
             out = test_sink()
             for r in [5, 7]:
                 with begin():
@@ -4576,18 +5982,14 @@ fn a_counter_over_an_induction_map_at_an_absent_key() {
     assert_eq!(map_entries_int(&value), vec![(1, 10), (3, 2)]);
 }
 
-/// A keyed write whose key is a mutable variable, `log[n] := 5` after `n := n + 1` in the same
-/// block, does not compile: the post-transact type check rejects the block's snapshot tuple,
-/// expecting `Mut(Int, Txn)` and finding `Int`. A `Map(Int, String)` panics the same way, and a
-/// key that is the loop item compiles (`a_keyed_write_commits_a_computed_value_at_a_computed_key`).
-/// Each transaction writes the key it has just counted to, so every commit order gives the same
-/// map.
+/// A key read after a write in the same transaction uses the updated value of the key variable.
+/// Each transaction writes the key it has just counted to, so every commit order gives the
+/// same map.
 #[test]
-#[should_panic(expected = "post-transact produced an invalid tree: [Type mismatch")]
 fn a_keyed_write_at_a_mutable_variable_key() {
     let value = final_mut_var_value(indoc! {r#"
-        n: Mut(Int, Txn) := 0
-        log: Mut(Map(Int, Int), Txn) := empty_map()
+        n: Cell(Int) := 0
+        log: Cell(Map(Int, Int)) := empty_map()
         for r in [1, 2, 3]:
             with begin():
                 n := n + 1
@@ -4602,7 +6004,7 @@ fn a_keyed_write_at_a_mutable_variable_key() {
 #[test]
 fn a_keyed_write_of_a_conditional_value_inside_a_block() {
     let value = final_mut_var_value(indoc! {r#"
-        m: Mut(Map(Int, Int), Txn) := box(map([(1, 10)]))
+        m: Cell(Map(Int, Int)) := box(map([(1, 10)]))
         for r in [1, 2]:
             with begin():
                 m[r] := 5 if r > 1 else 6
@@ -4617,7 +6019,7 @@ fn a_keyed_write_of_a_conditional_value_inside_a_block() {
 #[test]
 fn a_keyed_write_under_an_if_inside_a_block() {
     let value = final_mut_var_value(indoc! {r#"
-        m: Mut(Map(Int, Int), Txn) := box(map([(1, 10)]))
+        m: Cell(Map(Int, Int)) := box(map([(1, 10)]))
         for r in [1, 2]:
             with begin():
                 if r > 1:
@@ -4636,7 +6038,7 @@ fn a_keyed_write_under_an_if_inside_a_block() {
 fn match_dispatch_inside_a_transaction_block() {
     check_scalar(
         indoc! {"
-            bal: Mut(Int, Txn) := 0
+            bal: Cell(Int) := 0
             for m in [`dep(10), `wd(3)]:
                 with begin():
                     match m:
@@ -4645,7 +6047,7 @@ fn match_dispatch_inside_a_transaction_block() {
                         case `wd(k):
                             bal := bal - k
             await_final(bal)"},
-        Value::Int(7),
+        Value::int(7),
     );
 }
 
@@ -4657,7 +6059,7 @@ fn match_arm_reply_inside_a_transaction_block() {
     check_scalar(
         indoc! {"
             resp: Feed(_)
-            bal: Mut(Int, Txn) := 0
+            bal: Cell(Int) := 0
             for m in [`dep(10), `wd(3)]:
                 with begin():
                     match m:
@@ -4667,7 +6069,7 @@ fn match_arm_reply_inside_a_transaction_block() {
                         case `wd(k):
                             bal := bal - k
             sum(resp)"},
-        Value::Int(10),
+        Value::int(10),
     );
 }
 
@@ -4680,7 +6082,7 @@ fn match_arm_reply_inside_a_transaction_block() {
 fn guarded_induction_write_in_a_match_arm_is_rejected() {
     check_compile_error(
         indoc! {"
-            bal: Mut(Int, Txn) := 0
+            bal: Cell(Int) := 0
             cnt := 0
             for m in [`dep(10), `wd(3)]:
                 with begin():
@@ -4695,7 +6097,7 @@ fn guarded_induction_write_in_a_match_arm_is_rejected() {
     );
 }
 
-/// A transactional mutable variable seeded from a loop long enough that the seed takes
+/// A root cell seeded from a loop long enough that the seed takes
 /// many pulls to settle.
 ///
 /// A seed is ordinary dataflow on the commit side as on the induction side: the store
@@ -4718,7 +6120,7 @@ fn a_transactional_variable_seeds_from_a_long_loops_result(#[case] n: i64, #[cas
                 first := 0
                 for x in [{items}]:
                     first += x
-                total: Mut(Int, Txn) := first
+                total: Cell(Int) := first
                 for r in [1]:
                     with begin():
                         total := total - r
@@ -4726,34 +6128,25 @@ fn a_transactional_variable_seeds_from_a_long_loops_result(#[case] n: i64, #[cas
             "#},
             items = items,
         ),
-        Tile::Scalar(ColumnValue::Ints(vec![expect])),
+        Tile::Scalar(ColumnValue::ints(vec![expect])),
     );
 }
 
-/// A transaction loop's commit store holds a bounded amount of state however many items it
-/// runs: the driver, the writer and the reader of the final value each release the store's
-/// history behind the decided frontier, so the store reclaims a version once all three have
-/// passed it. The commit operator never holds more than 6 values (its seeds, the positions it
-/// decided and the few changelog entries still retained) and the fans around it no more than
-/// 17, for one loop, two loops over one variable and one loop with two blocks. The source
-/// literal's own constants grow with its length and are not counted. Every writer here reads
-/// its key, so the release of a writer without read keys is not exercised.
+/// Transaction history and fan-out state stay bounded while a live source delivers 5, 20 or
+/// 40 items. The cases cover one writer, two writers and two blocks in one loop. Sampling each
+/// drained delivery detects growth before closure can reclaim the history.
 #[rstest]
 #[timeout(Duration::from_secs(30))]
 #[case::five(5)]
 #[case::twenty(20)]
 #[case::forty(40)]
 fn a_transaction_loop_holds_a_bounded_store_state_at_any_length(#[case] n: usize) {
-    let items = (1..=n)
-        .map(|i| i.to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
     let shapes = [
         (
             "one loop",
             formatdoc! {"
-                total: Mut(Int, Txn) := 0
-                for x in [{items}]:
+                total: Cell(Int) := 0
+                for x in source1():
                     with begin():
                         total := total + x
                 await_final(total)
@@ -4762,11 +6155,11 @@ fn a_transaction_loop_holds_a_bounded_store_state_at_any_length(#[case] n: usize
         (
             "two loops over one variable",
             formatdoc! {"
-                total: Mut(Int, Txn) := 0
-                for x in [{items}]:
+                total: Cell(Int) := 0
+                for x in source1():
                     with begin():
                         total := total + x
-                for y in [{items}]:
+                for y in source1():
                     with begin():
                         total := total + y
                 await_final(total)
@@ -4775,8 +6168,8 @@ fn a_transaction_loop_holds_a_bounded_store_state_at_any_length(#[case] n: usize
         (
             "one loop with two blocks",
             formatdoc! {"
-                total: Mut(Int, Txn) := 0
-                for x in [{items}]:
+                total: Cell(Int) := 0
+                for x in source1():
                     with begin():
                         total := total + x
                     with begin():
@@ -4786,15 +6179,15 @@ fn a_transaction_loop_holds_a_bounded_store_state_at_any_length(#[case] n: usize
         ),
     ];
     for (shape, code) in shapes {
-        let peak = peak_held_values(&code);
+        let peak = peak_held_values(&code, n);
         let held = |kind: &str| peak.get(kind).copied().expect("the loop has the operator");
         assert!(
-            held("Commit") <= 6,
+            held("Commit") <= 7,
             "{shape}: the commit operator held {} values",
             held("Commit")
         );
         assert!(
-            held("FanOut") <= 17,
+            held("FanOut") <= 21,
             "{shape}: the fans held {} values",
             held("FanOut")
         );
@@ -4802,12 +6195,12 @@ fn a_transaction_loop_holds_a_bounded_store_state_at_any_length(#[case] n: usize
 }
 
 /// A `with begin():` block on an assignment's right-hand side is the value of its last
-/// statement, read in the block's snapshot after its own writes (`docs/chl-spec.md`, "A block
-/// is also the value it computes"). Outside a loop the block commits once, and the
+/// statement, read in the transaction's snapshot after its own writes (`docs/chl-spec.md`, "A
+/// block is also the value it computes"). Outside a loop the transaction commits once, and the
 /// code after it reads that commit's value.
 #[rstest]
 #[case::after_its_write(indoc! {"
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     x = with begin():
         pool := pool - 10
         pool * 2
@@ -4816,7 +6209,7 @@ fn a_transaction_loop_holds_a_bounded_store_state_at_any_length(#[case] n: usize
 // Each branch ends in its value. The block reads what the loop above it committed, because the
 // code after a block reads the value it committed, and `await_final` the last commit.
 #[case::a_branch_value_after_a_loop(indoc! {"
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     for r in [1, 2]:
         with begin():
             pool := pool + r
@@ -4830,7 +6223,7 @@ fn a_transaction_loop_holds_a_bounded_store_state_at_any_length(#[case] n: usize
     x * 1000 + await_final(pool)
 "}, 2206)]
 fn a_block_value_outside_a_loop(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// A list may read a binding whose value commits a transaction: the elements read the value,
@@ -4840,7 +6233,7 @@ fn a_block_value_outside_a_loop(#[case] code: &str, #[case] expected: i64) {
 fn a_list_reads_a_binding_that_commits() {
     check_scalar(
         indoc! {"
-            stock: Mut(Int, Txn) := 10
+            stock: Cell(Int) := 10
             def take(n: Int):
                 with begin():
                     stock := stock - n
@@ -4848,18 +6241,18 @@ fn a_list_reads_a_binding_that_commits() {
             x = take(1)
             sum([x, x + 1]) * 100 + await_final(stock)
         "},
-        Value::Int(309),
+        Value::int(309),
     );
 }
 
 /// A list literal's elements are constants once the program is compiled, and a block's value is
-/// known only when the block commits, so a list of one is refused.
+/// known only when its transaction commits, so a list of one is refused.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 fn a_block_value_in_a_list_is_refused() {
     check_compile_error(
         indoc! {"
-            stock: Mut(Int, Txn) := 10
+            stock: Cell(Int) := 10
             x = with begin():
                 stock := stock - 1
                 stock
@@ -4874,7 +6267,7 @@ fn a_block_value_in_a_list_is_refused() {
 /// where the bare `if` fails there is no deny.
 #[rstest]
 #[case::the_written_value(indoc! {"
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     out = test_sink()
     for r in [10, 20, 30]:
         left = with begin():
@@ -4883,7 +6276,7 @@ fn a_block_value_in_a_list_is_refused() {
         out << left
 "}, "[90, 70, 40]")]
 #[case::a_binding_in_the_loop(indoc! {"
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     out = test_sink()
     for r in [10, 20, 30]:
         y = r * 2
@@ -4893,7 +6286,7 @@ fn a_block_value_in_a_list_is_refused() {
         out << left
 "}, "[80, 40, -20]")]
 #[case::each_branch_ends_in_its_value(indoc! {r#"
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     out = test_sink()
     for r in [30, 50, 40, 20]:
         msg = with begin():
@@ -4905,8 +6298,8 @@ fn a_block_value_in_a_list_is_refused() {
         out << msg
 "#}, r#"["ok", "ok", "insufficient", "ok"]"#)]
 #[case::a_path_that_writes_nothing(indoc! {"
-    pool: Mut(Int, Txn) := 100
-    seen: Mut(Int, Txn) := 0
+    pool: Cell(Int) := 100
+    seen: Cell(Int) := 0
     out = test_sink()
     for r in [30, 50, 40, 20]:
         left = with begin():
@@ -4917,7 +6310,7 @@ fn a_block_value_in_a_list_is_refused() {
         out << left
 "}, "[701, 202, 203, 4]")]
 #[case::each_arm_ends_in_its_value(indoc! {"
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     out = test_sink()
     for r in [`take(30), `give(5), `take(200)]:
         msg = with begin():
@@ -4936,24 +6329,24 @@ fn a_block_value_in_a_list_is_refused() {
 // Over a concatenation, whose positions have no order: the blocks' transactions order no
 // loop, and each position keeps its own value.
 #[case::over_a_concatenation(indoc! {"
-    seen: Mut(Int, Txn) := 0
+    seen: Cell(Int) := 0
     out = test_sink()
     for x in [1, 2] ++ [3]:
         doubled = with begin():
             seen := seen + 1
             x * 2
         out << doubled
-"}, "[`0(0) -> 2, `0(1) -> 4, `1(0) -> 6]")]
-// A block that writes nothing commits nothing: its value is one snapshot of the variables it
+"}, "[`0(0): 2, `0(1): 4, `1(0): 6]")]
+// A transaction that writes nothing commits nothing: its value is one snapshot of the variables it
 // reads.
 #[case::a_snapshot(indoc! {"
-    a: Mut(Int, Txn) := 1
-    b: Mut(Int, Txn) := 2
+    a: Cell(Int) := 1
+    b: Cell(Int) := 2
     out = test_sink()
     x = with begin():
         (a, b)
     out << x.0 * 10 + x.1
-"}, "[() -> 12]")]
+"}, "[(): 12]")]
 fn a_block_value_in_a_loop(#[case] code: &str, #[case] expected: &str) {
     check_sink(code, expected);
 }
@@ -4986,7 +6379,7 @@ fn a_block_value_in_a_loop(#[case] code: &str, #[case] expected: &str) {
             pool
         if r > 1:
             out << r
-"}, "[1 -> 2, 2 -> 3]")]
+"}, "[1: 2, 2: 3]")]
 #[case::a_match_on_the_value(indoc! {"
     for r in [1, 2, 3]:
         x = with begin():
@@ -4997,7 +6390,7 @@ fn a_block_value_in_a_loop(#[case] code: &str, #[case] expected: &str) {
                 out << v
             case `b(w):
                 pass
-"}, "[1 -> 2, 2 -> 3]")]
+"}, "[1: 2, 2: 3]")]
 #[case::a_read_only_value_in_a_loop(indoc! {"
     for r in [1, 2, 3]:
         x = with begin():
@@ -5012,7 +6405,7 @@ fn a_block_value_in_a_loop(#[case] code: &str, #[case] expected: &str) {
     if x > 50:
         out << x
     out << 0
-"}, "[`out<<(()) -> 99, `out<<#1(()) -> 0]")]
+"}, "[`out<<(()): 99, `out<<#1(()): 0]")]
 #[case::an_elif_chain_on_the_value_in_a_loop(indoc! {"
     for r in [1, 2, 3]:
         x = with begin():
@@ -5024,7 +6417,7 @@ fn a_block_value_in_a_loop(#[case] code: &str, #[case] expected: &str) {
             out << 2
         else:
             out << 3
-"}, "[`out<<(0) -> 1, `out<<#1(1) -> 2, `out<<#2(2) -> 3]")]
+"}, "[`out<<(0): 1, `out<<#1(1): 2, `out<<#2(2): 3]")]
 #[case::an_elif_chain_on_the_value_outside_a_loop(indoc! {"
     x = with begin():
         pool := pool - 2
@@ -5035,7 +6428,7 @@ fn a_block_value_in_a_loop(#[case] code: &str, #[case] expected: &str) {
         out << 2
     else:
         out << 3
-"}, "[`out<<#1(()) -> 2]")]
+"}, "[`out<<#1(()): 2]")]
 #[case::a_default_arm_on_the_value_outside_a_loop(indoc! {"
     x = with begin():
         pool := pool - 1
@@ -5045,24 +6438,24 @@ fn a_block_value_in_a_loop(#[case] code: &str, #[case] expected: &str) {
             out << v
         case _:
             out << 0
-"}, "[`out<<#1(()) -> 0]")]
+"}, "[`out<<#1(()): 0]")]
 #[case::a_condition_on_a_read_only_value_outside_a_loop(indoc! {"
     x = with begin():
         pool
     if x > 50:
         out << x
     out << 0
-"}, "[`out<<(()) -> 100, `out<<#1(()) -> 0]")]
+"}, "[`out<<(()): 100, `out<<#1(()): 0]")]
 fn a_feed_depending_on_a_block_value(#[case] code: &str, #[case] expected: &str) {
     check_sink(
-        &format!("pool: Mut(Int, Txn) := 100\nout = test_sink()\n{code}"),
+        &format!("pool: Cell(Int) := 100\nout = test_sink()\n{code}"),
         expected,
     );
 }
 
-/// A writing block in a branch commits only at the positions where the branch runs: its
-/// site's source is restricted to them. Outside a loop the source is the singleton, which the
-/// `if` empties or keeps.
+/// The transactions of a writing block in a branch commit only at the positions where the
+/// branch runs: its site's source is restricted to them. Outside a loop the source is the
+/// singleton, which the `if` empties or keeps.
 #[rstest]
 #[case::an_if_that_fails(indoc! {"
     x = 1
@@ -5191,8 +6584,8 @@ fn a_feed_depending_on_a_block_value(#[case] code: &str, #[case] expected: &str)
 "}, 91)]
 fn a_writing_block_in_a_branch(#[case] code: &str, #[case] expected: i64) {
     check_scalar(
-        &format!("pool: Mut(Int, Txn) := 100\n{code}\nawait_final(pool)\n"),
-        Value::Int(expected),
+        &format!("pool: Cell(Int) := 100\n{code}\nawait_final(pool)\n"),
+        Value::int(expected),
     );
 }
 
@@ -5231,8 +6624,8 @@ fn a_writing_block_in_a_branch(#[case] code: &str, #[case] expected: i64) {
 "}, 90)]
 fn a_block_reads_its_loops_accumulator_where_it_stands(#[case] code: &str, #[case] expected: i64) {
     check_scalar(
-        &format!("pool: Mut(Int, Txn) := 100\n{code}\nawait_final(pool)\n"),
-        Value::Int(expected),
+        &format!("pool: Cell(Int) := 100\n{code}\nawait_final(pool)\n"),
+        Value::int(expected),
     );
 }
 
@@ -5247,7 +6640,7 @@ fn a_block_reads_its_loops_accumulator_where_it_stands(#[case] code: &str, #[cas
                 pool := pool - r
                 pool
             out << x
-"}, "[1 -> 98, 2 -> 95]")]
+"}, "[1: 98, 2: 95]")]
 #[case::beside_an_else_that_feeds(indoc! {"
     for r in [1, 2, 3]:
         if r > 1:
@@ -5257,7 +6650,7 @@ fn a_block_reads_its_loops_accumulator_where_it_stands(#[case] code: &str, #[cas
             out << x
         else:
             out << 0 - r
-"}, "[`out<<(1) -> 98, `out<<(2) -> 95, `out<<#1(0) -> -1]")]
+"}, "[`out<<(1): 98, `out<<(2): 95, `out<<#1(0): -1]")]
 // The condition reads a binding the block's store never names: the site gates its source on it.
 #[case::outside_a_loop_on_a_binding(indoc! {"
     c = 3
@@ -5267,14 +6660,14 @@ fn a_block_reads_its_loops_accumulator_where_it_stands(#[case] code: &str, #[cas
             pool
         out << x
     out << 0
-"}, "[`out<<(()) -> 97, `out<<#1(()) -> 0]")]
+"}, "[`out<<(()): 97, `out<<#1(()): 0]")]
 #[case::a_block_that_only_reads(indoc! {"
     for r in [1, 2, 3]:
         if r > 1:
             x = with begin():
                 pool
             out << x + r
-"}, "[1 -> 102, 2 -> 103]")]
+"}, "[1: 102, 2: 103]")]
 // A read-only block in a loop under a branch, and under a condition on its loop's accumulator.
 #[case::a_read_only_block_in_a_loop_under_an_if(indoc! {"
     c = 1
@@ -5283,7 +6676,7 @@ fn a_block_reads_its_loops_accumulator_where_it_stands(#[case] code: &str, #[cas
             with begin():
                 out << pool + r
     out << 0
-"}, "[`out<<(0) -> 101, `out<<(1) -> 102, `out<<#1(()) -> 0]")]
+"}, "[`out<<(0): 101, `out<<(1): 102, `out<<#1(()): 0]")]
 #[case::a_read_only_block_under_a_condition_on_an_accumulator(indoc! {"
     n := 0
     for r in [1, 2, 3]:
@@ -5291,10 +6684,10 @@ fn a_block_reads_its_loops_accumulator_where_it_stands(#[case] code: &str, #[cas
         if n > 2:
             with begin():
                 out << pool + r
-"}, "[1 -> 102, 2 -> 103]")]
+"}, "[1: 102, 2: 103]")]
 fn a_block_value_in_a_branch(#[case] code: &str, #[case] expected: &str) {
     check_sink(
-        &format!("pool: Mut(Int, Txn) := 100\nout = test_sink()\n{code}"),
+        &format!("pool: Cell(Int) := 100\nout = test_sink()\n{code}"),
         expected,
     );
 }
@@ -5306,7 +6699,7 @@ fn a_block_value_in_a_branch(#[case] code: &str, #[case] expected: &str) {
 fn a_feed_in_a_block_under_a_condition_on_a_binding() {
     check_sink(
         indoc! {"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             out = test_sink()
             c = 3
             if c > 1:
@@ -5315,7 +6708,7 @@ fn a_feed_in_a_block_under_a_condition_on_a_binding() {
                     out << pool
             out << 0
         "},
-        "[`out<<(0) -> 97, `out<<#1(()) -> 0]",
+        "[`out<<(0): 97, `out<<#1(()): 0]",
     );
 }
 
@@ -5325,7 +6718,7 @@ fn a_feed_in_a_block_under_a_condition_on_a_binding() {
 fn a_block_value_in_a_branch_feeds_an_accumulator() {
     check_scalar(
         indoc! {"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             total := 0
             for r in [1, 2, 3]:
                 if r > 1:
@@ -5337,14 +6730,14 @@ fn a_block_value_in_a_branch_feeds_an_accumulator() {
                     total := total + 1000
             total
         "},
-        Value::Int(1193),
+        Value::int(1193),
     );
 }
 
 /// A block reading the value of an earlier block, in itself or in the condition it runs under,
-/// runs at a position once that block has committed its value there: its site's source carries
-/// the earlier block's values. The earlier block writes the variable the later one writes, or
-/// another one.
+/// runs at a position once the earlier block's transaction has committed its value there: its
+/// site's source carries the earlier block's values. The earlier block writes the variable the
+/// later one writes, or another one.
 #[rstest]
 #[case::another_variable(indoc! {"
     for r in [10, 20, 30]:
@@ -5407,8 +6800,8 @@ fn a_block_value_in_a_branch_feeds_an_accumulator() {
 "}, 2)]
 fn a_block_reading_another_blocks_value(#[case] code: &str, #[case] expected: i64) {
     check_scalar(
-        &format!("pool: Mut(Int, Txn) := 100\nlog: Mut(Int, Txn) := 0\n{code}\n"),
-        Value::Int(expected),
+        &format!("pool: Cell(Int) := 100\nlog: Cell(Int) := 0\n{code}\n"),
+        Value::int(expected),
     );
 }
 
@@ -5419,8 +6812,8 @@ fn a_block_reading_another_blocks_value(#[case] code: &str, #[case] expected: i6
 fn a_block_reading_another_blocks_value_over_a_concatenation_is_refused() {
     check_compile_error(
         indoc! {"
-            p: Mut(Int, Txn) := 0
-            q: Mut(Int, Txn) := 0
+            p: Cell(Int) := 0
+            q: Cell(Int) := 0
             for x in [1, 2] ++ [3]:
                 v = with begin():
                     p := p + x
@@ -5436,13 +6829,13 @@ fn a_block_reading_another_blocks_value_over_a_concatenation_is_refused() {
 /// A block in value position ends in a value on every path.
 #[rstest]
 #[case::a_write(indoc! {"
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     x = with begin():
         pool := pool - 1
     x
 "}, "ends in an expression, or in an `if`, `match` or `try` whose blocks each end in one")]
 #[case::an_if_with_no_else(indoc! {"
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     x = with begin():
         if pool > 1:
             pool := pool - 1
@@ -5462,7 +6855,7 @@ fn a_block_value_replies_while_its_source_is_open() {
 
     let code = indoc! {r#"
         resps: Feed(_)
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for req in source1():
             left = with begin():
                 if pool >= req:
@@ -5472,26 +6865,27 @@ fn a_block_value_replies_while_its_source_is_open() {
         resps
     "#};
     let mut ctx = GlobalContext::default();
-    let src = Rc::new(RefCell::new(TestDataSource::new(
+    let src = TestDataSource::new(
         "source1",
         Type::Base(BaseType::Int),
         Extent::Base(BaseType::Int),
-    )));
+    );
     ctx.register_source(src.clone());
     let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let mut compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
-    let mut producer = compiled.main_mut().unwrap().producer.take().unwrap();
+    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
-    src.borrow_mut().add_data(&[
-        (Value::UInt(0), Value::Int(30)),
-        (Value::UInt(1), Value::Int(50)),
-    ]);
-    src.borrow_mut()
+    src.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .add_data(&[
+            (Value::UInt(0), Value::int(30)),
+            (Value::UInt(1), Value::int(50)),
+        ]);
+    src.write()
+        .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::at_or_below(Value::UInt(1)));
-    ctx.scheduler().check_for_notifications();
-    let replied = |t: &Tile| t.live_keys().is_some_and(|k| k.count() == 2);
-    let mut open = pull_laps(ctx.scheduler(), &mut *producer, 65, replied);
+    let mut open = producer.run();
     open.compact();
     let Tile::DataFunction {
         domain_predicate, ..
@@ -5510,19 +6904,21 @@ fn a_block_value_replies_while_its_source_is_open() {
         unreachable!("checked above")
     };
     assert_eq!(
-        (domain, *codomain),
+        (*domain, *codomain),
         (
-            ColumnValue::UInts(vec![0, 1]),
-            Tile::Scalar(ColumnValue::Ints(vec![70, 20]))
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
+            Tile::Scalar(ColumnValue::ints(vec![70, 20]))
         ),
         "each request is answered while the source is open"
     );
 
-    src.borrow_mut()
-        .add_data(&[(Value::UInt(2), Value::Int(40))]);
-    src.borrow_mut().set_yield_predicate(Predicate::True);
-    ctx.scheduler().check_for_notifications();
-    let mut result = pull_laps(ctx.scheduler(), &mut *producer, 65, Tile::is_terminal);
+    src.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .add_data(&[(Value::UInt(2), Value::int(40))]);
+    src.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set_yield_predicate(Predicate::True);
+    let mut result = producer.run();
     result.compact();
     assert_eq!(
         sort_function_by_domain(result),
@@ -5535,7 +6931,7 @@ fn a_block_value_replies_while_its_source_is_open() {
 /// phase.
 #[rstest]
 #[case::through_a_call_in_a_feed(indoc! {"
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     def take(n):
         left = with begin():
             pool := pool - n
@@ -5547,7 +6943,7 @@ fn a_block_value_replies_while_its_source_is_open() {
     out
 "})]
 #[case::inside_a_nested_loop(indoc! {"
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     out: Feed(_)
     for i in [1, 2]:
         for r in [10, 20]:
@@ -5571,7 +6967,7 @@ fn a_block_value_under_a_lambda_is_refused(#[case] code: &str) {
 #[rstest]
 #[case::an_accumulator_of_the_loop(
     indoc! {"
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         out: Feed(_)
         acc := 0
         for r in [10, 20, 30]:
@@ -5586,7 +6982,7 @@ fn a_block_value_under_a_lambda_is_refused(#[case] code: &str) {
 )]
 #[case::a_binding_computed_from_an_accumulator(
     indoc! {"
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         out: Feed(_)
         acc := 0
         for r in [10, 20, 30]:
@@ -5618,7 +7014,7 @@ fn a_block_value_reading_its_loop_is_refused_at_the_block(
 /// feed has no value to keep.
 #[rstest]
 #[case::a_variable(indoc! {"
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     out: Feed(_)
     def take(n):
         with begin():
@@ -5628,7 +7024,7 @@ fn a_block_value_reading_its_loop_is_refused_at_the_block(
     out
 "})]
 #[case::a_call(indoc! {"
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     out: Feed(_)
     def twice(x):
         x * 2
@@ -5640,7 +7036,7 @@ fn a_block_value_reading_its_loop_is_refused_at_the_block(
     out
 "})]
 #[case::an_if(indoc! {"
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     out: Feed(_)
     def take(n):
         with begin():
@@ -5664,9 +7060,9 @@ fn a_function_ending_in_a_valued_block_is_refused(#[case] code: &str) {
 /// The function's value bound from its block, and a block ending in a feed, compile.
 #[test]
 fn a_function_ending_in_a_bound_block_value_or_a_feed() {
-    check_sink(
+    crate::it::differential::check_dispatched_outcomes(
         indoc! {"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             out = test_sink()
             def take(n):
                 left = with begin():
@@ -5680,7 +7076,10 @@ fn a_function_ending_in_a_bound_block_value_or_a_feed() {
             out << take(10)
             spend(20)
         "},
-        "[`out<<(()) -> 90, `spend()/spend.out<<(0) -> 70]",
+        &[
+            "[`out<<(()): 90, `spend()/spend.out<<(0): 70]",
+            "[`out<<(()): 70, `spend()/spend.out<<(0): 80]",
+        ],
     );
 }
 
@@ -5689,8 +7088,8 @@ fn a_function_ending_in_a_bound_block_value_or_a_feed() {
 fn a_block_value_reads_an_earlier_block_in_its_loop() {
     check_sink(
         indoc! {"
-            pool: Mut(Int, Txn) := 100
-            seen: Mut(Int, Txn) := 0
+            pool: Cell(Int) := 100
+            seen: Cell(Int) := 0
             out = test_sink()
             for r in [10, 20]:
                 a = with begin():
@@ -5706,12 +7105,12 @@ fn a_block_value_reads_an_earlier_block_in_its_loop() {
 }
 
 /// A binding computed from an earlier block's value, and a block in statement position reading
-/// that value, read what the earlier block committed at the same position.
+/// that value, read what the earlier block's transaction committed at the same position.
 #[rstest]
 #[case::a_binding_computed_from_it(
     indoc! {"
-        pool: Mut(Int, Txn) := 100
-        seen: Mut(Int, Txn) := 0
+        pool: Cell(Int) := 100
+        seen: Cell(Int) := 0
         out = test_sink()
         for r in [10, 20]:
             a = with begin():
@@ -5727,8 +7126,8 @@ fn a_block_value_reads_an_earlier_block_in_its_loop() {
 )]
 #[case::a_block_in_statement_position(
     indoc! {"
-        pool: Mut(Int, Txn) := 100
-        seen: Mut(Int, Txn) := 0
+        pool: Cell(Int) := 100
+        seen: Cell(Int) := 0
         out = test_sink()
         for r in [10, 20]:
             a = with begin():
@@ -5753,7 +7152,7 @@ fn a_block_reads_an_earlier_blocks_value_through_a_binding_or_in_statement_posit
 fn a_block_in_statement_position_reads_a_binding_computed_from_an_accumulator() {
     check_sink(
         indoc! {"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             out = test_sink()
             acc := 0
             for r in [10, 20, 30]:
@@ -5772,7 +7171,7 @@ fn a_block_in_statement_position_reads_a_binding_computed_from_an_accumulator() 
 fn a_block_value_feeds_an_accumulator() {
     check_scalar(
         indoc! {"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             total := 0
             for r in [10, 20]:
                 left = with begin():
@@ -5781,7 +7180,7 @@ fn a_block_value_feeds_an_accumulator() {
                 total := total + left
             total
         "},
-        Value::Int(160),
+        Value::int(160),
     );
 }
 
@@ -5791,7 +7190,7 @@ fn a_block_value_feeds_an_accumulator() {
 fn a_feed_after_the_loop_reads_the_accumulator_its_block_value_feeds() {
     check_sink(
         indoc! {"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             out = test_sink()
             total := 0
             for r in [1, 2, 3]:
@@ -5801,7 +7200,7 @@ fn a_feed_after_the_loop_reads_the_accumulator_its_block_value_feeds() {
                 total := total + x
             out << total
         "},
-        "[() -> 290]",
+        "[(): 290]",
     );
 }
 
@@ -5812,7 +7211,7 @@ fn a_feed_after_the_loop_reads_the_accumulator_its_block_value_feeds() {
 fn a_feed_under_a_condition_on_a_block_value() {
     check_sink(
         indoc! {"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             out = test_sink()
             for r in [10, 20]:
                 left = with begin():
@@ -5822,5 +7221,599 @@ fn a_feed_under_a_condition_on_a_block_value() {
                     out << left
         "},
         "[90]",
+    );
+}
+
+/// A block reading a channel its loop declares is refused: a copy of the declaring binding into
+/// the block's site would be a second channel (`has_effect` in `refuse_conditional_sites`). The
+/// declaration causes nothing, so the refusal rests on the binding's value holding a `Defer`.
+#[test]
+fn a_block_reading_a_channel_its_loop_declares_is_refused() {
+    check_compile_error(
+        indoc! {"
+            t: Cell(Int) := 0
+            for r in [1, 2]:
+                o: Feed(_)
+                with begin():
+                    t := t + sum(o) + r
+            await_final(t)
+        "},
+        "reading or under a condition reading a binding in its loop or branch",
+    );
+}
+
+/// A top reaches a local `Mut` only through the families an induction variable has, so a top
+/// that holds only cell writes leaves a loop's accumulator alone.
+#[rstest]
+#[case::except_induction_writes(indoc! {r#"
+    def h(g: (Int => Int causes Effect except (Write(*), Raise(*)))) => Int:
+        acc: Mut(Int) := 0
+        for i in [1, 2, 3]:
+            acc += g(i)
+        acc
+    h(\k -> k * 10)
+"#}, 60)]
+#[case::cell_writes_only(indoc! {r#"
+    def h(g: (Int => Int causes WriteCell(*))) => Int:
+        acc: Mut(Int) := 0
+        for i in [1, 2, 3]:
+            acc += g(i)
+        acc
+    h(\k -> k * 10)
+"#}, 60)]
+fn a_cell_top_does_not_reach_a_local(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::int(expected));
+}
+
+/// A function is written only whole, so an entry of one is no place.
+#[rstest]
+#[case::local(indoc! {r#"
+    f: Mut(Int => Int) := \k -> k
+    f[2] := 5
+    f(2)
+"#})]
+#[case::cell(indoc! {r#"
+    stock: Cell(Int => Int) := \k -> k
+    with begin():
+        stock[2] := 5
+        stock(3)
+    0
+"#})]
+fn an_entry_of_a_function_is_no_place(#[case] code: &str) {
+    check_compile_error(code, "a function is written only whole");
+}
+
+/// A clause may name a write its body never makes; the statement is then a discarded value.
+#[test]
+fn a_clause_naming_a_write_the_body_never_makes() {
+    let code = indoc! {r#"
+        stock: Cell(Map(Int, Int)) := box(map([(0, 1)]))
+        def update(n: Int):
+            stock[0] := n
+            n
+        def bad(n: Int) causes only WriteCell(stock):
+            n
+        with begin():
+            update(7)
+            bad(1)
+        sum(await_final(stock))
+    "#};
+    check_scalar(code, Value::int(7));
+}
+
+const RECORD_CELL_SIBLING_WRITES: &str = indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    with begin():
+        stock.a += 6
+    with begin():
+        stock.b += 7
+    final = await_final(stock)
+    final.a * 10 + final.b
+"#};
+
+#[test]
+fn record_cell_sibling_writes_use_disjoint_commit_keys() {
+    use cambra::ccl::{
+        Expr, TypedExprNode,
+        context::{Phase, compile_to},
+    };
+
+    fn check_writers(expr: &Expr) -> bool {
+        if let TypedExprNode::Transact { keys, writers, .. } = &expr.node {
+            assert_eq!(keys.len(), 2);
+            let [a, b] = writers.as_slice() else {
+                panic!("expected two writers")
+            };
+            for writer in [a, b] {
+                assert_eq!(writer.read_keys.len(), 1, "{:?}", writer.read_keys);
+                assert_eq!(writer.write_keys.len(), 1, "{:?}", writer.write_keys);
+                assert_eq!(
+                    writer.read_keys[0].field_key(),
+                    writer.write_keys[0].field_key()
+                );
+            }
+            assert_ne!(a.write_keys[0].field_key(), b.write_keys[0].field_key());
+            true
+        } else {
+            expr.any_child(check_writers)
+        }
+    }
+
+    let planned = compile_to(
+        &LoadedProgram::test(RECORD_CELL_SIBLING_WRITES),
+        Phase::Planning,
+    )
+    .expect("plan the sibling writes");
+    assert!(check_writers(&planned));
+    check_scalar(RECORD_CELL_SIBLING_WRITES, Value::int(79));
+}
+
+#[test]
+fn record_cell_whole_writes_and_reads_use_one_snapshot() {
+    let code = indoc! {r#"
+        stock: Cell({a: Int, b: Int}) := (a=3, b=7)
+        with begin():
+            stock := (a=4, b=6)
+        observed = with begin():
+            stock
+        final = await_final(stock)
+        (observed.a + observed.b) * 100 + final.a * 10 + final.b
+    "#};
+    assert_eq!(
+        writer_footprints(code),
+        [
+            "[]⇒[__cell.stock.a,__cell.stock.b]",
+            "[__cell.stock.a,__cell.stock.b]⇒[]"
+        ]
+    );
+    check_scalar(code, Value::int(1046));
+}
+
+/// A copy of a product cell's read reads the components its uses select, as the read itself
+/// would, and a copy used whole reads every component.
+#[test]
+fn record_cell_copies_read_the_components_their_uses_select() {
+    let code = indoc! {r#"
+        def total(p: {a: Int, b: Int}) => Int:
+            p.a + p.b
+        stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+        with begin():
+            copy = stock
+            again = copy
+            stock.b := again.a + 10
+        with begin():
+            copy = stock
+            stock.a := total(copy)
+        final = await_final(stock)
+        final.a * 100 + final.b
+    "#};
+    assert_eq!(
+        writer_footprints(code),
+        [
+            "[__cell.stock.a]⇒[__cell.stock.b]",
+            "[__cell.stock.a,__cell.stock.b]⇒[__cell.stock.a]"
+        ]
+    );
+    check_scalar(code, Value::int(1211));
+}
+
+#[test]
+fn record_cell_overlapping_writes_keep_their_snapshot_dependency() {
+    let code = indoc! {r#"
+        stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+        with begin():
+            stock.a += 3
+        with begin():
+            stock.a += 5
+        final = await_final(stock)
+        final.a * 10 + final.b
+    "#};
+    assert_eq!(
+        writer_footprints(code),
+        ["[__cell.stock.a]⇒[__cell.stock.a]"; 2]
+    );
+    check_scalar(code, Value::int(92));
+}
+
+#[test]
+fn record_cell_await_waits_for_a_writer_of_another_field() {
+    let code = indoc! {r#"
+        out = test_sink()
+        stock: Cell({a: Int, b: Int}) := (a=0, b=0)
+        with begin():
+            stock.a := 3
+        for item in source1():
+            with begin():
+                stock.b := item
+        out << await_final(stock).a
+    "#};
+    let mut ctx = GlobalContext::default();
+    let out = ctx.register_test_sink("out");
+    let source = TestDataSource::new(
+        "source1",
+        Type::Base(BaseType::Int),
+        Extent::Base(BaseType::Int),
+    );
+    ctx.register_source(source.clone());
+    let loaded = LoadedProgram::test(code);
+    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    {
+        let mut source = source.write().unwrap_or_else(PoisonError::into_inner);
+        source.add_data(&[(Value::UInt(0), Value::int(100))]);
+        source.set_yield_predicate(Predicate::at_or_below(Value::UInt(0)));
+    }
+    crate::it::serving::dispatch_until_idle(&mut program);
+    assert!(out.value().is_err(), "the cell still has a live writer");
+    source
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set_yield_predicate(Predicate::True);
+    crate::it::serving::dispatch_until_idle(&mut program);
+    let Value::Function(rows) = out.value().expect("all cell writers are complete") else {
+        panic!("the sink holds rows");
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].output, Value::int(3));
+}
+
+/// A tuple cell splits like a record cell: each position is a key of the cell's store.
+#[test]
+fn tuple_cell_sibling_writes_use_disjoint_commit_keys() {
+    let code = indoc! {r#"
+        stock: Cell({Int, Int}) := (1, 2)
+        with begin():
+            stock.0 += 6
+        with begin():
+            stock.1 += 7
+        final = await_final(stock)
+        final.0 * 10 + final.1
+    "#};
+    assert_eq!(
+        writer_footprints(code),
+        [
+            "[__cell.stock._0]⇒[__cell.stock._0]",
+            "[__cell.stock._1]⇒[__cell.stock._1]"
+        ]
+    );
+    check_scalar(code, Value::int(79));
+}
+
+#[test]
+fn tuple_cell_whole_writes_and_reads_use_one_snapshot() {
+    let code = indoc! {r#"
+        stock: Cell({Int, Int}) := (3, 7)
+        with begin():
+            stock := (4, 6)
+        observed = with begin():
+            stock
+        final = await_final(stock)
+        (observed.0 + observed.1) * 100 + final.0 * 10 + final.1
+    "#};
+    assert_eq!(
+        writer_footprints(code),
+        [
+            "[]⇒[__cell.stock._0,__cell.stock._1]",
+            "[__cell.stock._0,__cell.stock._1]⇒[]"
+        ]
+    );
+    check_scalar(code, Value::int(1046));
+}
+
+fn planned_entry_accesses(code: &str) -> Vec<Option<Type>> {
+    use cambra::ccl::{
+        Expr, TypedExprNode,
+        context::{Phase, compile_to},
+    };
+    fn collect(expr: &Expr, plans: &mut Vec<Option<Type>>) {
+        if let TypedExprNode::Transact { writers, .. } = &expr.node {
+            plans.extend(writers.iter().map(|writer| {
+                let ty = writer.body.ty.codomain()?;
+                let Type::Record(fields) = ty.peel_refinements() else {
+                    return None;
+                };
+                fields
+                    .iter()
+                    .find(|(label, _)| label == cambra::ccl::F_ENTRY_ACCESSES)
+                    .map(|(_, ty)| ty.clone())
+            }));
+        }
+        expr.walk_children(|child| collect(child, plans));
+    }
+    let planned =
+        compile_to(&LoadedProgram::test(code), Phase::Planning).expect("plan transactions");
+    let mut plans = Vec::new();
+    collect(&planned, &mut plans);
+    plans
+}
+
+fn planned_map_entries(plan: Option<&Type>, access: &str, map: &str) -> Option<usize> {
+    let Type::Record(fields) = plan? else {
+        panic!("entry accesses form a record")
+    };
+    let (_, ty) = fields
+        .iter()
+        .find(|(label, _)| label.runtime_key() == access)?;
+    let Type::Record(maps) = ty else {
+        panic!("maps form a record")
+    };
+    let (_, ty) = maps.iter().find(|(label, _)| label.runtime_key() == map)?;
+    match ty {
+        Type::Base(BaseType::Unit) => Some(0),
+        Type::Tuple(keys) => Some(keys.len()),
+        _ => panic!("entry keys form a tuple"),
+    }
+}
+
+#[test]
+fn literal_entry_commit_regions_reach_the_planned_writers() {
+    let code = indoc! {r#"
+        stock: Cell(Map(Int, Int)) := box(map([(0, 10)]))
+        with begin():
+            stock[1] := 11
+        with begin():
+            stock[2] := 22
+        await_final(stock)
+    "#};
+    let plans = planned_entry_accesses(code);
+    assert_eq!(plans.len(), 2);
+    for plan in plans.iter().map(Option::as_ref) {
+        assert_eq!(planned_map_entries(plan, "reads", "stock"), Some(0));
+        assert_eq!(planned_map_entries(plan, "writes", "stock"), Some(1));
+    }
+    assert_eq!(
+        map_entries_int(&final_mut_var_value(code)),
+        [(0, 10), (1, 11), (2, 22)]
+    );
+}
+
+/// Entry planning follows a copy of a map's read as inference does.
+#[test]
+fn a_copied_map_read_plans_its_entry_reads() {
+    let code = indoc! {r#"
+        def or_zero(o: Option(Int)) => Int:
+            match o:
+                case Option::some(v): v
+                case Option::none: 0
+        stock: Cell(Map(Int, Int)) := box(map([(3, 20)]))
+        count: Cell(Int) := 0
+        for key in [3]:
+            with begin():
+                copy = stock
+                count := count + or_zero(copy[key])
+        await_final(count)
+    "#};
+    let plans = planned_entry_accesses(code);
+    assert_eq!(plans.len(), 1);
+    assert_eq!(
+        planned_map_entries(plans[0].as_ref(), "reads", "stock"),
+        Some(1)
+    );
+    check_scalar(code, Value::int(20));
+}
+
+#[rstest]
+#[case::literal("or_zero(stock[3])", true)]
+#[case::symbolic("or_zero(stock[key])", true)]
+#[case::whole("sum(stock)", false)]
+fn map_entry_commit_reads(#[case] read: &str, #[case] is_entry: bool) {
+    let code = formatdoc! {r#"
+        def or_zero(o: Option(Int)) => Int:
+            match o:
+                case Option::some(v): v
+                case Option::none: 0
+        stock: Cell(Map(Int, Int)) := empty_map()
+        count: Cell(Int) := 0
+        for key in [3]:
+            with begin():
+                count := count + {read}
+        await_final(count)
+    "#};
+    let plans = planned_entry_accesses(&code);
+    assert_eq!(plans.len(), 1);
+    assert_eq!(
+        planned_map_entries(plans[0].as_ref(), "reads", "stock"),
+        is_entry.then_some(1)
+    );
+    check_scalar(&code, Value::int(0));
+}
+
+#[rstest]
+#[timeout(Duration::from_secs(20))]
+#[case::arithmetic("request.sku + 2", [(1, 21), (2, 1), (3, 20)])]
+#[case::projection("request.sku", [(1, 1), (2, 1), (3, 20)])]
+fn a_computed_entry_commit_uses_the_write_and_read_keys(
+    #[case] key: &str,
+    #[case] expected: [(i64, i64); 3],
+) {
+    let code = formatdoc! {r#"
+        def or_zero(o: Option(Int)) => Int:
+            match o:
+                case Option::some(v): v
+                case Option::none: 0
+        stock: Cell(Map(Int, Int)) := box(map([(3, 20)]))
+        for request in [(sku=1,), (sku=2,)]:
+            with begin():
+                stock[request.sku] := 1 + or_zero(stock[{key}])
+        await_final(stock)
+    "#};
+    let plans = planned_entry_accesses(&code);
+    assert_eq!(plans.len(), 1);
+    assert_eq!(
+        planned_map_entries(plans[0].as_ref(), "writes", "stock"),
+        Some(1)
+    );
+    assert_eq!(
+        planned_map_entries(plans[0].as_ref(), "reads", "stock"),
+        Some(1)
+    );
+    assert_eq!(map_entries_int(&final_mut_var_value(&code)), expected);
+}
+
+#[test]
+fn a_projected_map_write_captures_the_key_of_the_split_field() {
+    let code = indoc! {r#"
+        state: Cell({stock: Map(Int, Int), count: Int}) := (stock=empty_map(), count=0)
+        for key in [1, 2]:
+            with begin():
+                state.stock[key + 1] := key
+                state.count += 1
+        await_final(state).stock
+    "#};
+    let plans = planned_entry_accesses(code);
+    assert_eq!(plans.len(), 1);
+    assert!(
+        plans[0].is_some(),
+        "the split map field has evaluated entry accesses"
+    );
+    assert_eq!(
+        map_entries_int(&final_mut_var_value(code)),
+        [(2, 1), (3, 2)]
+    );
+}
+
+#[test]
+fn a_guarded_entry_commit_can_keep_whole_map_validation() {
+    let code = indoc! {r#"
+        stock: Cell(Map(Int, Int)) := box(map([(0, 7)]))
+        for divisor in [0, 2]:
+            with begin():
+                if divisor > 0:
+                    stock[10 // divisor] := 9
+                else:
+                    stock[1] := 8
+        await_final(stock)
+    "#};
+    assert_eq!(planned_entry_accesses(code), [None]);
+    assert_eq!(
+        map_entries_int(&final_mut_var_value(code)),
+        [(0, 7), (1, 8), (5, 9)]
+    );
+}
+
+#[test]
+fn a_guarded_lookup_can_keep_whole_map_validation() {
+    let code = indoc! {r#"
+        def or_zero(o: Option(Int)) => Int:
+            match o:
+                case Option::some(v): v
+                case Option::none: 0
+        stock: Cell(Map(Int, Int)) := box(map([(5, 9)]))
+        count: Cell(Int) := 0
+        for divisor in [0, 2]:
+            with begin():
+                count := count + (or_zero(stock[10 // divisor]) if divisor > 0 else 1)
+        await_final(count)
+    "#};
+    assert_eq!(planned_entry_accesses(code), [None]);
+    check_scalar(code, Value::int(10));
+}
+
+#[test]
+fn a_computed_entry_commit_evaluates_its_key_once() {
+    let code = indoc! {r#"
+        def next_key(calls: Mut(Int)) => Int:
+            calls += 1
+            calls
+        calls: Cell(Int) := 0
+        stock: Cell(Map(Int, Int)) := empty_map()
+        with begin():
+            stock[next_key(&calls)] := 10
+        await_final(stock)
+    "#};
+    let plans = planned_entry_accesses(code);
+    assert_eq!(plans.len(), 1);
+    assert_eq!(
+        planned_map_entries(plans[0].as_ref(), "writes", "stock"),
+        Some(1)
+    );
+    assert_eq!(map_entries_int(&final_mut_var_value(code)), [(1, 10)]);
+}
+
+/// Two transactions that each read the entry the other writes, from one snapshot, are a write
+/// skew: entry validation sends the later one back, and its retry sees the earlier one's write.
+#[test]
+fn entry_commits_refuse_write_skew_across_entries() {
+    let code = indoc! {r#"
+        def or_zero(o: Option(Int)) => Int:
+            match o:
+                case Option::some(v): v
+                case Option::none: 0
+        stock: Cell(Map(Int, Int)) := box(map([(1, 0), (2, 0)]))
+        with begin():
+            if or_zero(stock[1]) == 0:
+                stock[2] := 1
+        with begin():
+            if or_zero(stock[2]) == 0:
+                stock[1] := 1
+        await_final(stock)
+    "#};
+    let plans = planned_entry_accesses(code);
+    assert_eq!(plans.len(), 2);
+    for plan in plans.iter().map(Option::as_ref) {
+        assert_eq!(planned_map_entries(plan, "reads", "stock"), Some(1));
+        assert_eq!(planned_map_entries(plan, "writes", "stock"), Some(1));
+    }
+    let entries = map_entries_int(&final_mut_var_value(code));
+    assert!(
+        entries == [(1, 0), (2, 1)] || entries == [(1, 1), (2, 0)],
+        "exactly one transaction writes: {entries:?}"
+    );
+}
+
+/// A write skew through computed read keys: each lookup key is the term `idx + 0`, so a wrong key
+/// capture reads another entry and commits an outcome no serial order gives. Serially either the
+/// first transaction writes `stock[1]` and the second reads 99 (`seen == 119`), or the second runs
+/// first, moves `idx`, and the first transaction's guard fails (`seen == 30`, `stock[1] == 10`).
+/// The result is
+/// `seen * 1000` plus the sum of the map, 119149 or 30060.
+#[test]
+fn entry_commits_refuse_write_skew_through_computed_keys() {
+    let code = indoc! {r#"
+        def or_zero(o: Option(Int)) => Int:
+            match o:
+                case Option::some(v): v
+                case Option::none: 0
+        stock: Cell(Map(Int, Int)) := box(map([(1, 10), (2, 20), (3, 30)]))
+        idx: Cell(Int) := 1
+        seen: Cell(Int) := 0
+        with begin():
+            if idx == 1:
+                stock[1] := 99
+        for key in [1]:
+            with begin():
+                a = or_zero(stock[idx + 0])
+                idx := idx + key
+                seen := a + or_zero(stock[idx + 0])
+        await_final(seen) * 1000 + sum(await_final(stock))
+    "#};
+    let outcome = cambra::interpreter::tile_operators::scalar_tile_to_column_value(run_program(
+        &LoadedProgram::test(code),
+    ))
+    .as_single()
+    .unwrap();
+    assert!(
+        outcome == Value::int(119_149) || outcome == Value::int(30_060),
+        "no serial order gives {outcome:?}"
+    );
+}
+
+/// Entry commits are planned for a map keyed by `Int`, `String` or `Bool`. An array cell
+/// validates and commits whole, even where its writers name disjoint positions.
+#[test]
+fn an_array_cell_commits_whole() {
+    let code = indoc! {r#"
+        stock: Cell(Array(2, Int)) := [1, 2]
+        a = int_to_uint(0)
+        b = int_to_uint(1)
+        with begin():
+            stock[a] := 7
+        with begin():
+            stock[b] := 9
+        await_final(stock)
+    "#};
+    assert_eq!(planned_entry_accesses(code), [None, None]);
+    assert_eq!(
+        uint_int_entries(final_mut_var_value(code)),
+        [(0, 7), (1, 9)]
     );
 }

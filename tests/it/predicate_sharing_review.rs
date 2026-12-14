@@ -5,6 +5,7 @@
 //! source-level fixture, so a fix can be verified without reasoning about which
 //! program shape happens to produce the sharing.
 
+use crate::ccl::infer::solver::Closed;
 use cambra::ccl::Occurrence;
 use cambra::ccl::ccl_utils::{
     PredMemo, distinct_predicate_rcs, is_free, walk_refined_predicates_mut,
@@ -19,7 +20,7 @@ fn var(s: &str) -> TypedExpr {
     TypedExpr::var(s)
 }
 fn int(n: i64) -> TypedExpr {
-    TypedExpr::lit(Lit::Int(n))
+    TypedExpr::lit(Lit::int(n))
 }
 fn gt(l: TypedExpr, r: TypedExpr) -> TypedExpr {
     TypedExpr::binop(l, BinOpKind::Compare(CompareKind::Greater), r)
@@ -60,6 +61,7 @@ fn rewrite_does_not_leak_an_outer_rebuild_into_a_shadowing_scope() {
 
     // [k ↦ 5, j ↦ 6]: `j` keeps the body reachable, `k` is shadowed by the lambda.
     let s = Subst::then(
+        &mut Closed::default(),
         &Subst::discharge("k", int(5)),
         &Subst::discharge("j", int(6)),
     );
@@ -97,6 +99,7 @@ fn rewrite_respects_shadowing_when_the_occurrences_are_not_shared() {
         .with_ty(Type::fun(refined(&outer), Type::Hole));
 
     let s = Subst::then(
+        &mut Closed::default(),
         &Subst::discharge("k", int(5)),
         &Subst::discharge("j", int(6)),
     );
@@ -129,9 +132,10 @@ fn rewrite_reaches_the_lambda_param_type_slot() {
 
     Subst::discharge("k", int(5)).rewrite_expr(&mut e);
 
-    let TypedExprNode::Lambda { param, .. } = &e.node else {
+    let TypedExprNode::Lambda { params, .. } = &e.node else {
         panic!("lambda preserved");
     };
+    let param = &params[0];
     assert_eq!(
         **predicate_of(&param.ty),
         gt(int(5), int(0)),
@@ -158,7 +162,7 @@ fn is_free_sees_a_predicate_on_a_let_binding_slot() {
     let mut e = Expr::let_bind(
         "y",
         Occurrence::mint(),
-        Expr::lit(Lit::Int(1)).with_ty(refined(&Rc::new(gt(var("k"), int(0))))),
+        Expr::lit(Lit::int(1)).with_ty(refined(&Rc::new(gt(var("k"), int(0))))),
         Expr::lit(Lit::Unit),
     );
     // `let_bind` copies `bound_expr.ty` into `binding.ty`; clear the former so

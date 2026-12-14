@@ -33,9 +33,9 @@
 //! - A `Var` names the binder sharing its uid. A qualified one, `Shape::rect` or
 //!   `m::f`, is resolved at its last segment; the qualifier is a row of lowering's.
 //! - A `Feed`, `Define` or `MutWrite` names its binder through its applied occurrence.
-//! - A substituted parameter, a multi-argument function's or a constructor pattern's
-//!   field, binds nothing — lowering replaces each use with `__arg_tuple_N ▷ .i` — so
-//!   it resolves through the projection's two spans: the `Apply` carries the use and
+//! - A constructor pattern's field binds nothing — lowering replaces each use with a
+//!   projection of the value the pattern takes apart — so it resolves through the
+//!   projection's two spans: the `Apply` carries the use and
 //!   its `Proj` child carries the declaration (`src/ccl/design/ir.md`, "Source
 //!   locations on substituted parameter projections"). The name is read back from
 //!   the source at that declaration.
@@ -67,11 +67,11 @@ pub(super) struct Definition {
     pub(super) name: SmolStr,
 }
 
-/// Every resolved use→binder pair in `tree`, in first-visit pre-order, then each of
-/// `resolved`, the names lowering resolved outside the tree.
+/// Every resolved use→binder pair whose use and binder stand in the root file, in first-visit
+/// pre-order through `tree`, then each of `resolved`, the names lowering resolved outside it.
 ///
-/// A use whose binder the source does not write contributes no row, which is how a
-/// use of a compiler-minted binder stays out.
+/// A use whose binder the source does not write contributes no row. A use of a std module's
+/// member resolves into that module's file and contributes no row.
 pub(super) fn definitions(
     tree: &Expr,
     projection: &SourceProjection,
@@ -88,11 +88,12 @@ pub(super) fn definitions(
         def_span: row.target,
         name: row.name.clone(),
     }));
+    let root = sources.root();
+    out.retain(|d| d.use_span.file == root && d.def_span.file == root);
     out
 }
 
-/// The label `uncurry_params` and `bind_parameters` tag a substituted parameter's
-/// projection with. Matching on it is exact: an author-written `t.0` images its own
+/// The label `bind_parameters` tags a substituted constructor field's projection with. Matching on it is exact: an author-written `t.0` images its own
 /// source and carries the lowering image label instead.
 const PARAM_PROJ: &str = "lower.param_proj";
 
@@ -193,10 +194,19 @@ fn collect_uses(
             ..
         }
         | TypedExprNode::MutWrite {
-            name: Name::Unique { uid, base, .. },
-            name_occurrence,
+            place:
+                crate::ccl::place::Place {
+                    root: Name::Unique { uid, base, .. },
+                    occurrence: name_occurrence,
+                    ..
+                },
             ..
-        } => {
+        }
+        | TypedExprNode::Borrow(crate::ccl::place::Place {
+            root: Name::Unique { uid, base, .. },
+            occurrence: name_occurrence,
+            ..
+        }) => {
             if let Some(use_span) = id_span(name_occurrence.id(), projection) {
                 push(use_span, uid, base);
             }

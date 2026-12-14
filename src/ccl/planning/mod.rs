@@ -30,7 +30,7 @@ use crate::ccl::{
     BaseType, BinOpKind, Builtin, CompareKind, Expr, Lit, LogicKind, Name, ProjKey, Type,
     TypedExprNode,
     ccl_utils::apply_primitive,
-    infer::{CheckMode, InferError, solver::traits::InstanceTable, typecheck_in},
+    infer::{CheckMode, InferError, solver::traits::InstanceTable, typecheck_fragment},
     lambda_elim::{self, compose, id},
     provenance,
     simplify::simplify,
@@ -48,6 +48,7 @@ mod per_group_filter;
 mod predicates;
 mod projection_pruning;
 
+use crate::ccl::Duplicate;
 use conditionals::Witnesses;
 use std::rc::Rc;
 
@@ -60,13 +61,6 @@ pub(crate) struct PlanningCtx {
     pub(super) checker: FragmentChecker,
 }
 
-/// The context of a program that declares no instance, before realization.
-impl Default for PlanningCtx {
-    fn default() -> PlanningCtx {
-        PlanningCtx::of(FragmentChecker::default())
-    }
-}
-
 impl PlanningCtx {
     fn of(checker: FragmentChecker) -> PlanningCtx {
         PlanningCtx {
@@ -76,8 +70,9 @@ impl PlanningCtx {
     }
 }
 
-/// The check planning runs on each term it builds: [`typecheck_in`] against the program's
-/// instances, in the mode of the check planning's input answers to.
+/// The check planning runs on each term it builds: [`typecheck_fragment`] against the program's
+/// instances, in the mode of the check planning's input answers to. A term planning builds
+/// stands inside the program, so the binders it reads from around it are in scope.
 #[derive(Clone)]
 pub(super) struct FragmentChecker {
     /// The program's instances: a rewrite's term can state an obligation an instance the
@@ -86,34 +81,29 @@ pub(super) struct FragmentChecker {
     mode: CheckMode,
 }
 
-/// The check of a program that declares no instance, with every refinement kept.
-impl Default for FragmentChecker {
-    fn default() -> FragmentChecker {
-        FragmentChecker {
-            instances: InstanceTable::builtin(),
-            mode: CheckMode::Full,
-        }
-    }
+/// The check of a program that declares no instance of its own, `std`'s lowered afresh
+/// ([`crate::ccl::lower::std_instances`]), with every refinement kept.
+#[cfg(test)]
+pub(super) fn std_checker() -> FragmentChecker {
+    FragmentChecker::new(Rc::new(crate::ccl::lower::std_instances()), CheckMode::Full)
 }
 
 impl FragmentChecker {
+    /// The check of a program declaring `instances`, in `mode`.
+    pub(super) fn new(instances: Rc<InstanceTable>, mode: CheckMode) -> FragmentChecker {
+        FragmentChecker { instances, mode }
+    }
+
     pub(super) fn check(&self, fragment: &Expr) -> Result<(), Vec<InferError>> {
-        typecheck_in(fragment, &self.instances, self.mode)
+        typecheck_fragment(fragment, &self.instances, self.mode)
     }
 }
 
-// Preserve the `crate::ccl::planning::…` paths that other modules' doc-comments
-// and prose reference (design docs link `insert_iterate_markers`; `ccl_utils` /
-// `simplify` / `lambda_elim` mention `compile_refinement_predicates` and
-// `fn_of_bare_predicate`). `run` calls the first two through these re-exports;
-// `fn_of_bare_predicate` is only reached from `iterate`/`predicates`'s own
-// imports today, so its re-export exists purely to keep the documented path
-// resolvable — hence the `allow`.
+// Preserve the `crate::ccl::planning::…` paths used by callers and documentation.
 pub(crate) use const_fold::eval_binop;
 pub(crate) use iterate::insert_iterate_markers;
 pub(crate) use loops::plan_loops;
 pub(crate) use predicates::compile_refinement_predicates;
-#[allow(unused_imports)]
 pub(crate) use predicates::fn_of_bare_predicate;
 
 /// Materialize every iteration site in the post-lambda-elim CCL, choosing
@@ -164,17 +154,15 @@ pub fn run(expr: Expr, instances: &Rc<InstanceTable>, mode: CheckMode) -> Result
             expr,
             Root::Program,
             &PlanningPhase::ALL,
-            &mut PlanningCtx::of(FragmentChecker {
-                instances: Rc::clone(instances),
-                mode,
-            }),
+            &mut PlanningCtx::of(FragmentChecker::new(Rc::clone(instances), mode)),
         )
     })?;
     // Projection pruning runs on the planned program, after the final `simplify`
     // ([`PlanningPhase::Cleanup`]). Every phase matches a source in the shape it has when the
     // source is read whole, and pruning retypes the source from the record to the leaves its
-    // chain reads. It follows the point-free chain heads planning leaves, so it needs the
-    // identities and nested compositions the last `simplify` removes.
+    // chain reads, and pairs each strength with only what its mapped body reads. It follows the
+    // point-free chain heads planning leaves, so it needs the identities and nested compositions
+    // the last `simplify` removes.
     projection_pruning::run(&mut expr);
     Ok(expr)
 }
@@ -369,33 +357,37 @@ fn run_phases(
 /// and the walk below stops there.
 fn refuse_a_union_applied_at_the_input(term: &Expr) -> Result<(), String> {
     fn find(e: &Expr) -> Option<&Expr> {
-        match &e.node {
-            // A conditional chosen per row gates each leg by its arm's condition on the
-            // element, `(𝑝 ▷ filter_values) ≫ 𝑥`, so one leg answers per element.
-            TypedExprNode::Copair(legs) | TypedExprNode::DisjointJoin(legs)
-                if legs.iter().all(gated_per_element) =>
-            {
-                legs.iter().find_map(find)
-            }
-            // A realized conditional answers at each key as the conditional it realizes does.
-            TypedExprNode::Realized { .. } => None,
-            TypedExprNode::Copair(_) | TypedExprNode::DisjointJoin(_) => {
-                e.ty.is_collection().then_some(e)
-            }
-            TypedExprNode::Compose(elts) | TypedExprNode::Tuple(elts) => elts.iter().find_map(find),
-            TypedExprNode::Record(fields) => fields.iter().find_map(|entry| find(&entry.value)),
-            TypedExprNode::Cast { value, .. } => find(value),
-            TypedExprNode::Apply { argument, function } => {
-                if is_builtin(function, Builtin::Zip) {
-                    find(argument)
-                } else if iterate::builtin_at_function_position(function).is_some() {
-                    None
-                } else {
-                    find(argument).or_else(|| find(function))
+        crate::util::ensure_sufficient_stack(|| {
+            match &e.node {
+                // A conditional chosen per row gates each leg by its arm's condition on the
+                // element, `(𝑝 ▷ filter_values) ≫ 𝑥`, so one leg answers per element.
+                TypedExprNode::Copair(legs) | TypedExprNode::DisjointJoin(legs)
+                    if legs.iter().all(gated_per_element) =>
+                {
+                    legs.iter().find_map(find)
                 }
+                // A realized conditional answers at each key as the conditional it realizes does.
+                TypedExprNode::Realized { .. } => None,
+                TypedExprNode::Copair(_) | TypedExprNode::DisjointJoin(_) => {
+                    e.ty.is_collection().then_some(e)
+                }
+                TypedExprNode::Compose(elts) | TypedExprNode::Tuple(elts) => {
+                    elts.iter().find_map(find)
+                }
+                TypedExprNode::Record(fields) => fields.iter().find_map(|entry| find(&entry.value)),
+                TypedExprNode::Cast { value, .. } => find(value),
+                TypedExprNode::Apply { argument, function } => {
+                    if is_builtin(function, Builtin::Zip) {
+                        find(argument)
+                    } else if iterate::builtin_at_function_position(function).is_some() {
+                        None
+                    } else {
+                        find(argument).or_else(|| find(function))
+                    }
+                }
+                _ => None,
             }
-            _ => None,
-        }
+        })
     }
     fn gated_per_element(leg: &Expr) -> bool {
         matches!(&leg.node, TypedExprNode::Compose(elts)
@@ -431,27 +423,29 @@ pub(super) fn is_constant(expr: &Expr) -> bool {
 // Replaces the domain type of a constant expression with a new domain type.
 // Requires `is_constant(expr)` to be true.
 pub(super) fn replace_constant_domain_type(expr: &mut Expr, ty: &Type) {
-    set_domain_ty(&mut expr.ty, ty);
-    match &mut expr.node {
-        TypedExprNode::Apply { function, argument } => {
-            let output_ty = expr.ty.clone();
-            assert!(is_builtin(function, Builtin::Const));
-            let arg = argument.clone();
-            *expr = apply_primitive(*arg, Builtin::Const, output_ty)
-        }
-        TypedExprNode::Compose(elts) => {
-            if let Some(e) = elts.first_mut() {
-                replace_constant_domain_type(e, ty);
+    crate::util::ensure_sufficient_stack(|| {
+        set_domain_ty(&mut expr.ty, ty);
+        match &mut expr.node {
+            TypedExprNode::Apply { function, argument } => {
+                let output_ty = expr.ty.clone();
+                assert!(is_builtin(function, Builtin::Const));
+                let arg = argument.duplicate();
+                *expr = apply_primitive(*arg, Builtin::Const, output_ty)
             }
-        }
-        _ => unreachable!(),
-    };
+            TypedExprNode::Compose(elts) => {
+                if let Some(e) = elts.first_mut() {
+                    replace_constant_domain_type(e, ty);
+                }
+            }
+            _ => unreachable!(),
+        };
+    })
 }
 
 // Returns whether the given expression relies only on a single arm of its input tuple type,
 // and returns the index of that arm if so.
 pub(super) fn is_function_of_single_tuple_arm(expr: &Expr) -> Option<usize> {
-    match &expr.node {
+    crate::util::ensure_sufficient_stack(|| match &expr.node {
         TypedExprNode::Proj(ProjKey::Index(i)) => Some(*i),
         TypedExprNode::Compose(elts) => elts.first().and_then(is_function_of_single_tuple_arm),
         TypedExprNode::Apply { function, argument } if is_builtin(function, Builtin::Zip) => {
@@ -472,7 +466,7 @@ pub(super) fn is_function_of_single_tuple_arm(expr: &Expr) -> Option<usize> {
             result
         }
         _ => None,
-    }
+    })
 }
 
 pub(super) fn set_domain_ty(fun_ty: &mut Type, ty: &Type) {
@@ -491,38 +485,40 @@ pub(super) fn set_domain_ty(fun_ty: &mut Type, ty: &Type) {
 // (as determined by is_function_of_single_tuple_arm) to a function
 // of just that arm.
 pub(super) fn replace_tuple_project_with_id(expr: &mut Expr, ty: &Type) {
-    match &mut expr.node {
-        TypedExprNode::Proj(ProjKey::Index(_)) => {
-            *expr = id().with_ty(Type::fun(ty.clone(), ty.clone()))
-        }
-        TypedExprNode::Compose(elts) => {
-            set_domain_ty(&mut expr.ty, ty);
-            if let Some(first) = elts.first_mut() {
-                replace_tuple_project_with_id(first, ty);
+    crate::util::ensure_sufficient_stack(|| {
+        match &mut expr.node {
+            TypedExprNode::Proj(ProjKey::Index(_)) => {
+                *expr = id().with_ty(Type::fun(ty.clone(), ty.clone()))
             }
-        }
-        TypedExprNode::Apply { function, argument } => {
-            let mut output_ty = expr.ty.clone();
-            set_domain_ty(&mut output_ty, ty);
-            assert!(is_builtin(function, Builtin::Zip));
-            replace_tuple_project_with_id(argument, ty);
-            let arg = argument.clone();
-            *expr = apply_primitive(*arg, Builtin::Zip, output_ty);
-        }
-        TypedExprNode::Tuple(elts) => {
-            if let Type::Tuple(tys) = &mut expr.ty {
-                tys.iter_mut().for_each(|elt_ty| set_domain_ty(elt_ty, ty));
-            }
-            for elt in elts.iter_mut() {
-                if is_constant(elt) {
-                    replace_constant_domain_type(elt, ty);
-                } else {
-                    replace_tuple_project_with_id(elt, ty);
+            TypedExprNode::Compose(elts) => {
+                set_domain_ty(&mut expr.ty, ty);
+                if let Some(first) = elts.first_mut() {
+                    replace_tuple_project_with_id(first, ty);
                 }
             }
-        }
-        _ => {}
-    };
+            TypedExprNode::Apply { function, argument } => {
+                let mut output_ty = expr.ty.clone();
+                set_domain_ty(&mut output_ty, ty);
+                assert!(is_builtin(function, Builtin::Zip));
+                replace_tuple_project_with_id(argument, ty);
+                let arg = argument.duplicate();
+                *expr = apply_primitive(*arg, Builtin::Zip, output_ty);
+            }
+            TypedExprNode::Tuple(elts) => {
+                if let Type::Tuple(tys) = &mut expr.ty {
+                    tys.iter_mut().for_each(|elt_ty| set_domain_ty(elt_ty, ty));
+                }
+                for elt in elts.iter_mut() {
+                    if is_constant(elt) {
+                        replace_constant_domain_type(elt, ty);
+                    } else {
+                        replace_tuple_project_with_id(elt, ty);
+                    }
+                }
+            }
+            _ => {}
+        };
+    })
 }
 
 /// Shared test constructors and shape-inspection helpers for the `planning`
@@ -544,7 +540,7 @@ pub(crate) mod test_helpers {
 
     pub(crate) fn fun_ty(domain: Type, codomain: Type) -> Type {
         Type::Fun {
-            name: None,
+            binder: crate::ccl::FunBinder::None,
             fun_kind: crate::ccl::ty::FunKind::Compute,
             domain: Box::new(domain),
             codomain: Box::new(codomain),
@@ -595,9 +591,9 @@ pub(crate) mod test_helpers {
     pub(crate) fn list_123() -> Expr {
         let int = int_ty();
         Expr::list(vec![
-            Expr::lit(Lit::Int(1)).with_ty(int.clone()),
-            Expr::lit(Lit::Int(2)).with_ty(int.clone()),
-            Expr::lit(Lit::Int(3)).with_ty(int.clone()),
+            Expr::lit(Lit::int(1)).with_ty(int.clone()),
+            Expr::lit(Lit::int(2)).with_ty(int.clone()),
+            Expr::lit(Lit::int(3)).with_ty(int.clone()),
         ])
         .with_ty(data_fun_ty(Type::UIntRange(3), int))
     }
@@ -649,7 +645,6 @@ mod tests {
     use crate::ccl::Expr;
     use crate::ccl::Occurrence;
     use crate::ccl::RecordEntry;
-    use crate::ccl::infer::typecheck;
     use crate::ccl::symbolic::symbolic;
     // `super::*` also glob-imports `lambda_elim::compose` into scope; name the
     // test-helper `compose` (`Expr::compose`) explicitly so it wins over the
@@ -715,7 +710,8 @@ mod tests {
         // After replacement, should be identity function
         assert!(matches!(expr.node, TypedExprNode::Builtin(Builtin::Id)));
         assert_eq!(expr.ty, fun_ty(int_ty_val.clone(), int_ty_val));
-        typecheck(&expr).expect("Type checking failed after replacement");
+        crate::ccl::infer::typecheck_against_std(&expr)
+            .expect("Type checking failed after replacement");
     }
 
     #[test]
@@ -736,7 +732,8 @@ mod tests {
         } else {
             panic!("Expected Compose node");
         }
-        typecheck(&expr).expect("Type checking failed after replacement");
+        crate::ccl::infer::typecheck_against_std(&expr)
+            .expect("Type checking failed after replacement");
     }
 
     // Tests for is_constant helper
@@ -809,7 +806,8 @@ mod tests {
 
         // After replacement, should be Apply with zip function
         assert!(matches!(expr.node, TypedExprNode::Apply { .. }));
-        typecheck(&expr).expect("Type checking failed after replacement");
+        crate::ccl::infer::typecheck_against_std(&expr)
+            .expect("Type checking failed after replacement");
     }
 
     // Tests for replace_tuple_project_with_id with Tuple expressions
@@ -846,7 +844,8 @@ mod tests {
         } else {
             panic!("Expected tuple type");
         }
-        typecheck(&expr).expect("Type checking failed after replacement");
+        crate::ccl::infer::typecheck_against_std(&expr)
+            .expect("Type checking failed after replacement");
     }
 
     #[test]
@@ -873,7 +872,8 @@ mod tests {
 
         // After replacement, should still be a Tuple
         assert!(matches!(expr.node, TypedExprNode::Tuple(_)));
-        typecheck(&expr).expect("Type checking failed after replacement");
+        crate::ccl::infer::typecheck_against_std(&expr)
+            .expect("Type checking failed after replacement");
     }
 
     #[test]
@@ -947,7 +947,12 @@ mod tests {
         let mut expr = Expr::let_bind("xs".to_string(), Occurrence::mint(), list_123(), body_chain)
             .with_ty(list_ty);
 
-        insert_iterate_markers(&mut expr, &mut Default::default(), &PredMemo::new()).unwrap();
+        insert_iterate_markers(
+            &mut expr,
+            &mut PlanningCtx::of(std_checker()),
+            &PredMemo::new(),
+        )
+        .unwrap();
 
         let TypedExprNode::Let {
             bound_expr, body, ..
@@ -982,7 +987,12 @@ mod tests {
             fun_ty(fun_ty(Type::UIntRange(3), int.clone()), int.clone()),
             int,
         );
-        insert_iterate_markers(&mut expr, &mut Default::default(), &PredMemo::new()).unwrap();
+        insert_iterate_markers(
+            &mut expr,
+            &mut PlanningCtx::of(std_checker()),
+            &PredMemo::new(),
+        )
+        .unwrap();
         let TypedExprNode::Apply { argument, function } = &expr.node else {
             panic!("expected Apply, got: {}", symbolic(&expr));
         };
@@ -1013,7 +1023,7 @@ mod tests {
             RecordEntry::new(
                 "n",
                 Occurrence::mint(),
-                Expr::lit(Lit::Int(0)).with_ty(int.clone()),
+                Expr::lit(Lit::int(0)).with_ty(int.clone()),
             ),
         ]))
         .with_ty(Type::Record(vec![
@@ -1022,7 +1032,12 @@ mod tests {
             ("n".into(), int),
         ]));
 
-        insert_iterate_markers(&mut expr, &mut Default::default(), &PredMemo::new()).unwrap();
+        insert_iterate_markers(
+            &mut expr,
+            &mut PlanningCtx::of(std_checker()),
+            &PredMemo::new(),
+        )
+        .unwrap();
 
         let TypedExprNode::Record(outs) = &expr.node else {
             panic!("expected a record, got: {}", symbolic(&expr));

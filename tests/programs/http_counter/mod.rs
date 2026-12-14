@@ -1,5 +1,5 @@
-//! A scalar transactional mutable variable shared *live* across endpoints: `POST /set`
-//! overwrites `latest` (`Mut(String, Txn)`, last-write-wins); `GET /get` reads its
+//! A scalar root cell shared *live* across endpoints: `POST /set`
+//! overwrites `latest` (`Cell(String)`, last-write-wins); `GET /get` reads its
 //! current value cross-endpoint. The GET reads `latest` inside a `with begin():` block that
 //! only reads: a transaction of `latest`'s store, placed in the commit order when the
 //! request arrives, whose reply rides its commit keyed by the request position (which is
@@ -19,11 +19,13 @@ fn http_counter() {
     let mut ctx = compile_sink(&source);
 
     let got = exchange(&mut ctx, move || {
+        assert_eq!(http_get(port, "/get"), "(none)");
         // Two overwrites, then read: the live mutable variable must reflect the *latest*
         // committed value (`bob`) — not the init `(none)`, nor the first write
         // `alice`. Writes precede the read, so it isn't racing cross-endpoint
         // commit visibility.
         http_post(port, "/set", "alice");
+        assert_eq!(http_get(port, "/get"), "alice");
         http_post(port, "/set", "bob");
         http_get(port, "/get")
     });
@@ -40,16 +42,23 @@ fn http_computed_live_read() {
     let port = reserve_test_port();
     let source = indoc::formatdoc!(
         r#"
-            set_reqs, set_resps = http_serve("{port}", "POST", "/set")
-            get_reqs, get_resps = http_serve("{port}", "GET", "/get")
-            latest: Mut(String, Txn) := "(none)"
+            import std::http as http_api
+            run std::http::serve(port="{port}", method="POST", path="/set") as setter
+            setter_replies: Feed(http_api::Response)
+            set_reqs = [request.body() for request in setter::requests]
+            run std::http::serve(port="{port}", method="GET", path="/get") as getter
+            getter_replies: Feed(http_api::Response)
+            get_reqs = [request.body() for request in getter::requests]
+            latest: Cell(String) := "(none)"
             for msg in set_reqs:
                 with begin():
                     latest := msg
-                set_resps << "ok\n"
+                setter_replies << http_api::ok_text("ok\n")
             for req in get_reqs:
                 with begin():
-                    get_resps << latest + "!"
+                    getter_replies << http_api::ok_text(latest + "!")
+            setter::respond(setter_replies)
+            getter::respond(getter_replies)
             "#
     );
     let mut ctx = compile_sink(&source);
@@ -64,7 +73,7 @@ fn http_computed_live_read() {
 }
 
 /// A *multi-variable* live cross-endpoint read: `GET /get` replies `a + b`,
-/// reading **two** live mutable variables in one block. Snapshot consistency requires both
+/// reading **two** live mutable variables in one transaction. Snapshot consistency requires both
 /// reads to come from one commit snapshot, which the GET block's transaction reads them at. A
 /// `POST /set` writes both mutable variables, so `a + b` reflects the latest committed
 /// values.
@@ -73,18 +82,25 @@ fn http_multi_mut_var_live_read() {
     let port = reserve_test_port();
     let source = indoc::formatdoc!(
         r#"
-            set_reqs, set_resps = http_serve("{port}", "POST", "/set")
-            get_reqs, get_resps = http_serve("{port}", "GET", "/get")
-            a: Mut(String, Txn) := "a0"
-            b: Mut(String, Txn) := "b0"
+            import std::http as http_api
+            run std::http::serve(port="{port}", method="POST", path="/set") as setter
+            setter_replies: Feed(http_api::Response)
+            set_reqs = [request.body() for request in setter::requests]
+            run std::http::serve(port="{port}", method="GET", path="/get") as getter
+            getter_replies: Feed(http_api::Response)
+            get_reqs = [request.body() for request in getter::requests]
+            a: Cell(String) := "a0"
+            b: Cell(String) := "b0"
             for msg in set_reqs:
                 with begin():
                     a := msg
                     b := msg
-                set_resps << "ok\n"
+                setter_replies << http_api::ok_text("ok\n")
             for req in get_reqs:
                 with begin():
-                    get_resps << a + b
+                    getter_replies << http_api::ok_text(a + b)
+            setter::respond(setter_replies)
+            getter::respond(getter_replies)
             "#
     );
     let mut ctx = compile_sink(&source);

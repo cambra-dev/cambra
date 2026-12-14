@@ -123,7 +123,10 @@ pub enum SyntheticKind {
     FloatedDefer,
     /// The fresh binder the solver mints for a dependent application's
     /// expected Pi type (`(__arg: d) ⇒ result`), discharged to the argument.
-    SolverArg,
+    /// Carries the variable the application passes for it, where the argument is
+    /// one, so a message writes a type reading the binder with that variable's
+    /// spelling. (Boxed for the reason [`SyntheticKind::Mono`] is.)
+    SolverArg(Option<Box<Name>>),
     /// An administrative binding minted by A-normalization
     /// ([`crate::ccl::anf`]) to name a compound sub-expression that ANF
     /// requires be atomic in its position.
@@ -138,6 +141,8 @@ pub enum SyntheticKind {
     /// The binder [`crate::ccl::opaque_output`] mints for a lambda's result,
     /// annotated with a barrier variable.
     Output,
+    /// A checked written result annotation, which may read a mutable value.
+    WrittenOutput,
     /// One component of a let-bound tuple or record that holds a function,
     /// bound on its own by the inliner so the function reaches its calls
     /// (`src/ccl/inline.rs`, "Functions held in products").
@@ -145,6 +150,9 @@ pub enum SyntheticKind {
     /// The mutable variable exception elimination gives a loop whose body may raise, holding
     /// the first exception in position order ([`crate::ccl::exceptions`]).
     ExceptionLoop,
+    /// The variable lambda elimination binds a `match`'s scrutinee to, so that every arm reads
+    /// the one value ([`crate::ccl::lambda_elim`]).
+    Scrutinee,
 }
 
 impl SyntheticKind {
@@ -156,13 +164,14 @@ impl SyntheticKind {
             SyntheticKind::Pair => "__pair",
             SyntheticKind::Mono(_) => "__mono",
             SyntheticKind::FloatedDefer => "__floated",
-            SyntheticKind::SolverArg => "__arg",
+            SyntheticKind::SolverArg(_) => "__arg",
             SyntheticKind::AnfTemp => "__anf",
             SyntheticKind::MutRead => "__read",
             SyntheticKind::IterRecord => "__iter_record",
-            SyntheticKind::Output => "__output",
+            SyntheticKind::Output | SyntheticKind::WrittenOutput => "__output",
             SyntheticKind::Component => "__component",
             SyntheticKind::ExceptionLoop => "__loop",
+            SyntheticKind::Scrutinee => "__scrutinee",
         }
     }
 }
@@ -190,6 +199,10 @@ impl SyntheticKind {
 pub struct PiRef {
     /// Codomain crossings between the reference and the function binding it.
     pub index: u32,
+    /// The parameter of a function's parameter list the reference reads
+    /// (`FunBinder::Parameters`), or the component of its one input a projection of it reads,
+    /// and `None` for a read of the whole input. Part of the identity, as `index` is.
+    pub component: Option<u32>,
     /// The binder's spelling where the closing happened. Display only.
     ///
     /// Boxed to keep [`Name`] at the width its `Unique` variant already needs:
@@ -208,13 +221,17 @@ impl PiRef {
     /// ([`Name::pi_bound`]), so this is for a test naming a reference directly, and
     /// what it exercises is that the spelling decides nothing.
     pub fn bare(index: u32) -> Self {
-        PiRef { index, hint: None }
+        PiRef {
+            index,
+            component: None,
+            hint: None,
+        }
     }
 }
 
 impl PartialEq for PiRef {
     fn eq(&self, other: &Self) -> bool {
-        self.index == other.index
+        (self.index, self.component) == (other.index, other.component)
     }
 }
 
@@ -228,29 +245,26 @@ impl PartialOrd for PiRef {
 
 impl Ord for PiRef {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.index.cmp(&other.index)
+        (self.index, self.component).cmp(&(other.index, other.component))
     }
 }
 
 impl std::hash::Hash for PiRef {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.index.hash(state);
+        (self.index, self.component).hash(state);
     }
 }
 
-/// The display metadata of a [`Name::Unique`] beyond its spelling.
+/// The metadata of a [`Name::Unique`] beyond its spelling.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct UniqueMeta {
     /// The imported module or the run whose top-level member it binds, and `None`
     /// for any other binder: a local, or a member of the root (`docs/modules.md`,
     /// "Names carry their home").
     home: Option<Arc<Home>>,
-    /// What each position of the tuple it binds reads as, for the tuple binder a
-    /// `def` of several parameters lowers to (`uncurry_params` in
-    /// `src/ccl/lower/functions.rs`): the parameters' spellings, in order.
-    /// Diagnostic formatting has neither source text nor a provenance projection. Keeping
-    /// the spellings on the name preserves them when predicates inside types are copied.
-    positions: Option<Box<[SmolStr]>>,
+    /// For the store key of one component of a product cell, the cell's binder and the
+    /// component ([`Name::for_cell_part`]).
+    cell_part: Option<(Name, crate::ccl::ProjKey)>,
 }
 
 /// Where a module's top-level member lives (`docs/modules.md`, "Names carry
@@ -508,28 +522,53 @@ impl Name {
             meta: home.map(|home| {
                 Arc::new(UniqueMeta {
                     home: Some(home),
-                    positions: None,
+                    cell_part: None,
                 })
             }),
         }
     }
 
-    /// [`Name::fresh`] for a binder of a tuple whose position `i` reads as
-    /// `positions[i]` ([`Self::positions`]).
-    pub fn fresh_tuple(base: impl Into<SmolStr>, positions: Vec<SmolStr>) -> Self {
+    /// The store key of `component` of the product cell `root` binds
+    /// (`src/ccl/design/mutability.md`, "Product cell keys").
+    ///
+    /// The key reaches the planner as a history binding, through every pass between the
+    /// transaction phase and planning, and its binder is what each of them carries, as a
+    /// member's binder carries its home. So the binder records the cell and the component
+    /// ([`Self::cell_part`]), and nothing reads them off its spelling. The spelling only keeps
+    /// the key's [`Self::field_key`] distinct from every other key's in its store.
+    pub(crate) fn for_cell_part(root: &Name, component: &crate::ccl::ProjKey) -> Self {
+        let spelled = component
+            .runtime_key()
+            .replace("%", "%25")
+            .replace(":", "%3A");
         Name::Unique {
-            base: base.into(),
+            base: smol_str::format_smolstr!("__cell.{}.{}", root.base(), spelled),
             uid: Uid::fresh(),
             meta: Some(Arc::new(UniqueMeta {
-                home: None,
-                positions: Some(positions.into_boxed_slice()),
+                home: root.home().cloned().map(Arc::new),
+                cell_part: Some((root.clone(), component.clone())),
             })),
+        }
+    }
+
+    /// The product cell and the component whose store key this binds, for a binder
+    /// [`Self::for_cell_part`] minted.
+    pub(crate) fn cell_part(&self) -> Option<(&Name, &crate::ccl::ProjKey)> {
+        match self {
+            Self::Unique {
+                meta: Some(meta), ..
+            } => meta
+                .cell_part
+                .as_ref()
+                .map(|(root, component)| (root, component)),
+            _ => None,
         }
     }
 
     /// A fresh binder copying `name`'s spelling and metadata: what a pass that
     /// re-mints a binder it copies or renames gives the copy, so the copy keeps
-    /// its display and its [`field_key`](Self::field_key).
+    /// its display and its [`field_key`](Self::field_key). A synthetic binder's copy is
+    /// synthetic of the same kind.
     pub fn fresh_like(name: &Name) -> Self {
         match name {
             Name::Unique { base, meta, .. } => Name::Unique {
@@ -537,6 +576,7 @@ impl Name {
                 uid: Uid::fresh(),
                 meta: meta.clone(),
             },
+            Name::Synthetic { kind, .. } => Self::synthetic(kind.clone()),
             other => Self::fresh(other.base()),
         }
     }
@@ -548,17 +588,6 @@ impl Name {
             Name::Unique {
                 meta: Some(meta), ..
             } => meta.home.as_deref(),
-            _ => None,
-        }
-    }
-
-    /// What each position of the tuple this binds reads as, for a binder minted by
-    /// [`Self::fresh_tuple`].
-    pub fn positions(&self) -> Option<&[SmolStr]> {
-        match self {
-            Name::Unique {
-                meta: Some(meta), ..
-            } => meta.positions.as_deref(),
             _ => None,
         }
     }
@@ -615,9 +644,10 @@ impl Name {
     }
 
     /// The solver's fresh dependent-application binder
-    /// (`(__arg: d) ⇒ result`, discharged to the argument).
-    pub fn solver_arg() -> Self {
-        Self::synthetic(SyntheticKind::SolverArg)
+    /// (`(__arg: d) ⇒ result`, discharged to the argument), carrying the variable
+    /// passed for it where the argument is one.
+    pub fn solver_arg(passed: Option<&Name>) -> Self {
+        Self::synthetic(SyntheticKind::SolverArg(passed.cloned().map(Box::new)))
     }
 
     /// A-normalization's fresh binder for a compound sub-expression hoisted
@@ -642,6 +672,11 @@ impl Name {
     /// ([`crate::ccl::opaque_output`]).
     pub fn output() -> Self {
         Self::synthetic(SyntheticKind::Output)
+    }
+
+    /// A written result annotation after inference has checked its value-read semantics.
+    pub fn written_output() -> Self {
+        Self::synthetic(SyntheticKind::WrittenOutput)
     }
 
     /// Is this a binder [`crate::ccl::anf`] minted for a hoisted
@@ -670,8 +705,7 @@ impl Name {
         )
     }
 
-    /// Is this the binder [`crate::ccl::opaque_output`] mints for a lambda's
-    /// result?
+    /// Is this an inferred or written compiler output binding?
     ///
     /// Asked by [`crate::ccl::opaque_output::output_body`].
     /// The variable exception elimination gives a loop whose body may raise.
@@ -694,7 +728,7 @@ impl Name {
         matches!(
             self,
             Name::Synthetic {
-                kind: SyntheticKind::Output,
+                kind: SyntheticKind::Output | SyntheticKind::WrittenOutput,
                 ..
             }
         )
@@ -704,6 +738,12 @@ impl Name {
     /// `SyntheticKind::Component`).
     pub fn component() -> Self {
         Self::synthetic(SyntheticKind::Component)
+    }
+
+    /// The variable a `match`'s scrutinee is bound to in lambda elimination
+    /// ([`SyntheticKind::Scrutinee`]).
+    pub fn scrutinee() -> Self {
+        Self::synthetic(SyntheticKind::Scrutinee)
     }
 
     /// The display spelling. Total over every variant; never use it for an
@@ -754,8 +794,7 @@ impl Name {
     /// compiler minted.
     ///
     /// The spelling is the test because user code cannot bind a
-    /// double-underscore name, which `lower::TUPLE_ARG_PREFIX` and the other
-    /// minted prefixes already rely on. A minted binder's identity is its uid,
+    /// double-underscore name, which the minted prefixes already rely on. A minted binder's identity is its uid,
     /// and which uid it gets depends on how many the passes before it minted, so
     /// nothing outside one compilation can address it.
     ///
@@ -836,6 +875,17 @@ impl Name {
     pub fn pi_bound(index: u32, binder: &Name) -> Self {
         Name::PiBound(PiRef {
             index,
+            component: None,
+            hint: Some(binder.base().into()),
+        })
+    }
+
+    /// A reference to component `component` of the input of the function `index` crossings
+    /// out, a `FunBinder::Parameters` naming it `binder`.
+    pub fn pi_component(index: u32, component: u32, binder: &Name) -> Self {
+        Name::PiBound(PiRef {
+            index,
+            component: Some(component),
             hint: Some(binder.base().into()),
         })
     }
@@ -850,6 +900,14 @@ impl Name {
     pub fn pi_bound_index(&self) -> Option<u32> {
         match self {
             Name::PiBound(r) => Some(r.index),
+            _ => None,
+        }
+    }
+
+    /// The component a [`Name::PiBound`] reference reads, if it reads one.
+    pub fn pi_bound_component(&self) -> Option<u32> {
+        match self {
+            Name::PiBound(r) => r.component,
             _ => None,
         }
     }
@@ -899,7 +957,14 @@ impl From<&Name> for Name {
 impl fmt::Display for Name {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Name::PiBound(PiRef { index, hint: None }) => write!(f, "#{index}"),
+            Name::PiBound(PiRef {
+                index,
+                component,
+                hint: None,
+            }) => match component {
+                None => write!(f, "#{index}"),
+                Some(j) => write!(f, "#{index}.{j}"),
+            },
             Name::Reserved(ReservedName::Elem(up)) if *up > 0 => write!(f, "__elem^{up}"),
             // An imported module's or a run's member renders qualified, in every
             // module's diagnostics alike.
@@ -1053,17 +1118,17 @@ mod tests {
             } if *src == Name::raw("f")
         ));
         assert_eq!(Name::floated().base(), "__floated");
-        assert_eq!(Name::solver_arg().base(), "__arg");
+        assert_eq!(Name::solver_arg(None).base(), "__arg");
         // Different kinds never collide even if uids ever coincided.
         assert!(matches!(
-            Name::solver_arg(),
+            Name::solver_arg(None),
             Name::Synthetic {
-                kind: SyntheticKind::SolverArg,
+                kind: SyntheticKind::SolverArg(_),
                 ..
             }
         ));
         // A source binder spelled like a stem is a different variant.
-        assert_ne!(Name::solver_arg(), Name::fresh("__arg"));
+        assert_ne!(Name::solver_arg(None), Name::fresh("__arg"));
     }
 
     #[test]

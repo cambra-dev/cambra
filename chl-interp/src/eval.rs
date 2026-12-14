@@ -36,6 +36,8 @@ use chl_parser::ast::{
 use crate::value::{Collection, Value};
 use chl_parser::SurfaceBuiltin;
 use chl_parser::places::{Place, places, site_tag};
+use num_bigint::BigInt;
+use num_traits::{One, Pow, Signed, ToPrimitive, Zero};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Error {
@@ -78,13 +80,20 @@ struct MutCell {
     writer_site: Option<usize>,
 }
 
+/// A mutable variable or a path lent by its caller. Keys are evaluated when lent.
+#[derive(Clone)]
+struct MutPlace {
+    cell: Rc<RefCell<MutCell>>,
+    path: Vec<ValueProjection>,
+}
+
 /// What a name is bound to. Every binding form lives in [`Interp::scopes`], so a function
 /// or a channel is shadowed and captured by the same rules a value is: names resolve
 /// statically (`docs/chl-spec.md`, "3.2 Names").
 #[derive(Clone)]
 enum Slot {
     Val(Value),
-    Mut(Rc<RefCell<MutCell>>),
+    Mut(MutPlace),
     Fn(Rc<Function>),
     /// A channel a feed declaration or `test_sink()` opened; its state is in [`Interp::channels`]
     /// under this key ([`Interp::channel_key`]).
@@ -116,10 +125,10 @@ struct TxnFrame {
     wrote: bool,
     /// The mutable variables the block writes anywhere in its body. A read of a `Txn`
     /// variable the block does not write reads at whatever place the commit order gives the
-    /// block, which this interpreter does not judge.
+    /// transaction, which this interpreter does not judge.
     writes: BTreeSet<String>,
     /// Replies fed inside the block, each with its channel, its site and the key of the
-    /// iteration that fed it, held until the block commits.
+    /// iteration that fed it, held until the transaction commits.
     replies: Vec<(String, String, Value, Value)>,
     /// Each cell the block writes with the value it held before the block, which an
     /// exception escaping the block restores.
@@ -132,8 +141,7 @@ struct TxnFrame {
 /// An open channel: what a feed declaration or `test_sink()` made.
 ///
 /// A feed nests: `target << value` appends `value` as one element (`docs/chl-spec.md`, "3.7
-/// Feed operator `<<`"), keyed by its site's iteration domain (`docs/chl-spec.md`, "8.4 Feeds
-/// are the second form of mutability"). So `out << [2, 4, 6]` is one contribution holding a
+/// Feed operator `<<`"), keyed by its site's iteration domain (`docs/chl-spec.md`, "8.4 Deferred collections"). So `out << [2, 4, 6]` is one contribution holding a
 /// three-element collection, and `for x in xs: out << e` is one contribution per iteration,
 /// under the key `x` was drawn from.
 #[derive(Default)]
@@ -148,7 +156,7 @@ struct Channel {
     /// Every feed site naming this channel.
     ///
     /// A channel fed from more than one place is a union (`++`) of those places
-    /// (`docs/chl-spec.md`, "8.4 Feeds are the second form of mutability"), and its keys are
+    /// (`docs/chl-spec.md`, "8.4 Deferred collections"), and its keys are
     /// tagged by which one. The tagging is a property of the program text, so a site that
     /// never fires still counts. A site reached through a call joins when it first fires.
     sites: Vec<FeedPath>,
@@ -746,7 +754,7 @@ impl Interp {
     }
 
     /// The cell `name` resolves to, when its innermost binding is a mutable variable.
-    fn mut_cell(&self, name: &str) -> Option<Rc<RefCell<MutCell>>> {
+    fn mut_place(&self, name: &str) -> Option<MutPlace> {
         match self.slot(name)? {
             Slot::Mut(cell) => Some(cell.clone()),
             _ => None,
@@ -959,13 +967,17 @@ fn for_each_stmt<'a>(
                     for_each_stmt(&h.body, bodies, f);
                 }
             }
+            Stmt::AugAssign { target, value, .. } | Stmt::MutAssign { target, value, .. } => {
+                if let AssignTarget::Projected(path) = &target.node {
+                    for_each_block(path, bodies, f);
+                }
+                for_each_block(value, bodies, f);
+            }
             Stmt::Expr(e)
             | Stmt::Raise(e)
             | Stmt::Return(Some(e))
             | Stmt::Assign { value: e, .. }
             | Stmt::AnnAssign { value: e, .. }
-            | Stmt::AugAssign { value: e, .. }
-            | Stmt::MutAssign { value: e, .. }
             | Stmt::Define { value: e, .. } => for_each_block(e, bodies, f),
             _ => {}
         }
@@ -986,7 +998,7 @@ fn for_each_block<'a>(e: &'a Spanned<Expr>, bodies: Bodies, f: &mut dyn FnMut(&'
             sub(left);
             sub(right);
         }
-        Expr::UnaryOp { operand, .. } => sub(operand),
+        Expr::Borrow(operand) | Expr::UnaryOp { operand, .. } => sub(operand),
         Expr::BoolOp { operands, .. } => operands.iter().for_each(sub),
         Expr::Compare {
             left, comparators, ..
@@ -1013,7 +1025,8 @@ fn for_each_block<'a>(e: &'a Spanned<Expr>, bodies: Bodies, f: &mut dyn FnMut(&'
             payload: Some(VariantPayload::Term(inner)),
             ..
         }
-        | Expr::Yield(inner) => sub(inner),
+        | Expr::Yield(inner)
+        | Expr::Unwrap(inner) => sub(inner),
         Expr::IfExp {
             cond,
             then_expr,
@@ -1055,9 +1068,14 @@ enum Member {
 enum BuiltinMethod {
     /// The `extract` of the single-constructor form.
     Extract,
-    /// `Option::is_none`, which the compiler provides with `Option` (`bind_is_none` in
-    /// `src/ccl/lower/nominal.rs`).
+    /// `Option::is_none`, which `std` declares with `Option`
+    /// (`stdlib/src/std.cambra`).
     IsNone,
+    /// `Option::unwrap_or`, which `std` declares with `Option` (`stdlib/src/std.cambra`).
+    UnwrapOr,
+    /// `Option::value`, which `std` declares with `Option` and `x!` calls
+    /// (`stdlib/src/std.cambra`).
+    Value,
 }
 
 impl BuiltinMethod {
@@ -1066,20 +1084,39 @@ impl BuiltinMethod {
         match self {
             BuiltinMethod::Extract => "extract",
             BuiltinMethod::IsNone => "is_none",
+            BuiltinMethod::UnwrapOr => "unwrap_or",
+            BuiltinMethod::Value => "value",
         }
     }
 
-    /// The method applied to a value built by the constructor `ctor` from `payload`.
-    fn apply(self, ctor: &str, payload: &Value) -> Value {
+    /// The number of arguments the method takes after its receiver.
+    fn arity(self) -> usize {
         match self {
-            BuiltinMethod::Extract => payload.clone(),
-            BuiltinMethod::IsNone => Value::Bool(ctor == "none"),
+            BuiltinMethod::Extract | BuiltinMethod::IsNone | BuiltinMethod::Value => 0,
+            BuiltinMethod::UnwrapOr => 1,
         }
+    }
+
+    /// The method applied to a value built by the constructor `ctor` from `payload`, and to
+    /// the arguments `args` after it, or `None` for `value` of a `none`. The compiler refuses a
+    /// program that calls `value` of an `Option` not proven `some`, so a `none` there is a
+    /// program the two disagree on.
+    fn apply(self, ctor: &str, payload: &Value, args: &[Value]) -> Option<Value> {
+        Some(match (self, args) {
+            (BuiltinMethod::Extract, []) => payload.clone(),
+            (BuiltinMethod::IsNone, []) => Value::Bool(ctor == "none"),
+            (BuiltinMethod::UnwrapOr, [default]) if ctor == "none" => default.clone(),
+            (BuiltinMethod::UnwrapOr, [_]) => payload.clone(),
+            (BuiltinMethod::Value, []) if ctor == "some" => payload.clone(),
+            (BuiltinMethod::Value, []) => return None,
+            _ => unreachable!("the caller checks `{}`'s arity", self.name()),
+        })
     }
 }
 
-/// The compiler-provided `Option` (`docs/chl-spec.md`, "9.16 The std root"), the type of a
-/// checked lookup's answer. The compiler's declaration is `option` in `src/ccl/nominal.rs`.
+/// `Option` (`docs/chl-spec.md`, "9.16 The std root"), the type of a checked lookup's answer.
+/// The compiler reaches `std`'s declaration (`stdlib/src/std.cambra`) through the
+/// prelude, and this interpreter, which loads one file, declares the same members itself.
 const OPTION: &str = "Option";
 
 /// What the module declares of one nominal type.
@@ -1102,8 +1139,8 @@ impl TypeMembers {
 }
 
 /// What `body` declares of each nominal type, by the type's name: each `type` declaration's
-/// members, the methods the associated functions of the type declare, and the
-/// compiler-provided `Option`'s constructors and `is_none`.
+/// members, the methods the associated functions of the type declare, and `Option`'s
+/// constructors, `is_none`, `value` and `unwrap_or` ([`OPTION`]).
 fn collect_types(body: &[Spanned<Stmt>]) -> BTreeMap<String, TypeMembers> {
     let mut option = TypeMembers {
         members: BTreeMap::from([
@@ -1113,6 +1150,8 @@ fn collect_types(body: &[Spanned<Stmt>]) -> BTreeMap<String, TypeMembers> {
         methods: BTreeSet::new(),
     };
     option.add_builtin(BuiltinMethod::IsNone);
+    option.add_builtin(BuiltinMethod::UnwrapOr);
+    option.add_builtin(BuiltinMethod::Value);
     let mut out = BTreeMap::from([(OPTION.to_string(), option)]);
     let mut add_function = |ty: &str, name: &str, params: &[chl_parser::ast::Param]| {
         if params.first().is_some_and(|p| p.name == "self") {
@@ -1224,9 +1263,9 @@ fn written_names(body: &[Spanned<Stmt>], out: &mut BTreeSet<String>) {
                 AssignTarget::Name(n) => {
                     out.insert(n.to_string());
                 }
-                AssignTarget::Subscript { target, .. } => {
-                    if let Expr::Name(n) = &target.node {
-                        out.insert(n.to_string());
+                AssignTarget::Projected(path) => {
+                    if let Some(name) = path.node.place_root_name() {
+                        out.insert(name.to_string());
                     }
                 }
                 _ => {}
@@ -1242,16 +1281,15 @@ fn runs_any(body: &[Spanned<Stmt>], pred: impl Fn(&Stmt) -> bool) -> bool {
     found
 }
 
-/// Whether an annotation sequences its mutable variable by `Txn`: `Mut(V, Txn)`.
+/// Whether the declaration introduces a cell sequenced by the commit order.
 fn is_txn_annotation(annotation: &TypeAnnotation) -> bool {
-    matches!(&annotation.ty.node, Expr::Call { func, args }
-        if matches!(&func.node, Expr::Name(n) if n == "Mut")
-            && args.iter().any(|a| matches!(&a.node, Expr::Name(n) if n == "Txn")))
+    matches!(&annotation.ty.node, Expr::Call { func, .. }
+        if matches!(&func.node, Expr::Name(n) if n == "Cell"))
 }
 
-fn is_mut_annotation(annotation: &TypeAnnotation) -> bool {
+fn is_place_annotation(annotation: &TypeAnnotation) -> bool {
     matches!(&annotation.ty.node, Expr::Call { func, .. }
-        if matches!(&func.node, Expr::Name(n) if n == "Mut"))
+        if matches!(&func.node, Expr::Name(n) if n == "Mut" || n == "Feed"))
 }
 
 impl Interp {
@@ -1409,8 +1447,13 @@ impl Interp {
             }
 
             // `out: Feed(T)` declares a channel. The annotation's argument states a type,
-            // which nothing here reads.
-            Stmt::Declare { target, annotation } => {
+            // which nothing here reads. A `@Builtin` declaration's value is the compiler's, which
+            // nothing here models.
+            Stmt::Declare {
+                target,
+                annotation,
+                builtin: None,
+            } => {
                 let name = name_of(target)?;
                 let is_feed = matches!(&annotation.ty.node, Expr::Call { func, .. }
                     if matches!(&func.node, Expr::Name(n) if n.as_str() == "Feed"));
@@ -1433,53 +1476,47 @@ impl Interp {
 
             // `x := e` writes the mutable variable `x` resolves to, or declares one in the
             // current scope when `x` resolves to none; `m[k] := e` writes one entry of one.
-            // Inside a block the write is immediately visible to later reads in the same
-            // block, which is what read-your-writes means, and it is what decides the
-            // block commits.
+            // Inside a transaction the write is immediately visible to later reads in the same
+            // transaction, which is what read-your-writes means, and it is what decides the
+            // transaction commits.
             Stmt::MutAssign {
                 target,
                 annotation,
                 value,
             } => {
-                let v = self.eval(value)?;
                 match &target.node {
-                    AssignTarget::Name(n) => match self.mut_cell(n) {
-                        Some(cell) => self.write(n, &cell, v)?,
-                        None => {
-                            let txn = annotation.as_ref().is_some_and(is_txn_annotation);
-                            self.cells_made += 1;
-                            let cell = Rc::new(RefCell::new(MutCell {
-                                value: v,
-                                txn,
-                                born: self.cells_made,
-                                writer_site: None,
-                            }));
-                            self.bind(n.to_string(), Slot::Mut(cell));
+                    AssignTarget::Name(n) => {
+                        let v = self.eval(value)?;
+                        match self.mut_place(n) {
+                            Some(cell) => self.write(n, &cell, v)?,
+                            None => {
+                                let txn = annotation.as_ref().is_some_and(is_txn_annotation);
+                                self.cells_made += 1;
+                                let cell = Rc::new(RefCell::new(MutCell {
+                                    value: v,
+                                    txn,
+                                    born: self.cells_made,
+                                    writer_site: None,
+                                }));
+                                self.bind(
+                                    n.to_string(),
+                                    Slot::Mut(MutPlace {
+                                        cell,
+                                        path: Vec::new(),
+                                    }),
+                                );
+                            }
                         }
-                    },
-                    AssignTarget::Subscript { target, index } => {
-                        let Expr::Name(n) = &target.node else {
-                            return err("a keyed write names a mutable variable");
+                    }
+                    AssignTarget::Projected(path) => {
+                        write_spelling(path, chl_parser::ast::WriteForm::Assign)?;
+                        let (name, path) = self.eval_place_path(path)?;
+                        let value = self.eval(value)?;
+                        let Some(mut place) = self.mut_place(&name) else {
+                            return err(format!("`{name}` is not a mutable variable"));
                         };
-                        let key = self.eval(index)?;
-                        let Some(cell) = self.mut_cell(n) else {
-                            return err(format!("`{n}` is not a mutable variable"));
-                        };
-                        let current = cell.borrow().value.clone();
-                        if any_pending([&key, &v, &current]) {
-                            self.write(n, &cell, Value::Pending)?;
-                            return Ok(None);
-                        }
-                        let Value::Collection(c) = current else {
-                            return err(format!("`{n}` is not a mutable collection"));
-                        };
-                        // Last write wins per key, in place; a key not yet present is added.
-                        let mut entries = c.entries().to_vec();
-                        match entries.iter_mut().find(|(k, _)| *k == key) {
-                            Some(entry) => entry.1 = v,
-                            None => entries.push((key, v)),
-                        }
-                        self.write(n, &cell, Value::Collection(collection(entries)?))?;
+                        place.path.extend(path);
+                        self.write(&name, &place, value)?;
                     }
                     other => return err(format!("unsupported write target: {other:?}")),
                 }
@@ -1489,11 +1526,18 @@ impl Interp {
             // `x += e` is the compound form of `x := x + e`, so it writes a mutable variable
             // and nothing else.
             Stmt::AugAssign { target, op, value } => {
-                let name = name_of(target)?;
-                let Some(cell) = self.mut_cell(&name) else {
+                let (name, path) = match &target.node {
+                    AssignTarget::Projected(path) => {
+                        write_spelling(path, chl_parser::ast::WriteForm::Compound)?;
+                        self.eval_place_path(path)?
+                    }
+                    _ => (name_of(target)?, Vec::new()),
+                };
+                let Some(mut place) = self.mut_place(&name) else {
                     return err(format!("`{name}` is not a mutable variable"));
                 };
-                let current = self.read_mut(&name, &cell)?;
+                place.path.extend(path);
+                let current = self.read_mut(&name, &place)?;
                 let rhs = self.eval(value)?;
                 // The operator is the one `x := x op e` applies, an instance's included.
                 let updated = self.arithmetic(
@@ -1506,7 +1550,7 @@ impl Interp {
                     current,
                     rhs,
                 )?;
-                self.write(&name, &cell, updated)?;
+                self.write(&name, &place, updated)?;
                 Ok(None)
             }
 
@@ -1639,7 +1683,7 @@ impl Interp {
                     else {
                         return err("an `impl` block holds `def`s");
                     };
-                    self.bind_associated(&block.ty.node, &name.node, params, body)?;
+                    self.bind_associated(&block.ty.node, &name.node, params, body);
                 }
                 Ok(None)
             }
@@ -1651,7 +1695,7 @@ impl Interp {
                 body,
                 ..
             } => {
-                self.bind_associated(&owner.node, &name.node, params, body)?;
+                self.bind_associated(&owner.node, &name.node, params, body);
                 Ok(None)
             }
 
@@ -1670,8 +1714,8 @@ impl Interp {
                     params: params
                         .iter()
                         .map(|p| {
-                            let by_ref = p.annotation.as_ref().is_some_and(is_mut_annotation);
-                            (p.name.to_string(), by_ref)
+                            let borrows = p.annotation.as_ref().is_some_and(is_place_annotation);
+                            (p.name.to_string(), borrows)
                         })
                         .collect(),
                     body: body.clone(),
@@ -1716,8 +1760,8 @@ impl Interp {
                 let mut entries = c.entries().to_vec();
                 let positional = entries.iter().all(|(k, _)| matches!(k, Value::Int(_)));
                 if positional {
-                    entries.sort_by_key(|(k, _)| match k {
-                        Value::Int(i) => *i,
+                    entries.sort_by(|(a, _), (b, _)| match (a, b) {
+                        (Value::Int(a), Value::Int(b)) => a.cmp(b),
                         _ => unreachable!("checked above"),
                     });
                 } else {
@@ -1781,8 +1825,8 @@ impl Interp {
                 self.eval(e).map(|_| None)
             }
 
-            // `with begin():` — one commit record per block, at the next commit time, or none if
-            // the block denied.
+            // `with begin():` — one commit record per transaction, at the next commit time, or
+            // none if the transaction denied.
             Stmt::With { .. } => self.transaction(stmt, false).map(|_| None),
 
             // A declaration binds no value; its members were collected before the run.
@@ -1792,7 +1836,7 @@ impl Interp {
     }
 
     /// Run the `with begin():` block `stmt`: one commit record, at the next commit time, or
-    /// none where the block denied. A block in value position (`valued`) answers its value,
+    /// none where the transaction denied. A block in value position (`valued`) answers its value,
     /// and `Unit` otherwise.
     fn transaction(&mut self, stmt: &Spanned<Stmt>, valued: bool) -> Result<Value, Error> {
         let Stmt::With {
@@ -1832,9 +1876,9 @@ impl Interp {
             }
         });
         let frame = self.txn.take().expect("installed above");
-        // An exception escaping the block aborts it: no write commits and no reply is sent
-        // (`docs/chl-spec.md`, "Exceptions"). A block that writes takes its place in the
-        // commit order all the same, as a path of a block in value position that writes
+        // An exception escaping the block aborts the transaction: no write commits and no reply
+        // is sent (`docs/chl-spec.md`, "Exceptions"). A transaction that writes takes its place
+        // in the commit order all the same, as a path of a block in value position that writes
         // nothing does.
         if let Err(Error::Raised(_)) = &outcome {
             for (cell, value) in &frame.before {
@@ -1850,7 +1894,7 @@ impl Interp {
         let value = outcome?;
         let valued_commit = valued && !frame.writes.is_empty();
 
-        // A block that may or may not commit may or may not send its replies.
+        // A transaction that may or may not commit may or may not send its replies.
         if frame.uncertain {
             for (channel, site, _, _) in frame.replies {
                 self.contribute(&channel)
@@ -1873,32 +1917,28 @@ impl Interp {
         Ok(value)
     }
 
-    /// Bind the associated function `ty::name`. It takes no `Mut` parameter, which the
-    /// compiler does not support yet either.
+    /// Bind an associated function at its qualified name.
     fn bind_associated(
         &mut self,
         ty: &str,
         name: &str,
         params: &[chl_parser::ast::Param],
         body: &[Spanned<Stmt>],
-    ) -> Result<(), Error> {
-        if let Some(p) = params
-            .iter()
-            .find(|p| p.annotation.as_ref().is_some_and(is_mut_annotation))
-        {
-            return err(format!(
-                "`{ty}::{name}` takes a `Mut` parameter `{}`, which an associated function \
-                 does not",
-                p.name
-            ));
-        }
+    ) {
         let function = Function {
-            params: params.iter().map(|p| (p.name.to_string(), false)).collect(),
+            params: params
+                .iter()
+                .map(|p| {
+                    (
+                        p.name.to_string(),
+                        p.annotation.as_ref().is_some_and(is_place_annotation),
+                    )
+                })
+                .collect(),
             body: body.to_vec(),
             env: self.captured_scopes(),
         };
         self.bind(format!("{ty}::{name}"), Slot::Fn(Rc::new(function)));
-        Ok(())
     }
 
     /// The collection a loop over `iter` walks: `Iterable`'s `elements` of its value
@@ -2105,7 +2145,13 @@ impl Interp {
         method: &str,
         args: &[Spanned<Expr>],
     ) -> Result<Value, Error> {
-        let v = self.eval(receiver)?;
+        let receiver = self.call_operand(receiver)?;
+        // Select by nominal identity, without replacing a lent receiver by its value.
+        let v = match &receiver {
+            Slot::Val(v) => v.clone(),
+            Slot::Mut(place) => read_path(place.cell.borrow().value.clone(), &place.path)?,
+            _ => return err(format!("`.{method}(…)` needs a nominal receiver")),
+        };
         let Value::Nominal { ty, ctor, payload } = &v else {
             return match v {
                 Value::Pending => Ok(Value::Pending),
@@ -2126,20 +2172,36 @@ impl Interp {
         if self.slot(&bound).is_none()
             && let Some(Member::Builtin(builtin)) = members.members.get(method)
         {
-            return Ok(builtin.apply(ctor, payload));
+            let builtin = *builtin;
+            if matches!(receiver, Slot::Mut(_)) {
+                return err(format!(
+                    "`.{method}(…)` takes a value receiver, not a borrow"
+                ));
+            }
+            if args.len() != builtin.arity() {
+                return err(format!(
+                    "`.{method}(…)` takes {} arguments, got {}",
+                    builtin.arity(),
+                    args.len()
+                ));
+            }
+            let (ctor, payload) = (ctor.clone(), payload.clone());
+            let mut values = Vec::with_capacity(args.len());
+            for a in args {
+                values.push(self.eval(a)?);
+            }
+            if any_pending(values.iter()) {
+                return Ok(Value::Pending);
+            }
+            return builtin
+                .apply(&ctor, &payload, &values)
+                .map_or_else(|| err(format!("`.{method}()` takes an `Option::some`")), Ok);
         }
         let Some(Slot::Fn(function)) = self.slot(&bound) else {
             return err(format!("`{bound}` is not bound"));
         };
         let function = function.clone();
-        let mut values = vec![v.clone()];
-        for a in args {
-            values.push(self.eval(a)?);
-        }
-        if any_pending(values.iter()) {
-            return Ok(Value::Pending);
-        }
-        self.call_with_values(&bound, &function, values)
+        self.call_with_receiver(&bound, &function, Some(receiver), args)
     }
 
     /// The member `q` names.
@@ -2182,19 +2244,30 @@ impl Interp {
                 return self.call_user(&bound, &function, args);
             }
         }
-        // `N::extract(n)` is the payload of `n`'s one constructor `new`, and
-        // `Option::is_none(o)` whether `o` is `none`.
+        // `N::extract(n)` is the payload of `n`'s one constructor `new`,
+        // `Option::is_none(o)` whether `o` is `none`, `Option::value(o)` the payload of a
+        // `some`, and `Option::unwrap_or(o, w)` the payload of `o` or `w`.
         if let Member::Builtin(method) = self.member(q)? {
             let name = method.name();
-            let [arg] = args else {
-                return err(format!("`{name}` takes one argument"));
+            let Some((arg, rest)) = args
+                .split_first()
+                .filter(|_| args.len() == method.arity() + 1)
+            else {
+                return err(format!("`{name}` takes {} arguments", method.arity() + 1));
             };
+            let mut values = Vec::with_capacity(rest.len());
+            for a in rest {
+                values.push(self.eval(a)?);
+            }
             return match self.eval(arg)? {
                 Value::Pending => Ok(Value::Pending),
+                _ if any_pending(values.iter()) => Ok(Value::Pending),
                 Value::Nominal { ty, ctor, payload }
                     if q.qualifier.last().is_some_and(|t| t.node == ty) =>
                 {
-                    Ok(method.apply(&ctor, &payload))
+                    method
+                        .apply(&ctor, &payload, &values)
+                        .map_or_else(|| err(format!("`{name}` takes an `Option::some`")), Ok)
                 }
                 other => err(format!("`{name}` takes a nominal value, got {other}")),
             };
@@ -2242,9 +2315,10 @@ impl Interp {
                     .iter()
                     .map(|(n, slot)| {
                         let captured = match slot {
-                            Slot::Mut(cell) if !cell.borrow().txn => {
-                                Slot::Val(cell.borrow().value.clone())
-                            }
+                            Slot::Mut(place) if !place.cell.borrow().txn => Slot::Val(
+                                read_path(place.cell.borrow().value.clone(), &place.path)
+                                    .expect("a lent path names a present value"),
+                            ),
                             other => other.clone(),
                         };
                         (n.clone(), captured)
@@ -2260,12 +2334,8 @@ impl Interp {
     /// determine (`docs/chl-spec.md`, "8.5 Ordering and concurrency"), so every read and reply
     /// downstream of them has more than one right answer, and the second block's write is
     /// refused.
-    fn write(
-        &mut self,
-        name: &str,
-        cell: &Rc<RefCell<MutCell>>,
-        value: Value,
-    ) -> Result<(), Error> {
+    fn write(&mut self, name: &str, place: &MutPlace, value: Value) -> Result<(), Error> {
+        let cell = &place.cell;
         if let Some(frame) = self.txn.as_mut()
             && !frame.before.iter().any(|(c, _)| Rc::ptr_eq(c, cell))
         {
@@ -2274,7 +2344,7 @@ impl Interp {
                 .push((Rc::clone(cell), cell.borrow().value.clone()));
         }
         // A write that may not happen leaves the variable's value undecided for every later
-        // read, and the block around it undecided about whether it commits.
+        // read, and the transaction around it undecided about whether it commits.
         if self.speculating > 0 {
             cell.borrow_mut().value = Value::Pending;
             if let Some(frame) = self.txn.as_mut() {
@@ -2296,7 +2366,7 @@ impl Interp {
                 _ => c.writer_site = Some(frame.site),
             }
         }
-        c.value = value;
+        c.value = replace_path(c.value.clone(), &place.path, value)?;
         for watch in &mut self.order_watches {
             if c.born <= watch.cells_before {
                 watch.moved = true;
@@ -2308,24 +2378,56 @@ impl Interp {
         Ok(())
     }
 
+    /// The name a projected write's path starts at, and each projection from it.
+    fn eval_place_path(
+        &mut self,
+        expr: &Spanned<Expr>,
+    ) -> Result<(String, Vec<ValueProjection>), Error> {
+        match &expr.node {
+            Expr::Name(name) => Ok((name.to_string(), Vec::new())),
+            Expr::Borrow(place) => self.eval_place_path(place),
+            Expr::Attribute {
+                target,
+                attr,
+                attr_qualifier,
+                ..
+            } => {
+                unqualified(attr_qualifier, "field label")?;
+                let (name, mut path) = self.eval_place_path(target)?;
+                let field = match attr.parse::<usize>() {
+                    Ok(i) => format!("_{i}"),
+                    Err(_) => attr.to_string(),
+                };
+                path.push(ValueProjection::Field(field));
+                Ok((name, path))
+            }
+            Expr::Subscript { target, index, .. } => {
+                let (name, mut path) = self.eval_place_path(target)?;
+                path.push(ValueProjection::Index(self.eval(index)?));
+                Ok((name, path))
+            }
+            _ => err("a projected write must name a place variable"),
+        }
+    }
+
     /// Read a mutable variable where `docs/chl-spec.md`, "8.3 Reads" makes the read
     /// determinate, and refuse where it does not: a `Txn` variable outside a block, or inside
     /// one that does not write it.
-    fn read_mut(&self, name: &str, cell: &Rc<RefCell<MutCell>>) -> Result<Value, Error> {
-        let cell = cell.borrow();
+    fn read_mut(&self, name: &str, place: &MutPlace) -> Result<Value, Error> {
+        let cell = place.cell.borrow();
         if cell.txn {
             match &self.txn {
                 None => return err(format!("`{name}` is a `Txn` variable read outside a block")),
                 Some(frame) if !frame.writes.contains(name) => {
                     return err(format!(
-                        "`{name}` is read at the place the commit order gives its block, \
+                        "`{name}` is read at the place the commit order gives its transaction, \
                          which is not judgeable"
                     ));
                 }
                 Some(_) => {}
             }
         }
-        Ok(cell.value.clone())
+        read_path(cell.value.clone(), &place.path)
     }
 
     /// The body an `if`/`elif`/`else` chain selects, if any.
@@ -2384,8 +2486,8 @@ impl Interp {
         let site = self.feed_site(&channel, target.span.start);
         let key = self.site_key();
         if let Some(frame) = self.txn.as_mut() {
-            // A reply rides its block's commit and is keyed by the iteration that fed it. It
-            // is sent only if the block commits, so it waits here.
+            // A reply rides its transaction's commit and is keyed by the iteration that fed it.
+            // It is sent only if the transaction commits, so it waits here.
             frame.replies.push((channel, site, key, contributed));
             frame.uncertain |= speculating;
             return Ok(());
@@ -2811,6 +2913,76 @@ fn tuple_binds(
     }
 }
 
+/// Evaluated keys are shared by a compound write's read and its replacement.
+#[derive(Clone)]
+enum ValueProjection {
+    Field(String),
+    Index(Value),
+}
+
+fn read_path(value: Value, path: &[ValueProjection]) -> Result<Value, Error> {
+    let Some((step, rest)) = path.split_first() else {
+        return Ok(value);
+    };
+    if matches!(value, Value::Pending) {
+        return Ok(value);
+    }
+    let child = match (step, value) {
+        (ValueProjection::Field(field), Value::Record(fields)) => fields
+            .into_iter()
+            .find(|(key, _)| key == field)
+            .map(|(_, v)| v)
+            .ok_or_else(|| Error::Message(format!("no field `{field}`")))?,
+        (ValueProjection::Index(Value::Pending), _) => Value::Pending,
+        (ValueProjection::Index(key), Value::Collection(c)) => c
+            .entries()
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, value)| value.clone())
+            .ok_or_else(|| Error::Message("a projected read requires a present key".to_string()))?,
+        _ => return err("a projection does not match its containing value"),
+    };
+    read_path(child, rest)
+}
+
+fn replace_path(current: Value, path: &[ValueProjection], value: Value) -> Result<Value, Error> {
+    let Some((step, rest)) = path.split_first() else {
+        return Ok(value);
+    };
+    if any_pending([&current, &value]) {
+        return Ok(Value::Pending);
+    }
+    match (step, current) {
+        (ValueProjection::Field(field), Value::Record(mut fields)) => {
+            let entry = fields
+                .iter_mut()
+                .find(|(key, _)| key == field)
+                .ok_or_else(|| Error::Message(format!("no field `{field}`")))?;
+            entry.1 = replace_path(entry.1.clone(), rest, value)?;
+            if matches!(entry.1, Value::Pending) {
+                return Ok(Value::Pending);
+            }
+            Ok(Value::Record(fields))
+        }
+        (ValueProjection::Index(Value::Pending), _) => Ok(Value::Pending),
+        (ValueProjection::Index(key), Value::Collection(c)) => {
+            let mut entries = c.entries().to_vec();
+            match entries.iter_mut().find(|(k, _)| k == key) {
+                Some(entry) => {
+                    entry.1 = replace_path(entry.1.clone(), rest, value)?;
+                    if matches!(entry.1, Value::Pending) {
+                        return Ok(Value::Pending);
+                    }
+                }
+                None if rest.is_empty() => entries.push((key.clone(), value)),
+                None => return err("a projected write requires a present intermediate key"),
+            }
+            Ok(Value::Collection(collection(entries)?))
+        }
+        _ => err("a projection does not match its containing value"),
+    }
+}
+
 /// The single name an assignment target binds.
 fn name_of(target: &Spanned<AssignTarget>) -> Result<String, Error> {
     match &target.node {
@@ -2828,7 +3000,7 @@ fn target_form(target: &AssignTarget) -> &'static str {
         AssignTarget::Name(_) => "a name",
         AssignTarget::Tuple(_) => "a tuple pattern",
         AssignTarget::Constructor(_) => "a constructor pattern",
-        AssignTarget::Subscript { .. } => "a keyed write",
+        AssignTarget::Projected(_) => "a projected write",
         AssignTarget::Qualified(_) => "another module's variable",
     }
 }
@@ -2862,7 +3034,7 @@ impl Interp {
 
     fn eval_expr(&mut self, e: &Spanned<Expr>) -> Result<Value, Error> {
         match &e.node {
-            Expr::Lit(Lit::Int(i)) => Ok(Value::Int(*i)),
+            Expr::Lit(Lit::Int(i)) => Ok(Value::Int(BigInt::from(i))),
             Expr::Lit(Lit::String(s)) => Ok(Value::Str(s.to_string())),
             Expr::Lit(Lit::Bool(b)) => Ok(Value::Bool(*b)),
 
@@ -2980,6 +3152,16 @@ impl Interp {
                 })
             }
 
+            // `x!`: the payload of an `Option::some`. The compiler refuses a program whose `x`
+            // is not proven `some`, so a `none` here is a program the two disagree on.
+            Expr::Unwrap(operand) => match self.eval(operand)? {
+                Value::Pending => Ok(Value::Pending),
+                Value::Nominal { ty, ctor, payload } if ty == OPTION && ctor == "some" => {
+                    Ok(*payload)
+                }
+                other => err(format!("`!` takes an `Option::some`, got {other}")),
+            },
+
             Expr::UnaryOp { op, operand } => {
                 let v = self.eval(operand)?;
                 if let UnaryOp::Neg = op
@@ -2989,10 +3171,7 @@ impl Interp {
                 }
                 match (op.unrefined(), v) {
                     (_, Value::Pending) => Ok(Value::Pending),
-                    (UnaryOp::Neg, Value::Int(i)) => i
-                        .checked_neg()
-                        .map(Value::Int)
-                        .ok_or_else(|| Error::Message(format!("-({i}) is not defined"))),
+                    (UnaryOp::Neg, Value::Int(i)) => Ok(Value::Int(-i)),
                     (UnaryOp::Not, Value::Bool(b)) => Ok(Value::Bool(!b)),
                     (op, v) => err(format!("unsupported unary {op:?} on {v}")),
                 }
@@ -3199,10 +3378,10 @@ impl Interp {
                 let Expr::Name(n) = &args[0].node else {
                     return err("`await_final` takes a mutable variable");
                 };
-                let Some(cell) = self.mut_cell(n) else {
+                let Some(cell) = self.mut_place(n) else {
                     return err(format!("`{n}` is not a mutable variable"));
                 };
-                Ok(cell.borrow().value.clone())
+                read_path(cell.cell.borrow().value.clone(), &cell.path)
             }
 
             // A map is written as its entries; `box` marks a value as a whole rather than
@@ -3259,7 +3438,7 @@ impl Interp {
                     Value::Pending => return Ok(Value::Pending),
                     _ => return err("`sum` takes a collection"),
                 };
-                let mut total = Value::Int(0);
+                let mut total = Value::Int(BigInt::from(0));
                 for (_, v) in c.entries() {
                     let Value::Int(_) = v else {
                         return err("`sum` takes a collection of integers");
@@ -3312,7 +3491,6 @@ impl Interp {
                 | SurfaceBuiltin::EmptyMap
                 | SurfaceBuiltin::IntToUint
                 | SurfaceBuiltin::Begin
-                | SurfaceBuiltin::HttpServe
                 | SurfaceBuiltin::TestSink
                 | SurfaceBuiltin::Stdin,
             )
@@ -3323,42 +3501,78 @@ impl Interp {
         }
     }
 
-    /// Call a user function: its body runs against the scopes it was defined in, with a
-    /// `Mut` parameter aliasing its argument's cell and every other parameter bound to a
-    /// value.
+    /// Evaluate a call operand once. A marked operand lends an evaluated place path;
+    /// an unmarked operand denotes a value or function.
+    fn call_operand(&mut self, arg: &Spanned<Expr>) -> Result<Slot, Error> {
+        if !arg.node.is_borrowed_path() {
+            return self.binding_of(arg);
+        }
+        let (name, path) = self.eval_place_path(arg)?;
+        match self.slot(&name) {
+            Some(Slot::Mut(place)) => {
+                let mut place = place.clone();
+                place.path.extend(path);
+                read_path(place.cell.borrow().value.clone(), &place.path)?;
+                Ok(Slot::Mut(place))
+            }
+            Some(slot @ Slot::Chan(_)) if path.is_empty() => Ok(slot.clone()),
+            _ => err(format!("`{name}` does not name a place")),
+        }
+    }
+
+    /// Ordinary and associated functions bind their operands the same way.
     fn call_user(
         &mut self,
         name: &str,
         function: &Function,
         args: &[Spanned<Expr>],
     ) -> Result<Value, Error> {
-        if function.params.len() != args.len() {
+        self.call_with_receiver(name, function, None, args)
+    }
+
+    /// The method receiver has already been evaluated to select the function. Bind that
+    /// operand first, then evaluate and bind the remaining arguments in order.
+    fn call_with_receiver(
+        &mut self,
+        name: &str,
+        function: &Function,
+        receiver: Option<Slot>,
+        args: &[Spanned<Expr>],
+    ) -> Result<Value, Error> {
+        let count = args.len() + usize::from(receiver.is_some());
+        if function.params.len() != count {
             return err(format!(
-                "`{name}` takes {} argument(s), given {}",
+                "`{name}` takes {} argument(s), given {count}",
                 function.params.len(),
-                args.len()
             ));
         }
-        let mut params = Scope::with_capacity(args.len());
-        for ((param, by_ref), arg) in function.params.iter().zip(args) {
-            let slot = if *by_ref {
-                let Expr::Name(n) = &arg.node else {
-                    return err(format!("`{param}` takes a mutable variable"));
-                };
-                let Some(cell) = self.mut_cell(n) else {
-                    return err(format!("`{n}` is not a mutable variable"));
-                };
-                Slot::Mut(cell)
+        let mut params = Scope::with_capacity(count);
+        let mut written = args.iter();
+        let mut receiver = receiver;
+        for (param, borrows) in &function.params {
+            let missing_borrow = || {
+                Error::Message(format!(
+                    "`{param}` borrows a place; mark the argument with `&`"
+                ))
+            };
+            let slot = if let Some(slot) = receiver.take() {
+                if *borrows && !matches!(slot, Slot::Mut(_) | Slot::Chan(_)) {
+                    return Err(missing_borrow());
+                }
+                slot
             } else {
-                self.binding_of(arg)?
+                let arg = written.next().expect("call arity checked");
+                if *borrows && !arg.node.is_borrowed_path() {
+                    return Err(missing_borrow());
+                }
+                self.call_operand(arg)?
             };
             params.push((param.clone(), slot));
         }
         self.run_call(function, params)
     }
 
-    /// Call `function` with `values` for its parameters, none of them by reference: an
-    /// associated function called as a method, its receiver already evaluated.
+    /// Bind a trait instance's already evaluated value operands.
     fn call_with_values(
         &mut self,
         name: &str,
@@ -3431,11 +3645,6 @@ impl Interp {
             }))),
             Expr::Name(n) if let Some(Slot::Fn(function)) = self.slot(n) => {
                 Ok(Slot::Fn(function.clone()))
-            }
-            // A channel handle is a value like any other (`docs/chl-spec.md`, "Declaring a
-            // feed"): binding one names the same channel.
-            Expr::Name(n) if let Some(Slot::Chan(key)) = self.slot(n) => {
-                Ok(Slot::Chan(key.clone()))
             }
             // A function of an instance: the function that calls it with its arguments
             // (`docs/chl-spec.md`, "Summoning an instance").
@@ -3526,7 +3735,7 @@ impl Interp {
         })
     }
 
-    /// Walk a comprehension's clauses, collecting `key -> element` for each surviving
+    /// Walk a comprehension's clauses, collecting `(key, element)` for each surviving
     /// binding. The key is the position the element came from — the tuple of positions
     /// under several `for` clauses — so a filter keeps the positions of its survivors
     /// rather than renumbering them.
@@ -3604,53 +3813,59 @@ impl Interp {
 }
 
 /// Integer division rounding toward negative infinity, the `//` of `docs/chl-spec.md`, "3.3
-/// Arithmetic and logical operators".
-fn floor_div(a: i64, b: i64) -> Option<i64> {
-    let q = a.checked_div(b)?;
-    let rounds_down = a % b != 0 && ((a < 0) != (b < 0));
+/// Arithmetic and logical operators", or `None` for a zero divisor.
+fn floor_div(a: &BigInt, b: &BigInt) -> Option<BigInt> {
+    if b.is_zero() {
+        return None;
+    }
+    let q = a / b;
+    let rounds_down = !(a % b).is_zero() && (a.is_negative() != b.is_negative());
     Some(if rounds_down { q - 1 } else { q })
 }
 
-/// `base ** exponent`, or `None` where it has no value: a negative exponent, or a result
-/// outside `i64`. The exponent is taken whole, so `1 ** 5000000000` is `1`.
-///
-/// Computes by squaring and checks each square for overflow. A square that overflows is a power
-/// of `base` no larger than the result's, so the result overflows too.
-fn int_pow(mut base: i64, exponent: i64) -> Option<i64> {
-    let mut exponent = u64::try_from(exponent).ok()?;
-    let mut acc: i64 = 1;
-    while exponent > 0 {
-        if exponent & 1 == 1 {
-            acc = acc.checked_mul(base)?;
-        }
-        exponent >>= 1;
-        if exponent > 0 {
-            base = base.checked_mul(base)?;
-        }
+/// `base ** exponent`, or `None` where it has no value the interpreter can compute: a negative
+/// exponent, or a power past a `u32` exponent of a base other than `0`, `1` and `-1`, too large
+/// to hold. The exponent is taken whole, so `1 ** 5000000000` is `1`.
+fn int_pow(base: &BigInt, exponent: &BigInt) -> Option<BigInt> {
+    if exponent.is_negative() {
+        return None;
     }
-    Some(acc)
+    if let Some(e) = exponent.to_u32() {
+        return Some(Pow::pow(base, e));
+    }
+    if base.is_zero() || base.is_one() {
+        Some(base.clone())
+    } else if *base == BigInt::from(-1) {
+        Some(if (exponent % 2u8).is_zero() {
+            BigInt::from(1)
+        } else {
+            base.clone()
+        })
+    } else {
+        None
+    }
 }
 
-/// Apply a binary operator. An overflow or a division by zero is an [`Error`]: the spec leaves
-/// it undefined (`docs/chl-spec.md`, "Partiality is not yet defined [Open]").
+/// Apply a binary operator. A division by zero is an [`Error`]: the spec leaves it undefined
+/// (`docs/chl-spec.md`, "Partiality is not yet defined [Open]"). Integer arithmetic is exact.
 fn binop(op: BinOp, l: Value, r: Value) -> Result<Value, Error> {
     if any_pending([&l, &r]) {
         return Ok(Value::Pending);
     }
-    let int = |v: Option<i64>| {
+    let int = |v: Option<BigInt>| {
         v.map(Value::Int)
             .ok_or_else(|| Error::Message(format!("{l} {op:?} {r} is not defined")))
     };
     match (op, &l, &r) {
-        (BinOp::Add | BinOp::AddRefined, Value::Int(a), Value::Int(b)) => int(a.checked_add(*b)),
+        (BinOp::Add | BinOp::AddRefined, Value::Int(a), Value::Int(b)) => Ok(Value::Int(a + b)),
         (BinOp::Add, Value::Str(a), Value::Str(b)) => Ok(Value::Str(format!("{a}{b}"))),
-        (BinOp::Sub | BinOp::SubRefined, Value::Int(a), Value::Int(b)) => int(a.checked_sub(*b)),
-        (BinOp::Mul | BinOp::MulRefined, Value::Int(a), Value::Int(b)) => int(a.checked_mul(*b)),
-        (BinOp::FloorDiv, Value::Int(a), Value::Int(b)) => int(floor_div(*a, *b)),
+        (BinOp::Sub | BinOp::SubRefined, Value::Int(a), Value::Int(b)) => Ok(Value::Int(a - b)),
+        (BinOp::Mul | BinOp::MulRefined, Value::Int(a), Value::Int(b)) => Ok(Value::Int(a * b)),
+        (BinOp::FloorDiv, Value::Int(a), Value::Int(b)) => int(floor_div(a, b)),
         // The interpreter discharges no refinement, so a negative exponent the compiler rejects
         // where it is written (`docs/chl-spec.md`, "3.3 Arithmetic and logical operators")
         // arrives here and is refused.
-        (BinOp::Pow, Value::Int(a), Value::Int(b)) => int(int_pow(*a, *b)),
+        (BinOp::Pow, Value::Int(a), Value::Int(b)) => int(int_pow(a, b)),
         (BinOp::LogicalAnd, Value::Bool(a), Value::Bool(b)) => Ok(Value::Bool(*a && *b)),
         (BinOp::LogicalOr, Value::Bool(a), Value::Bool(b)) => Ok(Value::Bool(*a || *b)),
         (BinOp::LogicalXor, Value::Bool(a), Value::Bool(b)) => Ok(Value::Bool(a != b)),
@@ -3700,14 +3915,20 @@ fn builtin_function(
             _ => return None,
         },
         ("Negatable", "neg") => match values {
-            [Value::Int(i)] => i
-                .checked_neg()
-                .map(Value::Int)
-                .ok_or_else(|| Error::Message(format!("-({i}) is not defined"))),
+            [Value::Int(i)] => Ok(Value::Int(-i)),
             _ => return None,
         },
         _ => return None,
     })
+}
+
+/// Refuse a projected write whose indices are spelled against the `!` rule
+/// (`chl_parser::ast::check_write_spelling`).
+fn write_spelling(path: &Spanned<Expr>, form: chl_parser::ast::WriteForm) -> Result<(), Error> {
+    match chl_parser::ast::check_write_spelling(path, form) {
+        Ok(()) => Ok(()),
+        Err((_, message)) => err(message),
+    }
 }
 
 #[cfg(test)]
@@ -3748,7 +3969,7 @@ mod tests {
         let why = refused(indoc! {"
             out = test_sink()
             r = try:
-                    for v in map([\"a\" -> 1, \"b\" -> 2]):
+                    for v in map([\"a\": 1, \"b\": 2]):
                         raise v
                     0
                 except Int as e:
@@ -3764,7 +3985,7 @@ mod tests {
     #[test]
     fn a_function_ending_in_a_block_returns_its_value() {
         let v = out(indoc! {"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             def take(n: Int):
                 with begin():
                     pool := pool - n
@@ -3772,17 +3993,18 @@ mod tests {
             out = test_sink()
             out << take(10)
         "});
-        assert_eq!(v.to_string(), "[() -> 90]");
+        assert_eq!(v.to_string(), "[(): 90]");
     }
 
     #[test]
     fn floor_division_rounds_toward_negative_infinity() {
-        assert_eq!(floor_div(7, 2), Some(3));
-        assert_eq!(floor_div(7, -2), Some(-4));
-        assert_eq!(floor_div(-7, 2), Some(-4));
-        assert_eq!(floor_div(-7, -2), Some(3));
-        assert_eq!(floor_div(6, -2), Some(-3));
-        assert_eq!(floor_div(1, 0), None);
+        let div = |a: i64, b: i64| floor_div(&a.into(), &b.into());
+        assert_eq!(div(7, 2), Some(3.into()));
+        assert_eq!(div(7, -2), Some((-4).into()));
+        assert_eq!(div(-7, 2), Some((-4).into()));
+        assert_eq!(div(-7, -2), Some(3.into()));
+        assert_eq!(div(6, -2), Some((-3).into()));
+        assert_eq!(div(1, 0), None);
     }
 
     /// A qualified label or tag is a different one from the unqualified label or
@@ -3859,7 +4081,7 @@ mod tests {
                 b::sum(a) + f(a)
             out << twice(M::new(0))
         "#});
-        assert_eq!(v.to_string(), "[() -> 24]");
+        assert_eq!(v.to_string(), "[(): 24]");
         let refused = run(indoc! {r#"
             out = test_sink()
             type M = Int
@@ -3930,7 +4152,7 @@ mod tests {
         "#});
         assert_eq!(
             v.to_string(),
-            "[() -> (_0: 6, _1: 12, _2: 7, _3: 0, _4: 102)]"
+            "[(): (_0: 6, _1: 12, _2: 7, _3: 0, _4: 102)]"
         );
     }
 
@@ -3958,7 +4180,7 @@ mod tests {
             o = One::new(One::new(Circle::new(1)))
             out << (summon(Area(_))::area(o), summon(Area(_))::twice(Circle::new(4)))
         "#});
-        assert_eq!(v.to_string(), "[() -> (_0: 1, _1: 8)]");
+        assert_eq!(v.to_string(), "[(): (_0: 1, _1: 8)]");
     }
 
     /// Instances of one nominal type at different arguments: the arguments are read off the
@@ -3994,7 +4216,7 @@ mod tests {
                 summon(Describe(_))::code(Bag::bag([True]))
             )
         "#});
-        assert_eq!(v.to_string(), "[() -> (_0: 1, _1: 2, _2: 3, _3: 5)]");
+        assert_eq!(v.to_string(), "[(): (_0: 1, _1: 2, _2: 3, _3: 5)]");
     }
 
     /// A type variable standing as a whole operand admits any value, so its method is every
@@ -4014,7 +4236,7 @@ mod tests {
                     summon(Scales(_, _))::scale(v, f)
             out << summon(Scales(_, _))::times(3, Vec2::new((1, 2))).extract().1
         "#});
-        assert_eq!(v.to_string(), "[() -> 6]");
+        assert_eq!(v.to_string(), "[(): 6]");
     }
 
     /// An arithmetic operator on nominal values calls its instance's function, and a
@@ -4039,7 +4261,7 @@ mod tests {
         "#});
         assert_eq!(
             v.to_string(),
-            "[() -> (_0: 3, _1: -3, _2: true, _3: false, _4: 9)]"
+            "[(): (_0: 3, _1: -3, _2: true, _3: false, _4: 9)]"
         );
     }
 
@@ -4062,7 +4284,7 @@ mod tests {
         "#});
         assert_eq!(
             v.to_string(),
-            "[() -> (_0: true, _1: \"a\", _2: true, _3: true)]"
+            "[(): (_0: true, _1: \"a\", _2: true, _3: true)]"
         );
     }
 
@@ -4084,7 +4306,7 @@ mod tests {
                     2
             out << (summon(Area(_))::area(Circle::new(2)), summon(Area(_))::area(Square::new(3)))
         "#});
-        assert_eq!(v.to_string(), "[() -> (_0: 1, _1: 2)]");
+        assert_eq!(v.to_string(), "[(): (_0: 1, _1: 2)]");
     }
 
     #[test]
@@ -4093,12 +4315,12 @@ mod tests {
             out = test_sink()
             out << 2 ** 10 + 0 ** 0 + (-3) ** 3
         "#});
-        assert_eq!(v.to_string(), "[() -> 998]");
-        let e = refused(indoc! {r#"
+        assert_eq!(v.to_string(), "[(): 998]");
+        let v = out(indoc! {r#"
             out = test_sink()
             out << 2 ** 64
         "#});
-        assert!(e.contains("is not defined"), "{e}");
+        assert_eq!(v.to_string(), "[(): 18446744073709551616]");
         let e = refused(indoc! {r#"
             out = test_sink()
             out << 2 ** (0 - 3)
@@ -4111,13 +4333,13 @@ mod tests {
     fn a_binder_pattern_binds_each_position() {
         let v = out(indoc! {r#"
             out = test_sink()
-            for k -> (_, v) in [(1, (0, 10)), (2, (0, 20))]:
+            for k, (_, v) in [(1, (0, 10)), (2, (0, 20))]:
                 out << k + v
             out << sum([a * b for a, b in [(1, 10), (2, 20)]])
         "#});
         assert_eq!(
             v.to_string(),
-            "[`out<<(0) -> 11, `out<<(1) -> 22, `out<<#1(()) -> 50]"
+            "[`out<<(0): 11, `out<<(1): 22, `out<<#1(()): 50]"
         );
     }
 
@@ -4165,7 +4387,7 @@ mod tests {
         "#});
         assert_eq!(
             v.to_string(),
-            "[`out<<(()) -> 9, `out<<#1(()) -> 12, `out<<#2(()) -> 15]"
+            "[`out<<(()): 9, `out<<#1(()): 12, `out<<#2(()): 15]"
         );
     }
 
@@ -4180,7 +4402,7 @@ mod tests {
                 total += c
             out << total
         "#});
-        assert_eq!(v.to_string(), "[() -> 7]");
+        assert_eq!(v.to_string(), "[(): 7]");
     }
 
     /// A tuple pattern binds each name to its position, reading every element before any name
@@ -4193,7 +4415,7 @@ mod tests {
             b, a = (a, b)
             out << a * 100 + b * 10 + c
         "#});
-        assert_eq!(v.to_string(), "[() -> 213]");
+        assert_eq!(v.to_string(), "[(): 213]");
         let e = refused(indoc! {r#"
             out = test_sink()
             a, b = (1, 2, 3)
@@ -4214,24 +4436,38 @@ mod tests {
             (Price::new(p), q) = (Price::new(3), 4)
             out << p * 10 + q
         "#});
-        assert_eq!(v.to_string(), "[() -> 34]");
+        assert_eq!(v.to_string(), "[(): 34]");
     }
 
-    /// An exponent past `u32` still has a value where the power does not overflow.
+    /// An exponent past `u32` has a value for a base of `-1`, `0` or `1`, whose powers stay
+    /// that small.
     #[test]
     fn a_large_exponent_of_a_unit_base_is_defined() {
         let v = out(indoc! {r#"
             out = test_sink()
             out << 1 ** 5000000000 + (-1) ** 5000000001 + 0 ** 5000000000
         "#});
-        assert_eq!(v.to_string(), "[() -> 0]");
+        assert_eq!(v.to_string(), "[(): 0]");
+    }
+
+    /// Integer arithmetic is exact at every size, and a literal may lie past `i64`.
+    #[test]
+    fn integer_arithmetic_is_exact() {
+        let v = out(indoc! {r#"
+            out = test_sink()
+            out << (9223372036854775807 + 1, 2 ** 64 - 18446744073709551616, (0 - 9223372036854775808) // (0 - 1), -(0 - 9223372036854775808))
+        "#});
+        assert_eq!(
+            v.to_string(),
+            "[(): (_0: 9223372036854775808, _1: 0, _2: 9223372036854775808, _3: 9223372036854775808)]"
+        );
     }
 
     #[test]
-    fn overflow_is_not_defined() {
+    fn a_zero_divisor_is_not_defined() {
         let e = refused(indoc! {r#"
             out = test_sink()
-            out << 9223372036854775807 + 1
+            out << 1 // (1 - 1)
         "#});
         assert!(e.contains("is not defined"), "{e}");
     }
@@ -4244,8 +4480,8 @@ mod tests {
         "#});
         assert_eq!(
             v.to_string(),
-            "[() -> [(_0: 0, _1: 0) -> 11, (_0: 0, _1: 1) -> 12, \
-             (_0: 1, _1: 0) -> 21, (_0: 1, _1: 1) -> 22]]"
+            "[(): [(_0: 0, _1: 0): 11, (_0: 0, _1: 1): 12, \
+             (_0: 1, _1: 0): 21, (_0: 1, _1: 1): 22]]"
         );
     }
 
@@ -4281,14 +4517,14 @@ mod tests {
             if 1 > 2:
                 out << 2
         "#});
-        assert_eq!(v.to_string(), "[`out<<(()) -> 1]");
+        assert_eq!(v.to_string(), "[`out<<(()): 1]");
     }
 
     #[test]
     fn an_augmented_write_is_a_write() {
         let v = out(indoc! {r#"
             out = test_sink()
-            b: Mut(Int, Txn) := 0
+            b: Cell(Int) := 0
             for r in [2, 3]:
                 with begin():
                     b += r
@@ -4297,9 +4533,9 @@ mod tests {
         assert_eq!(v.to_string(), "[2, 5]");
     }
 
-    /// An exception escaping a `with begin():` block aborts it: none of its writes commits,
-    /// including one made before the raise, and none of its outputs is sent. Here the exception
-    /// also escapes the loop, so no later iteration runs.
+    /// An exception escaping a `with begin():` block aborts its transaction: none of its writes
+    /// commits, including one made before the raise, and none of its outputs is sent. Here the
+    /// exception also escapes the loop, so no later iteration runs.
     #[test]
     fn an_exception_escaping_a_block_aborts_it() {
         let got = out(indoc! {"
@@ -4308,7 +4544,7 @@ mod tests {
                     raise v
                 v
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             y = try:
                     for r in [10, 20, 5]:
                         with begin():
@@ -4323,7 +4559,7 @@ mod tests {
         "});
         assert_eq!(
             got.to_string(),
-            "[`out<<(()) -> 20, `out<<#1(()) -> 90, `y.out<<(0) -> 90]"
+            "[`out<<(()): 20, `out<<#1(()): 90, `y.out<<(0): 90]"
         );
     }
 
@@ -4331,7 +4567,7 @@ mod tests {
     fn two_with_sites_writing_one_variable_are_refused() {
         let e = refused(indoc! {r#"
             out = test_sink()
-            b: Mut(Int, Txn) := 0
+            b: Cell(Int) := 0
             for r in [2, 3]:
                 with begin():
                     b += r
@@ -4372,7 +4608,7 @@ mod tests {
         "#});
         assert_eq!(
             v.to_string(),
-            "[`out<<(()) -> 1, `out<<#1(()) -> 3, `y.out<<(()) -> 2]"
+            "[`out<<(()): 1, `out<<#1(()): 3, `y.out<<(()): 2]"
         );
     }
 
@@ -4397,7 +4633,7 @@ mod tests {
                 acc := acc * 10 + v
             acc := 0
             for v in map([("b", 1), ("a", 2)]):
-                step(acc, v)
+                step(&acc, v)
             out = test_sink()
             out << acc
         "#});
@@ -4409,7 +4645,7 @@ mod tests {
     fn a_commit_in_a_call_in_a_loop_over_a_keyed_collection_is_refused() {
         let e = refused(indoc! {r#"
             out = test_sink()
-            pool: Mut(Int, Txn) := 0
+            pool: Cell(Int) := 0
             def take(r):
                 with begin():
                     pool := r
@@ -4432,7 +4668,7 @@ mod tests {
                 t := t * 10
                 out << t
         "#});
-        assert_eq!(v.to_string(), "[\"a\" -> 20, \"b\" -> 10]");
+        assert_eq!(v.to_string(), "[\"a\": 20, \"b\": 10]");
     }
 
     /// Integer keys run in ascending order whatever order the entries were written in, so two
@@ -4448,8 +4684,8 @@ mod tests {
                 out << acc
             "#}
         };
-        assert_eq!(out(&program("(2, 6), (1, 5)")).to_string(), "[() -> 56]");
-        assert_eq!(out(&program("(1, 5), (2, 6)")).to_string(), "[() -> 56]");
+        assert_eq!(out(&program("(2, 6), (1, 5)")).to_string(), "[(): 56]");
+        assert_eq!(out(&program("(1, 5), (2, 6)")).to_string(), "[(): 56]");
     }
 
     /// A declaration opens a channel each time it runs: one per call and one per iteration,
@@ -4472,7 +4708,7 @@ mod tests {
         "#};
         assert_eq!(
             out(program).to_string(),
-            "[`out<<(0) -> 111, `out<<(1) -> 122, `out<<#1(()) -> 70]"
+            "[`out<<(0): 111, `out<<(1): 122, `out<<#1(()): 70]"
         );
     }
 
@@ -4491,7 +4727,7 @@ mod tests {
             out = test_sink()
             out << f(3)
         "#});
-        assert_eq!(v.to_string(), "[() -> 1]");
+        assert_eq!(v.to_string(), "[(): 1]");
     }
 
     /// A feed reached through two calls of one function is two sites, so the channel is the
@@ -4502,12 +4738,12 @@ mod tests {
             def g(o, x):
                 o << x
             h: Feed(_)
-            g(h, 4)
-            g(h, 3)
+            g(&h, 4)
+            g(&h, 3)
             out = test_sink()
             out << sum(h)
         "#});
-        assert_eq!(v.to_string(), "[() -> 7]");
+        assert_eq!(v.to_string(), "[(): 7]");
     }
 
     /// A feed that never runs adds nothing, so a read before it sees the whole collection.
@@ -4520,7 +4756,7 @@ mod tests {
             if 1 > 2:
                 ch << 5
         "#});
-        assert_eq!(v.to_string(), "[() -> 0]");
+        assert_eq!(v.to_string(), "[(): 0]");
     }
 
     /// The first block writes `pool` through a call.
@@ -4528,12 +4764,12 @@ mod tests {
     fn two_with_sites_writing_one_variable_through_a_call_are_refused() {
         let e = refused(indoc! {r#"
             out = test_sink()
-            pool: Mut(Int, Txn) := 0
-            def set(p: Mut(Int, Txn), r):
+            pool: Cell(Int) := 0
+            def set(p: Mut(Int), r):
                 p := r
             for r in [2, 3]:
                 with begin():
-                    set(pool, r)
+                    set(&pool, r)
             with begin():
                 pool := pool + 1
                 out << pool
@@ -4550,7 +4786,7 @@ mod tests {
             out << sum(ch)
             ch <<= [1, 2]
         "#});
-        assert_eq!(v.to_string(), "[() -> 3]");
+        assert_eq!(v.to_string(), "[(): 3]");
     }
 
     #[test]
@@ -4562,7 +4798,7 @@ mod tests {
             for x in [1, 2, 3]:
                 ch << x
         "#});
-        assert_eq!(v.to_string(), "[() -> 6]");
+        assert_eq!(v.to_string(), "[(): 6]");
     }
 
     /// The feed runs when `push` is called, after the read, and is part of what the read
@@ -4578,7 +4814,7 @@ mod tests {
             out << sum(ch)
             out << push(5)
         "#});
-        assert_eq!(v.to_string(), "[`out<<(()) -> 5, `out<<#1(()) -> 0]");
+        assert_eq!(v.to_string(), "[`out<<(()): 5, `out<<#1(()): 0]");
     }
 
     /// A channel whose contents depend on a read of itself has no one answer: any `n` solves
@@ -4634,7 +4870,7 @@ mod tests {
             b << x
             a << 5
         "#});
-        assert_eq!(v.to_string(), "[() -> 5]");
+        assert_eq!(v.to_string(), "[(): 5]");
     }
 
     /// Whether the branch writes `x` depends on a read of `ch`, which is fed later; the read of
@@ -4650,7 +4886,7 @@ mod tests {
             out << x
             ch << 5
         "#});
-        assert_eq!(v.to_string(), "[() -> 10]");
+        assert_eq!(v.to_string(), "[(): 10]");
     }
 
     #[test]
@@ -4660,12 +4896,12 @@ mod tests {
                 c += 1
 
             n := 1
-            bump(n)
-            bump(n)
+            bump(&n)
+            bump(&n)
             out = test_sink()
             out << n
         "#});
-        assert_eq!(v.to_string(), "[() -> 3]");
+        assert_eq!(v.to_string(), "[(): 3]");
     }
 
     #[test]
@@ -4705,14 +4941,14 @@ mod tests {
             out = test_sink()
             out << f(0)
         "#});
-        assert_eq!(v.to_string(), "[() -> 1]");
+        assert_eq!(v.to_string(), "[(): 1]");
     }
 
     #[test]
     fn a_txn_variable_read_in_a_block_that_does_not_write_it_is_refused() {
         let e = refused(indoc! {r#"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [1]:
                 with begin():
                     out << pool
@@ -4720,28 +4956,28 @@ mod tests {
         assert!(e.contains("not judgeable"), "{e}");
     }
 
-    /// An associated function takes no `Mut` parameter, in a block or not, as the compiler
-    /// refuses one.
     #[test]
-    fn an_associated_function_with_a_mut_parameter_is_refused() {
+    fn an_associated_function_borrows_its_caller_s_parameter() {
         for decl in [
-            indoc::indoc! {r#"
-                def Price::add(self, total: Mut(Int)) => Int:
-                    1"#},
-            indoc::indoc! {r#"
+            indoc! {r#"
+                def Price::add(self, total: Mut(Int)):
+                    total += self.extract()"#},
+            indoc! {r#"
                 impl Price:
-                    def add(self, total: Mut(Int)) => Int:
-                        1"#},
+                    def add(self, total: Mut(Int)):
+                        total += self.extract()"#},
         ] {
-            let e = refused(&indoc::formatdoc!(
+            let v = out(&indoc::formatdoc!(
                 r#"
-                    type Price = Int
-                    {decl}
-                    out = test_sink()
-                    out << 1
-                    "#
+                type Price = Int
+                {decl}
+                total := 1
+                Price::new(2).add(&total)
+                out = test_sink()
+                out << total
+            "#
             ));
-            assert!(e.contains("takes a `Mut` parameter `total`"), "{e}");
+            assert_eq!(v.to_string(), "[(): 3]");
         }
     }
 

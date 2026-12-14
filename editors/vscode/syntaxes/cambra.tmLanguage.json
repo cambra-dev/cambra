@@ -185,11 +185,11 @@
     },
     "keyword-other": {
       "name": "keyword.other.cambra",
-      "match": "\\b(?:def|where|and|or|not|forall|requires|causes|only|nothing|type|impl|instance|trait|import|use|as|pub|run|param|const|this)\\b"
+      "match": "\\b(?:def|where|and|or|not|forall|requires|causes|only|nothing|type|impl|instance|trait|import|use|as|pub|abstract|run|param|const|this)\\b"
     },
     "builtin": {
       "name": "support.function.builtin.cambra",
-      "match": "\\b(?:sum|max|min|groupby|set|map|box|empty_map|int_to_uint|await_final|begin|http_serve|test_sink|stdin|summon)\\b"
+      "match": "\\b(?:sum|max|min|groupby|set|map|box|empty_map|int_to_uint|await_final|begin|test_sink|stdin|summon)\\b"
     },
     "variant-tag": {
       "name": "variable.other.enummember.cambra",

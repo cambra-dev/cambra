@@ -13,16 +13,14 @@
 //! to (`src/ccl/design/type-inference.md`, "A realized conditional is typed as its sum"). Nothing
 //! that mentions the `Case`'s type changes.
 //!
-//! Only a witness over **named candidates** can be realized here: the legs are the
-//! candidates, so there have to be finitely many, named. A witness a `Case` picks between is
-//! realized. Every other is **materialized**: its `box` stays standing, the identity it is at
-//! runtime, and the value carries the witness in its keys. A jagged list literal's element
-//! position is a listed kind with no `Case` to pick a candidate, and a `List(𝑇)`'s `UIntRanges`
-//! and a `Map(𝐾, 𝑉)`'s `SubtypesOf(𝐾)` are described ones
-//! (`src/ccl/design/collections.md`, "Compiling a conditional collection").
+//! A conditional with enumerated domains accounts for every candidate in its arms. A conditional
+//! with a range kind or a subtype bound can also take an arm's domain from its value. Other sums
+//! keep their `box`; the collection carries its domain at runtime.
 
+use crate::ccl::infer::solver::Closed;
 use std::rc::Rc;
 
+use crate::ccl::Duplicate;
 use crate::ccl::ccl_utils::{
     PredMemo, apply_primitive, flatten_trailing_value_case, make_cast, refine_with,
     synthesize_arm_predicate, walk_refined_predicates, walk_refined_predicates_mut,
@@ -110,7 +108,7 @@ fn instantiate_erased_witnesses(
     memo: &PredMemo<()>,
     in_predicate: bool,
 ) {
-    // **A conditional a predicate quotes stays whole**, as realization leaves it
+    // **A conditional a predicate holds stays whole**, as realization leaves it
     // ([`realize_everywhere`]): its arms keep their `box`es, so their sums keep their
     // binders, whichever of those binders the tree's realized copy erased.
     if in_predicate && collection_value_ty(&expr.ty).is_some() && is_value_case(expr) {
@@ -241,7 +239,7 @@ fn instantiate_witness_in_types(
             instantiate_witness_in_types(pred, binder, candidate, memo);
             true
         });
-        *ty = crate::ccl::ty::instantiate_witness(ty, binder, candidate);
+        *ty = crate::ccl::ty::instantiate_witness(&mut Closed::default(), ty, binder, candidate);
         // **And drop the binder it bound.** Substituting the occurrences leaves the sum
         // quantifying a witness nothing mentions — a wrapper asserting a choice already
         // made. It is not inert: the next realization reads the *outermost* binder to know
@@ -273,14 +271,14 @@ fn instantiate_witness_in_types(
 /// two halves ask one question between them: this sum's kind says the function is a
 /// conditional collection, and the argument naming `witness` says it is *this* one.
 fn read_the_arm_instead(predicate: &Expr, witness: &crate::ccl::ty::Witness, arm: &Expr) -> Expr {
-    let mut out = predicate.clone();
+    let mut out = predicate.duplicate();
     if let TypedExprNode::Apply { argument, function } = &mut out.node
         && crate::ccl::ty::free_witness_refs(&argument.ty, &[]) == [*witness.id()]
         && indexed_by_this_sum(function, &witness.type_kind())
     {
         // The argument is the index this source is read at, so nothing below either side is
         // another source: the arm replaces the whole collection.
-        **function = arm.clone();
+        **function = arm.duplicate();
         return out;
     }
     out.walk_children_mut(|child| *child = read_the_arm_instead(child, witness, arm));
@@ -363,6 +361,7 @@ fn is_value_case(expr: &Expr) -> bool {
         TypedExprNode::Case {
             scrutinee: None,
             branches,
+            ..
         } if branches.iter().all(|b| b.pattern.is_none())
     )
 }
@@ -399,7 +398,7 @@ fn realize(
         let TypedExprNode::Case { branches, .. } = &expr.node else {
             unreachable!("is_value_case matched a Case")
         };
-        match arm_choices(branches.clone(), None) {
+        match arm_choices(branches.duplicate(), None) {
             Some(arms) => vec![arms],
             None => return false,
         }
@@ -424,9 +423,13 @@ fn realize(
         // **The gate is the conjunction**, built while still pointful and eliminated once:
         // the leg is the one where *every* witness took the arm this combination names, and
         // each path condition is constant in the element, so their conjunction is too.
-        let Some(gate) = combination.iter().map(|c| c.gate.clone()).reduce(|acc, g| {
-            Expr::binop(acc, BinOpKind::BoolLogic(LogicKind::And), g).with_ty(bool_ty.clone())
-        }) else {
+        let Some(gate) = combination
+            .iter()
+            .map(|c| c.gate.duplicate())
+            .reduce(|acc, g| {
+                Expr::binop(acc, BinOpKind::BoolLogic(LogicKind::And), g).with_ty(bool_ty.clone())
+            })
+        else {
             unreachable!("a combination names one arm per witness, so it has a gate")
         };
         // **A decline, not a defect.** A guard is a user expression and elimination reports
@@ -440,11 +443,11 @@ fn realize(
         let Ok(gate_pf) = super::predicates::eliminate_lifted(gate) else {
             return false;
         };
-        let mut leg = expr.clone();
+        let mut leg = expr.duplicate();
         for choice in &combination {
             let Some(wanted) = &choice.witness else {
                 // No witness: the site is the `Case` itself, so the substitution is the arm.
-                leg = choice.arm.clone();
+                leg = choice.arm.duplicate();
                 continue;
             };
             // Skip 0, not this witness's ordinal: choices apply in witness order,
@@ -543,7 +546,7 @@ fn realize(
     // [`TypedExprNode::Realized`] typed as the sum it realizes, which the legs are bodies of
     // (`check_realized`). Nothing that mentions the site's type has to change, and the value is
     // the leg holding rows, keyed by its own keys under the sum's bound. The node keeps the
-    // conditional it replaces as the term it stages: a consumer's type quotes the conditional
+    // conditional it replaces as the term it stages: a consumer's type holds the conditional
     // (`σ₁(𝑐)`), and normal form reads the node as that term, so the two compare as one.
     //
     // A site that names no witness is a same-domain conditional: every leg is a gated
@@ -571,30 +574,55 @@ fn realize(
 /// One arm per branch, with the first-match path condition each is gated by.
 ///
 /// `witness` is the sum this fan-out realizes, absent for a same-domain conditional that
-/// names none. `None` where an arm's domain cannot be read: a multi-candidate arm is a
-/// genuinely nested conditional collection, and an arm naming no candidate needs the runtime
-/// witness, so either way the rewrite does not apply and the `Case` is left for
-/// op-conversion to reject.
+/// names none.
+///
+/// An arm with a known domain supplies it directly. A range kind or subtype bound supplies a
+/// runtime extent for a projected arm domain. Enumerated domains need a known arm domain so
+/// each candidate can be accounted for. The universe supplies no runtime extent.
 fn arm_choices(
     branches: Vec<crate::ccl::Branch>,
     witness: Option<crate::ccl::ty::Witness>,
 ) -> Option<Vec<ArmChoice>> {
+    use crate::ccl::ty::TypeKind;
+
+    let kind = witness.as_ref().map(|w| w.type_kind());
     let mut arms = Vec::new();
     let mut prior_guards: Vec<Expr> = Vec::new();
     // Flatten `elif` chains first, so a nested conditional collapses into one N-choice
     // fan-out rather than a union of unions.
     for b in flatten_trailing_value_case(branches) {
-        let dom = arm_domain(&b.body.ty)?;
+        let (arm, dom) = match arm_domain(&b.body.ty) {
+            Some(dom) => (discharge_determined_witnesses(b.body), dom),
+            None => match &kind {
+                Some(TypeKind::UIntRanges | TypeKind::SubtypesOf(_)) => unboxed_arm(b.body)?,
+                _ => return None,
+            },
+        };
         let gate = synthesize_arm_predicate(&b.guard, &prior_guards);
         prior_guards.push(b.guard);
         arms.push(ArmChoice {
             witness: witness.clone(),
             gate,
-            arm: discharge_determined_witnesses(b.body),
+            arm,
             dom,
         });
     }
     Some(arms)
+}
+
+/// `arm ▷ unbox`, the collection a sum-typed arm holds, with its domain: the projection of
+/// the arm's own witness. `None` when the arm's type binds no witness.
+fn unboxed_arm(arm: Expr) -> Option<(Expr, Type)> {
+    let _g = provenance::enter(
+        arm.node_id(),
+        "planning.unboxed_arm",
+        provenance::Nature::Machinery,
+    );
+    let stamp = crate::ccl::ty::unbox_type(&arm.ty)?;
+    let ty = crate::ccl::ty::unboxed_type(&arm.ty, &Rc::new(arm.duplicate()))?;
+    let dom = ty.domain()?;
+    let unboxed = Expr::apply(arm, Expr::builtin(Builtin::Unbox).with_ty(stamp)).with_ty(ty);
+    Some((unboxed, dom))
 }
 
 /// An arm with every **determined** witness discharged — the term *and* the types.
@@ -663,7 +691,7 @@ fn collapse_determined_sums(expr: &mut Expr) {
             // A sum's body can be another, and dropping one binder is what exposes it.
             ty = ty.instantiate_sum(&sole);
         }
-        // A projection names its witness through the term it quotes, whose type binds it under
+        // A projection names its witness through the term it holds, whose type binds it under
         // the id that term was typed with, so the witness is gathered from there.
         if let Type::WitnessProjection(p) = &ty {
             gather(&p.term, out);
@@ -772,7 +800,7 @@ fn conditional_below(
             && let TypedExprNode::Case { branches, .. } = &expr.node
         {
             if *skip == 0 {
-                return Some(branches.clone());
+                return Some(branches.duplicate());
             }
             *skip -= 1;
         }
@@ -809,7 +837,7 @@ fn replace_the_conditional(
         }
         if is_the_conditional(expr, wanted) {
             if *skip == 0 {
-                *expr = replacement.clone();
+                *expr = replacement.duplicate();
                 *done = true;
                 return true;
             }
@@ -893,16 +921,18 @@ fn erase_determined_boxes(
     // nothing is recorded, and `instantiate_erased_witnesses` must not touch a binder that
     // is still live in the argument.
     //
-    // **Except one stating a described sum.** It re-views the argument's sum as the one its
-    // position declares — a mutable variable's seed restated at its value type is the case
-    // (`mut_elim::view_values_at_value_type`) — and the argument's own sum may be one this pass
-    // erases. Erasing both would leave a plain collection where the declared sum stands, so
-    // this one stays as the entry into that sum, which op-conversion takes as the identity.
-    let described = stated
-        .witness_kind()
-        .is_some_and(|k| !matches!(k, crate::ccl::ty::TypeKind::Enumerated(_)));
-    if argument.ty.peel_refinements().sum().is_some() && !described {
-        return ((**argument).clone(), true);
+    // A box that establishes a range kind, subtype bound, or the universe must survive
+    // erasure of the argument's own sum. It carries the result's declared type kind.
+    let preserves_result_kind = matches!(
+        stated.witness_kind(),
+        Some(
+            crate::ccl::ty::TypeKind::UIntRanges
+                | crate::ccl::ty::TypeKind::SubtypesOf(_)
+                | crate::ccl::ty::TypeKind::Type
+        )
+    );
+    if argument.ty.peel_refinements().sum().is_some() && !preserves_result_kind {
+        return ((**argument).duplicate(), true);
     }
     // Only a determined witness — one candidate — is erasable.
     match stated.witness_kind() {
@@ -914,7 +944,7 @@ fn erase_determined_boxes(
             }
             // Reported rather than inferred from the recorded set: the *same* binder can be
             // erased at two occurrences, and a set that already holds it does not grow.
-            ((**argument).clone(), true)
+            ((**argument).duplicate(), true)
         }
         _ => (e, false),
     }
@@ -950,6 +980,7 @@ mod tests {
                     body: Expr::new(TypedExprNode::Var(Name::from("zs"))).with_ty(coll.clone()),
                 },
             ],
+            refuted: Vec::new(),
         })
         .with_ty(coll.clone());
         let ty = Type::refined_one(

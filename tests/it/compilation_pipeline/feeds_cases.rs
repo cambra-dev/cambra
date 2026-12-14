@@ -9,15 +9,979 @@ use cambra::ccl::load::LoadedProgram;
 use cambra::interpreter::{ColumnValue, Consumer, Predicate, Tile, Value};
 use rstest_log::rstest;
 
-use cambra::ccl::TagMap;
-use indoc::indoc;
+use indoc::{formatdoc, indoc};
 
 use super::helpers::*;
+
+#[test]
+fn exclusive_borrow_overlaps_callee_capture() {
+    check_compile_error(
+        indoc! {r#"
+            counter: Cell(Int) := 0
+            def bump(other: Mut(Int)):
+                counter += 1
+                other += 2
+            with begin():
+                bump(&counter)
+            0
+        "#},
+        "`counter` is reached twice in one call",
+    );
+}
+
+#[test]
+fn induction_parameter_cannot_be_captured_by_writer() {
+    check_compile_error(
+        indoc! {r#"
+            def outer(target: Mut(Int)):
+                def inner(amount: Int):
+                    target += amount
+                inner(1)
+            counter := 0
+            for i in [1, 2, 3]:
+                outer(&counter)
+            counter
+        "#},
+        "a function writes the mutable variable",
+    );
+}
+
+/// A function that passes one mutable variable to both of a call's `Mut` parameters is refused
+/// whether or not anything calls it.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::called("give_to_self(5)\n")]
+#[case::uncalled("")]
+fn borrowing_a_variable_twice_is_refused(#[case] call: &str) {
+    let program = indoc! {"
+        def transfer(source: Mut(Int), target: Mut(Int), amount: Int):
+            source -= amount
+            target += amount
+        balance := 10
+        def give_to_self(amount: Int):
+            transfer(&balance, &balance, amount)
+            amount
+    "};
+    check_compile_error(
+        &format!("{program}{call}balance\n"),
+        "`balance` is reached twice in one call",
+    );
+}
+
+/// A function that writes a mutable variable it captures, through a call, is refused whether or
+/// not anything calls it.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::called("record_visit(1)\n")]
+#[case::uncalled("")]
+fn writing_a_captured_variable_is_refused(#[case] call: &str) {
+    let program = indoc! {"
+        def add_one(counter: Mut(Int)):
+            counter += 1
+        visits := 0
+        def record_visit(n: Int):
+            add_one(&visits)
+            n
+    "};
+    check_compile_error(
+        &format!("{program}{call}visits\n"),
+        "a function writes the mutable variable `visits` it captures",
+    );
+}
+
+/// A function that writes a mutable variable it captures is refused whether or not anything
+/// calls it.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::called("bump(1)\n")]
+#[case::uncalled("")]
+fn writing_a_captured_variable_directly_is_refused(#[case] call: &str) {
+    let program = indoc! {"
+        counter := 0
+        def bump(value: Int):
+            counter += value
+    "};
+    check_compile_error(
+        &format!("{program}{call}counter\n"),
+        "a function writes the mutable variable `counter` it captures",
+    );
+}
+
+/// A generic definition that nothing calls is held to the place rules: inference checks it alone
+/// (`src/ccl/design/type-inference.md`, "Checking a definition alone"), and the place checks read
+/// it there.
+#[test]
+fn an_uncalled_generic_definition_borrowing_a_variable_twice_is_refused() {
+    check_compile_error(
+        indoc! {"
+            def transfer(source: Mut(Int), target: Mut(Int), amount: Int):
+                source -= amount
+                target += amount
+            balance := 10
+            def give_to_self(amount, f):
+                transfer(&balance, &balance, amount)
+                f(amount)
+            balance
+        "},
+        "`balance` is reached twice in one call",
+    );
+}
+
+#[test]
+fn a_captured_callback_separates_transactional_reads() {
+    check_scalar(
+        indoc! {r#"
+        balance: Cell(Int) := 10
+        def deposit(amount):
+            balance += amount
+        def apply(callback, value):
+            callback(value)
+        difference: Feed(Int)
+        with begin():
+            before = balance
+            apply(deposit, 5)
+            after = balance
+            difference << after - before
+        sum(difference)
+    "#},
+        Value::int(5),
+    );
+}
+
+#[test]
+fn an_inner_transactional_writer_does_not_change_its_shadowed_value_parameter() {
+    check_scalar(
+        indoc! {r#"
+            def outer(value, counter: Mut(Int)):
+                def write(value: Mut(Int)):
+                    value := value + 1
+                write(&counter)
+                value
+            counter: Cell(Int) := 7
+            out: Feed(Int)
+            with begin():
+                out << outer(10, &counter)
+            sum(out) + await_final(counter)
+        "#},
+        Value::int(18),
+    );
+}
+
+#[rstest]
+#[case::effect_top("() => Int causes Effect")]
+#[case::write_top("() => Int causes Write(*)")]
+#[case::append_top("() => Int causes Append(*)")]
+fn a_place_cannot_store_a_function_that_may_act_on_places(#[case] action: &str) {
+    let code = formatdoc! {r#"
+        out: Feed({action})
+        0
+    "#};
+    check_compile_error(&code, "inside a place");
+}
+
+#[test]
+fn an_unannotated_writer_borrows_cell_content() {
+    check_scalar(
+        indoc! {r#"
+        def transfer(src, dst, amount):
+            src := src - amount
+            dst := dst + amount
+        a: Cell(Int) := 100
+        b: Cell(Int) := 0
+        with begin():
+            transfer(&a, &b, 30)
+        await_final(a) + await_final(b) * 10
+    "#},
+        Value::int(370),
+    );
+}
+
+#[test]
+fn a_value_argument_is_read_before_the_call_borrows_the_same_place() {
+    check_scalar(
+        indoc! {r#"
+        def bump(value, counter: Mut(Int)):
+            counter += value
+        x := 1
+        bump(x, &x)
+        x
+    "#},
+        Value::int(2),
+    );
+}
+
+#[test]
+fn a_computed_value_cannot_be_borrowed_while_its_type_is_inferred() {
+    check_compile_error(
+        indoc! {r#"
+        def bump(c):
+            c += 1
+        counter := 1
+        y = counter + 1
+        bump(&y)
+        counter
+    "#},
+        "cannot borrow `y`: it is a value",
+    );
+}
+
+#[test]
+fn iteration_of_a_feed_argument_reads_its_collection() {
+    check_scalar(
+        indoc! {r#"
+        def each(xs):
+            [x + 1 for x in xs]
+        out: Feed(Int)
+        out << 1
+        out << 2
+        sum(each(out))
+    "#},
+        Value::int(5),
+    );
+}
+
+#[rstest]
+#[case::bare_feed_result(indoc! {r#"
+    def make(value):
+        out: Feed(Int)
+        out << value
+        out
+    sum(make(7))
+"#}, 7)]
+#[case::bare_mut_result(indoc! {r#"
+    def read(value: Mut(Int)):
+        value
+    counter := 7
+    read(&counter)
+"#}, 7)]
+#[case::inferred_feed_parameter(indoc! {r#"
+    def emit(out, value):
+        out << value
+    out: Feed(Int)
+    emit(&out, 7)
+    sum(out)
+"#}, 7)]
+#[case::inferred_mut_parameter(indoc! {r#"
+    def bump(counter, amount):
+        counter += amount
+    counter := 1
+    bump(&counter, 6)
+    counter
+"#}, 7)]
+#[case::captured_deferred_place(indoc! {r#"
+    out: Feed(Int)
+    def emit(value):
+        out << value
+    emit(3)
+    emit(4)
+    sum(out)
+"#}, 7)]
+#[case::callbacks_can_capture_the_same_transactional_state(indoc! {r#"
+    counter: Cell(Int) := 0
+    def bump(value: Int):
+        with begin():
+            counter += value
+    def apply(left, right):
+        left(3)
+        right(4)
+    apply(bump, bump)
+    await_final(counter)
+"#}, 7)]
+#[case::shared_deferred_borrows(indoc! {r#"
+    def emit(left: Feed(Int), right: Feed(Int)):
+        left << 3
+        right << 4
+    out: Feed(Int)
+    emit(&out, &out)
+    sum(out)
+"#}, 7)]
+#[case::borrowed_function_in_a_record(indoc! {r#"
+    def emit(out: Feed(Int), value):
+        out << value
+    functions = (emit=emit)
+    out: Feed(Int)
+    (functions.emit)(&out, 7)
+    sum(out)
+"#}, 7)]
+#[case::a_scoped_writer_captures_a_borrowed_feed(indoc! {r#"
+    def fill(out: Feed(Int)):
+        def emit(value):
+            out << value
+        emit(7)
+    out: Feed(Int)
+    fill(&out)
+    sum(out)
+"#}, 7)]
+#[case::a_scoped_writer_captures_a_cell(indoc! {r#"
+    counter: Cell(Int) := 0
+    def fill():
+        def bump(value: Int):
+            with begin():
+                counter += value
+        bump(7)
+    fill()
+    await_final(counter)
+"#}, 7)]
+#[case::a_forwarding_parameter_infers_borrowing(indoc! {r#"
+    def bump(counter):
+        counter += 1
+    def forward(counter):
+        before = counter
+        bump(&counter)
+        before + counter
+    counter := 3
+    forward(&counter)
+"#}, 7)]
+#[case::a_curried_return_reads_the_final_collection(indoc! {r#"
+    def emit(value, out: Feed(Int)):
+        out << value
+        out
+    out: Feed(Int)
+    values = emit(3, &out)
+    out << 4
+    sum(values)
+"#}, 7)]
+#[case::a_forwarded_deferred_read_is_the_final_value(indoc! {r#"
+    def emit(out):
+        out << 7
+    def forward(out):
+        before = out
+        emit(&out)
+        sum(before)
+    out: Feed(Int)
+    forward(&out)
+"#}, 7)]
+#[case::a_scoped_callback_can_be_called_through_a_helper(indoc! {r#"
+    def call(callback, value):
+        callback(value)
+    def fill(out: Feed(Int)):
+        def emit(value: Int):
+            out << value
+        call(emit, 7)
+    out: Feed(Int)
+    fill(&out)
+    sum(out)
+"#}, 7)]
+fn places_and_values(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::int(expected));
+}
+
+#[rstest]
+#[case::a_used_value_parameter_reports_a_borrow_type_mismatch(indoc! {r#"
+    def inc(value):
+        value + 1
+    counter := 7
+    inc(&counter)
+"#}, "expected Int, found Mut(")]
+#[case::a_returned_writer_cannot_capture_a_borrow(indoc! {r#"
+    def make(out: Feed(Int)):
+        def emit(value):
+            out << value
+        emit
+    out: Feed(Int)
+    make(&out)
+"#}, "whose variable this function binds; the returned function would outlive it")]
+#[case::a_forwarded_writer_cannot_capture_a_local(indoc! {r#"
+    def identity(value):
+        value
+    def make(dummy):
+        out: Feed(Int)
+        def emit(value):
+            out << value
+        identity(emit)
+    make(0)
+"#}, "whose variable this function binds; the returned function would outlive it")]
+#[case::mutable_borrows_are_exclusive(indoc! {r#"
+    def bump(left: Mut(Int), right: Mut(Int)):
+        left += 1
+        right += 1
+    counter := 0
+    bump(&counter, &counter)
+"#}, "`counter` is reached twice in one call")]
+#[case::transactional_borrows_are_exclusive(indoc! {r#"
+    def bump(left: Mut(Int), right: Mut(Int)):
+        left += 1
+        right += 1
+    counter: Cell(Int) := 0
+    with begin():
+        bump(&counter, &counter)
+    0
+"#}, "`counter` is reached twice in one call")]
+#[case::a_transactional_borrow_conflicts_with_captured_access(indoc! {r#"
+    counter: Cell(Int) := 0
+    def bump(value: Int):
+        counter += value
+    def apply(value: Mut(Int), callback):
+        value += 1
+        callback(2)
+    with begin():
+        apply(&counter, bump)
+    0
+"#}, "`counter` is reached twice in one call")]
+#[case::a_returned_writer_cannot_capture_mutable_content(indoc! {r#"
+    def make(counter: Mut(Int)):
+        def bump(value: Int):
+            counter += value
+        bump
+    counter: Cell(Int) := 0
+    with begin():
+        make(&counter)
+"#}, "whose variable this function binds; the returned function would outlive it")]
+#[case::a_mutable_variable_type_has_no_transactional_writer(indoc! {r#"
+    counter: Cell(Int) := 0
+    def bump(value: Int):
+        with begin():
+            counter += value
+    saved := bump
+    0
+"#}, "has one causing `WriteCell(counter)`, so a place would be inside a place")]
+#[case::a_plain_argument_cannot_supply_a_borrow(indoc! {r#"
+    def emit(out):
+        out << 7
+    out: Feed(Int)
+    emit(out)
+"#}, "`out` goes to a parameter that borrows it; pass `&out`")]
+#[case::a_value_cannot_be_borrowed(indoc! {r#"
+    def bump(counter: Mut(Int)):
+        counter += 1
+    counter = 7
+    bump(&counter)
+"#}, "cannot borrow `counter`: it is a value")]
+#[case::a_borrow_is_not_a_value(indoc! {r#"
+    counter := 7
+    saved = &counter
+    saved
+"#}, "a borrow is only allowed as an argument to a borrowing parameter")]
+#[case::a_partial_call_cannot_hold_a_borrow(indoc! {r#"
+    def emit(out: Feed(Int), value):
+        out << value
+    out: Feed(Int)
+    later = emit(&out)
+    later(7)
+"#}, "takes 2 arguments, got 1")]
+#[case::a_mutable_variable_type_has_no_borrowed_writer(indoc! {r#"
+    def store(out: Feed(Int)):
+        def emit(value):
+            out << value
+        saved := emit
+        0
+    out: Feed(Int)
+    store(&out)
+"#}, "a place's value type cannot have a function type that appends to a feed or writes a mutable variable, and this one has one causing `Append(out)`")]
+#[case::a_mutable_variable_type_has_no_local_writer(indoc! {r#"
+    def store(n: Int):
+        out: Feed(Int)
+        def emit(value):
+            out << value
+        saved := emit
+        n
+    store(0)
+"#}, "has one causing `Append(out)`, so a place would be inside a place")]
+#[case::a_mutable_variable_holds_no_written_writer(indoc! {r#"
+    out: Feed(Int)
+    def emit(value: Int):
+        out << value
+    saved := \value: Int -> ()
+    saved := emit
+    0
+"#}, "this writes to `saved` a function causing `Append(out)`, but a place's value type")]
+#[case::a_value_method_cannot_borrow_its_receiver(indoc! {r#"
+    type Counter = Int
+    impl Counter:
+        def plus(self, amount):
+            self.extract() + amount
+    counter := Counter::new(7)
+    &counter.plus(0)
+"#}, "`self` is a value parameter, so it cannot borrow")]
+#[case::a_helper_cannot_store_a_borrowed_writer(indoc! {r#"
+    def save(callback, slot: Mut(Int => {})):
+        slot := callback
+    def fill(out: Feed(Int), slot: Mut(Int => {})):
+        def emit(value: Int):
+            out << value
+        save(emit, &slot)
+    out: Feed(Int)
+    slot: Mut(Int => {}) := \value -> ()
+    fill(&out, &slot)
+"#}, "this has `Append(out)`, which the function type it must have does not state")]
+#[case::a_list_cannot_return_a_borrowed_writer(indoc! {r#"
+    def fill(out: Feed(Int)):
+        def emit(value: Int):
+            out << value
+        [emit]
+    out: Feed(Int)
+    fill(&out)
+"#}, "whose variable this function binds; the returned function would outlive it")]
+#[case::a_nominal_value_cannot_return_a_borrowed_writer(indoc! {r#"
+    type Holder(T) = T
+    def fill(out: Feed(Int)):
+        def emit(value: Int):
+            out << value
+        Holder::new(emit)
+    out: Feed(Int)
+    fill(&out)
+"#}, "whose variable this function binds; the returned function would outlive it")]
+#[case::a_loop_local_writer_cannot_escape_to_an_outer_feed(indoc! {r#"
+    callbacks: Feed(Int => {})
+    for value in [7]:
+        out: Feed(Int)
+        def emit(item: Int):
+            out << item
+        callbacks << emit
+    0
+"#}, "this appends to `callbacks` a function causing `Append(out)`, but a place's value type cannot have a function type that appends to a feed or writes a mutable variable, so a place would be inside a place")]
+#[case::a_feed_holds_no_writer_of_a_later_variable(indoc! {r#"
+    def register(n: Int):
+        callbacks: Feed(Int => {})
+        out: Feed(Int)
+        def emit(item: Int):
+            out << item
+        callbacks << emit
+        emit(n)
+        sum(out)
+    register(7)
+"#}, "this appends to `callbacks` a function causing `Append(out)`, but a place's value type")]
+#[case::a_feed_holds_no_writer(indoc! {r#"
+    def register(n: Int):
+        out: Feed(Int)
+        callbacks: Feed(Int => {} causes Append(out))
+        def emit(item: Int):
+            out << item
+        callbacks << emit
+        emit(n)
+        sum(out)
+    register(7)
+"#}, "this appends to `callbacks` a function causing `Append(out)`, but a place's value type")]
+#[case::a_feed_type_has_no_writer(indoc! {r#"
+    out: Feed(Int)
+    callbacks: Feed(Int => {} causes Append(out))
+    def emit(item: Int):
+        out << item
+    emit(1)
+    0
+"#}, "the type `Feed(Int => {} causes Append(out))` is not well-formed: a place's value type cannot have a function type that appends to a feed or writes a mutable variable, and this one has one causing `Append(out)`, so a place would be inside a place")]
+#[case::a_place_type_is_no_component_of_an_annotation(indoc! {r#"
+out: Feed(Int)
+pair: {Feed(Int), Int} = (out, 7)
+0
+"#}, "a `Mut(…)` or `Feed(…)` type cannot be part of another type, such as a tuple, a record, a feed's values or a function's result: Feed(Int)")]
+#[case::a_place_type_is_no_component_of_a_parameter(indoc! {r#"
+def f(p: {Feed(Int), Int}):
+    p.1
+0
+"#}, "a `Mut(…)` or `Feed(…)` type cannot be part of another type, such as a tuple, a record, a feed's values or a function's result: Feed(Int)")]
+#[case::a_place_type_is_no_result(indoc! {r#"
+def f(out: Feed(Int)) => {Feed(Int), Int}:
+    (out, 1)
+0
+"#}, "a `Mut(…)` or `Feed(…)` type cannot be part of another type, such as a tuple, a record, a feed's values or a function's result: Feed(Int)")]
+#[case::a_place_type_is_no_element(indoc! {r#"
+xs: List(Feed(Int)) = []
+0
+"#}, "a `Mut(…)` or `Feed(…)` type cannot be part of another type, such as a tuple, a record, a feed's values or a function's result: Feed(Int)")]
+#[case::a_place_type_is_no_feed_value(indoc! {r#"
+out: Feed(Feed(Int))
+0
+"#}, "a `Mut(…)` or `Feed(…)` type cannot be part of another type, such as a tuple, a record, a feed's values or a function's result: Feed(Int)")]
+#[case::a_place_type_is_no_mutable_value(indoc! {r#"
+def f(m: Mut(Feed(Int))):
+    0
+0
+"#}, "a `Mut(…)` or `Feed(…)` type cannot be part of another type, such as a tuple, a record, a feed's values or a function's result: Feed(Int)")]
+#[case::a_mutable_type_is_written_whole(indoc! {r#"
+pair: {Mut(Int), Int} = (1, 2)
+0
+"#}, "a `Mut(…)` type is written only as the whole type of a declaration or a parameter")]
+#[case::a_component_names_no_feed(indoc! {r#"
+def f(p: {Int, Int}):
+    p.0 << 3
+0
+"#}, "a feed is part of no value, so no component or call result is one")]
+#[case::a_value_cannot_be_borrowed_among_several_arguments(indoc! {r#"
+def bump(counter: Mut(Int), n: Int):
+    counter += n
+counter = 7
+bump(&counter, 1)
+"#}, "cannot borrow `counter`: it is a value")]
+#[case::a_part_of_a_value_cannot_be_borrowed(indoc! {r#"
+def emit(out: Feed(Int)):
+    out << 1
+r = (a=1)
+emit(&r.a)
+"#}, "cannot borrow `r`: it is a value")]
+#[case::a_call_result_cannot_be_borrowed(indoc! {r#"
+def emit(out: Feed(Int)):
+    out << 1
+def mk():
+    1
+emit(&(mk()))
+"#}, "`&` lends a place, a place variable or a path from one")]
+#[case::a_collection_cannot_be_borrowed(indoc! {r#"
+def g(o: Feed(Int)):
+    o << 5
+g(&([1, 2]))
+1
+"#}, "`&` lends a place, a place variable or a path from one")]
+#[case::a_collection_cannot_be_borrowed_among_several_arguments(indoc! {r#"
+def g(o: Feed(_), x):
+    o << x
+g(&([1]), 2)
+1
+"#}, "`&` lends a place, a place variable or a path from one")]
+#[case::a_collection_annotated_as_a_feed(indoc! {r#"
+x: Feed(Int) = [1, 2, 3]
+x << 4
+sum(x)
+"#}, "`x` cannot hold a `Mut` or `Feed` place: an ordinary binding holds a value")]
+#[case::a_feed_binding_of_a_collection_never_fed(indoc! {r#"
+x: Feed(Int) = [1, 2, 3]
+sum(x)
+"#}, "`x` cannot hold a `Mut` or `Feed` place: an ordinary binding holds a value")]
+#[case::a_bounded_feed_annotation_on_a_binding(indoc! {r#"
+out: Feed(Int)
+x <: Feed(Int) = out
+sum(out)
+"#}, "`x` cannot hold a `Mut` or `Feed` place: an ordinary binding holds a value")]
+fn invalid_place_uses(#[case] code: &str, #[case] expected: &str) {
+    check_compile_error(code, expected);
+}
+
+#[test]
+fn a_module_explicitly_exports_a_deferred_value() {
+    use super::modules::program;
+    check_program_scalar(
+        &program(
+            indoc! {r#"
+                run producer
+                producer::emit(7)
+                sum(producer::output)
+            "#},
+            &[(
+                "producer",
+                indoc! {r#"
+                _output: Feed(Int)
+                pub output = _output
+                pub def emit(value):
+                    _output << value
+            "#},
+            )],
+        ),
+        Value::int(7),
+    );
+}
+
+#[test]
+fn a_module_declares_a_feed_for_its_caller() {
+    use super::modules::program;
+    check_program_scalar(
+        &program(
+            indoc! {r#"
+        run audit as log
+        log::emit(1)
+        log::emit(2)
+        saved = log::events
+        sum(saved) + sum(log::events)
+    "#},
+            &[(
+                "audit",
+                indoc! {r#"
+                _events: Feed(Int)
+                pub events = _events
+                pub def emit(value):
+                    _events << value
+            "#},
+            )],
+        ),
+        Value::int(6),
+    );
+}
+
+#[rstest]
+#[case::binding(indoc! {r#"
+    out: Feed(Int)
+    saved = out
+    out << 1
+    out << 2
+    sum(saved) + sum(out)
+"#}, 6)]
+#[case::product(indoc! {r#"
+    out: Feed(Int)
+    packed = (values=out, tag=7)
+    out << 2
+    sum(packed.values) + sum(out) + packed.tag
+"#}, 11)]
+#[case::borrowed_read(indoc! {r#"
+    def emit(out: Feed(Int), value: Int):
+        saved = out
+        out << value
+        sum(saved)
+    out: Feed(Int)
+    emit(&out, 1) + sum(out)
+"#}, 2)]
+#[case::plain_parameter(indoc! {r#"
+    def identity(value):
+        value
+    out: Feed(Int)
+    saved = identity(out)
+    out << 7
+    sum(saved) + sum(out)
+"#}, 14)]
+#[case::nominal(indoc! {r#"
+    type Holder(T) = T
+    out: Feed(Int)
+    saved = Holder::new(out)
+    out << 7
+    sum(saved.extract()) + sum(out)
+"#}, 14)]
+#[case::comprehension_elements(indoc! {r#"
+    out: Feed(Int)
+    rows = [out for dummy in [1, 2]]
+    out << 1
+    out << 2
+    sum([sum(row) for row in rows])
+"#}, 6)]
+#[case::returned_comprehension(indoc! {r#"
+    def repeat(out: Feed(Int)):
+        [out for dummy in [1, 2]]
+    out: Feed(Int)
+    rows = repeat(&out)
+    out << 3
+    sum([sum(row) for row in rows])
+"#}, 6)]
+fn feeds_read_values_without_moves(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::int(expected));
+}
+
+#[rstest]
+#[case::repeated_calls(indoc! {r#"
+    def emit(out: Feed(Int), value: Int):
+        out << value
+    out: Feed(Int)
+    emit(&out, 1)
+    emit(&out, 2)
+    sum(out)
+"#}, 3)]
+#[case::deep_collection_fields(indoc! {r#"
+    left: Feed(Int)
+    right: Feed(Int)
+    packet = (nested=(left=left, right=right), label=7)
+    left << 1
+    right << 2
+    sum(packet.nested.left) + sum(packet.nested.right) + packet.label
+"#}, 10)]
+#[case::returned_collection(indoc! {r#"
+    def make(value: Int):
+        out: Feed(Int)
+        out << value
+        [item for item in out]
+    sum(make(7))
+"#}, 7)]
+#[case::read_captured_as_data(indoc! {r#"
+    out: Feed(Int)
+    saved = out
+    def total(dummy):
+        sum(saved)
+    out << 7
+    total(0)
+"#}, 7)]
+#[case::successive_calls_in_a_chain(indoc! {r#"
+    def emit(out: Feed(Int)):
+        out << 2
+    def choose(unused: Feed(Int)):
+        emit
+    out: Feed(Int)
+    out << 1
+    choose(&out)(&out)
+    sum(out)
+"#}, 3)]
+fn scoped_feed_references(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::int(expected));
+}
+
+#[rstest]
+#[case::written_dependency(indoc! {r#"
+    def emit(limit: Int, value: {Int where _ >= limit}, out: Feed(Int)):
+        out << value
+    out: Feed(Int)
+    emit(0, 1, &out)
+    emit(0, 2, &out)
+    sum(out)
+"#}, 3)]
+#[case::nested_signatures(indoc! {r#"
+    def emit(value: Int, out: Feed(_)):
+        def inner(extra: Int, target: Feed(_)):
+            target << value ^+ extra
+        inner(1, &out)
+    out: Feed(Int)
+    emit(1, &out)
+    emit(2, &out)
+    sum(out)
+"#}, 5)]
+#[case::returned_value(indoc! {r#"
+    def make(value: Int):
+        out: Feed(Int)
+        out << value
+        saved = out
+        saved
+    sum(make(7))
+"#}, 7)]
+fn feed_signature_scopes(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::int(expected));
+}
+
+#[rstest]
+#[case::copied_value_is_not_writable(indoc! {r#"
+    out: Feed(Int)
+    saved = out
+    out << 1
+    saved << 2
+    sum(out)
+"#}, "a feed to `saved` (a feed is required here")]
+#[case::annotated_alias_is_not_a_reference(indoc! {r#"
+    out: Feed(Int)
+    saved: Feed(Int) = out
+    saved << 1
+    sum(out)
+"#}, "`saved` cannot hold a `Mut` or `Feed` place")]
+#[case::borrowed_value_copy_is_not_writable(indoc! {r#"
+    def bad(out: Feed(Int)):
+        saved = out
+        saved << 1
+    out: Feed(Int)
+    bad(&out)
+    sum(out)
+"#}, "a feed to `saved` (a feed is required here")]
+#[case::plain_parameters_receive_values(indoc! {r#"
+    def bad(out):
+        out << 1
+    out: Feed(Int)
+    bad(out)
+    sum(out)
+"#}, "`out` goes to a parameter that borrows it; pass `&out`")]
+#[case::unused_alias_writer_requires_annotation(indoc! {r#"
+    def bad(out):
+        saved = out
+        saved << 1
+    1
+"#}, "`saved` is not a Feed place")]
+#[case::collection_argument(indoc! {r#"
+    def emit(out: Feed(Int)):
+        out << 1
+    out: Feed(Int)
+    saved = out
+    emit(&saved)
+    sum(out)
+"#}, "cannot borrow `saved`: it is a value")]
+#[case::partial_reference_call(indoc! {r#"
+    def emit(out: Feed(Int), value: Int):
+        out << value
+    out: Feed(Int)
+    saved = emit(&out)
+    saved(1)
+    sum(out)
+"#}, "takes 2 arguments, got 1")]
+#[case::partial_reference_call_through_a_field(indoc! {r#"
+    def emit(out: Feed(Int), value: Int):
+        out << value
+    out: Feed(Int)
+    writers = (emit=emit)
+    saved = (writers.emit)(&out)
+    saved(1)
+    sum(out)
+"#}, "takes 2 arguments, got 1")]
+#[case::partial_reference_call_after_a_returned_writer(indoc! {r#"
+    def emit(out: Feed(Int), value: Int):
+        out << value
+    def choose(unused: Feed(Int)):
+        emit
+    left: Feed(Int)
+    right: Feed(Int)
+    left << 1
+    saved = choose(&left)(&right)
+    saved(2)
+    sum(left) + sum(right)
+"#}, "takes 2 arguments, got 1")]
+#[case::returned_callback(indoc! {r#"
+    def make(out: Feed(Int)):
+        def emit(value: Int):
+            out << value
+        emit
+    out: Feed(Int)
+    saved = make(&out)
+    saved(1)
+    sum(out)
+"#}, "whose variable this function binds; the returned function would outlive it")]
+#[case::duplicate_mut_arguments(indoc! {r#"
+    def bump(left: Mut(Int), right: Mut(Int)):
+        left += 1
+        right += 1
+    counter := 0
+    bump(&counter, &counter)
+    counter
+"#}, "`counter` is reached twice in one call")]
+#[case::captured_mut_reference(indoc! {r#"
+    counter := 0
+    def bump(value: Int):
+        counter += value
+    bump(1)
+    counter
+"#}, "a function writes the mutable variable `counter` it captures")]
+#[case::a_returned_writer_capturing_in_a_branch(indoc! {r#"
+    def make(out: Feed(Int)):
+        def emit(value: Int):
+            if value > 0:
+                out << value
+            else:
+                out << 0
+        emit
+    out: Feed(Int)
+    saved = make(&out)
+    saved(1)
+    sum(out)
+"#}, "whose variable this function binds; the returned function would outlive it")]
+#[case::a_captured_write_in_a_branch(indoc! {r#"
+    counter := 0
+    def bump(value: Int):
+        if value > 0:
+            counter += value
+        else:
+            counter += 1
+    bump(1)
+    counter
+"#}, "a function writes the mutable variable `counter` it captures")]
+#[case::a_borrow_of_a_conditional(indoc! {r#"
+    def bump(counter: Mut(Int)):
+        counter += 1
+    x := 0
+    y := 0
+    bump(&(x if x > 0 else y))
+    x
+"#}, "`&` lends a place, a place variable or a path from one")]
+#[case::a_forwarded_parameter_without_a_borrow(indoc! {r#"
+    def emit(out):
+        out << 1
+    def forward(out):
+        emit(out)
+        emit(&out)
+    out: Feed(Int)
+    forward(&out)
+    sum(out)
+"#}, "this argument goes to a parameter that borrows; pass a named Mut or Feed place with `&`")]
+#[case::a_borrow_of_a_borrow(indoc! {r#"
+    def bump(counter: Mut(Int)):
+        counter += 1
+    x := 0
+    bump(&&x)
+    x
+"#}, "parse error")]
+fn borrowed_places_do_not_escape(#[case] code: &str, #[case] message: &str) {
+    check_compile_error(code, message);
+}
 
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 #[case::feed_list("x: Feed(_); x <<= [1,2,3]; x", make_int_list(&[1, 2, 3]))]
-#[case::a_scalar_feed("x: Feed(_); x << 1; x", Tile::data_function(ColumnValue::Units(1), Box::new(Tile::Scalar(ColumnValue::Ints(vec![1]))), Predicate::True, BitSet::new()))]
+#[case::a_scalar_feed("x: Feed(_); x << 1; x", Tile::data_function(Tile::Scalar(ColumnValue::Units(1)), Box::new(Tile::Scalar(ColumnValue::ints(vec![1]))), Predicate::True, BitSet::new()))]
 // An accumulator spelled like the tap its own loop's feed rides. The regression
 // these pin: a tap was named `to_<defer>_<n>`, which is a spelling user code can
 // write, and the tap and the accumulator share one decision record — so the
@@ -32,7 +996,7 @@ indoc::indoc! {r#"
     for l in [1, 2, 3]:
         to_o_0 := to_o_0 + l
         o << l * 100
-    to_o_0"#}, Tile::Scalar(ColumnValue::Ints(vec![6])))]
+    to_o_0"#}, Tile::Scalar(ColumnValue::ints(vec![6])))]
 // The same for a tap's `__fire` companion, which shares the record too.
 #[case::accumulator_spelled_like_its_taps_fire_gate(
 indoc::indoc! {r#"
@@ -42,7 +1006,7 @@ indoc::indoc! {r#"
         to_o_0__fire := to_o_0__fire + l
         if l > 1:
             o << l * 100
-    to_o_0__fire"#}, Tile::Scalar(ColumnValue::Ints(vec![6])))]
+    to_o_0__fire"#}, Tile::Scalar(ColumnValue::ints(vec![6])))]
 #[case::feed_in_comprehension("x: Feed(_); [x << i for i in [1,2,3]]; x", make_int_list(&[1, 2, 3]))]
 #[case::feed_in_for_loop(
 indoc::indoc! {r#"
@@ -118,9 +1082,9 @@ indoc::indoc! {r#"
     x << 2
     x"#},
     Tile::data_function(channel_union(&["x<<", "x<<#1"], &[0, 1], vec![
-                ColumnValue::Units(1),
-                ColumnValue::Units(1),
-            ]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2]))), channel_predicate(&["x<<", "x<<#1"]), BitSet::new()))]
+                Tile::Scalar(ColumnValue::Units(1)),
+                Tile::Scalar(ColumnValue::Units(1)),
+            ]), Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2]))), channel_predicate(&["x<<", "x<<#1"]), BitSet::new()))]
 #[case::scalar_and_loop_feeds(
 indoc::indoc! {r#"
     x: Feed(_)
@@ -129,9 +1093,9 @@ indoc::indoc! {r#"
         x << i
     x"#},
     Tile::data_function(channel_union(&["x<<", "x<<#1"], &[0, 1, 1, 1], vec![
-                ColumnValue::Units(1),
-                ColumnValue::UInts(vec![0, 1, 2])
-            ]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 1, 2, 3]))), channel_predicate(&["x<<", "x<<#1"]), BitSet::new()))]
+                Tile::Scalar(ColumnValue::Units(1)),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2]))
+            ]), Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 1, 2, 3]))), channel_predicate(&["x<<", "x<<#1"]), BitSet::new()))]
 // Three feed sites: locks down N-ary union construction beyond N=2.
 #[case::three_feeds(
 indoc::indoc! {r#"
@@ -141,10 +1105,10 @@ indoc::indoc! {r#"
     x << 3
     x"#},
     Tile::data_function(channel_union(&["x<<", "x<<#1", "x<<#2"], &[0, 1, 2], vec![
-                ColumnValue::Units(1),
-                ColumnValue::Units(1),
-                ColumnValue::Units(1),
-            ]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3]))), channel_predicate(&["x<<", "x<<#1", "x<<#2"]), BitSet::new()))]
+                Tile::Scalar(ColumnValue::Units(1)),
+                Tile::Scalar(ColumnValue::Units(1)),
+                Tile::Scalar(ColumnValue::Units(1)),
+            ]), Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2, 3]))), channel_predicate(&["x<<", "x<<#1", "x<<#2"]), BitSet::new()))]
 // Identical feed values still produce distinct variant tags.
 #[case::identical_feeds(
 indoc::indoc! {r#"
@@ -153,16 +1117,16 @@ indoc::indoc! {r#"
     x << 1
     x"#},
     Tile::data_function(channel_union(&["x<<", "x<<#1"], &[0, 1], vec![
-                ColumnValue::Units(1),
-                ColumnValue::Units(1),
-            ]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 1]))), channel_predicate(&["x<<", "x<<#1"]), BitSet::new()))]
+                Tile::Scalar(ColumnValue::Units(1)),
+                Tile::Scalar(ColumnValue::Units(1)),
+            ]), Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 1]))), channel_predicate(&["x<<", "x<<#1"]), BitSet::new()))]
 #[case::feed_via_alias(
 indoc::indoc! {r#"
 
     x: Feed(_)
     y = x
     for i in [1,2,3]:
-      y << i
+      x << i
     y"#}, make_int_list(&[1, 2, 3]))]
 #[case::feed_via_double_alias(
 indoc::indoc! {r#"
@@ -171,96 +1135,16 @@ indoc::indoc! {r#"
     y = x
     z = y
     for i in [1,2,3]:
-      z << i
+      x << i
     z"#}, make_int_list(&[1, 2, 3]))]
-#[case::return_defer_from_func(
-indoc::indoc! {r#"
-
-    def f(n):
-      x: Feed(_)
-      x
-    y = f(10)
-    for i in [1,2,3]:
-      y << i
-    y"#}, make_int_list(&[1, 2, 3]))]
-#[case::defer_through_identity_funcs(
-indoc::indoc! {r#"
-
-    def f(x):
-      x
-    x: Feed(_)
-    for i in [1,2,3]:
-      y = f(f(x))
-      y << i
-    x"#}, make_int_list(&[1, 2, 3]))]
 #[case::alias_inside_loop(
 indoc::indoc! {r#"
 
     x: Feed(_)
     for i in [1,2,3]:
       y = x
-      y << i
+      x << i
     x"#}, make_int_list(&[1, 2, 3]))]
-#[case::feed_internal_and_external(
-indoc::indoc! {r#"
-
-    def f(n):
-      x: Feed(_)
-      x << n
-      x
-    y = f(10)
-    for i in [1,2,3]:
-      y << i
-    y"#}, Tile::data_function(channel_union(&["y.f()/f.x<<", "y<<"], &[0, 1, 1, 1], vec![
-                ColumnValue::Units(1),
-                ColumnValue::UInts(vec![0, 1, 2])
-            ]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 1, 2, 3]))), channel_predicate(&["y.f()/f.x<<", "y<<"]), BitSet::new()))]
-#[case::multiple_func_feeds(
-indoc::indoc! {r#"
-
-    def f(n):
-      x: Feed(_)
-      x << n
-      x
-    def g(c):
-      c << 100
-      c
-    y = g(f(10))
-    for i in [1,2,3]:
-      y << i
-    y"#}, Tile::data_function(channel_union(&["y.f()/f.x<<", "y.g()/g.c<<", "y<<"], &[0, 1, 2, 2, 2], vec![
-                ColumnValue::Units(1),
-                ColumnValue::Units(1),
-                ColumnValue::UInts(vec![0, 1, 2])
-            ]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 100, 1, 2, 3]))), channel_predicate(&["y.f()/f.x<<", "y.g()/g.c<<", "y<<"]), BitSet::new()))]
-#[case::union_of_complex_defers(
-indoc::indoc! {r#"
-
-    def f(n):
-      x: Feed(_)
-      x << n
-      x
-    def g(c):
-      c << 100
-      c
-    y = g(f(10))
-    for i in [1,2,3]:
-      y << i
-    y ++ y"#}, Tile::data_function(ColumnValue::positional_union(&[0, 0, 0, 0, 0, 1, 1, 1, 1, 1], vec![
-                channel_union(&["y.f()/f.x<<", "y.g()/g.c<<", "y<<"], &[0, 1, 2, 2, 2], vec![
-                        ColumnValue::Units(1),
-                        ColumnValue::Units(1),
-                        ColumnValue::UInts(vec![0, 1, 2]),
-                    ]),
-                channel_union(&["y.f()/f.x<<", "y.g()/g.c<<", "y<<"], &[0, 1, 2, 2, 2], vec![
-                        ColumnValue::Units(1),
-                        ColumnValue::Units(1),
-                        ColumnValue::UInts(vec![0, 1, 2]),
-                    ]),
-            ]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 100, 1, 2, 3, 10, 100, 1, 2, 3]))), Predicate::over_every_tag(TagMap::from_positional(vec![
-            channel_predicate(&["y.f()/f.x<<", "y.g()/g.c<<", "y<<"]),
-            channel_predicate(&["y.f()/f.x<<", "y.g()/g.c<<", "y<<"]),
-        ])), BitSet::new()))]
 // A feed, a rebind, a second feed: an interleaved body with no accumulator, which
 // only the one grammar admits. `x = i` and `x = x + i` are per-iteration immutable
 // rebinds, so `x` is `i` at the first feed and `2i` at the second.
@@ -275,16 +1159,16 @@ indoc::indoc! {r#"
             o << x * 10
         o"#},
     Tile::data_function(channel_union(&["o<<", "o<<#1"], &[0, 0, 0, 1, 1, 1], vec![
-                ColumnValue::UInts(vec![0, 1, 2]),
-                ColumnValue::UInts(vec![0, 1, 2]),
-            ]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3, 20, 40, 60]))), channel_predicate(&["o<<", "o<<#1"]), BitSet::new())
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
+            ]), Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2, 3, 20, 40, 60]))), channel_predicate(&["o<<", "o<<#1"]), BitSet::new())
 )]
-// Pass-by-reference writer that *feeds before it writes*: `o << c` precedes
+// Borrowing writer that *feeds before it writes*: `o << c` precedes
 // `c += 1` in the writer body, inlined per iteration. The Feed-headed spliced
 // body leaves a `unit; unit` tail on the loop spine; the writer walk drops the
 // no-op units and reads `x` before each write, so the channel latches 0, 1, 2
 // (the pre-write values) over the three iterations.
-#[case::pbr_feed_before_write(
+#[case::borrowed_feed_before_write(
 indoc::indoc! {r#"
 
     def fw(c: Mut(Int), o: Feed(Int)):
@@ -293,15 +1177,15 @@ indoc::indoc! {r#"
     x := 0
     out: Feed(_)
     for i in [1, 2, 3]:
-      fw(x, out)
+      fw(&x, &out)
     out"#}, make_int_list(&[0, 1, 2]))]
 // The same writer with its parameters **swapped**, which is a different typing problem
 // rather than a different spelling. The mutable variable is now the second argument, and a call
 // is curried, so the applied function's type at that argument is the fresh variable
-// `apply` minted — the pass-by-reference contribution has to be read off the head of
+// `apply` minted — the borrowed parameter's contribution has to be read off the head of
 // the spine or it is never recorded, leaving `x` claiming its seed and failing the
 // invariance check against `Mut(Int)`.
-#[case::pbr_mut_var_after_feed(
+#[case::borrowed_mut_var_after_feed(
 indoc::indoc! {r#"
 
     def fw(o: Feed(Int), c: Mut(Int)):
@@ -310,7 +1194,7 @@ indoc::indoc! {r#"
     x := 0
     out: Feed(_)
     for i in [1, 2, 3]:
-      fw(out, x)
+      fw(&out, &x)
     out"#}, make_int_list(&[0, 1, 2]))]
 fn test_feed_and_define_operators(#[case] code: &str, #[case] expected: Tile) {
     check_tile(code, expected);
@@ -325,27 +1209,27 @@ fn test_feed_and_define_operators(#[case] code: &str, #[case] expected: Tile) {
 #[case::in_a_bound_body(indoc! {"
     o: Feed(_)
     t := 0
-    def f(x):
+    def f(x, o: Feed(_)):
         o << x
         x + 1
     for i in [1, 2, 3]:
         t := t + 1
-        y = f(i)
+        y = f(i, &o)
         t := t + y
     sum(o) * 100 + t
-"}, Value::Int(612))]
+"}, Value::int(612))]
 #[case::in_a_bound_conditional(indoc! {"
     o: Feed(_)
     t := 0
-    def f(x):
+    def f(x, o: Feed(_)):
         o << x
         x + 1
     for i in [1, 2, 3]:
         t := t + 1
-        y = f(i) if i > 1 else 0
+        y = f(i, &o) if i > 1 else 0
         t := t + y
     sum(o) * 100 + t
-"}, Value::Int(510))]
+"}, Value::int(510))]
 #[case::in_a_bound_match(indoc! {"
     o: Feed(_)
     t := 0
@@ -359,7 +1243,7 @@ fn test_feed_and_define_operators(#[case] code: &str, #[case] expected: Tile) {
                 k
         t := t + y
     sum(o) * 100 + t
-"}, Value::Int(114))]
+"}, Value::int(114))]
 #[case::fed_value_reads_the_accumulator(indoc! {"
     o: Feed(_)
     t := 0
@@ -373,31 +1257,31 @@ fn test_feed_and_define_operators(#[case] code: &str, #[case] expected: Tile) {
                 k
         t := t + y
     sum(o) * 100 + t
-"}, Value::Int(7409))]
+"}, Value::int(7409))]
 #[case::in_a_nested_loop(indoc! {"
     o: Feed(_)
     t := 0
-    def f(x):
+    def f(x, o: Feed(_)):
         o << x
         x + 1
     for i in [1, 2]:
         for j in [10, 20]:
-            y = f(i * j)
+            y = f(i * j, &o)
             t := t + y
     sum(o) * 1000 + t
-"}, Value::Int(90094))]
+"}, Value::int(90094))]
 #[case::under_an_if(indoc! {"
     o: Feed(_)
     t := 0
-    def f(x):
+    def f(x, o: Feed(_)):
         o << x
         x + 1
     for i in [1, 2, 3]:
         if i > 1:
-            y = f(i)
+            y = f(i, &o)
             t := t + y
     sum(o) * 100 + t
-"}, Value::Int(507))]
+"}, Value::int(507))]
 fn feed_in_a_binding_in_an_accumulator_loop(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -436,9 +1320,12 @@ fn multi_arm_if_elif_feeds_fan_out() {
             channel_union(
                 &["d<<", "d<<#1"],
                 &[0, 1],
-                vec![ColumnValue::UInts(vec![0]), ColumnValue::UInts(vec![1])],
+                vec![
+                    Tile::Scalar(ColumnValue::UInts(vec![0])),
+                    Tile::Scalar(ColumnValue::UInts(vec![1])),
+                ],
             ),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 40]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 40]))),
             channel_predicate(&["d<<", "d<<#1"]),
             BitSet::new(),
         ),
@@ -469,11 +1356,11 @@ fn if_else_both_feed_fan_out() {
                 &["o<<", "o<<#1"],
                 &[0, 0, 1, 1],
                 vec![
-                    ColumnValue::UInts(vec![0, 1]),
-                    ColumnValue::UInts(vec![2, 3]),
+                    Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
+                    Tile::Scalar(ColumnValue::UInts(vec![2, 3])),
                 ],
             ),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![0, 1, 100, 100]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![0, 1, 100, 100]))),
             channel_predicate(&["o<<", "o<<#1"]),
             BitSet::new(),
         ),
@@ -498,7 +1385,7 @@ fn a_comprehension_reads_a_feed_channel(#[case] read: &str, #[case] expected: i6
             "},
             read
         ),
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -526,7 +1413,7 @@ fn a_filtered_comprehension_reads_a_feed_channel(#[case] read: &str, #[case] exp
             with begin():
                 out << v
     "};
-    check_scalar(&format!("{feed}{read}"), Value::Int(expected));
+    check_scalar(&format!("{feed}{read}"), Value::int(expected));
 }
 
 /// The same filtered read **bound to a name** before it is consumed. The binding's
@@ -545,7 +1432,7 @@ fn a_let_bound_filtered_comprehension_reads_a_feed_channel() {
             c = [x for x in out if x > 1]
             sum(c)
         "},
-        Value::Int(2),
+        Value::int(2),
     );
 }
 
@@ -561,7 +1448,7 @@ fn a_comprehension_reads_a_feed_channel_fed_outside_a_transaction() {
                 out << v
             sum([x for x in out])
         "},
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -607,8 +1494,8 @@ fn two_defers_fed_from_complementary_match_arms(
     check_tile(
         &code,
         Tile::data_function(
-            ColumnValue::UInts(domain.to_vec()),
-            Box::new(Tile::Scalar(ColumnValue::Ints(codomain.to_vec()))),
+            Tile::Scalar(ColumnValue::UInts(domain.to_vec())),
+            Box::new(Tile::Scalar(ColumnValue::ints(codomain.to_vec()))),
             Predicate::True,
             BitSet::new(),
         ),
@@ -641,8 +1528,8 @@ fn two_defers_fed_from_complementary_if_arms(
     check_tile(
         &code,
         Tile::data_function(
-            ColumnValue::UInts(domain.to_vec()),
-            Box::new(Tile::Scalar(ColumnValue::Ints(codomain.to_vec()))),
+            Tile::Scalar(ColumnValue::UInts(domain.to_vec())),
+            Box::new(Tile::Scalar(ColumnValue::ints(codomain.to_vec()))),
             Predicate::True,
             BitSet::new(),
         ),
@@ -679,8 +1566,8 @@ fn a_default_arm_feeds_its_own_defer(
     check_tile(
         &code,
         Tile::data_function(
-            ColumnValue::UInts(domain.to_vec()),
-            Box::new(Tile::Scalar(ColumnValue::Ints(codomain.to_vec()))),
+            Tile::Scalar(ColumnValue::UInts(domain.to_vec())),
+            Box::new(Tile::Scalar(ColumnValue::ints(codomain.to_vec()))),
             Predicate::True,
             BitSet::new(),
         ),
@@ -702,7 +1589,7 @@ fn a_default_arm_feeds_its_own_defer(
             case `b(k):
                 o << k * 10
     sum(o)
-"}, Value::Int(33))]
+"}, Value::int(33))]
 #[case::two_feeds_in_an_arm(indoc! {"
     o: Feed(_)
     for m in [`a(2), `b(3)]:
@@ -713,7 +1600,7 @@ fn a_default_arm_feeds_its_own_defer(
             case `b(k):
                 o << k * 10
     sum(o)
-"}, Value::Int(232))]
+"}, Value::int(232))]
 fn match_arms_beyond_one_feed_in_a_loop(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -739,7 +1626,7 @@ fn match_arms_beyond_one_feed_in_a_loop(#[case] code: &str, #[case] expected: Va
                 c << i * 100
         sum(a) * 10000 + sum(b) * 100 + sum(c)
     "#},
-    Value::Int(12300)
+    Value::int(12300)
 )]
 // One defer fed from non-contiguous arms, with the sibling's arm between them: its two
 // channels union, and the arm in between keeps its guard in their predicates.
@@ -756,7 +1643,7 @@ fn match_arms_beyond_one_feed_in_a_loop(#[case] code: &str, #[case] expected: Va
                 a << i
         sum(a) * 10 + sum(b)
     "#},
-    Value::Int(42)
+    Value::int(42)
 )]
 // A read of the first defer between the loop and the program's value, which puts the
 // two defers in separate clusters.
@@ -772,7 +1659,7 @@ fn match_arms_beyond_one_feed_in_a_loop(#[case] code: &str, #[case] expected: Va
         t = sum(a)
         t * 10 + sum(b)
     "#},
-    Value::Int(21)
+    Value::int(21)
 )]
 fn more_defers_off_one_conditional(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -795,7 +1682,7 @@ fn more_defers_off_one_conditional(#[case] code: &str, #[case] expected: Value) 
             o << t
         sum(o)
     "#},
-    Value::Int(33)
+    Value::int(33)
 )]
 // Two, so the statement between the feeds separates a feed to each. The reads are
 // weighted apart, so a fan-out routing an arm's values into the wrong one fails here.
@@ -809,7 +1696,7 @@ fn more_defers_off_one_conditional(#[case] code: &str, #[case] expected: Value) 
             b << t
         sum(a) * 100 + sum(b)
     "#},
-    Value::Int(330)
+    Value::int(330)
 )]
 // The `yield` spelling of the first, inside a generator function.
 #[case(
@@ -821,7 +1708,7 @@ fn more_defers_off_one_conditional(#[case] code: &str, #[case] expected: Value) 
                 yield t
         sum(g([1, 2]))
     "#},
-    Value::Int(33)
+    Value::int(33)
 )]
 // Two `yield`s in one iteration with nothing between them.
 #[case(
@@ -832,7 +1719,7 @@ fn more_defers_off_one_conditional(#[case] code: &str, #[case] expected: Value) 
                 yield i * 10
         sum(g([1, 2]))
     "#},
-    Value::Int(33)
+    Value::int(33)
 )]
 fn interleaved_feeds_in_a_loop_body(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -1076,7 +1963,7 @@ const FEEDS_AND_DEFINES: &str = indoc! {r#"
         x: Feed(Int)
         x << n
         x <<= [2]
-        x
+        [v for v in x]
 "#};
 
 /// A generator whose feed defines twice.
@@ -1085,14 +1972,14 @@ const DEFINES_TWICE: &str = indoc! {r#"
         x: Feed(Int)
         x <<= [n]
         x <<= [2]
-        x
+        [v for v in x]
 "#};
 
 /// A generator whose feed neither feeds nor defines.
 const NEITHER: &str = indoc! {r#"
     def g(n):
         x: Feed(Int)
-        x
+        [v for v in x]
 "#};
 
 /// An error in a generator's feed is the program's wherever the generator is
@@ -1141,63 +2028,158 @@ fn a_defer_error_in_a_predicate_is_a_compile_error(
         x << 4
         sum(x)
         "#},
-    "Type mismatch for the target of a feed to `x` (a feed handle is required here, but the \
+    "Type mismatch for the target of a feed to `x` (a feed is required here, but the \
      value is not one)"
-)]
-#[case::a_collection_annotated_as_a_feed(
-    indoc::indoc! {r#"
-        x: Feed(Int) = [1, 2, 3]
-        x << 4
-        sum(x)
-        "#},
-    "annotated as Feed(Int), but inferred as Array(3, Int)"
-)]
-#[case::a_feed_binding_of_a_collection_never_fed(
-    indoc::indoc! {r#"
-        x: Feed(Int) = [1, 2, 3]
-        sum(x)
-        "#},
-    "annotated as Feed(Int), but inferred as Array(3, Int)"
-)]
-#[case::a_collection_passed_to_a_feed_parameter(
-    indoc::indoc! {r#"
-        def g(o: Feed(Int)):
-            o << 5
-        g([1, 2])
-        1
-        "#},
-    "a feed handle is required here, but the value is not one"
-)]
-#[case::a_collection_passed_to_an_unannotated_parameter(
-    indoc::indoc! {r#"
-        def g(o, x):
-            o << x
-        g([1], 2)
-        1
-        "#},
-    "a feed handle is required here, but the value is not one"
 )]
 fn feeding_what_is_not_a_feed_is_a_type_error(#[case] code: &str, #[case] needle: &str) {
     check_compile_error(code, needle);
     check_compile_error(code, "type inference error");
 }
 
-/// A feed taken out of a tuple that holds a computed value does not reach its declaration, so
-/// feeding it is refused rather than dropped (`docs/chl-spec.md`, "A deferred collection inside
-/// a data structure \[Open\]").
+/// A static product preserves a computed sibling's binding while its feed component reaches the
+/// feed.
+#[rstest]
+#[case::tuple(indoc! {r#"
+    t = (sum(xs), out)
+    a, o = t
+"#})]
+#[case::record(indoc! {r#"
+    t = (amount=sum(xs), channel=out)
+    a = t.amount
+    o = t.channel
+"#})]
+fn a_feed_out_of_a_static_product_preserves_its_computed_sibling(#[case] unpack: &str) {
+    let program = indoc! {r#"
+        xs = [1, 2]
+        out: Feed(_)
+        out << 1
+        {unpack}
+        out << a
+        out << a
+        sum(o)
+    "#}
+    .replace("{unpack}", unpack);
+    check_scalar(&program, Value::int(7));
+    let expr = cambra::ccl::context::compile_to(
+        &LoadedProgram::test(&program),
+        cambra::ccl::context::Phase::Inline,
+    )
+    .unwrap();
+    fn sums(expr: &cambra::ccl::Expr) -> usize {
+        let mut count = usize::from(matches!(
+            expr.node,
+            cambra::ccl::TypedExprNode::Aggregate {
+                kind: cambra::ccl::AggregateKind::Sum,
+                ..
+            }
+        ));
+        expr.walk_children(|child| count += sums(child));
+        count
+    }
+    assert_eq!(sums(&expr), 2, "the sibling sum is computed once");
+}
+
+#[rstest]
+#[case::tuple("packed = (x, out)", "value, handle = packed")]
+#[case::record("packed = (value=x, channel=out)", indoc! {r#"
+    value = packed.value
+    handle = packed.channel
+"#})]
+fn a_static_product_keeps_the_mutable_value_it_captured(#[case] pack: &str, #[case] unpack: &str) {
+    let program = indoc! {r#"
+        x := 1
+        out: Feed(_)
+        {pack}
+        x += 1
+        {unpack}
+        out << value
+        sum(handle)
+    "#}
+    .replace("{pack}", pack)
+    .replace("{unpack}", unpack);
+    check_scalar(&program, Value::int(1));
+}
+
+#[rstest]
+#[case::alias("alias = out")]
+#[case::tuple(indoc! {r#"
+    packed = (sum(source), out)
+    alias = packed.1
+"#})]
+#[case::record(indoc! {r#"
+    packed = (amount=sum(source), channel=out)
+    alias = packed.channel
+"#})]
+#[case::computed_sibling_passed_to_a_call(indoc! {r#"
+    packed = (amount=sum(source), channel=out)
+    ignored = identity(packed.amount)
+    alias = packed.channel
+"#})]
+fn a_static_product_retains_a_payload_domain_keyed_by_its_loop(#[case] select: &str) {
+    let program = indoc! {r#"
+        def identity(value):
+            value
+        source = [1, 2, 3]
+        out: Feed(_)
+        {select}
+        for i in source:
+            out << [k for k in source if k > i]
+        sum([sum(row) for row in alias])
+    "#}
+    .replace("{select}", select.trim_end());
+    check_scalar(&program, Value::int(8));
+}
+
 #[test]
-fn feeding_a_feed_out_of_a_data_structure_is_refused() {
+fn two_calls_do_not_make_one_channel_single_fed() {
     check_compile_error(
-        indoc::indoc! {r#"
-            xs = [1, 2]
+        indoc! {r#"
+            source = [1, 2, 3]
             out: Feed(_)
-            out << 1
-            t = (sum(xs), out)
-            a, o = t
-            o << a
-            sum(out)
-            "#},
-        "this feeds a feed taken out of a data structure",
+            def emit(out: Feed(_), i):
+                out << [k for k in source if k > i]
+            for i in source:
+                emit(&out, i)
+                emit(&out, i)
+            sum([sum(row) for row in out])
+        "#},
+        "depend on",
+    );
+}
+
+#[test]
+fn a_product_projection_selects_one_of_two_channels() {
+    check_scalar(
+        indoc! {r#"
+            source = [1, 2, 3]
+            first: Feed(_)
+            second: Feed(_)
+            second << 99
+            packed = (first, second)
+            selected = packed.0
+            for i in source:
+                first << [k for k in source if k > i]
+            sum([sum(row) for row in selected]) + sum(packed.1)
+        "#},
+        Value::int(107),
+    );
+}
+
+#[test]
+fn a_feed_chosen_at_run_time_is_refused() {
+    check_compile_error(
+        indoc! {r#"
+            def emit(condition, first, second):
+                chosen = first if condition else second
+                chosen << 3
+            first: Feed(_)
+            second: Feed(_)
+            first << 1
+            second << 2
+            emit(sum([1, 2]) > 0, first, second)
+            sum(first) + sum(second)
+        "#},
+        "feed",
     );
 }
 
@@ -1210,9 +2192,9 @@ fn a_feed_beside_a_list_literal_in_a_tuple_is_fed() {
             out << 1
             t = ([1, 2], out)
             xs, o = t
-            o << 2
-            sum(out) + sum(xs)"},
-        Value::Int(6),
+            out << 2
+            sum(o) + sum(xs)"},
+        Value::int(6),
     );
 }
 
@@ -1230,7 +2212,7 @@ for p in [1,2,3]:
     o << x
 x
         "#},
-        Value::Int(3),
+        Value::int(3),
     )
 }
 
@@ -1248,8 +2230,8 @@ for p in [1, 2, 3]:
 o
         "#},
         Tile::data_function(
-            ColumnValue::UInts(vec![0, 1, 2]),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3]))),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2, 3]))),
             Predicate::True,
             BitSet::new(),
         ),
@@ -1296,14 +2278,13 @@ fn loop_feeds_a_channel_read_above_it() {
                 fed += 1
             total + fed
         "},
-        Value::Int(9),
+        Value::int(9),
     );
 }
 
 /// A loop that feeds `events` and adds `total`, the sum of `events`, on each
 /// iteration. The program has no cycle: a read of a feed is the whole
-/// collection (`docs/chl-spec.md`, "8.4 Feeds are the second form of
-/// mutability"), and effects are ordered only by data dependencies
+/// collection (`docs/chl-spec.md`, "8.4 Deferred collections"), and effects are ordered only by data dependencies
 /// (`docs/chl-spec.md`, "Evaluation order is unspecified"). The values fed to
 /// `events` are the `x`s, which read neither `fed` nor `total`, so `total` is
 /// `6`, `fed` is `3 × 6 = 18`, and the program returns `24`.
@@ -1327,7 +2308,7 @@ fn loop_adds_the_total_of_its_own_feed() {
                 fed += total
             total + fed
         "},
-        Value::Int(24),
+        Value::int(24),
     );
 }
 
@@ -1351,12 +2332,13 @@ fn loop_adds_the_total_of_its_own_feed() {
         def totals(xs):
             t: Feed(_)
             t << sum(xs)
-            t
+            [v for v in t]
         rs = [1, 2, 3, 4]
         ts = totals(rs)
+        rs_total: Feed(Int)
         for x in rs:
-            ts << x
-        max(ts)
+            rs_total << x
+        max(ts ++ rs_total)
     "},
     10
 )]
@@ -1391,13 +2373,13 @@ fn loop_adds_the_total_of_its_own_feed() {
         def tens(x):
             t: Feed(_)
             t << x * 10
-            t
+            [v for v in t]
         sum(tens(1)) + sum(tens(2))
     "},
     30
 )]
 fn a_declared_feed_is_fed(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// A feed a loop's body declares is fed from one place in the iteration, which may sit under
@@ -1418,13 +2400,13 @@ fn a_declared_feed_is_fed(#[case] code: &str, #[case] expected: i64) {
 )]
 #[case::through_a_call_under_an_if(
     indoc! {"
-        def g(o, x):
+        def g(o: Feed(_), x):
             o << x
         n := 0
         for x in [1, 2, 3]:
             h: Feed(_)
             if x > 1:
-                g(h, x)
+                g(&h, x)
             n += sum(h)
         n
     "},
@@ -1470,13 +2452,13 @@ fn a_declared_feed_is_fed(#[case] code: &str, #[case] expected: i64) {
 )]
 #[case::from_an_inner_loop_in_a_call(
     indoc! {"
-        def g(o, x):
+        def g(o: Feed(_), x):
             for y in [1, 2]:
                 o << x * y
         n := 0
         for x in [1, 2, 3]:
             h: Feed(_)
-            g(h, x)
+            g(&h, x)
             n += sum(h)
         n
     "},
@@ -1494,7 +2476,7 @@ fn a_declared_feed_is_fed(#[case] code: &str, #[case] expected: i64) {
     12
 )]
 fn a_feed_a_loop_body_declares_is_fed_from_one_place(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// A feed a loop's body declares and feeds from two places, both arms of an `if` included,
@@ -1577,7 +2559,7 @@ fn a_definition_is_named_when_its_element_type_fails() {
         def g(o: Feed(Int)):
             o << 5
         out: Feed(_)
-        g(out)
+        g(&out)
         sum(out)
     "},
     5
@@ -1587,80 +2569,149 @@ fn a_definition_is_named_when_its_element_type_fails() {
         def g(o: Feed(Int), x):
             o << x
         out: Feed(_)
-        g(out, 4)
-        g(out, 3)
+        g(&out, 4)
+        g(&out, 3)
         sum(out)
     "},
     7
 )]
-#[case("out: Feed(_); o: Feed(Int) = out; o << 3; sum(out)", 3)]
+
 fn a_feed_annotation_states_a_feed(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
-/// A parameter is fed as the handle it is bound to is, with no annotation: in a function of
-/// several parameters, called in a loop, and passed on to another function's parameter.
+/// An annotated Feed parameter borrows its argument across direct and forwarded calls.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 #[case(
     indoc! {"
-        def g(o, x):
+        def g(o: Feed(_), x):
             o << x
         out: Feed(_)
-        g(out, 4)
-        g(out, 3)
+        g(&out, 4)
+        g(&out, 3)
         sum(out)
     "},
     7
 )]
 #[case(
     indoc! {"
-        def g(o, x):
+        def g(o: Feed(_), x):
             o << x + 1
         out: Feed(_)
         for x in [1, 2]:
-            g(out, x)
+            g(&out, x)
         sum(out)
     "},
     5
 )]
 #[case(
     indoc! {"
-        def g(o, x):
+        def g(o: Feed(_), x):
             o << x
-        def h(o, x):
-            g(o, x)
+        def h(o: Feed(_), x):
+            g(&o, x)
         out: Feed(_)
-        h(out, 3)
+        h(&out, 3)
         sum(out)
     "},
     3
 )]
-fn an_unannotated_parameter_is_fed(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+fn an_annotated_parameter_is_fed(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::int(expected));
 }
 
-/// The north-star `fanout` with declared feeds in place of its two sinks: a function
-/// declares a feed, fans what it receives out to two feed parameters, and returns it.
+/// A module declares a Feed whose values are forwarded to its borrowed outputs.
 #[test]
-fn a_feed_returned_by_a_function_fans_out() {
-    check_scalar(
-        indoc! {"
-            def fanout(a, b):
-                h: Feed(_)
-                for x in h:
-                    a << x
-                    b << x
-                h
+fn a_module_feed_fans_out() {
+    use super::modules::program;
+    check_program_scalar(
+        &program(
+            indoc! {r#"
+        o1: Feed(Int)
+        o2: Feed(Int)
+        run fanout as f
+        for value in f::events:
+            o1 << value
+            o2 << value
+        for line in [1, 2, 3]:
+            f::emit(line)
+        sum(o1) * 10 + sum(o2)
+    "#},
+            &[(
+                "fanout",
+                indoc! {r#"
+        _events: Feed(Int)
+        pub events = _events
+        pub def emit(value):
+            _events << value
+    "#},
+            )],
+        ),
+        Value::int(66),
+    );
+}
 
-            o1: Feed(_)
-            o2: Feed(_)
-            out: Feed(_) = fanout(o1, o2)
-            for line in [1, 2, 3]:
-                out << line
-            sum(o1) * 10 + sum(o2)
-        "},
-        Value::Int(66),
+#[rstest]
+#[case::external_only("", "sum(f::events)", 6)]
+#[case::internal_and_external("_events << n", "sum(f::events)", 16)]
+#[case::helper_and_external("_events << n", "f::emit(100); sum(f::events)", 116)]
+#[case::union_of_reads("_events << n", "f::emit(100); sum(f::events ++ f::events)", 232)]
+fn module_feeds_combine_writers(
+    #[case] internal: &str,
+    #[case] result: &str,
+    #[case] expected: i64,
+) {
+    use super::modules::program;
+    let module = format!(
+        indoc! {r#"
+        param n: Int
+        _events: Feed(Int)
+        pub events = _events
+        pub def emit(value):
+            _events << value
+        {internal}
+    "#},
+        internal = internal
+    );
+    let root = indoc! {r#"
+        def emit(out: Feed(Int)):
+            out << 100
+        run factory(n=10) as f
+        for i in [1, 2, 3]:
+            f::emit(i)
+        {result}
+    "#}
+    .replace("{result}", result);
+    check_program_scalar(
+        &program(&root, &[("factory", &module)]),
+        Value::int(expected),
+    );
+}
+
+#[test]
+fn module_runs_declare_distinct_feeds() {
+    use super::modules::program;
+    check_program_scalar(
+        &program(
+            indoc! {r#"
+        run factory as first
+        run factory as second
+        first::emit(1)
+        second::emit(2)
+        sum(first::events) * 10 + sum(second::events)
+    "#},
+            &[(
+                "factory",
+                indoc! {r#"
+                _events: Feed(Int)
+                pub events = _events
+                pub def emit(value):
+                    _events << value
+            "#},
+            )],
+        ),
+        Value::int(12),
     );
 }
 
@@ -1672,26 +2723,26 @@ fn a_feed_returned_by_a_function_fans_out() {
     out = test_sink()
     xs = [1, 2, 3]
     out << [v for v in xs if v > 1]
-"#}, "[() -> [1 -> 2, 2 -> 3]]")]
+"#}, "[(): [1: 2, 2: 3]]")]
 #[case::a_constant_let_inside_a_loop(indoc! {r#"
     out = test_sink()
     for r in [1, 2]:
         k = 1
         out << [v for v in [1, 2, 3] if v > k]
-"#}, "[[1 -> 2, 2 -> 3], [1 -> 2, 2 -> 3]]")]
+"#}, "[[1: 2, 2: 3], [1: 2, 2: 3]]")]
 #[case::a_let_before_a_loop(indoc! {r#"
     out = test_sink()
     xs = [1, 2, 3]
     for r in [1, 2]:
         out << [v for v in xs if v > 1]
-"#}, "[[1 -> 2, 2 -> 3], [1 -> 2, 2 -> 3]]")]
+"#}, "[[1: 2, 2: 3], [1: 2, 2: 3]]")]
 // A mutable variable declared between the channel and the feed is one variable, so the
 // edge keeps its name; the filter's read of it is named by a binder of its own.
 #[case::a_mutable_variable_declared_after_the_channel(indoc! {r#"
     out = test_sink()
     acc := 1
     out << [z for z in [1, 2, 3] if z > acc]
-"#}, "[() -> [1 -> 2, 2 -> 3]]")]
+"#}, "[(): [1: 2, 2: 3]]")]
 fn a_feed_crossing_a_let(#[case] source: &str, #[case] expected: &str) {
     check_sink(source, expected);
 }
@@ -1716,86 +2767,86 @@ fn a_feed_crossing_a_generic_let() {
             f = \x -> x
             out << [v for v in [1, 2, 3] if f(v) > 1]
         "#},
-        "[() -> [1 -> 2, 2 -> 3]]",
+        "[(): [1: 2, 2: 3]]",
     );
 }
 
-/// A `def` feeding a handle declared outside it, called from the top level or a loop. The
-/// handle's element type stands at the level the handle is bound at, so the parameter
+/// A `def` borrows a feed place explicitly, from the top level or a loop. The
+/// place's element type stands at the level the place is bound at, so the parameter
 /// written into it stays monomorphic and the channel receives what each call passes. Each
 /// call site feeds from its own place.
 #[rstest]
 #[case::called_once(indoc! {r#"
     out = test_sink()
-    def f(y):
+    def f(y, out: Feed(_)):
         out << y
-    f(1)
-"#}, "[() -> 1]")]
+    f(1, &out)
+"#}, "[(): 1]")]
 #[case::called_in_a_loop(indoc! {r#"
     out = test_sink()
-    def f(y):
+    def f(y, out: Feed(_)):
         out << y
     for r in [1, 2]:
-        f(r)
+        f(r, &out)
 "#}, "[1, 2]")]
 #[case::a_row_constant_in_the_parameter(indoc! {r#"
     out = test_sink()
-    def f(y):
+    def f(y, out: Feed(_)):
         out << [v + y for v in [1, 2, 3]]
     for r in [1, 2]:
-        f(r)
+        f(r, &out)
 "#}, "[[2, 3, 4], [3, 4, 5]]")]
 // Each call site is its own place, as two `<<` statements are.
 #[case::called_twice(indoc! {r#"
     out = test_sink()
-    def f(y):
+    def f(y, out: Feed(_)):
         out << y
-    f(1)
-    f(2)
-"#}, "[`f()#1/f.out<<(()) -> 2, `f()/f.out<<(()) -> 1]")]
+    f(1, &out)
+    f(2, &out)
+"#}, "[`f()#1/f.out<<(()): 2, `f()/f.out<<(()): 1]")]
 #[case::called_once_and_from_a_loop(indoc! {r#"
     out = test_sink()
-    def f(y):
+    def f(y, out: Feed(_)):
         out << y
     out << 0
-    f(0)
+    f(0, &out)
     for r in [1, 2]:
-        f(r)
-"#}, "[`f()#1/f.out<<(0) -> 1, `f()#1/f.out<<(1) -> 2, `f()/f.out<<(()) -> 0, `out<<(()) -> 0]")]
+        f(r, &out)
+"#}, "[`f()#1/f.out<<(0): 1, `f()#1/f.out<<(1): 2, `f()/f.out<<(()): 0, `out<<(()): 0]")]
 #[case::called_through_another_def(indoc! {r#"
     out = test_sink()
-    def f(y):
+    def f(y, out: Feed(_)):
         out << y
-    def g(z):
-        f(z)
-        f(z + 10)
-    g(1)
-"#}, "[`g()/g.f()#1/f.out<<(()) -> 11, `g()/g.f()/f.out<<(()) -> 1]")]
+    def g(z, out: Feed(_)):
+        f(z, &out)
+        f(z + 10, &out)
+    g(1, &out)
+"#}, "[`g()/g.f()#1/f.out<<(()): 11, `g()/g.f()/f.out<<(()): 1]")]
 // A function a field holds is called at the field's place, by the record's name or through a
 // parameter the record is passed as.
 #[case::a_field_called_twice(indoc! {r#"
     out = test_sink()
-    r = (f=\y -> out << y)
-    (r.f)(1)
-    (r.f)(2)
-"#}, "[`f()#1/r.out<<(()) -> 2, `f()/r.out<<(()) -> 1]")]
+    r = (f=\out: Feed(Int) -> out << 1)
+    (r.f)(&out)
+    (r.f)(&out)
+"#}, "[`f()#1/r.out<<(()): 1, `f()/r.out<<(()): 1]")]
 #[case::a_field_of_a_parameter_called_twice(indoc! {r#"
     out = test_sink()
-    def call(r):
-        (r.f)(1)
-        (r.f)(2)
-    call((f=\y -> out << y))
-"#}, "[`call()/call.f()#1/out<<(()) -> 2, `call()/call.f()/out<<(()) -> 1]")]
+    def call(r: {f: Feed(Int) => {}}, out: Feed(Int)):
+        (r.f)(&out)
+        (r.f)(&out)
+    call((f=\out: Feed(Int) -> out << 1), &out)
+"#}, "[`call()/call.f()#1/out<<(()): 1, `call()/call.f()/out<<(()): 1]")]
 // A function another call returns is reached through that call too.
 #[case::a_returned_function_called_twice(indoc! {r#"
     out = test_sink()
     def mk(n):
-        \y -> out << y + n
+        \out: Feed(Int) -> out << n
     h = mk(1)
-    h(5)
-    h(6)
-"#}, "[`h()#1/h.mk()/mk.out<<(()) -> 7, `h()/h.mk()/mk.out<<(()) -> 6]")]
-fn a_def_feeding_a_handle_declared_outside_it(#[case] source: &str, #[case] expected: &str) {
+    h(&out)
+    h(&out)
+"#}, "[`h()#1/h.mk()/mk.out<<(()): 1, `h()/h.mk()/mk.out<<(()): 1]")]
+fn a_def_borrows_a_place_declared_outside_it(#[case] source: &str, #[case] expected: &str) {
     check_sink(source, expected);
 }
 
@@ -1941,36 +2992,36 @@ fn a_target_fed_from_two_places_names_the_other() {
     out = test_sink()
     for r in [1, 2]:
         out << [v for v in [1, 2, 3] if v > r]
-"#}, "[[1 -> 2, 2 -> 3], [2 -> 3]]")]
+"#}, "[[1: 2, 2: 3], [2: 3]]")]
 #[case::grouped_by_the_loop_variable(indoc! {r#"
     out = test_sink()
     for i in [1, 2]:
         out << [sum(g) for g in groupby([1, 2, 3, 4], \e -> e // i)]
-"#}, "[[1 -> 1, 2 -> 2, 3 -> 3, 4 -> 4], [1, 5, 4]]")]
+"#}, "[[1: 1, 2: 2, 3: 3, 4: 4], [1, 5, 4]]")]
 #[case::through_a_let_of_the_loop_variable(indoc! {r#"
     out = test_sink()
     for r in [1, 2]:
         k = r
         out << [v for v in [1, 2, 3] if v > k]
-"#}, "[[1 -> 2, 2 -> 3], [2 -> 3]]")]
+"#}, "[[1: 2, 2: 3], [2: 3]]")]
 #[case::through_a_let_computed_from_it(indoc! {r#"
     out = test_sink()
     for r in [1, 2]:
         m = r + 1
         out << [v for v in [1, 2, 3] if v > m]
-"#}, "[[2 -> 3], []]")]
+"#}, "[[2: 3], []]")]
 #[case::under_a_filtered_loop(indoc! {r#"
     out = test_sink()
     for r in [1, 2, 3]:
         if r > 1:
             out << [v for v in [1, 2, 3] if v > r]
-"#}, "[1 -> [2 -> 3], 2 -> []]")]
+"#}, "[1: [2: 3], 2: []]")]
 #[case::over_a_named_source(indoc! {r#"
     xs = [1, 2]
     out = test_sink()
     for r in xs:
         out << [v for v in [1, 2, 3] if v > r]
-"#}, "[[1 -> 2, 2 -> 3], [2 -> 3]]")]
+"#}, "[[1: 2, 2: 3], [2: 3]]")]
 // The source's filter is read at each key through the binding, and planned in one copy of
 // the row's type only: the two compare as one predicate.
 #[case::over_a_named_filtered_source(indoc! {r#"
@@ -1978,14 +3029,14 @@ fn a_target_fed_from_two_places_names_the_other() {
     out = test_sink()
     for r in xs:
         out << [v for v in [1, 2, 3, 4] if v > r]
-"#}, "[1 -> [2 -> 3, 3 -> 4], 2 -> [3 -> 4]]")]
+"#}, "[1: [2: 3, 3: 4], 2: [3: 4]]")]
 #[case::read_back_through_a_defer(indoc! {r#"
     o: Feed(_)
     for r in [1, 2]:
         o << [v for v in [1, 2, 3] if v > r]
     out = test_sink()
     out << sum([sum(row) for row in o])
-"#}, "[() -> 8]")]
+"#}, "[(): 8]")]
 #[case::read_back_by_a_loop(indoc! {r#"
     o: Feed(_)
     for r in [1, 2]:
@@ -2000,26 +3051,26 @@ fn a_target_fed_from_two_places_names_the_other() {
             yield [v for v in [1, 2, 3] if v > x]
     out = test_sink()
     out << sum([sum(r) for r in rows([1, 2])])
-"#}, "[() -> 8]")]
+"#}, "[(): 8]")]
 #[case::under_two_loops_reading_the_outer(indoc! {r#"
     out = test_sink()
     for i in [1, 2]:
         for j in [10, 20]:
             out << [v for v in [1, 2, 3] if v > i]
-"#}, "[(_0: 0, _1: 0) -> [1 -> 2, 2 -> 3], (_0: 0, _1: 1) -> [1 -> 2, 2 -> 3], (_0: 1, _1: 0) -> [2 -> 3], (_0: 1, _1: 1) -> [2 -> 3]]")]
+"#}, "[(_0: 0, _1: 0): [1: 2, 2: 3], (_0: 0, _1: 1): [1: 2, 2: 3], (_0: 1, _1: 0): [2: 3], (_0: 1, _1: 1): [2: 3]]")]
 #[case::under_two_loops_reading_both(indoc! {r#"
     out = test_sink()
     for i in [1, 2]:
         for j in [1, 2]:
             out << [v for v in [1, 2, 3] if v > i + j]
-"#}, "[(_0: 0, _1: 0) -> [2 -> 3], (_0: 0, _1: 1) -> [], (_0: 1, _1: 0) -> [], (_0: 1, _1: 1) -> []]")]
+"#}, "[(_0: 0, _1: 0): [2: 3], (_0: 0, _1: 1): [], (_0: 1, _1: 0): [], (_0: 1, _1: 1): []]")]
 #[case::under_three_loops(indoc! {r#"
     out = test_sink()
     for i in [1, 2]:
         for j in [1, 2]:
             for k in [1, 2]:
                 out << [v for v in [1, 2, 3, 4] if v > i + j - k]
-"#}, "[(_0: 0, _1: 0, _2: 0) -> [1 -> 2, 2 -> 3, 3 -> 4], (_0: 0, _1: 0, _2: 1) -> [1, 2, 3, 4], (_0: 0, _1: 1, _2: 0) -> [2 -> 3, 3 -> 4], (_0: 0, _1: 1, _2: 1) -> [1 -> 2, 2 -> 3, 3 -> 4], (_0: 1, _1: 0, _2: 0) -> [2 -> 3, 3 -> 4], (_0: 1, _1: 0, _2: 1) -> [1 -> 2, 2 -> 3, 3 -> 4], (_0: 1, _1: 1, _2: 0) -> [3 -> 4], (_0: 1, _1: 1, _2: 1) -> [2 -> 3, 3 -> 4]]")]
+"#}, "[(_0: 0, _1: 0, _2: 0): [1: 2, 2: 3, 3: 4], (_0: 0, _1: 0, _2: 1): [1, 2, 3, 4], (_0: 0, _1: 1, _2: 0): [2: 3, 3: 4], (_0: 0, _1: 1, _2: 1): [1: 2, 2: 3, 3: 4], (_0: 1, _1: 0, _2: 0): [2: 3, 3: 4], (_0: 1, _1: 0, _2: 1): [1: 2, 2: 3, 3: 4], (_0: 1, _1: 1, _2: 0): [3: 4], (_0: 1, _1: 1, _2: 1): [2: 3, 3: 4]]")]
 fn rows_keyed_by_the_loops_around_the_feed(#[case] source: &str, #[case] expected: &str) {
     check_sink(source, expected);
 }
@@ -2039,68 +3090,68 @@ fn rows_keyed_by_the_loops_around_the_feed(#[case] source: &str, #[case] expecte
     for g in groupby([1, 2, 3, 4], \e -> e // 2):
         if sum(g) > 3:
             out << sum(g)
-"#}, "[1 -> 5, 2 -> 4]")]
+"#}, "[1: 5, 2: 4]")]
 #[case::filtered_rows_of_each_group(indoc! {r#"
     out = test_sink()
     for g in groupby([1, 2, 3, 4, 5], \e -> e // 2):
         out << [x for x in g if x > 1]
-"#}, "[[], [1 -> 2, 2 -> 3], [3 -> 4, 4 -> 5]]")]
+"#}, "[[], [1: 2, 2: 3], [3: 4, 4: 5]]")]
 #[case::over_records(indoc! {r#"
     sales = [(region="east", amount=1), (region="west", amount=2), (region="east", amount=3)]
     out = test_sink()
     for g in groupby(sales, \r -> r.region):
         out << [s.amount for s in g]
-"#}, r#"["east" -> [0 -> 1, 2 -> 3], "west" -> [1 -> 2]]"#)]
+"#}, r#"["east": [0: 1, 2: 3], "west": [1: 2]]"#)]
 #[case::through_a_definition(indoc! {r#"
     def big(g):
         [z * 2 for z in g if z > 1]
     out = test_sink()
     for g in groupby([1, 2, 3, 4, 5, 6, 7, 8], \e -> e // 3):
         out << big(g)
-"#}, "[[1 -> 4], [2 -> 6, 3 -> 8, 4 -> 10], [5 -> 12, 6 -> 14, 7 -> 16]]")]
+"#}, "[[1: 4], [2: 6, 3: 8, 4: 10], [5: 12, 6: 14, 7: 16]]")]
 #[case::summed_per_element(indoc! {r#"
     out = test_sink()
     for g in groupby([1, 2, 3, 4, 5, 6, 7, 8], \e -> e // 3):
         out << [sum([y for y in g]) for x in g]
-"#}, "[[3, 3], [2 -> 12, 3 -> 12, 4 -> 12], [5 -> 21, 6 -> 21, 7 -> 21]]")]
+"#}, "[[3, 3], [2: 12, 3: 12, 4: 12], [5: 21, 6: 21, 7: 21]]")]
 #[case::rows_of_a_binding_in_the_loop(indoc! {r#"
     out = test_sink()
     for g in groupby([1, 2, 3, 4, 5, 6, 7, 8], \e -> e // 3):
         h = [y for y in g if y > 1]
         out << [z * 2 for z in h]
-"#}, "[[1 -> 4], [2 -> 6, 3 -> 8, 4 -> 10], [5 -> 12, 6 -> 14, 7 -> 16]]")]
+"#}, "[[1: 4], [2: 6, 3: 8, 4: 10], [5: 12, 6: 14, 7: 16]]")]
 #[case::a_binding_in_the_loop_filtered_by_its_element(indoc! {r#"
     out = test_sink()
     for g in groupby([1, 2, 3, 4, 5, 6, 7, 8], \e -> e // 3):
         h = [y for y in g if y > 1]
         out << [sum([y for y in h if y > x]) for x in h]
-"#}, "[[1 -> 0], [2 -> 9, 3 -> 5, 4 -> 0], [5 -> 15, 6 -> 8, 7 -> 0]]")]
+"#}, "[[1: 0], [2: 9, 3: 5, 4: 0], [5: 15, 6: 8, 7: 0]]")]
 #[case::each_row_filtered_by_its_element(indoc! {r#"
     out = test_sink()
     for g in groupby([1, 2, 3, 4, 5, 6, 7, 8], \e -> e // 3):
         out << [sum([y for y in g if y > x]) for x in g]
-"#}, "[[2, 0], [2 -> 9, 3 -> 5, 4 -> 0], [5 -> 15, 6 -> 8, 7 -> 0]]")]
+"#}, "[[2, 0], [2: 9, 3: 5, 4: 0], [5: 15, 6: 8, 7: 0]]")]
 #[case::filtered_rows_each_filtered_by_its_element(indoc! {r#"
     out = test_sink()
     for g in groupby([1, 2, 3, 4, 5, 6, 7, 8], \e -> e // 3):
         out << [sum([y for y in g if y > x]) for x in g if x > 1]
-"#}, "[[1 -> 0], [2 -> 9, 3 -> 5, 4 -> 0], [5 -> 15, 6 -> 8, 7 -> 0]]")]
+"#}, "[[1: 0], [2: 9, 3: 5, 4: 0], [5: 15, 6: 8, 7: 0]]")]
 #[case::rows_filtered_to_empty_each_summing_its_group(indoc! {r#"
     out = test_sink()
     for g in groupby([1, 2, 3, 4, 5, 6, 7, 8], \e -> e // 3):
         out << [sum([y for y in g]) for x in g if x > 2]
-"#}, "[[], [2 -> 12, 3 -> 12, 4 -> 12], [5 -> 21, 6 -> 21, 7 -> 21]]")]
+"#}, "[[], [2: 12, 3: 12, 4: 12], [5: 21, 6: 21, 7: 21]]")]
 #[case::rows_filtered_to_empty_each_filtered_by_its_element(indoc! {r#"
     out = test_sink()
     for g in groupby([1, 2, 3, 4, 5, 6, 7, 8], \e -> e // 3):
         out << [sum([y for y in g if y > x]) for x in g if x > 2]
-"#}, "[[], [2 -> 9, 3 -> 5, 4 -> 0], [5 -> 15, 6 -> 8, 7 -> 0]]")]
+"#}, "[[], [2: 9, 3: 5, 4: 0], [5: 15, 6: 8, 7: 0]]")]
 #[case::keyed_by_an_enclosing_loop(indoc! {r#"
     out = test_sink()
     for i in [1, 2]:
         for g in groupby([1, 2, 3, 4], \e -> e // i):
             out << max(g)
-"#}, "[(_0: 0, _1: 1) -> 1, (_0: 0, _1: 2) -> 2, (_0: 0, _1: 3) -> 3, (_0: 0, _1: 4) -> 4, (_0: 1, _1: 0) -> 1, (_0: 1, _1: 1) -> 3, (_0: 1, _1: 2) -> 4]")]
+"#}, "[(_0: 0, _1: 1): 1, (_0: 0, _1: 2): 2, (_0: 0, _1: 3): 3, (_0: 0, _1: 4): 4, (_0: 1, _1: 0): 1, (_0: 1, _1: 1): 3, (_0: 1, _1: 2): 4]")]
 fn a_loop_over_a_group_by_feeds_a_row_per_group(#[case] source: &str, #[case] expected: &str) {
     check_sink(source, expected);
 }
@@ -2116,7 +3167,7 @@ fn a_correlated_comprehension_over_a_mapped_binding_in_a_group_loop() {
                 h = [y * 10 for y in g if y != 4]
                 out << [sum([y for y in h if y < x]) for x in h if x > 20]
         "#},
-        "[[], [2 -> 0, 4 -> 30], [5 -> 0, 6 -> 60, 7 -> 130]]",
+        "[[], [2: 0, 4: 30], [5: 0, 6: 60, 7: 130]]",
     );
 }
 
@@ -2129,46 +3180,46 @@ fn a_correlated_comprehension_over_a_mapped_binding_in_a_group_loop() {
     for i in [1, 2]:
         for j in [z + i for z in [1, 2, 3] if z > i]:
             out << j
-"#}, "[(_0: 0, _1: 1) -> 3, (_0: 0, _1: 2) -> 4, (_0: 1, _1: 2) -> 5]")]
+"#}, "[(_0: 0, _1: 1): 3, (_0: 0, _1: 2): 4, (_0: 1, _1: 2): 5]")]
 #[case::rows_reading_the_inner_variable(indoc! {r#"
     out = test_sink()
     for i in [1, 2]:
         for j in [z for z in [1, 2, 3] if z > i]:
             out << [v for v in [1, 2, 3] if v > j]
-"#}, "[(_0: 0, _1: 1) -> [2 -> 3], (_0: 0, _1: 2) -> [], (_0: 1, _1: 2) -> []]")]
+"#}, "[(_0: 0, _1: 1): [2: 3], (_0: 0, _1: 2): [], (_0: 1, _1: 2): []]")]
 #[case::rows_over_an_inner_source_reading_the_outer(indoc! {r#"
     out = test_sink()
     for i in [1, 2]:
         for j in [z + i for z in [1, 2, 3] if z > i]:
             out << [v for v in [1, 2, 3, 4, 5] if v > j]
-"#}, "[(_0: 0, _1: 1) -> [3 -> 4, 4 -> 5], (_0: 0, _1: 2) -> [4 -> 5], (_0: 1, _1: 2) -> []]")]
+"#}, "[(_0: 0, _1: 1): [3: 4, 4: 5], (_0: 0, _1: 2): [4: 5], (_0: 1, _1: 2): []]")]
 #[case::an_aggregate_per_row(indoc! {r#"
     out = test_sink()
     for i in [1, 2]:
         for j in [z for z in [1, 2, 3] if z > i]:
             out << sum([v for v in [1, 2, 3] if v > j])
-"#}, "[(_0: 0, _1: 1) -> 3, (_0: 0, _1: 2) -> 0, (_0: 1, _1: 2) -> 0]")]
+"#}, "[(_0: 0, _1: 1): 3, (_0: 0, _1: 2): 0, (_0: 1, _1: 2): 0]")]
 #[case::a_third_loop_over_independent_keys(indoc! {r#"
     out = test_sink()
     for i in [1, 2]:
         for j in [z for z in [1, 2, 3] if z > i]:
             for k in [1, 2]:
                 out << j + k
-"#}, "[(_0: 0, _1: 1, _2: 0) -> 3, (_0: 0, _1: 1, _2: 1) -> 4, (_0: 0, _1: 2, _2: 0) -> 4, (_0: 0, _1: 2, _2: 1) -> 5, (_0: 1, _1: 2, _2: 0) -> 4, (_0: 1, _1: 2, _2: 1) -> 5]")]
+"#}, "[(_0: 0, _1: 1, _2: 0): 3, (_0: 0, _1: 1, _2: 1): 4, (_0: 0, _1: 2, _2: 0): 4, (_0: 0, _1: 2, _2: 1): 5, (_0: 1, _1: 2, _2: 0): 4, (_0: 1, _1: 2, _2: 1): 5]")]
 #[case::a_chain_of_three_dependent_loops(indoc! {r#"
     out = test_sink()
     for i in [1, 2]:
         for j in [z for z in [1, 2, 3] if z > i]:
             for k in [w for w in [1, 2, 3, 4] if w > j]:
                 out << k
-"#}, "[(_0: 0, _1: 1, _2: 2) -> 3, (_0: 0, _1: 1, _2: 3) -> 4, (_0: 0, _1: 2, _2: 3) -> 4, (_0: 1, _1: 2, _2: 3) -> 4]")]
+"#}, "[(_0: 0, _1: 1, _2: 2): 3, (_0: 0, _1: 1, _2: 3): 4, (_0: 0, _1: 2, _2: 3): 4, (_0: 1, _1: 2, _2: 3): 4]")]
 #[case::rows_under_three_dependent_loops(indoc! {r#"
     out = test_sink()
     for i in [1, 2]:
         for j in [z for z in [1, 2, 3] if z > i]:
             for k in [w for w in [1, 2, 3, 4] if w > j]:
                 out << [v for v in [1, 2, 3, 4, 5] if v > k]
-"#}, "[(_0: 0, _1: 1, _2: 2) -> [3 -> 4, 4 -> 5], (_0: 0, _1: 1, _2: 3) -> [4 -> 5], (_0: 0, _1: 2, _2: 3) -> [4 -> 5], (_0: 1, _1: 2, _2: 3) -> [4 -> 5]]")]
+"#}, "[(_0: 0, _1: 1, _2: 2): [3: 4, 4: 5], (_0: 0, _1: 1, _2: 3): [4: 5], (_0: 0, _1: 2, _2: 3): [4: 5], (_0: 1, _1: 2, _2: 3): [4: 5]]")]
 #[case::a_chain_of_four_dependent_loops(indoc! {r#"
     out = test_sink()
     for i in [1, 2]:
@@ -2176,14 +3227,14 @@ fn a_correlated_comprehension_over_a_mapped_binding_in_a_group_loop() {
             for k in [w for w in [1, 2, 3, 4] if w > j]:
                 for m in [u for u in [1, 2, 3, 4, 5] if u > k]:
                     out << m
-"#}, "[(_0: 0, _1: 1, _2: 2, _3: 3) -> 4, (_0: 0, _1: 1, _2: 2, _3: 4) -> 5, (_0: 0, _1: 1, _2: 3, _3: 4) -> 5, (_0: 0, _1: 2, _2: 3, _3: 4) -> 5, (_0: 1, _1: 2, _2: 3, _3: 4) -> 5]")]
+"#}, "[(_0: 0, _1: 1, _2: 2, _3: 3): 4, (_0: 0, _1: 1, _2: 2, _3: 4): 5, (_0: 0, _1: 1, _2: 3, _3: 4): 5, (_0: 0, _1: 2, _2: 3, _3: 4): 5, (_0: 1, _1: 2, _2: 3, _3: 4): 5]")]
 #[case::only_the_third_loop_dependent(indoc! {r#"
     out = test_sink()
     for i in [1, 2]:
         for j in [1, 2]:
             for k in [w for w in [1, 2, 3, 4] if w > i + j]:
                 out << k
-"#}, "[(_0: 0, _1: 0, _2: 2) -> 3, (_0: 0, _1: 0, _2: 3) -> 4, (_0: 0, _1: 1, _2: 3) -> 4, (_0: 1, _1: 0, _2: 3) -> 4]")]
+"#}, "[(_0: 0, _1: 0, _2: 2): 3, (_0: 0, _1: 0, _2: 3): 4, (_0: 0, _1: 1, _2: 3): 4, (_0: 1, _1: 0, _2: 3): 4]")]
 fn a_feed_under_a_dependent_nest(#[case] source: &str, #[case] expected: &str) {
     check_sink(source, expected);
 }
@@ -2198,14 +3249,14 @@ fn a_feed_under_a_dependent_nest(#[case] source: &str, #[case] expected: &str) {
     out = test_sink()
     for r in [1, 2]:
         out << box([v for v in [1, 2, 3] if v > r])
-"#}, "[[1 -> 2, 2 -> 3], [2 -> 3]]")]
+"#}, "[[1: 2, 2: 3], [2: 3]]")]
 #[case::read_by_a_comprehension(indoc! {r#"
     o: Feed(_)
     for r in [1, 2]:
         o << box([v for v in [1, 2, 3] if v > r])
     out = test_sink()
     out << sum([sum(b) for b in o])
-"#}, "[() -> 8]")]
+"#}, "[(): 8]")]
 #[case::read_by_a_loop(indoc! {r#"
     o: Feed(_)
     for r in [1, 2]:
@@ -2219,7 +3270,7 @@ fn a_feed_under_a_dependent_nest(#[case] source: &str, #[case] expected: &str) {
     for r in [1, 2]:
         n = r + 1
         out << box([v for v in [1, 2, 3, 4] if v > n])
-"#}, "[[2 -> 3, 3 -> 4], [3 -> 4]]")]
+"#}, "[[2: 3, 3: 4], [3: 4]]")]
 #[case::filtered_through_a_binding_and_read(indoc! {r#"
     o: Feed(_)
     for r in [1, 2]:
@@ -2227,25 +3278,25 @@ fn a_feed_under_a_dependent_nest(#[case] source: &str, #[case] expected: &str) {
         o << box([v for v in [1, 2, 3, 4] if v > n])
     out = test_sink()
     out << sum([sum(b) for b in o])
-"#}, "[() -> 11]")]
+"#}, "[(): 11]")]
 fn boxed_rows_fed_from_a_loop(#[case] source: &str, #[case] expected: &str) {
     check_sink(source, expected);
 }
 
 /// A loop over rows feeds a filtered comprehension over each row beside an aggregate of the row,
-/// in a tuple or a record. The row's type quotes the pairing that reads the row twice, whose
+/// in a tuple or a record. The row's type holds the pairing that reads the row twice, whose
 /// type binds the loop's variable as the row's own type does.
 #[rstest]
 #[case::in_a_tuple(indoc! {r#"
     out = test_sink()
     for g in [[1, 2, 3], [4, 5, 6]]:
         out << ([z for z in g if z > 1], sum(g))
-"#}, "[(_0: [1 -> 2, 2 -> 3], _1: 6), (_0: [4, 5, 6], _1: 15)]")]
+"#}, "[(_0: [1: 2, 2: 3], _1: 6), (_0: [4, 5, 6], _1: 15)]")]
 #[case::in_a_record(indoc! {r#"
     out = test_sink()
     for g in [[1, 2, 3], [4, 5, 6]]:
         out << (kept=[z for z in g if z > 1], n=sum([z for z in g if z < 3]))
-"#}, "[(kept: [1 -> 2, 2 -> 3], n: 3), (kept: [4, 5, 6], n: 0)]")]
+"#}, "[(kept: [1: 2, 2: 3], n: 3), (kept: [4, 5, 6], n: 0)]")]
 fn a_loop_over_rows_feeds_a_filtered_comprehension_beside_an_aggregate(
     #[case] source: &str,
     #[case] expected: &str,
@@ -2265,7 +3316,7 @@ fn a_loop_over_rows_feeds_a_filtered_comprehension_beside_an_aggregate(
     out = test_sink()
     for g in [box([1, 2, 3]), box([4, 5])]:
         out << [x for x in g if x > 1]
-"#}, "[[1 -> 2, 2 -> 3], [4, 5]]")]
+"#}, "[[1: 2, 2: 3], [4, 5]]")]
 #[case::each_row_filtered_by_its_element(indoc! {r#"
     out = test_sink()
     for g in [box([1, 2, 3]), box([4, 5])]:
@@ -2275,7 +3326,7 @@ fn a_loop_over_rows_feeds_a_filtered_comprehension_beside_an_aggregate(
     out = test_sink()
     for g in [box([1, 2, 3]), box([4, 5])]:
         out << [sum([y for y in g if y > x]) for x in g if x > 1]
-"#}, "[[1 -> 3, 2 -> 0], [5, 0]]")]
+"#}, "[[1: 3, 2: 0], [5, 0]]")]
 #[case::rows_filtered_to_empty_each_filtered_by_its_element(indoc! {r#"
     out = test_sink()
     for g in [box([1, 2, 3]), box([4, 5])]:
@@ -2285,20 +3336,20 @@ fn a_loop_over_rows_feeds_a_filtered_comprehension_beside_an_aggregate(
     out = test_sink()
     for g in [box([1, 2, 3]), box([4, 5])]:
         out << [z * 2 for z in [y for y in g if y > 1]]
-"#}, "[[1 -> 4, 2 -> 6], [8, 10]]")]
+"#}, "[[1: 4, 2: 6], [8, 10]]")]
 #[case::through_a_definition(indoc! {r#"
     def big(g):
         [z * 2 for z in g if z > 1]
     out = test_sink()
     for g in [box([1, 2, 3]), box([4, 5])]:
         out << big(g)
-"#}, "[[1 -> 4, 2 -> 6], [8, 10]]")]
+"#}, "[[1: 4, 2: 6], [8, 10]]")]
 #[case::over_a_binding_in_the_loop(indoc! {r#"
     out = test_sink()
     for g in [box([1, 2, 3]), box([4, 5])]:
         h = [y for y in g if y > 1]
         out << [z * 2 for z in h]
-"#}, "[[1 -> 4, 2 -> 6], [8, 10]]")]
+"#}, "[[1: 4, 2: 6], [8, 10]]")]
 fn a_loop_over_boxed_rows_feeds_each_rows_comprehension(
     #[case] source: &str,
     #[case] expected: &str,
@@ -2317,7 +3368,7 @@ fn a_loop_over_boxed_rows_feeds_each_rows_comprehension(
     for r in [1, 2]:
         t += r
         out << [v for v in [1, 2, 3] if v > r]
-"#}, "[[1 -> 2, 2 -> 3], [2 -> 3]]")]
+"#}, "[[1: 2, 2: 3], [2: 3]]")]
 #[case::fed_under_a_condition(indoc! {r#"
     t := 0
     out = test_sink()
@@ -2325,7 +3376,7 @@ fn a_loop_over_boxed_rows_feeds_each_rows_comprehension(
         t += r
         if r > 1:
             out << [v for v in [1, 2, 3] if v > r]
-"#}, "[1 -> [2 -> 3], 2 -> []]")]
+"#}, "[1: [2: 3], 2: []]")]
 #[case::rows_reading_both_loops_of_a_nest(indoc! {r#"
     t := 0
     out = test_sink()
@@ -2333,7 +3384,7 @@ fn a_loop_over_boxed_rows_feeds_each_rows_comprehension(
         for j in [1, 2]:
             t += j
             out << [v for v in [1, 2, 3, 4] if v > i + j]
-"#}, "[(_0: 0, _1: 0) -> [2 -> 3, 3 -> 4], (_0: 0, _1: 1) -> [3 -> 4], (_0: 1, _1: 0) -> [3 -> 4], (_0: 1, _1: 1) -> []]")]
+"#}, "[(_0: 0, _1: 0): [2: 3, 3: 4], (_0: 0, _1: 1): [3: 4], (_0: 1, _1: 0): [3: 4], (_0: 1, _1: 1): []]")]
 fn a_feed_under_a_loop_writing_a_mutable_variable(#[case] source: &str, #[case] expected: &str) {
     check_sink(source, expected);
 }
@@ -2350,7 +3401,7 @@ fn a_feed_under_a_loop_writing_a_mutable_variable(#[case] source: &str, #[case] 
     if n > 5:
         out << n
     out << 0
-"}, "[`out<<(()) -> 6, `out<<#1(()) -> 0]")]
+"}, "[`out<<(()): 6, `out<<#1(()): 0]")]
 #[case::in_a_later_loop(indoc! {"
     out = test_sink()
     n := 0
@@ -2359,7 +3410,7 @@ fn a_feed_under_a_loop_writing_a_mutable_variable(#[case] source: &str, #[case] 
     for r in [1, 2, 3]:
         if r * n > 7:
             out << r
-"}, "[1 -> 2, 2 -> 3]")]
+"}, "[1: 2, 2: 3]")]
 fn a_feed_under_a_condition_on_a_final_value(#[case] source: &str, #[case] expected: &str) {
     check_sink(source, expected);
 }
@@ -2378,7 +3429,7 @@ fn a_feed_under_a_condition_on_a_final_value(#[case] source: &str, #[case] expec
     out
 "})]
 #[case::a_block_value(indoc! {"
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     out: Feed(_)
     for r in [1, 2, 3]:
         x = with begin():
@@ -2433,7 +3484,7 @@ fn a_channel_states_a_condition_it_can(
         .find(channel)
         .unwrap_or_else(|| panic!("the channel is `{channel}…`:\n{text}"))..];
     assert_eq!(
-        out.contains("≫ variant_project(`fired)"),
+        out.contains("}) ▷ variant_project(`fired)"),
         gated,
         "the channel gates its values exactly when its condition reads a recursive value:\n{text}"
     );
@@ -2457,7 +3508,7 @@ fn a_channel_states_a_condition_it_can(
     sum(ys) + sum(zs)
 "}, 23757)]
 #[case::the_value_written_in_a_block(indoc! {"
-    t: Mut(Int, Txn) := 0
+    t: Cell(Int) := 0
     ys: Feed(_)
     zs: Feed(_)
     for x in [1, 2]:
@@ -2494,7 +3545,7 @@ fn a_channel_states_a_condition_it_can(
     sum(ys) + t
 "}, 80)]
 #[case::under_a_condition_reading_the_binding_in_a_block(indoc! {"
-    t: Mut(Int, Txn) := 0
+    t: Cell(Int) := 0
     ys: Feed(_)
     for x in [1, 2, 3]:
         with begin():
@@ -2553,25 +3604,64 @@ fn a_channel_states_a_condition_it_can(
     sum(ys) + s
 "}, 33)]
 fn a_feed_in_a_writing_branch_shares_its_bindings(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// A row fed through a `Feed` parameter, computed by a refined operation over the read of an
 /// accumulator the caller's loop writes. The tap carries the row at the parameter's value type,
 /// which reads no argument of the call.
 ///
-/// The unannotated variant is pinned on its failure as a known gap: the contribution's bound
-/// leaves the scope of the tuple parameter the parameters lower to. Under a loop of the `def`,
-/// the tap collection is typed from the feed's row lifted through that loop's level.
+/// An unannotated place parameter projected from the argument tuple contributes outside that
+/// tuple's binder. Under a loop of the `def`, the tap collection lifts the stored row through
+/// that level.
 #[rstest]
 #[case::annotated(indoc! {r#"
     def emit(v: Int, out: Feed(Int)):
         out << v ^+ 1
 "#})]
-#[should_panic(expected = "the bound left its binder's scope without a mediating discharge")]
 #[case::unannotated(indoc! {r#"
-    def emit(v, out):
+    def emit(v, out: Feed(_)):
         out << v ^+ 1
+"#})]
+#[case::unannotated_value(indoc! {r#"
+    def emit(v, out: Feed(Int)):
+        out << v ^+ 1
+"#})]
+#[case::unannotated_place(indoc! {r#"
+    def emit(v: Int, out: Feed(_)):
+        out << v ^+ 1
+"#})]
+#[case::inferred_row(indoc! {r#"
+    def emit(v: Int, out: Feed(_)):
+        out << v ^+ 1
+"#})]
+#[case::unannotated_feed_first(indoc! {r#"
+    def emit(out: Feed(_), v):
+        out << v ^+ 1
+"#})]
+#[case::aliased_unannotated_place(indoc! {r#"
+    def emit(v, out: Feed(_)):
+        alias = out
+        out << v ^+ 1
+"#})]
+#[case::tuple_call_argument(indoc! {r#"
+    def append(handle: Feed(Int), packed):
+        value, unused = packed
+        handle << value ^+ 1
+    def emit(v, out: Feed(_)):
+        append(&out, (v, 0))
+"#})]
+#[case::record_call_argument(indoc! {r#"
+    def append(handle: Feed(Int), packed):
+        handle << packed.value ^+ 1
+    def emit(v, out: Feed(_)):
+        append(&out, (value=v))
+"#})]
+#[case::forwarded_unannotated_place(indoc! {r#"
+    def append(v, out: Feed(_)):
+        out << v ^+ 1
+    def emit(v, out: Feed(_)):
+        append(v, &out)
 "#})]
 #[case::feed_first(indoc! {r#"
     def emit(out: Feed(Int), v: Int):
@@ -2584,9 +3674,9 @@ fn a_feed_in_a_writing_branch_shares_its_bindings(#[case] code: &str, #[case] ex
 "#})]
 fn refined_read_fed_through_a_feed_parameter(#[case] def: &str) {
     let call = if def.contains("emit(out") {
-        "emit(out, x)"
+        "emit(&out, x)"
     } else {
-        "emit(x, out)"
+        "emit(x, &out)"
     };
     let program = format!(
         "{def}\n{}",
@@ -2600,7 +3690,41 @@ fn refined_read_fed_through_a_feed_parameter(#[case] def: &str) {
         "#}
         .replace("CALL", call),
     );
-    check_tile(&program, Tile::Scalar(ColumnValue::Ints(vec![6])))
+    check_tile(&program, Tile::Scalar(ColumnValue::ints(vec![6])))
+}
+
+#[test]
+fn a_collection_fed_through_an_inferred_parameter_keeps_its_domain() {
+    check_scalar(
+        indoc! {r#"
+            def emit(v, out: Feed(_)):
+                out << [k for k in [1, 2, 3] if k > 1]
+            out: Feed(_)
+            for i in [1, 2, 3]:
+                emit(i, &out)
+            sum([sum(row) for row in out])
+        "#},
+        Value::int(15),
+    );
+}
+
+#[rstest]
+#[case::direct("out")]
+#[case::alias("alias")]
+#[case::tuple("tuple_alias")]
+fn an_inferred_feed_parameter_does_not_join_varying_collection_domains(#[case] target: &str) {
+    let program = indoc! {r#"
+        def emit(v, out: Feed(_)):
+            alias = out
+            packed = (out, 0)
+            tuple_alias = packed.0
+            TARGET << [k for k in [1, 2, 3] if k > v]
+        out: Feed(_)
+        emit(1, &out)
+        out
+    "#}
+    .replace("TARGET", target);
+    check_compile_error(&program, if target == "out" { "depend on" } else { "feed" });
 }
 
 /// A row computed by a refined operation over the read of an accumulator, fed from a loop
@@ -2619,6 +3743,184 @@ fn refined_read_fed_from_a_nested_loop() {
                 x += 1
             sum(out)
         "},
-        Value::Int(96),
+        Value::int(96),
+    );
+}
+
+#[rstest]
+#[case::mixed(2, 18)]
+#[case::every_group(0, 20)]
+#[case::no_groups(10, 0)]
+#[timeout(Duration::from_secs(10))]
+fn a_nested_feed_filter_reads_each_groups_elements(#[case] limit: i64, #[case] expected: i64) {
+    check_scalar(
+        &formatdoc! {r"
+            out: Feed(_)
+            for i in [1, 2]:
+                for g in groupby([1, 2, 3, 4], \x -> x // 2):
+                    if sum(g) > {limit}:
+                        out << sum(g)
+            sum(out)
+        "},
+        Value::int(expected),
+    );
+}
+
+#[test]
+fn inferred_feed_rows_survive_nested_branches_and_calls() {
+    check_scalar(
+        indoc! {r#"
+            def emit(v: Int, out: Feed(Int)):
+                out << v ^+ 1
+            x := 0
+            out: Feed(_)
+            for i in [1, 2, 3]:
+                emit(x, &out)
+                for j in [10, 20]:
+                    if j > 10:
+                        out << x ^+ 1
+                    else:
+                        out << x ^+ j
+                x += 1
+            sum(out)
+        "#},
+        Value::int(45),
+    );
+}
+
+#[test]
+fn inferred_feed_rows_keep_nested_payload_domains() {
+    check_scalar(
+        indoc! {r#"
+            x := 0
+            out: Feed(_)
+            for i in [1, 2, 3]:
+                for j in [0, 1]:
+                    out << [k for k in [1, 2, 3] if k > i]
+                x += 1
+            sum([sum(row) for row in out]) + x
+        "#},
+        Value::int(19),
+    );
+}
+
+#[test]
+fn inferred_feed_rows_keep_a_shared_filtered_binding_in_a_branch() {
+    check_scalar(
+        indoc! {r#"
+            source = [1, 2, 3]
+            total := 0
+            out: Feed(_)
+            for i in [1, 2, 3]:
+                if i > 1:
+                    kept = [k for k in source if k > i]
+                    out << kept
+                    total += sum(kept)
+            sum([sum(row) for row in out]) + total
+        "#},
+        Value::int(6),
+    );
+}
+
+/// The inner generator and its payload both depend on the positions around them.
+#[test]
+fn correlated_inner_payload_preserves_its_dependent_domains() {
+    check_scalar(
+        indoc! {r#"
+            source = [1, 2, 3]
+            x := 0
+            out: Feed(_)
+            for i in [1, 2, 3]:
+                for j in [k for k in source if k >= i]:
+                    out << [z for z in source if z > j]
+                x += 1
+            sum([sum(row) for row in out]) + x
+        "#},
+        Value::int(14),
+    );
+}
+
+#[rstest]
+#[case::mapped_inner_source(indoc! {r#"
+    source = [1, 2, 3]
+    x := 0
+    out: Feed(_)
+    for i in [1, 2, 3]:
+        for j in [k + i for k in source if k >= i]:
+            out << [z for z in [1, 2, 3, 4, 5] if z > j]
+        x += 1
+    sum([sum(row) for row in out]) + x
+"#}, 34)]
+#[case::three_dependent_loops(indoc! {r#"
+    source = [1, 2, 3, 4]
+    x := 0
+    out: Feed(_)
+    for i in [1, 2]:
+        for j in [k for k in source if k >= i]:
+            for h in [k for k in source if k > j]:
+                out << [z for z in source if z > h]
+        x += 1
+    sum([sum(row) for row in out]) + x
+"#}, 21)]
+#[case::empty_inner_sources(indoc! {r#"
+    source = [1, 2, 3]
+    x := 0
+    out: Feed(_)
+    for i in [4, 5]:
+        for j in [k for k in source if k >= i]:
+            out << [z for z in source if z > j]
+        x += 1
+    sum([sum(row) for row in out]) + x
+"#}, 2)]
+fn correlated_inner_payload_keeps_mapped_and_nested_domains(
+    #[case] program: &str,
+    #[case] expected: i64,
+) {
+    check_scalar(program, Value::int(expected));
+}
+
+#[rstest]
+#[case::loop_body(indoc! {r#"
+    for unused in [0]:
+        connect()
+"#})]
+#[case::transaction_body(indoc! {r#"
+    with begin():
+        connect()
+"#})]
+fn a_called_definition_cannot_escape_its_statement_scope(#[case] call: &str) {
+    let code = formatdoc! {r#"
+        out: Feed(Int)
+        def connect():
+            out <<= [1]
+        {call}
+        sum(out)
+    "#};
+    check_compile_error(&code, "<<= must occur as a top-level statement");
+}
+
+#[test]
+fn a_place_cannot_store_a_nominal_writer_payload() {
+    check_compile_error(
+        indoc! {r#"
+        type Callback:
+            new(call: () => Int causes Write(*))
+        out: Feed(Callback)
+        0
+    "#},
+        "inside a place",
+    );
+}
+
+/// A feed channel read at two list elements stays bound once: inlining moves no definiens that
+/// declares a channel into list elements (`does_something` in `ccl/inline.rs`), since each copy
+/// would be a channel of its own. The literal then reaches op-conversion holding the binder, which
+/// it rejects as a computation in a list element position.
+#[test]
+fn a_feed_channel_read_at_two_list_elements_is_not_moved_into_them() {
+    check_compile_error(
+        "x: Feed(_); x << 5; [x, x]",
+        "a collection-valued list element must be written out as a list literal, \
+         but this one is a computation: x",
     );
 }

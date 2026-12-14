@@ -1,7 +1,7 @@
 # Nominal types
 
 How the compiler implements
-[chl-spec.md, "6.8 Nominal types and methods [Decided]"](../../../docs/chl-spec.md#68-nominal-types-and-methods-decided).
+[chl-spec.md, "6.8 Nominal types and methods"](../../../docs/chl-spec.md#68-nominal-types-and-methods).
 
 A `type` declaration lowers to a `NominalDecl` (`ccl/nominal.rs`), and an application of it is
 `Type::Nominal(decl, args)`. Inference relates two applications of one declaration argument by
@@ -74,10 +74,10 @@ An invariant parameter is one of two `Variance`s, which a join treats differentl
   occurrence reads (`nominal::sides`).
 
 This is the polar treatment of an invariant constructor in subtyping inference with lazy joins: a
-join of `Cell(Int@1)` and `Cell(Int@2)` is the application whose output side is their join, `Int`,
-and whose input side is their meet, which both arms are subtypes of. Equating the two arms'
-arguments instead would need a join computed when the bounds are recorded, which the solver does
-not do.
+join of `Transform(Int@1)` and `Transform(Int@2)` is the application whose output side is their
+join, `Int`, and whose input side is their meet, which both arms are subtypes of. Equating the two
+arms' arguments instead would need a join computed when the bounds are recorded, which the solver
+does not do.
 
 ### Family parameters
 
@@ -114,6 +114,9 @@ parameter.
   so the terms name their binders, and closes the result.
 - **Variance counts each application as an occurrence of its parameter.** A family's domains are
   equality positions, and its body stands where the family does.
+- **A `requires` clause on the declaration states what every application requires of its
+  arguments**, a family's values included
+  ([type-parameters.md, "Requirements of a type declaration"](type-parameters.md#requirements-of-a-type-declaration)).
 
 ---
 
@@ -131,13 +134,48 @@ alias may name a nominal type and a constructor's parameter type may name an ali
 An error in either step leaves the module unlowered, as a module-syntax refusal does. Every use
 of a declaration that failed would otherwise report a second error.
 
+After the module's traits are declared, `declare_nominal_requirements` lowers each nominal type's
+`requires` clause over its parameters. The clause can name the module's traits. Associated functions
+and constructor bindings are lowered after the requirements are recorded.
+Nominal applications in earlier constructor payloads, aliases and trait signatures are retained
+in `pending_nominal_applications` and checked after the module's instances are declared.
+
 A declaration stands only at a module's top level, so the table of declarations
 (`LoweringContext::nominal_types`) is never snapshotted. A `type` statement in any other block is
 refused where `lower_middle_stmt` meets it. At the top level it binds no value and lowers to
 nothing.
 
 A type name resolves after the base types and the aliases in scope. `N` and `N(𝐴…)` lower to
-`Type::Nominal`, and the number of arguments must match the declaration's parameters.
+`Type::Nominal`, and their written arguments match the declaration's written parameters.
+
+### Anonymous parameters
+
+An omitted argument of a nominal application in a constructor type introduces an ordinary
+anonymous type parameter of the containing declaration. Each occurrence of an omission binds
+a different parameter, even when the occurrence comes through a type alias. Neither inference
+nor variance has a separate rule for anonymous parameters.
+
+`NominalDecl::declared_params` holds the parameters from the declaration head.
+`NominalDecl::params` adds the anonymous suffix. It settles no later than the declaration's
+definition (`NominalDecl::define_in`), and reading it earlier panics. Lowering reads the declared
+parameters before that: the written arity (`written_params`), the arguments a written application
+supplies, and family index types, which name only declared parameters. A module's interface writes
+a nominal type's anonymous arguments after its written ones, past a `;`, and a declaration's head
+its anonymous parameters the same way (`chl_print::chl_type_in`, `NominalMember::written`).
+
+An application lowered while the declarations are being defined carries only its supplied
+arguments. After the dependencies of a declaration are defined, `complete_omitted_arguments`
+fills the missing arguments in its constructors with fresh `TypeParam::anonymous` parameters,
+then `define` computes their variances. This also handles an application of a nominal declaration
+that itself gained anonymous parameters. Type aliases retain the omitted suffix for use at
+another declaration. In ordinary type annotations the missing arguments become inference holes.
+The declaration does not generalize explicit holes. Family index types have no omitted nominal
+arguments; an index type can instead be a named parameter of the declaration.
+
+An instance head fills omitted nominal arguments with anonymous instance variables. A comparison
+head names one type twice and shares its variables between the two operands. The comparison
+checker collects the conditions on these variables as it checks constructor payloads
+(`compares_by_value_given`). Named variables require written conditions.
 
 ### Constructors
 
@@ -209,9 +247,12 @@ The single-constructor form also binds `N::extract`, the function
 `associated_defs` reads the associated functions a statement declares, `def N::f(…)` or each
 `def f(…)` of `impl N(𝑃…):`, a `pub def` as its `def`. `lower_associated_def` lowers each as a
 `def` named `N::f`, bound where the statement stands, as a module function is. A block's `def`s take
-its type parameters before their own. A method's `self` without an annotation is annotated
-`N(𝑃…)`, the declaration at the block's parameters. Outside a block a parameterised type's method
-annotates its `self`. `N::f` in an expression names the binding, and `N::f(𝑎…)` applies it.
+its type parameters before their own. For an unannotated `self`, `ParameterList` carries the
+nominal receiver's value type, `N(𝑃…)`. The ordinary parameter lowering chooses value or
+borrow mode from the body, then uses that type as the value or the content type of the place.
+An explicit `Mut(N(𝑃…))` annotation states a borrowed receiver. Outside a block a parameterised
+type's method annotates its `self`. `N::f` in an expression names the binding, and `N::f(𝑎…)`
+applies it.
 
 A block's functions reach each other in any order, so the block lowers to one
 `TypedExprNode::DefGroup` of them, in source order, whose binders scope over every definition and
@@ -226,10 +267,10 @@ method call anywhere in the module names every type declaring its method. It che
 its type: the type is declared in the module, the name is free in the type's namespace, which the
 constructors and `extract` share (`member`), and the function declares a value parameter. A
 repeated name is reported with its first declaration labelled. `self` is the first parameter, and
-its annotation is checked (`check_self_annotation`): a block's `self` and a type without
-parameters' take none, and outside a block a parameterised type's is the type at the function's own
-type parameters, each named once. An associated function stands at a module's top level, and one
-with a `Mut` parameter is refused.
+its annotation is checked (`check_self_annotation`) against the declaring type. Inside a block
+the receiver's value type has the block's parameters; outside a block it has the function's
+own type parameters, each named once. A `Mut` annotation is checked at its content type.
+An associated function stands at a module's top level.
 
 `associated_reach` refuses an associated function that reaches the module's state, a source, a value
 parameter without `const`, a member of a Module-typed parameter, or a member of a run the module
@@ -271,7 +312,11 @@ argument before its body is emitted, as a `let` binds its value, and a comprehen
 one: its element reads each binder's type from the source.
 `what_states_a_receivers_type_before_its_call` names each case. The first candidate of the head's
 declaration whose binding is in scope at the call replaces the placeholder (`Typing::binds`), and
-the application is emitted as any call of a `def`. Every copy of a type's method is one function,
+the application is emitted as any call of a `def`. A marked receiver or argument lowers to
+the same `Borrow` as an ordinary call. Dispatch uses the receiver's content type, while the
+application retains the place type for a marked receiver. The selected function retains the
+method call's site so inlining attributes each effect to its call.
+Every copy of a type's method is one function,
 since an associated function reaches nothing a run gives its module, so a run's copy and a shared
 import's are interchangeable. With none in scope, the first candidate lowering found is chosen, and
 it is unbound there, as a module function called above its `def` is. A copy linking added is never
@@ -326,36 +371,97 @@ statement collects the calls it defers (`Typing::open_method_calls`). At a `let`
 scheme carries (`display::scheme_obligations`), asking for an annotation on the receiver. A
 variable the scheme quantifies watches such a call's obligation, so each use would copy it and
 select its own method, making the definition polymorphic over every type declaring the method,
-which a trait states instead. A call the scheme does not carry waits with the enclosing
-definition's calls, at that definition's level and telescope, and its function's variable gets a
-variable of that level below it (`TraitObligation::pass_method_call`). The selected method's type
+which a trait states instead. So does a call whose receiver reaches, through variable bounds, no
+variable of the enclosing scope (`DeferredMethod::receiver_reaches_below`): only the definition's
+uses settle it, though no type of the scheme names it, as an element of `i::Elements` under
+`forall (k: K) (i: Iterable(V(k)))`, whose holes stand in the member family's bound. Any other call
+the scheme does not carry waits with the enclosing definition's calls, at that definition's level
+and telescope, and its function's variable gets a variable of that level below it
+(`TraitObligation::pass_method_call`). The selected method's type
 flows into that variable, which no use of the definition copies, so it reaches every use's copy. A
 monomorphic definition's waiting calls wait with the enclosing one's, a failed statement's report
 nothing, and the program's own are refused once emission ends.
 
-Coalescing replaces a waiting call's placeholder with the candidate its selected row reaches,
-before anything reads the node, and the use specializes as any use of a generalized definition
-does. No `Method` node survives inference. A method no type declares is a lowering error pointing at
-`(r.f)(…)`, the call of a field's function, and a position, `t.0(…)`, names no method.
+Coalescing replaces a waiting call's placeholder with the candidate its selected row reaches, before
+anything reads the node ([type-inference.md, "A call reads its obligation's
+answer"](type-inference.md#a-call-reads-its-obligations-answer)), and the use specializes as any use
+of a generalized definition does. No `Method` node survives inference. A method no type declares is
+a lowering error pointing at `(r.f)(…)`, the call of a field's function, and a position, `t.0(…)`,
+names no method.
 
-### The compiler-provided `Option`
+### `Option` in `std`
 
-`Option(T)` is a `NominalDecl` the compiler provides (`nominal::option`) at the path `std::Option`,
-with the constructors `none` and `some(T)`, the method `is_none`, and no source. Its constructor
-names are the tags the runtime builds when it answers a checked lookup (`V_NONE`, `V_SOME`), so a
-lookup's answer is a value of it. `LoweringContext::nominal_type` answers it for the name `Option`
-after the module's own declarations, and `Type::option_of` builds an application of it.
+`Option(T)` is the `type` that `stdlib/src/std.cambra` declares, with the constructors `none`
+and `some(T)`, the clause `requires Equatable(T, T)`, the methods `is_none`, `value` and
+`unwrap_or`, and an instance of `Equatable`. The prelude imports it, so every module outside the
+std root names it bare, and `NominalDecl::spelled` writes it bare. A message spells a member the
+prelude reaches the same way, `Option::some`, not `std::Option::some` (`chl_print`'s `spelling`).
 
-A member of `Option` is bound only where the module names it: a reference records it
-(`member_reference`), and `bind_constructors` binds the recorded ones, `is_none` as
-`λ 𝑜 : Option(𝑇) → match 𝑜 { Option::some(_) → false; Option::none → true }` (`bind_is_none`). A
-method call names every type that declares its method, because inference picks the candidate
-from the receiver's type, so any `.is_none()` call binds `Option::is_none`, even one whose
-receiver is a type declaring its own `is_none`. A module that names no member lowers as it would
-without the declaration. Its
-identity is its path, so every compilation, and every version of a reloaded program, names the
-same type. Its spans are empty, and lowering refuses the programs that would point a diagnostic at
-one: a declaration named `Option`, and an associated function of it.
+The compiler recognizes the declaration by its module path and name (`NominalDecl::is_option`).
+When `std` lowers, lowering records the declaration (`LoweringContext::std_option`) and
+asserts that its constructors are `none` and `some(T)`, the tags the runtime builds when it answers
+a checked lookup (`V_NONE`, `V_SOME`). The `lookup?` that `lower_subscript` builds for `c[k]`
+carries `(_ ⇒ Option(_))` as its type, and `emit_lookup_checked` reads the declaration from it. A
+module that declares its own `Option` shadows the prelude's name, and its lookups still answer
+`std`'s.
+
+The methods are CHL:
+
+- `value`, which `x!` calls, takes `{Option(T) where not _.is_none()}`, a refined `self`
+  (`docs/chl-spec.md`, "Associated functions and methods"). Its `match` has no arm for `none`,
+  which the refinement rules out (`type-inference.md`,
+  [Unreachable arms](type-inference.md#unreachable-arms)). `lower_unwrap` applies `std`'s
+  binding of it, through the qualifier that reaches `std`'s `Option` as a method call reaches a
+  foreign candidate (`std_option_member`), so a module that shadows `Option` still unwraps
+  `std`'s.
+- `unwrap_or` is `def Option::unwrap_or(R, T <: R, self: Option(T), fallback: R)`. The payload and
+  the default each have their own parameter, so a call does not equate their types. Only the
+  result's parameter lies above both.
+
+The refinements of `value`'s and `unwrap_or`'s results are the ones their `match` derives
+(`type-inference.md`, [Arm facts](type-inference.md#arm-facts)): neither states a result type.
+
+Linking drops each binding of a std module's shared import that nothing in the program reads
+(`drop_unread_std_imports`), so a program that names no member of `Option` holds none of
+`std`'s chain, and its tree is the one it would have without the prelude. Functions bound
+together, as an `impl` block's are, drop only when nothing reads any of them.
+
+### A constructed value states its constructor and payload
+
+Two builtins observe a value of any nominal type `N` in a refinement predicate:
+`ctor_is(N::c) : N(𝑃…) ⇒ Bool`, whether `c` built the value, and `ctor_payload(N::c) : N(𝑃…) ⇒ 𝑃ᶜ`,
+the argument `c` took. Neither is executed. The solver reads them as the value's constructor tag
+and as the path to its payload (`type-inference.md`,
+[A nominal value is reached through its tag and payloads](type-inference.md#a-nominal-value-is-reached-through-its-tag-and-payloads)).
+`ctor_payload` states nothing of a value another constructor built.
+
+`emit_nominal_ctor` refines each value it builds of a type that states its constructors
+(`nominal::states_constructors`) by `__elem ▷ ctor_is(N::c)` and, for a constructor that takes an
+argument, `(__elem ▷ ctor_payload(N::c)) == 𝑎` (`nominal::ctor_refinements`). `std`'s `Option`
+alone states its constructors (`NominalDecl::is_option`). The encoding, the arm facts and the
+coverage proof of a `match` hold for every nominal type (`type-inference.md`,
+[Arm facts](type-inference.md#arm-facts)). Trait
+selection and the passes after inlining do not yet read a refined value of any other type. The
+argument `𝑎` is stated only when it is a term (`smt::is_term`), as the arm facts and a `match`'s
+derived refinement state only terms: any other argument would copy a program into the type. The
+solver drops what it cannot read of a term, as it drops any antecedent outside its fragment.
+
+The payload is stated with `==`, which is `Equatable`'s, and a predicate can become a term
+(`compile_refinement_predicates`). `Option(T)` therefore requires `Equatable(T, T)`, which `std`
+states on the declaration: `type Option(T) requires Equatable(T, T)`. A constructor states
+its declaration's clause, so every call of `Option::some` is checked against it. A checked lookup
+builds an `Option(V)` without a constructor, and `emit_lookup_checked` requires `Equatable(V, V)`.
+`Unit` has an `Equatable` instance, which a `Set`'s lookup, answering `Option(Unit)`, needs. The
+requirement ties lookup to `Equatable`; a statement of the payload that needs no instance would lift
+it.
+
+In a refinement predicate, `Option`'s methods `is_none` and `value` read as `ctor_is(Option::none)`
+and `ctor_payload(Option::some)` (`predicate_reading`). The reading takes the place of the method's
+candidate in the call's `Method` node, so the call resolves by its receiver's type as any method
+call does, and another type's method of the same name changes nothing. A path to either function,
+`Option::is_none(_)`, reads the same (`predicate_reference`). `ctor_payload` has no domain
+refinement, so `_.value() == 3` is a predicate about any `Option`, where a call of `value` outside a
+predicate demands a `some`.
 
 ---
 
@@ -435,8 +541,10 @@ type twice and that every constructor's argument compares by value under its `re
 a written order. The instance goes in the program's `InstanceTable` with the others, which every
 check after inference reads.
 
-Lowering declares a module's traits after its types and before their associated functions, and its
-instances after those (`lower::traits`). An instance's `def`s lower where its `instance` statement
+Lowering defines a module's nominal types before declaring its traits, whose signatures may name
+those types. `declare_nominal_requirements` then lowers the nominal declarations' requirements,
+which may name those traits. Associated functions follow, and instances are declared after them
+(`lower::traits`). An instance's `def`s lower where its `instance` statement
 stands, each completed from the trait's signature at the instance's types: a missing annotation
 becomes the trait's type there, and one the `def` writes is compared with it. Each body reads the
 requirements the trait's clause names, at the instance's types, and those the block's clause names
@@ -493,7 +601,6 @@ refinements, so it refuses every variable whose type mentions a nominal type
 
 - A recursive declaration, one whose constructors' parameter types reach the declaration itself.
   Its representation would be an infinite type. Lowering refuses it at the declaration.
-- An associated function with a `Mut` parameter. Lowering refuses it at the parameter.
 - A refinement in a constructor's parameter type that names a binding other than a constant, or a
   constant whose value is a tuple, a record or a list, which a predicate does not hold yet. Lowering
   refuses it at the parameter type. A `const` parameter's value is known only once an import or a

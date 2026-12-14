@@ -32,6 +32,8 @@ export interface DrawNode {
 
 export interface DrawChip {
   id: number;
+  /** The input of the reading operator the constant fills, such as `fn`. */
+  role: string;
   /** The constant's type, which is the only thing its node carried. */
   text: string;
 }
@@ -129,10 +131,21 @@ export function drawGraphOf(pane: OperatorPane): DrawGraph {
     nodes.push(d);
     nodeById.set(n.nodeId, d);
   }
-  for (const n of pane.nodes) {
-    const host = chipOf.get(n.nodeId);
-    if (host === undefined) continue;
-    nodeById.get(host)?.chips.push({ id: n.nodeId, text: constantText(n) });
+  // In the order the reader holds its inputs, so a box lists its constants as
+  // its ports list its drawn inputs.
+  for (const reader of pane.nodes) {
+    const box = nodeById.get(reader.nodeId);
+    if (!box) continue;
+    for (const e of reader.inputs) {
+      // A chip's one reader holds one edge to it (`outDegree` counts edges),
+      // so each chip is pushed once.
+      if (chipOf.get(e.subscribed) !== reader.nodeId) continue;
+      box.chips.push({
+        id: e.subscribed,
+        role: roleLabel(e.role),
+        text: constantText(byId.get(e.subscribed)!),
+      });
+    }
   }
 
   // Follow a suppressed branch back to the producer it stood in front of,

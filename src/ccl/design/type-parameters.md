@@ -65,8 +65,10 @@ Each binding opens its `Poly` for itself, so two bindings annotated with one ali
 of their own. Only an opened parameter reaches the solver: `TypeParam::level` panics on a declared
 one, as normalization does on a declared parameter whose `Poly` is not open.
 
-A `Param`'s bound can hold inference variables whose bounds hold the `Param`. Arena teardown clears
-every variable's bounds, which breaks that cycle as it breaks the cycles among variables.
+A `Param`'s bound can hold inference variables whose bounds hold the `Param`. Those bounds are the
+run's solver's, so the cycle runs through its tables, as the cycles among variables do, and dropping
+the solver releases it
+([type-inference.md](type-inference.md#32-the-solver-who-owns-inference-variables)).
 
 ---
 
@@ -74,7 +76,7 @@ every variable's bounds, which breaks that cycle as it breaks the cycles among v
 
 The parser gives `Stmt::FunctionDef` a `type_params` field beside `params`, and a `requires` field.
 Type parameters stay out of `params` because the parameter count is the arity: it sizes the argument
-tuple and fixes how many lambdas a `Mut`-parameter function's chain has (`uncurry_params`).
+tuple (`lower_params`).
 
 `declare_type_params` declares each parameter in order as an alias of a declared `Type::Param`,
 after lowering its kind with the parameters before it in scope, and records it in the `Poly`. It
@@ -87,40 +89,66 @@ records the kind `TypeKind::Family`: the index types, then the bound on its valu
 `requires` clause states one, all as the kind's children. `LoweringContext::end_type_params`
 leaves both scopes.
 
-The bound is a requirement, `forall (k: K) V(k) <: U`, which `bound_family_values` reads off the
-clause after the parameters are declared and writes into the parameter's kind. `V` is a family
-parameter of the definition, applied to distinct binders of the `forall`, each ranging over its
-index type up to refinements, and `U` reads none of them; any other requirement under `forall` is
-refused. A family parameter's bound is a family itself:
+A `forall` requirement, `forall (k: K) R` or a parenthesized group, lowers through
+`lower_forall_requirement`, with the binders in scope under the spellings written, so `V(k)` reads
+them. Each requirement in the group is one of three forms, and any other is refused:
 
-- **`open_poly` opens it as `\k: K -> U`**, normalized under the binders, so a hole in `U` is a
-  variable that may read them, and the opened parameter's `bound` is that family.
+- **`V(k) <: U` bounds a family parameter's values** (`bound_family_value`). `V` is a family
+  parameter of the definition, applied to distinct binders of the `forall`, each ranging over its
+  index type up to refinements. The kind records the bound as the family `\k: K -> U`, closed over
+  the binders `V` is applied to.
+- **A trait requirement is quantified** (`lower_quantified_trait`). It is a `TraitRequirement`
+  whose `binders` are the `forall`'s, and its operands read them; one that reads none is refused.
+  Each associated type it gives a member parameter is a member **family**, `i::Elements`, a
+  `TypeParam::declared_family` over the binders' types whose kind is bounded at each value by the
+  trait's bound at the requirement's operands, and the requirement associates it applied to the
+  binders, `i::Elements(k)`. A hole in the bound stays a hole.
+- **`i::Elements <: U` bounds a member family's values** (`bound_quantified_member`), for an `i`
+  the same `forall` names.
+
+A bound reading a binder is refused. A quantified requirement's name is in scope in its `forall`
+only: `traits::named_requirement` refuses `i::f` and `i::Elements` elsewhere, since each names
+an instance per value. A family parameter's bound is a family itself:
+
+- **`open_poly` opens it at fresh binders**, normalized under them, so a hole in `U` is a variable
+  that may read them, and the opened parameter's `bound` is that family.
 - **An application `V(t)` meets another type as the bound at its terms**
   (`subst::family_bound_at`, `constrain_go`'s family-bound arm). A meet of the application and a
-  type above that applied bound is the application (`relate_params_by_bounds`).
+  type above that applied bound is the application. Otherwise, at a join or a meet with any other
+  contribution, including an application of the family at other terms, the application is
+  widened to that applied bound (`relate_params_by_bounds`), as a bounded parameter is below.
 - **Instantiating the scheme bounds the family's variable** at its own binders
-  (`subst::family_at_names`), among the bounds each use checks.
+  (`subst::family_at_names`), among the bounds each use checks, and so does each specialization
+  clone of the definition (`specialize_use`).
 
 A type-position `forall (T, U <: B) V` lowers through `lower_type_expr_or_poly`, which declares the
 parameters in an alias scope of its own and lowers `V` as the body. Only a `let` annotation
-(`lower_let_annotation`) and an alias's right-hand side lower through it, and a bounded `<:`
-polymorphic annotation, which the spec leaves **[Open]**, is refused. Every other position, nested
-ones included, lowers through `lower_type_expr`, which refuses a `Poly` whether written or reached
-through an alias.
+(`lower_let_annotation`) and an alias's right-hand side lower through it. A bounded `<:`
+polymorphic annotation is refused, as the spec leaves it **[Open]**. Every other type position,
+nested ones included, lowers through `lower_type_expr`, which refuses a `Poly` whether written or
+reached through an alias.
 
-A `def` with type parameters lowers through `lower_def` to a `let` annotated with a `Poly` over a
-`Hole` body: the lambda's own annotations already state the signature, and `emit_let` completes the
-hole from the lambda's type. The parameters are aliases over the whole definition, parameter
-annotations and `=>` result included, so the alias scope opens around `lower_function_body`
-rather than inside the body's block. `LoweringContext::type_params_in_scope` lets
-`pre_declare_type_aliases` refuse an alias in the body that would hide a parameter. A parameter that
-no value parameter's annotation names is refused after lowering, by walking the binders of the
-lambda chain `uncurry_params` builds.
+`lower_def` lowers a `def` with type parameters to a `let` annotated with a `Poly` over a `Hole`
+body. The lambda's annotations state the signature, and `emit_let` completes the hole from the
+lambda's type. The parameters are aliases over the whole definition, including parameter and
+result annotations, so the alias scope opens around `lower_function_body`.
+`LoweringContext::type_params_in_scope` lets `pre_declare_type_aliases` refuse a body alias that
+would hide a parameter. A parameter that no value parameter's annotation determines is refused
+after lowering, by walking the parameters of the definition's lambda (`lower_params`).
 
 A `requires` clause on a `def` or a `Poly` lowers into the `Poly`'s `requires`, as
 [Lowering requirements](#lowering-requirements) describes.
 
----
+### Requirements of a type declaration
+
+`lower_decl_requirements` lowers a nominal declaration's parameters and requirements into a scheme
+shared by its constructors and `extract`. Construction checks the requirements at the call's type
+arguments.
+
+`application_may_satisfy` rejects an annotation's application when its written arguments cannot
+meet the requirements for any choice of its holes. `imply_declaration_requirements` gives a
+definition the requirements of a nominal type that it applies directly to its own parameters.
+An explicit bound on the definition's family takes precedence over the inherited bound.
 
 ## Levels
 
@@ -142,7 +170,9 @@ so a parameter reaching it is caught here too.
 
 A refinement in an annotation binds its element at the refined base with each declared parameter
 replaced by the opened one (`Typing::refinement_domain`), since only an opened parameter reaches
-the solver.
+the solver. A polymorphic annotation's predicates are typed at the right-hand side's
+level, where its parameters were opened. The predicate's monomorphic element reads that opened
+parameter without instantiating it.
 
 `freshen_level` reports the level too, so `freshen_above` does not short-circuit past a type that
 mentions a parameter.
@@ -230,7 +260,7 @@ simplifying it (`refuse_param_joined_with_outer_variable`).
 
 ## Obligations under assumptions
 
-An obligation's candidates are its trait's **instances**, the trait's **product rule** if it has
+An obligation's candidates are its trait's **instances**, the trait's **comparison rule** if it has
 one ([type-inference.md, "A product is answered off the table"](type-inference.md#a-product-is-answered-off-the-table)),
 and its **assumptions**: the requirements of the `requires` clauses in scope where it is minted
 (`TraitObligation::assumptions`). `emit_let` puts a `Poly`'s requirements in scope over its
@@ -247,18 +277,46 @@ assumption's component, and the product matches it
 
 A contribution arriving at a position narrows every kind of candidate:
 
-| Contribution | Instances | Product rule | Assumptions |
+| Contribution | Instances | Comparison rule | Assumptions |
 | --- | --- | --- | --- |
 | a base | keep the rows with that base there | ruled out | keep the rows stating that base there |
 | a type parameter an assumption names there (`narrow_param`) | all dropped | ruled out | keep the rows naming it there |
 | any other type parameter | its bound is offered in its place; with no bound, `MissingRequirement` | as for the bound | as for the bound |
 | a product | all dropped | applied, or pending while an assumption states the product | keep the rows stating that product there |
 
+A **family application** `V(t)` an assumption names answers as a parameter does, through a
+quantified assumption (`narrow_family`): matching an application determines the binders its
+operand reads. Other binders remain quantified until contributions at other operands determine
+them. `forall (a: A, b: B) Addable(V(a), W(b))` is read at `V(x)` and `W(y)` collectively.
+Matching also reaches applications inside nominal arguments. Repeated occurrences of a binder
+must name the same term. Associated types are deposited once every binder is determined.
+The terms are read where the operand stands: a watch carried down a variable-to-variable edge
+records the edge's substitution (`TraitObligation::frames`), and an application arriving at the
+variable below is renamed through it before it is offered (`deliver_in_frame`), as a reset copy's
+redelivery renames what it reads.
+A variable standing for another with the same binders in scope, an extrusion proxy
+(`constrain::copy_watches`) or a specialization's copy (`scheme::freshen_watches`), is read in the
+original's frame (`TraitObligation::copy_frame`). A loop's group reached through a dependent
+application, `(__arg: K) ⇒ V(__arg)` discharged to the key, so arrives as `V(key)`.
+
+Every later application then arrives at the same terms or holds another value. Two applications at
+different terms have no join but the bound on the family's values, as two type parameters have
+none but their bounds. With no bound, one arriving at other terms is `ConstrainError::NoJoin`,
+reported as the incompatible lower bounds coalesce would find. With a bound, the operand is the
+bound, which the assumption does not describe, so an obligation reached by an application of a
+bounded family holds the answer read at its terms, per operand (`traits::Held`), rather than
+depositing it. An application at other terms offers the bound in its place, and the answer at one
+set of terms is deposited once every application has arrived (`settle_held_answers`): when the
+definition declaring the family closes, after its right-hand side and before its deferred method
+calls are closed (`Typing::close_poly`), and after a specialization's copies are
+redelivered. A definition with an emission error discards the answers for the families it
+declares. Its constraint graph can still name a binding whose definition failed.
+
 So a requirement covering an operator on a bounded parameter answers it before the bound does. The
 obligation fails when no candidate is left. A failure that leaves only assumptions reports what
 they accept: `operand 2 is Int, but the only type accepted there is T`.
 
-The product rule waits while an assumption states the product (`ProductRule::Pending`), and
+The comparison rule waits while an assumption states the product (`ComparisonRule::Pending`), and
 applies once none does. Applied, it would bound every operand by a product, which an assumption
 relating the product to a type parameter does not state: under `requires Equatable({T, U}, V)`,
 `a == b` with `b: V` is answered by the assumption, and the rule's bound would demand that `V` be
@@ -278,8 +336,9 @@ intersection cannot read.
 ### Lowering requirements
 
 `lower_named_requirements` resolves each requirement against the trait table
-(`lower_trait_type`): the name (`Trait::compiler_named`, or a trait the module declares), the
-operand count, and each associated type by name (`Trait::assoc_named`). Refinements are stripped
+(`lower_trait_type`): the name (a trait the module declares, or one a `use` name reaches, the
+prelude's included), the operand count, and each associated type by name (`Trait::assoc_named`).
+Refinements are stripped
 from every operand, since an instance matches a base whatever its refinements. A requirement states
 nothing of what its trait requires of every instance, so a definition under
 `requires Ranked(T, T)` that uses `Same(T, T)` states it too. A named requirement, `a: Area(S)`, is
@@ -293,7 +352,7 @@ parameters join its head's variables (`TraitInstance::params`), with their bound
 `TraitInstance::bounds`, which selection checks against the condition's settled associated types.
 `lower_requirements` lowers a clause that names none, an instance function's restated one.
 
-- **Products of one shape** are read through the product rule, the one instance a product
+- **Products of one shape** are read through the comparison rule, the one instance a product
   satisfies the trait by: the requirement states the trait of each field's components, paired by
   field name. `Equatable({T, U}, {V, W})` lowers to `Equatable(T, V)` and `Equatable(U, W)`.
 - **A product against a type parameter** is kept as written, since a use can instantiate the
@@ -336,7 +395,7 @@ declared. The bound holds in three places:
   before that member, so every bound names only parameters opened before it.
 
 The collection rule is a candidate beside the rows when a requirement is checked for
-satisfiability (`Trait::collection_rule_admits`), as it is at inference: a requirement of
+satisfiability (`Trait::structural_rule_admits`), as it is at inference: a requirement of
 `Iterable` on a type parameter is satisfiable by a structural collection whatever instances the
 module declares.
 
@@ -358,7 +417,9 @@ freshens the body, the bounds and the `requires` clause through one copy (`Insta
    the same cache.
 3. For each requirement of the scheme's `requires` clause, the arm calls `require_trait` over the
    substituted operands, then records `𝑜 <: 𝛼ₒ` from the obligation's associated variable `𝑜` to
-   the substituted associated type.
+   the substituted associated type. A quantified requirement is renamed to binders of the use's
+   own, which nothing it passes constrains, and its obligation is minted with them entered
+   (`require_stated`), so the use proves it with `k` abstract.
 
 A failure in 2 or 3 is blamed on the use, with a secondary label at the bound or the
 requirement as written
@@ -412,17 +473,32 @@ definition being checked alone, and `specialize_use` freshens such a clone with
 `FreshenLevel::Raise`, every level raised by the same amount, so the clone stands at the innermost
 of them. The relative levels inside the clone are kept, and it is coalesced at the raised cutoff.
 
-An obligation copy holding an assumption about one of the specialized binding's own parameters
-is reset to its trait's instances and the assumptions it still needs
+An obligation copy holding an assumption about the specialized binding's own parameters alone is
+reset to its trait's instances and the assumptions it still needs
 (`TraitObligation::reset_for_specialization`), and is redelivered its operands' lower bounds once
-the clone is pinned (`redeliver`). An assumption naming only the binding's own parameters is
-dropped. One that also names a nested definition's parameter is the only row answering that
-parameter, so it is kept: its own parameters freshen to the clone's variables, which the pin ties
-to the use's types, and before redelivery each is replaced by the base it resolves to
-(`settle_assumptions`), since an assumption is matched by equality. Freshening writes bounds directly and so does not deliver; the
-redelivery, which reads the bounds transitively, replaces it. That a reset obligation resolves
+the clone is pinned (`redeliver`). That assumption is dropped. One that also names a nested
+definition's parameter is the only row answering that parameter, so it is kept: its own
+parameters freshen to the clone's variables, which the pin ties to the use's types, and before
+redelivery each is replaced by the base it resolves to (`settle_assumptions`), since an
+assumption is matched by equality. A copy whose rows are all kept is not reset: they answer it as
+they answer the definition's own obligation, and redelivering one would deposit the nested
+definition's associated types into the clone's variables, which sit below that definition's
+level. Freshening writes bounds directly and so does not deliver; the redelivery, which reads the
+bounds transitively, replaces it. That a reset obligation resolves
 follows from the use having satisfied every requirement at the same types; one that did not would
 be an error the definition alone does not raise, which is reported at the use.
+
+An instantiation keeps its obligation copies' assumptions. It is a type at the use, not code that
+runs there, so no copy of it has to select an instance: the use's obligation for each requirement of
+the scheme checks the parameter at the use's types ([Instantiation](#instantiation)). A
+specialization clone is code that runs at the use's types, so its copies select their instances
+there, and the reset is what lets them.
+
+Every copy made for a use is also answered under the assumptions in scope at the use
+(`FreshenCache::use_assumptions`): an obligation copy where nothing the definition assumed about its
+trait answers it, and every ordering requirement copy. The use's run records its instantiation's
+ordering copies and checks them once emission ends (`check_loop_orders`).
+Specialization copies are made after that check and decided when settling.
 
 The binding's own parameters are known by identity, the ids of its annotation's parameters
 (`SpecializeFrame::own_params`, carried to freshening as `FreshenCache::own_params`), not by level:
@@ -473,8 +549,12 @@ lambda elimination, after loop recognition, and after planning:
   conjunction keeps its conjuncts that do not. `∀ (𝐷 <: 0..4). (𝐷 ⤇ Int) ⇒ Int`. A generalized
   parameter is a `TypeParam` with `generalized` set, at level 0. A `Poly` is generalized when it has
   parameters and all of them are (`PolyType::is_generalized`).
+- A sum's candidates are parts of its type like any other, so a candidate naming the binder is
+  generalized: `box` of a filter reading `𝑘` is `∀ (𝐷 <: 0..3). (𝐷 ⤇ Int) ⇒ Σ (σ : [𝐷]). (σ ⤇
+  Int)`.
 - A witness projection read through a term out of scope ranges over the witness's kind, bounded
-  only where the kind is `SubtypesOf`. A parameter with no bound is below nothing but itself, which
+  only where the kind is `SubtypesOf`. A candidate of the kind that names the binder is bounded by
+  its base, as a part is. A parameter with no bound is below nothing but itself, which
   is all a body generic in the choice of a sum's domain needs: instantiation replaces the parameter
   before operator conversion reads an extent off it, and conversion reports one that reaches it as
   unsupported. A part whose base still names the binder does not generalize, and the program is
@@ -504,13 +584,31 @@ two binders spelled alike is one part. A refinement reading the type's own binde
 of scope stays outside the parameter, around its occurrence. A binder spelled like a name the type
 also reads free is renamed apart first, so the two stay distinct.
 
+Matching and alignment walk the two types together through `pairing::paired_parts`, which states
+the positions two types share for every shape of type, a function's Σ candidates among them, and
+the binders each side puts around a position. A shape the walk does not pair is a leaf, a
+refinement or a generic type, which the walk handles itself.
+
+Constructor generalization uses the same handling of type binders, including data functions
+nested in variant payloads. Abstraction updates ordinary held type slots as their binders'
+types change. A held `Cast` transports its value and the annotations in its filter predicates.
+Its target retains the filter, and both stored types are reconstructed from the transported
+value by the same rule as cast canonicalization. Replacing the computed domain with a parameter
+would remove the filter. A domain that still names an escaping binder through that computation
+becomes a parameter or family whole.
+
 Check instantiates a generalized type where it is used: at a chain edge from the codomain before it,
 at a chain's head from the chain's input, and at an application from the argument
 (`generalize::instantiate`). It matches the type's domain against what it receives, with every
 binder of both read by name, and closes the result again. Each binder of the generalized type is
-paired with the binder of the received type at the same position. A family applied to binders of the
-generalized type is bound to the type received there, over the binders they pair with, and an
-application in the generalized type is that type with those binders discharged to its arguments. Two
+paired with the binder of the received type at the same position, and so is each candidate of a sum.
+A sum over one candidate is the instance whose every candidate is that one, `Σ (σ : [𝑋]). σ ⤇ 𝑉`
+being `Σ (σ : [𝑋, 𝑋]). σ ⤇ 𝑉`: a planned conditional that kept one arm hands a consumer stated over
+every arm that arm's sum. Planning keeps every arm of a conditional or exactly one, and a received
+sum over any other number of candidates fails the match loudly, since its candidates' positions are
+unknown. A family applied to binders of the generalized type is bound to the type received there,
+over the binders they pair with, and an application in the generalized type is that type with those
+binders discharged to its arguments. Two
 applications of one family are one type where they apply it at the same values, and an application
 is below what the family's bound is below. A parameter bound to a type is matched through its bound
 too, against that type's structure, or against its bound where the type is itself a generalized
@@ -521,7 +619,9 @@ generic node is checked at its body, and so are its other type slots: a nested `
 parameter is read at its body, and its source is instantiated at the parameter's enclosing
 component. Subtyping aligns a generic side with the other first (`generalize::align`), its
 parameters renamed apart from those the other side reads, and aligns the instance's own generic
-components in turn, as a pair of generic morphisms has. A builtin's type is trusted whole. After
+components in turn, as a pair of generic morphisms has. A builtin's type is trusted whole, except
+that `unbox`'s own rule reads a generic type at its body. Op-conversion bounds a sum's keys by its
+candidates' key types, and a generic candidate's by its bound's. After
 loop recognition and after planning, `close_free_params` wraps each type slot a rebuild left reading
 a generalized parameter that nothing binds. Loop recognition reads a generic history at its body and
 builds the `Transact` from its parts, reading the writer's parameter, which the source slot's own
@@ -549,7 +649,7 @@ the joins and meets the notation cannot write recorded beside it. An annotation 
 `Poly` (`InferError::PolyAnnotationMismatch`) uses it for the right-hand side's type, with the
 cutoff at the binding's level, so `pick: forall (T) {T, T} => T = add` reports `add` as
 `forall (A, B) {A, B} => r::Output requires r: Addable(A, B)`, written in CHL by
-`chl_print::chl_inferred_poly`.
+`chl_print::Writer::inferred_poly`.
 
 - **One term.** The type is compacted together with the operands and associated types of every
   obligation watching a variable it reaches, and the positions of each conditional ordering

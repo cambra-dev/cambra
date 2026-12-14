@@ -42,12 +42,14 @@
 //! parameterized by an iteration input that is not part of the term, so the term
 //! does not identify it.
 
-use crate::interpreter::Projection;
+use std::sync::RwLock;
 use std::{
-    cell::Cell,
     collections::{HashMap, HashSet},
     fmt,
-    rc::{Rc, Weak},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use crate::ccl::load::LoadedProgram;
@@ -62,9 +64,12 @@ use crate::ccl::{
 use crate::chl_parser::SourceMap;
 use crate::control_port::phase_spelling;
 use crate::interpreter::{
-    Consumer, Value,
-    operator_conversion::{OperatorMap, ReuseTally, StateConflict, UnreadablePrefix, VarPath},
+    Consumer, DataSink, Value,
+    dispatcher::{Ended, Refused, RunObserver, Targets},
+    operator_conversion::{OperatorMap, ReuseTally, StateConflict, UnreadableInput, VarPath},
+    sinks::ProducerSlot,
     tile_operators::{FanOut, TileProducer},
+    tiling::Tile,
 };
 
 /// The branch a request that names none addresses: a control-port verb without
@@ -123,11 +128,7 @@ struct Branch {
     /// outputs stay borrowable while the driver pulls it. `None` for a sink
     /// program and for a torn-down version.
     main_producer: Option<Box<dyn TileProducer>>,
-    /// Set by the `main` output's consumer and by an install, cleared by the
-    /// pull that answers it.
-    main_notified: Rc<Cell<bool>>,
-    /// Whether the `main` output has released everything, after which the
-    /// driver stops pulling it.
+    /// Whether the dispatcher has released `main` whole, after which later plans omit it.
     main_finished: bool,
     /// Whether every sink output has reached a terminal tile. Latched, because
     /// [`CompiledProgram::done`] fires once.
@@ -152,29 +153,23 @@ impl Branch {
 
     /// Drop this version's subscriptions, keeping the tree it was built from.
     ///
-    /// Detaching the sinks is what ends this version's dispatch, and dropping
-    /// the outputs alone does not achieve it: an operator the next version
-    /// carries forward still holds the notification closure that reaches this
-    /// version's sink consumers, so they would keep being woken and keep writing
-    /// to sinks the next version now owns
-    /// ([`SinkConsumer::detach`](crate::interpreter::SinkConsumer::detach)).
+    /// Clearing the outputs ends this version's dispatch. The outputs are the
+    /// only strong owners of this version's sink consumers: an operator the next
+    /// version carries forward reaches them only through a weak handle, so once
+    /// they are dropped it wakes nothing, and a pull already queued finds no
+    /// producer ([`SinkConsumer`](crate::interpreter::SinkConsumer)).
     ///
     /// Each sink consumer belongs to exactly one entry, because it is built by
     /// the compilation of one version and branch-and-reload builds the new
     /// branch's own rather than sharing its parent's
     /// (`src/ccl/design/program-evolution.md`, "A branch is created by
-    /// branch-and-reload"). So a teardown detaches all of this entry's.
+    /// branch-and-reload"). So a teardown drops all of this entry's.
     /// [`LiveProgram::debug_assert_sink_consumers_unshared`] checks that.
     ///
     /// The tree stays because the reload diffs against it and the compile of
     /// the replacement keys reuse on it.
     fn tear_down(&mut self) {
         self.main_producer = None;
-        for output in &self.program.outputs {
-            if let Some(consumer) = &output.sink_consumer {
-                consumer.borrow_mut().detach();
-            }
-        }
         self.program.outputs.clear();
     }
 
@@ -189,7 +184,6 @@ impl Branch {
         self.main_finished = false;
         self.sinks_done = false;
         // The new graph has subscribed and nothing has pulled it yet.
-        self.main_notified.set(true);
     }
 }
 
@@ -200,18 +194,45 @@ fn driving(mut program: CompiledProgram) -> (CompiledProgram, Option<Box<dyn Til
     (program, main_producer)
 }
 
-/// The consumer a branch's `main` output is subscribed with: it marks the
-/// branch as having something to pull, then wakes the driver.
-fn branch_main_consumer(
-    notified: &Rc<Cell<bool>>,
-    main_consumer: MainConsumerFactory<'_>,
-) -> Box<dyn Consumer> {
-    let notified = notified.clone();
-    let mut wake = main_consumer();
-    Box::new(move || {
-        notified.set(true);
-        wake.notify(&Projection::Everything);
-    })
+/// The `main` producers a run takes out of its branches, each in the slot the run reads it
+/// through, which it puts back into their branches when it drops: when the run returns, and when it
+/// unwinds, so a panic in the run loses no branch's `main`.
+struct TakenMains<'b> {
+    branches: &'b mut [Branch],
+    mains: Vec<(usize, ProducerSlot, Arc<MainOutput>)>,
+}
+
+impl Drop for TakenMains<'_> {
+    fn drop(&mut self) {
+        for (at, slot, output) in self.mains.drain(..) {
+            let branch = &mut self.branches[at];
+            // The run's frames have dropped before this one, so nothing borrows the slot; a borrow
+            // that still did would make a second panic while unwinding, which aborts.
+            let Ok(mut slot) = slot.try_write() else {
+                debug_assert!(false, "no frame of a finished run borrows a `main` slot");
+                continue;
+            };
+            branch.main_producer = slot.take();
+            branch.main_finished |= output.finished.load(Ordering::Relaxed);
+        }
+    }
+}
+
+/// A branch's `main` output in a dispatched run ([`LiveProgram::run`]): it hands each answer to
+/// the branch's printer and records whether one was terminal, after which no run pulls the output
+/// again.
+struct MainOutput {
+    print: Arc<dyn DataSink>,
+    finished: AtomicBool,
+}
+
+impl DataSink for MainOutput {
+    fn process(&self, tile: &Tile) {
+        if tile.is_terminal() {
+            self.finished.store(true, Ordering::Relaxed);
+        }
+        self.print.process(tile);
+    }
 }
 
 /// One row of [`LiveProgram::branches`], rendered as `/branches` prints it.
@@ -308,6 +329,9 @@ impl From<Vec<CompileError>> for BranchError {
 ///
 /// Every branch runs from the moment it is created. The table is never empty:
 /// `main@1` is created with the process, and the last branch cannot be deleted.
+/// Dropping the table drops every branch's program, which stops its sinks.
+#[must_use = "dropping a `LiveProgram` stops every branch's sinks: hold it for as long as the \
+              program should run"]
 pub struct LiveProgram {
     /// Every branch the table holds, in creation order.
     branches: Vec<Branch>,
@@ -327,7 +351,7 @@ pub struct ReloadReport {
     /// read. Empty for a reload that adds no loop over a consumed input, which
     /// is every reload of a program whose collections are built rather than
     /// read.
-    pub unreadable: Vec<UnreadablePrefix>,
+    pub unreadable: Vec<UnreadableInput>,
 }
 
 /// What one accepted [`LiveProgram::create_branch`] did.
@@ -351,7 +375,7 @@ pub struct DiffReport {
     pub diff: String,
     /// The loops the new version adds that would begin above the beginning of
     /// what they read.
-    pub unreadable: Vec<UnreadablePrefix>,
+    pub unreadable: Vec<UnreadableInput>,
 }
 
 /// What a difference reads as where there is none.
@@ -373,7 +397,7 @@ fn phase_label(phase: Phase) -> String {
 /// raised it before a swap or `/reload` reported it after. It ends a reply
 /// rather than opening one: what changed is the answer, and this is the caveat
 /// on it.
-pub fn render_unreadable(unreadable: &[UnreadablePrefix]) -> String {
+pub fn render_unreadable(unreadable: &[UnreadableInput]) -> String {
     unreadable.iter().map(|u| format!("\n{u}")).collect()
 }
 
@@ -522,7 +546,7 @@ may move between loops.{remedy}",
 /// What a reload checks before anything is torn down, and what it reports.
 struct Checked {
     diff: String,
-    unreadable: Vec<UnreadablePrefix>,
+    unreadable: Vec<UnreadableInput>,
 }
 
 impl LiveProgram {
@@ -532,12 +556,7 @@ impl LiveProgram {
         loaded: &LoadedProgram,
         main_consumer: MainConsumerFactory<'_>,
     ) -> Result<Self, Vec<CompileError>> {
-        let main_notified = Rc::new(Cell::new(false));
-        let program = compile_program(
-            ctx,
-            loaded,
-            branch_main_consumer(&main_notified, main_consumer),
-        )?;
+        let program = compile_program(ctx, loaded, main_consumer())?;
         let (program, main_producer) = driving(program);
         let main = Branch {
             name: MAIN_BRANCH.to_string(),
@@ -548,7 +567,6 @@ impl LiveProgram {
             history: vec![(1, ctx.reuse())],
             program,
             main_producer,
-            main_notified,
             main_finished: false,
             sinks_done: false,
             operator_map: ctx.take_operator_map(),
@@ -585,39 +603,80 @@ impl LiveProgram {
         self.branches[at].main_producer.as_mut()
     }
 
-    /// Pull every branch's `main` output that has something new, in creation
-    /// order.
+    /// Run every branch through one dispatcher until `observer` breaks or every live source
+    /// yields everything: one plan over each branch's sink outputs and each branch's `main` output
+    /// that has not delivered its terminal answer. `print` builds the sink a branch's `main`
+    /// answers go to, from the branch's name.
     ///
-    /// `pull` is handed the branch's name and the producer, and answers whether
-    /// that output has now finished. A finished output is not pulled again
-    /// (`src/ccl/design/program-evolution.md`, "A reload changes no other
-    /// branch"). Returns whether anything was pulled.
-    pub fn pull_mains(
+    /// One run plans every branch together because branches share operators: a store or a `Memo`
+    /// two branches hold is one breaker, which one plan places once.
+    ///
+    /// # Errors
+    ///
+    /// Where the planner refuses the table ([`run_program`](crate::interpreter::dispatcher::run_program)). The run then ran nothing
+    /// and placed nothing.
+    ///
+    /// # Panics
+    ///
+    /// Where the run panics. Each branch keeps its `main` producer, and what else an unwind leaves
+    /// is in `src/interpreter/design-dispatcher.md`, "A run that unwinds".
+    pub fn run(
         &mut self,
-        mut pull: impl FnMut(&str, &mut dyn TileProducer) -> bool,
-    ) -> bool {
-        let mut pulled = false;
-        for branch in &mut self.branches {
-            if branch.main_finished || !branch.main_notified.get() {
-                continue;
-            }
-            let Some(producer) = branch.main_producer.as_mut() else {
-                continue;
-            };
-            branch.main_notified.set(false);
-            pulled = true;
-            if pull(&branch.name, producer.as_mut()) {
-                branch.main_finished = true;
-            }
-        }
-        pulled
+        morsel_rows: usize,
+        print: &dyn Fn(&str) -> Arc<dyn DataSink>,
+        observer: &mut dyn RunObserver,
+    ) -> Result<Ended, Refused> {
+        self.run_matching(morsel_rows, print, observer, |_| true)
     }
 
-    /// Whether some branch has a `main` output it has not finished.
-    pub fn any_main_running(&self) -> bool {
-        self.branches
-            .iter()
-            .any(|b| b.main_producer.is_some() && !b.main_finished)
+    /// Drive one branch in tests that model another branch's readers lagging behind.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn run_branch(
+        &mut self,
+        name: &str,
+        morsel_rows: usize,
+        print: &dyn Fn(&str) -> Arc<dyn DataSink>,
+        observer: &mut dyn RunObserver,
+    ) -> Result<Ended, Refused> {
+        assert!(
+            self.index_of(name).is_ok(),
+            "the test drives an existing branch"
+        );
+        self.run_matching(morsel_rows, print, observer, |branch| branch == name)
+    }
+
+    fn run_matching(
+        &mut self,
+        morsel_rows: usize,
+        print: &dyn Fn(&str) -> Arc<dyn DataSink>,
+        observer: &mut dyn RunObserver,
+        include: impl Fn(&str) -> bool,
+    ) -> Result<Ended, Refused> {
+        let mut targets = Targets::default();
+        let mut taken = TakenMains {
+            branches: &mut self.branches,
+            mains: Vec::new(),
+        };
+        for at in 0..taken.branches.len() {
+            let branch = &taken.branches[at];
+            if !include(&branch.name) {
+                continue;
+            }
+            targets.add_sinks(&branch.program);
+            if branch.main_finished || branch.main_producer.is_none() {
+                continue;
+            }
+            let output = Arc::new(MainOutput {
+                print: print(&branch.name),
+                finished: AtomicBool::new(false),
+            });
+            // Held by `taken` from the moment it leaves its branch.
+            let producer = taken.branches[at].main_producer.take();
+            let slot: ProducerSlot = Arc::new(RwLock::new(producer));
+            taken.mains.push((at, slot.clone(), output.clone()));
+            targets.add_main(&taken.branches[at].program, slot, output);
+        }
+        targets.run(morsel_rows, observer)
     }
 
     /// Whether every branch has finished: its `main` output, where it has one,
@@ -639,8 +698,8 @@ impl LiveProgram {
     }
 
     /// Check that no other entry's outputs hold a sink consumer entry `at`'s
-    /// outputs hold, which is what lets [`Branch::tear_down`] detach all of its
-    /// own.
+    /// outputs hold, which is what lets [`Branch::tear_down`] stop all of its
+    /// own by dropping them.
     fn debug_assert_sink_consumers_unshared(&self, at: usize) {
         if !cfg!(debug_assertions) {
             return;
@@ -659,7 +718,7 @@ impl LiveProgram {
             }
             for theirs in consumers(other) {
                 debug_assert!(
-                    !own.iter().any(|mine| Rc::ptr_eq(mine, &theirs)),
+                    !own.iter().any(|mine| Arc::ptr_eq(mine, &theirs)),
                     "each sink consumer belongs to exactly one entry, but `{}` and `{}` share one",
                     self.branches[at].name,
                     other.name,
@@ -670,7 +729,7 @@ impl LiveProgram {
 
     /// Every branch, in creation order.
     pub fn branches(&self) -> Vec<BranchSummary> {
-        let held: Vec<Vec<Rc<FanOut>>> = self
+        let held: Vec<Vec<Arc<FanOut>>> = self
             .branches
             .iter()
             .map(|b| b.operator_map.operators())
@@ -683,7 +742,7 @@ impl LiveProgram {
                     .iter()
                     .filter(|fan| {
                         held.iter().enumerate().any(|(other, ops)| {
-                            other != at && ops.iter().any(|o| Rc::ptr_eq(o, fan))
+                            other != at && ops.iter().any(|o| Arc::ptr_eq(o, fan))
                         })
                     })
                     .count();
@@ -726,14 +785,14 @@ impl LiveProgram {
     ///
     /// Weak so that asking keeps nothing alive: a handle that no longer upgrades
     /// is an operator no entry holds, which has been freed.
-    pub fn held_operators(&self, name: &str) -> Option<Vec<Weak<FanOut>>> {
+    pub fn held_operators(&self, name: &str) -> Option<Vec<std::sync::Weak<FanOut>>> {
         let at = self.index_of(name).ok()?;
         Some(
             self.branches[at]
                 .operator_map
                 .operators()
                 .iter()
-                .map(Rc::downgrade)
+                .map(Arc::downgrade)
                 .collect(),
         )
     }
@@ -835,18 +894,6 @@ impl LiveProgram {
             ctx.sources_and_sinks_mut().release_unrouted_ports();
             return Err(state_refusal(&conflicts));
         }
-        if !predecessor
-            .disagreeing_kept_iterations(previous_ast, &planned)
-            .is_empty()
-        {
-            ctx.sources_and_sinks_mut().release_unrouted_ports();
-            return Err(ReloadError::Refused(
-                "this version keeps a loop's iteration that another branch also reads and \
-has read less of, so a store rebuilt over it would fold elements twice; reload or delete \
-the lagging branch first"
-                    .to_string(),
-            ));
-        }
         // Read before teardown, off the same planned tree the guard used, so this
         // and `/diff` answer alike and neither has to walk a graph that is gone.
         let unreadable = ctx.unreadable_inputs(predecessor, previous_ast, &planned);
@@ -946,7 +993,7 @@ the lagging branch first"
         let program = compile_replacement(
             ctx,
             loaded,
-            branch_main_consumer(&branch.main_notified, main_consumer),
+            main_consumer(),
             &branch.program.ast,
             &bound_elsewhere,
         )
@@ -1021,11 +1068,10 @@ the lagging branch first"
         let p = &self.branches[from];
         ctx.carry_release_from(&p.source_producers());
         ctx.offer_predecessor(&p.operator_map);
-        let main_notified = Rc::new(Cell::new(false));
         let program = compile_replacement(
             ctx,
             loaded,
-            branch_main_consumer(&main_notified, main_consumer),
+            main_consumer(),
             &p.program.ast,
             &bound_elsewhere,
         )
@@ -1037,7 +1083,6 @@ the lagging branch first"
         };
         let version = self.tombstones.remove(name).unwrap_or(0) + 1;
         let (program, main_producer) = driving(program);
-        main_notified.set(true);
         self.branches.push(Branch {
             name: name.to_string(),
             origin: Some(origin.clone()),
@@ -1045,7 +1090,6 @@ the lagging branch first"
             history: vec![(version, reuse)],
             program,
             main_producer,
-            main_notified,
             main_finished: false,
             sinks_done: false,
             operator_map: ctx.take_operator_map(),
@@ -1065,7 +1109,7 @@ the lagging branch first"
     /// Delete branch `name`'s entry and leave its tombstone
     /// (`src/ccl/design/program-evolution.md`, "Deleting a branch").
     ///
-    /// Its sink consumers are detached and its outputs dropped, and its
+    /// Its outputs are dropped, which stops its sink consumers, and its
     /// operators are freed where no other entry holds them; a freed producer's
     /// `Drop` returns its release record to the source it read. Every route no
     /// remaining branch binds is retired. The branches created from it keep

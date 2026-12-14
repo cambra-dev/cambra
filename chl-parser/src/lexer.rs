@@ -13,6 +13,7 @@
 
 use crate::ast::{FileId, Span, is_type_name};
 use crate::builtins::SurfaceBuiltin;
+use chl_int::Int;
 use logos::Logos;
 use smol_str::SmolStr;
 use std::fmt;
@@ -132,6 +133,10 @@ pub enum Token {
     As,
     #[token("pub", priority = 3)]
     Pub,
+    /// After `pub`, before `type`: the type is exported and its constructors are not
+    /// (`docs/chl-spec.md`, "9.5 Visibility").
+    #[token("abstract", priority = 3)]
+    Abstract,
     #[token("run", priority = 3)]
     Run,
     #[token("param", priority = 3)]
@@ -224,9 +229,7 @@ pub enum Token {
     CaretEq,
     #[token("-=")]
     MinusEq,
-    /// Lambda body arrow `->`. Also the planned pair / map-entry arrow — `a -> b`
-    /// for a two-tuple, `[k -> v, …]` for a map literal (`docs/chl-spec.md`,
-    /// "2.4 Atoms").
+    /// Lambda body separator `->`.
     /// Two chars, so maximal munch takes it over `-` then `>`.
     #[token("->")]
     Arrow,
@@ -281,9 +284,9 @@ pub enum Token {
     LBracket,
     #[token("]")]
     RBracket,
-    /// The proven-lookup suffix, accepted only directly after a `]` (`c[k]!`,
-    /// `docs/chl-spec.md`, "3.9 Subscript and attribute access"). `!=` lexes as
-    /// one token, so `c[k]! == v` needs the space.
+    /// The postfix unwrap `x!`, and directly after a `]` the proven lookup `c[k]!`
+    /// (`docs/chl-spec.md`, "3.9 Subscript and attribute access"). `!=` lexes as
+    /// one token, so `x! == v` needs the space.
     #[token("!")]
     Bang,
     #[token("{")]
@@ -328,12 +331,12 @@ pub enum Token {
     At,
 
     // -- Literals ---------------------------------------------------------
-    /// Decimal integer literal, with optional `_` digit separators: `1_000_000`.
+    /// Decimal integer literal, of any size, with optional `_` digit separators: `1_000_000`.
     /// The regex takes every digit and `_` after the first digit, so a malformed
     /// run (`1_`, `1__0`) is one invalid token rather than an integer followed by
     /// an identifier.
     #[regex(r"[0-9][0-9_]*", |lex| parse_int(lex.slice()))]
-    Int(i64),
+    Int(Int),
 
     /// String literal in either double-quoted (`"…"`) or single-quoted
     /// (`'…'`) form, with surrounding quotes stripped and the basic Python
@@ -399,6 +402,7 @@ pub const KEYWORDS: &[(&str, Token)] = &[
     ("use", Token::Use),
     ("as", Token::As),
     ("pub", Token::Pub),
+    ("abstract", Token::Abstract),
     ("run", Token::Run),
     ("param", Token::Param),
     ("const", Token::Const),
@@ -551,6 +555,7 @@ pub fn highlight_class(token: &Token) -> Option<HighlightClass> {
         | Token::Use
         | Token::As
         | Token::Pub
+        | Token::Abstract
         | Token::Run
         | Token::Param
         | Token::Const
@@ -727,10 +732,13 @@ fn push_comment(
     }
 }
 
-/// The value of an integer literal's text, or `None` for a malformed one: a
-/// separator `_` stands between two digits (`docs/chl-spec.md`, "1.7 Literals"),
-/// as in Python (PEP 515) and Go, and the value fits an `i64`.
-fn parse_int(text: &str) -> Option<i64> {
+/// The value of an integer literal's text, of any size, or `None` for a malformed
+/// one: a separator `_` stands between two digits (`docs/chl-spec.md`, "1.7
+/// Literals"), as in Python (PEP 515) and Go.
+fn parse_int(text: &str) -> Option<Int> {
+    if !text.contains('_') {
+        return text.parse().ok();
+    }
     if text.ends_with('_') || text.contains("__") {
         return None;
     }
@@ -839,6 +847,7 @@ impl fmt::Display for Token {
             Token::Use => "use",
             Token::As => "as",
             Token::Pub => "pub",
+            Token::Abstract => "abstract",
             Token::Run => "run",
             Token::Param => "param",
             Token::Const => "const",
@@ -1558,16 +1567,16 @@ impl<'a> Layout<'a> {
         }
     }
 
-    /// The token `tok` at `span` starts a statement, or is the `pub` or `const`
+    /// The token `tok` at `span` starts a statement, or is the `pub`, `abstract` or `const`
     /// before one.
     fn statement_head(&mut self, tok: &Token, span: Span) {
         self.line_head = (self.out.len(), span.start);
         if self.head_is_line_first {
             self.line_opens_at_first_token = opens_block_at_line_start(tok);
         }
-        // `pub` and `const` prefix the statement they mark, so the token after
+        // `pub`, `abstract` and `const` prefix the statement they mark, so the token after
         // them is the one that says whether the statement opens a block itself.
-        self.head_next = matches!(tok, Token::Pub | Token::Const);
+        self.head_next = matches!(tok, Token::Pub | Token::Abstract | Token::Const);
     }
 
     /// The first token of a logical line: open or close indentation levels.
@@ -1802,16 +1811,45 @@ mod tests {
 
     #[test]
     fn just_a_literal() {
-        assert_eq!(tokens("42"), vec![Token::Int(42), Token::Newline]);
+        assert_eq!(tokens("42"), vec![Token::Int(42.into()), Token::Newline]);
     }
 
     #[test]
     fn digit_separators_join_one_integer() {
         assert_eq!(
             tokens("1_000_000"),
-            vec![Token::Int(1_000_000), Token::Newline]
+            vec![Token::Int(1_000_000.into()), Token::Newline]
         );
-        assert_eq!(tokens("1_2_3"), vec![Token::Int(123), Token::Newline]);
+        assert_eq!(
+            tokens("1_2_3"),
+            vec![Token::Int(123.into()), Token::Newline]
+        );
+    }
+
+    #[test]
+    fn an_integer_literal_that_fits_i64_stays_inline() {
+        for source in ["9223372036854775807", "9_223_372_036_854_775_807"] {
+            let tokens = tokens(source);
+            let Token::Int(n) = &tokens[0] else {
+                panic!("expected an integer token for {source}");
+            };
+            assert_eq!(n.as_i64(), Some(&i64::MAX));
+        }
+    }
+
+    /// An integer literal has no size limit: past `i64` it is the integer the digits spell.
+    #[test]
+    fn an_integer_literal_has_no_size_limit() {
+        let past = Int::from(1_u64 << 63);
+        assert_eq!(
+            tokens("9_223_372_036_854_775_808"),
+            vec![Token::Int(past), Token::Newline]
+        );
+        let digits = "1".repeat(60);
+        assert_eq!(
+            tokens(&digits),
+            vec![Token::Int(digits.parse().unwrap()), Token::Newline]
+        );
     }
 
     /// A separator stands between two digits. A malformed run of digits and
@@ -2431,7 +2469,7 @@ mod tests {
                 Token::Ident("x".into()),
                 Token::StarStar,
                 Token::Eq,
-                Token::Int(2),
+                Token::Int(2.into()),
                 Token::Newline,
             ]
         );

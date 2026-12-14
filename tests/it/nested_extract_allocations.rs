@@ -19,11 +19,9 @@ use crate::it::alloc_probe::allocations;
 use cambra::ccl::{
     comprehension,
     infer::{TypeInferenceContext, infer},
-    lower::{LoweringContext, lower_stmts},
+    lower::LoweringContext,
     opaque_output, uniquify,
 };
-use cambra::chl_parser;
-use cambra::chl_parser::FileId;
 
 /// A value nested `depth` deep in `One`, then a `.extract()` per level.
 fn chain(depth: usize) -> String {
@@ -42,16 +40,16 @@ fn chain(depth: usize) -> String {
 /// outside the window, so only inference is measured.
 fn inference_allocations(code: &str) -> usize {
     let mut lctx = LoweringContext::default();
-    let module = chl_parser::parse_module(FileId::ROOT, code)
-        .into_result()
-        .expect("parse");
-    let expr = lower_stmts(&module, &mut lctx)
-        .into_result()
-        .expect("lower");
+    let expr = crate::ccl::lower::modules::lower_program(
+        &crate::ccl::load::LoadedProgram::test(code),
+        &mut lctx,
+    )
+    .into_result()
+    .expect("lower");
     // The pre-inference phases run outside the window, as the pipeline runs them before
     // `infer`.
     let mut expr = opaque_output::run(comprehension::run(uniquify::run(expr), lctx.shared_holes()));
-    let mut ictx = TypeInferenceContext::new();
+    let mut ictx = TypeInferenceContext::with_instances(lctx.take_instances());
     let mut typed = false;
     let allocs = allocations(|| typed = infer(&mut expr, &mut ictx).is_ok());
     assert!(typed, "the chain type-checks");

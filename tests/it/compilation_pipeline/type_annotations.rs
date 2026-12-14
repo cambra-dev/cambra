@@ -6,16 +6,222 @@ use bit_set::BitSet;
 use indoc::indoc;
 use rstest::rstest;
 
-use super::helpers::{check_compile_error, check_scalar, check_sink, check_tile, make_int_list};
+use super::helpers::{
+    check_compile_error, check_scalar, check_sink, check_tile, compile_panic, make_int_list,
+};
 
-use cambra::ccl::infer::{TypeInferenceContext, infer, typecheck};
-use cambra::ccl::lower::{LoweringContext, lower_stmts};
+use cambra::ccl::infer::{TypeInferenceContext, infer};
+use cambra::ccl::lower::LoweringContext;
 use cambra::ccl::{
     ArithmeticKind, BinOpKind, Builtin, CompareKind, Expr, FunKind, Lit, LogicKind, Name,
     Refinement, Type, anf, comprehension, mut_read, opaque_output, uniquify,
 };
-use cambra::chl_parser::{self, FileId};
 use cambra::interpreter::{BaseType, ColumnValue, Predicate, Tile, Value};
+
+#[test]
+fn a_failed_open_key_membership_reports_the_collection_annotation() {
+    check_compile_error(
+        indoc! {r#"
+            g: Map(List(_), _) = box(groupby([1, 2, 3], \x -> x))
+            sum([sum(v) for v in g])
+        "#},
+        "Type mismatch for collection annotation",
+    );
+}
+
+/// A later parameter's annotation reads an earlier one, at the argument the call passes for it:
+/// `f(𝑥, 𝑦)` takes `𝑦` at `{Int where _ >= 𝑥}`, whatever `𝑥`'s type has resolved to when the
+/// argument meets its parameter.
+#[rstest]
+#[case::literal("f(1, 5)")]
+#[case::bound_names(indoc! {r#"
+    x = 1
+    y = 5
+    f(x, y)
+"#})]
+#[case::projections(indoc! {r#"
+    pair = (1, 5)
+    f(pair.0, pair.1)
+"#})]
+#[case::a_returned_tuple_s_components(indoc! {r#"
+    def pair():
+        (1, 5)
+    p = pair()
+    f(p.0, p.1)
+"#})]
+#[case::parameters_reading_each_other(indoc! {r#"
+    def g(n: Int, m: {Int where _ >= n}) => Int:
+        f(n, m)
+    g(1, 5)
+"#})]
+#[case::a_refined_sum(indoc! {r#"
+    def g(n: Int) => Int:
+        f(n, n ^+ 4)
+    g(1)
+"#})]
+#[case::annotated_higher_order(indoc! {r#"
+    def apply(fn: (a: Int, b: {Int where _ >= a}) => Int, x: Int, y: {Int where _ >= x}):
+        fn(x, y)
+    apply(f, 1, 5)
+"#})]
+fn dependent_parameters_take_their_arguments(#[case] call: &str) {
+    let definition = indoc! {r#"
+        def f(a: Int, b: {Int where _ >= a}):
+            b
+    "#};
+    check_scalar(&format!("{definition}{call}"), Value::int(5));
+}
+
+/// A call whose later argument the earlier one does not bound is refused: an argument known
+/// only by its type bounds nothing.
+#[rstest]
+#[case::literals("f(5, 1)", "expected {Int where _ >= 5}, found {Int where _ == 1}")]
+#[case::an_unrefined_result(indoc! {r#"
+    def one() => Int:
+        1
+    f(one(), 5)
+"#}, "Type mismatch for this call")]
+#[case::an_unrefined_sum(indoc! {r#"
+    def g(n: Int) => Int:
+        f(n, n + 4)
+    g(1)
+"#}, "expected {Int where _ >= n}, found Int")]
+
+fn dependent_parameters_refuse_an_unbounded_argument(#[case] call: &str, #[case] needle: &str) {
+    let definition = indoc! {r#"
+        def f(a: Int, b: {Int where _ >= a}):
+            b
+    "#};
+    check_compile_error(&format!("{definition}{call}"), needle);
+}
+
+#[test]
+fn an_unsolved_higher_order_callee_takes_its_arguments_whole() {
+    check_compile_error(
+        indoc! {r#"
+        def f(a: Int, b: {Int where _ >= a}):
+            b
+        def apply(h, x, y):
+            h(x, y)
+        apply(f, 1, 5)
+    "#},
+        "expected {Int where _ >= x}, found {Int where _ == 5}",
+    );
+}
+
+/// A tuple passed to a function of a parameter list is one argument, which a list of two does not
+/// take (`docs/chl-spec.md`, "Parameter lists").
+#[test]
+fn dependent_parameters_take_no_tuple() {
+    check_compile_error(
+        indoc! {r#"
+            def f(a: Int, b: {Int where _ >= a}):
+                b
+            pair = (1, 5)
+            f(pair)
+        "#},
+        "`f` takes 2 arguments, got 1",
+    );
+}
+
+#[test]
+fn a_late_callee_still_checks_parameter_count() {
+    check_compile_error(
+        indoc! {r#"
+        def inc(x: Int) => Int:
+            x + 1
+        def apply2(h, x):
+            h(x, 1)
+        apply2(inc, 5)
+    "#},
+        "Type mismatch",
+    );
+}
+
+#[test]
+fn a_single_parameter_list_uses_no_comma() {
+    check_compile_error(
+        indoc! {r#"
+            f: (Int,) => Int = \x -> x
+            f(1)
+        "#},
+        "a one-parameter type is A => C",
+    );
+}
+
+#[test]
+fn parameters_in_one_signature_have_distinct_names() {
+    check_compile_error(
+        indoc! {r#"
+        def f(a: Int, a: Int):
+            a
+        f(1, 2)
+    "#},
+        "parameter `a` is declared twice",
+    );
+}
+
+/// An annotation reading its one input whole is completed from a function reading the input's
+/// components by name, and the reverse.
+#[rstest]
+#[case::named_whole(indoc! {r#"
+    h: {(a: Int), (b: Int)} => Int = \p -> p.0 ^+ p.1
+    g: (p: {Int, Int}) => _ = h
+    g((1, 2))
+"#})]
+#[case::unnamed_whole(indoc! {r#"
+    h: {(a: Int), (b: Int)} => Int = \p -> p.0 ^+ p.1
+    g: {Int, Int} => _ = h
+    g((1, 2))
+"#})]
+fn complete_whole_input_annotation_from_component_parameters(#[case] code: &str) {
+    check_scalar(code, Value::int(3));
+}
+
+#[test]
+fn complete_component_annotation_from_whole_input_parameter() {
+    check_scalar(
+        indoc! {r#"
+            g: {(a: Int), (b: Int)} => _ = \p: {Int, Int} -> p.0 ^+ p.1
+            g((1, 2))
+        "#},
+        Value::int(3),
+    );
+}
+
+#[test]
+fn dependent_tuple_alias_keeps_its_contract() {
+    check_scalar(
+        indoc! {r#"
+            p: {(a: Int), (b: {Int where _ >= a})} = (1, 5)
+            q: {(x: Int), (y: {Int where _ >= x})} = p
+            q.1
+        "#},
+        Value::int(5),
+    );
+}
+
+#[test]
+fn project_a_component_whose_bound_depends_on_an_earlier_projection() {
+    check_scalar(
+        indoc! {r#"
+            p: {(a: Int), (b: {Int where _ >= a}), (c: {Int where _ >= b})} = (1, 2, 3)
+            p.2
+        "#},
+        Value::int(3),
+    );
+}
+
+#[test]
+fn named_one_tuple_domain_keeps_its_width() {
+    check_scalar(
+        indoc! {r#"
+            f: {(x: Int),} => Int = \p: {Int,} -> p.0
+            f((7,))
+        "#},
+        Value::int(7),
+    );
+}
 
 #[test]
 fn refinement() {
@@ -44,11 +250,9 @@ fn output_annotation_base() {
             def foo(a: Int, b: Int) => Int:
                 a + b
 
-            x = (4,-1)
-
-            foo(x)
+            foo(4, -1)
             "#},
-        Value::Int(3),
+        Value::int(3),
     )
 }
 
@@ -88,7 +292,7 @@ fn output_annotation_singleton_matches_the_literal() {
 
             itsa_nine("dummy_arg")
             "#},
-        Value::Int(9),
+        Value::int(9),
     )
 }
 
@@ -116,7 +320,7 @@ fn function_type_annotation() {
             f: (Int => Int) = \x -> x + 1
             f(4)
             "#},
-        Value::Int(5),
+        Value::int(5),
     )
 }
 
@@ -131,7 +335,7 @@ fn function_type_annotation_refined_codomain() {
             f: (Int => {Int where _ == 9}) = \x -> 9
             f(4)
             "#},
-        Value::Int(9),
+        Value::int(9),
     )
 }
 
@@ -149,29 +353,49 @@ fn function_type_annotation_refined_codomain_neg() {
     )
 }
 
-/// `->` in type position builds a tuple, and the report names both spellings.
-///
-/// Nothing below the parser tells `Int -> Int` from `(Int, Int)` (`docs/chl-spec.md`,
-/// "2.4 Atoms"), so a function type written with the pair arrow arrives at lowering as a
-/// term product, and the message has to name the tuple type and the function type both.
+/// `->` ends a lambda's binders, so in a type it is reported by name, with the function-type
+/// arrow to write instead.
 #[test]
-fn a_pair_arrow_in_type_position_names_both_spellings() {
+fn a_lambda_arrow_in_type_position_names_the_function_type_arrow() {
     check_compile_error(
         indoc! {r#"
             f: (Int -> Int) = \x -> x + 1
             f(4)
         "#},
-        "a function type with `=>`",
+        "`->` only separates a lambda's parameters from its body: write `=>` for a function type",
     )
 }
 
-/// A `def`'s return annotation takes `=>`, and `->` there never reaches the message above.
-///
-/// `def_stmt` wants the arrow, a `requires` clause, or the `:` after the parameter list, so
-/// the commonest miswriting of a function type is a parse error in the statement grammar
-/// rather than a lowering report about the annotation.
+/// A pair written with `->` reports the arrow alone. A `for` statement or comprehension whose
+/// target holds one recovers as a whole, so its body is not lowered with the names unbound.
+#[rstest]
+#[case::entry_list(indoc! {r#"
+    sum([v for (k, v) in [1 -> 10]])
+"#})]
+#[case::for_target(indoc! {r#"
+    m = map([1: 10])
+    total := 0
+    for k -> v in m:
+        total := total + k + v
+    total
+"#})]
+#[case::comprehension_target(indoc! {r#"
+    m = map([1: 10])
+    sum([k + v for k -> v in m])
+"#})]
+fn a_pair_arrow_is_reported_alone(#[case] code: &str) {
+    let msg = compile_panic(code);
+    assert!(
+        msg.contains("`->` only separates a lambda's parameters from its body")
+            && !msg.contains("Unbound")
+            && !msg.contains("invalid"),
+        "expected the arrow's report alone; got: {msg}",
+    );
+}
+
+/// A `def`'s return type follows `=>`, which the arrow's report names.
 #[test]
-fn a_pair_arrow_in_a_def_return_annotation_is_a_parse_error() {
+fn a_lambda_arrow_in_a_def_return_annotation_names_the_return_arrow() {
     check_compile_error(
         indoc! {r#"
             def f(x: Int) -> Int:
@@ -179,7 +403,7 @@ fn a_pair_arrow_in_a_def_return_annotation_is_a_parse_error() {
 
             f(4)
         "#},
-        "found '->', expected 'requires', 'causes', '=>', or ':'",
+        "write `=>` for a function type `T => U` or a `def`'s return type",
     )
 }
 
@@ -403,35 +627,17 @@ fn type_binop_mismatch() {
     )
 }
 
-/// A parameter's annotation is read in the scope enclosing the binder, so a
-/// reference to a parameter resolves outward and not to the parameter. With
-/// nothing outside to resolve to it is an ordinary unbound variable, at every
-/// shape a parameter list takes: tupled siblings in either order, and the
-/// single parameter that can only be naming itself.
-///
-/// Nothing rejects these earlier. Lowering carries no scope to tell a reference
-/// to the parameter apart from one to an enclosing binder of the same name, and
-/// a name-based rejection there reports the wrong cause for the shadowing case
-/// (`type_scope_outer_shadow`).
+/// A parameter's annotation reads the parameters before it and none after it, nor the
+/// parameter itself (`docs/chl-spec.md`, "4.1 `def` — function definition"). A reference to a
+/// later parameter or to its own resolves outward, and with nothing outside to resolve to it is
+/// an ordinary unbound variable.
 #[rstest]
-#[case::sibling(indoc::indoc! {r#"
-    def f(a: Int, c: {Int where _ >= a}):
-        c
-
-    f
-    "#}, "a")]
-#[case::sibling_reversed(indoc::indoc! {r#"
+#[case::later_sibling(indoc::indoc! {r#"
     def f(c: {Int where _ >= a}, a: Int):
         c
 
     f
     "#}, "a")]
-#[case::sibling_of_three(indoc::indoc! {r#"
-    def f(a: Int, b: Int, c: {Int where _ >= b}):
-        c
-
-    f
-    "#}, "b")]
 #[case::own_binder(indoc::indoc! {r#"
     def f(a: {Int where _ >= a}):
         a
@@ -440,6 +646,214 @@ fn type_binop_mismatch() {
     "#}, "a")]
 fn type_annotation_naming_a_parameter_is_unbound(#[case] code: &str, #[case] name: &str) {
     check_compile_error(code, &format!("Unbound variable: '{name}'"));
+}
+
+/// A later parameter's annotation reads an earlier parameter, and a call is checked with each
+/// earlier argument in its place.
+#[rstest]
+#[case::two(indoc::indoc! {r#"
+    def f(a: Int, c: {Int where _ >= a}):
+        c
+
+    f(1, 5)
+    "#}, 5)]
+#[case::of_three(indoc::indoc! {r#"
+    def f(a: Int, b: Int, c: {Int where _ >= b}):
+        a + c
+
+    f(1, 2, 3)
+    "#}, 4)]
+fn a_parameter_annotation_reads_an_earlier_parameter(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::int(expected));
+}
+
+/// A function type names the parameters of its list, `(lo: Int, x: Int) => Int`, and is the
+/// type `(Int, Int) => Int` (`docs/chl-spec.md`, "Parameter lists").
+#[test]
+fn a_function_type_names_its_parameters() {
+    check_scalar(
+        indoc::indoc! {r#"
+            g: (lo: Int, x: Int) => Int = \lo, x -> lo + x
+            h: (Int, Int) => Int = g
+            h(1, 5)
+        "#},
+        Value::int(6),
+    );
+}
+
+/// A message writes a function of several parameters with the ones its types read named, as a
+/// program writes the type.
+#[test]
+fn a_message_names_the_parameters_a_type_reads() {
+    check_compile_error(
+        indoc::indoc! {r#"
+            def above(lo: Int, x: {Int where _ >= lo}) => {Int where _ >= lo}:
+                x
+            y: Int = above
+            y
+        "#},
+        "inferred as (lo: Int, x: {Int where _ >= lo}) => {Int where _ >= lo}",
+    );
+}
+
+/// A written dependent tuple holds a value whose later components have their types with the
+/// earlier ones in place, and a projection reads the earlier components of what it projects
+/// (`docs/chl-spec.md`, "Named components").
+#[rstest]
+#[case::a_literal(indoc::indoc! {r#"
+    t: {(n: Int), {Int where _ > n}} = (1, 2)
+    t.0 + t.1
+    "#}, 3)]
+#[case::a_projection_reads_the_earlier_component(indoc::indoc! {r#"
+    p: {(a: Int), (b: {Int where _ >= a})} = (1, 5)
+    r: {Int where _ >= p.0} = p.1
+    r
+    "#}, 5)]
+#[case::an_open_tuple_holds_it(indoc::indoc! {r#"
+    p: {(a: Int), (b: {Int where _ >= a})} = (1, 2)
+    q <: {Int, ..} = p
+    q.0
+    "#}, 1)]
+#[case::a_function_returns_it(indoc::indoc! {r#"
+    def mk(a: {Int where _ >= 0}) => {(x: Int), (y: {Int where _ >= x})}:
+        (0, a)
+    mk(3).1
+    "#}, 3)]
+#[case::a_lambda_annotated_with_a_dependent_parameter_list(indoc::indoc! {r#"
+    g: (lo: Int, x: {Int where _ >= lo}) => {Int where _ >= lo} = \lo, x -> x
+    g(1, 5)
+    "#}, 5)]
+#[case::a_collection_keyed_by_dependent_positions(indoc::indoc! {r#"
+    flat: {(i: _), (j: _)} |=> Int = [x for xs in [box([1, 2]), box([3])] for x in xs]
+    sum(flat)
+    "#}, 6)]
+#[case::four_dependent_components(indoc! {r#"
+    p: {(a: Int), (b: {Int where _ >= a}), (c: {Int where _ >= b}), (d: {Int where _ >= c})} = (1, 2, 3, 4)
+    q: {Int where _ >= p.2} = p.3
+    q
+"#}, 4)]
+#[case::a_whole_input_meets_a_dependent_component_contract(indoc! {r#"
+    g: {(a: Int), (b: {Int where _ >= a})} => {Int where _ >= a} = \p: {(x: Int), (y: {Int where _ >= x})} -> p.1
+    g((1, 5))
+"#}, 5)]
+#[case::components_meet_a_dependent_whole_input_contract(indoc! {r#"
+    h: {(a: Int), (b: {Int where _ >= a})} => {Int where _ >= a} = \p: {(x: Int), (y: {Int where _ >= x})} -> p.1
+    g: (p: {(a: Int), (b: {Int where _ >= a})}) => {Int where _ >= p.0} = h
+    g((1, 5))
+"#}, 5)]
+#[case::named_refined_values(indoc! {r#"
+    lo = 1
+    hi = lo ^+ 4
+    p: {(a: Int), (b: {Int where _ >= a})} = (lo, hi)
+    p.1
+"#}, 5)]
+#[case::a_mutable_snapshot(indoc! {r#"
+    x := 1
+    p: {(a: Int), (b: {Int where _ >= a})} = (x, x ^+ 1)
+    p.1
+"#}, 2)]
+#[case::an_unannotated_projection_function(indoc! {r#"
+    def second(p):
+        p.1
+    t: {(a: Int), (b: {Int where _ >= a})} = (1, 5)
+    second(t)
+"#}, 5)]
+fn a_written_dependent_tuple(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::int(expected));
+}
+
+/// A function parameter called at a parameter whose type reads an earlier one: the call's
+/// arguments for the definition's parameters and the body's argument for the function's own
+/// parameter discharge different binders of the function's result, and the result at the call is
+/// what the passed function returns there.
+#[rstest]
+#[case::a_constant_result(indoc! {r#"
+    def outer(lo: Int, y: {Int where _ >= lo}, f):
+        f(y)
+    outer(0, 0, \k -> 7)
+"#}, 7)]
+#[case::the_argument_returned(indoc! {r#"
+    def outer(lo: Int, y: {Int where _ >= lo}, f):
+        f(y)
+    outer(0, 0, \k -> k)
+"#}, 0)]
+#[case::called_at_the_earlier_parameter(indoc! {r#"
+    def outer(lo: Int, y: {Int where _ >= lo}, f):
+        f(lo)
+    outer(0, 0, \k -> k)
+"#}, 0)]
+#[case::a_written_function_parameter(indoc! {r#"
+    def outer(lo: Int, y: {Int where _ >= lo}, f: (j: Int) => _):
+        f(y)
+    outer(0, 0, \k -> k)
+"#}, 0)]
+#[case::called_at_a_variable(indoc! {r#"
+    def outer(lo: Int, y: {Int where _ >= lo}, f: (j: Int) => _):
+        f(y)
+    a = 0
+    outer(a, a, \k -> k)
+"#}, 0)]
+#[case::a_curried_function(indoc! {r#"
+    def outer(lo: Int, y: {Int where _ >= lo}, f):
+        f(y)(lo)
+    outer(0, 0, \k -> \m -> k + m)
+"#}, 0)]
+fn a_function_parameter_called_at_a_dependent_parameter(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::int(expected));
+}
+
+/// A value whose later component does not have its type with the earlier ones in place is
+/// refused, and the message writes the annotation as the program did.
+#[rstest]
+#[case::a_literal(indoc::indoc! {r#"
+    p: {(a: Int), (b: {Int where _ >= a})} = (5, 1)
+    p.1
+    "#})]
+#[case::a_function_result(indoc::indoc! {r#"
+    def mk(n: {Int where _ >= 0}) => {(a: Int), (b: {Int where _ >= a})}:
+        (1, n)
+    mk(3).1
+    "#})]
+fn a_value_outside_a_written_dependent_tuple_is_refused(#[case] code: &str) {
+    check_compile_error(code, "annotated as {(a: Int), {Int where _ >= a}}");
+}
+
+#[test]
+fn an_annotated_higher_order_callee_accepts_the_dependent_arguments() {
+    check_scalar(
+        indoc! {r#"
+        def f(a: Int, b: {Int where _ >= a}):
+            b
+        def apply(fn: (a: Int, b: {Int where _ >= a}) => Int, x: Int, y: {Int where _ >= x}):
+            fn(x, y)
+        apply(f, 1, 5)
+    "#},
+        Value::int(5),
+    );
+}
+
+/// An argument outside a type that reads an earlier parameter is refused at the call, the
+/// earlier argument in the parameter's place.
+#[rstest]
+#[case::literal("f(5, 1)")]
+#[case::a_named_tuple_s_components(indoc! {r#"
+    pair = (5, 1)
+    f(pair.0, pair.1)
+"#})]
+#[case::higher_order(indoc! {r#"
+    def apply(fn: (a: Int, b: {Int where _ >= a}) => Int, x: Int, y: {Int where _ >= x}):
+        fn(x, y)
+    apply(f, 5, 1)
+"#})]
+fn an_argument_outside_a_type_reading_an_earlier_parameter_is_refused(#[case] call: &str) {
+    let definition = indoc! {r#"
+        def f(a: Int, c: {Int where _ >= a}):
+            c
+    "#};
+    check_compile_error(
+        &format!("{definition}{call}"),
+        "Type mismatch for this call",
+    );
 }
 
 #[test]
@@ -489,7 +903,7 @@ fn a_let_definition_naming_the_parameter_composes() {
                 x ^+ 2
             foo(1)
         "#},
-        Value::Int(6),
+        Value::int(6),
     )
 }
 
@@ -503,7 +917,7 @@ fn a_nested_sum_with_no_let_refines_the_same_way() {
                 (t ^+ 3) ^+ 2
             foo(1)
         "#},
-        Value::Int(6),
+        Value::int(6),
     )
 }
 
@@ -520,7 +934,7 @@ fn refined_arg_entailed_only_semantically() {
                 t
             foo((1 ^+ 3) ^+ 2)
         "#},
-        Value::Int(6),
+        Value::int(6),
     )
 }
 
@@ -535,7 +949,7 @@ fn a_let_bound_constant_returned_directly() {
                 x
             foo(1)
         "#},
-        Value::Int(4),
+        Value::int(4),
     )
 }
 
@@ -554,7 +968,7 @@ fn a_refined_divisor_entailed_by_the_argument() {
 
             no_zero_no_one_div(4, 2)
         "#},
-        Value::Int(2),
+        Value::int(2),
     )
 }
 
@@ -573,7 +987,7 @@ fn a_let_bound_call_result_carries_no_refinement() {
                 x ^+ 2
             foo(2)
         "#},
-        Value::Int(3),
+        Value::int(3),
     )
 }
 
@@ -597,7 +1011,7 @@ fn a_binder_is_assumed_equal_to_its_definition() {
             z: {Int where _ == x + 1} = w
             z
         "#},
-        Value::Int(5),
+        Value::int(5),
     )
 }
 
@@ -615,13 +1029,13 @@ fn a_top_level_binder_is_assumed_at_its_own_type() {
 
             foo(2)
         "#},
-        Value::Int(4),
+        Value::int(4),
     )
 }
 
 /// The same, with the binder's singleton on its inference variable's bounds
-/// rather than on the node. Unresolved it has no SMT sort, so the scope resolves
-/// the scheme body before reading it as a fact.
+/// rather than on the node. Unresolved, the variable encodes at an uninterpreted sort that
+/// carries none of its bounds, so the scope resolves the scheme body before reading it as a fact.
 #[test]
 fn a_top_level_binder_whose_singleton_needs_resolving() {
     check_scalar(
@@ -633,7 +1047,7 @@ fn a_top_level_binder_whose_singleton_needs_resolving() {
 
             foo(2)
         "#},
-        Value::Int(5),
+        Value::int(5),
     )
 }
 
@@ -652,13 +1066,13 @@ fn assumptions_chain_through_a_binders_own_refinement() {
 
             foo(2)
         "#},
-        Value::Int(5),
+        Value::int(5),
     )
 }
 
 /// TODO(refinement-through-a-call): a call in the body leaves the result
 /// unrefined. `bar(t)` types as an `Apply`, which carries no predicate relating
-/// its result to its argument, so the body's refinement quotes the call term
+/// its result to its argument, so the body's refinement holds the call term
 /// itself — `t ▷ bar` — which is outside the encoded fragment and decides
 /// nothing. Inlining `bar` first would make the annotation hold.
 #[test]
@@ -778,7 +1192,7 @@ fn a_field_read_of_a_top_level_record_is_assumed() {
 
             foo(2)
         "#},
-        Value::Int(5),
+        Value::int(5),
     )
 }
 
@@ -795,7 +1209,7 @@ fn a_field_read_of_the_parameter_and_of_a_record_in_scope() {
 
             foo((a=2, b=3))
         "#},
-        Value::Int(5),
+        Value::int(5),
     )
 }
 
@@ -883,7 +1297,7 @@ def f(p,q):
     p ^+ q ^+ g
 f(1,2)
         "#},
-        Value::Int(13),
+        Value::int(13),
     )
 }
 
@@ -895,7 +1309,7 @@ def f(p,q):
     p ^+ q
 f(1,2)
         "#},
-        Value::Int(3),
+        Value::int(3),
     )
 }
 
@@ -907,7 +1321,7 @@ def f(p):
     p ^+ p
 f(1)
         "#},
-        Value::Int(2),
+        Value::int(2),
     )
 }
 
@@ -952,13 +1366,12 @@ fn a_type_error_in_a_chain_holding_a_read() {
     )
 }
 
-/// TODO: The typecheck for uses of polymorphic functions occurs
-/// during Coalesce, in which SMT is not currently used. In this
-/// example, structural equality comparison cannot reconcile the
-/// semantically equivalent refinements {_ == 4 + 1} and {_ == a}.
+/// The typecheck for uses of polymorphic functions occurs during Coalesce, under the binders
+/// in scope at the use, so the solver reconciles `{_ == 4 ^+ 1}` with `{_ == a}`, which
+/// structural equality cannot.
 #[test]
-fn monomorphization_check_is_not_smt() {
-    check_compile_error(
+fn monomorphization_check_is_smt() {
+    check_scalar(
         indoc! {r#"
 def f(x: Int):
     4 ^+ 1
@@ -966,7 +1379,7 @@ a = f(1)
 b: {Int where _ == a} = f(2)
 a == b
         "#},
-        "Type mismatch for this use",
+        Value::Bool(true),
     )
 }
 
@@ -1043,11 +1456,11 @@ a == b
     )
 }
 
-/// TODO: this should be typecheckable, but `a`'s refinement isn't
-/// being used.
+/// `a`'s refinement, `Int@2`, is what the specialization pin assumes of `a`, so `f(2)` meets
+/// `{Int | __elem == a}`.
 #[test]
 fn dont_discharge_opaques_out_of_fun_bodies_with_a_singleton_codomain_named_by_an_annotation() {
-    check_compile_error(
+    check_scalar(
         indoc! {r#"
 def f(x: {Int where _ == 2}) => {Int where _ == 2}:
     r ^= x;
@@ -1056,7 +1469,7 @@ a = f(2)
 b: {Int where _ == a} = f(2)
 a == b
         "#},
-        "Type mismatch for this use: expected {Int where _ == a}, found {Int where _ == 2}",
+        Value::Bool(true),
     )
 }
 
@@ -1123,7 +1536,7 @@ def g(z):
 h = g(1)
 h(2)
         "#},
-        Value::Int(3),
+        Value::int(3),
     )
 }
 
@@ -1142,7 +1555,7 @@ def g(h):
     h(f)
 g(k)
         "#},
-        Value::Int(1),
+        Value::int(1),
     )
 }
 
@@ -1229,7 +1642,7 @@ def g(a: Int):
     x ^+ a
 g(1)
         "#},
-        Value::Int(1),
+        Value::int(1),
     )
 }
 
@@ -1258,7 +1671,7 @@ y = x ^+ x
 z: {Int where _ >= 0} = y
 z
         "#},
-        Value::Int(0),
+        Value::int(0),
     )
 }
 
@@ -1274,8 +1687,8 @@ ys = [x ^+ i for i in [1,2,3] if i > 1]
 ys
     "#},
     Tile::data_function(
-        ColumnValue::UInts(vec![1, 2]),
-        Box::new(Tile::Scalar(ColumnValue::Ints(vec![5, 6]))),
+        Tile::Scalar(ColumnValue::UInts(vec![1, 2])),
+        Box::new(Tile::Scalar(ColumnValue::ints(vec![5, 6]))),
         Predicate::True,
         BitSet::new(),
     ),
@@ -1287,11 +1700,11 @@ ys = [[x ^+ j for j in [1,2]] for i in [1,2] if i > 1]
 ys
     "#},
     Tile::data_function(
-        ColumnValue::UInts(vec![1]),
+        Tile::Scalar(ColumnValue::UInts(vec![1])),
         Box::new(Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![4, 5]))),
-            Predicate::False,
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![4, 5]))),
+            Predicate::True,
             BitSet::new(),
         )),
         Predicate::True,
@@ -1315,8 +1728,8 @@ ys = [i for i in xs if i > 1]
 ys
         "#},
         Tile::data_function(
-            ColumnValue::UInts(vec![1, 2]),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![2, 3]))),
+            Tile::Scalar(ColumnValue::UInts(vec![1, 2])),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![2, 3]))),
             Predicate::True,
             BitSet::new(),
         ),
@@ -1334,12 +1747,18 @@ ys = [x ^+ i + j for i in [1,2] for j in [5,6] if i < j]
 ys
         "#},
         Tile::data_function(
-            ColumnValue::Records(HashMap::from([
-                ("_0".into(), ColumnValue::UInts(vec![0, 0, 1, 1])),
-                ("_1".into(), ColumnValue::UInts(vec![0, 1, 0, 1])),
+            Tile::record(HashMap::from([
+                (
+                    "_0".into(),
+                    Tile::Scalar(ColumnValue::UInts(vec![0, 0, 1, 1])),
+                ),
+                (
+                    "_1".into(),
+                    Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1])),
+                ),
             ])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![9, 10, 10, 11]))),
-            Predicate::Record(HashMap::from([
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![9, 10, 10, 11]))),
+            Predicate::record(HashMap::from([
                 ("_0".into(), Predicate::True),
                 ("_1".into(), Predicate::True),
             ])),
@@ -1358,7 +1777,7 @@ fn a_lambda_below_a_refined_function_annotation() {
             g: {Int where _ > 0} => Int = \x -> x
             g(3)
         "#},
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -1370,28 +1789,28 @@ fn a_lambda_below_a_refined_function_annotation() {
         g = \x: {Int where _ > 0} -> x
         g(3)
     "#},
-    Value::Int(3),
+    Value::int(3),
 )]
 #[case::bounded(
     indoc! {r#"
         g = \x <: Int -> x
         g(3)
     "#},
-    Value::Int(3),
+    Value::int(3),
 )]
 #[case::a_function(
     indoc! {r#"
         g = \f: (Int => Int) -> f(1)
         g(\x -> x + 4)
     "#},
-    Value::Int(5),
+    Value::int(5),
 )]
 #[case::one_of_two(
     indoc! {r#"
         g = \x: {Int where _ > 0}, y -> x + y
         g(2, 3)
     "#},
-    Value::Int(5),
+    Value::int(5),
 )]
 fn a_lambda_parameter_states_its_type(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -1417,21 +1836,21 @@ fn a_lambda_parameter_s_type_is_checked_at_the_argument() {
         g: Int => Int = \x -> 0
         g(3)
     "#},
-    Value::Int(0),
+    Value::int(0),
 )]
 #[case::record_codomain_the_body_widens(
     indoc! {r#"
         g: Int => {a: Int} = \x -> (a=x, b=x)
         g(4).a
     "#},
-    Value::Int(4),
+    Value::int(4),
 )]
 #[case::two_uses(
     indoc! {r#"
         g: Int => Int = \x -> 0
         g(3) + g(4)
     "#},
-    Value::Int(0),
+    Value::int(0),
 )]
 #[case::through_an_alias(
     indoc! {r#"
@@ -1439,7 +1858,7 @@ fn a_lambda_parameter_s_type_is_checked_at_the_argument() {
         h = g
         h(3)
     "#},
-    Value::Int(0),
+    Value::int(0),
 )]
 fn a_use_is_typed_at_the_function_annotation(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -1473,21 +1892,20 @@ fn a_lambda_below_a_refined_function_annotation_is_checked_at_the_argument() {
     "#},
 )]
 fn a_use_meets_the_annotations_codomain_refinement(#[case] code: &str) {
-    check_scalar(code, Value::Int(5));
+    check_scalar(code, Value::int(5));
 }
 
-/// TODO: false rejections. The specialization pin decides a refinement without the
-/// definition's scope, so a predicate naming an enclosing binder (`n`) cannot be
-/// discharged, though the annotation check proved it.
+/// The specialization pin decides a refinement under the binders in scope at the use, so a
+/// predicate naming an enclosing binder (`n`) is discharged with what `n` is.
 #[test]
 fn a_use_meets_a_codomain_refinement_naming_an_enclosing_binder() {
-    check_compile_error(
+    check_scalar(
         indoc! {r#"
             n = 2
             g: Int => {Int where _ > n} = \x -> 5
             g(3)
         "#},
-        "Type mismatch for this use: expected {Int where _ > n}, found {Int where _ == 5}",
+        Value::int(5),
     );
 }
 
@@ -1521,7 +1939,7 @@ fn an_opaque_let_body_entailed_under_an_enclosing_binder() {
 
             f(1)
         "#},
-        Value::Int(1),
+        Value::int(1),
     )
 }
 
@@ -1538,7 +1956,7 @@ fn two_reads_of_a_refined_mut_meet_a_refined_annotation() {
             z: {Int where _ >= 0} = y
             z
         "#},
-        Value::Int(0),
+        Value::int(0),
     )
 }
 
@@ -1554,11 +1972,11 @@ t = if True:
         0
 t
         "#},
-        Value::Int(10),
+        Value::int(10),
     )
 }
 
-/// A `^+` in a comprehension element: the element's refinement quotes the generator's own
+/// A `^+` in a comprehension element: the element's refinement holds the generator's own
 /// source lookup, which lambda elimination rewrites with the rest of the body.
 #[test]
 fn refined_add_in_a_comprehension_element() {
@@ -1609,7 +2027,7 @@ ys = [[x ^+ i ^+ j for j in [10,20]] for i in [1,2]]
 out = test_sink()
 out << ys
         "#},
-        "[() -> [[14, 24], [15, 25]]]",
+        "[(): [[14, 24], [15, 25]]]",
     )
 }
 
@@ -1632,7 +2050,7 @@ zs
 fn pi_typed_collection() -> Type {
     let int = || Type::Base(BaseType::Int);
     let elem = || Expr::var(Name::elem());
-    let int_lit = |n| Expr::lit(Lit::Int(n));
+    let int_lit = |n: i64| Expr::lit(Lit::int(n));
     let refined = |predicate| Type::refined_one(int(), Refinement::born(Rc::new(predicate)));
 
     let keys = refined(Expr::binop(
@@ -1671,9 +2089,10 @@ fn check_over_pi_typed_collection(body: Expr) {
         pi_typed_collection(),
         body,
     ));
-    infer(&mut expr, &mut TypeInferenceContext::new())
-        .unwrap_or_else(|errs| panic!("inference must succeed: {errs:?}"));
-    typecheck(&expr).unwrap_or_else(|errs| panic!("the tree must type-check: {errs:?}"));
+    let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
+    infer(&mut expr, &mut ctx).unwrap_or_else(|errs| panic!("inference must succeed: {errs:?}"));
+    crate::ccl::infer::typecheck(&expr, &ctx.instances, crate::ccl::infer::CheckMode::Full)
+        .unwrap_or_else(|errs| panic!("the tree must type-check: {errs:?}"));
 }
 
 /// A parameter whose annotation is a Pi-typed collection, used bare: `λ c : 𝐶 → c`.
@@ -1713,20 +2132,21 @@ fn collection_contains_of_an_inferred_pi_typed_collection() {
         c = [x ^+ 1 for x in xs]
         c
     "#};
-    let module = chl_parser::parse_module(FileId::ROOT, code)
-        .into_result()
-        .expect("the program parses");
     let mut lctx = LoweringContext::default();
-    let program = lower_stmts(&module, &mut lctx)
-        .into_result()
-        .expect("the program lowers");
+    let program = crate::ccl::lower::modules::lower_program(
+        &crate::ccl::load::LoadedProgram::test(code),
+        &mut lctx,
+    )
+    .into_result()
+    .expect("the program lowers");
     let applied = Expr::apply(program, Expr::builtin(Builtin::CollectionContains));
     // The phases `compile_program` runs before inference.
     let expr = mut_read::run(anf::run(uniquify::run(applied)));
     let mut expr = opaque_output::run(comprehension::run(expr, lctx.shared_holes()));
-    infer(&mut expr, &mut TypeInferenceContext::new())
-        .unwrap_or_else(|errs| panic!("inference must succeed: {errs:?}"));
-    typecheck(&expr).unwrap_or_else(|errs| panic!("the tree must type-check: {errs:?}"));
+    let mut ctx = TypeInferenceContext::with_instances(lctx.take_instances());
+    infer(&mut expr, &mut ctx).unwrap_or_else(|errs| panic!("inference must succeed: {errs:?}"));
+    crate::ccl::infer::typecheck(&expr, &ctx.instances, crate::ccl::infer::CheckMode::Full)
+        .unwrap_or_else(|errs| panic!("the tree must type-check: {errs:?}"));
 }
 
 /// A compute function composed with a refining lambda, then applied:
@@ -1748,7 +2168,7 @@ fn dependent_function_composition() {
                 Expr::binop(
                     Expr::var("i"),
                     BinOpKind::Arithmetic(ArithmeticKind::AddRefined),
-                    Expr::lit(Lit::Int(1)),
+                    Expr::lit(Lit::int(1)),
                 ),
             ),
         ])
@@ -1758,20 +2178,21 @@ fn dependent_function_composition() {
     let call = Expr::apply(
         Expr::lit(Lit::String("Hello".into())),
         Expr::apply(
-            Expr::lambda("s", Occurrence::mint(), Type::Hole, Expr::lit(Lit::Int(1))),
+            Expr::lambda("s", Occurrence::mint(), Type::Hole, Expr::lit(Lit::int(1))),
             Expr::var("fc"),
         ),
     );
     let mut expr = uniquify::run(Expr::let_bind("fc", Occurrence::mint(), fc, call));
-    infer(&mut expr, &mut TypeInferenceContext::new())
-        .unwrap_or_else(|errs| panic!("inference must succeed: {errs:?}"));
-    typecheck(&expr).unwrap_or_else(|errs| panic!("the tree must type-check: {errs:?}"));
+    let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
+    infer(&mut expr, &mut ctx).unwrap_or_else(|errs| panic!("inference must succeed: {errs:?}"));
+    crate::ccl::infer::typecheck(&expr, &ctx.instances, crate::ccl::infer::CheckMode::Full)
+        .unwrap_or_else(|errs| panic!("the tree must type-check: {errs:?}"));
 }
 
 /// TODO: Allow a comprehension over a collection whose elements read a mutable
 /// variable.
 ///
-/// The consuming element's refinement quotes the producing comprehension whole,
+/// The consuming element's refinement holds the producing comprehension whole,
 /// read and all, so the read's opaque binder sits inside a term a later
 /// refinement names rather than standing between the mutable variable and the
 /// type. Inference rejects it as `MutableInRefinedType`.
@@ -1839,7 +2260,7 @@ x := 4
 y = x ^+ 1
 y ^+ 1
         "#},
-        Value::Int(6),
+        Value::int(6),
     )
 }
 
@@ -1871,7 +2292,7 @@ def f(x: Int):
 a = f(1)
 a.0
         "#},
-        Value::Int(1),
+        Value::int(1),
     )
 }
 
@@ -2009,20 +2430,15 @@ def f(x: Int):
 f1 = f(1)
 f1(-5)
         "#},
-        Value::Int(-5),
+        Value::int(-5),
     )
 }
 
-/// TODO: solve relevant base types before running an SMT check, and
-/// provide a better error message when an SMT check can't run.
-///
-/// The failure message this test pins is unhelpful: it looks like the
-/// quoted types do match, and should pass an SMT check. What's really
-/// happening is that the SMT check is refusing to run at all because
-/// `x`'s base type (and thus SMT encoding sort) is not yet known when
-/// the SMT check is called for.
+/// `x`'s base type is unsolved when the annotation on `f` is checked, so the solver reads `x`
+/// at an uninterpreted sort, where `x == x` holds. The annotation is met, and the call that
+/// passes `-5` is what fails.
 #[test]
-fn unsettled_base_type_auto_fails_smt_check() {
+fn an_unsettled_base_type_is_checked_at_an_uninterpreted_sort() {
     check_compile_error(
         indoc! {r#"
 def f(x) => ({Int where _ > 0} => Int):
@@ -2032,7 +2448,7 @@ def f(x) => ({Int where _ > 0} => Int):
 f1 = f(1)
 f1(-5)
         "#},
-        "Annotation mismatch: annotated as {Int where _ > 0} => Int, but inferred as {Int where _ > 0 and x == x} => {Int where _ == 1}",
+        "Type mismatch for this call: expected {Int where _ > 0}, found {Int where _ == -5}",
     )
 }
 
@@ -2048,7 +2464,7 @@ def g(y):
     f(s)
 g(1)
         "#},
-        Value::Int(1),
+        Value::int(1),
     )
 }
 
@@ -2071,7 +2487,7 @@ p = id(f)
 q = id(g)
 3
         "#},
-        Value::Int(3),
+        Value::int(3),
     )
 }
 
@@ -2091,7 +2507,7 @@ def f(x: Int):
 i = f(1)
 7
         "#},
-        Value::Int(7),
+        Value::int(7),
     )
 }
 
@@ -2171,8 +2587,96 @@ i = f(1)
     "},
     6
 )]
+// A sum whose filtered arm's domain reads the definition's own names, the parameter and the
+// filter's source, leaves the definition through the hole at its result. Each call reads the
+// domain at its own argument.
+#[case::a_sum_with_a_filtered_arm_through_a_result_hole(
+    indoc! {"
+        c: Bool = True
+        def f(n) => _ |=> Int:
+            box([x for x in [1, 2, 3] if x > n]) if c else box([1, 2, 3])
+        sum(f(1)) + 10 * sum(f(2))
+    "},
+    35
+)]
+// The same sum, its filter reading only the filter's source.
+#[case::a_sum_with_a_filter_reading_its_source_through_a_result_hole(
+    indoc! {"
+        c: Bool = True
+        def f(n) => _ |=> Int:
+            box([x for x in [1, 2, 3] if x > 1]) if c else box([1, 2, 3])
+        sum(f(1)) + 10 * sum(f(2))
+    "},
+    55
+)]
+// The same sum bound at a hole inside the definition.
+#[case::a_sum_with_a_filtered_arm_bound_at_a_hole(
+    indoc! {"
+        c: Bool = True
+        def f(n):
+            xs: _ |=> Int = box([x for x in [1, 2, 3] if x > n]) if c else box([1, 2, 3])
+            xs
+        sum(f(1)) + 10 * sum(f(2))
+    "},
+    35
+)]
+// The same sum in a definition nested in the one each call copies, used twice.
+#[case::a_sum_with_a_filtered_arm_in_a_nested_definition(
+    indoc! {"
+        c: Bool = True
+        def f(n) => Int:
+            def g(m) => _ |=> Int:
+                box([x for x in [1, 2, 3] if x > m]) if c else box([1, 2, 3])
+            sum(g(n)) + 10 * sum(g(n + 1))
+        f(0) + 100 * f(1)
+    "},
+    3556
+)]
+// The same sum three definitions deep.
+#[case::a_sum_with_a_filtered_arm_three_definitions_deep(
+    indoc! {"
+        c: Bool = True
+        def f(n) => _ |=> Int:
+            def g(m) => _ |=> Int:
+                def k(p) => _ |=> Int:
+                    box([x for x in [1, 2, 3] if x > p]) if c else box([1, 2, 3])
+                k(m)
+            g(n)
+        sum(f(1)) + 10 * sum(f(2))
+    "},
+    35
+)]
 fn a_data_function_type_admits_both_collections(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
+}
+
+/// A definition returning a lambda whose filter reads the lambda's parameter, and the
+/// definition's own where it does. The comprehension's elements carry the filter, which reads
+/// the source `xs`; resolving the type of `xs`'s elements meets that same filter again, so the
+/// resolution reads itself. Each case returns its sum once that resolution stays inside `xs`'s
+/// own type.
+#[rstest]
+#[timeout(std::time::Duration::from_secs(10))]
+#[case::once(indoc! {"
+    def mk(k):
+        \\xs -> [y + k for y in xs if y > k]
+    sum(mk(1)([1, 2, 3]))
+"}, 7)]
+#[case::twice(indoc! {"
+    def mk(k):
+        \\xs -> [y + k for y in xs if y > k]
+    sum(mk(1)([1, 2, 3])) + sum(mk(2)([1, 5]))
+"}, 14)]
+#[case::a_filter_reading_a_constant(indoc! {"
+    def mk(k):
+        \\xs -> [y + k for y in xs if y > 1]
+    sum(mk(1)([1, 2, 3]))
+"}, 7)]
+// Pinned on the failure rather than ignored, so the case reports when the resolution stops
+// reading itself.
+#[should_panic(expected = "predicate resolution repeated inside its own type slots")]
+fn a_returned_lambda_filtering_its_parameter(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::int(expected));
 }
 
 /// A written domain, a type parameter included, names a plain collection, so a type parameter
@@ -2217,7 +2721,7 @@ fn a_data_function_type_admits_both_collections(#[case] code: &str, #[case] expe
     3
 )]
 fn a_written_domain_admits_a_plain_collection(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// A written domain admits no sum, whether it is a type, a type parameter at one position or at
@@ -2290,4 +2794,516 @@ fn a_data_function_type_is_no_value() {
         1"#},
         "`T |=> U` is a data-function *type*",
     );
+}
+
+/// `Option::some(v: T)` produces a value with type `{Option(T) where
+/// (not _.is_none()) and _.value() == v}`, and `Option::none`
+/// produces a value with type `{Option(T) where _.is_none()}`, with
+/// no constraint on `_.value()` in that case.
+///
+/// The `o.unwrap_or(w)` method, for `o: Option(T1)` and `w: T2`, is a `match` over `o`, and
+/// produces a value with the refinement that `match` derives from its arms, `{T3 where (not
+/// o.is_none() and _ == o.value()) or (o.is_none() and _ == w)}`, where `T1 <: T3` and
+/// `T2 <: T3`.
+#[test]
+fn unwrap_or_follows_the_option_constructor() {
+    check_scalar(
+        indoc! {r#"
+x = Option::some(1)
+y = Option::none
+x1: {Int where _ == 1} = x.unwrap_or(2)
+y1: {Int where _ == 2} = y.unwrap_or(2)
+x1 == 1 and y1 == 2
+        "#},
+        Value::Bool(true),
+    )
+}
+
+/// `unwrap_or`'s default need not have the option's payload type: the payload is `T1`, the
+/// default `T2`, and the result `T3` lies above both.
+#[rstest]
+#[case::refined_payload_plain_default_none(
+    indoc! {"
+        def f(o: Option({Int where _ > 0}), d: Int) => Int:
+            o.unwrap_or(d)
+        f(Option::none, -3)
+    "},
+    Value::int(-3),
+)]
+#[case::refined_payload_plain_default_some(
+    indoc! {"
+        def f(o: Option({Int where _ > 0}), d: Int) => Int:
+            o.unwrap_or(d)
+        f(Option::some(4), -3)
+    "},
+    Value::int(4),
+)]
+#[case::bounded_payload(
+    indoc! {"
+        def f(T <: Int, o: Option(T), d: Int) => Int:
+            o.unwrap_or(d)
+        f(Option::some(4), 9)
+    "},
+    Value::int(4),
+)]
+#[case::bounded_default(
+    indoc! {"
+        def f(T <: Int, o: Option(Int), d: T) => Int:
+            o.unwrap_or(d)
+        f(Option::none, 9)
+    "},
+    Value::int(9),
+)]
+#[case::none_with_record_default(
+    indoc! {"
+        y = Option::none
+        r = y.unwrap_or((a=5))
+        r.a
+    "},
+    Value::int(5),
+)]
+fn unwrap_or_default_differs_from_payload(#[case] code: &str, #[case] expected: Value) {
+    check_scalar(code, expected);
+}
+
+/// `!` is a unary operator, acting as a function with type `(o:
+/// {Option(T) where not _.is_none()}) => {T where _ == o.value()}`.
+///
+/// This test can only typecheck because `x` uses the `some`
+/// constructor.
+#[test]
+fn unwrapping_some_meets_the_domain_refinement() {
+    check_scalar(
+        indoc! {r#"
+x = Option::some(1)
+x1: {Int where _ == 1} = x!
+x1 == 1
+        "#},
+        Value::Bool(true),
+    )
+}
+
+/// This test should fail to typecheck, because `!`'s domain
+/// refinement is not satisfied.
+#[test]
+fn unwrapping_none_violates_the_domain_refinement() {
+    check_compile_error(
+        indoc! {r#"
+x = Option::none
+x1: {Int where _ == 1} = x!
+x1 == 1
+        "#},
+        "where not _.is_none()}, found {Option(",
+    )
+}
+
+/// A predicate's `.is_none()` and `.value()` state what the constructors' refinements state,
+/// so the solver decides an annotation written with them.
+#[rstest]
+#[case::some_is_not_none(indoc! {"
+    y: {Option(Int) where not _.is_none()} = Option::some(3)
+    y.is_none()
+"}, Value::Bool(false))]
+#[case::none_is_none(indoc! {"
+    y: {Option(Int) where _.is_none()} = Option::none
+    y.is_none()
+"}, Value::Bool(true))]
+#[case::some_value(indoc! {"
+    y: {Option(Int) where _.value() == 3} = Option::some(3)
+    y.is_none()
+"}, Value::Bool(false))]
+#[case::parameter_unwrapped(indoc! {"
+    def f(o: {Option(Int) where not _.is_none()}) => Int:
+        o!
+    f(Option::some(4))
+"}, Value::int(4))]
+// A path names the same function a method call does, and a predicate reads it the same.
+#[case::is_none_by_path(indoc! {"
+    y: {Option(Int) where not Option::is_none(_)} = Option::some(3)
+    y!
+"}, Value::int(3))]
+#[case::value_by_path(indoc! {"
+    y: {Option(Int) where Option::value(_) == 3} = Option::some(3)
+    y.is_none()
+"}, Value::Bool(false))]
+fn an_option_meets_a_predicate_written_with_its_methods(
+    #[case] code: &str,
+    #[case] expected: Value,
+) {
+    check_scalar(code, expected);
+}
+
+/// The annotations of [`an_option_meets_a_predicate_written_with_its_methods`] refuse a value
+/// their predicate does not hold of.
+#[rstest]
+#[case::none_is_not_some(
+    indoc! {"
+        y: {Option(Int) where not _.is_none()} = Option::none
+        y.is_none()
+    "},
+    "Annotation mismatch",
+)]
+#[case::other_value(
+    indoc! {"
+        y: {Option(Int) where _.value() == 4} = Option::some(3)
+        y.is_none()
+    "},
+    "Annotation mismatch",
+)]
+#[case::parameter_given_none(
+    indoc! {"
+        def f(o: {Option(Int) where not _.is_none()}) => Int:
+            o!
+        f(Option::none)
+    "},
+    "Type mismatch for this call: expected {Option(Int) where not _.is_none()}, found {Option(",
+)]
+// The derived refinement prints `Option`'s constructor tests as the method a predicate writes.
+#[case::derived_refinement_printed(
+    indoc! {"
+        x: {Int where _ == 5} = Option::some(1).unwrap_or(2)
+        x
+    "},
+    "not Option::some(1).is_none() and _ == Option::some(1).value()",
+)]
+fn an_option_violating_a_predicate_written_with_its_methods(
+    #[case] code: &str,
+    #[case] needle: &str,
+) {
+    check_compile_error(code, needle);
+}
+
+/// `unwrap_or` of an `Option::some` whose payload is computed. The result's refinement reads
+/// `Option::some(a + 1)`, which `lambda_elim` rewrites to `Option::some((a, 1) ▷ add)`; the
+/// constructor rule still reads `__elem ▷ ctor_payload(Option::some) == (a, 1) ▷ add` off it, so
+/// the re-derived type matches the recorded one.
+#[test]
+fn unwrap_or_of_some_of_a_computed_value() {
+    check_scalar(
+        indoc! {"
+            a = 5
+            b = a + 1
+            Option::some(b).unwrap_or(a)
+        "},
+        Value::int(6),
+    );
+}
+
+/// `Option::some(b)` with `b` computed rather than literal. Its type carries
+/// `__elem ▷ ctor_payload(Option::some) == b`, which `lambda_elim` rewrites point-free.
+#[rstest]
+#[case::is_none(
+    indoc! {"
+        a = 5
+        b = a + 1
+        Option::some(b).is_none()
+    "},
+    Value::Bool(false),
+)]
+#[case::matched(
+    indoc! {"
+        a = 5
+        b = a + 1
+        match Option::some(b):
+            case Option::some(v):
+                v
+            case Option::none:
+                0
+    "},
+    Value::int(6),
+)]
+fn some_of_a_computed_value(#[case] code: &str, #[case] expected: Value) {
+    check_scalar(code, expected);
+}
+
+/// `b ^+ x` in a comprehension's element, with `b` computed. Its type carries
+/// `__elem == b ^+ x`, which names `b` where the planned term reads `6 ▷ const`.
+#[test]
+fn refined_add_of_a_computed_value_in_a_comprehension() {
+    check_scalar(
+        indoc! {"
+            a = 5
+            b = a + 1
+            xs = [1, 2]
+            sum([b ^+ x for x in xs])
+        "},
+        Value::int(15),
+    );
+}
+
+/// `!` applied twice. The outer `Option::value`'s parameter is refined
+/// `not (__elem ▷ ctor_is(Option::none))`, which the inner `!`'s result type entails.
+#[test]
+fn unwrap_of_an_unwrap() {
+    check_scalar(
+        indoc! {"
+            x = Option::some(Option::some(1))
+            x!!
+        "},
+        Value::int(1),
+    );
+}
+
+/// `!` of an `Option` whose annotation alone proves it `some`.
+#[test]
+fn unwrap_of_an_annotated_option() {
+    check_scalar(
+        indoc! {"
+            y: {Option(Int) where not _.is_none()} = Option::some(3)
+            y!
+        "},
+        Value::int(3),
+    );
+}
+
+/// `!` and `unwrap_or` in a comprehension's element.
+#[rstest]
+#[case::unwrap(
+    indoc! {"
+        xs = [1, 2]
+        sum([Option::some(x)! for x in xs])
+    "},
+    3
+)]
+#[case::unwrap_or(
+    indoc! {"
+        xs = [1, 2]
+        sum([Option::some(x).unwrap_or(0) for x in xs])
+    "},
+    3
+)]
+// The `match` `unwrap_or` is, written out. Its `none` arm reads only the outer binder, and its
+// leg keeps the gate that restricts it to the `none` positions.
+#[case::written_out(
+    indoc! {"
+        def f(o, d):
+            match o:
+                case Option::some(v):
+                    v
+                case Option::none:
+                    d
+        xs = [1, 2]
+        sum([f(Option::some(x), 0) for x in xs])
+    "},
+    3
+)]
+// `o!` inside the arm that proves `o` is `some`: a one-arm `match o` nested in the outer `some`
+// arm, whose leg projects the outer arm's tag before the inner one's.
+#[case::in_an_arm(
+    indoc! {"
+        def f(o: Option(Int)) => Int:
+            match o:
+                case Option::some(v):
+                    o! + v
+                case Option::none:
+                    0
+        sum([f(Option::some(x)) for x in [1, 2]])
+    "},
+    6
+)]
+#[case::in_an_arm_of_mixed_options(
+    indoc! {"
+        def f(o: Option(Int)) => Int:
+            match o:
+                case Option::some(v):
+                    o! + v
+                case Option::none:
+                    10
+        def g(x: Int) => Option(Int):
+            r = if x > 1:
+                    Option::some(x)
+                else:
+                    Option::none
+            r
+        sum([f(g(x)) for x in [1, 2, 3]])
+    "},
+    20
+)]
+fn unwrap_in_a_comprehension(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::int(expected));
+}
+
+/// A constructor states its payload whatever the payload's type. The refinement encoding reads
+/// none of these payloads and drops what it states of them.
+#[rstest]
+#[case::string(indoc! {r#"
+    x = Option::some("a")
+    x.is_none()
+"#})]
+#[case::record("Option::some((a=1)).is_none()")]
+#[case::tuple("Option::some((1, 2)).is_none()")]
+fn a_payload_outside_the_encoding(#[case] code: &str) {
+    check_scalar(code, Value::Bool(false));
+}
+
+/// `Option(T)` requires `Equatable(T, T)`, which a constructor states, so `Option::some` of a
+/// payload with no `Equatable` instance is rejected where it is called.
+#[rstest]
+#[case::list("Option::some([1, 2]).is_none()")]
+#[case::nominal(indoc! {"
+    type W:
+        w(Int)
+    Option::some(W::w(1)).is_none()
+"})]
+fn a_payload_with_no_equatable_instance(#[case] code: &str) {
+    check_compile_error(code, "No Equatable instance for this call");
+}
+
+/// `unit` is `Equatable`, which `Option(unit)`, a `Set`'s checked lookup, requires.
+#[test]
+fn unit_equals_unit() {
+    check_scalar("() == ()", Value::Bool(true));
+}
+
+/// `!` of a `String` payload.
+#[test]
+fn unwrap_of_a_string_payload() {
+    check_scalar(
+        indoc! {r#"
+            x = Option::some("a")
+            x!
+        "#},
+        Value::String("a".into()),
+    );
+}
+
+/// An arm knows which constructor built the value it matched, so `o!` holds in the `some` arm.
+/// A default arm knows which constructors the arms before it name did not build it, so `o!`
+/// holds in a `case _:` after `case Option::none:`.
+#[rstest]
+#[case::some_arm(indoc! {"
+    def f(o: Option(Int)) => Int:
+        match o:
+            case Option::some(v):
+                o!
+            case Option::none:
+                0
+    f(Option::some(4))
+"})]
+#[case::default_arm(indoc! {"
+    def f(o: Option(Int)) => Int:
+        match o:
+            case Option::none:
+                0
+            case _:
+                o!
+    f(Option::some(4))
+"})]
+fn unwrap_in_the_arm_that_matched_some(#[case] code: &str) {
+    check_scalar(code, Value::int(4));
+}
+
+/// A `match` needs no arm for a constructor the scrutinee's refinement rules out.
+#[test]
+fn an_arm_the_refinement_rules_out_is_omitted() {
+    check_scalar(
+        indoc! {"
+            def f(o: {Option(Int) where not _.is_none()}) => Int:
+                match o:
+                    case Option::some(v):
+                        v
+            f(Option::some(4))
+        "},
+        Value::int(4),
+    );
+}
+
+/// An arm nothing rules out is required.
+#[rstest]
+#[case::unrefined(indoc! {"
+    def f(o: Option(Int)) => Int:
+        match o:
+            case Option::some(v):
+                v
+    f(Option::some(4))
+"})]
+// What the payload's type states holds only of a value `some` built, so it does not rule `none`
+// out: `none` is the one value of this type.
+#[case::uninhabited_payload(indoc! {"
+    def f(o: Option({Int where False})) => Int:
+        match o:
+            case Option::some(v):
+                v
+    f(Option::none)
+"})]
+fn an_arm_nothing_rules_out_is_required(#[case] code: &str) {
+    check_compile_error(code, "has no arm for `Option::none`");
+}
+
+/// A predicate's `.is_none()` and `.value()` resolve by the receiver's type, so another type's
+/// method of the same name does not change what they mean.
+#[rstest]
+#[case::is_none(indoc! {"
+    type W = Int
+    def W::is_none(self) => Bool:
+        False
+    y: {Option(Int) where not _.is_none()} = Option::some(3)
+    y!
+"})]
+#[case::value(indoc! {"
+    type W = Int
+    def W::value(self) => Int:
+        0
+    y: {Option(Int) where _.value() == 3} = Option::some(3)
+    y.unwrap_or(0)
+"})]
+fn another_types_method_of_the_same_name(#[case] code: &str) {
+    check_scalar(code, Value::int(3));
+}
+
+/// `f`'s parameter is inferred from both calls, so it admits `Option::none`, and `!`'s domain
+/// refinement `not _.is_none()` rejects it.
+#[test]
+fn unwrapping_a_parameter_called_with_none_is_rejected() {
+    check_compile_error(
+        indoc! {r#"
+def f(x):
+    x1: {Int where _ == 1} = x!
+    x1 == 1
+f(Option::some(1)) == f(Option::none)
+        "#},
+        "Type mismatch for this call: expected {Option(Int) where not _.is_none()}, found {Option(",
+    )
+}
+
+#[test]
+fn anf_puts_lets_on_the_spine() {
+    check_scalar(
+        indoc! {r#"
+f = \x -> x ^+ x
+v: {Int where _ == 6} = f(1) ^+ f(2)
+v
+        "#},
+        Value::int(6),
+    )
+}
+
+/// A function body's annotated `let` is peeled like the program's: the hoisted calls are in scope
+/// at the annotation's check with their own refined types.
+#[test]
+fn anf_puts_lets_on_the_spine_in_a_function_body() {
+    check_scalar(
+        indoc! {r#"
+f = \x -> x ^+ x
+def g(y: Int):
+    v: {Int where _ == 6} = f(1) ^+ f(2)
+    v
+g(0)
+        "#},
+        Value::int(6),
+    )
+}
+
+/// An output annotation is checked with the hoisted calls ahead of it on the spine.
+#[test]
+fn anf_puts_lets_on_the_spine_ahead_of_an_output_annotation() {
+    check_scalar(
+        indoc! {r#"
+f = \x -> x ^+ x
+def g(y: Int) => {Int where _ == 6}:
+    f(1) ^+ f(2)
+g(0)
+        "#},
+        Value::int(6),
+    )
 }

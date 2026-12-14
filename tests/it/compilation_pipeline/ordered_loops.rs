@@ -16,7 +16,7 @@ use rstest_log::rstest;
     s
 "}, 312)]
 #[case::a_map_by_key(indoc! {"
-    m = map([3 -> 30, 1 -> 10, 2 -> 20])
+    m = map([3: 30, 1: 10, 2: 20])
     s := 0
     for v in m:
         s := s * 100 + v
@@ -40,13 +40,13 @@ use rstest_log::rstest;
         for v in c:
             last := v
         last + 0
-    lastof([1, 5, 2]) * 100 + lastof(map([2 -> 7, 1 -> 9]))
+    lastof([1, 5, 2]) * 100 + lastof(map([2: 7, 1: 9]))
 "}, 207)]
 #[case::a_nominal_key_by_its_declarations_order(indoc! {"
     type Q = {zeta: Int, alpha: Int}
     instance Equatable(Q, Q)
     instance Orderable(Q, Q)
-    m = map([Q::new((zeta=1, alpha=9)) -> 10, Q::new((zeta=2, alpha=0)) -> 20])
+    m = map([Q::new((zeta=1, alpha=9)): 10, Q::new((zeta=2, alpha=0)): 20])
     s := 0
     for v in m:
         s := s * 100 + v
@@ -57,7 +57,7 @@ use rstest_log::rstest;
         new(zeta: Int, alpha: Int)
     instance Equatable(P, P)
     instance Orderable(P, P)
-    m = map([P::new(2, 0) -> 20, P::new(1, 9) -> 10])
+    m = map([P::new(2, 0): 20, P::new(1, 9): 10])
     s := 0
     for v in m:
         s := s * 100 + v
@@ -65,13 +65,13 @@ use rstest_log::rstest;
 "}, 1020)]
 #[case::a_loop_that_only_feeds_needs_no_order(indoc! {"
     o: Feed(_)
-    m = map([(a=1) -> 10, (a=2) -> 20])
+    m = map([(a=1): 10, (a=2): 20])
     for v in m:
         o << v
     sum(o)
 "}, 30)]
 fn runs_in_position_order(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// `max`, `min` and `<` read the order an ordered loop runs in.
@@ -100,7 +100,7 @@ fn comparisons_agree(#[case] code: &str, #[case] expected: i64) {
         instance Equatable(Q, Q)
         instance Orderable(Q, Q)
     "};
-    check_scalar(&format!("{q}{code}"), Value::Int(expected));
+    check_scalar(&format!("{q}{code}"), Value::int(expected));
 }
 
 /// A loop that must run in order is refused over positions with no order: record keys, a map's
@@ -108,7 +108,7 @@ fn comparisons_agree(#[case] code: &str, #[case] expected: i64) {
 /// between them. The refusal says what orders the loop and what its source's positions are.
 #[rstest]
 #[case::record_keys(indoc! {"
-    m = map([(a=1) -> 10, (a=2) -> 20])
+    m = map([(a=1): 10, (a=2): 20])
     last := 0
     for v in m:
         last := v
@@ -120,7 +120,7 @@ fn comparisons_agree(#[case] code: &str, #[case] expected: i64) {
         for v in m:
             t += v
         t + 0
-    total(box(map([(a=1) -> 10])))
+    total(box(map([(a=1): 10])))
 "}, "keys of type `{a: Int}`, which have no order")]
 #[case::a_concatenation(indoc! {"
     acc := 0
@@ -143,7 +143,7 @@ fn comparisons_agree(#[case] code: &str, #[case] expected: i64) {
     total
 "}, "the positions of a concatenation, which puts neither part first")]
 #[case::a_counter_beside_a_block(indoc! {"
-    hits: Mut(Int, Txn) := 0
+    hits: Cell(Int) := 0
     def f(a, b):
         n := 0
         for x in a ++ b:
@@ -161,13 +161,13 @@ fn positions_without_an_order_are_refused(#[case] code: &str, #[case] positions:
     check_compile_error(code, &format!("but this source has {positions}"));
 }
 
-/// A transactional write orders no loop: a block's writes commit in commit order, not in the
-/// source's position order, so a loop whose iterations only run blocks over transactional
-/// variables needs no order of its positions, whether the block writes directly or through a
-/// call (`docs/chl-spec.md`, "Ordered loops").
+/// A transactional write orders no loop: a transaction's writes commit in commit order, not in
+/// the source's position order, so a loop whose iterations only run transactions over root cells
+/// needs no order of its positions, whether the block writes directly or through a call
+/// (`docs/chl-spec.md`, "Ordered loops").
 #[rstest]
 #[case::over_a_concatenation(indoc! {"
-    hits: Mut(Int, Txn) := 0
+    hits: Cell(Int) := 0
     pub def f(a: List(Int), b: List(Int)):
         for x in a ++ b:
             with begin():
@@ -175,7 +175,7 @@ fn positions_without_an_order_are_refused(#[case] code: &str, #[case] positions:
         0
 "})]
 #[case::over_a_set_of_records(indoc! {"
-    hits: Mut(Int, Txn) := 0
+    hits: Cell(Int) := 0
     pub def f(s: Set({a: Int})):
         for r in s:
             with begin():
@@ -183,7 +183,7 @@ fn positions_without_an_order_are_refused(#[case] code: &str, #[case] positions:
         0
 "})]
 #[case::through_a_call(indoc! {"
-    hits: Mut(Int, Txn) := 0
+    hits: Cell(Int) := 0
     def bump(x):
         hits := hits + x
         x
@@ -203,13 +203,13 @@ fn transactional_writes_order_no_loop(#[case] code: &str) {
 fn a_loop_of_blocks_over_a_concatenation_runs() {
     check_scalar(
         indoc! {"
-            t: Mut(Int, Txn) := 0
+            t: Cell(Int) := 0
             for y in [10] ++ [20]:
                 with begin():
                     t := t + y
             await_final(t)
         "},
-        Value::Int(30),
+        Value::int(30),
     );
 }
 
@@ -218,7 +218,7 @@ fn a_loop_of_blocks_over_a_concatenation_runs() {
 fn an_escaping_raise_orders_a_loop_of_blocks() {
     check_compile_error(
         indoc! {"
-            hits: Mut(Int, Txn) := 0
+            hits: Cell(Int) := 0
             def f(a, b):
                 for x in a ++ b:
                     with begin():
@@ -240,7 +240,7 @@ fn an_escaping_raise_orders_a_loop_of_blocks() {
 #[rstest]
 #[case::a_list("[1, 2, 3]", false)]
 #[case::a_concatenation("[1, 2] ++ [3]", true)]
-#[case::a_map_with_record_keys("map([(a=1) -> 1, (a=2) -> 2])", true)]
+#[case::a_map_with_record_keys("map([(a=1): 1, (a=2): 2])", true)]
 fn a_raising_callback_requires_ordered_positions(#[case] source: &str, #[case] refused: bool) {
     let code = indoc! {"
         def each(f, xs):
@@ -261,7 +261,7 @@ fn a_raising_callback_requires_ordered_positions(#[case] source: &str, #[case] r
             "this call runs a loop in its source's position order",
         );
     } else {
-        check_scalar(&code, Value::Int(1));
+        check_scalar(&code, Value::int(1));
     }
 }
 
@@ -279,7 +279,7 @@ fn an_appending_callback_needs_no_ordered_positions() {
         each(push, [1, 2] ++ [3])
         sum(out)
     "},
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -305,7 +305,7 @@ fn callback_ordering_is_checked_through_forwarding_and_per_use() {
         forward(push, [1, 2] ++ [3])
         sum(out) + first
     "},
-        Value::Int(9),
+        Value::int(9),
     );
 }
 
@@ -456,7 +456,7 @@ fn importing_a_callback_function_preserves_its_ordering_requirement() {
         pub def counted(xs):
             c := 0
             for x in xs:
-                inc(c)
+                inc(&c)
             c
     "}
 )]
@@ -481,8 +481,8 @@ fn a_printed_ordering_contract_can_annotate_its_definition(
 }
 
 #[rstest]
-#[case::integer_keys("box(map([2 -> 20, 1 -> 10]))")]
-#[case::string_keys(r#"box(map(["b" -> 20, "a" -> 10]))"#)]
+#[case::integer_keys("box(map([2: 20, 1: 10]))")]
+#[case::string_keys(r#"box(map(["b": 20, "a": 10]))"#)]
 fn a_callback_requirement_accepts_orderable_map_keys(#[case] source: &str) {
     let code = indoc! {"
         def each(f, xs):
@@ -497,7 +497,7 @@ fn a_callback_requirement_accepts_orderable_map_keys(#[case] source: &str) {
             e
     "}
     .replace("SOURCE", source);
-    check_scalar(&code, Value::Int(10));
+    check_scalar(&code, Value::int(10));
 }
 
 #[test]

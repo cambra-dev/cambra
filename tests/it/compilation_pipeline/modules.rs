@@ -80,7 +80,7 @@ fn a_qualified_reference_reaches_a_public_member() {
             "},
             &[("catalog", CATALOG)],
         ),
-        Value::Int(21),
+        Value::int(21),
     );
 }
 
@@ -97,7 +97,7 @@ fn a_qualified_generic_member_keeps_its_polymorphism() {
             "},
             &[("catalog", CATALOG)],
         ),
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -124,7 +124,7 @@ fn an_import_binds_its_alias_and_a_module_imports_another() {
                 ),
             ],
         ),
-        Value::Int(10),
+        Value::int(10),
     );
 }
 
@@ -141,7 +141,7 @@ fn a_use_item_binds_a_member_unqualified() {
             "},
             &[("catalog", CATALOG)],
         ),
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -158,7 +158,7 @@ fn a_use_name_is_in_scope_above_its_import() {
             "},
             &[("catalog", CATALOG)],
         ),
-        Value::Int(4),
+        Value::int(4),
     );
 }
 
@@ -180,7 +180,7 @@ fn a_local_shadows_a_use_name() {
             "},
             &[("catalog", CATALOG)],
         ),
-        Value::Int(2 + 101 + 20),
+        Value::int(2 + 101 + 20),
     );
 }
 
@@ -206,7 +206,7 @@ fn an_imported_module_uses_a_member_of_another() {
                 ),
             ],
         ),
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -276,13 +276,11 @@ fn a_use_name_spelled_like_a_source_is_refused() {
     use cambra::ccl::{BaseType, Type};
     use cambra::interpreter::{Extent, TestDataSource};
     let mut ctx = GlobalContext::default();
-    ctx.register_source(std::rc::Rc::new(std::cell::RefCell::new(
-        TestDataSource::new(
-            "orders",
-            Type::Base(BaseType::Int),
-            Extent::Base(BaseType::Int),
-        ),
-    )));
+    ctx.register_source(TestDataSource::new(
+        "orders",
+        Type::Base(BaseType::Int),
+        Extent::Base(BaseType::Int),
+    ));
     let program = program(
         indoc::indoc! {r#"
             import catalog use double as orders
@@ -368,7 +366,7 @@ const SHAPES: &str = indoc! {"
 "})]
 #[timeout(Duration::from_secs(10))]
 fn an_imported_alias_names_its_modules_type(#[case] root: &str) {
-    check_program_scalar(&program(root, &[("shapes", SHAPES)]), Value::Int(5));
+    check_program_scalar(&program(root, &[("shapes", SHAPES)]), Value::int(5));
 }
 
 /// An imported alias's predicate reads the bindings its declaration sees, so
@@ -387,7 +385,7 @@ fn an_imported_alias_is_closed_over_its_module() {
     };
     check_program_scalar(
         &program(&importer(5), &[("shapes", SHAPES)]),
-        Value::Int(105),
+        Value::int(105),
     );
     let errors = compile_errors(&program(&importer(50), &[("shapes", SHAPES)]));
     assert!(
@@ -417,7 +415,7 @@ fn an_imported_alias_used_by_its_module_is_a_term_of_its_own() {
                 "},
             )],
         ),
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -435,7 +433,7 @@ fn an_imported_record_alias_carries_its_modules_labels() {
             "},
             &[("shapes", SHAPES)],
         ),
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -461,7 +459,7 @@ fn an_alias_is_built_from_another_modules_alias() {
                 ),
             ],
         ),
-        Value::Int(5),
+        Value::int(5),
     );
 }
 
@@ -524,14 +522,14 @@ fn a_label_belongs_to_the_module_that_writes_it() {
             &root("catalog::item(5).catalog::price"),
             &[("catalog", CATALOG)],
         ),
-        Value::Int(5),
+        Value::int(5),
     );
     check_program_scalar(
         &program(
             &root("catalog::cost_of((catalog::cost=3))"),
             &[("catalog", CATALOG)],
         ),
-        Value::Int(3),
+        Value::int(3),
     );
     assert_refused(
         &program(&root("catalog::item(5).price"), &[("catalog", CATALOG)]),
@@ -547,7 +545,7 @@ fn a_label_belongs_to_the_module_that_writes_it() {
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 fn this_qualifies_the_current_modules_label() {
-    check_program_scalar(&program("(this::a=1).a\n", &[]), Value::Int(1));
+    check_program_scalar(&program("(this::a=1).a\n", &[]), Value::int(1));
 }
 
 /// `Option` is one type in every module, so a library's lookup result matches the
@@ -574,7 +572,7 @@ fn option_is_one_type_in_every_module() {
                 "},
             )],
         ),
-        Value::Int(10),
+        Value::int(10),
     );
 }
 
@@ -637,7 +635,7 @@ fn an_imports_arguments_reach_its_modules_parameters(#[case] root: &str, #[case]
                 ),
             ],
         ),
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -795,10 +793,23 @@ fn a_misused_import_argument_is_refused(#[case] root: &str, #[case] needle: &str
     assert_refused(&program(root, &[("scaled", SCALED)]), needle);
 }
 
+#[rstest]
+#[case::feed("pub events: Feed(Int)")]
+#[case::inferred_feed("pub events: Feed(_)")]
+#[case::mut_var("pub count := 0")]
+#[case::transactional_mut_var("pub count: Cell(Int) := 0")]
+fn public_place_declarations_are_refused(#[case] declaration: &str) {
+    let errors = compile_errors(&program("run producer", &[("producer", declaration)]));
+    assert!(
+        errors.contains("a place declaration cannot be public"),
+        "{errors}"
+    );
+}
+
 /// Importing a module whose top level requires or causes what none of its scopes discharges is
 /// an error at the `import`, pointing at the statement that does (`docs/chl-spec.md`,
-/// "Shareable modules"): binding a sink, reading a source, declaring a transactional
-/// variable, or declaring a public feed.
+/// "Shareable modules"): binding a sink, reading a source, declaring a root
+/// cell, or declaring a public feed.
 #[rstest]
 #[case::a_sink(indoc! {"
     out = test_sink()
@@ -808,18 +819,13 @@ fn a_misused_import_argument_is_refused(#[case] root: &str, #[case] needle: &str
     pub xs = stdin()
 "}, "its top level requires `ObserveWorld`", "stdin()")]
 #[case::a_transactional_variable(indoc! {"
-    stock: Mut(Int, Txn) := 0
+    stock: Cell(Int) := 0
     pub n = 1
-"}, "its top level causes `WriteTxn(stock)`", "stock: Mut(Int, Txn) := 0")]
-#[case::a_public_feed(
-    "pub events: Feed(_)\n",
-    "its top level causes `Append(events)`",
-    "pub events: Feed(_)"
-)]
+"}, "its top level causes `WriteCell(stock)`", "stock: Cell(Int) := 0")]
 #[case::a_route(indoc! {"
-    requests, responses = http_serve(\"8080\", \"GET\", \"/x\")
+    run std::http::serve(port=\"8080\", method=\"GET\", path=\"/x\") as server
     pub n = 1
-"}, "its top level requires `ObserveWorld`", "http_serve")]
+"}, "it runs another module", "run std::http")]
 #[timeout(Duration::from_secs(10))]
 fn importing_a_module_that_is_run_is_refused(
     #[case] library: &str,
@@ -878,7 +884,7 @@ fn a_module_with_only_induction_state_is_imported() {
     // `tally(n=2)` sums to 27, and `tally(n=3)` to 1037.
     check_program_scalar(
         &program(root, &[("tally", tally), ("mid", mid)]),
-        Value::Int(27 + 1037 * 10000 + 27 * 100),
+        Value::int(27 + 1037 * 10000 + 27 * 100),
     );
 }
 
@@ -896,22 +902,22 @@ fn an_imported_function_writes_the_callers_state(
     #[case] transfer: &str,
 ) {
     let bank = indoc! {"
-        pub def draw(p: Mut(Int, Txn), amt: Int):
-            with begin():
-                p := p - amt
-        pub def transfer(src: Mut(Int, Txn), dst: Mut(Int, Txn), amt):
-            with begin():
-                src := src - amt
-                dst := dst + amt
+        pub def draw(p: Mut(Int), amt: Int):
+            p := p - amt
+        pub def transfer(src: Mut(Int), dst: Mut(Int), amt):
+            src := src - amt
+            dst := dst + amt
     "};
     let root = formatdoc! {"
-        {import}a: Mut(Int, Txn) := 100
-        b: Mut(Int, Txn) := 0
-        {draw}(a, 10)
-        {transfer}(a, b, 30)
+        {import}a: Cell(Int) := 100
+        b: Cell(Int) := 0
+        with begin():
+            {draw}(&a, 10)
+        with begin():
+            {transfer}(&a, &b, 30)
         await_final(a) * 1000 + await_final(b)
     "};
-    check_program_scalar(&program(&root, &[("bank", bank)]), Value::Int(60_030));
+    check_program_scalar(&program(&root, &[("bank", bank)]), Value::int(60_030));
 }
 
 /// A module's function with a `Feed` parameter takes the curried shape too, and one that feeds
@@ -929,17 +935,17 @@ fn an_imported_function_feeds_the_callers_feed(
     let logs = indoc! {"
         pub def note(o: Feed(Int), x: Int):
             o << x
-        pub def note_twice(o, x):
+        pub def note_twice(o: Feed(_), x):
             o << x
             o << x * 10
     "};
     let root = formatdoc! {"
         {import}out: Feed(_)
-        {note}(out, 1)
-        {note_twice}(out, 2)
+        {note}(&out, 1)
+        {note_twice}(&out, 2)
         sum(out)
     "};
-    check_program_scalar(&program(&root, &[("logs", logs)]), Value::Int(23));
+    check_program_scalar(&program(&root, &[("logs", logs)]), Value::int(23));
 }
 
 /// A loop passes its induction variable to another module's functions with a `Mut`
@@ -963,11 +969,11 @@ fn an_imported_function_writes_the_callers_induction_variable(
     let root = formatdoc! {"
         {import}cnt: Mut(Int) := 0
         for x in [1, 2, 3]:
-            {bump}(cnt)
-            {add}(cnt, x)
+            {bump}(&cnt)
+            {add}(&cnt, x)
         cnt
     "};
-    check_program_scalar(&program(&root, &[("counter", counter)]), Value::Int(9));
+    check_program_scalar(&program(&root, &[("counter", counter)]), Value::int(9));
 }
 
 #[rstest]
@@ -1209,7 +1215,7 @@ fn a_root_error_after_a_clean_run_has_no_copy_failure_label() {
     "#};
     let a = indoc! {"
         pub y = 1
-        visits: Mut(Int, Txn) := 0
+        visits: Cell(Int) := 0
     "};
     let errors = compile_errors(&program(root, &[("a", a)]));
     assert_eq!(report_count(&errors), 1, "{errors}");
@@ -1468,7 +1474,7 @@ fn an_imported_module_is_linked_once() {
     })
     .collect();
     assert!(order.windows(2).all(|w| w[0] < w[1]), "link order: {tree}");
-    check_program_scalar(&program, Value::Int(17));
+    check_program_scalar(&program, Value::int(17));
 }
 
 /// A type alias among a module's top-level statements leaves the members below
@@ -1771,7 +1777,7 @@ fn a_rejected_run_reports_nothing_from_its_nonbinding_statements(
         visits := x
         visits := visits + 1
         visits := x + 1
-        committed: Mut(Int, Txn) := 0
+        committed: Cell(Int) := 0
         pub n = 1
     "};
     let mid = indoc! {r#"

@@ -146,6 +146,21 @@ fn labels(code: &str) -> (String, Vec<(String, String)>) {
     "b: {Int where _ == a} = f(2)",
     &[("r ^+ 0", "the value comes from here")],
 )]
+// Two calls of a function parameter at different arguments for the parameters `xs`'s type may
+// read bound two instances of that type, so the collections they pass meet at no record-time
+// join; the conflict is reported where the calls contribute them.
+#[case::collections_passed_to_two_instances_of_a_parameter_type(
+    indoc! {"
+        def outer(h: (lo: Int, y: {Int where _ >= lo}, xs: _) => Int):
+            h(0, 0, [1, 2]) + h(1, 1, [1, 2, 3])
+        outer(\\lo, y, xs -> sum(xs))
+    "},
+    "h",
+    &[
+        ("h(0, 0, [1, 2])", "contributes Array(2, Int)"),
+        ("h(1, 1, [1, 2, 3])", "contributes Array(3, Int)"),
+    ],
+)]
 fn an_error_labels_the_positions_its_edge_involves(
     #[case] code: &str,
     #[case] primary: &str,

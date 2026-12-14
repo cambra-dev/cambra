@@ -1,4 +1,4 @@
-//! Binding a lambda's result under an [`BarrierVar`](crate::ccl::Type::BarrierVar)
+//! Binding a lambda's result under a [`BarrierHole`](crate::ccl::Type::BarrierHole)
 //! annotation when the body binds an opaque variable.
 //!
 //! [`run`] is the phase, between [`crate::ccl::comprehension`] and
@@ -6,23 +6,25 @@
 //! an [opaque](crate::ccl::BindingTransparency::Opaque) variable to
 //!
 //! ```text
-//! λ x → let __output : ⟨barrier variable⟩ = body in __output
+//! λ x → let __output : ⟨barrier⟩ = body in __output
 //! ```
 //!
-//! The annotation is a fresh `Type::BarrierVar` per lambda, which records the
-//! opaque binders the body binds. An opaque binder withholds its definiens, so a
-//! type leaving its scope cannot read the binder back as anything else. The
-//! barrier variable is the slot at which the body's type leaves the scope of
+//! The annotation is a `Type::BarrierHole` per lambda, which names the opaque binders the body
+//! binds. An opaque binder withholds its definiens, so a type leaving its scope cannot read the
+//! binder back as anything else. Inference mints a barrier variable for the annotation
+//! ([`crate::ccl::InferVar::barrier`]), the slot at which the body's type leaves the scope of
 //! every opaque binder inside it.
 //!
 //! A lambda is left alone in two cases:
 //!
 //! - **Its body is an annotated `let` whose continuation is its own binder and
 //!   whose annotation is concrete**, `let 𝑦 : 𝑇 = body in 𝑦` where `𝑇` holds no
-//!   position left to inference: a `=> 𝑇` output annotation's lowering. `𝑇`
-//!   states the whole type the result is read at. An annotation holding a `_`
-//!   leaves part of that type to inference, which can read an opaque binder
-//!   into it, so the lambda is wrapped around the annotated `let`. An annotated
+//!   position left to inference: a `=> 𝑇` output annotation's lowering, found
+//!   behind the temporaries [`crate::ccl::anf`] peels ahead of it
+//!   ([`annotated_result`]). `𝑇` states the whole type the result is read at.
+//!   An annotation holding a `_` leaves part of that type to inference, which
+//!   can read an opaque binder into it, so the lambda is wrapped around the
+//!   annotated `let`. An annotated
 //!   `let` with any other continuation annotates only its definiens, so the
 //!   lambda is wrapped.
 //! - **Its body binds no opaque variable.** The search stops at a nested lambda,
@@ -34,7 +36,7 @@ use crate::ccl::Occurrence;
 use std::rc::Rc;
 
 use crate::ccl::{
-    BarrierVar, BindingTransparency, Expr, Name, Type, TypedBinding, TypedExprNode,
+    BindingTransparency, Expr, Name, Type, TypedBinding, TypedExprNode,
     provenance::{self, Nature},
 };
 
@@ -68,9 +70,9 @@ fn rewrite(mut expr: Expr) -> Expr {
 /// [`OUTPUT_BINDER`](crate::ccl::lower::OUTPUT_BINDER), to [`Name::output`], so a lambda's
 /// result is read through one binder whichever bound it, and [`output_body`] reads both.
 fn adopt_lowered_result(body: &mut Expr) {
-    if !is_annotated_result(body) {
+    let Some(body) = annotated_result_mut(body) else {
         return;
-    }
+    };
     let TypedExprNode::Let {
         binding,
         body: tail,
@@ -91,24 +93,72 @@ fn adopt_lowered_result(body: &mut Expr) {
     *read = output;
 }
 
-/// Whether `expr` is `let 𝑦 : 𝑇 = body in 𝑦` with a user annotation `𝑇`.
+/// The `let 𝑦 : 𝑇 = body in 𝑦` with a user annotation `𝑇` that `expr` ends in
+/// after a run of [ANF temporaries](Name::is_anf_temp), or `None` when `expr`
+/// has no such shape.
 ///
-/// [`crate::ccl::anf`] keeps this shape at a lambda's tail, which is what lets
-/// this pass find a `=> 𝑇` annotation there.
-pub fn is_annotated_result(expr: &Expr) -> bool {
-    matches!(
-        &expr.node,
-        TypedExprNode::Let { binding, body, .. }
-            if binding.user_annotation.is_some()
-                && matches!(&body.node, TypedExprNode::Var(n) if *n == binding.name)
-    )
+/// A `=> 𝑇` output annotation lowers to this `let` as the outermost term of a
+/// lambda body, and [`crate::ccl::anf`] peels the temporaries its definiens
+/// hoists onto the spine ahead of it. `𝑇` was written before those temporaries
+/// existed, so it names none of them, and the lambda's result is read at `𝑇`
+/// with or without them in scope.
+pub fn annotated_result(mut expr: &Expr) -> Option<&Expr> {
+    loop {
+        match &expr.node {
+            TypedExprNode::Let { binding, body, .. } if binding.name.is_anf_temp() => expr = body,
+            TypedExprNode::Let { binding, body, .. }
+                if binding.user_annotation.is_some()
+                    && matches!(&body.node, TypedExprNode::Var(n) if *n == binding.name) =>
+            {
+                return Some(expr);
+            }
+            _ => return None,
+        }
+    }
 }
 
-/// Whether `expr` is `let 𝑦 : 𝑇 = body in 𝑦` with a user annotation `𝑇` that
-/// holds no position left to inference.
+/// [`annotated_result`] by mutable reference.
+pub fn annotated_result_mut(expr: &mut Expr) -> Option<&mut Expr> {
+    let mut expr = expr;
+    while let TypedExprNode::Let { binding, .. } = &expr.node
+        && binding.name.is_anf_temp()
+    {
+        let TypedExprNode::Let { body, .. } = &mut expr.node else {
+            unreachable!("matched immediately above")
+        };
+        expr = body;
+    }
+    annotated_result(expr).is_some().then_some(expr)
+}
+
+/// Whether `expr` ends in an annotated result ([`annotated_result`]).
+pub fn is_annotated_result(expr: &Expr) -> bool {
+    annotated_result(expr).is_some()
+}
+
+/// Give a checked written result a compiler output name.
+/// Written annotations first enforce their value-read semantics during inference; later
+/// effect normalization can peel either wrapper through `output_body`.
+pub(super) fn canonicalize_written_result(expr: &mut Expr) {
+    let Some(expr) = annotated_result_mut(expr) else {
+        return;
+    };
+    let TypedExprNode::Let { binding, body, .. } = &mut expr.node else {
+        unreachable!("an annotated result is a let");
+    };
+    if matches!(&binding.name, Name::Unique { base, .. } if base == crate::ccl::lower::OUTPUT_BINDER)
+    {
+        let output = Name::written_output();
+        crate::ccl::subst::Subst::rename(binding.name.clone(), output.clone()).rewrite_expr(body);
+        binding.name = output;
+    }
+}
+
+/// Whether `expr` ends in an annotated result ([`annotated_result`]) whose
+/// annotation holds no position left to inference.
 fn has_concrete_result_annotation(expr: &Expr) -> bool {
-    match &expr.node {
-        TypedExprNode::Let { binding, .. } if is_annotated_result(expr) => {
+    match annotated_result(expr).map(|e| &e.node) {
+        Some(TypedExprNode::Let { binding, .. }) => {
             binding.annotation_ty().is_some_and(is_concrete)
         }
         _ => false,
@@ -119,19 +169,16 @@ fn has_concrete_result_annotation(expr: &Expr) -> bool {
 /// or barrier variable at any depth. A refinement's base is searched and its
 /// predicate is not: the predicate's own type slots are not part of `ty`.
 fn is_concrete(ty: &Type) -> bool {
-    if matches!(
-        ty,
-        Type::Hole
-            | Type::SharedHole(_)
-            | Type::BoundedHole(_)
-            | Type::Infer(_)
-            | Type::BarrierVar(_)
-    ) {
-        return false;
-    }
-    let mut concrete = true;
-    ty.walk_children(|child| concrete &= is_concrete(child));
-    concrete
+    !ty.holds_type(&|t| {
+        matches!(
+            t,
+            Type::Hole
+                | Type::SharedHole(_)
+                | Type::BoundedHole(_)
+                | Type::Infer(_)
+                | Type::BarrierHole(_)
+        )
+    })
 }
 
 /// Push onto `out` each opaque variable `expr` binds outside every lambda nested in it.
@@ -189,7 +236,7 @@ fn wrap(body: Expr, opaque: Rc<[Name]>) -> Expr {
     let output = Name::output();
     // Minted without bounds: normalizing the annotation replaces it with a fresh
     // barrier variable, which gathers the bounds during inference.
-    let barrier = Type::BarrierVar(BarrierVar::fresh(opaque, Vec::new(), Vec::new()));
+    let barrier = Type::BarrierHole(opaque);
     let binding = TypedBinding::new_annotated(
         output.clone(),
         Occurrence::mint(),
@@ -201,12 +248,13 @@ fn wrap(body: Expr, opaque: Rc<[Name]>) -> Expr {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ccl::Duplicate;
     use crate::ccl::{BaseType, Lit};
 
     fn opaque_let(name: &Name, body: Expr) -> Expr {
         let mut binding = TypedBinding::new_unannotated(name.clone(), Occurrence::mint());
         binding.transparency = BindingTransparency::Opaque;
-        Expr::let_in(binding, Expr::lit(Lit::Int(1)), body)
+        Expr::let_in(binding, Expr::lit(Lit::int(1)), body)
     }
 
     fn lambda(body: Expr) -> Expr {
@@ -231,7 +279,7 @@ mod tests {
         else {
             return false;
         };
-        matches!(binding.annotation_ty(), Some(Type::BarrierVar(_)))
+        matches!(binding.annotation_ty(), Some(Type::BarrierHole(_)))
             && matches!(&tail.node, TypedExprNode::Var(n) if *n == binding.name)
             && matches!(
                 &binding.name,
@@ -254,7 +302,7 @@ mod tests {
         let y = Name::fresh("y");
         let body = Expr::let_in(
             TypedBinding::new_unannotated(y.clone(), Occurrence::mint()),
-            Expr::lit(Lit::Int(1)),
+            Expr::lit(Lit::int(1)),
             Expr::var(y),
         );
         let out = run(lambda(body));
@@ -329,7 +377,7 @@ mod tests {
                 Occurrence::mint(),
                 Annotation::new(Type::Base(BaseType::Int), Occurrence::mint()),
             ),
-            Expr::lit(Lit::Int(1)),
+            Expr::lit(Lit::int(1)),
             opaque_let(&r, Expr::var(r.clone())),
         );
         let out = run(lambda(body));
@@ -348,7 +396,7 @@ mod tests {
     }
 
     #[test]
-    fn each_wrap_mints_its_own_barrier_var() {
+    fn each_wrap_names_its_own_opaque_binders() {
         let (r, s) = (Name::fresh("r"), Name::fresh("s"));
         let out = run(Expr::tuple(vec![
             lambda(opaque_let(&r, Expr::var(r.clone()))),
@@ -358,7 +406,7 @@ mod tests {
             panic!("the root stays a tuple");
         };
         let barrier = |e: &Expr| match &body_of(e).node {
-            TypedExprNode::Let { binding, .. } => binding.user_annotation.clone(),
+            TypedExprNode::Let { binding, .. } => binding.user_annotation.duplicate(),
             _ => None,
         };
         assert_ne!(barrier(&items[0]), barrier(&items[1]));
