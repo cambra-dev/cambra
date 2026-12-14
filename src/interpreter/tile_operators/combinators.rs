@@ -1674,14 +1674,20 @@ fn pair_one_level(outer: &Tile, inner: &Tile, second: Paired) -> Tile {
     emitted.append_open_level_beneath(CurryLevel::OUTERMOST, stated, |codomain| {
         let key_indices: Vec<usize> = runs.iter().flat_map(|(a, b)| *a..*b).collect();
         let keys = group_keys.select_indices(key_indices.iter().copied(), total);
-        let row_indices: Vec<usize> = runs
-            .iter()
-            .enumerate()
-            .flat_map(|(r, (a, b))| repeat_n(r, b - a))
-            .collect();
-        // Each outer row's value now stands beneath the inner keys paired with it, so
-        // what it states of its own paths gains the inner key as a component.
-        let mut outer_values = codomain.select_rows(&row_indices);
+        let mut outer_values = match second {
+            Paired::Value { depth } if depth > 1 && matches!(&codomain, Tile::Scalar(_)) => {
+                repeat_scalar_beneath(codomain, &runs, group_values, depth - 1)
+            }
+            _ => {
+                let row_indices: Vec<usize> = runs
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(r, (a, b))| repeat_n(r, b - a))
+                    .collect();
+                codomain.select_rows(&row_indices)
+            }
+        };
+        // A value's statements gain the paired key as a path component.
         outer_values
             .map_level_predicates(&mut |depth, pred| pred.with_level_inserted(depth + 1, 1));
         let pairs = match second {
@@ -1701,7 +1707,7 @@ fn pair_one_level(outer: &Tile, inner: &Tile, second: Paired) -> Tile {
         }
         Tile::grouped(
             starts,
-            keys.clone(),
+            keys,
             Box::new(pairs),
             Predicate::False,
             BitSet::new(),
@@ -1709,8 +1715,48 @@ fn pair_one_level(outer: &Tile, inner: &Tile, second: Paired) -> Tile {
     })
 }
 
-/// `(outer, 𝑣)` for each value `𝑣` that `values` holds `levels` levels down, one row of
-/// `values` per row of `outer`, every level of `values` kept.
+/// Repeat each scalar directly over the descendants of its run at the paired level.
+/// Contiguous runs stay contiguous under the next level's offsets, including empty runs.
+fn repeat_scalar_beneath(
+    scalar: Tile,
+    runs: &[(usize, usize)],
+    mut values: &Tile,
+    levels: usize,
+) -> Tile {
+    if scalar.rows() == 0 {
+        return scalar;
+    }
+    let mut runs = runs.to_vec();
+    for _ in 0..levels {
+        let Tile::DataFunction {
+            row_starts,
+            domain,
+            codomain,
+            ..
+        } = values
+        else {
+            unreachable!("each paired level holds a collection");
+        };
+        let at = |row| match row == row_starts.len() {
+            true => domain.len(),
+            false => row_starts[row],
+        };
+        for (start, end) in &mut runs {
+            (*start, *end) = (at(*start), at(*end));
+        }
+        values = codomain;
+    }
+    let len = runs.iter().map(|(start, end)| end - start).sum();
+    let indices = runs
+        .into_iter()
+        .enumerate()
+        .flat_map(|(row, (start, end))| repeat_n(row, end - start));
+    scalar.select_indices(indices, len)
+}
+
+/// `(outer, 𝑣)` for each value `𝑣` that `values` holds `levels` levels down, with every
+/// level of `values` kept. A scalar `outer` is already expanded down to the pair rows.
+/// Other tiles arrive with one row per enclosing row of `values`.
 ///
 /// A position beneath a paired row holds the row's value whole when that value is a scalar, so
 /// it is complete where `values` calls it complete under a paired row: `paired` is the paired
@@ -1722,11 +1768,21 @@ fn paired_beneath(outer: Tile, values: Tile, paired: &Predicate, levels: usize) 
     if levels == 0 {
         return Tile::tuple(vec![outer, values]);
     }
-    let positions: Vec<usize> = values
-        .row_runs()
-        .enumerate()
-        .flat_map(|(row, (a, b))| repeat_n(row, b - a))
-        .collect();
+    let outer_holds_level = outer.holds_a_level();
+    // Scalar columns already cover the leaves. Other tiles move one level at a time
+    // so that their nested predicates can be qualified at each step.
+    let outer = if matches!(&outer, Tile::Scalar(_)) {
+        outer
+    } else {
+        let positions: Vec<usize> = values
+            .row_runs()
+            .enumerate()
+            .flat_map(|(row, (a, b))| repeat_n(row, b - a))
+            .collect();
+        let mut outer = outer.select_rows(&positions);
+        outer.map_level_predicates(&mut |depth, pred| pred.with_level_inserted(depth + 1, 1));
+        outer
+    };
     let Tile::DataFunction {
         row_starts,
         domain,
@@ -1740,12 +1796,10 @@ fn paired_beneath(outer: Tile, values: Tile, paired: &Predicate, levels: usize) 
     };
     // The paths one level further down, beneath the paired rows.
     let paired = Predicate::qualified(paired.clone(), Predicate::True);
-    let domain_predicate = match outer.holds_a_level() {
+    let domain_predicate = match outer_holds_level {
         true => Predicate::False,
         false => domain_predicate.intersect(&paired),
     };
-    let mut outer = outer.select_rows(&positions);
-    outer.map_level_predicates(&mut |depth, pred| pred.with_level_inserted(depth + 1, 1));
     Tile::grouped(
         row_starts,
         *domain,
@@ -4088,16 +4142,16 @@ mod tests {
             BitSet::new(),
         );
         let outer_tiling = Tiling::data_function(uint(), Tiling::cells(int()));
-        // Row 0 holds `[0 ↦ [7, 8], 1 ↦ [9]]`, row 1 holds `[0 ↦ [10, 11, 12]]`.
+        // The input delivers row 1 first. Row 0 has an empty group between its two nonempty groups.
         let inner = Tile::data_function(
-            Tile::from_uints(vec![0, 1]),
+            Tile::from_uints(vec![1, 0]),
             Box::new(Tile::grouped(
-                vec![0, 2],
-                Tile::from_uints(vec![0, 1, 0]),
+                vec![0, 1],
+                Tile::from_uints(vec![0, 0, 1, 2]),
                 Box::new(Tile::grouped(
-                    vec![0, 2, 3],
-                    Tile::from_uints(vec![0, 1, 0, 0, 1, 2]),
-                    Box::new(Tile::Scalar(ColumnValue::Ints(vec![7, 8, 9, 10, 11, 12]))),
+                    vec![0, 2, 4, 4],
+                    Tile::from_uints(vec![0, 1, 0, 1, 0]),
+                    Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 11, 7, 8, 9]))),
                     Predicate::True,
                     BitSet::new(),
                 )),
@@ -4136,8 +4190,8 @@ mod tests {
         else {
             panic!("the first paired level is a collection")
         };
-        assert_eq!(key_starts, &vec![0, 2]);
-        assert_eq!(keys.as_ref(), &Tile::from_uints(vec![0, 1, 0]));
+        assert_eq!(key_starts, &vec![0, 3]);
+        assert_eq!(keys.as_ref(), &Tile::from_uints(vec![0, 1, 2, 0]));
         let Tile::DataFunction {
             row_starts: position_starts,
             domain: positions,
@@ -4147,10 +4201,10 @@ mod tests {
         else {
             panic!("the second paired level is a collection")
         };
-        assert_eq!(position_starts, &vec![0, 2, 3]);
+        assert_eq!(position_starts, &vec![0, 2, 2, 3]);
         assert_eq!(
             positions.as_ref(),
-            &Tile::from_uints(vec![0, 1, 0, 0, 1, 2]),
+            &Tile::from_uints(vec![0, 1, 0, 0, 1]),
             "the second level keeps each collection's own keys"
         );
         let Tile::Record { fields, .. } = pairs.as_ref() else {
@@ -4158,11 +4212,11 @@ mod tests {
         };
         assert_eq!(
             fields[&tuple_field(0)],
-            Tile::Scalar(ColumnValue::Ints(vec![100, 100, 100, 200, 200, 200]))
+            Tile::Scalar(ColumnValue::Ints(vec![100, 100, 100, 200, 200]))
         );
         assert_eq!(
             fields[&tuple_field(1)],
-            Tile::Scalar(ColumnValue::Ints(vec![7, 8, 9, 10, 11, 12]))
+            Tile::Scalar(ColumnValue::Ints(vec![7, 8, 9, 10, 11]))
         );
     }
 
