@@ -187,22 +187,20 @@ ticks serialize. Operator conversion records the decision on each breaker it bui
 
 ### A stalled position is set aside
 
-A stalled position would otherwise be computed again whenever something asks for it, and fail
-again. A later pull at an enclosing key covers it. A loop scope retries the positions a round could
-not decide as waiting for inputs (`Offered::retry`,
-[Waiting for input completion](../src/interpreter/design-dispatcher.md#waiting-for-input-completion)).
+A later pull of a loop body can revisit a position the driver has already emitted. Computing
+the stalled position again would repeat the fault.
 
-So every stalled region is **set aside**. The breaker at the end of the pipeline where the fault
+Every stalled region is **set aside**. The breaker at the end of the pipeline where the fault
 happened keeps the region, as a guard over its input. It subtracts the region from every guard it
 pulls its input at, answers that part as withheld, and leaves it unreleased upstream. A breaker
 whose positions are sequential sets aside everything from the stalled position to the end of its
 input.
 
-Scopes and ordered pipelines read the set-aside regions of the breakers they run, restated to their
-own positions:
+Drivers and ordered pipelines read the set-aside regions of their breakers in their own
+position domains.
 
-- A loop scope treats a set-aside position as neither decided nor waiting for inputs. It leaves the
-  position out of its retries, and an induction loop goes no further than it.
+- An induction driver waits for the store to decide the position it emitted. While the body
+  withholds that decision, the driver cannot advance.
 - A transaction drive never attempts a stalled attempt again, since each attempt is a position of
   its own. It attempts the stalled item again only after the store progresses
   ([A transaction retries a stalled item after progress](#a-transaction-retries-a-stalled-item-after-progress)).
@@ -311,7 +309,7 @@ A fault is contained at the smallest level that holds everything it may have lef
 | Row | one row of one kernel | a check in the kernel | the row's position |
 | Package | one claim's region of a pipeline | a caught panic that poisoned no lock | the package's region, cut as small as the dispatcher can cut it |
 | Operator | one operator's retained state | a poisoned state lock | every position not yet released through the operator |
-| Scope | a loop's or transaction store's schedule | a poisoned `LoopSchedule` or `WriterPhase` lock | every undecided position of the scope |
+| Scope | transaction schedule | poisoned `WriterPhase` lock | all undecided positions in scope |
 | Pipeline | one pipeline's queue and `pushed` region | a poisoned queue or `pushed` lock | every position the pipeline has not finished |
 | Home | one run's part of the operator graph | a panic starting it alone, or quarantine after repeated crashes | every position of the home, until a reload or a new binary |
 | Process | everything | a fault no catch reaches | everything, until the restart |
@@ -340,7 +338,7 @@ its statement and reports one stall entry per faulted row
 ### Caught panics
 
 Every claim runs under `catch_unwind`: a package's consume with the pushes it lands, a pipeline's
-finish, and a scope visit (a seed, a step, a settlement). A panic that reaches the claim's catch is
+finish, and a scope visit. A panic that reaches the claim's catch is
 a defect in Cambra, and the claim handles it in four steps:
 
 1. **Find what it poisoned.** The claim checks the state lock of each operator in its pipeline, its
@@ -827,7 +825,7 @@ caught panic contains it at the level its state needs:
 | Breakers | `tile_operators/` (memo, aggregates, converse) | package, through the integration rules |
 | Stores and transactions | `commit_operator.rs` | package through staged writes; scope where the store's lock is poisoned |
 | The dispatcher | `dispatcher.rs`, `dispatcher/` | pipeline |
-| Loop and transaction scopes | `dispatcher/scope.rs`, `loop_scope.rs`, `transaction_scope.rs` | scope |
+| Transaction scopes | `dispatcher/scope.rs`, `transaction_scope.rs` | scope |
 | Sources and their polls | `stdio.rs`, `http_server.rs`, `LivePipeline::poll` | the source, at its next position |
 | Starting a dispatched run | `run_targets` (`dispatcher/plan.rs`) | the reload's refusal at a reload's first start, the homes whose start panics at a later one, the operator for a retained breaker's publication |
 
@@ -865,8 +863,8 @@ contained as any panic is.
   states the catch around a start and the trial start of each home.
   [One finish per pipeline](../src/interpreter/design-dispatcher.md#one-finish-per-pipeline) says a
   pipeline holding a stall does not finish, and the dispatched run's ends gain `Ended::Stalled`.
-  [Waiting for input completion](../src/interpreter/design-dispatcher.md#waiting-for-input-completion)
-  says a loop scope leaves set-aside positions out of its retries, and an ordered pipeline claims
+  [Induction pipelines](../src/interpreter/design-dispatcher.md#induction-pipelines)
+  explains why a stalled decision holds up the driver. An ordered pipeline claims
   past a set-aside package where its breaker's positions are independent.
   [Transaction requests and attempts](../src/interpreter/design-dispatcher.md#transaction-requests-and-attempts)
   counts a stalled attempt as one that made no progress. The document's "run" becomes "dispatched
