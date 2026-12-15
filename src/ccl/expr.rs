@@ -3801,9 +3801,9 @@ pub struct WriterSite {
     /// shadowing (the accumulator pattern, generalized to several keys).
     pub read_keys: Vec<Name>,
     /// The writer's **write-set**: the mutable variable keys the body proposes new values
-    /// for. The decision's `writes` is keyed by these keys' `field_key`
-    /// spellings, so `writes.k` is the new value for the key spelled `k` and this
-    /// order fixes only the layout, not the correspondence.
+    /// for. Each key occurs once in the executable decision. Whole writes use
+    /// `writes.k`. Edited roots use `__edits.k` with one slot per assignment.
+    /// Both use the key's `field_key` spelling.
     pub write_keys: Vec<Name>,
     /// Iteration source — a `Fun(D, item)` whose domain drives this writer and
     /// whose codomain elements are passed to [`Self::body`]. Sits *outside* the
@@ -3821,6 +3821,22 @@ pub struct WriterSite {
     /// another block's value"). Its value at an item is final at that writer's commit for the
     /// item. Empty for every other writer.
     pub fed_back: Vec<(TypedBinding, Label)>,
+}
+
+impl WriterSite {
+    /// Projected roots have a statically typed packet of ordered edit slots.
+    /// The same layout drives the executable writer check and the store.
+    pub(crate) fn edit_roots(&self) -> &[(Label, Type)] {
+        if let Type::Fun { codomain, .. } =
+            crate::ccl::generalize::body(&self.body.ty).peel_refinements()
+            && let Type::Record(fields) = codomain.peel_refinements()
+            && let Some((_, edits)) = fields.iter().find(|(k, _)| *k == F_EDITS)
+            && let Type::Record(slots) = edits.peel_refinements()
+        {
+            return slots;
+        }
+        &[]
+    }
 }
 
 /// A single branch in a [`TypedExprNode::Case`] expression.

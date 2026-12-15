@@ -5615,14 +5615,22 @@ fn emit_transact_writer<C: Typing>(
     }
     let body_dom = transaction_body_domain(snaps, item);
 
+    // The full typed history has already checked each updated value against its
+    // declaration. After factoring, edited roots contribute only their typed slots.
+    let edits = writer.edit_roots();
+    let whole: Vec<_> = writer
+        .write_keys
+        .iter()
+        .filter(|wk| !edits.iter().any(|(label, _)| *label == wk.field_key()))
+        .collect();
     // One fresh `new_j` per write key, bounded above by `write_keys[j]`'s value
     // type. They become the `writes: {k_j: new_j…}` field of the decision
     // codomain below. The write set is keyed by the variable written, so a slot
     // carries which variable it belongs to all the way to the store — see
     // `src/ccl/design/mutability.md`.
-    let mut new_tys: Vec<Type> = Vec::with_capacity(writer.write_keys.len());
-    let mut news: Vec<(Type, Type)> = Vec::with_capacity(writer.write_keys.len());
-    for wk in &writer.write_keys {
+    let mut new_tys: Vec<Type> = Vec::with_capacity(whole.len());
+    let mut news: Vec<(Type, Type)> = Vec::with_capacity(whole.len());
+    for &wk in &whole {
         let new = ctx.fresh();
         let bound = key_types.get(wk).cloned().ok_or_else(|| {
             ctx.raise(InferError::Unsupported(format!(
@@ -5639,8 +5647,7 @@ fn emit_transact_writer<C: Typing>(
     payload.insert(
         FieldKey::Name(crate::ccl::F_WRITES),
         Type::record(
-            writer
-                .write_keys
+            whole
                 .iter()
                 .map(|wk| wk.field_key())
                 .zip(
@@ -5651,6 +5658,12 @@ fn emit_transact_writer<C: Typing>(
                 .collect(),
         ),
     );
+    if !edits.is_empty() {
+        payload.insert(
+            FieldKey::Name(crate::ccl::F_EDITS),
+            Type::record(edits.to_vec()),
+        );
+    }
     let decision_codom = product(payload);
 
     let body_ty = ctx.subexpr(&mut writer.body)?;

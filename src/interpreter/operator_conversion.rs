@@ -4184,17 +4184,11 @@ fn build_commit_store(
     let mut edit_keys = Vec::new();
     for writer in writers {
         let mut roots = Vec::new();
-        if let Some(decision) = writer.body.ty.codomain()
-            && let Type::Record(fields) = decision.peel_refinements()
-            && let Some((_, edits)) = fields.iter().find(|(k, _)| *k == crate::ccl::F_EDITS)
-            && let Type::Record(slots) = edits.peel_refinements()
-        {
-            for (root, ty) in slots {
-                roots.push(store_key(root));
-                let extent = ctx.extent_of(ty)?;
-                if !value_extents.contains(&extent) {
-                    value_extents.push(extent);
-                }
+        for (root, ty) in writer.edit_roots() {
+            roots.push(store_key(root));
+            let extent = ctx.extent_of(ty)?;
+            if !value_extents.contains(&extent) {
+                value_extents.push(extent);
             }
         }
         edit_keys.push(roots);

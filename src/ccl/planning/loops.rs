@@ -983,12 +983,111 @@ fn recover_writer(site_dom: &Type, def: Expr, group_bindings: &HashSet<Name>) ->
     let (read_keys, source, body) =
         factor_txn_decision(decision, site_dom, &binding.name, group_bindings);
 
-    WriterSite {
+    let mut writer = WriterSite {
         read_keys,
         write_keys,
         source,
         body,
         fed_back: Vec::new(),
+    };
+    let roots = writer.edit_roots().to_vec();
+    if !roots.is_empty() {
+        let _g = provenance::enter(
+            writer.body.node_id(),
+            "planning.transaction_edits",
+            provenance::Nature::Machinery,
+        );
+        trim_decision(&mut writer.body, &roots, false);
+    }
+    writer
+}
+
+/// The history model projects a complete value for every written variable.
+/// Once the source and snapshot reads are fixed, execute just the edit slots
+/// for projected roots. Only prune the two generated decision records. A
+/// read of an intermediate value in another field keeps its own expression.
+fn trim_decision(expr: &mut Expr, roots: &[(Label, Type)], writes: bool) {
+    let domain = expr.ty.domain();
+    let mut result = expr.ty.codomain().unwrap_or_else(|| expr.ty.clone());
+    let Type::Record(fields) = &mut result else {
+        panic!("a generated transaction decision and its writes are records")
+    };
+    let edited = |label: &Label| roots.iter().any(|(k, _)| k == label);
+    if writes {
+        fields.retain(|(label, _)| !edited(label));
+        if fields.is_empty() {
+            let unit = crate::ccl::ccl_utils::unit_expr();
+            *expr = if let Some(dom) = domain {
+                let ty = Type::fun_like(&expr.ty, dom, unit.ty.clone());
+                apply_primitive(unit, Builtin::Const, ty)
+            } else {
+                unit
+            };
+            return;
+        }
+    } else {
+        let (_, ty) = fields
+            .iter_mut()
+            .find(|(k, _)| *k == F_WRITES)
+            .expect("a decision has a write set");
+        let Type::Record(arms) = ty else {
+            panic!("an edited root has a write arm")
+        };
+        arms.retain(|(label, _)| !edited(label));
+        if arms.is_empty() {
+            *ty = Type::Base(crate::ccl::BaseType::Unit);
+        }
+    }
+    expr.ty = if let Some(dom) = domain {
+        Type::fun_like(&expr.ty, dom, result)
+    } else {
+        result
+    };
+    match &mut expr.node {
+        TypedExprNode::Let { body, .. } => trim_decision(body, roots, writes),
+        TypedExprNode::Compose(steps) => trim_decision(
+            steps
+                .last_mut()
+                .expect("a decision composition has a result"),
+            roots,
+            writes,
+        ),
+        TypedExprNode::Apply { argument, function }
+            if matches!(
+                function.node,
+                TypedExprNode::Builtin(Builtin::Zip | Builtin::Const)
+            ) =>
+        {
+            if matches!(function.node, TypedExprNode::Builtin(Builtin::Zip)) {
+                let TypedExprNode::Record(fields) = &mut argument.node else {
+                    panic!("the decision zip has named arms")
+                };
+                trim_fields(fields, roots, writes);
+                argument.ty = Type::record(
+                    fields
+                        .iter()
+                        .map(|f| (f.label.clone(), f.value.ty.clone()))
+                        .collect(),
+                );
+            } else {
+                trim_decision(argument, roots, writes);
+            }
+            function.ty = Type::fun(argument.ty.clone(), expr.ty.clone());
+        }
+        TypedExprNode::Record(fields) => trim_fields(fields, roots, writes),
+        _ => panic!("unexpected transaction decision layout: {}", symbolic(expr)),
+    }
+}
+
+fn trim_fields(fields: &mut Vec<RecordEntry>, roots: &[(Label, Type)], writes: bool) {
+    if writes {
+        fields.retain(|f| !roots.iter().any(|(k, _)| *k == f.label));
+    } else {
+        let whole = fields
+            .iter_mut()
+            .find(|f| f.label == F_WRITES)
+            .expect("a transaction decision has a write set");
+        trim_decision(&mut whole.value, roots, true);
     }
 }
 

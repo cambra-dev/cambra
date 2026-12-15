@@ -1747,6 +1747,12 @@ and concrete entry keys come from the writer's path. Updating a key keeps
 its place, and new keys follow first insertion order. A stale proposal
 contributes no changes. Conflict detection still covers the whole variable.
 
+The typed history describes each variable's full value. After factoring
+the writer's source and snapshot reads, planning drops the redundant whole
+write for each edited variable. Its ordered slots alone determine whether
+it was written. Other uses of the value, including reads within the same
+transaction, retain their expressions.
+
 A historical read applies edits after the latest replacement or seed.
 Reclamation composes changes in execution order into the surviving carry
 or its successor. That position must be rewritten even when its tick stays

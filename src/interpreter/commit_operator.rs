@@ -7870,14 +7870,15 @@ fn decided_paths(tile: &Tile) -> Vec<(Path, usize)> {
 
 /// Extract a writer body's *decision* at position `pos` of its input.
 ///
-/// The body returns a **decision record** `{writes: {𝑘: …}, __to_<defer>*}`
+/// The body returns a **decision record** with whole writes, optional
+/// ordered edits for projected roots, and one field per tap
 /// ([`crate::ccl::ccl_utils::writer_decision`]), each write and each tap holding
 /// `` {`fired{𝑉} | `idle} ``: one record per position, as one column of records or a record
 /// of columns.
 ///
 /// Returns one entry per `write_keys` key, carry keys then taps: the value the decision
 /// writes there where it fires, and `None` where it is `` `idle ``. A carry key's entry is the
-/// written value, and a tap's is its whole `` `fired `` value, which the store holds tag and
+/// written value or its ordered edit packet, and a tap's is its whole `` `fired `` value, which the store holds tag and
 /// all: the IR reads a tap through ``variant_project(`fired)``, so the stream's restriction to
 /// fired positions happens there, on a value whose type says what it is. `None` where the
 /// body has not decided `pos`.
@@ -7960,32 +7961,32 @@ fn decision_at_index(
         _ => return None,
     };
     let mut writes = Vec::with_capacity(write_keys.len());
-    match decision.remove(&F_WRITES.runtime_key())? {
-        Value::Record(mut writes_rec) => {
-            debug_assert_eq!(
-                writes_rec.len(),
-                n_carry,
-                "a decision states every carry key of the store consuming it",
-            );
-            for key in &write_keys[..n_carry] {
-                let Value::Union {
-                    tag: crate::ccl::FieldKey::Name(name),
-                    ..
-                } = key
-                else {
-                    return None;
-                };
-                let Value::Union { tag, inner } = writes_rec.remove(&name.runtime_key())? else {
-                    return None;
-                };
-                writes.push(
-                    is_fired_tag(&tag).then(|| edits.remove(&name.runtime_key()).unwrap_or(*inner)),
-                );
-            }
-        }
-        // A writer that only reads writes nothing: its write set is `unit`.
-        Value::Unit => debug_assert_eq!(n_carry, 0, "a `unit` write set states no key"),
+    let mut whole = match decision.remove(&F_WRITES.runtime_key())? {
+        Value::Record(fields) => fields,
+        Value::Unit => HashMap::new(),
         _ => return None,
+    };
+    debug_assert_eq!(
+        whole.len() + edits.len(),
+        n_carry,
+        "a decision states each mutable root exactly once"
+    );
+    for key in &write_keys[..n_carry] {
+        let name = store_key_name(key)?;
+        if let Some(packet) = edits.remove(&name) {
+            let Value::Record(slots) = &packet else {
+                return None;
+            };
+            let fired = slots
+                .values()
+                .any(|slot| matches!(slot,Value::Union{tag,..} if is_fired_tag(tag)));
+            writes.push(fired.then_some(packet));
+        } else {
+            let Value::Union { tag, inner } = whole.remove(&name)? else {
+                return None;
+            };
+            writes.push(is_fired_tag(&tag).then_some(*inner));
+        }
     }
     for tap in tap_fields {
         let value = decision.remove(tap)?;
