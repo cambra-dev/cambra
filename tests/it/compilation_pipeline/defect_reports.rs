@@ -721,12 +721,12 @@ fn a_mutability_error_is_reported_with_type_errors(#[case] code: &str, #[case] e
 #[timeout(Duration::from_secs(10))]
 #[case::a_join_past_a_broken_binding(
     indoc! {r#"
-        x = 1 +* 2
+        x = 1 +// 2
         z = x + 1
         w = [1, "a"]
         (z, w)
     "#},
-    &[("parse", "*"), ("infer", r#"[1, "a"]"#)],
+    &[("parse", "//"), ("infer", r#"[1, "a"]"#)],
 )]
 #[case::a_join_past_a_broken_function_header(
     indoc! {r#"
@@ -798,7 +798,7 @@ fn unreadable_names_do_not_escape_their_block() {
         def first(x: Int):
             await_final(x)
         def second(dummy):
-            x = 1 +* 2
+            x = 1 +// 2
             1
         1
     "};

@@ -1081,6 +1081,39 @@ fn a_cell_ref_is_a_value_in_a_commit_history() {
     "});
 }
 
+/// The block writes the cell before reading it, since the interpreter refuses a read whose
+/// place in the commit order it cannot judge.
+#[test]
+fn a_stored_reference_reads_its_cell_whole_and_projected() {
+    agree(indoc! {"
+        stock: Cell({qty: Int, other: Int}) := (qty=3, other=10)
+        saved = ref(stock)
+        with begin():
+            stock.qty += 1
+            stock.other := saved->qty + (*saved).other + ref(stock)->qty
+        out = test_sink()
+        out << await_final(stock).other
+    "});
+}
+
+/// The block writes both cells, then reads one through a reference it selects from their new
+/// values, so the read sees the block's own pending write.
+#[test]
+fn a_reference_selected_at_run_time_reads_the_blocks_writes() {
+    agree(indoc! {"
+        a: Cell(Int) := 1
+        b: Cell(Int) := 2
+        seen: Cell(Int) := 0
+        with begin():
+            a += 10
+            b += 20
+            r = ref(a) if b > a else ref(b)
+            seen := *r + 100
+        out = test_sink()
+        out << await_final(seen)
+    "});
+}
+
 #[test]
 fn a_terminal_read_of_a_root_cell() {
     agree(indoc! {r#"

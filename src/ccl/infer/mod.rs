@@ -824,6 +824,40 @@ pub(crate) fn run(
     }
 }
 
+/// `text` with each inference variable, `?N`, renumbered by its first occurrence, so two
+/// texts that differ only in which variables they hold are equal.
+fn up_to_variable_names(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut seen: Vec<&str> = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find('?') {
+        out.push_str(&rest[..at]);
+        let digits = rest[at + 1..]
+            .find(|c: char| !c.is_ascii_digit())
+            .map_or(rest.len() - at - 1, |end| end);
+        if digits == 0 {
+            out.push('?');
+            rest = &rest[at + 1..];
+            continue;
+        }
+        let variable = &rest[at..at + 1 + digits];
+        let number = seen.iter().position(|v| *v == variable).unwrap_or_else(|| {
+            seen.push(variable);
+            seen.len() - 1
+        });
+        out.push_str(&format!("?{}", number + 1));
+        rest = &rest[at + 1 + digits..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Whether `text` holds an inference variable, `?N`.
+fn holds_a_variable(text: &str) -> bool {
+    text.match_indices('?')
+        .any(|(at, _)| text[at + 1..].starts_with(|c: char| c.is_ascii_digit()))
+}
+
 /// An error for each capability variable's upper bound that its capabilities exceed, at the node where
 /// the first capability beyond it entered, with the clause or the written type as the secondary
 /// label.
@@ -832,16 +866,31 @@ fn push_capability_failures(errors: &mut Vec<LocatedInferError>, expr: &Expr, ct
     use crate::ccl::capabilities::Blame;
     use crate::ccl::infer_var::Origin;
     // Each use of a polymorphic definition checks its own copy of the definition's bounds,
-    // and the copies name the definition's nodes, so one failure is reported once.
-    let mut reported = HashSet::new();
+    // and the copies name the definition's nodes, so one failure is reported once. The copies
+    // differ only in the variables they hold, so they compare by their text with each variable
+    // numbered by its first occurrence, and the copy that names its variables is the one shown.
+    let mut chosen: Vec<(crate::ccl::capabilities::Exceeded, String)> = Vec::new();
+    let mut index: HashMap<_, usize> = HashMap::new();
     for failure in crate::ccl::capabilities::exceeded_uppers(&mut ctx.solver) {
         let item = match failure.blame {
             Blame::Clause(at) => ctx.item_beyond_clause(&failure.capability.item, at),
             _ => failure.capability.item.rendered(&mut ctx.solver),
         };
-        if !reported.insert((failure.capability.at, item.clone(), failure.blame)) {
-            continue;
+        let copy = up_to_variable_names(&failure.capability.item.rendered(&mut ctx.solver));
+        match index.entry((failure.capability.at, copy, failure.blame)) {
+            std::collections::hash_map::Entry::Occupied(at) => {
+                let i = *at.get();
+                if holds_a_variable(&chosen[i].1) && !holds_a_variable(&item) {
+                    chosen[i] = (failure, item);
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(at) => {
+                at.insert(chosen.len());
+                chosen.push((failure, item));
+            }
         }
+    }
+    for (failure, item) in chosen {
         // A compiler trait's signature is written nowhere, so it labels nothing.
         let (error, written) = match failure.blame {
             Blame::Clause(at) => (InferError::CapabilityBeyondClause { item }, Some(at)),

@@ -430,7 +430,7 @@ impl Spine {
         self.statement(e)
             || (self == Spine::LoopBody && feeds_a_sink(e))
             || causes_past(e, |c| match c {
-                Effect::Write(x) => Some(&x.root),
+                Effect::Write(x) => x.binding(),
                 Effect::Append(f) if self == Spine::LoopBody => Some(f),
                 _ => None,
             })
