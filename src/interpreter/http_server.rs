@@ -1038,7 +1038,7 @@ mod tests {
     fn a_complete_response_is_sent_while_another_requests_headers_are_open() {
         use crate::ccl::{FieldKey, TagMap};
         use crate::interpreter::tile_operators::{
-            Breaker, InputId, SinkBreaker, column_value_to_tile,
+            Breaker, InputId, SinkConsumer, column_value_to_tile,
             test_helpers::{ConsumeInPipeline, ScriptedProducer},
         };
         use crate::interpreter::{FunctionGuard, TileGuard, Tiling};
@@ -1121,7 +1121,7 @@ mod tests {
         };
         let key = |n| Predicate::point(Value::UInt(n));
         use crate::interpreter::dispatcher::{Landing, PipelineId};
-        use crate::interpreter::sinks::{DoneNotifier, SinkConsumer};
+        use crate::interpreter::sinks::DoneNotifier;
         use crate::interpreter::{Consumer, CurryLevel, Projection};
         let tiling = Tiling::data_function(uint(), tiling);
         let (source, held) = ScriptedProducer::new(rows(payload.clone(), key(1)), tiling.clone());
@@ -1129,7 +1129,7 @@ mod tests {
         let (entry, slot) = SinkConsumer::new(sink.clone(), done.pop().unwrap());
         *slot.write().unwrap() = Some(Box::new(source));
         entry.place(PipelineId(1), tiling);
-        let breaker = SinkBreaker::new(slot, sink.clone());
+        let breaker = &entry;
         let morsel = |keys: Predicate| {
             let headers = Projection::of_field(&tuple_field(1), Projection::Everything);
             let region = Projection::within(
