@@ -71,7 +71,10 @@ fn cut(guard: &TileGuard, rows: usize) -> Vec<TileGuard> {
         .step_by(rows)
         .map(|key| Value::UInt(*key))
         .collect();
-    cut_before(&predicate(guard), &cuts, &Extent::uint_range(UNIVERSE))
+    split_before(&predicate(guard), &cuts, &Extent::uint_range(UNIVERSE))
+        .into_iter()
+        .map(|keys| TileGuard::Function(FunctionGuard::Domain(keys)))
+        .collect()
 }
 
 /// The keys of `consumed` a pipeline that keeps every `keep`-th key holds: none for `keep` 0.

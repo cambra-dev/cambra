@@ -93,19 +93,6 @@ pub struct NotifyOrSubscribeResult {
 }
 
 impl Extent {
-    /// `region`, a region of this extent's keys a source has yielded, cut into the morsels the
-    /// source queues it as (`DataSourceDomainExtentImpl::morsels`). An extent that is no source's
-    /// domain answers `region` whole.
-    pub(crate) fn morsels(&self, region: &Predicate, rows: usize) -> Vec<Predicate> {
-        match self {
-            Self::DataSourceDomain(source) => source
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .morsels(region, rows),
-            _ => vec![region.clone()],
-        }
-    }
-
     /// The iteration region whose presence or absence is decided by every source it reads.
     pub(crate) fn complete_region(&self) -> Predicate {
         match self {
