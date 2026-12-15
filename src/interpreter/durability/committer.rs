@@ -802,6 +802,39 @@ impl CheckpointCommitter {
         lost.is_some_and(|batch| !batch.durable()) && kept.is_some_and(|batch| batch.durable())
     }
 
+    /// Advance other partitions without acknowledging a single write of
+    /// the held group. Include follow-up captures requested after commit.
+    #[cfg(test)]
+    pub(crate) fn crash_before_partition(&self, held: Partition) {
+        let mut kept = false;
+        for _ in 0..64 {
+            let mut work = false;
+            self.flush_prefixes(|queue| {
+                queue
+                    .lanes
+                    .iter()
+                    .map(|(lane, state)| {
+                        if *lane == held {
+                            return 0;
+                        }
+                        work |= !state.batches.is_empty();
+                        state.batches.len()
+                    })
+                    .collect()
+            });
+            if !work {
+                assert!(kept, "a split cut must persist another partition");
+                assert!(
+                    self.halt_with_at_least(1).is_some(),
+                    "the held partition must lose a pending batch"
+                );
+                return;
+            }
+            kept = true;
+        }
+        panic!("a paused graph must stop producing follow-up writes");
+    }
+
     /// Commit, of each lane in file order, the first as many queued batches as `prefixes` answers
     /// for it, each file's in one commit. A commit the storage refuses drops them.
     #[cfg(test)]
