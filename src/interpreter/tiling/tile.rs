@@ -1670,53 +1670,121 @@ impl Tile {
         codomain.remove_rows_except(mask);
     }
 
-    /// Mark the keys `mask` does **not** name deleted, and state them complete in
-    /// `domain_predicate`: a rejected key holds no element, now or in a later answer, so it is
-    /// absent. This and [`remove_guarded`](Self::remove_guarded) are the only operations that
-    /// originate a deleted key in an answer; every other operator carries a deleted key with its
-    /// statement or withheld region (`src/interpreter/design-operators.md`, "A deleted row is
-    /// stated complete or withheld").
+    /// Mark the keys `mask` does **not** name deleted, and leave the statement as it is.
+    /// This and [`remove_guarded`](Self::remove_guarded) are the only operations that originate a
+    /// deleted key in an answer.
     ///
-    /// Physical arrays are untouched, so `to_guard` still reports every key that was ever
-    /// present. [`compact`](Self::compact) drops the keys.
-    ///
-    /// The statement keeps the collection's completeness once [`compact`](Self::compact) removes
-    /// the keys. [`is_terminal`](Self::is_terminal) counts a held key with a whole value toward
-    /// closing the collection, and a marked key is held until `compact` removes it. Over a scalar
-    /// codomain the statement states complete what [`to_guard`](Self::to_guard) already releases,
-    /// since a held plain value is complete.
-    ///
-    /// The statement names bare keys, so the collection is a root one: it has one row.
+    /// Physical arrays are untouched, so [`to_guard`](Self::to_guard) still names a marked key,
+    /// and a consumer's release frees it upstream. A forwarding operator carries a marked key
+    /// that no release names yet into its own answer ([`compact_answer`]), so the mark reaches the
+    /// consumer (`src/interpreter/design-operators.md`,
+    /// "A deleted row is stated complete, withheld, or carried"). The mask is positional over the
+    /// keys of every row, so this applies at any level.
     ///
     /// # Panics
     ///
     /// When the tile is no collection.
+    ///
+    /// [`compact_answer`]: crate::interpreter::tile_operators::compact_answer
     pub fn mark_deleted_except(&mut self, mask: &[bool]) {
         let Tile::DataFunction {
-            row_starts,
-            domain,
-            domain_predicate,
-            ..
+            domain, deleted, ..
         } = self
         else {
             panic!("mark_deleted_except is a collection's: {self:?}")
         };
-        debug_assert_eq!(
-            row_starts.len(),
-            1,
-            "rejected keys are stated absent by bare key, so the collection is a root one"
-        );
-        let rejected: Vec<usize> = (0..domain.len()).filter(|&k| !mask[k]).collect();
-        if !rejected.is_empty() {
-            let keys = Predicate::from_column_value(
-                &domain.select_indices(rejected.iter().copied(), rejected.len()),
-            );
-            *domain_predicate = domain_predicate.union(&keys);
+        debug_assert_eq!(mask.len(), domain.len(), "one mask entry per key");
+        deleted.extend((0..domain.len()).filter(|&k| !mask[k]));
+    }
+
+    /// State every deleted key complete at its own level, in every field of a record and every
+    /// arm of a variant.
+    ///
+    /// A deleted key holds nothing more, so it is closed ([`Self::is_terminal`] reads a held
+    /// key whose value is whole as settled). The terminal consumer states its deleted keys
+    /// before [`Self::compact`] removes them: a collection over a finite domain such as `Bool`
+    /// is complete without a statement only while it holds every key.
+    pub(crate) fn state_deleted_complete(&mut self) {
+        self.state_deleted_complete_from(0);
+    }
+
+    /// [`Self::state_deleted_complete`] at the levels from `depth` down.
+    fn state_deleted_complete_from(&mut self, depth: usize) {
+        if !self.holds_deleted_rows() {
+            return;
         }
-        let Tile::DataFunction { deleted, .. } = self else {
-            unreachable!("a rejecting tile is a collection")
-        };
-        deleted.extend(rejected);
+        debug_assert_eq!(
+            self.rows(),
+            1,
+            "deleted keys are named by path from one root row: {self:?}"
+        );
+        self.state_deleted_complete_under(&[Vec::new()], depth);
+    }
+
+    /// State every deleted key complete and remove it ([`Self::state_deleted_complete`],
+    /// [`Self::compact`]): what a consumer that keeps no marks does with its input's answer once
+    /// it has released the answer's [`to_guard`](Self::to_guard). A deleted key holds nothing
+    /// more, whether a release or a filter marked it, so every mark is stated.
+    pub(crate) fn compact_closed(&mut self) {
+        self.state_deleted_complete();
+        self.compact();
+    }
+
+    fn state_deleted_complete_under(&mut self, row_paths: &[Vec<Value>], from: usize) {
+        match self {
+            Tile::DataFunction { .. } => {
+                let paths = self.key_paths(row_paths);
+                let Tile::DataFunction {
+                    codomain,
+                    domain_predicate,
+                    deleted,
+                    ..
+                } = self
+                else {
+                    unreachable!("matched a collection")
+                };
+                let depth = paths.first().map_or(0, |path| path.len() - 1);
+                if !deleted.is_empty() && depth >= from {
+                    let keys = Predicate::union_all(
+                        deleted
+                            .iter()
+                            .map(|k| match paths[k].as_slice() {
+                                [key] => Predicate::point(key.clone()),
+                                path => Predicate::exactly(path),
+                            })
+                            .collect(),
+                    );
+                    *domain_predicate = domain_predicate.union(&keys);
+                }
+                if codomain.holds_a_level() {
+                    codomain.state_deleted_complete_under(&paths, from);
+                }
+            }
+            Tile::Record { fields, absent } => {
+                for (name, field) in fields.iter_mut() {
+                    match absent.get(name) {
+                        Some(missing) if !missing.is_empty() => {
+                            let held: Vec<Vec<Value>> = row_paths
+                                .iter()
+                                .enumerate()
+                                .filter(|(row, _)| !missing.contains(*row))
+                                .map(|(_, path)| path.clone())
+                                .collect();
+                            field.state_deleted_complete_under(&held, from)
+                        }
+                        _ => field.state_deleted_complete_under(row_paths, from),
+                    }
+                }
+            }
+            Tile::Union(arms) => {
+                for (_, arm) in arms.iter_mut() {
+                    let paths: Vec<Vec<Value>> =
+                        arm.rows.iter().map(|&row| row_paths[row].clone()).collect();
+                    arm.tile.state_deleted_complete_under(&paths, from);
+                }
+            }
+            Tile::Aggregation { .. } | Tile::Scalar(_) | Tile::Store { .. } => {}
+        }
     }
 
     /// Physically remove every logically-deleted key and clear `deleted`, at **every**
@@ -1754,6 +1822,273 @@ impl Tile {
             // matches `terminal`.
             Tile::Aggregation { accumulator, .. } => accumulator.compact(),
             Tile::Scalar(_) | Tile::Store { .. } => {}
+        }
+    }
+
+    /// Remove the deleted keys whose paths `covered` names, and keep every other deleted key in
+    /// place, still marked. Returns the paths of the keys it removed, outermost key first.
+    ///
+    /// A forwarding operator removes a deleted key that a release already names: one the
+    /// answer states complete or the producer has withheld. A deleted key that no release
+    /// names yet is carried to the consumer, whose [`Self::to_guard`] names it
+    /// (`src/interpreter/design-operators.md`, "A deleted row is stated complete, withheld, or carried").
+    pub(crate) fn compact_covered(&mut self, covered: &TileGuard) -> Vec<Vec<Value>> {
+        let mut removed = Vec::new();
+        self.compact_covered_under(covered, &[Vec::new()], &mut removed);
+        removed
+    }
+
+    fn compact_covered_under(
+        &mut self,
+        covered: &TileGuard,
+        row_paths: &[Vec<Value>],
+        removed: &mut Vec<Vec<Value>>,
+    ) {
+        match self {
+            Tile::DataFunction { .. } => {
+                let paths = self.key_paths(row_paths);
+                let Tile::DataFunction { deleted, .. } = &*self else {
+                    unreachable!("matched a collection")
+                };
+                let keep: Vec<bool> = (0..paths.len())
+                    .map(|k| !deleted.contains(k) || !covered.covers_path(&paths[k]))
+                    .collect();
+                let kept: Vec<Vec<Value>> = if keep.contains(&false) {
+                    removed.extend(
+                        paths
+                            .iter()
+                            .zip(&keep)
+                            .filter(|(_, keep)| !**keep)
+                            .map(|(path, _)| path.clone()),
+                    );
+                    self.remove_except(&keep);
+                    paths
+                        .into_iter()
+                        .zip(&keep)
+                        .filter(|(_, keep)| **keep)
+                        .map(|(path, _)| path)
+                        .collect()
+                } else {
+                    paths
+                };
+                let Tile::DataFunction { codomain, .. } = self else {
+                    unreachable!("removing keys leaves a collection a collection")
+                };
+                codomain.compact_covered_under(covered, &kept, removed);
+            }
+            // A field missing at a row holds no cell there, so its packed rows are the rows it
+            // holds.
+            Tile::Record { fields, absent } => {
+                for (name, field) in fields.iter_mut() {
+                    match absent.get(name) {
+                        Some(missing) if !missing.is_empty() => {
+                            let held: Vec<Vec<Value>> = row_paths
+                                .iter()
+                                .enumerate()
+                                .filter(|(row, _)| !missing.contains(*row))
+                                .map(|(_, path)| path.clone())
+                                .collect();
+                            field.compact_covered_under(covered, &held, removed)
+                        }
+                        _ => field.compact_covered_under(covered, row_paths, removed),
+                    }
+                }
+            }
+            Tile::Union(arms) => arms.iter_mut().for_each(|(_, arm)| {
+                let paths: Vec<Vec<Value>> =
+                    arm.rows.iter().map(|&row| row_paths[row].clone()).collect();
+                arm.tile.compact_covered_under(covered, &paths, removed)
+            }),
+            Tile::Aggregation { accumulator, .. } => accumulator.compact(),
+            Tile::Scalar(_) | Tile::Store { .. } => {}
+        }
+    }
+
+    /// Remove every deleted key and return the paths of the deleted keys at the levels above
+    /// `level`, outermost key first. A deleted key beneath a deleted key is not returned: a
+    /// release of the outer key names it.
+    ///
+    /// A forwarding operator at `level` keeps its input's keys above `level`, computes on the
+    /// keys left, and carries the returned keys into its own answer ([`Self::carry_deleted`]). A
+    /// deleted key at or below `level` lies inside a value the operator reads whole, so a release
+    /// of the value's own key names it.
+    pub(crate) fn take_deleted_keys(&mut self, level: CurryLevel) -> Vec<Vec<Value>> {
+        let mut paths = Vec::new();
+        if !self.holds_deleted_rows() {
+            return paths;
+        }
+        debug_assert_eq!(
+            self.rows(),
+            1,
+            "deleted keys are named by path from one root row: {self:?}"
+        );
+        // Every row of the level, each with whether it lies beneath a deleted key: the level
+        // below holds one run per key of this level, deleted keys included.
+        let mut rows: Vec<(Vec<Value>, bool)> = vec![(Vec::new(), false)];
+        let mut tile = &*self;
+        for _ in 0..level.index() {
+            let Tile::DataFunction {
+                deleted, codomain, ..
+            } = tile
+            else {
+                break;
+            };
+            let parents: Vec<Vec<Value>> = rows.iter().map(|(path, _)| path.clone()).collect();
+            let mut keys = tile.key_paths(&parents).into_iter();
+            let mut next = Vec::with_capacity(keys.len());
+            for (row, (_, beneath_deleted)) in rows.iter().enumerate() {
+                let (start, end) = tile.row_run(row);
+                for k in start..end {
+                    let path = keys.next().expect("one path per key");
+                    let marked = deleted.contains(k);
+                    if marked && !beneath_deleted {
+                        paths.push(path.clone());
+                    }
+                    next.push((path, marked || *beneath_deleted));
+                }
+            }
+            rows = next;
+            tile = codomain;
+        }
+        // A deleted key inside a value the operator reads whole goes with the value. It holds
+        // nothing more, so its level states it complete before it is removed.
+        self.state_deleted_complete_from(level.index());
+        self.compact();
+        paths
+    }
+
+    /// Merge into this answer, of `tiling`, each key at `paths`, marked deleted and holding a
+    /// placeholder cell ([`Self::placeholder_rows`]), stating nothing. The keys
+    /// [`Self::take_deleted_keys`] took from an input reach the consumer this way, whose
+    /// release ([`Self::to_guard`]) names them (`src/interpreter/design-operators.md`,
+    /// "A deleted row is stated complete, withheld, or carried").
+    pub(crate) fn carry_deleted(&mut self, tiling: &Tiling, paths: &[Vec<Value>]) {
+        let minimal = minimal_paths(paths);
+        // The keys beneath one row go in one tile, merged once. A key beneath a row the answer
+        // does not hold is not carried: the answer holds nothing beneath that row, and the
+        // input answers the key again once the row arrives.
+        let mut parents: Vec<&[Value]> = Vec::new();
+        let mut beneath: HashMap<&[Value], Vec<&[Value]>> = HashMap::new();
+        for path in minimal {
+            let parent = &path[..path.len() - 1];
+            beneath
+                .entry(parent)
+                .or_insert_with(|| {
+                    parents.push(parent);
+                    Vec::new()
+                })
+                .push(path);
+        }
+        let mut held: HashMap<usize, HashSet<Vec<Value>>> = HashMap::new();
+        for parent in parents {
+            if let Some(depth) = parent.len().checked_sub(1) {
+                let rows = held
+                    .entry(depth)
+                    .or_insert_with(|| self.paths_at(CurryLevel::new(depth)).into_iter().collect());
+                if !rows.contains(parent) {
+                    continue;
+                }
+            }
+            let mut tile = Tile::carried_keys(tiling, parent, &beneath[parent]);
+            for depth in (0..parent.len()).rev() {
+                let Tiling::DataFunction { domain, .. } = tiling.values_at(CurryLevel::new(depth))
+                else {
+                    panic!("a carried key's level {depth} is a collection of {tiling:?}")
+                };
+                tile = Tile::data_function(
+                    Tile::from_values(vec![parent[depth].clone()], domain),
+                    Box::new(tile),
+                    Predicate::False,
+                    BitSet::new(),
+                );
+            }
+            self.merge(tile);
+        }
+    }
+
+    /// The level beneath the row at path `row` of `tiling`, holding the last key of each of
+    /// `paths` (each a path through `row`), every key marked deleted and holding a placeholder
+    /// value ([`Self::placeholder_rows`]).
+    fn carried_keys(tiling: &Tiling, row: &[Value], paths: &[&[Value]]) -> Tile {
+        let Tiling::DataFunction { domain, codomain } =
+            tiling.values_at(CurryLevel::new(row.len()))
+        else {
+            panic!(
+                "a carried key's level {} is a collection of {tiling:?}",
+                row.len()
+            )
+        };
+        debug_assert!(
+            paths
+                .iter()
+                .all(|path| path.len() == row.len() + 1 && path.starts_with(row)),
+            "every carried key lies directly beneath {row:?}: {paths:?}"
+        );
+        let keys = paths
+            .iter()
+            .map(|path| path.last().expect("a carried path names a key").clone())
+            .collect();
+        Tile::data_function(
+            Tile::from_values(keys, domain),
+            Box::new(Tile::placeholder_rows(codomain, paths)),
+            Predicate::False,
+            (0..paths.len()).collect(),
+        )
+    }
+
+    /// One row of `tiling` per path of `paths`, whose cells no reader reads: the cells a
+    /// forwarding operator writes at the keys it carries marked deleted, where it computed
+    /// nothing. A scalar holds a value of its extent ([`placeholder_value`]), and a union row
+    /// takes its first arm. A collection holds no key, and its level states each row's group
+    /// complete beneath the row's path, because a deleted key holds nothing more.
+    ///
+    /// # Panics
+    ///
+    /// On an aggregation or a store, which hold no row of their own to stand in for.
+    fn placeholder_rows(tiling: &Tiling, paths: &[&[Value]]) -> Tile {
+        let rows = paths.len();
+        match tiling {
+            Tiling::Scalar(extent) => {
+                Tile::from_values(vec![placeholder_value(extent); rows], extent)
+            }
+            Tiling::Record(fields) => Tile::record(
+                fields
+                    .iter()
+                    .map(|(name, field)| (name.clone(), Tile::placeholder_rows(field, paths)))
+                    .collect(),
+            ),
+            Tiling::Union(arms) => {
+                let first = arms.keys().next().cloned();
+                Tile::Union(arms.map(|tag, arm| match Some(tag) == first.as_ref() {
+                    true => UnionArm {
+                        rows: (0..rows).collect(),
+                        tile: Tile::placeholder_rows(arm, paths),
+                    },
+                    false => UnionArm {
+                        rows: Vec::new(),
+                        tile: arm.empty_at_rows(0),
+                    },
+                }))
+            }
+            Tiling::DataFunction { .. } => {
+                let mut tile = tiling.empty_at_rows(rows);
+                let Tile::DataFunction {
+                    domain_predicate, ..
+                } = &mut tile
+                else {
+                    unreachable!("a collection tiling's rows are a collection")
+                };
+                *domain_predicate = Predicate::union_all(
+                    paths
+                        .iter()
+                        .map(|path| Predicate::True.beneath(path, 0))
+                        .collect(),
+                );
+                tile
+            }
+            Tiling::Aggregation { .. } | Tiling::Store { .. } => {
+                panic!("no placeholder row for {tiling:?}")
+            }
         }
     }
 
@@ -3796,181 +4131,6 @@ impl Tile {
         (0..offsets.len()).map(move |row| level_run(offsets, row, domain.len()))
     }
 
-    /// A guard naming exactly the rows [`compact`](Self::compact) removes from this tile, at
-    /// every level, or `None` when it removes none.
-    ///
-    /// An operator that compacts its input and emits what is left releases this to the input,
-    /// since no consumer of its output sees those rows, so no consumer's guard can name them.
-    /// A row deleted beneath the top level is named by its key path, so the guard leaves the
-    /// same key under its siblings alone.
-    ///
-    /// # Panics
-    ///
-    /// When the tile stands over several rows and removes one: its rows' paths lie above it,
-    /// so no guard it can build names a key under one row and not the others. Also when an
-    /// aggregate's accumulator holds a deleted row, which its own guard has no spelling for.
-    pub fn deleted_keys_guard(&self) -> Option<TileGuard> {
-        if !self.holds_deleted_rows() {
-            return None;
-        }
-        assert_eq!(
-            self.rows(),
-            1,
-            "compacting drops a deleted row of a tile under several enclosing rows, and a \
-             `Domain` guard would release that key under every row, so it cannot be released: \
-             {self:?}"
-        );
-        self.deleted_guard_under(&[Vec::new()])
-    }
-
-    /// [`Self::deleted_keys_guard`] for a tile whose rows are reached by `row_paths`.
-    fn deleted_guard_under(&self, row_paths: &[Vec<Value>]) -> Option<TileGuard> {
-        match self {
-            Tile::DataFunction {
-                domain,
-                codomain,
-                deleted,
-                ..
-            } => {
-                let paths = self.key_paths(row_paths);
-                let mut arms = Vec::new();
-                if !deleted.is_empty() {
-                    // At the top level a key is its own path, so the keys spell the region.
-                    let here = if row_paths.iter().all(Vec::is_empty) {
-                        let dropped: Vec<usize> = deleted.iter().collect();
-                        Predicate::from_column_value(
-                            &domain.select_indices(dropped.iter().copied(), dropped.len()),
-                        )
-                    } else {
-                        Predicate::union_all(
-                            deleted
-                                .iter()
-                                .map(|k| Predicate::exactly(&paths[k]))
-                                .collect(),
-                        )
-                    };
-                    arms.push(TileGuard::Function(FunctionGuard::Domain(here)));
-                }
-                if let Some(inner) = codomain.deleted_guard_under(&paths) {
-                    arms.push(TileGuard::Function(FunctionGuard::Codomain(Box::new(
-                        inner,
-                    ))));
-                }
-                (!arms.is_empty()).then(|| TileGuard::flatten_or(arms))
-            }
-            Tile::Record { fields, absent } => {
-                let named: HashMap<&SmolStr, TileGuard> = fields
-                    .iter()
-                    .filter_map(|(name, field)| {
-                        let guard = if let Some(missing) = absent.get(name) {
-                            let paths: Vec<_> = row_paths
-                                .iter()
-                                .enumerate()
-                                .filter(|(row, _)| !missing.contains(*row))
-                                .map(|(_, path)| path.clone())
-                                .collect();
-                            field.deleted_guard_under(&paths)
-                        } else {
-                            field.deleted_guard_under(row_paths)
-                        };
-                        Some((name, guard?))
-                    })
-                    .collect();
-                (!named.is_empty()).then(|| {
-                    TileGuard::Record(
-                        fields
-                            .iter()
-                            .map(|(name, field)| {
-                                let guard = named
-                                    .get(name)
-                                    .cloned()
-                                    .unwrap_or_else(|| empty_guard_of(field));
-                                (name.clone(), guard)
-                            })
-                            .collect(),
-                    )
-                })
-            }
-            Tile::Union(arms) => {
-                let named: Vec<Option<TileGuard>> = arms
-                    .values()
-                    .map(|arm| {
-                        let paths: Vec<Vec<Value>> =
-                            arm.rows.iter().map(|&r| row_path(row_paths, r)).collect();
-                        arm.tile.deleted_guard_under(&paths)
-                    })
-                    .collect();
-                named.iter().any(Option::is_some).then(|| {
-                    TileGuard::Union(TagMap::from_arms(
-                        arms.iter()
-                            .zip(named)
-                            .map(|((tag, arm), guard)| {
-                                (
-                                    tag.clone(),
-                                    guard.unwrap_or_else(|| empty_guard_of(&arm.tile)),
-                                )
-                            })
-                            .collect(),
-                    ))
-                })
-            }
-            Tile::Aggregation { accumulator, .. } => {
-                assert!(
-                    !accumulator.holds_deleted_rows(),
-                    "compacting drops a row deleted inside an aggregate's accumulator, which \
-                     the aggregate's guard has no spelling for: {self:?}"
-                );
-                None
-            }
-            Tile::Scalar(_) | Tile::Store { .. } => None,
-        }
-    }
-
-    /// The keys of `level` this tile marks deleted that the level's statement calls complete and
-    /// `released` does not cover, as a predicate over the level's paths: bare keys at the
-    /// outermost level, and below it one [`Predicate::exactly`] per key. Such a key was rejected
-    /// rather than released: the statement calls it complete while [`compact`](Self::compact)
-    /// removes it, so this tile states the key absent.
-    ///
-    /// At the outermost level the keys are read as a column, as
-    /// [`mark_deleted_except`](Self::mark_deleted_except) states them, and `released` is read
-    /// through its whole keys ([`TileGuard::whole_keys`]). Below it only the deleted keys' paths
-    /// are built.
-    pub(crate) fn rejected_at(&self, level: CurryLevel, released: &TileGuard) -> Predicate {
-        let node = self.values_at(level);
-        let Tile::DataFunction {
-            domain, deleted, ..
-        } = node
-        else {
-            panic!("rejected_at reads a collection: {self:?}")
-        };
-        if deleted.is_empty() {
-            return Predicate::False;
-        }
-        let stated = node.level_statement();
-        if level == CurryLevel::OUTERMOST {
-            let keys =
-                Predicate::from_column_value(&domain.select_indices(deleted.iter(), deleted.len()));
-            return keys.intersect(&stated).minus(&released.whole_keys());
-        }
-        let rows = self.row_paths_at(level.index());
-        let mut row = 0;
-        Predicate::union_all(
-            deleted
-                .iter()
-                .filter_map(|key| {
-                    while node.row_run(row).1 <= key {
-                        row += 1;
-                    }
-                    let mut path = rows[row].clone();
-                    path.push(domain.index_at(key));
-                    (stated.contains_path(&path) && !released.covers_path(&path))
-                        .then(|| Predicate::exactly(&path))
-                })
-                .collect(),
-        )
-    }
-
     /// Whether any collection in this tile, at any level, marks a row deleted.
     pub(crate) fn holds_deleted_rows(&self) -> bool {
         match self {
@@ -5074,6 +5234,62 @@ fn valid_over_settled(
     }
 }
 
+/// The paths of `paths` that no other path of `paths` lies beneath, each once, in their first
+/// order: a release of a key names every key beneath it.
+pub(crate) fn minimal_paths(paths: &[Vec<Value>]) -> Vec<&[Value]> {
+    let all: HashSet<&[Value]> = paths.iter().map(Vec::as_slice).collect();
+    let mut seen = HashSet::new();
+    paths
+        .iter()
+        .map(Vec::as_slice)
+        .filter(|path| (1..path.len()).all(|n| !all.contains(&path[..n])))
+        .filter(|path| seen.insert(*path))
+        .collect()
+}
+
+/// A value of `extent` for a cell no reader reads ([`Tile::placeholder_rows`]). A restricted
+/// extent answers a value of its base and an empty range answers `0`, either of which can lie
+/// outside the extent.
+///
+/// # Panics
+///
+/// On a function or a data source's domain, which have no value to spell here.
+fn placeholder_value(extent: &Extent) -> Value {
+    use crate::interpreter::BaseType;
+    use intervalsets::Bounding;
+    match extent {
+        Extent::Base(BaseType::Int) => Value::Int(crate::int::Int::ZERO),
+        Extent::Base(BaseType::UInt) => Value::UInt(0),
+        Extent::Base(BaseType::String) => Value::String(SmolStr::default()),
+        Extent::Base(BaseType::Bool) => Value::Bool(false),
+        Extent::Base(BaseType::Unit) => Value::Unit,
+        Extent::UIntRange(positions) => Value::UInt(
+            positions
+                .intervals()
+                .first()
+                .and_then(|run| run.left())
+                .map_or(0, |first| *first.value() + u64::from(!first.is_closed())),
+        ),
+        Extent::Restricted { base, .. } => placeholder_value(base),
+        Extent::Record(fields) => Value::Record(
+            fields
+                .iter()
+                .map(|(name, field)| (name.clone(), placeholder_value(field)))
+                .collect(),
+        ),
+        Extent::Union(arms) => {
+            let (tag, arm) = arms.iter().next().expect("a union has an arm");
+            Value::Union {
+                tag: tag.clone(),
+                inner: Box::new(placeholder_value(arm)),
+            }
+        }
+        Extent::Function { .. } | Extent::DataSourceDomain(_) => {
+            panic!("no placeholder value for {extent:?}")
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use bit_set::BitSet;
@@ -5082,6 +5298,84 @@ mod tests {
     use super::super::predicate::same_region;
     use super::*;
     use crate::interpreter::{ColumnValue, FunctionGuard, Predicate, TileGuard, Value};
+
+    // ── Carrying deleted keys ─────────────────────────────────────────────────
+
+    /// `UInt ⤇ UInt ⤇ Int`.
+    fn nested_tiling() -> Tiling {
+        use crate::interpreter::{BaseType, Extent};
+        Tiling::data_function(
+            Extent::Base(BaseType::UInt),
+            Tiling::data_function(
+                Extent::Base(BaseType::UInt),
+                Tiling::cells(Extent::Base(BaseType::Int)),
+            ),
+        )
+    }
+
+    /// Outer keys `0` (deleted) and `1`; key 1 holds `7` (deleted) and `8`. Both deleted keys
+    /// are taken, each under its own parent.
+    #[test]
+    fn take_deleted_keys_reads_beneath_the_live_keys_after_a_deleted_one() {
+        let inner = Tile::grouped(
+            vec![0, 1],
+            Tile::from_uints(vec![5, 7, 8]),
+            Box::new(Tile::from_ints(vec![50, 70, 80])),
+            Predicate::False,
+            [1].into_iter().collect(),
+        );
+        let mut tile = Tile::data_function(
+            Tile::from_uints(vec![0, 1]),
+            Box::new(inner),
+            Predicate::False,
+            [0].into_iter().collect(),
+        );
+        assert_eq!(
+            tile.take_deleted_keys(CurryLevel::new(2)),
+            [vec![Value::UInt(0)], vec![Value::UInt(1), Value::UInt(7)]]
+        );
+    }
+
+    /// A sink's record-rooted answer whose field holds both keys of a `Bool`-keyed collection,
+    /// `true` marked deleted and nothing stated, stays terminal once its marked key is removed.
+    #[test]
+    fn a_record_rooted_answer_stays_terminal_once_its_marked_keys_are_removed() {
+        let field = Tile::data_function(
+            Tile::Scalar(ColumnValue::Bools(vec![false, true])),
+            Box::new(Tile::from_ints(vec![1, 2])),
+            Predicate::False,
+            [1].into_iter().collect(),
+        );
+        let tile = Tile::record([("a".into(), field)].into());
+        assert!(tile.is_terminal(), "{tile:?}");
+        let live = crate::interpreter::sinks::live_rows(tile);
+        assert!(live.is_terminal(), "{live:?}");
+    }
+
+    /// A carried key whose value is a collection holds nothing more, so the release names it.
+    #[test]
+    fn a_carried_key_over_a_collection_is_named_by_the_release() {
+        let tiling = nested_tiling();
+        let mut answer = tiling.empty_tile();
+        answer.carry_deleted(&tiling, &[vec![Value::UInt(0)]]);
+        assert!(
+            answer.to_guard().covers_path(&[Value::UInt(0)]),
+            "{answer:?}"
+        );
+    }
+
+    /// A carried key and a carried key beneath it leave the outer key deleted.
+    #[test]
+    fn a_carried_key_and_a_carried_key_beneath_it_stay_deleted() {
+        let tiling = nested_tiling();
+        let mut answer = tiling.empty_tile();
+        answer.carry_deleted(
+            &tiling,
+            &[vec![Value::UInt(0)], vec![Value::UInt(0), Value::UInt(5)]],
+        );
+        answer.compact();
+        assert!(answer.is_empty(), "key 0 is deleted, not live: {answer:?}");
+    }
 
     // ── Held values that hold no level ────────────────────────────────────────
 
@@ -5316,116 +5610,6 @@ mod tests {
     }
 
     // ── The keys compaction removes ───────────────────────────────────────────
-
-    /// Keys `0, 1` under each of two enclosing rows, with `deleted` marking column indices.
-    fn two_rows_of_two_keys(deleted: &[usize]) -> Tile {
-        Tile::DataFunction {
-            row_starts: vec![0, 2],
-            domain: Box::new(Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1]))),
-            codomain: Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 11, 20, 21]))),
-            domain_predicate: Predicate::False,
-            deleted: deleted.iter().copied().collect(),
-            keys_follow_beneath: KeysFollow::Unstated,
-        }
-    }
-
-    /// A collection over one row names its deleted keys.
-    #[test]
-    fn deleted_keys_guard_names_a_single_row_collections_deleted_keys() {
-        let mut deleted = BitSet::new();
-        deleted.insert(1);
-        let tile = Tile::data_function(
-            Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
-            Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 11, 12]))),
-            Predicate::False,
-            deleted,
-        );
-        let Some(TileGuard::Function(FunctionGuard::Domain(p))) = tile.deleted_keys_guard() else {
-            panic!("the deleted key is named");
-        };
-        assert!(
-            p.contains(&Value::UInt(1)) && !p.contains(&Value::UInt(0)),
-            "{p:?}"
-        );
-    }
-
-    /// A deleted key under one of several enclosing rows has no exact guard: a `Domain` guard
-    /// names it under every row.
-    #[test]
-    #[should_panic(expected = "a `Domain` guard would release that key under every row")]
-    fn deleted_keys_guard_refuses_a_key_deleted_under_one_of_several_rows() {
-        two_rows_of_two_keys(&[1]).deleted_keys_guard();
-    }
-
-    /// A key deleted inside a variant arm's collection is named by its path through the record
-    /// row that holds it, beneath the arm's tag.
-    #[test]
-    fn deleted_keys_guard_names_a_deleted_variant_item_under_its_logical_record_row() {
-        use crate::{ccl::TagMap, interpreter::UnionArm};
-        let mut missing = BitSet::new();
-        missing.insert(0);
-        let mut deleted = BitSet::new();
-        deleted.insert(0);
-        let tile = Tile::data_function(
-            Tile::Scalar(ColumnValue::UInts(vec![7, 8])),
-            Box::new(Tile::Record {
-                fields: [
-                    ("id".into(), Tile::Scalar(ColumnValue::ints(vec![70, 80]))),
-                    (
-                        "variant".into(),
-                        Tile::Union(TagMap::from_positional(vec![UnionArm {
-                            rows: vec![0],
-                            tile: Tile::data_function(
-                                Tile::Scalar(ColumnValue::UInts(vec![3])),
-                                Box::new(Tile::Scalar(ColumnValue::ints(vec![30]))),
-                                Predicate::False,
-                                deleted,
-                            ),
-                        }])),
-                    ),
-                ]
-                .into(),
-                absent: [("variant".into(), missing)].into(),
-            }),
-            Predicate::False,
-            BitSet::new(),
-        );
-        assert!(validate_tile(&tile));
-        let path = Predicate::qualified(
-            Predicate::point(Value::UInt(8)),
-            Predicate::point(Value::UInt(3)),
-        );
-        let expected = TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Record(
-            [
-                ("id".into(), TileGuard::Scalar(Predicate::False)),
-                (
-                    "variant".into(),
-                    TileGuard::Union(TagMap::from_positional(vec![TileGuard::Function(
-                        FunctionGuard::Domain(path),
-                    )])),
-                ),
-            ]
-            .into(),
-        ))));
-        assert_eq!(tile.deleted_keys_guard(), Some(expected));
-    }
-
-    /// A key deleted inside one group is named by its path, so the same key under the
-    /// group's sibling is left alone.
-    #[test]
-    fn deleted_keys_guard_names_a_nested_deleted_key_by_its_path() {
-        let tile = Tile::data_function(
-            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
-            Box::new(two_rows_of_two_keys(&[1])),
-            Predicate::False,
-            BitSet::new(),
-        );
-        let guard = tile.deleted_keys_guard().expect("the deleted key is named");
-        let path = |outer: u64, inner: u64| [Value::UInt(outer), Value::UInt(inner)];
-        assert!(guard.covers_path(&path(0, 1)), "{guard:?}");
-        assert!(!guard.covers_path(&path(1, 1)), "{guard:?}");
-        assert!(!guard.covers_path(&path(0, 0)), "{guard:?}");
-    }
 
     // ── Merging a collection delivered row by row ─────────────────────────────
 

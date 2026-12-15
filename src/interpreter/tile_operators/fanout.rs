@@ -1764,7 +1764,10 @@ impl MemoProducer {
             },
             _ => MemoCut::Single,
         };
-        input.compact();
+        // A marked key holds nothing more, so the cache states it before dropping it. The
+        // release above already covers the input's withheld keys, so it tells no released key
+        // from a rejected one, and both are stated.
+        input.compact_closed();
         #[cfg(debug_assertions)]
         if !partial {
             let mut unreleased = input.clone();
@@ -2138,7 +2141,7 @@ mod nested_projection_tests {
     }
 
     #[test]
-    fn a_memo_releases_deleted_rows_but_publishes_only_the_surviving_answer() {
+    fn a_memo_releases_a_marked_row_and_publishes_it_holding_nothing() {
         use crate::interpreter::dispatcher::{Dispatcher, Next, PipelineId};
         use crate::interpreter::tile_operators::test_helpers::{
             TestTileProducer, int_column, keys_between, push_to,
@@ -2164,10 +2167,12 @@ mod nested_projection_tests {
             &memo.input.obsolete_guard(),
             &keys_between(1, 2)
         ));
+        // The input withholds nothing, so its mark on key 2 reaches the memo as a carried key:
+        // the memo states it complete and publishes it holding nothing.
         let Next::Package(package) = dispatcher.try_claim(Some(PipelineId(1))) else {
             panic!("the surviving row is ready")
         };
-        assert_eq!(package.guard, keys_between(1, 1));
+        assert_eq!(package.guard, keys_between(1, 2));
         dispatcher.acknowledge(package);
         assert_eq!(dispatcher.outstanding(PipelineId(1)), 0);
     }

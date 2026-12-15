@@ -2078,40 +2078,56 @@ fn released_over_keys(
     including_local_release(p, keys)
 }
 
-/// Compact `answer`, an input's answer, and return the guard naming the rows it dropped
-/// ([`Tile::deleted_keys_guard`]), or `None` when it dropped none.
+/// Remove from `answer`, an input's answer, the deleted rows a release already names, and
+/// return the guard naming them, or `None` when it removed none.
 ///
-/// A dropped row needs no release of its own. Every deleted row is stated complete or withheld
-/// (`src/interpreter/design-operators.md`, "A deleted row is stated complete or withheld").
-/// `released` is the input's withheld region ([`TileProducer::withheld_guard`]) in the answer's
-/// coordinates. A consumer releases the rows the output states complete ([`Tile::to_guard`]), and
-/// the reader's ordinary translation forwards that release, so a reader keeps no record of what it
-/// dropped and its release is the same for any instance it is replayed onto.
-///
-/// # Panics
-///
-/// When a dropped row is neither stated complete nor in `released`. No release would ever name
-/// such a row.
-///
-/// The check runs only on an answer that holds deleted rows. It computes `released`, which for a
-/// fan-out slot takes the fan-out's shared read lock, one statement guard and one subsumption.
-/// Over the `compilation_pipeline` tests in a release build it took 1.46 ms in all of a 96 s run,
-/// a median of 1.3 µs per call with deletions.
+/// A release already names a deleted row that the answer states complete or that lies in
+/// `released`, the input's withheld region ([`TileProducer::withheld_guard`]) in the answer's
+/// coordinates. Every other deleted row stays in `answer`, still marked: the operator carries it
+/// into its own answer, and the consumer's release ([`Tile::to_guard`]) names it
+/// (`src/interpreter/design-operators.md`, "A deleted row is stated complete, withheld, or carried").
 pub(crate) fn compact_answer(
     answer: &mut Tile,
     released: impl FnOnce() -> TileGuard,
 ) -> Option<TileGuard> {
-    let dropped = answer.deleted_keys_guard();
-    if let Some(dropped) = &dropped {
-        let stated = answer.statements_guard(0);
-        assert!(
-            released().union(&stated).subsumes(dropped),
-            "an answer drops rows {dropped:?} that it neither states complete ({stated:?}) nor \
-             were released: {answer:?}"
-        );
+    if !answer.holds_deleted_rows() {
+        return None;
     }
-    answer.compact();
-    dropped
+    let covered = released().union(&answer.statements_guard(0));
+    let removed = answer.compact_covered(&covered);
+    (!removed.is_empty()).then(|| {
+        TileGuard::Function(FunctionGuard::Domain(Predicate::union_all(
+            removed
+                .iter()
+                .map(|path| Predicate::exactly(path))
+                .collect(),
+        )))
+    })
+}
+
+/// Take the deleted keys above `level` out of every tile of `tiles`, the answers of inputs that
+/// share their keys down to `level`, and return the paths of the keys to carry
+/// ([`Tile::take_deleted_keys`]). A key one input deletes is no row of the output, so it is
+/// removed from every input, and a key beneath a carried key is not carried itself.
+pub(crate) fn take_shared_deleted_keys(tiles: &mut [Tile], level: CurryLevel) -> Vec<Vec<Value>> {
+    let mut carried = Vec::new();
+    for tile in tiles.iter_mut() {
+        carried.extend(tile.take_deleted_keys(level));
+    }
+    let carried: Vec<Vec<Value>> = crate::interpreter::tiling::minimal_paths(&carried)
+        .into_iter()
+        .map(<[Value]>::to_vec)
+        .collect();
+    if let Some(rows) = level.enclosing()
+        && !carried.is_empty()
+    {
+        let keys: std::collections::HashSet<&[Value]> = carried.iter().map(Vec::as_slice).collect();
+        let keep = |path: &[Value]| (1..=path.len()).all(|n| !keys.contains(&path[..n]));
+        for tile in tiles.iter_mut() {
+            tile.retain_paths(rows, &keep);
+        }
+    }
+    carried
 }
 
 /// An external handle the run coordinator polls once per pass.
@@ -3890,22 +3906,38 @@ mod tests {
         Tiling::cells(Extent::Base(BaseType::Int))
     }
 
-    /// An answer that drops a row it neither states complete nor withholds is refused, in every
-    /// build: no release would ever name the row.
+    /// `compact_answer` removes a deleted row the answer states complete and keeps one that no
+    /// release names, still marked. Over keys `0, 1, 2` with `1` and `2` deleted and only `1`
+    /// stated, it removes key 1 and keeps key 2.
     #[test]
-    #[should_panic(expected = "neither states complete")]
-    fn compact_answer_refuses_an_unstated_unreleased_deleted_row() {
+    fn compact_answer_removes_only_the_deleted_rows_a_release_names() {
+        use crate::interpreter::{Predicate, Value};
         let tiling = Tiling::data_function(
             Extent::Base(BaseType::UInt),
             Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let mut answer = Tile::data_function(
-            Tile::from_uints(vec![0, 1]),
-            Box::new(Tile::from_ints(vec![10, 11])),
-            crate::interpreter::Predicate::False,
-            bit_set::BitSet::from_iter([1]),
+            Tile::from_uints(vec![0, 1, 2]),
+            Box::new(Tile::from_ints(vec![10, 11, 12])),
+            Predicate::point(Value::UInt(1)),
+            bit_set::BitSet::from_iter([1, 2]),
         );
-        super::compact_answer(&mut answer, || tiling.empty_guard());
+        let removed =
+            super::compact_answer(&mut answer, || tiling.empty_guard()).expect("key 1 is removed");
+        assert!(removed.covers_path(&[Value::UInt(1)]), "{removed:?}");
+        assert!(!removed.covers_path(&[Value::UInt(2)]), "{removed:?}");
+        let Tile::DataFunction {
+            domain, deleted, ..
+        } = &answer
+        else {
+            panic!("a collection: {answer:?}")
+        };
+        assert_eq!(**domain, Tile::from_uints(vec![0, 2]));
+        assert_eq!(
+            deleted.iter().collect::<Vec<_>>(),
+            [1],
+            "key 2 stays marked"
+        );
     }
 
     #[cfg(debug_assertions)]

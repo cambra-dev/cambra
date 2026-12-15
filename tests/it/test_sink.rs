@@ -520,6 +520,52 @@ fn a_sink_accumulates_across_two_deliveries() {
     );
 }
 
+/// A filter guards a partial expression over a source that delivers in two parts: the rows the
+/// filter rejects never reach `100 // (x - 5)`, in either delivery, and the sink holds the
+/// survivors under their keys. The source states each key it delivers, so every rejected row is
+/// dropped as stated; the operator tests of `MapResult` and `Filter` pin the carry of a rejected
+/// row that nothing states.
+#[test]
+fn a_filter_guards_a_partial_map_over_a_filling_source() {
+    let mut ctx = GlobalContext::default();
+    let src = TestDataSource::new(
+        "nums",
+        Type::Base(BaseType::Int),
+        Extent::Base(BaseType::Int),
+    );
+    ctx.register_source(src.clone());
+    let sink = ctx.register_test_sink("out");
+    let deliver = |rows: &[(u64, i64)], through: Predicate| {
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|&(key, x)| (Value::UInt(key), Value::int(x)))
+            .collect();
+        let mut src = src.write().unwrap_or_else(PoisonError::into_inner);
+        src.add_data(&rows);
+        src.set_yield_predicate(through);
+    };
+    deliver(&[(0, 5), (1, 15)], Predicate::at_or_below(Value::UInt(1)));
+
+    let consumer: Box<dyn Consumer> = Box::new(|| {});
+    let code = indoc! {r#"
+        out = test_sink()
+        out << [100 // (x - 5) for x in nums() if x > 12]
+    "#};
+    let mut program = match compile_program(&mut ctx, &LoadedProgram::test(code), consumer) {
+        Ok(p) => p,
+        Err(e) => panic!("compile failed: {e:?}"),
+    };
+    crate::it::serving::dispatch_until_idle(&mut program);
+
+    deliver(&[(2, 13), (3, 5)], Predicate::True);
+    crate::it::serving::dispatch_until_idle(&mut program);
+    assert!(program.done.try_recv().is_ok(), "the program completes");
+    assert_eq!(
+        format!("{}", sink.value().expect("a value")),
+        "Function [ (): Function [ u1: 10, u2: 12 ] ]"
+    );
+}
+
 /// A test sink outlives a reload, as any sink does: the replacement keeps writing to it, so it
 /// holds what each version wrote over the positions that version handled.
 #[test]

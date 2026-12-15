@@ -162,7 +162,7 @@ impl AggregateProducer {
     fn fold_input(&self, guard: TileGuard) -> TileGuard {
         let mut input = self.input.get(guard);
         let released = input.to_guard();
-        input.compact();
+        input.compact_closed();
         let Tile::DataFunction { codomain, .. } = input else {
             panic!("Aggregate expected a collection, got {input:?}");
         };
@@ -1432,7 +1432,7 @@ impl MapAggregateProducer {
         }
         let mut tile = self.input.get(guard);
         let released = tile.to_guard();
-        tile.compact();
+        tile.compact_closed();
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
         let stated = state.fold(&tile, self.tiling(), &self.obsolete_guard());
         let before = state.stated.take();

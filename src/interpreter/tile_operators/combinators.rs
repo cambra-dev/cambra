@@ -1184,7 +1184,7 @@ impl<S> FilterPredicate<S> {
             }
         }
         let mask = self.mask(collection.deepest_values());
-        collection.remove_except(&mask);
+        collection.mark_deleted_except(&mask);
     }
 
     /// One answer per row of `column`, the input's values beneath the masked level. Panics on
@@ -1519,7 +1519,11 @@ impl FilterProducer {
     ) -> Tile {
         let mut input = self.input.get(projection.guard(self.input.tiling()));
         compact_answer(&mut input, || self.input.withheld_guard());
+        // The predicate reads every value beneath the masked level, so a row an earlier filter
+        // rejected goes around it and is carried back marked.
+        let carried = input.take_deleted_keys(self.values_level());
         predicate.filter_keys(input.values_at_mut(self.level));
+        input.carry_deleted(self.tiling(), &carried);
         input
     }
 
@@ -1599,7 +1603,7 @@ impl FilterProducer {
                 let same_levels = (input.key_levels().into_iter().take(depth))
                     .eq(pred.key_levels().into_iter().take(depth));
                 if same_levels {
-                    input.values_at_mut(self.level).remove_except(answers);
+                    input.values_at_mut(self.level).mark_deleted_except(answers);
                     return input;
                 }
                 let input_paths = input.row_paths_at(depth);
@@ -1639,18 +1643,24 @@ fn filter_by_path_answers(
         unreachable!("the masked level is a collection")
     };
     let deleted = deleted.clone();
-    let mut keep = vec![false; input_paths.len()];
-    let mut withheld: Vec<&[Value]> = Vec::new();
+    // An answered entry is kept or marked deleted by its answer. An unanswered one is pending:
+    // it is removed and arrives again. A deleted input row can already be gone from the predicate
+    // and has no answer to wait for, so it stays, still marked.
+    let mut accepted = vec![true; input_paths.len()];
+    let mut held = vec![true; input_paths.len()];
+    let mut pending: Vec<&[Value]> = Vec::new();
     for (i, path) in input_paths.iter().enumerate() {
         match answer_at.get(path.as_slice()) {
-            Some(&answer) => keep[i] = answer,
-            // The predicate and input are read separately. A deleted input row
-            // can already be gone from the predicate and has no value to wait for.
-            None if !deleted.contains(i) => withheld.push(path),
+            Some(&answer) => accepted[i] = answer,
+            None if !deleted.contains(i) => {
+                held[i] = false;
+                pending.push(path);
+            }
             None => {}
         }
     }
-    input.remove_except_reopening(level, &keep, &withheld);
+    input.values_at_mut(level).mark_deleted_except(&accepted);
+    input.remove_except_reopening(level, &held, &pending);
 }
 
 /// What a filter's predicate no longer needs, given the release `guard` of the filter's
@@ -2219,11 +2229,17 @@ impl TileProducer for ProductProducer {
         }
         // The outer side has no paired level, so a projection at or beneath it pulls both sides
         // at the rows its paths run through, and the pairs are cut after.
-        let pulled = projection.above(CurryLevel::new(self.level.index() + 1));
+        let paired = CurryLevel::new(self.level.index() + 1);
+        let pulled = projection.above(paired);
         let mut outer_tile = self.outer.get(pulled.guard(self.outer.tiling()));
-        outer_tile.compact();
+        compact_answer(&mut outer_tile, || self.outer.withheld_guard());
         let mut inner_tile = self.inner.get(pulled.guard(self.inner.tiling()));
-        inner_tile.compact();
+        compact_answer(&mut inner_tile, || self.inner.withheld_guard());
+        // A row either side deletes is carried marked; a key deleted beneath the rows goes with
+        // its row's group ([`take_shared_deleted_keys`]).
+        let mut sides = [outer_tile, inner_tile];
+        let carried = take_shared_deleted_keys(&mut sides, paired);
+        let [outer_tile, inner_tile] = sides;
         // A side can close a path at any ancestor. Carry that statement down once per
         // level, keeping both sides separate until the matched groups have used them.
         let mut outer_parents = Vec::with_capacity(self.level.index());
@@ -2267,6 +2283,7 @@ impl TileProducer for ProductProducer {
         {
             *domain_predicate = domain_predicate.union(&rows_complete);
         }
+        tile.carry_deleted(self.tiling(), &carried);
         tile.remove_guarded(self.obsolete_guard().clone());
         // The completeness intersected above is each side's, which a side states over the region
         // it was pulled at and the pairing restates over the product's keys, so it is cut to the
@@ -2730,6 +2747,8 @@ mod tests {
         filter_by(per_row_predicate(), input, levels)
     }
 
+    /// The live rows of the filter's answer: the rows it keeps, without the rows it marks
+    /// deleted.
     fn filter_by(predicate: TestTileProducer, input: Tile, levels: usize) -> Tile {
         let tiling = uint_tiling(levels);
         let mut filter = FilterProducer {
@@ -2738,7 +2757,9 @@ mod tests {
             predicate: FilterPredicate::Stream(Box::new(predicate)),
             level: CurryLevel::new(1),
         };
-        filter.read_in_pipeline(filter.tiling().universal_guard())
+        let mut answer = filter.read_in_pipeline(filter.tiling().universal_guard());
+        answer.compact();
+        answer
     }
 
     #[test]
@@ -2858,9 +2879,10 @@ mod tests {
         }
     }
 
-    /// `Restrict` marks each key its predicate rejects deleted and states it complete.
+    /// `Restrict` marks each key its predicate rejects deleted and keeps its predicate's
+    /// statement: the consumer's release names the rejected key ([`Tile::to_guard`]).
     #[test]
-    fn restrict_states_the_keys_it_rejects_complete() {
+    fn restrict_marks_the_keys_it_rejects_for_the_consumers_release() {
         let int = || Extent::Base(BaseType::Int);
         let predicate = Tile::data_function(
             Tile::Scalar(ColumnValue::ints(vec![1, 2])),
@@ -2887,16 +2909,45 @@ mod tests {
             panic!("a collection: {answer:?}")
         };
         assert_eq!(deleted.iter().collect::<Vec<_>>(), [1], "{answer:?}");
-        assert!(domain_predicate.contains(&Value::int(2)), "{answer:?}");
-        assert!(!domain_predicate.contains(&Value::int(1)), "{answer:?}");
+        assert!(domain_predicate.is_false(), "{answer:?}");
+        assert!(
+            answer.to_guard().covers_path(&[Value::int(2)]),
+            "the consumer's release names the rejected key: {answer:?}"
+        );
     }
 
-    /// A filter states the keys it rejects complete, so a terminal answer stays terminal once
-    /// its marked keys are removed (`Tile::compact`). The input is a `Bool`-keyed collection of
+    /// A key a filter rejects stays held and marked deleted, so a terminal answer stays terminal,
+    /// and stays terminal once the terminal consumer states its marked keys and removes them
+    /// ([`crate::interpreter::sinks::live_rows`]). The input is a `Bool`-keyed collection of
     /// whole collections that states nothing at its own level: it is terminal because it holds
     /// both keys, and the filter rejects one of them.
     #[test]
     fn a_filtered_bool_keyed_collection_stays_terminal_once_compacted() {
+        let (mut filter, tiling) = bool_keyed_filter();
+        let answer = filter.read_in_pipeline(tiling.universal_guard());
+        assert!(answer.is_terminal(), "{answer:?}");
+        let live = crate::interpreter::sinks::live_rows(answer);
+        assert!(
+            live.is_terminal(),
+            "the rejected key is stated complete before it is removed, so the answer stays \
+             terminal: {live:?}"
+        );
+    }
+
+    /// A memo over [`bool_keyed_filter`] states the rejected key complete before it drops it,
+    /// so its answer stays terminal.
+    #[test]
+    fn a_memo_over_a_filtered_bool_keyed_collection_stays_terminal() {
+        let (filter, tiling) = bool_keyed_filter();
+        let memo = MemoProducer::over(Box::new(filter), &tiling);
+        memo.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
+        let answer = memo.get(tiling.universal_guard());
+        assert!(answer.is_terminal(), "{answer:?}");
+    }
+
+    /// A filter keeping the `false` key of a `Bool`-keyed collection of whole collections that
+    /// states nothing at its own level: terminal because it holds both keys.
+    fn bool_keyed_filter() -> (FilterProducer, Tiling) {
         let bool_to_bool = || Extent::Function {
             domain: Box::new(Extent::Base(BaseType::Bool)),
             codomain: Box::new(Extent::Base(BaseType::Bool)),
@@ -2921,7 +2972,7 @@ mod tests {
             )),
             bool_to_bool(),
         ));
-        let mut filter = FilterProducer {
+        let filter = FilterProducer {
             base: ProducerBase::unowned(FilterProducer::alloc_id(), &tiling),
             input: Box::new(TestTileProducer::new(input, tiling.clone())),
             predicate: FilterPredicate::Stream(keep_false.subscribe(
@@ -2931,14 +2982,7 @@ mod tests {
             )),
             level: CurryLevel::OUTERMOST,
         };
-        let mut answer = filter.read_in_pipeline(tiling.universal_guard());
-        assert!(answer.is_terminal(), "{answer:?}");
-        answer.compact();
-        assert!(
-            answer.is_terminal(),
-            "the rejected key is stated complete, so removing it keeps the answer terminal: \
-             {answer:?}"
-        );
+        (filter, tiling)
     }
 
     /// A two-level predicate masks each row's inner keys, so the survivors differ by row and
@@ -2998,6 +3042,8 @@ mod tests {
             &paths[1..2],
             &[true],
         );
+        // Key 0 stays marked deleted, key 1 is kept, and key 2 waits for its answer.
+        input.compact();
         assert_eq!(
             input.paths_at(CurryLevel::OUTERMOST),
             [vec![Value::UInt(1)]]
@@ -4799,16 +4845,74 @@ mod filter_projection_tests {
             assert!(waiting.row_paths_at(1).is_empty());
             assert!(waiting.complete_keys().is_false());
             *next.write().unwrap() = input_at(false);
-            let first = filter.read_in_pipeline(tiling.universal_guard());
+            // Key 2 is rejected and carried marked deleted; the live rows are the ones kept.
+            let mut first = filter.read_in_pipeline(tiling.universal_guard());
+            first.compact();
             assert_eq!(first.row_paths_at(1), [vec![Value::UInt(1)]]);
             assert!(!first.complete_keys().contains(&Value::UInt(0)));
             *next.write().unwrap() = input_at(true);
-            let later = filter.read_in_pipeline(tiling.universal_guard());
+            let mut later = filter.read_in_pipeline(tiling.universal_guard());
+            later.compact();
             assert_eq!(
                 later.row_paths_at(1),
                 [vec![Value::UInt(0)], vec![Value::UInt(1)]]
             );
         }
+    }
+
+    /// `[x for x in xs if x != 0 if 10 // x > 1]` over input that states nothing: the second
+    /// filter never divides by the row the first rejected.
+    #[test]
+    fn a_second_filter_never_reads_a_row_the_first_rejected() {
+        use crate::ccl::{ArithmeticKind, BinOpKind, Builtin, CompareKind, Expr, Lit};
+        use crate::interpreter::scalar_expr::fuse_prefix;
+        use crate::interpreter::tile_operators::test_helpers::TestTileProducer;
+
+        let int = Extent::Base(BaseType::Int);
+        let constant = |n: i64| Expr::apply(Expr::lit(Lit::int(n)), Expr::builtin(Builtin::Const));
+        let zip = |arms| Expr::apply(Expr::tuple(arms), Expr::builtin(Builtin::Zip));
+        let id = || Expr::builtin(Builtin::Id);
+        let nonzero = [
+            zip(vec![id(), constant(0)]),
+            Expr::builtin(Builtin::from(BinOpKind::Compare(CompareKind::NotEquals))),
+        ];
+        let divides = [
+            zip(vec![constant(10), id()]),
+            Expr::builtin(Builtin::from(BinOpKind::Arithmetic(
+                ArithmeticKind::FloorDiv,
+            ))),
+            zip(vec![id(), constant(1)]),
+            Expr::builtin(Builtin::from(BinOpKind::Compare(CompareKind::Greater))),
+        ];
+        let nonzero = fuse_prefix(&nonzero, &int, &|_| None).unwrap().program;
+        let divides = fuse_prefix(&divides, &int, &|_| None).unwrap().program;
+        let tiling = Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::cells(int));
+        let input = Tile::data_function(
+            Tile::from_uints(vec![0, 1, 2]),
+            Box::new(Tile::from_ints(vec![0, 2, 20])),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let first = FilterProducer {
+            base: ProducerBase::unowned(FilterProducer::alloc_id(), &tiling),
+            input: Box::new(TestTileProducer::new(input, tiling.clone())),
+            predicate: FilterPredicate::Program(nonzero),
+            level: CurryLevel::OUTERMOST,
+        };
+        let mut second = FilterProducer {
+            base: ProducerBase::unowned(FilterProducer::alloc_id(), &tiling),
+            input: Box::new(first),
+            predicate: FilterPredicate::Program(divides),
+            level: CurryLevel::OUTERMOST,
+        };
+        let answer = second.read_in_pipeline(tiling.universal_guard());
+        assert!(
+            answer.to_guard().covers_path(&[Value::UInt(0)]),
+            "the consumer's release names the first filter's rejected row: {answer:?}"
+        );
+        let mut live = answer;
+        live.compact();
+        assert_eq!(*live.deepest_values(), Tile::from_ints(vec![2]));
     }
 
     #[test]
@@ -4856,7 +4960,8 @@ mod filter_projection_tests {
             predicate: FilterPredicate::Program(program),
             level: CurryLevel::new(1),
         };
-        let answer = filter.read_in_pipeline(tiling.universal_guard());
+        let mut answer = filter.read_in_pipeline(tiling.universal_guard());
+        answer.compact();
         assert_eq!(
             answer.row_paths_at(2),
             [vec![Value::UInt(1), Value::UInt(1)]]

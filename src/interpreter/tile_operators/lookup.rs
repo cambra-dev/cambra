@@ -510,17 +510,21 @@ impl CheckedLookupProducer {
         let empty = self.tiling().empty_tile();
         // Every leg is searched by position, and a release or a filter marks rows deleted rather
         // than removing them (`Tile::remove_guarded`, `Tile::mark_deleted_except`), so a tile still
-        // carrying deletions answers a released or filtered-out key as present. Compacting drops
-        // those rows and clears the bitset, which is also what leaves the answer with no
-        // deletions of its own. A dropped row needs no release of its own ([`compact_answer`]):
-        // the answers state a dropped key complete where the keys did, and the collection is
-        // released whole once every key is.
-        match &self.source {
+        // carrying deletions answers a released or filtered-out key as present. A deleted key
+        // that a release already names is dropped ([`compact_answer`]). The answers sit where
+        // the keys do, so every other deleted key is taken out before the search and carried
+        // into the answer marked deleted, for the consumer to release. The collection is read
+        // whole and released whole once every key is, so its deleted rows are dropped.
+        let key_levels = CurryLevel::new(self.tiling().levels());
+        let carried;
+        let mut answer = match &self.source {
             ProducerSource::Split { collection, keys } => {
                 let mut key_tile = keys.get(projection.guard(keys.tiling()));
                 compact_answer(&mut key_tile, || keys.withheld_guard());
+                carried = key_tile.take_deleted_keys(key_levels);
                 let mut coll = collection.get(collection.tiling().universal_guard());
                 compact_answer(&mut coll, || collection.withheld_guard());
+                coll.compact_closed();
                 match key_tile {
                     // One key: the scalar form `m[k]`, the key pivoted to one column where
                     // it is a product. An empty column is a key that has not arrived, so
@@ -545,6 +549,7 @@ impl CheckedLookupProducer {
             ProducerSource::Paired(pairs) => {
                 let mut tile = pairs.get(projection.guard(pairs.tiling()));
                 compact_answer(&mut tile, || pairs.withheld_guard());
+                carried = tile.take_deleted_keys(key_levels);
                 // Not a shape error: a stream that has produced nothing yet answers with an
                 // empty tile, and this operator does the same until its rows arrive.
                 let Tile::DataFunction {
@@ -601,7 +606,9 @@ impl CheckedLookupProducer {
                 let (kept, answers) = Self::answer_rows(domain, key_tile, &collection);
                 self.stream_tile(kept, answers, domain, domain_predicate, &out_extent)
             }
-        }
+        };
+        answer.carry_deleted(self.tiling(), &carried);
+        answer
     }
 
     /// Assemble the answered rows into this producer's own stream tiling.
@@ -750,20 +757,12 @@ fn reaches(tile: &Tile, level: CurryLevel) -> bool {
     matches!(node, Tile::Record { .. })
 }
 
-impl TileProducer for LookupProducer {
-    impl_producer_base!();
-
-    fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
-        visit("input", &*self.input);
-    }
-
-    /// Each answer keeps the keys above its `(key, collection)` row.
-    fn restates(&self) -> Restates {
-        Restates::Above(self.level)
-    }
-
-    /// Read only the requested rows, each carrying its own key and collection.
-    fn get_impl(&self, projection_guard: TileGuard) -> Tile {
+impl LookupProducer {
+    /// [`TileProducer::get_impl`] over the input's live rows. The deleted rows of the input
+    /// that no release names yet are pushed to `carried`, for `get_impl` to carry into the
+    /// answer marked (`src/interpreter/design-operators.md`,
+    /// "A deleted row is stated complete, withheld, or carried").
+    fn get_live(&self, projection_guard: TileGuard, carried: &mut Vec<Vec<Value>>) -> Tile {
         let projection = projection_guard.projection_for(self);
         if projection == Projection::Nothing {
             return self.tiling().empty_tile();
@@ -777,8 +776,10 @@ impl TileProducer for LookupProducer {
         };
         let mut tile = self.input.get(input_guard);
         // A released row can still carry its collection after its scalar key is gone.
-        // Drop deleted rows before indexing the packed key column.
-        tile.compact();
+        // Drop deleted rows before indexing the packed key column: a row a release names is
+        // dropped, and every other one is carried around the lookup.
+        compact_answer(&mut tile, || self.input.withheld_guard());
+        *carried = tile.take_deleted_keys(self.level);
         if !reaches(&tile, self.level) {
             return self.tiling().empty_tile();
         }
@@ -882,6 +883,27 @@ impl TileProducer for LookupProducer {
         tile.replace_values_at(self.level, value);
         tile.restrict_to(&projection, self.tiling());
         tile
+    }
+}
+
+impl TileProducer for LookupProducer {
+    impl_producer_base!();
+
+    fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
+        visit("input", &*self.input);
+    }
+
+    /// Each answer keeps the keys above its `(key, collection)` row.
+    fn restates(&self) -> Restates {
+        Restates::Above(self.level)
+    }
+
+    /// Read only the requested rows, each carrying its own key and collection.
+    fn get_impl(&self, projection_guard: TileGuard) -> Tile {
+        let mut carried = Vec::new();
+        let mut answer = self.get_live(projection_guard, &mut carried);
+        answer.carry_deleted(self.tiling(), &carried);
+        answer
     }
 
     fn obsolete_guard(&self) -> TileGuard {
@@ -1477,6 +1499,45 @@ mod tests {
         };
         assert_eq!(**domain, Tile::Scalar(ColumnValue::UInts(vec![0])));
         assert_eq!(**codomain, Tile::Scalar(ColumnValue::ints(vec![10])));
+    }
+
+    /// An outermost read of a key a filter rejected and nothing states answers nothing: the
+    /// rejected entry's value is no answer.
+    #[test]
+    fn an_outermost_read_of_a_rejected_key_answers_nothing() {
+        let collection = Tile::data_function(
+            Tile::Scalar(ColumnValue::ints(vec![1, 2])),
+            Box::new(Tile::grouped(
+                vec![0, 2],
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0])),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 20, 30]))),
+                Predicate::True,
+                BitSet::new(),
+            )),
+            Predicate::False,
+            [0].into_iter().collect(),
+        );
+        let tile = Tile::Record {
+            fields: HashMap::from([
+                (tuple_field(0), Tile::Scalar(ColumnValue::ints(vec![1]))),
+                (tuple_field(1), collection),
+            ]),
+            absent: HashMap::new(),
+        };
+        let value = Tiling::data_function(uint(), Tiling::cells(int()));
+        let tiling = Tiling::Record(HashMap::from([
+            (tuple_field(0), Tiling::cells(int())),
+            (tuple_field(1), Tiling::data_function(int(), value.clone())),
+        ]));
+        let (spy, _) = ReleaseSpy::new(tile, tiling);
+        let lookup = LookupProducer {
+            base: ProducerBase::unowned(LookupProducer::alloc_id(), &value),
+            input: Box::new(spy),
+            level: CurryLevel::OUTERMOST,
+        };
+        let mut out = lookup.get(value.universal_guard());
+        out.compact();
+        assert!(out.is_empty(), "{out:?}");
     }
 
     /// Three rows, each reading a key in its own collection whose values are `(key, group)`

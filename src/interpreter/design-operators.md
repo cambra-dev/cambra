@@ -133,30 +133,43 @@ that level. `compact` physically removes marked keys. `remove_except` can instea
 enclosing key with an empty group, which is distinct from deleting that key.
 
 Logical deletion does not itself release input data. Guards built by `to_guard` include
-logically deleted keys when those keys are releasable. `MapResult`, `MapResultToConst`, `Zip`,
-`SelectField` and `CheckedLookup` compact their input before emitting and release nothing for the
-removed keys themselves (`compact_answer`). `Memo`, `Aggregate`, `MapAggregate` and a sink's breaker
-release the input's `to_guard` before compacting (`sinks::live_rows`).
+logically deleted keys when those keys are releasable. A forwarding operator carries its input's
+marks to its consumer and releases nothing for them itself
+([A deleted row is stated complete, withheld, or carried](#a-deleted-row-is-stated-complete-withheld-or-carried)).
+`Memo`, `Aggregate`, `MapAggregate`, `ExtractFinal` and a sink's breaker release the input's
+`to_guard`, then state every marked key complete and remove it (`Tile::compact_closed`).
 
-`deleted_keys_guard` names nested deletions by their complete key paths, preserving an equal key
-under another parent. It returns `None` when no rows are deleted. It panics on a tile that has
-deletions and stands over several enclosing rows: the paths above that tile are unavailable. It
-also panics on deletions inside an aggregate accumulator, for which aggregate guards have no
-representation. These are limits of the guard constructor, not a ban on nested deletions.
+### A deleted row is stated complete, withheld, or carried
 
-### A deleted row is stated complete or withheld
+Every row a producer answers deleted is stated complete by the answer, lies in the producer's
+withheld region (`TileProducer::withheld_guard`), or reaches the consumer still marked. Two
+operations originate a deleted row in an answer. `Tile::mark_deleted_except` marks a row a filter
+or `Restrict` rejected and leaves its level's statement as the input stated it.
+`Tile::remove_guarded` marks a row a release named, which the producer withholds.
 
-Every row a producer answers deleted is stated complete by the answer, or lies in the producer's
-withheld region (`TileProducer::withheld_guard`). Two operations originate a deleted row in an
-answer, one for each case. `Tile::mark_deleted_except` marks a row a filter rejected, and states
-it complete at its level. `Tile::remove_guarded` marks a row a release named, which the producer
-withholds.
-Every other operator that answers a deleted row carries it from an input together with the row's
-statement or withheld region: `Uncurry` deletes a pair whose outer key its input deleted, and a
-tile built over a `deleted` bitset copies one an input answered. A consumer that drops deleted rows
-therefore releases none of them itself: the consumer's release of a stated row names it, and a
-withheld row is already released ([The release contract](#the-release-contract)).
-`compact_answer` asserts the rule, in every build, on each answer it compacts.
+A forwarding operator drops a deleted row of its input that a release already names: one the
+answer states complete or the input withholds (`compact_answer`). It carries every other deleted
+row into its own answer, still marked. `Tile::take_deleted_keys` takes those rows out of the input
+before the operator computes, so a partial expression a filter guards never runs on a rejected
+row. `Tile::carry_deleted` merges them back into the output, marked deleted, with a placeholder
+value: a scalar of the extent, and an empty collection whose level states the key's group
+complete. A key beneath a carried key is not carried itself, because the outer key's release
+names it. A deleted key inside a value the operator reads whole is stated complete and removed
+with the value.
+
+`MapResult`, `MapResultToConst`, `MapResultWithSource`, `Zip`, `Product`, `CheckedLookup`,
+`Lookup` and a `Filter` over its input's values carry this way, and `SelectField` keeps its input's
+marks in place. `Zip` and `Product` carry a row that any input deletes and pair none of their
+inputs' rows under it (`take_shared_deleted_keys`).
+
+The consumer's release of a marked row names it (`Tile::to_guard`), and each operator translates
+that release to its inputs ([The release contract](#the-release-contract)). A deleted key holds
+nothing more, so `Tile::is_terminal` counts a held deleted key whose value is complete as settled.
+A consumer that keeps no marks states every marked key complete before it removes it
+(`Tile::compact_closed`): `Memo`, `Aggregate`, `MapAggregate`, `ExtractFinal`, the collection
+`CheckedLookup` searches, and a sink (`sinks::live_rows`). It has released the answer's `to_guard`
+by then, so the input's withheld region no longer tells a released key from a rejected one, and
+both are stated.
 
 ### TileGuard
 
@@ -847,12 +860,11 @@ region prevents the shared input from reclaiming it.
 
 A producer that drops the rows its input answered deleted keeps no record of them, so the same
 release replayed onto a fresh instance reaches its inputs the same (`assert_release_replays`).
-`compact_answer` drops the rows. The answer states each of them complete, or the input withholds it
-([A deleted row is stated complete or withheld](#a-deleted-row-is-stated-complete-or-withheld)).
-The output keeps the statement, the consumer's `Tile::to_guard` names the row, and the producer's
-ordinary translation forwards that release. A `Zip` meets its arms' statements, so it also states
-complete each row an arm rejected that the zip did not release to that arm: the pair never holds
-that row, and the meet would leave it stated nowhere when another arm does not state it.
+`compact_answer` drops the rows that the answer states complete or the input withholds, and the
+producer carries every other deleted row to its consumer, still marked
+([A deleted row is stated complete, withheld, or carried](#a-deleted-row-is-stated-complete-withheld-or-carried)).
+The consumer's `Tile::to_guard` names each stated or marked row, and the producer's ordinary
+translation forwards that release.
 
 `CheckedLookup` is the exception. Its collection leg is read whole on every pull and has no keys in
 common with the output, so no consumer's release names a collection row. The lookup releases the
@@ -1521,8 +1533,8 @@ would release given the same accumulated release and the same answers.
 | `Converse` | `DataFunction(domain → Scalar(codomain))` | `DataFunction(codomain → domain)` | Inverts a function operator: each codomain value maps to the list of domain values that produced it. |
 | `Uncurry` | `A ⤇ B ⤇ C` | `{_0: A, _1: B} ⤇ C` | Flattens a collection of collections into one keyed by pairs: the two key extents pack into a record key and the values stand as they were. |
 | `MapDomain` | `DataFunction(A → *)` | `DataFunction(A → Scalar(A))` | Replaces the codomain of a function with a copy of the domain values (identity codomain), producing an identity mapping from domain to itself. |
-| `Filter` | Predicate: a function `A → bool`, a collection over the input's levels down to some depth with `bool` beneath, or a predicate over the input's own values: a `ScalarProgram` or a `FieldPath` to a `bool` in them <br>Data: a collection holding at least the predicate's levels | Same as input | Keeps the entries the predicate maps to `true`, with their values. A function predicate is applied to the outermost keys; the filter marks each key it rejects deleted and states it complete (`Tile::mark_deleted_except`), since a rejected key holds no element. A collection predicate's innermost values are the mask over the keys at the level op-conversion states ([The level a node is converted at](#the-level-a-node-is-converted-at)), which is the predicate's innermost level, and `Tile::remove_except` re-cuts that level's groups and leaves the levels above standing. Its mask is positional: an input holding nothing at that level passes through, and any other difference in count is refused. A deeper predicate filters the inner collections one outer key at a time: the survivors differ per key, which a correlated filter and a per-group filter (`sum([s.amount for s in g if s.qty > 2])`) produce. `filter_values` compiles to it, and under `map` it filters each element collection. An element-wise predicate over a column is a predicate over the input's values: the filter evaluates it on the column beneath the masked level, so the input is read once, with no `Memo` or `FanOut`. A rejected key stays inside the region the output states complete, so a consumer's release of that region releases it from the input, and from the predicate when the predicate is a collection. An entry the predicate has not answered is withheld and stated incomplete (`Tile::remove_except_reopening`). <br>TODO the function form can probably be replaced by Restrict |
-| `Restrict` | Predicate: any tiling of type `A → bool` <br>Data: `DataFunction(A → *)` | Same as input | Filters a function tile by a boolean predicate: keeps only domain elements whose predicate evaluates to `true`. It marks each key it rejects deleted and states it complete (`Tile::mark_deleted_except`). |
+| `Filter` | Predicate: a function `A → bool`, a collection over the input's levels down to some depth with `bool` beneath, or a predicate over the input's own values: a `ScalarProgram` or a `FieldPath` to a `bool` in them <br>Data: a collection holding at least the predicate's levels | Same as input | Keeps the entries the predicate maps to `true`, with their values. A function predicate is applied to the outermost keys; the filter marks each key it rejects deleted (`Tile::mark_deleted_except`) and keeps the input's statement. A collection predicate's innermost values are the mask over the keys at the level op-conversion states ([The level a node is converted at](#the-level-a-node-is-converted-at)), which is the predicate's innermost level, and `Tile::remove_except` re-cuts that level's groups and leaves the levels above standing. Its mask is positional: an input holding nothing at that level passes through, and any other difference in count is refused. A deeper predicate filters the inner collections one outer key at a time: the survivors differ per key, which a correlated filter and a per-group filter (`sum([s.amount for s in g if s.qty > 2])`) produce. `filter_values` compiles to it, and under `map` it filters each element collection. An element-wise predicate over a column is a predicate over the input's values: the filter evaluates it on the column beneath the masked level, so the input is read once, with no `Memo` or `FanOut`. A rejected key reaches the consumer marked deleted, so the consumer's release names it and releases it from the input, and from the predicate when the predicate is a collection ([A deleted row is stated complete, withheld, or carried](#a-deleted-row-is-stated-complete-withheld-or-carried)). An entry the predicate has not answered is withheld and stated incomplete (`Tile::remove_except_reopening`). <br>TODO the function form can probably be replaced by Restrict |
+| `Restrict` | Predicate: any tiling of type `A → bool` <br>Data: `DataFunction(A → *)` | Same as input | Filters a function tile by a boolean predicate: keeps only domain elements whose predicate evaluates to `true`. It marks each key it rejects deleted (`Tile::mark_deleted_except`) and keeps the predicate's statement. |
 | `Aggregate` | Collection with values supported by the aggregate kind | `Aggregation` | Folds the collection's values into one accumulator; see [Aggregation and extraction](#aggregation-and-extraction). |
 | `ExtractAggregate` | `Aggregation` | `Scalar` | Extracts a terminal result. Partial-result extraction is unsupported. |
 | `MapAggregate` | Collection chain of at least two levels | Enclosing levels ending in `Aggregation` | Folds the innermost collection, preserving the levels above it. |

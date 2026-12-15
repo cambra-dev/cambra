@@ -409,7 +409,7 @@ impl ExtractFinalProducer {
         }
         let mut answered = self.source.get(guard);
         let upstream_guard = answered.to_guard();
-        answered.compact();
+        answered.compact_closed();
         let mut state_guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let state = &mut *state_guard;
         // A peer can extract the value and its reader can reclaim it during the pull.

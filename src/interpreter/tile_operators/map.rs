@@ -454,15 +454,35 @@ impl MapResultProducer {
         };
 
         let mut input_tile = self.input.get(input_guard);
-        // Drop logically-deleted rows before mapping. Release marks rows deleted
-        // rather than removing them (`Tile::remove_guarded`), and the paths below
-        // carry the input's `domain` through to the output while building the
-        // codomain only from live rows — so a tile still carrying deleted rows
-        // yields a domain and codomain of different lengths, which is not a valid
-        // tile. `Restrict` upstream produces the same shape. Mapping a filtered row
-        // could evaluate the partial expression the filter guards, so the rows are
-        // dropped rather than carried ([`compact_answer`]).
+        // Release marks rows deleted rather than removing them (`Tile::remove_guarded`), and a
+        // filter marks the rows it rejects. A deleted row that a release already names is
+        // dropped ([`compact_answer`]). The rest go around the computation: it reads live rows
+        // only, so a partial expression a filter guards never runs on a rejected row, and the
+        // answer carries each such key marked deleted for the consumer to release.
         compact_answer(&mut input_tile, || self.input.withheld_guard());
+        let carried = input_tile.take_deleted_keys(self.level);
+        let mut answer = self.apply_live(
+            input_tile,
+            projection,
+            &f_tiling,
+            f_domain_extent,
+            f_codomain_extent,
+            &i_tiling,
+        );
+        answer.carry_deleted(self.tiling(), &carried);
+        answer
+    }
+
+    /// [`Self::apply`] over `input_tile`, an input answer holding no deleted row.
+    fn apply_live(
+        &self,
+        mut input_tile: Tile,
+        projection: &Projection,
+        f_tiling: &Tiling,
+        f_domain_extent: &Extent,
+        f_codomain_extent: &Extent,
+        i_tiling: &Tiling,
+    ) -> Tile {
         // The function's deleted keys are keys it does not hold: `Restrict` marks the keys its
         // predicate rejects deleted rather than dropping them, and an argument at one of them
         // finds nothing. Every path below indexes the function's domain whole, so they go
@@ -484,7 +504,7 @@ impl MapResultProducer {
                     CurryLevel::OUTERMOST,
                     Predicate::from_column_value(arguments),
                 )
-                .guard(&f_tiling)
+                .guard(f_tiling)
             }
             _ => f_tiling.universal_guard(),
         };
@@ -1212,9 +1232,19 @@ impl MapResultToConstProducer {
             false => i_tiling.universal_guard(),
         };
         let mut input_tile = self.input.get(input_guard);
-        // The input's deleted rows reach no consumer, and need no release of their own
-        // ([`compact_answer`]).
+        // A deleted row that a release already names is dropped ([`compact_answer`]). The rest
+        // go around the computation and are carried into the answer marked deleted, before the
+        // laziness check below reads whether any live row is left.
         compact_answer(&mut input_tile, || self.input.withheld_guard());
+        let carried = input_tile.take_deleted_keys(self.level);
+        let mut answer = self.apply_live(input_tile);
+        answer.carry_deleted(self.tiling(), &carried);
+        answer
+    }
+
+    /// [`Self::apply`] over `input_tile`, an input answer holding no deleted row.
+    fn apply_live(&self, input_tile: Tile) -> Tile {
+        let c_tiling = self.constant.tiling();
         // **Laziness — do not evaluate an off-path arm.** In the scalar value-`Case`
         // C-form a false first-match gate empties this arm's `Units(1)` driver — the
         // `Restrict` marks the driver row *deleted* rather than dropping it. When
@@ -1678,32 +1708,12 @@ impl MapResultWithSourceProducer {
     }
 }
 
-impl TileProducer for MapResultWithSourceProducer {
-    impl_producer_base!();
-
-    fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
-        visit("input", &*self.input);
-    }
-
-    fn inspect_in(&self, walk: &mut Inspection<'_>) -> InspectNode {
-        let node = walk.producer_node(self);
-        let source = match inspection_read(&self.source, walk) {
-            Ok(source) => source.get_id().to_string(),
-            Err(()) => return node.annotate("busy"),
-        };
-        node.annotate(source)
-            .child("input", self.input.inspect_in(walk))
-    }
-
-    /// The input and output share keys through the input's value level. Fields opened from
-    /// the source's returned value have no corresponding input level.
-    fn restates(&self) -> Restates {
-        Restates::Above(CurryLevel::values_of(self.input.tiling()))
-    }
-
-    /// The source is read at the keys the input answers, and the input is pulled at the
-    /// projection, so a morsel reads only its own rows from the source.
-    fn get_impl(&self, projection_guard: TileGuard) -> Tile {
+impl MapResultWithSourceProducer {
+    /// [`TileProducer::get_impl`] over the input's live rows. The deleted rows of the input
+    /// that no release names yet are pushed to `carried`, for `get_impl` to carry into the
+    /// answer marked (`src/interpreter/design-operators.md`,
+    /// "A deleted row is stated complete, withheld, or carried").
+    fn get_live(&self, projection_guard: TileGuard, carried: &mut Vec<Vec<Value>>) -> Tile {
         let projection = projection_guard.projection_for(self);
         if projection == Projection::Nothing {
             return self.tiling().empty_tile();
@@ -1713,15 +1723,19 @@ impl TileProducer for MapResultWithSourceProducer {
         // accumulated release with the source pinned, then look up only the surviving rows.
         let source = self.source.read().unwrap_or_else(PoisonError::into_inner);
         let obsolete = self.obsolete_guard();
-        if !obsolete.is_empty() {
-            let input = self.input.tiling();
-            input_tile.remove_guarded(crate::interpreter::tiling::through_shared_levels(
-                obsolete,
-                input.levels(),
-                input,
-            ));
+        let input = self.input.tiling();
+        let released = (!obsolete.is_empty()).then(|| {
+            crate::interpreter::tiling::through_shared_levels(obsolete, input.levels(), input)
+        });
+        if let Some(released) = &released {
+            input_tile.remove_guarded(released.clone());
         }
-        input_tile.compact();
+        // A row this producer's consumer released is dropped, not carried back to it.
+        compact_answer(&mut input_tile, || match &released {
+            Some(released) => self.input.withheld_guard().union(released),
+            None => self.input.withheld_guard(),
+        });
+        *carried = input_tile.take_deleted_keys(CurryLevel::new(input.levels()));
         let depth = self.result_correlation.as_deref().map_or(0, |correlation| {
             correlation
                 .iter()
@@ -1765,6 +1779,39 @@ impl TileProducer for MapResultWithSourceProducer {
             self.release_source_rows(&self.released_input_region());
         }
         input_tile
+    }
+}
+
+impl TileProducer for MapResultWithSourceProducer {
+    impl_producer_base!();
+
+    fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
+        visit("input", &*self.input);
+    }
+
+    fn inspect_in(&self, walk: &mut Inspection<'_>) -> InspectNode {
+        let node = walk.producer_node(self);
+        let source = match inspection_read(&self.source, walk) {
+            Ok(source) => source.get_id().to_string(),
+            Err(()) => return node.annotate("busy"),
+        };
+        node.annotate(source)
+            .child("input", self.input.inspect_in(walk))
+    }
+
+    /// The input and output share keys through the input's value level. Fields opened from
+    /// the source's returned value have no corresponding input level.
+    fn restates(&self) -> Restates {
+        Restates::Above(CurryLevel::values_of(self.input.tiling()))
+    }
+
+    /// The source is read at the keys the input answers, and the input is pulled at the
+    /// projection, so a morsel reads only its own rows from the source.
+    fn get_impl(&self, projection_guard: TileGuard) -> Tile {
+        let mut carried = Vec::new();
+        let mut answer = self.get_live(projection_guard, &mut carried);
+        answer.carry_deleted(self.tiling(), &carried);
+        answer
     }
 
     fn release_impl(&self, _obsolete_guard: TileGuard) {
@@ -1904,6 +1951,68 @@ mod tests {
             level: CurryLevel::new(level),
         };
         map.read_in_pipeline(output.universal_guard())
+    }
+
+    /// A row a filter rejected that no release names yet is carried, not computed. Over keys
+    /// `0, 1, 2` holding `5, 15, 13` with key 0 deleted and nothing stated, `100 // (x - 5)`
+    /// answers keys 1 and 2, never divides by zero at key 0, and keeps key 0 marked deleted
+    /// so the consumer's release names it.
+    #[test]
+    fn a_rejected_row_no_release_names_is_carried_not_computed() {
+        use crate::ccl::{ArithmeticKind, BinOpKind, Builtin, Expr, Lit};
+        use crate::interpreter::FunctionDef;
+        use crate::interpreter::scalar_expr::fuse_prefix;
+
+        let int = Extent::Base(BaseType::Int);
+        let uint = Extent::Base(BaseType::UInt);
+        let constant = |n: i64| Expr::apply(Expr::lit(Lit::int(n)), Expr::builtin(Builtin::Const));
+        let zip = |arms| Expr::apply(Expr::tuple(arms), Expr::builtin(Builtin::Zip));
+        let id = || Expr::builtin(Builtin::Id);
+        let arithmetic = |kind| Expr::builtin(Builtin::from(BinOpKind::Arithmetic(kind)));
+        // 100 // (x - 5)
+        let chain = [
+            zip(vec![id(), constant(5)]),
+            arithmetic(ArithmeticKind::Sub),
+            zip(vec![constant(100), id()]),
+            arithmetic(ArithmeticKind::FloorDiv),
+        ];
+        let program = fuse_prefix(&chain, &int, &|_| None).unwrap().program;
+        let input = Tile::data_function(
+            Tile::from_uints(vec![0, 1, 2]),
+            Box::new(Tile::from_ints(vec![5, 15, 13])),
+            Predicate::False,
+            [0].into_iter().collect(),
+        );
+        let tiling = Tiling::data_function(uint.clone(), Tiling::cells(int.clone()));
+        let output = read_test_map(
+            input,
+            tiling.clone(),
+            Tile::single(Value::ComputableFunction(FunctionDef::Scalar(program))),
+            Tiling::cells(Extent::Function {
+                domain: Box::new(int.clone()),
+                codomain: Box::new(int),
+            }),
+            &tiling,
+            1,
+        );
+        assert!(
+            output.to_guard().covers_path(&[Value::UInt(0)]),
+            "the consumer's release names key 0: {output:?}"
+        );
+        let mut live = output.clone();
+        live.compact();
+        let Tile::DataFunction {
+            domain,
+            codomain,
+            domain_predicate,
+            ..
+        } = &live
+        else {
+            panic!("a collection: {live:?}")
+        };
+        assert_eq!(**domain, Tile::from_uints(vec![1, 2]));
+        assert_eq!(**codomain, Tile::from_ints(vec![10, 12]));
+        assert!(domain_predicate.is_false(), "nothing is stated: {live:?}");
     }
 
     #[test]

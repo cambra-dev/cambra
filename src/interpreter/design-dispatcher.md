@@ -115,10 +115,9 @@ completion when its sources close. Main-output packages are not ordered. Returni
 does not change the collection's value or imply an order among its elements.
 
 A sink and a main output are handed only live rows (`sinks::live_rows`). The breaker releases the
-producer at the answer's `to_guard` first, which names every key the answer marks and states
-complete, and then removes the marked keys (`Tile::compact`). Removing the keys leaves whether the
-answer is terminal unchanged, because an operator that marks a key it rejects also states that key
-complete (`Tile::mark_deleted_except`). `sinks::live_rows` checks this in a debug build.
+producer at the answer's `to_guard` first, which names every key the answer marks or states
+complete. It then states the marked keys complete and removes them (`Tile::compact_closed`). Removing the keys leaves whether the answer is terminal unchanged, because the
+removed keys stay stated. `sinks::live_rows` checks this in a debug build.
 
 Every sink reads each row it is handed. `Collected`, which `Run.main` reads, and the binary's
 `PrintedMain` would therefore print a marked key. `TestSink` and the HTTP sink check in a debug

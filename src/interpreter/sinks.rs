@@ -187,9 +187,9 @@ impl Consumer for SinkConsumer {
 ///
 /// Removing the marked rows leaves whether the tile is terminal unchanged, which a debug build
 /// checks. `Tile::is_terminal` counts held keys toward closing a collection over a finite key
-/// type, and `MainOutput` reads it from the tile it is handed. A filter and `Restrict` state
-/// each key they reject complete (`Tile::mark_deleted_except`), and a tagged union carries each
-/// arm's statement under the arm's tag, so a removed key stays stated.
+/// type, and `MainOutput` reads it from the tile it is handed. Each marked key is stated
+/// complete before it is removed ([`Tile::compact_closed`]), so a removed key stays
+/// stated.
 ///
 /// A filter and `Restrict` mark the keys they reject, and a union carries its arms' marks. Every
 /// sink reads each row it is handed. `Collected`, which `Run.main` reads, and the CLI's
@@ -198,7 +198,7 @@ impl Consumer for SinkConsumer {
 /// so it includes keys known absent.
 pub(crate) fn live_rows(mut tile: Tile) -> Tile {
     let terminal = cfg!(debug_assertions).then(|| tile.is_terminal());
-    tile.compact();
+    tile.compact_closed();
     debug_assert!(
         terminal.is_none_or(|terminal| terminal == tile.is_terminal()),
         "removing the rows a tile marks deleted leaves whether it is terminal unchanged: \
