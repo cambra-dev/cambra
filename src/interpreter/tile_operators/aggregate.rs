@@ -3621,7 +3621,7 @@ mod aggregate_consuming_tests {
         let dispatcher = Dispatcher::new(vec![vec![]], usize::MAX);
         let pipeline = PipelineId(0);
         let deliver = |guard: &TileGuard| {
-            dispatcher.notify(pipeline, guard);
+            dispatcher.admit(pipeline, guard);
             let package = dispatcher.claim_of(pipeline).expect("the delivered morsel");
             consume(&dispatcher, &breakers, package);
         };
