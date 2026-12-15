@@ -1823,7 +1823,7 @@ mod tests {
                     Box::new(Tile::grouped(
                         vec![0, 1],
                         Tile::from_uints(vec![0, 0]),
-                        Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20]))),
+                        Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 20]))),
                         Predicate::False,
                         BitSet::new(),
                     )),
@@ -1878,7 +1878,7 @@ mod tests {
                 Box::new(Tile::grouped(
                     (0..groups.len()).collect(),
                     Tile::from_uints(vec![0; groups.len()]),
-                    Box::new(Tile::Scalar(ColumnValue::Ints(vec![10; groups.len()]))),
+                    Box::new(Tile::Scalar(ColumnValue::ints(vec![10; groups.len()]))),
                     Predicate::False,
                     BitSet::new(),
                 )),
@@ -1967,7 +1967,7 @@ mod tests {
                         Box::new(Tile::grouped(
                             (0..groups.len()).collect(),
                             Tile::from_uints(vec![0; groups.len()]),
-                            Box::new(Tile::Scalar(ColumnValue::Ints(vec![10; groups.len()]))),
+                            Box::new(Tile::Scalar(ColumnValue::ints(vec![10; groups.len()]))),
                             Predicate::False,
                             BitSet::new(),
                         )),
@@ -2083,7 +2083,7 @@ mod tests {
                 Box::new(Tile::grouped(
                     vec![0, 1],
                     Tile::from_uints(vec![0, 0]),
-                    Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20]))),
+                    Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 20]))),
                     Predicate::False,
                     BitSet::new(),
                 )),
@@ -2726,7 +2726,7 @@ mod map_aggregate_projection_tests {
                 Box::new(Tile::grouped(
                     starts,
                     Tile::Scalar(ColumnValue::UInts(keys)),
-                    Box::new(Tile::Scalar(ColumnValue::Ints(ints))),
+                    Box::new(Tile::Scalar(ColumnValue::ints(ints))),
                     Predicate::True,
                     BitSet::new(),
                 )),
@@ -2772,7 +2772,7 @@ mod map_aggregate_projection_tests {
             Box::new(Tile::grouped(
                 vec![0, 0],
                 Tile::Scalar(ColumnValue::UInts(vec![0])),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![5]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![5]))),
                 Predicate::True,
                 BitSet::new(),
             )),
