@@ -285,8 +285,18 @@ impl Restriction {
 /// Receives a full [`Tile`] so the implementation can apply its own
 /// domain/codomain extraction and deduplication logic.
 pub trait DataSink: Send + Sync {
-    /// Deliver the live rows of a morsel.
+    /// Receives the live rows of a morsel. Calls on the same sink can overlap and arrive
+    /// out of key order.
     fn process(&self, tile: &Tile);
+
+    /// Reconciles the remaining terminal statement after all morsel callbacks return.
+    /// A sink buffering the whole answer may now publish it.
+    /// A streaming caller supplies `None` if it already delivered a terminal morsel.
+    fn finish(&self, rest: Option<&Tile>) {
+        if let Some(tile) = rest {
+            self.process(tile);
+        }
+    }
 
     /// Read and consume complete outer rows, retaining all fields of unfinished rows.
     fn consumes_whole_rows(&self) -> bool {

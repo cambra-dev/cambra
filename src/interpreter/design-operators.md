@@ -1172,8 +1172,10 @@ the placement of the entry at an input, which a planner sets to that input's pip
 | `get_impl(guard)` | A placed breaker answers from the state `consume_impl` built and pulls nothing. An inline breaker may read its input within the containing pipeline. A debug build's `get` wrapper panics on a pull that starts while a breaker answering from its state is the innermost pull in progress (`TileProducer::answers_from_state`). |
 
 An operator that consumes its input into state of its own is a breaker. One that answers pulls from
-that state is a producer; `SinkBreaker`, the breaker of a sink's pipeline and of the `main`
-output's, is one that is not. The planner assigns each breaker it drives a pipeline. Its reads
+that state is a producer. A sink subscription implements `Breaker` directly. Its
+`SinkConsumer` delivers each named output to its sink. A finite `main` merges tiles into a
+single ordered answer. A live `main` sends tiles as they arrive and sends a final completion
+only when none of those deliveries was terminal. The planner assigns each breaker it drives a pipeline. Its reads
 answer held state, including an empty answer before its first consume. Operators kept inside
 another pipeline read their inputs within that pipeline's execution.
 `final_guard` is provided over `complete()`: it is `complete()` less the guard released

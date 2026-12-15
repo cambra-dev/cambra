@@ -484,7 +484,7 @@ fn a_sink_reads_the_pushes_of_a_values_output_memo() {
         out = test_sink()
         out << 1 + 2
     "};
-    answers(source, "3", &["Memo", "SinkBreaker"]);
+    answers(source, "3", &["Memo", "SinkConsumer"]);
     let (_, planned) = dispatched(source, 1);
     let sink = sink_of(&planned);
     assert!(sink.held, "{sink:?}");
@@ -498,7 +498,7 @@ fn a_sink_of_a_collection() {
         xs = [1, 2, 3]
         out << [x + 1 for x in xs]
     "};
-    answers(source, "Function [ 2, 3, 4 ]", &["Memo", "SinkBreaker"]);
+    answers(source, "Function [ 2, 3, 4 ]", &["Memo", "SinkConsumer"]);
     let (_, planned) = dispatched(source, 1);
     let sink = sink_of(&planned);
     assert!(sink.held, "{sink:?}");
@@ -519,7 +519,7 @@ fn two_sinks_each_run_as_a_pipeline_of_their_own() {
         assert_eq!(values, vec![Value::int(6), Value::int(3)], "{planned:?}");
         let sinks = planned
             .iter()
-            .filter(|plan| plan.name.starts_with("SinkBreaker"))
+            .filter(|plan| plan.name.starts_with("SinkConsumer"))
             .count();
         assert_eq!(sinks, 2, "{planned:?}");
     }
@@ -529,7 +529,7 @@ fn two_sinks_each_run_as_a_pipeline_of_their_own() {
 fn sink_of(planned: &[Planned]) -> &Planned {
     let [sink] = planned
         .iter()
-        .filter(|plan| plan.name.starts_with("SinkBreaker"))
+        .filter(|plan| plan.name.starts_with("SinkConsumer"))
         .collect::<Vec<_>>()[..]
     else {
         panic!("one sink pipeline: {planned:?}")
@@ -550,7 +550,7 @@ fn a_loop_over_a_literal() {
             out << total
         "},
         "6",
-        &["InductionDriver", "SinkBreaker"],
+        &["InductionDriver", "SinkConsumer"],
     );
 }
 
@@ -565,7 +565,7 @@ fn a_guarded_loop() {
                 total += x
         out << total
     "};
-    answers(source, "5", &["InductionDriver", "SinkBreaker"]);
+    answers(source, "5", &["InductionDriver", "SinkConsumer"]);
     let (_, planned) = dispatched(source, 1);
     let kinds = |planned: &[Planned], kind: &str| {
         planned
@@ -636,7 +636,7 @@ fn a_guarded_loop() {
     out << total
 "}, "0")]
 fn a_loop_over_a_filtered_list(#[case] source: &str, #[case] expected: &str) {
-    answers(source, expected, &["InductionDriver", "SinkBreaker"]);
+    answers(source, expected, &["InductionDriver", "SinkConsumer"]);
 }
 
 /// Both keys use the same constructor. Consuming the first prefix leaves the second key open.
@@ -667,7 +667,7 @@ fn a_loop_over_a_let_bound_list() {
             total += x
         out << total
     "};
-    answers(source, "6", &["Memo", "InductionDriver", "SinkBreaker"]);
+    answers(source, "6", &["Memo", "InductionDriver", "SinkConsumer"]);
 }
 
 /// A loop's total and a sum both feed the sink.
@@ -683,7 +683,7 @@ fn a_loop_beside_a_sum() {
             out << total + sum(ys)
         "},
         "15",
-        &["InductionDriver", "Aggregate", "SinkBreaker"],
+        &["InductionDriver", "Aggregate", "SinkConsumer"],
     );
 }
 
@@ -698,7 +698,7 @@ fn a_nested_reader_waits_for_inputs() {
                 total += x * y
         out << total
     "};
-    answers(source, "18", &["InductionDriver", "SinkBreaker"]);
+    answers(source, "18", &["InductionDriver", "SinkConsumer"]);
     let (_, planned) = dispatched(source, 1);
     let inner = &planned;
     assert!(
@@ -718,7 +718,7 @@ fn a_nested_loop() {
                 total += x * y
         out << total
     "};
-    answers(source, "18", &["InductionDriver", "SinkBreaker"]);
+    answers(source, "18", &["InductionDriver", "SinkConsumer"]);
     let (_, planned) = dispatched(source, 1);
     assert!(
         planned
@@ -745,7 +745,7 @@ fn two_loops_in_sequence() {
             out << b
         "},
         "9",
-        &["InductionDriver", "SinkBreaker"],
+        &["InductionDriver", "SinkConsumer"],
     );
 }
 
@@ -765,7 +765,7 @@ fn a_nested_loop_seeded_from_the_outer_position() {
             out << total
         "},
         "15",
-        &["InductionDriver", "SinkBreaker"],
+        &["InductionDriver", "SinkConsumer"],
     );
 }
 
@@ -828,7 +828,7 @@ fn a_nested_loop_seeded_from_the_outer_position() {
     out << total
 "}, "54")]
 fn a_nested_loop_answers(#[case] source: &str, #[case] expected: &str) {
-    answers(source, expected, &["InductionDriver", "SinkBreaker"]);
+    answers(source, expected, &["InductionDriver", "SinkConsumer"]);
 }
 
 /// Both decisions in the first inner row are idle. Its final read must still
@@ -899,7 +899,7 @@ fn a_loop_nested_twice_over_nested_collections() {
             out << acc
         "},
         "36",
-        &["InductionDriver", "SinkBreaker"],
+        &["InductionDriver", "SinkConsumer"],
     );
 }
 
@@ -918,7 +918,7 @@ fn a_loop_nested_twice() {
             out << total
         "},
         "27",
-        &["InductionDriver", "SinkBreaker"],
+        &["InductionDriver", "SinkConsumer"],
     );
 }
 
@@ -943,7 +943,7 @@ fn a_loop_nested_twice() {
     out << total
 "}, "24")]
 fn a_nested_loop_aggregating_a_map_of_its_position(#[case] source: &str, #[case] expected: &str) {
-    answers(source, expected, &["InductionDriver", "SinkBreaker"]);
+    answers(source, expected, &["InductionDriver", "SinkConsumer"]);
 }
 
 /// A nested loop with a condition in its body, on the inner and on the outer position, plans a
@@ -968,7 +968,7 @@ fn a_nested_loop_aggregating_a_map_of_its_position(#[case] source: &str, #[case]
     out << total
 "}, "3")]
 fn a_nested_loop_with_a_condition(#[case] source: &str, #[case] expected: &str) {
-    answers(source, expected, &["InductionDriver", "SinkBreaker"]);
+    answers(source, expected, &["InductionDriver", "SinkConsumer"]);
 }
 
 /// Nested-loop bodies of the shapes the cases name: each plans a loop scope.
@@ -1065,7 +1065,7 @@ fn a_nested_loop_with_a_condition(#[case] source: &str, #[case] expected: &str) 
     out << total
 "}, "54")]
 fn a_nested_loop_body_reading(#[case] source: &str, #[case] expected: &str) {
-    answers(source, expected, &["InductionDriver", "SinkBreaker"]);
+    answers(source, expected, &["InductionDriver", "SinkConsumer"]);
 }
 
 /// A loop nested over the rows of a list, the inner source being the outer element, so each
@@ -1088,7 +1088,7 @@ fn a_nested_loop_body_reading(#[case] source: &str, #[case] expected: &str) {
     out << acc
 "}, "28")]
 fn a_loop_nested_over_rows(#[case] source: &str, #[case] expected: &str) {
-    answers(source, expected, &["InductionDriver", "SinkBreaker"]);
+    answers(source, expected, &["InductionDriver", "SinkConsumer"]);
 }
 
 /// A condition on the inner position of a loop nested over rows. Its body selects a field of the
@@ -1114,7 +1114,7 @@ fn a_loop_nested_over_rows(#[case] source: &str, #[case] expected: &str) {
     out << acc
 "}, "30")]
 fn a_condition_in_a_loop_nested_over_rows(#[case] source: &str, #[case] expected: &str) {
-    answers(source, expected, &["InductionDriver", "SinkBreaker"]);
+    answers(source, expected, &["InductionDriver", "SinkConsumer"]);
 }
 
 /// A function with a loop called from a comprehension keeps one store per enclosing row.
@@ -1217,7 +1217,7 @@ fn compiling_a_program_does_not_execute_its_sinks() {
     out << acc
 "}, "27")]
 fn a_map_in_the_first_of_two_inner_loops(#[case] source: &str, #[case] expected: &str) {
-    answers(source, expected, &["InductionDriver", "SinkBreaker"]);
+    answers(source, expected, &["InductionDriver", "SinkConsumer"]);
 }
 
 /// A transaction store of one writer is the breaker of a pipeline of its own; its input is the
@@ -1261,7 +1261,7 @@ fn a_map_in_the_first_of_two_inner_loops(#[case] source: &str, #[case] expected:
     out << await_final(pool)
 "}, "100")]
 fn a_transaction(#[case] source: &str, #[case] expected: &str) {
-    answers(source, expected, &["Commit", "SinkBreaker"]);
+    answers(source, expected, &["Commit", "SinkConsumer"]);
 }
 
 /// A transaction store whose seed reads a pipeline: a sum, and the final value of another
@@ -1291,7 +1291,7 @@ fn a_transaction(#[case] source: &str, #[case] expected: &str) {
     out << await_final(b)
 "}, "100")]
 fn a_transaction_seeded_from_a_pipeline(#[case] source: &str, #[case] expected: &str) {
-    answers(source, expected, &["Commit", "SinkBreaker"]);
+    answers(source, expected, &["Commit", "SinkConsumer"]);
 }
 
 /// A transaction store of several writers is the breaker of one pipeline per writer, each
@@ -1413,7 +1413,7 @@ fn a_transaction_seeded_from_a_pipeline(#[case] source: &str, #[case] expected: 
     out << await_final(pool)
 "}, "64")]
 fn a_transaction_store_of_several_writers(#[case] source: &str, #[case] expected: &str) {
-    answers(source, expected, &["Commit", "SinkBreaker"]);
+    answers(source, expected, &["Commit", "SinkConsumer"]);
     let (_, planned) = dispatched(source, 1);
     let writers = source.matches("with begin()").count();
     let stores = source.matches(": Cell(").count();
@@ -2393,7 +2393,7 @@ fn a_transaction_over_a_let_bound_list() {
             out << await_final(pool)
         "},
         "40",
-        &["Memo", "Commit", "SinkBreaker"],
+        &["Memo", "Commit", "SinkConsumer"],
     );
 }
 
@@ -2412,7 +2412,7 @@ fn a_guarded_loop_over_a_let_bound_list() {
             out << total
         "},
         "5",
-        &["Memo", "InductionDriver", "SinkBreaker"],
+        &["Memo", "InductionDriver", "SinkConsumer"],
     );
 }
 
@@ -4124,7 +4124,7 @@ fn a_map_over_a_live_source_at_main(
     assert!(
         planned
             .iter()
-            .any(|plan| plan.external_inputs > 0 && plan.name.starts_with("SinkBreaker")),
+            .any(|plan| plan.external_inputs > 0 && plan.name.starts_with("SinkConsumer")),
         "the `main` output's pipeline is notified of each delivery: {planned:?}"
     );
 }
@@ -4182,7 +4182,7 @@ fn a_filter_over_a_live_source_reading_a_sum(
     assert!(
         planned.iter().any(|plan| plan.external_inputs > 0
             && plan.held
-            && plan.name.starts_with("SinkBreaker")),
+            && plan.name.starts_with("SinkConsumer")),
         "the `main` output's pipeline takes arrivals and holds them until their inputs complete: {planned:?}"
     );
 }
@@ -4209,7 +4209,7 @@ fn readers_over_a_live_pipeline_wait_for_inputs(#[values(1, usize::MAX)] rows: u
     assert_eq!(
         planned
             .iter()
-            .filter(|plan| plan.held && !plan.name.starts_with("SinkBreaker"))
+            .filter(|plan| plan.held && !plan.name.starts_with("SinkConsumer"))
             .count(),
         3,
         "the two memos and the sum hold their rows until their inputs complete: {planned:?}"
