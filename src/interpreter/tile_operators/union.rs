@@ -963,7 +963,7 @@ impl TileProducer for UnionProducer {
         merged
     }
 
-    fn obsolete_guard(&self) -> TileGuard {
+    fn local_obsolete_guard(&self) -> TileGuard {
         if self.flat {
             // A flat domain is shared: a key can still arrive from any one of the inputs.
             let common = self

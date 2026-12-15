@@ -370,7 +370,7 @@ impl TileProducer for IterateExtentProducer {
     fn get_impl(&self, projection_guard: TileGuard) -> Tile {
         if matches!(&self.iteration, Iteration::Cartesian(_)) {
             let tiling = self.tiling().clone();
-            let obsolete = self.obsolete_guard().clone();
+            let obsolete = self.local_obsolete_guard().clone();
             let Iteration::Cartesian(cartesian) = &self.iteration else {
                 unreachable!()
             };
@@ -415,7 +415,7 @@ impl TileProducer for IterateExtentProducer {
         let name = self.name();
         match &self.iteration {
             Iteration::Cartesian(cartesian) => {
-                let obsolete = self.obsolete_guard();
+                let obsolete = self.local_obsolete_guard();
                 cartesian
                     .write()
                     .unwrap_or_else(PoisonError::into_inner)

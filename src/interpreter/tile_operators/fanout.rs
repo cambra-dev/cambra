@@ -65,6 +65,7 @@ struct FanOutReentrancy {
 /// [`FanOut::slot`] shares the same object from the start — even before any
 /// [`TileOperator::subscribe`] call has initialised the inner producer.
 pub(crate) struct FanOutShared {
+    owners: Vec<Weak<std::sync::atomic::AtomicBool>>,
     /// Instance ID shared by all [`FanOutProducer`]s from the same fan-out group.
     id: usize,
     /// Inner producer, set on the first [`FanOutSlot::subscribe`] call.
@@ -127,13 +128,60 @@ impl SlotReader {
 /// A fan-out drops the names a version gave its readers once that version is not held, at its
 /// next alias or compaction ([`FanOut::alias_readers`]).
 #[derive(Clone, Default)]
-pub struct Version(Arc<()>);
+pub struct Version(Arc<std::sync::atomic::AtomicBool>);
+
+/// The outputs of a compilation share one boundary. Weak references avoid retaining
+/// either the reader names or a graph after the operator map goes away.
+pub(crate) struct VersionBoundary {
+    served: Weak<std::sync::atomic::AtomicBool>,
+    operators: Vec<Weak<FanOut>>,
+}
+
+impl Version {
+    pub(crate) fn boundary(&self, operators: &[Arc<FanOut>]) -> Arc<VersionBoundary> {
+        for fan in operators {
+            let mut shared = fan.shared.write().unwrap();
+            let owners = &mut shared.owners;
+            owners.retain(|owner| owner.strong_count() != 0);
+            owners.push(Arc::downgrade(&self.0));
+        }
+        Arc::new(VersionBoundary {
+            served: Arc::downgrade(&self.0),
+            operators: operators.iter().map(Arc::downgrade).collect(),
+        })
+    }
+
+    pub(crate) fn served(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+impl VersionBoundary {
+    pub(crate) fn serve(&self) {
+        use std::sync::atomic::Ordering::Release;
+        if let Some(served) = self.served.upgrade() {
+            served.store(true, Release);
+        }
+        for fan in self.operators.iter().filter_map(Weak::upgrade) {
+            for owner in fan
+                .shared
+                .read()
+                .unwrap()
+                .owners
+                .iter()
+                .filter_map(Weak::upgrade)
+            {
+                owner.store(true, Release);
+            }
+        }
+    }
+}
 
 /// A name that a version gives the reader of a slot ([`ReaderHistory::names`]).
 #[derive(Clone)]
 struct Named {
     reader: SlotReader,
-    version: Weak<()>,
+    version: Weak<std::sync::atomic::AtomicBool>,
 }
 
 impl Named {
@@ -179,7 +227,8 @@ struct ReaderHistory {
     predecessors: Option<TileGuard>,
     /// Releases made by this reader since subscription, including keys it inherited.
     acknowledged: TileGuard,
-    /// Last ordered prefix, kept even after a universal release no longer names a position.
+    /// The prefix a handover can resume after. On a durable graph only a prefix of
+    /// the accumulated release supplies a position. A terminal release keeps it.
     position: Option<Position>,
 }
 
@@ -692,6 +741,7 @@ impl FanOut {
     ) -> Self {
         let tiling = input.tiling().clone();
         let shared = Arc::new(RwLock::new(FanOutShared {
+            owners: Vec::new(),
             id: FanOutProducer::alloc_id(),
             producer: None,
             slots: Vec::new(),
@@ -1375,7 +1425,7 @@ struct FanOutProducer {
 
 impl FanOutProducer {
     fn slot_withheld(&self, after_input_pull: bool) -> TileGuard {
-        let obsolete = self.obsolete_guard();
+        let obsolete = self.local_obsolete_guard();
         let shared = self.shared();
         let shared = shared.read().unwrap_or_else(PoisonError::into_inner);
         if after_input_pull && !shared.released.is_empty() {
@@ -1655,7 +1705,11 @@ impl TileProducer for FanOutProducer {
     /// [`get_impl`](Self::get_impl) removes from every answer. Any other slot's release guard is
     /// its obsolete guard.
     fn withheld_guard(&self) -> TileGuard {
-        self.slot_withheld(false)
+        let held = self.slot_withheld(false);
+        match self.base().release_gate.get() {
+            Some(gate) => held.union(&gate.issued()),
+            None => held,
+        }
     }
 
     /// A cyclic fan-out reads its input whole ([`get_impl`](Self::get_impl)); any other pulls
@@ -1741,38 +1795,62 @@ impl TileProducer for FanOutProducer {
             self.name(),
             slot.release
         );
-        // The slot's position rises to the last position of whichever of its accumulated
-        // release and this increment is a prefix: a drive that releases position by position
-        // releases no prefix each time but accumulates one, and a release of keys absent above
-        // the drive's cursor leaves the accumulated release no prefix while the drive's own
-        // increments still are.
         if let Some(history) = slot.history.as_mut() {
             let domain = self.tiling().domain_extent();
-            let through = |guard: &TileGuard| match guard {
-                TileGuard::Function(FunctionGuard::Domain(pred)) => {
-                    match pred.as_prefix_in(domain.as_ref()) {
-                        Some(Prefix::Through(position)) => Some(position),
-                        _ => None,
+            let through = |guard: &TileGuard| {
+                let prefix = match guard {
+                    TileGuard::Function(FunctionGuard::Domain(rows)) => {
+                        rows.as_prefix_in(domain.as_ref())
                     }
+                    _ if domain.is_some() => released_rows(guard)?.as_prefix_in(domain.as_ref()),
+                    _ => None,
+                };
+                match prefix {
+                    Some(Prefix::Through(last)) => Some(last),
+                    _ => None,
                 }
-                _ => None,
             };
-            // The release wrapper hands the universal guard once everything is released, the call
-            // that releases the last position included, and the universal guard names no position.
-            // Over a finite range of positions everything is through the range's last position,
-            // which is where a drive that finished stands.
-            let finished = obsolete_guard
-                .is_universal()
-                .then(|| domain.as_ref().and_then(last_position_of_range))
-                .flatten();
-            let position = through(&accumulated)
-                .max(through(&obsolete_guard))
-                .max(finished);
-            history.position = history.position.clone().max(position);
+            if obsolete_guard.is_universal() {
+                // A finite range supplies its own last index. An open stream keeps the
+                // position proved by the last release before the terminal one.
+                if let Some(last) = domain.as_ref().and_then(last_position_of_range) {
+                    history.position = Some(last);
+                } else if !slot.release.is_universal()
+                    && history
+                        .names
+                        .iter()
+                        .filter_map(|name| name.version.upgrade())
+                        .any(|served| served.load(std::sync::atomic::Ordering::Acquire))
+                {
+                    // A terminal release erases the preceding guard. Retain a cursor
+                    // only if all whole rows formed a prefix immediately beforehand.
+                    history.position = through(&slot.release);
+                }
+            } else {
+                // A handover also needs the drive's own prefix when absent keys
+                // above it leave holes in the accumulated release.
+                history.position = history
+                    .position
+                    .clone()
+                    .max(through(&accumulated))
+                    .max(through(&obsolete_guard));
+            }
         }
         slot.release = accumulated;
         drop(shared);
         release_shared(&shared_rc);
+    }
+}
+
+/// Whole rows of a release over collection keys. An unsupported shape leaves
+/// the set unknown, so a durable diff that needs those rows must fail.
+pub(crate) fn released_rows(guard: &TileGuard) -> Option<Predicate> {
+    let selection = Projection::of(guard).ok()?;
+    match selection {
+        Projection::Everything | Projection::Nothing | Projection::Keys { .. } => {
+            Some(selection.whole_keys_at(CurryLevel::OUTERMOST))
+        }
+        _ => None,
     }
 }
 
@@ -1895,6 +1973,9 @@ impl TileOperator for Memo {
 }
 
 pub(crate) struct MemoProducer {
+    // shared-state-ok: a copy excludes the interval between mutation and forwarding
+    // the input release. Mutators share this lock through forwarding and drop the state lock first.
+    releasing: RwLock<()>,
     base: ProducerBase,
     input: Box<dyn TileProducer>,
     // shared-state-ok: this producer's own state, which `get`, `consume_impl` and `release` change
@@ -1911,6 +1992,7 @@ impl MemoProducer {
     fn new(base: ProducerBase, input: Box<dyn TileProducer>) -> Self {
         let cached_tile = base.tiling.empty_tile();
         Self {
+            releasing: RwLock::new(()),
             base,
             input,
             cached_tile: RwLock::new(cached_tile),
@@ -2016,8 +2098,12 @@ impl MemoProducer {
         };
         // A field reader must trim under the same lock as reclamation. A whole-value
         // reader holds reading_input and can trim before taking the cache write lock.
+        let _forwarding = self
+            .releasing
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         let locked = partial.then(write_cache);
-        let obsolete = self.obsolete_guard();
+        let obsolete = self.local_obsolete_guard();
         if !obsolete.is_empty() {
             input.remove_guarded(obsolete);
             input.compact();
@@ -2026,7 +2112,12 @@ impl MemoProducer {
             }
         }
         let mut cache = locked.unwrap_or_else(write_cache);
-        let delta = cache.append(input, &projection, self.tiling(), &self.obsolete_guard());
+        let delta = cache.append(
+            input,
+            &projection,
+            self.tiling(),
+            &self.local_obsolete_guard(),
+        );
 
         if let Projection::Keys { level, keys } = &projection {
             let complete = if matches!(cache.deepest_values(), Tile::Scalar(_)) {
@@ -2049,7 +2140,7 @@ impl MemoProducer {
         pushes.publish(
             0,
             &delta,
-            Some(&self.obsolete_guard()),
+            Some(&self.local_obsolete_guard()),
             |new, rows| match cut {
                 MemoCut::InputKeys(keys) => cut_at_keys(
                     new,
@@ -2160,7 +2251,7 @@ impl BreakingProducer for MemoProducer {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .to_guard();
-        let released = self.obsolete_guard();
+        let released = self.local_obsolete_guard();
         if released.is_empty() {
             return stated;
         }
@@ -2178,17 +2269,20 @@ impl BreakingProducer for MemoProducer {
 impl Checkpointed for MemoProducer {
     /// The cache. A memo releases everything it merges, so nothing upstream holds what the cache
     /// holds.
-    fn checkpoint(&self) -> Vec<u8> {
-        checkpoint::encode(
-            &self.name(),
-            &*self
-                .cached_tile
-                .read()
-                .unwrap_or_else(PoisonError::into_inner),
-        )
+    fn reserve_checkpoint(&self, mode: Reservation) -> Option<Reserved<'_>> {
+        let releasing = mode.write(&self.releasing)?;
+        let state = mode.read(&self.cached_tile)?;
+        Some(Box::new(move || {
+            let _held = &releasing;
+            checkpoint::detach(
+                self.name(),
+                state.clone(),
+                vec![self.input.obsolete_guard()],
+            )
+        }))
     }
 
-    fn restore(&self, state: &[u8]) {
+    fn restore(&self, state: &[u8], _: &[TileGuard]) {
         let cached = checkpoint::decode::<Tile>(&self.name(), state);
         *self
             .cached_tile
@@ -2244,9 +2338,15 @@ impl TileProducer for MemoProducer {
     }
 
     fn release_impl(&self, guard: TileGuard) {
+        // A whole consume takes reading_input before releasing. A waiting
+        // checkpoint can exclude new readers of releasing, so use that order here too.
         let _no_reads = self
             .reading_input
             .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _forwarding = self
+            .releasing
+            .read()
             .unwrap_or_else(PoisonError::into_inner);
         let mut cache = self
             .cached_tile
@@ -2257,7 +2357,7 @@ impl TileProducer for MemoProducer {
         let release = if matches!(guard, TileGuard::Function(FunctionGuard::Domain(_))) {
             guard.clone()
         } else {
-            self.obsolete_guard()
+            self.local_obsolete_guard()
         };
         cache.remove_guarded_stated(release);
         cache.compact();
@@ -3409,6 +3509,64 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_durable_diff_keeps_a_known_position_when_the_reader_finishes() {
+        use crate::interpreter::operator_conversion::MissingRegion;
+        let tiling = Tiling::data_function(Extent::Base(BaseType::UInt), positions());
+        let (input, _, _) = test_helpers::ProjectionSpyOp::new(tiling.empty_tile(), tiling.clone());
+        let fan = FanOut::new(Arc::new(input));
+        let reader = a_reader();
+        let version = Version::default();
+        version.boundary(&[]).serve();
+        let read = fan.slot_read_by(reader, None, &version).subscribe(
+            tiling.empty_guard(),
+            Box::new(|| {}),
+            &mut SubscribeContext::new(),
+        );
+
+        read.release(released_through(0));
+        let partial = CurryLevel::new(1).wrap_guard(TileGuard::Function(FunctionGuard::Domain(
+            Predicate::qualified(
+                Predicate::point(Value::UInt(4)),
+                Predicate::point(Value::UInt(0)),
+            ),
+        )));
+        read.release(released_through(3).union(&partial));
+        read.release(released_through(2));
+        read.release(tiling.universal_guard());
+        read.release(tiling.universal_guard());
+        assert_eq!(
+            MissingRegion::of_reader(&fan, reader, true).unwrap(),
+            Some(MissingRegion::Elements(4)),
+            "the slot retains the prefix it saw before the terminal release"
+        );
+    }
+
+    #[test]
+    fn a_terminal_gap_cannot_reuse_an_old_prefix_as_a_cursor() {
+        use crate::interpreter::operator_conversion::MissingRegion;
+        let tiling = Tiling::data_function(Extent::Base(BaseType::UInt), positions());
+        let (input, _, _) = test_helpers::ProjectionSpyOp::new(tiling.empty_tile(), tiling.clone());
+        let fan = FanOut::new(Arc::new(input));
+        let reader = a_reader();
+        let version = Version::default();
+        version.boundary(&[]).serve();
+        let read = fan.slot_read_by(reader, None, &version).subscribe(
+            tiling.empty_guard(),
+            Box::new(|| {}),
+            &mut SubscribeContext::new(),
+        );
+        read.release(released_through(1));
+        read.release(TileGuard::Function(FunctionGuard::Domain(
+            Predicate::point(Value::UInt(3)),
+        )));
+        read.release(tiling.universal_guard());
+        assert!(
+            MissingRegion::of_reader(&fan, reader, true).is_err(),
+            "a release with a hole at 2 proves no terminal cursor on an open stream"
+        );
+    }
+
     /// A slot that releases everything over a finite range of positions, after a partial
     /// release, stands at the range's last position (`ReaderHistory::position`). The release
     /// wrapper hands the slot the universal guard, which names no position, so the slot reads
@@ -4402,6 +4560,42 @@ mod consuming_tests {
     /// A memo over `source`.
     fn memo_over(source: &Shared) -> MemoProducer {
         MemoProducer::over(Box::new(Input::over(source)), &ints())
+    }
+
+    #[test]
+    fn a_release_waiting_for_a_whole_read_allows_an_independent_memo_copy() {
+        use std::time::{Duration, Instant};
+        let memo = memo_over(&source(0..8));
+        std::thread::scope(|scope| {
+            // Stop a whole consume just before it takes its cache lock.
+            let reading = memo.reading_input.read().unwrap();
+            let (send, recv) = std::sync::mpsc::channel();
+            scope.spawn(|| memo.release(keys_between(1, 2)));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while memo.obsolete_guard().is_empty() {
+                assert!(
+                    Instant::now() < deadline,
+                    "the reader announces its release before forwarding"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let m = &memo;
+            scope.spawn(move || {
+                let copy = m.reserve_checkpoint(Reservation::Independent).unwrap()();
+                send.send(copy).unwrap();
+            });
+            let copy = recv.recv_timeout(Duration::from_secs(5));
+            drop(reading);
+            let (_, guards) = copy
+                .expect("a waiting release cannot hold the lock needed by an independent snapshot")(
+            );
+            let guards: Vec<TileGuard> = checkpoint::decode("memo", &guards);
+            assert!(
+                guards[0].is_empty(),
+                "the cache has not forwarded a release while a whole consume is reading"
+            );
+        });
+        assert!(memo.input.obsolete_guard().subsumes(&keys_between(1, 2)));
     }
 
     /// What the memo's cached tile states complete.
