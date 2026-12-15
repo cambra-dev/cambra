@@ -1598,7 +1598,16 @@ The immutable entity table identifies breakers, sinks, translations and
 sources by kind and graph position. Recovery checks the entire table before
 using the records. The current reader loads all records eagerly, so the
 recovered state must fit in memory. Recovery assumes the same executable
-and CHL program.
+and CHL program. A library caller must reproduce the declaration order of
+the original process. Compiling another program first can change the
+numeric IDs that identify constructors. The CLI starts a fresh process
+for each invocation.
+
+Program upgrades and schema migration are outside this contract. Supporting
+them would require stable constructor and field identities, rules for
+payload changes and a way to preserve ordering in collection keys. A
+migration would also need to translate predicates, intervals, completion
+and release guards, then rebuild or translate derived operator state.
 
 ### Transaction validation while a checkpoint commits
 
