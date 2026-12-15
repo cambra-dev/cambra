@@ -162,18 +162,18 @@ fn restate_gathered(
 /// after a field release, there can be no result for that key.
 fn retain_readable_arguments(input: &mut Tile, level: CurryLevel, keep: &[bool]) {
     if let Some(keys) = level.enclosing() {
-        input.values_at_mut(keys).retain_keys(keep);
+        input.values_at_mut(keys).remove_except(keep);
     } else {
-        input.retain_rows(keep);
+        input.remove_rows_except(keep);
     }
 }
 
-/// Withholds each argument at `level` of `input` that the function has not answered, the
-/// arguments outside `answered`, its settled keys: the argument's row is dropped, and its
-/// key path taken out of every level's statement, since the row arrives later beneath each
-/// prefix of the path and no level may call that prefix complete ([`Tile::withhold`]). An
-/// argument the function answers without holding it in `defined`, its domain, is a key the
-/// function states absent: its row is dropped and its path stays complete.
+/// Withholds each argument at `level` of `input` that the function has not answered, the arguments
+/// outside `answered`, its settled keys: the argument's row is dropped, and its key path taken out
+/// of every level's statement, since the row arrives later beneath each prefix of the path and no
+/// level may call that prefix complete ([`Tile::remove_except_reopening`]). An argument the
+/// function answers without holding it in `defined`, its domain, is a key the function states
+/// absent: its row is dropped and its path stays complete.
 fn withhold_unanswered(
     input: &mut Tile,
     level: CurryLevel,
@@ -206,7 +206,7 @@ fn withhold_unanswered(
         .filter(|&(_, &u)| u)
         .map(|(path, _)| path.as_slice())
         .collect();
-    input.withhold(innermost, &keep, &withheld);
+    input.remove_except_reopening(innermost, &keep, &withheld);
 }
 
 /// The rows of a `MapResult` that a region of its collection operand names, where each row reads
@@ -591,8 +591,8 @@ impl MapResultProducer {
             // beneath more levels ([`Self::apply_beneath`]), where it is withheld. Here the
             // output has one level, so subtracting the argument's key from that level's
             // predicate states the group incomplete in place. Beneath more levels only
-            // [`Tile::withhold`] takes a path out of every level's statement, and it drops the
-            // row.
+            // [`Tile::remove_except_reopening`] takes a path out of every level's statement,
+            // and it drops the row.
             for i in 0..sorted_domain.len() {
                 let codomain_value = sorted_codomain_values.index_at(i);
                 if !answered.contains(&codomain_value) {
@@ -4324,7 +4324,7 @@ mod projection_tests {
                 unreachable!("a stream is a collection")
             };
             *domain_predicate = Predicate::False;
-            input.reject_keys(&[true, false, true]);
+            input.mark_deleted_except(&[true, false, true]);
             let (input, input_log) = ReleaseSpy::new(input, input_tiling);
             let (table, table_tiling) = table();
             let (function, _, function_log) = ProjectionSpy::new(table, table_tiling);
@@ -4807,7 +4807,7 @@ mod const_projection_tests {
                 unreachable!("a stream is a collection")
             };
             *domain_predicate = Predicate::False;
-            input.reject_keys(&[false, false, false]);
+            input.mark_deleted_except(&[false, false, false]);
             let (input, input_log) = ReleaseSpy::new(input, int_stream_tiling());
             let (constant, constant_tiling) = seven(true);
             let (constant, constant_log) = ReleaseSpy::new(constant, constant_tiling);

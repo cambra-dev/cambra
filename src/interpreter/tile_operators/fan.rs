@@ -1664,7 +1664,7 @@ impl TileProducer for SelectFieldProducer {
             let rows = tile.deepest_values().rows();
             let level = CurryLevel::innermost_of(self.input.tiling())
                 .expect("only a record beneath a level holds no cell at a row");
-            tile.values_at_mut(level).retain_keys(
+            tile.values_at_mut(level).remove_except(
                 &(0..rows)
                     .map(|row| !missing.contains(row))
                     .collect::<Vec<bool>>(),
@@ -2512,7 +2512,7 @@ mod tests {
     }
 
     /// A collection with keys `0, 1, 2` whose row 1 a filter rejected, which states the row
-    /// complete ([`Tile::reject_keys`]).
+    /// complete ([`Tile::mark_deleted_except`]).
     fn rejected_collection() -> Tile {
         let mut tile = Tile::data_function(
             Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
@@ -2520,7 +2520,7 @@ mod tests {
             Predicate::False,
             BitSet::new(),
         );
-        tile.reject_keys(&[true, false, true]);
+        tile.mark_deleted_except(&[true, false, true]);
         tile
     }
 

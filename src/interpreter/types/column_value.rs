@@ -990,7 +990,7 @@ impl Tile {
             Tile::Scalar(ColumnValue::Strings(v)) => retain_vec(v, mask),
             Tile::Scalar(ColumnValue::Variants(v)) => retain_vec(v, mask),
             Tile::Scalar(ColumnValue::Bools(v)) => retain_vec(v, mask),
-            Tile::Record { .. } => self.retain_rows(mask),
+            Tile::Record { .. } => self.remove_rows_except(mask),
             Tile::Union(arms) => {
                 // Renumber the surviving rows densely, then per arm keep the rows
                 // that survive and remap them. Each arm's `rows` position is the
@@ -1015,7 +1015,7 @@ impl Tile {
                     arm.gather(rows, slots)
                 });
             }
-            _ => self.retain_rows(mask),
+            _ => self.remove_rows_except(mask),
         }
     }
 

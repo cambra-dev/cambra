@@ -406,7 +406,7 @@ impl TileProducer for VariantWrapProducer {
                 }
                 None => {
                     if let Some(held) = held {
-                        tile.retain_rows(&held);
+                        tile.remove_rows_except(&held);
                     }
                 }
                 Some(rows) => {
@@ -421,7 +421,7 @@ impl TileProducer for VariantWrapProducer {
                                 && complete.contains_path(path)
                         })
                         .collect::<Vec<_>>();
-                    tile.values_at_mut(rows).retain_keys(&whole);
+                    tile.values_at_mut(rows).remove_except(&whole);
                 }
             }
         }

@@ -188,8 +188,8 @@ impl Consumer for SinkConsumer {
 /// Removing the marked rows leaves whether the tile is terminal unchanged, which a debug build
 /// checks. `Tile::is_terminal` counts held keys toward closing a collection over a finite key
 /// type, and `MainOutput` reads it from the tile it is handed. A filter and `Restrict` state
-/// each key they reject complete (`Tile::reject_keys`), and a tagged union carries each arm's
-/// statement under the arm's tag, so a removed key stays stated.
+/// each key they reject complete (`Tile::mark_deleted_except`), and a tagged union carries each
+/// arm's statement under the arm's tag, so a removed key stays stated.
 ///
 /// A filter and `Restrict` mark the keys they reject, and a union carries its arms' marks. Every
 /// sink reads each row it is handed. `Collected`, which `Run.main` reads, and the CLI's

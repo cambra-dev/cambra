@@ -4223,7 +4223,7 @@ impl StoreFinalReadProducer {
             .collect();
         // The level keeps the rows answered, and the answers take their stores' place.
         let level = out.values_at_mut(rows);
-        level.retain_keys(&whole);
+        level.remove_except(&whole);
         let mut values = stored_value_tile(answered, &self.value_extent);
         values.qualify_under_rows(&std::cell::LazyCell::new(|| out.paths_predicate(rows)));
         *out.values_at_mut(CurryLevel::new(self.levels_above)) = values;
@@ -7112,7 +7112,7 @@ fn whole_decisions(body_tile: &Tile) -> Option<(Tile, Tile)> {
                 .iter()
                 .map(|path| complete.contains_path(path))
                 .collect();
-            tile.values_at_mut(positions).retain_keys(&whole);
+            tile.values_at_mut(positions).remove_except(&whole);
             let column = materialize_collections(tile.deepest_values().clone());
             Some((tile, column))
         }

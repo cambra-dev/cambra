@@ -118,7 +118,7 @@ A sink and a main output are handed only live rows (`sinks::live_rows`). The bre
 producer at the answer's `to_guard` first, which names every key the answer marks and states
 complete, and then removes the marked keys (`Tile::compact`). Removing the keys leaves whether the
 answer is terminal unchanged, because an operator that marks a key it rejects also states that key
-complete (`Tile::reject_keys`). `sinks::live_rows` checks this in a debug build.
+complete (`Tile::mark_deleted_except`). `sinks::live_rows` checks this in a debug build.
 
 Every sink reads each row it is handed. `Collected`, which `Run.main` reads, and the binary's
 `PrintedMain` would therefore print a marked key. `TestSink` and the HTTP sink check in a debug

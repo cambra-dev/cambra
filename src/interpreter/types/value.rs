@@ -189,7 +189,7 @@ impl FunctionDef {
 
     fn select_input(&self, mut input: Tile) -> Tile {
         if let Some(keep) = self.input_selection(&input) {
-            input.retain_rows(&keep);
+            input.remove_rows_except(&keep);
         }
         input
     }

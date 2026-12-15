@@ -129,7 +129,7 @@ the static shape.
 
 Each collection level has its own `deleted` bitset, indexed by positions in that level's
 domain column. Removing an outer key removes its subtree; removing an inner key affects only
-that level. `compact` physically removes marked keys. `retain_keys` can instead leave an
+that level. `compact` physically removes marked keys. `remove_except` can instead leave an
 enclosing key with an empty group, which is distinct from deleting that key.
 
 Logical deletion does not itself release input data. Guards built by `to_guard` include
@@ -148,8 +148,9 @@ representation. These are limits of the guard constructor, not a ban on nested d
 
 Every row a producer answers deleted is stated complete by the answer, or lies in the producer's
 withheld region (`TileProducer::withheld_guard`). Two operations originate a deleted row in an
-answer, one for each case. `Tile::reject_keys` marks a row a filter rejected, and states it complete
-at its level. `Tile::remove_guarded` marks a row a release named, which the producer withholds.
+answer, one for each case. `Tile::mark_deleted_except` marks a row a filter rejected, and states
+it complete at its level. `Tile::remove_guarded` marks a row a release named, which the producer
+withholds.
 Every other operator that answers a deleted row carries it from an input together with the row's
 statement or withheld region: `Uncurry` deletes a pair whose outer key its input deleted, and a
 tile built over a `deleted` bitset copies one an input answered. A consumer that drops deleted rows
@@ -360,14 +361,13 @@ predicate first (`Tile::stated_through_flag`), so the result does not depend on 
 states a key through the flag or in its predicate. `MapAggregate` unites its answers' flags and
 statements by the same rules (`Stated::union`).
 
-An operator that changes a level without the level beneath writes the level's statement through
-the rule into its `domain_predicate` and sets the flag to `DoesNot`, so the level beneath does not
-widen the level back. `MapResult` and
-`MapResultToConst` replace the values beneath the level, and `MapDomain` replaces a level's values
-with its keys; each calls `Tile::unfollow_values_at` before replacing them, which reads the
-statement from them. An operator that takes a region out of a level's statement in place takes it
-through `Tile::unstate_at`, as `Tile::withhold` and the live rows `MapResultToConst` leaves open
-do.
+An operator that changes a level without the level beneath writes the level's statement through the
+rule into its `domain_predicate` and sets the flag to `DoesNot`, so the level beneath does not widen
+the level back. `MapResult` and `MapResultToConst` replace the values beneath the level, and
+`MapDomain` replaces a level's values with its keys; each calls `Tile::unfollow_values_at` before
+replacing them, which reads the statement from them. An operator that takes a region out of a
+level's statement in place takes it through `Tile::unstate_at`, as `Tile::remove_except_reopening`
+and the live rows `MapResultToConst` leaves open do.
 
 A level's keys follow a collection beneath it, so `validate_tile` rejects `Follows` on a level whose
 values are no collection, a record of fields included.
@@ -1521,8 +1521,8 @@ would release given the same accumulated release and the same answers.
 | `Converse` | `DataFunction(domain → Scalar(codomain))` | `DataFunction(codomain → domain)` | Inverts a function operator: each codomain value maps to the list of domain values that produced it. |
 | `Uncurry` | `A ⤇ B ⤇ C` | `{_0: A, _1: B} ⤇ C` | Flattens a collection of collections into one keyed by pairs: the two key extents pack into a record key and the values stand as they were. |
 | `MapDomain` | `DataFunction(A → *)` | `DataFunction(A → Scalar(A))` | Replaces the codomain of a function with a copy of the domain values (identity codomain), producing an identity mapping from domain to itself. |
-| `Filter` | Predicate: a function `A → bool`, a collection over the input's levels down to some depth with `bool` beneath, or a predicate over the input's own values: a `ScalarProgram` or a `FieldPath` to a `bool` in them <br>Data: a collection holding at least the predicate's levels | Same as input | Keeps the entries the predicate maps to `true`, with their values. A function predicate is applied to the outermost keys; the filter marks each key it rejects deleted and states it complete (`Tile::reject_keys`), since a rejected key holds no element. A collection predicate's innermost values are the mask over the keys at the level op-conversion states ([The level a node is converted at](#the-level-a-node-is-converted-at)), which is the predicate's innermost level, and `Tile::retain_keys` re-cuts that level's groups and leaves the levels above standing. Its mask is positional: an input holding nothing at that level passes through, and any other difference in count is refused. A deeper predicate filters the inner collections one outer key at a time: the survivors differ per key, which a correlated filter and a per-group filter (`sum([s.amount for s in g if s.qty > 2])`) produce. `filter_values` compiles to it, and under `map` it filters each element collection. An element-wise predicate over a column is a predicate over the input's values: the filter evaluates it on the column beneath the masked level, so the input is read once, with no `Memo` or `FanOut`. A rejected key stays inside the region the output states complete, so a consumer's release of that region releases it from the input, and from the predicate when the predicate is a collection. An entry the predicate has not answered is withheld and stated incomplete (`Tile::withhold`). <br>TODO the function form can probably be replaced by Restrict |
-| `Restrict` | Predicate: any tiling of type `A → bool` <br>Data: `DataFunction(A → *)` | Same as input | Filters a function tile by a boolean predicate: keeps only domain elements whose predicate evaluates to `true`. It marks each key it rejects deleted and states it complete (`Tile::reject_keys`). |
+| `Filter` | Predicate: a function `A → bool`, a collection over the input's levels down to some depth with `bool` beneath, or a predicate over the input's own values: a `ScalarProgram` or a `FieldPath` to a `bool` in them <br>Data: a collection holding at least the predicate's levels | Same as input | Keeps the entries the predicate maps to `true`, with their values. A function predicate is applied to the outermost keys; the filter marks each key it rejects deleted and states it complete (`Tile::mark_deleted_except`), since a rejected key holds no element. A collection predicate's innermost values are the mask over the keys at the level op-conversion states ([The level a node is converted at](#the-level-a-node-is-converted-at)), which is the predicate's innermost level, and `Tile::remove_except` re-cuts that level's groups and leaves the levels above standing. Its mask is positional: an input holding nothing at that level passes through, and any other difference in count is refused. A deeper predicate filters the inner collections one outer key at a time: the survivors differ per key, which a correlated filter and a per-group filter (`sum([s.amount for s in g if s.qty > 2])`) produce. `filter_values` compiles to it, and under `map` it filters each element collection. An element-wise predicate over a column is a predicate over the input's values: the filter evaluates it on the column beneath the masked level, so the input is read once, with no `Memo` or `FanOut`. A rejected key stays inside the region the output states complete, so a consumer's release of that region releases it from the input, and from the predicate when the predicate is a collection. An entry the predicate has not answered is withheld and stated incomplete (`Tile::remove_except_reopening`). <br>TODO the function form can probably be replaced by Restrict |
+| `Restrict` | Predicate: any tiling of type `A → bool` <br>Data: `DataFunction(A → *)` | Same as input | Filters a function tile by a boolean predicate: keeps only domain elements whose predicate evaluates to `true`. It marks each key it rejects deleted and states it complete (`Tile::mark_deleted_except`). |
 | `Aggregate` | Collection with values supported by the aggregate kind | `Aggregation` | Folds the collection's values into one accumulator; see [Aggregation and extraction](#aggregation-and-extraction). |
 | `ExtractAggregate` | `Aggregation` | `Scalar` | Extracts a terminal result. Partial-result extraction is unsupported. |
 | `MapAggregate` | Collection chain of at least two levels | Enclosing levels ending in `Aggregation` | Folds the innermost collection, preserving the levels above it. |
@@ -2237,7 +2237,7 @@ chain reaches. A keyed collection's membership refinement is a different kind of
 and stays on the binder whose lookup reads it.
 
 [`Filter`] reads the resulting mask by path. The predicate is compiled over the same pairs, so
-its flat codomain is one boolean per entry, which is the mask `Tile::retain_keys` takes and
+its flat codomain is one boolean per entry, which is the mask `Tile::remove_except` takes and
 re-offsets the shortened groups from. Each side is pulled from its own branch of the pairs, and
 the two need not have reached the same entries. Where they hold the same paths, the mask is
 positional. Otherwise each input entry takes the answer at its own path. An entry the predicate
@@ -2258,21 +2258,20 @@ reconstruction"](../ccl/design/type-inference.md#dependent-application-and-recon
 Two operators apply a collection at keys. `MapResult` applies one shared function to every
 argument, and [`Lookup`] reads each row's key in that row's own collection.
 
-`MapResult` reads one shared function for its arguments. Construction asserts that the
-function's domain extent includes the arguments' value extent, with one exception: a `UInt` or
-range value extent at a `0..𝑛` domain, the erasure of a refined `UInt` or range that inference
-proved inside the range (`map.rs`, `MapResult::new_at`). The function is read with its deleted
-keys removed, which are the keys a gated leg's `Restrict` rejected. An entry is settled where the
-function's `complete_keys` contains its key, so a held scalar, or a held value whose parts are all
-complete, is settled whether or not the function states it. At one scalar key a settled
-absent entry yields a complete empty group. Under a collection of arguments, a settled absent
-entry omits its row. A pending entry is withheld: its row is dropped from the output, and answered
-on a later pull. Arguments beneath more than one level are looked up the same way. Each key's
-group stands in its place beneath the arguments' levels, an unanswered key is withheld
-(`Tile::withhold`, so no level calls a prefix of its path complete), a key the function settled
-without holding is dropped, and each group is complete beneath a complete path. The argument input
-follows the output's release at the shared levels. The function is read again on each pull and
-released only on a universal release.
+`MapResult` reads one shared function for its arguments. Construction asserts that the function's
+domain extent includes the arguments' value extent, with one exception: a `UInt` or range value
+extent at a `0..𝑛` domain, the erasure of a refined `UInt` or range that inference proved inside the
+range (`map.rs`, `MapResult::new_at`). The function is read with its deleted keys removed, which are
+the keys a gated leg's `Restrict` rejected. An entry is settled where the function's `complete_keys`
+contains its key, so a held scalar, or a held value whose parts are all complete, is settled whether
+or not the function states it. At one scalar key a settled absent entry yields a complete empty
+group. Under a collection of arguments, a settled absent entry omits its row. A pending entry is
+withheld: its row is dropped from the output, and answered on a later pull. Arguments beneath more
+than one level are looked up the same way. Each key's group stands in its place beneath the
+arguments' levels, an unanswered key is withheld (`Tile::remove_except_reopening`, so no level calls
+a prefix of its path complete), a key the function settled without holding is dropped, and each
+group is complete beneath a complete path. The argument input follows the output's release at the
+shared levels. The function is read again on each pull and released only on a universal release.
 
 `apply` over `(key, collection)` rows converts to [`Lookup`], which reads each row's key in that
 row's own collection. A collection is a data function, and `apply`'s type keeps the key inside
@@ -2281,13 +2280,13 @@ element has this shape: the element's value is its position read in the collecti
 source builds from the enclosing positions, `⟨𝑥.1, 𝑥.0 ▷ 𝐷⟩ ≫ apply`. Applying a compute
 function stays unsupported, since a compute function has no compiled form as a value.
 
-The rows stand at the level the node is converted at, and each row's collection is a level
-beneath it, one run of keys per row. A row is answered as soon as its key arrives in its run.
-A pending key is withheld through `Tile::withhold`, which removes its path from every enclosing
+The rows stand at the level the node is converted at, and each row's collection is a level beneath
+it, one run of keys per row. A row is answered as soon as its key arrives in its run. A pending key
+is withheld through `Tile::remove_except_reopening`, which removes its path from every enclosing
 level's completeness. A key proven absent is omitted without withholding completion. A tag
-projection can produce this absence in an unselected match arm after refinements are erased.
-The answer keeps the input's keys at every level above the rows, so a release passes through
-to the input, each row's collection going with its row.
+projection can produce this absence in an unselected match arm after refinements are erased. The
+answer keeps the input's keys at every level above the rows, so a release passes through to the
+input, each row's collection going with its row.
 
 The value read takes the pair's place under its row, whatever it tiles as: a column, a record of
 columns, or a collection a level beneath the key, such as an entry's group. `gather_applied`
