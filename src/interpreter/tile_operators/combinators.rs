@@ -1889,7 +1889,7 @@ fn pair_one_level(outer: &Tile, inner: &Tile, second: Paired) -> Tile {
         let keys = group_keys.select_indices(key_indices.iter().copied(), total);
         let mut outer_values = match second {
             Paired::Value { depth } if depth > 1 && matches!(&codomain, Tile::Scalar(_)) => {
-                repeat_scalar_beneath(codomain, &runs, group_values, depth - 1)
+                repeat_scalar_beneath(&codomain, &runs, group_values, depth - 1)
             }
             _ => {
                 let row_indices: Vec<usize> = runs
@@ -1931,13 +1931,13 @@ fn pair_one_level(outer: &Tile, inner: &Tile, second: Paired) -> Tile {
 /// Repeat each scalar directly over the descendants of its run at the paired level.
 /// Contiguous runs stay contiguous under the next level's offsets, including empty runs.
 fn repeat_scalar_beneath(
-    scalar: Tile,
+    scalar: &Tile,
     runs: &[(usize, usize)],
     mut values: &Tile,
     levels: usize,
 ) -> Tile {
     if scalar.rows() == 0 {
-        return scalar;
+        return scalar.clone();
     }
     let mut runs = runs.to_vec();
     for _ in 0..levels {
@@ -2394,9 +2394,20 @@ impl ProductProducer {
         else {
             unreachable!("Product broadcasts a collection")
         };
-        let width = domain.len() / count;
-        let positions: Vec<_> = (0..count).flat_map(|row| repeat_n(row, width)).collect();
-        let mut left = outer.values_at(paired).select_rows(&positions);
+        let outer_values = outer.values_at(paired);
+        let mut left = match self.second {
+            Paired::Value { depth } if depth > 1 && matches!(outer_values, Tile::Scalar(_)) => {
+                let starts = row_starts.iter().copied();
+                let ends = starts.clone().skip(1).chain(std::iter::once(domain.len()));
+                let runs: Vec<_> = starts.zip(ends).collect();
+                repeat_scalar_beneath(outer_values, &runs, &codomain, depth - 1)
+            }
+            _ => {
+                let width = domain.len() / count;
+                let positions: Vec<_> = (0..count).flat_map(|row| repeat_n(row, width)).collect();
+                outer_values.select_rows(&positions)
+            }
+        };
         left.map_level_predicates(&mut |depth, pred| {
             pred.with_level_inserted(depth + paired.index(), paired.index())
         });
