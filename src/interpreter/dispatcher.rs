@@ -333,7 +333,6 @@ impl Output {
     }
 }
 
-#[derive(Default)]
 struct OutputProgress {
     ports: Vec<Publication>,
     // One feed per producer-reader pair, even for several output domains.
@@ -348,12 +347,6 @@ struct Publication {
 }
 
 impl OutputProgress {
-    fn publication(&mut self, port: usize) -> &mut Publication {
-        if self.ports.len() <= port {
-            self.ports.resize_with(port + 1, Default::default);
-        }
-        &mut self.ports[port]
-    }
     fn landed(&mut self, port: usize, dispatcher: &Dispatcher) {
         let publication = &mut self.ports[port];
         assert!(
@@ -361,21 +354,39 @@ impl OutputProgress {
             "a notification lands exactly one prior reservation"
         );
         publication.in_flight -= 1;
-        self.close_if_ready(port, dispatcher);
+        if publication.sealed && publication.in_flight == 0 {
+            self.close_if_ready(dispatcher, false);
+        }
     }
 
-    fn close_if_ready(&mut self, port: usize, dispatcher: &Dispatcher) {
-        let publication = &self.ports[port];
-        if publication.in_flight == 0 && publication.sealed {
-            for (reader, waiting) in &mut self.readers {
-                if let Some(i) = waiting.iter().position(|&id| id == port) {
-                    waiting.swap_remove(i);
-                    if waiting.is_empty() {
-                        dispatcher.count_toward_close(*reader);
-                    }
-                }
-            }
+    fn seal_all(&mut self, dispatcher: &Dispatcher) {
+        for port in &mut self.ports {
+            assert_eq!(
+                port.in_flight, 0,
+                "pipeline finish follows every reserved notification"
+            );
+            port.sealed = true;
         }
+        self.close_if_ready(dispatcher, true);
+    }
+
+    /// A pull-only reader waits for finish. A subscribed reader waits for the
+    /// last landing on every output it reads, including outputs that stayed silent.
+    fn close_if_ready(&mut self, dispatcher: &Dispatcher, finishing: bool) {
+        self.readers.retain(|(reader, ports)| {
+            let ready = if ports.is_empty() {
+                finishing
+            } else {
+                ports.iter().all(|&id| {
+                    let port = &self.ports[id];
+                    port.sealed && port.in_flight == 0
+                })
+            };
+            if ready {
+                dispatcher.count_toward_close(*reader);
+            }
+            !ready
+        });
     }
 }
 
@@ -428,15 +439,29 @@ struct PipelineState {
 }
 
 impl PipelineState {
-    fn new(reads: usize) -> Self {
+    fn new(reads: usize, readers: &[usize]) -> Self {
         Self {
             queue: Queue::new(),
             phase: AtomicPhase::new(Phase::Running),
             unfinished: AtomicUsize::new(reads.max(1)),
             outputs: OnceLock::new(),
-            progress: Mutex::default(),
+            progress: Mutex::new(OutputProgress {
+                readers: readers.iter().map(|&id| (id, Vec::new())).collect(),
+                ports: Vec::new(),
+            }),
             acknowledged: AtomicUsize::new(0),
         }
+    }
+
+    /// The first plan walk or direct publication fixes the output order for this run.
+    fn outputs(&self, build: impl FnOnce() -> Vec<Output>) -> &[Output] {
+        self.outputs.get_or_init(|| {
+            let outputs = build();
+            self.progress()
+                .ports
+                .resize_with(outputs.len(), Publication::default);
+            outputs.into_boxed_slice()
+        })
     }
 
     fn progress(&self) -> MutexGuard<'_, OutputProgress> {
@@ -592,7 +617,7 @@ impl Dispatcher {
             .collect();
         let states = infos
             .iter()
-            .map(|info: &PipelineInfo| PipelineState::new(info.reads.len()))
+            .map(|info: &PipelineInfo| PipelineState::new(info.reads.len(), &info.readers))
             .collect();
         Self {
             morsel_rows,
@@ -849,8 +874,6 @@ impl Dispatcher {
     pub fn pushes(&self, pipeline: PipelineId) -> Pushes<'_> {
         self.state(pipeline);
         Pushes {
-            #[cfg(test)]
-            to: None,
             dispatcher: self,
             pipeline: pipeline.0,
             pending: Vec::new(),
@@ -1297,50 +1320,23 @@ impl Dispatcher {
             ),
             || format!("pipeline {p} lands its pushes before it finishes"),
         );
-        self.land_in(
-            p,
-            &pending,
-            #[cfg(test)]
-            pushes.to.as_ref(),
-        );
+        self.land_in(p, &pending);
         self.advance();
     }
 
-    fn land_in(
-        &self,
-        pipeline: usize,
-        pending: &[Push],
-        #[cfg(test)] manual: Option<&SharedConsumer>,
-    ) {
+    fn land_in(&self, pipeline: usize, pending: &[Push]) {
         let mut landing = Landing::push(self, PipelineId(pipeline));
         let state = &self.states[pipeline];
-        for push in pending {
-            let Push {
-                port,
-                morsels,
-                target,
-            } = push;
+        for Push { port, morsels } in pending {
+            let target =
+                &state.outputs.get().expect("each push has a planned output")[*port].downstream;
             for guard in morsels {
-                #[cfg(test)]
-                if target.is_none() && manual.is_none() {
-                    for &reader in &self.infos[pipeline].readers {
-                        landing.queue(PipelineId(reader), guard);
-                    }
-                    continue;
-                }
-                let to = target.as_ref();
-                #[cfg(test)]
-                let to = to.or(manual);
                 let projection = Projection::of(guard).unwrap_or_else(|why| {
                     self.refuse(format!(
                         "pipeline {pipeline} pushes regions of its keys: {why}"
                     ))
                 });
-                crate::interpreter::notifications::notify_shared(
-                    to.expect("a published domain has a consumer"),
-                    &projection,
-                    &mut landing,
-                );
+                crate::interpreter::notifications::notify_shared(target, &projection, &mut landing);
             }
             state.progress().landed(*port, self);
         }
@@ -1372,33 +1368,9 @@ impl Dispatcher {
         // Recorded before the reader's queue is closed, which lets the reader finish.
         #[cfg(test)]
         self.record(Event::Finish(PipelineId(p)));
-        self.land_in(
-            p,
-            &pending,
-            #[cfg(test)]
-            pushes.to.as_ref(),
-        );
+        self.land_in(p, &pending);
         phase.0.store(Phase::Finished as u8, Ordering::Release);
-        let mut progress = self.states[p].progress();
-        for port in &mut progress.ports {
-            assert_eq!(
-                port.in_flight, 0,
-                "pipeline finish follows every reserved notification"
-            );
-            // A restricted publication can finish without ever holding its released keys.
-            port.sealed = true;
-        }
-        for &reader in &self.infos[p].readers {
-            if progress
-                .readers
-                .iter()
-                .any(|(id, waiting)| *id == reader && waiting.is_empty())
-            {
-                continue;
-            }
-            self.count_toward_close(reader);
-        }
-        drop(progress);
+        self.states[p].progress().seal_all(self);
         self.unfinished.fetch_sub(1, Ordering::AcqRel);
         self.advance();
     }
@@ -1579,8 +1551,6 @@ pub struct Pushes<'d> {
     dispatcher: &'d Dispatcher,
     pipeline: usize,
     pending: Vec<Push>,
-    #[cfg(test)]
-    to: Option<SharedConsumer>,
     /// Whether the breaker completed a region no projection spells, which no push names yet
     /// ([`push_final`](Self::push_final)). A finish leaves none.
     unspelled: bool,
@@ -1590,7 +1560,6 @@ pub struct Pushes<'d> {
 struct Push {
     port: usize,
     morsels: Vec<TileGuard>,
-    target: Option<SharedConsumer>,
 }
 
 impl Pushes<'_> {
@@ -1657,11 +1626,11 @@ impl Pushes<'_> {
     /// released. Account for them without notifying or losing older claims.
     fn close_released(&self, port: usize, tiling: &Tiling) {
         let mut progress = self.dispatcher.states[self.pipeline].progress();
-        let publication = progress.publication(port);
+        let publication = &mut progress.ports[port];
         if !publication.sealed {
             publication.announced = Some(tiling.universal_guard());
             publication.sealed = true;
-            progress.close_if_ready(port, self.dispatcher);
+            progress.close_if_ready(self.dispatcher, false);
         }
     }
 
@@ -1687,27 +1656,10 @@ impl Pushes<'_> {
             complete.check_from(&output.tiling),
             "completion uses its output's coordinates"
         );
-        self.reserve(port, complete, Some(output.downstream.clone()), false, cut);
-    }
-    fn reserve(
-        &mut self,
-        port: usize,
-        complete: &TileGuard,
-        target: Option<SharedConsumer>,
-        exact: bool,
-        cut: impl FnOnce(&TileGuard, usize) -> Vec<TileGuard>,
-    ) {
         let mut progress = self.dispatcher.states[self.pipeline].progress();
-        let publication = progress.publication(port);
+        let publication = &mut progress.ports[port];
         let region = match &publication.announced {
-            Some(before) => {
-                debug_assert!(
-                    !exact || before.intersect(complete).is_empty(),
-                    "the reader of pipeline {} consumes each region once",
-                    self.pipeline
-                );
-                guard_minus(complete, before)
-            }
+            Some(before) => guard_minus(complete, before),
             None => complete.clone(),
         };
         if region.is_empty() {
@@ -1731,11 +1683,7 @@ impl Pushes<'_> {
             "the morsels of a pushed guard partition it: {}",
             partition_gap(&region, &morsels).unwrap_or_default()
         );
-        self.pending.push(Push {
-            port,
-            morsels,
-            target,
-        });
+        self.pending.push(Push { port, morsels });
     }
     pub(crate) fn push_region<B: BreakingProducer + ?Sized>(
         &mut self,
@@ -1744,9 +1692,7 @@ impl Pushes<'_> {
         cut: impl FnOnce(&TileGuard, usize) -> Vec<TileGuard>,
     ) {
         let state = &self.dispatcher.states[self.pipeline];
-        state
-            .outputs
-            .get_or_init(|| breaker.outputs().into_boxed_slice());
+        state.outputs(|| breaker.outputs());
         self.publish(0, region, cut);
     }
     #[cfg(test)]
@@ -1755,9 +1701,33 @@ impl Pushes<'_> {
         guard: &TileGuard,
         cut: impl FnOnce(&TileGuard, usize) -> Vec<TileGuard>,
     ) {
-        if self.has_readers() && !guard.is_empty() {
-            self.reserve(0, guard, None, true, cut);
+        if !self.has_readers() || guard.is_empty() {
+            return;
         }
+        let readers = &self.dispatcher.infos[self.pipeline].readers;
+        self.dispatcher.states[self.pipeline].outputs(|| {
+            use crate::interpreter::BaseType;
+            let tiling = Tiling::data_function(
+                Extent::Base(BaseType::UInt),
+                Tiling::cells(Extent::Base(BaseType::Int)),
+            );
+            vec![Output {
+                downstream: crate::interpreter::tile_operators::test_helpers::entries(
+                    readers, &tiling,
+                ),
+                tiling,
+            }]
+        });
+        let mut fresh = false;
+        self.publish(0, guard, |delta, rows| {
+            fresh = delta == guard;
+            cut(delta, rows)
+        });
+        debug_assert!(
+            fresh,
+            "the reader of pipeline {} consumes each region once",
+            self.pipeline
+        );
     }
 }
 
@@ -2183,9 +2153,7 @@ pub fn run(dispatcher: &Dispatcher, breakers: &[BreakerHandle]) {
                 continue;
             }
             let state = &dispatcher.states[id];
-            let ports = state
-                .outputs
-                .get_or_init(|| producer.outputs().into_boxed_slice());
+            let ports = state.outputs(|| producer.outputs());
             for &reader in &info.readers {
                 state.progress().plan_reader(ports, reader);
             }
@@ -2531,8 +2499,14 @@ mod tests {
         }
         dispatcher.finish(dispatcher.pushes(PipelineId(0)));
         let mut pushes = dispatcher.pushes(PipelineId(1));
-        pushes.push(&keys_between(0, 0), |guard, _| vec![guard.clone()]);
-        pushes.to = Some(Arc::new(LastPush { reader }));
+        dispatcher.states[1].outputs(|| {
+            vec![Output {
+                tiling: crate::interpreter::tile_operators::growing::ints(),
+                downstream: Arc::new(LastPush { reader }),
+            }]
+        });
+        pushes.publish(0, &keys_between(0, 0), |guard, _| vec![guard.clone()]);
+
         dispatcher.finish(pushes);
         assert!(dispatcher.only_arrivals_remain(reader));
         dispatcher.close(reader);

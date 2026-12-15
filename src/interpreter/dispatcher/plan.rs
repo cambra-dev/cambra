@@ -494,8 +494,8 @@ fn run_targets(
         });
         let mut routed = false;
         for &read in &planner.reads[id] {
-            let state = &mut dispatcher.states[read];
-            let outputs = state.outputs.get_or_init(|| {
+            let state = &dispatcher.states[read];
+            let outputs = state.outputs(|| {
                 let mut ports = Vec::new();
                 reach(PipelineId(read), &mut |breaker, _| {
                     ports = breaker
@@ -507,13 +507,9 @@ fn run_targets(
                     !ports.is_empty(),
                     "a pipeline with readers publishes through at least one consumer"
                 );
-                ports.into_boxed_slice()
+                ports
             });
-            let reached = state
-                .progress
-                .get_mut()
-                .unwrap_or_else(PoisonError::into_inner)
-                .plan_reader(outputs, id);
+            let reached = state.progress().plan_reader(outputs, id);
             routed |= reached;
             dispatcher.plan_route(pipeline, PipelineId(read), reached);
         }
@@ -847,7 +843,12 @@ impl OutputProgress {
         if ports.is_empty() {
             return false;
         }
-        self.readers.push((reader, ports));
+        let (_, waiting) = self
+            .readers
+            .iter_mut()
+            .find(|(id, _)| *id == reader)
+            .expect("each planned reader has one feed from this producer");
+        *waiting = ports;
         true
     }
 }
@@ -1596,16 +1597,14 @@ mod tests {
 
     fn with_outputs(reads: Vec<Vec<usize>>, ports: &[Output]) -> Dispatcher {
         let mut dispatcher = Dispatcher::new(reads, 1);
-        let mut planned = OutputProgress::default();
+        dispatcher.states[0].outputs(|| ports.to_vec());
         for id in 1..dispatcher.infos.len() {
             assert!(
-                planned.plan_reader(ports, id),
+                dispatcher.states[0].progress().plan_reader(ports, id),
                 "each test reader is reached by an output"
             );
             dispatcher.plan_route(PipelineId(id), PipelineId(0), true);
         }
-        assert!(dispatcher.states[0].outputs.set(ports.into()).is_ok());
-        *dispatcher.states[0].progress() = planned;
         dispatcher
     }
 
@@ -1804,6 +1803,38 @@ mod tests {
             partition_gap(&rows.universal_guard(), &pieces).is_none(),
             "the pieces cover even positions without a value"
         );
+    }
+
+    #[test]
+    fn finish_closes_a_silent_output_and_a_pull_only_feed() {
+        let scalar = Tiling::cells(Extent::Base(BaseType::Int));
+        let d = Dispatcher::new(vec![vec![], vec![0], vec![0], vec![0]], 1);
+        let source = PipelineId(0);
+        let state = &d.states[0];
+        let ports = state.outputs(|| vec![output(1, scalar.clone()), output(2, scalar.clone())]);
+        assert!(state.progress().plan_reader(ports, 1));
+        assert!(state.progress().plan_reader(ports, 2));
+        assert!(!state.progress().plan_reader(ports, 3));
+        let mut opening = d.pushes(source);
+        opening.publish(0, &scalar.universal_guard(), |g, _| vec![g.clone()]);
+        d.land(opening);
+        assert!(
+            d.states[1].queue.is_closed(),
+            "the delivered output closes early"
+        );
+        assert!(
+            !d.states[2].queue.is_closed(),
+            "the silent output can still publish"
+        );
+        assert!(
+            !d.states[3].queue.is_closed(),
+            "pull-only readers wait for finish"
+        );
+        d.close(source);
+        d.begin_finish(source);
+        d.finish(d.pushes(source));
+        assert!(d.ready_to_finish(2), "finish seals even a silent output");
+        assert!(d.ready_to_finish(3), "finish closes the pull-only feed");
     }
 
     #[test]

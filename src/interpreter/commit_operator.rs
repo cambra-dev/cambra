@@ -1145,6 +1145,11 @@ impl Consumer for Recipients {
     }
 }
 
+/// The decision position for the initial snapshot (`None`) or a proposal step.
+fn decision_position(step: Option<u64>) -> u64 {
+    step.map_or(0, |s| s.checked_add(1).expect("a proposal has a successor"))
+}
+
 // The returned producer owns the live reader. A dead fan-out slot can
 // remain in the store's release bookkeeping until the next handover.
 impl StoreOutput {
@@ -1190,9 +1195,7 @@ impl StoreOutput {
             Self::Decisions(writer) if !end.terminal && !state.writer_terminal[*writer] => {
                 // Zero makes the initial snapshot available. Each proposal step
                 // advances this prefix once, including retries with no commit tick.
-                let last = attempts[*writer].as_ref().map_or(0, |a| {
-                    a.step.checked_add(1).expect("a proposal has a successor")
-                });
+                let last = decision_position(attempts[*writer].as_ref().map(|a| a.step));
                 TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(Value::UInt(
                     last,
                 ))))
@@ -1268,34 +1271,15 @@ impl BreakingProducer for CommitProducer {
     /// terminal. A reader of the store's changelog (`StoreValueStream`) takes the ticks as they are
     /// decided, and a reader of its final value takes it once the store is terminal.
     fn complete(&self) -> TileGuard {
-        let mut state_guard = self
+        let state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = &mut *state_guard;
-
-        if state.breaker.terminal() {
-            return self.tiling().universal_guard();
-        }
-        match state.breaker.snapshot.as_ref().and_then(store_frontier) {
-            Some(watermark) => TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(
-                watermark.into_value(),
-            ))),
-            None => self.tiling().empty_guard(),
-        }
+        self.complete_in_state(&state)
     }
 
-    /// What the store holds, whatever its readers released.
-    fn publication(&self) -> (TileGuard, bool) {
-        let mut state_guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = &mut *state_guard;
-
-        let guard = self.complete_in_state(state);
-        let terminal = guard.is_universal();
-        (guard, terminal)
+    fn publishes_released(&self) -> bool {
+        true
     }
 
     /// The store pushes the ticks each consume decides.
@@ -2832,7 +2816,7 @@ impl CommitProducer {
                         .is_some_and(|frontier| &ready.proposal.snapshot <= frontier),
                     "a dispatched proposal reads a published snapshot, never a future frontier"
                 );
-                state.consumed[k] = ready.step + 1;
+                state.consumed[k] = decision_position(Some(ready.step));
             })
             .collect()
     }
@@ -6611,7 +6595,7 @@ impl TransactDriverProducer {
             && let Some(Some(outcome)) = attempts.get(self.writer)
             && &outcome.item == item
             && &outcome.snapshot == snapshot
-            && outcome.step.checked_add(1) == Some(state.window.attempts)
+            && decision_position(Some(outcome.step)) == state.window.attempts
             && (outcome.committed || frontier.as_ref().is_some_and(|at| at > snapshot))
         {
             let item = item.clone();
@@ -6780,30 +6764,15 @@ impl BreakingProducer for TransactDriverProducer {
     }
 
     fn complete(&self) -> TileGuard {
-        let mut state_guard = self
+        let state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = &mut *state_guard;
-
         state.rendered.to_guard()
     }
 
-    fn publication(&self) -> (TileGuard, bool) {
-        let mut state_guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = &mut *state_guard;
-
-        let guard = self.complete_in_state(state);
-        let terminal = guard.is_universal();
-        (guard, terminal)
-    }
-}
-impl TransactDriverProducer {
-    fn complete_in_state(&self, state: &TransactionDriverState) -> TileGuard {
-        state.rendered.to_guard()
+    fn publishes_released(&self) -> bool {
+        true
     }
 }
 
@@ -7833,30 +7802,15 @@ impl BreakingProducer for TransactWriterProducer {
     }
 
     fn complete(&self) -> TileGuard {
-        let mut state_guard = self
+        let state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = &mut *state_guard;
-
-        self.render(state).to_guard()
+        self.render(&state).to_guard()
     }
 
-    fn publication(&self) -> (TileGuard, bool) {
-        let mut state_guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = &mut *state_guard;
-
-        let guard = self.complete_in_state(state);
-        let terminal = guard.is_universal();
-        (guard, terminal)
-    }
-}
-impl TransactWriterProducer {
-    fn complete_in_state(&self, state: &TransactionWriterState) -> TileGuard {
-        self.render(state).to_guard()
+    fn publishes_released(&self) -> bool {
+        true
     }
 }
 
@@ -10585,6 +10539,42 @@ mod tests {
             "the release reclaims a tick during the attempt"
         );
         assert_eq!(store_frontier(&completed), store_frontier(&begun));
+    }
+
+    #[test]
+    fn decision_positions_start_with_the_snapshot_and_include_rejections() {
+        let (store, _reader, _) = finished_counter();
+        let cell = store.fan.store().unwrap();
+        let producer = cell.write();
+        let producer = producer.as_transaction_store().unwrap();
+        let mut state = producer.state.lock().unwrap();
+        state.writer_terminal[0] = false;
+        let mut tile = state.breaker.offer();
+        let Tile::Store {
+            closures, attempts, ..
+        } = &mut tile
+        else {
+            panic!("a transaction store reports proposal outcomes")
+        };
+        *closures = crate::interpreter::StoreClosures::Uniform(crate::interpreter::StoreClosure {
+            terminal: false,
+            closed_keys: vec![],
+        });
+        *attempts = vec![None];
+        let decisions = StoreOutput::Decisions(0);
+        for position in 0..=2 {
+            if position > 0 {
+                set_test_outcome(&mut tile, position - 1, 0, false);
+            }
+            state.breaker.snapshot = Some(tile.clone());
+            assert_eq!(
+                decisions.complete(producer, &state),
+                TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(Value::UInt(
+                    position
+                )))),
+                "each rejected attempt advances the decision prefix once"
+            );
+        }
     }
 
     #[test]
