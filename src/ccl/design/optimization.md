@@ -818,6 +818,7 @@ when they read one side of the pair and leave the collection keys intact. The sc
 comparisons, Boolean operations, and arithmetic. Pushdown relies on error masks to discard faults
 on rows eliminated by pairing. Until those masks land, earlier evaluation can expose a runtime
 fault even when pairing produces no rows.
+
 If the body factors as `𝑏(𝑥, 𝑣) = ℎ(𝑥, 𝑞(𝑣))`, planning maps
 `𝑞` over the values of `𝐹(𝑥)` under their original keys and maps `ℎ` over the new pairs.
 For `sum([x + 1 for x in g]) + y`, `𝑞` maps the increment over the group and sums it,
