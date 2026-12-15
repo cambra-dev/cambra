@@ -4072,14 +4072,10 @@ fn store_key_extent(arms: Vec<(Label, Extent)>) -> Extent {
     ))
 }
 
-/// Build a [`Type::Txn`] transactional store: a multi-key [`CommitOperator`] wired in a cyclic
-/// [`FanOut`], one *fused* [`CommitWriter`] per writer (a slot of the shared store output). Each
-/// fused writer reads the cyclic store, runs its body — the ``let k₀ = p.0 in … let item = p.r in
-/// {writes, …}`` decision, whose input is the driver's tile — and appends a proposal of what it
-/// writes. A single writer is the degenerate case (no conflicts → no retries); ≥2 writers serialize
-/// through the operator with conflict + retry. A *fused* writer (not fanned) is load-bearing: a
-/// stateful sequencing producer cannot be fanned without desyncing its append-only proposal
-/// positions.
+/// Build a cyclic [`FanOut`] around the [`CommitOperator`] for a transactional store.
+/// Each driver captures one snapshot per attempt and supplies its values to the body.
+/// The writer submits the resulting writes with the original snapshot tick and item position.
+/// Each writer has one consumer because its proposal positions must stay in step with the driver.
 fn build_commit_store(
     keys: &[TransactKey],
     writers: &[WriterSite],
@@ -4115,8 +4111,8 @@ fn build_commit_store(
     let mut seed_ops: Vec<(Value, Arc<dyn TileOperator>)> = Vec::new();
     let continues = ctx.store_continues(keys, paths);
 
-    // The store-wide per-commit value extent types a *proposal's* read and write set
-    // cells (`proposal_stream_tiling`). One cell holds every key the writer touches, so
+    // The store-wide per-commit value extent types a *proposal's* write set
+    // cell (`proposal_stream_tiling`). It can hold a replacement for any key, so
     // the extent must describe them all: for a heterogeneous multi-key store
     // (`Cell(String)` + `Cell(Int)`) it is the union of the distinct per-key
     // extents, not whichever key was iterated last. A homogeneous store collapses the
@@ -4262,12 +4258,17 @@ fn build_commit_store(
             .collect()
     });
     let fans: Vec<_> = reply_taps.iter().map(TransactionReplies::fan).collect();
-    let commit = CommitOperator::with_seed_ops(seed_ops, store_values, writer_write_keys)
-        .with_completion_keys(completion)
-        .with_taps(
-            reply_taps.clone(),
-            fans.iter().map(|fan| fan.output()).collect(),
-        );
+    let read_keys: Vec<Vec<Value>> = writers
+        .iter()
+        .map(|w| w.read_keys.iter().map(runtime_key).collect())
+        .collect();
+    let commit =
+        CommitOperator::with_seed_ops(seed_ops, store_values, read_keys.clone(), writer_write_keys)
+            .with_completion_keys(completion)
+            .with_taps(
+                reply_taps.clone(),
+                fans.iter().map(|fan| fan.output()).collect(),
+            );
     let setters: Vec<_> = (0..writers.len())
         .map(|k| (commit.writer_input_setter(k), commit.finished_setter(k)))
         .collect();
@@ -4359,8 +4360,8 @@ fn build_commit_store(
                 .current_recurrence_slot(),
             writer,
             source_op,
-            w.read_keys.iter().map(runtime_key).collect(),
-            read_extents,
+            read_keys[writer].clone(),
+            read_extents.clone(),
             item_extent,
             drive_resume,
         );
@@ -4412,10 +4413,9 @@ fn build_commit_store(
             );
             tap_fields.push(field);
         }
-        let writer = CommitWriter::new(
+        let proposals = CommitWriter::new(
             body_op,
             driver_fan.slot(),
-            w.read_keys.iter().map(runtime_key).collect(),
             write_keys,
             tap_fields.iter().map(Label::runtime_key).collect(),
             key_extent.clone(),
@@ -4429,7 +4429,7 @@ fn build_commit_store(
                 .transpose()?,
             None => None,
         };
-        let writer = writer.with_entry_accesses(entries);
+        let writer = proposals.with_entry_accesses(entries, &read_keys[writer], &read_extents);
         set_writer(Arc::new(writer));
     }
 
