@@ -85,7 +85,7 @@ impl DoneNotifier {
 pub struct SinkConsumer {
     /// The compiled responses producer, filled in after subscribe returns.
     producer: ProducerSlot,
-    /// The sink that receives completed packages and the final terminal tile.
+    /// The sink that receives completed morsels and the final terminal tile.
     sink: SinkOutput,
     done: DoneNotifier,
     /// Whether [`complete`](Self::complete) has run, which signals `done` at most once.
@@ -207,8 +207,8 @@ pub(crate) fn live_rows(mut tile: Tile) -> Tile {
     tile
 }
 
-/// The empty tile that closes collection levels after every sink package has been consumed.
-/// A scalar main already received its value in a package, so this tile adds nothing to it.
+/// The empty tile that closes collection levels after every sink morsel has been consumed.
+/// A scalar main already received its value in a morsel, so this tile adds nothing to it.
 pub(crate) fn terminal_at_finish(producer: &dyn TileProducer, _output: &SinkOutput) -> Tile {
     let tiling = producer.tiling();
     #[cfg(debug_assertions)]
