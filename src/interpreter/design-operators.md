@@ -1075,7 +1075,7 @@ is detected per thread: `notify_shared` marks a `SharedConsumer` as being notifi
 thread, and a notification that reaches a marked consumer calls `Landing::reentered` instead of
 notifying it.
 
-Direct reads schedule no continuation. Dispatcher packages advance execution.
+Direct reads schedule no continuation. Dispatcher morsels advance execution.
 `release` declares which values a reader no longer needs; it does not announce new input.
 
 A store also announces the keys whose writers have all finished. Final-read routes declare the
@@ -1148,7 +1148,7 @@ terminal output and signals completion after every pipeline finishes.
 
 ## Pipeline breakers
 
-A pipeline breaker is the end of a pipeline: it consumes the pipeline's work packages into state of
+A pipeline breaker is the end of a pipeline: it consumes the pipeline's morsels into state of
 its own. `Breaker` (`src/interpreter/tile_operators/mod.rs`) is what the dispatcher drives:
 `consume_impl`, `input_tiling`, `input_released`, `inputs`, `as_producer` and `finish`. A breaker
 consumes one input per pipeline it is the breaker of: `inputs` answers how many, one but for a
@@ -1165,7 +1165,7 @@ the placement of the entry at an input, which a planner sets to that input's pip
 |---|---|
 | `consume_impl(input, guard)` | Pulls the input `input` at `guard`, a guard of the tiling the input answers, merges the answer into the breaker's state, and releases the input at the guard the answer states once it has taken delivery of the answer. The caller handles no tile. |
 | `as_producer()` | The breaker as a `BreakingProducer`, or `None` for a breaker that is no producer. |
-| `finish(input, pushes)` | Finishes once the pipeline has consumed every package and nothing more can be queued for it, the breaker's last call. The default pushes, through `as_producer`, what the breaker holds and no push named before, one morsel of its outermost keys per work package, through its consumer to the pipelines that read it; a breaker that is no producer pushes nothing. An empty guard pushes nothing. It wakes no one. |
+| `finish(input, pushes)` | Finishes once the pipeline has consumed every morsel and nothing more can be queued for it, the breaker's last call. The default pushes, through `as_producer`, what the breaker holds and no push named before, in morsels of its outermost keys, through its consumer to the pipelines that read it; a breaker that is no producer pushes nothing. An empty guard pushes nothing. It wakes no one. |
 | `morsels(guard, rows)` | Partitions a pushed guard, targeting `rows` held keys where the shape supports cutting. Other shapes remain whole. |
 | `pushes_while_consuming()` | Whether newly complete output may be published after each consume rather than waiting for the pipeline to finish. The default answers `true`. |
 | `get_impl(guard)` | A placed breaker answers from the state `consume_impl` built and pulls nothing. An inline breaker may read its input within the containing pipeline. A debug build's `get` wrapper panics on a pull that starts while a breaker answering from its state is the innermost pull in progress (`TileProducer::answers_from_state`). |
@@ -1190,7 +1190,7 @@ after the first panics naming the gap instead of answering a smaller or larger r
 
 ### Memo
 
-A memo answers every pull from its cache. `consume_impl` reads its input at the package's guard,
+A memo answers every pull from its cache. `consume_impl` reads its input at the morsel's guard,
 inserts each new keyed value once, and releases the region the answer states complete. An open
 parent can gain new children. Debug builds check that each completed key receives a payload only
 once, even across deliveries. A close can extend the completion statement without adding a value. A
@@ -1313,7 +1313,7 @@ decided. `StoreDenseRead` answers every decided position its reader has not rele
 reads no more and removes nothing from the store tile; a nested store's offer cuts the rows its
 readers released ([Induction pipelines](design-dispatcher.md#induction-pipelines)). A consuming store answers a pull from its
 snapshot. Its first consume opens it, and a pull before that answers the unopened store, which
-states nothing final. The store advances when its pipeline consumes a package. A transaction
+states nothing final. The store advances when its pipeline consumes a morsel. A transaction
 store's writers decide only against a tile it published.
 
 An induction store releases its body whole once every decision is stepped and the body is terminal
@@ -2751,7 +2751,7 @@ Memo caches, aggregate accumulators, and map-aggregate group state use canonical
 Their immutable `consume_impl` reads the existing input, integrates the received tile into
 shared state, drops its output lock, and releases consumed input through native `release(&self)`.
 Each claimant calls the shared breaker directly and lands its buffered publications before
-acknowledging the package.
+acknowledging the morsel.
 
 There is no producer-wide lock around `get` or `release`. Shared caches, accumulated obsolete
 guards, correlations and read validation history synchronize their own state. Reads obtain owned

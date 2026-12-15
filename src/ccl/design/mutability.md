@@ -1613,7 +1613,7 @@ writes of a loop variable, such as the `n` in `n := n + r`, needs no snapshot:
 `partition_txn_by_domain` moves that write out of the block, onto the loop just after it, and the
 read moves with it.
 
-The writer pipeline waits for the pipelines that produce the broadcast value. Dispatcher packages
+The writer pipeline waits for the pipelines that produce the broadcast value. Dispatcher morsels
 advance the sibling loop and publish its final value before the transaction body reads it. A live
 sibling source leaves the dependent work pending until that source decides the required region.
 No read advances the sibling store, and no deferred wakeup schedules another attempt.

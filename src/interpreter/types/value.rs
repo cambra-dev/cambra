@@ -782,7 +782,7 @@ impl Value {
     /// This value with every collection's bindings in key order, at every depth.
     ///
     /// A collection is a map from its keys, so the order of its bindings states nothing. A sink
-    /// fed by several workers merges each package's answer in the order the packages land, so a
+    /// fed by several workers merges each morsel's answer in the order the morsels land, so a
     /// reader of the output takes it in key order. A collection whose keys do not compare with
     /// one another keeps its order ([`keys_compare`]).
     pub fn in_key_order(self) -> Value {
