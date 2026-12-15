@@ -1105,7 +1105,7 @@ impl UncurryProducer {
 ///   the answer is the mask over them.
 /// - **A collection over the input's levels down to the masked one, with `Bool` beneath.**
 ///   Its innermost values are one boolean per key of the masked level, so they are the mask
-///   over it: [`Tile::retain_keys`] drops entries from each row's group and leaves every
+///   over it: [`Tile::remove_except`] drops entries from each row's group and leaves every
 ///   level above standing. Beneath the outermost level the survivors differ from row to
 ///   row, which is what a correlated filter and a per-group filter
 ///   (`sum([s.amount for s in g if s.qty > 2])` over a `groupby`) need.
@@ -1160,7 +1160,7 @@ impl<S> FilterPredicate<S> {
         }
         // A whole column can still be empty while its keys are already present.
         if codomain.rows() == 0 {
-            collection.retain_keys(&vec![false; keys]);
+            collection.remove_except(&vec![false; keys]);
             return;
         }
         if !codomain.is_complete_column() {
@@ -1172,14 +1172,14 @@ impl<S> FilterPredicate<S> {
                 Self::Stream(_) => unreachable!("a stream predicate answers on its own"),
             }
             if ready.contains(&false) {
-                collection.retain_keys(&ready);
+                collection.remove_except(&ready);
                 if !ready.contains(&true) {
                     return;
                 }
             }
         }
         let mask = self.mask(collection.deepest_values());
-        collection.retain_keys(&mask);
+        collection.remove_except(&mask);
     }
 
     /// One answer per row of `column`, the input's values beneath the masked level. Panics on
@@ -1523,14 +1523,14 @@ impl FilterProducer {
                         .as_bools()
                         .unwrap_or_else(|| panic!("Expected boolean mask"));
                     let mut output = input;
-                    output.reject_keys(mask);
+                    output.mark_deleted_except(mask);
                     output
                 }
                 _ => panic!("Filter predicate is not a function"),
             },
             // The predicate is a collection over the input's levels down to the masked one,
             // so its innermost values are one boolean per key there, in key order — the mask
-            // `retain_keys` takes, which re-offsets the groups a filter shortens.
+            // `remove_except` takes, which re-offsets the groups a filter shortens.
             (pred @ Tile::DataFunction { .. }, mut input @ Tile::DataFunction { .. }) => {
                 let Tile::DataFunction {
                     domain: pred_keys, ..
@@ -1546,7 +1546,7 @@ impl FilterProducer {
                 };
                 // An input with nothing in it is already filtered — the predicate keeps
                 // answering for entries whose rows have been handed on. A fast path:
-                // `retain_answered` hands an empty input back unchanged too.
+                // `filter_by_path_answers` hands an empty input back unchanged too.
                 if keys.is_empty() {
                     return input;
                 }
@@ -1563,18 +1563,18 @@ impl FilterProducer {
                 // cartesian product gives every row the same inner keys, so the masked level's
                 // column alone would pass a predicate one row ahead of the input; the levels
                 // down to it, groups and keys, do not. Equal levels hold equal paths, and
-                // unequal levels over equal paths fall to `retain_answered`, which masks them
-                // alike, so the paths are built only when the levels differ.
+                // unequal levels over equal paths fall to `filter_by_path_answers`, which masks
+                // them alike, so the paths are built only when the levels differ.
                 let depth = self.level.index() + 1;
                 let same_levels = (input.key_levels().into_iter().take(depth))
                     .eq(pred.key_levels().into_iter().take(depth));
                 if same_levels {
-                    input.values_at_mut(self.level).retain_keys(answers);
+                    input.values_at_mut(self.level).remove_except(answers);
                     return input;
                 }
                 let input_paths = input.row_paths_at(depth);
                 let pred_paths = pred.row_paths_at(depth);
-                retain_answered(&mut input, self.level, &input_paths, &pred_paths, answers);
+                filter_by_path_answers(&mut input, self.level, &input_paths, &pred_paths, answers);
                 input
             }
             _ => panic!("Invalid Filter input tiles"),
@@ -1585,16 +1585,15 @@ impl FilterProducer {
 /// Mask `input`'s entries at `level` by the predicate's answer at the same path, where the
 /// two sides hold different entries.
 ///
-/// Each side is pulled from its own branch of the pairs, so either may have reached entries
-/// the other has not. An answered entry keeps or drops by its own answer. An entry the
-/// predicate has not answered yet is withheld ([`Tile::withhold`]): it arrives beneath the
-/// same row once answered.
-/// An answer for an entry the input has not reached waits in the predicate, which the filter
-/// releases only by what its output hands on (`predicate_release`).
+/// Each side is pulled from its own branch of the pairs, so either may have reached entries the
+/// other has not. An answered entry keeps or drops by its own answer. An entry the predicate has
+/// not answered yet is withheld ([`Tile::remove_except_reopening`]): it arrives beneath the same
+/// row once answered. An answer for an entry the input has not reached waits in the predicate,
+/// which the filter releases only by what its output hands on (`predicate_release`).
 ///
 /// Each input path looks its answer up by path, so a pull is linear in the two sides however
 /// many entries are undecided.
-fn retain_answered(
+fn filter_by_path_answers(
     input: &mut Tile,
     level: CurryLevel,
     input_paths: &[Vec<Value>],
@@ -1621,7 +1620,7 @@ fn retain_answered(
             None => {}
         }
     }
-    input.withhold(level, &keep, &withheld);
+    input.remove_except_reopening(level, &keep, &withheld);
 }
 
 /// What a filter's predicate no longer needs, given the release `guard` of the filter's
@@ -1772,7 +1771,7 @@ impl TileProducer for RestrictProducer {
                     domain_predicate,
                     deleted,
                 );
-                output.reject_keys(mask);
+                output.mark_deleted_except(mask);
                 output
             }
             _ => panic!("Restrict: predicate must produce a DataFunction tile"),
@@ -1855,7 +1854,7 @@ fn pair_one_level(outer: &Tile, inner: &Tile, second: Paired) -> Tile {
         kept[*r] = true;
     }
     let mut emitted = outer.clone();
-    emitted.retain_keys(&kept);
+    emitted.remove_except(&kept);
     // A row is complete once nothing more arrives beneath it, which takes both sides: the
     // enclosing row, and that row's collection on the inner side. The outer side's
     // statement alone calls a row complete whose inner collection has not arrived, and a
@@ -2962,7 +2961,7 @@ mod tests {
             [0].into_iter().collect(),
         );
         let paths = input.paths_at(CurryLevel::OUTERMOST);
-        retain_answered(
+        filter_by_path_answers(
             &mut input,
             CurryLevel::OUTERMOST,
             &paths,

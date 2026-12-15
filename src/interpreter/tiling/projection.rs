@@ -1888,7 +1888,7 @@ impl Tile {
                     .map(|(path, child)| selected.contains_path(path) || child)
                     .collect();
                 if keep.contains(&false) {
-                    tile.retain_keys(&keep);
+                    tile.remove_except(&keep);
                 }
                 // An existing parent still holds the selected collection if its group is empty.
                 let addressed = guard.map_or(Predicate::False, TileGuard::touched_keys);

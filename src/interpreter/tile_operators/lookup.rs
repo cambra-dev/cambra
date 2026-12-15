@@ -327,11 +327,12 @@ fn answer_in_run(
 /// A stream of keys answered against `coll`, one option per key where the key sits: the
 /// keys' own levels, with the answer in place of each key.
 ///
-/// **What the collection has decided goes out now.** A key it has not decided yet is
-/// withheld from its group rather than holding the group back ([`Tile::withhold`]): the
-/// groups re-offset, the levels above keep their rows, and no level calls the key's path
-/// complete, since a row missing a key will gain it. A consumer releases what it has taken by path (`Tile::to_guard`), so a row
-/// delivered in part is released in part and the rest arrives beneath it later.
+/// **What the collection has decided goes out now.** A key it has not decided yet is withheld from
+/// its group rather than holding the group back ([`Tile::remove_except_reopening`]): the groups
+/// re-offset, the levels above keep their rows, and no level calls the key's path complete, since a
+/// row missing a key will gain it. A consumer releases what it has taken by path
+/// (`Tile::to_guard`), so a row delivered in part is released in part and the rest arrives beneath
+/// it later.
 fn answer_key_stream(keys: &Tile, coll: &Tile, out_extent: &Extent) -> Tile {
     let depth = keys
         .innermost_depth()
@@ -352,7 +353,7 @@ fn answer_key_stream(keys: &Tile, coll: &Tile, out_extent: &Extent) -> Tile {
             .filter(|(_, answer)| answer.is_none())
             .map(|(path, _)| path.as_slice())
             .collect();
-        out.withhold(CurryLevel::new(depth), &decided, &withheld);
+        out.remove_except_reopening(CurryLevel::new(depth), &decided, &withheld);
     }
     *out.deepest_values_mut() =
         Tile::from_values(answers.into_iter().flatten().collect(), out_extent);
@@ -508,7 +509,7 @@ impl CheckedLookupProducer {
         // answered, an empty collection where a stream of them is.
         let empty = self.tiling().empty_tile();
         // Every leg is searched by position, and a release or a filter marks rows deleted rather
-        // than removing them (`Tile::remove_guarded`, `Tile::reject_keys`), so a tile still
+        // than removing them (`Tile::remove_guarded`, `Tile::mark_deleted_except`), so a tile still
         // carrying deletions answers a released or filtered-out key as present. Compacting drops
         // those rows and clears the bitset, which is also what leaves the answer with no
         // deletions of its own. A dropped row needs no release of its own ([`compact_answer`]):
@@ -876,7 +877,7 @@ impl TileProducer for LookupProducer {
                 .filter(|(_, pending)| **pending)
                 .map(|(path, _)| path.as_slice())
                 .collect();
-            tile.withhold(rows_level, &keep, &withheld);
+            tile.remove_except_reopening(rows_level, &keep, &withheld);
         }
         tile.replace_values_at(self.level, value);
         tile.restrict_to(&projection, self.tiling());
@@ -1133,7 +1134,7 @@ mod tests {
             Predicate::False,
             BitSet::new(),
         );
-        keys.reject_keys(&[true, false, true]);
+        keys.mark_deleted_except(&[true, false, true]);
         (
             keys,
             Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::cells(int())),
@@ -1198,7 +1199,7 @@ mod tests {
                 Predicate::False,
                 BitSet::new(),
             );
-            pairs.reject_keys(&[true, false, true]);
+            pairs.mark_deleted_except(&[true, false, true]);
             let tiling = answer_tiling(
                 &Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::cells(int())),
                 option_of_int(),
