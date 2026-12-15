@@ -6,10 +6,16 @@
 
 use serde::{Serialize, de::DeserializeOwned};
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "keyed producers follow the storage change")
+)]
+pub(crate) mod parts;
+
 /// The version of the encoding [`encode`] writes, its first byte. A change to a checkpointed
 /// type's serialized shape changes it, and [`decode`] refuses any other. Its high bit marks a
 /// build with debug assertions, whose checkpoints hold fields a release build's do not.
-const FORMAT: u8 = 12 | if cfg!(debug_assertions) { 0x80 } else { 0 };
+const FORMAT: u8 = 13 | if cfg!(debug_assertions) { 0x80 } else { 0 };
 
 /// Encode `state`, which the breaker `breaker` copies out, as its checkpoint's bytes: the
 /// [`FORMAT`] byte, then `state` in postcard.
@@ -101,15 +107,40 @@ impl Reservation {
 }
 /// A group obtains every reservation before detaching its first value.
 /// The encoded result is independent of every guard and live producer.
-pub type Reserved<'a> = Box<dyn Fn() -> Detached + 'a>;
-pub type Detached = Box<dyn FnOnce() -> (Vec<u8>, Vec<u8>) + Send>;
+pub type Reserved<'a> = Box<dyn FnMut() -> Detached + 'a>;
+pub type Detached = Box<dyn FnOnce() -> Snapshot + Send>;
+
+/// Encoding runs after every reservation has been dropped. Point changes
+/// follow range removals within the same atomic batch.
+pub struct Snapshot {
+    pub(crate) state: Vec<u8>,
+    pub(crate) guards: Vec<u8>,
+    pub(crate) parts: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    pub(crate) ranges: Vec<std::ops::RangeInclusive<Vec<u8>>>,
+}
+
+#[cfg(test)]
+impl Snapshot {
+    pub(crate) fn whole(self) -> (Vec<u8>, Vec<u8>) {
+        assert!(
+            self.parts.is_empty() && self.ranges.is_empty(),
+            "a whole-state test frame must preserve every checkpoint part"
+        );
+        (self.state, self.guards)
+    }
+}
 
 pub fn detach<T: Serialize + Send + 'static>(
     name: String,
     state: T,
     inputs: Vec<crate::interpreter::TileGuard>,
 ) -> Detached {
-    Box::new(move || (encode(&name, &state), encode("input guards", &inputs)))
+    Box::new(move || Snapshot {
+        state: encode(&name, &state),
+        guards: encode("input guards", &inputs),
+        parts: Vec::new(),
+        ranges: Vec::new(),
+    })
 }
 
 /// Borrow a store and its participating breakers without waiting on the cycle.
@@ -124,10 +155,10 @@ pub(crate) fn detach_group(
         .iter()
         .map(|h| &**h)
         .chain(std::iter::once(store.as_breaking()?));
-    let reserved = members
+    let mut reserved = members
         .map(|p| p.reserve_checkpoint(Reservation::Group))
         .collect::<Option<Vec<_>>>()?;
-    Some(reserved.iter().map(|copy| copy()).collect())
+    Some(reserved.iter_mut().map(|copy| copy()).collect())
 }
 
 #[cfg(test)]
