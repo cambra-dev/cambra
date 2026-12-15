@@ -3125,10 +3125,8 @@ struct InductionState {
     /// Per accumulator key, the per-row seed stream. An induction store with no rows above it has
     /// one row, the empty path, so its seed arrives there.
     seed_producers: Vec<(Value, Box<dyn TileProducer>)>,
-    /// What the body says is complete, one predicate per level of its decision stream,
-    /// outermost first: the row levels above the stores, then the positions within one. The
-    /// drive is what knows, from its source; the store carries it to the read. An induction store
-    /// with no rows above it has the one entry — its positions.
+    /// Completion at each level of the decision stream, outermost first. Stores
+    /// retain the positions they stepped alongside the completion reported by the body.
     complete_rows: Vec<Predicate>,
     /// One engine per store, nested one level per collection level above it. An induction store
     /// with no rows above it is [`Engines::Store`]; a nested one is [`Engines::Rows`],
@@ -3419,6 +3417,22 @@ impl InductionStoreProducer {
                 Some(&inner),
                 "a step at position {inner} advances the row's watermark to it"
             );
+            // The body can omit the entire released prefix on the next pull, including
+            // gaps before the first key. Keep the same prefix within this row so a later
+            // statement about the suffix can close it.
+            let Tiling::Store { domain, .. } = self.tiling().values_at(CurryLevel::new(row.len()))
+            else {
+                unreachable!("the enclosing row selects an induction store")
+            };
+            let prefix = Predicate::qualified(
+                Predicate::exactly(&row),
+                Predicate::at_or_below_in(inner.value().clone(), domain),
+            );
+            let positions = state
+                .complete_rows
+                .last_mut()
+                .expect("a store has positions");
+            *positions = positions.union(&prefix);
         }
         // Reclaim the decisions just consumed. This release travels back through
         // the body to the driver, which compacts its emitted window and releases
@@ -3471,6 +3485,7 @@ impl InductionStoreProducer {
             let whole = state.complete_rows[level + 1].rows_whole_beneath();
             state.complete_rows[level] = state.complete_rows[level].union(&whole);
         }
+        state.complete_rows[0].close_over_tags(state.body_producer.tiling());
         // Reading a terminal body stream as "the whole extent is decided" rests on the loop
         // above having consumed all of it. That loop stops at the first position it cannot
         // decode as a decision, so a terminal stream with an undecodable row and decisions
@@ -3576,11 +3591,12 @@ impl InductionStoreProducer {
                 producer.release(producer.tiling().universal_guard());
             }
         }
-        // A finite input's last consumed prefix closes its release to the whole extent.
-        // That release settles every decision even when the last tile states only the prefix.
-        if seeds_complete && state.body_producer.obsolete_guard().is_universal() {
-            state.complete_rows.fill(Predicate::True);
-        }
+        debug_assert!(
+            !seeds_complete
+                || !state.body_producer.obsolete_guard().is_universal()
+                || state.complete_rows[0].is_true(),
+            "an induction store with complete seeds and a fully released body has settled every row"
+        );
         self.render_store(state)
     }
 
@@ -9172,6 +9188,62 @@ mod tests {
             F_WRITES.runtime_key(),
             Value::Record(HashMap::from([(SmolStr::from(key), write)])),
         )]))
+    }
+
+    /// Each pull states only the current position. Once the first position is
+    /// released, the store needs its own prefix to close the two-tag domain.
+    #[test]
+    fn an_induction_store_closes_on_the_last_tag_without_a_terminal_body() {
+        use crate::interpreter::tile_operators::test_helpers::NotifyingOp;
+
+        let domain = Extent::Union(TagMap::from_positional(vec![
+            Extent::Base(BaseType::Unit);
+            2
+        ]));
+        let decisions = decision_extent("acc");
+        let tiling = Tiling::data_function(domain.clone(), Tiling::cells(decisions.clone()));
+        let (body, _, current, _) = NotifyingOp::scripted(tiling.empty_tile(), tiling);
+        let seed = Arc::new(Constant::new(int(0), value_extent()));
+        let store = InductionStore::new(
+            vec![(acct("acc"), seed)],
+            vec![acct("acc")],
+            Vec::new(),
+            full_store_tiling(domain.clone(), store_values(&["acc"])),
+            None,
+        );
+        store.body_input_setter()(Arc::new(body));
+        let fan = Arc::new(FanOut::new_cyclic(Arc::new(store)));
+        let op = fan.slot();
+        let reader = op.clone().subscribe(
+            op.tiling().universal_guard(),
+            Box::new(|| {}),
+            &mut SubscribeContext::new(),
+        );
+        for (index, value) in [(0, 7), (1, 11)] {
+            let key = Value::Union {
+                tag: FieldKey::Index(index),
+                inner: Box::new(Value::Unit),
+            };
+            let point = Predicate::point(key.clone());
+            let tile = Tile::data_function(
+                Tile::from_values(vec![key], &domain),
+                Box::new(Tile::from_values(
+                    vec![decision_value("acc", Some(int(value)))],
+                    &decisions,
+                )),
+                point.clone(),
+                BitSet::new(),
+            );
+            assert!(!tile.is_terminal());
+            *current.write().unwrap() = tile;
+            consume_input(&fan, 0, TileGuard::Function(FunctionGuard::Domain(point)));
+            let result = reader.get(reader.tiling().universal_guard());
+            assert_eq!(result.is_terminal(), index == 1);
+            assert_eq!(
+                store_current(&result, &acct("acc")).map(|(_, v)| v),
+                Some(int(value))
+            );
+        }
     }
 
     /// A single-key decision body: over its `(read, item)` input (a driver's tile), writes
