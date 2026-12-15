@@ -1241,6 +1241,26 @@ const TAKE: &str = indoc! {"
         t::take(a, n)
 "};
 
+/// [`TAKE`] with an instance that writes state: the root cell its call passes by reference. An
+/// instance reaches no variable of its module, so the caller's is its argument.
+const TAKE_STATE: &str = indoc! {"
+    stock: Cell(Int) := 10
+    type Box = Int
+
+    trait Take(T):
+        Writes <: Effect
+        def take(t: T, s: Ref(Int), n: Int) => Int requires ReadCell(*) causes RunTransaction, Writes
+
+    instance Take(Box):
+        def take(t, s, n):
+            with begin():
+                *s := *s - n
+            n
+
+    def generic(T, a: T, s: Ref(Int), n: Int) requires t: Take(T) causes only RunTransaction, t::Writes:
+        t::take(a, s, n)
+"};
+
 /// A checked module prints a trait's associated effect types and its functions' clauses, and a
 /// requirement by the name its associated effect type is read through. What an instance's
 /// function causes that its signature lists is the signature's, so it does not reach the
@@ -1300,6 +1320,72 @@ fn an_operator_instance_beyond_its_signature_is_refused_at_the_call() {
     );
     assert!(!errors.contains("associated type"), "{errors}");
     assert!(!errors.contains("main.cambra:1:1"), "{errors}");
+}
+
+/// A trait whose signature takes a `Ref(Int)` takes a reference in the default realm, which its
+/// interface line and a definition calling it state.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+fn a_checked_module_prints_a_trait_that_writes_through_a_reference() {
+    let interface = interface_of(indoc! {"
+        pub type Box = Int
+        pub trait Take(T):
+            Writes <: Effect except RunTransaction
+            def take(t: T, s: Ref(Int), n: Int) => Int requires ReadCell(*) causes RunTransaction, Writes
+        instance Take(Box):
+            def take(t, s, n):
+                with begin():
+                    *s := *s - n
+                n
+        pub def generic(T, a: T, s: Ref(Int), n: Int) requires t: Take(T):
+            t::take(a, s, n)
+    "});
+    assert_eq!(
+        interface,
+        indoc! {"
+            module main
+            pub type Box = Int
+            pub trait Take(T):
+                Writes <: Effect except RunTransaction
+                take: (T, Ref(Int; _), Int) => Int requires ReadCell(*) causes RunTransaction, Writes
+            pub generic: forall (T, A) (T, Ref(Int; A), Int) => Int requires t: Take(T), ReadCell(*) causes RunTransaction, t::Writes
+        "}
+    );
+}
+
+/// A trait whose signature takes `Ref(Int)` takes a reference in the default realm, so a caller
+/// passing one in another realm is refused at its own call, against the library's signature,
+/// and nothing inside the library is blamed.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+fn a_reference_in_another_realm_is_refused_at_the_callers_call() {
+    let lib = indoc! {"
+        pub type Box = Int
+        pub trait Take(T):
+            Writes <: Effect
+            def take(t: T, s: Ref(Int), n: Int) => Int requires ReadCell(*) causes RunTransaction, Writes
+        instance Take(Box):
+            def take(t, s, n):
+                with begin():
+                    *s := *s - n
+                n
+        pub def generic(T, a: T, s: Ref(Int), n: Int) requires t: Take(T):
+            t::take(a, s, n)
+    "};
+    let root = indoc! {"
+        import std::txn
+        import lib
+        type Billing = {}
+        instance txn::Realm(Billing)
+        stock: Cell(Int, Billing) := 10
+        lib::generic(lib::Box::new(1), ref(stock), 3)
+    "};
+    let errors = super::modules::compile_errors(&program(root, &[("lib", lib)]));
+    assert!(
+        errors.contains("expected std::txn::Default, found Billing"),
+        "{errors}"
+    );
+    assert!(!errors.contains("lib.cambra"), "{errors}");
 }
 
 /// An unnamed requirement's associated effect type is named through a binder printing picks, so
@@ -1370,6 +1456,46 @@ fn a_trait_call_does_what_its_instance_does(#[case] code: &str, #[case] needle: 
     assert!(errors.contains(needle), "{errors}");
 }
 
+/// [`a_trait_call_does_what_its_instance_does`] for an instance that writes the cell its call
+/// passes by reference.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::a_call_at_an_instance(
+    indoc! {"
+        def direct(n: Int) causes only RunTransaction:
+            summon(Take(Box))::take(Box::new(1), ref(stock), n)
+    "},
+    "this has `WriteCell("
+)]
+#[case::a_call_through_a_requirement(
+    indoc! {"
+        def through(n: Int) causes only RunTransaction:
+            generic(Box::new(1), ref(stock), n)
+    "},
+    "this has `WriteCell("
+)]
+#[case::a_call_through_an_inferred_requirement(
+    indoc! {"
+        def inferred(a, s: Ref(Int), n: Int):
+            summon(Take(_))::take(a, s, n)
+        def through_inferred(n: Int) causes only RunTransaction:
+            inferred(Box::new(1), ref(stock), n)
+    "},
+    "this has `WriteCell("
+)]
+#[case::a_requirement_beyond_its_bound(
+    indoc! {"
+        def narrow(T, a: T, s: Ref(Int), n: Int) requires t: Take(T) causes only RunTransaction:
+            t::take(a, s, n)
+    "},
+    "this has `t::Writes`, which the definition's clause"
+)]
+fn a_trait_call_writes_what_its_instance_writes(#[case] code: &str, #[case] needle: &str) {
+    let errors =
+        super::modules::compile_errors(&program(&format!("{TAKE_STATE}\n{code}\n0\n"), &[]));
+    assert!(errors.contains(needle), "{errors}");
+}
+
 /// A module whose `inferred` leaves its `Take` requirement to inference, and an instance that
 /// does nothing; the root declares another that commits.
 const INFERRED_LIB: &str = indoc! {"
@@ -1436,6 +1562,64 @@ fn an_inferred_requirement_does_what_each_use_selects(
     }
 }
 
+/// [`INFERRED_LIB`] with a function that takes a reference: the committing instance writes it.
+const INFERRED_STATE_LIB: &str = indoc! {"
+    pub type Pure = Int
+    pub trait Take(T):
+        Writes <: Effect
+        def take(t: T, s: Ref(Int), n: Int) => Int requires ReadCell(*) causes Writes
+    instance Take(Pure):
+        def take(t, s, n):
+            n
+    pub def inferred(a, s: Ref(Int), n: Int):
+        summon(Take(_))::take(a, s, n)
+"};
+
+/// [`an_inferred_requirement_does_what_each_use_selects`] for an instance that writes the cell
+/// its use passes by reference.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::the_pure_instance("lib::Pure::new(1)", None)]
+#[case::the_committing_instance(
+    "Box::new(1)",
+    Some("this has `RunTransaction`, which the definition's clause")
+)]
+fn an_inferred_requirement_writes_what_each_use_selects(
+    #[case] argument: &str,
+    #[case] refused: Option<&str>,
+) {
+    let interface = interface_of(INFERRED_STATE_LIB);
+    assert!(
+        interface.contains(
+            "pub inferred: forall (A, B) (A, Ref(Int; B), Int) => Int requires r: Take(A), \
+             ReadCell(*) causes r::Writes"
+        ),
+        "{interface}"
+    );
+    let root = format!(
+        "{}    lib::inferred({argument}, ref(stock), n)\nvia(3)\n",
+        indoc! {"
+            import lib
+            stock: Cell(Int) := 10
+            type Box = Int
+            instance lib::Take(Box):
+                def take(t, s, n):
+                    with begin():
+                        *s := *s - n
+                    n
+            def via(n: Int) causes only WriteCell(*):
+        "}
+    );
+    let loaded = program(&root, &[("lib", INFERRED_STATE_LIB)]);
+    match refused {
+        None => super::helpers::check_program_scalar(&loaded, Value::int(3)),
+        Some(needle) => {
+            let errors = super::modules::compile_errors(&loaded);
+            assert!(errors.contains(needle), "{errors}");
+        }
+    }
+}
+
 /// A program calling an instance whose function causes an associated effect, directly and through a
 /// requirement, compiles and runs.
 #[rstest]
@@ -1445,6 +1629,19 @@ fn an_inferred_requirement_does_what_each_use_selects(
 fn a_trait_with_an_associated_effect_runs(#[case] call: &str) {
     super::helpers::check_program_scalar(
         &program(&format!("{TAKE}\n{call}\n"), &[]),
+        Value::int(3),
+    );
+}
+
+/// A program calling an instance that writes the cell its call passes by reference, directly
+/// and through a requirement, compiles and runs.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::directly("summon(Take(Box))::take(Box::new(1), ref(stock), 3)")]
+#[case::through_a_requirement("generic(Box::new(1), ref(stock), 3)")]
+fn a_trait_whose_instance_writes_state_runs(#[case] call: &str) {
+    super::helpers::check_program_scalar(
+        &program(&format!("{TAKE_STATE}\n{call}\n"), &[]),
         Value::int(3),
     );
 }
@@ -1463,6 +1660,19 @@ fn a_trait_with_an_associated_effect_runs(#[case] call: &str) {
         instance Take(Box):
             def take(t, n):
                 commit(n)
+    "},
+    "this has `RunTransaction`, which the trait's signature does not list"
+)]
+#[case::an_instance_writing_through_a_reference_beyond_its_signature(
+    indoc! {"
+        type Box = Int
+        trait Take(T):
+            def take(t: T, s: Ref(Int), n: Int) => Int requires ReadCell(*) causes WriteCell(*)
+        instance Take(Box):
+            def take(t, s, n):
+                with begin():
+                    *s := *s - n
+                n
     "},
     "this has `RunTransaction`, which the trait's signature does not list"
 )]
@@ -2372,6 +2582,22 @@ fn a_read_is_its_mentions_effect() {
                 n
         pub def run_take(n: Int) => Int:
             summon(Take(Box))::take(Box::new(1), n)
+    "},
+    "pub run_take: Int => Int requires ReadCell(*) causes RunTransaction, WriteCell(*)"
+)]
+#[case::a_trait_signature_taking_a_reference(
+    indoc! {"
+        stock: Cell(Int) := 10
+        type Box = Int
+        trait Take(T):
+            def take(t: T, s: Ref(Int), n: Int) => Int requires ReadCell(*) causes WriteCell(*), RunTransaction
+        instance Take(Box):
+            def take(t, s, n):
+                with begin():
+                    *s := *s - n
+                n
+        pub def run_take(n: Int) => Int:
+            summon(Take(Box))::take(Box::new(1), ref(stock), n)
     "},
     "pub run_take: Int => Int requires ReadCell(*) causes RunTransaction, WriteCell(*)"
 )]

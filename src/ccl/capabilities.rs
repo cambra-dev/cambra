@@ -961,7 +961,10 @@ pub fn assert_monotone_in(
         N::MutWrite { place, .. } => own.causes.iter().any(|effect| {
             effect
                 .footprint()
-                .is_some_and(|access| access.binding() == Some(&place.root))
+                .is_some_and(|access| match place.binding() {
+                    Some(name) => access.binding() == Some(name),
+                    None => access.root_overlaps(&place.footprint()),
+                })
         }),
         // Inference states a contribution to a feed a sink binds as `AffectWorld`. A pass after it
         // that builds the node (`Expr::feed_at`), or inlines a `def` that fed a borrowed
@@ -2458,10 +2461,7 @@ impl Capability {
         Some(match self {
             Capability::Requires(r) => {
                 if let Some(region) = r.footprint() {
-                    Capability::Requires(Requirement::read_region_of(
-                        r.trait_.clone(),
-                        restate(region)?,
-                    ))
+                    self.with_region(restate(region)?)
                 } else if let Some(order) = r.ordering() {
                     Capability::Requires(r.with_ordering(
                         order.positions.clone(),
@@ -2471,9 +2471,8 @@ impl Capability {
                     Capability::Requires(r.clone())
                 }
             }
-            Capability::Causes(Effect::Write(p)) => Capability::Causes(Effect::Write(restate(p)?)),
-            Capability::Causes(Effect::WriteCell(p)) => {
-                Capability::Causes(Effect::WriteCell(restate(p)?))
+            Capability::Causes(Effect::Write(p) | Effect::WriteCell(p)) => {
+                self.with_region(restate(p)?)
             }
             Capability::Causes(e) => Capability::Causes(match e.variable() {
                 None => e.clone(),
@@ -2627,8 +2626,21 @@ impl Capability {
         Some(self.with_region(region))
     }
 
-    pub(crate) fn with_region(&self, region: Footprint) -> Self {
+    pub(crate) fn in_transactional_family(self) -> Self {
         match self {
+            Capability::Requires(r) if r.trait_ == Trait::read() => Capability::Requires(
+                Requirement::read_cell_region(r.footprint().expect("read region").clone()),
+            ),
+            Capability::Causes(Effect::Write(region)) => {
+                Capability::Causes(Effect::WriteCell(region))
+            }
+            other => other,
+        }
+    }
+
+    pub(crate) fn with_region(&self, region: Footprint) -> Self {
+        let reference = matches!(region.root, crate::ccl::place::FootprintRoot::Cell { .. });
+        let item = match self {
             Capability::Requires(r) => {
                 Capability::Requires(Requirement::read_region_of(r.trait_.clone(), region))
             }
@@ -2637,6 +2649,11 @@ impl Capability {
                 Capability::Causes(Effect::WriteCell(region))
             }
             _ => unreachable!("only read and write capabilities have regions"),
+        };
+        if reference {
+            item.in_transactional_family()
+        } else {
+            item
         }
     }
 
@@ -4725,20 +4742,30 @@ pub fn replace_owners(ty: &mut crate::ccl::Type, f: &impl Fn(&Owner) -> Option<O
 }
 
 /// `ty` as a module's interface writes it, with its own state as `Module::*`: each `ReadCell(x)`
-/// and `WriteCell(x)` whose `x` is `own`, a variable no other module can name, and each top over
-/// a run the module declares, which no other module can name either
+/// and `WriteCell(x)` whose `x` is `own`, a variable no other module can name, or a reference
+/// whose addresses are sites of `own` cells alone, by the cell `cells` names at each, and each
+/// top over a run the module declares, which no other module can name either
 /// (`docs/chl-spec.md`, "9.14 Checking a module on its own").
 pub fn own_state_as_module(
     vars: &mut dyn Vars,
     ty: &mut crate::ccl::Type,
     own: &impl Fn(&Name) -> bool,
+    cells: &HashMap<crate::ccl::Label, Name>,
 ) {
     if let crate::ccl::Type::Fun { capabilities, .. } = ty {
         let set = capabilities.set_in(vars);
+        let own_region = |x: &Footprint| match x.binding() {
+            Some(binding) => own(binding),
+            None => x.root_sites().is_some_and(|sites| {
+                sites
+                    .into_iter()
+                    .all(|site| cells.get(site).is_some_and(own))
+            }),
+        };
         let hidden = |item: &Capability| match item {
-            Capability::Causes(Effect::WriteCell(x)) => x.binding().is_some_and(own),
+            Capability::Causes(Effect::WriteCell(x)) => own_region(x),
             Capability::Requires(r) if r.trait_ == Trait::read_cell() => {
-                r.footprint().and_then(Footprint::binding).is_some_and(own)
+                r.footprint().is_some_and(own_region)
             }
             Capability::Every(top) => matches!(top.owner, Some(Owner::Home(Home::Run(_)))),
             _ => false,
@@ -4782,7 +4809,7 @@ pub fn own_state_as_module(
             *capabilities = Capabilities::known(out.normalized(vars));
         }
     }
-    ty.walk_children_mut(|child| own_state_as_module(vars, child, own));
+    ty.walk_children_mut(|child| own_state_as_module(vars, child, own, cells));
 }
 
 impl crate::ccl::infer::solver::held::HoldsSolverState for Capabilities {

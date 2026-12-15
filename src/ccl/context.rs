@@ -2933,13 +2933,19 @@ fn normalized(error: &InferError) -> InferError {
     fn rename(expr: &mut Expr) {
         for_each_scoped_item_mut(expr, &mut |item| match item {
             ScopedItemMut::VarRef(name)
-            | ScopedItemMut::PlaceRef(crate::ccl::place::Place { root: name, .. }) => {
+            | ScopedItemMut::PlaceRef(crate::ccl::place::Place {
+                root: crate::ccl::place::PlaceRoot::Binding(name),
+                ..
+            }) => {
                 if let Name::Unique { base, .. } = name {
                     *name = Name::raw(base.clone());
                 }
             }
             ScopedItemMut::Child(child) => rename(child),
             ScopedItemMut::KeyRef(_) | ScopedItemMut::Scope(_) => {}
+            ScopedItemMut::PlaceRef(_) => {
+                unreachable!("only binding-root places surface as name uses")
+            }
         });
     }
     fn number(ty: &mut Type, vars: &RefCell<Vec<InferVarId>>) {
@@ -3098,10 +3104,17 @@ pub fn check_program(
     // the linked program's inference's.
     ctx.inference_ctx().instances = Rc::new(ctx.lowering_ctx().take_instances());
     let root = program.sources().root();
-    let interface = checks
+    let (interface, cells) = checks
         .iter()
         .find(|check| check.file == root)
-        .map(|check| Rc::clone(&check.interface));
+        .map(|check| {
+            let cells: HashMap<_, _> = crate::ccl::place::root_cell_sites(&check.tree)
+                .into_iter()
+                .map(|(cell, site)| (site, cell))
+                .collect();
+            (Rc::clone(&check.interface), cells)
+        })
+        .unzip();
     let blame = Blame::new(&projection, program.sources());
     let mut contracts = HashMap::new();
     let mut run_because = None;
@@ -3118,11 +3131,12 @@ pub fn check_program(
     );
     let errors = merged_copies(errors);
     let interface = interface.expect("a program that checks has its root's file checked");
+    let cells = cells.unwrap_or_default();
     if errors.is_empty() {
-        Ok(interface.written(&contracts, run_because.as_deref()))
+        Ok(interface.written(&contracts, &cells, run_because.as_deref()))
     } else {
         Err(CheckErrors {
-            interface: Some(interface.written_established(&contracts)),
+            interface: Some(interface.written_established(&contracts, &cells)),
             errors,
         })
     }
@@ -3428,7 +3442,7 @@ fn run_passes(
     expr = recorded(capture_provenance, Phase::Inline, || {
         let expr = transact_phase::materialize_root_refs(expr);
         let expr = inline::inline_compute_lambdas(expr);
-        let expr = transact_phase::materialize_ref_reads(expr).map_err(Refused::Unsupported)?;
+        let expr = transact_phase::materialize_ref_accesses(expr).map_err(Refused::Unsupported)?;
         inline::check_parameter_lists_eliminated(&expr).map_err(Refused::Unsupported)?;
         crate::ccl::observe_world::check_filters(&expr)
             .map_err(|m| Refused::Internal("observeWorld", m))?;

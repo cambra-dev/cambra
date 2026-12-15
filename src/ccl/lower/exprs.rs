@@ -839,10 +839,12 @@ pub(super) fn lower_place(
     match &expr.node {
         ChlExpr::Name(id) => Ok(Place::whole(id.as_str(), ctx.occurrence_at(expr.span))),
         ChlExpr::UnaryOp {
-            op: UnaryOp::Deref, ..
-        } => Err(LoweringError::unsupported(
-            expr.span,
-            "writing to, borrowing or naming a place through a reference is not supported yet",
+            op: UnaryOp::Deref,
+            operand,
+        } => Ok(Place::reference(
+            lower_key(operand, ctx)?,
+            Rc::clone(&ctx.ref_decl.0),
+            ctx.occurrence_at(expr.span),
         )),
         ChlExpr::Borrow(place) if allow_borrow => {
             lower_place(place, ctx, false, invalid_root, lower_key)
@@ -1023,9 +1025,9 @@ fn aug_binop(
     )
 }
 
-/// A compound write reads the same place it writes. Bind each computed index
-/// once, for the value read and the write. The bindings are A-normalization's own, so the
-/// indices stay operands of the write beside its right-hand side
+/// A compound write reads the same place it writes. Bind the reference operand and each
+/// computed index once, for the value read and the write. The bindings are A-normalization's
+/// own, so they stay operands of the write beside its right-hand side
 /// ([`crate::ccl::infer::check_places`]).
 pub(super) fn lower_projected_aug_write(
     path: &Spanned<ChlExpr>,
@@ -1037,7 +1039,7 @@ pub(super) fn lower_projected_aug_write(
     let mut place = lower_write_place(path, chl_parser::ast::WriteForm::Compound, ctx)?;
     place.reads_entry = true;
     let mut bindings = Vec::new();
-    for key in place.indices_mut() {
+    for key in place.operands_mut() {
         let name = Name::anf_temp();
         let init = std::mem::replace(
             key,
@@ -1045,7 +1047,19 @@ pub(super) fn lower_projected_aug_write(
         );
         bindings.push((name, init));
     }
-    let read = place.read_path(Expr::var(&place.root), |key| {
+    let root = match &place.root {
+        crate::ccl::place::PlaceRoot::Binding(name) => Expr::var(name),
+        crate::ccl::place::PlaceRoot::Reference { operand, decl } => {
+            let TypedExprNode::Var(name) = &operand.node else {
+                unreachable!("compound write names its reference operand")
+            };
+            Expr::apply(
+                Expr::var(name),
+                Expr::builtin(Builtin::CellDeref(decl.clone())),
+            )
+        }
+    };
+    let read = place.read_path(root, |key| {
         let TypedExprNode::Var(name) = &key.node else {
             unreachable!("all compound-write indices have a binding");
         };
