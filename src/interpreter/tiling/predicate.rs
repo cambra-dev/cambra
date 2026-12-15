@@ -731,8 +731,15 @@ impl Predicate {
             | (_, Predicate::Record(RecordPredicate::Indexed(trie))) => {
                 trie.apply(self, other, Op::Minus)
             }
+            // Memo subtracts all previously closed keys from one incoming key.
+            // Look it up directly. Building the complement of many disjoint runs
+            // in intervalsets takes quadratic time.
             (Predicate::Intervals(a), Predicate::Intervals(b)) => {
-                Predicate::intervals(a.difference(b))
+                match self.single_interval_value() {
+                    Some(key) if holds(b, key) => Predicate::False,
+                    Some(_) => self.clone(),
+                    None => Predicate::intervals(a.difference(b)),
+                }
             }
             // U ∖ Intervals(s): everything not in s — representable as the complement.
             (s, Predicate::Intervals(i)) if s.is_true() => Predicate::intervals(i.complement()),
@@ -3915,6 +3922,32 @@ mod tests {
             Predicate::False
         );
         assert_eq!(Predicate::False.minus(&Predicate::True), Predicate::False);
+    }
+
+    #[test]
+    fn minus_single_string_key_respects_open_bounds_and_gaps() {
+        let key = |s: &str| Value::String(s.into());
+        let closed = Predicate::intervals(IntervalSet::new(vec![
+            Interval::closed_open(key("b"), key("d")),
+            Interval::open_closed(key("f"), key("h")),
+        ]));
+        for s in ["b", "c", "g", "h"] {
+            assert_eq!(Predicate::point(key(s)).minus(&closed), Predicate::False);
+        }
+        for s in ["a", "d", "e", "f", "i"] {
+            let point = Predicate::point(key(s));
+            assert_eq!(point.minus(&closed), point);
+        }
+    }
+
+    #[test]
+    fn minus_closed_parents_keeps_only_the_new_memo_path() {
+        let parents =
+            Predicate::from_column_value(&Tile::from_uints((0..256).step_by(2).collect()));
+        let path = |parent| Predicate::qualified(only(parent), only(7));
+        let closed = parents.descend(1);
+        assert!(path(254).minus(&closed).is_false());
+        assert_eq!(path(253).minus(&closed), path(253));
     }
 
     #[test]
