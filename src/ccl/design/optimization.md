@@ -846,7 +846,8 @@ pairs the enclosing row with each collection value. Pure, non-dependent scalar p
 when they read one side of the pair and leave the collection keys intact. The scalar rule admits
 comparisons, Boolean operations, and arithmetic. Pushdown relies on error masks to discard faults
 on rows eliminated by pairing. Until those masks land, earlier evaluation can expose a runtime
-fault even when pairing produces no rows.
+fault even when pairing produces no rows. For example, `min` over strings faults on an empty
+group because there is no greatest string to seed the accumulator.
 
 If the body factors as `𝑏(𝑥, 𝑣) = ℎ(𝑥, 𝑞(𝑣))`, planning maps
 `𝑞` over the values of `𝐹(𝑥)` under their original keys and maps `ℎ` over the new pairs.
@@ -875,8 +876,8 @@ its dependency on the writer. Independent folds may run in either order.
 ```
 
 The pushdown rule in `planning/strength_rewrites/pushdown.rs` reads the head of compositions
-and the arms of eager zips. Each read of a side must reach a scalar computation or an aggregate
-with a bounded scalar result. An aggregate prefix can include group-local maps and filters.
+and the arms of eager zips. Each read of a side must reach a scalar computation or a
+key-preserving aggregate. An aggregate prefix can include group-local maps and filters.
 `Sole` stays after strength because an empty accumulator emits no row, which can change the
 presence of an enclosing key when the fold moves. Identical typed prefixes share a result.
 Operations after the chosen prefix stay in the mapped body. A plain field read, a conditional
