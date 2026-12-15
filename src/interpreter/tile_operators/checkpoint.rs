@@ -11,7 +11,7 @@ pub(crate) mod parts;
 /// The version of the encoding [`encode`] writes, its first byte. A change to a checkpointed
 /// type's serialized shape changes it, and [`decode`] refuses any other. Its high bit marks a
 /// build with debug assertions, whose checkpoints hold fields a release build's do not.
-const FORMAT: u8 = 26 | if cfg!(debug_assertions) { 0x80 } else { 0 };
+pub(crate) const FORMAT: u8 = 27 | if cfg!(debug_assertions) { 0x80 } else { 0 };
 
 /// Encode `state`, which the breaker `breaker` copies out, as its checkpoint's bytes: the
 /// [`FORMAT`] byte, then `state` in postcard.
@@ -317,4 +317,21 @@ mod tests {
         bytes[0] = 17 | (bytes[0] & 0x80);
         decode::<Value>("a test", &bytes);
     }
+}
+
+#[test]
+fn a_restored_constructor_retains_its_payload_order() {
+    use crate::{ccl::Label, interpreter::ValueOrder};
+    let order = ValueOrder::Fields(vec![
+        ("z".into(), ValueOrder::Natural),
+        ("a".into(), ValueOrder::Natural),
+    ]);
+    let tag = Label::ctor_tag("placed", order.into());
+    let restored: Label = decode("constructor", &encode("constructor", &tag));
+    assert_eq!(restored, tag);
+    assert_eq!(
+        restored.payload_order(),
+        tag.payload_order(),
+        "a recovered constructor compares fields in declaration order"
+    );
 }
