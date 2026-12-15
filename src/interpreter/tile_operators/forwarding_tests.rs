@@ -48,7 +48,12 @@ fn received(build: &dyn Fn() -> Built, notified: usize, region: &Projection) -> 
     let _producer = operator
         .clone()
         .subscribe(guard, Box::new(log), &mut SubscribeContext::new());
-    // Some inputs notify when they are subscribed.
+    // Isolate this input's notification after every other operand has delivered.
+    for (arm, input) in inputs.iter().enumerate() {
+        if arm != notified {
+            notify_input(input, &Projection::Everything);
+        }
+    }
     regions
         .write()
         .unwrap_or_else(PoisonError::into_inner)
@@ -992,49 +997,19 @@ fn a_fan_out_passes_each_notification_to_its_readers() {
     );
 }
 
-/// A zip's arms notify different keys between pulls, and the zip's consumer hears of each as those
-/// rows: a memo above it marks both regions dirty.
+/// A zip and a flat union both wait for every arm at a key. Each arm can
+/// complete a different region before the next pull.
 #[test]
-fn a_zip_passes_the_regions_of_two_arms_between_pulls() {
-    let (operator, inputs) = zip();
-    let (log, regions) = RegionLog::new();
-    let guard = operator.tiling().universal_guard();
-    let _producer = operator
-        .clone()
-        .subscribe(guard, Box::new(log), &mut SubscribeContext::new());
-    regions
-        .write()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clear();
-    notify_input(&inputs[0], &region());
-    notify_input(&inputs[1], &another_region());
-    assert_eq!(
-        *regions.write().unwrap_or_else(PoisonError::into_inner),
-        [
-            zip_field("_0", keys_of(&region())),
-            zip_field("_1", keys_of(&another_region()))
-        ]
-    );
-}
-
-/// A flat union's arms notify different keys between pulls, and the union's consumer hears of
-/// each: a memo above it marks both regions dirty.
-#[test]
-fn a_union_passes_the_regions_of_two_arms_between_pulls() {
-    let (operator, inputs) = union(true);
-    let (log, regions) = RegionLog::new();
-    let guard = operator.tiling().universal_guard();
-    let _producer = operator
-        .clone()
-        .subscribe(guard, Box::new(log), &mut SubscribeContext::new());
-    regions
-        .write()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clear();
-    notify_input(&inputs[0], &region());
-    notify_input(&inputs[1], &another_region());
-    assert_eq!(
-        *regions.write().unwrap_or_else(PoisonError::into_inner),
-        [region(), another_region()]
-    );
+fn the_last_arm_announces_each_region_between_pulls() {
+    for (operator, inputs) in [zip(), union(true)] {
+        let (log, regions) = RegionLog::new();
+        let guard = operator.tiling().universal_guard();
+        let _producer = operator.subscribe(guard, Box::new(log), &mut SubscribeContext::new());
+        notify_input(&inputs[0], &region());
+        notify_input(&inputs[1], &another_region());
+        assert!(regions.read().unwrap().is_empty());
+        notify_input(&inputs[1], &region());
+        notify_input(&inputs[0], &another_region());
+        assert_eq!(*regions.read().unwrap(), [region(), another_region()]);
+    }
 }

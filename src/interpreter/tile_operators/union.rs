@@ -585,7 +585,7 @@ impl UnionOperator {
         // Absence at a flat key needs every arm. A present row from one disjoint arm
         // is sufficient to wake a reader that checks for a materialized value.
         let aligned = (self.flat && !present).then(|| {
-            crate::interpreter::notifications::AlignedInputs::new(self.level, &self.inputs)
+            crate::interpreter::notifications::AlignedInputs::new(self.level, self.inputs.len())
         });
         let input_producers = self
             .inputs
@@ -2684,15 +2684,13 @@ mod projection_tests {
         };
         let key = Predicate::point(Value::UInt(5));
         let region = Projection::keys_at(CurryLevel::OUTERMOST, key.clone());
-        let (mut left, a) = NotifyingOp::new(int_column(vec![5], key.clone()), stream_tiling());
-        let (mut right, b) = NotifyingOp::new(int_column(vec![], key.clone()), stream_tiling());
-        left.pushed_keys = true;
-        right.pushed_keys = true;
+        let (left, a) = NotifyingOp::new(int_column(vec![5], key.clone()), stream_tiling());
+        let (right, b) = NotifyingOp::new(int_column(vec![], key.clone()), stream_tiling());
         let union = Arc::new(UnionOperator::new_flat(
             vec![Arc::new(left), Arc::new(right)],
             Extent::Base(BaseType::Int),
         ));
-        let (mut mask, m) = NotifyingOp::new(
+        let (mask, m) = NotifyingOp::new(
             Tile::data_function(
                 Tile::from_uints(vec![5]),
                 Box::new(Tile::Scalar(ColumnValue::Bools(vec![true]))),
@@ -2704,7 +2702,6 @@ mod projection_tests {
                 Tiling::cells(Extent::Base(BaseType::Bool)),
             ),
         );
-        mask.pushed_keys = true;
         let filter = Arc::new(Filter::new_at(union, Arc::new(mask), CurryLevel::OUTERMOST));
         let (log, arrivals) = RegionLog::new();
         let _reader = filter.clone().subscribe_present(

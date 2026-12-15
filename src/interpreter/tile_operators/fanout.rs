@@ -490,15 +490,14 @@ impl Cycle {
     }
 }
 
-/// The consumer a fan-out installs on its input: it forwards each region to every live slot.
+/// The consumer a fan-out installs on its input.
 struct FanOutInput {
     shared: Weak<RwLock<FanOutShared>>,
 }
 
 impl Consumer for FanOutInput {
-    /// A delivered region reaches every live reader slot's consumer.
-    /// It skips a recurrence slot: the operators inside a store's cycle read the store in pull
-    /// mode, within its own pipeline.
+    /// Recurrence slots receive deliveries like other live slots. The planner stops
+    /// walking the cycle at these slots, but their consumers still receive updates.
     fn notify(
         &self,
         region: &Projection,
@@ -513,8 +512,7 @@ impl Consumer for FanOutInput {
     }
 }
 
-/// The consumers of the live reader slots, which a push reaches, and none of a recurrence slot. A
-/// clone of each handle, so no read of the fan-out is held while a push climbs past.
+/// Clone the live consumers so the fan-out holds no lock while notifying them.
 fn reader_consumers(fan: &Weak<RwLock<FanOutShared>>) -> Vec<SharedConsumer> {
     let Some(shared_rc) = fan.upgrade() else {
         return Vec::new();
@@ -1627,11 +1625,6 @@ impl Memo {
 }
 
 impl TileOperator for Memo {
-    /// A breaker: its pipeline pushes its output to the pipelines that read it.
-    fn keys_arrive_by_push(&self) -> bool {
-        true
-    }
-
     impl_operator_base!();
 
     /// A memo's record fields equal what its input's do.
@@ -5157,6 +5150,68 @@ mod cycle_tests {
             vec![int(1)]
         );
         assert_eq!(fan.cached_tile(), Some(int(2)));
+    }
+
+    /// A route probe can reach the filter before the store has published a row.
+    /// Only a delivery can satisfy the filter's loop-carried input.
+    #[test]
+    fn a_filter_waits_for_the_first_delivery_through_a_recurrence_slot() {
+        use crate::interpreter::dispatcher::notify_for_test;
+        use crate::interpreter::tile_operators::combinators::Filter;
+        use crate::interpreter::tile_operators::test_helpers::{
+            NotifyingOp, RegionLog, int_column, notify_input,
+        };
+        use crate::interpreter::{CurryLevel, Predicate, Value};
+
+        let domain = Extent::uint_range(2);
+        let tiling = Tiling::data_function(domain.clone(), ints());
+        let wiring = Wired::default();
+        let fan = FanOut::new_cyclic(Arc::new(StoreDouble {
+            base: OperatorBase::new(tiling.clone()),
+            wiring: wiring.clone(),
+            answer: int_column(vec![0, 1], Predicate::True),
+        }));
+        let (mask, input) = NotifyingOp::new(
+            Tile::data_function(
+                Tile::from_uints(vec![0, 1]),
+                Box::new(Tile::Scalar(ColumnValue::Bools(vec![true, true]))),
+                Predicate::True,
+                bit_set::BitSet::new(),
+            ),
+            Tiling::data_function(domain, Tiling::cells(Extent::Base(BaseType::Bool))),
+        );
+        let (log, seen) = RegionLog::new();
+        {
+            let mut wired = wiring.write().unwrap();
+            wired.recurrence = Some(Arc::new(Filter::new_at(
+                fan.recurrence_slot(),
+                Arc::new(mask),
+                CurryLevel::OUTERMOST,
+            )));
+            wired.inside = Some(Box::new(log));
+        }
+        let _reader = fan.slot().subscribe(
+            tiling.universal_guard(),
+            Box::new(|| {}),
+            &mut SubscribeContext::new(),
+        );
+        let store = wiring.read().unwrap().own.clone().unwrap();
+        assert!(seen.read().unwrap().is_empty());
+        let row = |key| Projection::admitting(Predicate::point(Value::UInt(key)));
+        let mut probe = Landing::probe(PipelineId(0));
+        crate::interpreter::notifications::notify_shared(&store, &row(0), &mut probe);
+        assert_eq!(*seen.read().unwrap(), [row(0)]);
+        seen.write().unwrap().clear();
+
+        notify_input(&input, &row(0));
+        assert!(seen.read().unwrap().is_empty());
+        notify_for_test(&*store, &row(0));
+        assert_eq!(*seen.read().unwrap(), [row(0)]);
+
+        notify_for_test(&*store, &row(1));
+        assert_eq!(*seen.read().unwrap(), [row(0)]);
+        notify_input(&input, &row(1));
+        assert_eq!(*seen.read().unwrap(), [row(0), row(1)]);
     }
 
     /// A push through a cyclic fan-out reaches its readers and its recurrence slots.
