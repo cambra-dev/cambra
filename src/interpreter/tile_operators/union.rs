@@ -430,8 +430,9 @@ fn restated_in(tile: Tile, tiling: &Tiling) -> Tile {
 }
 
 /// Merge disjoint data-function arms in domain-key order. Duplicate keys fail the merge.
-/// Keys use `Value`'s total order, including coproduct domains. A key is complete when every
-/// arm calls it complete. Levels beneath a key retain the predicates of the arm holding it.
+/// Keys use `Value`'s total order, including coproduct domains. The arm holding a row can
+/// complete it alone. Absence needs every arm. Levels beneath a key retain the predicates
+/// of the arm holding it.
 ///
 /// Writer-body and match fan-outs reconstruct sibling decision fields in their source order.
 /// Realized sum arms use the same merge after first-match predicates select their rows.
@@ -442,22 +443,22 @@ fn flat_merge(tiles: Vec<Tile>, domain_extent: &Extent, codomain_tiling: &Tiling
     // any other; materializing each row into a value could not carry one.
     let mut pairs: Vec<(Value, usize)> = Vec::new();
     let mut codomains: Option<Tile> = None;
-    // A key comes from whichever arm holds it, so it is complete once every arm calls it
-    // complete: an arm finished with a key it never held says nothing about its siblings.
-    let mut domain_predicate = Predicate::True;
+    // Only the arm holding a row can add to it. Absence needs every arm.
+    let mut domain_predicate = tiles.iter().fold(Predicate::True, |all, arm| {
+        all.intersect(&arm.level_statement())
+    });
     let mut offset = 0usize;
     for tile in tiles {
+        let complete = (!domain_predicate.is_true()).then(|| tile.complete_keys());
         let Tile::DataFunction {
             domain,
             codomain,
-            domain_predicate: dp,
             deleted,
             ..
         } = tile
         else {
             panic!("flat_merge: expected a collection arm, got {tile:?}");
         };
-        domain_predicate = domain_predicate.intersect(&dp);
         let pairs_before = pairs.len();
         let live: Vec<usize> = live_keys(&domain, &deleted).map(|(row, _)| row).collect();
         for &row in &live {
@@ -476,13 +477,16 @@ fn flat_merge(tiles: Vec<Tile>, domain_extent: &Extent, codomain_tiling: &Tiling
         // only the value-shaped parts around and beneath it restated: materializing a level
         // is what has no column to go in.
         let mut codomain = restated_in(*codomain, codomain_tiling);
+        let held = std::cell::LazyCell::new(|| {
+            Predicate::from_column_value(&domain.select_indices(live.iter().copied(), live.len()))
+        });
+        if let Some(complete) = complete {
+            domain_predicate = domain_predicate.union(&held.intersect(&complete));
+        }
         if codomain.holds_a_level() {
             // What an arm states beneath a key is the arm's to say only for the keys it holds
             // live: a key it deleted or never held is a sibling's, whose own statement is the
             // one that counts there.
-            let held = Predicate::from_column_value(
-                &domain.select_indices(live.iter().copied(), live.len()),
-            );
             codomain.map_level_predicates(&mut |depth, stated| {
                 stated.intersect(&Predicate::True.qualified_by(&held, depth))
             });
@@ -561,55 +565,19 @@ impl TileOperator for UnionOperator {
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
-        self.subscribe_arms(consumer, cx, false)
-    }
-
-    fn subscribe_present(
-        self: Arc<Self>,
-        _: TileGuard,
-        consumer: Box<dyn Consumer>,
-        cx: &mut SubscribeContext,
-    ) -> Box<dyn TileProducer> {
-        self.subscribe_arms(consumer, cx, true)
-    }
-}
-
-impl UnionOperator {
-    fn subscribe_arms(
-        self: Arc<Self>,
-        consumer: Box<dyn Consumer>,
-        cx: &mut SubscribeContext,
-        present: bool,
-    ) -> Box<dyn TileProducer> {
         let shared = shared_consumer(consumer);
-        // Absence at a flat key needs every arm. A present row from one disjoint arm
-        // is sufficient to wake a reader that checks for a materialized value.
-        let aligned = (self.flat && !present).then(|| {
-            crate::interpreter::notifications::AlignedInputs::new(self.level, self.inputs.len())
-        });
         let input_producers = self
             .inputs
             .iter()
             .zip(&self.tags)
-            .enumerate()
-            .map(|(arm, (op, tag))| {
-                let consumer = if let Some(aligned) = &aligned {
-                    aligned.consumer(
-                        arm,
-                        crate::interpreter::notifications::InputRows::Keys,
-                        forwarding_consumer_keeping_keys(&shared),
-                    )
-                } else if self.flat {
+            .map(|(op, tag)| {
+                let consumer = if self.flat {
                     forwarding_consumer_keeping_keys(&shared)
                 } else {
                     crate::interpreter::forwarding_consumer_tagging(&shared, tag.clone())
                 };
                 let guard = op.tiling().universal_guard();
-                if present {
-                    op.clone().subscribe_present(guard, consumer, cx)
-                } else {
-                    op.clone().subscribe(guard, consumer, cx)
-                }
+                op.clone().subscribe(guard, consumer, cx)
             })
             .collect();
         forwarding_subscription(UnionProducer {
@@ -2263,6 +2231,8 @@ mod tests {
             &uint(),
             &Tiling::data_function(uint(), Tiling::cells(uint())),
         );
+        assert!(merged.level_statement().contains(&Value::UInt(0)));
+        assert!(!merged.level_statement().contains(&Value::UInt(1)));
         let Tile::DataFunction { codomain, .. } = &merged else {
             panic!("expected a collection")
         };
@@ -2574,10 +2544,8 @@ mod projection_tests {
         assert_eq!(*domain_predicate, asked);
     }
 
-    /// One pull of `0..=7` while the odd arm has decided only `0..=3`. The merge answers what
-    /// both arms hold and states completeness for `0..=3` alone, so the consumer can tell that
-    /// `4..=7` is still open. The odd arm then grows over the rest, and the same ask answers the
-    /// whole range: the rows the arm held back appear in the second answer.
+    /// The odd arm has decided only `0..=3`. The even arm already holds complete rows at 4 and 6.
+    /// Only 5 and 7 remain open until the odd arm supplies them on the next pull.
     #[test]
     fn an_arm_that_grows_after_the_ask_is_merged_on_the_next_pull() {
         let TileGuard::Function(FunctionGuard::Domain(through_3)) = keys_between(0, 3) else {
@@ -2609,8 +2577,11 @@ mod projection_tests {
             panic!("a collection, got {first:?}")
         };
         assert_eq!(
-            *domain_predicate, through_3,
-            "only the odd arm's decided prefix is complete"
+            *domain_predicate,
+            through_3
+                .union(&Predicate::point(Value::UInt(4)))
+                .union(&Predicate::point(Value::UInt(6))),
+            "the even arm settles its complete rows while the odd arm can still supply 5 and 7"
         );
 
         *odd_cell.write().unwrap_or_else(PoisonError::into_inner) =
@@ -2677,43 +2648,74 @@ mod projection_tests {
     }
 
     #[test]
-    fn a_filter_drops_the_request_to_wake_on_a_present_union_row() {
+    fn a_flat_union_wakes_a_filter_without_releasing_an_undecided_key() {
         use crate::interpreter::tile_operators::combinators::Filter;
         use crate::interpreter::tile_operators::test_helpers::{
             NotifyingOp, RegionLog, notify_input,
         };
-        let key = Predicate::point(Value::UInt(5));
-        let region = Projection::keys_at(CurryLevel::OUTERMOST, key.clone());
-        let (left, a) = NotifyingOp::new(int_column(vec![5], key.clone()), stream_tiling());
-        let (right, b) = NotifyingOp::new(int_column(vec![], key.clone()), stream_tiling());
-        let union = Arc::new(UnionOperator::new_flat(
-            vec![Arc::new(left), Arc::new(right)],
-            Extent::Base(BaseType::Int),
-        ));
-        let (mask, m) = NotifyingOp::new(
-            Tile::data_function(
-                Tile::from_uints(vec![5]),
-                Box::new(Tile::Scalar(ColumnValue::Bools(vec![true]))),
-                key,
-                BitSet::new(),
-            ),
-            Tiling::data_function(
-                Extent::uint_range(ROWS),
-                Tiling::cells(Extent::Base(BaseType::Bool)),
-            ),
-        );
-        let filter = Arc::new(Filter::new_at(union, Arc::new(mask), CurryLevel::OUTERMOST));
-        let (log, arrivals) = RegionLog::new();
-        let _reader = filter.clone().subscribe_present(
-            filter.tiling().universal_guard(),
-            Box::new(log),
-            &mut SubscribeContext::new(),
-        );
-        notify_input(&m, &region);
-        notify_input(&a, &region);
-        assert!(arrivals.read().unwrap().is_empty());
-        notify_input(&b, &region);
-        assert_eq!(*arrivals.read().unwrap(), vec![region]);
+        for (first_present, second_present) in [(true, false), (false, true), (false, false)] {
+            let key = Predicate::point(Value::UInt(5));
+            let region = Projection::keys_at(CurryLevel::OUTERMOST, key.clone());
+            let first_keys = if first_present { vec![5] } else { vec![] };
+            let (left, a) = NotifyingOp::new(int_column(first_keys, key.clone()), stream_tiling());
+            let (right, b, cell, _) =
+                NotifyingOp::scripted(int_column(vec![], Predicate::False), stream_tiling());
+            let union = Arc::new(UnionOperator::new_flat(
+                vec![Arc::new(left), Arc::new(right)],
+                Extent::Base(BaseType::Int),
+            ));
+            let mask_keys = if first_present || second_present {
+                vec![5]
+            } else {
+                vec![]
+            };
+            let (mask, m) = NotifyingOp::new(
+                Tile::data_function(
+                    Tile::from_uints(mask_keys.clone()),
+                    Box::new(Tile::Scalar(ColumnValue::Bools(vec![
+                        true;
+                        mask_keys.len()
+                    ]))),
+                    key.clone(),
+                    BitSet::new(),
+                ),
+                Tiling::data_function(
+                    Extent::uint_range(ROWS),
+                    Tiling::cells(Extent::Base(BaseType::Bool)),
+                ),
+            );
+            let filter = Arc::new(Filter::new_at(union, Arc::new(mask), CurryLevel::OUTERMOST));
+            let (log, arrivals) = RegionLog::new();
+            let mut reader = filter.clone().subscribe(
+                filter.tiling().universal_guard(),
+                Box::new(log),
+                &mut SubscribeContext::new(),
+            );
+            notify_input(&m, &region);
+            notify_input(&a, &region);
+            assert_eq!(*arrivals.read().unwrap(), vec![region.clone()]);
+            let first = reader.read_in_pipeline(keys_between(5, 5));
+            assert_eq!(
+                int_entries(&first),
+                if first_present { vec![(5, 5)] } else { vec![] }
+            );
+            assert_eq!(
+                first.level_statement().contains(&Value::UInt(5)),
+                first_present
+            );
+            let release = first.to_guard();
+            assert_eq!(release.subsumes(&keys_between(5, 5)), first_present);
+            reader.release(release);
+            *cell.write().unwrap() = int_column(if second_present { vec![5] } else { vec![] }, key);
+            notify_input(&b, &region);
+            assert_eq!(*arrivals.read().unwrap(), vec![region.clone(), region]);
+            let second = reader.read_in_pipeline(keys_between(5, 5));
+            assert_eq!(
+                int_entries(&second),
+                if second_present { vec![(5, 5)] } else { vec![] }
+            );
+            assert!(second.to_guard().subsumes(&keys_between(5, 5)));
+        }
     }
 
     /// A flat union over two scripted arms, subscribed at the universal guard. The even arm

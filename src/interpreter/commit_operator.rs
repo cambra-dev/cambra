@@ -7305,7 +7305,7 @@ impl TileOperator for TransactWriter {
         let (entry, body_entry) =
             crate::interpreter::dispatcher::Entry::unplaced(body_tiling.clone());
         let body_consumer = shared_consumer(Box::new(entry));
-        let body_producer = self.body_op.clone().subscribe_present(
+        let body_producer = self.body_op.clone().subscribe(
             body_tiling.universal_guard(),
             forwarding_consumer_keeping_keys(&body_consumer),
             cx,

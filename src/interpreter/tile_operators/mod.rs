@@ -95,14 +95,6 @@ pub use scalar::*;
 pub(crate) use sink_breaker::{SinkBreaker, SinkOutput};
 pub use union::*;
 
-/// How a forwarding operator subscribes its input for this reader.
-type SubscribeInput = fn(
-    Arc<dyn TileOperator>,
-    TileGuard,
-    Box<dyn Consumer>,
-    &mut SubscribeContext,
-) -> Box<dyn TileProducer>;
-
 /// Static descriptor of a computation node in the tile dataflow graph.
 ///
 /// An operator knows its output [`Tiling`] and can instantiate a live
@@ -112,12 +104,6 @@ pub trait TileOperator: Send + Sync {
     /// Get the extent (type) of this operator.
     fn extent(&self) -> Extent {
         self.tiling().extent()
-    }
-
-    /// Fields supplied by independent operands. A reader of the whole record
-    /// waits for each of these fields to announce its value.
-    fn independent_fields(&self) -> Option<&[SmolStr]> {
-        None
     }
 
     /// Return the [`Tiling`] that describes this operator's output shape.
@@ -168,18 +154,6 @@ pub trait TileOperator: Send + Sync {
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer>;
-
-    /// Subscribe a reader that can act on a present row before the collection has
-    /// decided absence at that key. Disjoint alternatives can wake this reader on either
-    /// arm. It rereads the tile and acts only on a materialized value.
-    fn subscribe_present(
-        self: Arc<Self>,
-        intent_guard: TileGuard,
-        consumer: Box<dyn Consumer>,
-        cx: &mut SubscribeContext,
-    ) -> Box<dyn TileProducer> {
-        self.subscribe(intent_guard, consumer, cx)
-    }
 
     /// Render this operator and what it holds as an [`InspectNode`].
     ///
