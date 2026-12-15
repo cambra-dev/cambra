@@ -4,6 +4,7 @@ use crate::ccl::ccl_utils::{apply_primitive, is_builtin};
 use crate::ccl::generalize::{body as quantified_body, free_params, regeneralized};
 use crate::ccl::lambda_elim::typed_tuple;
 use crate::ccl::provenance;
+use crate::ccl::simplify::simplify_map_domain_lookup;
 use crate::ccl::subst::is_dependent;
 use crate::ccl::{
     BinOpKind, Builtin, Duplicate, Expr, ProjKey, RecordEntry, Type, TypedExprNode as Node,
@@ -17,15 +18,19 @@ pub(super) fn rewrite_pair(site: provenance::NodeId, strength: &mut Expr, map: &
         "planning.strength_rewrites.pushdown",
         provenance::Nature::Machinery,
     );
-    let mut changed = false;
     for side in [Side::Inner, Side::Outer] {
-        if let Some((pushed, residual)) = factor(strength, map, side) {
+        let lookup = match side {
+            Side::Inner => pair_collection_values(strength, map)
+                .and_then(|(source, body)| factor(&source, &body, side)),
+            Side::Outer => None,
+        };
+        if let Some((pushed, residual)) = lookup.or_else(|| factor(strength, map, side)) {
             *strength = pushed;
             *map = residual;
-            changed = true;
+            return true;
         }
     }
-    changed
+    false
 }
 
 /// Each node keeps its own quantified parameters. Only the closed result of a
@@ -54,6 +59,17 @@ impl Side {
 
     fn reads(self, expr: &Expr) -> bool {
         matches!(expr.node, Node::Proj(ProjKey::Index(i)) if i == self.index())
+    }
+
+    fn input(self, row: &Type) -> Option<&Type> {
+        let Type::Tuple(pair) = row else { return None };
+        let [outer, inner] = pair.as_slice() else {
+            return None;
+        };
+        Some(match self {
+            Self::Outer => outer,
+            Self::Inner => inner,
+        })
     }
 
     fn replace(self, row: &Type, value: &Type) -> Option<Type> {
@@ -97,6 +113,36 @@ fn zip_arms(argument: &Expr) -> Option<ZipArms<'_>> {
         Node::Record(fields) => Some(ZipArms::Record(fields)),
         _ => None,
     }
+}
+
+fn rebuild_zip<'a>(
+    argument: &'a Expr,
+    ty: Type,
+    mut rewrite: impl FnMut(&'a Expr) -> Option<Expr>,
+) -> Option<Expr> {
+    let args = match zip_arms(argument)? {
+        ZipArms::Tuple(arms) => typed_tuple(arms.iter().map(rewrite).collect::<Option<_>>()?),
+        ZipArms::Record(fields) => {
+            let fields: Vec<_> = fields
+                .iter()
+                .map(|field| {
+                    Some(RecordEntry::new(
+                        field.label.clone(),
+                        field.label_occurrence.duplicate(),
+                        rewrite(&field.value)?,
+                    ))
+                })
+                .collect::<Option<_>>()?;
+            let ty = Type::Record(
+                fields
+                    .iter()
+                    .map(|field| (field.label.clone(), field.value.ty.clone()))
+                    .collect(),
+            );
+            Expr::new(Node::Record(fields)).with_ty(ty)
+        }
+    };
+    Some(apply_primitive(args, Builtin::Zip, ty))
 }
 
 /// The point-free value transformations that can travel with a group fold. The initial
@@ -169,6 +215,10 @@ fn pushdown_prefix(steps: &[Expr]) -> Option<(&[Expr], &[Expr])> {
             break;
         }
     }
+    scalar_prefix(steps)
+}
+
+fn scalar_prefix(steps: &[Expr]) -> Option<(&[Expr], &[Expr])> {
     steps
         .iter()
         .take_while(|step| scalar_step(step, true))
@@ -178,26 +228,145 @@ fn pushdown_prefix(steps: &[Expr]) -> Option<(&[Expr], &[Expr])> {
         .map(|(i, _)| steps.split_at(i + 1))
 }
 
+/// Retype an eager arm against one component of the pair. Check its first step
+/// before inspecting the suffix, so a nested zip is considered only when the
+/// walk reaches it.
+fn scalar_arm_on_side(e: &Expr, side: Side, input: &Type, saw_read: &mut bool) -> Option<Expr> {
+    let (head, tail) = match &e.node {
+        Node::Compose(steps) => steps.split_first()?,
+        _ => (e, &[][..]),
+    };
+    let reads = side.reads(head);
+    if !reads
+        && !matches!(&head.node, Node::Apply { argument, function }
+            if is_builtin(function, Builtin::Const) && matches!(argument.node, Node::Lit(_)))
+    {
+        return None;
+    }
+    if !scalar_step(e, true) {
+        return None;
+    }
+    let fun = quantified_body(&e.ty);
+    let head_fun = quantified_body(&head.ty);
+    let head_result = head_fun.codomain()?;
+    let head_ty = regeneralized(
+        &head.ty,
+        Type::fun_like(head_fun, input.clone(), head_result.clone()),
+    );
+    let head = match &head.node {
+        Node::Proj(_) if head_result == *input => {
+            *saw_read = true;
+            crate::ccl::lambda_elim::id().with_ty(head_ty)
+        }
+        Node::Apply { argument, .. } => {
+            apply_primitive(argument.as_ref().duplicate(), Builtin::Const, head_ty)
+        }
+        _ => return None,
+    };
+    if tail.is_empty() {
+        return Some(head);
+    }
+    let ty = regeneralized(&e.ty, Type::fun_like(fun, input.clone(), fun.codomain()?));
+    Some(compose(
+        std::iter::once(head).chain(tail.iter().map(Duplicate::duplicate)),
+        ty,
+    ))
+}
+
+/// A projected prefix excludes its opening projection. A zip prefix includes
+/// the zip because its arms contain the projections from the pair.
+#[derive(Clone, Copy, PartialEq)]
+enum Read<'a> {
+    Projected(&'a [Expr]),
+    Zipped(&'a [Expr]),
+}
+
+impl<'a> Read<'a> {
+    fn split(side: Side, steps: &'a [Expr]) -> Option<(Self, &'a [Expr])> {
+        let (head, rest) = steps.split_first()?;
+        if side.reads(head) {
+            let (prefix, tail) = pushdown_prefix(rest)?;
+            return Some((Self::Projected(prefix), tail));
+        }
+        if !matches!(&head.node, Node::Apply { function, .. } if is_builtin(function, Builtin::Zip))
+        {
+            return None;
+        }
+        let (prefix, tail) = scalar_prefix(rest)?;
+        Some((Self::Zipped(&steps[..=prefix.len()]), tail))
+    }
+
+    fn steps(self) -> &'a [Expr] {
+        match self {
+            Self::Projected(steps) | Self::Zipped(steps) => steps,
+        }
+    }
+
+    fn moved(self, side: Side) -> Option<Expr> {
+        let (head, tail) = self.steps().split_first()?;
+        let head = match self {
+            Self::Projected(_) => head.duplicate(),
+            Self::Zipped(_) => {
+                let Node::Apply { argument, .. } = &head.node else {
+                    return None;
+                };
+                let fun = quantified_body(&head.ty);
+                if !is_pure_non_dependent(head) {
+                    return None;
+                }
+                let pair = fun.domain()?;
+                let input = side.input(&pair)?;
+                if !free_params(input).is_empty()
+                    || crate::ccl::ty::has_free_witness_ref(input, &[])
+                {
+                    return None;
+                }
+                let ty = regeneralized(
+                    &head.ty,
+                    Type::fun_like(fun, input.clone(), fun.codomain()?),
+                );
+                let mut saw_read = false;
+                let moved = rebuild_zip(argument, ty, |arm| {
+                    scalar_arm_on_side(arm, side, input, &mut saw_read)
+                })?;
+                if !saw_read {
+                    return None;
+                }
+                moved
+            }
+        };
+        let Some(last) = tail.last() else {
+            return Some(head);
+        };
+        let ty = yielding(&head.ty, last.ty.codomain()?)?;
+        Some(compose(
+            std::iter::once(head).chain(tail.iter().map(Duplicate::duplicate)),
+            ty,
+        ))
+    }
+}
+
 /// Distinct one-sided chains used in eager arms of the body.
 struct Reads<'a> {
     side: Side,
-    chains: Vec<&'a [Expr]>,
+    chains: Vec<(Read<'a>, Expr)>,
 }
 
 impl<'a> Reads<'a> {
     fn collect(&mut self, body: &'a Expr) {
         match &body.node {
             Node::Compose(steps) => {
-                if let Some((head, rest)) = steps.split_first() {
-                    if self.side.reads(head) {
-                        if let Some((read, _)) = pushdown_prefix(rest)
-                            && self.position(read).is_none()
-                        {
-                            self.chains.push(read);
-                        }
-                    } else {
-                        self.collect(head);
+                if let Some((read, _)) = Read::split(self.side, steps) {
+                    if self.position(read).is_some() {
+                        return;
                     }
+                    if let Some(moved) = read.moved(self.side) {
+                        self.chains.push((read, moved));
+                        return;
+                    }
+                }
+                if let Some(head) = steps.first() {
+                    self.collect(head);
                 }
             }
             Node::Apply { argument, function } if is_builtin(function, Builtin::Zip) => {
@@ -209,23 +378,12 @@ impl<'a> Reads<'a> {
         }
     }
 
-    fn position(&self, read: &[Expr]) -> Option<usize> {
-        self.chains.iter().position(|other| *other == read)
+    fn position(&self, read: Read<'_>) -> Option<usize> {
+        self.chains.iter().position(|(other, _)| *other == read)
     }
 
     fn morphism(&self) -> Option<Expr> {
-        let mut arms = Vec::new();
-        for &read in &self.chains {
-            let arm = match read {
-                [fold] => fold.duplicate(),
-                [first, .., fold] => {
-                    let ty = yielding(&first.ty, fold.ty.codomain()?)?;
-                    compose(read.iter().map(Duplicate::duplicate), ty)
-                }
-                [] => return None,
-            };
-            arms.push(arm);
-        }
+        let mut arms: Vec<_> = self.chains.iter().map(|(_, arm)| arm.duplicate()).collect();
         if arms.len() == 1 {
             return arms.pop();
         }
@@ -239,9 +397,100 @@ impl<'a> Reads<'a> {
     }
 }
 
+/// Pair a named collection's values when the mapped body only uses its inner key to look up that
+/// collection. Keeping the same collection preserves the keys the existing `map_domain` supplies.
+fn pair_collection_values(strength: &Expr, map: &Expr) -> Option<(Expr, Expr)> {
+    let Node::Apply { argument, function } = &strength.node else {
+        return None;
+    };
+    if !is_builtin(function, Builtin::StrengthOver) {
+        return None;
+    }
+    let operand = quantified_body(&function.ty).domain()?;
+    let StrengthOperands {
+        source,
+        source_ty,
+        part,
+    } = strength_operands(argument, &operand)?;
+    let Node::Apply {
+        argument: keys,
+        function,
+    } = &source.node
+    else {
+        return None;
+    };
+    if !is_builtin(function, Builtin::Const) {
+        return None;
+    }
+    let Node::Apply {
+        argument: collection,
+        function,
+    } = &keys.node
+    else {
+        return None;
+    };
+    let Node::Var(name) = &collection.node else {
+        return None;
+    };
+    if !is_builtin(function, Builtin::MapDomain)
+        || !collection.ty.is_collection()
+        || !is_pure_non_dependent(collection)
+        || collection.ty.domain()? != keys.ty.domain()?
+    {
+        return None;
+    }
+    let Node::Apply {
+        argument: body,
+        function,
+    } = &map.node
+    else {
+        return None;
+    };
+    if !is_builtin(function, Builtin::Map)
+        || is_dependent(quantified_body(&map.ty))
+        || crate::ccl::simplify::narrows_keys(body)
+    {
+        return None;
+    }
+
+    let value = collection.ty.codomain()?;
+    let body = residual(body, Side::Inner, &value, &|steps| {
+        let [key, lookup, tail @ ..] = steps else {
+            return None;
+        };
+        (Side::Inner.reads(key)
+            && matches!(&lookup.node, Node::Var(read) if read == name)
+            && lookup.ty == collection.ty)
+            .then_some((None, tail))
+    })?;
+    let map_lookup = apply_primitive(
+        collection.as_ref().duplicate(),
+        Builtin::Map,
+        Type::fun(keys.ty.clone(), collection.ty.clone()),
+    );
+    let collection_ty = collection.ty.clone();
+    let mut values = compose(
+        [keys.as_ref().duplicate(), map_lookup],
+        collection_ty.clone(),
+    );
+    simplify_map_domain_lookup(&mut values).then_some(())?;
+    let source = apply_primitive(values, Builtin::Const, yielding(&source.ty, collection_ty)?);
+    let source_ty = source_type(source_ty, &value)?;
+    let part = part.map(|(part, ty)| (part.duplicate(), ty.clone()));
+    let (source, operand) = strength_argument(source, source_ty, part);
+    rebuild_pair(strength, map, source, operand, body, Side::Inner, &value)
+}
+
+type PairedRead<'a> = (Option<(usize, Type)>, &'a [Expr]);
+
 /// Rebuild the eager reads on the new pair. An unsupported read abandons the candidate
 /// before either of the original chain elements is replaced.
-fn residual(e: &Expr, reads: &Reads, value: &Type) -> Option<Expr> {
+fn residual<'a>(
+    e: &'a Expr,
+    side: Side,
+    value: &Type,
+    select: &impl Fn(&'a [Expr]) -> Option<PairedRead<'a>>,
+) -> Option<Expr> {
     let ty = quantified_body(&e.ty);
     if is_dependent(ty)
         || matches!(
@@ -254,30 +503,27 @@ fn residual(e: &Expr, reads: &Reads, value: &Type) -> Option<Expr> {
     {
         return None;
     }
-    let domain = reads.side.replace(&ty.domain()?, value)?;
+    let domain = side.replace(&ty.domain()?, value)?;
     let retyped = regeneralized(&e.ty, Type::fun_like(ty, domain.clone(), ty.codomain()?));
     match &e.node {
-        Node::Proj(ProjKey::Index(i @ (0 | 1))) if *i != reads.side.index() => {
+        Node::Proj(ProjKey::Index(i @ (0 | 1))) if *i != side.index() => {
             Some(e.duplicate().with_ty(retyped))
         }
         Node::Compose(steps) => {
             let (head, rest) = steps.split_first()?;
-            let (head, tail) = if reads.side.reads(head) {
-                let (read, tail) = pushdown_prefix(rest)?;
-                let position = reads.position(read)?;
+            let (head, tail) = if let Some((projection, tail)) = select(steps) {
                 let field_ty = quantified_body(&head.ty);
                 if is_dependent(field_ty) {
                     return None;
                 }
-                let field_domain = reads.side.replace(&field_ty.domain()?, value)?;
-                let field = Expr::proj_index(reads.side.index()).with_ty(regeneralized(
+                let field_domain = side.replace(&field_ty.domain()?, value)?;
+                let field = Expr::proj_index(side.index()).with_ty(regeneralized(
                     &head.ty,
                     Type::fun_like(field_ty, field_domain, value.clone()),
                 ));
-                let leaf = read.last()?.ty.codomain()?;
-                let project = match reads.chains.len() {
-                    1 => field,
-                    _ => Expr::compose(vec![
+                let project = match projection {
+                    None => field,
+                    Some((position, leaf)) => Expr::compose(vec![
                         field,
                         Expr::proj_index(position).with_ty(Type::fun(value.clone(), leaf.clone())),
                     ])
@@ -285,7 +531,7 @@ fn residual(e: &Expr, reads: &Reads, value: &Type) -> Option<Expr> {
                 };
                 (project, tail)
             } else {
-                (residual(head, reads, value)?, rest)
+                (residual(head, side, value, select)?, rest)
             };
             if tail.is_empty() {
                 return Some(head.with_ty(retyped));
@@ -296,27 +542,7 @@ fn residual(e: &Expr, reads: &Reads, value: &Type) -> Option<Expr> {
             ))
         }
         Node::Apply { argument, function } if is_builtin(function, Builtin::Zip) => {
-            let args = match zip_arms(argument)? {
-                ZipArms::Tuple(arms) => typed_tuple(
-                    arms.iter()
-                        .map(|arm| residual(arm, reads, value))
-                        .collect::<Option<_>>()?,
-                ),
-                ZipArms::Record(fields) => {
-                    let mut fields: Vec<_> = fields.iter().map(Duplicate::duplicate).collect();
-                    for field in &mut fields {
-                        field.value = residual(&field.value, reads, value)?;
-                    }
-                    let ty = Type::Record(
-                        fields
-                            .iter()
-                            .map(|f| (f.label.clone(), f.value.ty.clone()))
-                            .collect(),
-                    );
-                    Expr::new(Node::Record(fields)).with_ty(ty)
-                }
-            };
-            Some(apply_primitive(args, Builtin::Zip, retyped))
+            rebuild_zip(argument, retyped, |arm| residual(arm, side, value, select))
         }
         Node::Apply { argument, function } if is_builtin(function, Builtin::Const) => Some(
             apply_primitive(argument.as_ref().duplicate(), Builtin::Const, retyped),
@@ -361,6 +587,78 @@ fn mapped_source(source: &Expr, step: &Expr, value: &Type) -> Option<Expr> {
     Some(compose([source.duplicate(), map], output))
 }
 
+struct StrengthOperands<'a> {
+    source: &'a Expr,
+    source_ty: &'a Type,
+    part: Option<(&'a Expr, &'a Type)>,
+}
+
+fn strength_operands<'a>(argument: &'a Expr, operand_ty: &'a Type) -> Option<StrengthOperands<'a>> {
+    match (&argument.node, operand_ty) {
+        (Node::Tuple(args), Type::Tuple(types)) => {
+            let [source, part] = args.as_slice() else {
+                return None;
+            };
+            let [source_ty, part_ty] = types.as_slice() else {
+                return None;
+            };
+            Some(StrengthOperands {
+                source,
+                source_ty,
+                part: Some((part, part_ty)),
+            })
+        }
+        (Node::Tuple(_), _) | (_, Type::Tuple(_)) => None,
+        _ => Some(StrengthOperands {
+            source: argument,
+            source_ty: operand_ty,
+            part: None,
+        }),
+    }
+}
+
+fn strength_argument(source: Expr, source_ty: Type, part: Option<(Expr, Type)>) -> (Expr, Type) {
+    match part {
+        Some((part, part_ty)) => (
+            typed_tuple(vec![source, part]),
+            Type::Tuple(vec![source_ty, part_ty]),
+        ),
+        None => (source, source_ty),
+    }
+}
+
+fn rebuild_pair(
+    strength: &Expr,
+    map: &Expr,
+    source: Expr,
+    operand: Type,
+    body: Expr,
+    side: Side,
+    value: &Type,
+) -> Option<(Expr, Expr)> {
+    let Node::Apply {
+        function: builtin, ..
+    } = &strength.node
+    else {
+        return None;
+    };
+    let signature = quantified_body(&builtin.ty);
+    let paired_collection = |c: &Type| yielding(c, side.replace(&c.codomain()?, value)?);
+    let signature = regeneralized(
+        &builtin.ty,
+        Type::fun_like(
+            signature,
+            operand,
+            strength_type(&signature.codomain()?, side, value)?,
+        ),
+    );
+    let strength = Expr::apply(source, builtin.as_ref().duplicate().with_ty(signature))
+        .with_ty(strength_type(&strength.ty, side, value)?);
+    let mut map_ty = map.ty.clone();
+    crate::ccl::planning::set_domain_ty(&mut map_ty, &paired_collection(&map.ty.domain()?)?);
+    Some((strength, apply_primitive(body, Builtin::Map, map_ty)))
+}
+
 /// Factor one side of the paired row at a time. An inner fold maps over the values of
 /// the collection source. An outer fold becomes the part strength pairs with those values.
 fn factor(strength: &Expr, map: &Expr, side: Side) -> Option<(Expr, Expr)> {
@@ -399,22 +697,22 @@ fn factor(strength: &Expr, map: &Expr, side: Side) -> Option<(Expr, Expr)> {
     if !free_params(&value).is_empty() || crate::ccl::ty::has_free_witness_ref(&value, &[]) {
         return None;
     }
-    let body = residual(body, &reads, &value)?;
-    let signature = quantified_body(&builtin.ty);
-    let operand_ty = signature.domain()?;
-    let (source, source_ty, part) = match (&argument.node, &operand_ty) {
-        (Node::Tuple(args), Type::Tuple(types)) => {
-            let [source, part] = args.as_slice() else {
-                return None;
-            };
-            let [source_ty, part_ty] = types.as_slice() else {
-                return None;
-            };
-            (source, source_ty, Some((part, part_ty)))
-        }
-        (Node::Tuple(_), _) | (_, Type::Tuple(_)) => return None,
-        _ => (argument.as_ref(), &operand_ty, None),
-    };
+    let body = residual(body, side, &value, &|steps| {
+        let (read, tail) = Read::split(side, steps)?;
+        let position = reads.position(read)?;
+        let projection = if reads.chains.len() == 1 {
+            None
+        } else {
+            Some((position, read.steps().last()?.ty.codomain()?))
+        };
+        Some((projection, tail))
+    })?;
+    let operand_ty = quantified_body(&builtin.ty).domain()?;
+    let StrengthOperands {
+        source,
+        source_ty,
+        part,
+    } = strength_operands(argument, &operand_ty)?;
     let (source, source_ty, part) = match side {
         Side::Inner => (
             mapped_source(source, &step, &value)?,
@@ -444,27 +742,8 @@ fn factor(strength: &Expr, map: &Expr, side: Side) -> Option<(Expr, Expr)> {
             (source.duplicate(), source_ty.clone(), Some((part, ty)))
         }
     };
-    let (source, operand) = match part {
-        Some((part, part_ty)) => (
-            typed_tuple(vec![source, part]),
-            Type::Tuple(vec![source_ty, part_ty]),
-        ),
-        None => (source, source_ty),
-    };
-    let paired_collection = |c: &Type| yielding(c, side.replace(&c.codomain()?, &value)?);
-    let signature = regeneralized(
-        &builtin.ty,
-        Type::fun_like(
-            signature,
-            operand,
-            strength_type(&signature.codomain()?, side, &value)?,
-        ),
-    );
-    let strength = Expr::apply(source, builtin.as_ref().duplicate().with_ty(signature))
-        .with_ty(strength_type(&strength.ty, side, &value)?);
-    let mut map_ty = map.ty.clone();
-    crate::ccl::planning::set_domain_ty(&mut map_ty, &paired_collection(&map.ty.domain()?)?);
-    Some((strength, apply_primitive(body, Builtin::Map, map_ty)))
+    let (source, operand) = strength_argument(source, source_ty, part);
+    rebuild_pair(strength, map, source, operand, body, side, &value)
 }
 
 #[cfg(test)]
@@ -475,6 +754,111 @@ mod tests {
     use crate::ccl::planning::test_helpers::{data_fun_ty, fun_ty, int_ty, tuple_ty};
     use crate::ccl::symbolic::symbolic;
     use crate::ccl::{ArithmeticKind, BaseType, CompareKind, FunKind};
+
+    #[rstest::rstest]
+    #[case::same_collection(Some("xs"), false, false, true)]
+    #[case::different_collection(Some("other"), false, false, false)]
+    #[case::raw_key(None, false, false, false)]
+    #[case::raw_key_with_part(None, true, false, false)]
+    #[case::outer_after_inner(None, false, true, true)]
+    fn shared_collection_pushdown_checks_every_inner_key_read(
+        #[case] second_lookup: Option<&str>,
+        #[case] has_part: bool,
+        #[case] outer_work: bool,
+        #[case] expected: bool,
+    ) {
+        use crate::ccl::lambda_elim::{id, strength_over_part, zip_pair};
+        use crate::ccl::{Lit, Name};
+
+        let keys = Type::UIntRange(3);
+        let collection = data_fun_ty(keys.clone(), int_ty());
+        let xs = Expr::var(Name::from("xs")).with_ty(collection.clone());
+        let key_set = data_fun_ty(keys.clone(), keys.clone());
+        let domain = apply_primitive(xs, Builtin::MapDomain, key_set.clone());
+        let source = apply_primitive(domain, Builtin::Const, fun_ty(int_ty(), key_set));
+        let strength = if has_part {
+            let part = id().with_ty(fun_ty(int_ty(), int_ty()));
+            strength_over_part(source, part, &FunKind::Compute)
+        } else {
+            strength_over(source, &FunKind::Compute)
+        };
+        let strengthened = strength.ty.codomain().unwrap();
+        let key =
+            || Expr::proj_index(1).with_ty(fun_ty(strengthened.codomain().unwrap(), keys.clone()));
+        let read = |name| {
+            let input = key().ty.domain().unwrap();
+            let lookup = Expr::var(Name::from(name)).with_ty(collection.clone());
+            let neg = Expr::builtin(Builtin::Neg).with_ty(fun_ty(int_ty(), int_ty()));
+            Expr::compose(vec![key(), lookup, neg]).with_ty(fun_ty(input, int_ty()))
+        };
+        let second = if outer_work {
+            let pair = strengthened.codomain().unwrap();
+            let outer = Expr::proj_index(0).with_ty(fun_ty(pair.clone(), int_ty()));
+            let zero = apply_primitive(
+                Expr::lit(Lit::int(0)).with_ty(int_ty()),
+                Builtin::Const,
+                fun_ty(pair.clone(), int_ty()),
+            );
+            let operands = zip_pair(outer, zero, &FunKind::Compute);
+            let bool_ty = Type::Base(BaseType::Bool);
+            let gt = Expr::builtin(Builtin::BinOp(BinOpKind::Compare(CompareKind::Greater)))
+                .with_ty(fun_ty(pair_ty(), bool_ty.clone()));
+            Expr::compose(vec![operands, gt]).with_ty(fun_ty(pair, bool_ty))
+        } else {
+            second_lookup.map_or_else(key, read)
+        };
+        let body = zip_pair(read("xs"), second, &FunKind::Compute);
+        let output = data_fun_ty(keys, body.ty.codomain().unwrap());
+        let map = apply_primitive(body, Builtin::Map, fun_ty(strengthened, output.clone()));
+        let mut term = Expr::compose(vec![strength, map]).with_ty(fun_ty(int_ty(), output));
+        let before = symbolic(&term);
+
+        let outer_first = if outer_work {
+            let mut first_visit = term.duplicate();
+            let id = first_visit.node_id();
+            let Node::Compose(steps) = &mut first_visit.node else {
+                unreachable!()
+            };
+            let [strength, map] = steps.as_mut_slice() else {
+                unreachable!()
+            };
+            let (outer_strength, outer_map) = factor(strength, map, Side::Outer).unwrap();
+            let outer_first =
+                Expr::compose(vec![outer_strength, outer_map]).with_ty(term.ty.clone());
+            assert_eq!(
+                symbolic(&outer_first),
+                "(xs ▷ map_domain ▷ const, (id, 0 ▷ const) ▷ zip ≫ gt) ▷ strength_over ≫ (.1 ≫ xs ≫ neg, .0) ▷ zip ▷ map"
+            );
+            assert!(rewrite_pair(id, strength, map));
+            assert_eq!(
+                symbolic(&first_visit),
+                "(xs ≫ neg) ▷ const ▷ strength_over ≫ (.1, (.0, 0 ▷ const) ▷ zip ≫ gt) ▷ zip ▷ map"
+            );
+            Some(outer_first)
+        } else {
+            None
+        };
+
+        run(&mut term);
+
+        let after = symbolic(&term);
+        if let Some(mut outer_first) = outer_first {
+            run(&mut outer_first);
+            assert_eq!(outer_first, term);
+            crate::ccl::planning::std_checker().check(&term).unwrap();
+            assert_eq!(
+                after,
+                "((xs ≫ neg) ▷ const, (id, 0 ▷ const) ▷ zip ≫ gt) ▷ strength_over ≫ (.1, .0) ▷ zip ▷ map"
+            );
+        } else if expected {
+            assert_eq!(
+                after,
+                "(xs ≫ neg) ▷ const ▷ strength_over ≫ (.1, .1) ▷ zip ▷ map"
+            );
+        } else {
+            assert_eq!(after, before);
+        }
+    }
 
     #[rstest::rstest]
     #[case::comparison(
