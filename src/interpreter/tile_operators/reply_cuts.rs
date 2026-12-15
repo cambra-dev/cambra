@@ -1840,6 +1840,186 @@ fn durable_targets_reopen_grouped_input(#[values(1, 4)] workers: usize) {
     }
 }
 
+#[rstest_log::rstest]
+fn split_nested_accumulator(
+    #[values(1, 4)] workers: usize,
+    #[values(false, true)] inner_behind: bool,
+    #[values(false, true)] missing: bool,
+) {
+    use crate::interpreter::{
+        dispatcher::Ended,
+        durability::{
+            committer::{CheckpointCommitter, CheckpointStorage},
+            records::{CheckpointFile, CheckpointKey},
+            redb_storage::{TempFile, directory::Directory},
+        },
+    };
+    use std::fs;
+    struct Scratch(TempFile);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0.0);
+        }
+    }
+    let scratch = Scratch(TempFile::new());
+    let path = &scratch.0.0;
+    let open = || Directory::sharded(path, 16).unwrap();
+    let text = indoc! {"
+        out = test_sink()
+        total := 0
+        for a in source1():
+            inner := 0
+            for b in [1, 2, 3, 4]:
+                inner += a + b
+            total += inner * a
+        out << total
+    "};
+    let phase = |n: usize, crash: bool| {
+        let mut ctx = GlobalContext::default();
+        let feeds = live_int_sources(&mut ctx, &["source1"]);
+        let sink = ctx.register_test_sink("out");
+        let p = compile_program(&mut ctx, &LoadedProgram::test(text), Box::new(|| {})).unwrap();
+        let mut targets = Targets::default();
+        targets.add_sinks(&p);
+        let db = Arc::new(open());
+        let writer = Arc::new(if crash {
+            CheckpointCommitter::held(db.clone())
+        } else {
+            CheckpointCommitter::new(db.clone())
+        });
+        let mut run = targets.bind(writer.clone(), 1165).unwrap();
+        let mut feed = feeds[0].write().unwrap();
+        let rows = [
+            (Value::UInt(0), Value::int(1)),
+            (Value::UInt(1), Value::int(2)),
+            (Value::UInt(2), Value::int(3)),
+        ];
+        feed.add_data(&rows[..n]);
+        feed.set_yield_predicate(if n == 3 {
+            Predicate::True
+        } else {
+            Predicate::at_or_below(rows[n - 1].0.clone())
+        });
+        drop(feed);
+        let end = run.run(1, workers, &mut PauseAtOnce).unwrap();
+        assert_eq!(matches!(end, Ended::Done(_)), n == 3);
+        if crash {
+            let groups = db.loop_inputs();
+            let behind = *groups.keys().nth(usize::from(inner_behind)).unwrap();
+            writer.crash_before_partition(db.partition(CheckpointFile::Group(behind)));
+        }
+        if n == 3 {
+            assert_eq!(
+                sink.value().unwrap().as_function()[0].output,
+                Value::int(116),
+                "each nested row contributes its sum exactly once across two restarts"
+            );
+        }
+    };
+    if !missing {
+        phase(1, false);
+    }
+    phase(2, true);
+    let groups = open().loop_inputs();
+    let heads: Vec<_> = groups.keys().copied().collect();
+    assert_eq!(
+        heads.len(),
+        2,
+        "each recurrence has a separate checkpoint group: {groups:?}"
+    );
+    let inner = heads[1];
+    let behind = heads[usize::from(inner_behind)];
+    assert!(inner < 16 && heads[0] != inner);
+
+    let records = open().open(1165).unwrap();
+    assert_eq!(
+        records.contains_key(&CheckpointKey::State(behind)),
+        !missing,
+        "the crash retains the selected prefix"
+    );
+    phase(2, false);
+    let records = open().open(1165).unwrap();
+    assert_eq!(
+        groups[&inner].len(),
+        2,
+        "the store body and driver source belong to the same group"
+    );
+    for &(id, input) in &groups[&inner] {
+        let guards: Vec<TileGuard> =
+            checkpoint::decode("inputs", &records[&CheckpointKey::Released(id)]);
+        assert!(
+            guards[input].covers_path(&[Value::UInt(0)]),
+            "the first nested row is durably discharged before the second crash: {id} {guards:?}"
+        );
+    }
+    phase(3, false);
+}
+
+// Each lane can finish a different prefix while the graph is paused.
+// Keep the source open so a terminal answer cannot mask missing work.
+#[rstest_log::rstest]
+fn independent_file_prefixes(#[values(1, 4)] workers: usize) {
+    use crate::interpreter::{dispatcher::Ended, durability::committer::CheckpointCommitter};
+    let text = indoc! {"
+        out = test_sink()
+        total := 0
+        for a in source1():
+            inner := 0
+            for b in [1, 2]:
+                inner += a + b
+            total += inner * a
+        out << total
+    "};
+    let run = |writer: Arc<CheckpointCommitter>, finish: bool| {
+        let mut ctx = GlobalContext::default();
+        let feeds = live_int_sources(&mut ctx, &["source1"]);
+        let sink = ctx.register_test_sink("out");
+        let p = compile_program(&mut ctx, &LoadedProgram::test(text), Box::new(|| {})).unwrap();
+        let mut targets = Targets::default();
+        targets.add_sinks(&p);
+        let mut run = targets.bind(writer, 1165).unwrap();
+        let mut feed = feeds[0].write().unwrap();
+        let rows = [
+            (Value::UInt(0), Value::int(1)),
+            (Value::UInt(1), Value::int(2)),
+        ];
+        feed.add_data(&rows[..if finish { 2 } else { 1 }]);
+        feed.set_yield_predicate(if finish {
+            Predicate::True
+        } else {
+            Predicate::at_or_below(Value::UInt(0))
+        });
+        drop(feed);
+        let end = run.run(1, workers, &mut PauseAtOnce).unwrap();
+        assert_eq!(matches!(end, Ended::Done(_)), finish);
+        if finish {
+            assert_eq!(
+                sink.value().unwrap().as_function()[0].output,
+                Value::int(19),
+                "every combination must count each inner round once"
+            );
+        }
+        run
+    };
+    let writer = Arc::new(CheckpointCommitter::in_memory());
+    let _paused = run(writer.clone(), false);
+    let (lengths, cuts) = writer.independent_cuts();
+    assert!(
+        lengths.len() >= 2,
+        "at least two files must have pending writes"
+    );
+    assert_eq!(
+        cuts.len(),
+        lengths.iter().map(|n| n + 1).product::<usize>(),
+        "every independent prefix, including empty and full, must be restored"
+    );
+    eprintln!("workers={workers} queued={lengths:?} cuts={}", cuts.len());
+    writer.halt_with_at_least(1).unwrap();
+    for db in cuts {
+        run(Arc::new(CheckpointCommitter::new(Arc::new(db))), true);
+    }
+}
+
 // The original two_writers_replying_on_one_store case has ten replies.
 // Check keys and balances directly, independent of rendering and delivery order.
 #[rstest_log::rstest]
