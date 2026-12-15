@@ -11,7 +11,7 @@ pub(crate) mod parts;
 /// The version of the encoding [`encode`] writes, its first byte. A change to a checkpointed
 /// type's serialized shape changes it, and [`decode`] refuses any other. Its high bit marks a
 /// build with debug assertions, whose checkpoints hold fields a release build's do not.
-const FORMAT: u8 = 14 | if cfg!(debug_assertions) { 0x80 } else { 0 };
+const FORMAT: u8 = 15 | if cfg!(debug_assertions) { 0x80 } else { 0 };
 
 /// Encode `state`, which the breaker `breaker` copies out, as its checkpoint's bytes: the
 /// [`FORMAT`] byte, then `state` in postcard.
