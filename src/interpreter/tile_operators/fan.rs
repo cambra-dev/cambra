@@ -708,19 +708,24 @@ impl ZipProducer {
                 // intersection, then drop those rows).
                 let rows_level = self.level.enclosing().expect("a pair stands beneath a row");
                 let mut filtered_tiles: Vec<Tile> = Vec::with_capacity(tiles.len());
-                // A pair is complete where every arm's key is: each level above the pair
-                // states the meet of the arms' statements, not the skeleton arm's alone,
-                // which calls a row complete that another arm is still filling.
+                // A completed parent covers every child beneath it. Intersecting only
+                // the arms' statements at the child level can make the pair withdraw
+                // completion when one arm starts stating it at the parent level.
                 let mut standing: Vec<Predicate> = Vec::new();
                 for (arm, mut filtered) in tiles.into_iter().enumerate() {
-                    for depth in 1..self.level.index() {
-                        // What the levels above state counts too: a merge drops a statement
-                        // beneath a path an enclosing level states.
-                        let stated = filtered.completion_at(CurryLevel::new(depth));
-                        match standing.get_mut(depth - 1) {
-                            Some(meet) => *meet = meet.intersect(&stated),
-                            None => standing.push(stated),
-                        }
+                    if rows_level != CurryLevel::OUTERMOST {
+                        let mut depth = 0usize;
+                        let mut meet = |complete: Predicate| {
+                            if depth > 0 {
+                                match standing.get_mut(depth - 1) {
+                                    Some(prior) => *prior = prior.intersect(&complete),
+                                    None => standing.push(complete),
+                                }
+                            }
+                            depth += 1;
+                        };
+                        let last = filtered.completions_through(rows_level, &mut meet);
+                        meet(last);
                     }
                     if let Some(keys) = arm_keys.get(arm) {
                         let to_remove = keys.minus(&presence);
@@ -4135,6 +4140,78 @@ mod tests {
             **codomain,
             Tile::Scalar(ColumnValue::ints(vec![30, 31])),
             "the other arm's values are paired at their rows"
+        );
+    }
+
+    #[rstest::rstest]
+    fn zip_keeps_a_child_complete_when_one_arm_finishes_its_parent(#[values(2, 3)] levels: usize) {
+        let uint = || Extent::Base(BaseType::UInt);
+        let int = || Tiling::cells(Extent::Base(BaseType::Int));
+        let nested =
+            |values| (0..levels).fold(values, |inner, _| Tiling::data_function(uint(), inner));
+        let arm = nested(int());
+        let output = nested(Tiling::Record(HashMap::from([
+            (tuple_field(0), int()),
+            (tuple_field(1), int()),
+        ])));
+        let path = [Value::UInt(0), Value::UInt(7)];
+        let child = Predicate::exactly(&path);
+        let tile = |outer, inner| {
+            let values = (2..levels).fold(Tile::Scalar(ColumnValue::ints(vec![5])), |values, _| {
+                Tile::grouped(
+                    vec![0],
+                    Tile::from_uints(vec![1]),
+                    Box::new(values),
+                    Predicate::False,
+                    BitSet::new(),
+                )
+            });
+            Tile::data_function(
+                Tile::from_uints(vec![0]),
+                Box::new(Tile::grouped(
+                    vec![0],
+                    Tile::from_uints(vec![7]),
+                    Box::new(values),
+                    inner,
+                    BitSet::new(),
+                )),
+                outer,
+                BitSet::new(),
+            )
+        };
+        let left = Arc::new(RwLock::new(tile(Predicate::False, child.clone())));
+        let right = Arc::new(RwLock::new(tile(Predicate::False, child)));
+        let scripted = |tile| -> Box<dyn TileProducer> {
+            Box::new(Scripted {
+                base: ProducerBase::unowned(Scripted::alloc_id(), &arm),
+                tile,
+                withheld: Arc::default(),
+            })
+        };
+        let mut zip = ZipProducer {
+            base: ProducerBase::unowned(ZipProducer::alloc_id(), &output),
+            names: vec![tuple_field(0), tuple_field(1)],
+            inputs: vec![scripted(Arc::clone(&left)), scripted(right)],
+            level: CurryLevel::new(levels),
+            state: Mutex::new(ZipState::new(2)),
+        };
+        let mut complete = || {
+            zip.read_in_pipeline(output.universal_guard())
+                .completion_at(CurryLevel::new(1))
+        };
+        assert!(
+            complete().contains_path(&path),
+            "both arms state the child complete"
+        );
+        *left.write().unwrap() = tile(Predicate::point(Value::UInt(0)), Predicate::False);
+        let after = complete();
+        assert!(
+            after.contains_path(&path),
+            "the parent's completion includes the previously completed child"
+        );
+        assert!(
+            !after.contains_path(&[Value::UInt(0), Value::UInt(8)]),
+            "the other arm still leaves siblings open"
         );
     }
 
