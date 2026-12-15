@@ -1118,7 +1118,7 @@ pulls.
 | `ExtractFinal` | the input | widens | Read whole; the keys are the last position. |
 | `PermuteRecordDomain`, `FlattenTupleDomain` | the input | restates | The keys are the input's with their fields renamed or spliced, so a region of the input's keys is the same keys renamed or spliced. |
 | `Aggregate`, `ExtractAggregate` | the input | widens | The accumulator has no keys. |
-| `RekeySorted` | the pairs | widens at its input entry | Its pipeline consumes commit ticks, then publishes the output keys retained from those pairs. |
+| `ReplyRead` | the reply output | keeps | The store publishes exact item positions separately for each tap. |
 | `MapAggregate`, `MapExtractAggregate` | the input | keeps | The groups keep the input's outermost keys. |
 | Stores, recurrences and the commit operators (`commit_operator.rs`) | every input | widens | A recurrence re-keys its inputs by its own positions. |
 
@@ -1126,10 +1126,9 @@ A `Memo` reads its input only in `consume_impl`, at the guard its pipeline consu
 pull answers from its cached tile. Its input's notifications reach its pipeline's entry, which
 queues the consume. Notifications perform no reads and no sink effects.
 
-`RekeySorted` consumes committed pairs before publishing the request keys they contain. Commit
-ticks and request positions are different domains. It accumulates consumed tick regions and
-releases only their continuous prefix. Pending position-to-key mappings survive output releases
-above an input gap; closing the gap advances output completeness through those keys.
+A store publishes fired replies with the accepted decision. Readers subscribe to the tap
+by item. A skipped reply contributes completion without a value.
+The tap closes when the writer finishes, even if the last item fires nothing.
 
 A sink's entry queues work in its dispatcher pipeline. `SinkConsumer::complete` reconciles
 terminal output and signals completion after every pipeline finishes.
@@ -1296,9 +1295,9 @@ last position. A transaction store
 holds the commit ticks it has decided, through its watermark (`store_frontier`), and everything once
 it is terminal, and it pushes the ticks each consume decides (`pushes_while_consuming` answers
 `true`). Store publications reach each subscribed reader through its fan-out.
-`StoreValueStream`, a reader of a transaction store's changelog, keeps the store's keys and cuts its
-answer to the ticks a pull names, so a feed inside a transaction takes the ticks as they are
-decided. `StoreDenseRead` answers every decided position its reader has not released. A store's
+A transaction driver reads each cell at its snapshot with `store_value_at`. A reply tap publishes
+the transaction's reply at the original source position. An induction loop's `StoreDenseRead`
+answers every decided position its reader has not released. A store's
 `final_guard` names the store's publishable output. A release of a store with no rows above it names the positions a reader
 reads no more and removes nothing from the store tile; a nested store's offer cuts the rows its
 readers released ([Induction pipelines](design-dispatcher.md#induction-pipelines)). A consuming store answers a pull from its
@@ -1327,7 +1326,7 @@ store's input released every morsel the pipeline consumed.
 The planner registers a store's pipeline before following the edges to its inputs. Each reader
 of its cyclic fan-out reads that pipeline. Seed and proposal deliveries wake a transaction store
 through its entries. A transaction key can close without advancing the clock. The store then
-publishes the remaining clock region to that key's change-stream and final-value readers.
+wakes the key's final readers.
 The planner refuses nested transaction stores whose frontier is per enclosing row.
 
 The source positions of different transaction writers need no common ordering.
@@ -1821,7 +1820,7 @@ its keys. The operator validates proposals and serializes commits on the store's
   source position. Writer inputs are
   wired after construction through a cyclic `FanOut`, so each driver reads the published store
   snapshot. A writer's source may read another writer's item-keyed tap (`WriterSite::fed_back`):
-  `build_commit_store` binds it to `RekeySorted` over `StoreValueStream` on the store's recurrence
+  `build_commit_store` reads the item collection through a weak recurrence
   slot. The tap's key closes when that writer finishes, independent of the reading writer.
 - **`TransactDriver` / `TransactDriverProducer`** — one per `with begin():` site: it owns the
   transaction source, folds `(frontier, snapshot)` for the site's read keys out of the cyclic store,
@@ -1852,15 +1851,23 @@ its keys. The operator validates proposals and serializes commits on the store's
   source item remains the driver's responsibility and advances on a committed outcome.
 
 - **`StoreFinalRead` / `StoreFinalReadProducer`** — the **settled read** of a store key: the key's carried value at the position its own writers finish, or the store's seed if nothing wrote it, in the tiling of `V` (`Tiling::from_extent`), so a collection-valued key arrives as a level, as every store read hands it out. Two terms reduce to it, differing in what mints them rather than in what they sample: a surface `await_final` on a `Txn` key, and `final_read`, an induction accumulator's trailing read. It samples through `store_current` at the store's closure, so it is neither a reduction nor a projection of the history, and needs no seed operand. Empty (and so non-terminal) until the store reports the key settled — `closed_keys.contains(key) || terminal`, so it settles once every writer that can write the key has drained rather than waiting on a store-mate's. It reads the store whole and cuts the settled value and its completeness to the requested output keys. Without enclosing rows, a partial output release hides those keys while retaining the store slot. A universal release retires it and releases the store slot; other readers hold their own guards through the fan, which the fan intersects, so the store still reclaims a version only once all of them have released it.
-- **`StoreValueStream` / `StoreValueStreamProducer`** — projects one key's commit-value stream,
-  commit time ⇀ `V`, out of the store changelog, carrying the value forward across ticks that wrote
-  other keys (the step interpolation), so its own output is a `DataFunction` with a decided value at
-  every tick. It backs the tap of a reply inside a transaction (`carry_forward: false` — one entry
-  per committed transaction) and the read-your-writes mutable variable carry (`carry_forward:
-  true`).
-- **`RekeySorted` / `RekeySortedProducer`** (`tile_operators/rekey_sorted.rs`) — re-keys a collection of pairs by each pair's first component, `𝐾 ⇀ (𝐽, 𝑉)` to `𝐽 ⇀ 𝑉`, for an input whose new keys are distinct: the `map` constructor's re-keying, with completeness passing through. No CCL term names it. Op-conversion builds it for every reply tap of a commit store, a `with begin():` block's value among them ([mutability.md](../ccl/design/mutability.md#replies-ride-their-transaction), "Replies ride their transaction"): the tap's `StoreValueStream` holds `(item position, value)` at each commit, the `TransactWriter` having paired the value with the position the `TransactDriver`'s row carries (`F_ITEM_POSITION`), and a site commits each item once. `KeyOrder::of_items` reads the order a site commits in off its source's positions. Over a stream, whose `UInt` positions are delivered in their own order, the keys rise with the commit ticks (`KeyOrder::Rising`): once the input is complete through a position, the output is complete through the key carried there, so an item's value is final at its commit rather than when the source ends. That prefix is spelled over the output's domain, the pairs' first component's extent. Any other source's keys come in any order (`KeyOrder::Any`): a product's positions are a record, a concatenation's a union, and a keyed collection's keys arrive as their groups complete, so a site over one commits its items as they arrive: the output is complete at the keys of the rows in the continuous prefix of positions the input states complete, and everywhere once the input completes, and the answer is sorted by key. Its input release is exact, above a gap as well: a direct input read releases the position of each row whose key its consumer released, and a consuming read releases each position it consumed. Completeness is separate from that release. Under either key order it reads only the rows in the continuous prefix of positions the input states complete, so a key above a gap waits for the gap to close although its position may already be released. Under `KeyOrder::Rising`, keys that do not rise stop it with a panic in every build.
-  Rekeying qualifies nested collection predicates by each row’s new key, including collections
-  inside records and variants.
+- **`TransactionReplies` / `ReplyRead`** (`commit_operator/replies.rs`)
+  `CommitProducer` publishes each reply collection by source item. Commit ticks belong to the
+  clock output. A tap reader keeps the publisher reachable without reading or releasing ticks.
+  Feedback identifies the enclosing store by its fan-out ID, avoiding an ownership cycle.
+  External and feedback reads share one ordinary fan-out per tap.
+- Each writer has one completion predicate across its taps. A committed proposal decides its
+  exact item even if no tap fires. A stale proposal decides nothing. The driver's `Finished`
+  output is an empty collection over the source domain. Its statement includes positions
+  the source proves complete after subtracting every pending item, and items acknowledged by
+  the driver. This lets a filtered item complete while the source stays open and no proposal
+  arrives. A terminal source with pending items still leaves holes. Closing the writer decides
+  the remaining positions, even if a different writer keeps the store open.
+- Only fired values occupy rows. The intersection of all readers' release guards reclaims
+  whole rows without narrowing completion. Named slots remain protected through handover.
+  When the last reader leaves outside a handover, the fan-out drops the subscription and
+  its retained values. A later reader sees future replies and the existing completion
+  statement. A live feedback reader still counts.
 
 A single-writer induction store is the degenerate no-conflict case of this same contract, which is why one `Transact` serves both engines.
 

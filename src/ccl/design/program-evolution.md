@@ -723,20 +723,22 @@ move where a rebuilt reader starts
 
 **The release a reader starts at is exact.** A predecessor that released positions 0 and 2 and not 1
 hands its successor `{0, 2}`, and the successor reads 1 (`a_release_with_holes_is_carried_exactly`).
-The two store reads that emit a stream, `StoreDenseRead` and `StoreValueStream`, start their own
-release record there too, because the store answers its whole state on every pull and the read
-filters by its own record. Each takes that release from the slot it subscribed
+An induction read (`StoreDenseRead`) starts its release record there too. The store answers
+its whole state on every pull and the read filters by its own record. The read inherits the
+release from its slot
 (`TileProducer::inherited_release`), so the slot alone decides where a replacement starts. A store
 read that replaces none starts empty and emits every position the store still holds, including
 those above a hole in the intersection, which it never saw (`inherited_release`,
 `a_dense_reader_drops_exactly_the_positions_it_released`,
-`a_value_stream_drops_and_forwards_exactly_the_ticks_it_released`,
 `a_stdin_feed_resumes_after_the_cut_when_its_other_writer_is_edited`,
 `a_feed_resumes_after_each_cut_while_a_sibling_lags`). A read of a settled value, `StoreFinalRead`,
 starts empty: each version's output takes the value once. A reader that drops what a release covers
 by position asserts that the release is a prefix (`released_prefix`), and every other reader keeps
-its exact release. `RekeySorted` releases the positions of exactly the keys its consumer released,
-above a gap as well, so the slot under a reply tap holds what the tap has finished with.
+its exact release. Each reply reader releases an exact set of source items.
+A tap reclaims whole rows covered by the intersection of its readers' guards. It subscribes
+to the item output directly and holds no commit ticks. Handover protects named readers until
+their replacements subscribe. Once the last reader actually leaves, the tap discards retained
+rows and stops buffering new replies. The next reader sees future replies only.
 
 **A rebuilt slot announces inherited completion when its plan starts.** The fan-out's input pushes
 only what it still holds. Once entries are placed, the plan sends the keys the predecessor
@@ -1194,15 +1196,12 @@ one.
 3. Record, for each source, where producers registering from then on start
    (`GlobalContext::carry_release_from`, `carry_release_to_new_producers`): where the predecessor's
    producers stopped, per [Routes across branches](#routes-across-branches). This runs while the
-   predecessor's producers all exist. Then tear down the branch's graph: drop its outputs, which
-   stops every sink consumer it holds. A sink consumer belongs to the compile that built it, so to
-   exactly one entry, per [The branch table](#the-branch-table). Branch-and-reload tears nothing
-   down: it builds no copy of the parent's entry, and the parent's sink consumers stay the
-   parent's.
+   predecessor's producers all exist.
 4. Offer the predecessor's operators and stores to the next compilation
-   (`GlobalContext::offer_predecessor`, `OperatorMap::handover`). The operator map is offered by
-   reference: for a reload the branch's own entry, which the branch replaces at step 5, and for
-   branch-and-reload the parent's, which stays the parent's.
+   (`GlobalContext::offer_predecessor`, `OperatorMap::handover`). This opens handover before
+   any output disappears, so the last reader's pending replies and release record survive
+   teardown. On reload, drop the old branch's outputs and their sink consumers. Branch-and-reload
+   leaves the parent's outputs and operator map intact.
 5. Compile and subscribe the new version against the same registry, which binds every endpoint a
    running version left open and opens the ones it adds, and retires every route no branch's
    version binds. This compile diffs its own tree against the predecessor's (`compile_replacement`)
