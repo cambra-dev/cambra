@@ -503,11 +503,8 @@ impl Consumer for FanOutInput {
         region: &Projection,
         landing: &mut crate::interpreter::dispatcher::Landing<'_>,
     ) {
-        let selection = landing.take_store_readers();
         for consumer in &reader_consumers(&self.shared) {
-            if selection.is_none_or(|readers| readers.includes(consumer.as_ref())) {
-                crate::interpreter::notifications::notify_shared(consumer, region, landing);
-            }
+            crate::interpreter::notifications::notify_shared(consumer, region, landing);
         }
     }
 }
@@ -664,12 +661,22 @@ impl FanOut {
     /// recover each position's prior value. Such a reader must not own the
     /// fan-out — see [`FanHold`].
     pub fn recurrence_slot(&self) -> Arc<dyn TileOperator> {
+        self.recurrence(false)
+    }
+
+    /// A transaction driver reads the latest snapshot on its own decisions
+    /// and source deliveries. Other writers can advance while it is idle.
+    pub(crate) fn current_recurrence_slot(&self) -> Arc<dyn TileOperator> {
+        self.recurrence(true)
+    }
+
+    fn recurrence(&self, current: bool) -> Arc<dyn TileOperator> {
         self.slot_holding(
             FanHold::Recurrence {
                 shared: Arc::downgrade(&self.shared),
                 input: Arc::downgrade(&self.input),
             },
-            false,
+            current,
             None,
         )
     }
@@ -1017,6 +1024,10 @@ impl FanOutSlot {
 }
 
 impl TileOperator for FanOutSlot {
+    fn store_outputs(&self) -> Option<Arc<crate::interpreter::commit_operator::StoreOutputs>> {
+        self.hold.with_input(|op| op.store_outputs())
+    }
+
     impl_operator_base!();
 
     /// A slot's record fields equal what its shared input's do.
