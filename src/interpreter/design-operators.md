@@ -822,7 +822,7 @@ Each operator answers a projection as its row of this table states.
 | `Restrict` | The predicate is pulled at the projection, since the restricted domain is the predicate's keys that pass. |
 | `MapDomain` | The input is pulled at the projection, since every level's keys stand. |
 | `Uncurry` | Above the pairs the input is pulled at the projection. At and beneath them a pair is its outer key with its inner key on the next input level, so the input is pulled one level deeper, at the paths the pairs spell; pairs named by their first component alone are pulled at the outer keys. |
-| `Product` | The outer and any per-row inner input are pulled at the rows the projection passes through. A broadcast inner input is pulled whole once per pull with live rows. The product cuts the pairs to the projection. |
+| `Product` | The outer input and a row-aligned inner input are pulled at the rows the projection passes through. A cross product pulls the shared inner input whole once per pull with live rows. The product cuts the pairs to the projection. |
 | `Converse` | Every level is restated (`Restates::Every`). A projection of the input's keys one level beneath the inverted one under every value pulls the input at those keys ([Converse](#converse)). Otherwise, beneath standing levels the input is pulled at the standing keys the projection names (`Projection::above`), and inverting the outermost collection reads the whole input; the groups are cut to the projection, and the rows of a group the projection does not name stay unreleased at the input. |
 | `FanOutSlot` | Pulls the shared input at its own projection and cuts its answer to it. A producer states completeness only for the region it returns, so slots at different regions each pull the one input at their own and a pull of one region retracts nothing it said of another (the debug check compares the last output inside the region pulled). A cyclic fan-out reads its input whole, because a sibling that re-enters mid-pull is answered from the cache of the last completed pull, which has to cover whatever region that sibling asks for. A projection beneath the outermost keys is read and cut as one of the outermost keys is. |
 | `Memo` | Reads its input at the projection and caches what it read; a pull over a region it has read answers from the cache cut to the projection, and a region it has not read reaches the input however quiet the input has been. The regions it has read and must read again are projections at any level, so a projection beneath the outermost keys is read and cached as one of the outermost keys is. |
@@ -1167,7 +1167,7 @@ pulls.
 | `VariantWrap` | the payload | keeps where the result is a collection (applied at level 1 or beyond), widens at level 0 | The values at the level become one union column, which has no keys of its own at level 0. |
 | `VariantProject`, `VariantIs` | the input | keeps for a stream, widens for a bare union | A bare union has no keys of its own. |
 | `Zip` | every arm | widens at level 0, names enclosing rows below it | Any arm can complete a row. |
-| `Product` | both sides | restates | A delivery names the pairs it forms with delivered partners. A broadcast key pairs with every delivered row. A partial inner value names its part of field `_1` at the innermost paired level. |
+| `Product` | both sides | restates | A delivery names the pairs it forms with delivered partners. A key on the shared side of a cross product pairs with every delivered row. A partial inner value names its part of field `_1` at the innermost paired level. |
 | `MakeRecord` | every field | restates the field's region (`notifications::fielding`) | A record of values has no keys, so a region of it names it field by field. |
 | `Filter` | the predicate, the input | keeps for a side that is a collection, else widens | A collection side shares the mask's keys; the other is read whole. A predicate over the input's own values is no input, so the input's notifications are the filter's. |
 | `Uncurry` | the input | restates | A region at or beneath the paired level names the pairs it heads, a region of outer keys every pair whose first field they are. |
@@ -2295,10 +2295,10 @@ never forms one, leaving a `const` that is computed once and broadcast.
 
 When the inner source is independent of the row, planning emits
 `const(𝐾) ▷ strength_over ≫ map(𝑔)` (`src/ccl/planning/correlated.rs`).
-A constant source, optionally followed by projections or maps of projections, compiles to a
-broadcast `Product`. Computations such as a mapped aggregate after `const` stay per row so
-an empty outer input skips their evaluation. A pull with live
-projected rows reads the collection once and pairs its values with those rows. A pair is complete
+A constant source, optionally followed by projections or maps of projections, compiles to
+`Product` in `CrossProduct` mode. Computations such as a mapped aggregate after `const` stay per
+row so an empty outer input skips their evaluation. A pull with live projected rows reads the
+collection once and pairs its values with those rows. A pair is complete
 where its outer value is whole and the shared collection states the key complete. A live row stays
 open while the collection can gain keys. A release reaches the shared collection once it covers all
 rows.
