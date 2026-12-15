@@ -66,11 +66,6 @@ impl Compiled {
         let fan = stores.next().expect("a store's fan-out is cyclic");
         assert!(stores.next().is_none(), "one store");
         let store = fan.store().expect("the program subscribed its store");
-        store
-            .write()
-            .as_breaking()
-            .expect("a store breaks a pipeline")
-            .begin_run();
         Self {
             _ctx: ctx,
             _program: program,
@@ -100,8 +95,28 @@ impl Compiled {
             store.consume_in_pipeline(InputId::ONLY, none);
         });
         let guard = keys_between(position, position);
-        self.drive()
-            .consume_in_pipeline(InputId::ONLY, guard.clone());
+        let drive = self.drive();
+        if position == 0 {
+            fn announce(producer: &dyn TileProducer) {
+                if let Some(consumer) = &producer.base().downstream {
+                    crate::interpreter::dispatcher::notify_for_test(
+                        &**consumer,
+                        &Projection::Everything,
+                    );
+                } else {
+                    producer.visit_chain_inputs(&mut |_, child| announce(child));
+                }
+            }
+            drive
+                .as_producer()
+                .unwrap()
+                .visit_chain_inputs(&mut |role, child| {
+                    if role == "source" {
+                        announce(child);
+                    }
+                });
+        }
+        drive.consume_in_pipeline(InputId::ONLY, guard.clone());
         self.breaker(|store| store.consume_in_pipeline(InputId::ONLY, guard));
     }
 

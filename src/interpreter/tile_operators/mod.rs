@@ -115,8 +115,7 @@ pub trait TileOperator: Send + Sync {
     }
 
     /// Whether keys of this operator's output reach its readers by a push during a run: an
-    /// iteration over an extent that reads a source, a breaker, whose output its pipeline pushes
-    /// to the pipelines that read it, or an operator with such an input. An output reached by no
+    /// iteration, a constant, a breaker or an operator with such an input. An output reached by no
     /// push holds all its keys from the start, which a pairing reads as delivered
     /// (`notifications::Delivered`). A deferred input closes a recurrence and is not read.
     fn keys_arrive_by_push(&self) -> bool {
@@ -1098,9 +1097,8 @@ pub struct ProducerBase {
     // shared-state-ok: part of this producer's debug record of its last output; no other operator
     // holds it.
     pub(crate) answers_recorded: std::sync::atomic::AtomicU64,
-    /// For a pipeline breaker, the consumer its pushes climb (`dispatcher::Pushes`), which is
-    /// its reader's chain; for a range (`IterateExtent`), the consumer a planner pushes its region
-    /// through once. `None` for every other producer.
+    /// The subscription through which a breaker, constant or range announces its output.
+    /// Other producers forward notifications from their inputs.
     pub(crate) downstream: Option<SharedConsumer>,
     /// For a pipeline breaker, the pipeline the [`Entry`](crate::interpreter::dispatcher::Entry)
     /// at its input queues for, which a planner sets. `None` for every other producer.
@@ -1189,8 +1187,7 @@ impl ProducerBase {
         self
     }
 
-    /// This producer has no input, and a planner pushes its region through `consumer`, the one it
-    /// was subscribed with.
+    /// Retain the consumer for the coordinator to notify after placement.
     pub(crate) fn leaf(mut self, consumer: SharedConsumer) -> Self {
         self.downstream = Some(consumer);
         self
@@ -1903,11 +1900,6 @@ impl InputId {
 ///
 /// [`consume_impl`]: Self::consume_impl
 pub trait Breaker {
-    /// Whether a pipeline takes an initial poll to observe input already available at startup.
-    fn poll_at_start(&self) -> bool {
-        false
-    }
-
     /// Whether packages naming disjoint regions of the input may run this breaker's consume at
     /// once. The dispatcher runs a package beside others only where the input is also keyed by
     /// ordered keys (`src/interpreter/design-dispatcher.md`, "Shared native pipeline execution").
@@ -1925,7 +1917,7 @@ pub trait Breaker {
     fn consume_for_dispatch(&self, input: InputId, guard: TileGuard, pushes: &mut Pushes<'_>) {
         self.consume_impl(input, guard);
         if let Some(producer) = self.as_producer().filter(|p| p.pushes_while_consuming()) {
-            pushes.push_final(producer);
+            producer.push_output(pushes);
         }
     }
 
@@ -1934,9 +1926,6 @@ pub trait Breaker {
     fn requires_ordered_input(&self) -> bool {
         false
     }
-
-    /// Initialize per-run publication and loop control before the first package executes.
-    fn begin_run(&self) {}
 
     /// The tiling of input `input`, which `consume_impl` pulls: what a package's guard is a guard of, and
     /// what a source pipeline's first packages cut.
@@ -1966,7 +1955,7 @@ pub trait Breaker {
     /// As [`BreakingProducer::final_guard`].
     fn finish(&self, _input: InputId, pushes: &mut Pushes<'_>) {
         if let Some(producer) = self.as_producer() {
-            pushes.push_final(producer);
+            producer.push_output(pushes);
         }
     }
 }
@@ -1978,6 +1967,11 @@ pub trait Breaker {
 /// and every package is acknowledged.
 /// A placed producer's [`get_impl`](TileProducer::get_impl) reads state without pulling its input.
 pub trait BreakingProducer: TileProducer + Breaker {
+    /// Announce readable output to the current plan, on subscription and as the output advances.
+    fn push_output(&self, pushes: &mut Pushes<'_>) {
+        pushes.push_final(self);
+    }
+
     /// The complete output region, including keys known absent and output already released.
     /// This statement comes from the breaker's state. Publication and downstream readiness
     /// derive from it; reclaiming payloads must preserve the statement.

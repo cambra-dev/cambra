@@ -235,7 +235,6 @@ fn an_aggregate_folds_what_the_memo_below_it_pushed() {
 #[test]
 fn a_partly_released_breaker_pushes_only_what_is_left() {
     let memo = memo_over_rows(0..6, &[1]);
-    memo.begin_run();
     memo.consume_impl(InputId::ONLY, ints().universal_guard());
     memo.release(keys_between(2, 3));
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
@@ -426,7 +425,6 @@ fn finish_with_a_package_queued_panics() {
         Arc::new(Scripted::holding(ints().universal_guard())),
     ];
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
-    breakers[0].begin_run();
     breakers[0].consume_impl(InputId::ONLY, ints().universal_guard());
     dispatcher.close(PipelineId(0));
     finish_pipeline(&dispatcher, &breakers, PipelineId(0));
@@ -474,7 +472,6 @@ fn a_source_pipeline_finishes_after_its_input_released_what_was_queued() {
     let Next::Package(package) = dispatcher.try_claim(None) else {
         panic!("a started source hands out its package")
     };
-    memo.begin_run();
     memo.consume_impl(InputId::ONLY, keys_between(0, 3));
     dispatcher.acknowledge(package);
     finish_pipeline(&dispatcher, &[memo], PipelineId(0));
@@ -812,7 +809,6 @@ fn a_source_over_a_range_starts_with_morsels_of_rows_positions() {
 #[test]
 fn a_memos_morsels_partition_its_final_guard_and_leave_out_released_keys() {
     let memo = MemoProducer::over(Box::new(Input::over(&source(SPARSE))), &ints());
-    memo.begin_run();
     memo.consume_impl(InputId::ONLY, ints().universal_guard());
     memo.release(keys_between(3, 3));
     memo.release(keys_between(8, 8));
@@ -842,7 +838,6 @@ fn a_memos_morsels_partition_its_final_guard_and_leave_out_released_keys() {
 #[test]
 fn a_partly_released_source_pushes_morsels_over_what_is_left() {
     let memo = memo_over_rows(0..6, &[1]);
-    memo.begin_run();
     memo.consume_impl(InputId::ONLY, ints().universal_guard());
     memo.release(keys_between(2, 3));
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 2);
@@ -859,7 +854,6 @@ fn a_partly_released_source_pushes_morsels_over_what_is_left() {
 #[test]
 fn a_breaker_of_one_value_pushes_one_morsel() {
     let sum = aggregate_over(Box::new(Input::over(&source(SPARSE))), &sum_tiling(), &[1]);
-    sum.begin_run();
     sum.consume_impl(InputId::ONLY, ints().universal_guard());
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 1);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| sum.finish(InputId::ONLY, pushes));
@@ -888,7 +882,6 @@ fn random_morsel_sizes_partition_and_answer_the_same() {
         let trace = format!("seed {seed}: keys {keys:?}, released {released:?}, rows {rows}");
 
         let memo = MemoProducer::over(Box::new(Input::over(&source_rows(&keys))), &ints());
-        memo.begin_run();
         memo.consume_impl(InputId::ONLY, ints().universal_guard());
         for key in &released {
             memo.release(keys_between(*key, *key));
@@ -969,7 +962,6 @@ fn a_final_guard_pushed_twice_is_pushed_once() {
 #[test]
 fn a_guard_naming_part_of_what_is_held_is_cut_at_the_keys_it_names() {
     let memo = MemoProducer::over(Box::new(Input::over(&source(0..8))), &ints());
-    memo.begin_run();
     memo.consume_impl(InputId::ONLY, ints().universal_guard());
     let guard = keys_between(3, 6);
     let morsels = memo.morsels(&guard, 2);
