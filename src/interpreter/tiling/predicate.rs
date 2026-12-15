@@ -1195,8 +1195,7 @@ impl Predicate {
         }
     }
 
-    /// The exact bounds of a single closed UInt interval, including a single key.
-    pub(crate) fn as_uint_range(&self) -> Option<std::ops::RangeInclusive<u64>> {
+    fn closed_interval_bounds(&self) -> Option<(&Value, &Value)> {
         let Self::Intervals(set) = self else {
             return None;
         };
@@ -1204,10 +1203,19 @@ impl Predicate {
             return None;
         };
         let (left, right) = (run.left()?, run.right()?);
-        match (left.value(), right.value()) {
-            (Value::UInt(first), Value::UInt(last)) if left.is_closed() && right.is_closed() => {
-                Some(*first..=*last)
-            }
+        (left.is_closed() && right.is_closed()).then(|| (left.value(), right.value()))
+    }
+
+    /// The only admitted scalar when this is a closed point interval.
+    pub(crate) fn single_interval_value(&self) -> Option<&Value> {
+        let (left, right) = self.closed_interval_bounds()?;
+        (left == right).then_some(left)
+    }
+
+    /// The exact bounds of a single closed UInt interval, including a single key.
+    pub(crate) fn as_uint_range(&self) -> Option<std::ops::RangeInclusive<u64>> {
+        match self.closed_interval_bounds()? {
+            (Value::UInt(first), Value::UInt(last)) => Some(*first..=*last),
             _ => None,
         }
     }
