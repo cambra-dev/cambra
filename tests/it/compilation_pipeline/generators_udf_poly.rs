@@ -942,6 +942,13 @@ fn test_nested_generator_functions(#[case] code: &str, #[case] expected: Tile) {
     out = test_sink()
     out << sum([sum(g) for g in groupby([1, 1, 2], \e -> max(triples([1, 2])) // e)])
 "#}, "[(): 4]")]
+#[case::in_the_key_of_a_bare_groupby(indoc! {r#"
+    def triples(hxs):
+        for hx in hxs:
+            yield hx * 3
+    out = test_sink()
+    out << groupby([1, 1, 2], \e -> max(triples([1, 2])) // e)
+"#}, "[(): [3: [2: 2], 6: [1, 1]]]")]
 #[case::in_a_key_under_a_loop(indoc! {r#"
     def triples(hxs):
         for hx in hxs:

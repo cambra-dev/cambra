@@ -5607,7 +5607,8 @@ impl<'a> PiWalk<'a> {
 
 /// Component `j` of what `target` maps a function's whole input to, at the occurrence
 /// `node_id` of type `ty`: a renamed input's projection over `whole_ty`, or a discharged term's
-/// component, read off a tuple former and projected out of anything else.
+/// component, read off a tuple former and projected out of anything else. A discharged term's
+/// copy binds names of its own, as [`Mapping::as_expr`]'s does.
 fn component_of(
     vars: &mut dyn Vars,
     target: &Mapping,
@@ -5648,9 +5649,9 @@ fn component_of(
         Mapping::Rename(to) => project(TypedExpr::var(to.clone()).with_ty(whole_ty.clone())),
         Mapping::Discharge(t) => match &t.node {
             TypedExprNode::Tuple(parts) if (j as usize) < parts.len() => {
-                parts[j as usize].copied_at(node_id, ids)
+                placed_copy(parts[j as usize].copied_at(node_id, ids), ids)
             }
-            _ => project((**t).copied(ids)),
+            _ => project(placed_copy((**t).copied(ids), ids)),
         },
         Mapping::Join(..) => unreachable!("a joined binder has no term; its occurrence stays"),
     }
@@ -7832,6 +7833,47 @@ mod locally_nameless_tests {
             panic!("the first component is projected from the argument");
         };
         assert!(matches!(&argument.node, TypedExprNode::Var(n) if *n == Name::elem_at(2)));
+    }
+
+    /// Opening `(f, b) ⇒ {Int | f == f}` at `(λ x → x, 0)` places a copy of the λ at each read
+    /// of `f`, and each copy binds a name of its own.
+    #[test]
+    fn opening_a_component_at_two_reads_places_two_copies_with_their_own_binders() {
+        let f = Name::fresh("f");
+        let b = Name::fresh("b");
+        let x = Name::fresh("x");
+        let fun_ty = Type::fun(int(), int());
+        let domain = Type::tuple(vec![fun_ty.clone(), int()]);
+        let function = Type::fun_binding(
+            FunBinder::Parameters(vec![Some(f.clone()), Some(b)]),
+            domain,
+            refined(equals(
+                TypedExpr::var(f.clone()).with_ty(fun_ty.clone()),
+                TypedExpr::var(f).with_ty(fun_ty),
+            )),
+            crate::ccl::FunKind::Compute,
+        );
+        let argument = TypedExpr::tuple(vec![
+            TypedExpr::lambda(
+                x.clone(),
+                Occurrence::mint(),
+                int(),
+                TypedExpr::var(x).with_ty(int()),
+            ),
+            TypedExpr::lit(Lit::int(0)),
+        ]);
+        let result = crate::ccl::ccl_utils::applied_type(&function, &argument);
+        fn binders(e: &TypedExpr, out: &mut Vec<Name>) {
+            e.walk_binders(|b| out.push(b.name.clone()));
+            e.walk_children(|c| binders(c, out));
+        }
+        let mut bound = Vec::new();
+        binders(predicate_of(&result), &mut bound);
+        assert_eq!(bound.len(), 2, "one λ at each read of `f`: {result}");
+        assert_ne!(
+            bound[0], bound[1],
+            "the two copies share a binder: {result}"
+        );
     }
 
     #[test]
