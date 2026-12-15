@@ -1042,13 +1042,16 @@ answers the same question one key at a time. `completion_at` reads the explicit 
 including statements inherited from enclosing levels.
 
 When an operator places a collection-valued payload beneath keys, `replace_values_at` records
-the paths the new payload completes. A merge or memo append records that evidence on the
-incoming delivery and combines its statements with the cached statements. A row can also
-become complete through the combination of two deliveries. Its values carry that evidence
-while they are held. Before a release removes values, `remove_guarded` records the resulting
-complete collection-valued paths on the outer chain. This lets a later read recover the
-completion after the cells proving it have gone. Adding an item to an open group requires no
-second traversal of the accumulated group to discover these paths.
+the paths the new payload completes. A merge records that evidence on the incoming delivery.
+A row can also become complete through the combination of two deliveries. On ordinary tiles
+the values carry that evidence until `remove_guarded` records it before release, including
+inside record fields and variant arms.
+
+Memo records completion of collection-valued rows during append, while it holds the cache
+write lock. When an item closes a collection field, the other fields already held can finish
+the record. A statement alone can do the same. A reader of the whole row can therefore use
+`completion_at` immediately. Releasing cached values preserves those statements without
+walking the cache again to discover them.
 
 ## The notification contract
 
