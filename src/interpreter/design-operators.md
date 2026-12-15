@@ -1342,15 +1342,18 @@ transactions ([8.5 Ordering and concurrency](../../docs/chl-spec.md#85-ordering-
 The store, its writers and their drives speak through tiles. Each body-input row carries its item's
 source position after the read slots and the item (`item_position_field`, `_{r+1}`). The body reads
 no position (`transaction_body_domain`, `src/ccl/infer/emit.rs`). Its writer copies the position
-into the proposal `{snap, reads, writes, pos}` (`proposal_stream_tiling`). The source position
-identifies the item to retry. Writers of map entry proposals also carry the decision's
-`entry_accesses` field.
+into the proposal `{snap, writes, pos}` (`proposal_stream_tiling`). The source position identifies
+the item to retry. A writer with a map entry plan also sends `entry_accesses`. Its observations
+record the value or absence of each entry read and each candidate of a fired write. Its edits
+record the bindings to put or remove. A fired write can have no edits. An idle write carries no
+candidate, and contributes no edits.
 
 A drive outputs its attempt-row collection and a writer outputs its proposal-row collection.
 The attempt row carries `item_position` and `attempt_snapshot` beside the body's slots. The latter
 is the frontier the driver sampled, so a body that runs while a sibling commits still proposes
-against its original snapshot. The writer takes the captured values from the same
-row as the body. A presence bit per read excludes placeholders for absent keys. Source progress
+against its original snapshot. The body receives the captured values. Each writer input identifies
+a fixed read footprint from `WriterSite::read_keys`. The store waits for every initializer
+or inherited value before opening. Empty collections are seeded values too. Source progress
 is the driver's release guard; no separate stream-level statement duplicates it. Acknowledging a
 product key releases that key alone; a later delivery may contain a smaller key. The drive caches
 source rows between notifications, removes acknowledged rows by key, and releases decided-absent
@@ -1370,9 +1373,11 @@ See [Transaction pipelines](design-dispatcher.md#transaction-pipelines).
 The store reclaims its changelog where every fan-out slot has released it
 (`CommitProducer::release_impl`). The driver reads through a current-value recurrence slot.
 The writer holds the attempt row through validation and owns no store slot. A delayed body
-can still propose after the store reclaims the historical version. Validation first checks
-for conflicting writes since the captured frontier. Only a successful proposal requires
-the captured reads to equal the current values.
+can still propose after the store reclaims the historical version. A whole read conflicts with
+any later write to its key, even a write of the same value. For an entry read, the store checks
+the observed bindings against their current values when the map has a later write. An entry
+observed absent must still be absent. Two writers at the same snapshot can therefore commit
+edits to disjoint entries unless one also reads an entry the other changes.
 
 A drive's source release is exactly the set of items whose decisions committed, plus the positions
 it decided absent, until the drive is exhausted and releases its source whole. A resuming
@@ -1811,7 +1816,11 @@ domain is a realm's commit domain, `Type::Txn(R)`. Each store's writers propose 
 its keys. The operator validates proposals and serializes commits on the store's own monotonic
 `UInt` clock. Op-conversion's `build_commit_store` assembles the engine and its tile adapters.
 
-- **`CommitEngine`** (tile-free, unit-tested) — the serialization logic. The store is `Position ⇀ {key: value}`, held as one changelog per key. `attempt(proposal)` allocates the next tick and commits iff no read key was overwritten after the proposal's snapshot (else `Stale`, and the writer retries at the advanced watermark). `read_as_of(t, key)` folds the key's changelog.
+- **`CommitEngine`** serializes transactions. It stores one change log per key.
+  `attempt_static(keys, effect, entries)` checks the writer's static keys and any observed map
+  entries under [Ready transaction decisions](#ready-transaction-decisions). Success allocates a
+  tick. On `Stale` the writer retries at the advanced watermark. `read_as_of(t, key)` folds the
+  key's change log.
 - **`CommitOperator` / `CommitProducer`** — the store's tile adapter. It owns the engine and
   publishes its history as one `Tile::Store` output. Each writer's pipeline submits proposals; ready
   proposals are validated and serialized without comparing different writers' source keys ([Ready
@@ -1837,9 +1846,9 @@ its keys. The operator validates proposals and serializes commits on the store's
   can reclaim its changelog.
 - **`TransactWriter` / `TransactWriterProducer`** — one *fused* writer per site (fused, not fanned:
   a stateful append-only proposal stream cannot be split across fanned slots without desyncing).
-  Each consumption decides the driver's newest live position and appends a `{snap, reads, writes,
-  pos}` proposal of what the body's decision writes, which may be nothing; `pos` is the item's
-  source position, copied from the driver's row (`F_ITEM_POSITION`). When the decision also reads an
+  Each consumption decides the driver's newest live position and appends a `{snap, writes,
+  pos}` proposal with `entry_accesses` for planned map entries. The driver supplies `pos`, the
+  item's source position (`F_ITEM_POSITION`). When the decision also reads an
   induction accumulator, that value arrives co-iterated in the writer *source* or broadcast as a
   constant — see
   [mutability.md](../ccl/design/mutability.md#reading-an-induction-accumulator-in-a-commit-decision),
@@ -1899,9 +1908,10 @@ Replacements and edits use the key's existing changelog and commit positions. A 
 the edits over the latest replacement or the seed. Entry validation searches backward for the
 requested key and ends at the first edit of that entry, a replacement, or the seed.
 
-A proposal's `reads` and `writes` ride one `map_to_value` cell each, and their key sets vary
-from one decision to the next. A write set holds every carry key of the store consuming it and
-only the taps that fired. A read set omits a key the store holds no value for yet.
+A proposal encodes whole writes and fired taps in one `map_to_value` cell. Each map with
+planned entry edits has its own field in `entry_accesses`. The store appends the edits and
+replacements at the same tick. The latest write tick and each entry's current value survive
+reclamation of the original snapshot.
 
 ### The decision record
 
@@ -1926,12 +1936,10 @@ commit keys. `CommitOperator::with_completion_keys` gives those keys the cell's 
 condition. The proposal's write set and snapshot still contain only the keys the transaction
 writes and reads.
 
-For [map entry commits](../ccl/design/mutability.md#map-entry-commits), the producer
-passes the attempt's evaluated entry keys to `CommitEngine` with the proposal. If a map was written
-since the snapshot, the engine compares the selected entries in the proposal's observed map
-with the current map. An entry can be absent from either value. The engine also compares the
-candidate write entries before applying them to the current map. It appends the resulting
-map value at the same commit tick as the proposal's other writes.
+For [map entry commits](../ccl/design/mutability.md#map-entry-commits), the writer selects the
+observations and edits from the attempt's map and the decision's evaluated entry keys. A map
+with a whole read and a planned entry write retains whole-map validation. A read of selected
+entries alone can commit across edits to other entries.
 
 ### Bounding a long-lived store
 
@@ -2346,15 +2354,12 @@ and runs the slices together, so that slot's tiling is the source's own (`source
 `column_of_rows`). Deriving it from the item's extent instead reads a record of columns as one
 column of records, which is a store read's rule and not a source's.
 
-A keyed write's `insert` takes the collection level. It gathers the previous entries and the
-written entry into a new level (`FunctionDef::apply_tile`), which the writer materializes for its
-decision. The proposal carries the whole collection, and `StoreChange::between_entries` diffs it
-against the snapshot to the edits the commit engine stores in the changelog (see
-[One changelog per key](#one-changelog-per-key)). So the changelog holds one edit per write while
-the writer still pays for the size of the whole collection: a keyed write costs the size of the
-collection. A seed and a proposal snapshot carry the whole collection as well. Carrying a
-collection's entries as a level beneath the writer's inputs and outputs would make a keyed write
-one entry (`TODO(store-key-levels)`).
+A keyed write's `insert` gathers the previous entries and the written entry into a new level
+(`FunctionDef::apply_tile`). The writer compares that collection with its attempt row and sends
+the edits in candidate order (`StoreChange::between_entries`). The store records them in the
+[per-key changelog](#one-changelog-per-key). The body and driver still materialize the collection.
+Keeping entries as a level beneath the writer's inputs and outputs would let a keyed write read
+only the entries it touches (`TODO(store-key-levels)`).
 
 **A per-row collection is complete as soon as its row arrives.** A map value carries its own
 keys, so nothing waits on a domain closing to know the group is whole. A producer opening one
