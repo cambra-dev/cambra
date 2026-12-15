@@ -1809,7 +1809,10 @@ fn instance_pattern(
     {
         return Ok(Type::Base(base));
     }
-    let Some(decl) = ctx.nominal_type(name) else {
+    let decl = ctx
+        .nominal_type(name)
+        .or_else(|| (name == crate::ccl::nominal::REF).then(|| Rc::clone(&ctx.ref_decl.0)));
+    let Some(decl) = decl else {
         if name.starts_with(char::is_uppercase)
             && matches!(ctx.type_alias(name, arg.span), AliasAt::Undeclared)
             && reserved_name(name).is_none()

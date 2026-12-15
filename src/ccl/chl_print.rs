@@ -561,6 +561,14 @@ impl Printer<'_, '_> {
                 };
                 let (written, anonymous) =
                     args.split_at(args.len().min(decl.written_params().len()));
+                // `Ref(V)` names the default realm.
+                let written = if decl.is_reference()
+                    && matches!(written, [_, realm] if realm.is_default_realm())
+                {
+                    &written[..1]
+                } else {
+                    written
+                };
                 let written: Vec<String> = written.iter().map(|t| self.component(t)).collect();
                 let mut text = written.join(", ");
                 if self.home.is_some() && !anonymous.is_empty() {
@@ -1021,6 +1029,15 @@ impl Printer<'_, '_> {
         env: &Env<'a>,
     ) -> (Prec, String) {
         match &function.node {
+            // A reference to a root cell, as written: `ref(x)`.
+            TypedExprNode::Builtin(Builtin::CellAddress(address)) => {
+                (Prec::Postfix, format!("ref({})", address.cell))
+            }
+            TypedExprNode::Builtin(Builtin::CellRef(_))
+                if let TypedExprNode::Var(cell) = &argument.node =>
+            {
+                (Prec::Postfix, format!("ref({})", cell.base()))
+            }
             TypedExprNode::Proj(key) => {
                 // A field of a literal product is that field.
                 if let Some(field) = project(resolve(argument, env), key) {

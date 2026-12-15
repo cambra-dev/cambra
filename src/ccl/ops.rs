@@ -788,6 +788,17 @@ pub enum Builtin {
     /// deliberate error like [`Self::BeginTxn`]'s.
     AwaitFinal,
 
+    /// `ref(x)`: names a declared cell without reading its content. Inference types it from the
+    /// cell's place and leaves [`Self::CellAddress`] in its place.
+    CellRef(std::rc::Rc<crate::ccl::nominal::NominalDecl>),
+
+    /// The address of a root cell, applied to `()`: what inference makes of `ref(x)` once it
+    /// has typed it. It names the cell by its declaration site rather than by its binder, so a
+    /// type that holds it, as a filter's predicate does, stays well scoped outside the cell's
+    /// scope. Inlining materializes it as a value of the compiler's `Ref`
+    /// ([`crate::ccl::transact_phase::materialize_root_refs`]).
+    CellAddress(std::rc::Rc<CellAddress>),
+
     /// `copair : (Fun(A, B), Fun(C, D)) → Fun(Variant({.0: A, .1: C}), dedup(B, D))`
     ///
     /// Merges two function-typed (collection) values into a single collection whose
@@ -1102,7 +1113,22 @@ impl fmt::Display for ReadingKind {
     }
 }
 
+/// A root cell's address ([`Builtin::CellAddress`]).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CellAddress {
+    /// The compiler-supplied `Ref` ([`crate::ccl::nominal::NominalDecl::reference`]).
+    pub decl: std::rc::Rc<crate::ccl::nominal::NominalDecl>,
+    /// The tag of the cell's declaration site, which the reference's address type carries.
+    pub site: Label,
+    /// The cell's name as written, for display: `ref(x)`.
+    pub cell: SmolStr,
+}
+
 impl Builtin {
+    pub(crate) fn takes_cell_name(&self) -> bool {
+        matches!(self, Self::AwaitFinal | Self::CellRef(_))
+    }
+
     /// Stable, source-style display name for this built-in, used by
     /// [`crate::ccl::symbolic`] and the pretty-printer when rendering
     /// applied primitives.
@@ -1141,6 +1167,7 @@ impl Builtin {
             Self::GetPrevTxn => "get_prev_txn",
             Self::BeginTxn => "begin",
             Self::AwaitFinal => "await_final",
+            Self::CellRef(_) | Self::CellAddress(_) => "ref",
             Self::Copair => "copair",
             Self::FinalRead => "final_read",
             // The arm index is rendered by `symbolic` (a `&'static str` cannot

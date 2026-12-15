@@ -196,7 +196,8 @@ pub fn poly_for_display(solver: &mut Solver, ty: &Type, cutoff: Level) -> Option
     let Type::Tuple(mut parts) = coalesce_compact(solver, &graph).ok()? else {
         return None;
     };
-    let body = parts.remove(0);
+    let mut body = parts.remove(0);
+    quantify_open_addresses(&mut body, true, &mut st);
 
     let mut names = Naming::new(&st, &body, &parts, members);
     names.visit(&body);
@@ -855,6 +856,52 @@ enum Placeholder {
     /// Variables, and possibly a type, meeting where the notation has no form for it:
     /// `true` for a join (a positive position), `false` for a meet.
     Meet(bool, Vec<InferVarId>, Option<Type>),
+}
+
+/// Give a parameter of its own to each reference's address that a negative position bounds by
+/// nothing but its being a variant, `{ | ‹more arms›}`, the top a variable occurring only there
+/// leaves. A function that takes `Ref(V, R; A)` for every `A` takes a reference to any cell,
+/// and the notation has no form for the top: `same: forall (A) Ref(Int; A) => Bool`.
+fn quantify_open_addresses(ty: &mut Type, positive: bool, st: &mut Parametrize<'_>) {
+    use crate::ccl::nominal::Variance;
+    match ty {
+        Type::Nominal(decl, args) => {
+            let decl = Rc::clone(decl);
+            let variances = decl.body().variances.clone();
+            for (i, (arg, variance)) in args.iter_mut().zip(variances).enumerate() {
+                let at = match variance {
+                    Variance::Covariant => positive,
+                    Variance::Contravariant => !positive,
+                    Variance::Bipolar | Variance::Invariant => continue,
+                };
+                let top = matches!(arg, Type::Variant(arms, openness)
+                    if arms.is_empty() && openness.permits_extra_tags());
+                if decl.is_reference() && i == 2 && !at && top {
+                    *arg = Type::Param(st.mint(Placeholder::Fresh(None)));
+                } else {
+                    quantify_open_addresses(arg, at, st);
+                }
+            }
+        }
+        Type::Fun {
+            domain, codomain, ..
+        } => {
+            quantify_open_addresses(domain, !positive, st);
+            quantify_open_addresses(codomain, positive, st);
+        }
+        Type::Tuple(parts) => {
+            for part in parts {
+                quantify_open_addresses(part, positive, st);
+            }
+        }
+        Type::Record(fields) => {
+            for (_, field) in fields {
+                quantify_open_addresses(field, positive, st);
+            }
+        }
+        Type::Refinement(base, _) => quantify_open_addresses(base, positive, st),
+        _ => {}
+    }
 }
 
 /// The rewrite of a simplified graph that puts a placeholder parameter where each
