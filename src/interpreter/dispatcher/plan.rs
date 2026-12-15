@@ -477,6 +477,7 @@ fn run_targets(
         Located::Chain(handle) => call(&**handle, InputId::ONLY),
     };
     let mut dispatcher = Dispatcher::new(planner.reads.clone(), morsel_rows);
+    dispatcher.plan_outputs(&mut reach);
     let mut planned = Vec::new();
     let mut sources: Vec<Leaf> = Vec::new();
     let mut registered = HashMap::new();
@@ -492,10 +493,22 @@ fn run_targets(
         reach(pipeline, &mut |breaker, at| {
             dispatcher.consumes_input(pipeline, breaker.input_tiling(at));
         });
+        let mut routed = false;
         for &read in &planner.reads[id] {
-            let (pusher, one) = pushing_end(&mut reach, PipelineId(read));
-            let reached = !routes_to(&pusher, &one, id).is_empty();
+            let state = &dispatcher.states[read];
+            let outputs = &dispatcher.infos[read].outputs;
+            assert!(
+                !outputs.is_empty(),
+                "a pipeline with readers publishes through at least one consumer"
+            );
+            let reached = state.progress().plan_reader(outputs, id);
+            routed |= reached;
             dispatcher.plan_route(pipeline, PipelineId(read), reached);
+        }
+        // A retained terminal output can close its feed in the opening poll,
+        // before the reader's inherited announcements have landed.
+        if routed && leaves.is_empty() && !planner.inherited.is_empty() {
+            dispatcher.take_arrivals(pipeline);
         }
         for (consumer, input) in leaves.drain(..) {
             // A fan-out exposes the same subscription along each of its reader paths.
@@ -808,29 +821,28 @@ pub struct Planned {
     pub held: bool,
 }
 
-/// A breaker's downstream consumer and representative regions for walking its routes.
-fn pushing_end(reach: &mut Reach<'_>, pipeline: PipelineId) -> (SharedConsumer, Vec<Projection>) {
-    let mut end = None;
-    reach(pipeline, &mut |breaker, _| {
-        let producer = breaker.as_producer().unwrap_or_else(|| {
-            panic!(
-                "pipeline {} is read, so its breaker is a producer",
-                pipeline.0
-            )
-        });
-        end = Some((
-            producer.base().downstream.clone(),
-            pushes_of(producer.tiling()),
-        ));
-    });
-    let (downstream, pushed) = end.expect("a reach calls the breaker it reaches");
-    let downstream = downstream.unwrap_or_else(|| {
-        panic!(
-            "pipeline {} is read, so its breaker pushes to a consumer",
-            pipeline.0
-        )
-    });
-    (downstream, pushed)
+impl OutputProgress {
+    /// Each reader owes one feed per producer, however many domains reach it.
+    pub(super) fn plan_reader(&mut self, outputs: &[Output], reader: usize) -> bool {
+        let ports: Vec<_> = outputs
+            .iter()
+            .enumerate()
+            .filter_map(|(id, port)| {
+                (!routes_to(&port.downstream, &pushes_of(&port.tiling), reader).is_empty())
+                    .then_some(id)
+            })
+            .collect();
+        if ports.is_empty() {
+            return false;
+        }
+        let (_, waiting) = self
+            .readers
+            .iter_mut()
+            .find(|(id, _)| *id == reader)
+            .expect("each planned reader has one feed from this producer");
+        *waiting = ports;
+        true
+    }
 }
 
 /// The pushes a route walk of `output`, a breaker's output, stands for ([`routes_to`]), since a
@@ -1568,6 +1580,282 @@ fn drive(
 mod tests {
     use super::*;
 
+    fn output(reader: usize, tiling: Tiling) -> Output {
+        Output {
+            downstream: Arc::new(Entry::new(PipelineId(reader), tiling.clone())),
+            tiling,
+        }
+    }
+
+    fn with_outputs(reads: Vec<Vec<usize>>, ports: &[Output]) -> Dispatcher {
+        let mut dispatcher = Dispatcher::new(reads, 1);
+        dispatcher.set_outputs(0, ports.to_vec());
+        for id in 1..dispatcher.infos.len() {
+            assert!(
+                dispatcher.states[0].progress().plan_reader(ports, id),
+                "each test reader is reached by an output"
+            );
+            dispatcher.plan_route(PipelineId(id), PipelineId(0), true);
+        }
+        dispatcher
+    }
+
+    #[test]
+    fn concurrent_publications_of_the_same_region_close_after_the_last_landing() {
+        use crate::interpreter::tile_operators::test_helpers::keys_between;
+        let rows = Tiling::data_function(
+            Extent::Base(BaseType::UInt),
+            Tiling::cells(Extent::Base(BaseType::Int)),
+        );
+        let d = with_outputs(vec![vec![], vec![0]], &[output(1, rows.clone())]);
+        let reader = PipelineId(1);
+        let source = PipelineId(0);
+        let all = rows.universal_guard();
+        let lower = keys_between(0, 4);
+        let mut delayed = d.pushes(source);
+        delayed.publish(0, &lower, |g, _| vec![g.clone()]);
+        let start = std::sync::Barrier::new(4);
+        thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let mut pushes = d.pushes(source);
+                    start.wait();
+                    pushes.publish(0, &all, |g, _| vec![g.clone()]);
+                    d.land(pushes);
+                });
+            }
+        });
+        let upper = d.claim_morsel(reader).expect("the terminal suffix landed");
+        assert_eq!(upper.guard, guard_minus(&all, &lower));
+        d.acknowledge(upper);
+        assert!(d.claim_morsel(reader).is_none());
+        assert!(
+            !d.states[1].queue.is_closed(),
+            "the delayed publication still owes its prefix"
+        );
+        d.land(delayed);
+        let first = d.claim_morsel(reader).unwrap();
+        assert_eq!(first.guard, lower);
+        assert!(!d.ready_to_finish(1));
+        d.acknowledge(first);
+        assert!(d.ready_to_finish(1), "each region landed exactly once");
+    }
+
+    #[test]
+    fn outputs_close_independently_after_the_last_landing() {
+        use crate::interpreter::tile_operators::test_helpers::keys_between;
+        let scalar = Tiling::cells(Extent::Base(BaseType::Int));
+        let rows = Tiling::data_function(Extent::Base(BaseType::UInt), scalar.clone());
+        let d = with_outputs(
+            vec![vec![], vec![0], vec![0]],
+            &[output(1, rows.clone()), output(2, scalar.clone())],
+        );
+        let source = PipelineId(0);
+        let row_reader = PipelineId(1);
+        let scalar_reader = PipelineId(2);
+        let sparse = keys_between(1, 1).union(&keys_between(3, 3));
+        let mut first = d.pushes(source);
+        first.publish(0, &sparse, |g, _| vec![g.clone()]);
+        let mut last = d.pushes(source);
+        last.publish(0, &rows.universal_guard(), |g, _| vec![g.clone()]);
+        d.land(last);
+        assert!(
+            !d.states[1].queue.is_closed(),
+            "an earlier claim still owes the sparse region"
+        );
+        d.land(first);
+        assert!(
+            d.states[1].queue.is_closed(),
+            "all completed regions have landed"
+        );
+        assert!(
+            !d.states[2].queue.is_closed(),
+            "closing one output leaves its sibling open"
+        );
+        let mut seen = rows.empty_guard();
+        while let Some(m) = d.claim_morsel(row_reader) {
+            assert!(seen.intersect(&m.guard).is_empty(), "each key lands once");
+            seen = seen.union(&m.guard);
+            d.acknowledge(m);
+        }
+        assert!(
+            seen.is_universal(),
+            "the two landings cover holes and absent positions"
+        );
+        assert!(
+            d.ready_to_finish(1),
+            "the first output releases its reader before its sibling closes"
+        );
+        d.begin_finish(row_reader);
+        d.finish(d.pushes(row_reader));
+        let mut repeated = d.pushes(source);
+        repeated.publish(0, &sparse, |g, _| vec![g.clone()]);
+        repeated.publish(1, &scalar.universal_guard(), |g, _| vec![g.clone()]);
+        d.land(repeated);
+        assert!(d.claim_morsel(row_reader).is_none());
+        let value = d
+            .claim_morsel(scalar_reader)
+            .expect("the scalar reaches its own reader");
+        assert_eq!(value.guard, scalar.universal_guard());
+        d.acknowledge(value);
+        d.close(source);
+        d.begin_finish(source);
+        d.finish(d.pushes(source));
+        assert!(
+            !d.ready_to_finish(1) && d.ready_to_finish(2),
+            "finish counts each upstream pipeline once"
+        );
+    }
+
+    #[test]
+    fn released_positions_close_without_an_extra_delivery() {
+        use crate::interpreter::tile_operators::test_helpers::keys_between;
+        let scalar = Tiling::cells(Extent::Base(BaseType::Int));
+        let rows = Tiling::data_function(Extent::Base(BaseType::UInt), scalar.clone());
+        let d = with_outputs(
+            vec![vec![], vec![0], vec![0]],
+            &[output(1, rows.clone()), output(2, scalar)],
+        );
+        let mut p = d.pushes(PipelineId(0));
+        let held = keys_between(2, 3);
+        p.publish(0, &held, |g, _| vec![g.clone()]);
+        p.close_released(0, &rows);
+        assert!(!d.states[1].queue.is_closed(), "held keys remain in flight");
+        d.land(p);
+        assert!(d.states[1].queue.is_closed());
+        let mut stale = d.pushes(PipelineId(0));
+        stale.publish(0, &rows.universal_guard(), |_, _| {
+            panic!("a delayed observation never republishes released positions")
+        });
+        d.land(stale);
+        let m = d.claim_morsel(PipelineId(1)).unwrap();
+        assert_eq!(m.guard, held);
+        d.acknowledge(m);
+        assert!(d.ready_to_finish(1));
+        assert!(!d.ready_to_finish(2));
+        d.pushes(PipelineId(0))
+            .close_released(1, &Tiling::cells(Extent::Base(BaseType::Int)));
+        assert!(
+            d.ready_to_finish(2),
+            "a fully released output needs no notification"
+        );
+    }
+
+    #[test]
+    fn retained_output_leaves_room_for_inherited_work_during_startup() {
+        let scalar = Tiling::cells(Extent::Base(BaseType::Int));
+        let mut d = with_outputs(vec![vec![], vec![0]], &[output(1, scalar.clone())]);
+        let reader = PipelineId(1);
+        d.take_arrivals(reader);
+        let mut opening = d.pushes(PipelineId(0));
+        opening.publish(0, &scalar.universal_guard(), |g, _| vec![g.clone()]);
+        d.land(opening);
+        assert!(d.only_arrivals_remain(reader));
+        let inherited: SharedConsumer = Arc::new(Entry::new(reader, scalar));
+        for arrival in Landing::inherited_arrivals(&d, &[(inherited, Projection::Everything)]) {
+            d.queue_for(arrival.pipeline, &arrival.guard);
+        }
+        d.close(reader);
+        for _ in 0..2 {
+            let m = d
+                .claim_morsel(reader)
+                .expect("retained and inherited deliveries both land");
+            d.acknowledge(m);
+        }
+        assert!(
+            d.ready_to_finish(1),
+            "the opening poll closed the last feed"
+        );
+    }
+
+    #[test]
+    fn an_output_cuts_a_sparse_publication_at_held_keys() {
+        let rows = Tiling::data_function(
+            Extent::Base(BaseType::UInt),
+            Tiling::cells(Extent::Base(BaseType::Int)),
+        );
+        let d = with_outputs(vec![vec![], vec![0]], &[output(1, rows.clone())]);
+        let mut pushes = d.pushes(PipelineId(0));
+        pushes.publish(0, &rows.universal_guard(), |g, n| {
+            crate::interpreter::tile_operators::cut_at_keys(
+                g,
+                [Value::UInt(0), Value::UInt(3), Value::UInt(7)],
+                n,
+                &rows,
+            )
+        });
+        d.land(pushes);
+        let mut pieces = Vec::new();
+        while let Some(m) = d.claim_morsel(PipelineId(1)) {
+            pieces.push(m.guard.clone());
+            d.acknowledge(m);
+        }
+        assert_eq!(pieces.len(), 3, "each single-row morsel holds one value");
+        assert!(
+            partition_gap(&rows.universal_guard(), &pieces).is_none(),
+            "the pieces cover even positions without a value"
+        );
+    }
+
+    #[test]
+    fn finish_closes_a_silent_output_and_a_pull_only_feed() {
+        let scalar = Tiling::cells(Extent::Base(BaseType::Int));
+        let mut d = Dispatcher::new(vec![vec![], vec![0], vec![0], vec![0]], 1);
+        let source = PipelineId(0);
+        d.set_outputs(
+            0,
+            vec![output(1, scalar.clone()), output(2, scalar.clone())],
+        );
+        let state = &d.states[0];
+        let ports = &d.infos[0].outputs;
+        assert!(state.progress().plan_reader(ports, 1));
+        assert!(state.progress().plan_reader(ports, 2));
+        assert!(!state.progress().plan_reader(ports, 3));
+        let mut opening = d.pushes(source);
+        opening.publish(0, &scalar.universal_guard(), |g, _| vec![g.clone()]);
+        d.land(opening);
+        assert!(
+            d.states[1].queue.is_closed(),
+            "the delivered output closes early"
+        );
+        assert!(
+            !d.states[2].queue.is_closed(),
+            "the silent output can still publish"
+        );
+        assert!(
+            !d.states[3].queue.is_closed(),
+            "pull-only readers wait for finish"
+        );
+        d.close(source);
+        d.begin_finish(source);
+        d.finish(d.pushes(source));
+        assert!(d.ready_to_finish(2), "finish seals even a silent output");
+        assert!(d.ready_to_finish(3), "finish closes the pull-only feed");
+    }
+
+    #[test]
+    fn a_reader_of_two_outputs_waits_for_both_on_one_queue() {
+        let scalar = Tiling::cells(Extent::Base(BaseType::Int));
+        let d = with_outputs(
+            vec![vec![], vec![0]],
+            &[output(1, scalar.clone()), output(1, scalar.clone())],
+        );
+        for port in 0..2 {
+            let mut pushes = d.pushes(PipelineId(0));
+            pushes.publish(port, &scalar.universal_guard(), |g, _| vec![g.clone()]);
+            d.land(pushes);
+            let m = d
+                .claim_morsel(PipelineId(1))
+                .expect("each independent publication wakes the same reader");
+            d.acknowledge(m);
+            assert_eq!(
+                d.states[1].queue.is_closed(),
+                port == 1,
+                "the only upstream pipeline owes both outputs"
+            );
+        }
+    }
+
     #[rstest::rstest]
     #[case(1)]
     #[case(4)]
@@ -2045,6 +2333,7 @@ mod tests {
                 call(&*output, InputId::ONLY);
             }
         };
+        dispatcher.plan_outputs(&mut reach);
         // An exhausted input brings no new regions and closes on the first poll.
         dispatcher.consumes_input(source, tiling.clone());
         dispatcher.consumes_input(sink, tiling);
