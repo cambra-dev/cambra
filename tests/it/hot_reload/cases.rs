@@ -5367,3 +5367,51 @@ fn a_transactional_reload_keeps_the_exact_sum_of_committed_values() {
     );
     assert_eq!(value, cambra::int::Int::from((1_u64 << 63) + 2));
 }
+
+#[test]
+fn a_reload_waits_for_a_whole_transaction_cell_before_resuming_its_writer() {
+    use cambra::ccl::Type;
+    use cambra::interpreter::{BaseType, Extent, Predicate, TestDataSource};
+
+    let text = indoc! {"
+        out = test_sink()
+        stock: Cell({a: Int, b: Int}) := (a=10, b=sum(source1()))
+        for x in [1]:
+            with begin():
+                stock.a := stock.a + x
+        last = await_final(stock)
+        out << last.a + last.b
+    "};
+    let mut ctx = GlobalContext::default();
+    let out = ctx.register_test_sink("out");
+    let seed = TestDataSource::new(
+        "source1",
+        Type::Base(BaseType::Int),
+        Extent::Base(BaseType::Int),
+    );
+    ctx.register_source(seed.clone());
+    let mut live = LiveProgram::start_text(&mut ctx, text, &no_main).unwrap();
+    run_to_idle(&mut live, 1);
+    assert!(
+        live.held_state(MAIN_BRANCH).unwrap().is_empty(),
+        "a partial initializer supplies no cell to reload"
+    );
+    live.reload_text(
+        &mut ctx,
+        MAIN_BRANCH,
+        &text.replace("+ x", "+ x + 1"),
+        &no_main,
+    )
+    .unwrap();
+    {
+        let mut seed = seed.write().unwrap_or_else(PoisonError::into_inner);
+        seed.add_data(&[(Value::UInt(0), Value::int(20))]);
+        seed.set_yield_predicate(Predicate::True);
+    }
+    run_to_idle(&mut live, 1);
+    assert_eq!(
+        out.value().unwrap().as_function()[0].output,
+        Value::int(32),
+        "the edited writer processes the waiting item once"
+    );
+}

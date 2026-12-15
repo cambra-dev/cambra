@@ -927,7 +927,10 @@ such a feed as not compiled yet (`DeferError::GatedValueReadsItsIteration`), for
 A cell whose content is a nonempty record or tuple has one storage key for each immediate
 component: each field of a record, each position of a tuple. The components share the cell's
 commit clock. `product_cells::split` binds the initializer once and seeds each key from its
-projection. A projection read takes its component's value at the read's position. A whole read
+projection. The store installs all components together. A writer that reads or writes even
+one field waits for the entire cell to initialize.
+
+A projection read takes its component's value at the read's position. A whole read
 assembles the product from one snapshot. A copy of a read reads the components its uses select, as
 the read itself would
 ([A read requires the parts its uses select](#a-read-requires-the-parts-its-uses-select)). A whole
@@ -2097,6 +2100,10 @@ payload is a `variant_project`, which restricts the domain rather than answering
 value reading the payload answers on its own arm's positions only. Under the tag those are the
 `` `fired `` positions and the value is asked for nowhere else, so `` out << v `` inside
 `` case `data(v): `` compiles beside an accumulator the other arms write.
+
+A writer waits for the initial value of every cell in its static read and write sets, including
+a cell it replaces without reading. This startup dependency adds no conflict during validation.
+See [Writer startup](../../interpreter/design-operators.md#ready-transaction-decisions).
 
 A write key joins the *read* set only where the transaction reads it (`transact_phase::txn_keys`):
 a read-modify-write reads it through its type, a read after the transaction's own write reads it
