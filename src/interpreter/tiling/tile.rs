@@ -9404,7 +9404,7 @@ mod tests {
     fn a_running_sum_is_not_complete() {
         let sums = |terminal: Vec<bool>| Tile::Aggregation {
             kind: AggregateKind::Sum,
-            accumulator: Box::new(Tile::Scalar(ColumnValue::Ints(vec![1; terminal.len()]))),
+            accumulator: Box::new(Tile::Scalar(ColumnValue::ints(vec![1; terminal.len()]))),
             terminal,
         };
         let outermost = Tile::data_function(

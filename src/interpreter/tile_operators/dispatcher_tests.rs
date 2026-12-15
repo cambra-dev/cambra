@@ -1349,7 +1349,7 @@ fn an_aggregate_pushes_its_value_once_it_is_final() {
     let total: i64 = (0..6).map(value).sum();
     assert_eq!(
         result.get(scalar.universal_guard()),
-        Tile::Scalar(ColumnValue::Ints(vec![total]))
+        Tile::Scalar(ColumnValue::ints(vec![total]))
     );
 }
 

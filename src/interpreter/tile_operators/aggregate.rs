@@ -1271,7 +1271,7 @@ mod tests {
         assert!(codomain.is_terminal(), "{answer:?}");
         assert_eq!(
             **codomain,
-            Tile::Scalar(ColumnValue::Ints(vec![(1..=count as i64).sum()]))
+            Tile::Scalar(ColumnValue::ints(vec![(1..=count as i64).sum()]))
         );
     }
 
@@ -1498,7 +1498,7 @@ mod tests {
                 Box::new(Tile::grouped(
                     vec![0],
                     Tile::from_uints(vec![0, 2, 1]),
-                    Box::new(Tile::Scalar(ColumnValue::Ints(vec![100, 120, 110]))),
+                    Box::new(Tile::Scalar(ColumnValue::ints(vec![100, 120, 110]))),
                     closed,
                     BitSet::new(),
                 )),
@@ -1754,7 +1754,7 @@ mod tests {
                     Box::new(Tile::grouped(
                         vec![0],
                         Tile::from_uints(vec![0, 1]),
-                        Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20]))),
+                        Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 20]))),
                         Predicate::False,
                         BitSet::new(),
                     )),
@@ -1813,7 +1813,7 @@ mod tests {
                 Box::new(Tile::grouped(
                     vec![0, 1],
                     Tile::from_uints(vec![0, 0]),
-                    Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20]))),
+                    Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 20]))),
                     Predicate::False,
                     BitSet::new(),
                 )),
@@ -1876,7 +1876,7 @@ mod tests {
                 Box::new(Tile::grouped(
                     vec![0, 1, 2, 3],
                     Tile::from_uints(vec![0, 0, 0, 0]),
-                    Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20, 30, 40]))),
+                    Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 20, 30, 40]))),
                     Predicate::False,
                     BitSet::new(),
                 )),
@@ -2400,13 +2400,10 @@ mod map_aggregate_projection_tests {
             );
             let output = Tiling::data_function(
                 Extent::uint_range(groups as u64),
-                Tiling::Aggregation {
-                    kind,
-                    accumulator: Box::new(Tiling::cells(Extent::Base(BaseType::Int))),
-                },
+                Tiling::cells(Extent::Base(BaseType::Int)),
             );
             let obsolete = output.empty_guard();
-            let mut state = MapAggregateState::new(kind);
+            let mut state = MapAggregateState::new(kind, CurryLevel::new(1));
             let bytes = allocated_bytes(|| {
                 state.fold(&input, &output, &obsolete);
             });
@@ -2478,7 +2475,7 @@ mod map_aggregate_projection_tests {
         // `[0 ↦ 5]`.
         let member = Tile::data_function(
             Tile::Scalar(ColumnValue::UInts(vec![0])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![5]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![5]))),
             Predicate::True,
             BitSet::new(),
         );
@@ -2871,7 +2868,7 @@ mod aggregate_consuming_tests {
     use std::collections::BTreeSet;
 
     use crate::interpreter::BaseType;
-    use crate::interpreter::dispatcher::{Dispatcher, PipelineId};
+    use crate::interpreter::dispatcher::{BreakerHandle, Dispatcher, PipelineId};
     use crate::interpreter::tile_operators::fanout::MemoProducer;
     use crate::interpreter::tile_operators::growing::{
         Input, InputModel, KEYS, Region, Rng, Shared, Step, growing_source, ints, predicate,
@@ -2905,7 +2902,7 @@ mod aggregate_consuming_tests {
         let Tile::Scalar(ColumnValue::Ints(sums)) = tile else {
             panic!("expected a sum")
         };
-        (sums[0], terminal)
+        (sums.as_small().unwrap()[0], terminal)
     }
 
     fn sum_of(keys: impl IntoIterator<Item = u64>) -> i64 {
@@ -3435,7 +3432,13 @@ mod map_aggregate_consuming_tests {
                 let Value::UInt(key) = domain.index_at(row) else {
                     panic!("a group key, got {domain:?}")
                 };
-                (key, (sums[row], complete.contains(&Value::UInt(key))))
+                (
+                    key,
+                    (
+                        sums.as_small().unwrap()[row],
+                        complete.contains(&Value::UInt(key)),
+                    ),
+                )
             })
             .collect()
     }

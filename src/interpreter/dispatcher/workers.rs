@@ -721,7 +721,7 @@ mod tests {
             assert_eq!(domain.index_at(0), Value::UInt(key));
             assert_eq!(
                 *codomain,
-                Tile::Scalar(ColumnValue::Ints(vec![30 * key as i64 + 3]))
+                Tile::Scalar(ColumnValue::ints(vec![30 * key as i64 + 3]))
             );
         };
         let timeout = Duration::from_secs(5);
@@ -776,7 +776,7 @@ mod tests {
                 .claim_of(reader)
                 .expect("the final sum was published");
             let tile = in_a_run(|| scalar.get(package.guard.clone()));
-            assert_eq!(tile, Tile::Scalar(ColumnValue::Ints(vec![10])));
+            assert_eq!(tile, Tile::Scalar(ColumnValue::ints(vec![10])));
             dispatcher.acknowledge(package);
             assert_eq!(
                 dispatcher.outstanding(reader),
