@@ -2466,7 +2466,7 @@ mod tests {
                     Box::new(Tile::grouped(
                         vec![0],
                         Tile::from_uints(vec![l]),
-                        Box::new(Tile::Scalar(ColumnValue::Ints(vec![1]))),
+                        Box::new(Tile::Scalar(ColumnValue::ints(vec![1]))),
                         cell,
                         BitSet::new(),
                     )),

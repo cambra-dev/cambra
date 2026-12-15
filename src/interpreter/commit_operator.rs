@@ -3458,8 +3458,8 @@ impl InductionStoreProducer {
                     .last()
                     .map_or(Predicate::True, |rows| rows.descend(1))
             });
-            state.complete_rows[level] =
-                state.complete_rows[level].union(&body_tile.completion_at(level_at).intersect(&ready));
+            state.complete_rows[level] = state.complete_rows[level]
+                .union(&body_tile.completion_at(level_at).intersect(&ready));
         }
         // A row whose keys the level beneath states complete in full is complete: the body states
         // a row's last position, and the level beneath it whole, before the level above learns

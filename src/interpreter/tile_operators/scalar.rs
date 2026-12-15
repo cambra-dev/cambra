@@ -1795,7 +1795,7 @@ mod tests {
             first.values_at(CurryLevel::new(1)).value_at(0),
             Some(Value::Union {
                 tag,
-                inner: Box::new(Value::Record([("qty".into(), Value::Int(3))].into())),
+                inner: Box::new(Value::Record([("qty".into(), Value::int(3))].into())),
             })
         );
         let key = Value::UInt(9);

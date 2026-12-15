@@ -1275,13 +1275,13 @@ mod tests {
         let row = |items: &[u64], items_stated: Predicate, row_stated: Predicate| {
             let record = Tile::record(
                 [
-                    ("k".into(), Tile::Scalar(ColumnValue::Ints(vec![0]))),
+                    ("k".into(), Tile::Scalar(ColumnValue::ints(vec![0]))),
                     (
                         "items".into(),
                         Tile::grouped(
                             vec![0],
                             Tile::from_uints(items.to_vec()),
-                            Box::new(Tile::Scalar(ColumnValue::Ints(
+                            Box::new(Tile::Scalar(ColumnValue::ints(
                                 items.iter().map(|&i| i as i64).collect(),
                             ))),
                             Predicate::qualified(Predicate::point(Value::UInt(0)), items_stated),
@@ -1970,7 +1970,7 @@ mod tests {
             Box::new(Tile::grouped(
                 vec![0, 1],
                 Tile::Scalar(ColumnValue::UInts(vec![0, 0])),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 11]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 11]))),
                 Predicate::qualified(Predicate::point(Value::UInt(1)), Predicate::True),
                 Default::default(),
             )),

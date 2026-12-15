@@ -3453,13 +3453,13 @@ mod tests {
         let out_tiling = Tiling::data_function(uint, c_tiling.clone());
         let input = Tile::data_function(
             Tile::from_uints(vec![0, 1]),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2]))),
             Predicate::False,
             BitSet::new(),
         );
         let constant = Tile::data_function(
             Tile::from_uints(vec![5]),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![3]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![3]))),
             Predicate::True,
             BitSet::new(),
         );
@@ -3493,7 +3493,7 @@ mod tests {
         let out_tiling = Tiling::data_function(uint, c_tiling.clone());
         let input = Tile::data_function(
             Tile::from_uints(vec![0, 1]),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2]))),
             Predicate::False,
             BitSet::new(),
         );
