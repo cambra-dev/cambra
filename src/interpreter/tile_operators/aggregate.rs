@@ -1352,6 +1352,24 @@ impl Stated {
 }
 
 impl TileProducer for MapAggregateProducer {
+    /// Cut at the groups the accumulators hold.
+    fn morsels(&self, guard: &TileGuard, rows: usize) -> Vec<TileGuard> {
+        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        if state.accumulators.len() + state.keys_with_nothing_beneath.len() <= rows {
+            return vec![guard.clone()];
+        }
+        // Only outer keys determine the cuts. Several nested groups can share one outer key.
+        let outer: HashSet<&Value> = state
+            .accumulators
+            .iter()
+            .filter(|(_, acc)| !state.kind.awaits_first_element(acc.tile()))
+            .map(|(path, _)| path)
+            .chain(&state.keys_with_nothing_beneath)
+            .map(|path| &path[0])
+            .collect();
+        cut_at_keys(guard, outer.into_iter().cloned(), rows, self.tiling())
+    }
+
     fn state_info(&self) -> ProducerStateInfo {
         let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
         let accumulators: usize = state
@@ -1532,24 +1550,6 @@ impl BreakingProducer for MapAggregateProducer {
             Projection::Nothing => built,
             folding => guard_minus(&built, &folding.collection_guard()),
         }
-    }
-
-    /// Cut at the groups the accumulators hold.
-    fn morsels(&self, guard: &TileGuard, rows: usize) -> Vec<TileGuard> {
-        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
-        if state.accumulators.len() + state.keys_with_nothing_beneath.len() <= rows {
-            return vec![guard.clone()];
-        }
-        // Only outer keys determine the cuts. Several nested groups can share one outer key.
-        let outer: HashSet<&Value> = state
-            .accumulators
-            .iter()
-            .filter(|(_, acc)| !state.kind.awaits_first_element(acc.tile()))
-            .map(|(path, _)| path)
-            .chain(&state.keys_with_nothing_beneath)
-            .map(|path| &path[0])
-            .collect();
-        cut_at_keys(guard, outer.into_iter().cloned(), rows, self.tiling())
     }
 }
 

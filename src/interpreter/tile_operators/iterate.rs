@@ -293,6 +293,14 @@ fn iterate_record(fields: &HashMap<SmolStr, Extent>, producer: &str) -> Tile {
 }
 
 impl TileProducer for IterateExtentProducer {
+    fn morsels(&self, guard: &TileGuard, rows: usize) -> Vec<TileGuard> {
+        let Iteration::Direct(remaining) = &self.iteration else {
+            return vec![guard.clone()];
+        };
+        let extent = remaining.read().unwrap_or_else(PoisonError::into_inner);
+        crate::interpreter::dispatcher::cut_extent(&extent, guard, rows)
+    }
+
     impl_producer_base!();
 
     fn state_info(&self) -> ProducerStateInfo {

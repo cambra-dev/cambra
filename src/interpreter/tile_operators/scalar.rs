@@ -155,6 +155,26 @@ struct ConstantProducer {
 }
 
 impl TileProducer for ConstantProducer {
+    fn morsels(&self, guard: &TileGuard, rows: usize) -> Vec<TileGuard> {
+        let Tile::DataFunction { domain, .. } = &self.operator.tile else {
+            return vec![guard.clone()];
+        };
+        if domain.len() <= rows
+            || !self
+                .tiling()
+                .domain_extent()
+                .is_some_and(|extent| keys_have_order(&extent))
+        {
+            return vec![guard.clone()];
+        }
+        let keys = self
+            .operator
+            .tile
+            .live_keys()
+            .expect("a collection holds keys");
+        cut_at_keys(guard, keys.map(|(_, key)| key), rows, self.tiling())
+    }
+
     fn state_info(&self) -> ProducerStateInfo {
         ProducerStateInfo::holding(self.operator.tile.cell_count())
     }

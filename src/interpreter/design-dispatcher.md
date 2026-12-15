@@ -85,8 +85,9 @@ pipeline as supported regions. The store restrictions are specified in
 [A store as a breaker](design-operators.md#a-store-as-a-breaker).
 
 Once the planner has placed every entry, the coordinator polls the subscriptions before any
-worker can claim a package. Constants and static ranges announce `Projection::Everything`.
-Live ranges announce their current yield, including keys already decided before placement.
+worker can claim a package. Constants and static ranges announce `Projection::Everything` across
+their morsels. Live ranges announce their current yield, including keys already decided
+before placement.
 A region states which keys are decided, including absent keys. An empty constant therefore
 announces the same region as a nonempty one. Each leaf sends the difference from its previous
 announcement through its consumer. A pipeline closes its arrivals once all its leaves have
@@ -207,22 +208,26 @@ subsequent run plans the same retained producers again.
 A driver holds its current item while a body dependency is undecided. The body subscribes to
 its dependencies. Once the decision is available, the writer publishes a proposal to the store.
 
-## Morsels of a live source
+## Morsels from producers
 
-A pusher cuts what it pushes into morsels of at most the run's morsel size, by its own keys: a
-breaker's final push (`Pushes::push_final`, through `BreakingProducer::morsels`) and a live
-source's arrivals alike. Each morsel is a package of its own, so the pipeline that reads it takes
-them in parallel, or one at a time in key order where it is ordered.
+The producer chooses cuts in its own keys before a notification passes through the subscription.
+A breaker cuts its newly published output. A static leaf supplies its opening cuts during planning.
+Both use `TileProducer::morsels`. A constant collection counts its held keys in order, and a
+static range counts its remaining positions. Gaps and the tail after the last key travel with
+the cuts, so the pieces together announce the whole domain. A scalar or an empty collection
+announces everything in one piece.
 
-The coordinator cuts each range's newly decided region at the keys its
-source holds (`DataSourceDomainExtentImpl::morsels`, `Leaf::poll`), pushes each piece
-through the range's consumer, and queues each landing as one package. Only the test source
-(`TestDataSource`) cuts; the HTTP and stdin sources queue each arrival as one package. A range
-beneath the pipeline's outermost keys, as a nest's inner range is, is cut too: its pieces land as
-packages beneath the outermost keys ([Who claims what](#who-claims-what)). The poll pushes a range
-whole where its pieces land on overlapping regions of the pipeline's input, as a range re-keyed onto
-values its pieces share does (`lands_as_morsels`). Two ranges of one pipeline, as a join's two sides
-are, can deliver the same rows, so each morsel is queued less what the poll queued before it.
+A live leaf asks its source for cuts when it learns which keys are newly decided
+(`DataSourceDomainExtentImpl::morsels`). The test source cuts at held keys. HTTP and stdin
+sources supply each arrival whole. Static operands announce first so an aligned reader can
+forward each live morsel when the first poll already decides the whole range.
+
+`Leaf::poll` sends the pieces through the same consumer for all readers. A leaf delivers
+the region whole when two cuts touch the same outer row at any reader
+(`lands_as_morsels`). Independent inner keys can still read and release the same group.
+`Deliveries::packages` subtracts work already queued by another path and work already released.
+The dispatcher admits each remaining piece as one package, even when the reader's keys are
+spaced differently from the producer's.
 
 ## Completeness in pushes
 

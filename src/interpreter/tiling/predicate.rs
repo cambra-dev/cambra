@@ -494,27 +494,34 @@ impl Predicate {
         Predicate::tagged(tags, rest)
     }
 
-    /// A predicate can name every tag without knowing that it covers the domain.
-    /// Use the declared tags to recognize a whole or empty domain. Keep a partial
-    /// predicate as written so it still distinguishes keys within each tag.
+    /// Close a union from the inside out. A tag can cover its entire payload
+    /// before the other tags cover theirs.
     pub(crate) fn close_over_tags(&mut self, tiling: &Tiling) {
-        if !matches!(self, Predicate::Union { .. }) {
-            return;
+        fn close(keys: &mut Predicate, arms: &TagMap<Extent>) {
+            let Predicate::Union { tags, rest } = keys else {
+                return;
+            };
+            for (tag, under) in tags.iter_mut() {
+                if let Some(Extent::Union(inner)) = arms.get(tag) {
+                    close(under, inner);
+                }
+            }
+            if arms
+                .keys()
+                .all(|tag| tags.get(tag).map_or(*rest, Predicate::is_true))
+            {
+                *keys = Predicate::True;
+            } else if arms
+                .keys()
+                .all(|tag| tags.get(tag).map_or(!*rest, Predicate::is_false))
+            {
+                *keys = Predicate::False;
+            }
         }
-        let Some(Extent::Union(arms)) = tiling.domain_extent() else {
-            return;
-        };
-        let tags = arms
-            .keys()
-            .map(|tag| {
-                let under = self
-                    .under_tag(tag)
-                    .expect("a union predicate states its coverage under every tag");
-                (tag.clone(), under)
-            })
-            .collect();
-        if let closed @ (Predicate::True | Predicate::False) = Predicate::over_every_tag(tags) {
-            *self = closed;
+        if matches!(self, Predicate::Union { .. })
+            && let Some(Extent::Union(arms)) = tiling.domain_extent()
+        {
+            close(self, &arms);
         }
     }
 

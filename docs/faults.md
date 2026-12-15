@@ -38,7 +38,7 @@ ends the dispatched run and the process with it
   dispatcher's documents also call a work package
   ([The dispatcher](../src/interpreter/design-dispatcher.md#the-dispatcher)). A pusher cuts what it
   pushes into packages of at most the morsel size, called morsels
-  ([Morsels of a live source](../src/interpreter/design-dispatcher.md#morsels-of-a-live-source)).
+  ([Morsels from producers](../src/interpreter/design-dispatcher.md#morsels-from-producers)).
 - **Claim.** A worker's turn at one unit of dispatcher work, from taking it to acknowledging it: a
   package's consume or a pipeline's finish
   ([A worker's claim](../src/interpreter/design-dispatcher.md#a-workers-claim),
