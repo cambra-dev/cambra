@@ -10,7 +10,8 @@ const ENTRIES: Label = Label::fixed("__store_entries");
 const PUT: Label = Label::fixed("__store_put");
 const REMOVE: Label = Label::fixed("__store_remove");
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(super) enum StoreChange {
     Replace(Value),
     Entries(Vec<(Value, Option<Value>)>),

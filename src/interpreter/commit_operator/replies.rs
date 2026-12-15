@@ -221,6 +221,31 @@ impl TileProducer for ReplyReader {
     }
 }
 
+/// Each tap saves its unreleased values. The store saves completion once per writer.
+pub(super) type Saved = HashMap<Value, Value>;
+
+impl TransactionReplies {
+    pub(super) fn snapshot(&self) -> Saved {
+        self.buffer()
+            .map_or_else(HashMap::new, |buffer| buffer.lock().unwrap().rows.clone())
+    }
+    pub(super) fn restore(&self, rows: Saved) {
+        if let Some(buffer) = self.buffer() {
+            buffer.lock().unwrap().rows = rows;
+        } else {
+            assert!(
+                rows.is_empty(),
+                "an unreleased reply has a subscribed tap after recompilation"
+            );
+        }
+    }
+}
+impl WriterProgress {
+    pub(super) fn staged(&self) -> Predicate {
+        self.state.lock().unwrap().complete.clone()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -518,6 +543,52 @@ mod tests {
         assert_eq!(state.rows.len(), 1);
     }
 
+    #[rstest_log::rstest]
+    fn restored_coverage_preserves_absence_and_only_a_successful_outcome(
+        #[values(true, false)] committed: bool,
+        #[values(true, false)] terminal: bool,
+    ) {
+        use crate::interpreter::tile_operators::checkpoint::{decode, encode};
+        let before = tap();
+        let _reader = read_from(&before);
+        let fired = Position::new(Value::UInt(7));
+        if committed {
+            before.stage(&fired, Value::UInt(77));
+        }
+        let finished = item(2).union(&item(5));
+        before.progress.include(&finished.whole_keys());
+        if committed {
+            before.progress.decide(&fired);
+        }
+        let saved = encode("reply", &(before.snapshot(), before.progress.staged()));
+        let after = tap();
+        let reader = read_from(&after);
+        let (rows_saved, complete): (Saved, Predicate) = decode("reply", &saved);
+        after.restore(rows_saved);
+        after.progress.include(&complete);
+        after.publish(terminal);
+        let expected = if terminal {
+            Predicate::True
+        } else if committed {
+            finished.union(&item(7)).whole_keys()
+        } else {
+            finished.whole_keys()
+        };
+        let result = reader.get(rows(Predicate::True));
+        let got = result.level_statement();
+        assert!(
+            expected.minus(&got).is_false() && got.minus(&expected).is_false(),
+            "a stale outcome completes no item and a successful outcome fills exactly its own hole"
+        );
+        let Tile::DataFunction { domain, .. } = result else {
+            panic!()
+        };
+        assert_eq!(
+            domain.len(),
+            usize::from(committed),
+            "unreleased fired values survive independently of absent positions"
+        );
+    }
     #[rstest_log::rstest]
     fn handover_keeps_a_published_reply_before_delivery(
         #[values(false, true)] feedback_first: bool,

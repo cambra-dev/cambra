@@ -1173,6 +1173,9 @@ the placement of the entry at an input, which a planner sets to that input's pip
 `finish` push through that producer. A sink's breaker is no producer, so its `as_producer` answers
 `None`: no pipeline reads it, and it holds, offers and pushes nothing.
 
+A breaker represents its state as bytes for recovery. `Checkpointed::checkpoint` encodes the state
+and `Checkpointed::restore` installs it in the corresponding breaker of a fresh graph.
+
 | Call | What it does |
 |---|---|
 | `consume_impl(input, guard)` | Pulls the input `input` at `guard`, a guard of the tiling the input answers, merges the answer into the breaker's state, and releases the input at the guard the answer states once it has taken delivery of the answer. The caller handles no tile. |
