@@ -265,6 +265,29 @@ fn a_raising_callback_requires_ordered_positions(#[case] source: &str, #[case] r
     }
 }
 
+/// A parameter whose clause states a requirement beside its `_` leaves the rest of its effects to
+/// each use, so a raising callback passed through it needs ordered positions as one passed through
+/// an unannotated parameter does.
+#[test]
+fn a_raising_callback_through_an_open_clause_requires_ordered_positions() {
+    check_compile_error(
+        indoc! {"
+            stock: Cell(Int) := 0
+            def each(f: (Int => Int requires ReadCell(stock) causes _), xs):
+                for x in xs:
+                    f(x)
+                0
+            def fail(x: Int) => Int:
+                raise x
+            try:
+                each(fail, [1, 2] ++ [3])
+            except Int as e:
+                e
+        "},
+        "this call runs a loop in its source's position order",
+    );
+}
+
 #[test]
 fn an_appending_callback_needs_no_ordered_positions() {
     check_scalar(
