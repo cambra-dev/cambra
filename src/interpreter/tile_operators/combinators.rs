@@ -2343,16 +2343,16 @@ pub enum Paired {
 /// How the inner collection is supplied to a product.
 #[derive(Clone, Copy)]
 pub enum InnerSide {
-    PerRow,
-    Broadcast,
+    RowAligned,
+    CrossProduct,
 }
 
 /// Pairs each outer row with the keys or values of its inner collection.
-/// A per-row input holds one collection under each outer row's path. A broadcast input
-/// supplies one collection to all rows. Its keys form the paired level under every row.
+/// Row-aligned inputs match at the outer row's path. A cross product pairs every outer
+/// row with one shared collection, whose keys form the paired level under each row.
 /// At value depth `n` the pair stands beneath all `n` levels of the inner collection.
 /// A live row stays open while its collection can gain keys. A partial release under one
-/// row keeps the broadcast collection available to the other rows.
+/// row keeps the shared collection available to the other rows.
 pub struct Product {
     /// Output tiling: the outer's levels down to its rows, the inner domain beneath them,
     /// then the pairs.
@@ -2381,7 +2381,7 @@ impl Product {
         inner: Arc<dyn TileOperator>,
         paired: CurryLevel,
     ) -> Self {
-        Self::build(outer, inner, paired, InnerSide::PerRow, Paired::Key)
+        Self::build(outer, inner, paired, InnerSide::RowAligned, Paired::Key)
     }
 
     /// Pairs each row with the values `depth` levels down in its inner collection.
@@ -2414,8 +2414,8 @@ impl Product {
         );
         let element = outer_tiling.values_at(paired).clone();
         let collection = match side {
-            InnerSide::PerRow => inner.tiling().values_at(paired),
-            InnerSide::Broadcast => inner.tiling(),
+            InnerSide::RowAligned => inner.tiling().values_at(paired),
+            InnerSide::CrossProduct => inner.tiling(),
         };
         let Tiling::DataFunction { domain, codomain } = collection else {
             panic!("Product requires a collection at its inner pairing level, got {collection}");
@@ -2487,8 +2487,8 @@ impl TileOperator for Product {
             Paired::Key => Some(vec![TilePathStep::Codomain; self.paired.index()]),
             Paired::Value { depth: 1 } => {
                 let mut path = match self.side {
-                    InnerSide::PerRow => Vec::new(),
-                    InnerSide::Broadcast => vec![TilePathStep::Codomain; self.paired.index()],
+                    InnerSide::RowAligned => Vec::new(),
+                    InnerSide::CrossProduct => vec![TilePathStep::Codomain; self.paired.index()],
                 };
                 path.extend(self.inner.result_correlation()?);
                 Some(path)
@@ -2525,8 +2525,8 @@ impl TileOperator for Product {
         let delivered = nothing_delivered();
         let paired = CurryLevel::new(level.index() + 1);
         let (partners, inner_side) = match self.side {
-            InnerSide::PerRow => (Partners::Paths, PairingSide::Paths),
-            InnerSide::Broadcast => (Partners::ConstantKeys, PairingSide::ConstantKeys),
+            InnerSide::RowAligned => (Partners::Paths, PairingSide::Paths),
+            InnerSide::CrossProduct => (Partners::ConstantKeys, PairingSide::ConstantKeys),
         };
         let outer = self.outer.clone().subscribe(
             self.outer.tiling().universal_guard(),
@@ -2582,7 +2582,7 @@ struct ProductProducer {
 }
 
 impl ProductProducer {
-    fn pair_per_row(&self, outer_tile: Tile, pulled: &Projection) -> Tile {
+    fn pair_row_aligned(&self, outer_tile: Tile, pulled: &Projection) -> Tile {
         let mut inner_tile = self.inner.get(pulled.guard(self.inner.tiling()));
         inner_tile.compact();
         // A side can close a path at any ancestor. Carry that statement down once per
@@ -2631,7 +2631,7 @@ impl ProductProducer {
         tile
     }
 
-    fn pair_broadcast(&self, mut outer: Tile) -> Tile {
+    fn pair_cross_product(&self, mut outer: Tile) -> Tile {
         let paired = CurryLevel::new(self.level.index() + 1);
         outer.unfollow_values_at(paired);
         // An empty driver may guard a partial expression on the inner side.
@@ -2702,7 +2702,7 @@ impl ProductProducer {
             ..
         } = repeat_tile(inner, count)
         else {
-            unreachable!("Product broadcasts a collection")
+            unreachable!("a cross product repeats a collection under each outer row")
         };
         let outer_values = outer.values_at(paired);
         let outer_is_leaf_expanded = matches!(self.second, Paired::Value { depth } if depth > 1)
@@ -2752,7 +2752,7 @@ impl TileProducer for ProductProducer {
     /// Row-aligned inputs are pulled at the rows a projection passes through.
     /// The shared collection is read whole.
     fn input_level(&self, role: &str, level: CurryLevel) -> Option<CurryLevel> {
-        (!(role == "inner" && matches!(self.side, InnerSide::Broadcast)))
+        (!(role == "inner" && matches!(self.side, InnerSide::CrossProduct)))
             .then(|| CurryLevel::new(level.index().min(self.level.index())))
     }
 
@@ -2766,8 +2766,8 @@ impl TileProducer for ProductProducer {
         let mut outer_tile = self.outer.get(pulled.guard(self.outer.tiling()));
         outer_tile.compact();
         let mut tile = match self.side {
-            InnerSide::PerRow => self.pair_per_row(outer_tile, &pulled),
-            InnerSide::Broadcast => self.pair_broadcast(outer_tile),
+            InnerSide::RowAligned => self.pair_row_aligned(outer_tile, &pulled),
+            InnerSide::CrossProduct => self.pair_cross_product(outer_tile),
         };
         tile.remove_guarded(self.obsolete_guard().clone());
         // The completeness intersected above is each side's, which a side states over the region
@@ -2778,13 +2778,13 @@ impl TileProducer for ProductProducer {
     }
 
     /// A partial release beneath a row can reclaim its own inner keys. Every remaining
-    /// row can still read every key of a broadcast collection.
+    /// row can still read every key of a shared collection.
     fn release_impl(&self, guard: TileGuard) {
         use crate::interpreter::tiling::through_shared_levels;
         let shared = self.level.index() + 1;
         let outer = through_shared_levels(guard.clone(), shared, self.outer.tiling());
         match self.side {
-            InnerSide::PerRow => {
+            InnerSide::RowAligned => {
                 let beneath = match self.second {
                     Paired::Key => 1,
                     Paired::Value { depth } => depth,
@@ -2795,10 +2795,10 @@ impl TileProducer for ProductProducer {
                     self.inner.tiling(),
                 ));
             }
-            InnerSide::Broadcast if outer.is_universal() => {
+            InnerSide::CrossProduct if outer.is_universal() => {
                 self.inner.release(self.inner.tiling().universal_guard());
             }
-            InnerSide::Broadcast => {}
+            InnerSide::CrossProduct => {}
         }
         self.outer.release(outer);
     }
@@ -2999,7 +2999,7 @@ mod correlation_tests {
             positions_beneath_rows(),
             CurryLevel::new(1),
             1,
-            InnerSide::PerRow,
+            InnerSide::RowAligned,
         );
         assert_eq!(
             product.field_correlation("_1"),
@@ -4750,7 +4750,7 @@ mod tests {
             inner: Box::new(TestTileProducer::new(inner, inner_tiling)),
             level: CurryLevel::OUTERMOST,
             empty_level: out_tiling.empty_at_no_rows(),
-            side: InnerSide::PerRow,
+            side: InnerSide::RowAligned,
             second: Paired::Key,
         };
         let out = producer.read_in_pipeline(out_tiling.universal_guard());
@@ -4821,7 +4821,7 @@ mod tests {
             Arc::new(Constant::collection(inner, inner_tiling)),
             CurryLevel::new(1),
             1,
-            InnerSide::PerRow,
+            InnerSide::RowAligned,
         ));
         let out_tiling = product.tiling().clone();
         let mut cx = SubscribeContext::new();
@@ -4875,13 +4875,13 @@ mod tests {
             ("a".into(), int.clone()),
             ("b".into(), int.clone()),
         ]));
-        for side in [InnerSide::PerRow, InnerSide::Broadcast] {
+        for side in [InnerSide::RowAligned, InnerSide::CrossProduct] {
             for depth in [1, 2] {
                 let mut shape = record.clone();
                 for _ in 0..depth {
                     shape = collection(shape);
                 }
-                if matches!(side, InnerSide::PerRow) {
+                if matches!(side, InnerSide::RowAligned) {
                     shape = collection(shape);
                 }
                 let (inner, notify_inner) = NotifyingOp::new(shape.empty_tile(), shape);
@@ -4915,7 +4915,7 @@ mod tests {
                 let mut inner_path = vec![Value::UInt(1); depth];
                 let mut pair_path = vec![row];
                 pair_path.extend(inner_path.iter().cloned());
-                if matches!(side, InnerSide::PerRow) {
+                if matches!(side, InnerSide::RowAligned) {
                     inner_path = pair_path.clone();
                 }
                 let at = CurryLevel::new(inner_path.len() - 1);
@@ -4947,7 +4947,7 @@ mod tests {
     }
 
     #[test]
-    fn product_broadcast_pairs_every_row_with_the_shared_values_at_depth_two() {
+    fn product_cross_product_pairs_every_row_with_the_shared_values_at_depth_two() {
         use crate::interpreter::tile_operators::test_helpers::{
             ints_by_position, two_levels_of_ints,
         };
@@ -4962,7 +4962,7 @@ mod tests {
             Arc::new(Constant::collection(inner, inner_tiling)),
             CurryLevel::new(1),
             2,
-            InnerSide::Broadcast,
+            InnerSide::CrossProduct,
         ));
         let all = product.tiling().universal_guard();
         let mut producer =
@@ -4992,8 +4992,134 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    #[case::scalar(false)]
+    #[case::record_with_absent_field(true)]
+    fn product_cross_product_at_depth_three_keeps_empty_groups(#[case] record: bool) {
+        use crate::interpreter::tile_operators::test_helpers::ProjectionSpyOp;
+
+        let int = || Tiling::cells(Extent::Base(BaseType::Int));
+        let grouped = |starts, keys, values, complete| {
+            Tile::grouped(
+                starts,
+                Tile::from_uints(keys),
+                Box::new(values),
+                complete,
+                BitSet::new(),
+            )
+        };
+        // Block 1 has no groups. Group 6 is closed and empty, and group 8 is open and empty.
+        let closed_group = Predicate::exactly(&[Value::UInt(0), Value::UInt(6)]);
+        let members = grouped(
+            vec![0, 2, 2, 3],
+            vec![0, 1, 0],
+            Tile::Scalar(ColumnValue::ints(vec![10, 11, 20])),
+            Predicate::qualified(closed_group, Predicate::True),
+        );
+        let groups = grouped(vec![0, 2, 2], vec![5, 6, 7, 8], members, Predicate::False);
+        let inner = grouped(vec![0], vec![0, 1, 2], groups, Predicate::False);
+        let inner_tiling =
+            (0..3).fold(int(), |value, _| Tiling::data_function(Extent::UInt, value));
+        let ints = |values| Tile::Scalar(ColumnValue::ints(values));
+        let record_with_discount = |prices, discounts, absent_rows: &[usize]| Tile::Record {
+            fields: [
+                ("price".into(), ints(prices)),
+                ("discount".into(), ints(discounts)),
+            ]
+            .into(),
+            absent: [(
+                "discount".into(),
+                BitSet::from_iter(absent_rows.iter().copied()),
+            )]
+            .into(),
+        };
+        let (outer_values, outer_element, outer_complete, expected_left) = if record {
+            (
+                record_with_discount(vec![5, 6], vec![2], &[1]),
+                Tiling::Record([("price".into(), int()), ("discount".into(), int())].into()),
+                Predicate::point(Value::index(0)),
+                record_with_discount(vec![5, 5, 5, 6, 6, 6], vec![2, 2, 2], &[3, 4, 5]),
+            )
+        } else {
+            (
+                ints(vec![5, 6]),
+                int(),
+                Predicate::True,
+                ints(vec![5, 5, 5, 6, 6, 6]),
+            )
+        };
+        let outer = Tile::data_function(
+            Tile::from_indices([0, 1]),
+            Box::new(outer_values),
+            outer_complete,
+            BitSet::new(),
+        );
+        let outer_tiling = Tiling::data_function(Extent::all_indices(), outer_element);
+        let product = Arc::new(Product::values_at(
+            Arc::new(ProjectionSpyOp::new(outer, outer_tiling).0),
+            Arc::new(ProjectionSpyOp::new(inner, inner_tiling).0),
+            CurryLevel::new(1),
+            3,
+            InnerSide::CrossProduct,
+        ));
+        let guard = product.tiling().universal_guard();
+        let producer =
+            product.subscribe(guard.clone(), Box::new(|| {}), &mut SubscribeContext::new());
+        let out = producer.get(guard);
+        assert!(!out.is_terminal());
+        let complete = out.completion_at(CurryLevel::new(3));
+        for row in [0, 1] {
+            let path = |block, group| {
+                [
+                    Value::index(row),
+                    Value::UInt(block),
+                    Value::UInt(group),
+                    Value::UInt(0),
+                ]
+            };
+            assert_eq!(complete.contains_path(&path(0, 6)), !record || row == 0);
+            assert!(!complete.contains_path(&path(2, 8)));
+        }
+
+        let mut level = &out;
+        for (depth, (starts, keys)) in [
+            (&[0][..], &[0, 1][..]),
+            (&[0, 3], &[0, 1, 2, 0, 1, 2]),
+            (&[0, 2, 2, 4, 6, 6], &[5, 6, 7, 8, 5, 6, 7, 8]),
+            (&[0, 2, 2, 3, 3, 5, 5, 6], &[0, 1, 0, 0, 1, 0]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let Tile::DataFunction {
+                row_starts,
+                domain,
+                codomain,
+                ..
+            } = level
+            else {
+                panic!("each level before the pairs is a collection");
+            };
+            assert_eq!(row_starts, starts);
+            let expected = if depth == 0 {
+                Tile::from_indices(keys.iter().copied())
+            } else {
+                Tile::from_uints(keys.to_vec())
+            };
+            assert_eq!(domain.as_ref(), &expected);
+            level = codomain;
+        }
+        assert_eq!(
+            level,
+            &Tile::tuple(vec![
+                expected_left,
+                Tile::Scalar(ColumnValue::ints(vec![10, 11, 20, 10, 11, 20])),
+            ])
+        );
+    }
+
     #[test]
-    fn product_broadcast_retains_nested_completion_derived_from_the_child() {
+    fn product_cross_product_retains_nested_completion_derived_from_the_child() {
         use crate::interpreter::tile_operators::test_helpers::ProjectionSpyOp;
         let uint = Tiling::cells(Extent::UInt);
         let collection = |value| Tiling::data_function(Extent::uint_range(3), value);
@@ -5022,7 +5148,7 @@ mod tests {
             Arc::new(ProjectionSpyOp::new(inner, collection(collection(collection(uint)))).0),
             CurryLevel::new(1),
             2,
-            InnerSide::Broadcast,
+            InnerSide::CrossProduct,
         ));
         let all = product.tiling().universal_guard();
         let producer =
@@ -5034,7 +5160,7 @@ mod tests {
     }
 
     #[test]
-    fn product_broadcast_keeps_pairs_open_while_a_row_value_is_absent() {
+    fn product_cross_product_keeps_pairs_open_while_a_row_value_is_absent() {
         use crate::interpreter::tile_operators::test_helpers::{ProjectionSpyOp, ints_by_position};
         let int = Tiling::cells(Extent::Base(BaseType::Int));
         let collection = |value| Tiling::data_function(Extent::uint_range(1), value);
@@ -5059,7 +5185,7 @@ mod tests {
                 ),
                 CurryLevel::new(1),
                 1,
-                InnerSide::Broadcast,
+                InnerSide::CrossProduct,
             ));
             let all = product.tiling().universal_guard();
             let producer =
@@ -5074,7 +5200,7 @@ mod tests {
     }
 
     #[test]
-    fn product_broadcast_keeps_a_complete_record_paired_when_a_partial_record_arrives() {
+    fn product_cross_product_keeps_a_complete_record_paired_when_a_partial_record_arrives() {
         use crate::interpreter::tile_operators::test_helpers::{ProjectionSpy, ints_by_position};
         let int = Tiling::cells(Extent::Base(BaseType::Int));
         let collection = |value| Tiling::data_function(Extent::uint_range(2), value);
@@ -5107,7 +5233,7 @@ mod tests {
             level: CurryLevel::OUTERMOST,
             empty_level: output.empty_at_no_rows(),
             second: Paired::Value { depth: 1 },
-            side: InnerSide::Broadcast,
+            side: InnerSide::CrossProduct,
         };
         for partial in [false, true] {
             *driver.write().unwrap() = outer(partial);
@@ -5119,7 +5245,7 @@ mod tests {
     }
 
     #[test]
-    fn product_broadcast_keeps_a_closed_empty_parent_complete_as_another_gains_rows() {
+    fn product_cross_product_keeps_a_closed_empty_parent_complete_as_another_gains_rows() {
         use crate::interpreter::tile_operators::test_helpers::{ProjectionSpy, ints_by_position};
         let point = |key| Predicate::point(Value::index(key));
         let ints = Tiling::data_function(
@@ -5157,7 +5283,7 @@ mod tests {
             level: CurryLevel::new(1),
             empty_level: output.values_at(CurryLevel::new(1)).empty_at_no_rows(),
             second: Paired::Value { depth: 1 },
-            side: InnerSide::Broadcast,
+            side: InnerSide::CrossProduct,
         };
         for values in [None, Some(5)] {
             if let Some(value) = values {
@@ -5177,7 +5303,7 @@ mod tests {
     }
 
     #[test]
-    fn product_broadcast_reads_once_and_keeps_shared_keys_after_partial_release() {
+    fn product_cross_product_reads_once_and_keeps_shared_keys_after_partial_release() {
         use crate::interpreter::tile_operators::test_helpers::{
             ProjectionSpyOp, ints_by_position, paths_guard,
         };
@@ -5201,7 +5327,7 @@ mod tests {
             Arc::new(inner),
             CurryLevel::new(1),
             1,
-            InnerSide::Broadcast,
+            InnerSide::CrossProduct,
         ));
         let all = product.tiling().universal_guard();
         let producer =
@@ -5276,7 +5402,7 @@ mod tests {
             Arc::new(Constant::collection(inner, inner_tiling)),
             CurryLevel::new(1),
             2,
-            InnerSide::PerRow,
+            InnerSide::RowAligned,
         ));
         let out_tiling = product.tiling().clone();
         let mut cx = SubscribeContext::new();
@@ -5409,7 +5535,7 @@ mod tests {
             Arc::new(Constant::collection(inner, inner_tiling)),
             CurryLevel::new(1),
             3,
-            InnerSide::PerRow,
+            InnerSide::RowAligned,
         ));
         let guard = product.tiling().universal_guard();
         let mut cx = SubscribeContext::new();
@@ -5491,7 +5617,7 @@ mod tests {
             inner: Box::new(TestTileProducer::new(inner, inner_tiling)),
             level: CurryLevel::OUTERMOST,
             empty_level: out_tiling.empty_at_no_rows(),
-            side: InnerSide::PerRow,
+            side: InnerSide::RowAligned,
             second: Paired::Key,
         };
         let _ = producer.read_in_pipeline(out_tiling.universal_guard());
@@ -5558,7 +5684,7 @@ mod tests {
             inner: Box::new(TestTileProducer::new(inner, inner_tiling)),
             level: CurryLevel::OUTERMOST,
             empty_level: out_tiling.empty_at_no_rows(),
-            side: InnerSide::PerRow,
+            side: InnerSide::RowAligned,
             second: Paired::Value { depth: 2 },
         };
         let _ = producer.read_in_pipeline(out_tiling.universal_guard());
@@ -5693,7 +5819,7 @@ mod tests {
             inner: Box::new(TestTileProducer::new(inner, inner_tiling)),
             level: CurryLevel::new(2),
             empty_level: out_tiling.values_at(CurryLevel::new(2)).empty_at_no_rows(),
-            side: InnerSide::PerRow,
+            side: InnerSide::RowAligned,
             second: Paired::Key,
         };
         let out = producer.read_in_pipeline(out_tiling.universal_guard());
@@ -5753,7 +5879,7 @@ mod tests {
                 inner: Box::new(TestTileProducer::new(inner, input_tiling.clone())),
                 level,
                 empty_level: output.values_at(level).empty_at_no_rows(),
-                side: InnerSide::PerRow,
+                side: InnerSide::RowAligned,
                 second: Paired::Key,
             };
             product.read_in_pipeline(output.universal_guard())
@@ -5813,7 +5939,7 @@ mod tests {
             inner: Box::new(TestTileProducer::new(inner, inner_tiling)),
             level: CurryLevel::OUTERMOST,
             empty_level: out_tiling.empty_at_no_rows(),
-            side: InnerSide::PerRow,
+            side: InnerSide::RowAligned,
             second: Paired::Key,
         };
         let out = producer.read_in_pipeline(out_tiling.universal_guard());
@@ -5887,7 +6013,7 @@ mod tests {
             inner: Box::new(TestTileProducer::new(inner, inner_tiling)),
             level: CurryLevel::new(1),
             empty_level: out_tiling.empty_at_no_rows(),
-            side: InnerSide::PerRow,
+            side: InnerSide::RowAligned,
             second: Paired::Key,
         };
         let row_zero = TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Function(
@@ -5941,7 +6067,7 @@ mod tests {
             inner: Box::new(TestTileProducer::new(inner, inner_tiling)),
             level: CurryLevel::OUTERMOST,
             empty_level: out_tiling.empty_at_no_rows(),
-            side: InnerSide::PerRow,
+            side: InnerSide::RowAligned,
             second: Paired::Key,
         };
         let out = producer.read_in_pipeline(out_tiling.universal_guard());
@@ -7494,7 +7620,7 @@ mod product_projection_tests {
                 inner: Box::new(inner),
                 level: CurryLevel::OUTERMOST,
                 empty_level: out_tiling.empty_at_no_rows(),
-                side: InnerSide::PerRow,
+                side: InnerSide::RowAligned,
                 second: Paired::Key,
             },
             outer_pulled,
@@ -7674,7 +7800,7 @@ mod product_projection_tests {
             inner: Box::new(ProjectionSpy::new(inner, inner_tiling).0),
             level: CurryLevel::OUTERMOST,
             empty_level: out_tiling.empty_at_no_rows(),
-            side: InnerSide::PerRow,
+            side: InnerSide::RowAligned,
             second: Paired::Key,
         };
         let out = producer.read_in_pipeline(out_tiling.universal_guard());
