@@ -7,6 +7,7 @@ mod binop;
 pub mod commit_operator;
 pub mod dispatcher;
 pub(crate) mod durability;
+pub use durability::admission::SourceAdmission;
 pub mod http_server;
 mod notifications;
 pub mod operator_conversion;

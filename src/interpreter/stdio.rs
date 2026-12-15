@@ -109,22 +109,27 @@ impl Default for StdinDataSource {
 }
 
 impl DataSourceDomainExtentImpl for StdinDataSource {
+    fn admission(&mut self) -> Option<crate::interpreter::SourceAdmission<'_>> {
+        Some(crate::interpreter::SourceAdmission(&mut self.buf))
+    }
     fn get_id(&self) -> &str {
         "stdin"
     }
 
-    fn retained_window(&self) -> Option<std::ops::Range<u64>> {
-        Some(self.buf.retained_window())
+    fn retained_sample(&self, limit: usize) -> Option<(usize, Vec<u64>)> {
+        Some(self.buf.retained_sample(limit))
     }
 
     /// Takes the lines the reader thread has sent, at most
     /// [`POLL_BUDGET`](crate::interpreter::stream_buffer::POLL_BUDGET) of them, starting the thread
     /// on the first call, and never blocks.
     ///
-    /// Returns `true` if at least one line or the end of file arrived, which tells the scheduler
-    /// to notify consumers. Panics on the error that stopped the reader: the stream can neither
-    /// continue nor be called complete.
+    /// Returns true when lines or EOF become visible, including replay. A durable
+    /// stream waits for the admission commit. A reader error stops the stream.
     fn check_for_new_data(&mut self) -> bool {
+        if let Some(progress) = self.buf.resume_admission() {
+            return progress;
+        }
         // The reader returns after sending the end of file, which closes the channel.
         if self.buf.eof_reached {
             return false;
@@ -155,7 +160,7 @@ impl DataSourceDomainExtentImpl for StdinDataSource {
                 ),
             }
         }
-        got_data
+        self.buf.finish_poll(got_data)
     }
 
     fn get_yield_predicate(&self) -> Predicate {

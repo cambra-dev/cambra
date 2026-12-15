@@ -13,6 +13,7 @@ use intervalsets::{
 };
 use log::trace;
 use smol_str::SmolStr;
+use std::collections::BTreeMap;
 
 use crate::interpreter::{
     ColumnValue, Value, producer_releases::ProducerReleases, row_index, tiling::Predicate,
@@ -30,13 +31,15 @@ pub(crate) const POLL_BUDGET: usize = 256;
 ///
 /// Maintains a sliding window of values indexed by monotonically
 /// increasing `u64` keys, which are CCL `UInt` values and outlive the live window.
-/// Released indices are drained from the front of `buffer`; `start_idx` records the
-/// logical offset so that external keys remain stable across drains.
+/// Ordinary streams drain a dense prefix. Durable streams keep published
+/// rows by original key so releasing a later row never moves an earlier one.
 pub(crate) struct UIntStreamBuffer<T = SmolStr> {
-    /// Buffered values.  `buffer[j]` corresponds to logical index `start_idx + j`.
+    admission: Option<Admission<T>>,
+    /// Dense storage for ordinary streams. During durable polls this only stages new rows.
+    /// For ordinary streams, `buffer[j]` corresponds to logical index `start_idx + j`.
     pub(crate) buffer: Vec<T>,
 
-    /// Logical index of `buffer[0]`.  Indices below this have been released.
+    /// First retained index, or the next position if nothing is held.
     pub(crate) start_idx: u64,
 
     /// One past the highest logical index that has been pushed.
@@ -56,6 +59,7 @@ pub(crate) struct UIntStreamBuffer<T = SmolStr> {
 impl<T> UIntStreamBuffer<T> {
     pub(crate) fn new() -> Self {
         Self {
+            admission: None,
             buffer: Vec::new(),
             start_idx: 0,
             ready_size: 0,
@@ -81,6 +85,9 @@ impl<T> UIntStreamBuffer<T> {
         if self.closed || self.start_idx > i || i >= self.ready_size {
             None
         } else {
+            if let Some(a) = &self.admission {
+                return a.rows.get(&i);
+            }
             Some(&self.buffer[row_index(i - self.start_idx)])
         }
     }
@@ -107,7 +114,18 @@ impl<T> UIntStreamBuffer<T> {
 
     /// Record that no producer will read any index again, and free what is held.
     pub(crate) fn close(&mut self) {
+        if self.closed {
+            return;
+        }
         self.closed = true;
+        if let Some(admission) = &mut self.admission {
+            let mut keys: Vec<_> = std::mem::take(&mut admission.rows).into_keys().collect();
+            if let Some((_, rows)) = &mut admission.pending {
+                keys.extend(self.ready_size..admission.writer.window.next);
+                rows.clear();
+            }
+            admission.writer.release(keys);
+        }
         self.buffer.clear();
         self.start_idx = self.ready_size;
     }
@@ -124,19 +142,16 @@ impl<T> UIntStreamBuffer<T> {
         predicate
     }
 
-    /// The buffered indices.
-    ///
-    /// Everything that has arrived and not yet been dropped, which is what the
-    /// buffer still holds: [`release`](Self::release) advances `start_idx` only
-    /// over a prefix every registered producer has released, so this is the
-    /// union of what the readers still need rather than any one reader's view.
-    /// A converged stream answers empty, because a universal release
-    /// [`close`](Self::close)s the buffer.
-    pub(crate) fn retained_window(&self) -> std::ops::Range<u64> {
-        if self.closed || self.start_idx >= self.ready_size {
-            0..0
+    pub(crate) fn retained_sample(&self, limit: usize) -> (usize, Vec<u64>) {
+        if let Some(a) = &self.admission {
+            let mut keys: Vec<_> = a.rows.keys().rev().take(limit).copied().collect();
+            keys.reverse();
+            (a.rows.len(), keys)
         } else {
-            self.start_idx..self.ready_size
+            (
+                self.buffer.len(),
+                super::value_probe::window_tail(self.start_idx..self.ready_size, limit).collect(),
+            )
         }
     }
 
@@ -189,6 +204,9 @@ impl<T> UIntStreamBuffer<T> {
             .of(producer)
             .unwrap_or_else(|| panic!("Unknown producer: {producer}"));
         let live = self.live_window().difference(&Self::index_set(&obsolete));
+        if let Some(a) = &self.admission {
+            return Tile::Scalar(ColumnValue::UInts(a.keys_in(&live)));
+        }
         let mut indices = Vec::new();
         for iv in live.intervals() {
             match (iv.lval(), iv.rval()) {
@@ -230,7 +248,15 @@ impl<T> UIntStreamBuffer<T> {
     /// that all producers agree are no longer needed.
     pub(crate) fn release(&mut self, producer: &str, obsolete: Predicate) {
         self.releases.record(producer, &obsolete);
+        self.trim_released();
+    }
 
+    fn trim_released(&mut self) {
+        // A later input may refuse recovery. Keep replay side-effect free
+        // until all sources have validated the restored guards.
+        if self.admission.as_ref().is_some_and(|a| a.restoring) {
+            return;
+        }
         // Every registered producer is done with every index, so nothing will be
         // read again. A producer with no entry has not subscribed, and so holds
         // nothing back.
@@ -245,7 +271,17 @@ impl<T> UIntStreamBuffer<T> {
         // first time one is read as an index set — here, or in `get_elements`.
         let agreed = Self::index_set(&agreed);
         trace!("UIntStreamBuffer::release: {agreed:?}");
-        if let Some(i) = self.released_prefix(&agreed) {
+        if let Some(a) = &mut self.admission {
+            let keys = a.keys_in(&agreed);
+            for key in &keys {
+                a.rows.remove(key);
+            }
+            a.writer.release(keys);
+            self.start_idx = a
+                .rows
+                .first_key_value()
+                .map_or(self.ready_size, |(&k, _)| k);
+        } else if let Some(i) = self.released_prefix(&agreed) {
             self.release_index(i);
         }
     }
@@ -254,7 +290,7 @@ impl<T> UIntStreamBuffer<T> {
     /// [`start_idx`](Self::start_idx), or `None` when the first buffered index is
     /// still wanted.
     ///
-    /// Values are dropped from the front, so a release frees memory only over
+    /// On ordinary streams values are dropped from the front, so a release frees memory only over
     /// such a run. A covered region with a live index in front of it is still
     /// recorded per producer, and [`get_elements`](Self::get_elements) still
     /// withholds it; only the bytes are held until the front is released.
@@ -275,6 +311,188 @@ impl<T> UIntStreamBuffer<T> {
                 "intersecting with the live window leaves every interval closed on both sides"
             ),
         }
+    }
+}
+
+use crate::interpreter::durability::admission::{Restore, Writer};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+impl<T> Admission<T> {
+    fn keys_in(&self, positions: &IntervalSet<Value>) -> Vec<u64> {
+        // A half-bounded guard can have an open endpoint even over UInt.
+        // Preserve it when selecting keys, especially for positions below 0.
+        use std::ops::Bound;
+        let mut keys = Vec::new();
+        for interval in positions.intervals() {
+            let [lo, hi] = [interval.left(), interval.right()].map(|bound| match bound {
+                None => Bound::Unbounded,
+                Some(b) => {
+                    let Value::UInt(i) = b.value() else {
+                        unreachable!("source release endpoints are UInt")
+                    };
+                    if b.is_open() {
+                        Bound::Excluded(*i)
+                    } else {
+                        Bound::Included(*i)
+                    }
+                }
+            });
+            if let (Some(left), Some(right)) = (interval.left(), interval.right())
+                && (left.value() > right.value()
+                    || (left.value() == right.value() && (left.is_open() || right.is_open())))
+            {
+                continue;
+            }
+            keys.extend(self.rows.range((lo, hi)).map(|(&key, _)| key));
+        }
+        keys
+    }
+}
+struct Admission<T> {
+    restoring: bool,
+    rows: BTreeMap<u64, T>,
+    writer: Writer,
+    pending: Option<(Arc<AtomicBool>, Vec<T>)>,
+    replay: bool,
+}
+
+impl<T: serde::de::DeserializeOwned + 'static> Restore for UIntStreamBuffer<T> {
+    fn finish_restore(&mut self) {
+        self.admission
+            .as_mut()
+            .expect("restore installed the source writer")
+            .restoring = false;
+        self.trim_released();
+    }
+    fn needs_pull(&mut self, reader: String) {
+        self.releases.needs_pull(reader);
+    }
+    fn validate_retained(&self) -> Result<(), String> {
+        let a = self
+            .admission
+            .as_ref()
+            .expect("a restored input has an admission writer");
+        // Require every key still needed by an immediately replayable reader. Stop
+        // at the first missing key, even for an implausibly large cursor.
+        if self.ready_size == 0 {
+            return Ok(());
+        }
+        let admitted = IntervalSet::from(Interval::closed(
+            Value::UInt(0),
+            Value::UInt(self.ready_size - 1),
+        ));
+        let required = admitted.difference(&Self::index_set(&self.releases.agreed_before_pull()));
+        let mut keys = a.rows.keys().copied().peekable();
+        for interval in required.intervals() {
+            let (Some(Value::UInt(lo)), Some(Value::UInt(hi))) = (interval.lval(), interval.rval())
+            else {
+                unreachable!("required source positions lie inside the admitted range")
+            };
+            for i in *lo..=*hi {
+                while keys.next_if(|&k| k < i).is_some() {}
+                if keys.next() != Some(i) {
+                    return Err(format!(
+                        "missing source row {i} without a durable release from every reader"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+    fn decode(&self, values: BTreeMap<u64, Vec<u8>>) -> Result<Box<dyn std::any::Any>, String> {
+        if self.ready_size != 0 || self.eof_reached || self.admission.is_some() {
+            return Err("a durable input must start before its first poll".into());
+        }
+        let rows = values
+            .into_iter()
+            .map(|(i, bytes)| {
+                crate::interpreter::tile_operators::checkpoint::try_decode::<T>(
+                    "source item",
+                    &bytes,
+                )
+                .map(|row| (i, row))
+            })
+            .collect::<Result<BTreeMap<u64, T>, _>>()?;
+        Ok(Box::new(rows))
+    }
+    fn install(&mut self, values: Box<dyn std::any::Any>, writer: Writer) {
+        let rows = *values
+            .downcast::<BTreeMap<u64, T>>()
+            .expect("a source installs its own decoded rows");
+        self.start_idx = rows
+            .first_key_value()
+            .map_or(writer.window.next, |(&k, _)| k);
+        self.ready_size = writer.window.next;
+        self.eof_reached = writer.window.eof;
+        self.admission = Some(Admission {
+            restoring: true,
+            writer,
+            pending: None,
+            replay: !rows.is_empty() || self.eof_reached,
+            rows,
+        });
+    }
+}
+impl<T: serde::Serialize> UIntStreamBuffer<T> {
+    /// Poll the current admission before taking another position off the channel.
+    pub(crate) fn resume_admission(&mut self) -> Option<bool> {
+        let admission = self.admission.as_mut()?;
+        if admission.restoring {
+            return Some(false);
+        }
+        if std::mem::take(&mut admission.replay) {
+            return Some(true);
+        }
+        let (ready, _) = admission.pending.as_ref()?;
+        if !ready.load(Ordering::Acquire) {
+            return Some(false);
+        }
+        let (_, rows) = admission.pending.take().unwrap();
+        let from = self.ready_size;
+        self.ready_size = admission.writer.window.next;
+        self.eof_reached = admission.writer.window.eof;
+        if self.closed {
+            self.start_idx = self.ready_size;
+        } else {
+            assert_eq!(
+                self.ready_size - from,
+                super::uint_of_row(rows.len()),
+                "every position in an open admission has a payload before reclamation"
+            );
+            admission.rows.extend((from..self.ready_size).zip(rows));
+            self.trim_released();
+        }
+        Some(true)
+    }
+    /// The caller holds the source write lock throughout a channel poll. Remove the
+    /// unpublished suffix before any reader can see its rows or completion.
+    pub(crate) fn finish_poll(&mut self, changed: bool) -> bool {
+        let Some(admission) = self.admission.as_mut() else {
+            return changed;
+        };
+        if !changed {
+            return changed;
+        }
+        assert!(
+            admission.pending.is_none(),
+            "one source batch per outstanding admission"
+        );
+        let from = admission.writer.window.next;
+        let next = self.ready_size;
+        let rows = if self.closed {
+            self.start_idx = from;
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.buffer)
+        };
+        self.ready_size = from;
+        let eof = std::mem::take(&mut self.eof_reached);
+        let receipt = admission.writer.admit(&rows, next, eof);
+        admission.pending = Some((receipt, rows));
+        false
     }
 }
 
