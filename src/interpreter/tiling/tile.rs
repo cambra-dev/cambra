@@ -1096,20 +1096,33 @@ impl Tile {
                 // way they do: a store gains positions as keys of its own run, and the
                 // rows it gains are the enclosing level's, which is what `whole` says.
                 s_decided.merge_part(*o_decided, whole);
-                // The seed is fixed for the store's whole life, so the two sides
-                // either agree or one of them is the empty tile a store starts as.
-                // Taking `other`'s when ours is empty is what carries the seed in
-                // from the first real tile; it is not a merge of two contributions.
-                if s_seed.is_empty() {
-                    *s_seed = o_seed;
-                } else if !whole {
+                // Each seed arrives once per key. A later snapshot can supply another key
+                // without changing the commit clock or any seed already present.
+                if !whole {
                     s_seed.merge_part(*o_seed, false);
-                } else {
-                    assert!(
-                        o_seed.is_empty() || *s_seed == o_seed,
-                        "a store's seed is fixed for its whole life: two arrivals of one \
-                         store carry the same seed, got {s_seed:?} and {o_seed:?}"
-                    );
+                } else if s_seed.is_empty() {
+                    *s_seed = o_seed;
+                } else if !o_seed.is_empty() {
+                    let (
+                        Tile::Record { fields: held, .. },
+                        Tile::Record {
+                            fields: incoming, ..
+                        },
+                    ) = (&mut **s_seed, *o_seed)
+                    else {
+                        unreachable!("store seeds form a record of columns")
+                    };
+                    for (key, column) in incoming {
+                        let seed = held.get_mut(&key).expect("a store has a fixed key space");
+                        if seed.is_empty() {
+                            *seed = column;
+                        } else {
+                            assert!(
+                                column.is_empty() || *seed == column,
+                                "a store's seed for {key} stays fixed after it arrives"
+                            );
+                        }
+                    }
                 }
                 // A whole store's two halves describe its one row, which has got as far as
                 // the later of them. Rows under a collection follow one another, as the

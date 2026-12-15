@@ -607,12 +607,9 @@ fn completion_view(tile: &Tile) -> (HashMap<NodeKey, CompletionNode>, HashMap<En
                 for (row, path) in rows.iter().enumerate() {
                     let Some(path) = path else { continue };
                     let one = tile.select_rows(&[row]);
-                    // A store's seed is fixed for its whole life and a decided position's
-                    // value never changes, so both are final wherever the store stands; its
-                    // frontier only moves forward, which `completeness_violation`
-                    // checks on its own.
-                    let complete = true;
-                    let entry = |value: EntryValue| Entry { value, complete };
+                    // A key's first value can arrive after the clock advances. Every
+                    // value already supplied stays fixed, including a blind replacement.
+                    let terminal = one.is_terminal();
                     entries.insert(
                         (frontier_label.clone(), path.clone()),
                         Entry {
@@ -650,7 +647,13 @@ fn completion_view(tile: &Tile) -> (HashMap<NodeKey, CompletionNode>, HashMap<En
                         for (position, value) in positions.iter().zip(values) {
                             let mut at = path.clone();
                             at.push(position.value().clone());
-                            entries.insert((part(&name), at), entry(EntryValue::Value(value)));
+                            entries.insert(
+                                (part(&name), at),
+                                Entry {
+                                    complete: value.is_some() || terminal,
+                                    value: EntryValue::Value(value),
+                                },
+                            );
                         }
                     }
                 }
