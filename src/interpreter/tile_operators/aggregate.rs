@@ -4427,6 +4427,7 @@ mod aggregate_consuming_tests {
             let group = CheckpointGroup {
                 fan: None,
                 members: vec![sum.clone()],
+                settle: false,
                 store: None,
                 pipelines: vec![0],
             };
