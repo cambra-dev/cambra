@@ -443,4 +443,105 @@ mod tests {
         assert_eq!(term.ty, fun_ty(with_part(blocks), paired_blocks));
         crate::ccl::planning::std_checker().check(&term).unwrap();
     }
+
+    #[test]
+    fn folding_drops_a_refinement_that_reads_the_map_body() {
+        use crate::ccl::ccl_utils::free_names;
+        use crate::ccl::planning::test_helpers::{bool_ty, refined_ty};
+        use crate::ccl::{BinOpKind, CompareKind, Name};
+
+        let group_keys = Type::UIntRange(3);
+        let member_keys = Type::UIntRange(5);
+        let members = data_fun_ty(member_keys.clone(), int_ty());
+        let groups = data_fun_ty(group_keys.clone(), members.clone());
+        let input = tuple_ty(vec![int_ty(), groups.clone()]);
+        let carry = |row: Type| Expr::proj_index(0).with_ty(fun_ty(row, int_ty()));
+        let outer = strength_over_part(
+            Expr::proj_index(1).with_ty(fun_ty(input.clone(), groups)),
+            carry(input.clone()),
+            &FunKind::Compute,
+        );
+        let group_row = tuple_ty(vec![int_ty(), members.clone()]);
+        let inner = strength_over_part(
+            Expr::proj_index(1).with_ty(fun_ty(group_row.clone(), members.clone())),
+            carry(group_row.clone()),
+            &FunKind::Compute,
+        );
+
+        // The open fragment models a residual whose refinement reads the
+        // original map body's row through its ambient scope.
+        let body_binder = Name::fresh("body_row");
+        let row_value = || {
+            Expr::apply(
+                Expr::var(body_binder.clone()).with_ty(group_row.clone()),
+                carry(group_row.clone()),
+            )
+            .with_ty(int_ty())
+        };
+        let comparison = Expr::binop(
+            row_value(),
+            BinOpKind::Compare(CompareKind::Equals),
+            row_value(),
+        )
+        .with_ty(bool_ty());
+        let refined = refined_ty(
+            int_ty(),
+            apply_primitive(comparison, Builtin::Const, fun_ty(int_ty(), bool_ty())),
+        );
+        let residual =
+            Expr::proj_index(1).with_ty(fun_ty(tuple_ty(vec![int_ty(), refined]), int_ty()));
+        let inner_map = apply_primitive(
+            residual,
+            Builtin::Map,
+            fun_ty(inner.ty.codomain().unwrap(), members.clone()),
+        );
+        let body =
+            Expr::compose(vec![inner, inner_map]).with_ty(fun_ty(group_row, members.clone()));
+        let output = data_fun_ty(group_keys.clone(), members);
+        let outer_map = apply_primitive(
+            body,
+            Builtin::Map,
+            fun_ty(outer.ty.codomain().unwrap(), output.clone()),
+        );
+        let mut term =
+            Expr::compose(vec![outer, outer_map]).with_ty(fun_ty(input.clone(), output.clone()));
+        assert_eq!(free_names(&term), [body_binder].into_iter().collect());
+        super::super::run(&mut term);
+
+        assert!(free_names(&term).is_empty());
+        assert_eq!(
+            symbolic(&term),
+            "(.1, .0) ▷ strength_over(2) ≫ .1 ▷ map ▷ map"
+        );
+        let TypedExprNode::Compose(steps) = &term.node else {
+            panic!("folding keeps the residual after the merged strength");
+        };
+        let paired = data_fun_ty(
+            group_keys,
+            data_fun_ty(member_keys, tuple_ty(vec![int_ty(), int_ty()])),
+        );
+        assert_eq!(steps[0].ty, fun_ty(input, paired.clone()));
+        assert_eq!(steps[1].ty, fun_ty(paired, output));
+        crate::ccl::planning::std_checker().check(&term).unwrap();
+    }
+
+    #[test]
+    fn unrefined_removes_parameter_refinements_but_keeps_written_key_refinements() {
+        use crate::ccl::Lit;
+        use crate::ccl::planning::test_helpers::{bool_ty, refined_ty};
+        use crate::ccl::ty::TypeParam;
+
+        let keys = Type::UIntRange(5);
+        let parameter = Type::Param(TypeParam::generalized("K", Some(keys.clone())));
+        let refine = |ty: Type| {
+            let yes = Expr::lit(Lit::Bool(true)).with_ty(bool_ty());
+            refined_ty(
+                ty.clone(),
+                apply_primitive(yes, Builtin::Const, fun_ty(ty, bool_ty())),
+            )
+        };
+        let written_key = refine(keys);
+        let collection = data_fun_ty(written_key.clone(), refine(parameter.clone()));
+        assert_eq!(unrefined(&collection), data_fun_ty(written_key, parameter));
+    }
 }
