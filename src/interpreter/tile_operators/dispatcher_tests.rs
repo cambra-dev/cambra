@@ -468,7 +468,8 @@ fn finish_twice_panics() {
 fn a_source_pipeline_finishes_after_its_input_released_what_was_queued() {
     let memo = memo_over_rows(0..6, &[]);
     let dispatcher = Dispatcher::new(vec![vec![]], UNBOUNDED);
-    dispatcher.start_source(PipelineId(0), &ints(), &ints().empty_guard());
+    dispatcher.admit(PipelineId(0), &ints().universal_guard());
+    dispatcher.close(PipelineId(0));
     let Next::Package(package) = dispatcher.try_claim(None) else {
         panic!("a started source hands out its package")
     };
@@ -516,7 +517,7 @@ fn finish_row_released_through(path: Vec<Value>) {
     ));
     let breakers: Vec<BreakerHandle> = vec![breaker];
     let dispatcher = Dispatcher::new(vec![vec![]], UNBOUNDED);
-    dispatcher.notify(PipelineId(0), &keys_between(0, 0));
+    dispatcher.admit(PipelineId(0), &keys_between(0, 0));
     dispatcher.close(PipelineId(0));
     let Next::Package(package) = dispatcher.try_claim(None) else {
         panic!("a notified source hands out its package")
@@ -1101,19 +1102,11 @@ fn a_package_not_claimed_is_refused() {
 #[should_panic(expected = "pipeline 0 consumes a package claimed for it")]
 fn a_package_acknowledged_twice_is_refused() {
     let dispatcher = Dispatcher::new(vec![vec![]], UNBOUNDED);
-    dispatcher.start_source(PipelineId(0), &ints(), &ints().empty_guard());
+    dispatcher.admit(PipelineId(0), &ints().universal_guard());
+    dispatcher.close(PipelineId(0));
     let package = dispatcher.pop().expect("the source's one package");
     dispatcher.acknowledge(package.clone());
     dispatcher.acknowledge(package);
-}
-
-/// A start closes a source, which takes nothing more: a second start is refused.
-#[test]
-#[should_panic(expected = "pipeline 0 is queued nothing once it is closed")]
-fn a_second_start_of_a_source_is_refused() {
-    let dispatcher = Dispatcher::new(vec![vec![]], UNBOUNDED);
-    dispatcher.start_source(PipelineId(0), &ints(), &ints().empty_guard());
-    dispatcher.start_source(PipelineId(0), &ints(), &ints().empty_guard());
 }
 
 /// Every refusal fails the run before it panics, so a later claim answers `Failed` though no
@@ -1122,13 +1115,12 @@ fn a_second_start_of_a_source_is_refused() {
 fn a_refusal_fails_the_run_before_it_panics() {
     type Misuse = fn(&Dispatcher);
     let misuses: [(&str, Misuse); 5] = [
-        ("a second start", |dispatcher| {
-            dispatcher.start_source(PipelineId(0), &ints(), &ints().empty_guard())
+        ("an arrival after close", |dispatcher| {
+            dispatcher.admit(PipelineId(0), &ints().universal_guard());
         }),
-        (
-            "a source start of a pipeline that reads one",
-            |dispatcher| dispatcher.start_source(PipelineId(1), &ints(), &ints().empty_guard()),
-        ),
+        ("an arrival at a reader", |dispatcher| {
+            dispatcher.admit(PipelineId(1), &ints().universal_guard());
+        }),
         ("an acknowledgement for no pipeline", |dispatcher| {
             dispatcher.acknowledge(WorkPackage {
                 pipeline: PipelineId(9),
@@ -1148,7 +1140,8 @@ fn a_refusal_fails_the_run_before_it_panics() {
     ];
     for (what, misuse) in misuses {
         let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
-        dispatcher.start_source(PipelineId(0), &ints(), &ints().empty_guard());
+        dispatcher.admit(PipelineId(0), &ints().universal_guard());
+        dispatcher.close(PipelineId(0));
         let refused =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| misuse(&dispatcher)));
         assert!(refused.is_err(), "{what} is refused");
@@ -1170,14 +1163,15 @@ fn drain(dispatcher: &Dispatcher, pipeline: usize) -> Vec<TileGuard> {
     consumed
 }
 
-/// A notified region is cut every `morsel_rows` positions counted across its runs.
+/// The source counts positions across runs. Its reader keeps those cuts even with
+/// a different target size.
 #[test]
-fn a_notified_region_is_cut_every_rows_positions_across_its_runs() {
-    let dispatcher = Dispatcher::new(vec![vec![]], 2);
-    dispatcher.notify(
-        PipelineId(0),
-        &keys_between(0, 2).union(&keys_between(10, 12)),
-    );
+fn admission_preserves_the_sources_cuts_across_runs() {
+    let dispatcher = Dispatcher::new(vec![vec![]], 1);
+    let region = keys_between(0, 2).union(&keys_between(10, 12));
+    for piece in morsels::cut_positions(&region, 2, 64) {
+        dispatcher.admit(PipelineId(0), &piece);
+    }
     let guards: Vec<_> = drain(&dispatcher, 0);
     assert_eq!(
         guards,
@@ -1193,7 +1187,7 @@ fn a_notified_region_is_cut_every_rows_positions_across_its_runs() {
 #[test]
 fn a_notified_guard_of_no_positions_is_one_package() {
     let dispatcher = Dispatcher::new(vec![vec![]], 2);
-    dispatcher.notify(PipelineId(0), &ints().universal_guard());
+    dispatcher.admit(PipelineId(0), &ints().universal_guard());
     assert_eq!(drain(&dispatcher, 0), vec![ints().universal_guard()]);
 }
 
@@ -1206,14 +1200,14 @@ fn a_complete_source_waits_for_its_feed_to_close() {
         Scripted::holding(ints().universal_guard()),
         &[],
     )];
-    dispatcher.notify(source, &keys_between(0, 0));
+    dispatcher.admit(source, &keys_between(0, 0));
     let package = dispatcher
         .claim_of(source)
         .expect("the first delivery is queued");
     hand_over(&dispatcher, &breakers, package);
     assert!(matches!(dispatcher.try_claim(None), Next::Wait(_)));
     assert!(matches!(
-        dispatcher.try_notify(source, &keys_between(1, 1)),
+        dispatcher.try_admit(source, &keys_between(1, 1)),
         Admission::Queued
     ));
     assert_eq!(drain(&dispatcher, source.0), vec![keys_between(1, 1)]);
@@ -1236,7 +1230,7 @@ fn a_complete_source_waits_for_its_feed_to_close() {
 fn a_source_notified_after_its_close_is_refused() {
     let dispatcher = Dispatcher::new(vec![vec![]], 2);
     dispatcher.close(PipelineId(0));
-    dispatcher.notify(PipelineId(0), &keys_between(0, 1));
+    dispatcher.admit(PipelineId(0), &keys_between(0, 1));
 }
 
 /// A pipeline that reads another is queued what that one pushes, not notified.
@@ -1244,7 +1238,7 @@ fn a_source_notified_after_its_close_is_refused() {
 #[should_panic(expected = "pipeline 1 is queued arrivals only as a source")]
 fn a_reader_notified_is_refused() {
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 2);
-    dispatcher.notify(PipelineId(1), &keys_between(0, 1));
+    dispatcher.admit(PipelineId(1), &keys_between(0, 1));
 }
 
 /// A source closes once.
@@ -1263,16 +1257,16 @@ fn a_limited_source_takes_a_notify_below_its_limit() {
     let mut dispatcher = Dispatcher::new(vec![vec![]], 1);
     dispatcher.limit(PipelineId(0), 2);
     assert!(matches!(
-        dispatcher.try_notify(PipelineId(0), &keys_between(0, 0)),
+        dispatcher.try_admit(PipelineId(0), &keys_between(0, 0)),
         Admission::Queued
     ));
     assert!(matches!(
-        dispatcher.try_notify(PipelineId(0), &keys_between(1, 1)),
+        dispatcher.try_admit(PipelineId(0), &keys_between(1, 1)),
         Admission::Queued
     ));
     assert!(
         matches!(
-            dispatcher.try_notify(PipelineId(0), &keys_between(2, 2)),
+            dispatcher.try_admit(PipelineId(0), &keys_between(2, 2)),
             Admission::Full
         ),
         "two packages are outstanding"
@@ -1280,31 +1274,34 @@ fn a_limited_source_takes_a_notify_below_its_limit() {
     let package = dispatcher.claim_of(PipelineId(0)).expect("a package");
     assert!(
         matches!(
-            dispatcher.try_notify(PipelineId(0), &keys_between(2, 2)),
+            dispatcher.try_admit(PipelineId(0), &keys_between(2, 2)),
             Admission::Full
         ),
         "a claimed package is outstanding until it is acknowledged"
     );
     dispatcher.acknowledge(package);
     assert!(matches!(
-        dispatcher.try_notify(PipelineId(0), &keys_between(2, 2)),
+        dispatcher.try_admit(PipelineId(0), &keys_between(2, 2)),
         Admission::Queued
     ));
     assert_eq!(dispatcher.outstanding(PipelineId(0)), 2);
 }
 
-/// A notify admitted below the limit queues every morsel it cuts, and a notify of nothing
-/// returns at once.
+/// A single large morsel takes one credit. An empty arrival needs none.
 #[test]
-fn a_notify_below_the_limit_queues_all_its_morsels() {
+fn one_producer_morsel_uses_one_credit() {
     let mut dispatcher = Dispatcher::new(vec![vec![]], 1);
     dispatcher.limit(PipelineId(0), 1);
     assert!(matches!(
-        dispatcher.try_notify(PipelineId(0), &keys_between(0, 3)),
+        dispatcher.try_admit(PipelineId(0), &keys_between(0, 3)),
         Admission::Queued
     ));
-    dispatcher.notify(PipelineId(0), &ints().empty_guard());
-    assert_eq!(dispatcher.outstanding(PipelineId(0)), 4);
+    assert!(matches!(
+        dispatcher.try_admit(PipelineId(0), &ints().empty_guard()),
+        Admission::Queued
+    ));
+    assert_eq!(dispatcher.outstanding(PipelineId(0)), 1);
+    assert_eq!(drain(&dispatcher, 0), vec![keys_between(0, 3)]);
 }
 
 /// A reader is queued what is pushed to it, which no limit holds back.
