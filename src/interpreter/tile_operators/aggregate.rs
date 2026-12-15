@@ -1453,7 +1453,7 @@ impl MapAggregateProducer {
         self.input.release(released);
         if let Some((pushes, delta)) = publication {
             let held = held_after_release(delta, &self.obsolete_guard(), self.tiling());
-            pushes.push_region(self, &held, |new, rows| self.morsels(new, rows));
+            pushes.publish(0, &held, |new, rows| self.morsels(new, rows));
         }
     }
 }
@@ -1673,9 +1673,9 @@ mod tests {
             AggregateKind::Sum,
         );
         let (source, reader) = (PipelineId(0), PipelineId(1));
-        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 32);
         sums.base_mut()
             .pushing_to(Arc::new(Entry::new(reader, output.clone())));
+        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 32).with_source(&sums);
         let mut pushes = dispatcher.pushes(source);
         sums.consume_for_dispatch(InputId::ONLY, input_tiling.universal_guard(), &mut pushes);
         dispatcher.land(pushes);
@@ -1739,7 +1739,7 @@ mod tests {
         sums.base_mut()
             .pushing_to(Arc::new(Entry::new(reader, output.clone())));
         let chain: BreakerHandle = Arc::new(sums);
-        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 32);
+        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 32).with_source(&*chain);
         let consume = |region| {
             dispatcher.queue_for(source, &paths_guard(Predicate::qualified(point(0), region)));
             let morsel = dispatcher.claim_morsel(source).expect("input morsel");
@@ -3616,6 +3616,66 @@ mod aggregate_consuming_tests {
     }
 
     #[test]
+    fn redundant_wakes_during_a_flat_union_pull_fold_each_row_once() {
+        use crate::interpreter::dispatcher::{Next, consume, finish_pipeline};
+        use crate::interpreter::tile_operators::test_helpers::{NotifyingOp, int_column};
+        use std::sync::{Mutex, mpsc};
+        use std::time::Duration;
+        for late in [false, true] {
+            let (left, _) = NotifyingOp::new(int_column(vec![3], Predicate::True), ints());
+            let (mut right, _, cell, _) =
+                NotifyingOp::scripted(int_column(vec![], Predicate::False), ints());
+            let (captured, blocked) = mpsc::channel();
+            let (resume, permit) = mpsc::channel();
+            right.after_snapshot = Some(Arc::new(Mutex::new(Some(Box::new(move || {
+                captured.send(()).unwrap();
+                permit.recv_timeout(Duration::from_secs(10)).unwrap();
+            })))));
+            let union = Arc::new(UnionOperator::new_flat(
+                vec![Arc::new(left), Arc::new(right)],
+                Extent::Base(BaseType::Int),
+            ));
+            let guard = ints().universal_guard();
+            let input =
+                union.subscribe(guard.clone(), Box::new(|| {}), &mut SubscribeContext::new());
+            let sum = Arc::new(AggregateProducer::new(
+                ProducerBase::unowned(AggregateProducer::alloc_id(), &sum_tiling()),
+                input,
+            ));
+            let breakers: [BreakerHandle; 1] = [sum.clone()];
+            let d = Dispatcher::new(vec![vec![]], usize::MAX);
+            let id = PipelineId(0);
+            d.admit(id, &guard);
+            std::thread::scope(|scope| {
+                scope.spawn(|| consume(&d, &breakers, d.claim_morsel(id).unwrap()));
+                blocked.recv_timeout(Duration::from_secs(10)).unwrap();
+                *cell.write().unwrap() =
+                    int_column(if late { vec![5] } else { vec![] }, Predicate::True);
+                d.admit(id, &guard);
+                d.admit(id, &guard);
+                d.close(id);
+                assert!(
+                    matches!(d.try_claim(None), Next::Wait(_)),
+                    "overlapping wakes wait for release and acknowledgement"
+                );
+                resume.send(()).unwrap();
+            });
+            assert_eq!(held(&sum), (3, false));
+            for _ in 0..2 {
+                consume(
+                    &d,
+                    &breakers,
+                    d.claim_morsel(id)
+                        .expect("a queued wake survives the older pull"),
+                );
+                assert_eq!(held(&sum), (if late { 8 } else { 3 }, true));
+            }
+            finish_pipeline(&d, &breakers, id);
+            assert!(matches!(d.try_claim(None), Next::Done));
+        }
+    }
+
+    #[test]
     fn a_sum_pipeline_stays_open_when_the_upper_morsel_arrives_first() {
         use crate::interpreter::dispatcher::{Next, consume, finish_pipeline};
         use crate::interpreter::tile_operators::growing::source_of;
@@ -3731,7 +3791,7 @@ mod aggregate_consuming_tests {
         aggregate.consume_in_pipeline(InputId::ONLY, keys_between(0, 4));
         aggregate.release(sum_tiling().universal_guard());
         push_to(&mut aggregate, &[1]);
-        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], usize::MAX);
+        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], usize::MAX).with_source(&aggregate);
         dispatcher.finish_by_hand(PipelineId(0), |pushes| {
             aggregate.finish(InputId::ONLY, pushes)
         });

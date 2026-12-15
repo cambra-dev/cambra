@@ -1658,16 +1658,7 @@ fn names_whole_keys(guard: &TileGuard) -> bool {
     Projection::of(guard).is_ok_and(|projection| !projection.names_part_of_values())
 }
 
-/// [`BreakingProducer::final_guard`]'s default.
-fn held_final_guard<P: BreakingProducer + ?Sized>(producer: &P) -> TileGuard {
-    held_after_release(
-        producer.complete(),
-        &producer.obsolete_guard(),
-        producer.tiling(),
-    )
-}
-
-/// Keep the still-held output of either a whole snapshot or one consume's contribution.
+/// Keeps the still-held output of either a whole snapshot or one consume's contribution.
 fn held_after_release(held: TileGuard, obsolete: &TileGuard, tiling: &Tiling) -> TileGuard {
     let left = match names_collection_keys(obsolete) {
         true => match keys_released_whole(obsolete) {
@@ -1949,6 +1940,13 @@ pub trait Breaker {
 /// and every morsel is acknowledged.
 /// A placed producer's [`get_impl`](TileProducer::get_impl) reads state without pulling its input.
 pub trait BreakingProducer: TileProducer + Breaker {
+    /// Each subscription domain in the order used by publication.
+    fn outputs(&self) -> Vec<crate::interpreter::dispatcher::Output> {
+        crate::interpreter::dispatcher::Output::from_producer(self)
+            .into_iter()
+            .collect()
+    }
+
     /// Announce readable output to the current plan, on subscription and as the output advances.
     fn push_output(&self, pushes: &mut Pushes<'_>) {
         pushes.push_final(self);
@@ -1964,8 +1962,9 @@ pub trait BreakingProducer: TileProducer + Breaker {
         false
     }
 
-    /// The keys under which the producer holds a cell, and the ends of the rows it completed:
-    /// [`complete`](Self::complete) less the keys its readers have released whole
+    /// The transaction store, driver and writer publish their complete clock or attempt prefix
+    /// even after release. Other producers publish the cells they still hold and the ends of
+    /// completed rows. Their guard is [`complete`](Self::complete) less the keys released whole
     /// ([`keys_released_whole`]), closed over the producer's tiling
     /// ([`TileGuard::closed_keeping_row_ends`]). A row released through its last position holds no cell, and
     /// its remainder past the positions stays, so a push names the row's end. A key some of whose
@@ -1979,7 +1978,25 @@ pub trait BreakingProducer: TileProducer + Breaker {
     /// ([`guard_minus`]), or a release of a collection's keys has an arm that is no region of keys
     /// and no codomain guard ([`keys_released_whole`]).
     fn final_guard(&self) -> TileGuard {
-        held_final_guard(self)
+        self.publication().0
+    }
+
+    /// Transaction readers need the complete clock or attempt prefix even after release.
+    fn publishes_released(&self) -> bool {
+        false
+    }
+
+    /// The publishable guard and logical end come from one completion observation.
+    /// A reader may already have released part or all of a terminal output.
+    fn publication(&self) -> (TileGuard, bool) {
+        let complete = self.complete();
+        let terminal = complete.is_universal();
+        let guard = if self.publishes_released() {
+            complete
+        } else {
+            held_after_release(complete, &self.obsolete_guard(), self.tiling())
+        };
+        (guard, terminal)
     }
 
     /// Whether a driver publishes this producer's output after each consume. The default
@@ -2806,17 +2823,19 @@ pub(crate) mod test_helpers {
     /// nothing between, as an [`Entry`](crate::interpreter::dispatcher::Entry) at the input of
     /// each does: the reader's input is the breaker itself, so its tiling is the breaker's.
     pub(crate) fn push_to(breaker: &mut dyn TileProducer, readers: &[usize]) {
-        use crate::interpreter::dispatcher::{Entry, PipelineId};
-        if readers.is_empty() {
-            return;
+        if !readers.is_empty() {
+            let downstream = entries(readers, breaker.tiling());
+            breaker.base_mut().pushing_to(downstream);
         }
+    }
+
+    pub(crate) fn entries(readers: &[usize], tiling: &Tiling) -> super::SharedConsumer {
+        use crate::interpreter::dispatcher::{Entry, PipelineId};
         let entries = readers
             .iter()
-            .map(|&reader| Entry::new(PipelineId(reader), breaker.tiling().clone()))
+            .map(|&reader| Entry::new(PipelineId(reader), tiling.clone()))
             .collect();
-        breaker
-            .base_mut()
-            .pushing_to(std::sync::Arc::new(Readers(entries)));
+        std::sync::Arc::new(Readers(entries))
     }
 
     /// Wire a hand-built breaker before sharing it with the dispatcher and its readers.
