@@ -1276,10 +1276,9 @@ fn recognize_group(h: TypedBinding, def: Expr, letrec_body: Expr) -> Expr {
     // difference — the terms stay exactly as elimination left them, which is what lets
     // one level's output be the next level's input.
     //
-    // The source is the one component that cannot: `WriterSite::source` is a
-    // collection, and `(enclosing, position) ⇒ item` is a function of pairs. Currying
-    // makes it the family it denotes, one collection per enclosing position — a
-    // wrapper that derives its own type rather than a rewrite of the term inside.
+    // The source is the one component that cannot: a nested `WriterSite::source`
+    // is a collection per enclosing row. A lookup that reads only the inner position
+    // can supply its collection directly. Other sources are curried over the row.
     let source = match &enclosing {
         None => source,
         Some(ctx_ty) => {
@@ -1292,7 +1291,8 @@ fn recognize_group(h: TypedBinding, def: Expr, letrec_body: Expr) -> Expr {
                 );
                 curried_source_type(&source.ty, ctx_ty, &domain_ty, enclosing_binder.as_ref())
             };
-            crate::ccl::lambda_elim::curry_at(source, curried)
+            shared_writer_source(&source, &curried)
+                .unwrap_or_else(|| crate::ccl::lambda_elim::curry_at(source, curried))
         }
     };
     // Now that this writer's parameter is settled, plan what is inside it: an inner
@@ -1459,6 +1459,41 @@ struct HistReads<'a> {
     /// The name the history family gives its enclosing argument, which the history reads
     /// where it depends on it.
     enclosing_binder: Option<&'a Name>,
+}
+
+/// A writer that looks up only its inner position in a collection can keep that
+/// collection as its source. Its declared input must cover exactly those keys.
+fn shared_writer_source(source: &Expr, curried: &Type) -> Option<Expr> {
+    let TypedExprNode::Compose(steps) = &source.node else {
+        return None;
+    };
+    let [position, collection] = steps.as_slice() else {
+        return None;
+    };
+    let Type::Tuple(pair) = source.ty.domain()? else {
+        return None;
+    };
+    let [_, keys] = pair.as_slice() else {
+        return None;
+    };
+    if !matches!(position.node, TypedExprNode::Proj(ProjKey::Index(1)))
+        || !collection.ty.is_collection()
+        || collection.ty.domain().as_ref() != Some(keys)
+        || curried.codomain().as_ref() != Some(&collection.ty)
+        || crate::ccl::subst::is_dependent(curried)
+    {
+        return None;
+    }
+    let _g = provenance::enter(
+        source.node_id(),
+        "planning.shared_writer_source",
+        provenance::Nature::Machinery,
+    );
+    Some(apply_primitive(
+        collection.clone_preserving_ids(),
+        Builtin::Const,
+        curried.clone(),
+    ))
 }
 
 /// The type of a nested writer's source `(enclosing, position) ⇒ item` curried into one

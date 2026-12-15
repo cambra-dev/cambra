@@ -2105,17 +2105,20 @@ fn a_nest_over_a_streamed_source_runs_as_the_source_arrives(
 #[case::bound_outside(indoc! {r"
     ys = source1()
     total := 0
-    for x in [1]:
+    for x in [1, 2]:
         for y in ys:
             total += x * y
     total
-"}, 3)]
+"}, 9)]
 #[case::comprehension("sum([sum([y * x for y in source1()]) for x in [1, 2]])", 9)]
 fn a_totalled_nest_over_a_streamed_source_answers_at_the_close(
     #[case] code: &str,
     #[case] expected: i64,
 ) {
-    let tile = run_in_batches(code, &[(&[(0, 1)], 0), (&[(1, 2)], 1)]);
+    let (batches, tile) = run_in_batches_seeing(code, &[(&[(0, 1)], 0), (&[(1, 2)], 1)]);
+    for batch in batches {
+        assert_eq!(batch, Tile::Scalar(ColumnValue::Ints(vec![])));
+    }
     assert_eq!(tile, Tile::Scalar(ColumnValue::Ints(vec![expected])));
 }
 

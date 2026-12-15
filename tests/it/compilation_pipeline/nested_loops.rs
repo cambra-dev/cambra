@@ -465,6 +465,17 @@ fn a_nested_loop_carries_any_write_law(#[case] program: &str, #[case] total: i64
     "},
     10
 )]
+#[case::row_local_collection(
+    indoc! {r"
+        total := 0
+        for x in [1, 2]:
+            ys = [x * v for v in [10, 20]]
+            for y in ys:
+                total += x * y
+        total
+    "},
+    150
+)]
 // A comprehension inside the inner loop's body, reading both binders.
 #[case::comprehension_in_the_inner_body(
     indoc! {r"
@@ -1817,21 +1828,53 @@ fn a_nest_plans_to_a_transact_under_the_enclosing_pair(#[case] code: &str, #[cas
     assert_eq!(symbolic(&planned), expected.trim_end());
 }
 
-/// A constant source supplies one collection of keys directly to the body product.
-#[test]
-fn a_nested_loop_pairs_its_body_with_the_shared_list_keys() {
+/// The body product reads the source at the levels where its keys are owned.
+#[rstest]
+#[case::literal("", "[10, 20]", 1, 90)]
+#[case::computed("ys = [2 * n for n in [5, 10]]", "ys", 1, 90)]
+#[case::source("", "source1()", 1, 90)]
+#[case::row_dependent_keys("", "[v for v in [10, 20] if v > x * 10]", 2, 20)]
+#[case::row_dependent_values("", "[x * v for v in [10, 20]]", 2, 150)]
+fn a_nested_loop_sweeps_the_keys_of_its_source(
+    #[case] setup: &str,
+    #[case] source: &str,
+    #[case] inner_levels: usize,
+    #[case] expected: i64,
+) {
+    use cambra::ccl::Type;
     use cambra::ccl::context::{CompileResultExt, GlobalContext, compile_program};
     use cambra::ccl::load::LoadedProgram;
+    use cambra::interpreter::dispatcher::run_program;
     use cambra::interpreter::operator_graph::{EdgeRole, GraphNode};
-    let program = LoadedProgram::test(indoc! {"
+    use cambra::interpreter::{BaseType, Extent, Predicate, TestDataSource};
+
+    let program = LoadedProgram::test(formatdoc! {"
+        {setup}
+        out = test_sink()
         s := 0
         for x in [1, 2]:
-            for y in [10, 20]:
+            for y in {source}:
                 s += x * y
-        s
+        out << s
     "});
-    let compiled = compile_program(&mut GlobalContext::default(), &program, Box::new(|| {}))
-        .unwrap_or_render(&program);
+    let mut ctx = GlobalContext::default();
+    let sink = ctx.register_test_sink("out");
+    let data = TestDataSource::new(
+        "source1",
+        Type::Base(BaseType::Int),
+        Extent::Base(BaseType::Int),
+    );
+    {
+        let mut data = data.write().unwrap();
+        data.add_data(&[
+            (Value::UInt(0), Value::Int(10)),
+            (Value::UInt(1), Value::Int(20)),
+        ]);
+        data.set_yield_predicate(Predicate::True);
+    }
+    ctx.register_source(data);
+    let mut compiled =
+        compile_program(&mut ctx, &program, Box::new(|| {})).unwrap_or_render(&program);
     let operators: std::collections::HashMap<_, _> = compiled
         .operator_graph
         .nodes()
@@ -1858,8 +1901,13 @@ fn a_nested_loop_pairs_its_body_with_the_shared_list_keys() {
         .unwrap();
     assert_eq!(
         operators[&keys.subscribed].1.levels(),
-        1,
-        "the body pairs with one shared collection"
+        inner_levels,
+        "the body pairs at the level where the source supplies its keys"
+    );
+    run_program(&mut compiled, 1).unwrap();
+    assert_eq!(
+        sink.value().unwrap().to_string(),
+        format!("Function [ (): {expected} ]")
     );
 }
 

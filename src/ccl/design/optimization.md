@@ -391,11 +391,11 @@ collection constant: planning rewrites its `curry(𝑔)` to `const(𝐾) ▷ str
 whose type is dependent stays one node, `(const(𝐾), 𝑔) ▷ curry_over`, since the chain has no
 spelling for a domain narrowed by its input (`src/ccl/ops.rs`, `Builtin::CurryOver`).
 
-When a nested loop reads a closed list `𝐿`, the identity collection on its index range supplies
-the keys. Pairing each enclosing row with those keys and looking each one up in `𝐿` rebuilds the
-list in order. Simplification replaces `iterate ▷ const ▷ strength_over ≫ (.1 ≫ 𝐿) ▷ map` with
-`𝐿 ▷ const` when the iteration covers exactly the list's indices. The loop body pairs each outer row with
-those shared keys. Its driver reads the list under each row to track that row's completion.
+A nested writer whose source is `.1 ≫ 𝐾` looks only at the inner position. Loop recognition
+keeps `𝐾 ▷ const` when `𝐾` has exactly the source's inner keys and item type. This lets a list,
+a named collection, or a live source supply the keys directly to the body product. The driver
+reads the collection under each outer row to track completion there. A source that reads the
+outer row is curried so it can produce a collection per row.
 
 #### A filtered generator over a group composes with the group
 

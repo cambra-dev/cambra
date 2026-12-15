@@ -243,9 +243,12 @@ pub(super) fn insert_iterate_recurse(
         // A `let` there is compiled with `input=None` as one at the program's root is, so its
         // bound collections are iteration sites too.
         TypedExprNode::Apply { argument, function } if is_builtin(function, Builtin::Const) => {
+            // Op-conversion can materialize a literal over its full index range directly.
+            let materialized_literal = matches!(&argument.node, TypedExprNode::List(elements)
+                if argument.ty.domain().as_ref() == Some(&Type::index_range(elements.len())));
             if matches!(argument.node, TypedExprNode::Let { .. }) {
                 wrap_with_iterate(argument, ctx, memo, "const-let")?;
-            } else {
+            } else if !materialized_literal {
                 mark_component_source(argument, ctx, memo)?;
             }
         }
