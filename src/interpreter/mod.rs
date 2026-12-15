@@ -51,7 +51,7 @@ use std::sync::{Arc, Weak};
 // Consumer Protocol
 // ============================================================================
 
-/// Receives decided regions from a producer and passes each toward its dispatcher entries.
+/// Passes regions whose values or completion may have changed toward dispatcher entries.
 /// Regions carry no tile data. See `src/interpreter/design-operators.md`,
 /// "The notification contract".
 ///

@@ -197,32 +197,11 @@ impl TileOperator for RecordWrap {
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
-        self.subscribe_input(consumer, cx, TileOperator::subscribe)
-    }
-    fn subscribe_present(
-        self: Arc<Self>,
-        _intent_guard: TileGuard,
-        consumer: Box<dyn Consumer>,
-        cx: &mut SubscribeContext,
-    ) -> Box<dyn TileProducer> {
-        self.subscribe_input(consumer, cx, TileOperator::subscribe_present)
-    }
-}
-
-impl RecordWrap {
-    fn subscribe_input(
-        self: Arc<Self>,
-        consumer: Box<dyn Consumer>,
-        cx: &mut SubscribeContext,
-        read: SubscribeInput,
-    ) -> Box<dyn TileProducer> {
         let consumer = crate::interpreter::notifications::through_values(self.level, consumer);
-        let input = read(
-            self.input.clone(),
-            self.input.tiling().universal_guard(),
-            consumer,
-            cx,
-        );
+        let input =
+            self.input
+                .clone()
+                .subscribe(self.input.tiling().universal_guard(), consumer, cx);
         forwarding_subscription(RecordWrapProducer {
             base: ProducerBase::new(
                 RecordWrapProducer::alloc_id(),
@@ -1348,10 +1327,6 @@ impl TileOperator for MakeRecord {
         }
     }
 
-    fn independent_fields(&self) -> Option<&[SmolStr]> {
-        Some(&self.names)
-    }
-
     fn subscribe(
         self: Arc<Self>,
         _intent_guard: TileGuard,
@@ -1373,12 +1348,13 @@ impl TileOperator for MakeRecord {
                 .iter()
                 .zip(&self.inputs)
                 .map(|(name, input)| {
+                    let reader = forwarding_consumer_keeping_keys(&shared);
                     input.clone().subscribe(
                         input.tiling().universal_guard(),
                         crate::interpreter::notifications::fielding(
                             name.clone(),
                             self.names.clone(),
-                            forwarding_consumer_keeping_keys(&shared),
+                            reader,
                         ),
                         cx,
                     )
@@ -2322,6 +2298,28 @@ mod tests {
                 .all(TileGuard::is_empty),
             "the other operand is not, got {:?}",
             logs[1].read().unwrap_or_else(PoisonError::into_inner),
+        );
+    }
+
+    #[test]
+    fn a_record_announces_one_field_while_its_sibling_is_pending() {
+        use crate::interpreter::tile_operators::test_helpers::{
+            NotifyingOp, RegionLog, notify_input,
+        };
+        let int = Tiling::cells(Extent::Base(BaseType::Int));
+        let (x, push) = NotifyingOp::new(Tile::from_ints(vec![1]), int.clone());
+        let (y, _) = NotifyingOp::new(int.empty_tile(), int);
+        let record = Arc::new(MakeRecord::new_named(vec![
+            ("x".into(), Arc::new(x)),
+            ("y".into(), Arc::new(y)),
+        ]));
+        let (log, seen) = RegionLog::new();
+        let guard = record.tiling().universal_guard();
+        let _reader = record.subscribe(guard, Box::new(log), &mut SubscribeContext::new());
+        notify_input(&push, &Projection::Everything);
+        assert_eq!(
+            *seen.read().unwrap(),
+            [Projection::of_field("x", Projection::Everything)]
         );
     }
 

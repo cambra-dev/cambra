@@ -1058,6 +1058,16 @@ Direct reads schedule no continuation. Dispatcher packages advance execution.
 A store also announces the keys whose writers have all finished. Final-read routes declare the
 keys they require. The dispatcher admits a receiver only once every required key is complete.
 
+**Reading a product.** `MakeRecord` announces each field's region as it arrives. When
+`MapResult` reads the product whole, a change to any field can wake it. The map selects
+readable arguments from the returned tile. For example, addition produces no result until
+both operands are available. Repeated deliveries of one operand leave the other open.
+
+A flat union forwards each arm's region to every reader. The region identifies keys whose
+values or completion may have changed. The reader pulls the tile to determine what it can use
+and release. A complete row in one arm suffices because the arms are disjoint. A missing key
+remains open until every arm rules it out. A later delivery can wake the reader at the same key.
+
 **Forwarding.** An operator keeps an input's keys, forwarding its region unchanged, only if its row
 of the "Projection guards" table pulls that input at the projection and the input's keys are the
 operator's own output keys: a region of changed input keys is then a region of possibly changed
@@ -1084,7 +1094,7 @@ pulls.
 | `VariantWrap` | the payload | keeps where the result is a collection (applied at level 1 or beyond), widens at level 0 | The values at the level become one union column, which has no keys of its own at level 0. |
 | `VariantProject`, `VariantIs` | the input | keeps for a stream, widens for a bare union | A bare union has no keys of its own. |
 | `Zip`, `Product` | every arm, both sides | keeps | Pulled at the projection and aligned row for row. |
-| `MakeRecord` | every field | restates a field's region as that part of the record (`notifications::fielding`) | A record of values has no keys, so a region of it names it field by field. |
+| `MakeRecord` | every field | restates the field's region (`notifications::fielding`) | A record of values has no keys, so a region of it names it field by field. |
 | `Filter` | the predicate, the input | keeps for a side that is a collection, else widens | A collection side shares the mask's keys; the other is read whole. |
 | `Uncurry` | the input | restates | A region at or beneath the paired level names the pairs it heads, a region of outer keys every pair whose first field they are. |
 | `Converse` | the input | keeps the standing keys, and restates the inverted level's keys one level in, beneath every value (`notifications::one_level_in`) | Each input key stands beneath exactly one value. |

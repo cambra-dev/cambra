@@ -997,17 +997,20 @@ fn a_fan_out_passes_each_notification_to_its_readers() {
     );
 }
 
-/// A zip and a flat union both wait for every arm at a key. Each arm can
-/// complete a different region before the next pull.
 #[test]
-fn the_last_arm_announces_each_region_between_pulls() {
-    for (operator, inputs) in [zip(), union(true)] {
+fn a_zip_waits_for_both_arms_while_a_flat_union_wakes_on_either() {
+    for (waits, (operator, inputs)) in [(true, zip()), (false, union(true))] {
         let (log, regions) = RegionLog::new();
         let guard = operator.tiling().universal_guard();
         let _producer = operator.subscribe(guard, Box::new(log), &mut SubscribeContext::new());
         notify_input(&inputs[0], &region());
         notify_input(&inputs[1], &another_region());
-        assert!(regions.read().unwrap().is_empty());
+        let first = std::mem::take(&mut *regions.write().unwrap());
+        if waits {
+            assert!(first.is_empty());
+        } else {
+            assert_eq!(first, [region(), another_region()]);
+        }
         notify_input(&inputs[1], &region());
         notify_input(&inputs[0], &another_region());
         assert_eq!(*regions.read().unwrap(), [region(), another_region()]);

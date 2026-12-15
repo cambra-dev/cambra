@@ -329,21 +329,11 @@ impl TileOperator for MapResult {
                 InputRows::Keys,
                 forwarding_consumer_keeping_keys(&shared),
             )),
-            false => {
-                let whole = aligned.consumer(
-                    0,
-                    InputRows::Whole,
-                    forwarding_consumer_keeping_keys(&shared),
-                );
-                // A record of values is read whole, and its fields arrive independently, so the
-                // input has delivered once every field has (`whole_once_complete`).
-                match self.input.independent_fields() {
-                    Some(fields) => {
-                        crate::interpreter::notifications::whole_once_complete(fields, whole)
-                    }
-                    None => whole,
-                }
-            }
+            false => aligned.consumer(
+                0,
+                InputRows::Whole,
+                forwarding_consumer_keeping_keys(&shared),
+            ),
         };
         let input_producer =
             self.input
@@ -2321,6 +2311,55 @@ mod tests {
             level: CurryLevel::new(1),
         };
         (producer, released, in_tiling)
+    }
+
+    #[test]
+    fn a_map_wakes_on_each_field_and_applies_addition_only_when_both_are_readable() {
+        use crate::interpreter::tile_operators::test_helpers::{
+            NotifyingOp, RegionLog, notify_input,
+        };
+        use crate::interpreter::{ArithmeticKind, BinOpKind, FunctionDef};
+        for reverse in [false, true] {
+            let int = Extent::Base(BaseType::Int);
+            let (x, x_push) =
+                NotifyingOp::new(Tile::from_ints(vec![20]), Tiling::cells(int.clone()));
+            let (y, y_push, cell, _) =
+                NotifyingOp::scripted(Tile::from_ints(vec![]), Tiling::cells(int.clone()));
+            let mut fields: Vec<Arc<dyn TileOperator>> = vec![Arc::new(x), Arc::new(y)];
+            if reverse {
+                fields.reverse();
+            }
+            let args = Arc::new(MakeRecord::new(fields));
+            let function = Tiling::cells(Extent::Function {
+                domain: Box::new(args.extent()),
+                codomain: Box::new(int),
+            });
+            let add = FunctionDef::BinOp(BinOpKind::Arithmetic(ArithmeticKind::Add));
+            let (f, f_push) =
+                NotifyingOp::new(Tile::single(Value::ComputableFunction(add)), function);
+            let map = Arc::new(MapResult::new_at(args, Arc::new(f), CurryLevel::OUTERMOST));
+            let (log, seen) = RegionLog::new();
+            let guard = map.tiling().universal_guard();
+            let mut reader =
+                map.subscribe(guard.clone(), Box::new(log), &mut SubscribeContext::new());
+            notify_input(&f_push, &Projection::Everything);
+            for _ in 0..2 {
+                notify_input(&x_push, &Projection::Everything);
+                assert_eq!(
+                    std::mem::take(&mut *seen.write().unwrap()),
+                    [Projection::Everything]
+                );
+                let early = reader.read_in_pipeline(guard.clone());
+                assert!(early.to_guard().is_empty());
+                reader.release(early.to_guard());
+            }
+            notify_input(&y_push, &Projection::Nothing);
+            assert!(seen.read().unwrap().is_empty());
+            *cell.write().unwrap() = Tile::from_ints(vec![22]);
+            notify_input(&y_push, &Projection::Everything);
+            assert_eq!(*seen.read().unwrap(), [Projection::Everything]);
+            assert_eq!(reader.read_in_pipeline(guard), Tile::from_ints(vec![42]));
+        }
     }
 
     #[test]
