@@ -1657,7 +1657,6 @@ mod tests {
             Arc::new(IterateExtent::new(Extent::uint_range(1))),
         ];
         for op in operators {
-            assert!(op.keys_arrive_by_push());
             let (consumer, log) = RegionLog::new();
             let guard = op.tiling().universal_guard();
             let producer = op.subscribe(guard, Box::new(consumer), &mut SubscribeContext::new());

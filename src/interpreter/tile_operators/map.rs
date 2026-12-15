@@ -294,10 +294,7 @@ impl TileOperator for MapResult {
         // rows' own keys the operand's region names the rows whose key it holds; outside one the
         // operand is read at every key, so a region of it names every row.
         use crate::interpreter::notifications::{AlignedInputs, InputRows};
-        let aligned = AlignedInputs::new(
-            looked_up_at_keys.unwrap_or(CurryLevel::OUTERMOST),
-            [&self.input, &self.function],
-        );
+        let aligned = AlignedInputs::new(looked_up_at_keys.unwrap_or(CurryLevel::OUTERMOST), 2);
         let function_producer = self.function.clone().subscribe(
             self.function.tiling().universal_guard(),
             match looked_up_at_keys {
@@ -340,7 +337,7 @@ impl TileOperator for MapResult {
                 );
                 // A record of values is read whole, and its fields arrive independently, so the
                 // input has delivered once every field has (`whole_once_complete`).
-                match self.input.fields_arrive_by_push() {
+                match self.input.independent_fields() {
                     Some(fields) => {
                         crate::interpreter::notifications::whole_once_complete(fields, whole)
                     }
@@ -1013,10 +1010,7 @@ impl TileOperator for MapResultToConst {
                 use crate::interpreter::notifications::{
                     PairingSide, Partners, nothing_delivered, pairing,
                 };
-                let delivered = nothing_delivered(
-                    self.input.keys_arrive_by_push(),
-                    self.constant.keys_arrive_by_push(),
-                );
+                let delivered = nothing_delivered();
                 let universal = self.constant.tiling().universal_guard();
                 let constant = self.constant.clone().subscribe(
                     universal,
@@ -1041,8 +1035,7 @@ impl TileOperator for MapResultToConst {
             // the rows the other delivered ([`AlignedInputs`](crate::interpreter::notifications::AlignedInputs)).
             false => {
                 use crate::interpreter::notifications::{AlignedInputs, InputRows};
-                let aligned =
-                    AlignedInputs::new(CurryLevel::OUTERMOST, [&self.input, &self.constant]);
+                let aligned = AlignedInputs::new(CurryLevel::OUTERMOST, 2);
                 let constant = self.constant.clone().subscribe(
                     self.constant.tiling().universal_guard(),
                     aligned.consumer(
@@ -4083,11 +4076,13 @@ mod projection_tests {
                 Box::new(log),
                 &mut SubscribeContext::new(),
             );
-            let operand = if through_input {
-                &input_consumer
+            let (first, operand) = if through_input {
+                (&function_consumer, &input_consumer)
             } else {
-                &function_consumer
+                (&input_consumer, &function_consumer)
             };
+            notify_input(first, &Projection::Everything);
+            assert!(regions.read().unwrap().is_empty());
             notify_input(operand, &morsel);
             let seen = regions.write().unwrap_or_else(PoisonError::into_inner);
             seen.clone()
@@ -4117,10 +4112,10 @@ mod projection_tests {
                 codomain: Box::new(Extent::Base(BaseType::Int)),
             },
         );
-        // A constant notifies its consumer when it is subscribed, which closes the gate, so a
-        // stand-in of its tiling that does not notify takes its place.
+        // Drive the function's opening notification explicitly.
         let function_tiling = function.tiling().clone();
-        let (function, _) = NotifyingOp::new(function_tiling.empty_tile(), function_tiling);
+        let (function, function_consumer) =
+            NotifyingOp::new(function_tiling.empty_tile(), function_tiling);
         let map = Arc::new(MapResult::new_at(
             Arc::new(input),
             Arc::new(function),
@@ -4132,6 +4127,8 @@ mod projection_tests {
             Box::new(log),
             &mut SubscribeContext::new(),
         );
+        notify_input(&function_consumer, &Projection::Everything);
+        assert!(regions.read().unwrap().is_empty());
         notify_input(
             &input_consumer,
             &Projection::of(&keys_between(2, 4)).expect("keys"),
@@ -4152,7 +4149,7 @@ mod projection_tests {
         let (table_tile, table_tiling) = table();
         let scalar = Tiling::cells(Extent::uint_range(ROWS));
         let (input, input_consumer) = NotifyingOp::new(Tile::single(Value::UInt(3)), scalar);
-        let (function, _) = NotifyingOp::new(table_tile, table_tiling);
+        let (function, function_consumer) = NotifyingOp::new(table_tile, table_tiling);
         let map = Arc::new(MapResult::new_at(
             Arc::new(input),
             Arc::new(function),
@@ -4164,6 +4161,8 @@ mod projection_tests {
             Box::new(log),
             &mut SubscribeContext::new(),
         );
+        notify_input(&function_consumer, &Projection::Everything);
+        assert!(regions.read().unwrap().is_empty());
         notify_input(
             &input_consumer,
             &Projection::of(&keys_between(2, 4)).expect("keys"),

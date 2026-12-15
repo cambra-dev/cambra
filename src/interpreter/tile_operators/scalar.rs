@@ -108,10 +108,6 @@ impl Constant {
 impl TileOperator for Constant {
     impl_operator_base!();
 
-    fn keys_arrive_by_push(&self) -> bool {
-        true
-    }
-
     fn inspect_annotation(&self) -> Option<String> {
         Some(match self.as_value() {
             Some(v) => v.to_string(),

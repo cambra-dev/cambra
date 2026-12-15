@@ -194,7 +194,7 @@ impl TileOperator for CheckedLookup {
                 // all of it.
                 // An answer exists once both have delivered (`AlignedInputs`).
                 use crate::interpreter::notifications::{AlignedInputs, InputRows};
-                let aligned = AlignedInputs::new(CurryLevel::OUTERMOST, [keys, collection]);
+                let aligned = AlignedInputs::new(CurryLevel::OUTERMOST, 2);
                 let rows = match keys.tiling().is_data_function() {
                     true => InputRows::Keys,
                     false => InputRows::Whole,
