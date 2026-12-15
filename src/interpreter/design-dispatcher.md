@@ -231,10 +231,12 @@ data source for cuts. The test source cuts at held keys. HTTP and stdin supply e
 
 A leaf delivers the region whole when two cuts touch the same outer row at any
 reader (`lands_as_morsels`). Independent inner keys can still read and release the same group.
-`announce` sends single-piece whole operands first so an aligned reader can forward each
-morsel of a range even when its first poll already decides every key.
+`announce` delivers whole operands first so a product can pair them with each range cut.
 
-`Deliveries::pending_morsels` subtracts work already queued by another path and work already released.
+`Deliveries::pending_morsels` considers bounded regions before a whole region from the same
+poll. For example, in `[7 for x in source1()]` the literal wakes every row. The range keeps
+its cuts and the literal supplies any remaining keys. Each region excludes work already
+queued by another path and work already released.
 The dispatcher admits each remaining piece as one morsel, even when the reader's keys are
 spaced differently from the producer's.
 

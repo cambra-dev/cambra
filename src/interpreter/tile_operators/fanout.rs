@@ -5471,9 +5471,9 @@ mod cycle_tests {
     }
 
     /// A route probe can reach the filter before the store has published a row.
-    /// Only a delivery can satisfy the filter's loop-carried input.
+    /// Both the mask and the recurrence wake the reader independently.
     #[test]
-    fn a_filter_waits_for_the_first_delivery_through_a_recurrence_slot() {
+    fn a_filter_forwards_both_the_mask_and_the_first_recurrence_delivery() {
         use crate::interpreter::dispatcher::notify_for_test;
         use crate::interpreter::tile_operators::combinators::Filter;
         use crate::interpreter::tile_operators::test_helpers::{
@@ -5522,14 +5522,13 @@ mod cycle_tests {
         seen.write().unwrap().clear();
 
         notify_input(&input, &row(0));
-        assert!(seen.read().unwrap().is_empty());
-        notify_for_test(&*store, &row(0));
         assert_eq!(*seen.read().unwrap(), [row(0)]);
+        notify_for_test(&*store, &row(0));
+        assert_eq!(*seen.read().unwrap(), [row(0), row(0)]);
 
         notify_for_test(&*store, &row(1));
-        assert_eq!(*seen.read().unwrap(), [row(0)]);
         notify_input(&input, &row(1));
-        assert_eq!(*seen.read().unwrap(), [row(0), row(1)]);
+        assert_eq!(*seen.read().unwrap(), [row(0), row(0), row(1), row(1)]);
     }
 
     /// A push through a cyclic fan-out reaches its readers and its recurrence slots.

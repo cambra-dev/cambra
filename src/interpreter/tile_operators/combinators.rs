@@ -1301,24 +1301,18 @@ impl TileOperator for Filter {
             }
         };
         let shared = shared_consumer(consumer);
-        // A side that is a collection is pulled at the projection and shares the mask's keys; a
-        // side that is not is read whole. An entry exists once both sides have delivered it
-        // (`AlignedInputs`).
-        use crate::interpreter::notifications::{AlignedInputs, InputRows};
-        let aligned = AlignedInputs::new(self.level, 2);
-        let side = |arm: usize, op: &Arc<dyn TileOperator>, cx: &mut SubscribeContext| {
-            let rows = match op.tiling().is_data_function() {
-                true => InputRows::Keys,
-                false => InputRows::Whole,
-            };
+        let mut side = |op: &Arc<dyn TileOperator>| {
             op.clone().subscribe(
                 op.tiling().universal_guard(),
-                aligned.consumer(arm, rows, forwarding_consumer_keeping_keys(&shared)),
+                consumer_keeping_keys_if(
+                    op.tiling().is_data_function(),
+                    forwarding_consumer_keeping_keys(&shared),
+                ),
                 cx,
             )
         };
-        let input_producer = side(0, &self.input, cx);
-        let predicate_producer = side(1, predicate, cx);
+        let input_producer = side(&self.input);
+        let predicate_producer = side(predicate);
         forwarding_subscription(FilterProducer {
             base: ProducerBase::new(FilterProducer::alloc_id(), self.tiling(), self.clone(), cx),
             input: input_producer,
@@ -1506,28 +1500,32 @@ impl FilterProducer {
 
         match (predicate_result, input_result) {
             // Scalar predicate applied element-wise to a collection's keys.
-            (pred @ Tile::Scalar(_), input @ Tile::DataFunction { .. }) => match pred.as_single() {
-                Some(Value::ComputableFunction(f)) => {
-                    let Tile::DataFunction { ref domain, .. } = input else {
-                        unreachable!("matched above")
-                    };
-                    let Tiling::Scalar(Extent::Function {
-                        domain: argument_extent,
-                        ..
-                    }) = predicate.tiling()
-                    else {
-                        unreachable!("a computable predicate has a function extent")
-                    };
-                    let func_result = f.apply_at(*domain.clone(), argument_extent);
-                    let mask = func_result
-                        .as_bools()
-                        .unwrap_or_else(|| panic!("Expected boolean mask"));
-                    let mut output = input;
-                    output.reject_keys(mask);
-                    output
+            (pred @ Tile::Scalar(_), mut input @ Tile::DataFunction { .. }) => {
+                if matches!(&pred, Tile::Scalar(values) if values.is_empty()) {
+                    let paths = input.row_paths_at(self.level.index() + 1);
+                    retain_answered(&mut input, self.level, &paths, &[], &[]);
+                    return input;
                 }
-                _ => panic!("Filter predicate is not a function"),
-            },
+                let Some(Value::ComputableFunction(f)) = pred.as_single() else {
+                    panic!("Filter predicate is not a function");
+                };
+                let Tile::DataFunction { ref domain, .. } = input else {
+                    unreachable!("matched above")
+                };
+                let Tiling::Scalar(Extent::Function {
+                    domain: argument_extent,
+                    ..
+                }) = predicate.tiling()
+                else {
+                    unreachable!("a computable predicate has a function extent")
+                };
+                let func_result = f.apply_at(*domain.clone(), argument_extent);
+                let mask = func_result
+                    .as_bools()
+                    .unwrap_or_else(|| panic!("Expected boolean mask"));
+                input.reject_keys(mask);
+                input
+            }
             // The predicate is a collection over the input's levels down to the masked one,
             // so its innermost values are one boolean per key there, in key order — the mask
             // `retain_keys` takes, which re-offsets the groups a filter shortens.
