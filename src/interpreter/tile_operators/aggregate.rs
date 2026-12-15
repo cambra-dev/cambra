@@ -3750,7 +3750,8 @@ mod aggregate_consuming_tests {
                 store: None,
                 pipelines: vec![0],
             };
-            let session = Session::install(writer.clone(), records, vec![layout], &[], 1).unwrap();
+            let session =
+                Session::install(writer.clone(), records, vec![layout], &[], &[], 1).unwrap();
             if !restart {
                 sum.consume_in_pipeline(InputId::ONLY, keys_between(2, 2));
                 session.changed(0).unwrap();

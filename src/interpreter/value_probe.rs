@@ -464,7 +464,7 @@ pub fn window_tail(window: std::ops::Range<u64>, limit: usize) -> std::ops::Rang
 /// Render the tail of a source's retained window.
 ///
 /// `keys` and `values` are the part of the window the caller fetched, through
-/// the source's own `retained_window` and `get`, both `&self`. The caller
+/// the source's own `retained_sample` and `get`, both `&self`. The caller
 /// fetches the window's last keys, following the rule a reading uses: a source
 /// domain is index-ordered, so the last keys are the most recent arrivals.
 /// `total` is the whole window's length, of which `keys` is the end.

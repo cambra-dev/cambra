@@ -122,10 +122,10 @@ sending it. An invalid response header receives 500. Compile-time domain coverag
 one response value per admitted key; it does not guarantee eventual availability of arbitrary
 data dependencies used to compute that value.
 
-The source retains each request value until all readers release its key. The shared stream buffer
-reclaims only an unbroken released prefix. Later released regions remain recorded until the
-prefix reaches them. Partial record or collection-field releases do not release the whole source
-value; the source adapter projects accumulated releases through shared levels.
+The source retains each request value until all readers release its key. An ordinary stream
+reclaims a contiguous released prefix. A durable stream removes each jointly released key
+from memory and storage even when an earlier key remains live. The source adapter projects
+accumulated releases through shared levels. Releasing a field alone leaves the request live.
 
 ## Multi-endpoint programs
 
