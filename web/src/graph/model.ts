@@ -97,6 +97,7 @@ export function drawGraphOf(pane: OperatorPane): DrawGraph {
   }
   const outDegree = (id: number) => consumers.get(id)?.length ?? 0;
 
+  // A publisher edge on an additional output must stay visible.
   // A branch is suppressed when it holds one fan edge; a constant when exactly
   // one operator reads it and that operator is drawn. The conditions hold for
   // every such node measured, but none is an invariant the wire states, so all
@@ -105,7 +106,7 @@ export function drawGraphOf(pane: OperatorPane): DrawGraph {
   const suppressed = new Set<number>();
   const chipOf = new Map<number, number>();
   for (const n of pane.nodes) {
-    if (isFanSlot(n) && n.inputs.some((e) => isNamedRole(e.role, "fan")) && outDegree(n.nodeId) === 1) {
+    if (isFanSlot(n) && n.inputs.length === 1 && n.inputs.some((e) => isNamedRole(e.role, "fan")) && outDegree(n.nodeId) === 1) {
       suppressed.add(n.nodeId);
     }
   }

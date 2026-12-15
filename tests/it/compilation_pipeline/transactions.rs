@@ -772,8 +772,7 @@ fn progress_feed_inside_tx() {
 }
 
 /// A reply fed inside a block over a concatenated source is keyed by the item it answers, a
-/// position of the concatenation, whose positions are a union tagged by part: the store pairs
-/// each reply with that position and `RekeySorted` re-keys the tap by it.
+/// position of the concatenation. The tap keeps the tagged position from the original proposal.
 #[test]
 fn a_reply_over_a_concatenation_is_keyed_by_its_item() {
     check_sink(
@@ -8231,9 +8230,10 @@ fn a_block_value_replies_while_its_source_is_open() {
     else {
         panic!("the replies are a collection, got {open:?}")
     };
+    let delivered = Predicate::at_or_below(Value::UInt(1));
     assert!(
-        domain_predicate.subsumes(&Predicate::at_or_below(Value::UInt(1))),
-        "the replies are complete as far as the requests are, got {domain_predicate:?}"
+        domain_predicate.subsumes(&delivered) && delivered.subsumes(domain_predicate),
+        "only the first two requests are complete while the source stays open, got {domain_predicate:?}"
     );
     let Tile::DataFunction {
         domain, codomain, ..
