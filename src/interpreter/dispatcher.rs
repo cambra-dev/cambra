@@ -28,7 +28,7 @@ use intervalsets::Bounding;
 
 use crate::interpreter::tile_operators::InputId;
 use crate::interpreter::tile_operators::{
-    Breaker, BreakingProducer, FunctionGuard, Tiling, cut_before, guard_minus, partition_gap,
+    Breaker, BreakingProducer, FunctionGuard, Tiling, cut_runs, guard_minus, partition_gap,
     spelled_part,
 };
 use crate::interpreter::{
@@ -855,7 +855,7 @@ impl Dispatcher {
 
     /// Queue a source pipeline's input and close the source: `input`, the
     /// tiling its breaker's input answers, less `released`, what the breaker's input has already
-    /// released, as one package per morsel ([`cut_range`]). A run's first start passes nothing
+    /// released, as one package per morsel ([`cut_extent`]). A run's first start passes nothing
     /// released; a run after a pause or a reload starts over a breaker that consumed, and queues
     /// it nothing it has finished with. The cut visits only the positions left, so a source
     /// released whole is closed with nothing queued. It queues as [`notify`](Self::notify) would,
@@ -885,9 +885,17 @@ impl Dispatcher {
             )
         });
         let left = guard_minus(&input.universal_guard(), released).closed_over(input);
-        let morsels = match left.is_empty() {
-            true => Vec::new(),
-            false => cut_range(input, &left, self.morsel_rows),
+        let morsels = if left.is_empty() {
+            Vec::new()
+        } else if let (Some(domain), TileGuard::Function(FunctionGuard::Domain(keys))) =
+            (input.domain_extent(), &left)
+        {
+            cut_extent(&domain, keys, self.morsel_rows)
+                .into_iter()
+                .map(|keys| TileGuard::Function(FunctionGuard::Domain(keys)))
+                .collect()
+        } else {
+            vec![left.clone()]
         };
         debug_assert!(
             partition_gap(&left, &morsels).is_none(),
@@ -2200,35 +2208,22 @@ pub(crate) fn pushed_guard(region: &Projection, input: &Tiling) -> Option<TileGu
     }
 }
 
-/// `input`'s universal guard cut as [`cut_range`] cuts a region: every `rows` keys where the
-/// input's tiling states a finite range of positions for its outermost keys, and one morsel
-/// otherwise.
 #[cfg(test)]
 fn seed(input: &Tiling, rows: usize) -> Vec<TileGuard> {
-    cut_range(input, &input.universal_guard(), rows)
-}
-
-/// `region`, a guard of `input`, cut into morsels: every `rows` of the
-/// positions both the range and `region` hold, where `input` states a finite range of positions
-/// and `region` names runs of them, and whole otherwise. Only the positions `region` holds are
-/// counted, so a region of a few positions of a large range is cut in as many steps.
-fn cut_range(input: &Tiling, region: &TileGuard, rows: usize) -> Vec<TileGuard> {
-    let Some(domain) = input.domain_extent() else {
-        return vec![region.clone()];
-    };
-    cut_extent(&domain, region, rows)
+    cut_extent(&input.domain_extent().unwrap(), &Predicate::True, rows)
+        .into_iter()
+        .map(|keys| TileGuard::Function(FunctionGuard::Domain(keys)))
+        .collect()
 }
 
 /// Count held positions when choosing cuts. The pieces still cover the whole
 /// announced region, including gaps and the tail beyond the final held key.
-pub(super) fn cut_extent(domain: &Extent, region: &TileGuard, rows: usize) -> Vec<TileGuard> {
-    let (Extent::UIntRange(positions), TileGuard::Function(FunctionGuard::Domain(keys))) =
-        (domain, region)
-    else {
-        return vec![region.clone()];
+pub(super) fn cut_extent(domain: &Extent, keys: &Predicate, rows: usize) -> Vec<Predicate> {
+    let Extent::UIntRange(positions) = domain else {
+        return vec![keys.clone()];
     };
     let Some(range) = closed_runs(positions, |at| Some(u128::from(*at)), None) else {
-        return vec![region.clone()];
+        return vec![keys.clone()];
     };
     let runs = match keys {
         Predicate::True => range,
@@ -2236,13 +2231,13 @@ pub(super) fn cut_extent(domain: &Extent, region: &TileGuard, rows: usize) -> Ve
             // An unbounded end of a run of keys is the first or last `u64`.
             let Some(held) = closed_runs(held, uint_position, Some((0, u128::from(u64::MAX))))
             else {
-                return vec![region.clone()];
+                return vec![keys.clone()];
             };
             intersect_runs(&range, &held)
         }
-        _ => return vec![region.clone()],
+        _ => return vec![keys.clone()],
     };
-    let morsels = cut_before(keys, &cuts_every(runs, rows as u128), domain);
+    let morsels = cut_runs(keys, domain, runs, rows as u128, uint_key);
     #[cfg(test)]
     MORSELS_SEEDED.with(|seeded| seeded.set(seeded.get() + morsels.len()));
     morsels
@@ -2296,11 +2291,16 @@ pub(super) fn cut_positions(
             .sum();
         stride = stride.max(positions.div_ceil(limit as u128));
     }
-    cut_before(
+    cut_runs(
         region,
-        &cuts_every(runs, stride),
         &Extent::Base(crate::interpreter::BaseType::UInt),
+        runs,
+        stride,
+        uint_key,
     )
+    .into_iter()
+    .map(|keys| TileGuard::Function(FunctionGuard::Domain(keys)))
+    .collect()
 }
 
 /// The runs of `runs` as closed `(first, last)` pairs of positions, in ascending order. `at` reads
@@ -2337,27 +2337,8 @@ fn uint_position(value: &Value) -> Option<u128> {
     }
 }
 
-/// The positions to cut `runs` before, every `rows` positions counted across them: the runs are
-/// closed `(first, last)` pairs in ascending order, and the first position of all is no cut.
-fn cuts_every(runs: Vec<(u128, u128)>, rows: u128) -> Vec<Value> {
-    // Positions are counted in `u128`: a range covering every `u64` holds 2^64 of them.
-    let mut cuts = Vec::new();
-    let mut seen: u128 = 0;
-    for (first, last) in runs {
-        if last < first {
-            continue;
-        }
-        let count = last - first + 1;
-        // The first position of this run that is a multiple of `rows`; position 0 is no cut.
-        let mut next = seen.max(1).div_ceil(rows) * rows;
-        while next < seen + count {
-            let key = u64::try_from(first + (next - seen)).expect("a position in the range");
-            cuts.push(Value::UInt(key));
-            next += rows;
-        }
-        seen += count;
-    }
-    cuts
+fn uint_key(position: u128) -> Value {
+    Value::UInt(u64::try_from(position).expect("a cut lies within its unsigned range"))
 }
 
 /// One breaker subscription shared by the execution plan and its downstream readers.
@@ -2375,7 +2356,7 @@ pub(crate) enum Event {
 }
 
 /// Run every pipeline to its end on the calling thread. A source pipeline, one that reads no
-/// pipeline, starts with its breaker's input whole, as one package per morsel ([`cut_range`]),
+/// pipeline, starts with its breaker's input whole, as one package per morsel ([`cut_extent`]),
 /// and is closed. The driver consumes the package of the lowest pipeline that has one; when no
 /// pipeline has one, it finishes the lowest pipeline that may finish. It stops when every pipeline
 /// has finished. Every breaker initializes its per-run state before the first package.
@@ -2494,7 +2475,7 @@ fn drive(dispatcher: &Dispatcher, reach: &mut Reach<'_>) {
     }
 }
 
-/// Queue each source pipeline's input whole, as one package per morsel ([`cut_range`]), and
+/// Queue each source pipeline's input whole, as one package per morsel ([`cut_extent`]), and
 /// close it. [`run`] starts here.
 fn start_with(dispatcher: &Dispatcher, reach: &mut Reach<'_>) {
     for (pipeline, info) in dispatcher.infos.iter().enumerate() {
@@ -3179,7 +3160,10 @@ mod tests {
                 Interval::closed(Value::UInt(8), Value::UInt(20)),
             ]),
         )));
-        let morsels = cut_range(&input, &region, 2);
+        let morsels: Vec<_> = cut_extent(&input.domain_extent().unwrap(), &region.whole_keys(), 2)
+            .into_iter()
+            .map(|keys| TileGuard::Function(FunctionGuard::Domain(keys)))
+            .collect();
         assert_eq!(partition_gap(&region, &morsels), None);
         let held: Vec<Vec<u64>> = morsels
             .iter()
@@ -3193,6 +3177,24 @@ mod tests {
             })
             .collect();
         assert_eq!(held, vec![vec![2, 3], vec![4, 8], vec![9]]);
+    }
+
+    #[test]
+    fn held_keys_and_range_runs_cut_the_same_sparse_region() {
+        let domain = Extent::UIntRange(IntervalSet::new(vec![
+            Interval::closed(2, 4),
+            Interval::closed(8, 9),
+        ]));
+        for rows in [1, 2, 3, 5, usize::MAX] {
+            let keys = [8, 4, 2, 9, 3, 8].map(Value::UInt);
+            let held = crate::interpreter::tile_operators::cut_region_at_keys(
+                &Predicate::True,
+                keys,
+                rows,
+                &domain,
+            );
+            assert_eq!(held, cut_extent(&domain, &Predicate::True, rows));
+        }
     }
 
     /// A range covering every `u64` is cut without overflowing its count of positions.

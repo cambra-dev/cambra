@@ -1793,14 +1793,14 @@ pub(crate) fn cut_region_at_keys(
             .unwrap_or_else(|| panic!("the keys of one collection compare: {a:?} and {b:?}"))
     });
     keys.dedup();
-    let cuts: Vec<Value> = keys.into_iter().skip(rows).step_by(rows).collect();
-    cut_before(region, &cuts, domain)
-        .into_iter()
-        .map(|morsel| match morsel {
-            TileGuard::Function(FunctionGuard::Domain(keys)) => keys,
-            _ => unreachable!("a cut of keys is a region of keys"),
-        })
-        .collect()
+    cut_runs(
+        region,
+        domain,
+        [(0, keys.len() as u128 - 1)],
+        rows as u128,
+        // Each cut takes its key once, in increasing index order.
+        |i| std::mem::replace(&mut keys[i as usize], Value::Unit),
+    )
 }
 
 /// Whether `key` has an order among the keys of its type: every value but a function, as
@@ -1818,7 +1818,7 @@ fn has_order(key: &Value) -> bool {
 /// which ascend: the keys below the first cut, then from each cut up to the next, then from the
 /// last cut up. Every cut lies in `region`, so each morsel is non-empty but the first, which is
 /// non-empty when `region` names a key below the first cut.
-pub(crate) fn cut_before(region: &Predicate, cuts: &[Value], domain: &Extent) -> Vec<TileGuard> {
+pub(crate) fn split_before(region: &Predicate, cuts: &[Value], domain: &Extent) -> Vec<Predicate> {
     let mut morsels = Vec::with_capacity(cuts.len() + 1);
     let mut below_last = Predicate::False;
     for cut in cuts {
@@ -1828,9 +1828,34 @@ pub(crate) fn cut_before(region: &Predicate, cuts: &[Value], domain: &Extent) ->
     }
     morsels.push(region.minus(&below_last));
     morsels
-        .into_iter()
-        .map(|morsel| TileGuard::Function(FunctionGuard::Domain(morsel)))
-        .collect()
+}
+
+/// Count positions across ordered, disjoint, closed runs. A range uses its positions
+/// directly. A collection uses indices into its sorted keys. Only cuts need a key.
+/// The count can reach 2^64 for a range containing every unsigned integer.
+pub(crate) fn cut_runs(
+    region: &Predicate,
+    domain: &Extent,
+    runs: impl IntoIterator<Item = (u128, u128)>,
+    rows: u128,
+    mut key_at: impl FnMut(u128) -> Value,
+) -> Vec<Predicate> {
+    assert!(rows > 0, "a morsel holds at least one row");
+    let mut cuts = Vec::new();
+    let mut seen = 0;
+    let mut next = rows;
+    for (first, last) in runs {
+        if first > last {
+            continue;
+        }
+        let end = seen + (last - first + 1);
+        while next < end {
+            cuts.push(key_at(first + (next - seen)));
+            next += rows;
+        }
+        seen = end;
+    }
+    split_before(region, &cuts, domain)
 }
 
 /// Why `morsels` do not partition `guard`, or `None` when they do: each morsel is non-empty, no
@@ -2133,6 +2158,62 @@ pub(crate) fn compact_answer(
     answer.compact();
     dropped
 }
+
+/// An external handle the run coordinator polls once per pass.
+pub type ExternalSource = Arc<RwLock<dyn DataSourceDomainExtentImpl>>;
+
+/// A leaf's side of a subscription. The coordinator keeps this handle after it
+/// releases the producer chain. A leaf without external inputs is ready in full.
+pub trait Source: Send + Sync {
+    fn available(&self) -> Projection {
+        Projection::Everything
+    }
+
+    /// Partition the newly decided region, including keys known to be absent.
+    fn morsels(&self, fresh: &Projection, _rows: usize) -> Vec<Projection> {
+        vec![fresh.clone()]
+    }
+}
+
+/// A leaf supplies its delivery methods and, for a live input, the handles to poll.
+pub struct SourceSubscription {
+    pub source: Arc<dyn Source>,
+    pub(crate) external: Option<Box<ExternalInputs>>,
+}
+
+pub(crate) struct ExternalInputs {
+    pub(crate) probe: Projection,
+    pub(crate) handles: Vec<ExternalSource>,
+}
+
+impl SourceSubscription {
+    /// A source that needs no external polling.
+    pub fn ready(source: Arc<dyn Source>) -> Self {
+        Self {
+            source,
+            external: None,
+        }
+    }
+
+    /// Register the handles to poll and a representative delivery for tracing this source.
+    ///
+    /// # Panics
+    ///
+    /// When `handles` is empty.
+    pub fn live(source: Arc<dyn Source>, probe: Projection, handles: Vec<ExternalSource>) -> Self {
+        assert!(
+            !handles.is_empty(),
+            "a live subscription has at least one external handle"
+        );
+        Self {
+            source,
+            external: Some(Box::new(ExternalInputs { probe, handles })),
+        }
+    }
+}
+
+struct Whole;
+impl Source for Whole {}
 
 /// Live runtime counterpart of a [`TileOperator`].
 ///
@@ -2551,11 +2632,9 @@ pub trait TileProducer: Send + Sync {
         self.visit_input_producers(visit);
     }
 
-    /// The data sources this producer reads its keys from, where it is a range over a source's
-    /// domain: a dispatched run notifies the pipeline above it of what each source yields.
-    /// Empty for every other producer.
-    fn data_sources(&self) -> Vec<Arc<RwLock<dyn DataSourceDomainExtentImpl>>> {
-        Vec::new()
+    /// The source to poll when this producer is a leaf of the chain.
+    fn source(&self) -> SourceSubscription {
+        SourceSubscription::ready(Arc::new(Whole))
     }
 
     /// The canonical subscription this forwarding reader exposes to the execution plan.
