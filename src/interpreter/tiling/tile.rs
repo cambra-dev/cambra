@@ -2,6 +2,7 @@
 //! [`validate_tile`] for dev-build structural checks.
 
 mod memo;
+mod part;
 
 use smol_str::SmolStr;
 use std::collections::{HashMap, HashSet};
@@ -4052,7 +4053,7 @@ impl Tile {
     }
 
     /// [`live_keys`] of a collection, or `None` for any other tile.
-    pub fn live_keys(&self) -> Option<impl Iterator<Item = (usize, Value)> + '_> {
+    pub fn live_keys(&self) -> Option<impl DoubleEndedIterator<Item = (usize, Value)> + '_> {
         match self {
             Tile::DataFunction {
                 domain, deleted, ..
@@ -4072,7 +4073,7 @@ impl Tile {
 pub fn live_keys<'a>(
     domain: &'a Tile,
     deleted: &'a BitSet,
-) -> impl Iterator<Item = (usize, Value)> + 'a {
+) -> impl DoubleEndedIterator<Item = (usize, Value)> + 'a {
     (0..domain.len())
         .filter(|i| !deleted.contains(*i))
         .map(|i| (i, domain.index_at(i)))
@@ -5011,10 +5012,16 @@ fn valid_over_settled(
             if deleted.iter().any(|i| i >= domain.len()) {
                 return false;
             }
+            // A checkpoint can omit a field of a record key. Check every key before
+            // building paths, which requires complete keys.
+            let Some(all) = (0..domain.len())
+                .map(|i| domain.value_at(i))
+                .collect::<Option<Vec<_>>>()
+            else {
+                return false;
+            };
             let key_paths = row_paths.map(|paths| tile.key_paths(paths));
-            // Keys are unique *within* a row; a key may repeat across rows, since each row
-            // has a collection of its own.
-            let all: Vec<Value> = domain.clone().drain_to_value_iter().collect();
+            // Keys are unique within each row.
             if !(0..rows).all(|r| {
                 let (from, to) = level_run(starts, r, domain.len());
                 to - from == HashSet::<Value>::from_iter(all[from..to].iter().cloned()).len()
@@ -7029,6 +7036,40 @@ mod tests {
             nested.innermost_depth(),
             Some(1),
             "a level above it makes that level the innermost, not the record's field"
+        );
+    }
+
+    /// A nested record key is live only when every field is present.
+    #[test]
+    fn a_nested_record_key_requires_every_field() {
+        let inner = Tile::data_function(
+            Tile::record(HashMap::from([
+                ("a".into(), Tile::from_uints(vec![1])),
+                ("b".into(), Tile::from_uints(vec![2])),
+            ])),
+            Box::new(Tile::from_uints(vec![3])),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let mut outer = Tile::data_function(
+            Tile::from_uints(vec![0]),
+            Box::new(inner),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let Tile::DataFunction { codomain, .. } = &mut outer else {
+            unreachable!()
+        };
+        let Tile::DataFunction { domain, .. } = &mut **codomain else {
+            unreachable!()
+        };
+        let Tile::Record { fields, .. } = &mut **domain else {
+            unreachable!()
+        };
+        fields.insert("b".into(), Tile::from_uints(Vec::new()));
+        assert!(
+            !validate_tile(&outer),
+            "each field of a nested record key must supply a value"
         );
     }
 
