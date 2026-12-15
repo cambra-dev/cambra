@@ -540,29 +540,30 @@ impl Tile {
             } => !domain_predicate.is_false() || !domain.needs_membership_statement(),
             _ => unreachable!("a dense item run is a collection"),
         };
+        let items = TileGuard::Function(FunctionGuard::Domain(arrived));
+        Some(self.finish_field(tiling, name, items, may_close))
+    }
+
+    /// Both direct item inserts and nested appends deliver a field delta. Only
+    /// that field can finish a record, including via a statement with no physical keys.
+    fn finish_field(
+        &mut self,
+        tiling: &Tiling,
+        name: &SmolStr,
+        field: TileGuard,
+        may_close: bool,
+    ) -> TileGuard {
         let TileGuard::Record(mut fields) = tiling.values_at(CurryLevel::new(1)).empty_guard()
         else {
             unreachable!()
         };
-        fields.insert(
-            name.clone(),
-            TileGuard::Function(FunctionGuard::Domain(arrived)),
-        );
+        fields.insert(name.clone(), field);
         let delta =
             TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Record(fields))));
-        Some(if may_close {
-            self.settle_record(tiling, delta)
-        } else {
-            delta
-        })
-    }
-
-    /// The field delta already names the last part of each newly complete record.
-    /// If those records exhaust a finite domain, also announce the region outside it.
-    fn settle_record(&mut self, tiling: &Tiling, delta: TileGuard) -> TileGuard {
-        // The field already settled its own children. Only the enclosing record
-        // can gain a new statement here.
-        let complete = self.complete_keys();
+        if !may_close {
+            return delta;
+        }
+        let complete = self.record_completion(name, &delta.touched_keys());
         let Tile::DataFunction {
             domain_predicate, ..
         } = self
@@ -576,6 +577,34 @@ impl Tile {
         }
         *domain_predicate = complete;
         delta
+    }
+
+    /// One group closed under a held key. Dense scalar siblings already supply
+    /// their values. For partial groups or other siblings use the general query.
+    fn record_completion(&self, name: &SmolStr, touched: &Predicate) -> Predicate {
+        let Tile::DataFunction {
+            domain,
+            codomain,
+            deleted,
+            ..
+        } = self
+        else {
+            unreachable!()
+        };
+        let Tile::Record { fields, absent } = &**codomain else {
+            unreachable!()
+        };
+        if let Some((row, key)) = single_parent(domain, touched)
+            && !deleted.contains(row)
+            && absent.is_empty()
+            && fields[name].level_statement().within(&[key], 0).is_true()
+            && fields.iter().all(|(other, field)| {
+                other == name || (field.rows() == domain.len() && field.is_complete_column())
+            })
+        {
+            return self.level_statement().union(touched);
+        }
+        self.complete_keys()
     }
 
     /// Dense, insert-only leaves can share the same physical append under a projected
@@ -720,7 +749,15 @@ impl Tile {
         };
         let mut end = stated.minus(known).minus(&closed_parents.descend(1));
         if !end.is_false() && !domain.is_empty() {
-            end = end.minus(&self.unstated_held_keys(&paths(parents)));
+            let (enclosing, _) = end.split_qualification();
+            let held = if let Some((row, _)) = single_parent(parents, enclosing) {
+                let (start, stop) = self.row_run(row);
+                let keys = domain.select_indices(start..stop, stop - start);
+                Predicate::qualified(enclosing.clone(), Predicate::from_column_value(&keys))
+            } else {
+                self.unstated_held_keys(&paths(parents))
+            };
+            end = end.minus(&held);
         }
         Some(
             addition
@@ -959,19 +996,7 @@ impl<'a> NestedAppend<'a> {
         let new = delta.minus(&previous);
         let guard = leaf.wrap_guard(TileGuard::Function(FunctionGuard::Domain(new)));
         if let Some(name) = field {
-            let TileGuard::Record(mut fields) =
-                root_tiling.values_at(CurryLevel::new(1)).empty_guard()
-            else {
-                unreachable!()
-            };
-            fields.insert(name.clone(), guard);
-            let delta =
-                TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Record(fields))));
-            if from_children.is_false() {
-                delta
-            } else {
-                cache.settle_record(root_tiling, delta)
-            }
+            cache.finish_field(root_tiling, name, guard, !from_children.is_false())
         } else {
             // Keep whole rows in their canonical, shallow representation.
             Projection::of(&guard)
@@ -1013,6 +1038,20 @@ impl MemoRows {
             }
         }
     }
+}
+
+/// A single UInt parent selected by a statement. Parent order is arbitrary.
+fn single_parent(parents: &Tile, keys: &Predicate) -> Option<(usize, Value)> {
+    let Tile::Scalar(ColumnValue::UInts(column)) = parents else {
+        return None;
+    };
+    let range = keys.as_uint_range()?;
+    let key = *range.start();
+    if key != *range.end() {
+        return None;
+    }
+    let row = column.iter().position(|&k| k == key)?;
+    Some((row, Value::UInt(key)))
 }
 
 fn outer_row_keys(keys: &Tile) -> Predicate {
@@ -2148,16 +2187,22 @@ mod tests {
         assert!(cache.append_unreleased(absent, &region, &ty).is_empty());
     }
 
-    #[test]
-    fn a_history_close_returns_only_the_end_even_before_the_items_are_published() {
+    #[rstest::rstest]
+    fn a_history_close_returns_only_the_end_even_before_the_items_are_published(
+        #[values(false, true)] statement_only: bool,
+    ) {
         let tiling = customers_tiling(integer());
         let mut cache = customers(&[7, 9], &[0, 0], &[], &[]);
-        let items = customers(&[9, 7], &[0, 1], &[4, 4], &[94, 74]);
+        let items = customers(&[9, 7], &[0, 1], &[4, 2], &[94, 72]);
         let payload = items.to_guard();
         let first = cache.append_unreleased(items, &histories(), &tiling);
         assert_eq!(Projection::of(&first), Projection::of(&payload));
 
-        let mut close = customers(&[9], &[0], &[], &[]);
+        let mut close = if statement_only {
+            tiling.empty_tile()
+        } else {
+            customers(&[9], &[0], &[], &[])
+        };
         let Tile::Record { fields, .. } = close.deepest_values_mut() else {
             unreachable!()
         };
@@ -2170,6 +2215,7 @@ mod tests {
         *domain_predicate = Predicate::qualified(Predicate::point(Value::UInt(9)), Predicate::True);
         let whole_history = close.to_guard();
         let end = cache.append_unreleased(close.clone(), &histories(), &tiling);
+        assert_eq!(cache.level_statement(), Predicate::point(Value::UInt(9)));
         let expected = guard_minus(&whole_history, &first);
         assert!(!end.is_empty());
         assert!(end.intersect(&first).is_empty());
