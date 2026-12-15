@@ -690,8 +690,8 @@ impl ZipProducer {
                 };
                 let intersect_pred = tiles
                     .iter()
-                    // Memo can complete a collection across appends without stating it
-                    // until release. Forward that evidence to readers of completion_at.
+                    // A held collection can prove a key complete even when the arm's
+                    // outer statement omits it. Forward that evidence to readers of completion_at.
                     // A scalar arm can give back its cell while the pair is still open.
                     .map(|tile| {
                         if tile.values_at(CurryLevel::new(1)).holds_a_level() {
