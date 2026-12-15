@@ -1021,7 +1021,13 @@ failure stops new writes and reports the first error to pending subscribers.
 
 ##### Release gates
 
-Each subscription records the region its reader has released and the region covered
+An input can release immediately when it depends on a member of its own
+checkpoint group and every path that can reclaim data stays within that group.
+The same atomic checkpoint covers the reader's progress and the reclaimed state.
+If one arm of a zip reads another group or a lookup can release source rows,
+the entire input waits for durable coverage.
+
+Each gated subscription records the region its reader has released and the region covered
 by durable checkpoints. The reader can suppress duplicate delivery immediately.
 Reclamation advances through the intersection of those regions. Either can arrive
 first. If a reader releases positions 1 and 3 and storage covers positions 1 and 2,
@@ -1639,3 +1645,33 @@ failure ends the run and rejects reuse of that graph. A fresh graph can
 restore the last complete group. This layer assumes the caller has already
 identified disjoint transaction groups. Source admission, durable sink
 delivery and release gating are separate steps of the durable run.
+
+### Running with durable subscriptions
+
+The planner groups the members of each store cycle and gives independent
+breakers separate checkpoint owners. A committed batch advances the affected
+subscriptions. A release can abandon a breaker after its last morsel, so that
+breaker schedules a checkpoint even if no further input arrives.
+
+A driver can finish a filtered source position without proposing a write.
+The last acknowledgement on an open stream can also be followed by silence.
+The store's checkpoint input carries this progress without a commit tick.
+A writer can start when the published snapshot supplies every cell it
+reads or writes. All projections of one cell become available together.
+A later seed fills the earlier history and is checkpointed even if the
+clock does not advance. Recovery restores
+the same partial set of seeds, committed changes and per-writer outcomes.
+
+A sink pulls outside its callback lock. Deliveries keep their exact guards,
+including decided absent positions. A synchronous sink releases after a
+successful write. A batching sink retains the delivery until its flush succeeds.
+The subscription also flushes at pause, at finish and after 4,096 rows of
+pending work. Empty deliveries count toward that limit. Pending deliveries
+exclude overlapping rows from later callbacks. A worker forwarding a release
+leaves the callback lock available to disjoint deliveries.
+
+Finite main holds the answer until it can deliver a merged, ordered result.
+Live main streams morsels and reconciles terminal output once. The durable
+sink record includes terminal delivery. A crash between an external write
+and this record can repeat that write. This layer requires replayable sources
+with stable positions and waits for pending releases at the end of a run.
