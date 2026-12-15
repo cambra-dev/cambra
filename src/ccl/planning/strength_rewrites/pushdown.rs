@@ -1,13 +1,12 @@
 //! Compute eligible values on either side before strength pairs the row with each inner value.
 use super::compose;
 use crate::ccl::ccl_utils::{apply_primitive, is_builtin};
-use crate::ccl::generalize::{body as quantified_body, regeneralized};
+use crate::ccl::generalize::{body as quantified_body, free_params, regeneralized};
 use crate::ccl::lambda_elim::typed_tuple;
 use crate::ccl::provenance;
 use crate::ccl::subst::is_dependent;
 use crate::ccl::{
-    BaseType, BinOpKind, Builtin, Duplicate, Expr, ProjKey, RecordEntry, Type,
-    TypedExprNode as Node,
+    BinOpKind, Builtin, Duplicate, Expr, ProjKey, RecordEntry, Type, TypedExprNode as Node,
 };
 use itertools::Either;
 
@@ -29,7 +28,7 @@ pub(super) fn rewrite_pair(site: provenance::NodeId, strength: &mut Expr, map: &
     changed
 }
 
-/// Each node keeps its own quantified parameters. Only the closed scalar result of a
+/// Each node keeps its own quantified parameters. Only the closed result of a
 /// value computation crosses between the producer's and the consumer's type frames.
 fn yielding(ty: &Type, result: Type) -> Option<Type> {
     let fun = quantified_body(ty);
@@ -69,19 +68,9 @@ impl Side {
     }
 }
 
-/// Prefer prefixes that leave a bounded scalar to carry through each pair.
-fn profitable_result(step: &Expr) -> bool {
-    matches!(
-        step.ty.codomain(),
-        Some(
-            Type::UIntRange(_)
-                | Type::Base(BaseType::Int | BaseType::UInt | BaseType::Bool | BaseType::Unit)
-        )
-    )
-}
-
 /// An empty Sole accumulator emits no value row, so moving it can drop a pair's key.
-/// Faults from a moved fold travel under the error-mask contract.
+/// Faults from a moved fold, including an empty extremum without an identity,
+/// travel under the error-mask contract.
 fn key_preserving_aggregate(step: &Expr) -> bool {
     matches!(&step.node, Node::Builtin(op) if op.as_aggregate().is_some() && !matches!(op, Builtin::Sole))
         && is_pure_non_dependent(step)
@@ -173,7 +162,7 @@ pub(super) fn scalar_step(expr: &Expr, allow_arithmetic: bool) -> bool {
 /// ending in a computation. Projection pruning handles bare projections.
 fn pushdown_prefix(steps: &[Expr]) -> Option<(&[Expr], &[Expr])> {
     for (i, step) in steps.iter().enumerate() {
-        if key_preserving_aggregate(step) && profitable_result(step) {
+        if key_preserving_aggregate(step) {
             return Some(steps.split_at(i + 1));
         }
         if !prepares_group(step) {
@@ -184,15 +173,12 @@ fn pushdown_prefix(steps: &[Expr]) -> Option<(&[Expr], &[Expr])> {
         .iter()
         .take_while(|step| scalar_step(step, true))
         .enumerate()
-        .filter(|(_, step)| {
-            matches!(&step.node, Node::Builtin(op) if scalar_operation(op, true))
-                && profitable_result(step)
-        })
+        .filter(|(_, step)| matches!(&step.node, Node::Builtin(op) if scalar_operation(op, true)))
         .last()
         .map(|(i, _)| steps.split_at(i + 1))
 }
 
-/// Distinct group-to-scalar chains used in eager arms of the body.
+/// Distinct one-sided chains used in eager arms of the body.
 struct Reads<'a> {
     side: Side,
     chains: Vec<&'a [Expr]>,
@@ -408,6 +394,11 @@ fn factor(strength: &Expr, map: &Expr, side: Side) -> Option<(Expr, Expr)> {
     reads.collect(body);
     let step = reads.morphism()?;
     let value = step.ty.codomain()?;
+    // The result crosses independently quantified nodes, so it cannot name a
+    // parameter or witness bound only at the original read.
+    if !free_params(&value).is_empty() || crate::ccl::ty::has_free_witness_ref(&value, &[]) {
+        return None;
+    }
     let body = residual(body, &reads, &value)?;
     let signature = quantified_body(&builtin.ty);
     let operand_ty = signature.domain()?;
@@ -483,7 +474,7 @@ mod tests {
     use crate::ccl::lambda_elim::strength_over;
     use crate::ccl::planning::test_helpers::{data_fun_ty, fun_ty, int_ty, tuple_ty};
     use crate::ccl::symbolic::symbolic;
-    use crate::ccl::{ArithmeticKind, CompareKind, FunKind};
+    use crate::ccl::{ArithmeticKind, BaseType, CompareKind, FunKind};
 
     #[rstest::rstest]
     #[case::comparison(
@@ -653,13 +644,27 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::sum(Builtin::Sum, "(.1, .0 ≫ sum) ▷ strength_over ≫ (.0, .1) ▷ zip ▷ map")]
+    #[case::sum(
+        Builtin::Sum,
+        int_ty(),
+        "(.1, .0 ≫ sum) ▷ strength_over ≫ (.0, .1) ▷ zip ▷ map"
+    )]
+    #[case::tuple_min(
+        Builtin::Min,
+        pair_ty(),
+        "(.1, .0 ≫ min) ▷ strength_over ≫ (.0, .1) ▷ zip ▷ map"
+    )]
     #[case::sole(
         Builtin::Sole,
+        int_ty(),
         "(.1, .0) ▷ strength_over ≫ (.0 ≫ sole, .1) ▷ zip ▷ map"
     )]
-    fn outer_part_retains_its_keys(#[case] builtin: Builtin, #[case] expected: &str) {
-        let group = data_fun_ty(Type::UIntRange(2), int_ty());
+    fn outer_part_retains_its_keys(
+        #[case] builtin: Builtin,
+        #[case] value: Type,
+        #[case] expected: &str,
+    ) {
+        let group = data_fun_ty(Type::UIntRange(2), value.clone());
         let members = data_fun_ty(Type::UIntRange(3), int_ty());
         let outer = tuple_ty(vec![group.clone(), members.clone()]);
         let source = Expr::proj_index(1).with_ty(fun_ty(outer.clone(), members));
@@ -668,12 +673,12 @@ mod tests {
         let row = tuple_ty(vec![group.clone(), int_ty()]);
         let aggregate = Expr::compose(vec![
             Expr::proj_index(0).with_ty(fun_ty(row.clone(), group.clone())),
-            Expr::builtin(builtin).with_ty(fun_ty(group, int_ty())),
+            Expr::builtin(builtin).with_ty(fun_ty(group, value.clone())),
         ])
-        .with_ty(fun_ty(row.clone(), int_ty()));
+        .with_ty(fun_ty(row.clone(), value.clone()));
         let member = Expr::proj_index(1).with_ty(fun_ty(row, int_ty()));
         let body = crate::ccl::lambda_elim::zip_pair(aggregate, member, &FunKind::Compute);
-        let result = data_fun_ty(Type::UIntRange(3), pair_ty());
+        let result = data_fun_ty(Type::UIntRange(3), tuple_ty(vec![value, int_ty()]));
         let map = apply_primitive(
             body,
             Builtin::Map,
@@ -725,14 +730,5 @@ mod tests {
             assert!(!key_preserving_aggregate(&step));
             assert!(scalar_step(&step, true));
         }
-    }
-
-    #[test]
-    fn unbounded_fold_results_stay_after_strength() {
-        let pair = Type::Tuple(vec![int_ty(), Type::Base(BaseType::String)]);
-        let min =
-            Expr::builtin(Builtin::Min).with_ty(fun_ty(data_fun_ty(int_ty(), pair.clone()), pair));
-        assert!(key_preserving_aggregate(&min));
-        assert!(!profitable_result(&min));
     }
 }
