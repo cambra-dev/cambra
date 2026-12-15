@@ -500,7 +500,7 @@ mod tests {
             vec![(3, Value::UInt(5), None)],
             "only the intersection becomes a deletion"
         );
-        let saved = initial.finish(checkpoint::detach("test".into(), (), vec![]))();
+        let saved = initial.finish(checkpoint::detach("test".into(), (), vec![]), true)();
         let parts = saved
             .parts
             .into_iter()

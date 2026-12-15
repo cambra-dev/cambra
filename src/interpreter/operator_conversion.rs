@@ -3985,8 +3985,8 @@ fn build_transact_store(
     build_commit_store(keys, writers, value_tys, paths, ctx)
 }
 
-/// The reply taps on a writer body's decision record `{writes, __to_<defer>*}` — every field
-/// other than `writes`, with its type. A tap is a reply (`out << e`) that channelize folded
+/// The reply taps exclude the variable writes and their private edit packets.
+/// A tap is a reply (`out << e`) that channelize folded
 /// onto the writer body; for a commit store, op-conversion commits each tap as a write-only
 /// key so the reply rides the transaction's commit and is read back as a value-stream. Empty
 /// for a writer with no reply.
@@ -4006,8 +4006,7 @@ fn body_tap_fields(body_ty: &Type) -> Vec<(Label, Type)> {
     };
     fields
         .iter()
-        // `writes` is the decision core; every other field is a tap.
-        .filter(|(f, _)| f != F_WRITES)
+        .filter(|(f, _)| f != F_WRITES && f != crate::ccl::F_EDITS)
         .cloned()
         .collect()
 }
@@ -4045,8 +4044,7 @@ fn key_value_types(transact: &Expr) -> HashMap<Label, Type> {
 
 /// The store key of mutable variable `reg`: `` `reg(unit) ``.
 ///
-/// A store holds one changelog per mutable variable, a keyed one included, since a keyed
-/// write commits the whole collection (`mut_elim::desugar_keyed_writes`). The tag names the
+/// A store holds one changelog per mutable variable, including keyed edits. The tag names the
 /// variable, and the `unit` payload is the one key a variable occupies.
 ///
 /// The tag is also the name a decision's write set is keyed by, which `body_decision_at`
@@ -4080,10 +4078,8 @@ pub(crate) fn store_key_name(key: &Value) -> Option<SmolStr> {
 /// The extent of a store's key space — one arm per mutable variable, plus one per reply tap (a tap
 /// occupies a write-only arm of its own).
 ///
-/// Every arm is `Unit`, a keyed mutable variable included: `desugar_keyed_writes` rewrites `m[k] :=
-/// v` into the whole-value write `m := insert(m, k, v)`, so a mutable variable holds its whole
-/// collection at the single key `` `reg(unit) `` and the data key never reaches this key
-/// space. The tag is what would keep two mutable variables' keys disjoint if one ever did.
+/// Each root occupies one arm with a unit payload. Dynamic entry keys travel in the
+/// write itself. Validation and finality continue to refer to the whole variable.
 fn store_key_extent(arms: Vec<(Label, Extent)>) -> Extent {
     Extent::Union(TagMap::from_arms(
         arms.into_iter()
@@ -4185,6 +4181,24 @@ fn build_commit_store(
             value_extents.push(extent);
         }
     }
+    let mut edit_keys = Vec::new();
+    for writer in writers {
+        let mut roots = Vec::new();
+        if let Some(decision) = writer.body.ty.codomain()
+            && let Type::Record(fields) = decision.peel_refinements()
+            && let Some((_, edits)) = fields.iter().find(|(k, _)| *k == crate::ccl::F_EDITS)
+            && let Type::Record(slots) = edits.peel_refinements()
+        {
+            for (root, ty) in slots {
+                roots.push(store_key(root));
+                let extent = ctx.extent_of(ty)?;
+                if !value_extents.contains(&extent) {
+                    value_extents.push(extent);
+                }
+            }
+        }
+        edit_keys.push(roots);
+    }
     let value_extent = match value_extents.len() {
         0 => Extent::Base(BaseType::Unit),
         1 => value_extents.pop().expect("len == 1"),
@@ -4250,6 +4264,7 @@ fn build_commit_store(
         .collect();
     let commit =
         CommitOperator::with_seed_ops(seed_ops, store_values, read_keys.clone(), writer_write_keys)
+            .with_edit_keys(edit_keys)
             .with_taps(
                 reply_taps.clone(),
                 fans.iter().map(|fan| fan.output()).collect(),

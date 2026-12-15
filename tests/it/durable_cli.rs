@@ -66,6 +66,16 @@ const TXN: &str = indoc! {"
     await_final(pool)
 "};
 
+const TXN_FIELDS: &str = indoc! {"
+    r: Cell({a: Int, b: Int}) := (a=1, b=100)
+    for x in [1, 2, 3, 4]:
+        with begin():
+            r.a := r.a + x
+            if x > 2:
+                r.b := r.b + r.a
+    await_final(r).b
+"};
+
 const TXN_SEED: &str = indoc! {"
     pool: Cell(Int) := 100
     for x in [1, 2, 3]:
@@ -556,6 +566,7 @@ fn crash_at_each_point(
 #[case::loop_sum("loop", LOOP, 55)]
 #[case::txn("txn", TXN, 79)]
 #[case::txn_map("txn_map", TXN_MAP, 216)]
+#[case::txn_fields("txn_fields", TXN_FIELDS, 118)]
 #[case::p_plain("p_plain", P_PLAIN, 36)]
 #[case::p_comp("p_comp", P_COMP, 99)]
 #[case::p_gb("p_gb", P_GB, 360)]
@@ -719,6 +730,7 @@ fn repeated_crashes_recover_the_answer(
 #[case::loop_sum("loop", LOOP, 55)]
 #[case::txn("txn", TXN, 79)]
 #[case::txn_map("txn_map", TXN_MAP, 216)]
+#[case::txn_fields("txn_fields", TXN_FIELDS, 118)]
 #[case::p_plain("p_plain", P_PLAIN, 36)]
 #[case::p_comp("p_comp", P_COMP, 99)]
 #[case::p_gb("p_gb", P_GB, 360)]

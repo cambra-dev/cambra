@@ -4,7 +4,13 @@ use super::*;
 use checkpoint::parts::{path, read};
 use std::collections::HashSet;
 
-type Writes = HashMap<Value, Value>;
+type Writes = HashMap<Value, Change>;
+fn replacements(values: HashMap<Value, Value>) -> Writes {
+    values
+        .into_iter()
+        .map(|(k, v)| (k, Change::Replace(v)))
+        .collect()
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Frontier {
@@ -26,18 +32,39 @@ pub(super) struct Changes {
 }
 
 impl Changes {
-    pub(super) fn finish(self, header: checkpoint::Detached) -> checkpoint::Detached {
+    pub(super) fn finish(
+        self,
+        header: checkpoint::Detached,
+        transaction: bool,
+    ) -> checkpoint::Detached {
         Box::new(move || {
             let mut snapshot = header();
             for (row, pos, writes) in self.stores {
                 let mut key = vec![Value::UInt(u64::from(pos.is_some()))];
                 key.extend(row);
+                let structural = transaction && pos.is_some();
                 if let Some(p) = pos {
                     key.push(p.value().clone());
                 }
                 snapshot.parts.push((
                     path(key),
-                    writes.map(|v| checkpoint::encode("store writes", &v)),
+                    writes.map(|v| {
+                        if structural {
+                            checkpoint::encode("transaction edits", &v)
+                        } else {
+                            // Induction positions and seeds keep their value encoding.
+                            let values: HashMap<_, _> = v
+                                .into_iter()
+                                .map(|(key, change)| {
+                                    let Change::Replace(value) = change else {
+                                        unreachable!("induction and seeds only replace values")
+                                    };
+                                    (key, value)
+                                })
+                                .collect();
+                            checkpoint::encode("store writes", &values)
+                        }
+                    }),
                 ));
             }
             for (tap, item, value) in self.replies {
@@ -69,7 +96,7 @@ impl Changes {
             }
         } else {
             self.stores
-                .push((row.to_vec(), None, Some(engine.seed.clone())));
+                .push((row.to_vec(), None, Some(replacements(engine.seed.clone()))));
             let mut positions: BTreeMap<Position, Writes> = engine
                 .decided_positions
                 .iter()
@@ -126,7 +153,7 @@ impl Changes {
 
 #[derive(Default)]
 struct Row {
-    seed: Option<Writes>,
+    seed: Option<HashMap<Value, Value>>,
     positions: Vec<(Position, Writes)>,
 }
 pub(super) struct Restored {
@@ -135,9 +162,16 @@ pub(super) struct Restored {
 }
 impl Restored {
     pub(super) fn read(parts: Vec<(Vec<u8>, Vec<u8>)>, taps: usize) -> Result<Self, String> {
+        Self::decode(parts, taps, true)
+    }
+    pub(super) fn decode(
+        parts: Vec<(Vec<u8>, Vec<u8>)>,
+        taps: usize,
+        transaction: bool,
+    ) -> Result<Self, String> {
         let mut data = Self {
             rows: HashMap::new(),
-            replies: vec![Writes::new(); taps],
+            replies: vec![HashMap::new(); taps],
         };
         for (key, bytes) in parts {
             let key = read(&key)?;
@@ -156,7 +190,11 @@ impl Restored {
                     }
                 }
                 [Value::UInt(1), row @ .., position] => {
-                    let writes = checkpoint::try_decode("store position", &bytes)?;
+                    let writes = if transaction {
+                        checkpoint::try_decode("transaction edits", &bytes)?
+                    } else {
+                        replacements(checkpoint::try_decode("store position", &bytes)?)
+                    };
                     data.rows
                         .entry(row.to_vec())
                         .or_default()
@@ -212,6 +250,16 @@ impl Restored {
             return Err("mixed or duplicate store positions".into());
         }
         let mut e = CommitEngine::seeded_at(f.decided, data.seed.ok_or("missing engine seed")?);
+        // Whole replacements need no replay. Only a later projection needs
+        // the earlier value to check that intermediate entries exist.
+        let projected: HashSet<_> = data
+            .positions
+            .iter()
+            .flat_map(|(_, writes)| writes.iter())
+            .filter(|(_, change)| !matches!(change, Change::Replace(_)))
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut current = HashMap::new();
         for (pos, writes) in data.positions {
             if e.decided.as_ref().is_none_or(|last| {
                 !matches!(
@@ -231,7 +279,21 @@ impl Restored {
             } else if writes.is_empty() {
                 return Err("a reclaimed position must supply a carry".into());
             }
-            e.write_at(&pos, writes);
+            for (key, change) in &writes {
+                if !projected.contains(key) {
+                    continue;
+                }
+                let base = match change {
+                    Change::Replace(_) => None,
+                    _ => current.remove(key).or_else(|| e.seed.get(key).cloned()),
+                };
+                let value = change
+                    .clone()
+                    .apply(base)
+                    .map_err(|why| format!("invalid stored edit: {why}"))?;
+                current.insert(key.clone(), value);
+            }
+            e.write_changes(&pos, writes);
         }
         if e.decided_positions.first() != f.first.as_ref()
             || (f.first.is_some() && e.decided_positions.last() != e.decided.as_ref())
@@ -274,7 +336,7 @@ mod tests {
         Position::new(Value::UInt(i))
     }
     fn apply(rows: &mut BTreeMap<Vec<u8>, Vec<u8>>, delta: Changes) {
-        let changes = delta.finish(checkpoint::detach("test".into(), (), vec![]))();
+        let changes = delta.finish(checkpoint::detach("test".into(), (), vec![]), true)();
         for (k, v) in changes.parts {
             if let Some(value) = v {
                 rows.insert(k, value);
@@ -318,7 +380,7 @@ mod tests {
         );
         assert_eq!(
             reopened.changes[&Value::Unit][&at(2)],
-            Value::UInt(3),
+            Change::Replace(Value::UInt(3)),
             "the latest carry source survives reclamation"
         );
         let mut next = Changes::default();
@@ -326,6 +388,83 @@ mod tests {
         assert!(
             next.stores.is_empty(),
             "an unchanged restored engine rewrites no parts"
+        );
+    }
+
+    #[test]
+    fn surviving_edit_rewrites_its_checkpoint_after_each_reclaim() {
+        let key = Value::Unit;
+        let mut engine =
+            CommitEngine::new(HashMap::from([(key.clone(), Value::Function(Vec::new()))]));
+        for (i, n) in [(3, 10), (1, 20), (3, 30), (4, 40)] {
+            engine.commit_changes([(
+                key.clone(),
+                Change::Entries([(Value::Int(i), Change::Replace(Value::Int(n)))].into()),
+            )]);
+        }
+        let mut rows = BTreeMap::new();
+        let mut first = Changes::default();
+        first.engine(&[], &mut engine);
+        apply(&mut rows, first);
+        let expected = (1..=4)
+            .map(|p| engine.read_as_of(&at(p), &key))
+            .collect::<Vec<_>>();
+        for through in 1..=3 {
+            engine.gc_released_prefix(&at(through));
+            let mut delta = Changes::default();
+            let frontier = delta.engine(&[], &mut engine);
+            assert!(
+                delta
+                    .stores
+                    .iter()
+                    .any(|(_, p, w)| p.as_ref() == Some(&at(through + 1)) && w.is_some()),
+                "the surviving edit that absorbed its predecessor must be rewritten"
+            );
+            apply(&mut rows, delta);
+            engine = Restored::read(rows.clone().into_iter().collect(), 0)
+                .unwrap()
+                .transaction(frontier)
+                .unwrap();
+            let Some(Value::Function(rows)) = engine.read_as_of(&at(4), &key) else {
+                panic!("expected map")
+            };
+            assert_eq!(
+                rows.iter().map(|row| row.input.clone()).collect::<Vec<_>>(),
+                [Value::Int(3), Value::Int(1), Value::Int(4)],
+                "recovery preserves first insertion order after every reclamation"
+            );
+            for p in through + 1..=4 {
+                assert_eq!(
+                    engine.read_as_of(&at(p), &key),
+                    expected[(p - 1) as usize],
+                    "the restored edit at {p} preserves every prior insertion after reclaim through {through}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_stored_edit_cannot_descend_through_a_missing_entry() {
+        let mut engine =
+            CommitEngine::new(HashMap::from([(Value::Unit, Value::Function(Vec::new()))]));
+        engine.commit_changes([(
+            Value::Unit,
+            Change::Entries(
+                [(
+                    Value::Int(7),
+                    Change::Fields([("x".into(), Change::Replace(Value::Unit))].into()),
+                )]
+                .into(),
+            ),
+        )]);
+        let mut delta = Changes::default();
+        let f = delta.engine(&[], &mut engine);
+        let mut rows = BTreeMap::new();
+        apply(&mut rows, delta);
+        let mut saved = Restored::read(rows.into_iter().collect(), 0).unwrap();
+        assert!(
+            saved.transaction(f).is_err(),
+            "an absent entry can only be created by a replacement"
         );
     }
 

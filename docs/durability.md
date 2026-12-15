@@ -1741,6 +1741,18 @@ writes that survive there. A live position with no writes still has a
 record. Removing an enclosing row also removes the seeds, positions and
 pending deletions of its descendants.
 
+Transaction positions hold changes per mutable variable. A change replaces
+the value, edits product fields or updates collection entries. Field names
+and concrete entry keys come from the writer's path. Updating a key keeps
+its place, and new keys follow first insertion order. A stale proposal
+contributes no changes. Conflict detection still covers the whole variable.
+
+A historical read applies edits after the latest replacement or seed.
+Reclamation composes changes in execution order into the surviving carry
+or its successor. That position must be rewritten even when its tick stays
+the same. Recovery checks the compiled layout and rejects paths that need
+a missing intermediate value. Induction records still hold whole values.
+
 The header retains the decided frontier and the first live position of
 each engine, plus the shape of the induction tree and its completion.
 Reclamation removes a prefix. A write below the first live position can

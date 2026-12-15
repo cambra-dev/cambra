@@ -20,7 +20,7 @@
 //!
 //! Both the **engine** and the **operator** are multi-key. The store is
 //! `Position ⇀ {key: value}`, held in the engine as one changelog per key; the in-engine
-//! read is `read_as_of(t, key)` (the key's latest change at or below `t`), and the
+//! read is `read_as_of(t, key)` (edits since the last replacement through `t`), and the
 //! whole-store render is
 //! [`CommitEngine::render_full_store_tile`]. Disjoint write sets never conflict;
 //! decided-absence is where a tick that wrote other keys is absent for this key,
@@ -51,6 +51,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound::{Excluded, Unbounded};
 
 use crate::ccl::{F_WRITES, Label};
+use crate::interpreter::Change;
 use crate::interpreter::{
     BaseType, ColumnValue, Consumer, CurryLevel, Extent, FunctionGuard, Path, Position, Predicate,
     Projection, Restates, SharedConsumer, SubscribeContext, Tile, TileGuard, Tiling, Value,
@@ -149,7 +150,7 @@ pub struct CommitEngine {
     /// commit's staleness check, which versions a reclaim keeps — and the rendered store
     /// is one changelog per key too. A write set spanning several keys lands at one
     /// position in each of their changelogs.
-    changes: HashMap<Value, BTreeMap<Position, Value>>,
+    changes: HashMap<Value, BTreeMap<Position, Change>>,
     /// The decided frontier: every position `≤ decided` is decided. `None` before
     /// anything is decided.
     ///
@@ -169,6 +170,32 @@ pub struct CommitEngine {
     /// The watermark is `decided`, which a reclaim leaves alone, so trimming this loses no
     /// bound.
     decided_positions: Vec<Position>,
+}
+
+impl CommitEngine {
+    fn validate_edits(&self, fields: &HashMap<SmolStr, Tiling>) -> Result<(), String> {
+        if self.seed.len() != fields.len() {
+            return Err("every compiled mutable variable has exactly one seed".into());
+        }
+        if self.changes.keys().any(|key| !self.seed.contains_key(key)) {
+            return Err("unseeded mutable root in transaction history".into());
+        }
+        for (key, seed) in &self.seed {
+            let name = store_key_name(key).ok_or("invalid mutable root")?;
+            let ty = fields.get(&name).ok_or("unknown mutable root")?.extent();
+            if !matches!(key,Value::Union{inner,..} if **inner==Value::Unit)
+                || !crate::interpreter::types::value_matches(seed, &ty)
+            {
+                return Err(format!("invalid seed for {name}"));
+            }
+            if let Some(log) = self.changes.get(key)
+                && log.values().any(|change| !change.matches_extent(&ty))
+            {
+                return Err(format!("invalid change for {name}"));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl CommitEngine {
@@ -279,6 +306,17 @@ impl CommitEngine {
 
     /// Land `writes` at `position`, one entry in each key's changelog.
     fn write_at(&mut self, position: &Position, writes: HashMap<Value, Value>) {
+        self.write_changes(
+            position,
+            writes.into_iter().map(|(k, v)| (k, Change::Replace(v))),
+        );
+    }
+
+    fn write_changes(
+        &mut self,
+        position: &Position,
+        writes: impl IntoIterator<Item = (Value, Change)>,
+    ) {
         for (key, value) in writes {
             self.changes
                 .entry(key)
@@ -385,13 +423,28 @@ impl CommitEngine {
         keys.any(|key| self.latest_write(key).is_some_and(|tick| tick > snapshot))
     }
 
-    fn attempt_static(&mut self, keys: &[Value], p: Effect) -> CommitOutcome {
+    fn attempt_static(&mut self, keys: &[Value], edits: &[Value], p: Effect) -> CommitOutcome {
         if self.stale(&p.snapshot, keys.iter()) {
             return CommitOutcome::Stale;
         }
-        self.commit_writes(p.writes)
+        self.commit_changes(p.writes.into_iter().map(|(key, value)| {
+            let change = if edits.contains(&key) {
+                Change::from_edits(value)
+                    .expect("a committed projected root carries the fired edits of its writer")
+            } else {
+                Change::Replace(value)
+            };
+            (key, change)
+        }))
     }
     fn commit_writes(&mut self, writes: HashMap<Value, Value>) -> CommitOutcome {
+        self.commit_changes(writes.into_iter().map(|(k, v)| (k, Change::Replace(v))))
+    }
+
+    fn commit_changes(
+        &mut self,
+        writes: impl IntoIterator<Item = (Value, Change)>,
+    ) -> CommitOutcome {
         // Allocate-on-validate on a dense clock: the watermark is the last allocated
         // tick, so the next one follows it.
         let c = next_commit_tick(self.watermark());
@@ -400,7 +453,7 @@ impl CommitEngine {
         if let Some(keys) = &mut self.dirty {
             keys.insert(c.clone());
         }
-        self.write_at(&c, writes);
+        self.write_changes(&c, writes);
         self.debug_check();
         CommitOutcome::Committed { ts: c }
     }
@@ -413,11 +466,31 @@ impl CommitEngine {
         if self.decided.as_ref().is_none_or(|w| t > w) {
             return None;
         }
-        self.changes
-            .get(key)
-            .and_then(|log| log.range(..=t).next_back())
-            .map(|(_, value)| value.clone())
-            .or_else(|| self.seed.get(key).cloned())
+        let Some(log) = self.changes.get(key) else {
+            return self.seed.get(key).cloned();
+        };
+        let mut pending = Vec::new();
+        let mut base = None;
+        for (_, change) in log.range(..=t).rev() {
+            if let Change::Replace(value) = change {
+                base = Some(value.clone());
+                break;
+            }
+            pending.push(change);
+        }
+        let value = base.or_else(|| self.seed.get(key).cloned());
+        let edits = pending.into_iter().rev().cloned().reduce(|first, second| {
+            first
+                .compose(second)
+                .expect("retained edits share one root type")
+        });
+        match edits {
+            None => value,
+            Some(edit) => Some(
+                edit.apply(value)
+                    .expect("retained edits have a compatible base"),
+            ),
+        }
     }
 
     /// Read-side commit-log GC: reclaim the committed versions at positions `≤ through`,
@@ -482,20 +555,45 @@ impl CommitEngine {
                 Some((next, _)) => earliest_live.as_ref().is_some_and(|live| live < next),
                 None => true,
             };
-            let carry_source = reachable
-                .then(|| log.range(..=through).next_back())
-                .flatten()
-                .map(|(p, v)| (p.clone(), v.clone()));
-            if let Some(keys) = &mut self.dirty {
-                keys.extend(
-                    log.range(..=through)
-                        .filter(|(p, _)| carry_source.as_ref().is_none_or(|(carry, _)| carry != *p))
-                        .map(|(p, _)| p.clone()),
-                );
+            // A surviving edit still depends on the released prefix. Combine
+            // that prefix into the carry, or into the first live edit when
+            // the carry itself is no longer visible.
+            let mut prefix: Option<(Position, Change)> = None;
+            while log.first_key_value().is_some_and(|(p, _)| p <= through) {
+                let (pos, edit) = log.pop_first().unwrap();
+                let combined = if let Some((old, prior)) = prefix {
+                    if let Some(dirty) = &mut self.dirty {
+                        dirty.insert(old);
+                    }
+                    prior
+                        .compose(edit)
+                        .expect("successive committed edits share a root type")
+                } else {
+                    edit
+                };
+                prefix = Some((pos, combined));
             }
-            log.retain(|p, _| p > through);
-            if let Some((p, v)) = carry_source {
-                log.insert(p, v);
+            let Some((pos, prior)) = prefix else { continue };
+            if reachable {
+                log.insert(pos, prior);
+            } else {
+                if let Some(dirty) = &mut self.dirty {
+                    dirty.insert(pos);
+                }
+                let mut first = log
+                    .first_entry()
+                    .expect("an unreachable carry has a live successor");
+                if !matches!(first.get(), Change::Replace(_)) {
+                    if let Some(dirty) = &mut self.dirty {
+                        dirty.insert(first.key().clone());
+                    }
+                    let next = first.insert(Change::Replace(Value::Unit));
+                    first.insert(
+                        prior
+                            .compose(next)
+                            .expect("a surviving edit absorbs the released prefix"),
+                    );
+                }
             }
         }
         self.changes.retain(|_, log| !log.is_empty());
@@ -755,7 +853,20 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
                 starts.push(positions.len());
                 for (pos, v) in engine.changes.get(&runtime).into_iter().flatten() {
                     positions.push(pos.value().clone());
-                    written.push(v.clone());
+                    let current = match v {
+                        Change::Replace(value) => value.clone(),
+                        _ => {
+                            let base = if written.len() > *starts.last().unwrap() {
+                                written.last().cloned()
+                            } else {
+                                engine.seed.get(&runtime).cloned()
+                            };
+                            v.clone()
+                                .apply(base)
+                                .expect("a rendered edit follows its base")
+                        }
+                    };
+                    written.push(current);
                 }
             }
             // A seed column is read **per row**, so it holds one value per row — or none
@@ -993,7 +1104,7 @@ impl Checkpointed for InductionStoreProducer {
                 },
                 guards,
             );
-            changes.finish(header)
+            changes.finish(header, false)
         }))
     }
 
@@ -1011,7 +1122,7 @@ impl Checkpointed for InductionStoreProducer {
         _: &[TileGuard],
     ) -> Result<(), String> {
         let saved = checkpoint::try_decode::<InductionStoreCheckpoint>(&self.name(), state)?;
-        let mut restored = store_parts::Restored::read(parts, 0)?;
+        let mut restored = store_parts::Restored::decode(parts, 0, false)?;
         let engines = restored.shape(&mut Vec::new(), saved.engines)?;
         restored.check()?;
         let mut guard = self
@@ -1363,7 +1474,7 @@ impl Checkpointed for CommitProducer {
                 },
                 guards,
             );
-            changes.finish(header)
+            changes.finish(header, true)
         }))
     }
 
@@ -1383,6 +1494,23 @@ impl Checkpointed for CommitProducer {
         let mut restored = store_parts::Restored::read(parts, self.taps.len())?;
         let engine = saved.engine.map(|f| restored.transaction(f)).transpose()?;
         if let Some(engine) = &engine {
+            let Some(Tiling::Record(mut fields)) = self.tiling().codomain() else {
+                return Err("missing transaction store layout".into());
+            };
+            if !self
+                .writer_reads
+                .iter()
+                .flatten()
+                .all(|key| engine.seed.contains_key(key))
+            {
+                return Err("every static transaction read has a seed when the store opens".into());
+            }
+            // Reply taps are write-only. Every other field is seeded, even
+            // when no writer has yet read or committed to that variable.
+            for tap in &self.taps {
+                fields.remove(&store_key_name(&tap.key).expect("a reply tap has a named key"));
+            }
+            engine.validate_edits(&fields)?;
             log::debug!(
                 "restored transaction store at commit tick {}",
                 engine.watermark()
@@ -1404,9 +1532,6 @@ impl Checkpointed for CommitProducer {
             state.consumed.len(),
             "one closure flag per compiled writer"
         );
-        if let Some(engine) = &engine {
-            self.assert_seeded_reads(&engine.seed);
-        }
         for (tap, saved) in self.taps.iter().zip(restored.replies) {
             tap.restore(saved);
         }
@@ -2425,6 +2550,7 @@ pub fn proposal_stream_tiling(
 pub struct CommitOperator {
     /// Per writer in the same slot order the driver uses to capture its snapshot.
     writer_reads: Vec<Vec<Value>>,
+    edit_keys: Vec<Vec<Value>>,
     signals: std::sync::Arc<StoreOutputs>,
     taps: Vec<std::sync::Arc<ReplyTap>>,
     outputs: Vec<crate::interpreter::dispatcher::Output>,
@@ -2448,6 +2574,15 @@ pub struct CommitOperator {
 
 /// Graph edges for a store's per-key tick-0 operators, keyed by the store key.
 impl CommitOperator {
+    pub(crate) fn with_edit_keys(mut self, keys: Vec<Vec<Value>>) -> Self {
+        assert_eq!(
+            keys.len(),
+            self.writer_reads.len(),
+            "each writer has one edit layout"
+        );
+        self.edit_keys = keys;
+        self
+    }
     pub(crate) fn with_taps(
         mut self,
         taps: Vec<std::sync::Arc<ReplyTap>>,
@@ -2503,6 +2638,7 @@ impl CommitOperator {
             signals: Default::default(),
             taps: vec![],
             outputs: vec![],
+            edit_keys: vec![Vec::new(); writer_reads.len()],
             writer_reads,
             writer_write_keys,
         }
@@ -2630,6 +2766,7 @@ impl TileOperator for CommitOperator {
             seed_placements,
             writer_placements: placements,
             writer_reads: self.writer_reads.clone(),
+            edit_keys: self.edit_keys.clone(),
             writer_write_keys: self.writer_write_keys.clone(),
             state: std::sync::Mutex::new(CommitState {
                 finished,
@@ -2695,6 +2832,7 @@ pub struct CommitProducer {
     checkpoint: std::sync::OnceLock<ahead::Group>,
     /// Per writer in the same slot order the driver uses to capture its snapshot.
     writer_reads: Vec<Vec<Value>>,
+    edit_keys: Vec<Vec<Value>>,
     signals: std::sync::Arc<StoreOutputs>,
     taps: Vec<std::sync::Arc<ReplyTap>>,
     outputs: Vec<crate::interpreter::dispatcher::Output>,
@@ -3141,8 +3279,11 @@ impl CommitProducer {
                 .filter_map(|tap| proposal.writes.remove(&tap.key).map(|value| (tap, value)))
                 .collect();
             let committed = matches!(
-                self.open_engine(state)
-                    .attempt_static(&self.writer_reads[k], proposal),
+                self.open_engine(state).attempt_static(
+                    &self.writer_reads[k],
+                    &self.edit_keys[k],
+                    proposal
+                ),
                 CommitOutcome::Committed { .. }
             );
             #[cfg(debug_assertions)]
@@ -7797,14 +7938,14 @@ fn decision_at_index(
     write_keys: &[Value],
     tap_fields: &[SmolStr],
 ) -> Option<Vec<Option<Value>>> {
-    let Value::Record(decision) = decisions.value_at(row)? else {
+    let Value::Record(mut decision) = decisions.value_at(row)? else {
         return None;
     };
     // The write set is keyed by the variable written, so it is read back by name, in
     // `write_keys` order — the order the caller aligns with. A store key is the variable's
     // name as a tag over the data key it holds (`store_key`), so the name is the tag; the
-    // write set never keys by the data key, because a keyed write commits the whole
-    // collection at `` `reg(unit) ``. `write_keys` is carry keys ++ tap keys (the layout
+    // write set keeps entry keys inside each root's edit packet. The footprint
+    // remains the mutable variable. Carry keys precede reply taps (the layout
     // `build_induction_store_single` and `build_commit_store` both set).
     assert!(
         write_keys.len() >= tap_fields.len(),
@@ -7813,9 +7954,14 @@ fn decision_at_index(
         tap_fields.len(),
     );
     let n_carry = write_keys.len() - tap_fields.len();
+    let mut edits = match decision.remove(&crate::ccl::F_EDITS.runtime_key()) {
+        Some(Value::Record(edits)) => edits,
+        None => HashMap::new(),
+        _ => return None,
+    };
     let mut writes = Vec::with_capacity(write_keys.len());
-    match decision.get(&F_WRITES.runtime_key())? {
-        Value::Record(writes_rec) => {
+    match decision.remove(&F_WRITES.runtime_key())? {
+        Value::Record(mut writes_rec) => {
             debug_assert_eq!(
                 writes_rec.len(),
                 n_carry,
@@ -7829,11 +7975,12 @@ fn decision_at_index(
                 else {
                     return None;
                 };
-                let Value::Union { tag, inner } = writes_rec.get(&name.runtime_key())?.clone()
-                else {
+                let Value::Union { tag, inner } = writes_rec.remove(&name.runtime_key())? else {
                     return None;
                 };
-                writes.push(is_fired_tag(&tag).then_some(*inner));
+                writes.push(
+                    is_fired_tag(&tag).then(|| edits.remove(&name.runtime_key()).unwrap_or(*inner)),
+                );
             }
         }
         // A writer that only reads writes nothing: its write set is `unit`.
@@ -7841,7 +7988,7 @@ fn decision_at_index(
         _ => return None,
     }
     for tap in tap_fields {
-        let value = decision.get(tap)?.clone();
+        let value = decision.remove(tap)?;
         let Value::Union { tag, .. } = &value else {
             return None;
         };
@@ -8340,18 +8487,72 @@ impl Checkpointed for TransactWriterProducer {
         }))
     }
 
-    fn restore(&self, state: &[u8], _: &[TileGuard]) {
-        let saved = checkpoint::decode::<TransactWriterCheckpoint>(&self.name(), state);
+    fn restore(&self, state: &[u8], released: &[TileGuard]) {
+        self.restore_parts(state, Vec::new(), released)
+            .expect("valid transaction writer checkpoint");
+    }
+
+    fn restore_parts(
+        &self,
+        state: &[u8],
+        parts: Vec<(Vec<u8>, Vec<u8>)>,
+        _: &[TileGuard],
+    ) -> Result<(), String> {
+        if !parts.is_empty() {
+            return Err("unexpected transaction writer parts".into());
+        }
+        let saved = checkpoint::try_decode::<TransactWriterCheckpoint>(&self.name(), state)?;
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !saved.emitted.is_empty() {
+            let body = state
+                .body_producer
+                .tiling()
+                .codomain()
+                .ok_or("missing writer body layout")?
+                .extent();
+            for proposal in &saved.emitted {
+                validate_pending_edits(&body, &self.write_keys, &proposal.writes)?;
+            }
+        }
         state.last_decided_pos = saved.last_decided_pos;
         state.driver_terminal = saved.driver_terminal;
         state.validated_base = saved.validated_base;
         state.emitted = saved.emitted;
+        Ok(())
     }
 }
+
+fn validate_pending_edits(
+    body: &Extent,
+    keys: &[Value],
+    writes: &HashMap<Value, Value>,
+) -> Result<(), String> {
+    let Extent::Record(fields) = body else {
+        return Err("invalid writer decision layout".into());
+    };
+    let edits = match fields.get(&crate::ccl::F_EDITS.runtime_key()) {
+        None => None,
+        Some(Extent::Record(roots)) => Some(roots),
+        _ => return Err("invalid writer edit layout".into()),
+    };
+    for (key, value) in writes {
+        if !keys.contains(key) {
+            return Err("unknown pending write key".into());
+        }
+        let name = store_key_name(key).ok_or("invalid pending write key")?;
+        if let Some(shape) = edits.and_then(|roots| roots.get(&name)) {
+            if !crate::interpreter::types::value_matches(value, shape) {
+                return Err(format!("invalid pending edit for {name}"));
+            }
+            Change::from_edits(value.clone())?;
+        }
+    }
+    Ok(())
+}
+
 impl TransactWriterProducer {
     fn complete_in_state(&self, state: &TransactionWriterState) -> TileGuard {
         self.render(state).to_guard()
@@ -8953,6 +9154,272 @@ mod tests {
     /// clock — an iteration position or a commit tick.
     fn pos(n: u64) -> Position {
         Position::new(Value::UInt(n))
+    }
+
+    fn restored_edits(source: &str) -> CommitEngine {
+        let mut fixture = DispatchedStore::new(source);
+        let tile = fixture.snapshot();
+        assert!(
+            tile.is_terminal(),
+            "the edit fixture must reach its final decision"
+        );
+        let store = fixture.fan.store().unwrap();
+        let saved = checkpoint::detach_group(&store, &[])
+            .unwrap()
+            .pop()
+            .unwrap()();
+        let header = checkpoint::decode::<CommitCheckpoint>("store", &saved.state);
+        let parts = saved
+            .parts
+            .into_iter()
+            .filter_map(|(k, v)| Some((k, v?)))
+            .collect();
+        let mut data = store_parts::Restored::read(parts, 0).unwrap();
+        data.transaction(header.engine.unwrap()).unwrap()
+    }
+
+    #[test]
+    fn projected_restore_rejects_bad_roots_and_payloads() {
+        let key = acct("n");
+        let shape = HashMap::from([(
+            SmolStr::from("n"),
+            Tiling::Scalar(Extent::Base(BaseType::Int)),
+        )]);
+        let mut engine = CommitEngine::new(HashMap::from([(key.clone(), int(1))]));
+        engine.validate_edits(&shape).unwrap();
+        assert!(
+            CommitEngine::new(HashMap::new())
+                .validate_edits(&shape)
+                .is_err(),
+            "an unwritten blind-write root still needs its seed"
+        );
+        let row = crate::interpreter::FuncBinding {
+            input: int(1),
+            output: int(2),
+        };
+        let duplicate = Value::Function(vec![row.clone(), row]);
+        let map = Extent::Function {
+            domain: Box::new(Extent::Base(BaseType::Int)),
+            codomain: Box::new(Extent::Base(BaseType::Int)),
+        };
+        assert!(
+            !crate::interpreter::types::value_matches(&duplicate, &map),
+            "an edit can address at most one row per key"
+        );
+        for change in [
+            Change::Replace(Value::Unit),
+            Change::Fields(Default::default()),
+            Change::Entries(Default::default()),
+        ] {
+            engine.write_changes(&Position::from(Value::UInt(1)), [(key.clone(), change)]);
+            assert!(
+                engine.validate_edits(&shape).is_err(),
+                "recovery must reject a malformed change before installation"
+            );
+        }
+        engine.write_changes(
+            &Position::from(Value::UInt(1)),
+            [
+                (key.clone(), Change::Replace(int(3))),
+                (acct("unknown"), Change::Replace(int(4))),
+            ],
+        );
+        assert!(
+            engine.validate_edits(&shape).is_err(),
+            "every persisted root belongs to this store"
+        );
+        let layout = Extent::Record(HashMap::from([(
+            crate::ccl::F_EDITS.runtime_key(),
+            Extent::Record(HashMap::from([(
+                "n".into(),
+                Extent::Record(HashMap::new()),
+            )])),
+        )]));
+        for packet in [Value::Unit, Value::Record(HashMap::new())] {
+            assert!(
+                validate_pending_edits(
+                    &layout,
+                    std::slice::from_ref(&key),
+                    &HashMap::from([(key.clone(), packet)])
+                )
+                .is_err(),
+                "a pending edited root must contain a fired, typed slot"
+            );
+        }
+    }
+
+    #[test]
+    fn projected_checkpoint_rejects_a_wrong_field_type_before_installation() {
+        let mut fixture = DispatchedStore::new(indoc::indoc! {r#"
+            out = test_sink()
+            r: Cell({x: Int, y: Int}) := (x=2,y=0)
+            with begin():
+                r.x := 7
+            out << await_final(r)
+        "#});
+        assert!(fixture.snapshot().is_terminal());
+        let cell = fixture.fan.store().unwrap();
+        let saved = checkpoint::detach_group(&cell, &[]).unwrap().pop().unwrap()();
+        let mut parts: Vec<_> = saved
+            .parts
+            .into_iter()
+            .filter_map(|(k, v)| Some((k, v?)))
+            .collect();
+        let (_, part) = parts
+            .iter_mut()
+            .find(|(k, _)| checkpoint::parts::read(k).unwrap() == [Value::UInt(1), Value::UInt(1)])
+            .expect("a committed edit at tick one");
+        let bad =
+            Change::Fields([("x".into(), Change::Replace(Value::String("wrong".into())))].into());
+        *part = checkpoint::encode("bad field", &HashMap::from([(acct("r"), bad)]));
+        let producer = cell.read();
+        let error = producer
+            .as_breaking()
+            .unwrap()
+            .restore_parts(
+                &saved.state,
+                parts,
+                &checkpoint::decode::<Vec<TileGuard>>("guards", &saved.guards),
+            )
+            .unwrap_err();
+        assert!(
+            error.contains("invalid change"),
+            "a persisted field must match the declared root type: {error}"
+        );
+    }
+
+    #[test]
+    fn projected_stale_attempt_does_not_decode_or_commit_edits() {
+        let key = acct("n");
+        let mut engine = CommitEngine::new(HashMap::from([(key.clone(), int(1))]));
+        engine.commit_changes([(key.clone(), Change::Replace(int(1)))]);
+        let keys = [key.clone()];
+        let proposal = Effect {
+            snapshot: pos(0),
+            writes: HashMap::from([(key.clone(), Value::Unit)]),
+        };
+        assert!(
+            matches!(
+                engine.attempt_static(&keys, &keys, proposal),
+                CommitOutcome::Stale
+            ),
+            "same-value overwrites invalidate the earlier snapshot before decoding its packet"
+        );
+        assert_eq!(
+            engine.watermark(),
+            &pos(1),
+            "a stale attempt consumes no tick"
+        );
+        assert_eq!(
+            engine.changes[&key].len(),
+            1,
+            "a stale attempt adds no history"
+        );
+    }
+
+    #[test]
+    fn projected_skipped_branch_leaves_no_edit() {
+        let engine = restored_edits(indoc::indoc! {r#"
+            out = test_sink()
+            t: Cell({x: Int, y: Int}) := (x=2,y=0)
+            for i in [3,4]:
+                with begin():
+                    if t.x != 0:
+                        t.y := i
+                        t.x := 0
+            out << await_final(t)
+        "#});
+        let key = acct("t");
+        assert_eq!(
+            engine.changes[&key].len(),
+            1,
+            "a skipped branch contributes no edit"
+        );
+        let Some(Value::Record(fields)) = engine.read_as_of(engine.watermark(), &key) else {
+            panic!("expected a product")
+        };
+        assert_eq!(fields["y"], int(3));
+    }
+
+    #[test]
+    fn projected_tuple_alias_uses_the_canonical_position() {
+        let engine = restored_edits(indoc::indoc! {r#"
+            out = test_sink()
+            t: Cell({Int, Int}) := (1, 2)
+            with begin():
+                t._00 := 9
+            out << await_final(t)
+        "#});
+        let key = acct("t");
+        let Change::Fields(fields) = engine.changes[&key].last_key_value().unwrap().1 else {
+            panic!("expected tuple edit")
+        };
+        assert_eq!(fields["_0"], Change::Replace(int(9)));
+    }
+
+    #[test]
+    fn projected_exact_domain_entry_retains_nested_path() {
+        let engine = restored_edits(indoc::indoc! {r#"
+            out = test_sink()
+            r: Cell(Array(2, {x: Int, y: Int})) := [(x=1,y=2), (x=3,y=4)]
+            with begin():
+                r[int_to_uint(1)]!.x := 7
+            out << await_final(r)
+        "#});
+        let Change::Entries(entries) = engine.changes[&acct("r")].last_key_value().unwrap().1
+        else {
+            panic!("expected indexed edit")
+        };
+        let Change::Fields(fields) = &entries[&Value::UInt(1)] else {
+            panic!("expected nested field edit")
+        };
+        assert_eq!(fields["x"], Change::Replace(int(7)));
+    }
+
+    #[test]
+    fn projected_history_omits_untouched_siblings() {
+        let engine = restored_edits(indoc::indoc! {r#"
+            out = test_sink()
+            stock: Cell({a: Int, b: Int}) := (a=1, b=12345678)
+            for x in [7, 9]:
+                with begin():
+                    stock.a := x
+            out << await_final(stock).a
+        "#});
+        let key = acct("stock");
+        let log = &engine.changes[&key];
+        for change in log.values() {
+            let Change::Fields(fields) = change else {
+                panic!("expected a field edit, got {change:?}")
+            };
+            assert_eq!(fields.len(), 1);
+            assert!(fields.contains_key("a"));
+        }
+        let Some(Value::Record(fields)) = engine.read_as_of(engine.watermark(), &key) else {
+            panic!("a product remains a product")
+        };
+        assert_eq!(fields["a"], Value::Int(9));
+        assert_eq!(fields["b"], Value::Int(12345678));
+    }
+
+    #[test]
+    fn projected_history_composes_dynamic_aliases_in_order() {
+        let engine = restored_edits(indoc::indoc! {r#"
+            out = test_sink()
+            m: Cell(Map(Int, Int)) := box(map([(1, 10), (2, 20)]))
+            for x in [3]:
+                with begin():
+                    m[x] := 30
+                    m[1] := 11
+                    m[3] := 31
+            out << await_final(m)
+        "#});
+        let key = acct("m");
+        let Change::Entries(edits) = engine.changes[&key].last_key_value().unwrap().1 else {
+            panic!("expected keyed edits")
+        };
+        assert_eq!(edits.keys().cloned().collect::<Vec<_>>(), [int(3), int(1)]);
+        assert_eq!(edits[&int(3)], Change::Replace(int(31)));
     }
 
     /// A store key: the variable's name tagged over the data key it holds
@@ -11166,6 +11633,7 @@ mod tests {
         assert!(matches!(
             engine.attempt_static(
                 &[key],
+                &[],
                 Effect {
                     snapshot: pos(0),
                     writes: HashMap::new()
@@ -11191,7 +11659,6 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "every static transaction read has a seed when the store opens")]
     fn restore_rejects_an_open_store_missing_a_static_read_seed() {
         let mut fixture = DispatchedStore::new(indoc::indoc! {r#"
             out = test_sink()
@@ -11226,13 +11693,17 @@ mod tests {
             "the compiled counter is seeded even after its first write"
         );
         *seed = checkpoint::encode("seed", &values);
-        breaker
+        let error = breaker
             .restore_parts(
                 &frame.state,
                 parts,
                 &checkpoint::decode::<Vec<TileGuard>>("guards", &frame.guards),
             )
-            .unwrap();
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "every static transaction read has a seed when the store opens"
+        );
     }
 
     #[test]
@@ -11372,6 +11843,7 @@ mod tests {
         assert_eq!(
             engine.attempt_static(
                 &[acct("pool")],
+                &[],
                 Effect {
                     snapshot: pos(1),
                     writes: balances(&[("pool", 99)])

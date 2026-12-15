@@ -3505,7 +3505,7 @@ fn run_passes(
         let mut expr = mut_elim::bind_sum_loop_sources(expr);
         // A mutable variable's seed and writes enter the value type its binder declares — a
         // concrete collection reaches an abstract one only through an introduction.
-        mut_elim::prepare_mutable_writes(&mut expr);
+        mut_elim::prepare_mutable_writes(&mut expr, &root_cells);
         transact_phase::run(expr, &root_cells)
     })
     .map_err(|error| blame.unsupported(error, None))?;

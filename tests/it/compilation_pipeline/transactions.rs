@@ -7214,3 +7214,242 @@ fn a_clause_naming_a_write_the_body_never_makes() {
     "#};
     check_scalar(code, Value::Int(7));
 }
+
+/// The transaction of the acceptance case, ending in `{tail}`: it writes `m[1]`, reads it back,
+/// replaces `m`, looks up the key the replacement lacks, and writes two keys of the replacement.
+fn delta_round_trip(tail: &str) -> String {
+    formatdoc! {r#"
+        def or_zero(o: Option(Int)) => Int:
+            match o:
+                case Option::some(v):
+                    v
+                case Option::none:
+                    0
+        m: Cell(Map(Int, Int)) := box(map([(1, 10), (2, 20)]))
+        seen: Cell(Int) := 0
+        gone: Cell(Int) := 1
+        for r in [1]:
+            with begin():
+                m[1] := 11
+                seen := or_zero(m[1])
+                m := box(map([(2, 200), (3, 300)]))
+                gone := or_zero(m[1])
+                m[3] := 301
+                m[4] := 400
+        {tail}
+    "#}
+}
+
+/// A lookup reads the transaction's own keyed write, a lookup after a whole write misses the key
+/// the replacement lacks, and the keyed writes after the replacement apply to it.
+#[test]
+fn a_delta_reads_its_writes_and_replaces_the_map() {
+    let m = final_mut_var_value(&delta_round_trip("await_final(m)"));
+    assert_eq!(map_entries_int(&m), vec![(2, 200), (3, 301), (4, 400)]);
+    assert_eq!(
+        final_mut_var_value(&delta_round_trip("await_final(seen)")),
+        Value::Int(11)
+    );
+    assert_eq!(
+        final_mut_var_value(&delta_round_trip("await_final(gone)")),
+        Value::Int(0)
+    );
+}
+
+/// A lookup that a function's `match` scrutinizes, in a function two blocks call, as `take`
+/// in `.claude/skills/cambra-coding/examples/inventory_service.cambra` is: inlining and the
+/// `match` copy the rewritten lookup, and each copy reads its own block's delta. The second
+/// block writes the key before the call, so its lookup reads that write rather than the
+/// snapshot. Each block touches its own key, so every commit order gives the same map.
+#[test]
+fn a_lookup_in_a_function_two_blocks_call_reads_each_blocks_delta() {
+    let value = final_mut_var_value(indoc! {r#"
+        m: Cell(Map(Int, Int)) := box(map([(1, 1), (2, 0)]))
+        last: Cell(Int) := 0
+        def take(k: Int) => Int:
+            match m[k]:
+                case Option::some(n):
+                    if n > 0:
+                        m[k] := n - 1
+                        last := k
+                        n - 1
+                    else:
+                        0 - 1
+                case Option::none:
+                    0 - 2
+        taken: Feed(_)
+        for k in [1, 1]:
+            r = with begin():
+                take(k)
+            taken << r
+        for k in [2]:
+            r = with begin():
+                m[k] := 3
+                take(k)
+            taken << r
+        await_final(m)
+    "#});
+    assert_eq!(map_entries_int(&value), vec![(1, 0), (2, 2)]);
+}
+
+/// A whole write under a condition between two keyed writes: where the condition holds, the
+/// keyed write after it applies to the replacement; where it does not, both apply to the snapshot.
+#[rstest]
+#[case::taken(2, vec![(5, 55), (9, 90)])]
+#[case::skipped(1, vec![(1, 11), (2, 20), (5, 55)])]
+fn a_conditional_whole_write_between_keyed_writes(
+    #[case] r: i64,
+    #[case] expected: Vec<(i64, i64)>,
+) {
+    let value = final_mut_var_value(&formatdoc! {r#"
+        m: Cell(Map(Int, Int)) := box(map([(1, 10), (2, 20)]))
+        for r in [{r}]:
+            with begin():
+                m[1] := 11
+                if r > 1:
+                    m := box(map([(9, 90)]))
+                m[5] := 55
+        await_final(m)
+    "#});
+    assert_eq!(map_entries_int(&value), expected);
+}
+
+/// Two maps and a scalar in one transaction, a key written twice, a branch, and a lookup of an
+/// earlier write in the same transaction.
+#[rstest]
+#[case::balances("await_final(balances)", vec![(1, 101), (2, 202), (3, 101)])]
+#[case::limits("await_final(limits)", vec![(1, 101), (2, 60)])]
+fn a_mixed_transaction_writes_two_maps_and_a_scalar(
+    #[case] tail: &str,
+    #[case] expected: Vec<(i64, i64)>,
+) {
+    let source = |tail: &str| {
+        formatdoc! {r#"
+            balances: Cell(Map(Int, Int)) := box(map([(1, 10), (2, 20), (3, 30)]))
+            limits: Cell(Map(Int, Int)) := box(map([(1, 50), (2, 60)]))
+            count: Cell(Int) := 0
+            for k in [1, 2]:
+                with begin():
+                    count := count + 1
+                    balances[k] := k * 100
+                    balances[k] := k * 100 + count
+                    if k == 1:
+                        limits[k] := match balances[k]:
+                            case Option::some(v): v
+                            case Option::none: 0
+                        balances[3] := k + 100
+            {tail}
+        "#}
+    };
+    assert_eq!(
+        map_entries_int(&final_mut_var_value(&source(tail))),
+        expected
+    );
+    assert_eq!(
+        final_mut_var_value(&source("await_final(count)")),
+        Value::Int(2)
+    );
+}
+
+/// A whole read of a map after a keyed write in the same transaction reads the write: `sum(m)`
+/// sums the snapshot with the write applied.
+#[test]
+fn a_whole_read_after_a_keyed_write_reads_the_write() {
+    check_tile(
+        indoc! {r#"
+            m: Cell(Map(Int, Int)) := box(map([(1, 10), (2, 20)]))
+            n: Cell(Int) := 0
+            for x in [3, 4]:
+                with begin():
+                    m[x] := 7
+                    n := n + sum(m)
+            await_final(n)
+        "#},
+        Tile::Scalar(ColumnValue::Ints(vec![(10 + 20 + 7) + (10 + 20 + 7 + 7)])),
+    );
+}
+
+/// Two writers contend on one map: each read-modify-writes key `0` and puts a key of its own.
+/// Each pull one writer commits and the other goes stale and retries at the advanced frontier
+/// (`sustained_contention_conserves_pool`), so a retry's delta is computed again from the
+/// snapshot it retries at. A delta kept from the stale attempt would lose an increment.
+#[test]
+fn contending_deltas_retry_from_the_new_snapshot() {
+    let value = final_mut_var_value(indoc! {r#"
+        def or_zero(o: Option(Int)) => Int:
+            match o:
+                case Option::some(v):
+                    v
+                case Option::none:
+                    0
+        m: Cell(Map(Int, Int)) := box(map([(0, 0)]))
+        for r in [1, 2, 3, 4, 5]:
+            with begin():
+                m[0] := or_zero(m[0]) + 1
+                m[r] := r
+        for r in [6, 7, 8, 9, 10]:
+            with begin():
+                m[0] := or_zero(m[0]) + 1
+                m[r] := r
+        await_final(m)
+    "#});
+    let mut expected = vec![(0, 10)];
+    expected.extend((1..=10).map(|k| (k, k)));
+    assert_eq!(map_entries_int(&value), expected);
+}
+
+/// A map whose values are lists takes a keyed write of a boxed list: the delta's `insert` puts a
+/// collection-valued binding into a map held as one value (`FunctionDef::apply_tile`).
+#[test]
+fn a_keyed_write_of_a_list_into_a_map_of_lists() {
+    check_scalar(
+        indoc! {r#"
+            m: Cell(Map(Int, List(Int))) := box(map([(1, box([5]))]))
+            for k in [2]:
+                with begin():
+                    m[k] := box([1, 2])
+            sum([sum(r) for r in await_final(m)])
+        "#},
+        Value::Int(8),
+    );
+}
+
+/// A lookup at a mutable-variable key reads the key's value after the transaction's own write.
+#[test]
+fn a_lookup_at_a_mutable_variable_key() {
+    check_scalar(
+        indoc! {r#"
+            def or_zero(o: Option(Int)) => Int:
+                match o:
+                    case Option::some(v):
+                        v
+                    case Option::none:
+                        0
+            m: Cell(Map(Int, Int)) := box(map([(1, 10), (2, 20)]))
+            n: Cell(Int) := 0
+            acc: Cell(Int) := 0
+            for r in [1, 2]:
+                with begin():
+                    n := n + 1
+                    m[n + 2] := n
+                    acc := acc + or_zero(m[n])
+            await_final(acc)
+        "#},
+        Value::Int(30),
+    );
+}
+
+/// A keyed write at a mutable-variable key outside a transaction, over an induction map: the
+/// `insert` it desugars to takes the key's value (`mut_elim::prepare_mutable_writes`).
+#[test]
+fn a_keyed_write_at_a_mutable_variable_key_in_a_loop() {
+    let value = final_mut_var_value(indoc! {r#"
+        n: Mut(Int) := 0
+        m: Mut(Map(Int, Int)) := box(map([(0, 0)]))
+        for r in [5, 6]:
+            n := n + 1
+            m[n] := r
+        m
+    "#});
+    assert_eq!(map_entries_int(&value), vec![(0, 0), (1, 5), (2, 6)]);
+}

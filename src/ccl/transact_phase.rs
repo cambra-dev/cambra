@@ -3682,7 +3682,10 @@ fn txn_keys(
         .filter(|k| set.may_include(&Capability::Causes(Effect::WriteCell((**k).clone().into()))))
         .map(|k| (*k).clone())
         .collect();
-    let read_by_block = free_reads(block);
+    let mut read_by_block = free_reads(block);
+    // A projected write keeps its siblings from the snapshot. Its conflict
+    // footprint remains the whole cell, even for an unconditional insertion.
+    read_by_block.extend(crate::ccl::mut_elim::projected_roots(block));
     let reads = keys
         .iter()
         .filter(|k| {
@@ -3852,7 +3855,7 @@ fn build_writer(
         .collect();
     let mut walk = WriterWalk::new(env, feed_counter, Some(&allowed_writes), writes, declared);
     let mut kept = Vec::new();
-    walk.walk(site.block, &mut kept);
+    walk.transaction(site.block, &mut kept);
     if let Some(value) = &site.value
         && let Some(tag) = &value.commits_on
     {

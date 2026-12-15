@@ -1466,7 +1466,7 @@ fn normalize_bare_write(
 }
 
 /// View each value a mutable variable takes — its seed and every whole-variable write — at
-/// the value type its binder declares, and rebuild projected writes as whole-value writes.
+/// the value type its binder declares. Keep transaction paths for the writer walk.
 ///
 /// A concrete collection is a value of an abstract collection type only through an
 /// introduction: entering a sum is a term and not a subtyping edge
@@ -1474,8 +1474,8 @@ fn normalize_bare_write(
 /// `Mut(Map(𝐾, 𝑉), _)` holds the abstract map, whose key domain grows with every write,
 /// while its seed names one key domain — so the seed reaches the mutable variable's type through
 /// [`Builtin::Box`]. A write `m := box(…)` names one key domain the same way. A keyed write
-/// needs no whole-value restatement: `rewrite_projected_writes` builds its `insert` at the
-/// variable's type. The history phases consume only whole-value writes.
+/// already has an entry of the declared type. Ordinary writes rebuild the root here.
+/// Transaction writers retain the path alongside their typed read-after-write expression.
 ///
 /// A seed built by a conditional still realizes — the fan-out acts on the inner,
 /// multi-candidate sum — while the introduction that states the mutable variable's type stands
@@ -1490,11 +1490,11 @@ fn normalize_bare_write(
 /// sum takes its seed field by field, so `(a=5, b=box(m))` against `{a: Int, b: Map(𝐾, 𝑉)}`
 /// restates `b`'s introduction at the field's sum. A value that is not a product literal is
 /// bound once and rebuilt from its projections.
-pub fn prepare_mutable_writes(expr: &mut Expr) {
+pub fn prepare_mutable_writes(expr: &mut Expr, cells: &HashSet<Name>) {
     let mut value_tys: HashMap<Name, Type> = HashMap::new();
     collect_mut_value_types(expr, &mut value_tys);
     view_values_at(expr, &value_tys);
-    rewrite_projected_writes(expr, &value_tys);
+    rewrite_projected_writes(expr, &value_tys, cells);
 }
 
 fn view_values_at(expr: &mut Expr, value_tys: &HashMap<Name, Type>) {
@@ -1658,13 +1658,18 @@ fn collect_mut_value_types(expr: &Expr, out: &mut HashMap<Name, Type>) {
 }
 
 /// Rebuild the value of each projected write from the current value of its root.
-fn rewrite_projected_writes(expr: &mut Expr, value_tys: &HashMap<Name, Type>) {
-    expr.walk_children_mut(&mut |c| rewrite_projected_writes(c, value_tys));
+fn rewrite_projected_writes(
+    expr: &mut Expr,
+    value_tys: &HashMap<Name, Type>,
+    cells: &HashSet<Name>,
+) {
+    expr.walk_children_mut(&mut |c| rewrite_projected_writes(c, value_tys, cells));
     let write_id = expr.node_id();
     let TypedExprNode::MutWrite { place, value } = &mut expr.node else {
         return;
     };
-    if place.is_whole() {
+    // The writer needs the evaluated path as well as the new value.
+    if place.is_whole() || cells.contains(&place.root) {
         return;
     }
     let _g = provenance::enter(
@@ -3563,6 +3568,9 @@ struct Arm {
 /// itself and puts each under its own first-match predicate as it is left
 /// ([`walk_case`](Self::walk_case)).
 pub(crate) struct WriterWalk<'a> {
+    // Each projected root collects one gated edit per source write. These
+    // branch-local values leave the writer in the decision, never as replies.
+    edit_slots: HashMap<Name, Name>,
     /// What each name the walk resolves holds where it stands.
     env: HashMap<Name, Expr>,
     /// The variables written on some paths that the block does not read, so no snapshot stands
@@ -3591,7 +3599,147 @@ pub(crate) struct WriterWalk<'a> {
     declared: &'a Declared,
 }
 
+pub(crate) fn projected_roots(block: &Expr) -> HashSet<Name> {
+    fn visit(expr: &Expr, roots: &mut HashSet<Name>) {
+        if let TypedExprNode::MutWrite { place, .. } = &expr.node
+            && !place.is_whole()
+        {
+            roots.insert(place.root.clone());
+        }
+        expr.walk_children(|c| visit(c, roots));
+    }
+    let mut roots = HashSet::new();
+    visit(block, &mut roots);
+    roots
+}
+
+fn edit_record(entries: Vec<(Label, Expr)>) -> Expr {
+    let ty = Type::record(
+        entries
+            .iter()
+            .map(|(key, value)| (key.clone(), value.ty.clone()))
+            .collect(),
+    );
+    Expr::new(TypedExprNode::Record(RecordEntry::minted(entries))).with_ty(ty)
+}
+
+/// A typed edit contains the concrete operands of one assignment. Its leaf
+/// is always a replacement, including when a map entry is newly inserted.
+fn edit_path(path: &[crate::ccl::place::Projection], value: Expr) -> Expr {
+    use crate::ccl::place::Projection;
+    let mut edit = edit_record(vec![(Label::fixed("replace"), value)]);
+    for step in path.iter().rev() {
+        edit = match step {
+            Projection::Field { key, .. } => {
+                let field = match key {
+                    ProjKey::Field(label) => label.clone(),
+                    ProjKey::Index(i) => Label::new(format!("_{i}")),
+                };
+                edit_record(vec![(
+                    Label::fixed("field"),
+                    edit_record(vec![(field, edit)]),
+                )])
+            }
+            Projection::Index(index) => edit_record(vec![
+                (Label::fixed("index"), index.as_ref().duplicate()),
+                (Label::fixed("edit"), edit),
+            ]),
+        };
+    }
+    edit
+}
+
 impl<'a> WriterWalk<'a> {
+    pub(crate) fn transaction(&mut self, block: Expr, kept: &mut Vec<Kept>) {
+        let roots = projected_roots(&block);
+        for root in self
+            .writes
+            .iter()
+            .map(|(name, _)| name)
+            .filter(|name| roots.contains(*name))
+            .cloned()
+        {
+            self.edit_slots.insert(root, Name::fresh("__edit"));
+        }
+        self.walk(block, kept);
+    }
+
+    fn edit_write(
+        &mut self,
+        mut place: Place,
+        mut value: Expr,
+        site: StmtSite,
+        kept: &mut Vec<Kept>,
+    ) -> (Name, Occurrence, Expr) {
+        let name = place.root.clone();
+        let Some(slot) = self.edit_slots.get(&name).cloned() else {
+            assert!(
+                place.is_whole(),
+                "only transaction cells retain projections at the writer walk"
+            );
+            return (
+                name,
+                place.occurrence,
+                Subst::discharge_env_in_place(value, &self.env, crate::ccl::Ids::Fresh),
+            );
+        };
+        let mut bind = |operand: &mut Expr| {
+            let mut reads = Vec::new();
+            name_projection_operand(operand, &mut reads);
+            for (binder, init) in reads {
+                let v = Subst::discharge_env_in_place(init, &self.env, crate::ccl::Ids::Fresh);
+                kept.push(Kept::Let(None, binder, v));
+            }
+            let v = Subst::discharge_env_in_place(
+                std::mem::take(operand),
+                &self.env,
+                crate::ccl::Ids::Fresh,
+            );
+            *operand = bind_value(kept, &name, Occurrence::mint(), v);
+        };
+        for index in place.indices_mut() {
+            bind(index);
+        }
+        bind(&mut value);
+        // Product selection accepts several spellings of a tuple position.
+        // Canonicalize only on tuples. A record named "_00" keeps its label.
+        let mut ty = self.written_ty(&name);
+        let depth = place.path.len();
+        for (i, step) in place.path.iter_mut().enumerate() {
+            use crate::ccl::place::Projection;
+            let base = ty.read_value_type().peel_refinements();
+            match step {
+                Projection::Field { key, .. } => {
+                    let (position, child) = base
+                        .product_field(key)
+                        .expect("a typed transaction path selects an existing field");
+                    if matches!(base, Type::Tuple(_)) {
+                        *key = ProjKey::Index(position);
+                    }
+                    ty = child.clone();
+                }
+                Projection::Index(_) if i + 1 < depth => {
+                    ty = base
+                        .codomain()
+                        .expect("a nonterminal entry has a known codomain");
+                }
+                Projection::Index(_) => {}
+            }
+        }
+        let edit = edit_path(&place.path, value.duplicate());
+        let row = edit.ty.clone();
+        self.feed(slot, FeedValue::new(edit, row), site, 0, None);
+        if !place.is_whole() {
+            let root = self
+                .env
+                .get(&name)
+                .expect("a projected transaction write reads its root")
+                .duplicate();
+            value = update_at_path(root, place.path.into_iter(), value);
+        }
+        (name, place.occurrence, value)
+    }
+
     pub(crate) fn new(
         env: HashMap<Name, Expr>,
         feed_counter: &'a mut usize,
@@ -3600,6 +3748,7 @@ impl<'a> WriterWalk<'a> {
         declared: &'a Declared,
     ) -> Self {
         WriterWalk {
+            edit_slots: HashMap::new(),
             env,
             held_as_taps: HashSet::new(),
             written: Vec::new(),
@@ -3723,15 +3872,9 @@ impl<'a> WriterWalk<'a> {
                         self.walk_case(branches, kept, None);
                         self.walk_chain(*body, kept)
                     }
-                    TypedExprNode::MutWrite {
-                        place:
-                            Place {
-                                root: name,
-                                occurrence: name_occurrence,
-                                ..
-                            },
-                        value,
-                    } => {
+                    TypedExprNode::MutWrite { place, value } => {
+                        let (name, name_occurrence, value) =
+                            self.edit_write(place, *value, site, kept);
                         // A block's writes target the variables its caller recorded, the
                         // only ones its write set holds: a write to any other name would
                         // be dropped from the decision.
@@ -3740,11 +3883,6 @@ impl<'a> WriterWalk<'a> {
                                 .is_none_or(|allowed| allowed.contains(&name)),
                             "writer walk: a write to `{name}`, which the writer's write set \
                              does not hold, would be dropped from the decision"
-                        );
-                        let value = Subst::discharge_env_in_place(
-                            *value,
-                            &self.env,
-                            crate::ccl::Ids::Fresh,
                         );
                         self.named_at.insert(name.clone(), name_occurrence.id());
                         let value = bind_value(kept, &name, name_occurrence, value);
@@ -4533,12 +4671,40 @@ impl<'a> WriterWalk<'a> {
                 (name.field_key(), value, fire.duplicate(), declared.clone())
             })
             .collect();
+        let mut changes = Vec::new();
+        for (root, _) in &self.writes {
+            let Some(slot) = self.edit_slots.get(root) else {
+                continue;
+            };
+            let mut edits = Vec::new();
+            self.feeds.retain(|f| {
+                if f.defer != *slot {
+                    return true;
+                }
+                edits.push(crate::ccl::ccl_utils::tap_gated(
+                    f.fire.duplicate(),
+                    f.value.value.duplicate(),
+                    f.value.row.clone(),
+                ));
+                false
+            });
+            let ty = Type::Tuple(edits.iter().map(|v| v.ty.clone()).collect());
+            changes.push((root.field_key(), Expr::tuple(edits).with_ty(ty)));
+        }
         let taps: Vec<(Label, FeedValue, Expr)> = self
             .feeds
             .iter()
             .map(|f| (f.field.clone(), f.value.duplicate(), f.fire.duplicate()))
             .collect();
         let mut decision = crate::ccl::ccl_utils::writer_decision(&writes, &taps);
+        if !changes.is_empty() {
+            let TypedExprNode::Record(fields) = decision.node else {
+                unreachable!("a writer decision is a record")
+            };
+            let mut entries: Vec<_> = fields.into_iter().map(|e| (e.label, e.value)).collect();
+            entries.push((crate::ccl::F_EDITS, edit_record(changes)));
+            decision = edit_record(entries);
+        }
         for entry in kept.into_iter().rev() {
             decision = entry.wrap(decision);
         }
