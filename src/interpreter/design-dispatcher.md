@@ -96,7 +96,9 @@ announced everything.
 
 The first poll also publishes each breaker's retained output through its consumer. A transaction
 store with concrete seeds constructs its opening snapshot when subscribed and installs it when
-the fan-out attaches its cycle. A store with seed inputs opens when their deliveries settle.
+the fan-out attaches its cycle.
+Each [transaction writer](design-operators.md#ready-transaction-decisions)
+starts when its own input and output cells have their seeds.
 A new plan has fresh publication records. Its leaf deliveries exclude released work and its
 fan-out slots announce inherited completion even where the rows have been reclaimed.
 
@@ -136,8 +138,9 @@ the same seeds on separate subscriptions. Transaction drivers sample the committ
 under its original source position when its transaction commits.
 
 A transaction driver subscribes to its source and to the store. A source change exposes new
-items. Opening the store supplies the first snapshot. The proposal writer reads the body and
-driver, and the store validates proposals under its own lock.
+items. The store supplies the first snapshot once the cells the writer reads or writes have
+their initial values. The proposal writer reads the body and driver, and the store validates
+proposals under its own lock.
 
 A live collection inside a record or a nested row reaches its reader once that row is whole
 ([A widened push](#a-widened-push)).
@@ -325,9 +328,9 @@ The transaction store publishes its clock, reply regions, writer decisions and o
 closures independently. Decision position zero announces the initial snapshot. Position `s+1`
 announces the result of proposal step `s`, including a rejection that allocates no commit tick.
 The driver checks the step, item and snapshot and retries only with a newer visible snapshot.
-A final-value output closes once every possible writer of that key has finished.
-The driver and the final reader pull the same store tile. The driver samples its cells at
-the snapshot tick. The final reader takes the settled value of its cell.
+A final-value output closes once its cell has an initial value and every possible writer of
+the cell has finished. The driver and the final reader pull the same store tile. The driver
+samples its cells at the snapshot tick. The final reader takes the settled value of its cell.
 
 A reader subscribes to a view of the store fan-out. Its slot records both the port that wakes
 it and the release it contributes to reclamation. A decision wakes only slots for that writer.

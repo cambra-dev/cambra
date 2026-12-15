@@ -1290,6 +1290,9 @@ impl StoreOutput {
         let end = closures.at(0);
         match self {
             Self::Decisions(writer) if !end.terminal && !state.writer_terminal[*writer] => {
+                if !store.ready(*writer, &state.engine.seed) {
+                    return tiling.empty_guard();
+                }
                 // Zero makes the initial snapshot available. Each proposal step
                 // advances this prefix once, including retries with no commit tick.
                 let last = decision_position(attempts[*writer].as_ref().map(|a| a.step));
@@ -1386,44 +1389,55 @@ impl BreakingProducer for CommitProducer {
     }
 }
 impl CommitProducer {
+    /// Whether every cell that `writer` reads or writes has its seed. A reply tap needs no seed.
+    ///
+    /// At startup, decision position zero and the first attempt in
+    /// [`TransactDriverProducer::advance`] require the same cells. The driver reads
+    /// each snapshot value and checks the seeds of its write-only targets separately.
+    fn ready(&self, writer: usize, seed: &HashMap<Value, Value>) -> bool {
+        self.writer_reads[writer]
+            .iter()
+            .chain(&self.writer_write_keys[writer])
+            .all(|key| seed.contains_key(key) || self.taps.iter().any(|tap| &tap.key == key))
+    }
+
     /// Validate each new proposal once, against the snapshot its writer actually read.
     fn validate_ready(&self, guard: &TileGuard) {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.open_store(&mut state) {
-            let TileGuard::Function(FunctionGuard::Domain(keys)) = guard else {
-                unreachable!("the store's input guard names writer indices")
-            };
-            let n = uint_of_row(state.writer_producers.len());
-            let bounds = keys.as_uint_range();
-            let first = bounds.as_ref().map_or(0, |r| *r.start());
-            let end = bounds
-                .as_ref()
-                .map_or(n, |r| r.end().saturating_add(1).min(n));
-            for writer in (first..end).filter(|k| keys.contains(&Value::UInt(*k))) {
-                let writer = usize::try_from(writer).expect("a writer index fits usize");
-                if let Some((_, output)) = state.finished.iter().find(|(k, _)| *k == writer) {
-                    let keys = output
-                        .get(output.tiling().universal_guard())
-                        .level_statement();
-                    let tap = self
-                        .taps
-                        .iter()
-                        .find(|tap| self.writer_write_keys[writer].contains(&tap.key))
-                        .expect("only writers with replies publish finished source positions");
-                    tap.progress.include(&keys);
-                }
-                let decisions = self.take(&mut state, writer);
-                if !decisions.is_empty() {
-                    self.commit_ready(&mut state, writer, decisions);
-                }
+        state.install_seeds();
+        let TileGuard::Function(FunctionGuard::Domain(keys)) = guard else {
+            unreachable!("the store's input guard names writer indices")
+        };
+        let n = uint_of_row(state.writer_producers.len());
+        let bounds = keys.as_uint_range();
+        let first = bounds.as_ref().map_or(0, |r| *r.start());
+        let end = bounds
+            .as_ref()
+            .map_or(n, |r| r.end().saturating_add(1).min(n));
+        for writer in (first..end).filter(|k| keys.contains(&Value::UInt(*k))) {
+            let writer = usize::try_from(writer).expect("a writer index fits usize");
+            if let Some((_, output)) = state.finished.iter().find(|(k, _)| *k == writer) {
+                let keys = output
+                    .get(output.tiling().universal_guard())
+                    .level_statement();
+                let tap = self
+                    .taps
+                    .iter()
+                    .find(|tap| self.writer_write_keys[writer].contains(&tap.key))
+                    .expect("only writers with replies publish finished source positions");
+                tap.progress.include(&keys);
             }
-            let tile = self.render_store(&mut state);
-            state.breaker.publish(tile);
-            self.publish_replies(&state);
+            let decisions = self.take(&mut state, writer);
+            if !decisions.is_empty() {
+                self.commit_ready(&mut state, writer, decisions);
+            }
         }
+        let tile = self.render_store(&mut state);
+        state.breaker.publish(tile);
+        self.publish_replies(&state);
     }
 
     fn complete_in_state(&self, state: &CommitState) -> TileGuard {
@@ -2288,6 +2302,9 @@ pub fn proposal_stream_tiling(
     Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::Record(fields))
 }
 
+/// The keys of one declared cell, each with its initializer or its subscription.
+type CellSeed<T> = Vec<(Value, T)>;
+
 /// A commit operator over a multi-key store `Position ⇀ (Key ⇀ Value)`,
 /// fed by `n_writers` concurrent writers.
 ///
@@ -2309,8 +2326,8 @@ pub struct CommitOperator {
     /// `seed_ops`.
     seed: HashMap<Value, Value>,
     /// Each variable's tick-zero value is an ordinary dataflow input. A literal
-    /// is constant. A computed initializer must settle before the store opens.
-    seed_ops: Vec<(Value, std::sync::Arc<dyn TileOperator>)>,
+    /// is constant. A computed initializer supplies its key once the value settles.
+    seed_ops: Vec<CellSeed<std::sync::Arc<dyn TileOperator>>>,
     base: OperatorBase,
     writer_inputs: Vec<CycleSlot<dyn TileOperator>>,
     finished_inputs: Vec<CycleSlot<dyn TileOperator>>,
@@ -2359,6 +2376,20 @@ impl CommitOperator {
     /// one value per variable, including for empty collections.
     pub fn with_seed_ops(
         seed_ops: Vec<(Value, std::sync::Arc<dyn TileOperator>)>,
+        values: HashMap<SmolStr, Tiling>,
+        writer_reads: Vec<Vec<Value>>,
+        writer_write_keys: Vec<Vec<Value>>,
+    ) -> Self {
+        Self::with_seed_cells(
+            seed_ops.into_iter().map(|seed| vec![seed]).collect(),
+            values,
+            writer_reads,
+            writer_write_keys,
+        )
+    }
+
+    pub(crate) fn with_seed_cells(
+        seed_ops: Vec<CellSeed<std::sync::Arc<dyn TileOperator>>>,
         values: HashMap<SmolStr, Tiling>,
         writer_reads: Vec<Vec<Value>>,
         writer_write_keys: Vec<Vec<Value>>,
@@ -2412,7 +2443,7 @@ impl TileOperator for CommitOperator {
     impl_operator_base!();
 
     fn visit_inputs(&self, visit: &mut dyn FnMut(InputEdgeSpec<'_>)) {
-        for (key, op) in &self.seed_ops {
+        for (key, op) in self.seed_ops.iter().flatten() {
             visit(value_keyed(key.to_string(), &**op));
         }
         // A writer arrives through its slot after this store was built, which is
@@ -2433,21 +2464,38 @@ impl TileOperator for CommitOperator {
     ) -> Box<dyn TileProducer> {
         let consumer = shared_consumer(consumer);
 
-        // A seed stays subscribed rather than being drained here: it is ordinary dataflow, so a
-        // seed computed from a loop settles over as many pulls as that loop takes, and the
-        // pull it settles on is the one that opens the store. Draining at subscribe
-        // instead bounds a program by how far its seed's input can advance before the
-        // runtime has started ([`InductionStore::subscribe`] says the same). As a pipeline
-        // breaker the store reads its seeds as its input 0, before any writer's: each seed is
-        // subscribed behind an entry that wakes the store when its seed changes.
+        // A missing provider is a malformed plan. A loop can take several pulls to settle
+        // its value, so this store and InductionStore keep seed providers subscribed.
+        // Each provider wakes the store through its seed entry when its value arrives.
+        assert!(
+            self.writer_reads
+                .iter()
+                .flatten()
+                .all(|key| self.seed.contains_key(key)
+                    || self.seed_ops.iter().flatten().any(|(k, _)| k == key)),
+            "every static transaction read has a seed provider"
+        );
+        assert!(
+            self.writer_write_keys.iter().flatten().all(|key| self
+                .taps
+                .iter()
+                .any(|tap| &tap.key == key)
+                || self.seed.contains_key(key)
+                || self.seed_ops.iter().flatten().any(|(k, _)| k == key)),
+            "every transaction write targets a cell with a seed provider or a reply tap"
+        );
         let mut seed_placements = Vec::new();
         let seed_producers = self
             .seed_ops
             .iter()
-            .map(|(key, op)| {
-                let (seed, placement) = subscribe_seed(op, cx);
-                seed_placements.push(placement);
-                (key.clone(), seed)
+            .map(|cell| {
+                cell.iter()
+                    .map(|(key, op)| {
+                        let (seed, placement) = subscribe_seed(op, cx);
+                        seed_placements.push(placement);
+                        (key.clone(), seed)
+                    })
+                    .collect()
             })
             .collect();
         // A writer is the store's input as a pipeline breaker, so it is subscribed behind an
@@ -2515,26 +2563,23 @@ impl TileOperator for CommitOperator {
                 consumed: vec![0; n],
                 writer_terminal: vec![false; n],
                 attempts: vec![None; n],
-                seed: self.seed.clone(),
+                engine: CommitEngine::new(self.seed.clone()),
                 seed_producers,
-                engine: None,
                 breaker: BreakerState::default(),
                 #[cfg(debug_assertions)]
                 reported_closed: std::collections::HashSet::new(),
             }),
         };
-        // A concrete seed is readable before a writer can issue its first attempt.
-        {
+        // A writer with no cell dependencies needs no seed delivery to start.
+        if self.seed_ops.is_empty() || (0..n).any(|writer| producer.ready(writer, &self.seed)) {
             let mut state = producer
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.seed_producers.is_empty() {
-                assert!(producer.open_store(&mut state));
-                let tile = producer.render_store(&mut state);
-                state.breaker.publish(tile);
-                producer.publish_replies(&state);
-            }
+
+            let tile = producer.render_store(&mut state);
+            state.breaker.publish(tile);
+            producer.publish_replies(&state);
         }
         Box::new(producer)
     }
@@ -2570,21 +2615,12 @@ struct CommitState {
     /// Per writer, how many proposal-stream steps have already been processed.
     consumed: Vec<u64>,
     /// Per writer, whether its proposal stream is terminal (the writer has
-    /// finished all its transactions). The store is terminal — fully decided,
-    /// no more commits coming — once every writer is.
+    /// finished all its transactions). Store completion also requires all seeds.
     writer_terminal: Vec<bool>,
     attempts: Vec<Option<crate::interpreter::StoreAttempt>>,
-    /// The concrete part of the tick-0 state, which `seed_producers` completes. Emptied once
-    /// the store opens, since the engine holds the seed from then on.
-    seed: HashMap<Value, Value>,
-    /// Per scalar key, the stream giving its value before any commit.
-    seed_producers: Vec<(Value, Box<dyn TileProducer>)>,
-    /// The store's state, `None` until every key's seed has arrived.
-    ///
-    /// A store holds one value per key before any commit and is seeded once, so it opens
-    /// only when the whole seed is in hand — a key whose own seed settles later would
-    /// otherwise stand at no value at all, and nothing asks again.
-    engine: Option<CommitEngine>,
+    /// The projections of each cell stay subscribed until all of them have a value.
+    seed_producers: Vec<CellSeed<Box<dyn TileProducer>>>,
+    engine: CommitEngine,
     /// What the store keeps to run as a pipeline breaker.
     breaker: BreakerState,
     /// Every key a render has reported in `closed_keys`, for the check that no commit
@@ -2602,14 +2638,34 @@ fn record_field<'a>(fields: &'a HashMap<SmolStr, Tile>, name: &str) -> &'a Tile 
     }
 }
 
-impl CommitProducer {
-    /// The store's state, which every path past the seed check at the head of
-    /// [`get_impl`](TileProducer::get_impl) has already opened.
-    fn open_engine<'a>(&self, state: &'a mut CommitState) -> &'a mut CommitEngine {
-        state
-            .engine
-            .as_mut()
-            .expect("the store is open past the seed check at the head of the pull")
+impl CommitState {
+    fn install_seeds(&mut self) {
+        for cell in &mut self.seed_producers {
+            if cell
+                .iter()
+                .all(|(key, _)| self.engine.seed.contains_key(key))
+            {
+                continue;
+            }
+            // Keep each projection live until the whole cell can enter the snapshot.
+            let values = cell
+                .iter()
+                .map(|(_, producer)| seed_value(&producer.get(producer.tiling().universal_guard())))
+                .collect::<Option<Vec<_>>>();
+            if let Some(values) = values {
+                for ((key, producer), value) in cell.iter_mut().zip(values) {
+                    self.engine.seed.insert(key.clone(), value);
+                    producer.release(producer.tiling().universal_guard());
+                }
+            }
+        }
+    }
+
+    fn seeded(&self) -> bool {
+        self.seed_producers
+            .iter()
+            .flatten()
+            .all(|(key, _)| self.engine.seed.contains_key(key))
     }
 }
 
@@ -2640,9 +2696,7 @@ impl TileProducer for CommitProducer {
         let state = &mut *state_guard;
 
         ProducerStateInfo::holding(
-            state.engine.as_ref().map_or(0, CommitEngine::held_values)
-                + state.seed.len()
-                + self.taps.iter().map(|tap| tap.held()).sum::<usize>(),
+            state.engine.held_values() + self.taps.iter().map(|tap| tap.held()).sum::<usize>(),
         )
     }
 
@@ -2703,13 +2757,13 @@ impl TileProducer for CommitProducer {
                  got {other:?}"
             ),
         };
-        if let Some(engine) = &mut state.engine
-            && let Some(through) = engine
-                .decided_positions
-                .iter()
-                .take_while(|tick| pred.contains(tick.value()))
-                .last()
-                .cloned()
+        let engine = &mut state.engine;
+        if let Some(through) = engine
+            .decided_positions
+            .iter()
+            .take_while(|tick| pred.contains(tick.value()))
+            .last()
+            .cloned()
         {
             engine.gc_released_prefix(&through);
         }
@@ -2731,49 +2785,13 @@ impl CommitProducer {
         for (_, output) in &state.finished {
             visit("finished", &**output);
         }
-        for (key, seed) in &state.seed_producers {
+        for (key, seed) in state.seed_producers.iter().flatten() {
             visit(&format!("seed {key}"), &**seed);
         }
     }
 }
 
 impl CommitProducer {
-    fn assert_seeded_reads(&self, seed: &HashMap<Value, Value>) {
-        assert!(
-            self.writer_reads
-                .iter()
-                .flatten()
-                .all(|key| seed.contains_key(key)),
-            "every static transaction read has a seed when the store opens"
-        );
-    }
-
-    fn open_store(&self, state: &mut CommitState) -> bool {
-        if state.engine.is_none() {
-            let mut seed = state.seed.clone();
-            let mut resolved = 0;
-            for (key, producer) in &mut state.seed_producers {
-                if let Some(value) = seed_value(&producer.get(producer.tiling().universal_guard()))
-                {
-                    seed.insert(key.clone(), value);
-                    resolved += 1;
-                }
-            }
-            if resolved == state.seed_producers.len() {
-                self.assert_seeded_reads(&seed);
-                let engine = CommitEngine::new(seed);
-                state.engine = Some(engine);
-                // The engine holds the seed from here, so the concrete part is not kept twice.
-                state.seed.clear();
-                // The seed is read once, at the store's opening, so it is released there.
-                for (_, producer) in &mut state.seed_producers {
-                    producer.release(producer.tiling().universal_guard());
-                }
-            }
-        }
-        state.engine.is_some()
-    }
-
     /// Pull writer `k`, and answer the proposals it holds that the store has neither attempted
     /// nor taken, with the step of each and the source position of its item.
     fn new_proposals(&self, state: &mut CommitState, k: usize) -> Vec<ReadyProposal> {
@@ -2882,18 +2900,10 @@ impl CommitProducer {
         }
     }
 
-    /// The store as the engine holds it, terminal once every writer is, with the keys every
-    /// writer of which is terminal closed.
+    /// A final value needs a current value and the end of every writer of the cell.
+    /// The store also waits for seeds needed to reconstruct earlier ticks.
     fn render_store(&self, state: &mut CommitState) -> Tile {
-        let tiling = self.tiling().clone();
-        let mut store = self.open_engine(state).render_full_store_tile(&tiling);
-        // Signal terminality once every writer is done: the store is then fully
-        // decided (no more commits), so the watermark `at_or_below(w)` becomes
-        // `True`. A downstream `read`/output gates on this to know the cycle has
-        // converged (the harness re-pulls a non-terminal output to drive it).
-        // A store with **no** writers is trivially terminal (no commit can ever
-        // happen) — `all()` over the empty writer set is `true`, which is what we
-        // want, so there is no `is_empty()` guard.
+        let mut store = state.engine.render_full_store_tile(self.tiling());
         let keys = store
             .store_keys()
             .map(|name| store_key(&Label::from_runtime_key(name)))
@@ -2903,14 +2913,9 @@ impl CommitProducer {
         } = &mut store
         {
             attempts.clone_from(&state.attempts);
-            let terminal = closures.terminal() || state.writer_terminal.iter().all(|&t| t);
-            // Per-key closure: a key is closed once every writer whose write set
-            // contains it is terminal, which is no later than the whole store and
-            // earlier whenever some other writer is still running. This is what lets
-            // `await_final(x)` settle while a store-mate
-            // is still committing — nothing can write `x` again, so its final
-            // value is fixed. Reported even when the store is terminal, so a
-            // consumer never has to check both axes.
+            let terminal = state.seeded() && state.writer_terminal.iter().all(|&t| t);
+            // A cell closes once it has a value and all its writers have finished.
+            // A reply tap has no seed and can close without a write.
             let mut closed: Vec<Value> = Vec::new();
             let completion_keys = self
                 .completion_keys
@@ -2921,7 +2926,11 @@ impl CommitProducer {
                     .iter()
                     .zip(&state.writer_terminal)
                     .all(|(keys, &t)| t || !keys.contains(k));
-                if done && !closed.contains(k) {
+                if done
+                    && (state.engine.seed.contains_key(k)
+                        || self.taps.iter().any(|tap| &tap.key == k))
+                    && !closed.contains(k)
+                {
                     closed.push(k.clone());
                 }
             }
@@ -2949,7 +2958,8 @@ impl CommitProducer {
             .into_iter()
             .inspect(|ready| {
                 debug_assert!(
-                    self.open_engine(state)
+                    state
+                        .engine
                         .decided
                         .as_ref()
                         .is_some_and(|frontier| &ready.proposal.snapshot <= frontier),
@@ -2962,6 +2972,10 @@ impl CommitProducer {
 
     /// Record every validation outcome and release its proposal step.
     fn commit_ready(&self, state: &mut CommitState, k: usize, decisions: Vec<ReadyProposal>) {
+        debug_assert!(
+            self.ready(k, &state.engine.seed),
+            "a proposal requires every cell its writer reads or writes to be initialized"
+        );
         #[cfg(debug_assertions)]
         {
             let mut items = std::collections::HashSet::new();
@@ -2998,11 +3012,9 @@ impl CommitProducer {
                 .filter_map(|tap| proposal.writes.remove(&tap.key).map(|value| (tap, value)))
                 .collect();
             let committed = matches!(
-                self.open_engine(state).attempt_static(
-                    &self.writer_reads[k],
-                    proposal,
-                    entry_accesses
-                ),
+                state
+                    .engine
+                    .attempt_static(&self.writer_reads[k], proposal, entry_accesses),
                 CommitOutcome::Committed { .. }
             );
             #[cfg(debug_assertions)]
@@ -6223,6 +6235,8 @@ impl InductionDriverProducer {
 /// item. The writer releases validated attempt rows through both slots of the driver's fan-out.
 pub struct TransactDriver {
     pub(crate) ordered: bool,
+    /// These cells gate the first attempt but supply no snapshot slot.
+    write_only: Vec<SmolStr>,
     pub(crate) finished: Option<(
         std::sync::Arc<Finished>,
         crate::interpreter::dispatcher::Output,
@@ -6251,12 +6265,14 @@ impl TransactDriver {
     /// A driver whose rows each carry their item's source position ([`F_ITEM_POSITION`]).
     /// Its store input is a recurrence slot of `fan.view(StoreOutput::Decisions(writer))`
     /// so a rejection wakes the driver even when the clock stands still.
+    /// `write_keys` names the cells the writer can update, excluding its reply taps.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         store_op: std::sync::Arc<dyn TileOperator>,
         writer: usize,
         source_op: std::sync::Arc<dyn TileOperator>,
         read_keys: Vec<Value>,
+        write_keys: &[Value],
         read_extents: Vec<Extent>,
         item_extent: Extent,
         resumed_from: Option<Predicate>,
@@ -6291,6 +6307,11 @@ impl TransactDriver {
             store_op,
             writer,
             ordered: false,
+            write_only: write_keys
+                .iter()
+                .filter(|key| !read_keys.contains(key))
+                .map(|key| store_key_name(key).expect("a cell write names a store key"))
+                .collect(),
             finished: None,
             source_op,
             read_keys,
@@ -6344,6 +6365,7 @@ impl TileOperator for TransactDriver {
             .breaking(inputs.consumer, inputs.placement),
             writer: self.writer,
             read_keys: self.read_keys.clone(),
+            write_only: self.write_only.clone(),
             state: std::sync::Mutex::new(TransactionDriverState {
                 rendered: self.tiling().empty_tile(),
                 store_producer: inputs.store_producer,
@@ -6373,6 +6395,7 @@ struct TransactDriverProducer {
     )>,
     writer: usize,
     base: ProducerBase,
+    write_only: Vec<SmolStr>,
     /// Keys captured in each attempt row, in body parameter order.
     read_keys: Vec<Value>,
     state: std::sync::Mutex<TransactionDriverState>,
@@ -6563,21 +6586,24 @@ impl TransactDriverProducer {
                 .cloned()
         };
 
+        // A source can wake the driver before decision zero, so it checks the same cells as
+        // CommitProducer::ready on the published tile. Snapshot reads cover the read set, even
+        // a map with a missing entry. Write-only seeds stay present after the first attempt.
         if let Some(path) = &next_item
             && let Some(frontier) = frontier
+            && (state.window.attempts > 0
+                || self
+                    .write_only
+                    .iter()
+                    .all(|name| store.store_seed(name).is_some()))
+            && let Some(snap_in) = self
+                .read_keys
+                .iter()
+                .map(|key| store_value_at(&store, &frontier, key))
+                .collect::<Option<Vec<_>>>()
         {
             let pos = Position::new(path[0].clone());
             let item = state.source.items[path].clone();
-            // A missing map entry is part of a seeded collection value.
-            let snap_in = self
-                .read_keys
-                .iter()
-                .map(|k| {
-                    store_current(&store, k)
-                        .expect("an open transaction store supplies every static read key")
-                        .1
-                })
-                .collect();
             // An attempt occupies the next contiguous position: a retried item
             // takes a fresh one, which is why a row's source position and its own
             // position are separate here.
@@ -10903,7 +10929,7 @@ mod tests {
         let before = {
             let mut state = producer.state.lock().unwrap();
             state.writer_producers[0] = Box::new(writer);
-            producer.open_engine(&mut state).watermark().clone()
+            state.engine.watermark().clone()
         };
         let proposals = proposal_input_tiling(1).universal_guard();
         producer.validate_ready(&proposals);
@@ -10944,6 +10970,7 @@ mod tests {
             0,
             Arc::new(ItemSource::new(&[1, 2])),
             vec![acct("pool")],
+            &[],
             vec![value_extent()],
             value_extent(),
             Some(Predicate::at_or_below(Value::UInt(0))),
@@ -11078,6 +11105,7 @@ mod tests {
                 0,
                 Arc::new(ItemSource::new(&[1])),
                 vec![key.clone()],
+                &[],
                 vec![extent.clone()],
                 value_extent(),
                 None,
@@ -11110,8 +11138,8 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "every static transaction read has a seed when the store opens")]
-    fn a_missing_seed_blocks_the_opening_snapshot_before_any_proposal() {
+    #[should_panic(expected = "every static transaction read has a seed provider")]
+    fn a_read_without_a_seed_provider_is_rejected_at_subscribe() {
         let store = Arc::new(CommitOperator::new(
             HashMap::new(),
             store_values(&["pool"]),
@@ -11125,8 +11153,96 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "an open transaction store supplies every static read key")]
-    fn a_malformed_store_cannot_substitute_the_item_for_a_missing_seed() {
+    fn a_late_write_target_wakes_its_driver_without_a_tick() {
+        use crate::interpreter::dispatcher::{Dispatcher, Next, PipelineId};
+        use crate::interpreter::tile_operators::test_helpers::NotifyingOp;
+
+        let target = acct("target");
+        let (ready, _) = counting_seed(10);
+        let tiling = Tiling::cells(value_extent());
+        let (pending, _, seed, _) = NotifyingOp::scripted(tiling.empty_tile(), tiling);
+        let store = Arc::new(CommitOperator::with_seed_ops(
+            vec![
+                (acct("ready"), Arc::new(ready)),
+                (target.clone(), Arc::new(pending)),
+            ],
+            store_values(&["ready", "target"]),
+            vec![vec![acct("ready")]],
+            vec![vec![target.clone()]],
+        ));
+        let writer = Arc::new(ItemSource::new(&[]));
+        store.writer_input_setter(0)(writer.clone());
+        let fan = Arc::new(FanOut::new_cyclic(store));
+        let driver = Arc::new(TransactDriver::new(
+            fan.view(StoreOutput::Decisions(0))
+                .current_recurrence_slot(),
+            0,
+            Arc::new(ItemSource::new(&[1])),
+            vec![acct("ready")],
+            std::slice::from_ref(&target),
+            vec![value_extent()],
+            value_extent(),
+            None,
+        ));
+        let mut cx = SubscribeContext::new();
+        let mut reader =
+            driver
+                .clone()
+                .subscribe(driver.tiling().universal_guard(), Box::new(|| {}), &mut cx);
+        // advance_drive places the driver at pipeline zero. It reads the store at one.
+        let dispatcher = Dispatcher::new(vec![vec![1], vec![]], 1).with_source_at(
+            PipelineId(1),
+            fan.store().unwrap().write().as_transaction_store().unwrap(),
+        );
+        let publish = || {
+            let cell = fan.store().unwrap();
+            let producer = cell.write();
+            let producer = producer.as_transaction_store().unwrap();
+            let mut pushes = dispatcher.pushes(PipelineId(1));
+            producer.push_output(&mut pushes);
+            dispatcher.land(pushes);
+            let state = producer.state.lock().unwrap();
+            assert_eq!(store_frontier(&state.breaker.offer()), Some(pos(0)));
+            StoreOutput::Decisions(0).complete(producer, &state)
+        };
+        let seed_delivery = || {
+            consume_input(
+                &fan,
+                0,
+                TileGuard::Function(FunctionGuard::Domain(Predicate::False)),
+            )
+        };
+        seed_delivery();
+        assert!(
+            publish().is_empty(),
+            "the driver waits for the missing target"
+        );
+        assert!(matches!(dispatcher.try_claim(None), Next::Wait(_)));
+        assert!(
+            advance_drive(&mut reader).is_empty(),
+            "a source wake cannot bypass the target seed"
+        );
+        *seed.write().unwrap() = Tile::single(int(20));
+        seed_delivery();
+        let zero = Predicate::at_or_below(Value::UInt(0));
+        assert_eq!(
+            publish().whole_keys(),
+            zero,
+            "the driver gains position zero"
+        );
+        let Next::Morsel(wake) = dispatcher.try_claim(None) else {
+            panic!("the late seed wakes the driver");
+        };
+        assert_eq!(wake.pipeline, PipelineId(0));
+        dispatcher.acknowledge(wake);
+        assert!(
+            !advance_drive(&mut reader).is_empty(),
+            "the buffered item can start"
+        );
+    }
+
+    #[test]
+    fn a_pending_read_cannot_substitute_the_item_for_a_missing_seed() {
         use crate::interpreter::tile_operators::test_helpers::NotifyingOp;
         let tiling = store_tiling(&["pool", "absent"]);
         let engine = CommitEngine::new(balances(&[("pool", 100)]));
@@ -11137,6 +11253,7 @@ mod tests {
             0,
             Arc::new(ItemSource::new(&[100])),
             keys.clone(),
+            &[],
             vec![value_extent(), value_extent()],
             value_extent(),
             None,
@@ -11146,7 +11263,10 @@ mod tests {
             Box::new(|| {}),
             &mut SubscribeContext::new(),
         );
-        let _ = advance_drive(&mut reader);
+        assert!(
+            advance_drive(&mut reader).is_empty(),
+            "a pending read cannot issue an attempt"
+        );
     }
 
     /// The driver retries an item at each new frontier after a rejection. Releasing superseded
@@ -11166,6 +11286,7 @@ mod tests {
             0,
             Arc::new(ItemSource::new(&[-1])),
             vec![acct("pool")],
+            &[],
             vec![value_extent()],
             value_extent(),
             None,
@@ -11305,6 +11426,7 @@ mod tests {
             0,
             Arc::new(ItemSource::new(&[-1])),
             vec![acct("pool")],
+            &[],
             vec![value_extent()],
             value_extent(),
             None,
@@ -11381,6 +11503,7 @@ mod tests {
             0,
             Arc::new(ItemSource::new(&[-1])),
             vec![acct("pool")],
+            &[],
             vec![value_extent()],
             value_extent(),
             None,
@@ -12736,6 +12859,27 @@ mod tests {
     }
 
     #[test]
+    fn store_merge_accepts_seeds_in_either_order() {
+        let keys = &["alice", "bob"];
+        let part = |name, value| {
+            store_tile(
+                keys,
+                &[(name, value)],
+                &[],
+                Predicate::at_or_below(Value::UInt(0)),
+            )
+        };
+        for (mut left, right) in [
+            (part("alice", 7), part("bob", 8)),
+            (part("bob", 8), part("alice", 7)),
+        ] {
+            left.merge(right);
+            assert_eq!(store_seed_value(&left, &acct("alice")), Some(int(7)));
+            assert_eq!(store_seed_value(&left, &acct("bob")), Some(int(8)));
+        }
+    }
+
+    #[test]
     fn store_merge_appends_changes_and_advances_frontier() {
         // Two changelog fragments — a decided prefix and a later commit — merge
         // by appending ticks and unioning the frontier to the larger watermark.
@@ -13551,7 +13695,10 @@ mod tests {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            [store.open_store(&mut state), store.open_store(&mut state)]
+            std::array::from_fn(|_| {
+                state.install_seeds();
+                state.seeded()
+            })
         };
         assert_eq!(
             opens(seed(Predicate::True, KeysFollow::Follows)),
