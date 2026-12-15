@@ -100,6 +100,15 @@ fn capture(slot: &ProducerSlot) -> Cut {
     }
 }
 fn install(slot: &ProducerSlot, parts: &[(Vec<u8>, Vec<u8>)], released: TileGuard) {
+    install_keyed(slot, parts, &vec![GroupRows::new(); parts.len()], released);
+}
+type GroupRows = std::collections::HashMap<Vec<u8>, Vec<u8>>;
+fn install_keyed(
+    slot: &ProducerSlot,
+    parts: &[(Vec<u8>, Vec<u8>)],
+    keyed: &[GroupRows],
+    released: TileGuard,
+) {
     let root = slot.read().unwrap();
     let reader = &**root.as_ref().unwrap();
     let mut graph = Graph::default();
@@ -108,10 +117,16 @@ fn install(slot: &ProducerSlot, parts: &[(Vec<u8>, Vec<u8>)], released: TileGuar
         .iter()
         .map(|(_, guards)| checkpoint::decode("input guards", guards))
         .collect();
-    let mut records = parts.iter().zip(&decoded);
+    assert_eq!(
+        keyed.len(),
+        parts.len(),
+        "each group member has a keyed state"
+    );
+    let mut records = parts.iter().zip(&decoded).zip(keyed);
     graph.each(|p| {
-        let ((state, _), guards) = records.next().unwrap();
-        p.restore(state, guards)
+        let (((state, _), guards), rows) = records.next().unwrap();
+        p.restore_parts(state, rows.clone().into_iter().collect(), guards)
+            .unwrap()
     });
     assert!(records.next().is_none());
     let mut records = decoded.into_iter();
@@ -665,7 +680,7 @@ fn concurrent_reply_cuts(#[values(1, 4)] workers: usize) {
     );
 }
 
-type LoopFrame = (Vec<(Vec<u8>, Vec<u8>)>, TileGuard);
+type LoopFrame = (Vec<checkpoint::Snapshot>, TileGuard);
 #[cfg(test)]
 struct LoopTrace {
     root: ProducerSlot,
@@ -684,7 +699,7 @@ impl RunObserver for LoopTrace {
                 .detach()
                 .expect("a serial loop cut reserves all state")
                 .into_iter()
-                .map(|copy| copy().whole())
+                .map(|copy| copy())
                 .collect();
             cuts.lock().unwrap().push((parts, reader.obsolete_guard()));
         }));
@@ -769,10 +784,26 @@ fn loop_body_at_each_boundary(#[values(false, true)] live: bool) {
     let mut cuts = trace.cuts.lock().unwrap();
     assert!(cuts.len() > 1);
     eprintln!("loop live {live} cuts {}", cuts.len());
-    for (index, (parts, guard)) in cuts.drain(..).enumerate() {
+    let mut keyed = vec![GroupRows::new(); cuts[0].0.len()];
+    for (index, (changes, guard)) in cuts.drain(..).enumerate() {
+        let mut parts = Vec::new();
+        assert_eq!(changes.len(), keyed.len());
+        for (snapshot, rows) in changes.into_iter().zip(&mut keyed) {
+            for range in snapshot.ranges {
+                rows.retain(|key, _| !range.contains(key));
+            }
+            for (key, value) in snapshot.parts {
+                if let Some(value) = value {
+                    rows.insert(key, value);
+                } else {
+                    rows.remove(&key);
+                }
+            }
+            parts.push((snapshot.state, snapshot.guards));
+        }
         let (program, _feeds, sink, root) = build(false);
         let released = guard.whole_keys();
-        install(&root, &parts, guard);
+        install_keyed(&root, &parts, &keyed, guard);
         let mut restart = Targets::default();
         restart.add_sinks(&program);
         let ended = restart.run_with_workers(1, 1, &mut PauseAtOnce).unwrap();
@@ -1753,6 +1784,48 @@ fn durable_stdin_sparse_guard_replay(
                 .contains_key(&CheckpointKey::Input(0, 0u64.to_be_bytes())),
             "a refused recovery must not delete even a row covered by the replayed guard"
         );
+    }
+}
+
+#[rstest_log::rstest]
+fn durable_targets_reopen_grouped_input(#[values(1, 4)] workers: usize) {
+    use crate::interpreter::{dispatcher::Ended, durability::redb_storage::TempFile};
+    let path = TempFile::new();
+    let text = indoc! {r"
+        out = test_sink()
+        out << sum([sum(g) for g in groupby(source1(), \x -> x > 2)])
+    "};
+    for phase in 0..3 {
+        let mut ctx = GlobalContext::default();
+        let feeds = live_int_sources(&mut ctx, &["source1"]);
+        let sink = ctx.register_test_sink("out");
+        let p = compile_program(&mut ctx, &LoadedProgram::test(text), Box::new(|| {})).unwrap();
+        let mut targets = Targets::default();
+        targets.add_sinks(&p);
+        let mut run = targets.checkpointed(&path.0, 1130).unwrap();
+        let items = [(5, 4), (1, 1), (3, 3), (7, 2), (2, 5)];
+        let rows: Vec<_> = items
+            .iter()
+            .take(phase * 2 + 1)
+            .map(|&(i, n)| (Value::UInt(i), Value::int(n)))
+            .collect();
+        let mut source = feeds[0].write().unwrap();
+        source.add_data(&rows);
+        source.set_yield_predicate(if phase == 2 {
+            Predicate::True
+        } else {
+            Predicate::union_all(rows.into_iter().map(|(i, _)| Predicate::point(i)).collect())
+        });
+        drop(source);
+        let end = run.run(1, workers, &mut PauseAtOnce).unwrap();
+        assert_eq!(matches!(end, Ended::Done(_)), phase == 2);
+        if phase == 2 {
+            assert_eq!(
+                sink.value().unwrap().as_function()[0].output,
+                Value::int(15),
+                "reopening twice preserves both groups without counting old rows twice"
+            );
+        }
     }
 }
 
