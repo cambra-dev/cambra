@@ -1186,16 +1186,8 @@ impl<S> FilterPredicate<S> {
             }
         }
         let mask = self.mask(collection.deepest_values());
-        // An arrived operand never changes, so a rejection is final, and a root collection
-        // states the rejected key complete and holds it deleted (`Tile::reject_keys`). The
-        // consumer's release of that key reaches the input while the key's other fields may
-        // still be pending, and the input drops them. Beneath an enclosing row a statement
-        // names whole paths rather than bare keys, so the rejected key is dropped.
-        if level == CurryLevel::OUTERMOST {
-            collection.reject_keys(&mask);
-        } else {
-            collection.retain_keys(&mask);
-        }
+        // An arrived operand never changes, so a rejection is final.
+        reject_at(collection, level, &mask);
     }
 
     /// One answer per row of `column`, the input's values beneath the masked level. Panics on
@@ -1610,7 +1602,7 @@ impl FilterProducer {
                 let same_levels = (input.key_levels().into_iter().take(depth))
                     .eq(pred.key_levels().into_iter().take(depth));
                 if same_levels {
-                    input.values_at_mut(self.level).retain_keys(answers);
+                    reject_at(input.values_at_mut(self.level), self.level, answers);
                     return input;
                 }
                 let input_paths = input.row_paths_at(depth);
@@ -1662,7 +1654,37 @@ fn retain_answered(
             None => {}
         }
     }
-    input.withhold(level, &keep, &withheld);
+    if level != CurryLevel::OUTERMOST {
+        input.withhold(level, &keep, &withheld);
+        return;
+    }
+    // Withhold the unanswered entries first, keeping every answered one, then reject the
+    // answered `false` among those that remain.
+    let answered: Vec<bool> = input_paths
+        .iter()
+        .map(|path| answer_at.contains_key(path.as_slice()))
+        .collect();
+    input.withhold(level, &answered, &withheld);
+    let mask: Vec<bool> = keep
+        .iter()
+        .zip(&answered)
+        .filter(|(_, answered)| **answered)
+        .map(|(keep, _)| *keep)
+        .collect();
+    reject_at(input.values_at_mut(level), level, &mask);
+}
+
+/// Take the keys `mask` leaves out of `collection`, the collection at `level`. A rejection is
+/// final. At [`CurryLevel::OUTERMOST`] the collection has one row, so a rejected key is held
+/// deleted and stated complete ([`Tile::reject_keys`]), and a consumer's release names it.
+/// Beneath an enclosing row a statement names whole paths rather than bare keys, so a rejected
+/// key is dropped ([`Tile::retain_keys`]).
+fn reject_at(collection: &mut Tile, level: CurryLevel, mask: &[bool]) {
+    if level == CurryLevel::OUTERMOST {
+        collection.reject_keys(mask);
+    } else {
+        collection.retain_keys(mask);
+    }
 }
 
 /// What a filter's predicate no longer needs, given the release `guard` of the filter's
@@ -4945,7 +4967,7 @@ mod filter_projection_tests {
     /// `[x for x in (evens ++ odds) if p(x)]` while the odd arm has decided only `0..=3`: the
     /// union's tile holds the even rows and the odd rows so far, and states `0..=3` complete.
     /// The predicate answers every position. The filter answers for the rows held and states
-    /// only `0..=3` complete. The consumer releases what it holds, `0..=3` and row 6, and the
+    /// `0..=3` complete, and position 4, which it rejects. The consumer releases what it holds, `0..=3` and row 6, and the
     /// rows that arrive afterwards are filtered by the predicate's answers for them.
     #[test]
     fn rows_a_union_delivers_late_are_filtered_and_complete_only_where_the_input_is() {
@@ -5019,8 +5041,10 @@ mod filter_projection_tests {
             panic!("a collection, got {first:?}")
         };
         assert_eq!(
-            *domain_predicate, through_3,
-            "positions 5 and 7 have not arrived, so only the input's decided prefix is complete"
+            *domain_predicate,
+            through_3.union(&Predicate::point(Value::UInt(4))),
+            "positions 5 and 7 have not arrived, so the input's decided prefix is complete, and \
+             so is position 4, which the filter rejected"
         );
 
         filter.release(first.to_guard());
