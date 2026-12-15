@@ -35,6 +35,7 @@ pub type ProducerSlot = Arc<RwLock<Option<Box<dyn TileProducer>>>>;
 /// Each named [`SinkConsumer`] holds one `DoneNotifier`. When a terminal tile is
 /// received, [`signal`](Self::signal) decrements the shared `remaining` counter;
 /// the last sink to complete sends `()` on `tx`, firing `SinksHandle::done`.
+#[derive(Clone)]
 pub struct DoneNotifier {
     /// Number of sinks that have not yet completed.
     remaining: Arc<AtomicUsize>,
@@ -70,8 +71,9 @@ impl DoneNotifier {
 // ---------------------------------------------------------------------------
 
 /// The dispatcher consumer of a program's sink output.
-/// A region delivery queues work for its sink pipeline. After every pipeline finishes,
-/// [`complete`](Self::try_complete) reconciles terminal output and signals [`DoneNotifier`].
+/// A region delivery queues work for its sink pipeline. Durable sinks reconcile
+/// during their finish claim and signal [`DoneNotifier`] after the terminal commit.
+/// Ordinary named sinks reconcile after all pipelines finish.
 /// The producer slot is filled after subscription returns.
 ///
 /// The operator the consumer subscribes to holds it weakly
@@ -129,9 +131,10 @@ impl SinkConsumer {
         (subscription, producer)
     }
 
-    /// Named outputs reconcile together after all sink pipelines finish.
+    /// A durable finish writes its terminal record before retiring the claim.
+    /// Ordinary named outputs reconcile together after all pipelines finish.
     pub(crate) fn finish_pipeline(&self) -> Result<(), super::SinkError> {
-        if self.done.is_none() {
+        if self.done.is_none() || self.checkpoint.get().is_some() {
             self.try_complete()
         } else {
             self.settle_at_pause()
@@ -183,7 +186,9 @@ impl SinkConsumer {
             self.completed.store(false, Ordering::Release);
             return Err(error);
         }
-        if let Some(done) = &self.done {
+        if self.checkpoint.get().is_none()
+            && let Some(done) = &self.done
+        {
             done.signal();
         }
         Ok(())
@@ -217,7 +222,7 @@ impl SinkConsumer {
                 ));
             }
             checkpoint
-                .record(terminal)
+                .record(terminal, self.done.as_ref())
                 .map_err(|e| super::SinkError(e.to_string()))?;
         }
         Ok(())

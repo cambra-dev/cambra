@@ -1966,3 +1966,67 @@ mod tests {
         assert_eq!(variance_of(solver, |_, _| int()), Err("T".to_string()));
     }
 }
+
+#[cfg(test)]
+mod recovery_identity {
+    /// Each child starts with a fresh declaration table and compiles the same CHL.
+    /// The test process itself can already hold declarations from unrelated tests.
+    #[test]
+    fn nominal_positions_survive_an_ordinary_restart() {
+        const CHILD: &str = "CAMBRA_TEST_DECLARATION_IDS";
+        if std::env::var_os(CHILD).is_some() {
+            let code = indoc::indoc! {"
+                type Order:
+                    placed(Int)
+                    cancelled
+                type Signal:
+                    red(Int)
+                    green
+                orders = [Order::placed(5), Order::cancelled, Order::placed(7)]
+                lights = [Signal::red(2), Signal::green]
+                (orders, lights)
+            "};
+            let mut ctx = crate::ccl::context::GlobalContext::default();
+            let loaded = crate::ccl::load::LoadedProgram::test(code);
+            let _compiled =
+                crate::ccl::context::compile_program(&mut ctx, &loaded, Box::new(|| {}))
+                    .unwrap_or_else(|e| panic!("test program compiles: {e:?}"));
+            let table = super::DECLS.read().unwrap();
+            let mut ids: Vec<_> = table
+                .ids
+                .iter()
+                .map(|(key, id)| (key.module.clone(), key.name.clone(), id.0))
+                .collect();
+            ids.sort();
+            for name in ["Signal", "Order"] {
+                assert!(
+                    ids.iter().any(|(_, n, _)| n == name),
+                    "the fixture registers {name}"
+                );
+            }
+            println!("NOMINAL_IDS={ids:?}");
+            return;
+        }
+        let mut first = None;
+        for _ in 0..8 {
+            let result=std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","ccl::nominal::recovery_identity::nominal_positions_survive_an_ordinary_restart","--nocapture"])
+                .env(CHILD,"1").output().unwrap();
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(
+                result.status.success(),
+                "fresh compiler process failed: {stdout} {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let ids = stdout
+                .lines()
+                .find(|line| line.starts_with("NOMINAL_IDS="))
+                .expect("the child reported its declaration IDs");
+            assert_eq!(
+                first.get_or_insert_with(|| ids.to_owned()),
+                ids,
+                "the same executable and CHL assign the same IDs in fresh processes"
+            );
+        }
+    }
+}

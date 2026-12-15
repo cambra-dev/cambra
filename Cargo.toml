@@ -38,6 +38,7 @@ refine-ops = []
 compiler-scaling = []
 
 [dev-dependencies]
+libc = "0.2"
 # The differential interpreter, for the differential suite. A dev-dependency because only the
 # tests compare the two; the library must not consult the interpreter it is checked against.
 chl-interp = { path = "chl-interp" }

@@ -4369,6 +4369,7 @@ mod aggregate_consuming_tests {
             let sum = Arc::new(sum_over(&input));
             let layout = Layout {
                 members: vec![sum.clone()],
+                settle: None,
                 store: None,
                 pipelines: vec![0],
             };

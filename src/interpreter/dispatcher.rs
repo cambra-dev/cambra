@@ -34,6 +34,7 @@ use crate::interpreter::{
 };
 
 mod plan;
+pub(crate) use plan::run_durable_cli;
 mod workers;
 
 pub use plan::{
@@ -1229,6 +1230,8 @@ impl Dispatcher {
             return;
         }
         let p = morsel.pipeline.0;
+        #[cfg(debug_assertions)]
+        crate::interpreter::durability::abort_point::pass();
         let state = self.state(morsel.pipeline);
         let mut acknowledged = 0;
         let freed_head = state.queue.acknowledge(&morsel, || {
@@ -1412,6 +1415,8 @@ impl Dispatcher {
         drop(progress);
         self.unfinished.fetch_sub(1, Ordering::AcqRel);
         self.advance();
+        #[cfg(debug_assertions)]
+        crate::interpreter::durability::abort_point::pass();
     }
 
     /// Every pipeline with a claim in flight, and what the claim took: a morsel no acknowledgement
