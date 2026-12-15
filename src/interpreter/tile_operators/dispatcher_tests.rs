@@ -128,6 +128,10 @@ impl Scripted {
 }
 
 impl TileProducer for Scripted {
+    fn morsels(&self, guard: &TileGuard, _rows: usize) -> Vec<TileGuard> {
+        self.cut.clone().unwrap_or_else(|| vec![guard.clone()])
+    }
+
     impl_producer_base!();
 
     fn get_impl(&self, _guard: TileGuard) -> Tile {
@@ -161,10 +165,6 @@ impl Breaker for Scripted {
 impl BreakingProducer for Scripted {
     fn complete(&self) -> TileGuard {
         self.held.clone()
-    }
-
-    fn morsels(&self, guard: &TileGuard, _rows: usize) -> Vec<TileGuard> {
-        self.cut.clone().unwrap_or_else(|| vec![guard.clone()])
     }
 }
 

@@ -397,6 +397,10 @@ struct ScriptBreaker {
 }
 
 impl TileProducer for ScriptBreaker {
+    fn morsels(&self, guard: &TileGuard, rows: usize) -> Vec<TileGuard> {
+        cut(guard, rows)
+    }
+
     impl_producer_base!();
 
     fn get_impl(&self, _guard: TileGuard) -> Tile {
@@ -431,10 +435,6 @@ impl BreakingProducer for ScriptBreaker {
             self.consumed.load(std::sync::atomic::Ordering::Relaxed),
             self.keep,
         ))
-    }
-
-    fn morsels(&self, guard: &TileGuard, rows: usize) -> Vec<TileGuard> {
-        cut(guard, rows)
     }
 
     /// The workers push a pipeline's held keys at its finish, so the single-threaded run does too.
@@ -1470,6 +1470,10 @@ impl SharedHeld {
 }
 
 impl TileProducer for SharedHeld {
+    fn morsels(&self, guard: &TileGuard, rows: usize) -> Vec<TileGuard> {
+        cut(guard, rows)
+    }
+
     impl_producer_base!();
 
     fn get_impl(&self, _guard: TileGuard) -> Tile {
@@ -1500,10 +1504,6 @@ impl Breaker for SharedHeld {
 impl BreakingProducer for SharedHeld {
     fn complete(&self) -> TileGuard {
         guard_of(self.consumed.load(SeqCst))
-    }
-
-    fn morsels(&self, guard: &TileGuard, rows: usize) -> Vec<TileGuard> {
-        cut(guard, rows)
     }
 }
 

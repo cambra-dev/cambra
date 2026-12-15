@@ -1947,7 +1947,7 @@ pub trait Breaker {
     /// Finish once the pipeline has consumed every package and nothing more can be queued for it,
     /// the breaker's last call. The default pushes what a
     /// producer's [`final_guard`](BreakingProducer::final_guard) names and no push named before,
-    /// as one morsel per work package ([`morsels`](BreakingProducer::morsels)); an empty guard
+    /// as one morsel per work package ([`morsels`](TileProducer::morsels)); an empty guard
     /// pushes nothing. It wakes no one.
     ///
     /// # Panics
@@ -1998,14 +1998,6 @@ pub trait BreakingProducer: TileProducer + Breaker {
     /// and no codomain guard ([`keys_released_whole`]).
     fn final_guard(&self) -> TileGuard {
         held_final_guard(self)
-    }
-
-    /// `guard`, a guard of this producer's tiling it pushes, cut into morsels that target `rows`
-    /// held rows each where the shape supports cutting, and that partition `guard` exactly. The
-    /// default answers `guard` whole, as a producer whose output is one value does; a producer
-    /// that holds a collection cuts at its held outermost keys ([`cut_at_keys`]).
-    fn morsels(&self, guard: &TileGuard, _rows: usize) -> Vec<TileGuard> {
-        vec![guard.clone()]
     }
 
     /// Whether a driver publishes this producer's output after each consume. The default
@@ -2147,6 +2139,14 @@ pub(crate) fn compact_answer(
 /// Created by [`TileOperator::subscribe`], a producer services `get` queries
 /// and accepts `release` notifications from its consumer.
 pub trait TileProducer: Send + Sync {
+    /// `guard`, a guard of this producer's tiling it pushes, cut into morsels that target `rows`
+    /// held rows each where the shape supports cutting, and that partition `guard` exactly. The
+    /// default answers `guard` whole, as a producer whose output is one value does; a producer
+    /// that holds a collection cuts at its held outermost keys ([`cut_at_keys`]).
+    fn morsels(&self, guard: &TileGuard, _rows: usize) -> Vec<TileGuard> {
+        vec![guard.clone()]
+    }
+
     /// Whether a bare union subscription can retire this region inside one payload.
     fn accepts_arm_release(&self, _tag: &crate::ccl::FieldKey, _payload: &TileGuard) -> bool {
         false
