@@ -400,6 +400,13 @@ impl Queue {
 }
 
 impl CheckpointCommitter {
+    pub(crate) fn on_failure(&self, fail: Box<dyn Fn(String) + Send>) {
+        self.subscribe_run(Box::new(move |event| {
+            if let Err(reason) = event {
+                fail(reason)
+            }
+        }));
+    }
     pub(super) fn subscribe_run(&self, mut deliver: Progress) {
         let mut queue = self.state.queue();
         if let Some(error) = queue.refusal() {
@@ -438,6 +445,17 @@ impl CheckpointCommitter {
         queue.retire_work();
         drop(queue);
         self.state.work_available.notify_all();
+    }
+    pub(crate) fn wait_for_releases(&self) -> Result<(), CheckpointError> {
+        let mut queue = self.state.queue();
+        while queue.refusal().is_none() && queue.settling() {
+            queue = self
+                .state
+                .commit_finished
+                .wait(queue)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        queue.refusal().map_or(Ok(()), Err)
     }
     pub(super) fn schedule_pass(&self) {
         let mut q = self.state.queue();
