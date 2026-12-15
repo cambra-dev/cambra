@@ -28,8 +28,7 @@ use intervalsets::Bounding;
 
 use crate::interpreter::tile_operators::InputId;
 use crate::interpreter::tile_operators::{
-    Breaker, BreakingProducer, FunctionGuard, Tiling, cut_runs, guard_minus, partition_gap,
-    spelled_part,
+    Breaker, BreakingProducer, FunctionGuard, Tiling, guard_minus, partition_gap, spelled_part,
 };
 use crate::interpreter::{
     Consumer, Extent, Predicate, Projection, SharedConsumer, TileGuard, Value,
@@ -74,7 +73,7 @@ impl WorkPackage {
     }
 }
 
-/// What a source's notify did with a region ([`Dispatcher::try_notify`]).
+/// Whether [`Dispatcher::try_admit`] queued a producer morsel.
 pub enum Admission {
     /// The region is queued, or names nothing.
     Queued,
@@ -192,26 +191,21 @@ impl Queue {
         }
     }
 
-    /// Append each of `morsels` as a package. An empty morsel is no package. A closed queue takes
-    /// nothing.
-    fn append_locked(&self, state: &mut QueueState, morsels: &[TileGuard]) -> bool {
-        let morsels: Vec<&TileGuard> = morsels.iter().filter(|morsel| !morsel.is_empty()).collect();
-        if morsels.is_empty() {
+    /// A producer's nonempty morsel reserves one index and becomes one package.
+    fn append_locked(&self, state: &mut QueueState, piece: &TileGuard) -> bool {
+        if piece.is_empty() {
             return !self.is_closed();
         }
-        let Some(first) = self.reserve(morsels.len()) else {
+        let Some(index) = self.reserve() else {
             return false;
         };
-        for (index, morsel) in (first..).zip(morsels) {
-            state.ready.push_back((index, morsel.clone()));
-        }
+        state.ready.push_back((index, piece.clone()));
         true
     }
 
-    /// [`append_locked`](Self::append_locked) under the queue's lock.
-    fn append(&self, morsels: &[TileGuard]) -> bool {
+    fn append(&self, piece: &TileGuard) -> bool {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        self.append_locked(&mut state, morsels)
+        self.append_locked(&mut state, piece)
     }
 
     /// Move the oldest ready package to in-flight while its dependencies permit the claim and it
@@ -278,9 +272,8 @@ impl Queue {
         Some(freed_head)
     }
 
-    /// Reserve `count` indices while the queue is open, and answer the first; `None` once it is
-    /// closed.
-    fn reserve(&self, count: usize) -> Option<usize> {
+    /// Reserve the next package index while the queue is open.
+    fn reserve(&self) -> Option<usize> {
         let mut reserved = self.reserved.load(Ordering::Acquire);
         loop {
             if reserved & CLOSED != 0 {
@@ -288,11 +281,11 @@ impl Queue {
             }
             match self.reserved.compare_exchange_weak(
                 reserved,
-                reserved + count,
+                reserved + 1,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(first) => return Some(first),
+                Ok(index) => return Some(index),
                 Err(now) => reserved = now,
             }
         }
@@ -340,7 +333,7 @@ struct PipelineInfo {
     /// The pipelines it reads that it takes no push from, and that it waits to be quiescent before
     /// it takes a package ([`follow`](Dispatcher::follow)).
     follows: Vec<usize>,
-    /// For a source, the most packages queued for it and not yet acknowledged that a notify finds
+    /// For a source, the most packages queued for it and not yet acknowledged that a publisher finds
     /// before it queues more ([`limit`](Dispatcher::limit)); `usize::MAX` for none.
     limit: usize,
     /// Whether it takes the arrivals of live sources although it reads pipelines
@@ -622,7 +615,7 @@ impl Dispatcher {
     fn queue_in_current(&self, reader: PipelineId, guard: &TileGuard) {
         let _publisher = self.publisher();
         let queue = &self.states[reader.0].queue;
-        let appended = queue.append(std::slice::from_ref(guard));
+        let appended = queue.append(guard);
         assert!(
             appended || queue.is_retired(),
             "pipeline {} takes packages before the last pipeline it reads finishes",
@@ -673,7 +666,7 @@ impl Dispatcher {
     }
 
     /// Mark `pipeline`, which reads pipelines, as also taking leaf deliveries: it is
-    /// notified and closed as a source is ([`notify`](Self::notify), [`close`](Self::close)), and
+    /// notified and closed as a source is ([`admit`](Self::admit), [`close`](Self::close)), and
     /// its queue closes once both its close and the finishes of the pipelines it reads have
     /// happened. It takes an arrival as it arrives, or once those pipelines are quiescent where it
     /// follows them ([`follow`](Self::follow)).
@@ -775,11 +768,9 @@ impl Dispatcher {
         self.infos[pipeline.0].ordered = true;
     }
 
-    /// Let a notify of the source `pipeline` queue more only while fewer than `packages` of its
-    /// packages are queued and not acknowledged: [`notify`](Self::notify) waits
-    /// until then, and [`try_notify`](Self::try_notify) answers [`Admission::Full`]. A notify
-    /// admitted below the limit queues all its morsels, so the packages outstanding exceed
-    /// `packages` by at most one notify's morsels less one, for one thread that notifies.
+    /// Wait for credit before admitting another morsel when the source has at least
+    /// `packages` unacknowledged packages. [`Self::try_admit`] returns [`Admission::Full`]
+    /// instead of waiting.
     ///
     /// # Panics
     ///
@@ -854,177 +845,68 @@ impl Dispatcher {
         self.signal.advance();
     }
 
-    /// Queue a source pipeline's input and close the source: `input`, the
-    /// tiling its breaker's input answers, less `released`, what the breaker's input has already
-    /// released, as one package per morsel ([`cut_extent`]). A run's first start passes nothing
-    /// released; a run after a pause or a reload starts over a breaker that consumed, and queues
-    /// it nothing it has finished with. The cut visits only the positions left, so a source
-    /// released whole is closed with nothing queued. It queues as [`notify`](Self::notify) would,
-    /// without waiting for any limit, then [`close`](Self::close)s the source.
+    /// Queue one producer morsel unchanged, waiting for credit on a limited source.
+    /// A publisher waiting for credit returns [`Admission::Stopped`] when claims stop or the
+    /// run fails. A publisher that checked just before a stop may still queue its package.
     ///
     /// # Panics
     ///
-    /// When `pipeline` reads a pipeline, or is closed, and where the guard algebra has no exact
-    /// difference of the input and `released` ([`guard_minus`]).
-    pub fn start_source(&self, pipeline: PipelineId, input: &Tiling, released: &TileGuard) {
-        self.queue_whole(pipeline, input, released);
-        self.close(pipeline);
-    }
-
-    /// Queue a source pipeline's input as [`start_source`](Self::start_source) does, and leave
-    /// the source open until its caller closes arrivals.
-    ///
-    /// # Panics
-    ///
-    /// As [`start_source`](Self::start_source).
-    fn queue_whole(&self, pipeline: PipelineId, input: &Tiling, released: &TileGuard) {
-        let _publisher = self.publisher();
-        self.ensure(self.infos[pipeline.0].reads.is_empty(), || {
-            format!(
-                "pipeline {} starts whole only as a source, which reads no pipeline",
-                pipeline.0
-            )
-        });
-        let left = guard_minus(&input.universal_guard(), released).closed_over(input);
-        let morsels = if left.is_empty() {
-            Vec::new()
-        } else if let (Some(domain), TileGuard::Function(FunctionGuard::Domain(keys))) =
-            (input.domain_extent(), &left)
-        {
-            cut_extent(&domain, keys, self.morsel_rows)
-                .into_iter()
-                .map(|keys| TileGuard::Function(FunctionGuard::Domain(keys)))
-                .collect()
-        } else {
-            vec![left.clone()]
-        };
-        debug_assert!(
-            partition_gap(&left, &morsels).is_none(),
-            "the morsels of a source's unreleased input partition it: {}",
-            partition_gap(&left, &morsels).unwrap_or_default()
-        );
-        self.append_to_source(pipeline, &morsels);
-    }
-
-    /// Queue `guard`, a region of a source pipeline's input that has arrived, as one package per
-    /// morsel: every `morsel_rows` positions, where `guard` names finite runs of positions
-    /// (`Value::UInt` keys), and whole otherwise. The workers claim them as they are queued.
-    ///
-    /// A source [limited](Self::limit) to as many packages outstanding as it has waits until one
-    /// is acknowledged, so the thread that notifies is held back by the workers. A notify that
-    /// checks after the run's claims stop ([`stop_claims`](Self::stop_claims)) or the run fails
-    /// returns at once with [`Admission::Stopped`] and queues nothing, a notify already waiting
-    /// for credit included. A notify that checks just before a stop may still queue, which no
-    /// claim then takes. It answers [`Admission::Queued`] or [`Admission::Stopped`].
-    ///
-    /// # Panics
-    ///
-    /// When `pipeline` takes no arrivals ([`take_arrivals`](Self::take_arrivals))
-    /// or is closed; in a debug build, when `guard` meets a region queued for a source before.
-    pub fn notify(&self, pipeline: PipelineId, guard: &TileGuard) -> Admission {
-        self.wait_for_admission(|| self.try_notify(pipeline, guard))
-    }
-
-    /// Keep a producer's cut intact in the reader's coordinates.
-    fn admit(&self, pipeline: PipelineId, piece: &TileGuard) -> Admission {
-        self.wait_for_admission(|| {
-            self.try_admit(pipeline, piece, || {
-                self.append_to_source(pipeline, std::slice::from_ref(piece));
-            })
-        })
-    }
-
-    fn wait_for_admission(&self, attempt: impl Fn() -> Admission) -> Admission {
+    /// When the pipeline takes no arrivals, or a running dispatcher receives a nonempty
+    /// morsel after its feed has closed.
+    pub fn admit(&self, pipeline: PipelineId, piece: &TileGuard) -> Admission {
         loop {
             // Read before the check: an acknowledgement or a stop the check misses advances the
             // generation past this one, so the wait returns at once.
             let generation = self.signal.generation.load(Ordering::SeqCst);
-            match attempt() {
+            match self.try_admit(pipeline, piece) {
                 Admission::Full => self.wait(Generation(generation)),
                 admitted => return admitted,
             }
         }
     }
 
-    /// [`notify`](Self::notify) without waiting: [`Admission::Full`] while the source has as many
-    /// packages outstanding as its [limit](Self::limit), and [`Admission::Stopped`] where it
-    /// checks after the run's claims stop or the run fails, since no claim will take a package.
-    /// Neither queues anything.
+    /// [`Self::admit`] without waiting. A full source queues nothing.
     ///
     /// # Panics
     ///
-    /// As [`notify`](Self::notify).
-    pub fn try_notify(&self, pipeline: PipelineId, guard: &TileGuard) -> Admission {
-        self.try_admit(pipeline, guard, || {
-            let morsels = cut_positions(guard, self.morsel_rows, None);
-            debug_assert!(
-                partition_gap(guard, &morsels).is_none(),
-                "the morsels of a notified guard partition it: {}",
-                partition_gap(guard, &morsels).unwrap_or_default()
-            );
-            self.append_to_source(pipeline, &morsels);
-        })
-    }
-
-    fn try_admit(
-        &self,
-        pipeline: PipelineId,
-        guard: &TileGuard,
-        publish: impl FnOnce(),
-    ) -> Admission {
+    /// As [`Self::admit`].
+    pub fn try_admit(&self, pipeline: PipelineId, piece: &TileGuard) -> Admission {
         let _publisher = self.publisher();
         if self.has_failed() {
             return Admission::Stopped;
         }
-        self.ensure_source(pipeline);
-        if self.run_state() != RunState::Running {
-            return Admission::Stopped;
-        }
-        if guard.is_empty() {
-            return Admission::Queued;
-        }
-        let info = &self.infos[pipeline.0];
-        // A limit is a source's alone (`limit`), whose every package its notifies queue.
-        if info.limit != usize::MAX && self.state(pipeline).outstanding() >= info.limit {
-            return Admission::Full;
-        }
-        publish();
-        Admission::Queued
-    }
-
-    /// Refuse `pipeline` unless it takes arrivals: a source, one that reads no pipeline, or one
-    /// that takes arrivals beside the pipelines it reads ([`take_arrivals`](Self::take_arrivals)).
-    fn ensure_source(&self, pipeline: PipelineId) {
         let p = pipeline.0;
-        self.state(pipeline);
+        let state = self.state(pipeline);
         self.ensure(self.takes_arrivals(p), || {
             format!(
                 "pipeline {p} is queued arrivals only as a source, which reads no pipeline, or \
                  as a pipeline that takes arrivals beside the pipelines it reads"
             )
         });
-    }
-
-    /// Append `morsels` to the source `pipeline`'s queue.
-    fn append_to_source(&self, pipeline: PipelineId, morsels: &[TileGuard]) {
-        let p = pipeline.0;
-        self.ensure_source(pipeline);
-        let state = self.state(pipeline);
+        if self.run_state() != RunState::Running {
+            return Admission::Stopped;
+        }
+        if piece.is_empty() {
+            return Admission::Queued;
+        }
+        let info = &self.infos[p];
         let queue = &state.queue;
         let mut admission = queue.state.lock().unwrap_or_else(PoisonError::into_inner);
         self.ensure(!admission.arrivals_closed, || {
             format!("pipeline {p} is queued nothing once it is closed to arrivals")
         });
+        // Check credit under the append lock so two publishers cannot take the last credit.
+        if info.limit != usize::MAX && state.outstanding() >= info.limit {
+            return Admission::Full;
+        }
         #[cfg(test)]
         self.run_transition_hook(false);
-        if morsels.is_empty() {
-            return;
-        }
-        let appended = queue.append_locked(&mut admission, morsels);
+        let appended = queue.append_locked(&mut admission, piece);
         self.ensure(appended || queue.is_retired(), || {
             format!("pipeline {p} is queued nothing once it is closed")
         });
         self.advance();
+        Admission::Queued
     }
 
     /// Close a pipeline that takes arrivals: nothing more of its input arrives. A source's queue
@@ -1233,7 +1115,7 @@ impl Dispatcher {
     }
 
     /// End the run's claims at a drained boundary: every claim from now answers [`Next::Done`],
-    /// every notify that checks from now [`Admission::Stopped`], and every waiter wakes, so a
+    /// every new admission attempt [`Admission::Stopped`], and every waiter wakes, so a
     /// worker of the pool stops before the run returns and a publisher waiting for credit returns.
     pub(crate) fn stop_claims(&self) {
         self.run_state
@@ -1300,7 +1182,7 @@ impl Dispatcher {
         self.ensure(freed_head.is_some(), refused);
         // An acknowledgement frees an ordered pipeline's next package or a package that waited
         // on the acknowledged one's region, may let the pipeline finish or a pipeline that follows
-        // it claim, and returns credit to a limited source's notify. A claimant asleep on the
+        // it claim, and returns credit to a limited source. A claimant asleep on the
         // generation wakes only where it advances.
         if self.infos[p].ordered
             || self.infos[p].limit != usize::MAX
@@ -2013,7 +1895,7 @@ impl<'d> Landing<'d> {
         });
         let queue = &dispatcher.states[r];
         dispatcher.ensure(
-            queue.queue.append(std::slice::from_ref(guard)) || queue.queue.is_retired(),
+            queue.queue.append(guard) || queue.queue.is_retired(),
             || format!("pipeline {r} receives packages before the last pipeline it reads finishes"),
         );
     }
@@ -2209,139 +2091,6 @@ pub(crate) fn pushed_guard(region: &Projection, input: &Tiling) -> Option<TileGu
     }
 }
 
-#[cfg(test)]
-fn seed(input: &Tiling, rows: usize) -> Vec<TileGuard> {
-    cut_extent(&input.domain_extent().unwrap(), &Predicate::True, rows)
-        .into_iter()
-        .map(|keys| TileGuard::Function(FunctionGuard::Domain(keys)))
-        .collect()
-}
-
-/// Count held positions when choosing cuts. The pieces still cover the whole
-/// announced region, including gaps and the tail beyond the final held key.
-pub(super) fn cut_extent(domain: &Extent, keys: &Predicate, rows: usize) -> Vec<Predicate> {
-    let Extent::UIntRange(positions) = domain else {
-        return vec![keys.clone()];
-    };
-    let Some(range) = closed_runs(positions, |at| Some(u128::from(*at)), None) else {
-        return vec![keys.clone()];
-    };
-    let runs = match keys {
-        Predicate::True => range,
-        Predicate::Intervals(held) => {
-            // An unbounded end of a run of keys is the first or last `u64`.
-            let Some(held) = closed_runs(held, uint_position, Some((0, u128::from(u64::MAX))))
-            else {
-                return vec![keys.clone()];
-            };
-            intersect_runs(&range, &held)
-        }
-        _ => return vec![keys.clone()],
-    };
-    let morsels = cut_runs(keys, domain, runs, rows as u128, uint_key);
-    #[cfg(test)]
-    MORSELS_SEEDED.with(|seeded| seeded.set(seeded.get() + morsels.len()));
-    morsels
-}
-
-// shared-state-ok: a test's count of the morsels this thread's seeds cut. Nothing crosses it
-// between operators.
-#[cfg(test)]
-thread_local! {
-    // shared-state-ok: the count itself, for the reason on the macro above. The checker's upward
-    // scan stops at `thread_local! {`, so the note above does not reach this line.
-    static MORSELS_SEEDED: Cell<usize> = const { Cell::new(0) };
-}
-
-/// The positions both `a` and `b` hold, each a list of closed runs in ascending order.
-fn intersect_runs(a: &[(u128, u128)], b: &[(u128, u128)]) -> Vec<(u128, u128)> {
-    let (mut i, mut j, mut both) = (0, 0, Vec::new());
-    while i < a.len() && j < b.len() {
-        let (first, last) = (a[i].0.max(b[j].0), a[i].1.min(b[j].1));
-        if first <= last {
-            both.push((first, last));
-        }
-        if a[i].1 < b[j].1 {
-            i += 1;
-        } else {
-            j += 1;
-        }
-    }
-    both
-}
-
-/// Split finite outer UInt intervals by position. A publisher that cannot estimate how many
-/// positions hold data can bound the number of packages created for a sparse region.
-pub(super) fn cut_positions(
-    guard: &TileGuard,
-    rows: usize,
-    max_pieces: Option<usize>,
-) -> Vec<TileGuard> {
-    let TileGuard::Function(FunctionGuard::Domain(region @ Predicate::Intervals(held))) = guard
-    else {
-        return vec![guard.clone()];
-    };
-    let Some(runs) = closed_runs(held, uint_position, None) else {
-        return vec![guard.clone()];
-    };
-    let mut stride = rows as u128;
-    if let Some(limit) = max_pieces {
-        let positions: u128 = runs
-            .iter()
-            .map(|&(first, last)| (last + 1).saturating_sub(first))
-            .sum();
-        stride = stride.max(positions.div_ceil(limit as u128));
-    }
-    cut_runs(
-        region,
-        &Extent::Base(crate::interpreter::BaseType::UInt),
-        runs,
-        stride,
-        uint_key,
-    )
-    .into_iter()
-    .map(|keys| TileGuard::Function(FunctionGuard::Domain(keys)))
-    .collect()
-}
-
-/// The runs of `runs` as closed `(first, last)` pairs of positions, in ascending order. `at` reads
-/// an end's position, and an open end moves one position inward. An unbounded first end takes
-/// `unbounded`'s first, and an unbounded last end its last. `None` where `at` reads no position,
-/// where a run has an unbounded end and `unbounded` is `None`, or where an open last end sits at
-/// position 0.
-fn closed_runs<T: intervalsets::numeric::Domain>(
-    runs: &intervalsets::IntervalSet<T>,
-    at: impl Fn(&T) -> Option<u128>,
-    unbounded: Option<(u128, u128)>,
-) -> Option<Vec<(u128, u128)>> {
-    runs.intervals()
-        .iter()
-        .map(|run| {
-            let first = match run.left() {
-                Some(bound) => at(bound.value())? + u128::from(!bound.is_closed()),
-                None => unbounded?.0,
-            };
-            let last = match run.right() {
-                Some(bound) => at(bound.value())?.checked_sub(u128::from(!bound.is_closed()))?,
-                None => unbounded?.1,
-            };
-            Some((first, last))
-        })
-        .collect()
-}
-
-/// `value`'s position, where it is a `Value::UInt`.
-fn uint_position(value: &Value) -> Option<u128> {
-    match value {
-        Value::UInt(at) => Some(u128::from(*at)),
-        _ => None,
-    }
-}
-
-fn uint_key(position: u128) -> Value {
-    Value::UInt(u64::try_from(position).expect("a cut lies within its unsigned range"))
-}
-
 /// One breaker subscription shared by the execution plan and its downstream readers.
 pub type BreakerHandle = Arc<dyn BreakingProducer>;
 
@@ -2357,7 +2106,7 @@ pub(crate) enum Event {
 }
 
 /// Run every pipeline to its end on the calling thread. A source pipeline, one that reads no
-/// pipeline, starts with its breaker's input whole, as one package per morsel ([`cut_extent`]),
+/// pipeline, starts with its breaker's input whole, as one package per source morsel,
 /// and is closed. The driver consumes the package of the lowest pipeline that has one; when no
 /// pipeline has one, it finishes the lowest pipeline that may finish. It stops when every pipeline
 /// has finished. Every breaker initializes its per-run state before the first package.
@@ -2476,7 +2225,7 @@ fn drive(dispatcher: &Dispatcher, reach: &mut Reach<'_>) {
     }
 }
 
-/// Queue each source pipeline's input whole, as one package per morsel ([`cut_extent`]), and
+/// Queue each source pipeline's input whole, as one package per source morsel, and
 /// close it. [`run`] starts here.
 fn start_with(dispatcher: &Dispatcher, reach: &mut Reach<'_>) {
     for (pipeline, info) in dispatcher.infos.iter().enumerate() {
@@ -2486,9 +2235,18 @@ fn start_with(dispatcher: &Dispatcher, reach: &mut Reach<'_>) {
                 input = Some(breaker.input_tiling(at));
             });
             let input = input.expect("a reach calls the breaker it reaches");
-            // A run with no live source has no boundary to pause at, so it starts over breakers
-            // that have consumed nothing.
-            dispatcher.start_source(PipelineId(pipeline), &input, &input.empty_guard());
+            // This driver preloads its inputs before it can claim a package to return credit.
+            let whole = input.universal_guard();
+            let pieces = crate::interpreter::tile_operators::morsels::range_morsels(
+                &input,
+                &whole,
+                dispatcher.morsel_rows,
+            );
+            debug_assert_eq!(partition_gap(&whole, &pieces), None);
+            for piece in pieces {
+                dispatcher.queue_for(PipelineId(pipeline), &piece);
+            }
+            dispatcher.close(PipelineId(pipeline));
         }
     }
 }
@@ -2760,55 +2518,8 @@ mod tests {
         assert!(!dispatcher.quiescent(roots));
     }
 
-    use intervalsets::{Interval, IntervalSet};
-
     use super::*;
     use crate::interpreter::BaseType;
-
-    /// Each run's ends close inward where open, an unbounded end takes the given default or none,
-    /// and a bound that is no position reads none.
-    #[rstest::rstest]
-    #[case::closed(Interval::closed(Value::UInt(2), Value::UInt(5)), None, Some((2, 5)))]
-    #[case::open_first(Interval::open_closed(Value::UInt(2), Value::UInt(5)), None, Some((3, 5)))]
-    #[case::open_last(Interval::closed_open(Value::UInt(2), Value::UInt(5)), None, Some((2, 4)))]
-    #[case::unbounded_last(
-        Interval::closed_unbound(Value::UInt(4)),
-        Some((0, u128::from(u64::MAX))),
-        Some((4, u128::from(u64::MAX)))
-    )]
-    #[case::unbounded_first(
-        Interval::unbound_closed(Value::UInt(3)),
-        Some((0, u128::from(u64::MAX))),
-        Some((0, 3))
-    )]
-    #[case::unbounded_without_a_default(Interval::closed_unbound(Value::UInt(4)), None, None)]
-    #[case::not_a_position(Interval::closed(Value::int(1), Value::int(2)), None, None)]
-    fn closed_runs_reads_each_end(
-        #[case] run: Interval<Value>,
-        #[case] unbounded: Option<(u128, u128)>,
-        #[case] expected: Option<(u128, u128)>,
-    ) {
-        let runs = IntervalSet::from(run);
-        assert_eq!(
-            closed_runs(&runs, uint_position, unbounded),
-            expected.map(|run| vec![run])
-        );
-    }
-
-    #[test]
-    fn bounded_cuts_preserve_gaps_and_limit_packages_across_the_full_uint_range() {
-        use crate::interpreter::tile_operators::test_helpers::keys_between;
-        let region = keys_between(2, 4).union(&keys_between(100, 103));
-        let pieces = cut_positions(&region, 4, Some(64));
-        assert_eq!(pieces.len(), 2);
-        assert_eq!(partition_gap(&region, &pieces), None);
-        assert_eq!(pieces[1], keys_between(101, 103));
-
-        let region = keys_between(0, u64::MAX);
-        let pieces = cut_positions(&region, 1, Some(64));
-        assert_eq!(pieces.len(), 64);
-        assert_eq!(partition_gap(&region, &pieces), None);
-    }
 
     /// A package whose region meets one in flight waits for that package's acknowledgement, and the
     /// packages behind it wait with it; a package disjoint from every one in flight claims at once.
@@ -2817,17 +2528,17 @@ mod tests {
         use crate::interpreter::tile_operators::test_helpers::keys_between;
         let dispatcher = Dispatcher::new(vec![vec![]], 1 << 20).unrecorded();
         let source = PipelineId(0);
-        dispatcher.notify(source, &keys_between(0, 9));
+        dispatcher.admit(source, &keys_between(0, 9));
         let first = dispatcher
             .claim_of(source)
             .expect("the first package claims");
-        dispatcher.notify(source, &keys_between(20, 29));
+        dispatcher.admit(source, &keys_between(20, 29));
         let disjoint = dispatcher
             .claim_of(source)
             .expect("a package disjoint from the one in flight claims");
         assert_eq!(disjoint.guard, keys_between(20, 29));
-        dispatcher.notify(source, &keys_between(5, 14));
-        dispatcher.notify(source, &keys_between(40, 49));
+        dispatcher.admit(source, &keys_between(5, 14));
+        dispatcher.admit(source, &keys_between(40, 49));
         assert!(
             dispatcher.claim_of(source).is_none(),
             "a package meeting one in flight waits, and the package behind it waits with it"
@@ -2863,7 +2574,9 @@ mod tests {
         assert!(first.intersect(&same).is_empty());
         let queue = Queue::new();
         let guards = [first, other, same];
-        queue.append(&guards);
+        for guard in &guards {
+            queue.append(guard);
+        }
         for guard in guards {
             let (package, ()) = queue.claim(0, false, || Some(())).expect("disjoint field");
             assert_eq!(package.guard, guard);
@@ -2879,11 +2592,11 @@ mod tests {
         use std::time::{Duration, Instant};
         let dispatcher = Dispatcher::new(vec![vec![]], 1 << 20).unrecorded();
         let source = PipelineId(0);
-        dispatcher.notify(source, &keys_between(0, 9));
+        dispatcher.admit(source, &keys_between(0, 9));
         let first = dispatcher
             .claim_of(source)
             .expect("the first package claims");
-        dispatcher.notify(source, &keys_between(5, 14));
+        dispatcher.admit(source, &keys_between(5, 14));
         let (claimed, woke) = std::sync::mpsc::channel();
         thread::scope(|scope| {
             scope.spawn(|| {
@@ -2928,24 +2641,30 @@ mod tests {
     }
 
     #[test]
-    fn a_full_source_defers_cutting_until_admission() {
+    fn concurrent_publishers_share_one_credit() {
         use crate::interpreter::tile_operators::test_helpers::keys_between;
         let mut dispatcher = Dispatcher::new(vec![vec![]], 1).unrecorded();
         let source = PipelineId(0);
         dispatcher.limit(source, 1);
-        assert!(matches!(
-            dispatcher.notify(source, &keys_between(0, 0)),
-            Admission::Queued
-        ));
-        let admission = dispatcher.try_admit(source, &keys_between(1, 9), || {
-            panic!("a full source must not construct packages")
+        let start = std::sync::Barrier::new(2);
+        let publish = |key| {
+            start.wait();
+            dispatcher.try_admit(source, &keys_between(key, key))
+        };
+        thread::scope(|scope| {
+            let other = scope.spawn(|| publish(0));
+            let results = (publish(1), other.join().unwrap());
+            assert!(matches!(
+                results,
+                (Admission::Queued, Admission::Full) | (Admission::Full, Admission::Queued)
+            ));
         });
-        assert!(matches!(admission, Admission::Full));
+        assert_eq!(dispatcher.outstanding(source), 1);
     }
 
-    /// A notify after the run's claims stop queues nothing: no claim will take it.
+    /// An admission attempt after the run's claims stop queues nothing: no claim will take it.
     #[test]
-    fn a_notify_after_claims_stop_queues_nothing() {
+    fn admission_after_claims_stop_queues_nothing() {
         use crate::interpreter::tile_operators::test_helpers::keys_between;
         let mut dispatcher = Dispatcher::new(vec![vec![]], 1).unrecorded();
         let source = PipelineId(0);
@@ -2953,7 +2672,7 @@ mod tests {
         dispatcher.stop_claims();
         for keys in [keys_between(0, 0), keys_between(1, 1)] {
             assert!(matches!(
-                dispatcher.try_notify(source, &keys),
+                dispatcher.try_admit(source, &keys),
                 Admission::Stopped
             ));
         }
@@ -2974,11 +2693,11 @@ mod tests {
         let mut dispatcher = Dispatcher::new(vec![vec![]], 1).unrecorded();
         let source = PipelineId(0);
         dispatcher.limit(source, 1);
-        let _ = dispatcher.notify(source, &keys_between(0, 0));
+        let _ = dispatcher.admit(source, &keys_between(0, 0));
         let (returned, done) = std::sync::mpsc::channel();
         thread::scope(|scope| {
             scope.spawn(|| {
-                let admitted = dispatcher.notify(source, &keys_between(1, 1));
+                let admitted = dispatcher.admit(source, &keys_between(1, 1));
                 returned
                     .send(matches!(admitted, Admission::Stopped))
                     .expect("the test waits for the publisher");
@@ -3015,7 +2734,8 @@ mod tests {
         let mut dispatcher = Dispatcher::new(vec![vec![]], 1).unrecorded();
         let source = PipelineId(0);
         dispatcher.order(source);
-        dispatcher.notify(source, &keys_between(0, 1));
+        dispatcher.admit(source, &keys_between(0, 0));
+        dispatcher.admit(source, &keys_between(1, 1));
         let start = Barrier::new(8);
         let packages = thread::scope(|scope| {
             let claims: Vec<_> = (0..8)
@@ -3052,7 +2772,7 @@ mod tests {
 
         let dispatcher = Dispatcher::new(vec![vec![]], usize::MAX).unrecorded();
         let source = PipelineId(0);
-        dispatcher.notify(source, &keys_between(0, 0));
+        dispatcher.admit(source, &keys_between(0, 0));
         let package = dispatcher.claim_of(source).expect("the delivered package");
         assert_eq!(dispatcher.in_flight(), [(0, "a claimed package")]);
         dispatcher.acknowledge(package);
@@ -3096,7 +2816,7 @@ mod tests {
                 }
             });
             snapshot.wait();
-            dispatcher.notify(PipelineId(0), &keys_between(0, 0));
+            dispatcher.admit(PipelineId(0), &keys_between(0, 0));
             dispatcher.close(PipelineId(0));
             resume.wait();
             worker.join().unwrap();
@@ -3115,12 +2835,11 @@ mod tests {
         }
     }
 
-    /// A source over a million positions with all but its last two released is cut into the
-    /// morsels of those two, and one released whole is closed with none: the cut visits only the
-    /// positions left, not the range's.
+    /// A range cut over the unreleased part of a million positions covers its last
+    /// two positions. A full release leaves no work.
     #[test]
     fn a_source_started_after_its_release_cuts_only_what_is_left() {
-        use crate::interpreter::tile_operators::Predicate;
+        use intervalsets::{Interval, IntervalSet};
         let input = Tiling::data_function(
             Extent::UIntRange(IntervalSet::from(Interval::closed(0, 999_999))),
             Tiling::cells(Extent::Base(BaseType::Int)),
@@ -3130,115 +2849,28 @@ mod tests {
                 through,
             ))))
         };
-        let seeded = || MORSELS_SEEDED.with(Cell::get);
-        let dispatcher = Dispatcher::new(vec![vec![]], 1).unrecorded();
-        let before = seeded();
-        dispatcher.start_source(PipelineId(0), &input, &released(999_997));
-        assert_eq!(
-            seeded() - before,
-            2,
-            "the cut visits the two positions left"
-        );
-        assert_eq!(dispatcher.outstanding(PipelineId(0)), 2);
-
-        let dispatcher = Dispatcher::new(vec![vec![]], 1).unrecorded();
-        let before = seeded();
-        dispatcher.start_source(PipelineId(0), &input, &input.universal_guard());
-        assert_eq!(seeded() - before, 0, "nothing is left to cut");
-        assert_eq!(dispatcher.outstanding(PipelineId(0)), 0);
-    }
-
-    /// A region of several runs is cut every `rows` of the positions it and the range both hold.
-    #[test]
-    fn a_range_cut_counts_only_positions_in_the_region() {
-        let input = Tiling::data_function(
-            Extent::UIntRange(IntervalSet::from(Interval::closed(0, 9))),
-            Tiling::cells(Extent::Base(BaseType::Int)),
-        );
-        let region = TileGuard::Function(FunctionGuard::Domain(Predicate::Intervals(
-            IntervalSet::new(vec![
-                Interval::closed(Value::UInt(2), Value::UInt(4)),
-                Interval::closed(Value::UInt(8), Value::UInt(20)),
-            ]),
-        )));
-        let morsels: Vec<_> = cut_extent(&input.domain_extent().unwrap(), &region.whole_keys(), 2)
-            .into_iter()
-            .map(|keys| TileGuard::Function(FunctionGuard::Domain(keys)))
-            .collect();
-        assert_eq!(partition_gap(&region, &morsels), None);
-        let held: Vec<Vec<u64>> = morsels
-            .iter()
-            .map(|morsel| {
-                let TileGuard::Function(FunctionGuard::Domain(keys)) = morsel else {
-                    panic!("a morsel of keys")
-                };
-                (0..=9)
-                    .filter(|key| keys.contains(&Value::UInt(*key)))
-                    .collect()
-            })
-            .collect();
-        assert_eq!(held, vec![vec![2, 3], vec![4, 8], vec![9]]);
-    }
-
-    #[test]
-    fn held_keys_and_range_runs_cut_the_same_sparse_region() {
-        let domain = Extent::UIntRange(IntervalSet::new(vec![
-            Interval::closed(2, 4),
-            Interval::closed(8, 9),
-        ]));
-        for rows in [1, 2, 3, 5, usize::MAX] {
-            let keys = [8, 4, 2, 9, 3, 8].map(Value::UInt);
-            let held = crate::interpreter::tile_operators::cut_region_at_keys(
-                &Predicate::True,
-                keys,
-                rows,
-                &domain,
-            );
-            assert_eq!(held, cut_extent(&domain, &Predicate::True, rows));
-        }
-    }
-
-    /// A range covering every `u64` is cut without overflowing its count of positions.
-    #[test]
-    fn a_seed_over_every_u64_is_cut_at_the_multiples_of_rows() {
-        let input = Tiling::data_function(
-            Extent::UIntRange(IntervalSet::from(Interval::closed(0, u64::MAX))),
-            Tiling::cells(Extent::Base(BaseType::Int)),
-        );
-        let morsels = seed(&input, 1 << 63);
-        assert_eq!(morsels.len(), 2);
-        assert_eq!(partition_gap(&input.universal_guard(), &morsels), None);
-        let TileGuard::Function(FunctionGuard::Domain(second)) = &morsels[1] else {
-            panic!("a morsel of keys")
+        let remaining = |released: &TileGuard| {
+            unreleased(&input.universal_guard(), released, &input)
+                .map(|guard| {
+                    crate::interpreter::tile_operators::morsels::range_morsels(&input, &guard, 1)
+                })
+                .unwrap_or_default()
         };
-        assert!(second.contains(&Value::UInt(1 << 63)));
-        assert!(!second.contains(&Value::UInt((1 << 63) - 1)));
-    }
-
-    /// A range of several runs is cut every `rows` positions counted across the runs: positions
-    /// `0..=3` and `6..=8` at `rows` 2 are cut before `2`, `6` and `8`.
-    #[test]
-    fn a_seed_over_several_runs_counts_positions_across_them() {
-        let runs = IntervalSet::new(vec![Interval::closed(0, 3), Interval::closed(6, 8)]);
-        let input = Tiling::data_function(
-            Extent::UIntRange(runs),
-            Tiling::cells(Extent::Base(BaseType::Int)),
+        let pieces = remaining(&released(999_997));
+        assert_eq!(pieces.len(), 2);
+        assert_eq!(
+            partition_gap(
+                &guard_minus(&input.universal_guard(), &released(999_997)).closed_over(&input),
+                &pieces
+            ),
+            None
         );
-        let morsels = seed(&input, 2);
-        assert_eq!(partition_gap(&input.universal_guard(), &morsels), None);
-        let held: Vec<Vec<u64>> = morsels
-            .iter()
-            .map(|morsel| {
-                let TileGuard::Function(FunctionGuard::Domain(keys)) = morsel else {
-                    panic!("a morsel of keys")
-                };
-                [0, 1, 2, 3, 6, 7, 8]
-                    .into_iter()
-                    .filter(|key| keys.contains(&Value::UInt(*key)))
-                    .collect()
-            })
-            .collect();
-        assert_eq!(held, vec![vec![0, 1], vec![2, 3], vec![6, 7], vec![8]]);
+        let dispatcher = Dispatcher::new(vec![vec![]], 1).unrecorded();
+        for piece in pieces {
+            dispatcher.admit(PipelineId(0), &piece);
+        }
+        assert_eq!(dispatcher.outstanding(PipelineId(0)), 2);
+        assert!(remaining(&input.universal_guard()).is_empty());
     }
 }
 
