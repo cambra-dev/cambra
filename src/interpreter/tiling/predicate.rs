@@ -21,7 +21,7 @@ use super::interval_sets::{holds, right_ends_ascend, single_interval_set};
 use crate::{
     ccl::{BaseType, FieldKey, TagMap},
     interpreter::{
-        ColumnValue, Extent, HasDifference, Position, Tile, UnionArm, Value,
+        ColumnValue, Extent, HasDifference, Position, Tile, Tiling, UnionArm, Value,
         transform_hashmap_values,
     },
 };
@@ -492,6 +492,30 @@ impl Predicate {
     pub fn over_every_tag(tags: TagMap<Predicate>) -> Predicate {
         let rest = tags.values().all(Predicate::is_true);
         Predicate::tagged(tags, rest)
+    }
+
+    /// A predicate can name every tag without knowing that it covers the domain.
+    /// Use the declared tags to recognize a whole or empty domain. Keep a partial
+    /// predicate as written so it still distinguishes keys within each tag.
+    pub(crate) fn close_over_tags(&mut self, tiling: &Tiling) {
+        if !matches!(self, Predicate::Union { .. }) {
+            return;
+        }
+        let Some(Extent::Union(arms)) = tiling.domain_extent() else {
+            return;
+        };
+        let tags = arms
+            .keys()
+            .map(|tag| {
+                let under = self
+                    .under_tag(tag)
+                    .expect("a union predicate states its coverage under every tag");
+                (tag.clone(), under)
+            })
+            .collect();
+        if let closed @ (Predicate::True | Predicate::False) = Predicate::over_every_tag(tags) {
+            *self = closed;
+        }
     }
 
     /// `True` or `False`.

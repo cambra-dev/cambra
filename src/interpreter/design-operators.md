@@ -1266,9 +1266,11 @@ A transaction driver retains a source item while its body computes a decision at
 store tick. The writer submits that decision for validation. A deny validates its read set and
 commits an empty write set.
 
-An induction store publishes the exact position prefix of each row and the enclosing rows its
-body has completed (`Tile::induction_completion`). On resume the store inherits the release
-through its predecessor's last position. A transaction store
+An induction store retains the prefix through each position it has stepped. In a nested store
+that prefix counts as complete within its enclosing row, even when the body no longer states it.
+The store publishes these prefixes and the enclosing rows the body has completed
+(`Tile::induction_completion`). On resume the store inherits the release through its predecessor's
+last position. A transaction store
 holds the commit ticks it has decided, through its watermark (`store_frontier`), and everything once
 it is terminal, and it pushes the ticks each consume decides (`pushes_while_consuming` answers
 `true`). Store publications reach each subscribed reader through its fan-out.

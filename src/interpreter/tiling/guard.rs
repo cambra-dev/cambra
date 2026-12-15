@@ -994,29 +994,11 @@ impl TileGuard {
         }
     }
 
-    pub(crate) fn closed_over_tags(self, tiling: &Tiling) -> TileGuard {
-        let TileGuard::Function(FunctionGuard::Domain(keys @ Predicate::Union { .. })) = &self
-        else {
-            return self;
-        };
-        let Some(Extent::Union(arms)) = tiling.domain_extent() else {
-            return self;
-        };
-        let tags = arms
-            .keys()
-            .map(|tag| {
-                let under = keys
-                    .under_tag(tag)
-                    .unwrap_or_else(|| unreachable!("matched as a union predicate"));
-                (tag.clone(), under)
-            })
-            .collect();
-        match Predicate::over_every_tag(tags) {
-            closed @ (Predicate::True | Predicate::False) => {
-                TileGuard::Function(FunctionGuard::Domain(closed))
-            }
-            _ => self,
+    pub(crate) fn closed_over_tags(mut self, tiling: &Tiling) -> TileGuard {
+        if let TileGuard::Function(FunctionGuard::Domain(keys)) = &mut self {
+            keys.close_over_tags(tiling);
         }
+        self
     }
 
     pub fn is_universal(&self) -> bool {
@@ -1702,6 +1684,53 @@ mod tests {
         ))));
         assert_eq!(cell.touched_keys(), point(1));
         assert_eq!(beneath(Predicate::False).touched_keys(), Predicate::False);
+    }
+
+    #[test]
+    fn consumed_prefixes_close_only_after_the_last_unit_tag() {
+        let unit = Extent::Base(BaseType::Unit);
+        let tiling = keyed_by(TagMap::from_arms(vec![
+            (name("a"), unit.clone()),
+            (name("b"), unit),
+        ]));
+        let domain = tiling.domain_extent().unwrap();
+        let mut complete = Predicate::False;
+        for (tag, last) in [("a", false), ("b", true)] {
+            let key = Value::Union {
+                tag: name(tag),
+                inner: Box::new(Value::Unit),
+            };
+            complete = complete.union(&Predicate::at_or_below_in(key.clone(), &domain));
+            complete.close_over_tags(&tiling);
+            assert_eq!(complete.is_true(), last);
+            let released = domain_prefix_over(vec![key], std::slice::from_ref(&domain));
+            assert_eq!(released.closed_over(&tiling).whole_keys(), complete);
+        }
+    }
+
+    #[test]
+    fn a_consumed_prefix_can_stop_inside_the_last_tag() {
+        let tiling = keyed_by(TagMap::from_arms(vec![
+            (name("a"), Extent::Base(BaseType::Unit)),
+            (name("b"), Extent::Base(BaseType::Int)),
+        ]));
+        let domain = tiling.domain_extent().unwrap();
+        let key = |n| Value::Union {
+            tag: name("b"),
+            inner: Box::new(Value::int(n)),
+        };
+        let mut complete = Predicate::at_or_below_in(key(5), &domain);
+        complete.close_over_tags(&tiling);
+        let expected = Predicate::over_every_tag(TagMap::from_arms(vec![
+            (name("a"), Predicate::True),
+            (name("b"), Predicate::at_or_below(Value::int(5))),
+        ]));
+        assert_eq!(complete, expected);
+        let payload = complete.under_tag(&name("b")).unwrap();
+        assert!(payload.contains(&Value::int(5)));
+        assert!(!payload.contains(&Value::int(6)));
+        let released = domain_prefix_over(vec![key(5)], &[domain]);
+        assert_eq!(released.closed_over(&tiling).whole_keys(), expected);
     }
 
     /// A guard naming every named tag of the domain whole closes to the universal guard, and one

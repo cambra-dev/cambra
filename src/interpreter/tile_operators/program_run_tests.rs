@@ -639,6 +639,22 @@ fn a_loop_over_a_filtered_list(#[case] source: &str, #[case] expected: &str) {
     answers(source, expected, &["InductionDriver", "SinkBreaker"]);
 }
 
+/// Both keys use the same constructor. Consuming the first prefix leaves the second key open.
+#[test]
+fn a_loop_over_sparse_nominal_keys_closes_after_the_last_position() {
+    let source = indoc! {"
+        type Key = Int
+        instance Equatable(Key, Key)
+        instance Orderable(Key, Key)
+        out = test_sink()
+        total := 0
+        for x in map([Key::new(9): 3, Key::new(2): 2]):
+            total := total * 10 + x
+        out << total
+    "};
+    answers(source, "23", &["InductionDriver"]);
+}
+
 /// A loop over a let-bound list reads the list's memo, a pipeline beneath the store's cycle,
 /// and its scope reads its input whole once that pipeline has finished.
 #[test]
@@ -813,6 +829,60 @@ fn a_nested_loop_seeded_from_the_outer_position() {
 "}, "54")]
 fn a_nested_loop_answers(#[case] source: &str, #[case] expected: &str) {
     answers(source, expected, &["InductionDriver", "SinkBreaker"]);
+}
+
+/// Both decisions in the first inner row are idle. Its final read must still
+/// supply the seed to the next outer iteration when the branches run concurrently.
+#[test]
+fn a_guarded_inner_loop_closes_an_idle_row_with_parallel_workers() {
+    let source = indoc! {"
+        out = test_sink()
+        total := 0
+        for x in [1, 2, 3]:
+            for y in [1, 2]:
+                if x > y:
+                    total += x * y
+        out << total
+    "};
+    for rows in [1, 3, usize::MAX] {
+        let mut ctx = GlobalContext::default();
+        let sink = ctx.register_test_sink("out");
+        let mut program =
+            compile_program(&mut ctx, &LoadedProgram::test(source), Box::new(|| {})).unwrap();
+        let _operators = ctx.take_operator_map();
+        crate::interpreter::dispatcher::run_program_with_workers(&mut program, rows, 4).unwrap();
+        let value = sink.value().unwrap();
+        assert_eq!(value.as_function().as_slice()[0].output.to_string(), "11");
+    }
+}
+
+/// Each inner row starts at integer key 0. Its first release covers the negative keys too.
+/// A later statement about the suffix must close that row and leave the next one open.
+#[test]
+fn a_grouped_inner_loop_remembers_the_gap_before_its_first_key() {
+    let source = indoc! {r"
+        out = test_sink()
+        total := 0
+        for i in [1, 2]:
+            for g in groupby([1, 2, 3, 4], \x -> x // 2):
+                v = `some(g)
+                match v:
+                    case `some(xs):
+                        total := total + sum(xs)
+                    case `none:
+                        pass
+        out << total
+    "};
+    for workers in [1, 4] {
+        let mut ctx = GlobalContext::default();
+        let sink = ctx.register_test_sink("out");
+        let mut program =
+            compile_program(&mut ctx, &LoadedProgram::test(source), Box::new(|| {})).unwrap();
+        let _operators = ctx.take_operator_map();
+        crate::interpreter::dispatcher::run_program_with_workers(&mut program, 1, workers).unwrap();
+        let value = sink.value().unwrap();
+        assert_eq!(value.as_function().as_slice()[0].output.to_string(), "20");
+    }
 }
 
 /// A loop nested twice over nested collections: each inner loop iterates the element of the loop
