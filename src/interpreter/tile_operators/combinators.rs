@@ -1426,17 +1426,31 @@ impl TileProducer for FilterProducer {
         }
         match &self.predicate {
             FilterPredicate::Stream(predicate) => self.filtered(&**predicate, &projection),
-            values => self.filtered_by_values(values, &projection),
+            values => {
+                let mut out = self.filtered_by_values(values, &projection);
+                // A field released here stays in the input until its row is released whole
+                // (`release_impl`), so it is taken back out of the answer.
+                self.base.remove_locally_released(&mut out);
+                out
+            }
         }
     }
 
     fn obsolete_guard(&self) -> TileGuard {
-        self.input.obsolete_guard()
+        match &self.predicate {
+            FilterPredicate::Stream(_) => self.input.obsolete_guard(),
+            _ => released_over_keys(self, &*self.input, self.values_level().index()),
+        }
     }
 
     fn forward_release(&self, guard: TileGuard) {
-        // Our tiling is the data input's, so its release checks and records this guard.
-        self.release_impl(guard);
+        match &self.predicate {
+            // Our tiling is the data input's, so its release checks and records this guard.
+            FilterPredicate::Stream(_) => self.release_impl(guard),
+            // A release of whole rows goes to the input as it is. A part of a row is recorded
+            // here, and `release_impl` forwards the rows the record completes.
+            _ => release_over_keys(self, guard, self.values_level().index()),
+        }
     }
 
     fn release_impl(&self, guard: TileGuard) {
@@ -1450,14 +1464,26 @@ impl TileProducer for FilterProducer {
                 return;
             }
             FilterPredicate::Program(_) | FilterPredicate::Column(_) => {
-                // A later pull still needs the predicate operands for every surviving field.
-                // Normalize so a release naming all fields of a row counts as its whole key.
-                let guard = TileGuard::flatten_or(vec![guard]);
-                assert!(
-                    names_whole_keys(&guard),
-                    "a fused filter can only forward whole-row releases, got {guard:?}"
-                );
-                self.input.release(guard);
+                // A later pull still reads the predicate's operands in every row the consumer
+                // has not released whole, so the input releases only rows released whole. A
+                // release that names whole rows passes through; after a release of part of a
+                // row, the keys the accumulated record covers, however many releases completed
+                // them.
+                let levels = self.values_level().index();
+                let lift = |g: TileGuard| {
+                    crate::interpreter::tiling::through_shared_levels(
+                        g,
+                        levels,
+                        self.input.tiling(),
+                    )
+                };
+                let whole = match lift(guard.clone()) {
+                    keys if keys == guard => keys,
+                    _ => lift(self.base.recorded_release()),
+                };
+                if !whole.is_empty() {
+                    self.input.release(whole);
+                }
                 return;
             }
         };
@@ -1478,6 +1504,12 @@ impl TileProducer for FilterProducer {
 }
 
 impl FilterProducer {
+    /// The level of the values beneath the masked keys, which a predicate over the input's values
+    /// reads.
+    fn values_level(&self) -> CurryLevel {
+        CurryLevel::new(self.level.index() + 1)
+    }
+
     /// The input's rows `predicate`, which reads the input's own values, keeps for the keys
     /// `projection` names.
     fn filtered_by_values(
@@ -4628,38 +4660,50 @@ mod filter_projection_tests {
     }
 
     #[test]
-    fn fused_filter_only_forwards_whole_row_releases() {
+    fn fused_filter_forwards_a_row_once_its_fields_are_released_whole() {
         let keys = Extent::Base(BaseType::UInt);
-        let row = Tiling::Record(
+        let row_tiling = Tiling::Record(
             [
                 ("ok".into(), Tiling::cells(Extent::Base(BaseType::Bool))),
                 ("n".into(), Tiling::cells(Extent::Base(BaseType::Int))),
             ]
             .into(),
         );
-        let tiling = Tiling::data_function(keys.clone(), Tiling::data_function(keys, row));
-        let (input, _, released) = ProjectionSpy::new(tiling.empty_tile(), tiling.clone());
-        let filter = FilterProducer {
-            base: ProducerBase::unowned(FilterProducer::alloc_id(), &tiling),
-            input: Box::new(input),
-            predicate: FilterPredicate::Column(vec!["ok".into()]),
-            level: CurryLevel::new(1),
-        };
+        let tiling = Tiling::data_function(keys.clone(), Tiling::data_function(keys, row_tiling));
         let row = Predicate::exactly(&[Value::UInt(1), Value::UInt(2)]);
         let cell = TileGuard::Scalar(Predicate::qualified(row.clone(), Predicate::True));
-        let fields = |n| {
+        let none = || TileGuard::Scalar(Predicate::False);
+        let fields = |ok: TileGuard, n: TileGuard| {
             CurryLevel::new(2).wrap_guard(TileGuard::Record(
-                [("ok".into(), cell.clone()), ("n".into(), n)].into(),
+                [("ok".into(), ok), ("n".into(), n)].into(),
             ))
         };
-        let partial = fields(TileGuard::Scalar(Predicate::False));
-        let result =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| filter.release(partial)));
-        assert!(result.is_err());
-        assert!(released.read().unwrap().is_empty());
-
-        filter.release(fields(cell.clone()));
         let key = CurryLevel::new(1).wrap_guard(TileGuard::Function(FunctionGuard::Domain(row)));
+        let filter_over_spy = || {
+            let (input, _, released) = ProjectionSpy::new(tiling.empty_tile(), tiling.clone());
+            let filter = FilterProducer {
+                base: ProducerBase::unowned(FilterProducer::alloc_id(), &tiling),
+                input: Box::new(input),
+                predicate: FilterPredicate::Column(vec!["ok".into()]),
+                level: CurryLevel::new(1),
+            };
+            (filter, released)
+        };
+        // Either field alone: the predicate still reads `ok` on a later pull, so nothing is
+        // forwarded until the other field completes the row, in either order.
+        for (first, second) in [
+            (fields(cell.clone(), none()), fields(none(), cell.clone())),
+            (fields(none(), cell.clone()), fields(cell.clone(), none())),
+        ] {
+            let (filter, released) = filter_over_spy();
+            filter.release(first);
+            assert!(released.read().unwrap().is_empty());
+            filter.release(second);
+            assert_eq!(*released.read().unwrap(), std::slice::from_ref(&key));
+        }
+        // A release of the whole row goes to the input at once.
+        let (filter, released) = filter_over_spy();
+        filter.release(key.clone());
         assert_eq!(*released.read().unwrap(), [key]);
     }
 
