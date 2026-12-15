@@ -285,7 +285,7 @@ impl Restriction {
 /// Receives a full [`Tile`] so the implementation can apply its own
 /// domain/codomain extraction and deduplication logic.
 pub trait DataSink: Send + Sync {
-    /// Deliver the live rows of a package.
+    /// Deliver the live rows of a morsel.
     fn process(&self, tile: &Tile);
 
     /// Read and consume complete outer rows, retaining all fields of unfinished rows.
@@ -347,7 +347,7 @@ pub trait DataSourceDomainExtentImpl: Send + Sync {
     /// A source pushes each morsel separately, so the pipeline reading it takes them in parallel,
     /// or in key order where it is ordered. The default answers `region` whole, which every source
     /// but the test source (`TestDataSource`) does: the HTTP and stdin sources queue each arrival
-    /// as one package.
+    /// as one morsel.
     fn morsels(&self, region: &Predicate, _rows: usize) -> Vec<Predicate> {
         vec![region.clone()]
     }

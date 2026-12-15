@@ -338,8 +338,8 @@ pub(crate) fn sort_collection_bindings(value: Value) -> Value {
 /// it holds complete rather than by how its statement is spelled: `True` and
 /// `Record({_0: True, _1: True})` name the same region of a record domain, and a path beneath a key
 /// a level above calls complete is complete whether or not its own level repeats it. A merge of
-/// several packages' answers states such a path once, at the outermost level that settles it
-/// (`Tile::merge`), and one package's answer may state it at every level. The closure is the one
+/// several morsels' answers states such a path once, at the outermost level that settles it
+/// (`Tile::merge`), and one morsel's answer may state it at every level. The closure is the one
 /// `Tile::completion_at` reads, carried through record fields, which stand over their record's
 /// rows.
 pub(crate) fn same_tile(actual: &Tile, expected: &Tile) -> bool {

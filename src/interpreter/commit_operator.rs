@@ -12,7 +12,7 @@
 //! - [`CommitEngine`] — the pure serialization logic (allocate a tick, validate,
 //!   commit-or-abort, advance the watermark), with no tiles; directly testable.
 //! - [`CommitOperator`] / `CommitProducer` — the tile adapter: it subscribes to a *writer input* (a
-//!   stream of proposals), which the dispatcher queues as work packages. Each package it consumes
+//!   stream of proposals), which the dispatcher queues as morsels. Each morsel it consumes
 //!   steps the engine (`consume_impl`), and `get` answers the published store tile without
 //!   advancing a writer. The writer input is wired through a `writer_input_setter` so that, in a
 //!   cyclic graph, the writer can read the store back (the operator's own output) before proposing
@@ -2137,7 +2137,7 @@ fn proposal_rows_tiling(
 /// cycle: a writer is built around a slot of the operator's own (store)
 /// output, so it reads the store before proposing.
 ///
-/// Dispatcher packages drive each writer. The store takes ready decisions and arbitrates their
+/// Dispatcher morsels drive each writer. The store takes ready decisions and arbitrates their
 /// proposals; a stale proposal consumes no tick and is retried against the current snapshot.
 /// Reads return the published snapshot without advancing a writer.
 pub struct CommitOperator {
@@ -5833,7 +5833,7 @@ impl Breaker for InductionDriverProducer {
     }
 
     /// The source's tiling, which the entry in front of the source and the drive's release of the
-    /// source are of. A package names one position's path, or nothing.
+    /// source are of. A morsel names one position's path, or nothing.
     fn input_tiling(&self, _: InputId) -> Tiling {
         let mut state_guard = self
             .state
@@ -10687,11 +10687,11 @@ mod tests {
             &mut Landing::store_change(&dispatcher, PipelineId(0), &readers),
         );
 
-        let Next::Package(package) = dispatcher.try_claim(None) else {
+        let Next::Morsel(morsel) = dispatcher.try_claim(None) else {
             panic!("the outcome queues a read");
         };
-        assert_eq!(package.pipeline, PipelineId(2));
-        dispatcher.acknowledge(package);
+        assert_eq!(morsel.pipeline, PipelineId(2));
+        dispatcher.acknowledge(morsel);
         assert!(matches!(dispatcher.try_claim(None), Next::Wait(_)));
     }
 

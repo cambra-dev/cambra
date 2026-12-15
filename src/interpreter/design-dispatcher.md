@@ -7,30 +7,31 @@ in [CCL Operator Specifications](design-operators.md#the-producer-protocol).
 ## The dispatcher
 
 A pipeline consumes one input of a breaker. A breaker with several inputs has several pipelines;
-those pipelines share the breaker's output progress. A work package names a region of that input,
-not the region of the upstream operator that originally announced it.
+those pipelines share the breaker's output progress. A producer cuts its output into morsels.
+Each subscription restates the region in the reader's keys. The dispatcher identifies a queued
+`Morsel` by pipeline and index and records that region in its guard.
 
-A source pipeline receives packages from the run's source driver. A dependent pipeline receives
+A source pipeline receives morsels from the run's source driver. A dependent pipeline receives
 regions restated through its input chain. A pipeline can receive both kinds of work. Several readers
 of one producer require a fan-out so one reader's release cannot reclaim another reader's input.
 An induction driver reads its store through a feedback edge. Its first carry comes from its seed.
 
-A package consumes the requested region and releases the input the breaker has taken. A breaker
-that publishes while consuming then announces its held output and completeness before the package
-is acknowledged. The driver lands those pushes after releasing its borrow of the breaker.
+The breaker consumes the region a morsel names and releases the input it has taken. A breaker
+that publishes while consuming then announces its held output and completeness before the worker
+acknowledges the morsel. The driver lands those pushes after releasing its borrow of the breaker.
 No tile passes through a dispatcher queue.
 
-A breaker that does not publish while consuming acknowledges individual packages before a later
+A breaker that does not publish while consuming acknowledges individual morsels before a later
 held-output publication pass.
 
 The morsel size controls cuts where a region has an enumerable ordered set of held keys or finite
 runs of source positions. Regions that cannot be cut this way remain whole. It is not a hard limit
-on all package sizes, bytes, or nested values. Cuts partition a region exactly; keys known absent
+on all morsel sizes, bytes, or nested values. Cuts partition a region exactly; keys known absent
 remain covered, and keys released whole are excluded. A reader reached along several paths queues
 each region once, even when several inputs of a reader use the same source.
 
-An ordered pipeline consumes one package at a time in queue order. A source's optional outstanding
-package limit delays admission while the limit is reached. Each nonempty admission queues one
+An ordered pipeline consumes one morsel at a time in queue order. A source's optional outstanding
+morsel limit delays admission while the limit is reached. Each nonempty admission queues one
 producer morsel. An empty guard consumes no credit.
 
 ## Running a compiled program
@@ -41,7 +42,7 @@ has one identity across all paths that reach it. A transaction store has a pipel
 and an induction store consumes its body decisions in one pipeline.
 
 The plan holds each ordinary breaker through its subscription's shared cell. The producer chain
-holds a forwarding reader of that cell; package consumption and publication borrow the cell
+holds a forwarding reader of that cell; morsel consumption and publication borrow the cell
 without walking from a sink or store root. Shared paths identify a subscription by its cell.
 Cyclic stores retain their existing store cells, including deferred releases at mutable borrow
 boundaries, and sink breakers remain owned by the run's target list. A loop's body members hold
@@ -65,11 +66,11 @@ The dispatcher records, per reader, whether the walk of each pipeline it reads r
 where it is queued (`a_push_along_a_route_its_planner_did_not_walk_fails_the_run`): the planner
 recorded a pull-only dependency.
 
-A breaker publishes only rows whose whole value it has decided, at any level of keys: a package
+A breaker publishes only rows whose whole value it has decided, at any level of keys: a morsel
 names keys, never part of a value (`spelled_part`). A record decides its
 fields together, so a record row whose collection field is still growing is published once the
 record is whole. A reader takes each row once. A store steps only the positions its input has
-decided and leaves the rest of a package unreleased.
+decided and leaves the rest of a morsel unreleased.
 
 A pipeline consumes one breaker input, and an entry lands regions of its own input's tiling. A
 breaker with several inputs, as an induction driver with a seed, has entries of an input its pipeline
@@ -85,7 +86,7 @@ pipeline as supported regions. The store restrictions are specified in
 [A store as a breaker](design-operators.md#a-store-as-a-breaker).
 
 Once the planner has placed every entry, the coordinator polls the subscriptions before any
-worker can claim a package. Constants and static ranges announce `Projection::Everything` across
+worker can claim a morsel. Constants and static ranges announce `Projection::Everything` across
 their morsels. Live ranges announce their current yield, including keys already decided
 before placement.
 A region states which keys are decided, including absent keys. An empty constant therefore
@@ -111,9 +112,9 @@ callback or pause once the run is quiescent. The run completes after every pipel
 
 A sink receives each consumed answer. Only a program a test compiles for its value has a main
 output (`src/ccl/design/ir.md`, "The program's outputs are a trailing `Record`"), and the binary
-plans only sinks (`run_program_sinks`). A finite main output collects its packages and emits its
-final answer at completion. A live main output emits package answers as they arrive and emits
-completion when its sources close. Main-output packages are not ordered. Returning several tiles
+plans only sinks (`run_program_sinks`). A finite main output collects its morsels and emits its
+final answer at completion. A live main output emits morsel answers as they arrive and emits
+completion when its sources close. Main-output morsels are not ordered. Returning several tiles
 does not change the collection's value or imply an order among its elements.
 
 A sink and a main output are handed only live rows (`sinks::live_rows`). The breaker releases the
@@ -148,7 +149,7 @@ metadata are then discarded. Retained breakers keep their accumulated values, sn
 releases. Store finish counts restart for each run. A flat induction store opens when its seed is ready, so an idle version can hand its carried
 value to a later version even before its first source position. A new plan starts with fresh queue and publication records.
 
-At a drained boundary every claimed package and finish has completed. Each induction driver retains
+At a drained boundary every claimed morsel and finish has completed. Each induction driver retains
 its emitted cursor and window. Each store retains its seeds, decisions and frontier. A paused
 driver can resume waiting for its last emitted position to be decided.
 
@@ -194,15 +195,15 @@ Control waits for one pass. `drive` polls each live source once, then claims unt
 dispatched run the binary reads the control port only in its observer's `drained`
 (`Driver::drained` in `src/main.rs`). Everything the poll admitted, what it causes downstream, and
 every downstream decision it enables run before a control request is seen. `CAMBRA_MORSEL_ROWS`
-sets the size a package is cut to where its region can be cut, and a region that cannot be cut stays
-one package ([The dispatcher](#the-dispatcher)). It bounds no pass, and no live run sets a source's
-limit on outstanding packages (`Dispatcher::limit`).
+sets the target number of rows per morsel. A region that cannot be cut stays whole
+as one morsel ([The dispatcher](#the-dispatcher)). It bounds no pass, and no live run sets a source's
+limit on outstanding morsels (`Dispatcher::limit`).
 
 ### A run that unwinds
 
 A run that unwinds restores graph ownership. The planner and sink guards clear placements.
 `MainGivenBackOnUnwind` and `TakenMains` return the producers to their owners. Operator state
-already updated by a package survives the unwind. A paused run clears its placements and a
+already updated by a morsel survives the unwind. A paused run clears its placements and a
 subsequent run plans the same retained producers again.
 
 ## Waiting for input completion
@@ -233,8 +234,8 @@ reader (`lands_as_morsels`). Independent inner keys can still read and release t
 `announce` sends single-piece whole operands first so an aligned reader can forward each
 morsel of a range even when its first poll already decides every key.
 
-`Deliveries::packages` subtracts work already queued by another path and work already released.
-The dispatcher admits each remaining piece as one package, even when the reader's keys are
+`Deliveries::pending_morsels` subtracts work already queued by another path and work already released.
+The dispatcher admits each remaining piece as one morsel, even when the reader's keys are
 spaced differently from the producer's.
 
 ## Completeness in pushes
@@ -286,11 +287,11 @@ the field it selects is plain and its cells have arrived (`Tile::state_held_valu
 input states a row complete only once all its fields are, so without it `[p.0 for p in xs]` over
 rows whose collection field grows would answer no row complete.
 
-Collection rows reach a sink or `main` output in its packages. After the pipelines finish,
+Collection rows reach a sink or `main` output in its morsels. After the pipelines finish,
 `terminal_at_finish` supplies an empty tile that closes every collection level. In debug builds
-it checks the outer keys the reader still holds against the paths delivered in packages. A
+it checks the outer keys the reader still holds against the paths delivered in morsels. A
 previously delivered group may remain empty after its members are released. An unseen group or
-remaining payload means a package was missed.
+remaining payload means a morsel was missed.
 
 A breaker that folds or extracts what it is handed, or steps until its guard is released, reads
 its input once, after every source yields everything. An aggregate, an extract and a store are
@@ -309,8 +310,8 @@ Four records are authoritative:
   releases and resumed store positions.
 - **Publication history.** `PipelineState::pushed` names the output a pipeline has pushed. A push
   subtracts it and grows it under one lock, so two pushes from two threads push disjoint regions.
-- **Queue history.** A queue holds its ready packages and those in flight, and counts the packages
-  reserved and acknowledged. It keeps no region history and refuses no package as a repeat. In a
+- **Queue history.** A queue holds its ready morsels and those in flight, and counts the morsels
+  reserved and acknowledged. It keeps no region history and refuses no morsel as a repeat. In a
   debug build it also records the union of the acknowledged guards for the finish check.
 - **Release.** `Breaker::input_released` names what the breaker has released of its input. A
   breaker releases what its input stated complete. In a debug build, a pipeline's finish fails
@@ -327,8 +328,8 @@ A store can complete an empty row when its body decides the row and its seed is 
 
 Ordered pipelines claim only while the queue's in-flight map is empty. Acknowledgement records
 consumption and updates its counter before removing the entry and unlocking the next claim.
-Graph composition requires every reserved package to remain ready, so neither an in-flight nor
-an acknowledged package can enter a newly composed graph.
+Graph composition requires every reserved morsel to remain ready, so neither an in-flight nor
+an acknowledged morsel can enter a newly composed graph.
 
 ## Transaction pipelines
 
@@ -394,41 +395,42 @@ pipeline waits for its dependencies, and a pipeline receiving both also waits fo
 close. The induction driver and store can close their queues on complete output to break
 their finish dependency cycle. The transaction driver and proposal writer can also retire on
 complete output because both read the commit store, which waits for the proposal writer to
-finish. Later deliveries to a retired queue create no packages. Already accepted packages
+finish. Later deliveries to a retired queue create no morsels. Already accepted morsels
 still drain.
 
-A finish can be claimed once the queue is closed and every reserved package is acknowledged. Exactly
+A finish can be claimed once the queue is closed and every reserved morsel is acknowledged. Exactly
 one claimant moves the pipeline to finishing. The breaker must have released every consumed input
 region before its finish. Final output is published before dependent feeds close. The run is done
 once every pipeline has finished.
 
 ## Claiming from several threads
 
-The dispatcher can be shared between workers. A per-pipeline mutex protects ready packages and
-in-flight claims. A claim moves the oldest ready package to the in-flight map; acknowledgement
-removes its entry, even when an earlier package is still running. A package whose region meets the
-region of a package in flight is not claimed, and the packages behind it wait with it, until that
-package is acknowledged (`Queue::claim`). A pipeline can be notified of a region again before its
-package for the region is acknowledged, as a reader keyed by one row is at each push of what it
-reads, and two packages naming one region would read it at once. The queue reserves the guard it
+The dispatcher can be shared between workers. A per-pipeline mutex protects ready morsels and
+in-flight claims. A worker can claim a morsel (`Next::Morsel`) or a pipeline finish
+(`Next::Finish`). Claiming the oldest ready morsel moves it to the in-flight map.
+Acknowledgement removes its entry, even when an earlier morsel is still running.
+If the front morsel overlaps one in flight, it and the morsels behind it wait for the
+acknowledgement (`Queue::claim_morsel`). A pipeline can be notified of a region again before its
+morsel for the region is acknowledged, as a reader keyed by one row is at each push of what it
+reads, and two morsels naming one region would read it at once. The queue reserves the guard it
 receives. A producer may pull enclosing keys internally and cut the answer to the requested fields
-before delivery and release. Disjoint field and item packages can run together, including beneath
-the same key. Package indices increase for the run and are never reused. An acknowledgement must
-match an in-flight index and guard. Ordered pipelines permit at most one package in flight. No queue
+before delivery and release. Disjoint field and item morsels can run together, including beneath
+the same key. Morsel indices increase for the run and are never reused. An acknowledgement must
+match an in-flight index and guard. Ordered pipelines permit at most one morsel in flight. No queue
 lock is held while an operator executes. A delivery takes no lock beyond what each consumer's own
 state needs ([The notification contract](design-operators.md#the-notification-contract)).
 
 Queue entries retain only ready and in-flight guards. Collection capacity can retain its peak
-allocation; it does not grow with the number of acknowledged packages. The accumulated region
-remains available for deduplication and finish after package entries are removed. Its size depends
+allocation; it does not grow with the number of acknowledged morsels. The accumulated region
+remains available for deduplication and finish after morsel entries are removed. Its size depends
 on the shape of that region. Atomic reservation and acknowledgement counts determine outstanding
 work and finish readiness; closing freezes the reservation count. An append reserves its indices
-only after every step that can panic, so the reservation count never exceeds the packages queued.
+only after every step that can panic, so the reservation count never exceeds the morsels queued.
 
 A waiter observes a generation before scanning for work. Every transition that can make work
 claimable or end the run advances that generation and wakes sleepers. A change between scanning and
 waiting therefore cannot be lost. An acknowledgement advances the generation where it frees an
-ordered pipeline's next package or a package held back behind the acknowledged one's region,
+ordered pipeline's next morsel or a morsel held back behind the acknowledged one's region,
 returns a limited source's credit, or completes a queue (`Dispatcher::acknowledge`). A pool's
 claimant also wakes the others once its claim ends (`Dispatcher::wake_claimants`), so a claimant
 that waits on the pool's busy count sees the claim end. A worker failure wakes waiters and stops
@@ -436,7 +438,7 @@ further claims, and so
 does a panic in a thread that publishes (`admit`, `close`, `land`, `finish`,
 queueing a reader), worker or not.
 
-These guarantees concern scheduling. Which thread claims which package, and how a breaker shared by
+These guarantees concern scheduling. Which thread claims which morsel, and how a breaker shared by
 several threads is consumed and published, is under
 [Shared native pipeline execution](#shared-native-pipeline-execution). Atomic-ordering proofs and
 queue storage mechanics are documented beside their implementation in `dispatcher.rs`.
@@ -447,33 +449,33 @@ A run that names no number of workers takes `CAMBRA_LOCAL_DOP`, or one where it 
 (`default_workers`). `run_program_with_workers` names the number for one run, as a parameter.
 All runs use the same planner, dispatcher queues and native breakers. The coordinator is one of the
 run's workers, so a run of `n` workers starts `n - 1` threads. With one worker the run starts no
-thread and the coordinator claims every package and every finish itself.
+thread and the coordinator claims every morsel and every finish itself.
 
 A pipeline owns its subscribed non-breaker producer chain. Its upstream breaker readers share
 canonical breaker handles. Workers retain those handles and call the existing breaker's immutable
 `consume_impl`; they construct no operator chains, input readers, or secondary topology.
 `get` and `get_impl` read the existing operands directly.
 
-A breaker consumes packages at once where it answers `Breaker::consumes_concurrently`: a memo, an
+A breaker consumes morsels at once where it answers `Breaker::consumes_concurrently`: a memo, an
 aggregate, a map-aggregate, a final-value extraction, and a sink. Each requires keyed input whose
 keys have an order (`consumes_at_once`), since a push is cut into morsels in key order, and a
-function value has none. A memo merges its packages' answers, nested rows included: a merge unions
+function value has none. A memo merges its morsels' answers, nested rows included: a merge unions
 each level's statement and states a path once, at the outermost level that settles it
-(`Tile::merge`). An aggregate and a map-aggregate fold each package under their accumulator's lock,
+(`Tile::merge`). An aggregate and a map-aggregate fold each morsel under their accumulator's lock,
 an accumulator that holds a collection included. A final-value extraction keeps the row at the
-greatest key whatever order its packages merge in. A sum folds its packages in any order: `Int`
-addition is exact (`chl-int/src/lib.rs`), so a sum is the same in every order. A breaker that requires
-ordered input (`requires_ordered_input`), as a store does, and its producing dependencies preserve
-input order: the planner orders every pipeline such a breaker reads
+greatest key whatever order its morsels merge in. A sum folds its morsels in any order: `Int`
+addition is exact (`chl-int/src/lib.rs`), so a sum is the same in every order. A breaker that
+requires ordered input (`requires_ordered_input`), as a store does, and its producing dependencies
+preserve input order: the planner orders every pipeline such a breaker reads
 (`order_inputs_of_ordered_breakers`). Stores, serial chains and sinks with scalar
-or unordered input execute one package at a time on any worker.
+or unordered input execute one morsel at a time on any worker.
 
-A sink that admits concurrent packages can receive their answers out of key order.
+A sink that admits concurrent morsels can receive their answers out of key order.
 `TestSink` merges them in arrival order and reads the merged value in key order
 (`Value::in_key_order`), since a collection's binding order states nothing. A `main` output merges
-its packages' answers under its own lock, and its finish answer is put in key order
-(`Tile::in_key_order`). A live `main` output hands each package's answer to the test's sink as the
-package lands, so its rows arrive in package order.
+its morsels' answers under its own lock, and its finish answer is put in key order
+(`Tile::in_key_order`). A live `main` output hands each morsel's answer to the test's sink as the
+morsel lands, so its rows arrive in morsel order.
 
 A worker reads and computes its claimed region before taking the output-state lock. Memo merges
 under its cache lock. Aggregates fold received values under the shared accumulator lock.
@@ -485,25 +487,25 @@ consumed input through the existing producer chain.
 
 ### Who claims what
 
-Workers can claim packages and finishes for every chain and sink in the program. The planner orders
+Workers can claim morsels and finishes for every chain and sink in the program. The planner orders
 a sink's pipeline when its breaker or input requires serial consumption.
 
-A pipeline's packages run beside each other where its breaker consumes concurrently and its input is
+A pipeline's morsels run beside each other where its breaker consumes concurrently and its input is
 keyed by ordered keys (`consumes_at_once`). A breaker consumes concurrently unless it opts out
 (`Breaker::consumes_concurrently`), as a store, a commit, a loop's or a transaction's driver, a
-transaction writer and a commit store's reply tap do. A package may name keys at any level of
+transaction writer and a commit store's reply tap do. A morsel may name keys at any level of
 the input. Every producer answers a projection at every level: a pull at keys of a level the
 producer does not restate (`TileProducer::restates`) pulls the keys above them at the nearest level
-it restates, and the answer is cut to the keys asked for (`TileProducer::get`). A package is always
-a projection, which a debug build asserts. A package runs beside the pipeline's others except where
-its guard overlaps a package in flight.
+it restates, and the answer is cut to the keys asked for (`TileProducer::get`). A morsel is always
+a projection, which a debug build asserts. A morsel runs beside the pipeline's others except where
+its guard overlaps a morsel in flight.
 
-The planner orders an admitted serial chain so only one of its packages is in flight at a time.
+The planner orders an admitted serial chain so only one of its morsels is in flight at a time.
 With more than one worker, two kinds of claimant share the dispatcher:
 
-- A worker thread claims packages and finishes of admitted breakers, including stores. It
+- A worker thread claims morsels and finishes of admitted breakers, including stores. It
   sleeps in `Dispatcher::wait` until the generation changes.
-- The coordinator claims any package and any finish (`WorkerPool::next`). A claim of an
+- The coordinator claims any morsel and any finish (`WorkerPool::next`). A claim of an
   admitted pipeline runs as a worker's would (`WorkerPool::consume_on_coordinator`,
   `WorkerPool::finish`). It polls live sources and calls the observer once a drain completes.
 
@@ -516,10 +518,10 @@ A worker consumes, publishes and acknowledges its own claim, in that order:
    - `Tile::append` returns that region while the worker holds the cache lock. It excludes the
      paths the cache already stated complete, so two workers never push one path twice.
    - A flat keyed memo pushes the keys it has just cached, less the released keys, cut at the
-     answer's own keys where the package is larger than a morsel. Otherwise, a delta naming finite
-     runs of outermost unsigned positions is cut from those runs alone, into at most 64 packages.
+     answer's own keys where the input exceeds the target row count. Otherwise, a delta naming finite
+     runs of outermost unsigned positions is cut from those runs alone, into at most 64 morsels.
      Other deltas stay whole.
-   - A package of one field of some rows is pushed as one package, uncut.
+   - A morsel naming one field of some rows passes through uncut.
    - A nested memo pushes the inner keys it completed, with their enclosing paths. A merge that
      completes a row pushes the row's end, and a closure-only delivery can complete several
      ancestor rows at once. Collections of scalar items, a selected record field among them,
@@ -535,11 +537,11 @@ A worker consumes, publishes and acknowledges its own claim, in that order:
 2. A scalar aggregate or final-value extraction publishes when its consume makes the result
    terminal. A map aggregate records newly complete groups under its state lock. Ordered
    breakers can read their final guard after consuming because the dispatcher admits one of
-   their packages at a time.
+   their morsels at a time.
 3. The worker lands the buffered pushes, restores any follower hold, and acknowledges the
-   package. Downstream reads and releases can run while other packages are still in flight.
+   morsel. Downstream reads and releases can run while other morsels are still in flight.
 
-A finish is claimable only once every package is acknowledged, so no claimant holds the pipeline.
+A finish is claimable only once every morsel is acknowledged, so no claimant holds the pipeline.
 The claimant releases a concurrently consumed input whole (`Breaker::finish_parallel_input`) and
 runs the finish.
 
@@ -565,7 +567,7 @@ No two threads wait on each other through these rules:
   mutex one of them already holds.
 - A landing reaches consumers through `notifications::notify_shared`. A consumer releases its
   own state lock before forwarding a notification.
-- A claimant reserves the store for a ready package or finish. When the store is busy it
+- A claimant reserves the store for a ready morsel or finish. When the store is busy it
   can claim another pipeline. A store publishes its snapshot under its lock, then releases the
   borrow before its queued notifications reach other pipelines.
 
@@ -580,7 +582,7 @@ place, and the coordinator's is resumed only where no worker panicked. A run tha
 failed.
 
 A worker thread the system refuses to start leaves the run with the workers already started; with
-none, the coordinator claims every package. The coordinator's guard exists only once the workers
+none, the coordinator claims every morsel. The coordinator's guard exists only once the workers
 are started, so a refusal must not panic: the workers already started would never be stopped.
 
 A run that ends at a drained boundary, to pause or reload, has no claim in flight and none claimable

@@ -42,7 +42,7 @@ impl std::fmt::Display for SinkReadError {
 /// successive tiles carry disjoint parts of one value and this accumulates them with
 /// [`Tile::merge`], the tiling's own combining operation. `merge` validates its result only
 /// in a debug build, so [`Self::value`] validates the accumulated tile before reading it.
-/// The tiles arrive in the order their packages land, which with more than one worker is not
+/// The tiles arrive in the order their morsels land, which with more than one worker is not
 /// key order, so the value read is in key order ([`Value::in_key_order`]).
 ///
 /// A sink outlives a version, so a reload's replacement keeps writing to the same one and it
