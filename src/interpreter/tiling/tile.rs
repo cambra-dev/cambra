@@ -79,15 +79,11 @@ pub struct StoreAttempt {
 /// further ticks, each carrying every key's value forward.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoreClosure {
-    /// Whether the store's domain is closed: no further commit will land, so a read waiting on
-    /// the store's closure (`StoreFinalRead`, a carry `StoreValueStream`) resolves. It is
-    /// distinct from how far each row is decided (`frontier`): a live store decided through `w`
-    /// is not terminal, and once its writers finish it is, while the row's watermark stays `w`.
-    /// A carry-forward projection gains a position at every tick, so this flag alone closes it.
+    /// Once the store closes, no further commit can land. The last writer may
+    /// finish without advancing the watermark.
     pub(crate) terminal: bool,
-    /// Keys that will receive no further write, read as a set in no order. A key closes once
-    /// every writer whose write set contains it has finished, which is never later than the
-    /// store's domain closes. Only a per-key change stream may reduce on this.
+    /// A seeded key closes once every writer that could write it has finished.
+    /// Its final reader can then return while other keys still receive writes.
     pub(crate) closed_keys: Vec<Value>,
 }
 
