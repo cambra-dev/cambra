@@ -7257,7 +7257,7 @@ fn cmp_builtins(a: &crate::ccl::Builtin, b: &crate::ccl::Builtin) -> std::cmp::O
             B::FinalOrDefault => 28,
             B::GetPrevSeq => 29,
             B::GetPrevTxn => 30,
-            B::BeginTxn => 31,
+            B::BeginTxn { .. } => 31,
             B::AwaitFinal => 32,
             B::Copair => 33,
             B::FinalRead => 34,
@@ -7279,6 +7279,7 @@ fn cmp_builtins(a: &crate::ccl::Builtin, b: &crate::ccl::Builtin) -> std::cmp::O
         }
     }
     match (a, b) {
+        (B::BeginTxn { ordered: x }, B::BeginTxn { ordered: y }) => x.cmp(y),
         (B::Uncurry(x), B::Uncurry(y)) => x.cmp(y),
         (B::BinOp(x), B::BinOp(y)) => x.cmp(y),
         (B::VariantProject(x), B::VariantProject(y))

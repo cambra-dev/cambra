@@ -767,7 +767,10 @@ pub enum Builtin {
     /// arm is a deliberate error. A single shared builtin serves every site: the
     /// site identity recognition needs (the source stream + iteration domain)
     /// lives in the commit-record binding, not in the oracle.
-    BeginTxn,
+    BeginTxn {
+        /// The enclosing loop has a non-transactional accumulator.
+        ordered: bool,
+    },
 
     /// `await_final : Mut(𝑉, 𝐷) ⇒ 𝑉` — the **terminal read** of a root
     /// cell: its final committed value, once the whole commit history is
@@ -1167,7 +1170,7 @@ impl Builtin {
             Self::FinalOrDefault => "final_or_default",
             Self::GetPrevSeq => "get_prev_seq",
             Self::GetPrevTxn => "get_prev_txn",
-            Self::BeginTxn => "begin",
+            Self::BeginTxn { .. } => "begin",
             Self::AwaitFinal => "await_final",
             Self::CellRef(_) | Self::CellAddress(_) => "ref",
             Self::CellDeref(_) => "deref",

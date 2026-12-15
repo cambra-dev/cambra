@@ -4000,6 +4000,7 @@ fn build_writer(
 
     (
         WriterSite {
+            ordered: !site.enclosing_writes.is_empty(),
             read_keys: site.read_keys,
             write_keys: site.write_keys,
             source,
@@ -4384,6 +4385,7 @@ fn plan_store(
             provenance::Nature::Expansion,
         );
         let WriterSite {
+            ordered,
             read_keys,
             write_keys,
             mut source,
@@ -4408,7 +4410,10 @@ fn plan_store(
         // begin(r) : Txn — the site's commit-time oracle.
         let begin = apply_ty(
             tvar(&r, dom.clone()),
-            builtin_ty(Builtin::BeginTxn, Type::fun(dom.clone(), txn.clone())),
+            builtin_ty(
+                Builtin::BeginTxn { ordered },
+                Type::fun(dom.clone(), txn.clone()),
+            ),
             txn.clone(),
         );
 

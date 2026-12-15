@@ -1353,10 +1353,17 @@ fn a_transaction_store_of_several_writers(#[case] source: &str, #[case] expected
     assert_eq!(
         planned
             .iter()
+            .filter(|p| p.name.starts_with("TransactWriter"))
+            .count(),
+        writers
+    );
+    assert_eq!(
+        planned
+            .iter()
             .filter(|plan| plan.name.starts_with("Commit"))
             .count(),
-        writers + stores,
-        "a store is the breaker of one pipeline per writer and one for its seeds: {planned:?}"
+        stores,
+        "each independent store has one commit pipeline: {planned:?}"
     );
 }
 
@@ -1751,7 +1758,7 @@ fn a_transaction_over_a_live_source(
         assert!(
             planned
                 .iter()
-                .any(|plan| plan.live && plan.name.starts_with("Commit")),
+                .any(|plan| plan.live && plan.name.starts_with("TransactDriver")),
             "the transaction store is the live source pipeline over {delivery}: {planned:?}"
         );
     }
@@ -1785,7 +1792,7 @@ fn two_writers_over_a_live_source(
     assert_eq!(
         planned
             .iter()
-            .filter(|plan| plan.live && plan.name.starts_with("Commit"))
+            .filter(|plan| plan.live && plan.name.starts_with("TransactDriver"))
             .count(),
         2,
         "each writer's pipeline is a live source pipeline: {planned:?}"
@@ -2725,6 +2732,27 @@ fn a_loop_over_a_source_yielding_out_of_order() {
         keyed_ints(&written),
         [(0, 1), (1, 12), (2, 123), (3, 1234), (4, 12345)]
     );
+}
+
+/// The accumulator orders the transactions even when the block never reads it.
+/// The first batch has positions 0 and 2. Position 2 must wait for position 1.
+#[rstest_log::rstest]
+fn an_accumulator_orders_its_transactions_across_a_source_gap(
+    #[values(1, usize::MAX)] rows: usize,
+) {
+    let source = indoc! {"
+        out = test_sink()
+        pool: Cell(Int) := 0
+        total := 0
+        for x in source1():
+            balance = with begin():
+                pool := pool * 10 + x
+                pool
+            total := total + balance
+        out << total
+    "};
+    let (value, _) = dispatched_live(source, rows, out_of_order_batches());
+    assert_eq!(value, Value::int(1 + 12 + 123 + 1234 + 12345));
 }
 
 /// A transaction store releases each item by its exact key, and its drive attempts the lowest item
@@ -4432,7 +4460,8 @@ fn a_store_over_a_live_source_reading_a_pipeline(
         .iter()
         .filter(|plan| {
             plan.live
-                && (plan.name.starts_with("Commit") || plan.name.starts_with("InductionDriver"))
+                && (plan.name.starts_with("TransactDriver")
+                    || plan.name.starts_with("InductionDriver"))
         })
         .collect();
     assert_eq!(
@@ -4493,8 +4522,6 @@ fn a_loop_over_a_pulled_live_source_runs_what_arrives_after_its_first_request(
 fn a_writer_reading_a_sum_of_its_live_source_waits_for_the_source(
     #[values(1, usize::MAX)] rows: usize,
 ) {
-    use crate::interpreter::dispatcher::transaction_scope::PARKS;
-    PARKS.with(|parks| parks.set(0));
     let (value, _) = dispatched_live(
         indoc! {"
             out = test_sink()
@@ -4508,10 +4535,6 @@ fn a_writer_reading_a_sum_of_its_live_source_waits_for_the_source(
         two_batches(),
     );
     assert_eq!(value, Value::int(100 - 5 * 15));
-    assert!(
-        PARKS.with(std::cell::Cell::get) >= 1,
-        "no request ended with its items waiting for the source"
-    );
 }
 
 /// A writer parks on an unfinished sum. Closing its only source must publish its final value
@@ -4520,7 +4543,6 @@ fn a_writer_reading_a_sum_of_its_live_source_waits_for_the_source(
 fn a_parked_writer_finishes_while_an_unrelated_live_source_stays_open(
     #[values(1, usize::MAX)] rows: usize,
 ) {
-    use crate::interpreter::dispatcher::transaction_scope::PARKS;
     use crate::interpreter::{Predicate, SinkReadError};
     let mut ctx = GlobalContext::default();
     let feeds = live_int_sources(&mut ctx, &["source1", "source2"]);
@@ -4540,12 +4562,10 @@ fn a_parked_writer_finishes_while_an_unrelated_live_source_stays_open(
         .expect("two independent sinks compile");
     let _operators = ctx.take_operator_map();
     deliver_one(&feeds[0], 0, 7);
-    PARKS.with(|parks| parks.set(0));
     let mut boundaries = 0;
     crate::interpreter::dispatcher::run_program_polling(&mut program, rows, &mut || {
         match boundaries {
             0 => {
-                assert!(PARKS.with(std::cell::Cell::get) > 0, "the writer parked");
                 assert_eq!(settled.written_so_far(), Err(SinkReadError::NothingWritten));
             }
             1 => assert_eq!(
@@ -4634,6 +4654,31 @@ fn closing_a_key_without_a_new_commit_notifies_its_readers() {
     assert_eq!(single_value(&b.value().unwrap()), Value::int(108));
 }
 
+/// Read the published outcomes of the single transaction store under this sink at rest.
+fn published_attempts(
+    root: &crate::interpreter::sinks::ProducerSlot,
+) -> Vec<crate::interpreter::StoreAttempt> {
+    use crate::interpreter::Tile;
+    fn find(p: &dyn TileProducer) -> Option<Vec<crate::interpreter::StoreAttempt>> {
+        if let Some(store) = p.as_transaction_store() {
+            let Tile::Store { attempts, .. } = store.get_impl(p.tiling().universal_guard()) else {
+                panic!("a transaction store publishes a store tile")
+            };
+            return Some(attempts.into_iter().flatten().collect());
+        }
+        let mut result = None;
+        p.visit_chain_inputs(&mut |_, input| {
+            if result.is_none() {
+                result = find(input);
+            }
+        });
+        result
+    }
+    let root = root.read().unwrap();
+    find(root.as_deref().expect("the sink holds its producer"))
+        .expect("the sink reads a transaction store")
+}
+
 /// A writer's attempt that waits for its input keeps the snapshot it read while another writer
 /// commits past it. The waiting writer's store-slot release stops below that snapshot
 /// (`TransactWriterProducer::consume_impl`), so its proposal still reads the store there, which a
@@ -4641,13 +4686,10 @@ fn closing_a_key_without_a_new_commit_notifies_its_readers() {
 /// its old proposal reached the store or its body was still waiting: 100 less the sum for each item of the first writer, and less each item of the second.
 #[rstest_log::rstest]
 fn a_waiting_attempt_reads_the_store_at_its_snapshot(#[values(1, usize::MAX)] rows: usize) {
-    use crate::interpreter::commit_operator::RETRIES;
-    use crate::interpreter::dispatcher::transaction_scope::PARKS;
-    PARKS.with(|parks| parks.set(0));
-    RETRIES.with(|retries| retries.set(0));
+    let mut root = None;
     // The finite writer can park before the first live item. Later deliveries advance the
     // competing writer while the sum still needs EOF.
-    let (value, _) = dispatched_live(
+    let (value, _) = dispatched_live_observed(
         indoc! {"
             out = test_sink()
             pool: Cell(Int) := 100
@@ -4661,25 +4703,25 @@ fn a_waiting_attempt_reads_the_store_at_its_snapshot(#[values(1, usize::MAX)] ro
         "},
         rows,
         an_empty_delivery_then_three(),
+        |_, slot| root = Some(slot.clone()),
     );
-    assert_eq!(value, Value::int(100 - 5 * 15 - 15));
+    assert_eq!(single_value(&value), Value::int(100 - 5 * 15 - 15));
+    let attempts = published_attempts(&root.unwrap());
+    assert_eq!(attempts.len(), 2);
+    // Each writer commits five items. Steps start at zero, so a sixth attempt proves a retry.
+    assert!(attempts.iter().all(|a| a.committed));
     assert!(
-        PARKS.with(std::cell::Cell::get) >= 1,
-        "no attempt waited for its input"
-    );
-    assert!(
-        RETRIES.with(std::cell::Cell::get) >= 1,
-        "no waiting attempt fell behind the frontier"
+        attempts.iter().any(|a| a.step >= 5),
+        "one writer retried an item before committing its fifth item"
     );
 }
 
 /// A stale decision's retry that reads a dependency its first attempt did not read waits for that
 /// dependency, and commits once when it closes. Both writers read `pool` at 100 and decide without
 /// the sum. One commits 99, and the other's decision goes stale. Its retry reads 99, takes the
-/// branch over `sum(source1())`, and decides nothing while `source1` is open. The store releases
-/// the stale item only at a commit (`CommitProducer::commit_ready`), so the request waits for it,
-/// which a debug build checks (`CommitProducer::finish_request`). A delivery that leaves the sum
-/// open decides nothing, and the close decides the retry: 99 less 7 and 5, once.
+/// branch over `sum(source1())`, and decides nothing while `source1` is open. The rejected
+/// proposal is released, but its source item remains pending. The close decides the retry:
+/// 99 less 7 and 5, once.
 ///
 /// With `paused`, each drained boundary ends the run and a new run starts over the same program.
 /// The new run discards the wait, and the stale item, still unreleased, is offered again.
@@ -4692,12 +4734,10 @@ fn a_stale_retry_waits_for_a_dependency_its_first_attempt_did_not_read(
     #[values(1, usize::MAX)] rows: usize,
     #[values(false, true)] paused: bool,
 ) {
-    use crate::interpreter::commit_operator::RETRIES;
-    use crate::interpreter::dispatcher::transaction_scope::PARKS;
     use crate::interpreter::dispatcher::{Ended, Targets};
     use crate::interpreter::{Predicate, SinkReadError};
     let mut ctx = GlobalContext::default();
-    let feeds = live_int_sources(&mut ctx, &["source1"]);
+    let feeds = live_int_sources(&mut ctx, &["source1", "gate"]);
     let settled = ctx.register_test_sink("settled");
     let source = indoc! {"
         settled = test_sink()
@@ -4705,13 +4745,13 @@ fn a_stale_retry_waits_for_a_dependency_its_first_attempt_did_not_read(
         for x in [1]:
             with begin():
                 if pool == 100:
-                    pool := pool - x
+                    pool := pool - x - sum(gate())
                 else:
                     pool := pool - sum(source1())
         for y in [1]:
             with begin():
                 if pool == 100:
-                    pool := pool - y
+                    pool := pool - y - sum(gate())
                 else:
                     pool := pool - sum(source1())
         settled << await_final(pool)
@@ -4719,24 +4759,31 @@ fn a_stale_retry_waits_for_a_dependency_its_first_attempt_did_not_read(
     let mut program = compile_program(&mut ctx, &LoadedProgram::test(source), Box::new(|| {}))
         .expect("two conditional writers compile");
     let _operators = ctx.take_operator_map();
-    PARKS.with(|parks| parks.set(0));
-    RETRIES.with(|retries| retries.set(0));
+    let root = program
+        .outputs
+        .iter()
+        .find(|output| output.name == "settled")
+        .and_then(|output| output.sink_consumer.clone())
+        .unwrap()
+        .producer_slot()
+        .clone();
+    let mut rejected = None;
     let mut boundaries = 0;
     let mut boundary = || {
         assert_eq!(settled.written_so_far(), Err(SinkReadError::NothingWritten));
         match boundaries {
-            0 => {
-                assert!(
-                    RETRIES.with(std::cell::Cell::get) >= 1,
-                    "a decision went stale before the sum's source delivered anything"
-                );
-                assert!(
-                    PARKS.with(std::cell::Cell::get) >= 1,
-                    "the stale decision's retry waited for the sum"
-                );
+            0 => feeds[1]
+                .write()
+                .unwrap()
+                .set_yield_predicate(Predicate::True),
+            1 => {
+                let attempts = published_attempts(&root);
+                assert_eq!(attempts.len(), 2);
+                assert_eq!(attempts.iter().filter(|a| a.committed).count(), 1);
+                rejected = attempts.into_iter().enumerate().find(|(_, a)| !a.committed);
                 deliver_one(&feeds[0], 0, 7);
             }
-            1 => {
+            2 => {
                 let mut feed = feeds[0].write().unwrap_or_else(PoisonError::into_inner);
                 feed.add_data(&[(Value::UInt(1), Value::int(5))]);
                 feed.set_yield_predicate(Predicate::True);
@@ -4766,7 +4813,16 @@ fn a_stale_retry_waits_for_a_dependency_its_first_attempt_did_not_read(
             }
         }
     }
-    assert_eq!(boundaries, 2);
+    assert_eq!(boundaries, 3);
+    let (writer, stale) =
+        rejected.expect("one proposal was rejected before the sum received input");
+    let attempts = published_attempts(&root);
+    assert_eq!(attempts.len(), 2);
+    let retry = &attempts[writer];
+    assert!(retry.committed);
+    assert_eq!(retry.item, stale.item);
+    assert!(retry.snapshot > stale.snapshot);
+    assert_eq!(retry.step, stale.step + 1);
     assert_eq!(
         single_value(&settled.value().unwrap()),
         Value::int(99 - 7 - 5)
@@ -4799,7 +4855,7 @@ fn a_writer_over_a_concatenation_with_a_live_source(
     assert!(
         planned
             .iter()
-            .any(|plan| plan.live && plan.name.starts_with("Commit")),
+            .any(|plan| plan.live && plan.name.starts_with("TransactDriver")),
         "the store's pipeline takes the live source's deliveries: {planned:?}"
     );
 }

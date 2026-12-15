@@ -40,10 +40,10 @@ ends the dispatched run and the process with it
   pushes into packages of at most the morsel size, called morsels
   ([Morsels of a live source](../src/interpreter/design-dispatcher.md#morsels-of-a-live-source)).
 - **Claim.** A worker's turn at one unit of dispatcher work, from taking it to acknowledging it: a
-  package's consume, a pipeline's finish, or a scope's visit (`ScopeVisit`)
+  package's consume or a pipeline's finish
   ([A worker's claim](../src/interpreter/design-dispatcher.md#a-workers-claim),
   [Who claims what](../src/interpreter/design-dispatcher.md#who-claims-what)). One claim consumes
-  each package. A finish and a scope's visit are claims with no package. The claim-memory limit
+  each package. A finish is a claim with no package. The claim-memory limit
   applies per claim, and a reload cancels the claims in flight
   ([A claim that runs long](#a-claim-that-runs-long)).
 - **Dispatched run.** One execution of the operator graph by the dispatcher, from its start to a
@@ -86,8 +86,7 @@ ends the dispatched run and the process with it
   ([Attribution and quarantine](#attribution-and-quarantine)).
 - **Parked position.** A transaction position whose attempts made no progress and that waits for
   input
-  ([Transaction requests and attempts](../src/interpreter/design-dispatcher.md#transaction-requests-and-attempts)).
-  `PARKS` in `transaction_scope.rs` counts the requests that park.
+  ([Transaction pipelines](../src/interpreter/design-dispatcher.md#transaction-pipelines)).
 
 ## Partial operations are fixed in the language
 
@@ -217,9 +216,9 @@ A transaction's item is not fixed the way a dataflow position is. Each attempt r
 the frontier its drive sampled
 ([Ready transaction decisions](../src/interpreter/design-operators.md#ready-transaction-decisions)),
 so another item's commit can change what the next attempt reads, and with it whether the attempt
-reaches the fault. A stalled attempt is therefore handled as an attempt that made no progress, which
-main already parks
-([Transaction requests and attempts](../src/interpreter/design-dispatcher.md#transaction-requests-and-attempts)):
+reaches the fault. The proposed fault handling extends
+[transaction pipelines](../src/interpreter/design-dispatcher.md#transaction-pipelines)
+to park an item when its attempt stalls.
 
 - The attempt has committed nothing, so stalling it undoes nothing. The writer abandons it as it
   abandons a superseded attempt. The release that abandons it clears its set-aside regions in the
@@ -229,10 +228,9 @@ main already parks
 - The item stays unreleased in the drive's source, a hole in its release, which the drive's release
   already admits ("the set of items whose decisions committed, plus the positions it decided
   absent").
-- The item parks with the request's other undecided positions, and progress by a peer reoffers it as
-  it reoffers each of them. The drive emits it again at the frontier that progress moved. An attempt
-  before the next progress would read the store the stalled attempt read, so a stalled item is
-  attempted at most once per progress epoch and never spins.
+- The driver parks the item until a peer advances the store. It then retries the item at the
+  new frontier. An earlier retry would read the same state as the stalled attempt. The driver
+  retries at most once per advance.
 
 ### A pipeline holding a stall does not finish
 
@@ -309,8 +307,7 @@ A fault is contained at the smallest level that holds everything it may have lef
 | Row | one row of one kernel | a check in the kernel | the row's position |
 | Package | one claim's region of a pipeline | a caught panic that poisoned no lock | the package's region, cut as small as the dispatcher can cut it |
 | Operator | one operator's retained state | a poisoned state lock | every position not yet released through the operator |
-| Scope | transaction schedule | poisoned `WriterPhase` lock | all undecided positions in scope |
-| Pipeline | one pipeline's queue and `pushed` region | a poisoned queue or `pushed` lock | every position the pipeline has not finished |
+| Pipeline | queue and publication state | a poisoned lock | every unfinished position |
 | Home | one run's part of the operator graph | a panic starting it alone, or quarantine after repeated crashes | every position of the home, until a reload or a new binary |
 | Process | everything | a fault no catch reaches | everything, until the restart |
 
@@ -337,12 +334,12 @@ its statement and reports one stall entry per faulted row
 
 ### Caught panics
 
-Every claim runs under `catch_unwind`: a package's consume with the pushes it lands, a pipeline's
-finish, and a scope visit. A panic that reaches the claim's catch is
-a defect in Cambra, and the claim handles it in four steps:
+Each claim runs under `catch_unwind`. It covers a package and the pushes it lands or a pipeline's
+finish. A panic that reaches the claim's catch is a defect in Cambra. The claim handles it in
+four steps.
 
 1. **Find what it poisoned.** The claim checks the state lock of each operator in its pipeline, its
-   pipeline's queue and `pushed` locks, and the schedule lock of its scope (`Mutex::is_poisoned`).
+   pipeline's queue and its publication state for poison (`Mutex::is_poisoned`).
 2. **Stall a poisoned owner.** With a lock poisoned, the lock's owner stalls at its level
    ([Poisoned locks mark poisoned state](#poisoned-locks-mark-poisoned-state)), and the package
    stalls with it.
@@ -359,25 +356,17 @@ a defect in Cambra, and the claim handles it in four steps:
 4. **Record.** The stall entry holds the panic's message and backtrace. It names the breaker whose
    package panicked and the homes of its pipeline, since the operation that panicked is unknown.
 
-The coordinator's own work runs under the same catch, one call at a time: its claims, each source's
-`check_for_new_data`, each live pipeline's poll (`LivePipeline::poll`), each static source's start
-(`Dispatcher::start_source`), and each scope check it runs inline (`WorkerPool::start_scopes`,
-`wake_scopes`). A panic in an inline scope check is contained as one in a scope visit. A panic in a
-source's check or a live pipeline's poll stalls the source at its next position. The arrivals it had
-not yet announced stay unreleased, and a reload announces them again, since a live source announces
-its whole extent when a dispatched run starts
+The coordinator catches panics in each claim and each source poll separately. A panic while
+polling stalls the source at its next position. Arrivals it has yet to announce stay unreleased.
+A reload announces them again when the source reports its extent at the start of the run
 ([Running a compiled program](../src/interpreter/design-dispatcher.md#running-a-compiled-program)).
 A panic in a static source's start stalls that source's pipeline.
 
 ### Starting a dispatched run
 
-Starting a dispatched run calls operator code outside any claim: it walks each target's producers,
-probes routes through their `notify`, installs each scope's run, calls each breaker's `begin_run`,
-and has each retained breaker publish what it holds (`Execution::replay_retained`). Main already
-undoes on unwind what the start places and installs: `SinksUnplacedOnUnwind` and `Planner`'s `Drop`
-unplace what it placed, and `ScopeRuns`' `Drop` clears the scope runs it installed. `begin_run`
-prepares only what every start prepares again. A panic caught around the start therefore leaves the
-operators ready for another start.
+Before the first claim, the dispatcher walks each target's producers, probes notification routes
+and starts the breakers. If a panic unwinds the start, `SinksUnplacedOnUnwind` and the planner
+remove the placements. A later start can place the operators again.
 
 - A retained breaker publishes under a catch of its own, and a panic there stalls that breaker at
   the operator level ([Containment levels](#containment-levels)).
@@ -402,7 +391,7 @@ marks the owner poisoned, and withholds its own package as stalled behind that o
 claim that reaches the owner does the same, so no thread reads the half-changed state.
 
 A poisoned operator answers no pull: its pipeline's claims are withheld, and its readers see
-everything it has not released as not arrived. A poisoned scope decides nothing more. A poisoned
+everything it has not released as not arrived. A poisoned
 pipeline takes no package and does not finish. Each is recorded once, with the first panic's
 message.
 
@@ -418,17 +407,14 @@ Three kinds of state are still read after a panic, and none of them stalls anyth
   the pipeline state it summarizes, so a panic leaves the summary behind its state and never ahead.
   A poisoned pipeline counts as holding a stall for the end of a batch run.
 
-An operator that takes two locks in one operation (a breaker handle and a store, a scope's schedule
-and its store) is poisoned through either. The audit of every multi-lock operation belongs to the
-change that adds the helper.
+An operator that locks both a breaker handle and a store can poison either lock. The change
+that adds the helper must audit every operation that takes more than one lock.
 
 ### What clears poisoned state
 
-A poisoned scope or pipeline lives only as long as its dispatched run. `Scope`
-(`src/interpreter/dispatcher/scope.rs`) holds a scope's schedule lock, and `PipelineState`
-(`src/interpreter/dispatcher.rs`) holds a pipeline's queue and `pushed` locks. The next dispatched
-run builds both again. What their stall withheld stays set aside at its breakers until a reload
-([Resuming a stall](#resuming-a-stall)).
+A poisoned pipeline lives only as long as its dispatched run. The next run rebuilds the queue
+and publication state in `PipelineState` (`src/interpreter/dispatcher.rs`). Its breakers keep the
+withheld regions set aside until a reload ([Resuming a stall](#resuming-a-stall)).
 
 A poisoned operator or store keeps its state from one dispatched run to the next, and that state was
 built from input its upstream has already released. A reload re-announces only unreleased regions
@@ -775,7 +761,7 @@ Each also needs its own reclamation to be right, or the limit only turns a leak 
 | A stream source's buffer | `UIntStreamBuffer` (`src/interpreter/stream_buffer.rs`) | only an unbroken released prefix (`released_prefix`) | reclaims each released key, since one stalled request would otherwise hold every later request |
 | Pending HTTP requests | `http_server.rs` | at the response | charged; a request whose response stalls waits as a slow response does, and how to bound such requests is an [open question](#open-questions) |
 | `RekeySorted` pending rows | `tile_operators/rekey_sorted.rs` | at the next key | charged |
-| Dispatcher regions | `PipelineState` (`pushed`, the queue) | with the dispatched run | unchanged: set-aside regions are kept by breakers |
+| Dispatcher regions | `PipelineState` | for one dispatched run | breakers keep set-aside regions |
 | The stall record | the branch | at a reload | capped per operator |
 
 ### Sources and sinks
@@ -823,10 +809,9 @@ caught panic contains it at the level its state needs:
 | Tiles, guards and predicates | `interpreter/tiling/` | the level of their caller |
 | Operators answering pulls | `tile_operators/` (combinators, fan-out, projection) | package, or operator where a state lock is poisoned |
 | Breakers | `tile_operators/` (memo, aggregates, converse) | package, through the integration rules |
-| Stores and transactions | `commit_operator.rs` | package through staged writes; scope where the store's lock is poisoned |
+| Stores and transactions | `commit_operator.rs` | package, operator on lock poison |
 | The dispatcher | `dispatcher.rs`, `dispatcher/` | pipeline |
-| Transaction scopes | `dispatcher/scope.rs`, `transaction_scope.rs` | scope |
-| Sources and their polls | `stdio.rs`, `http_server.rs`, `LivePipeline::poll` | the source, at its next position |
+| Sources and their polls | `stdio.rs`, `http_server.rs` | the next source position |
 | Starting a dispatched run | `run_targets` (`dispatcher/plan.rs`) | the reload's refusal at a reload's first start, the homes whose start panics at a later one, the operator for a retained breaker's publication |
 
 `debug_assert!` checks do not run in release builds, and where one fails in a debug build it is
@@ -866,7 +851,7 @@ contained as any panic is.
   [Induction pipelines](../src/interpreter/design-dispatcher.md#induction-pipelines)
   explains why a stalled decision holds up the driver. An ordered pipeline claims
   past a set-aside package where its breaker's positions are independent.
-  [Transaction requests and attempts](../src/interpreter/design-dispatcher.md#transaction-requests-and-attempts)
+  [Transaction pipelines](../src/interpreter/design-dispatcher.md#transaction-pipelines)
   counts a stalled attempt as one that made no progress. The document's "run" becomes "dispatched
   run", since a run of the program is a workload
   ([9.3 Runs](chl-spec.md#93-runs)), and its planning of a run (`run_targets`) becomes "starting a

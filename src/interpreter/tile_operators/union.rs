@@ -561,35 +561,54 @@ impl TileOperator for UnionOperator {
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
+        self.subscribe_arms(consumer, cx, false)
+    }
+
+    fn subscribe_present(
+        self: Arc<Self>,
+        _: TileGuard,
+        consumer: Box<dyn Consumer>,
+        cx: &mut SubscribeContext,
+    ) -> Box<dyn TileProducer> {
+        self.subscribe_arms(consumer, cx, true)
+    }
+}
+
+impl UnionOperator {
+    fn subscribe_arms(
+        self: Arc<Self>,
+        consumer: Box<dyn Consumer>,
+        cx: &mut SubscribeContext,
+        present: bool,
+    ) -> Box<dyn TileProducer> {
         let shared = shared_consumer(consumer);
-        // The arms of a flat union are disjoint slices of one collection, pulled at the
-        // projection. A tagged union keys an arm's rows by the arm's keys under its tag.
-        let flat = self.flat;
-        // The arms of a flat union share the merged keys, and which arm holds a key is decided
-        // once every arm has delivered it (`AlignedInputs`).
-        let aligned =
-            crate::interpreter::notifications::AlignedInputs::new(self.level, &self.inputs);
-        let input_producers: Vec<Box<dyn TileProducer>> = self
+        // Absence at a flat key needs every arm. A present row from one disjoint arm
+        // is sufficient to wake a reader that checks for a materialized value.
+        let aligned = (self.flat && !present).then(|| {
+            crate::interpreter::notifications::AlignedInputs::new(self.level, &self.inputs)
+        });
+        let input_producers = self
             .inputs
             .iter()
             .zip(&self.tags)
             .enumerate()
-            .map(|(arm, (op, tag))| match flat {
-                true => op.clone().subscribe(
-                    op.tiling().universal_guard(),
+            .map(|(arm, (op, tag))| {
+                let consumer = if let Some(aligned) = &aligned {
                     aligned.consumer(
                         arm,
                         crate::interpreter::notifications::InputRows::Keys,
                         forwarding_consumer_keeping_keys(&shared),
-                    ),
-                    cx,
-                ),
-                false => {
-                    let consumer =
-                        crate::interpreter::forwarding_consumer_tagging(&shared, tag.clone());
-                    op.clone()
-                        .clone()
-                        .subscribe(op.tiling().universal_guard(), consumer, cx)
+                    )
+                } else if self.flat {
+                    forwarding_consumer_keeping_keys(&shared)
+                } else {
+                    crate::interpreter::forwarding_consumer_tagging(&shared, tag.clone())
+                };
+                let guard = op.tiling().universal_guard();
+                if present {
+                    op.clone().subscribe_present(guard, consumer, cx)
+                } else {
+                    op.clone().subscribe(guard, consumer, cx)
                 }
             })
             .collect();
@@ -2655,6 +2674,49 @@ mod projection_tests {
             unreachable!("keys_between names a key region")
         };
         assert_eq!(stated(&last), asked, "both arms have decided the whole ask");
+    }
+
+    #[test]
+    fn a_filter_drops_the_request_to_wake_on_a_present_union_row() {
+        use crate::interpreter::tile_operators::combinators::Filter;
+        use crate::interpreter::tile_operators::test_helpers::{
+            NotifyingOp, RegionLog, notify_input,
+        };
+        let key = Predicate::point(Value::UInt(5));
+        let region = Projection::keys_at(CurryLevel::OUTERMOST, key.clone());
+        let (mut left, a) = NotifyingOp::new(int_column(vec![5], key.clone()), stream_tiling());
+        let (mut right, b) = NotifyingOp::new(int_column(vec![], key.clone()), stream_tiling());
+        left.pushed_keys = true;
+        right.pushed_keys = true;
+        let union = Arc::new(UnionOperator::new_flat(
+            vec![Arc::new(left), Arc::new(right)],
+            Extent::Base(BaseType::Int),
+        ));
+        let (mut mask, m) = NotifyingOp::new(
+            Tile::data_function(
+                Tile::from_uints(vec![5]),
+                Box::new(Tile::Scalar(ColumnValue::Bools(vec![true]))),
+                key,
+                BitSet::new(),
+            ),
+            Tiling::data_function(
+                Extent::uint_range(ROWS),
+                Tiling::cells(Extent::Base(BaseType::Bool)),
+            ),
+        );
+        mask.pushed_keys = true;
+        let filter = Arc::new(Filter::new_at(union, Arc::new(mask), CurryLevel::OUTERMOST));
+        let (log, arrivals) = RegionLog::new();
+        let _reader = filter.clone().subscribe_present(
+            filter.tiling().universal_guard(),
+            Box::new(log),
+            &mut SubscribeContext::new(),
+        );
+        notify_input(&m, &region);
+        notify_input(&a, &region);
+        assert!(arrivals.read().unwrap().is_empty());
+        notify_input(&b, &region);
+        assert_eq!(*arrivals.read().unwrap(), vec![region]);
     }
 
     /// A flat union over two scripted arms, subscribed at the universal guard. The even arm

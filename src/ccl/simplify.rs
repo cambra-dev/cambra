@@ -1083,7 +1083,7 @@ fn builtin_preserves_domain(builtin: &Builtin) -> bool {
         | Builtin::FinalOrDefault
         | Builtin::GetPrevSeq
         | Builtin::GetPrevTxn
-        | Builtin::BeginTxn
+        | Builtin::BeginTxn { .. }
         | Builtin::AwaitFinal
         | Builtin::CellRef(_)
         | Builtin::CellAddress(_)
