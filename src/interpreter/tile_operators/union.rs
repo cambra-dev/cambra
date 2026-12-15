@@ -2701,8 +2701,8 @@ mod projection_tests {
 
     /// One pull of `0..=7` while the odd arm has decided only `0..=3`. The merge answers what
     /// both arms hold and states completeness for `0..=3` and the even arm's `4` and `6`, so the
-    /// consumer can tell that `5` and `7` are still open. The odd arm then grows over the rest, and the same ask answers the
-    /// whole range: the rows the arm held back appear in the second answer.
+    /// consumer can tell that `5` and `7` are still open. Once the odd arm grows, the same request
+    /// returns the whole range, including the rows that arm held back.
     #[test]
     fn an_arm_that_grows_after_the_ask_is_merged_on_the_next_pull() {
         let TileGuard::Function(FunctionGuard::Domain(through_3)) = keys_between(0, 3) else {

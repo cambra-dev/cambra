@@ -1046,9 +1046,9 @@ the paths the new payload completes. A merge or memo append records that evidenc
 incoming delivery and combines its statements with the cached statements. A row can also
 become complete through the combination of two deliveries. Its values carry that evidence
 while they are held. Before a release removes values, `remove_guarded` records the resulting
-complete collection-valued paths on the outer chain. This lets a later read recover the
-completion after the cells proving it have gone. Adding an item to an open group requires no
-second traversal of the accumulated group to discover these paths.
+complete collection-valued paths, including those inside record fields and variant arms.
+A later read can recover completion after the cells proving it have gone. Adding an item to an
+open group requires no second traversal of the accumulated group to discover these paths.
 
 ## The notification contract
 

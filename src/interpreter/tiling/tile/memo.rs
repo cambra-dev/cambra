@@ -1337,10 +1337,21 @@ mod tests {
         whole.append_unreleased(row(&[0, 1, 2, 3, 4], Predicate::True, key), &whole_row, &ty);
         assert_eq!(parts.complete_keys(), whole.complete_keys());
         let release = TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Record(
-            [("k".into(), TileGuard::Scalar(Predicate::True))].into(),
+            [
+                ("k".into(), TileGuard::Scalar(Predicate::True)),
+                (
+                    "items".into(),
+                    TileGuard::Function(FunctionGuard::Domain(Predicate::False)),
+                ),
+            ]
+            .into(),
         ))));
         parts.remove_guarded(release.clone());
         whole.remove_guarded(release);
+        for tile in [&mut parts, &mut whole] {
+            tile.compact();
+            assert_eq!(tile.paths_at(CurryLevel::OUTERMOST), [vec![Value::UInt(0)]]);
+        }
         assert!(parts.level_statement().contains(&Value::UInt(0)));
         assert_eq!(parts.level_statement(), whole.level_statement());
         let (parts_guard, whole_guard) = (parts.to_guard(), whole.to_guard());
