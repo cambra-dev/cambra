@@ -878,8 +878,19 @@ its dependency on the writer. Independent folds may run in either order.
 The pushdown rule in `planning/strength_rewrites/pushdown.rs` reads the head of compositions
 and the arms of eager zips. Each read of a side must reach a scalar computation or a
 key-preserving aggregate. An aggregate prefix can include group-local maps and filters.
+A scalar prefix can start with an eager zip when at least one arm projects the chosen
+side. Every arm starts with that projection or a literal constant. In `x + (y // 3)`,
+the zip that builds `(y, 3)` moves with the division. The addition still needs both sides.
+The chosen component's type must carry no free type parameters or witnesses into the new scope.
 `Sole` stays after strength because an empty accumulator emits no row, which can change the
 presence of an enclosing key when the fold moves. Identical typed prefixes share a result.
+
+A shared `𝐶 ▷ map_domain ▷ const` source pairs inner keys. If every inner-key read in the mapped
+body immediately looks up the same pure, non-dependent collection binding `𝐶` at the same type,
+pushdown pairs values directly with `𝐶 ▷ const`. The two sources have the same keys. The inner
+pushdown rule works on the values when the strength walk revisits the rebuilt pair. A raw key
+read or a lookup of a different collection keeps the key-based source.
+
 Operations after the chosen prefix stay in the mapped body. A plain field read, a conditional
 read, or a narrowing in the body keeps the original plan.
 Each collection keeps its key binder and function kind. The strength builtin's input and
