@@ -4162,7 +4162,6 @@ mod consuming_tests {
         );
         let (input, _) = ScriptedProducer::new(row, ty.clone());
         let memo = MemoProducer::over(Box::new(input), &ty);
-        memo.begin_run();
         let key = Value::UInt(0);
         let field = |name| {
             Projection::within(
