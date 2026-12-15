@@ -58,6 +58,12 @@ impl Tile {
         // A direct insertion bypasses Tile::merge. Record only this delivery's evidence.
         incoming.state_held_complete();
         let delta = self.append_direct(incoming, projection, tiling, released);
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(
+            self.unstated_complete_paths(),
+            None,
+            "a memo reader can observe completion before release: {self:?}"
+        );
         #[cfg(test)]
         {
             drop(snapshots);
@@ -153,6 +159,9 @@ impl Tile {
         if let Some(nested) = nested {
             nested.merge_into(self, tiling);
         }
+        // A mixed delivery can finish a row using fields already in the cache.
+        // Record that evidence before closing a finite outer domain.
+        self.state_held_complete();
         self.close_memo_positions(tiling);
         // A closure can add a statement without adding a physical item.
         guard_minus(&arrived.union(&self.statements_guard(0)), &known)
@@ -521,6 +530,16 @@ impl Tile {
         let addition = added_fields.get_mut(name)?;
         let arrived = existing.memo_item_delta(parents, addition, added_parents, closed_parents)?;
         existing.append_item_runs(parents, addition, added_parents)?;
+        // A statement can close a group even when the delivery carries no keys.
+        // Without one, adding integer or string keys alone cannot close the group.
+        let may_close = match existing {
+            Tile::DataFunction {
+                domain,
+                domain_predicate,
+                ..
+            } => !domain_predicate.is_false() || !domain.needs_membership_statement(),
+            _ => unreachable!("a dense item run is a collection"),
+        };
         let TileGuard::Record(mut fields) = tiling.values_at(CurryLevel::new(1)).empty_guard()
         else {
             unreachable!()
@@ -529,9 +548,34 @@ impl Tile {
             name.clone(),
             TileGuard::Function(FunctionGuard::Domain(arrived)),
         );
-        Some(TileGuard::Function(FunctionGuard::Codomain(Box::new(
-            TileGuard::Record(fields),
-        ))))
+        let delta =
+            TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Record(fields))));
+        Some(if may_close {
+            self.settle_record(tiling, delta)
+        } else {
+            delta
+        })
+    }
+
+    /// The field delta already names the last part of each newly complete record.
+    /// If those records exhaust a finite domain, also announce the region outside it.
+    fn settle_record(&mut self, tiling: &Tiling, delta: TileGuard) -> TileGuard {
+        // The field already settled its own children. Only the enclosing record
+        // can gain a new statement here.
+        let complete = self.complete_keys();
+        let Tile::DataFunction {
+            domain_predicate, ..
+        } = self
+        else {
+            unreachable!()
+        };
+        if !complete.is_true() && covers_domain(&complete, tiling.domain_extent().as_ref()) {
+            let rest = Predicate::True.minus(&complete);
+            *domain_predicate = Predicate::True;
+            return delta.union(&TileGuard::Function(FunctionGuard::Domain(rest)));
+        }
+        *domain_predicate = complete;
+        delta
     }
 
     /// Dense, insert-only leaves can share the same physical append under a projected
@@ -863,7 +907,7 @@ impl<'a> NestedAppend<'a> {
             };
             (fields.get_mut(name).unwrap(), Some(&*domain))
         } else {
-            (cache, None)
+            (&mut *cache, None)
         };
         let leaf = CurryLevel::new(levels.len() - 1);
         let mut from_children = Predicate::False;
@@ -921,7 +965,13 @@ impl<'a> NestedAppend<'a> {
                 unreachable!()
             };
             fields.insert(name.clone(), guard);
-            TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Record(fields))))
+            let delta =
+                TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Record(fields))));
+            if from_children.is_false() {
+                delta
+            } else {
+                cache.settle_record(root_tiling, delta)
+            }
         } else {
             // Keep whole rows in their canonical, shallow representation.
             Projection::of(&guard)
@@ -1268,10 +1318,15 @@ mod tests {
     #[rstest::rstest]
     fn a_record_row_completed_in_parts_is_stated_at_its_key(
         #[values(false, true)] statement_only: bool,
+        #[values(false, true)] finite: bool,
     ) {
-        let ty = keyed(Tiling::Record(
-            [("k".into(), integer()), ("items".into(), keyed(integer()))].into(),
-        ));
+        let record =
+            Tiling::Record([("k".into(), integer()), ("items".into(), keyed(integer()))].into());
+        let ty = if finite {
+            Tiling::data_function(Extent::uint_range(1), record)
+        } else {
+            keyed(record)
+        };
         let row = |items: &[u64], items_stated: Predicate, row_stated: Predicate| {
             let record = Tile::record(
                 [
@@ -1336,6 +1391,8 @@ mod tests {
         let mut whole = ty.empty_tile();
         whole.append_unreleased(row(&[0, 1, 2, 3, 4], Predicate::True, key), &whole_row, &ty);
         assert_eq!(parts.complete_keys(), whole.complete_keys());
+        assert_eq!(parts.level_statement(), whole.level_statement());
+        assert_eq!(parts.is_terminal(), finite);
         let release = TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Record(
             [
                 ("k".into(), TileGuard::Scalar(Predicate::True)),
@@ -1959,6 +2016,7 @@ mod tests {
         };
         *domain_predicate = Predicate::qualified(Predicate::point(Value::UInt(9)), Predicate::True);
         reference.merge_stated_part(close.clone());
+        reference.state_held_complete();
         assert!(
             cache
                 .insert_memo_items(&mut close, &histories(), &customers_tiling(integer()))
@@ -2082,6 +2140,8 @@ mod tests {
         let end = cache.append_unreleased(absent.clone(), &region, &ty);
         let expected = region.minus(&Projection::of(&payload).unwrap());
         let actual = Projection::of(&end).unwrap();
+        assert!(cache.level_statement().contains(&Value::UInt(7)));
+        assert!(!cache.level_statement().contains(&Value::UInt(9)));
         assert_eq!(expected.minus(&actual), Projection::Nothing);
         assert_eq!(actual.minus(&expected), Projection::Nothing);
         assert_eq!(actual.intersect(&history_of(9)), Projection::Nothing);

@@ -1983,11 +1983,12 @@ impl TileProducer for MemoProducer {
             .unwrap_or_else(PoisonError::into_inner);
         // Releasing complementary fields can complete the release of their row. Apply
         // the accumulated guard so a later whole-row read cannot return its bare key.
-        if matches!(guard, TileGuard::Function(FunctionGuard::Domain(_))) {
-            cache.remove_guarded(guard.clone());
+        let release = if matches!(guard, TileGuard::Function(FunctionGuard::Domain(_))) {
+            guard.clone()
         } else {
-            cache.remove_guarded(self.obsolete_guard());
-        }
+            self.obsolete_guard()
+        };
+        cache.remove_guarded_stated(release);
         cache.compact();
         drop(cache);
         self.input.release(guard);
@@ -4137,6 +4138,65 @@ mod consuming_tests {
     // ------------------------------------------------------------------------------------
     // The memo consumes a region
     // ------------------------------------------------------------------------------------
+
+    #[test]
+    fn memo_get_states_a_row_completed_by_separate_field_reads_before_release() {
+        use crate::interpreter::tile_operators::test_helpers::ScriptedProducer;
+        use crate::interpreter::{BaseType, Extent};
+        let int = Tiling::cells(Extent::Base(BaseType::Int));
+        let keyed = |v| Tiling::data_function(Extent::Base(BaseType::UInt), v);
+        let ty = keyed(Tiling::Record(
+            [("k".into(), int.clone()), ("items".into(), keyed(int))].into(),
+        ));
+        let items = Tile::grouped(
+            vec![0],
+            Tile::from_uints(vec![5]),
+            Box::new(Tile::from_ints(vec![7])),
+            Predicate::True,
+            Default::default(),
+        );
+        let row = Tile::data_function(
+            Tile::from_uints(vec![0]),
+            Box::new(Tile::record(
+                [
+                    ("k".into(), Tile::from_ints(vec![42])),
+                    ("items".into(), items),
+                ]
+                .into(),
+            )),
+            Predicate::False,
+            Default::default(),
+        );
+        let (input, _) = ScriptedProducer::new(row, ty.clone());
+        let memo = MemoProducer::over(Box::new(input), &ty);
+        memo.begin_run();
+        let key = Value::UInt(0);
+        let field = |name| {
+            Projection::within(
+                CurryLevel::OUTERMOST,
+                Predicate::point(key.clone()),
+                Projection::of_field(name, Projection::Everything),
+            )
+            .guard(&ty)
+        };
+        memo.consume_in_pipeline(InputId::ONLY, field("k"));
+        assert!(
+            !memo
+                .get(ty.universal_guard())
+                .level_statement()
+                .contains(&key)
+        );
+        memo.consume_in_pipeline(InputId::ONLY, field("items"));
+        let answer = memo.get(ty.universal_guard());
+        assert!(answer.complete_keys().contains(&key));
+        assert!(answer.completion_at(CurryLevel::OUTERMOST).contains(&key));
+        memo.release(field("k"));
+        assert!(
+            memo.get(ty.universal_guard())
+                .level_statement()
+                .contains(&key)
+        );
+    }
 
     /// A consume at some keys merges what the input answered for them, states
     /// complete those keys and no others, and releases the input at them once.

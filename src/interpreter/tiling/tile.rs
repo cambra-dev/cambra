@@ -1741,12 +1741,17 @@ impl Tile {
     /// TODO: the index_at calls here aren't very efficient; we should optmize this by applying the
     /// predicates in a more columnar way.
     pub fn remove_guarded(&mut self, guard: TileGuard) {
-        // In canonical form, so a region naming everything beneath some keys names them
-        // ([`TileGuard::flatten_or`]) and the keys go with what they map to.
         if !guard.is_empty() {
             self.state_held_complete();
-            self.remove_guarded_under(TileGuard::flatten_or(vec![guard]), &[Vec::new()], false);
+            self.remove_guarded_stated(guard);
         }
+    }
+
+    /// Memo records collection-valued completion on append, before any reader can
+    /// observe the row. Releasing it needs no further pass over the cache.
+    pub(crate) fn remove_guarded_stated(&mut self, guard: TileGuard) {
+        // Canonicalize a guard naming everything beneath a key to release the key too.
+        self.remove_guarded_under(TileGuard::flatten_or(vec![guard]), &[Vec::new()], false);
     }
 
     /// [`remove_guarded`](Self::remove_guarded) with the path reaching each of this tile's
@@ -2478,6 +2483,15 @@ impl Tile {
         complete
     }
 
+    /// A finite batch alone cannot cover all integers or strings. Unit and Bool
+    /// columns can cover their domains without any statement.
+    fn needs_membership_statement(&self) -> bool {
+        matches!(
+            self,
+            Tile::Scalar(ColumnValue::Ints(_) | ColumnValue::UInts(_) | ColumnValue::Strings(_))
+        )
+    }
+
     /// Whether the value in each row of this tile is complete, where `paths` holds the path that
     /// reaches each row. A scalar is complete once held, an accumulator once terminal, and a
     /// store once its domain is closed. A record is complete once every field has arrived and is
@@ -2546,18 +2560,7 @@ impl Tile {
                         if here.is_true() {
                             return true;
                         }
-                        // A finite batch alone cannot cover all integers or strings. Unit and
-                        // Bool columns can cover their domains, even with no statement.
-                        if here.is_false()
-                            && matches!(
-                                &**domain,
-                                Tile::Scalar(
-                                    ColumnValue::Ints(_)
-                                        | ColumnValue::UInts(_)
-                                        | ColumnValue::Strings(_)
-                                )
-                            )
-                        {
+                        if here.is_false() && domain.needs_membership_statement() {
                             return false;
                         }
                         let keys_complete = keys_complete.get_or_insert_with(|| {
