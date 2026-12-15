@@ -1536,7 +1536,7 @@ Whether a future empty constructor can cover all collection kinds remains open; 
 is the current keyed constructor, not a general empty-collection term. The values `Set::empty`
 and `Map::empty` replace it ([3.8 Function calls](#38-function-calls)).
 
-#### Replacing and appending fields [Decided]
+#### Replacing and appending fields
 
 `r.replacing(s)` copies the record `r` with the fields of the record `s` in place of `r`'s fields
 of the same labels. `r.appending(s)` copies `r` with the fields of `s` added. Like an operator, each
@@ -1579,9 +1579,11 @@ tagged = defaults.appending(region="eu")          # {host: String, port: Int, re
   the fields of both, each at its own type.
 - **A field is replaced whole.** Labels are compared one level deep: after
   `r: {a: {x: Int, y: Int}} = …`, `r.replacing(a=(x=3))` is an error, since `{x: Int@3}` lacks `y`.
-- **A copy keeps whole-record refinements.** For `replacing`, 𝐴's whole-record refinements are
-  checked on the result. For `appending`, `Output` has the whole-record refinements of both 𝐴 and
-  𝐵: each reads only its own record's fields, which the copy holds unchanged.
+- **A copy keeps whole-record refinements.** **[Decided]**: for `replacing`, 𝐴's whole-record
+  refinements are checked on the result. For `appending`, `Output` has the whole-record
+  refinements of both 𝐴 and 𝐵: each reads only its own record's fields, which the copy holds
+  unchanged. The compiler refuses a copy whose receiver, or whose `appending` argument, has a
+  whole-record refinement.
 - **A copy holds only the fields its type names.** A field that `r` or `s` holds beyond its type is
   not copied.
 - **Unit and tuples are not records.** `()` is a value of the base type `{}`
@@ -3816,7 +3818,7 @@ fields, and a structural record has no methods, so `r.f(args)` on a record whose
 function is an error. Calling the function a field holds is written `(r.f)(args)`
 ([3.9 Subscript and attribute access](#39-subscript-and-attribute-access)). `r.replacing(s)` and
 `r.appending(s)` are trait calls
-([Replacing and appending fields](#replacing-and-appending-fields-decided)).
+([Replacing and appending fields](#replacing-and-appending-fields)).
 
 **A type in scope brings its methods into scope.** `x.m()` resolves `m` among the methods
 of nominal types in scope unqualified. A type in scope only qualified, `mod::Price` through
@@ -3853,7 +3855,7 @@ is a trait's function, read from an instance, `summon(Area(_))::area(s)`
   name: `c.area()`, `summon(Area(_))::area(c)` and `summon(Surface(_))::area(c)` are three calls.
   The exceptions are `x.replacing(y)` and `x.appending(y)`, which call `std` trait functions, so no
   type declares a method of either name
-  ([Replacing and appending fields](#replacing-and-appending-fields-decided)).
+  ([Replacing and appending fields](#replacing-and-appending-fields)).
 
 ### 6.9 Capabilities
 
@@ -7249,7 +7251,7 @@ and values that the compiler supplies by path. Only `std` declares builtin trait
 - **A `@Builtin` trait** holds of types beyond its instances: `Equatable` of a product whose
   components are `Equatable`, `Orderable` of a tuple whose components are `Orderable`,
   `Iterable` of every structural collection, as its own `Elements`, and `Replaces` and `Appends`
-  of records ([Replacing and appending fields](#replacing-and-appending-fields-decided)), whose
+  of records ([Replacing and appending fields](#replacing-and-appending-fields)), whose
   functions the compiler supplies.
 - **A `@Builtin` instance** is for base types, and runs a primitive for each function its trait
   declares: `@Builtin instance Addable(String, String)` concatenates. Its block defines the

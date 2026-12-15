@@ -296,6 +296,11 @@ lowering does not know. The parser keeps the call apart from a call of a field, 
 (𝑥, 𝑎…) ▷ method(m; N₁::m, N₂::m, …)
 ```
 
+`𝑥.replacing(𝑠)` and `𝑥.appending(𝑠)` are not method calls. Lowering builds the call of `std`'s
+trait function, `args(𝑥, 𝑠) ▷ Replaces::replacing` or `args(𝑥, 𝑠) ▷ Appends::appending`, whatever
+`𝑥`'s type (`lower_record_copy`), and refuses an associated function of either name
+([type-inference.md, "A record copy is answered off the table"](type-inference.md#a-record-copy-is-answered-off-the-table)).
+
 The placeholder, `TypedExprNode::Method`, holds the method's name, whether the call passes arguments
 after the receiver, and, as its children, the candidates. Lowering adds a reference to each `N::m`
 the module declares and to each public `q::N::m` of a public type a qualifier `q` of the module

@@ -500,7 +500,7 @@ fn declare_trait(decl: &ChlTraitDecl, ctx: &mut LoweringContext) -> Result<Trait
         .labels
         .as_ref()
         .map_or_else(Vec::new, |path| path.segments().to_vec());
-    let (products, reads_collections) = builtin_trait_reading(decl, ctx)?;
+    let (products, structural_reading) = builtin_trait_reading(decl, ctx)?;
     let prelude_shadowed = crate::ccl::load::prelude_name(&module, &name.node)
         .is_some_and(|bound| ctx.prelude_names_declared.contains(&bound));
     Ok(Trait::declared(TraitDecl {
@@ -517,7 +517,7 @@ fn declare_trait(decl: &ChlTraitDecl, ctx: &mut LoweringContext) -> Result<Trait
         requires,
         named,
         products,
-        structural_reading: reads_collections.then_some(StructuralReading::CollectionElements),
+        structural_reading,
         method: false,
         prelude_shadowed,
     }))
@@ -577,18 +577,18 @@ fn builtin_outside_std(at: Span) -> LoweringError {
 }
 
 /// What the compiler answers the trait `decl` with beyond its instances: the products that
-/// satisfy it by their components and whether a structural collection does as itself. A
-/// trait does so exactly when it is `@Builtin` ([`StdTrait::builtin_reading`]).
+/// satisfy it by their components and the structural rule beside its instances. A trait does
+/// so exactly when it is `@Builtin` ([`StdTrait::builtin_reading`]).
 fn builtin_trait_reading(
     decl: &ChlTraitDecl,
     ctx: &LoweringContext,
-) -> Result<(ProductReading, bool), LoweringError> {
+) -> Result<(ProductReading, Option<StructuralReading>), LoweringError> {
     let named = lowering_std(ctx)
         .then(|| StdTrait::named(&decl.name.node))
         .flatten();
     let reading = named.and_then(StdTrait::builtin_reading);
     match (decl.builtin, reading) {
-        (None, None) => Ok((ProductReading::None, false)),
+        (None, None) => Ok((ProductReading::None, None)),
         (Some(_), Some(reading)) => Ok(reading),
         (Some(at), None) if !lowering_std(ctx) => Err(builtin_outside_std(at)),
         (Some(at), None) => Err(LoweringError::internal(

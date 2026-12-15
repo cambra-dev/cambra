@@ -516,6 +516,15 @@ pub(super) fn map_constrain_err(
             }
         }
         ConstrainError::MethodCall(error) => *error,
+        ConstrainError::RecordLabel {
+            copy,
+            label,
+            receiver,
+        } => InferError::RecordLabel {
+            copy,
+            label: label.to_string(),
+            receiver: Box::new(coalesce_for_error(solver, &receiver)),
+        },
         ConstrainError::NoTraitInstance {
             trait_,
             position,

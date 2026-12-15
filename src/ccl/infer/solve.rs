@@ -3423,6 +3423,7 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
     {
         match obligation.get().map(|o| o.answer()) {
             Some(Answer::Instance(instance)) => build_instance_function(solver, expr, &instance),
+            Some(Answer::Record(copy)) => build_record_copy(expr, copy),
             _ => ctx.push_error(InferError::UnresolvedTraitFunction {
                 trait_: trait_.to_string(),
                 function: function.to_string(),
@@ -3731,6 +3732,79 @@ fn build_instance_function(solver: &mut Solver, expr: &mut Expr, instance: &Trai
             crate::ccl::provenance::Nature::Machinery,
         );
         body.build(solver, &expr.ty)
+    };
+    let Expr { node, ty, .. } = built;
+    *expr = Expr::preserve(id, node).with_ty(ty);
+}
+
+/// Replace a `TraitFn` the record rule answers with the copy it makes, at the node's type
+/// `(𝐴, 𝐵) ⇒ 𝐶` (`docs/chl-spec.md`, "Replacing and appending fields"):
+/// `λ (a, b) → (f: a.f, …, g: b.g, …)`, each field of the result `𝐶` read from `b` where `𝐵`
+/// names its label and from `a` otherwise. The record is built from the fields the types name,
+/// so a field a value holds beyond its type is not copied.
+fn build_record_copy(expr: &mut Expr, copy: crate::ccl::infer::solver::traits::RecordCopy) {
+    let Type::Fun {
+        domain, codomain, ..
+    } = expr.ty.peel_refinements()
+    else {
+        panic!(
+            "`{}` resolves to a function type, got {}",
+            copy.function(),
+            expr.ty
+        );
+    };
+    let Type::Tuple(parts) = domain.peel_refinements() else {
+        panic!("`{}` takes two parameters, got {domain}", copy.function());
+    };
+    let [receiver, argument] = parts.as_slice() else {
+        panic!("`{}` takes two parameters, got {domain}", copy.function());
+    };
+    let fields = |ty: &Type| match ty.peel_refinements() {
+        Type::Record(fields) => fields.clone(),
+        other => panic!("the record rule answers records, got {other}"),
+    };
+    let (receiver_fields, argument_fields) = (fields(receiver), fields(argument));
+    let id = expr.node_id();
+    let built = {
+        let _f = crate::ccl::provenance::enter(
+            id,
+            "infer.record_copy",
+            crate::ccl::provenance::Nature::Machinery,
+        );
+        let names = [Name::fresh("__copied"), Name::fresh("__copying")];
+        let read = |name: &Name, record: &Type, label: &Label, field: &Type| {
+            let proj =
+                Expr::proj_field(label.clone()).with_ty(Type::fun(record.clone(), field.clone()));
+            Expr::apply(Expr::var(name.clone()).with_ty(record.clone()), proj)
+                .with_ty(field.clone())
+        };
+        let entries = fields(codomain)
+            .into_iter()
+            .map(|(label, _)| {
+                let value = match argument_fields.iter().find(|(l, _)| *l == label) {
+                    Some((_, field)) => read(&names[1], argument, &label, field),
+                    None => {
+                        let (_, field) = receiver_fields
+                            .iter()
+                            .find(|(l, _)| *l == label)
+                            .expect("the copy's field is the receiver's or the argument's");
+                        read(&names[0], receiver, &label, field)
+                    }
+                };
+                crate::ccl::RecordEntry::new(label, crate::ccl::Occurrence::mint(), value)
+            })
+            .collect();
+        let body = Expr::new(TypedExprNode::Record(entries)).with_ty((**codomain).clone());
+        let params = names
+            .into_iter()
+            .zip([receiver.clone(), argument.clone()])
+            .map(|(name, part)| {
+                let mut param = TypedBinding::new_unannotated(name, crate::ccl::Occurrence::mint());
+                param.ty = part;
+                param
+            })
+            .collect();
+        Expr::lambda_of(params, body).with_ty(expr.ty.clone())
     };
     let Expr { node, ty, .. } = built;
     *expr = Expr::preserve(id, node).with_ty(ty);

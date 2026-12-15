@@ -88,7 +88,7 @@ use crate::ccl::{
     TypedExpr, TypedExprNode, UnaryOpKind, provenance,
 };
 
-use super::constrain::{ConstrainCache, ConstrainError, constrain_subtype};
+use super::constrain::{ConstrainCache, ConstrainError, constrain_subtype, constrain_subtype_in};
 use crate::ccl::Duplicate;
 
 /// A trait: a named requirement on types, together with any types it associates
@@ -143,11 +143,72 @@ impl fmt::Display for Assoc {
     }
 }
 
-/// A compiler-defined associated type obtained from its operand's structure.
+/// A compiler rule over its operands' structure, beside the instance table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StructuralReading {
+    /// A structural collection is its own `Elements`: `Iterable`.
     CollectionElements,
+    /// A place's read type is its `Output`.
     PlaceValue,
+    /// Two records satisfy the trait by their labels, and the compiler supplies its function
+    /// (`docs/chl-spec.md`, "Replacing and appending fields"): `Replaces` and `Appends`.
+    Records(RecordCopy),
+}
+
+/// What a copy of a record does with the fields of a second record
+/// (`docs/chl-spec.md`, "Replacing and appending fields").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordCopy {
+    /// `Replaces(A, B)`: each label of `B` is one of `A`, and each field of `B` is below `A`'s,
+    /// so the copy is an `A`.
+    Replacing,
+    /// `Appends(A, B)`: no label of `B` is one of `A`, and the copy's `Output` has the fields of
+    /// both.
+    Appending,
+}
+
+impl RecordCopy {
+    /// The function the trait declares, which `r.replacing(s)` and `r.appending(s)` call.
+    pub fn function(self) -> &'static str {
+        match self {
+            RecordCopy::Replacing => "replacing",
+            RecordCopy::Appending => "appending",
+        }
+    }
+
+    /// The trait `std` declares the copy's function in.
+    pub fn trait_(self) -> StdTrait {
+        match self {
+            RecordCopy::Replacing => StdTrait::Replaces,
+            RecordCopy::Appending => StdTrait::Appends,
+        }
+    }
+
+    /// The copy a method call's name calls, if it names one: `x.replacing(y)` and
+    /// `x.appending(y)` are calls of `std`'s traits' functions, not methods.
+    pub fn of_method(name: &str) -> Option<RecordCopy> {
+        [RecordCopy::Replacing, RecordCopy::Appending]
+            .into_iter()
+            .find(|c| c.function() == name)
+    }
+
+    /// Whether the labels of the receiver's fields `a` and the argument's fields `b` fit the
+    /// copy: each of `b`'s among `a`'s for replacing, none of them for appending. The error is
+    /// the first label of `b` that does not fit.
+    pub fn labels_fit<'b>(
+        self,
+        a: &[(crate::ccl::Label, Type)],
+        b: &'b [(crate::ccl::Label, Type)],
+    ) -> Result<(), &'b crate::ccl::Label> {
+        let replacing = self == RecordCopy::Replacing;
+        match b
+            .iter()
+            .find(|(label, _)| a.iter().any(|(l, _)| l == label) != replacing)
+        {
+            Some((label, _)) => Err(label),
+            None => Ok(()),
+        }
+    }
 }
 
 /// A trait's declaration: its operands, its associated types and its functions
@@ -353,10 +414,14 @@ pub enum StdTrait {
     /// `for x in c` and a comprehension's `for` clause: `elements` is the collection the
     /// loop walks, its `Elements`.
     Iterable,
+    /// `r.replacing(s)`.
+    Replaces,
+    /// `r.appending(s)`.
+    Appends,
 }
 
 impl StdTrait {
-    pub const ALL: [StdTrait; 10] = [
+    pub const ALL: [StdTrait; 12] = [
         StdTrait::Addable,
         StdTrait::AddableRefined,
         StdTrait::Subtractable,
@@ -367,6 +432,8 @@ impl StdTrait {
         StdTrait::Orderable,
         StdTrait::Negatable,
         StdTrait::Iterable,
+        StdTrait::Replaces,
+        StdTrait::Appends,
     ];
 
     /// The name `std` declares the trait by.
@@ -382,6 +449,8 @@ impl StdTrait {
             StdTrait::Orderable => "Orderable",
             StdTrait::Negatable => "Negatable",
             StdTrait::Iterable => "Iterable",
+            StdTrait::Replaces => "Replaces",
+            StdTrait::Appends => "Appends",
         }
     }
 
@@ -391,17 +460,28 @@ impl StdTrait {
     }
 
     /// What the compiler answers a `@Builtin` trait with beyond its instances: the products
-    /// that satisfy it when their components do, and whether a structural collection does
-    /// as itself. `None` for a trait the compiler answers by its instances alone, which is
+    /// that satisfy it when their components do, and the structural rule beside its
+    /// instances. `None` for a trait the compiler answers by its instances alone, which is
     /// not `@Builtin`.
-    pub fn builtin_reading(self) -> Option<(ProductReading, bool)> {
+    pub fn builtin_reading(self) -> Option<(ProductReading, Option<StructuralReading>)> {
         match self {
             // Comparisons are by value, so a product compares by its components: any product
             // for equality, and a tuple, lexicographically, for order.
-            StdTrait::Equatable => Some((ProductReading::AnyProduct, false)),
-            StdTrait::Orderable => Some((ProductReading::Tuples, false)),
+            StdTrait::Equatable => Some((ProductReading::AnyProduct, None)),
+            StdTrait::Orderable => Some((ProductReading::Tuples, None)),
             // A collection iterates itself, so its `Elements` is the collection.
-            StdTrait::Iterable => Some((ProductReading::None, true)),
+            StdTrait::Iterable => Some((
+                ProductReading::None,
+                Some(StructuralReading::CollectionElements),
+            )),
+            StdTrait::Replaces => Some((
+                ProductReading::None,
+                Some(StructuralReading::Records(RecordCopy::Replacing)),
+            )),
+            StdTrait::Appends => Some((
+                ProductReading::None,
+                Some(StructuralReading::Records(RecordCopy::Appending)),
+            )),
             _ => None,
         }
     }
@@ -533,9 +613,36 @@ impl Trait {
         self.0.structural_reading == Some(StructuralReading::CollectionElements)
     }
 
+    /// The copy of a record whose rule satisfies this trait, for `Replaces` and `Appends`
+    /// (`docs/chl-spec.md`, "Replacing and appending fields").
+    pub fn reads_records(&self) -> Option<RecordCopy> {
+        match self.0.structural_reading {
+            Some(StructuralReading::Records(copy)) => Some(copy),
+            _ => None,
+        }
+    }
+
     /// Whether the structural rule admits these operands and associated types.
-    /// A collection supplies its own `Elements`; a place supplies its read type as `Output`.
+    /// A collection supplies its own `Elements`; a place supplies its read type as `Output`;
+    /// two records whose labels the copy accepts supply its function.
     pub fn structural_rule_admits(&self, args: &[Type], assoc: &[(Assoc, Type)]) -> bool {
+        if let Some(copy) = self.reads_records() {
+            let [a, b] = args else {
+                return false;
+            };
+            let may_be_record = |t: &Type| {
+                matches!(
+                    t.peel_refinements(),
+                    Type::Record(_) | Type::Param(_) | Type::Hole | Type::Infer(_)
+                )
+            };
+            return may_be_record(a)
+                && may_be_record(b)
+                && match (a.peel_refinements(), b.peel_refinements()) {
+                    (Type::Record(a), Type::Record(b)) => copy.labels_fit(a, b).is_ok(),
+                    _ => true,
+                };
+        }
         if self.reads_places() {
             let [operand] = args else {
                 return false;
@@ -1696,6 +1803,9 @@ pub enum Answer {
     Collection,
     /// The place rule: a place's read type is its `Output`.
     Place,
+    /// The record rule: two records copied as [`RecordCopy`] says, the compiler's copy the
+    /// function ([`TraitObligation::narrow_record`]).
+    Record(RecordCopy),
     /// An assumption of a `requires` clause in scope, which each use of the definition
     /// stating it answers in turn.
     Assumption,
@@ -1814,6 +1924,10 @@ pub struct TraitObligation {
     /// What applications of a bounded family it has been offered, where a quantified
     /// assumption answers them ([`narrow_family`](Self::narrow_family)).
     held: RefCell<BTreeMap<u8, Held>>,
+    /// The records that have reached each operand position of a record copy's trait, by
+    /// position, refinements peeled ([`narrow_record`](Self::narrow_record)). Each pair of a
+    /// receiver's and an argument's is checked once both arrive.
+    records: RefCell<Vec<(u8, Type)>>,
 }
 
 /// An obligation's answer from a quantified assumption about a bounded family, held until
@@ -1908,7 +2022,7 @@ enum StructuralRule {
 
 impl StructuralRule {
     fn for_trait(trait_: &Trait) -> Self {
-        if trait_.reads_collections() || trait_.reads_places() {
+        if trait_.reads_collections() || trait_.reads_places() || trait_.reads_records().is_some() {
             StructuralRule::Open
         } else {
             StructuralRule::Absent
@@ -2066,6 +2180,7 @@ impl TraitObligation {
             method,
             frames: RefCell::new(HashMap::new()),
             held: RefCell::new(BTreeMap::new()),
+            records: RefCell::new(Vec::new()),
             trait_,
             effects: RefCell::default(),
         })
@@ -2122,6 +2237,7 @@ impl TraitObligation {
             effects: RefCell::default(),
             frames: RefCell::new(HashMap::new()),
             held: RefCell::new(original.held.borrow().clone()),
+            records: RefCell::new(original.records.borrow().clone()),
         });
         if copy
             .held
@@ -3449,6 +3565,135 @@ impl TraitObligation {
         }
     }
 
+    /// Answer the obligation by the record rule: `contribution`, arriving at `pos`, is a record,
+    /// and `copy` relates it to each record that has reached the other position
+    /// (`docs/chl-spec.md`, "Replacing and appending fields").
+    ///
+    /// A record at the receiver's position selects the rule. Each pair of a receiver's record
+    /// and an argument's is related as its second arrives ([`copy_records`](Self::copy_records)),
+    /// and the argument's fields are checked against the receiver's resolved type
+    /// ([`check_resolved_copy`](Self::check_resolved_copy)). No edge runs from the argument's
+    /// fields into the receiver's variable, which would join them into the receiver's type that
+    /// `replacing` keeps. An assumption stating the record answers it instead, as it answers any
+    /// product.
+    fn narrow_record(
+        self: &Rc<Self>,
+        solver: &mut Solver,
+        pos: u8,
+        contribution: &Type,
+        copy: RecordCopy,
+        cache: &mut ConstrainCache,
+    ) -> Result<(), ConstrainError> {
+        let record = contribution.peel_refinements().clone();
+        let stated = peel_components(&record).canonical();
+        let assumed = self
+            .assumptions
+            .borrow()
+            .iter()
+            .any(|a| a.args.get(pos as usize) == Some(&stated))
+            || self.sole_assumption_it_can_become(pos, &stated).is_some();
+        if assumed {
+            return self.narrow_product(solver, pos, &record, cache);
+        }
+        if matches!(
+            self.structural_rule.get(),
+            StructuralRule::Absent | StructuralRule::RuledOut
+        ) {
+            return self.reject(pos, contribution);
+        }
+        // The copy is built from the fields its type names, and a refinement of the record as a
+        // whole is a fact about all of them, which the built record does not state.
+        if !matches!(contribution, Type::Record(_)) && (pos == 0 || copy == RecordCopy::Appending) {
+            return Err(ConstrainError::NotCompiledYet(format!(
+                "`.{}(…)` of `{contribution}`, a record refined as a whole,",
+                copy.function()
+            )));
+        }
+        self.assumptions
+            .borrow_mut()
+            .retain(|a| a.args.get(pos as usize) == Some(&stated));
+        if pos == 0 {
+            self.structural_rule.set(StructuralRule::Applied);
+            self.candidates.borrow_mut().clear();
+            self.rule_out_comparison_rule();
+        }
+        let others: Vec<Type> = {
+            let records = self.records.borrow();
+            // The same record delivered twice, through a variable and its copy, is checked once.
+            if records.iter().any(|(p, r)| *p == pos && *r == record) {
+                return Ok(());
+            }
+            records
+                .iter()
+                .filter(|(p, _)| *p != pos)
+                .map(|(_, r)| r.clone())
+                .collect()
+        };
+        self.records.borrow_mut().push((pos, record.clone()));
+        for other in others {
+            let (a, b) = if pos == 0 {
+                (&record, &other)
+            } else {
+                (&other, &record)
+            };
+            self.copy_records(solver, copy, a, b, cache)?;
+        }
+        Ok(())
+    }
+
+    /// Relate the receiver's record `a` and the argument's `b` as `copy` does: for replacing,
+    /// check that each label of `b` is one of `a`'s; for appending, bound `Output` below by `a`'s
+    /// fields beside `b`'s.
+    ///
+    /// The receiver's type is the join of the records reaching it, which has the labels they
+    /// share. A label of `b` is therefore one of the receiver's type exactly when it is one of
+    /// each record's, and replacing checks it per pair. A label of `b` that one record has and
+    /// another lacks is not one of the join's, so appending leaves `a`'s field of that label out
+    /// of `Output` and checks the labels against the resolved receiver
+    /// ([`check_resolved_copy`](Self::check_resolved_copy)), as replacing checks its fields.
+    fn copy_records(
+        &self,
+        solver: &mut Solver,
+        copy: RecordCopy,
+        a: &Type,
+        b: &Type,
+        cache: &mut ConstrainCache,
+    ) -> Result<(), ConstrainError> {
+        let (Type::Record(a_fields), Type::Record(b_fields)) = (a, b) else {
+            unreachable!("the record rule pairs records, got {a} and {b}")
+        };
+        match copy {
+            RecordCopy::Replacing => match copy.labels_fit(a_fields, b_fields) {
+                Ok(()) => Ok(()),
+                Err(label) => Err(ConstrainError::RecordLabel {
+                    copy,
+                    label: label.clone(),
+                    receiver: a.clone(),
+                }),
+            },
+            RecordCopy::Appending => {
+                let _f = provenance::enter(
+                    self.operator_node_id,
+                    "infer.apply_record_rule",
+                    provenance::Nature::Machinery,
+                );
+                let kept = a_fields
+                    .iter()
+                    .filter(|(label, _)| b_fields.iter().all(|(l, _)| l != label));
+                let both = Type::record(kept.chain(b_fields).cloned().collect()).canonical();
+                let output = self
+                    .assoc
+                    .iter()
+                    .find(|p| p.name == Assoc::output())
+                    .expect("`Appends` associates its `Output`")
+                    .ty
+                    .borrow()
+                    .clone();
+                constrain_subtype(solver, &both, &output, cache)
+            }
+        }
+    }
+
     /// Answer the obligation by the collection rule: `contribution`, arriving at `pos`, is a
     /// structural collection, so the operand is its own `Elements`.
     ///
@@ -3508,7 +3753,9 @@ impl TraitObligation {
     /// of a trait nothing has narrowed has not been chosen by any operand.
     pub fn answer(&self) -> Answer {
         if self.answered_structurally() {
-            return if self.trait_.reads_places() {
+            return if let Some(copy) = self.trait_.reads_records() {
+                Answer::Record(copy)
+            } else if self.trait_.reads_places() {
                 Answer::Place
             } else {
                 Answer::Collection
@@ -3531,6 +3778,64 @@ impl TraitObligation {
             [] if !assumptions.is_empty() => Answer::Assumption,
             _ => Answer::Open,
         }
+    }
+
+    /// Check a record copy's argument against its receiver's type once inference has resolved
+    /// both operands (`docs/chl-spec.md`, "Replacing and appending fields"): for replacing, each
+    /// field of the argument against the receiver's field of its label, refinements included;
+    /// for appending, that no label of the argument is one of the receiver's. The receiver's type
+    /// is the join of the records reaching it, whose labels and fields no single record states.
+    /// Operands that do not resolve to records are left to the specialization that resolves them.
+    fn check_resolved_copy(
+        self: &Rc<Self>,
+        solver: &mut Solver,
+        cache: &mut ConstrainCache,
+        resolve: &impl Fn(&mut Solver, &Type) -> Option<Type>,
+    ) -> Result<(), ConstrainError> {
+        let Some(copy) = self.trait_.reads_records() else {
+            return Ok(());
+        };
+        if !self.answered_structurally() {
+            return Ok(());
+        }
+        let operands = self.operands.borrow().clone();
+        let [Some(receiver), Some(argument), ..] = operands.as_slice() else {
+            return Ok(());
+        };
+        let (Some(receiver), Some(argument)) =
+            (resolve(solver, receiver), resolve(solver, argument))
+        else {
+            return Ok(());
+        };
+        let (Type::Record(receivers), Type::Record(arguments)) =
+            (receiver.peel_refinements(), argument.peel_refinements())
+        else {
+            return Ok(());
+        };
+        if copy == RecordCopy::Appending {
+            return match copy.labels_fit(receivers, arguments) {
+                Ok(()) => Ok(()),
+                Err(label) => Err(ConstrainError::RecordLabel {
+                    copy,
+                    label: label.clone(),
+                    receiver: receiver.peel_refinements().clone(),
+                }),
+            };
+        }
+        let _f = provenance::enter(
+            self.operator_node_id,
+            "infer.apply_record_rule",
+            provenance::Nature::Machinery,
+        );
+        for (label, field) in arguments {
+            let Some((_, below)) = receivers.iter().find(|(l, _)| l == label) else {
+                continue;
+            };
+            // A field's refinement names no binder of the call's scope, which the obligation
+            // does not hold, so the fallback proves what the two predicates state alone.
+            constrain_subtype_in(solver, field, below, cache, &super::smt::NoScope)?;
+        }
+        Ok(())
     }
 
     /// Independent argument deliveries cannot compare two occurrences of one head parameter.
@@ -4413,6 +4718,7 @@ pub fn deliver_resolutions<'v>(
     resolve: impl Fn(&mut Solver, &Type) -> Option<Type>,
 ) -> Result<(), (ConstrainError, provenance::NodeId)> {
     let mut repeated = BTreeMap::new();
+    let mut copies = BTreeMap::new();
     for var in vars {
         deliver_resolution(solver, var, cache, &resolve)?;
         for (obligation, _) in var.watches(solver) {
@@ -4426,11 +4732,21 @@ pub fn deliver_resolutions<'v>(
                     .entry(obligation.uid)
                     .or_insert_with(|| Rc::clone(obligation));
             }
+            if obligation.trait_.reads_records().is_some() {
+                copies
+                    .entry(obligation.uid)
+                    .or_insert_with(|| Rc::clone(obligation));
+            }
         }
     }
     for obligation in repeated.into_values() {
         obligation
             .check_repeated_parameters(solver, cache, &resolve)
+            .map_err(|e| (e, obligation.operator_node_id))?;
+    }
+    for obligation in copies.into_values() {
+        obligation
+            .check_resolved_copy(solver, cache, &resolve)
             .map_err(|e| (e, obligation.operator_node_id))?;
     }
     Ok(())
@@ -4454,12 +4770,15 @@ fn deliver_resolution(
         return Ok(());
     }
     // A record upper bound lists only the fields the code reads (`{port: 𝑇}` for `d.port`), and
-    // the value can have more. A trait that accepts a record reads every field, so the bound
-    // cannot answer it: each use's clone answers it at the record the call passes. A trait that
-    // accepts no record refuses the bound as it would any wider record.
+    // the value can have more. A trait that accepts a record reads every field, to compare
+    // them or to copy them, so the bound cannot answer it: each use's clone answers it at the
+    // record the call passes. A trait that accepts no record refuses the bound as it would any
+    // wider record.
     let open_record = matches!(resolved.peel_refinements(), Type::Record(_));
     for (obligation, pos) in watches {
-        if open_record && obligation.trait_.admits_product(&resolved) {
+        let accepts_a_record = obligation.trait_.admits_product(&resolved)
+            || obligation.trait_.reads_records().is_some();
+        if open_record && accepts_a_record {
             continue;
         }
         deliver(solver, &obligation, pos, &resolved, None, cache)
@@ -5582,6 +5901,12 @@ fn offer(
             || (obligation.trait_.reads_places() && contribution.is_place()))
     {
         return obligation.narrow_structural(solver, pos, contribution, cache);
+    }
+    if let Some(copy) = obligation.trait_.reads_records()
+        && !obligation.has_variable_at(pos)
+        && matches!(contribution.peel_refinements(), Type::Record(_))
+    {
+        return obligation.narrow_record(solver, pos, contribution, copy, cache);
     }
     match offered(contribution) {
         // A type variable standing as a candidate's whole operand takes what no head names.

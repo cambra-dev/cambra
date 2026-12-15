@@ -569,6 +569,17 @@ pub enum InferError {
         /// over it determines it.
         receiver: Option<Type>,
     },
+    /// A record copy whose argument names a label the copy does not accept: one the receiver
+    /// lacks, for `replacing`, or one it has, for `appending` (`docs/chl-spec.md`, "Replacing
+    /// and appending fields").
+    RecordLabel {
+        /// The copy the call makes.
+        copy: crate::ccl::infer::solver::traits::RecordCopy,
+        /// The argument's label that does not fit.
+        label: String,
+        /// The receiver's record.
+        receiver: Box<Type>,
+    },
     /// A trait function's call whose instance a module declares below it: the instance's
     /// functions are in scope after its `instance`, as a `def` is after its own
     /// (`docs/chl-spec.md`, "Declaring an instance").
@@ -1123,6 +1134,7 @@ impl InferError {
                 within.iter_mut().for_each(|(_, t)| each(t));
             }
             InferError::UnresolvedMethod { receiver, .. } => receiver.iter_mut().for_each(each),
+            InferError::RecordLabel { receiver, .. } => each(receiver),
             // No type to render: these carry a name, an id, a rendered label, or (the
             // binder join) a term `respell` rewrites.
             InferError::UnboundVariable(_)
@@ -2060,6 +2072,26 @@ impl std::fmt::Debug for InferError {
                 "`.{method}(…)` calls a method, and `{}` is not a nominal type, so it has no \
                  methods; the function a field holds is called as `(r.{method})(…)`",
                 w.ty(ty)
+            ),
+            InferError::RecordLabel {
+                copy: crate::ccl::infer::solver::traits::RecordCopy::Replacing,
+                label,
+                receiver,
+            } => write!(
+                f,
+                "`.replacing(…)` replaces fields its receiver has, and `{}` has no field \
+                 `{label}`; `.appending(…)` adds a field",
+                w.ty(receiver)
+            ),
+            InferError::RecordLabel {
+                copy: crate::ccl::infer::solver::traits::RecordCopy::Appending,
+                label,
+                receiver,
+            } => write!(
+                f,
+                "`.appending(…)` adds fields its receiver lacks, and `{}` has the field \
+                 `{label}`; `.replacing(…)` replaces a field",
+                w.ty(receiver)
             ),
             InferError::ParamReadsBinder { param, binder } => match binder {
                 Some(binder) => write!(

@@ -5072,6 +5072,47 @@ The call's type is a variable, so the annotation names its own binder. A depende
 codomain reads the source's binder, and the annotation's codomain variable is minted in the scope
 of the binder it names, which the codomain edge renames the source's to.
 
+### A record copy is answered off the table
+
+`Replaces(𝐴, 𝐵)` and `Appends(𝐴, 𝐵)` hold of two record types by their labels
+([chl-spec.md, "Replacing and appending fields"](../../../docs/chl-spec.md#replacing-and-appending-fields)).
+`Replaces` holds when every label of 𝐵 is a label of 𝐴, and `Appends` when the two share none
+(`RecordCopy::labels_fit`). `r.replacing(s)` lowers to `args(r, s) ▷ Replaces::replacing`
+(`lower_record_copy`), and `r.appending(s)` likewise. No row states either trait, so each has a
+**record rule**: the structural rule of a trait with a record reading (`Trait::reads_records`),
+whose state an obligation records as it records the collection rule's.
+
+- **A record at the receiver applies it.** The first record reaching the receiver clears the rows
+  (`narrow_record`). Each record reaching either operand is kept with the obligation
+  (`TraitObligation::records`) and related to each record kept at the other operand
+  (`copy_records`). A label that does not fit is `RecordLabel`, which names it.
+- **The receiver's type is the join of the records reaching it.** The join has the labels they
+  share, and no single record states its fields. `replacing` checks labels per pair, since a label
+  is the join's exactly when it is each record's. `appending` checks its labels, and `replacing`
+  its fields, against the receiver's resolved type, once inference resolves both operands
+  (`check_resolved_copy`, run by `deliver_resolutions`). After
+  `c = (port=1, host="a") if b else (port=2, host="b")`, `c.replacing(port=3)` holds although
+  `Int@3` is below neither `Int@1` nor `Int@2`. After `c = (a=1, b=2) if p else (a=3)`,
+  `c.appending(b=5)` holds although one record has `b`.
+- **`appending`'s `Output` is the record of both.** Each pair bounds `Output` from below by the
+  receiver's record without the argument's labels, beside the argument's fields, so `Output` is the
+  join over every pair.
+- **Refinements are proven without the call's scope.** The field check proves refinements in no
+  scope (`smt::NoScope`), so a field refined by a predicate naming a binder in scope is refused
+  (`replaces_a_field_refined_by_a_value_in_scope`).
+- **A base or a nominal type rules it out** (`structural_rule_admits`). `{}` is unit, a base, so
+  `r.replacing(())` is refused. A nominal type satisfies either trait only through a declared
+  instance.
+- **A requirement may name a record.** `requires Replaces(C, {port: Int})` keeps the record operand
+  (`expand_requirement`), and a record reaching an obligation that such an assumption answers is
+  narrowed as a product is (`narrow_product`).
+- **A record refined as a whole is refused at the receiver**, and as `appending`'s argument, as not
+  compiled yet. The copy is built field by field and states no refinement of the whole.
+- **Coalescing builds the copy.** A call the record rule answers becomes
+  `args(r, s) ▷ λ (𝑎, 𝑏) → (𝑙₁: 𝑏.𝑙₁, …, 𝑙ₙ: 𝑎.𝑙ₙ)` (`build_record_copy`). Each label of the call's
+  result type is read from `𝑏` where the argument's type has it, and from `𝑎` otherwise. A field a
+  value holds beyond its type is not copied, since the labels are the result type's.
+
 ### Refinements are transparent
 
 `{𝑇 | 𝑝}` satisfies a trait exactly when `𝑇` does. This holds by construction: satisfaction is judged on each bound contribution as it arrives, and refinements are peeled at that moment, when the base exists. Peeling at emission instead would have nothing to work on, an operand usually being still a variable there.
@@ -5090,7 +5131,7 @@ A contribution arriving at a position is one of six things, and each has its own
 |---|---|---|
 | a **base** or a **nominal type** | `Int`, `Two(Int)` | narrows the candidate set by its head, and by a nominal type's arguments where the instances differ below it ([An instance's arguments](#an-instances-arguments)) |
 | **not determined yet** | a variable, a hole, a `Feed` place whose payload arrives separately, to every trait but `Iterable` | nothing to say |
-| a **product** | a tuple, a record | answered componentwise by a structural trait, rejected by every other ([A product is answered off the table](#a-product-is-answered-off-the-table)) |
+| a **product** | a tuple, a record | answered componentwise by a structural trait, by its labels by `Replaces` and `Appends`, rejected by every other ([A product is answered off the table](#a-product-is-answered-off-the-table), [A record copy is answered off the table](#a-record-copy-is-answered-off-the-table)) |
 | a **collection** | a function, a sum; a feed, to `Iterable` | answered by `Iterable` as itself, rejected by every other trait ([A collection is answered off the table](#a-collection-is-answered-off-the-table)) |
 | **determined, and none of these** | a variant | rejected — no instance accepts it ([What the tables hold](#what-the-tables-hold)) |
 | a **type parameter** | `T` in `def f(T, x: T)` | answered by a `requires` assumption naming it; otherwise its bound is offered in its place, and with no bound, `MissingRequirement` ([type-parameters.md, "Obligations under assumptions"](type-parameters.md#obligations-under-assumptions)) |
@@ -5303,16 +5344,20 @@ The answer is one of these:
   answers the obligation. A compiler row over bases states everything at its operands and is never
   selected. An assumption at types naming neither, which a specialization settles, is answered by
   the row its types match;
-- **the comparison rule** or **the collection rule**
+- **the comparison rule**, **the collection rule** or **the record rule**
   ([A product is answered off the table](#a-product-is-answered-off-the-table),
-  [A collection is answered off the table](#a-collection-is-answered-off-the-table));
+  [A collection is answered off the table](#a-collection-is-answered-off-the-table),
+  [A record copy is answered off the table](#a-record-copy-is-answered-off-the-table));
 - **an assumption** in scope, which each use of the definition stating it answers in turn;
 - **open**, while nothing that has reached the obligation decides between its candidates. The only
   candidate of a trait nothing has narrowed is open: no operand has chosen it.
 
-Coalescing carries out an instance and the collection rule, before anything reads the node:
+Coalescing carries out an instance, the collection rule and the record rule, before anything reads
+the node:
 
 - `𝑐 ▷ Iterable::elements` that the collection rule answers is `𝑐`.
+- `args(r, s) ▷ Replaces::replacing` or `args(r, s) ▷ Appends::appending` that the record rule
+  answers applies the copy's lambda (`build_record_copy`).
 - A trait function's call or an operator that a declared instance answers becomes a use of the
   instance's function ([Trait functions](#trait-functions),
   [An operator's instance](#an-operators-instance)).
