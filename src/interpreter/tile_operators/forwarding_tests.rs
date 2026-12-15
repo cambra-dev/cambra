@@ -39,8 +39,7 @@ fn another_region() -> Projection {
 }
 
 /// What a recording consumer of the operator `build` makes receives when `region` is notified at
-/// its input `notified`. A gate passes a region once between pulls, so each call builds an
-/// operator of its own.
+/// its input `notified` before any other input delivers.
 fn received(build: &dyn Fn() -> Built, notified: usize, region: &Projection) -> Vec<Projection> {
     let (operator, inputs) = build();
     let (log, regions) = RegionLog::new();
@@ -48,16 +47,6 @@ fn received(build: &dyn Fn() -> Built, notified: usize, region: &Projection) -> 
     let _producer = operator
         .clone()
         .subscribe(guard, Box::new(log), &mut SubscribeContext::new());
-    // Isolate this input's notification after every other operand has delivered.
-    for (arm, input) in inputs.iter().enumerate() {
-        if arm != notified {
-            notify_input(input, &Projection::Everything);
-        }
-    }
-    regions
-        .write()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clear();
     notify_input(&inputs[notified], region);
     let seen = regions.write().unwrap_or_else(PoisonError::into_inner);
     seen.clone()
@@ -238,30 +227,11 @@ fn zip() -> Built {
     (Arc::new(op), vec![first, second])
 }
 
-/// The region of arm `name`'s rows `keys` admits, as a zip beneath rows restates it: those rows.
-/// A notification names keys; what of a row's value is final the row's tile states.
-fn zip_field(_name: &str, keys: Predicate) -> Projection {
-    Projection::admitting(keys)
-}
-
-/// Each arm of a zip beneath rows is one field of them, so a region of an arm's rows names those
-/// rows.
 #[test]
-fn zip_forwards_the_region_of_its_first_arm_as_its_rows() {
-    assert_eq!(
-        received(&zip, 0, &region()),
-        [zip_field("_0", keys_of(&region()))]
-    );
-}
-
-#[test]
-fn zip_forwards_the_region_of_its_second_arm_as_its_rows_without_state() {
-    for sent in [region(), Projection::Everything, another_region()] {
-        assert_eq!(
-            received(&zip, 1, &sent),
-            [zip_field("_1", keys_of(&sent))],
-            "{sent:?}"
-        );
+fn either_zip_arm_can_announce_rows_first() {
+    for arm in [0, 1] {
+        assert_keeps(&zip, arm);
+        assert_keeps_without_state(&zip, arm);
     }
 }
 
@@ -273,14 +243,19 @@ fn product() -> Built {
 }
 
 #[test]
-fn product_forwards_the_region_of_its_outer_side() {
-    assert_keeps(&product, 0);
-}
-
-#[test]
-fn product_forwards_the_region_of_its_inner_side_without_state() {
-    assert_keeps(&product, 1);
-    assert_keeps_without_state(&product, 1);
+fn a_product_pairs_each_delivery_with_the_other_sides_keys() {
+    for arm in [0, 1] {
+        for sent in [region(), another_region(), Projection::Everything] {
+            let (operator, inputs) = product();
+            let (log, seen) = RegionLog::new();
+            let guard = operator.tiling().universal_guard();
+            let _reader = operator.subscribe(guard, Box::new(log), &mut SubscribeContext::new());
+            notify_input(&inputs[1 - arm], &Projection::Everything);
+            assert!(seen.read().unwrap().is_empty());
+            notify_input(&inputs[arm], &sent);
+            assert_eq!(*seen.read().unwrap(), [sent]);
+        }
+    }
 }
 
 fn int() -> Extent {
@@ -998,21 +973,179 @@ fn a_fan_out_passes_each_notification_to_its_readers() {
 }
 
 #[test]
-fn a_zip_waits_for_both_arms_while_a_flat_union_wakes_on_either() {
-    for (waits, (operator, inputs)) in [(true, zip()), (false, union(true))] {
+fn a_zip_and_a_flat_union_wake_on_either_arm() {
+    for (operator, inputs) in [zip(), union(true)] {
         let (log, regions) = RegionLog::new();
         let guard = operator.tiling().universal_guard();
         let _producer = operator.subscribe(guard, Box::new(log), &mut SubscribeContext::new());
         notify_input(&inputs[0], &region());
         notify_input(&inputs[1], &another_region());
         let first = std::mem::take(&mut *regions.write().unwrap());
-        if waits {
-            assert!(first.is_empty());
-        } else {
-            assert_eq!(first, [region(), another_region()]);
-        }
+        assert_eq!(first, [region(), another_region()]);
         notify_input(&inputs[1], &region());
         notify_input(&inputs[0], &another_region());
         assert_eq!(*regions.read().unwrap(), [region(), another_region()]);
     }
+}
+
+#[test]
+fn zip_names_the_row_of_an_inherited_arm_region() {
+    use super::test_helpers::subscribed;
+    use crate::interpreter::dispatcher::{Dispatcher, Landing};
+
+    let (a, first) = feed(Tiling::data_function(
+        Extent::uint_range(8),
+        Tiling::Record([("x".into(), Tiling::cells(int()))].into()),
+    ));
+    let (b, second) = feed(nested());
+    let zip = Arc::new(Zip::new_at(
+        vec!["a".into(), "b".into()],
+        vec![a, b],
+        CurryLevel::new(1),
+    ));
+    let (log, seen) = RegionLog::new();
+    let guard = zip.tiling().universal_guard();
+    let _reader = zip.subscribe(guard, Box::new(log), &mut SubscribeContext::new());
+    let row = Predicate::point(Value::UInt(7));
+    let field = Projection::within(
+        CurryLevel::OUTERMOST,
+        row.clone(),
+        Projection::of_field("x", Projection::Everything),
+    );
+    let item = Projection::of_path(&[Value::UInt(7), Value::UInt(3)]);
+    let dispatcher = Dispatcher::new(vec![vec![]], usize::MAX);
+    Landing::inherited_arrivals(
+        &dispatcher,
+        &[(subscribed(&first), field), (subscribed(&second), item)],
+    );
+    assert_eq!(*seen.read().unwrap(), [Projection::admitting(row)]);
+}
+
+#[rstest::rstest]
+#[case::filter(false)]
+#[case::map(true)]
+fn a_settled_input_waits_for_a_late_scalar_function(#[case] map: bool) {
+    use super::test_helpers::ReadInPipeline as _;
+    use crate::interpreter::{ColumnValue, FunctionDef, UnaryOpKind};
+
+    let boolean = Extent::Base(BaseType::Bool);
+    let stream = Tiling::data_function(boolean.clone(), Tiling::cells(boolean.clone()));
+    let tile = Tile::data_function(
+        Tile::Scalar(ColumnValue::Bools(vec![false])),
+        Box::new(Tile::Scalar(ColumnValue::Bools(vec![true]))),
+        Predicate::True,
+        Default::default(),
+    );
+    let (data, input) = NotifyingOp::new(tile, stream.clone());
+    let ty = Tiling::cells(Extent::Function {
+        domain: Box::new(boolean.clone()),
+        codomain: Box::new(boolean),
+    });
+    let (func, notify, value, _) = NotifyingOp::scripted(ty.empty_tile(), ty);
+    let op: Arc<dyn TileOperator> = if map {
+        Arc::new(MapResult::new_at(
+            Arc::new(data),
+            Arc::new(func),
+            CurryLevel::new(1),
+        ))
+    } else {
+        Arc::new(Filter::new_at(
+            Arc::new(data),
+            Arc::new(func),
+            CurryLevel::OUTERMOST,
+        ))
+    };
+    let (log, seen) = RegionLog::new();
+    let guard = stream.universal_guard();
+    let mut reader = op.subscribe(guard.clone(), Box::new(log), &mut SubscribeContext::new());
+    notify_input(&input, &Projection::Everything);
+    assert_eq!(*seen.read().unwrap(), [Projection::Everything]);
+    let early = reader.read_in_pipeline(guard.clone());
+    assert!(validate_tile(&early));
+    assert!(early.is_empty());
+    assert!(!early.level_statement().contains(&Value::Bool(false)));
+    reader.release(early.to_guard());
+    *value.write().unwrap() = Tile::single(Value::ComputableFunction(FunctionDef::UnaryOp(
+        UnaryOpKind::Not,
+    )));
+    notify_input(&notify, &Projection::Everything);
+    assert_eq!(
+        *seen.read().unwrap(),
+        [Projection::Everything, Projection::Everything]
+    );
+    let final_tile = reader.read_in_pipeline(guard);
+    assert!(validate_tile(&final_tile));
+    assert!(final_tile.is_terminal());
+    assert_eq!(
+        final_tile.deepest_values(),
+        &Tile::Scalar(ColumnValue::Bools(vec![!map]))
+    );
+}
+
+#[test]
+#[should_panic(expected = "Filter predicate is not a function")]
+fn a_scalar_filter_rejects_multiple_predicates() {
+    use super::test_helpers::ReadInPipeline as _;
+    use crate::interpreter::{ColumnValue, FunctionDef, UnaryOpKind};
+
+    let boolean = Extent::Base(BaseType::Bool);
+    let stream = Tiling::data_function(boolean.clone(), Tiling::cells(boolean.clone()));
+    let (data, _) = NotifyingOp::new(stream.empty_tile(), stream.clone());
+    let function = Value::ComputableFunction(FunctionDef::UnaryOp(UnaryOpKind::Not));
+    let (predicate, _) = NotifyingOp::new(
+        Tile::Scalar(ColumnValue::Variants(vec![function; 2])),
+        Tiling::cells(Extent::Function {
+            domain: Box::new(boolean.clone()),
+            codomain: Box::new(boolean),
+        }),
+    );
+    let filter = Arc::new(Filter::new_at(
+        Arc::new(data),
+        Arc::new(predicate),
+        CurryLevel::OUTERMOST,
+    ));
+    let guard = stream.universal_guard();
+    let mut reader = filter.subscribe(guard.clone(), Box::new(|| {}), &mut SubscribeContext::new());
+    reader.read_in_pipeline(guard);
+}
+
+#[test]
+fn a_late_mask_keeps_the_children_of_an_unanswered_row() {
+    use super::test_helpers::{ReadInPipeline as _, int_column};
+    use crate::interpreter::{ColumnValue, FunctionDef, UnaryOpKind};
+
+    let boolean = Extent::Base(BaseType::Bool);
+    let stream = Tiling::data_function(boolean.clone(), ints());
+    let tile = Tile::data_function(
+        Tile::Scalar(ColumnValue::Bools(vec![false])),
+        Box::new(int_column(vec![3], Predicate::True)),
+        Predicate::True,
+        Default::default(),
+    );
+    let (data, input) = NotifyingOp::new(tile.clone(), stream.clone());
+    let ty = Tiling::cells(Extent::Function {
+        domain: Box::new(boolean.clone()),
+        codomain: Box::new(boolean),
+    });
+    let (func, notify, value, _) = NotifyingOp::scripted(ty.empty_tile(), ty);
+    let op = Filter::new_at(Arc::new(data), Arc::new(func), CurryLevel::OUTERMOST);
+    let (log, _seen) = RegionLog::new();
+    let guard = stream.universal_guard();
+    let mut reader =
+        Arc::new(op).subscribe(guard.clone(), Box::new(log), &mut SubscribeContext::new());
+    notify_input(&input, &Projection::Everything);
+    let early = reader.read_in_pipeline(guard.clone());
+    assert!(
+        !early
+            .to_guard()
+            .covers_path(&[Value::Bool(false), Value::UInt(3)]),
+        "a pending mask keeps the row's children live"
+    );
+    reader.release(early.to_guard());
+    *value.write().unwrap() = Tile::single(Value::ComputableFunction(FunctionDef::UnaryOp(
+        UnaryOpKind::Not,
+    )));
+    notify_input(&notify, &Projection::Everything);
+    let answer = reader.read_in_pipeline(guard);
+    assert_eq!(answer, tile);
 }

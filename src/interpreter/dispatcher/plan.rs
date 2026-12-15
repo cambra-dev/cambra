@@ -1371,8 +1371,7 @@ impl Leaf {
     }
 }
 
-/// An aligned reader waits for every operand. Deliver whole operands first so
-/// even a range already complete at opening can pass through one cut at a time.
+/// Deliver whole operands first so a product can pair them with each range cut.
 fn announce(leaves: &mut [Leaf], dispatcher: &Dispatcher, arrivals: &mut [Deliveries]) -> bool {
     let mut pending = Vec::new();
     let mut changed = false;
@@ -1423,7 +1422,15 @@ impl Deliveries {
     ) -> (Vec<TileGuard>, Option<TileGuard>) {
         let mut queued = input.empty_guard();
         let mut morsels = Vec::new();
-        for region in &self.morsels {
+        // A whole operand can wake the same reader as a partitioned source.
+        // Keep the source cuts and use one whole wake for any remaining keys.
+        let whole = self.morsels.iter().find(|region| region.is_universal());
+        for region in self
+            .morsels
+            .iter()
+            .filter(|region| !region.is_universal())
+            .chain(whole)
+        {
             let fresh = guard_minus(region, &queued);
             if let Some(pending) = unreleased(&fresh, released, input) {
                 queued = queued.union(&pending);
@@ -1499,8 +1506,7 @@ fn poll_sources(
             at.pull_only |= pull_only;
         }
     }
-    // An inherited region can reach an aligned reader only once its other inputs have
-    // arrived. It still needs acknowledgement even if a leaf released the same keys.
+    // An inherited region needs acknowledgement even if a leaf released the same keys.
     for arrival in Landing::inherited_arrivals(dispatcher, pending) {
         let id = arrival.pipeline.0;
         arrivals[id].inherit(dispatcher.rows_named(id, &arrival.guard));
@@ -2057,6 +2063,41 @@ mod tests {
             assert_eq!(regions.len(), 4);
             assert_eq!(regions[0], Projection::Everything);
         }
+    }
+
+    #[test]
+    fn a_whole_literal_wake_preserves_the_range_morsels() {
+        use intervalsets::{Interval, IntervalSet};
+
+        let domain = Extent::uint_range(5);
+        let input =
+            Tiling::data_function(domain.clone(), Tiling::cells(Extent::Base(BaseType::Int)));
+        let id = PipelineId(0);
+        let mut dispatcher = Dispatcher::new(vec![vec![]], 2);
+        dispatcher.consumes_input(id, input.clone());
+        let consumer: SharedConsumer = Arc::new(Entry::new(id, input.clone()));
+        let mut leaves = [Extent::Base(BaseType::Int), domain].map(|extent| Leaf {
+            consumer: consumer.clone(),
+            input: SourceSubscription::ready(Arc::new(extent)),
+            notified: Projection::Nothing,
+            readers: vec![(0, false)],
+        });
+        let mut arrivals = [Deliveries::default()];
+        assert!(announce(&mut leaves, &dispatcher, &mut arrivals));
+        assert!(arrivals[0].morsels[0].is_universal());
+        // The range ends at 4, so the final cut holds only the last key.
+        let cuts = [(0, 1), (2, 3), (4, 4)].map(|(first, last)| {
+            let keys = Interval::closed(Value::UInt(first), Value::UInt(last));
+            TileGuard::Function(FunctionGuard::Domain(Predicate::intervals(
+                IntervalSet::from(keys),
+            )))
+        });
+        let (pending, _) = arrivals[0].pending_morsels(&input, &input.empty_guard());
+        assert_eq!(
+            pending, cuts,
+            "the literal leaves all three range cuts intact"
+        );
+        assert!(!pending.iter().any(TileGuard::is_universal));
     }
 
     #[test]

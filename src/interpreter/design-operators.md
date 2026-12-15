@@ -1069,6 +1069,15 @@ Direct reads schedule no continuation. Dispatcher morsels advance execution.
 A store also announces the keys whose writers have all finished. Final-read routes declare the
 keys they require. The dispatcher admits a receiver only once every required key is complete.
 
+**Inputs with shared keys.** A change to either input of a filter wakes the reader at the
+affected keys. The reader can find a mask before the corresponding value arrives. It takes
+the rows the filter can answer and leaves undecided keys open for a later pull. A lookup or
+map that reads one operand whole wakes every row when that operand changes.
+
+Each arm of a `Zip` announces the rows a change touches. An item in one field can supply the
+last missing input of a row, so the notification names the row even when only one item changed.
+A reader can still request one field of a row it has already read.
+
 **Reading a product.** `MakeRecord` announces each field's region as it arrives. When
 `MapResult` reads the product whole, a change to any field can wake it. The map selects
 readable arguments from the returned tile. For example, addition produces no result until
@@ -1104,7 +1113,8 @@ pulls.
 | `SelectField` | the input | keeps for a stream of records, and for a product of collections keeps the selected field's part of a region and drops a region naming none of it (`notifications::selecting_field`) | A region of another field says nothing of the selected one. |
 | `VariantWrap` | the payload | keeps where the result is a collection (applied at level 1 or beyond), widens at level 0 | The values at the level become one union column, which has no keys of its own at level 0. |
 | `VariantProject`, `VariantIs` | the input | keeps for a stream, widens for a bare union | A bare union has no keys of its own. |
-| `Zip`, `Product` | every arm, both sides | keeps | Pulled at the projection and aligned row for row. |
+| `Zip` | every arm | widens at level 0, names enclosing rows below it | Any arm can complete a row. |
+| `Product` | both sides | names pairs | A delivery pairs with the keys the other side has delivered. |
 | `MakeRecord` | every field | restates the field's region (`notifications::fielding`) | A record of values has no keys, so a region of it names it field by field. |
 | `Filter` | the predicate, the input | keeps for a side that is a collection, else widens | A collection side shares the mask's keys; the other is read whole. |
 | `Uncurry` | the input | restates | A region at or beneath the paired level names the pairs it heads, a region of outer keys every pair whose first field they are. |
