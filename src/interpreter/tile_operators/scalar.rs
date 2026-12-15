@@ -108,6 +108,10 @@ impl Constant {
 impl TileOperator for Constant {
     impl_operator_base!();
 
+    fn keys_arrive_by_push(&self) -> bool {
+        true
+    }
+
     fn inspect_annotation(&self) -> Option<String> {
         Some(match self.as_value() {
             Some(v) => v.to_string(),
@@ -120,7 +124,7 @@ impl TileOperator for Constant {
     fn subscribe(
         self: Arc<Self>,
         _intent_guard: TileGuard,
-        _consumer: Box<dyn Consumer>,
+        consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
         Box::new(ConstantProducer {
@@ -129,7 +133,8 @@ impl TileOperator for Constant {
                 self.tiling(),
                 self.clone(),
                 cx,
-            ),
+            )
+            .leaf(crate::interpreter::notifications::shared_consumer(consumer)),
             operator: self.clone(),
         })
     }

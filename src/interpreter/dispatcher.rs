@@ -609,8 +609,7 @@ impl Dispatcher {
             .all(|(p, reserved)| self.states[p].queue.reserved.load(Ordering::SeqCst) == reserved)
     }
 
-    /// Queue `guard`, a guard of the input of `reader`'s breaker, as a package of `reader`: at the
-    /// start, what a range brings that no push names ([`run_program`]), or a transaction writer's attempt.
+    /// Queue a guard of the reader's input, including inherited completion on a rebuilt slot.
     ///
     /// # Panics
     ///
@@ -629,11 +628,6 @@ impl Dispatcher {
             reader.0
         );
         self.advance();
-    }
-
-    /// Whether `pipeline` is a source, one that reads no pipeline.
-    pub(crate) fn is_source(&self, pipeline: PipelineId) -> bool {
-        self.infos[pipeline.0].reads.is_empty()
     }
 
     /// Schedule `reader` after the pipeline `read` is quiescent. Its work is supplied
@@ -677,7 +671,7 @@ impl Dispatcher {
         info.walked.push((read.0, reached));
     }
 
-    /// Mark `pipeline`, which reads pipelines, as also taking the arrivals of live sources: it is
+    /// Mark `pipeline`, which reads pipelines, as also taking leaf deliveries: it is
     /// notified and closed as a source is ([`notify`](Self::notify), [`close`](Self::close)), and
     /// its queue closes once both its close and the finishes of the pipelines it reads have
     /// happened. It takes an arrival as it arrives, or once those pipelines are quiescent where it
@@ -1635,6 +1629,15 @@ impl Pushes<'_> {
         dispatcher.acknowledge(package);
     }
 
+    /// Whether this plan has already announced any of the producer's output.
+    pub(crate) fn has_published(&self) -> bool {
+        self.dispatcher.states[self.pipeline]
+            .pushed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
     /// Deliver a store change through the store's fan-out to interested subscriptions.
     pub(crate) fn push_store_change(
         &mut self,
@@ -1804,18 +1807,13 @@ pub struct Landing<'d> {
 
 /// What a [`Landing`] does with the regions that reach an [`Entry`].
 enum Target<'d> {
-    /// Queues each in the reader's queue. A region that reaches the pushing pipeline's own entry,
-    /// pushed by a range in that pipeline's chain, is collected in `own` for the pipeline to queue
-    /// once it has dropped what its input released ([`Landing::push`]).
-    Queue {
-        dispatcher: &'d Dispatcher,
-        own: Vec<TileGuard>,
-    },
+    /// Deliver a breaker's push to its readers.
+    Queue { dispatcher: &'d Dispatcher },
     /// Records each, for a planner that probes which region of a reader's input a pipeline's push
     /// names; which edges keep keys the planner reads off a route walk ([`Landing::route`]).
     Probe(Vec<Arrival>),
-    /// Inherited input has no publishing pipeline in this plan. Collect the entries it reaches.
-    Startup(&'d Dispatcher, Vec<Arrival>),
+    /// Leaf and inherited notifications have no publishing pipeline. Collect all their readers.
+    Subscription(&'d Dispatcher, Vec<Arrival>),
     /// Records each entry the push reaches, for a planner that reads a pusher's routes
     /// ([`Landing::route`]).
     Route { routes: Vec<Route> },
@@ -1847,7 +1845,7 @@ impl<'d> Landing<'d> {
 
     /// Whether consumers should process this notification as an actual delivery.
     pub(crate) fn is_delivery(&self) -> bool {
-        matches!(self.target, Target::Queue { .. } | Target::Startup(..))
+        matches!(self.target, Target::Queue { .. } | Target::Subscription(..))
     }
 
     fn new(target: Target<'_>, from: usize) -> Landing<'_> {
@@ -1896,7 +1894,7 @@ impl<'d> Landing<'d> {
         }
         // All inherited regions are already readable before this delivery. Paths that
         // reconverge can announce their common region once, as in a single fan-out push.
-        let mut landing = Landing::new(Target::Startup(dispatcher, Vec::new()), usize::MAX);
+        let mut landing = Landing::subscription(dispatcher);
         in_a_run(|| {
             for (reader, region) in pending {
                 crate::interpreter::notifications::notify_shared(reader, region, &mut landing);
@@ -1905,25 +1903,13 @@ impl<'d> Landing<'d> {
         landing.arrivals()
     }
 
-    /// A landing for a push of `from`: a breaker's, or the keys a range in `from`'s chain has newly
-    /// yielded. What reaches another pipeline's entry is queued there; what reaches `from`'s own
-    /// entry is collected ([`own_arrivals`](Self::own_arrivals)).
+    /// A breaker publishes to each pipeline reading it.
     pub(crate) fn push(dispatcher: &Dispatcher, from: PipelineId) -> Landing<'_> {
-        Landing::new(
-            Target::Queue {
-                dispatcher,
-                own: Vec::new(),
-            },
-            from.0,
-        )
+        Landing::new(Target::Queue { dispatcher }, from.0)
     }
 
-    /// What a [`push`](Self::push) brought to its own pipeline's entry.
-    pub(crate) fn own_arrivals(self) -> Vec<TileGuard> {
-        match self.target {
-            Target::Queue { own, .. } => own,
-            _ => panic!("only a queueing landing collects its own pipeline's arrivals"),
-        }
+    fn subscription(dispatcher: &Dispatcher) -> Landing<'_> {
+        Landing::new(Target::Subscription(dispatcher, Vec::new()), usize::MAX)
     }
 
     /// A landing that records the routes a push takes: each entry it reaches. A planner walks a
@@ -1933,12 +1919,12 @@ impl<'d> Landing<'d> {
         Landing::new(Target::Route { routes: Vec::new() }, usize::MAX)
     }
 
-    /// Arrivals recorded by a probe or during startup.
+    /// Arrivals recorded by a probe or from a subscription.
     pub(crate) fn arrivals(self) -> Vec<Arrival> {
         match self.target {
-            Target::Probe(arrivals) | Target::Startup(_, arrivals) => arrivals,
+            Target::Probe(arrivals) | Target::Subscription(_, arrivals) => arrivals,
             Target::Queue { .. } | Target::Route { .. } => {
-                panic!("only probe and startup landings record arrivals")
+                panic!("only probe and subscription landings record arrivals")
             }
         }
     }
@@ -1952,8 +1938,7 @@ impl<'d> Landing<'d> {
     }
 
     /// Queue `guard`, a guard of the input of `reader`'s breaker, as a package of `reader`, named as
-    /// the rows of that input ([`Dispatcher::rows_named`]). A push that reaches the pushing
-    /// pipeline's own entry is kept for it to queue once it has dropped what its input released. A
+    /// the rows of that input ([`Dispatcher::rows_named`]). A
     /// reader that follows the pipeline that pushed ([`Dispatcher::follow`]) takes no push: a loop's
     /// round queues its rows. A probe and a routing landing record the arrival and queue nothing.
     ///
@@ -1963,12 +1948,8 @@ impl<'d> Landing<'d> {
     /// feeds. A retired queue ignores the guard.
     pub fn queue(&mut self, reader: PipelineId, guard: &TileGuard) {
         let dispatcher = match &mut self.target {
-            Target::Queue { own, .. } if reader.0 == self.from => {
-                own.push(guard.clone());
-                return;
-            }
-            Target::Queue { dispatcher, .. } => *dispatcher,
-            Target::Probe(arrivals) | Target::Startup(_, arrivals) => {
+            Target::Queue { dispatcher } => *dispatcher,
+            Target::Probe(arrivals) | Target::Subscription(_, arrivals) => {
                 arrivals.push(Arrival {
                     pipeline: reader,
                     guard: guard.clone(),
@@ -2012,7 +1993,7 @@ impl<'d> Landing<'d> {
             self.from
         );
         match &self.target {
-            Target::Queue { dispatcher, .. } | Target::Startup(dispatcher, _) => {
+            Target::Queue { dispatcher } | Target::Subscription(dispatcher, _) => {
                 dispatcher.ensure(false, || message)
             }
             Target::Probe(_) | Target::Route { .. } => {
@@ -2377,9 +2358,6 @@ pub(crate) enum Event {
 /// partition its final guard; and at any of the invariants [`finish_pipeline`] asserts.
 pub fn run(dispatcher: &Dispatcher, breakers: &[BreakerHandle]) {
     in_a_run(|| {
-        for breaker in breakers {
-            breaker.begin_run();
-        }
         assert_eq!(
             breakers.len(),
             dispatcher.infos.len(),
@@ -2445,13 +2423,7 @@ pub fn read_for_test<P: crate::interpreter::tile_operators::TileProducer + ?Size
 #[cfg(test)]
 pub(crate) fn notify_for_test<C: Consumer + ?Sized>(consumer: &C, region: &Projection) {
     let dispatcher = Dispatcher::new(vec![vec![]], usize::MAX);
-    let mut landing = Landing::new(
-        Target::Queue {
-            dispatcher: &dispatcher,
-            own: Vec::new(),
-        },
-        0,
-    );
+    let mut landing = Landing::subscription(&dispatcher);
     consumer.notify(region, &mut landing);
 }
 
@@ -2697,7 +2669,7 @@ mod tests {
         }
         impl Consumer for LastPush {
             fn notify(&self, _: &Projection, landing: &mut Landing<'_>) {
-                let Target::Queue { dispatcher, .. } = &landing.target else {
+                let Target::Queue { dispatcher } = &landing.target else {
                     unreachable!()
                 };
                 assert!(

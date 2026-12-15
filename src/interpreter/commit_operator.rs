@@ -918,6 +918,9 @@ impl BreakerState {
             self.cycle.is_none(),
             "a store is the input of one cyclic fan-out, which hands it its cycle once"
         );
+        if let Some(tile) = &self.snapshot {
+            cycle.publish(tile);
+        }
         self.cycle = Some(cycle);
     }
 
@@ -951,10 +954,6 @@ impl BreakerState {
 
 /// An induction store consumes the decisions its body publishes, in position order.
 impl Breaker for InductionStoreProducer {
-    fn poll_at_start(&self) -> bool {
-        true
-    }
-
     /// A store steps its positions in order.
     fn consumes_concurrently(&self) -> bool {
         false
@@ -1079,25 +1078,6 @@ impl Breaker for CommitProducer {
         false
     }
 
-    fn poll_at_start(&self) -> bool {
-        true
-    }
-
-    fn begin_run(&self) {
-        let mut state_guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = &mut *state_guard;
-
-        state.pushed_closed.clear();
-        if state.breaker.snapshot.is_none() && state.seed_producers.is_empty() {
-            assert!(self.open_store(state), "constant seeds open without input");
-            let tile = self.render_store(state);
-            state.breaker.publish(tile);
-        }
-    }
-
     fn input_tiling(&self, _: InputId) -> Tiling {
         proposal_input_tiling(self.writer_placements.len())
     }
@@ -1123,7 +1103,7 @@ impl Breaker for CommitProducer {
             self.complete().is_universal(),
             "the transaction store finishes after every proposal stream closes"
         );
-        self.push_store(pushes);
+        self.push_output(pushes);
     }
 
     fn consume_impl(&self, _: InputId, guard: TileGuard) {
@@ -1137,7 +1117,7 @@ impl Breaker for CommitProducer {
         pushes: &mut crate::interpreter::dispatcher::Pushes<'_>,
     ) {
         let writers = self.validate_ready(&guard);
-        self.push_store(pushes);
+        self.push_output(pushes);
         // A commit region already wakes every driver with a published outcome.
         if !writers.is_false() && !pushes.has_completion_push() {
             pushes.push_store_change(
@@ -1150,6 +1130,49 @@ impl Breaker for CommitProducer {
 }
 
 impl BreakingProducer for CommitProducer {
+    /// A key can close without a commit. Its change stream gains the rest of the clock as
+    /// decided absence, while a final-value reader widens that notification to its scalar.
+    fn push_output(&self, pushes: &mut crate::interpreter::dispatcher::Pushes<'_>) {
+        // Every open store publishes tick zero. The first publication in a new plan also
+        // announces keys closed before its readers were placed.
+        let opening = !pushes.has_published();
+        pushes.push_final(self);
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = &mut *guard;
+        let breaker = &state.breaker;
+        let Some(Tile::Store {
+            closures, frontier, ..
+        }) = &breaker.snapshot
+        else {
+            return;
+        };
+        // A flat commit store has one row. Whole-store completion reaches every reader
+        // through push_final, while an individual key closes only its own readers.
+        let end = closures.at(0);
+        let closed_keys = &end.closed_keys;
+        if opening {
+            state.pushed_closed.clear();
+        }
+        if end.terminal || closed_keys.len() == state.pushed_closed.len() {
+            return;
+        }
+        let tail = Projection::admitting(Predicate::True.minus(&running_frontier(frontier)));
+        let newly_closed = closed_keys
+            .iter()
+            .filter(|key| !state.pushed_closed.contains(key))
+            .cloned()
+            .collect();
+        pushes.push_store_change(
+            self,
+            crate::interpreter::dispatcher::StoreReaders::ClosedKeys(newly_closed),
+            tail,
+        );
+        state.pushed_closed.clone_from(closed_keys);
+    }
+
     /// The commit ticks the store has decided, through its watermark, and everything once it is
     /// terminal. A reader of the store's changelog (`StoreValueStream`) takes the ticks as they are
     /// decided, and a reader of its final value takes it once the store is terminal.
@@ -1227,43 +1250,6 @@ impl CommitProducer {
             state.breaker.publish(tile);
         }
         validated
-    }
-
-    /// A key can close without a commit. Its change stream gains the rest of the clock as
-    /// decided absence, while a final-value reader widens that notification to its scalar.
-    pub(crate) fn push_store(&self, pushes: &mut crate::interpreter::dispatcher::Pushes<'_>) {
-        pushes.push_final(self);
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = &mut *guard;
-        let breaker = &state.breaker;
-        let Some(Tile::Store {
-            closures, frontier, ..
-        }) = &breaker.snapshot
-        else {
-            return;
-        };
-        // A flat commit store has one row. Whole-store completion reaches every reader
-        // through push_final, while an individual key closes only its own readers.
-        let end = closures.at(0);
-        let closed_keys = &end.closed_keys;
-        if end.terminal || closed_keys.len() == state.pushed_closed.len() {
-            return;
-        }
-        let tail = Projection::admitting(Predicate::True.minus(&running_frontier(frontier)));
-        let newly_closed = closed_keys
-            .iter()
-            .filter(|key| !state.pushed_closed.contains(key))
-            .cloned()
-            .collect();
-        pushes.push_store_change(
-            self,
-            crate::interpreter::dispatcher::StoreReaders::ClosedKeys(newly_closed),
-            tail,
-        );
-        state.pushed_closed.clone_from(closed_keys);
     }
 
     fn complete_in_state(&self, state: &CommitState) -> TileGuard {
@@ -2318,10 +2304,10 @@ impl TileOperator for CommitOperator {
         let base = ProducerBase::new(CommitProducer::alloc_id(), self.tiling(), self.clone(), cx);
         // Seed and writer entries all land on this store.
         let base = match placements.first() {
-            Some(placement) => base.breaking(consumer.clone(), placement.clone()),
-            None => base,
+            Some(placement) => base.breaking(consumer, placement.clone()),
+            None => base.leaf(consumer),
         };
-        Box::new(CommitProducer {
+        let producer = CommitProducer {
             base,
             seed_placements,
             writer_placements: placements,
@@ -2340,7 +2326,20 @@ impl TileOperator for CommitOperator {
                 #[cfg(debug_assertions)]
                 reported_closed: std::collections::HashSet::new(),
             }),
-        })
+        };
+        // A concrete seed is readable before a writer can issue its first attempt.
+        {
+            let mut state = producer
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.seed_producers.is_empty() {
+                assert!(producer.open_store(&mut state));
+                let tile = producer.render_store(&mut state);
+                state.breaker.publish(tile);
+            }
+        }
+        Box::new(producer)
     }
 }
 
@@ -5212,7 +5211,6 @@ fn subscribe_transaction_driver_inputs(
 ) -> TransactionDriverInputs {
     let consumer = shared_consumer(consumer);
     let source_news = crate::interpreter::tile_operators::Arrivals::new();
-    source_news.record(&Projection::Everything);
     let (entry, placement) =
         crate::interpreter::dispatcher::Entry::unplaced(source_op.tiling().clone());
     let entry = crate::interpreter::notifications::through_values(item_level, Box::new(entry));
@@ -5457,7 +5455,6 @@ impl TileOperator for InductionDriver {
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
         let source_news = crate::interpreter::tile_operators::Arrivals::new();
-        source_news.record(&Projection::Everything);
         let (entry, placement) =
             crate::interpreter::dispatcher::Entry::unplaced(self.source_op.tiling().clone());
         let source_producer = self.source_op.clone().subscribe(
@@ -5838,10 +5835,6 @@ impl TileProducer for InductionDriverProducer {
 
 /// A change to the source, seeds, enclosing parameters or store wakes the driver.
 impl Breaker for InductionDriverProducer {
-    fn poll_at_start(&self) -> bool {
-        true
-    }
-
     /// A loop drives its positions in order.
     fn consumes_concurrently(&self) -> bool {
         false
@@ -6667,10 +6660,6 @@ impl TransactDriverProducer {
 }
 
 impl Breaker for TransactDriverProducer {
-    fn poll_at_start(&self) -> bool {
-        true
-    }
-
     /// Transaction attempts are driven in order.
     fn consumes_concurrently(&self) -> bool {
         false
@@ -9022,9 +9011,10 @@ mod tests {
         fn subscribe(
             self: Arc<Self>,
             _intent_guard: TileGuard,
-            _consumer: Box<dyn Consumer>,
+            consumer: Box<dyn Consumer>,
             _cx: &mut SubscribeContext,
         ) -> Box<dyn TileProducer> {
+            crate::interpreter::dispatcher::notify_for_test(&*consumer, &Projection::Everything);
             Box::new(FixedSourceProducer {
                 base: ProducerBase::unowned(FixedSourceProducer::alloc_id(), &self.tiling),
                 tile: self.tile.clone(),
@@ -9071,9 +9061,10 @@ mod tests {
         fn subscribe(
             self: Arc<Self>,
             _intent_guard: TileGuard,
-            _consumer: Box<dyn Consumer>,
+            consumer: Box<dyn Consumer>,
             _cx: &mut SubscribeContext,
         ) -> Box<dyn TileProducer> {
+            crate::interpreter::dispatcher::notify_for_test(&*consumer, &Projection::Everything);
             Box::new(RecordingSourceProducer {
                 base: ProducerBase::unowned(RecordingSourceProducer::alloc_id(), &self.tiling),
                 tile: self.tile.clone(),
@@ -12696,9 +12687,10 @@ mod tests {
         fn subscribe(
             self: Arc<Self>,
             _intent_guard: TileGuard,
-            _consumer: Box<dyn Consumer>,
+            consumer: Box<dyn Consumer>,
             _cx: &mut SubscribeContext,
         ) -> Box<dyn TileProducer> {
+            crate::interpreter::dispatcher::notify_for_test(&*consumer, &Projection::Everything);
             Box::new(SharedSourceProducer {
                 base: ProducerBase::unowned(SharedSourceProducer::alloc_id(), &self.tiling),
                 tile: self.tile.clone(),
@@ -13211,6 +13203,20 @@ mod tests {
             [false, false],
             "outer keys that do not follow the inner level leave the outer level open"
         );
+    }
+
+    #[test]
+    fn a_concrete_commit_seed_is_readable_when_the_cycle_is_attached() {
+        let op = CommitOperator::new(balances(&[("acc", 7)]), store_values(&["acc"]), Vec::new());
+        let fan = Arc::new(FanOut::new_cyclic(Arc::new(op)));
+        let reader = fan.slot();
+        let guard = reader.tiling().universal_guard();
+        let _producer = reader.subscribe(guard, Box::new(|| {}), &mut SubscribeContext::new());
+        let snapshot = fan
+            .cached_tile()
+            .expect("a cyclic store publishes its opening snapshot");
+        assert_eq!(store_value_now(&snapshot, &acct("acc")), Some(int(7)));
+        assert!(snapshot.is_terminal(), "no writer can change the seed");
     }
 
     /// A commit store releases its seed stream once it has opened on it.

@@ -1746,6 +1746,22 @@ impl MemoProducer {
         let mut input = self.input.get(guard.clone());
         input.retain_finished_state_fields();
         let mut released = input.to_guard();
+        // A static operand can wake this memo while a variant's payload is still
+        // growing. Leave cells that no projection can name with the input until
+        // the whole row arrives, so a later pull can still read and release them.
+        if matches!(
+            released,
+            TileGuard::Function(FunctionGuard::Codomain(_)) | TileGuard::Or(_)
+        ) && names_collection_keys(&released)
+            && Projection::of(&released).is_err()
+        {
+            let Some(whole) = keys_released_whole(&released) else {
+                return;
+            };
+            let keys = Projection::of(&whole).expect("whole keys form a projection");
+            input.restrict_to(&keys, self.input.tiling());
+            released = whole;
+        }
         let pushes = pushes.filter(|p| p.has_readers());
         let cut = match pushes.as_deref() {
             Some(pushes) if !partial => match flat_answer_keys(&input, &guard, &released) {
@@ -2027,7 +2043,6 @@ mod nested_projection_tests {
         let (tile, tiling) = two_levels_of_ints();
         let (input, pulled, _) = ProjectionSpy::new(tile.clone(), tiling.clone());
         let producer = MemoProducer::over(Box::new(input), &tiling);
-        producer.begin_run();
         for (k, j) in [(0, 1), (1, 0)] {
             let mut expected = tile.clone();
             expected.restrict_to(&Projection::of(&path(k, j)).unwrap(), &tiling);
@@ -2196,7 +2211,6 @@ mod nested_projection_tests {
         let memo = MemoProducer::over(Box::new(input), &tiling);
 
         let every = point(0).union(&point(1)).union(&point(2));
-        memo.begin_run();
         memo.consume_in_pipeline(
             InputId::ONLY,
             paths_guard(Predicate::qualified(
@@ -3040,7 +3054,6 @@ mod tests {
             "the slot starts at its predecessor's release"
         );
         let memo = MemoProducer::over(read, &positions());
-        memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, keys_through(4).guard(&positions()));
         assert!(
             guard_covers(&memo.complete(), &keys_through(4).guard(&positions())),
@@ -3533,7 +3546,6 @@ mod tests {
             ProducerBase::unowned(MemoProducer::alloc_id(), &tiling),
             Box::new(upstream),
         );
-        memo.begin_run();
 
         for pull in 1..=3 {
             memo.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
@@ -3730,7 +3742,6 @@ mod projection_tests {
     #[test]
     fn a_memo_reads_and_releases_one_morsel_at_a_time() {
         let (memo, pulled, released) = memo_over_stream();
-        memo.begin_run();
 
         memo.consume_in_pipeline(InputId::ONLY, keys_between(0, 3));
         let first = memo.get(keys_between(0, 3));
@@ -3759,7 +3770,6 @@ mod projection_tests {
     #[test]
     fn a_memo_answers_a_read_region_from_its_cache_and_reads_a_new_one() {
         let (memo, pulled, _) = memo_over_stream();
-        memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, keys_between(0, 3));
         memo.release(keys_between(0, 1));
 
@@ -3791,7 +3801,6 @@ mod projection_tests {
         let values: Vec<i64> = (0..ROWS as i64).collect();
         let (input, _, _) = ProjectionSpy::new(ints_by_position(&values, true), ints());
         let (consuming, _, _) = memo_over_stream();
-        consuming.begin_run();
         consuming.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
         assert_eq!(consuming.final_guard(), ints().universal_guard());
 
@@ -3825,7 +3834,6 @@ mod projection_tests {
     #[test]
     fn a_consuming_memo_pulls_the_input_once_and_releases_it_whole() {
         let (memo, pulled, released) = memo_over_stream();
-        memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
         assert_eq!(
             *pulled.read().unwrap_or_else(PoisonError::into_inner),
@@ -3852,7 +3860,6 @@ mod projection_tests {
     #[test]
     fn a_memo_consumed_in_part_answers_that_part_and_pulls_no_more() {
         let (memo, pulled, released) = memo_over_stream();
-        memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, keys_between(0, 3));
         assert_eq!(
             *pulled.read().unwrap_or_else(PoisonError::into_inner),
@@ -3879,7 +3886,6 @@ mod projection_tests {
     #[test]
     fn a_consuming_memo_pulled_before_its_first_consume_pulls_nothing() {
         let (memo, pulled, _) = memo_over_stream();
-        memo.begin_run();
         let tile = memo.get(ints().universal_guard());
         assert!(tile.is_empty() && !tile.is_terminal(), "{tile:?}");
         assert!(
@@ -3894,7 +3900,6 @@ mod projection_tests {
     #[test]
     fn a_memo_whose_input_has_drained_consumes_nothing() {
         let (memo, pulled, _) = memo_over_stream();
-        memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
         let pulls = pulled.read().unwrap_or_else(PoisonError::into_inner).len();
         memo.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
@@ -3929,7 +3934,6 @@ mod projection_tests {
         );
         let (upstream, pulled, _) = ProjectionSpy::new(tile, tiling.clone());
         let memo = MemoProducer::over(Box::new(upstream), &tiling);
-        memo.begin_run();
         let row = |k| Predicate::point(Value::UInt(k));
         memo.consume_in_pipeline(
             InputId::ONLY,
@@ -3963,7 +3967,6 @@ mod projection_tests {
     #[test]
     fn finish_preserves_the_cached_answer() {
         let (mut memo, _, _) = memo_over_stream();
-        memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
         memo.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
         push_to(&mut memo, &[1]);
@@ -3978,7 +3981,6 @@ mod projection_tests {
     fn a_memo_consumes_the_final_guard_of_the_memo_before_it() {
         let (first, _, _) = memo_over_stream();
         let (second, pulled, released) = memo_over_stream();
-        first.begin_run();
         first.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
         first.release(keys_between(0, 3));
         let handed = first.final_guard();
@@ -3987,7 +3989,6 @@ mod projection_tests {
             ints().universal_guard(),
             "the released keys are not handed on"
         );
-        second.begin_run();
         second.consume_in_pipeline(InputId::ONLY, handed.clone());
         assert_eq!(
             *pulled.read().unwrap_or_else(PoisonError::into_inner),
@@ -4005,7 +4006,6 @@ mod projection_tests {
     #[test]
     fn consuming_nothing_pulls_nothing() {
         let (memo, pulled, _) = memo_over_stream();
-        memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, ints().empty_guard());
         assert!(
             pulled
@@ -4146,7 +4146,6 @@ mod consuming_tests {
         let memo = memo_over(&source);
         let region = Keys(2, 5);
 
-        memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, region.guard());
 
         assert_eq!(entries(&memo.cached_tile.read().unwrap()), rows_of(2..=5));
@@ -4174,7 +4173,6 @@ mod consuming_tests {
         let source = source(0..10);
         let memo = memo_over(&source);
         for region in [Keys(1, 2), Keys(7, 9)] {
-            memo.begin_run();
             memo.consume_in_pipeline(InputId::ONLY, region.guard());
         }
         assert_eq!(
@@ -4204,7 +4202,6 @@ mod consuming_tests {
         let source = source(0..10);
         let memo = memo_over(&source);
         for region in [Keys(2, 5), Keys(4, 8)] {
-            memo.begin_run();
             memo.consume_in_pipeline(InputId::ONLY, region.guard());
         }
         assert_eq!(entries(&memo.cached_tile.read().unwrap()), rows_of(2..=8));
@@ -4226,7 +4223,6 @@ mod consuming_tests {
     fn everything_notified_and_consumed_has_the_universe_as_final_guard() {
         let source = source(0..10);
         let memo = memo_over(&source);
-        memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, All.guard());
         assert_eq!(entries(&memo.cached_tile.read().unwrap()), rows_of(0..10));
         assert!(same_region(&statement(&memo), &Predicate::True));
@@ -4238,7 +4234,6 @@ mod consuming_tests {
     fn consuming_nothing_reads_nothing() {
         let source = source(0..10);
         let memo = memo_over(&source);
-        memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, ints().empty_guard());
         assert!(
             source
@@ -4256,7 +4251,6 @@ mod consuming_tests {
     fn a_key_the_input_withheld_is_merged_by_a_later_consume() {
         let source = growing_source([0, 1, 2, 4, 5]);
         let memo = memo_over(&source);
-        memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, Keys(0, 5).guard());
         let first = predicate(
             &source
@@ -4292,7 +4286,6 @@ mod consuming_tests {
     #[test]
     fn an_offer_at_a_region_never_consumed_states_nothing() {
         let memo = memo_over(&source(0..10));
-        memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, Keys(0, 3).guard());
         let Tile::DataFunction {
             domain_predicate, ..
@@ -4309,7 +4302,6 @@ mod consuming_tests {
     fn a_consume_after_a_release_merges_nothing_released() {
         let source = source(0..10);
         let memo = memo_over(&source);
-        memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, Keys(0, 3).guard());
         memo.release(Keys(0, 3).guard());
         memo.consume_in_pipeline(InputId::ONLY, Keys(0, 3).guard());
@@ -4322,13 +4314,11 @@ mod consuming_tests {
     #[test]
     fn final_guard_after_releasing_everything_or_every_key_is_exact() {
         let memo = memo_over(&source(0..10));
-        memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, All.guard());
         memo.release(All.guard());
         assert_eq!(memo.final_guard(), ints().empty_guard());
 
         let memo = memo_over(&source(0..10));
-        memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, All.guard());
         memo.release(Keys(0, KEYS - 1).guard());
         assert!(same_region(
@@ -4341,7 +4331,6 @@ mod consuming_tests {
     #[test]
     fn a_release_of_nothing_changes_nothing() {
         let memo = memo_over(&source(0..10));
-        memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, All.guard());
         let before = (
             entries(&memo.cached_tile.read().unwrap()),
@@ -4366,7 +4355,6 @@ mod consuming_tests {
     fn final_guard_names_everything_consumed() {
         let source = source(0..10);
         let memo = memo_over(&source);
-        memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, All.guard());
         assert_eq!(memo.final_guard(), ints().universal_guard());
     }
@@ -4376,7 +4364,6 @@ mod consuming_tests {
     fn final_guard_excludes_what_was_released() {
         let source = source(0..10);
         let memo = memo_over(&source);
-        memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, All.guard());
         memo.release(keys_between(2, 3));
         let guard = memo.final_guard();
@@ -4396,7 +4383,6 @@ mod consuming_tests {
     fn final_guard_includes_rows_added_and_consumed_later_and_still_excludes_released_ones() {
         let source = source(0..6);
         let memo = memo_over(&source);
-        memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, keys_between(0, 5));
         memo.release(keys_between(2, 3));
 
@@ -4422,7 +4408,6 @@ mod consuming_tests {
     fn final_guard_of_a_memo_over_an_empty_input_is_the_universe() {
         let source = source([]);
         let memo = memo_over(&source);
-        memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, All.guard());
         assert!(entries(&memo.cached_tile.read().unwrap()).is_empty());
         assert_eq!(memo.final_guard(), ints().universal_guard());
@@ -4446,7 +4431,6 @@ mod consuming_tests {
     fn a_release_beneath_the_groups_of_a_memo_leaves_the_paths_unreleased() {
         use crate::interpreter::tile_operators::growing::{NestedInput, nested_tiling};
         let memo = MemoProducer::over(Box::new(NestedInput::over(&source(0..4))), &nested_tiling());
-        memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, nested_tiling().universal_guard());
         let released = TileGuard::Function(FunctionGuard::Codomain(Box::new(Keys(0, 1).guard())));
         memo.release(released.clone());
@@ -4471,7 +4455,6 @@ mod consuming_tests {
         let mut memo =
             MemoProducer::over(Box::new(NestedInput::over(&source(0..4))), &nested_tiling());
         push_to(&mut memo, &[1]);
-        memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, nested_tiling().universal_guard());
         memo.release(TileGuard::Function(FunctionGuard::Codomain(Box::new(
             Keys(0, 1).guard(),
@@ -4521,7 +4504,6 @@ mod consuming_tests {
             Box::new(TestTileProducer::new(tile, tiling.clone())),
             &tiling,
         );
-        memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
         for last in 0..2 {
             memo.release(TileGuard::Function(FunctionGuard::Codomain(Box::new(
@@ -4578,7 +4560,6 @@ mod consuming_tests {
             Box::new(TestTileProducer::new(tile, tiling.clone())),
             &tiling,
         );
-        memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
         let first_field = TileGuard::Function(FunctionGuard::Codomain(Box::new(
             TileGuard::Record(HashMap::from([
@@ -4630,7 +4611,6 @@ mod consuming_tests {
             "the input's notification reaches the consumer"
         );
 
-        memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, All.guard());
 
         assert_eq!(
@@ -4660,7 +4640,6 @@ mod consuming_tests {
         let mut memo = memo_over(&source(0..4));
         memo.base = ProducerBase::unowned(MemoProducer::alloc_id(), &ints());
 
-        memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, Keys(0, 1).guard());
         notifier.announce(&Keys(2, 3).projection());
 
@@ -4709,7 +4688,6 @@ mod consuming_tests {
         fn new(initial: &[u64], trace: String) -> Self {
             let consuming_source = growing_source(initial.iter().copied());
             let consuming = memo_over(&consuming_source);
-            consuming.begin_run();
             Self {
                 consuming,
                 consuming_source,

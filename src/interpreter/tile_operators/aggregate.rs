@@ -128,13 +128,11 @@ pub(crate) fn extract_aggregate_over(
     ))
 }
 
-/// The breaker `reader`, a reader [`share_breaker`] made, reads, with its run begun, for a test
+/// The breaker `reader`, a reader [`share_breaker`] made, reads, for a test
 /// that consumes it by hand as its pipeline would.
 #[cfg(test)]
 fn breaker_of(reader: &dyn TileProducer) -> crate::interpreter::dispatcher::BreakerHandle {
-    let breaker = test_helpers::first_breaker(reader).expect("a shared breaker keeps its handle");
-    breaker.begin_run();
-    breaker
+    test_helpers::first_breaker(reader).expect("a shared breaker keeps its handle")
 }
 
 impl AggregateProducer {
@@ -1616,7 +1614,6 @@ mod tests {
             AggregateKind::Sum,
         );
         let key = TileGuard::Function(FunctionGuard::Domain(point(0)));
-        sums.begin_run();
         sums.consume_in_pipeline(InputId::ONLY, key.clone());
         *cell.write().unwrap_or_else(PoisonError::into_inner) =
             group(vec![3, 4], vec![4, 5], Predicate::True.minus(&through_two));
@@ -1688,7 +1685,6 @@ mod tests {
         );
         let (source, reader) = (PipelineId(0), PipelineId(1));
         let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 32);
-        sums.begin_run();
         sums.base_mut()
             .pushing_to(Arc::new(Entry::new(reader, output.clone())));
         let mut pushes = dispatcher.pushes(source);
@@ -1750,7 +1746,6 @@ mod tests {
             AggregateKind::Sum,
         );
         let through_two = Predicate::at_or_below(Value::UInt(2));
-        sums.begin_run();
         let (source, reader) = (PipelineId(0), PipelineId(1));
         sums.base_mut()
             .pushing_to(Arc::new(Entry::new(reader, output.clone())));
@@ -1823,7 +1818,6 @@ mod tests {
             Box::new(spy),
         );
 
-        producer.begin_run();
         producer.consume_in_pipeline(InputId::ONLY, in_tiling.universal_guard());
         let first = producer.get(tiling.universal_guard());
         let Tile::Aggregation { accumulator, .. } = &first else {
@@ -1919,7 +1913,6 @@ mod tests {
             AggregateKind::Sum,
         );
 
-        producer.begin_run();
         producer.consume_in_pipeline(InputId::ONLY, in_tiling.universal_guard());
         let first = producer.get(out_tiling.universal_guard());
         let Tile::DataFunction { domain, .. } = &first else {
@@ -2001,7 +1994,6 @@ mod tests {
             Box::new(spy),
             AggregateKind::Sum,
         );
-        producer.begin_run();
         producer.consume_in_pipeline(InputId::ONLY, in_tiling.universal_guard());
         assert!(
             !released
@@ -2064,7 +2056,6 @@ mod tests {
             Box::new(spy),
             AggregateKind::Sum,
         );
-        producer.begin_run();
         producer.consume_in_pipeline(InputId::ONLY, in_tiling.universal_guard());
         producer.consume_in_pipeline(InputId::ONLY, in_tiling.universal_guard());
         let second = producer.get(out_tiling.universal_guard());
@@ -2191,7 +2182,6 @@ mod tests {
             ))))
         };
         let first = Predicate::point(Value::UInt(0));
-        producer.begin_run();
         producer.consume_in_pipeline(InputId::ONLY, beneath(first.clone()));
         assert!(
             !producer.complete().covers_path(&[Value::UInt(5)]),
@@ -2250,7 +2240,6 @@ mod tests {
             Box::new(spy),
             AggregateKind::Sum,
         );
-        producer.begin_run();
         producer.consume_in_pipeline(InputId::ONLY, in_tiling.universal_guard());
         let out = producer.get(out_tiling.universal_guard());
         let Tile::Aggregation { terminal, .. } = out.values_at(CurryLevel::new(2)) else {
@@ -2319,7 +2308,6 @@ mod tests {
             Box::new(spy),
             AggregateKind::Sum,
         );
-        producer.begin_run();
         for consume in ["first", "second"] {
             producer.consume_in_pipeline(InputId::ONLY, in_tiling.universal_guard());
             let out = producer.get(out_tiling.universal_guard());
@@ -2450,7 +2438,6 @@ mod aggregate_projection_tests {
     fn a_sum_reads_the_whole_stream() {
         let (sum, pulled) = sum_of_finished_stream();
         let whole = sum.input.tiling().universal_guard();
-        sum.begin_run();
         sum.consume_in_pipeline(InputId::ONLY, whole);
         let tile = sum.get(sum.tiling().universal_guard());
         let Tile::Aggregation {
@@ -2525,7 +2512,6 @@ mod extract_aggregate_projection_tests {
     fn a_finished_sum_extracts_whole() {
         let (extract, pulled) = extract_of_finished_sum();
         let whole = extract.input.tiling().universal_guard();
-        extract.begin_run();
         extract.consume_in_pipeline(InputId::ONLY, whole);
         let tile = extract.get(extract.tiling().universal_guard());
         assert_eq!(tile, Tile::Scalar(ColumnValue::ints(vec![10])));
@@ -2662,7 +2648,6 @@ mod map_aggregate_nested_projection_tests {
                 .subscribe(input_guard, Box::new(|| {}), &mut SubscribeContext::new()),
             AggregateKind::Sum,
         );
-        consuming.begin_run();
         consuming.consume_in_pipeline(InputId::ONLY, paths.clone());
         assert_eq!(consuming.get(paths), expected);
     }
@@ -3152,7 +3137,6 @@ mod map_aggregate_projection_tests {
             Box::new(input),
             AggregateKind::Sole,
         );
-        aggregate.begin_run();
         aggregate.consume_in_pipeline(InputId::ONLY, keys_between(0, 0));
         *script.write().unwrap() = members(&[(0, &[5, 6]), (1, &[7])]);
         aggregate.consume_in_pipeline(InputId::ONLY, keys_between(0, 0));
@@ -3200,7 +3184,6 @@ mod map_aggregate_projection_tests {
             Box::new(input),
             AggregateKind::Sum,
         );
-        aggregate.begin_run();
         aggregate.consume_in_pipeline(InputId::ONLY, keys_between(0, 0));
         let first = aggregate.get(keys_between(0, 0));
         assert_eq!(
@@ -3228,7 +3211,6 @@ mod map_aggregate_projection_tests {
     #[test]
     fn a_morsel_of_groups_is_summed_from_a_morsel_of_the_input() {
         let (sums_of, pulled) = sums_of_groups();
-        sums_of.begin_run();
         sums_of.consume_in_pipeline(InputId::ONLY, keys_between(1, 2));
         let morsel = sums_of.get(keys_between(1, 2));
         assert_eq!(
@@ -3246,7 +3228,6 @@ mod map_aggregate_projection_tests {
     #[test]
     fn successive_morsels_answer_their_own_groups() {
         let (sums_of, _) = sums_of_groups();
-        sums_of.begin_run();
         sums_of.consume_in_pipeline(InputId::ONLY, keys_between(0, 1));
         sums_of.release(keys_between(0, 1));
         sums_of.consume_in_pipeline(InputId::ONLY, keys_between(2, 3));
@@ -3625,7 +3606,6 @@ mod aggregate_consuming_tests {
     fn a_region_is_folded_pulled_and_released_once() {
         let source = source(0..10);
         let aggregate = sum_over(&source);
-        aggregate.begin_run();
         aggregate.consume_in_pipeline(InputId::ONLY, keys_between(2, 5));
         assert_eq!(held(&aggregate), (sum_of(2..=5), false));
         assert!(
@@ -3652,7 +3632,6 @@ mod aggregate_consuming_tests {
 
         let source = source_of(0..=10, |key| key as i64);
         let sum = Arc::new(sum_over(&source));
-        sum.begin_run();
         let breakers: [BreakerHandle; 1] = [sum.clone()];
         let dispatcher = Dispatcher::new(vec![vec![]], usize::MAX);
         let pipeline = PipelineId(0);
@@ -3683,7 +3662,6 @@ mod aggregate_consuming_tests {
     fn disjoint_and_overlapping_regions_fold_each_row_once() {
         let source = source(0..10);
         let aggregate = sum_over(&source);
-        aggregate.begin_run();
         aggregate.consume_in_pipeline(InputId::ONLY, keys_between(1, 2));
         aggregate.consume_in_pipeline(InputId::ONLY, keys_between(7, 9));
         assert_eq!(held(&aggregate).0, sum_of([1, 2, 7, 8, 9]));
@@ -3701,7 +3679,6 @@ mod aggregate_consuming_tests {
     fn everything_consumed_is_terminal_and_the_final_guard_holds_the_value() {
         let source = source(0..10);
         let aggregate = sum_over(&source);
-        aggregate.begin_run();
         aggregate.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
         assert_eq!(held(&aggregate), (sum_of(0..10), true));
         assert_eq!(aggregate.final_guard(), sum_tiling().universal_guard());
@@ -3717,7 +3694,6 @@ mod aggregate_consuming_tests {
     fn nothing_consumed_pulls_nothing() {
         let source = source(0..10);
         let aggregate = sum_over(&source);
-        aggregate.begin_run();
         aggregate.consume_in_pipeline(InputId::ONLY, ints().empty_guard());
         assert!(
             source
@@ -3734,7 +3710,6 @@ mod aggregate_consuming_tests {
     fn final_guard_after_a_release_holds_nothing() {
         let source = source(0..4);
         let aggregate = sum_over(&source);
-        aggregate.begin_run();
         aggregate.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
         aggregate.release(sum_tiling().universal_guard());
         assert_eq!(aggregate.final_guard(), sum_tiling().empty_guard());
@@ -3748,7 +3723,6 @@ mod aggregate_consuming_tests {
     fn finish_over_a_partial_input_panics() {
         let source = source(0..10);
         let aggregate = sum_over(&source);
-        aggregate.begin_run();
         aggregate.consume_in_pipeline(InputId::ONLY, keys_between(0, 4));
         aggregate.finish(
             InputId::ONLY,
@@ -3762,7 +3736,6 @@ mod aggregate_consuming_tests {
     fn finish_after_the_output_was_released_pushes_nothing() {
         let source = source(0..10);
         let mut aggregate = sum_over(&source);
-        aggregate.begin_run();
         aggregate.consume_in_pipeline(InputId::ONLY, keys_between(0, 4));
         aggregate.release(sum_tiling().universal_guard());
         push_to(&mut aggregate, &[1]);
@@ -3781,7 +3754,6 @@ mod aggregate_consuming_tests {
     fn a_consuming_aggregate_offers_without_pulling() {
         let source = source(0..10);
         let aggregate = sum_over(&source);
-        aggregate.begin_run();
         aggregate.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
         let pulls = source
             .read()
@@ -3808,7 +3780,6 @@ mod aggregate_consuming_tests {
     fn a_consuming_aggregate_pulled_before_its_first_consume_pulls_nothing() {
         let source = source(0..10);
         let aggregate = sum_over(&source);
-        aggregate.begin_run();
         let tile = aggregate.get(sum_tiling().universal_guard());
         assert!(!tile.is_terminal(), "{tile:?}");
         assert!(
@@ -3819,7 +3790,6 @@ mod aggregate_consuming_tests {
                 .is_empty()
         );
         let (extract, _sum) = extract_over(&source);
-        extract.begin_run();
         assert_eq!(
             scalar_of(&extract.get(scalar_tiling().universal_guard())),
             None
@@ -3839,7 +3809,6 @@ mod aggregate_consuming_tests {
     fn a_key_the_input_withheld_is_folded_by_a_later_consume() {
         let source = growing_source([0, 1, 2, 4, 5]);
         let aggregate = sum_over(&source);
-        aggregate.begin_run();
         aggregate.consume_in_pipeline(InputId::ONLY, keys_between(0, 5));
         assert!(
             !predicate(
@@ -3875,7 +3844,6 @@ mod aggregate_consuming_tests {
     fn a_consume_after_a_release_pulls_nothing() {
         let source = growing_source(0..4);
         let aggregate = sum_over(&source);
-        aggregate.begin_run();
         aggregate.consume_in_pipeline(InputId::ONLY, keys_between(0, 1));
         aggregate.release(sum_tiling().universal_guard());
         let pulls = source
@@ -3913,11 +3881,7 @@ mod aggregate_consuming_tests {
         fn new(initial: &[u64], trace: String) -> Self {
             let sut_source = growing_source(initial.iter().copied());
             Self {
-                sut: {
-                    let breaker = sum_over(&sut_source);
-                    breaker.begin_run();
-                    breaker
-                },
+                sut: sum_over(&sut_source),
                 sut_source,
                 input: InputModel::new(initial),
                 folded: BTreeSet::new(),
@@ -3996,7 +3960,6 @@ mod aggregate_consuming_tests {
             }
             let twin_source = source(self.folded.iter().copied());
             let twin = sum_over(&twin_source);
-            twin.begin_run();
             twin.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
             assert_eq!(
                 self.sut.get(sum_tiling().universal_guard()),
@@ -4069,7 +4032,6 @@ mod aggregate_consuming_tests {
     fn an_aggregate_consumes_the_final_guard_of_a_memo() {
         let source = source(0..10);
         let memo = MemoProducer::over(Box::new(Input::over(&source)), &ints());
-        memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
         memo.release(keys_between(2, 3));
         let handed = memo.final_guard();
@@ -4077,7 +4039,6 @@ mod aggregate_consuming_tests {
             ProducerBase::unowned(AggregateProducer::alloc_id(), &sum_tiling()),
             Box::new(memo),
         );
-        aggregate.begin_run();
         aggregate.consume_in_pipeline(InputId::ONLY, handed);
         assert_eq!(held(&aggregate), (sum_of([0, 1, 4, 5, 6, 7, 8, 9]), true));
     }
@@ -4128,10 +4089,8 @@ mod aggregate_consuming_tests {
     fn a_terminal_aggregation_is_extracted_and_released() {
         let source = source(0..10);
         let sum = sum_over(&source);
-        sum.begin_run();
         sum.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
         let extract = extract_over_input(Box::new(sum));
-        extract.begin_run();
         extract.consume_in_pipeline(InputId::ONLY, sum_tiling().universal_guard());
         assert_eq!(
             scalar_of(&extract.get(scalar_tiling().universal_guard())),
@@ -4165,10 +4124,8 @@ mod aggregate_consuming_tests {
     fn a_partial_aggregation_extracts_nothing() {
         let source = source(0..10);
         let sum = sum_over(&source);
-        sum.begin_run();
         sum.consume_in_pipeline(InputId::ONLY, keys_between(0, 3));
         let extract = extract_over_input(Box::new(sum));
-        extract.begin_run();
         extract.consume_in_pipeline(InputId::ONLY, sum_tiling().universal_guard());
         assert_eq!(
             scalar_of(&extract.get(scalar_tiling().universal_guard())),
@@ -4182,7 +4139,6 @@ mod aggregate_consuming_tests {
     fn a_second_consume_after_extraction_pulls_nothing() {
         let source = source(0..4);
         let (mut extract, sum) = extract_over(&source);
-        extract.begin_run();
         consume_sum_then_extract(&mut extract, &sum);
         let pulls = (
             reads(&sum),
@@ -4211,7 +4167,6 @@ mod aggregate_consuming_tests {
     fn an_extraction_after_a_release_pulls_nothing() {
         let source = source(0..4);
         let (mut extract, sum) = extract_over(&source);
-        extract.begin_run();
         consume_sum_then_extract(&mut extract, &sum);
         extract.release(scalar_tiling().universal_guard());
         let pulls = reads(&sum);
@@ -4223,7 +4178,6 @@ mod aggregate_consuming_tests {
     fn release_before_extraction_does_not_establish_completion() {
         let source = source(0..4);
         let (extract, _sum) = extract_over(&source);
-        extract.begin_run();
         extract.release(scalar_tiling().universal_guard());
         assert_eq!(extract.complete(), scalar_tiling().empty_guard());
     }
@@ -4233,7 +4187,6 @@ mod aggregate_consuming_tests {
     fn an_extraction_of_nothing_pulls_nothing() {
         let source = source(0..10);
         let (extract, sum) = extract_over(&source);
-        extract.begin_run();
         extract.consume_in_pipeline(InputId::ONLY, sum_tiling().empty_guard());
         assert!(
             source
@@ -4250,7 +4203,6 @@ mod aggregate_consuming_tests {
     fn final_guard_after_a_release_holds_nothing_extracted() {
         let source = source(0..4);
         let (mut extract, sum) = extract_over(&source);
-        extract.begin_run();
         consume_sum_then_extract(&mut extract, &sum);
         extract.release(scalar_tiling().universal_guard());
         assert_eq!(extract.final_guard(), scalar_tiling().empty_guard());
@@ -4266,7 +4218,6 @@ mod aggregate_consuming_tests {
     fn a_partial_then_terminal_aggregation_is_extracted_once_terminal() {
         let source = growing_source(0..4);
         let (mut extract, sum) = extract_over(&source);
-        extract.begin_run();
         consume_sum_then_extract(&mut extract, &sum);
         assert_eq!(
             scalar_of(&extract.get(scalar_tiling().universal_guard())),
@@ -4305,7 +4256,6 @@ mod aggregate_consuming_tests {
         fn new(initial: &[u64], trace: String) -> Self {
             let sut_source = growing_source(initial.iter().copied());
             let (sut, sum) = extract_over(&sut_source);
-            sut.begin_run();
             Self {
                 sut,
                 sum,
@@ -4566,7 +4516,6 @@ mod map_aggregate_consuming_tests {
     fn a_consuming_map_aggregate_pulled_before_its_first_consume_pulls_nothing() {
         let source = source(0..10);
         let sums = sums_over(&source);
-        sums.begin_run();
         let tile = sums.get(out_tiling().universal_guard());
         assert!(tile.is_empty() && !tile.is_terminal(), "{tile:?}");
         assert!(
@@ -4582,7 +4531,6 @@ mod map_aggregate_consuming_tests {
     fn a_region_is_folded_pulled_and_released() {
         let source = source(0..10);
         let map = sums_over(&source);
-        map.begin_run();
         map.consume_in_pipeline(InputId::ONLY, input_guard(Keys(2, 5)));
         assert_eq!(held(&map), sums_of(2..=5));
         assert_eq!(
@@ -4596,7 +4544,6 @@ mod map_aggregate_consuming_tests {
     fn disjoint_and_overlapping_regions_fold_each_group_once() {
         let source = source(0..10);
         let map = sums_over(&source);
-        map.begin_run();
         map.consume_in_pipeline(InputId::ONLY, input_guard(Keys(1, 2)));
         map.consume_in_pipeline(InputId::ONLY, input_guard(Keys(7, 9)));
         assert_eq!(held(&map), sums_of([1, 2, 7, 8, 9]));
@@ -4612,7 +4559,6 @@ mod map_aggregate_consuming_tests {
     fn nothing_consumed_pulls_nothing() {
         let source = source(0..10);
         let map = sums_over(&source);
-        map.begin_run();
         map.consume_in_pipeline(InputId::ONLY, nested_tiling().empty_guard());
         assert!(
             source
@@ -4630,7 +4576,6 @@ mod map_aggregate_consuming_tests {
     fn everything_consumed_offers_every_group_complete() {
         let source = source(0..10);
         let consuming = sums_over(&source);
-        consuming.begin_run();
         consuming.consume_in_pipeline(InputId::ONLY, nested_tiling().universal_guard());
         let offer = consuming.get(out_tiling().universal_guard());
         assert_eq!(offered(&offer), offer_of(sums_of(0..10), true));
@@ -4648,7 +4593,6 @@ mod map_aggregate_consuming_tests {
     fn final_guard_excludes_what_was_released() {
         let source = source(0..10);
         let map = sums_over(&source);
-        map.begin_run();
         map.consume_in_pipeline(InputId::ONLY, nested_tiling().universal_guard());
         map.release(output_guard(Keys(2, 3)));
         assert_eq!(held(&map), sums_of([0, 1, 4, 5, 6, 7, 8, 9]));
@@ -4661,7 +4605,6 @@ mod map_aggregate_consuming_tests {
     fn a_consuming_map_aggregate_offers_without_pulling() {
         let source = source(0..10);
         let map = sums_over(&source);
-        map.begin_run();
         map.consume_in_pipeline(InputId::ONLY, nested_tiling().universal_guard());
         let pulls = source
             .read()
@@ -4688,7 +4631,6 @@ mod map_aggregate_consuming_tests {
     fn a_later_consume_does_not_withdraw_what_an_earlier_one_stated() {
         let source = source(0..10);
         let map = sums_over(&source);
-        map.begin_run();
         map.consume_in_pipeline(InputId::ONLY, input_guard(Keys(1, 2)));
         map.consume_in_pipeline(InputId::ONLY, input_guard(Keys(5, 6)));
         let Tile::DataFunction {
@@ -4712,7 +4654,6 @@ mod map_aggregate_consuming_tests {
     #[test]
     fn open_groups_are_folded_and_offered_open() {
         let consuming = sums_over_input(Box::new(NestedInput::open_over(&source(0..6))));
-        consuming.begin_run();
         consuming.consume_in_pipeline(InputId::ONLY, nested_tiling().universal_guard());
         let offer = consuming.get(out_tiling().universal_guard());
         assert_eq!(
@@ -4735,11 +4676,9 @@ mod map_aggregate_consuming_tests {
     fn a_map_aggregate_consumes_the_final_guard_of_a_memo() {
         let source = source(0..10);
         let memo = MemoProducer::over(Box::new(NestedInput::over(&source)), &nested_tiling());
-        memo.begin_run();
         memo.consume_in_pipeline(InputId::ONLY, nested_tiling().universal_guard());
         let handed = memo.final_guard();
         let map = sums_over_input(Box::new(memo));
-        map.begin_run();
         map.consume_in_pipeline(InputId::ONLY, handed);
         assert_eq!(held(&map), sums_of(0..10));
     }
@@ -4750,7 +4689,6 @@ mod map_aggregate_consuming_tests {
     fn a_group_the_input_withheld_is_folded_by_a_later_consume() {
         let source = growing_source([0, 1, 2, 4, 5]);
         let map = sums_over(&source);
-        map.begin_run();
         map.consume_in_pipeline(InputId::ONLY, input_guard(Keys(0, 5)));
         assert!(
             !released_keys(&source).contains(&3),
@@ -4771,7 +4709,6 @@ mod map_aggregate_consuming_tests {
     fn a_member_added_to_an_open_group_is_folded_by_a_later_consume() {
         let source = source(0..8);
         let map = sums_over_input(Box::new(NestedInput::open_over(&source)));
-        map.begin_run();
         map.consume_in_pipeline(InputId::ONLY, input_guard(Keys(2, 5)));
         assert!(
             released_keys(&source).is_empty(),
@@ -4796,7 +4733,6 @@ mod map_aggregate_consuming_tests {
     #[test]
     fn final_guard_after_releasing_everything_holds_nothing() {
         let map = sums_over(&source(0..6));
-        map.begin_run();
         map.consume_in_pipeline(InputId::ONLY, nested_tiling().universal_guard());
         map.release(out_tiling().universal_guard());
         assert_eq!(map.final_guard(), out_tiling().empty_guard());
@@ -4806,7 +4742,6 @@ mod map_aggregate_consuming_tests {
     #[test]
     fn a_release_of_nothing_changes_nothing() {
         let map = sums_over(&source(0..6));
-        map.begin_run();
         map.consume_in_pipeline(InputId::ONLY, nested_tiling().universal_guard());
         let before = (held(&map), map.final_guard());
         map.release(out_tiling().empty_guard());
@@ -4833,11 +4768,7 @@ mod map_aggregate_consuming_tests {
         fn new(initial: &[u64], trace: String) -> Self {
             let sut_source = growing_source(initial.iter().copied());
             Self {
-                sut: {
-                    let breaker = sums_over(&sut_source);
-                    breaker.begin_run();
-                    breaker
-                },
+                sut: sums_over(&sut_source),
                 sut_source,
                 rows: initial.iter().copied().collect(),
                 closed: false,

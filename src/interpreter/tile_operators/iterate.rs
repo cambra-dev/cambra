@@ -53,7 +53,7 @@ impl TileOperator for IterateExtent {
     impl_operator_base!();
 
     fn keys_arrive_by_push(&self) -> bool {
-        self.extent.reads_a_source()
+        true
     }
 
     fn visit_inputs(&self, _visit: &mut dyn FnMut(InputEdgeSpec<'_>)) {}

@@ -1190,7 +1190,6 @@ mod consuming_tests {
     fn the_greatest_key_is_final_whatever_arrived_last() {
         let source = source(0..12);
         let mut extract = final_over(&source, None);
-        extract.begin_run();
         extract.consume_in_pipeline(InputId::ONLY, keys_between(8, 11));
         assert_eq!(
             offer(&mut extract),
@@ -1265,7 +1264,6 @@ mod consuming_tests {
     fn a_later_morsel_with_smaller_keys_does_not_replace_the_final_row() {
         let source = source([1, 2, 9, 10]);
         let mut extract = final_over(&source, None);
-        extract.begin_run();
         extract.consume_in_pipeline(InputId::ONLY, keys_between(9, 11));
         extract.consume_in_pipeline(InputId::ONLY, keys_between(0, 3));
         extract.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
@@ -1279,7 +1277,6 @@ mod consuming_tests {
     fn a_region_is_pulled_and_released_and_yields_no_value_yet() {
         let source = source(0..10);
         let mut extract = final_over(&source, None);
-        extract.begin_run();
         extract.consume_in_pipeline(InputId::ONLY, keys_between(2, 5));
         assert_eq!(
             source.read().unwrap_or_else(PoisonError::into_inner).pulled,
@@ -1315,7 +1312,6 @@ mod consuming_tests {
     fn nothing_consumed_pulls_nothing() {
         let source = source(0..10);
         let extract = final_over(&source, None);
-        extract.begin_run();
         extract.consume_in_pipeline(InputId::ONLY, ints().empty_guard());
         assert!(
             source
@@ -1331,7 +1327,6 @@ mod consuming_tests {
     fn an_empty_drained_source_yields_the_default() {
         let source = source([]);
         let mut extract = final_over(&source, default_of(7));
-        extract.begin_run();
         extract.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
         assert_eq!(offer(&mut extract), Some(7));
         assert_eq!(extract.final_guard(), int().universal_guard());
@@ -1344,7 +1339,6 @@ mod consuming_tests {
         let source = source([]);
         let (default, cell) = ScriptedProducer::new(Tile::Scalar(ColumnValue::ints(vec![])), int());
         let mut extract = final_over(&source, Some(Box::new(default)));
-        extract.begin_run();
         extract.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
         assert_eq!(offer(&mut extract), None, "the default has not converged");
         assert_eq!(
@@ -1368,7 +1362,6 @@ mod consuming_tests {
         let source = source([]);
         let (default, _) = ScriptedProducer::new(Tile::Scalar(ColumnValue::ints(vec![])), int());
         let extract = final_over(&source, Some(Box::new(default)));
-        extract.begin_run();
         extract.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
         extract.finish(
             InputId::ONLY,
@@ -1381,7 +1374,6 @@ mod consuming_tests {
     fn finish_after_the_output_was_released_pushes_nothing() {
         let source = growing_source(0..4);
         let mut extract = final_over(&source, None);
-        extract.begin_run();
         extract.consume_in_pipeline(InputId::ONLY, keys_between(0, 1));
         extract.release(int().universal_guard());
         assert_eq!(extract.complete(), int().empty_guard());
@@ -1399,7 +1391,6 @@ mod consuming_tests {
     fn an_empty_total_source_fails_loudly() {
         let source = source([]);
         let extract = final_over(&source, None);
-        extract.begin_run();
         extract.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
     }
 
@@ -1407,7 +1398,6 @@ mod consuming_tests {
     fn final_guard_holds_the_value_until_it_is_released() {
         let source = source(0..4);
         let mut extract = final_over(&source, None);
-        extract.begin_run();
         extract.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
         assert_eq!(extract.final_guard(), int().universal_guard());
         extract.release(int().universal_guard());
@@ -1420,7 +1410,6 @@ mod consuming_tests {
     fn a_consuming_extraction_offers_without_pulling() {
         let source = source(0..10);
         let mut extract = final_over(&source, None);
-        extract.begin_run();
         extract.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
         let pulls = source
             .read()
@@ -1446,7 +1435,6 @@ mod consuming_tests {
     fn a_key_the_source_withheld_is_merged_by_a_later_consume() {
         let source = growing_source([0, 1, 2]);
         let mut extract = final_over(&source, None);
-        extract.begin_run();
         extract.consume_in_pipeline(InputId::ONLY, keys_between(0, 5));
         assert!(
             !predicate(
@@ -1475,7 +1463,6 @@ mod consuming_tests {
     fn a_consume_after_a_release_pulls_nothing() {
         let source = growing_source(0..4);
         let extract = final_over(&source, None);
-        extract.begin_run();
         extract.consume_in_pipeline(InputId::ONLY, keys_between(0, 1));
         extract.release(int().universal_guard());
         let pulls = source
@@ -1504,7 +1491,6 @@ mod consuming_tests {
     fn a_consuming_extraction_pulled_before_its_first_consume_pulls_nothing() {
         let source = growing_source(0..4);
         let extract = final_over(&source, None);
-        extract.begin_run();
         assert_eq!(scalar_of(&extract.get(int().universal_guard())), None);
         assert!(
             source
@@ -1533,11 +1519,7 @@ mod consuming_tests {
         fn new(initial: &[u64], trace: String) -> Self {
             let sut_source = growing_source(initial.iter().copied());
             Self {
-                sut: {
-                    let breaker = final_over(&sut_source, default_of(-1));
-                    breaker.begin_run();
-                    breaker
-                },
+                sut: final_over(&sut_source, default_of(-1)),
                 sut_source,
                 input: InputModel::new(initial),
                 answered: BTreeSet::new(),
