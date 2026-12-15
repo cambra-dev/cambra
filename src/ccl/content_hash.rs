@@ -819,6 +819,7 @@ fn hash_payload<'a>(
             keys.len().hash(h);
             writers.len().hash(h);
             for w in writers {
+                w.ordered.hash(h);
                 w.read_keys.len().hash(h);
                 w.write_keys.len().hash(h);
             }

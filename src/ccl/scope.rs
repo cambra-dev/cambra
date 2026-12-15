@@ -1544,6 +1544,7 @@ mod tests {
                 site: None,
             }],
             writers: vec![WriterSite {
+                ordered: false,
                 read_keys: vec![Name::raw("k")],
                 write_keys: vec![Name::raw("k")],
                 source: var("src"),

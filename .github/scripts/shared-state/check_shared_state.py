@@ -116,19 +116,10 @@ EXPECTED_EXCEPTIONS = [
     # appends grow and claims and acknowledgements take from under the lock, on any thread. What
     # crosses it is guards naming regions of the pipeline's input, never a tile.
     ("src/interpreter/dispatcher.rs", "cell of `QueueState`"),
-    ("src/interpreter/dispatcher/scope.rs", "cell of `CheckPhase`"),
     # The region a pipeline's breaker has pushed to its reader. A push of the breaker's final
     # guard pushes what is not in it and grows it in one step, so two threads pushing for one
     # pipeline push disjoint regions. What crosses it is a guard naming a region, never a tile.
     ("src/interpreter/dispatcher.rs", "cell of `Option<TileGuard>`"),
-    # `Offers`, a scope's intake: what its input has offered and the scope has not queued, and the
-    # positions waiting for inputs. The scope and the entries in its body hold it, and a push the
-    # entries' pipelines do not take wakes the scope through it. What crosses it is guards of the
-    # scope's input, never a tile.
-    ("src/interpreter/dispatcher/writer_body.rs", "shared cell of `Offered`"),
-    # `Placement`'s scope: the intake of the scope an entry sits in, which the scope's run sets and
-    # clears. What crosses it is guards of the scope's input, never a tile.
-    ("src/interpreter/dispatcher.rs", "shared cell of `Option<Offers>`"),
     # The lock a dispatcher's sleeping worker waits under; it guards no data.
     ("src/interpreter/dispatcher.rs", "cell of `()`"),
     # The notification caches in front of a pairing operator's inputs (`SharedDelivered`) and of
@@ -150,16 +141,13 @@ EXPECTED_EXCEPTIONS = [
     # What a dispatched run's `main` output answers, merged at the I/O boundary as a sink merges
     # what it is handed; nothing reads it back into the graph. See `Collected`.
     ("src/interpreter/dispatcher/plan.rs", "cell of `Option<Tile>`"),
-    # A scope's request and round or attempt state, which its request and step handlers advance
-    # one at a time. What crosses it is guards of the scope's input, never a tile.
-    ("src/interpreter/dispatcher/scope.rs", "cell of `WriterPhase`"),
     # The ordinary fan-out releases its slot lock before accessing the shared input producer.
     ("src/interpreter/tile_operators/fanout.rs", "shared cell of `Box<dyn TileProducer>`"),
     # A cyclic fan-out's store (`Store`, shared as `StoreCell`): its producer, held in a cell apart
     # from the fan-out's state so a pull that re-enters through the store's recurrence finds it
     # borrowed and reads the snapshot, and the release region that waits for the current
-    # operation's borrow to end, with wakers for scopes waiting on that borrow. What crosses
-    # them is the producer, a wake handle and a guard naming a region,
+    # operation's borrow to end. What crosses
+    # them is the producer and a guard naming a region,
     # never a tile passed between operators.
     ("src/interpreter/tile_operators/fanout.rs", "cell of `Box<dyn TileProducer>`"),
     ("src/interpreter/tile_operators/fanout.rs", "cell of `PendingStore`"),

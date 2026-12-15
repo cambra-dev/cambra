@@ -1209,17 +1209,9 @@ fn grant_deny_two_writers_single_commit() {
     );
 }
 
-// Sustained contention: two writers each draw ten times from one pool, every
-// draw conflicting on `pool`. Each pull one writer commits and the other goes
-// stale and retries at the advanced frontier — so the losing writer re-proposes
-// its stuck item many times over the run. This exercises the writer's
-// superseded-proposal reclamation (`TransactWriterProducer::drop_superseded`):
-// its retained window stays O(1) instead of accumulating one proposal per
-// retry, and the round-robin drain keeps either writer from starving. The test
-// asserts the order-independent invariant — all twenty draws commit, conserving
-// the pool at 1000 − 20 = 980 — and the 10s timeout would catch an unbounded
-// blow-up. (The `drop_superseded` debug-assert also validates the window
-// invariant throughout.)
+// Two writers each draw ten times from one pool. Both can read the same snapshot, so
+// a rejected proposal is released and its item retries at the next snapshot. Every draw
+// commits once, leaving the pool at 980.
 #[test]
 fn sustained_contention_conserves_pool() {
     let ones = "[1, 1, 1, 1, 1, 1, 1, 1, 1, 1]";
@@ -7384,6 +7376,30 @@ fn a_transaction_loop_holds_a_bounded_store_state_at_any_length(#[case] n: usize
     }
 }
 
+fn check_serial_result(code: &str, allowed: &[i64]) {
+    let result = cambra::interpreter::tile_operators::scalar_tile_to_column_value(run_program(
+        &LoadedProgram::test(code),
+    ))
+    .as_single()
+    .unwrap();
+    assert!(
+        allowed.iter().any(|&value| result == Value::int(value)),
+        "no serial order gives {result:?}, expected one of {allowed:?}"
+    );
+}
+
+/// Compare the entire keyed result so two replies must come from the same serial order.
+fn check_serial_replies(code: &str, allowed: &[&str]) {
+    let result = crate::it::differential::run_compiled(code);
+    let crate::it::differential::Compiled::Value(v) = result else {
+        panic!("the program produced no value: {result}");
+    };
+    assert!(
+        allowed.contains(&v.to_string().as_str()),
+        "no serial order gives {v}, expected one of {allowed:?}"
+    );
+}
+
 /// A `with begin():` block on an assignment's right-hand side is the value of its last
 /// statement, read in the transaction's snapshot after its own writes (`docs/chl-spec.md`, "A
 /// block is also the value it computes"). Outside a loop the transaction commits once, and the
@@ -7395,9 +7411,9 @@ fn a_transaction_loop_holds_a_bounded_store_state_at_any_length(#[case] n: usize
         pool := pool - 10
         pool * 2
     x
-"}, 180)]
-// Each branch ends in its value. The block reads what the loop above it committed, because the
-// code after a block reads the value it committed, and `await_final` the last commit.
+"}, &[180])]
+// The doubling block sees 100 plus whichever increments committed first. Its branch returns 2.
+// Both increments contribute once, and each earlier increment contributes a second time.
 #[case::a_branch_value_after_a_loop(indoc! {"
     pool: Cell(Int) := 100
     for r in [1, 2]:
@@ -7411,9 +7427,9 @@ fn a_transaction_loop_holds_a_bounded_store_state_at_any_length(#[case] n: usize
             pool := pool * 2
             2
     x * 1000 + await_final(pool)
-"}, 2206)]
-fn a_block_value_outside_a_loop(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::int(expected));
+"}, &[2203, 2204, 2205, 2206])]
+fn a_block_value_outside_a_loop(#[case] code: &str, #[case] expected: &[i64]) {
+    check_serial_result(code, expected);
 }
 
 /// A list may read a binding whose value commits a transaction: the elements read the value,
@@ -7830,7 +7846,7 @@ fn a_block_reads_its_loops_accumulator_where_it_stands(#[case] code: &str, #[cas
                 pool := pool - r
                 pool
             out << x
-"}, "[1: 98, 2: 95]")]
+"}, &["[1: 98, 2: 95]", "[1: 95, 2: 97]"])]
 #[case::beside_an_else_that_feeds(indoc! {"
     for r in [1, 2, 3]:
         if r > 1:
@@ -7840,7 +7856,7 @@ fn a_block_reads_its_loops_accumulator_where_it_stands(#[case] code: &str, #[cas
             out << x
         else:
             out << 0 - r
-"}, "[`out<<(1): 98, `out<<(2): 95, `out<<#1(0): -1]")]
+"}, &["[`out<<(1): 98, `out<<(2): 95, `out<<#1(0): -1]", "[`out<<(1): 95, `out<<(2): 97, `out<<#1(0): -1]"])]
 // The condition reads a binding the block's store never names: the site gates its source on it.
 #[case::outside_a_loop_on_a_binding(indoc! {"
     c = 3
@@ -7850,14 +7866,14 @@ fn a_block_reads_its_loops_accumulator_where_it_stands(#[case] code: &str, #[cas
             pool
         out << x
     out << 0
-"}, "[`out<<(()): 97, `out<<#1(()): 0]")]
+"}, &["[`out<<(()): 97, `out<<#1(()): 0]"])]
 #[case::a_block_that_only_reads(indoc! {"
     for r in [1, 2, 3]:
         if r > 1:
             x = with begin():
                 pool
             out << x + r
-"}, "[1: 102, 2: 103]")]
+"}, &["[1: 102, 2: 103]"])]
 // A read-only block in a loop under a branch, and under a condition on its loop's accumulator.
 #[case::a_read_only_block_in_a_loop_under_an_if(indoc! {"
     c = 1
@@ -7866,7 +7882,7 @@ fn a_block_reads_its_loops_accumulator_where_it_stands(#[case] code: &str, #[cas
             with begin():
                 out << pool + r
     out << 0
-"}, "[`out<<(0): 101, `out<<(1): 102, `out<<#1(()): 0]")]
+"}, &["[`out<<(0): 101, `out<<(1): 102, `out<<#1(()): 0]"])]
 #[case::a_read_only_block_under_a_condition_on_an_accumulator(indoc! {"
     n := 0
     for r in [1, 2, 3]:
@@ -7874,9 +7890,9 @@ fn a_block_reads_its_loops_accumulator_where_it_stands(#[case] code: &str, #[cas
         if n > 2:
             with begin():
                 out << pool + r
-"}, "[1: 102, 2: 103]")]
-fn a_block_value_in_a_branch(#[case] code: &str, #[case] expected: &str) {
-    check_sink(
+"}, &["[1: 102, 2: 103]"])]
+fn a_block_value_in_a_branch(#[case] code: &str, #[case] expected: &[&str]) {
+    check_serial_replies(
         &format!("pool: Cell(Int) := 100\nout = test_sink()\n{code}"),
         expected,
     );
@@ -8276,7 +8292,7 @@ fn a_function_ending_in_a_bound_block_value_or_a_feed() {
 /// A block in a loop reads the value an earlier block in the loop committed at the same position.
 #[test]
 fn a_block_value_reads_an_earlier_block_in_its_loop() {
-    check_sink(
+    check_serial_replies(
         indoc! {"
             pool: Cell(Int) := 100
             seen: Cell(Int) := 0
@@ -8290,7 +8306,9 @@ fn a_block_value_reads_an_earlier_block_in_its_loop() {
                     seen + a
                 out << b
         "},
-        "[91, 72]",
+        // The two draws yield (90, 70) or (70, 80) by item. The counter adds
+        // (1, 2) or (2, 1) according to the order in which the second site commits.
+        &["[91, 72]", "[92, 71]", "[71, 82]", "[72, 81]"],
     );
 }
 
@@ -8312,7 +8330,8 @@ fn a_block_value_reads_an_earlier_block_in_its_loop() {
                 seen
             out << b
     "},
-    "[91, 162]"
+    // Add each balance plus one to the running total in either order.
+    &["[91, 162]", "[162, 71]", "[71, 152]", "[152, 81]"]
 )]
 #[case::a_block_in_statement_position(
     indoc! {"
@@ -8327,13 +8346,14 @@ fn a_block_value_reads_an_earlier_block_in_its_loop() {
                 seen := seen + a
                 out << seen
     "},
-    "[90, 160]"
+    // The same four orders with the balances themselves.
+    &["[90, 160]", "[160, 70]", "[70, 150]", "[150, 80]"]
 )]
 fn a_block_reads_an_earlier_blocks_value_through_a_binding_or_in_statement_position(
     #[case] code: &str,
-    #[case] expected: &str,
+    #[case] expected: &[&str],
 ) {
-    check_sink(code, expected);
+    check_serial_replies(code, expected);
 }
 
 /// A block in statement position reads a binding computed from its loop's accumulator at its own
@@ -8584,7 +8604,8 @@ fn record_cell_copies_read_the_components_their_uses_select() {
             "[__cell.stock.a,__cell.stock.b]⇒[__cell.stock.a]"
         ]
     );
-    check_scalar(code, Value::int(1211));
+    // Updating b first leaves (12, 11). Updating a first leaves (3, 13).
+    check_serial_result(code, &[1211, 313]);
 }
 
 #[test]

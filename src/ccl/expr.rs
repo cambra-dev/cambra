@@ -1814,6 +1814,7 @@ impl Duplicate for TransactKey {
 impl Duplicate for WriterSite {
     fn copied(&self, ids: Ids) -> Self {
         WriterSite {
+            ordered: self.ordered,
             read_keys: self.read_keys.clone(),
             write_keys: self.write_keys.clone(),
             source: self.source.copied(ids),
@@ -3803,6 +3804,8 @@ pub struct TransactKey {
 /// private accumulator.
 #[derive(Debug, PartialEq)]
 pub struct WriterSite {
+    /// An induction accumulator orders the transactions of its enclosing loop by position.
+    pub ordered: bool,
     /// The writer's **read-set**: the mutable variable keys whose snapshot value the body
     /// reads, in body-parameter order. The body is fed `(snap_{k₀}, …,
     /// snap_{k_{r-1}}, item)` — each `read_keys[i]` bound as position `i` — so
