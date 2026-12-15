@@ -4870,6 +4870,132 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    #[case::scalar(false)]
+    #[case::record_with_tuple(true)]
+    fn product_per_row_values_at_depth_three_keeps_empty_groups(#[case] record: bool) {
+        let uint = || Extent::UInt;
+        let int = || Extent::Base(BaseType::Int);
+        let ints = |values| Tile::Scalar(ColumnValue::ints(values));
+        let with_price_and_details = |prices, details| Tile::Record {
+            fields: [("price".into(), prices), ("details".into(), details)].into(),
+            absent: HashMap::new(),
+        };
+        let details = |values, quantities, absent_rows: &[usize]| Tile::Record {
+            fields: [
+                (tuple_field(0), ints(values)),
+                (tuple_field(1), Tile::from_uints(quantities)),
+            ]
+            .into(),
+            absent: [(
+                tuple_field(0),
+                BitSet::from_iter(absent_rows.iter().copied()),
+            )]
+            .into(),
+        };
+        let (outer_values, element) = if record {
+            (
+                with_price_and_details(
+                    ints(vec![100, 200, 300]),
+                    details(vec![20, 30], vec![1, 2, 3], &[0]),
+                ),
+                Tiling::Record(
+                    [
+                        ("price".into(), Tiling::cells(int())),
+                        (
+                            "details".into(),
+                            Tiling::tuple(&[Tiling::cells(int()), Tiling::cells(uint())]),
+                        ),
+                    ]
+                    .into(),
+                ),
+            )
+        } else {
+            (ints(vec![100, 200, 300]), Tiling::cells(int()))
+        };
+        let outer = Tile::data_function(
+            Tile::from_uints(vec![0, 1, 2]),
+            Box::new(outer_values),
+            Predicate::True,
+            BitSet::new(),
+        );
+        let outer_tiling = Tiling::data_function(uint(), element);
+        // Row 1 has no groups, group 1 has no subgroups, and subgroup 6 has no members.
+        // Deliver the input rows in reverse order to exercise the per-row lookup.
+        let grouped = |starts, keys, values| {
+            Tile::grouped(
+                starts,
+                Tile::from_uints(keys),
+                Box::new(values),
+                Predicate::True,
+                BitSet::new(),
+            )
+        };
+        let members = grouped(
+            vec![0, 2, 4, 4],
+            vec![40, 41, 0, 1, 3],
+            Tile::Scalar(ColumnValue::ints(vec![10, 11, 7, 8, 9])),
+        );
+        let subgroups = grouped(vec![0, 1, 3, 3], vec![30, 5, 6, 7], members);
+        let groups = grouped(vec![0, 1, 1], vec![20, 0, 1, 2], subgroups);
+        let inner = Tile::data_function(
+            Tile::from_uints(vec![2, 1, 0]),
+            Box::new(groups),
+            Predicate::True,
+            BitSet::new(),
+        );
+        let inner_tiling = (0..4).fold(Tiling::cells(int()), |value, _| {
+            Tiling::data_function(uint(), value)
+        });
+        let product = Arc::new(Product::per_row_values_at(
+            Arc::new(Constant::collection(outer, outer_tiling)),
+            Arc::new(Constant::collection(inner, inner_tiling)),
+            CurryLevel::new(1),
+            3,
+        ));
+        let guard = product.tiling().universal_guard();
+        let mut cx = SubscribeContext::new();
+        let mut producer = product.subscribe(guard.clone(), Box::new(|| {}), &mut cx);
+        let out = producer.read_in_pipeline(guard);
+        let mut level = &out;
+        for (starts, keys) in [
+            (&[0][..], &[0, 1, 2][..]),
+            (&[0, 3, 3], &[0, 1, 2, 20]),
+            (&[0, 2, 2, 3], &[5, 6, 7, 30]),
+            (&[0, 2, 2, 3], &[0, 1, 3, 40, 41]),
+        ] {
+            let Tile::DataFunction {
+                row_starts,
+                domain,
+                codomain,
+                ..
+            } = level
+            else {
+                panic!("each level before the pairs is a collection");
+            };
+            assert_eq!(row_starts, starts);
+            assert_eq!(domain.as_ref(), &Tile::from_uints(keys.to_vec()));
+            level = codomain;
+        }
+        let Tile::Record { fields, .. } = level else {
+            panic!("each leaf pairs the row's value and the collection's member");
+        };
+        let prices = ints(vec![100, 100, 100, 300, 300]);
+        let expected = if record {
+            with_price_and_details(
+                prices,
+                details(vec![30, 30], vec![1, 1, 1, 3, 3], &[0, 1, 2]),
+            )
+        } else {
+            prices
+        };
+        assert_eq!(fields[&tuple_field(0)], expected);
+        assert_eq!(
+            fields[&tuple_field(1)],
+            Tile::Scalar(ColumnValue::ints(vec![7, 8, 9, 10, 11]))
+        );
+    }
+
     /// A release of some of a row's pairs names keys of that row's inner collection, so it
     /// reaches the inner side, and leaves the outer row standing.
     #[test]
