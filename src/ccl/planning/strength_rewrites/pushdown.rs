@@ -6,8 +6,10 @@ use crate::ccl::lambda_elim::typed_tuple;
 use crate::ccl::provenance;
 use crate::ccl::subst::is_dependent;
 use crate::ccl::{
-    BaseType, BinOpKind, Builtin, Duplicate, Expr, ProjKey, Type, TypedExprNode as Node,
+    BaseType, BinOpKind, Builtin, Duplicate, Expr, ProjKey, RecordEntry, Type,
+    TypedExprNode as Node,
 };
+use itertools::Either;
 
 /// Factor eligible computations on either side of the paired row.
 pub(super) fn rewrite_pair(site: provenance::NodeId, strength: &mut Expr, map: &mut Expr) -> bool {
@@ -67,25 +69,45 @@ impl Side {
     }
 }
 
-/// A scalar whose size is bounded independently of the input.
-fn bounded_scalar(ty: &Type) -> bool {
+/// Prefer prefixes that leave a bounded scalar to carry through each pair.
+fn profitable_result(step: &Expr) -> bool {
     matches!(
-        ty,
-        Type::UIntRange(_)
-            | Type::Base(BaseType::Int | BaseType::UInt | BaseType::Bool | BaseType::Unit)
+        step.ty.codomain(),
+        Some(
+            Type::UIntRange(_)
+                | Type::Base(BaseType::Int | BaseType::UInt | BaseType::Bool | BaseType::Unit)
+        )
     )
 }
 
-/// A pushable builtin fold yields a bounded scalar. Faults can travel through pairing
-/// under the error-mask contract. An empty Sole accumulator emits no value row,
-/// which can change which enclosing keys are present when evaluated before pairing.
-fn eligible_aggregate(step: &Expr) -> bool {
+/// An empty Sole accumulator emits no value row, so moving it can drop a pair's key.
+/// Faults from a moved fold travel under the error-mask contract.
+fn key_preserving_aggregate(step: &Expr) -> bool {
     matches!(&step.node, Node::Builtin(op) if op.as_aggregate().is_some() && !matches!(op, Builtin::Sole))
         && is_pure_non_dependent(step)
-        && step
-            .ty
-            .codomain()
-            .is_some_and(|result| bounded_scalar(&result))
+}
+
+enum ZipArms<'a> {
+    Tuple(&'a [Expr]),
+    Record(&'a [RecordEntry]),
+}
+
+impl<'a> ZipArms<'a> {
+    fn iter(self) -> impl Iterator<Item = &'a Expr> {
+        match self {
+            Self::Tuple(arms) => Either::Left(arms.iter()),
+            Self::Record(fields) => Either::Right(fields.iter().map(|field| &field.value)),
+        }
+    }
+}
+
+/// A literal zip evaluates every arm on the same input.
+fn zip_arms(argument: &Expr) -> Option<ZipArms<'_>> {
+    match &argument.node {
+        Node::Tuple(arms) => Some(ZipArms::Tuple(arms)),
+        Node::Record(fields) => Some(ZipArms::Record(fields)),
+        _ => None,
+    }
 }
 
 /// The point-free value transformations that can travel with a group fold. The initial
@@ -102,11 +124,9 @@ fn prepares_group(expr: &Expr) -> bool {
         Node::Apply { argument, function } => match &function.node {
             Node::Builtin(Builtin::Map | Builtin::FilterValues) => prepares_group(argument),
             Node::Builtin(Builtin::Const) => matches!(argument.node, Node::Lit(_) | Node::Var(_)),
-            Node::Builtin(Builtin::Zip) => match &argument.node {
-                Node::Tuple(arms) => arms.iter().all(prepares_group),
-                Node::Record(fields) => fields.iter().all(|field| prepares_group(&field.value)),
-                _ => false,
-            },
+            Node::Builtin(Builtin::Zip) => {
+                zip_arms(argument).is_some_and(|arms| arms.iter().all(prepares_group))
+            }
             _ => false,
         },
         _ => false,
@@ -140,11 +160,9 @@ pub(super) fn scalar_step(expr: &Expr, allow_arithmetic: bool) -> bool {
         Node::Compose(steps) => steps.iter().all(accepts),
         Node::Apply { argument, function } => match &function.node {
             Node::Builtin(Builtin::Const) => matches!(argument.node, Node::Lit(_)),
-            Node::Builtin(Builtin::Zip) => match &argument.node {
-                Node::Tuple(arms) => arms.iter().all(accepts),
-                Node::Record(fields) => fields.iter().all(|field| accepts(&field.value)),
-                _ => false,
-            },
+            Node::Builtin(Builtin::Zip) => {
+                zip_arms(argument).is_some_and(|arms| arms.iter().all(accepts))
+            }
             _ => false,
         },
         _ => false,
@@ -155,7 +173,7 @@ pub(super) fn scalar_step(expr: &Expr, allow_arithmetic: bool) -> bool {
 /// ending in a computation. Projection pruning handles bare projections.
 fn pushdown_prefix(steps: &[Expr]) -> Option<(&[Expr], &[Expr])> {
     for (i, step) in steps.iter().enumerate() {
-        if eligible_aggregate(step) {
+        if key_preserving_aggregate(step) && profitable_result(step) {
             return Some(steps.split_at(i + 1));
         }
         if !prepares_group(step) {
@@ -168,7 +186,7 @@ fn pushdown_prefix(steps: &[Expr]) -> Option<(&[Expr], &[Expr])> {
         .enumerate()
         .filter(|(_, step)| {
             matches!(&step.node, Node::Builtin(op) if scalar_operation(op, true))
-                && step.ty.codomain().is_some_and(|ty| bounded_scalar(&ty))
+                && profitable_result(step)
         })
         .last()
         .map(|(i, _)| steps.split_at(i + 1))
@@ -197,10 +215,8 @@ impl<'a> Reads<'a> {
                 }
             }
             Node::Apply { argument, function } if is_builtin(function, Builtin::Zip) => {
-                match &argument.node {
-                    Node::Tuple(arms) => arms.iter().for_each(|arm| self.collect(arm)),
-                    Node::Record(fields) => fields.iter().for_each(|f| self.collect(&f.value)),
-                    _ => {}
+                if let Some(arms) = zip_arms(argument) {
+                    arms.iter().for_each(|arm| self.collect(arm));
                 }
             }
             _ => {}
@@ -294,14 +310,14 @@ fn residual(e: &Expr, reads: &Reads, value: &Type) -> Option<Expr> {
             ))
         }
         Node::Apply { argument, function } if is_builtin(function, Builtin::Zip) => {
-            let args = match &argument.node {
-                Node::Tuple(arms) => typed_tuple(
+            let args = match zip_arms(argument)? {
+                ZipArms::Tuple(arms) => typed_tuple(
                     arms.iter()
                         .map(|arm| residual(arm, reads, value))
                         .collect::<Option<_>>()?,
                 ),
-                Node::Record(fields) => {
-                    let mut fields = fields.duplicate();
+                ZipArms::Record(fields) => {
+                    let mut fields: Vec<_> = fields.iter().map(Duplicate::duplicate).collect();
                     for field in &mut fields {
                         field.value = residual(&field.value, reads, value)?;
                     }
@@ -313,7 +329,6 @@ fn residual(e: &Expr, reads: &Reads, value: &Type) -> Option<Expr> {
                     );
                     Expr::new(Node::Record(fields)).with_ty(ty)
                 }
-                _ => return None,
             };
             Some(apply_primitive(args, Builtin::Zip, retyped))
         }
@@ -409,18 +424,12 @@ fn factor(strength: &Expr, map: &Expr, side: Side) -> Option<(Expr, Expr)> {
         (Node::Tuple(_), _) | (_, Type::Tuple(_)) => return None,
         _ => (argument.as_ref(), &operand_ty, None),
     };
-    let (source, operand) = match side {
-        Side::Inner => {
-            let mapped = mapped_source(source, &step, &value)?;
-            let ty = source_type(source_ty, &value)?;
-            match part {
-                Some((p, p_ty)) => (
-                    typed_tuple(vec![mapped, p.duplicate()]),
-                    Type::Tuple(vec![ty, p_ty.clone()]),
-                ),
-                None => (mapped, ty),
-            }
-        }
+    let (source, source_ty, part) = match side {
+        Side::Inner => (
+            mapped_source(source, &step, &value)?,
+            source_type(source_ty, &value)?,
+            part.map(|(p, ty)| (p.duplicate(), ty.clone())),
+        ),
         Side::Outer => {
             // The collection source still consumes the original row, including when its
             // keys or values depend on it. Only the part paired with each inner value changes.
@@ -441,11 +450,15 @@ fn factor(strength: &Expr, map: &Expr, side: Side) -> Option<(Expr, Expr)> {
                     (step, ty)
                 }
             };
-            (
-                typed_tuple(vec![source.duplicate(), part]),
-                Type::Tuple(vec![source_ty.clone(), ty]),
-            )
+            (source.duplicate(), source_ty.clone(), Some((part, ty)))
         }
+    };
+    let (source, operand) = match part {
+        Some((part, part_ty)) => (
+            typed_tuple(vec![source, part]),
+            Type::Tuple(vec![source_ty, part_ty]),
+        ),
+        None => (source, source_ty),
     };
     let paired_collection = |c: &Type| yielding(c, side.replace(&c.codomain()?, &value)?);
     let signature = regeneralized(
@@ -474,12 +487,36 @@ mod tests {
 
     #[rstest::rstest]
     #[case::comparison(
+        0,
+        false,
         BinOpKind::Compare(CompareKind::Greater),
         "gt",
         Type::Base(BaseType::Bool)
     )]
-    #[case::division(BinOpKind::Arithmetic(ArithmeticKind::FloorDiv), "floor_div", int_ty())]
-    fn scalar_work_on_the_carried_value_moves_before_strength(
+    #[case::division(
+        0,
+        false,
+        BinOpKind::Arithmetic(ArithmeticKind::FloorDiv),
+        "floor_div",
+        int_ty()
+    )]
+    #[case::inner_comparison(
+        1,
+        false,
+        BinOpKind::Compare(CompareKind::Greater),
+        "gt",
+        Type::Base(BaseType::Bool)
+    )]
+    #[case::named_inner_comparison(
+        1,
+        true,
+        BinOpKind::Compare(CompareKind::Greater),
+        "gt",
+        Type::Base(BaseType::Bool)
+    )]
+    fn scalar_work_moves_before_strength(
+        #[case] side: usize,
+        #[case] named: bool,
         #[case] operation: BinOpKind,
         #[case] name: &str,
         #[case] result_ty: Type,
@@ -492,7 +529,7 @@ mod tests {
         let source = Expr::proj_index(1).with_ty(fun_ty(input.clone(), members));
         let carried = Expr::proj_index(0).with_ty(fun_ty(input.clone(), int_ty()));
         let strength = strength_over_part(source, carried, &FunKind::Compute);
-        let candidate = Expr::proj_index(0).with_ty(fun_ty(pair_ty(), int_ty()));
+        let candidate = Expr::proj_index(side).with_ty(fun_ty(pair_ty(), int_ty()));
         let two = apply_primitive(
             Expr::lit(Lit::Int(2)).with_ty(int_ty()),
             Builtin::Const,
@@ -505,8 +542,38 @@ mod tests {
         );
         let op =
             Expr::builtin(Builtin::BinOp(operation)).with_ty(fun_ty(pair_ty(), result_ty.clone()));
-        let body = Expr::compose(vec![candidate, operands, op])
+        let scalar = Expr::compose(vec![candidate, operands, op])
             .with_ty(fun_ty(pair_ty(), result_ty.clone()));
+        let (body, result_ty) = if named {
+            let fields = vec![
+                RecordEntry::new("shifted", crate::ccl::Occurrence::mint(), scalar),
+                RecordEntry::new(
+                    "carried",
+                    crate::ccl::Occurrence::mint(),
+                    Expr::proj_index(1 - side).with_ty(fun_ty(pair_ty(), int_ty())),
+                ),
+            ];
+            let record = Type::Record(
+                fields
+                    .iter()
+                    .map(|f| (f.label.clone(), f.value.ty.clone()))
+                    .collect(),
+            );
+            let values = Type::Record(
+                fields
+                    .iter()
+                    .map(|f| (f.label.clone(), f.value.ty.codomain().unwrap()))
+                    .collect(),
+            );
+            let body = apply_primitive(
+                Expr::new(Node::Record(fields)).with_ty(record),
+                Builtin::Zip,
+                fun_ty(pair_ty(), values.clone()),
+            );
+            (body, values)
+        } else {
+            (scalar, result_ty)
+        };
         let output = data_fun_ty(Type::UIntRange(3), result_ty);
         let map = apply_primitive(
             body,
@@ -517,9 +584,19 @@ mod tests {
 
         run(&mut term);
 
+        let source = if side == 0 {
+            format!("(.1, .0 ≫ (id, 2 ▷ const) ▷ zip ≫ {name})")
+        } else {
+            format!("(.1 ≫ ((id, 2 ▷ const) ▷ zip ≫ {name}) ▷ map, .0)")
+        };
+        let body = if named {
+            format!("(shifted: .{side}, carried: .{}) ▷ zip", 1 - side)
+        } else {
+            format!(".{side}")
+        };
         assert_eq!(
             symbolic(&term),
-            format!("(.1, .0 ≫ (id, 2 ▷ const) ▷ zip ≫ {name}) ▷ strength_over ≫ .0 ▷ map")
+            format!("{source} ▷ strength_over ≫ {body} ▷ map")
         );
         crate::ccl::planning::FragmentChecker::default()
             .check(&term)
@@ -638,7 +715,7 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_scalar_functions_stay_after_strength() {
+    fn scalar_steps_are_distinct_from_aggregate_steps() {
         use crate::ccl::{BinOpKind, CompareKind, LogicKind};
 
         let boolean = Type::Base(BaseType::Bool);
@@ -647,9 +724,12 @@ mod tests {
         for step in [
             Expr::proj_index(0).with_ty(fun_ty(pair_ty(), int_ty())),
             Expr::builtin(equals).with_ty(fun_ty(pair_ty(), boolean.clone())),
+            Expr::builtin(Builtin::Neg).with_ty(fun_ty(int_ty(), int_ty())),
+            Expr::builtin(Builtin::NotFn).with_ty(fun_ty(boolean.clone(), boolean.clone())),
             Expr::builtin(and).with_ty(fun_ty(tuple_ty(vec![boolean.clone(); 2]), boolean)),
         ] {
-            assert!(!eligible_aggregate(&step));
+            assert!(!key_preserving_aggregate(&step));
+            assert!(scalar_step(&step, true));
         }
     }
 
@@ -658,6 +738,7 @@ mod tests {
         let pair = Type::Tuple(vec![int_ty(), Type::Base(BaseType::String)]);
         let min =
             Expr::builtin(Builtin::Min).with_ty(fun_ty(data_fun_ty(int_ty(), pair.clone()), pair));
-        assert!(!eligible_aggregate(&min));
+        assert!(key_preserving_aggregate(&min));
+        assert!(!profitable_result(&min));
     }
 }
