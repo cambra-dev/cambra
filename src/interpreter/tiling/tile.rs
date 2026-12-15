@@ -9139,7 +9139,7 @@ mod tests {
             Box::new(Tile::grouped(
                 vec![0, 1],
                 Tile::from_uints(vec![5, 6]),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2]))),
                 Predicate::qualified(Predicate::point(Value::UInt(0)), Predicate::True),
                 BitSet::new(),
             )),
@@ -9195,7 +9195,7 @@ mod tests {
             Box::new(Tile::grouped(
                 vec![0],
                 Tile::from_uints(vec![5, 6]),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2]))),
                 Predicate::qualified(Predicate::point(Value::UInt(0)), Predicate::True),
                 BitSet::new(),
             )),
@@ -9397,8 +9397,8 @@ mod tests {
     /// no `k`.
     fn part_of_row_zero(item: u64, items_stated: Predicate, with_k: bool) -> Tile {
         let k = match with_k {
-            true => Tile::Scalar(ColumnValue::Ints(vec![1])),
-            false => Tile::Scalar(ColumnValue::Ints(vec![])),
+            true => Tile::Scalar(ColumnValue::ints(vec![1])),
+            false => Tile::Scalar(ColumnValue::ints(vec![])),
         };
         let absent = match with_k {
             true => HashMap::new(),
@@ -9414,7 +9414,7 @@ mod tests {
                         Tile::grouped(
                             vec![0],
                             Tile::from_uints(vec![item]),
-                            Box::new(Tile::Scalar(ColumnValue::Ints(vec![item as i64]))),
+                            Box::new(Tile::Scalar(ColumnValue::ints(vec![item as i64]))),
                             Predicate::qualified(Predicate::point(Value::UInt(0)), items_stated),
                             BitSet::new(),
                         ),
@@ -9489,13 +9489,13 @@ mod tests {
             Tile::from_uints(vec![0]),
             Box::new(Tile::record(
                 [
-                    ("k".into(), Tile::Scalar(ColumnValue::Ints(vec![1]))),
+                    ("k".into(), Tile::Scalar(ColumnValue::ints(vec![1]))),
                     (
                         "items".into(),
                         Tile::grouped(
                             vec![0],
                             Tile::from_uints(vec![]),
-                            Box::new(Tile::Scalar(ColumnValue::Ints(vec![]))),
+                            Box::new(Tile::Scalar(ColumnValue::ints(vec![]))),
                             Predicate::False,
                             BitSet::new(),
                         ),
@@ -9529,13 +9529,13 @@ mod tests {
         );
         let records = Tile::record(
             [
-                ("k".into(), Tile::Scalar(ColumnValue::Ints(vec![1]))),
+                ("k".into(), Tile::Scalar(ColumnValue::ints(vec![1]))),
                 (
                     "items".into(),
                     Tile::grouped(
                         vec![0],
                         Tile::from_uints(vec![0]),
-                        Box::new(Tile::Scalar(ColumnValue::Ints(vec![5]))),
+                        Box::new(Tile::Scalar(ColumnValue::ints(vec![5]))),
                         Predicate::qualified(inner_path, Predicate::True),
                         BitSet::new(),
                     ),
@@ -10272,7 +10272,7 @@ mod tests {
             Box::new(Tile::grouped(
                 vec![0],
                 Tile::from_uints(vec![1, 2]),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 20]))),
                 Predicate::False,
                 BitSet::new(),
             )),
@@ -10306,7 +10306,7 @@ mod tests {
                 Box::new(Tile::grouped(
                     vec![0],
                     Tile::from_uints(items),
-                    Box::new(Tile::Scalar(ColumnValue::Ints(values))),
+                    Box::new(Tile::Scalar(ColumnValue::ints(values))),
                     beneath,
                     BitSet::new(),
                 )),
