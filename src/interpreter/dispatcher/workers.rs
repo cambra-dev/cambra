@@ -641,6 +641,7 @@ mod tests {
                 Arc::new(sink)
             }
         };
+        let dispatcher = dispatcher.with_source(&*handle);
         let workers = WorkerPool::new(
             2,
             vec![
@@ -869,7 +870,8 @@ mod tests {
                 None,
             ],
         );
-        let mut dispatcher = Dispatcher::new(vec![vec![], vec![0]], 1);
+        let mut dispatcher = Dispatcher::new(vec![vec![], vec![0]], 1)
+            .with_source(&**reader.shared_breaker().unwrap());
         dispatcher.order(source_id);
         for key in 0..2 {
             dispatcher.queue_for(source_id, &keys_between(key, key));
@@ -1429,7 +1431,7 @@ mod tests {
             Arc::new(RwLock::new(Some(reader))),
             Arc::new(Output(sent)),
         ));
-        let mut dispatcher = Dispatcher::new(vec![vec![], vec![0]], 16);
+        let mut dispatcher = Dispatcher::new(vec![vec![], vec![0]], 16).with_source(&*chain);
         let workers = plan::worker_pool(&mut dispatcher, 2, |id| {
             plan::worker_breaker(if id == source.0 {
                 chain.clone()
@@ -1494,7 +1496,7 @@ mod tests {
         let source = growing_source([0, 2, 4]);
         let mut memo = MemoProducer::over(Box::new(Input::over(&source)), &ints());
         push_to(&mut memo, &[1]);
-        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 2);
+        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 2).with_source(&memo);
         let requested = keys_between(0, 5);
         let consume = |guard| {
             let mut pushes = dispatcher.pushes(PipelineId(0));
