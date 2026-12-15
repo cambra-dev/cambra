@@ -1721,3 +1721,28 @@ before unlocking. A release of complementary fields uses the accumulated
 guard to determine when the whole row disappears. A bounded interval of
 whole unsigned keys can be removed directly in storage. Other releases
 identify affected outermost keys before compaction.
+
+### Transaction and induction stores
+
+The store reserves its group before detaching changes. The first capture
+takes each engine's seed and held positions. Later captures take only
+positions affected by decisions or reclamation. A position holds the
+writes that survive there. A live position with no writes still has a
+record. Removing an enclosing row also removes the seeds, positions and
+pending deletions of its descendants.
+
+The header retains the decided frontier and the first live position of
+each engine, plus the shape of the induction tree and its completion.
+Reclamation removes a prefix. A write below the first live position can
+still supply a value carried into a later read. When the domain is empty,
+only such writes survive. The frontier still includes the final decision,
+even if it wrote nothing. Recovery orders positions by their Cambra values.
+Live transaction ticks are consecutive. Induction positions can have gaps.
+
+Each outstanding reply uses a separate key containing the tap index and
+the original source item. The store captures these records together with
+its writer outcomes and engine changes. Independent readers release a
+whole reply through their shared fan-out. A later capture deletes that
+part. On restart the saved downstream releases also reclaim any reply
+whose deletion was pending. Reconstructing writer completion uses driver
+progress and the saved outcome, independently of which values remain.
