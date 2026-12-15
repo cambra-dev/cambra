@@ -2479,7 +2479,7 @@ fn a_filtered_generator_reading_a_constant(
 #[case::two_fields_of_the_enclosing_record(
     "[[sum([x + r.a * r.b for x in g]) for g in GROUPS] for r in [(a=1, b=2), (a=3, b=4)]]",
     "[(): [[3, 9, 13, 8], [13, 29, 33, 18]]]",
-    "(.1, (.0 ≫ .a, .0 ≫ .b) ▷ zip) ▷ strength_over",
+    "(.1, (.0 ≫ .a, .0 ≫ .b) ▷ zip ≫ (id ≫ .0, id ≫ .1) ▷ zip ≫ mul) ▷ strength_over",
     1
 )]
 #[case::each_group_s_sum_beside_a_field_of_the_enclosing_record(
@@ -2505,6 +2505,48 @@ fn a_generator_over_a_dependent_collection_composes_with_it(
     let planned = planned_algebra(&result);
     assert!(planned.contains(planned_site), "{planned}");
     assert_eq!(planned.matches("converse").count(), converses, "{planned}");
+}
+
+#[test]
+fn division_of_an_outer_value_moves_before_strength() {
+    use cambra::ccl::context::{CompileResultExt, compile_program};
+    use cambra::ccl::load::LoadedProgram;
+    use cambra::ccl::symbolic::symbolic;
+    use cambra::interpreter::dispatcher::run_program;
+
+    let mut ctx = GlobalContext::default();
+    for (name, values) in [("source1", [2, 8]), ("source2", [2, 6])] {
+        let source =
+            TestDataSource::new(name, Type::Base(BaseType::Int), Extent::Base(BaseType::Int));
+        {
+            let mut source = source.write().unwrap();
+            source.add_data(&[
+                (Value::UInt(0), Value::int(values[0])),
+                (Value::UInt(1), Value::int(values[1])),
+            ]);
+            source.set_yield_predicate(Predicate::True);
+        }
+        ctx.register_source(source);
+    }
+    let sink = ctx.register_test_sink("out");
+    let loaded = LoadedProgram::test(indoc! {"
+        out = test_sink()
+        xs = source1()
+        ys = source2()
+        out << [sum([x + (y // 3) for x in xs]) for y in ys]
+    "});
+    let mut program = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
+    let plan = symbolic(&program.ast);
+    assert!(
+        plan.contains("floor_div) ▷ strength_over ≫ ((.1 ≫ xs, .0) ▷ zip ≫ add) ▷ map"),
+        "{plan}"
+    );
+    assert_eq!(plan.matches("floor_div").count(), 1, "{plan}");
+    run_program(&mut program, 1).unwrap();
+    assert_eq!(
+        sink.value().unwrap().to_string(),
+        "Function [ (): Function [ 10, 14 ] ]"
+    );
 }
 
 /// Both sides project an amount from their group elements before pairing the sums.
