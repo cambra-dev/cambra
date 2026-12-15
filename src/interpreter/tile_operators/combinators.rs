@@ -2184,7 +2184,7 @@ fn pair_one_level(outer: &Tile, inner: &Tile, second: Paired) -> Tile {
             matches!(second, Paired::Value { depth } if depth > 1) && scalar_only(&codomain);
         let mut outer_values = match second {
             Paired::Value { depth } if outer_is_leaf_expanded => {
-                repeat_beneath(codomain, &runs, group_values, depth - 1)
+                repeat_beneath(&codomain, &runs, group_values, depth - 1)
             }
             _ => {
                 let row_indices: Vec<usize> = runs
@@ -2236,9 +2236,9 @@ fn scalar_only(tile: &Tile) -> bool {
 
 /// Repeat each row directly over the descendants of its run at the paired level.
 /// Contiguous runs stay contiguous under the next level's offsets, including empty runs.
-fn repeat_beneath(outer: Tile, runs: &[(usize, usize)], mut values: &Tile, levels: usize) -> Tile {
+fn repeat_beneath(outer: &Tile, runs: &[(usize, usize)], mut values: &Tile, levels: usize) -> Tile {
     if outer.rows() == 0 {
-        return outer;
+        return outer.clone();
     }
     let mut runs = runs.to_vec();
     for _ in 0..levels {
@@ -2704,15 +2704,32 @@ impl ProductProducer {
         else {
             unreachable!("Product broadcasts a collection")
         };
-        let width = domain.len() / count;
-        let positions: Vec<_> = (0..count).flat_map(|row| repeat_n(row, width)).collect();
-        let mut left = outer.values_at(paired).select_rows(&positions);
-        left.map_level_predicates(&mut |depth, pred| {
-            pred.with_level_inserted(depth + paired.index(), paired.index())
-        });
+        let outer_values = outer.values_at(paired);
+        let outer_is_leaf_expanded = matches!(self.second, Paired::Value { depth } if depth > 1)
+            && scalar_only(outer_values);
+        let mut left = match self.second {
+            Paired::Value { depth } if outer_is_leaf_expanded => {
+                let starts = row_starts.iter().copied();
+                let ends = starts.clone().skip(1).chain(std::iter::once(domain.len()));
+                let runs: Vec<_> = starts.zip(ends).collect();
+                repeat_beneath(outer_values, &runs, &codomain, depth - 1)
+            }
+            _ => {
+                let width = domain.len() / count;
+                let positions: Vec<_> = (0..count).flat_map(|row| repeat_n(row, width)).collect();
+                outer_values.select_rows(&positions)
+            }
+        };
+        if !outer_is_leaf_expanded {
+            left.map_level_predicates(&mut |depth, pred| {
+                pred.with_level_inserted(depth + paired.index(), paired.index())
+            });
+        }
         let pairs = match self.second {
             Paired::Key => Tile::tuple(vec![left, (*domain).clone()]),
-            Paired::Value { depth } => paired_beneath(left, *codomain, &paths, depth - 1),
+            Paired::Value { depth } => {
+                paired_beneath(left, *codomain, &paths, depth - 1, outer_is_leaf_expanded)
+            }
         };
         *outer.values_at_mut(paired) =
             Tile::grouped(row_starts, *domain, Box::new(pairs), stated, deleted);
