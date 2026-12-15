@@ -132,8 +132,8 @@ The binary runs every program through the dispatcher, including under `--inspect
 graph without executing sinks. A planning refusal reports an error before execution.
 
 An induction driver reads each accumulator's seed directly for its first position. Its store reads
-the same seeds on separate subscriptions. Transaction drivers sample the committed store. Transaction replies commit as taps and are
-rekeyed from commit ticks to their original source positions.
+the same seeds on separate subscriptions. Transaction drivers sample the committed store. The store publishes each reply
+under its original source position when its transaction commits.
 
 A transaction driver subscribes to its source and to the store. A source change exposes new
 items. Opening the store supplies the first snapshot. The proposal writer reads the body and
@@ -319,13 +319,13 @@ remaining pull-only feeds and incremental outputs with no earlier terminal obser
 A closed queue drains its reservations before the reader finishes. Inherited announcements
 hold the arrival feed open during startup. Every new plan announces retained completion afresh.
 
-The transaction store publishes its clock, writer decisions and observed key
+The transaction store publishes its clock, reply regions, writer decisions and observed key
 closures independently. Decision position zero announces the initial snapshot. Position `s+1`
 announces the result of proposal step `s`, including a rejection that allocates no commit tick.
 The driver checks the step, item and snapshot and retries only with a newer visible snapshot.
-A final-value output closes once every possible writer of that key has finished. A sparse
-change stream publishes the clock prefix, then the remaining absent tail at key closure.
-Carried streams continue through the store clock. These outputs all read one store snapshot.
+A final-value output closes once every possible writer of that key has finished.
+The driver and the final reader pull the same store tile. The driver samples its cells at
+the snapshot tick. The final reader takes the settled value of its cell.
 
 A reader subscribes to a view of the store fan-out. Its slot records both the port that wakes
 it and the release it contributes to reclamation. A decision wakes only slots for that writer.

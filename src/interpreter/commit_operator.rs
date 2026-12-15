@@ -46,6 +46,8 @@
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ConsumeInPipeline as _;
 use bit_set::BitSet;
+mod replies;
+pub(crate) use replies::{Finished, TransactionReplies, WriterProgress};
 use smol_str::SmolStr;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -72,9 +74,7 @@ use crate::interpreter::tile_operators::{
     OperatorBase, ProducerStateInfo, column_of_rows, impl_operator_base, impl_producer_base,
     stored_value_tile, with_values_at,
 };
-use crate::interpreter::tiling::{
-    domain_prefix_over, row_watermark, running_frontier, store_frontier_rows,
-};
+use crate::interpreter::tiling::{domain_prefix_over, row_watermark, store_frontier_rows};
 
 /// The domains of `tiling`'s levels, outermost first, down to and including a store's
 /// positions: what a path through an induction store or its source runs through.
@@ -1116,7 +1116,7 @@ impl Breaker for CommitProducer {
     }
 }
 
-/// The clock, an attempt stream and an individual key have different ends.
+/// A writer’s decisions and a cell’s final value become available independently.
 /// Only their notification routes are separate. All pull the same store tile.
 #[derive(PartialEq)]
 pub enum StoreOutput {
@@ -1124,8 +1124,6 @@ pub enum StoreOutput {
     Decisions(usize),
     /// The final value of one key when it closes.
     Final(Value),
-    /// The change stream of one key through its closure.
-    Changes(Value),
 }
 
 /// The decision position for the initial snapshot (`None`) or a proposal step.
@@ -1137,7 +1135,7 @@ impl StoreOutput {
     pub(crate) fn tiling(&self, clock: &Tiling) -> Tiling {
         match self {
             Self::Final(_) => seed_input_tiling(),
-            Self::Decisions(_) | Self::Changes(_) => clock.clone(),
+            Self::Decisions(_) => clock.clone(),
         }
     }
 
@@ -1162,9 +1160,6 @@ impl StoreOutput {
             Self::Final(key) if !end.terminal && !end.closed_keys.contains(key) => {
                 tiling.empty_guard()
             }
-            Self::Changes(key) if !end.terminal && !end.closed_keys.contains(key) => {
-                store.complete_in_state(state)
-            }
             _ => tiling.universal_guard(),
         }
     }
@@ -1174,6 +1169,7 @@ impl BreakingProducer for CommitProducer {
     fn outputs(&self) -> Vec<crate::interpreter::dispatcher::Output> {
         let mut outputs: Vec<_> = crate::interpreter::dispatcher::Output::from_producer(self)
             .into_iter()
+            .chain(self.outputs.iter().cloned())
             .collect();
         let state = self
             .state
@@ -1185,16 +1181,22 @@ impl BreakingProducer for CommitProducer {
         outputs
     }
 
-    /// A key can close without a commit. Its change stream gains the rest of the clock as
-    /// decided absence, while a final-value reader widens that notification to its scalar.
+    /// A key can close without a commit. Its final reader wakes even if the clock stands still.
     fn push_output(&self, pushes: &mut crate::interpreter::dispatcher::Pushes<'_>) {
         // Every open store publishes tick zero. The first publication in a new plan also
         // announces keys closed before its readers were placed.
+        for (port, tap) in self.taps.iter().enumerate() {
+            tap.push(
+                port + usize::from(self.base().downstream.is_some()),
+                pushes,
+                &self.outputs[port].tiling,
+            );
+        }
         pushes.push_final(self);
         if !pushes.has_readers() {
             return;
         }
-        let first = usize::from(self.base().downstream.is_some());
+        let first = self.taps.len() + usize::from(self.base().downstream.is_some());
         let regions: Vec<_> = {
             let state = self
                 .state
@@ -1217,8 +1219,7 @@ impl BreakingProducer for CommitProducer {
     }
 
     /// The commit ticks the store has decided, through its watermark, and everything once it is
-    /// terminal. A reader of the store's changelog (`StoreValueStream`) takes the ticks as they are
-    /// decided, and a final reader takes its value once its key closes.
+    /// terminal.
     fn complete(&self) -> TileGuard {
         let state = self
             .state
@@ -1263,6 +1264,17 @@ impl CommitProducer {
                 .map_or(n, |r| r.end().saturating_add(1).min(n));
             for writer in (first..end).filter(|k| keys.contains(&Value::UInt(*k))) {
                 let writer = usize::try_from(writer).expect("a writer index fits usize");
+                if let Some((_, output)) = state.finished.iter().find(|(k, _)| *k == writer) {
+                    let keys = output
+                        .get(output.tiling().universal_guard())
+                        .level_statement();
+                    let tap = self
+                        .taps
+                        .iter()
+                        .find(|tap| self.writer_write_keys[writer].contains(&tap.key))
+                        .expect("only writers with replies publish finished source positions");
+                    tap.progress.include(&keys);
+                }
                 let decisions = self.take(&mut state, writer);
                 if !decisions.is_empty() {
                     self.commit_ready(&mut state, writer, decisions);
@@ -1270,6 +1282,7 @@ impl CommitProducer {
             }
             let tile = self.render_store(&mut state);
             state.breaker.publish(tile);
+            self.publish_replies(&state);
         }
     }
 
@@ -1533,14 +1546,11 @@ fn seed_value(tile: &Tile) -> Option<Value> {
 // A `Tile::Store` is its seed and its changelogs: key `k`'s holds the positions that
 // wrote `k`, strictly ascending, against the values written there, with `frontier` each
 // row's decided watermark. These functions are the sanctioned way to read a store's value.
-// A plain index into a changelog is meaningless, because a position absent from it is
-// decided-absent (its value holds from the latest earlier change, or the seed), not
-// unknown. They
-// fold with right-continuous step interpolation, and are the single tile-level store
-// read: the writers (`store_current`) and the value-stream projection both route through
-// them, the tile-side counterpart of the engine's own `read_as_of` fold over its BTreeMap.
+// A decided position without a write holds the latest earlier value or the seed.
+// Transaction drivers sample that value at their snapshot. Induction readers fold
+// the same changelog across the loop positions they need.
 
-/// The watermark of a store tile's running row, the last one ([`running_frontier`]). `None`
+/// The watermark of a store tile's running row, the last one. `None`
 /// if `tile` is not a [`Tile::Store`] or that row is undecided. A store with no change at all is
 /// decided wherever its frontier says: the changelog is sparse, so an empty one is a
 /// run of carries over the seed rather than an absence of decisions.
@@ -1684,7 +1694,7 @@ fn decided_positions_tile(rows: &[Vec<Position>], domain: &Extent, complete: Pre
 
 /// Fold `key` over an **ascending** sequence of `query_positions` in a single
 /// pass. Changes are visited once and the carried value is copied for each
-/// answer. Both changelog readers ([`StoreValueStream`], [`StoreDenseRead`]) share it.
+/// answer.
 ///
 /// Result element `i` is the fold at `query_positions[i]` under the carry policy: the
 /// latest write ≤ the position (`carry_forward: true`, an accumulator carried across
@@ -2162,6 +2172,8 @@ fn proposal_rows_tiling(
 /// proposals; a stale proposal consumes no tick and is retried against the current snapshot.
 /// Reads return the published snapshot without advancing a writer.
 pub struct CommitOperator {
+    taps: Vec<std::sync::Arc<TransactionReplies>>,
+    outputs: Vec<crate::interpreter::dispatcher::Output>,
     /// The concrete part of the tick-0 store state (the [`Self::new`] seed, used
     /// by engine-level tests). Computed scalar keys are layered on top from
     /// `seed_ops`.
@@ -2174,6 +2186,7 @@ pub struct CommitOperator {
     seed_ops: Vec<(Value, std::sync::Arc<dyn TileOperator>)>,
     base: OperatorBase,
     writer_inputs: Vec<CycleSlot<dyn TileOperator>>,
+    finished_inputs: Vec<CycleSlot<dyn TileOperator>>,
     /// Per writer, the keys it may write — its **static** footprint, so a
     /// conditionally-written key still counts. This is what lets the store close
     /// a key when the writers that can touch it finish, rather than only when
@@ -2185,6 +2198,18 @@ pub struct CommitOperator {
 
 /// Graph edges for a store's per-key tick-0 operators, keyed by the store key.
 impl CommitOperator {
+    pub(crate) fn with_taps(
+        mut self,
+        taps: Vec<std::sync::Arc<TransactionReplies>>,
+        outputs: Vec<crate::interpreter::dispatcher::Output>,
+    ) -> Self {
+        self.finished_inputs = (0..self.writer_inputs.len())
+            .map(|_| CycleSlot::new())
+            .collect();
+        self.outputs = outputs;
+        self.taps = taps;
+        self
+    }
     /// Create a commit operator whose store starts at `init` (the tick-0 state),
     /// holding the keys `values` names with the value tiling it gives each.
     ///
@@ -2201,9 +2226,12 @@ impl CommitOperator {
             seed: init,
             seed_ops: Vec::new(),
             base: OperatorBase::new(output_tiling),
+            finished_inputs: vec![],
             writer_inputs: (0..writer_write_keys.len())
                 .map(|_| CycleSlot::new())
                 .collect(),
+            taps: vec![],
+            outputs: vec![],
             writer_write_keys,
             completion_keys: None,
         }
@@ -2224,9 +2252,12 @@ impl CommitOperator {
             seed: HashMap::new(),
             seed_ops,
             base: OperatorBase::new(output_tiling),
+            finished_inputs: vec![],
             writer_inputs: (0..writer_write_keys.len())
                 .map(|_| CycleSlot::new())
                 .collect(),
+            taps: vec![],
+            outputs: vec![],
             writer_write_keys,
             completion_keys: None,
         }
@@ -2236,6 +2267,13 @@ impl CommitOperator {
     pub(crate) fn with_completion_keys(mut self, keys: Option<Vec<Vec<Value>>>) -> Self {
         self.completion_keys = keys;
         self
+    }
+
+    pub(crate) fn finished_setter(
+        &self,
+        k: usize,
+    ) -> impl FnOnce(std::sync::Arc<dyn TileOperator>) + use<> {
+        self.finished_inputs[k].setter()
     }
 
     /// Wire writer `k`'s input. Call after the operator is shared, so the writer
@@ -2257,6 +2295,9 @@ impl TileOperator for CommitOperator {
         }
         // A writer arrives through its slot after this store was built, which is
         // what makes its edge the deferred one and the cycle cuttable there.
+        for (i, slot) in self.finished_inputs.iter().enumerate() {
+            slot.peek(&mut |op| visit(value_late(EdgeRole::StoreKey(format!("finished_{i}")), op)));
+        }
         for (i, slot) in self.writer_inputs.iter().enumerate() {
             slot.peek(&mut |op| visit(value_late(EdgeRole::Positional(i), op)));
         }
@@ -2291,6 +2332,7 @@ impl TileOperator for CommitOperator {
         // entry, as an induction store's body is: the entry stops every push from beneath before
         // a planner places the store's pipeline.
         let mut placements = Vec::new();
+        let mut finished = Vec::new();
         let writer_producers = self
             .writer_inputs
             .iter()
@@ -2311,7 +2353,20 @@ impl TileOperator for CommitOperator {
                     Box::new(entry),
                 );
                 let guard = input.tiling().universal_guard();
-                let producer = input.subscribe(guard, consumer, cx);
+                let producer =
+                    if let Some(output) = self.finished_inputs.get(k).and_then(CycleSlot::get) {
+                        let wake = shared_consumer(consumer);
+                        let producer =
+                            input.subscribe(guard, forwarding_consumer_keeping_keys(&wake), cx);
+                        let all = output.tiling().universal_guard();
+                        finished.push((
+                            k,
+                            output.subscribe(all, forwarding_consumer_keeping_keys(&wake), cx),
+                        ));
+                        producer
+                    } else {
+                        input.subscribe(guard, consumer, cx)
+                    };
                 placements.push(placement);
                 producer
             })
@@ -2324,12 +2379,15 @@ impl TileOperator for CommitOperator {
             None => base.leaf(consumer),
         };
         let producer = CommitProducer {
+            taps: self.taps.clone(),
+            outputs: self.outputs.clone(),
             base,
             seed_placements,
             writer_placements: placements,
             writer_write_keys: self.writer_write_keys.clone(),
             completion_keys: self.completion_keys.clone(),
             state: std::sync::Mutex::new(CommitState {
+                finished,
                 writer_producers,
                 consumed: vec![0; n],
                 writer_terminal: vec![false; n],
@@ -2352,6 +2410,7 @@ impl TileOperator for CommitOperator {
                 assert!(producer.open_store(&mut state));
                 let tile = producer.render_store(&mut state);
                 state.breaker.publish(tile);
+                producer.publish_replies(&state);
             }
         }
         Box::new(producer)
@@ -2367,6 +2426,8 @@ struct ReadyProposal {
 
 #[doc(hidden)]
 pub struct CommitProducer {
+    taps: Vec<std::sync::Arc<TransactionReplies>>,
+    outputs: Vec<crate::interpreter::dispatcher::Output>,
     base: ProducerBase,
     /// Entry placements of the seed and proposal subscriptions.
     seed_placements: Vec<crate::interpreter::dispatcher::Placement>,
@@ -2379,6 +2440,7 @@ pub struct CommitProducer {
     state: std::sync::Mutex<CommitState>,
 }
 struct CommitState {
+    finished: Vec<(usize, Box<dyn TileProducer>)>,
     writer_producers: Vec<Box<dyn TileProducer>>,
     /// Per writer, how many proposal-stream steps have already been processed.
     consumed: Vec<u64>,
@@ -2459,7 +2521,9 @@ impl TileProducer for CommitProducer {
         let state = &mut *state_guard;
 
         ProducerStateInfo::holding(
-            state.engine.as_ref().map_or(0, CommitEngine::held_values) + state.seed.len(),
+            state.engine.as_ref().map_or(0, CommitEngine::held_values)
+                + state.seed.len()
+                + self.taps.iter().map(|tap| tap.held()).sum::<usize>(),
         )
     }
 
@@ -2549,6 +2613,9 @@ impl CommitProducer {
     ) {
         for writer in &state.writer_producers {
             visit("writer", &**writer);
+        }
+        for (_, output) in &state.finished {
+            visit("finished", &**output);
         }
         for (key, seed) in &state.seed_producers {
             visit(&format!("seed {key}"), &**seed);
@@ -2684,6 +2751,16 @@ impl CommitProducer {
         );
     }
 
+    /// Expose staged item rows only after the corresponding store snapshot.
+    fn publish_replies(&self, state: &CommitState) {
+        if let Some(Tile::Store { closures, .. }) = &state.breaker.snapshot {
+            let end = closures.at(0);
+            for tap in &self.taps {
+                tap.publish(end.terminal || end.closed_keys.contains(&tap.key));
+            }
+        }
+    }
+
     /// The store as the engine holds it, terminal once every writer is, with the keys every
     /// writer of which is terminal closed.
     fn render_store(&self, state: &mut CommitState) -> Tile {
@@ -2729,6 +2806,7 @@ impl CommitProducer {
             }
             #[cfg(debug_assertions)]
             state.reported_closed.extend(closed.iter().cloned());
+
             *closures =
                 crate::interpreter::StoreClosures::Uniform(crate::interpreter::StoreClosure {
                     terminal,
@@ -2777,7 +2855,7 @@ impl CommitProducer {
         for ReadyProposal {
             step,
             item,
-            proposal,
+            mut proposal,
             entry_accesses,
         } in decisions
         {
@@ -2788,6 +2866,11 @@ impl CommitProducer {
             #[cfg(debug_assertions)]
             let written: Vec<Value> = proposal.writes.keys().cloned().collect();
             let snapshot = proposal.snapshot.clone();
+            let replies: Vec<_> = self
+                .taps
+                .iter()
+                .filter_map(|tap| proposal.writes.remove(&tap.key).map(|value| (tap, value)))
+                .collect();
             let committed = matches!(
                 self.open_engine(state)
                     .attempt_with_entry_accesses(proposal, entry_accesses.as_ref()),
@@ -2796,6 +2879,18 @@ impl CommitProducer {
             #[cfg(debug_assertions)]
             if committed {
                 self.debug_assert_committed(state, k, &written);
+            }
+            if committed {
+                for (tap, value) in replies {
+                    tap.stage(&item, value);
+                }
+                if let Some(tap) = self
+                    .taps
+                    .iter()
+                    .find(|tap| self.writer_write_keys[k].contains(&tap.key))
+                {
+                    tap.progress.decide(&item);
+                }
             }
             stale = !committed;
             state.attempts[k] = Some(crate::interpreter::StoreAttempt {
@@ -3734,70 +3829,6 @@ impl InductionStoreProducer {
     }
 }
 
-/// The `Transact`'s external output: `key`'s **commit-value stream**
-/// `Txn ⇀ Value` — one entry per commit tick (tick 0 being the initial
-/// value), the per-key projection of the store's full history.
-///
-/// This is the store modelled as what it is: a value that changes over commit
-/// time. Each entry is an immutable committed value at a tick, so the stream is
-/// genuinely monotonic (append-only) and needs **no terminal gate** — every
-/// commit is observable the instant it lands, not held back until all writers
-/// finish. Its `domain_predicate` is `at_or_below(watermark)` while the stream is
-/// still growing and `True` once it is closed — which of the store's two closure
-/// axes closes it is decided by `carry_forward`, below.
-///
-/// Two readers, fixed per key by its registration:
-///
-/// - the **reply tap inside a transaction** (`out << e` inside a block — `carry_forward:
-///   false`), holding only the ticks that wrote it and closing as soon as its own
-///   writers do ([`Tile::Store`]'s `closed_keys`);
-/// - the **read-your-writes mutable variable carry** (`carry_forward: true`, the
-///   latest write ≤ each tick), which gains a position at every tick and so
-///   closes only with the whole store.
-///
-/// A surface `await_final(x)` does not come through here: it is a [`StoreFinalRead`],
-/// sampling the key once its writers have drained.
-pub struct StoreValueStream {
-    base: OperatorBase,
-    store_op: std::sync::Arc<dyn TileOperator>,
-    key: Value,
-    value_extent: Extent,
-    /// Whether the key's value persists across commit ticks that don't write it.
-    /// A **carry** (`true`) holds its latest committed value forward — reading
-    /// it at any tick yields the latest write ≤ that tick. A **reply tap**
-    /// (`false`) is a per-commit event: it appears only at the tick that wrote it,
-    /// so two writers' taps to one defer don't smear each other's values across
-    /// the shared commit clock.
-    carry_forward: bool,
-}
-
-impl StoreValueStream {
-    /// A sparse transaction stream reads a slot of `fan.view(StoreOutput::Changes(key))`.
-    /// A carried stream reads the clock directly.
-    pub fn new(
-        store_op: std::sync::Arc<dyn TileOperator>,
-        key: Value,
-        value_extent: Extent,
-        carry_forward: bool,
-    ) -> Self {
-        // Checked here so a mis-wiring names the tiling that is wrong, as
-        // [`StoreDenseRead::new`] and [`ExtractFinal::new`] do for theirs. `get_impl`
-        // reads the tile as a `Tile::Store` and has nothing to answer with otherwise.
-        assert!(
-            matches!(store_op.tiling(), Tiling::Store { .. }),
-            "StoreValueStream reads a store, got {}",
-            store_op.tiling()
-        );
-        Self {
-            base: OperatorBase::new(read_tiling(Extent::Base(BaseType::UInt), &value_extent)),
-            store_op,
-            key,
-            value_extent,
-            carry_forward,
-        }
-    }
-}
-
 /// The release a store read starts at. A read that replaces one across a reload starts at the
 /// release its slot inherited from that read's slot ([`TileProducer::inherited_release`]), so the
 /// slot alone decides where a replacement starts. A store read forwards its releases to its slot
@@ -3813,169 +3844,6 @@ fn inherited_release(store_producer: &dyn TileProducer, output: &Tiling) -> Tile
         "a replaced read's release is a guard of the read's output: {inherited:?}"
     );
     inherited.clone()
-}
-
-impl TileOperator for StoreValueStream {
-    impl_operator_base!();
-
-    fn visit_inputs(&self, visit: &mut dyn FnMut(InputEdgeSpec<'_>)) {
-        visit(value("store_op", &*self.store_op));
-    }
-    fn subscribe(
-        self: std::sync::Arc<Self>,
-        _intent_guard: TileGuard,
-        consumer: Box<dyn Consumer>,
-        cx: &mut SubscribeContext,
-    ) -> Box<dyn TileProducer> {
-        let consumer = shared_consumer(consumer);
-
-        // The stream is keyed by the store's commit ticks, so a region of ticks the store
-        // decided names the stream's keys as it is.
-        let forward = forwarding_consumer_keeping_keys(&consumer);
-        let store_producer =
-            self.store_op
-                .clone()
-                .subscribe(self.store_op.tiling().universal_guard(), forward, cx);
-        let mut base = ProducerBase::new(
-            StoreValueStreamProducer::alloc_id(),
-            self.tiling(),
-            self.clone(),
-            cx,
-        );
-        base.inherit_release(inherited_release(&*store_producer, self.tiling()));
-        Box::new(StoreValueStreamProducer {
-            base,
-            store_producer,
-            key: self.key.clone(),
-            value_extent: self.value_extent.clone(),
-            carry_forward: self.carry_forward,
-        })
-    }
-}
-
-struct StoreValueStreamProducer {
-    base: ProducerBase,
-    store_producer: Box<dyn TileProducer>,
-    key: Value,
-    value_extent: Extent,
-    /// See [`StoreValueStream::carry_forward`]: carry (hold the latest value
-    /// across ticks that don't write the key) vs. reply tap (emit only at the
-    /// tick that wrote it).
-    carry_forward: bool,
-}
-
-impl TileProducer for StoreValueStreamProducer {
-    fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
-        visit("store", &*self.store_producer);
-    }
-
-    fn base(&self) -> &ProducerBase {
-        &self.base
-    }
-    fn base_mut(&mut self) -> &mut ProducerBase {
-        &mut self.base
-    }
-    fn get_impl(&self, projection_guard: TileGuard) -> Tile {
-        // Read the published store without advancing its writers.
-        let sg = self.store_producer.tiling().universal_guard();
-        let store = self.store_producer.get(sg);
-        // Fold the changelog directly. A closed stream yields a `True` output
-        // domain predicate so a downstream terminal read resolves; a live one
-        // carries the store's `at_or_below` watermark through.
-        let Tile::Store {
-            frontier, closures, ..
-        } = &store
-        else {
-            unreachable!("StoreValueStream's constructor requires a store source; got {store:?}")
-        };
-        // Which closure axis applies follows from the projection, with no mode flag to
-        // set. A **change** stream (`carry_forward: false`) holds only the ticks that
-        // wrote `key`, so it gains nothing once `key` is closed — it may close on the
-        // per-key axis, which is what lets `await_final(x)` settle while a store-mate
-        // still commits. A **carry** stream gains a position at every tick, including
-        // ticks that wrote some other key, so per-key closure would report terminal
-        // while positions are still arriving; only the whole store closing can close
-        // it.
-        let end = closures.at(0);
-        let closed = end.terminal || (!self.carry_forward && end.closed_keys.contains(&self.key));
-        let domain_predicate = if closed {
-            Predicate::True
-        } else {
-            running_frontier(frontier)
-        };
-        // Fold the changelog to `key`'s value under the carry policy
-        // ([`fold_changelog_key_ascending`], shared with the induction
-        // `StoreDenseRead`): a carry holds the latest write ≤ the tick; a
-        // reply tap emits only the tick that wrote it (carrying it forward would
-        // smear one writer's reply across another's commit ticks on the shared
-        // clock). One O(changes) ascending pass folds every tick — the released
-        // prefix is still walked so the carry is built correctly, then dropped at
-        // emit time (the accumulating consumer has already merged it). The ticks are
-        // the store's, not this key's: a carry gains a position wherever any key was
-        // written.
-        // Every tick the engine decided — its domain, which on the commit clock is its
-        // start (the state after no transaction, holding the seed and occupied by no
-        // commit) followed by one per commit. A carry read folds the seed at the start;
-        // a change read finds no delta there and drops it.
-        let Tile::Store { decided, .. } = &store else {
-            unreachable!("StoreValueStream's constructor requires a store source; got {store:?}")
-        };
-        // A reclaim takes the prefix of the clock the readers have released, keeping each
-        // key's carry source, so the ticks start at the clock's start or where the reclaim
-        // stopped, and run one commit apart from there.
-        let all_ticks: Vec<Position> = store_decided_positions(decided, 0);
-        debug_assert!(
-            all_ticks
-                .windows(2)
-                .all(|w| next_commit_tick(&w[0]) == w[1]),
-            "the commit clock's decided ticks run one commit apart: {all_ticks:?}"
-        );
-        let folded = fold_changelog_key_ascending(
-            &store,
-            all_ticks.iter().cloned(),
-            &self.key,
-            self.carry_forward,
-        );
-        let mut ticks: Vec<Value> = Vec::with_capacity(all_ticks.len());
-        let mut values: Vec<Value> = Vec::with_capacity(all_ticks.len());
-        // The store's commit log only grows, so `get` emits each tick once: a consumer that
-        // merges what it reads (`Memo`, the reply-tap path) releases it, and the next pull is
-        // the rest. The release is exact, so a tick below a released one that the consumer
-        // has not taken stays.
-        let obsolete = self.obsolete_guard();
-        let released = obsolete.whole_keys();
-        for (tick, v) in all_ticks.iter().zip(folded) {
-            if released.contains(tick.value()) {
-                continue;
-            }
-            if let Some(v) = v {
-                ticks.push(tick.value().clone());
-                values.push(v);
-            }
-        }
-        let mut out = read_tile(
-            Tile::from_values(ticks, &Extent::Base(BaseType::UInt)),
-            values,
-            &self.value_extent,
-            domain_predicate.clone(),
-        );
-        if !matches!(obsolete, TileGuard::Function(FunctionGuard::Domain(_))) {
-            out.remove_guarded(obsolete);
-        }
-        out.restrict_to(&projection_guard.projection_for(self), self.tiling());
-        out
-    }
-    fn release_impl(&self, obsolete_guard: TileGuard) {
-        // The ticks a consumer merged are this read's no longer, so they go upstream exactly
-        // as released: the store reclaims a version only once every slot (this reader, the
-        // writers) has released it, since the cyclic `FanOut` intersects, and reclaims only
-        // the run of ticks the intersection covers from the start
-        // (`CommitProducer::release_impl`). Widening a release to its last tick would hand
-        // the store ticks below it this read has not taken.
-        if let TileGuard::Function(FunctionGuard::Domain(_)) = &obsolete_guard {
-            self.store_producer.release(obsolete_guard);
-        }
-    }
 }
 
 /// The **terminal read** of a store key: `key`'s value where the store closes it — where
@@ -4241,10 +4109,6 @@ impl StoreFinalReadProducer {
 /// row, each folded against that row's own store. A loop's trailing read is
 /// [`StoreFinalRead`], per row under rows, which samples the settled store and does not come
 /// through here.
-///
-/// This and [`StoreValueStream`] are the same changelog projection over different clocks:
-/// loop positions here, commit ticks there. Both share the changelog fold, where a carry
-/// holds and a tap is an event ([`fold_changelog_key_ascending`]).
 pub struct StoreDenseRead {
     /// Output tiling [`read_tiling`] over `D`.
     base: OperatorBase,
@@ -6245,6 +6109,10 @@ impl InductionDriverProducer {
 /// item. The writer releases validated attempt rows through both slots of the driver's fan-out.
 pub struct TransactDriver {
     pub(crate) ordered: bool,
+    pub(crate) finished: Option<(
+        std::sync::Arc<Finished>,
+        crate::interpreter::dispatcher::Output,
+    )>,
     base: OperatorBase,
     writer: usize,
     /// The source positions the retired drive this one replaces had released, exactly, or
@@ -6309,6 +6177,7 @@ impl TransactDriver {
             store_op,
             writer,
             ordered: false,
+            finished: None,
             source_op,
             read_keys,
             read_extents,
@@ -6351,6 +6220,7 @@ impl TileOperator for TransactDriver {
         }
         crate::interpreter::tile_operators::share_breaker(TransactDriverProducer {
             ordered: self.ordered,
+            finished: self.finished.clone(),
             base: ProducerBase::new(
                 TransactDriverProducer::alloc_id(),
                 self.tiling(),
@@ -6376,7 +6246,6 @@ impl TileOperator for TransactDriver {
                     Some(self.item_positions.clone()),
                 ),
                 pending_attempt: None,
-                source_released: self.resumed_from.clone().unwrap_or(Predicate::False),
             }),
         })
     }
@@ -6384,6 +6253,10 @@ impl TileOperator for TransactDriver {
 
 struct TransactDriverProducer {
     ordered: bool,
+    finished: Option<(
+        std::sync::Arc<Finished>,
+        crate::interpreter::dispatcher::Output,
+    )>,
     writer: usize,
     base: ProducerBase,
     /// Keys captured in each attempt row, in body parameter order.
@@ -6402,8 +6275,6 @@ struct TransactionDriverState {
     window: DriverWindow,
     /// The source item and snapshot of the attempt awaiting an outcome.
     pending_attempt: Option<(Position, Position)>,
-    /// The exact source region released by acknowledgements or decided-absent rows.
-    source_released: Predicate,
 }
 
 /// A driver holds at most the pending attempt and one earlier row. A body can defer its
@@ -6415,10 +6286,12 @@ impl TransactDriverProducer {
     /// Release `region`. Product arrivals need not form a
     /// prefix, so completing one item releases no position other than that item.
     fn release_source_region(&self, state: &mut TransactionDriverState, region: Predicate) {
-        if region.minus(&state.source_released).is_false() {
+        if region
+            .minus(&state.source_producer.obsolete_guard().whole_keys())
+            .is_false()
+        {
             return;
         }
-        state.source_released = state.source_released.union(&region);
         state
             .source_producer
             .release(TileGuard::Function(FunctionGuard::Domain(region)));
@@ -6474,16 +6347,17 @@ impl TransactDriverProducer {
                 Tile::DataFunction { .. } => src.level_statement(),
                 _ => Predicate::False,
             };
+            let released = state.source_producer.obsolete_guard().whole_keys();
             // A source may honour a release a pull late, so a read can still show what the
             // drive has already released.
             state
                 .source
                 .items
-                .retain(|path, _| !state.source_released.contains(&path[0]));
+                .retain(|path, _| !released.contains(&path[0]));
             state
                 .source
                 .held
-                .retain(|path| !state.source_released.contains(&path[0]));
+                .retain(|path| !released.contains(&path[0]));
             // Every decided position with no delivered item is finished without an attempt.
             let pending = state
                 .source
@@ -6491,6 +6365,9 @@ impl TransactDriverProducer {
                 .keys()
                 .map(|path| Predicate::point(path[0].clone()))
                 .collect::<Predicate>();
+            if let Some((finished, _)) = &self.finished {
+                finished.include(&source_complete.minus(&pending));
+            }
             // A terminal tile decides the entire key universe. Until this drive is exhausted,
             // release only its held absent keys: releasing the complement of pending items would
             // become universal on the last ack, before a pull observes exhaustion. Registration
@@ -6650,6 +6527,9 @@ impl TransactDriverProducer {
                 .source_producer
                 .release(state.source_producer.tiling().universal_guard());
         }
+        if let Some((finished, _)) = &self.finished {
+            finished.include(&state.source_producer.obsolete_guard().whole_keys());
+        }
         let mut tile = state.window.render(done, &[], &Predicate::False);
         tile.remove_guarded(self.obsolete_guard().clone());
         tile.compact();
@@ -6699,6 +6579,24 @@ impl Breaker for TransactDriverProducer {
 }
 
 impl BreakingProducer for TransactDriverProducer {
+    fn outputs(&self) -> Vec<crate::interpreter::dispatcher::Output> {
+        crate::interpreter::dispatcher::Output::from_producer(self)
+            .into_iter()
+            .chain(self.finished.iter().map(|(_, port)| port.clone()))
+            .collect()
+    }
+    fn push_output(&self, pushes: &mut crate::interpreter::dispatcher::Pushes<'_>) {
+        pushes.push_final(self);
+        if let Some((finished, _)) = &self.finished {
+            let guard = TileGuard::Function(FunctionGuard::Domain(finished.keys()));
+            pushes.publish(
+                usize::from(self.base().downstream.is_some()),
+                &guard,
+                |region, _| vec![region.clone()],
+            );
+        }
+    }
+
     fn retires_on_complete(&self) -> bool {
         true
     }
@@ -7251,11 +7149,7 @@ pub struct TransactWriter {
     /// the transaction.
     write_keys: Vec<Value>,
     /// Decision-record field names of the reply taps, in `write_keys` tail order.
-    /// Their values are appended to each committed write set (a tap commits iff
-    /// its transaction does, so a denied request replies nothing). Each commits as the pair
-    /// `(item position, value)`, the position read off the driver's row
-    /// ([`F_ITEM_POSITION`]), which `RekeySorted` re-keys the tap's stream by, so a reply is
-    /// keyed by the item it answers.
+    /// Each fired reply uses the item position the proposal already carries in [`F_POS`].
     tap_fields: Vec<SmolStr>,
     /// The extent of the transaction source's positions, which each proposal carries its
     /// item's in.
@@ -7518,15 +7412,8 @@ impl TransactWriterProducer {
         state.body_producer.release(guard);
     }
 
-    /// The write set a decision at driver position `pos` proposes: each carry key and each
-    /// tap it fires, a tap paired with the item it answers. A decision that fires nothing, a
-    /// deny or a read that replies nothing, proposes an empty write set.
-    fn proposal_writes(
-        &self,
-        writes: Vec<Option<Value>>,
-        driver_tile: &Tile,
-        pos: &Position,
-    ) -> HashMap<Value, Value> {
+    /// The proposal carries fired tap values and the original item position.
+    fn proposal_writes(&self, writes: Vec<Option<Value>>) -> HashMap<Value, Value> {
         // `write_keys` and the decision's writes are two views of the same store keys,
         // aligned by position: carry keys, then tap keys (the layout `build_commit_store`
         // sets). A length mismatch is a `transact_phase`/inference bug that `zip` would
@@ -7539,28 +7426,11 @@ impl TransactWriterProducer {
             writes.len(),
             self.write_keys.len()
         );
-        let n_carry = self.write_keys.len() - self.tap_fields.len();
-        let item_position =
-            (!self.tap_fields.is_empty()).then(|| item_position_at(driver_tile, pos));
         self.write_keys
             .iter()
             .cloned()
             .zip(writes)
-            .enumerate()
-            .filter_map(|(i, (key, value))| {
-                let value = value?;
-                if i < n_carry {
-                    return Some((key, value));
-                }
-                let at = item_position
-                    .clone()
-                    .expect("a writer with a tap reads item positions");
-                let pair = Value::Record(HashMap::from([
-                    (tuple_field(0), at),
-                    (tuple_field(1), value),
-                ]));
-                Some((key, pair))
-            })
+            .filter_map(|(key, value)| Some((key, value?)))
             .collect()
     }
 }
@@ -7684,9 +7554,7 @@ impl Breaker for TransactWriterProducer {
             // item or retry it at the current frontier.
             let writes =
                 match body_decision_at(&body_tile, &pos, &self.write_keys, &self.tap_fields) {
-                    Some((writes, accesses)) => {
-                        Some((self.proposal_writes(writes, &driver_tile, &pos), accesses))
-                    }
+                    Some((writes, accesses)) => Some((self.proposal_writes(writes), accesses)),
                     None => {
                         // No decision at `pos`. If the body is **terminal**, the
                         // decision-body shape is genuinely unsupported (e.g. a reply
@@ -9561,8 +9429,7 @@ mod tests {
 
     /// The shared single-pass fold ([`fold_changelog_key_ascending`]) agrees with
     /// the per-tick oracle at every query tick ([`store_value_at`] for a carry,
-    /// [`store_delta_at`] for a tap) — the invariant the O(N) rewrite of both changelog readers
-    /// rests on. Uses a *sparse* changelog (a key not written at every tick) so the
+    /// [`store_delta_at`] for a tap). Uses a sparse changelog so the
     /// carry-forward vs exact-delta distinction is exercised.
     #[test]
     fn fold_changelog_ascending_matches_per_tick() {
@@ -10663,7 +10530,6 @@ mod tests {
         let before = store_frontier(&tile);
         let key = acct("n");
         let scalar = StoreOutput::Final(key.clone());
-        let changes = StoreOutput::Changes(key.clone());
         let Tile::Store { closures, .. } = &mut tile else {
             panic!("a store tile")
         };
@@ -10673,10 +10539,6 @@ mod tests {
         });
         state.breaker.snapshot = Some(tile.clone());
         assert!(scalar.complete(producer, &state).is_empty());
-        assert_eq!(
-            changes.complete(producer, &state),
-            producer.complete_in_state(&state)
-        );
         let Tile::Store { closures, .. } = &mut tile else {
             unreachable!()
         };
@@ -10686,7 +10548,6 @@ mod tests {
         });
         state.breaker.snapshot = Some(tile);
         assert!(scalar.complete(producer, &state).is_universal());
-        assert!(changes.complete(producer, &state).is_universal());
         assert!(
             StoreOutput::Final(acct("other"))
                 .complete(producer, &state)
@@ -10723,7 +10584,7 @@ mod tests {
         let earlier = cell.write().as_transaction_store().unwrap().outputs();
         drop(reader);
         fan.reopen();
-        let _added = subscribe(StoreOutput::Changes(acct("n")), 1);
+        let _added = subscribe(StoreOutput::Final(acct("other")), 1);
         fan.settle_handover();
         let later = cell.write().as_transaction_store().unwrap().outputs();
         assert_eq!((earlier.len(), later.len()), (3, 4));
@@ -11873,8 +11734,6 @@ mod tests {
         assert_eq!(accounts.values().sum::<i64>(), 300);
     }
 
-    // --- StoreValueStream (projecting the store log to one key's value stream) ---
-
     /// A test source returning a fixed tile on every pull.
     struct FixedSource {
         tiling: Tiling,
@@ -11913,196 +11772,6 @@ mod tests {
             honoring_release(&self.tile, &self.obsolete_guard())
         }
         fn release_impl(&self, _obsolete_guard: TileGuard) {}
-    }
-
-    /// A value stream's release is exact, and goes upstream as released: releasing tick 1 alone
-    /// leaves ticks 0 and 2 to emit and releases tick 1 to the store. A stream that replaces one
-    /// across a reload starts at the release its slot inherits, so after a predecessor released
-    /// `{0}` it emits ticks 1 and 2. A stream that replaces none starts empty: after the only
-    /// other slot released `{0, 2}`, it still emits ticks 0, 1 and 2, which the store holds.
-    #[test]
-    fn a_value_stream_drops_and_forwards_exactly_the_ticks_it_released() {
-        let value_ext = Extent::Base(BaseType::Int);
-        let acc = acct("acc");
-        let mut engine = CommitEngine::new(HashMap::from([(acc.clone(), int(100))]));
-        for value in [60, 30] {
-            let snapshot = engine.watermark().clone();
-            engine.attempt(Proposal {
-                snapshot,
-                reads: HashMap::new(),
-                writes: HashMap::from([(acc.clone(), int(value))]),
-            });
-        }
-        let store_tiling = store_tiling(&["acc"]);
-        let store_tile = engine.render_full_store_tile(&store_tiling);
-        let ticks = |p: &mut Box<dyn TileProducer>| -> Vec<Value> {
-            let Tile::DataFunction { domain, .. } =
-                p.read_in_pipeline(p.tiling().universal_guard())
-            else {
-                panic!("expected a value stream")
-            };
-            (0..domain.len()).map(|i| domain.index_at(i)).collect()
-        };
-        let points = |at: &[u64]| {
-            TileGuard::Function(FunctionGuard::Domain(Predicate::union_all(
-                at.iter()
-                    .map(|&t| Predicate::point(Value::UInt(t)))
-                    .collect(),
-            )))
-        };
-
-        let (spy, _, released) =
-            crate::interpreter::tile_operators::test_helpers::ProjectionSpyOp::new(
-                store_tile.clone(),
-                store_tiling.clone(),
-            );
-        let stream = Arc::new(StoreValueStream::new(
-            Arc::new(spy),
-            acc.clone(),
-            value_ext.clone(),
-            true,
-        ));
-        let g = stream.tiling().universal_guard();
-        let mut p = stream
-            .clone()
-            .subscribe(g, Box::new(|| {}), &mut SubscribeContext::new());
-        assert_eq!(
-            ticks(&mut p),
-            vec![Value::UInt(0), Value::UInt(1), Value::UInt(2)]
-        );
-        p.release(points(&[1]));
-        assert_eq!(ticks(&mut p), vec![Value::UInt(0), Value::UInt(2)]);
-        assert_eq!(
-            *released
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-            vec![points(&[1])]
-        );
-
-        let fan = FanOut::new(Arc::new(FixedSource {
-            tiling: store_tiling,
-            tile: store_tile,
-        }));
-        let mut sched = SubscribeContext::new();
-        let version = Version::default();
-        let first = SlotReader::new(NodeId::fresh());
-        let predecessor = Arc::new(StoreValueStream::new(
-            fan.slot_read_by(first, None, &version),
-            acc.clone(),
-            value_ext.clone(),
-            true,
-        ));
-        let g = predecessor.tiling().universal_guard();
-        let p = predecessor
-            .clone()
-            .subscribe(g, Box::new(|| {}), &mut sched);
-        p.release(points(&[0]));
-        drop(p);
-        fan.reopen();
-        let replacement = SlotReader::new(NodeId::fresh());
-        let resumed = Arc::new(StoreValueStream::new(
-            fan.slot_read_by(replacement, Some(first), &version),
-            acc.clone(),
-            value_ext.clone(),
-            true,
-        ));
-        let g = resumed.tiling().universal_guard();
-        let mut p = resumed.clone().subscribe(g, Box::new(|| {}), &mut sched);
-        assert_eq!(ticks(&mut p), vec![Value::UInt(1), Value::UInt(2)]);
-
-        fan.settle_handover();
-        p.release(points(&[2]));
-        let fresh = Arc::new(StoreValueStream::new(
-            fan.slot_read_by(SlotReader::new(NodeId::fresh()), None, &version),
-            acc,
-            value_ext,
-            true,
-        ));
-        let g = fresh.tiling().universal_guard();
-        let mut p = fresh.subscribe(g, Box::new(|| {}), &mut sched);
-        assert_eq!(
-            ticks(&mut p),
-            vec![Value::UInt(0), Value::UInt(1), Value::UInt(2)],
-            "a stream that replaces none emits every tick the store holds"
-        );
-    }
-
-    /// `StoreValueStream` projects the store's history to `key`'s commit-value
-    /// stream (`Txn ⇀ Value`), observable as it commits — no terminal gate — with
-    /// terminality flowing through from the store. This checks the projection
-    /// (both values visible while still committing) and that `ExtractFinal`
-    /// composes over it once terminal — the mechanism a surface `await_final` read
-    /// compiles to, exercised here at the operator level.
-    #[test]
-    fn store_value_stream_projects_committed_values() {
-        let value_ext = Extent::Base(BaseType::Int);
-        let acc = acct("acc");
-        let mut engine = CommitEngine::new(HashMap::from([(acc.clone(), int(100))]));
-        engine.attempt(Proposal {
-            snapshot: pos(0),
-            reads: HashMap::new(),
-            writes: HashMap::from([(acc.clone(), int(60))]),
-        });
-        let store_tiling = store_tiling(&["acc"]);
-        let mut store_tile = engine.render_full_store_tile(&store_tiling);
-
-        // While committing, the stream is non-terminal but already carries both
-        // the tick-0 init (100) and the committed value (60) — observable now.
-        let stream = Arc::new(StoreValueStream::new(
-            Arc::new(FixedSource {
-                tiling: store_tiling.clone(),
-                tile: store_tile.clone(),
-            }),
-            acc.clone(),
-            value_ext.clone(),
-            true, // carry: hold the committed value forward
-        ));
-        let g = stream.tiling().universal_guard();
-        let mut p =
-            stream
-                .clone()
-                .clone()
-                .subscribe(g, Box::new(|| {}), &mut SubscribeContext::new());
-        let t = p.read_in_pipeline(p.tiling().universal_guard());
-        assert!(!t.is_terminal());
-        let Tile::DataFunction { codomain, .. } = &t else {
-            panic!("expected a value stream")
-        };
-        let cv @ Tile::Scalar(_) = codomain.as_ref() else {
-            panic!("expected scalar codomain")
-        };
-        let vals: Vec<Value> = (0..cv.len()).map(|i| cv.index_at(i)).collect();
-        assert_eq!(vals, vec![int(100), int(60)]);
-
-        // Once the store is terminal, so is the stream — and `ExtractFinal` over
-        // it gives the final value 60 (the latest committed entry).
-        if let Tile::Store { closures, .. } = &mut store_tile {
-            *closures = crate::interpreter::StoreClosures::uniform(true);
-        }
-        let stream = StoreValueStream::new(
-            Arc::new(FixedSource {
-                tiling: store_tiling,
-                tile: store_tile,
-            }),
-            acc.clone(),
-            value_ext.clone(),
-            true, // carry: hold the committed value forward
-        );
-        let default = Box::new(FixedSource {
-            tiling: Tiling::cells(value_ext.clone()),
-            tile: Tile::single(int(100)),
-        });
-        let extract = Arc::new(crate::interpreter::tile_operators::ExtractFinal::new(
-            Arc::new(stream),
-            Arc::new(*default),
-        ));
-        let g = extract.tiling().universal_guard();
-        let mut p = extract
-            .clone()
-            .subscribe(g, Box::new(|| {}), &mut SubscribeContext::new());
-        let t = consume_and_read(&mut p);
-        let cv @ Tile::Scalar(_) = &t else { panic!() };
-        assert_eq!(cv.as_single(), Some(int(60)));
     }
 
     // --- Engine render → step-function fold ---------------------------------
@@ -13766,50 +13435,6 @@ mod tests {
             now.contains(&pos(1)),
             "position 1 was never released by this reader but left the domain: {now:?}"
         );
-    }
-
-    /// A commit store's value stream reads a store whose clock prefix was reclaimed.
-    #[test]
-    fn a_commit_value_stream_reads_a_reclaimed_store() {
-        let acc = acct("acc");
-        let mut engine = CommitEngine::new(HashMap::from([(acc.clone(), int(100))]));
-        for v in [60, 50] {
-            let snap = engine.decided_watermark().unwrap().clone();
-            engine.attempt(Proposal {
-                snapshot: snap,
-                reads: HashMap::new(),
-                writes: HashMap::from([(acc.clone(), int(v))]),
-            });
-        }
-        engine.gc_released_prefix(&pos(1));
-        let store_tiling = store_tiling(&["acc"]);
-        let tile = engine.render_full_store_tile(&store_tiling);
-        let stream = Arc::new(StoreValueStream::new(
-            Arc::new(FixedSource {
-                tiling: store_tiling,
-                tile,
-            }),
-            acc,
-            Extent::Base(BaseType::Int),
-            true,
-        ));
-        let g = stream.tiling().universal_guard();
-        let mut p =
-            stream
-                .clone()
-                .clone()
-                .subscribe(g, Box::new(|| {}), &mut SubscribeContext::new());
-        let tile = p.read_in_pipeline(p.tiling().universal_guard());
-        // Ticks 0 and 1 were reclaimed, so the stream starts at tick 2, where the carry
-        // still folds to the write made there.
-        let Tile::DataFunction {
-            domain, codomain, ..
-        } = &tile
-        else {
-            panic!("a value stream is a collection over the commit clock, got {tile:?}")
-        };
-        assert_eq!(*domain, Box::new(Tile::from_uints(vec![2])));
-        assert_eq!(**codomain, Tile::from_ints(vec![50]));
     }
 
     /// A record seed is the whole value only once each of its collection fields is complete.
