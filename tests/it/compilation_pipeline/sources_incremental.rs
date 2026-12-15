@@ -2424,3 +2424,22 @@ fn a_per_group_filter_over_a_batched_source() {
     );
     assert_eq!(tile, Tile::Scalar(ColumnValue::ints(vec![53])));
 }
+
+/// A fused filter over a source marks the keys it rejects deleted and states them complete
+/// (`Tile::reject_keys`). A map and a field selection after it drop those rows
+/// (`compact_answer`) while the source is still delivering batches.
+#[rstest]
+#[case::map_after("sum([x * 2 for x in source1() if x > 12])", vec![106])]
+#[case::field_after(
+    "sum([r.n for r in [(n=x, ok=x > 12) for x in source1()] if r.ok])",
+    vec![53]
+)]
+#[case::listed("[x * 2 for x in source1() if x > 12]", vec![26, 30, 50])]
+#[timeout(Duration::from_secs(10))]
+fn rejected_rows_flow_through_a_map_over_a_batched_source(
+    #[case] code: &str,
+    #[case] values: Vec<i64>,
+) {
+    let tile = run_in_batches(code, &[(&[(0, 5), (1, 15)], 1), (&[(2, 13), (3, 25)], 3)]);
+    assert_eq!(innermost_ints(&tile), values);
+}

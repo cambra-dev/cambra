@@ -1150,8 +1150,10 @@ impl<S> FilterPredicate<S> {
     }
 
     /// Keep a key aligned with its predicate operands as fields arrive independently.
-    /// Missing operands leave the input's completion statement in force.
-    fn filter_keys(&self, collection: &mut Tile) {
+    /// Missing operands leave the input's completion statement in force. At `level`
+    /// [`CurryLevel::OUTERMOST`] a rejected key is held deleted and stated complete
+    /// ([`Tile::reject_keys`]); beneath it a rejected key is dropped.
+    fn filter_keys(&self, collection: &mut Tile, level: CurryLevel) {
         let Tile::DataFunction {
             domain, codomain, ..
         } = collection
@@ -1184,7 +1186,16 @@ impl<S> FilterPredicate<S> {
             }
         }
         let mask = self.mask(collection.deepest_values());
-        collection.retain_keys(&mask);
+        // An arrived operand never changes, so a rejection is final, and a root collection
+        // states the rejected key complete and holds it deleted (`Tile::reject_keys`). The
+        // consumer's release of that key reaches the input while the key's other fields may
+        // still be pending, and the input drops them. Beneath an enclosing row a statement
+        // names whole paths rather than bare keys, so the rejected key is dropped.
+        if level == CurryLevel::OUTERMOST {
+            collection.reject_keys(&mask);
+        } else {
+            collection.retain_keys(&mask);
+        }
     }
 
     /// One answer per row of `column`, the input's values beneath the masked level. Panics on
@@ -1519,7 +1530,7 @@ impl FilterProducer {
     ) -> Tile {
         let mut input = self.input.get(projection.guard(self.input.tiling()));
         compact_answer(&mut input, || self.input.withheld_guard());
-        predicate.filter_keys(input.values_at_mut(self.level));
+        predicate.filter_keys(input.values_at_mut(self.level), self.level);
         input
     }
 
@@ -4781,11 +4792,18 @@ mod filter_projection_tests {
             assert!(waiting.row_paths_at(1).is_empty());
             assert!(waiting.complete_keys().is_false());
             *next.write().unwrap() = input_at(false);
-            let first = filter.read_in_pipeline(tiling.universal_guard());
+            // The input states nothing complete, so the filter states the key it rejects: a
+            // consumer's `compact_answer` drops key 2 only under that statement.
+            let mut first = filter.read_in_pipeline(tiling.universal_guard());
+            assert!(first.complete_keys().contains(&Value::UInt(2)));
+            let dropped = compact_answer(&mut first, || tiling.empty_guard())
+                .expect("the rejected key is held deleted");
+            assert!(dropped.covers_path(&[Value::UInt(2)]));
             assert_eq!(first.row_paths_at(1), [vec![Value::UInt(1)]]);
             assert!(!first.complete_keys().contains(&Value::UInt(0)));
             *next.write().unwrap() = input_at(true);
-            let later = filter.read_in_pipeline(tiling.universal_guard());
+            let mut later = filter.read_in_pipeline(tiling.universal_guard());
+            compact_answer(&mut later, || tiling.empty_guard());
             assert_eq!(
                 later.row_paths_at(1),
                 [vec![Value::UInt(0)], vec![Value::UInt(1)]]
