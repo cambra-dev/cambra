@@ -144,20 +144,7 @@ impl StmtSite {
 /// marker shapes — lowering guarantees them, so a violation is a compiler
 /// bug, not a user error.
 pub fn run(expr: Expr) -> Expr {
-    // Restore the flat-spine invariant first: inlining a `def`-bodied
-    // borrowing writer at a call site can bury a `MutWrite` under
-    // another `ExprStmt` or inside a `Let`/terminal bound-expression, where
-    // the main `rewrite`/`WriterWalk` would mistake it for a pure value
-    // and drop its mutable-variable advance. `flatten_spine` commutes those shapes back
-    // onto the spine so every mutable effect is a direct `ExprStmt` child.
-    // A write inside a `Case` branch is off the spine too, and its normalization
-    // needs to know whether it is inside a writer body — where the writer walk
-    // merges the `Case` — so it is its own walk rather than an arm of the one
-    // below, and `flatten_spine` carries the same distinction ([`Spine`]).
-    let expr = flatten_spine(
-        push_bindings_into_writing_cases(peel_effectful_outputs(expr)),
-        Spine::OutsideLoops,
-    );
+    let expr = put_writes_on_spines(expr);
     assert_writes_on_spines(&expr, Spine::OutsideLoops);
     let mut declared = Declared::of(&expr);
     let mut out = rewrite(expr, &mut declared);
@@ -203,6 +190,42 @@ pub fn run(expr: Expr) -> Expr {
     out
 }
 
+/// Put every write of a mutable variable, and every feed in a for-loop body, on a statement
+/// spine ([`Spine`]).
+///
+/// Inlining a call to a function that writes its argument leaves the write off the spine: under
+/// the function's output binding, under another statement, or in the value of the binding that
+/// holds the call's result.
+///
+/// ```text
+/// def bump(p: Mut(Int)):
+///     p := p + 1
+///     p * 10
+///
+/// y = bump(&c)     is inlined as     y = (c := c + 1; c * 10)
+///
+///                  and becomes       c := c + 1
+///                                    y = c * 10
+/// ```
+///
+/// `rewrite`, [`WriterWalk`] and `crate::ccl::transact_phase` read a loop's writes off its spine.
+/// A write left in a value is scoped to that value: the statements after the call read the
+/// variable as if the call never wrote it.
+///
+/// A write in one branch of a `Case` cannot move ahead of the `Case`. Its binding moves into the
+/// branches instead ([`push_bindings_into_writing_cases`]), except where a later walk merges the
+/// `Case` where it stands. That depends on whether the `Case` is inside a writer body, so it is a
+/// walk of its own, and [`flatten_spine`] carries the same distinction.
+///
+/// The transaction phase runs this before it compiles `with begin():` blocks, and the letrec
+/// phase runs it first in [`run`].
+pub(crate) fn put_writes_on_spines(expr: Expr) -> Expr {
+    flatten_spine(
+        push_bindings_into_writing_cases(peel_effectful_outputs(expr)),
+        Spine::OutsideLoops,
+    )
+}
+
 /// Replace each `let __output : 𝑇 = body in __output` by `body` where `body`
 /// writes or feeds a variable, or holds a loop ([`opaque_output::output_body`]).
 ///
@@ -212,29 +235,10 @@ pub fn run(expr: Expr) -> Expr {
 /// only: a write left in the definiens is scoped to it and never reaches the
 /// statements after the call. A binding over a `body` with none of the three
 /// stays, since nothing in this phase reads into it.
-fn peel_effectful_outputs(expr: Expr) -> Expr {
-    peel_outputs(expr, &|body| {
-        holds_loop(body) || writes(body) || feeds(body)
-    })
-}
-
-/// [`peel_effectful_outputs`] for the bodies that write an induction variable and no root cell.
-///
-/// The transaction phase reads a loop's accumulator writes off the spine, as this phase does, so
-/// a block that reads an accumulator a loop body writes through an inlined helper
-/// (`add(&total, n)`) needs the write there first. A body that writes a root cell stays under its
-/// binding: the transaction planner reads the call whole.
-pub(crate) fn peel_induction_outputs(expr: Expr) -> Expr {
-    peel_outputs(expr, &|body| {
-        writes_an_induction_variable(body) && !writes_a_root_cell(body)
-    })
-}
-
-/// Replace each `let __output : 𝑇 = body in __output` by `body` where `peels` holds of `body`.
-fn peel_outputs(mut expr: Expr, peels: &dyn Fn(&Expr) -> bool) -> Expr {
-    expr.map_children(|child| peel_outputs(child, peels));
+fn peel_effectful_outputs(mut expr: Expr) -> Expr {
+    expr.map_children(peel_effectful_outputs);
     match opaque_output::output_body(&expr) {
-        Some(body) if peels(body) => opaque_output::peel(expr),
+        Some(body) if holds_loop(body) || writes(body) || feeds(body) => opaque_output::peel(expr),
         _ => expr,
     }
 }
@@ -829,7 +833,7 @@ pub(crate) fn sequence_bound_writes(mut expr: Expr) -> Expr {
 /// block itself, so a write inside a `Case` bound there has to be on a spine
 /// before that walk reaches it. The letrec phase normalizes again through
 /// [`flatten_spine`], because inlining between the two can bury a fresh one.
-pub(crate) fn push_bindings_into_writing_cases(expr: Expr) -> Expr {
+fn push_bindings_into_writing_cases(expr: Expr) -> Expr {
     push_writing_cases(expr, false)
 }
 
@@ -986,9 +990,12 @@ fn flatten_spine(mut e: Expr, spine: Spine) -> Expr {
     // Hoist mutable writes out of a value-position writer body bound by a `Let`
     // (`y = f(c)`). `Spine::performs` fires for a genuine writer body only —
     // one that heads the write, sequences it after siblings, or computes an
-    // intermediate first — never for a pure `Let`.
+    // intermediate first — never for a pure `Let`. A `with begin():` block in value position
+    // stays bound: its writes commit together with its value, and `crate::ccl::transact_phase`
+    // compiles it where it stands.
     if let TypedExprNode::Let { bound_expr, .. } = &e.node
         && spine.performs(bound_expr)
+        && !matches!(bound_expr.node, TypedExprNode::Begin { .. })
         && !(matches!(bound_expr.node, TypedExprNode::Case { .. })
             && (spine == Spine::LoopBody || merges_in_place(bound_expr)))
     {
