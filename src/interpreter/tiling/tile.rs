@@ -1519,9 +1519,9 @@ impl Tile {
     /// incomplete too. A key `keep` leaves out and `withheld` does not name is dropped for
     /// good.
     ///
-    /// The levels below `level` keep their statements. Under a withheld path they speak of
-    /// entries this tile no longer holds, and a consumer releases by the keys it holds
-    /// ([`Self::to_guard`]), so nothing reads them.
+    /// A child can state completion even when the tile holds no parent row. Withholding
+    /// a key removes completion for its descendants at every level beneath `level`, so
+    /// [`Self::to_guard`] leaves those values live.
     pub(crate) fn withhold(&mut self, level: CurryLevel, keep: &[bool], withheld: &[&[Value]]) {
         let regions: Vec<Predicate> = (0..=level.index())
             .map(|depth| {
@@ -1534,6 +1534,15 @@ impl Tile {
             })
             .collect();
         self.unstate_down(&regions);
+        let prefixes = &regions[level.index()];
+        if !prefixes.is_false()
+            && let Tile::DataFunction { codomain, .. } = self.values_at_mut(level)
+        {
+            codomain.state_derived();
+            codomain.map_level_predicates(&mut |below, stated| {
+                stated.minus(&prefixes.descend(below + 1))
+            });
+        }
         self.values_at_mut(level).retain_keys(keep);
     }
 
@@ -10433,6 +10442,31 @@ mod tests {
             "item 4 was the last open one, so row 0 is complete: {cache:?}"
         );
         assert_eq!(cache.unstated_complete_paths(), None, "{cache:?}");
+    }
+
+    #[test]
+    fn withholding_one_row_preserves_derived_completion_in_its_sibling() {
+        let mut children = groups_following(Predicate::True);
+        let Tile::DataFunction { row_starts, .. } = &mut children else {
+            unreachable!("the children form a collection")
+        };
+        *row_starts = vec![0, 1];
+        let mut tile = Tile::data_function(
+            Tile::from_uints(vec![7, 8]),
+            Box::new(children),
+            Predicate::False,
+            BitSet::new(),
+        );
+        tile.withhold(CurryLevel::OUTERMOST, &[true, false], &[&[Value::UInt(8)]]);
+        let complete = tile.completion_at(CurryLevel::new(1));
+        assert!(
+            complete.contains_path(&[Value::UInt(7), Value::UInt(0)]),
+            "the retained row keeps the completion derived from its children"
+        );
+        assert!(
+            !complete.contains_path(&[Value::UInt(8), Value::UInt(1)]),
+            "the withheld row leaves its children open"
+        );
     }
 
     /// A withheld key's prefix is stated incomplete, and the level stops following the level
