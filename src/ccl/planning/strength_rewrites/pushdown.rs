@@ -56,6 +56,17 @@ impl Side {
         matches!(expr.node, Node::Proj(ProjKey::Index(i)) if i == self.index())
     }
 
+    fn input(self, row: &Type) -> Option<&Type> {
+        let Type::Tuple(pair) = row else { return None };
+        let [outer, inner] = pair.as_slice() else {
+            return None;
+        };
+        Some(match self {
+            Self::Outer => outer,
+            Self::Inner => inner,
+        })
+    }
+
     fn replace(self, row: &Type, value: &Type) -> Option<Type> {
         let Type::Tuple(pair) = row else { return None };
         let [outer, inner] = pair.as_slice() else {
@@ -97,6 +108,36 @@ fn zip_arms(argument: &Expr) -> Option<ZipArms<'_>> {
         Node::Record(fields) => Some(ZipArms::Record(fields)),
         _ => None,
     }
+}
+
+fn rebuild_zip(
+    argument: &Expr,
+    ty: Type,
+    mut rewrite: impl FnMut(&Expr) -> Option<Expr>,
+) -> Option<Expr> {
+    let args = match zip_arms(argument)? {
+        ZipArms::Tuple(arms) => typed_tuple(arms.iter().map(rewrite).collect::<Option<_>>()?),
+        ZipArms::Record(fields) => {
+            let fields: Vec<_> = fields
+                .iter()
+                .map(|field| {
+                    Some(RecordEntry::new(
+                        field.label.clone(),
+                        field.label_occurrence.duplicate(),
+                        rewrite(&field.value)?,
+                    ))
+                })
+                .collect::<Option<_>>()?;
+            let ty = Type::Record(
+                fields
+                    .iter()
+                    .map(|field| (field.label.clone(), field.value.ty.clone()))
+                    .collect(),
+            );
+            Expr::new(Node::Record(fields)).with_ty(ty)
+        }
+    };
+    Some(apply_primitive(args, Builtin::Zip, ty))
 }
 
 /// The point-free value transformations that can travel with a group fold. The initial
@@ -169,6 +210,10 @@ fn pushdown_prefix(steps: &[Expr]) -> Option<(&[Expr], &[Expr])> {
             break;
         }
     }
+    scalar_prefix(steps)
+}
+
+fn scalar_prefix(steps: &[Expr]) -> Option<(&[Expr], &[Expr])> {
     steps
         .iter()
         .take_while(|step| scalar_step(step, true))
@@ -178,26 +223,145 @@ fn pushdown_prefix(steps: &[Expr]) -> Option<(&[Expr], &[Expr])> {
         .map(|(i, _)| steps.split_at(i + 1))
 }
 
+/// Retype an eager arm against one component of the pair. Check its first step
+/// before inspecting the suffix, so a nested zip is considered only when the
+/// walk reaches it.
+fn scalar_arm_on_side(e: &Expr, side: Side, input: &Type, saw_read: &mut bool) -> Option<Expr> {
+    let (head, tail) = match &e.node {
+        Node::Compose(steps) => steps.split_first()?,
+        _ => (e, &[][..]),
+    };
+    let reads = side.reads(head);
+    if !reads
+        && !matches!(&head.node, Node::Apply { argument, function }
+            if is_builtin(function, Builtin::Const) && matches!(argument.node, Node::Lit(_)))
+    {
+        return None;
+    }
+    if !scalar_step(e, true) {
+        return None;
+    }
+    let fun = quantified_body(&e.ty);
+    let head_fun = quantified_body(&head.ty);
+    let head_result = head_fun.codomain()?;
+    let head_ty = regeneralized(
+        &head.ty,
+        Type::fun_like(head_fun, input.clone(), head_result.clone()),
+    );
+    let head = match &head.node {
+        Node::Proj(_) if head_result == *input => {
+            *saw_read = true;
+            crate::ccl::lambda_elim::id().with_ty(head_ty)
+        }
+        Node::Apply { argument, .. } => {
+            apply_primitive(argument.as_ref().duplicate(), Builtin::Const, head_ty)
+        }
+        _ => return None,
+    };
+    if tail.is_empty() {
+        return Some(head);
+    }
+    let ty = regeneralized(&e.ty, Type::fun_like(fun, input.clone(), fun.codomain()?));
+    Some(compose(
+        std::iter::once(head).chain(tail.iter().map(Duplicate::duplicate)),
+        ty,
+    ))
+}
+
+/// A projected prefix excludes its opening projection. A zip prefix includes
+/// the zip because its arms contain the projections from the pair.
+#[derive(Clone, Copy, PartialEq)]
+enum Read<'a> {
+    Projected(&'a [Expr]),
+    Zipped(&'a [Expr]),
+}
+
+impl<'a> Read<'a> {
+    fn split(side: Side, steps: &'a [Expr]) -> Option<(Self, &'a [Expr])> {
+        let (head, rest) = steps.split_first()?;
+        if side.reads(head) {
+            let (prefix, tail) = pushdown_prefix(rest)?;
+            return Some((Self::Projected(prefix), tail));
+        }
+        if !matches!(&head.node, Node::Apply { function, .. } if is_builtin(function, Builtin::Zip))
+        {
+            return None;
+        }
+        let (prefix, tail) = scalar_prefix(rest)?;
+        Some((Self::Zipped(&steps[..=prefix.len()]), tail))
+    }
+
+    fn steps(self) -> &'a [Expr] {
+        match self {
+            Self::Projected(steps) | Self::Zipped(steps) => steps,
+        }
+    }
+
+    fn moved(self, side: Side) -> Option<Expr> {
+        let (head, tail) = self.steps().split_first()?;
+        let head = match self {
+            Self::Projected(_) => head.duplicate(),
+            Self::Zipped(_) => {
+                let Node::Apply { argument, .. } = &head.node else {
+                    return None;
+                };
+                let fun = quantified_body(&head.ty);
+                if !is_pure_non_dependent(head) {
+                    return None;
+                }
+                let pair = fun.domain()?;
+                let input = side.input(&pair)?;
+                if !free_params(input).is_empty()
+                    || crate::ccl::ty::has_free_witness_ref(input, &[])
+                {
+                    return None;
+                }
+                let ty = regeneralized(
+                    &head.ty,
+                    Type::fun_like(fun, input.clone(), fun.codomain()?),
+                );
+                let mut saw_read = false;
+                let moved = rebuild_zip(argument, ty, |arm| {
+                    scalar_arm_on_side(arm, side, input, &mut saw_read)
+                })?;
+                if !saw_read {
+                    return None;
+                }
+                moved
+            }
+        };
+        let Some(last) = tail.last() else {
+            return Some(head);
+        };
+        let ty = yielding(&head.ty, last.ty.codomain()?)?;
+        Some(compose(
+            std::iter::once(head).chain(tail.iter().map(Duplicate::duplicate)),
+            ty,
+        ))
+    }
+}
+
 /// Distinct one-sided chains used in eager arms of the body.
 struct Reads<'a> {
     side: Side,
-    chains: Vec<&'a [Expr]>,
+    chains: Vec<(Read<'a>, Expr)>,
 }
 
 impl<'a> Reads<'a> {
     fn collect(&mut self, body: &'a Expr) {
         match &body.node {
             Node::Compose(steps) => {
-                if let Some((head, rest)) = steps.split_first() {
-                    if self.side.reads(head) {
-                        if let Some((read, _)) = pushdown_prefix(rest)
-                            && self.position(read).is_none()
-                        {
-                            self.chains.push(read);
-                        }
-                    } else {
-                        self.collect(head);
+                if let Some((read, _)) = Read::split(self.side, steps) {
+                    if self.position(read).is_some() {
+                        return;
                     }
+                    if let Some(moved) = read.moved(self.side) {
+                        self.chains.push((read, moved));
+                        return;
+                    }
+                }
+                if let Some(head) = steps.first() {
+                    self.collect(head);
                 }
             }
             Node::Apply { argument, function } if is_builtin(function, Builtin::Zip) => {
@@ -209,23 +373,12 @@ impl<'a> Reads<'a> {
         }
     }
 
-    fn position(&self, read: &[Expr]) -> Option<usize> {
-        self.chains.iter().position(|other| *other == read)
+    fn position(&self, read: Read<'_>) -> Option<usize> {
+        self.chains.iter().position(|(other, _)| *other == read)
     }
 
     fn morphism(&self) -> Option<Expr> {
-        let mut arms = Vec::new();
-        for &read in &self.chains {
-            let arm = match read {
-                [fold] => fold.duplicate(),
-                [first, .., fold] => {
-                    let ty = yielding(&first.ty, fold.ty.codomain()?)?;
-                    compose(read.iter().map(Duplicate::duplicate), ty)
-                }
-                [] => return None,
-            };
-            arms.push(arm);
-        }
+        let mut arms: Vec<_> = self.chains.iter().map(|(_, arm)| arm.duplicate()).collect();
         if arms.len() == 1 {
             return arms.pop();
         }
@@ -262,9 +415,9 @@ fn residual(e: &Expr, reads: &Reads, value: &Type) -> Option<Expr> {
         }
         Node::Compose(steps) => {
             let (head, rest) = steps.split_first()?;
-            let (head, tail) = if reads.side.reads(head) {
-                let (read, tail) = pushdown_prefix(rest)?;
-                let position = reads.position(read)?;
+            let selected = Read::split(reads.side, steps)
+                .and_then(|(read, tail)| Some((read, tail, reads.position(read)?)));
+            let (head, tail) = if let Some((read, tail, position)) = selected {
                 let field_ty = quantified_body(&head.ty);
                 if is_dependent(field_ty) {
                     return None;
@@ -274,7 +427,7 @@ fn residual(e: &Expr, reads: &Reads, value: &Type) -> Option<Expr> {
                     &head.ty,
                     Type::fun_like(field_ty, field_domain, value.clone()),
                 ));
-                let leaf = read.last()?.ty.codomain()?;
+                let leaf = read.steps().last()?.ty.codomain()?;
                 let project = match reads.chains.len() {
                     1 => field,
                     _ => Expr::compose(vec![
@@ -296,27 +449,7 @@ fn residual(e: &Expr, reads: &Reads, value: &Type) -> Option<Expr> {
             ))
         }
         Node::Apply { argument, function } if is_builtin(function, Builtin::Zip) => {
-            let args = match zip_arms(argument)? {
-                ZipArms::Tuple(arms) => typed_tuple(
-                    arms.iter()
-                        .map(|arm| residual(arm, reads, value))
-                        .collect::<Option<_>>()?,
-                ),
-                ZipArms::Record(fields) => {
-                    let mut fields: Vec<_> = fields.iter().map(Duplicate::duplicate).collect();
-                    for field in &mut fields {
-                        field.value = residual(&field.value, reads, value)?;
-                    }
-                    let ty = Type::Record(
-                        fields
-                            .iter()
-                            .map(|f| (f.label.clone(), f.value.ty.clone()))
-                            .collect(),
-                    );
-                    Expr::new(Node::Record(fields)).with_ty(ty)
-                }
-            };
-            Some(apply_primitive(args, Builtin::Zip, retyped))
+            rebuild_zip(argument, retyped, |arm| residual(arm, reads, value))
         }
         Node::Apply { argument, function } if is_builtin(function, Builtin::Const) => Some(
             apply_primitive(argument.as_ref().duplicate(), Builtin::Const, retyped),
