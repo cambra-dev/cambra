@@ -1053,6 +1053,15 @@ They do not justify a transformation by erasing its predicates first. A pass tha
 refined type must leave the node reconstructable under the checking rules; see
 [Refinements on the lattice](#refinements-on-the-lattice).
 
+A node that is a term ([`smt::is_term`](../infer/solver/smt.rs)) is reconciled as the value it
+computes. Where the recorded type is refined, the reconstructed type is refined to equal the term,
+field by field through a record or tuple built in place (`smt::equal_to_term`), and a read of a
+component of a literal is read as that component's term. A record copy's record is recorded at the
+receiver's refined type and its fields are reads of the copied records, so its reconciliation
+proves the receiver's refinements from theirs
+([A record copy is answered off the table](#a-record-copy-is-answered-off-the-table)). Inference's
+own checks compare a term's type only.
+
 Post-planning checks use structural predicate equality. Semantic entailment at that stage requires
 an SMT encoding for point-free expressions.
 
@@ -5106,8 +5115,16 @@ whose state an obligation records as it records the collection rule's.
 - **A requirement may name a record.** `requires Replaces(C, {port: Int})` keeps the record operand
   (`expand_requirement`), and a record reaching an obligation that such an assumption answers is
   narrowed as a product is (`narrow_product`).
-- **A record refined as a whole is refused at the receiver**, and as `appending`'s argument, as not
-  compiled yet. The copy is built field by field and states no refinement of the whole.
+- **A copy keeps whole-record refinements.** `appending`'s `Output` is refined by the whole-record
+  refinements of both operands, restated over its record type
+  (`record_refinements::appended_refinements`). A refinement that reads its record other than
+  through the record's fields is refused as not compiled yet, since it states something else of a
+  record with more fields. `replacing` checks the receiver's whole-record refinements of the copy
+  once both operands resolve (`check_resolved_copy`). The check binds `𝑟` and `𝑠` at the operands'
+  types, refines each field of the copy's record type to equal its read `𝑟.𝑙` or `𝑠.𝑙`, and
+  requires that type below the receiver's (`record_refinements::replaced_copy`). The argument's
+  fields are known to the check by their types, so `𝑟.replacing(cost=𝑟.cost - 1)` is refused even
+  where `price >= cost` holds of `𝑟`.
 - **Coalescing builds the copy.** A call the record rule answers becomes
   `args(r, s) ▷ λ (𝑎, 𝑏) → (𝑙₁: 𝑏.𝑙₁, …, 𝑙ₙ: 𝑎.𝑙ₙ)` (`build_record_copy`). Each label of the call's
   result type is read from `𝑏` where the argument's type has it, and from `𝑎` otherwise. A field a

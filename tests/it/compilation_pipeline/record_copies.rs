@@ -370,28 +370,182 @@ fn refuses_a_copy(#[case] code: &str, #[case] message: &str) {
     check_compile_error(code, message);
 }
 
-/// A record refined as a whole is refused as the receiver: the copy is built from its fields,
-/// and the refinement is a fact about all of them that the built record does not state
-/// (`docs/chl-spec.md`, "Replacing and appending fields").
+const REFINED: &str = indoc! {r#"
+    Pos = {{a: Int, b: Int} where _.a > 0 and _.b > 0}
+    Item = {{price: Int, cost: Int} where _.price >= _.cost}
+"#};
+
+/// `REFINED` followed by `body`.
+fn with_refined(body: &str) -> String {
+    format!("{}\n{body}", REFINED.trim_end())
+}
+
+/// A copy keeps whole-record refinements. `replacing` checks the receiver's of the copy at the
+/// call, each kept field known as the receiver's and each replaced field as the argument's.
+/// `appending` holds the fields of both records unchanged, so the refinements of both hold of it,
+/// and an appended field keeps its own (`docs/chl-spec.md`, "Replacing and appending fields").
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-#[case::replacing(
-    "item.replacing(price=4)",
-    "`.replacing(…)` of `{{price: Int, cost: Int} | __elem.price >= __elem.cost}`, a record refined as a whole, is not compiled yet"
+#[case::replacing_proven_by_the_new_value(
+    indoc! {"
+        def f(p: Pos) => Pos:
+            p.replacing(b=7)
+        f((a=1, b=2)).b
+    "},
+    Value::int(7),
 )]
-#[case::appending(
-    r#"item.appending(note="n")"#,
-    "`.appending(…)` of `{{price: Int, cost: Int} | __elem.price >= __elem.cost}`, a record refined as a whole, is not compiled yet"
+#[case::replacing_proven_by_the_arguments_refinement(
+    indoc! {"
+        def f(p: Pos, n: {Int where _ > 0}) => Pos:
+            p.replacing(b=n)
+        f((a=1, b=2), 5).b
+    "},
+    Value::int(5),
+)]
+#[case::replacing_proven_by_the_receivers_refinement(
+    indoc! {"
+        def f(i: {Item where _.price >= 0}) => Item:
+            i.replacing(cost=0)
+        f((price=10, cost=4)).cost
+    "},
+    Value::int(0),
+)]
+#[case::replacing_a_field_no_refinement_reads(
+    indoc! {r#"
+        Named = {{price: Int, cost: Int, name: String} where _.price >= _.cost}
+        def f(i: Named) => Named:
+            i.replacing(name="b")
+        f((price=10, cost=4, name="a")).price
+    "#},
+    Value::int(10),
+)]
+#[case::appending_keeps_the_receivers_refinement(
+    indoc! {r#"
+        def f(i: Item) => Item:
+            i.appending(note="n")
+        f((price=10, cost=4)).price
+    "#},
+    Value::int(10),
+)]
+#[case::appending_keeps_an_appended_fields_refinement(
+    indoc! {"
+        def f(i: Item, n: {Int where _ > 0}) => {Int where _ > 0}:
+            i.appending(qty=n).qty
+        f((price=10, cost=4), 3)
+    "},
+    Value::int(3),
+)]
+#[case::appending_keeps_the_arguments_refinement(
+    indoc! {"
+        Range = {{lo: Int, hi: Int} where _.lo <= _.hi}
+        def f(i: Item, s: Range) => Range:
+            i.appending(s)
+        f((price=10, cost=4), (lo=1, hi=2)).lo
+    "},
+    Value::int(1),
+)]
+#[case::appending_keeps_the_refinements_of_both(
+    indoc! {"
+        Range = {{lo: Int, hi: Int} where _.lo <= _.hi}
+        Both = {{price: Int, cost: Int, lo: Int, hi: Int} where _.price >= _.cost and _.lo <= _.hi}
+        def f(i: Item, s: Range) => Both:
+            i.appending(s)
+        f((price=10, cost=4), (lo=1, hi=2)).hi
+    "},
+    Value::int(2),
+)]
+#[case::over_a_joined_receiver(
+    indoc! {r#"
+        x: Item = (price=10, cost=4)
+        y: Item = (price=8, cost=8)
+        c = x if True else y
+        c.appending(note="n").price
+    "#},
+    Value::int(10),
+)]
+fn copies_a_record_refined_as_a_whole(#[case] body: &str, #[case] expected: Value) {
+    check_scalar(&with_refined(body), expected);
+}
+
+/// `replacing` is refused where the receiver's whole-record refinements are not proven of the
+/// copy, and `appending` states nothing its operands' types do not.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::a_value_that_breaks_it(
+    indoc! {"
+        p: Pos = (a=1, b=2)
+        p.replacing(b=0).b
+    "},
+    "`.replacing(…)` keeps its receiver's type `{{a: Int, b: Int} where _.a > 0 and _.b > 0}`, \
+     and its refinement is not proven of the copy with the fields of `{b: {Int where _ == 0}}`"
+)]
+#[case::a_value_not_known_to_keep_it(
+    indoc! {"
+        def f(i: Item) => Int:
+            i.replacing(price=7).price
+        f((price=10, cost=4))
+    "},
+    "`.replacing(…)` keeps its receiver's type `{{cost: Int, price: Int} where _.price >= \
+     _.cost}`, and its refinement is not proven of the copy with the fields of `{price: {Int \
+     where _ == 7}}`"
+)]
+#[case::swapped_fields(
+    indoc! {"
+        def f(i: Item) => Int:
+            i.replacing(price=i.cost, cost=i.price).price
+        f((price=10, cost=4))
+    "},
+    "and its refinement is not proven of the copy"
+)]
+#[case::appending_a_record_without_the_refinement(
+    indoc! {"
+        Range = {{lo: Int, hi: Int} where _.lo <= _.hi}
+        def f(i: Item, s: {lo: Int, hi: Int}) => Range:
+            i.appending(s)
+        f((price=10, cost=4), (lo=1, hi=2)).lo
+    "},
+    "Annotation mismatch: annotated as {{lo: Int, hi: Int} where _.lo <= _.hi}"
 )]
 fn refuses_a_copy_of_a_record_refined_as_a_whole(#[case] body: &str, #[case] message: &str) {
-    let code = format!(
-        "{}{body}",
-        indoc! {"
-            Item = {{price: Int, cost: Int} where _.price >= _.cost}
-            item: Item = (price=5, cost=3)
-        "}
+    check_compile_error(&with_refined(body), message);
+}
+
+/// A replaced field's value is known to the check by its type, not by the expression that
+/// computed it, so `price >= cost > cost - 1` is not proven, and the copy is refused. Once a
+/// check reads a value through the expression that computed it, this returns `3` and the
+/// `should_panic` comes off.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[should_panic(
+    expected = "and its refinement is not proven of the copy with the fields of `{cost: Int}`"
+)]
+fn replaces_a_field_with_a_value_computed_from_the_receiver() {
+    check_scalar(
+        &with_refined(indoc! {"
+            def f(i: Item) => Item:
+                i.replacing(cost=i.cost - 1)
+            f((price=10, cost=4)).cost
+        "}),
+        Value::int(3),
     );
-    check_compile_error(&code, message);
+}
+
+/// A requirement's record loses its fields' refinements where a use's obligation is checked:
+/// the argument's field reaches the check as `Int`, which is not below `{Int where _ >= 0}`.
+/// Once the obligation keeps them, this returns `0` and the `should_panic` comes off.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[should_panic(expected = "expected {Int where _ >= 0}, found Int")]
+fn a_requirements_record_keeps_its_field_refinements() {
+    check_scalar(
+        indoc! {"
+            def zero(C, i: C) => C requires Replaces(C, {cost: {Int where _ == 0}}):
+                i.replacing(cost=0)
+            i: {cost: {Int where _ >= 0}} = (cost=4)
+            zero(i).cost
+        "},
+        Value::int(0),
+    );
 }
 
 #[rstest]

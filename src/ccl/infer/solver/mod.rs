@@ -50,6 +50,7 @@ pub(crate) mod containment;
 pub mod display;
 pub mod held;
 mod levels;
+mod record_refinements;
 pub mod scheme;
 pub mod simplify_type;
 pub mod smt;

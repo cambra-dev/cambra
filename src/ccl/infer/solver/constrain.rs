@@ -244,6 +244,15 @@ pub enum ConstrainError {
         /// The receiver's record, as it reached the call.
         receiver: Type,
     },
+    /// `r.replacing(s)` where a refinement of `r`'s record as a whole, which the copy keeps, is
+    /// not proven of the copy with the fields of `s` (`docs/chl-spec.md`, "Replacing and appending
+    /// fields").
+    CopyRefinement {
+        /// The receiver's type, refinements included.
+        receiver: Box<Type>,
+        /// The argument's type.
+        argument: Box<Type>,
+    },
     /// The SMT solver answered `unknown` for a refinement edge, so the entailment is
     /// neither proven nor refuted ([`Entailment::NotProven`]).
     NotProven {

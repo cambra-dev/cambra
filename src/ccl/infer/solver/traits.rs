@@ -89,6 +89,7 @@ use crate::ccl::{
 };
 
 use super::constrain::{ConstrainCache, ConstrainError, constrain_subtype, constrain_subtype_in};
+use super::record_refinements;
 use crate::ccl::Duplicate;
 
 /// A trait: a named requirement on types, together with any types it associates
@@ -153,6 +154,15 @@ pub enum StructuralReading {
     /// Two records satisfy the trait by their labels, and the compiler supplies its function
     /// (`docs/chl-spec.md`, "Replacing and appending fields"): `Replaces` and `Appends`.
     Records(RecordCopy),
+}
+
+/// The refusal of a copy that reads `record`, a record with a refinement that reads it other than
+/// through its fields, which the copy's type cannot restate over the copy's fields.
+fn unrestated(copy: RecordCopy, record: &Type) -> ConstrainError {
+    ConstrainError::NotCompiledYet(format!(
+        "`.{}(…)` over `{record}`, whose refinement reads the record other than through its fields,",
+        copy.function()
+    ))
 }
 
 /// What a copy of a record does with the fields of a second record
@@ -3574,8 +3584,9 @@ impl TraitObligation {
     /// and the argument's fields are checked against the receiver's resolved type
     /// ([`check_resolved_copy`](Self::check_resolved_copy)). No edge runs from the argument's
     /// fields into the receiver's variable, which would join them into the receiver's type that
-    /// `replacing` keeps. An assumption stating the record answers it instead, as it answers any
-    /// product.
+    /// `replacing` keeps. Each record is kept as it arrived, refinements included, since a copy
+    /// keeps the refinements of the records it copies. An assumption stating the record answers
+    /// it instead, as it answers any product.
     fn narrow_record(
         self: &Rc<Self>,
         solver: &mut Solver,
@@ -3601,14 +3612,6 @@ impl TraitObligation {
         ) {
             return self.reject(pos, contribution);
         }
-        // The copy is built from the fields its type names, and a refinement of the record as a
-        // whole is a fact about all of them, which the built record does not state.
-        if !matches!(contribution, Type::Record(_)) && (pos == 0 || copy == RecordCopy::Appending) {
-            return Err(ConstrainError::NotCompiledYet(format!(
-                "`.{}(…)` of `{contribution}`, a record refined as a whole,",
-                copy.function()
-            )));
-        }
         self.assumptions
             .borrow_mut()
             .retain(|a| a.args.get(pos as usize) == Some(&stated));
@@ -3620,7 +3623,7 @@ impl TraitObligation {
         let others: Vec<Type> = {
             let records = self.records.borrow();
             // The same record delivered twice, through a variable and its copy, is checked once.
-            if records.iter().any(|(p, r)| *p == pos && *r == record) {
+            if records.iter().any(|(p, r)| *p == pos && r == contribution) {
                 return Ok(());
             }
             records
@@ -3629,12 +3632,12 @@ impl TraitObligation {
                 .map(|(_, r)| r.clone())
                 .collect()
         };
-        self.records.borrow_mut().push((pos, record.clone()));
+        self.records.borrow_mut().push((pos, contribution.clone()));
         for other in others {
             let (a, b) = if pos == 0 {
-                (&record, &other)
+                (contribution, &other)
             } else {
-                (&other, &record)
+                (&other, contribution)
             };
             self.copy_records(solver, copy, a, b, cache)?;
         }
@@ -3643,7 +3646,8 @@ impl TraitObligation {
 
     /// Relate the receiver's record `a` and the argument's `b` as `copy` does: for replacing,
     /// check that each label of `b` is one of `a`'s; for appending, bound `Output` below by `a`'s
-    /// fields beside `b`'s.
+    /// fields beside `b`'s, refined by the whole-record refinements of both
+    /// ([`record_refinements::appended_refinements`]).
     ///
     /// The receiver's type is the join of the records reaching it, which has the labels they
     /// share. A label of `b` is therefore one of the receiver's type exactly when it is one of
@@ -3659,7 +3663,9 @@ impl TraitObligation {
         b: &Type,
         cache: &mut ConstrainCache,
     ) -> Result<(), ConstrainError> {
-        let (Type::Record(a_fields), Type::Record(b_fields)) = (a, b) else {
+        let (Type::Record(a_fields), Type::Record(b_fields)) =
+            (a.peel_refinements(), b.peel_refinements())
+        else {
             unreachable!("the record rule pairs records, got {a} and {b}")
         };
         match copy {
@@ -3668,7 +3674,7 @@ impl TraitObligation {
                 Err(label) => Err(ConstrainError::RecordLabel {
                     copy,
                     label: label.clone(),
-                    receiver: a.clone(),
+                    receiver: a.peel_refinements().clone(),
                 }),
             },
             RecordCopy::Appending => {
@@ -3681,6 +3687,9 @@ impl TraitObligation {
                     .iter()
                     .filter(|(label, _)| b_fields.iter().all(|(l, _)| l != label));
                 let both = Type::record(kept.chain(b_fields).cloned().collect()).canonical();
+                let refinements = record_refinements::appended_refinements(a, b, &both)
+                    .map_err(|record| unrestated(copy, record))?;
+                let both = Type::refined(both, refinements);
                 let output = self
                     .assoc
                     .iter()
@@ -3835,7 +3844,16 @@ impl TraitObligation {
             // does not hold, so the fallback proves what the two predicates state alone.
             constrain_subtype_in(solver, field, below, cache, &super::smt::NoScope)?;
         }
-        Ok(())
+        // The copy has the receiver's type, so its whole-record refinements are checked of the
+        // copy, each field known as the read it copies.
+        match record_refinements::replaced_copy(&receiver, &argument) {
+            None => Ok(()),
+            Some((copy, scope)) => constrain_subtype_in(solver, &copy, &receiver, cache, &scope)
+                .map_err(|_| ConstrainError::CopyRefinement {
+                    receiver: Box::new(receiver.clone()),
+                    argument: Box::new(argument.clone()),
+                }),
+        }
     }
 
     /// Independent argument deliveries cannot compare two occurrences of one head parameter.

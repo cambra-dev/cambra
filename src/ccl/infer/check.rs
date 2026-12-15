@@ -1352,7 +1352,13 @@ fn check_node_rule(expr: &mut Expr, ctx: &mut CheckCtx) -> Result<Type, LocatedI
         // it builds — a Σ-headed chain is a Σ, a predicate over a witness-domained
         // collection is a collection over that witness — so neither side names an index its
         // own type does not bind.
-        ctx.require_sub(&ty, &expr.ty, &|| format!("type of {}", symbolic(expr)))?;
+        // A node that is a term is the value it computes, so a recorded refinement is checked
+        // of that term: a record copy's fields are reads of the records it copies
+        // (`docs/chl-spec.md`, "Replacing and appending fields").
+        let derived = crate::ccl::infer::solver::smt::equal_to_term(expr, &ty, &expr.ty);
+        ctx.require_sub(&derived, &expr.ty, &|| {
+            format!("type of {}", symbolic(expr))
+        })?;
         // A generic derivation meets the type the node states as an instance of it, and the
         // node is that instance to what reads it (`src/ccl/design/type-parameters.md`, "Generalized
         // types").

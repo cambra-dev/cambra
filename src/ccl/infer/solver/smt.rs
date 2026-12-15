@@ -690,6 +690,83 @@ pub(crate) fn equal_to(term: &TypedExpr) -> Refinement {
     Refinement::born(std::rc::Rc::new(predicate))
 }
 
+/// `ty`, the type of `term`, refined to equal `term` where `demand` refines it, for checking
+/// `term` against `demand`: the check then reads `term`'s value as the term, and what the scope
+/// states of the paths it reads holds of it. A record or tuple built in place is refined field by
+/// field, each field by its own term, which the encoding assumes of a read of that field. A term
+/// [`is_term`] does not admit leaves `ty` as it is. So does a position `demand` leaves to a
+/// variable, which would take the term as a bound.
+pub(crate) fn equal_to_term(term: &TypedExpr, ty: &Type, demand: &Type) -> Type {
+    equal_to_term_under(term, ty, demand, false)
+}
+
+fn equal_to_term_under(term: &TypedExpr, ty: &Type, demand: &Type, refined_above: bool) -> Type {
+    let term = read_through_literals(term);
+    let refined = refined_above || !demand.refinements().is_empty();
+    let demand_base = demand.peel_refinements();
+    if !refined
+        || matches!(
+            demand_base,
+            Type::Infer(_) | Type::Hole | Type::BoundedHole(_)
+        )
+    {
+        return ty.clone();
+    }
+    let rewrap = |base: Type| Type::refined(base, ty.refinements().iter().cloned().collect());
+    match (&term.node, ty.peel_refinements(), demand_base) {
+        (TypedExprNode::Record(entries), Type::Record(fields), Type::Record(demanded)) => {
+            rewrap(Type::Record(
+                fields
+                    .iter()
+                    .map(|(label, field)| {
+                        let entry = entries.iter().find(|e| &e.label == label);
+                        let at = demanded.iter().find(|(l, _)| l == label);
+                        let field = match (entry, at) {
+                            (Some(entry), Some((_, at))) => {
+                                equal_to_term_under(&entry.value, field, at, refined)
+                            }
+                            _ => field.clone(),
+                        };
+                        (label.clone(), field)
+                    })
+                    .collect(),
+            ))
+        }
+        (TypedExprNode::Tuple(elems), Type::Tuple(tys), Type::Tuple(demanded))
+            if elems.len() == tys.len() && tys.len() == demanded.len() =>
+        {
+            rewrap(Type::Tuple(
+                elems
+                    .iter()
+                    .zip(tys)
+                    .zip(demanded)
+                    .map(|((e, t), d)| equal_to_term_under(e, t, d, refined))
+                    .collect(),
+            ))
+        }
+        (TypedExprNode::Record(_) | TypedExprNode::Tuple(_), _, _) => ty.clone(),
+        _ if is_term(term) => {
+            let mut term = term.clone_preserving_ids();
+            term.ty = ty.peel_refinements().clone();
+            Type::refined_one(ty.clone(), equal_to(&term))
+        }
+        _ => ty.clone(),
+    }
+}
+
+/// `term` with each read of a component of a tuple or record literal replaced by that component's
+/// term, outermost first: `(a: 1, b: 2).a` is `1`. Inlining leaves such reads where a function
+/// read a field of its parameter.
+fn read_through_literals(term: &TypedExpr) -> &TypedExpr {
+    if let TypedExprNode::Apply { function, argument } = &term.node
+        && let TypedExprNode::Proj(key) = &function.node
+        && let Some(component) = literal_component(read_through_literals(argument), key)
+    {
+        return read_through_literals(component);
+    }
+    term
+}
+
 /// The type at `key` of a product, a nominal value or a closed variant, or `None` when `ty`
 /// carries no such read. A refinement layer states a fact about the value as a whole and addresses no part
 /// of it, so the walk peels through it.

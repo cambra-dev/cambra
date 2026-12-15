@@ -525,6 +525,10 @@ pub(super) fn map_constrain_err(
             label: label.to_string(),
             receiver: Box::new(coalesce_for_error(solver, &receiver)),
         },
+        ConstrainError::CopyRefinement { receiver, argument } => InferError::CopyRefinement {
+            receiver: Box::new(coalesce_for_error(solver, &receiver)),
+            argument: Box::new(coalesce_for_error(solver, &argument)),
+        },
         ConstrainError::NoTraitInstance {
             trait_,
             position,

@@ -1579,11 +1579,9 @@ tagged = defaults.appending(region="eu")          # {host: String, port: Int, re
   the fields of both, each at its own type.
 - **A field is replaced whole.** Labels are compared one level deep: after
   `r: {a: {x: Int, y: Int}} = …`, `r.replacing(a=(x=3))` is an error, since `{x: Int@3}` lacks `y`.
-- **A copy keeps whole-record refinements.** **[Decided]**: for `replacing`, 𝐴's whole-record
-  refinements are checked on the result. For `appending`, `Output` has the whole-record
-  refinements of both 𝐴 and 𝐵: each reads only its own record's fields, which the copy holds
-  unchanged. The compiler refuses a copy whose receiver, or whose `appending` argument, has a
-  whole-record refinement.
+- **A copy keeps whole-record refinements.** For `replacing`, 𝐴's whole-record refinements are
+  checked on the result. For `appending`, `Output` has the whole-record refinements of both 𝐴 and
+  𝐵: each reads only its own record's fields, which the copy holds unchanged.
 - **A copy holds only the fields its type names.** A field that `r` or `s` holds beyond its type is
   not copied.
 - **Unit and tuples are not records.** `()` is a value of the base type `{}`
