@@ -469,14 +469,27 @@ fn filtered_progress_on_an_open_source_survives_without_a_tick(#[values(false, t
             source.set_yield_predicate(decided.clone());
         }
         targets.run_with_workers(1, 1, &mut PauseAtOnce).unwrap();
-        let mut cut = capture(&root, &previous_parts);
-        previous_parts = cut.parts.clone();
-        if let Some(writer) = &gated {
+        let cut = if let Some(writer) = &gated {
+            // The bound committer owns the delta stream. A second capture
+            // would drain pending deletions without writing them to its file.
             let stored = writer.crashed().open(1127).unwrap();
-            for (i, part) in cut.parts.iter_mut().enumerate() {
-                *part = saved(&stored, i);
+            let root = root.read().unwrap();
+            let reader = &**root.as_ref().unwrap();
+            let mut graph = Graph::default();
+            graph.walk(reader);
+            Cut {
+                parts: (0..=graph.handles.len())
+                    .map(|i| saved(&stored, i))
+                    .collect(),
+                answer: at_reply(reader, &mut |p| read(p)),
+                sink_input: read(reader),
+                sink_release: reader.obsolete_guard(),
             }
-        }
+        } else {
+            let cut = capture(&root, &previous_parts);
+            previous_parts = cut.parts.clone();
+            cut
+        };
         let got = cut.answer.level_statement();
         assert!(
             decided.minus(&got).is_false() && got.minus(&decided).is_false(),
