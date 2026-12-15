@@ -5877,11 +5877,11 @@ fn strength_over_at(
         let enclosing = ctx.level.replace(CurryLevel::OUTERMOST);
         let collections = convert_chain(tail, Some(collection), ctx);
         ctx.level = enclosing;
-        (input, collections?, InnerSide::Broadcast)
+        (input, collections?, InnerSide::CrossProduct)
     } else {
         let fan_out = Arc::new(FanOut::new(Arc::new(Memo::new(input))));
         let collections = convert_impl(source, Some(fan_out.slot()), ctx)?;
-        (fan_out.slot(), collections, InnerSide::PerRow)
+        (fan_out.slot(), collections, InnerSide::RowAligned)
     };
     let rows = match part {
         Some(part) => convert_impl(part, Some(row_input), ctx)?,
