@@ -301,40 +301,22 @@ impl TileOperator for Zip {
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
-        // Beneath rows each arm is one field of the pair, so a region of an arm names that field
-        // of the rows it reaches and nothing of another arm's. At the
-        // outermost level the pair is one record, whose regions widen.
-        let beneath_rows = self.level != CurryLevel::OUTERMOST;
-        let shared = shared_consumer(match beneath_rows {
-            true => consumer,
-            false => crate::interpreter::notifications::through_values(self.level, consumer),
-        });
-        // The arms share the rows' keys, beneath rows and at the outermost level alike, and a
-        // row exists once every arm has delivered it (`AlignedInputs`).
-        let rows = self
-            .level
-            .enclosing()
-            .filter(|_| beneath_rows)
-            .unwrap_or(CurryLevel::OUTERMOST);
-        let aligned =
-            crate::interpreter::notifications::AlignedInputs::new(rows, self.inputs.len());
-        let keys = crate::interpreter::notifications::InputRows::Keys;
+        // An arm can change whether the row exists. Read the pair at that row,
+        // even when the change names only an item inside one of its fields.
+        let shared = shared_consumer(consumer);
         let inputs = self
             .inputs
             .iter()
-            .zip(&self.names)
-            .enumerate()
-            // Every arm is pulled at the projection: the arms share the pair's keys.
-            .map(|(arm, (input, name))| {
-                let forward = forwarding_consumer_keeping_keys(&shared);
-                let notifications = if beneath_rows {
-                    aligned.zip_field(arm, name.clone(), forward)
-                } else {
-                    aligned.consumer(arm, keys, forward)
-                };
+            .map(|input| {
+                let rows = crate::interpreter::notifications::through_values(
+                    self.level,
+                    crate::interpreter::notifications::whole_values_at(
+                        forwarding_consumer_keeping_keys(&shared),
+                    ),
+                );
                 input
                     .clone()
-                    .subscribe(input.tiling().universal_guard(), notifications, cx)
+                    .subscribe(input.tiling().universal_guard(), rows, cx)
             })
             .collect();
         Box::new(ZipProducer {
@@ -1781,9 +1763,10 @@ mod tests {
     #[rstest::rstest]
     #[case::row_close(true)]
     #[case::remaining_history_keys(false)]
-    fn zip_announces_the_first_match_then_reads_only_the_new_history_item(
+    fn zip_wakes_on_either_arm_and_matches_the_row_on_pull(
         #[case] closes_row: bool,
         #[values(true, false)] orders_first: bool,
+        #[values(true, false)] item_only: bool,
     ) {
         use crate::interpreter::tile_operators::test_helpers::{
             ConsumeInPipeline, NotifyingOp, RegionLog, notify_input,
@@ -1852,13 +1835,18 @@ mod tests {
             notify_input(&name_push, &row);
         };
         if orders_first {
-            deliver_orders();
-            assert!(pop().is_empty());
-            deliver_name();
+            deliver_orders()
         } else {
-            deliver_name();
-            assert!(pop().is_empty());
-            deliver_orders();
+            deliver_name()
+        }
+        assert_eq!(pop(), vec![row.clone()]);
+        consume(&mut memo, &row);
+        let early = memo.read_in_pipeline(row.guard(&ty));
+        assert!(early.to_guard().is_empty());
+        if orders_first {
+            deliver_name()
+        } else {
+            deliver_orders()
         }
         assert_eq!(pop(), vec![row.clone()]);
         consume(&mut memo, &row);
@@ -1880,10 +1868,15 @@ mod tests {
             point(7),
             Projection::of_field("history", Projection::admitting(point(3))),
         );
-        assert_eq!(pop(), vec![item.clone()]);
-        consume(&mut memo, &item);
-        assert!(name_reads.read().unwrap().is_empty());
-        assert_eq!(*history_reads.read().unwrap(), [order(3).guard(&orders_ty)]);
+        assert_eq!(pop(), vec![row.clone()]);
+        if item_only {
+            // A reader interested only in order 3 can still request just that item.
+            consume(&mut memo, &item);
+            assert!(name_reads.read().unwrap().is_empty());
+            assert_eq!(*history_reads.read().unwrap(), [order(3).guard(&orders_ty)]);
+        } else {
+            consume(&mut memo, &row);
+        }
         let answer = memo.read_in_pipeline(item.guard(&ty));
         assert_eq!(answer.to_guard(), item.guard(&ty));
         let Tile::Record { fields, .. } = answer.deepest_values() else {

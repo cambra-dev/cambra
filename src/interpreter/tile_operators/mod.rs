@@ -1094,7 +1094,9 @@ impl ProducerBase {
             .authorized_release
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        *allowed = allowed.union(guard).closed_over(&self.tiling);
+        // An input can receive the same releases in a different order. A row end
+        // alone names no live key, but it can return beside an in-range position.
+        *allowed = allowed.union(guard).closed_keeping_row_ends(&self.tiling);
     }
 
     pub(crate) fn inherit_release(&mut self, seed: TileGuard) {
@@ -3917,6 +3919,35 @@ mod tests {
             bit_set::BitSet::from_iter([1]),
         );
         super::compact_answer(&mut answer, || tiling.empty_guard());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn release_authorization_survives_reordered_row_ends() {
+        use super::test_helpers::keys_between;
+        use crate::interpreter::CurryLevel;
+
+        let tiling = Tiling::data_function(
+            Extent::uint_range(2),
+            Tiling::data_function(Extent::uint_range(9), int_tiling()),
+        );
+        let base = ProducerBase::unowned(0, &tiling);
+        let inner = CurryLevel::new(1);
+        let end = inner.wrap_guard(keys_between(9, 10));
+        let first = inner.wrap_guard(keys_between(0, 0));
+        base.authorize_release(&end);
+        base.authorize_release(&first);
+        // The input can receive the same two releases in the opposite order.
+        let reported = first.closed_over(&tiling).union(&end).closed_over(&tiling);
+        let allowed = base.authorized_release.read().unwrap();
+        assert!(
+            allowed.subsumes(&reported),
+            "forwarding order preserves authorized releases"
+        );
+        assert!(
+            !allowed.subsumes(&inner.wrap_guard(keys_between(1, 1))),
+            "a row end never authorizes another live position"
+        );
     }
 
     #[cfg(debug_assertions)]
