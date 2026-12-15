@@ -741,12 +741,12 @@ above a gap as well, so the slot under a reply tap holds what the tap has finish
 **A rebuilt slot announces inherited completion when its plan starts.** The fan-out's input pushes
 only what it still holds. Once entries are placed, the plan sends the keys the predecessor
 released whole through the rebuilt reader's consumer. Reading them yields no rows, so downstream
-operators can mark them complete even when the source stays quiet. A memo skips a package its
+operators can mark them complete even when the source stays quiet. A memo skips a morsel its
 input has released only where the memo already states it complete, so a memo rebuilt over the slot
-reads a package naming only inherited keys
+reads a morsel naming only inherited keys
 (`a_rebuilt_direct_reader_states_positions_its_sibling_still_holds`). Ordinary pushes carry only
 their own region. Startup derives the outstanding keys from the predecessors' releases and the
-current reader's acknowledgements. A pause can discard an unclaimed package, in which case the
+current reader's acknowledgements. A pause can discard an unclaimed morsel, in which case the
 next plan announces the outstanding keys again
 (`inherited_feed_keys_reach_rebuilt_readers_before_the_next_source_row`,
 `rebuilt_readers_state_the_prefix_their_predecessors_released_complete`). Every release the

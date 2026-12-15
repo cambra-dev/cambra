@@ -1,4 +1,4 @@
-//! Shared native breaker execution: worker threads that claim the packages of admitted pipelines
+//! Shared native breaker execution: worker threads that claim the morsels of admitted pipelines
 //! from the run's dispatcher. See `src/interpreter/design-dispatcher.md`, "Shared native pipeline
 //! execution".
 use super::*;
@@ -11,10 +11,10 @@ use std::thread::{Scope, ScopedJoinHandle};
 /// The subscribed chain or sink that consumes the worker's claims.
 pub(super) type WorkerBreaker = Arc<dyn Breaker + Send + Sync>;
 
-/// A breaker the workers can run and whether they may consume its packages concurrently.
+/// A breaker the workers can run and whether they may consume its morsels concurrently.
 pub(super) struct WorkerTarget {
     pub(super) handle: WorkerBreaker,
-    /// Whether packages run beside each other: the breaker consumes concurrently over keyed input.
+    /// Whether morsels run beside each other: the breaker consumes concurrently over keyed input.
     pub(super) concurrent: bool,
 }
 
@@ -69,14 +69,14 @@ pub(super) struct WorkerPool {
     /// How many workers the run has; with one, the coordinator claims everything and no thread
     /// starts.
     count: usize,
-    /// Per pipeline, its breaker and whether its packages run beside each other, where the
+    /// Per pipeline, its breaker and whether its morsels run beside each other, where the
     /// pipeline is admitted.
     pipelines: Vec<Option<WorkerPipeline>>,
     /// Set where the system refused every worker thread: the coordinator claims everything.
     unstarted: AtomicBool,
-    /// How many claims, packages and finishes, workers hold and have not ended with a wake. A
+    /// How many claims, morsels and finishes, workers hold and have not ended with a wake. A
     /// claim changes the dispatcher's state before it advances the generation: an
-    /// acknowledgement clears its package from the queue first, and a finish marks its pipeline
+    /// acknowledgement clears its morsel from the queue first, and a finish marks its pipeline
     /// finished first. Between the two the state alone shows a coordinator no claim that can
     /// still change the run.
     busy: AtomicUsize,
@@ -106,15 +106,15 @@ impl WorkerPool {
         self.count > 1
     }
 
-    /// Whether `pipeline`'s packages are the workers' to claim.
+    /// Whether `pipeline`'s morsels are the workers' to claim.
     pub(super) fn admits(&self, pipeline: PipelineId) -> bool {
         self.threaded()
             && !self.unstarted.load(Ordering::SeqCst)
             && self.pipelines[pipeline.0].is_some()
     }
 
-    /// The admitted pipelines whose packages do not run beside each other, which the run orders
-    /// so that one package of each is in flight at a time. None where the run starts no worker.
+    /// The admitted pipelines whose morsels do not run beside each other, which the run orders
+    /// so that one morsel of each is in flight at a time. None where the run starts no worker.
     pub(super) fn serial(&self) -> Vec<PipelineId> {
         if !self.threaded() {
             return Vec::new();
@@ -157,7 +157,7 @@ impl WorkerPool {
         handles
     }
 
-    /// Reserve a seed's store only after its package or finish is ready. A busy
+    /// Reserve a seed's store only after its morsel or finish is ready. A busy
     /// store leaves the work available and the claimant continues scanning.
     fn reserve_store(&self, id: PipelineId) -> Result<Option<ReservedStore<'_>>, ()> {
         match &self.pipelines[id.0] {
@@ -189,7 +189,7 @@ impl WorkerPool {
         }
     }
 
-    /// One worker's claims: consume, publish and acknowledge each package of an admitted pipeline.
+    /// One worker's claims: consume, publish and acknowledge each morsel of an admitted pipeline.
     fn work(&self, dispatcher: &Dispatcher, worker: usize) {
         #[cfg(not(test))]
         let _ = worker;
@@ -207,11 +207,11 @@ impl WorkerPool {
                         .reach(call);
                 };
                 match next {
-                    Next::Package(package) => {
-                        preferred = Some(package.pipeline);
+                    Next::Morsel(morsel) => {
+                        preferred = Some(morsel.pipeline);
                         #[cfg(test)]
-                        self.count_claim(dispatcher, &package, worker);
-                        self.consume(dispatcher, package, &mut reach_seed);
+                        self.count_morsel_claim(dispatcher, &morsel, worker);
+                        self.consume(dispatcher, morsel, &mut reach_seed);
                     }
                     Next::Finish { pipeline } => {
                         self.finish(dispatcher, pipeline, &mut reach_seed);
@@ -233,18 +233,18 @@ impl WorkerPool {
     pub(super) fn consume_on_coordinator(
         &self,
         dispatcher: &Dispatcher,
-        package: WorkPackage,
+        morsel: Morsel,
         reach: &mut Reach<'_>,
     ) {
         #[cfg(test)]
-        self.count_claim(dispatcher, &package, 0);
+        self.count_morsel_claim(dispatcher, &morsel, 0);
         dispatcher.wake_claimants();
-        self.consume(dispatcher, package, reach);
+        self.consume(dispatcher, morsel, reach);
     }
 
-    /// Consume the package, publish any incremental output, then acknowledge the claim.
-    fn consume(&self, dispatcher: &Dispatcher, package: WorkPackage, reach: &mut Reach<'_>) {
-        let pipeline = package.pipeline;
+    /// Consume the morsel, publish any incremental output, then acknowledge the claim.
+    fn consume(&self, dispatcher: &Dispatcher, morsel: Morsel, reach: &mut Reach<'_>) {
+        let pipeline = morsel.pipeline;
         let target = match self.pipelines[pipeline.0]
             .as_ref()
             .expect("an admitted pipeline")
@@ -254,7 +254,7 @@ impl WorkerPool {
                 if let Some(probe) = &dispatcher.store_consume_probe {
                     probe(pipeline);
                 }
-                consume_with(dispatcher, reach, package);
+                consume_with(dispatcher, reach, morsel);
                 return;
             }
             WorkerPipeline::Breaker(target) => target,
@@ -262,14 +262,14 @@ impl WorkerPool {
         let mut pushes = dispatcher.pushes(pipeline);
         if target.concurrent {
             debug_assert!(
-                Projection::of(&package.guard).is_ok(),
-                "pipeline {} runs a package beside others that names no projection: {:?}",
+                Projection::of(&morsel.guard).is_ok(),
+                "pipeline {} runs a morsel beside others that names no projection: {:?}",
                 pipeline.0,
-                package.guard
+                morsel.guard
             );
         }
-        package.consume(&*target.handle, InputId::ONLY, &mut pushes);
-        pushes.acknowledge(package);
+        morsel.consume(&*target.handle, InputId::ONLY, &mut pushes);
+        pushes.acknowledge(morsel);
     }
 
     /// Finish `pipeline`, whose finish this worker claimed: release a parallel input whole, then
@@ -316,12 +316,12 @@ impl WorkerPool {
         }
     }
 
-    /// Whether a worker holds or can claim a package: the coordinator waits for the workers rather
+    /// Whether a worker holds or can claim a morsel: the coordinator waits for the workers rather
     /// than deciding the run can make no progress.
     fn may_progress(&self, dispatcher: &Dispatcher) -> bool {
         self.threaded()
             && !self.unstarted.load(Ordering::SeqCst)
-            && (dispatcher.may_claim_where(&|pipeline| {
+            && (dispatcher.may_claim_morsel_where(&|pipeline| {
                 matches!(self.pipelines[pipeline.0], Some(WorkerPipeline::Breaker(_)))
             }) || dispatcher.may_finish_where(&|pipeline| self.admits(pipeline))
                 || self.busy.load(Ordering::SeqCst) > 0)
@@ -336,11 +336,11 @@ impl WorkerPool {
     }
 
     #[cfg(test)]
-    fn count_claim(&self, dispatcher: &Dispatcher, package: &WorkPackage, worker: usize) {
-        let stats = &self.stats[package.pipeline.0];
+    fn count_morsel_claim(&self, dispatcher: &Dispatcher, morsel: &Morsel, worker: usize) {
+        let stats = &self.stats[morsel.pipeline.0];
         stats.claims.fetch_add(1, Ordering::Relaxed);
         stats.used.fetch_or(1 << (worker % 64), Ordering::Relaxed);
-        if dispatcher.infos[package.pipeline.0]
+        if dispatcher.infos[morsel.pipeline.0]
             .reads
             .iter()
             .any(|p| dispatcher.states[*p].phase.load() != Phase::Finished)
@@ -658,20 +658,20 @@ mod tests {
         }
         dispatcher.close(pipeline);
         let consume = || {
-            let Next::Package(package) = dispatcher.try_claim(None) else {
-                panic!("expected a disjoint package");
+            let Next::Morsel(morsel) = dispatcher.try_claim(None) else {
+                panic!("expected a disjoint morsel");
             };
-            workers.consume(&dispatcher, package, &mut |_, _| unreachable!());
+            workers.consume(&dispatcher, morsel, &mut |_, _| unreachable!());
         };
         let read_key = |memo: &BreakerHandle, key: u64| {
-            let Next::Package(package) = dispatcher.try_claim(Some(reader)) else {
+            let Next::Morsel(morsel) = dispatcher.try_claim(Some(reader)) else {
                 panic!("the reader must receive key {key}");
             };
-            assert_eq!(package.pipeline, reader);
+            assert_eq!(morsel.pipeline, reader);
 
-            let tile = in_a_run(|| memo.get(package.guard.clone()));
+            let tile = in_a_run(|| memo.get(morsel.guard.clone()));
             if record {
-                assert_eq!(package.guard, claim(key));
+                assert_eq!(morsel.guard, claim(key));
                 let Tile::Record { fields, .. } = tile else {
                     panic!("expected a record")
                 };
@@ -689,8 +689,8 @@ mod tests {
                     claim(key)
                 };
                 assert!(
-                    guard_covers(&expected, &package.guard)
-                        && guard_covers(&package.guard, &expected)
+                    guard_covers(&expected, &morsel.guard)
+                        && guard_covers(&morsel.guard, &expected)
                 );
                 assert_eq!(guard_covers(&memo.complete(), &row), key == 0 || releasing);
                 assert!(!guard_covers(&memo.complete(), &keys_between(1, 1)));
@@ -706,17 +706,17 @@ mod tests {
                     &Tile::Scalar(ColumnValue::ints(values))
                 );
             } else {
-                assert_eq!(package.guard, claim(key));
+                assert_eq!(morsel.guard, claim(key));
                 assert_eq!(int_entries(&tile), vec![(key, key as i64 * 10)]);
             }
-            dispatcher.acknowledge(package);
+            dispatcher.acknowledge(morsel);
         };
         let read_sum = |key| {
             let sink = aggregate_sink.as_ref().unwrap();
-            let package = dispatcher.claim_of(reader).expect("final group queued");
-            assert_eq!(package.guard, claim(key));
-            in_a_run(|| sink.consume_impl(InputId::ONLY, package.guard.clone()));
-            dispatcher.acknowledge(package);
+            let morsel = dispatcher.claim_morsel(reader).expect("final group queued");
+            assert_eq!(morsel.guard, claim(key));
+            in_a_run(|| sink.consume_impl(InputId::ONLY, morsel.guard.clone()));
+            dispatcher.acknowledge(morsel);
             let tile = tiles.try_recv().expect("the sink received the group");
             let Tile::DataFunction {
                 domain, codomain, ..
@@ -771,9 +771,9 @@ mod tests {
                 }
             }
             release.send(()).unwrap();
-            completed.expect("the second package can acknowledge while its peer is paused");
+            completed.expect("the second morsel can acknowledge while its peer is paused");
             assert_eq!(outstanding, 1);
-            assert!(waiting, "finish still waits for the first package");
+            assert!(waiting, "finish still waits for the first morsel");
         });
         if !discard_output && let Some(memo) = &memo {
             read_key(memo, 0);
@@ -781,16 +781,16 @@ mod tests {
         if aggregate_sink.is_some() {
             read_sum(0);
         }
-        assert_eq!(dispatcher.outstanding(reader), 0, "no extra packages");
+        assert_eq!(dispatcher.outstanding(reader), 0, "no extra morsels");
         let Next::Finish { pipeline } = dispatcher.try_claim(None) else {
-            panic!("both packages acknowledged");
+            panic!("both morsels acknowledged");
         };
         workers.finish(&dispatcher, pipeline, &mut |_, _| unreachable!());
         if let Some(scalar) = scalar {
-            let package = dispatcher
-                .claim_of(reader)
+            let morsel = dispatcher
+                .claim_morsel(reader)
                 .expect("the final sum was published");
-            let tile = in_a_run(|| scalar.get(package.guard.clone()));
+            let tile = in_a_run(|| scalar.get(morsel.guard.clone()));
             let Tile::Aggregation {
                 accumulator,
                 terminal,
@@ -801,7 +801,7 @@ mod tests {
             };
             assert_eq!(terminal, vec![true]);
             assert_eq!(*accumulator, Tile::Scalar(ColumnValue::ints(vec![10])));
-            dispatcher.acknowledge(package);
+            dispatcher.acknowledge(morsel);
             assert_eq!(
                 dispatcher.outstanding(reader),
                 0,
@@ -809,24 +809,24 @@ mod tests {
             );
         }
         if nested {
-            while let Next::Package(package) = dispatcher.try_claim(Some(reader)) {
+            while let Next::Morsel(morsel) = dispatcher.try_claim(Some(reader)) {
                 assert!(
-                    package.guard.intersect(&keys_between(0, 0)).is_empty(),
+                    morsel.guard.intersect(&keys_between(0, 0)).is_empty(),
                     "finish must not publish any of row 0 again: {:?}",
-                    package.guard
+                    morsel.guard
                 );
-                dispatcher.acknowledge(package);
+                dispatcher.acknowledge(morsel);
             }
         }
         if matches!(target, TestBreaker::MapAggregate) {
-            while let Some(package) = dispatcher.claim_of(reader) {
+            while let Some(morsel) = dispatcher.claim_morsel(reader) {
                 for key in 0..2 {
                     assert!(
-                        package.guard.intersect(&claim(key)).is_empty(),
+                        morsel.guard.intersect(&claim(key)).is_empty(),
                         "finish already published group {key}"
                     );
                 }
-                dispatcher.acknowledge(package);
+                dispatcher.acknowledge(morsel);
             }
         } else if matches!(target, TestBreaker::Sink) {
             assert_eq!(tiles.try_iter().count(), 2, "one delivery per key");
@@ -876,11 +876,13 @@ mod tests {
             dispatcher.queue_for(source_id, &keys_between(key, key));
         }
         let consume = || {
-            let claim = dispatcher.claim_of(source_id).unwrap();
+            let claim = dispatcher.claim_morsel(source_id).unwrap();
             workers.consume(&dispatcher, claim, &mut |_, _| unreachable!());
         };
         consume();
-        let published = dispatcher.claim_of(reader_id).expect("first key published");
+        let published = dispatcher
+            .claim_morsel(reader_id)
+            .expect("first key published");
         let (sent, received) = mpsc::channel();
         let timeout = Duration::from_secs(5);
         thread::scope(|threads| {
@@ -900,7 +902,7 @@ mod tests {
         dispatcher.acknowledge(published);
     }
 
-    /// Both packages read row 7. Pause A during its pull or during release after its merge. B must
+    /// Both morsels read row 7. Pause A during its pull or during release after its merge. B must
     /// publish, reach the sink and release just its field before A can return.
     #[rstest_log::rstest]
     #[case::during_read(false)]
@@ -937,7 +939,7 @@ mod tests {
             .guard(&tiling)
         };
         let (mut first, second, remaining) =
-            deliver_sibling_packages(&row, &tiling, [field("a"), field("b")], on_release);
+            deliver_sibling_morsels(&row, &tiling, [field("a"), field("b")], on_release);
         first.merge(second);
         assert_eq!(first, row);
         assert!(
@@ -956,7 +958,7 @@ mod tests {
         let customers = customers_with_history();
         let field = |item| customer_history_item(&tiling, item);
         let (first, second, remaining) =
-            deliver_sibling_packages(&customers, &tiling, [field(2), field(4)], on_release);
+            deliver_sibling_morsels(&customers, &tiling, [field(2), field(4)], on_release);
         for (tile, item, value) in [(first, 4, 74), (second, 2, 72)] {
             assert_eq!(tile.paths_at(CurryLevel::OUTERMOST), [vec![Value::UInt(7)]]);
             let Tile::Record { fields, .. } = tile.deepest_values() else {
@@ -992,7 +994,7 @@ mod tests {
             Projection::of_field("profile", Projection::Everything),
         )
         .guard(&tiling);
-        let (first, _, _) = deliver_sibling_packages(
+        let (first, _, _) = deliver_sibling_morsels(
             &customers_with_history(),
             &tiling,
             [customer_history_item(&tiling, 2), profile],
@@ -1016,7 +1018,7 @@ mod tests {
     }
 
     #[test]
-    fn a_mixed_memo_package_keeps_each_customers_projection() {
+    fn a_mixed_memo_morsel_keeps_each_customers_projection() {
         use super::*;
         use crate::interpreter::CurryLevel;
         let tiling = customer_tiling();
@@ -1030,7 +1032,7 @@ mod tests {
         )
         .guard(&tiling);
         let mixed = customer_eight.union(&customer_history_item(&tiling, 4));
-        let (first, _, _) = deliver_sibling_packages(
+        let (first, _, _) = deliver_sibling_morsels(
             &customers_with_history(),
             &tiling,
             [customer_history_item(&tiling, 2), mixed.clone()],
@@ -1131,7 +1133,7 @@ mod tests {
     ) {
         use crate::interpreter::ColumnValue;
         let (ty, rows) = customers_with_state([true, true], [3, 9]);
-        let (first, second, _) = deliver_sibling_packages(
+        let (first, second, _) = deliver_sibling_morsels(
             &rows,
             &ty,
             [state_field(&ty, 7, "total"), state_field(&ty, 7, "account")],
@@ -1316,8 +1318,8 @@ mod tests {
         }
         let claim = || {
             queue
-                .claim(0, false, || Some(()))
-                .map(|(package, ())| package)
+                .claim_morsel(0, false, || Some(()))
+                .map(|(morsel, ())| morsel)
         };
         let a = claim().unwrap();
         let b = claim().unwrap();
@@ -1342,7 +1344,7 @@ mod tests {
         queue.acknowledge(&leaf, || {}).unwrap();
     }
 
-    fn deliver_sibling_packages(
+    fn deliver_sibling_morsels(
         row: &Tile,
         tiling: &Tiling,
         [paused_field, ready_field]: [TileGuard; 2],
@@ -1440,11 +1442,11 @@ mod tests {
             dispatcher.queue_for(source, guard);
         }
         let consume = |pipeline, expected: TileGuard| {
-            let package = dispatcher
-                .claim_of(pipeline)
+            let morsel = dispatcher
+                .claim_morsel(pipeline)
                 .expect("independent field ready");
-            assert_eq!(package.guard, expected);
-            workers.consume(&dispatcher, package, &mut |_, _| unreachable!());
+            assert_eq!(morsel.guard, expected);
+            workers.consume(&dispatcher, morsel, &mut |_, _| unreachable!());
         };
         let timeout = Duration::from_secs(5);
         let delivered = thread::scope(|threads| {
@@ -1460,7 +1462,7 @@ mod tests {
             resume.send(()).unwrap();
             worker_a.join().unwrap();
             let first =
-                first.expect("the ready package reached the sink while its sibling was paused");
+                first.expect("the ready morsel reached the sink while its sibling was paused");
             assert_eq!(released, ready_field);
             assert_eq!(first.to_guard(), ready_field);
             consume(sink, paused_field.clone());
@@ -1500,9 +1502,9 @@ mod tests {
             memo.consume_for_dispatch(InputId::ONLY, guard, &mut pushes);
             dispatcher.land(pushes);
             let mut received = Vec::new();
-            while let Next::Package(package) = dispatcher.try_claim(Some(PipelineId(1))) {
-                received.push(package.guard.clone());
-                dispatcher.acknowledge(package);
+            while let Next::Morsel(morsel) = dispatcher.try_claim(Some(PipelineId(1))) {
+                received.push(morsel.guard.clone());
+                dispatcher.acknowledge(morsel);
             }
             received
         };
@@ -1762,7 +1764,7 @@ mod tests {
             for _ in 0..4 {
                 let run = evaluate(&source, dop);
                 assert_eq!(run.main, expected, "DOP {dop}");
-                // Each of the 128 attempts gives the body's breaker a package, counted under the
+                // Each of the 128 attempts gives the body's breaker a morsel, counted under the
                 // writer's pipeline.
                 let body: usize = run
                     .planned

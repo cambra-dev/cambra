@@ -1005,7 +1005,7 @@ fn a_fed_accumulator_is_observable_across_the_swap() {
     );
     // `4` is the step that can only happen if the swap resumed from `2`; a
     // restart would report `2` again. A `main` output hands each delivery's steps as
-    // its package finishes, in no order, so the values are compared sorted; a restart
+    // its morsel finishes, in no order, so the values are compared sorted; a restart
     // still shows as a second `2`.
     let mut printed = printed_ints(&out);
     printed.sort_unstable();
@@ -1065,7 +1065,7 @@ fn a_site_added_elsewhere_keeps_a_channels_tags() {
         reply.contains("reloaded"),
         "the reload should be accepted: {reply}"
     );
-    // The driver prints each tile's `Debug` form, and a dispatched run delivers each package's
+    // The driver prints each tile's `Debug` form, and a dispatched run delivers each morsel's
     // tile, so an arm's values can arrive in a tile of their own. Before the swap the two arms
     // are `out<<` and `out<<#1`. After it the same two arms hold the third line's `3` and `30`,
     // beside the added site's `300`.
@@ -3317,7 +3317,7 @@ struct Held {
 
 /// What a transaction writer over a live `source1()` leaves when its items arrive in batches
 /// with reloads between them, each run to a drained boundary at `morsel_rows` rows to a work
-/// package: what its sinks hold after each batch and right after each reload, with the source
+/// morsel: what its sinks hold after each batch and right after each reload, with the source
 /// still open, and the pool `total` takes once the source closes.
 ///
 /// `source` is the writer's iteration, over `source1()`; `step` is its body, which reads `x`.
@@ -3426,7 +3426,7 @@ fn transactions_across_reloads(
 }
 
 /// Run `main`, a program of sinks alone, to its next drained boundary, `morsel_rows` rows to a
-/// work package.
+/// morsel.
 fn run_to_idle(live: &mut LiveProgram, morsel_rows: usize) {
     struct Pause;
     impl cambra::interpreter::dispatcher::RunObserver for Pause {

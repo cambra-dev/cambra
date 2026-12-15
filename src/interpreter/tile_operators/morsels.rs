@@ -60,7 +60,7 @@ fn intersect_runs(a: &[(u128, u128)], b: &[(u128, u128)]) -> Vec<(u128, u128)> {
 }
 
 /// Split finite outer UInt intervals by position. A publisher that cannot estimate how many
-/// positions hold data can bound the number of packages created for a sparse region.
+/// positions hold data can bound the number of morsels created for a sparse region.
 pub(super) fn cut_positions(guard: &TileGuard, rows: usize, max_pieces: usize) -> Vec<TileGuard> {
     let TileGuard::Function(FunctionGuard::Domain(region @ Predicate::Intervals(held))) = guard
     else {
@@ -161,7 +161,7 @@ mod tests {
     }
 
     #[test]
-    fn bounded_cuts_preserve_gaps_and_limit_packages_across_the_full_uint_range() {
+    fn bounded_cuts_preserve_gaps_and_limit_morsels_across_the_full_uint_range() {
         use crate::interpreter::tile_operators::test_helpers::keys_between;
         let region = keys_between(2, 4).union(&keys_between(100, 103));
         let pieces = cut_positions(&region, 4, 64);
