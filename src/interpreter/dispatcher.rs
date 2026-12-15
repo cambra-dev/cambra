@@ -17,6 +17,7 @@
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+#[cfg(test)]
 use std::sync::OnceLock;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -393,6 +394,8 @@ impl OutputProgress {
 /// What the dispatcher knows of one pipeline: where it sits in the graph and how it consumes.
 /// It is fixed before the dispatcher is shared, since the methods that set it take `&mut self`.
 struct PipelineInfo {
+    /// Each output names its downstream consumer in producer order.
+    outputs: Box<[Output]>,
     /// The pipelines it reads: the breakers its chain pulls.
     reads: Vec<usize>,
     /// Readers reachable through this pipeline. Each owes one feed, shared
@@ -428,9 +431,6 @@ struct PipelineState {
     /// Open input feeds. Each upstream pipeline counts once, as do external arrivals for
     /// a source or a pipeline that takes them alongside upstream pushes.
     unfinished: AtomicUsize,
-    // shared-state-ok: output domains are static after planning. Each
-    // notification climbs its own downstream subscription outside the lock.
-    outputs: OnceLock<Box<[Output]>>,
     // shared-state-ok: one publication lock protects exact guard differences
     // and deliveries still owed to each reader of this pipeline.
     progress: Mutex<OutputProgress>,
@@ -444,24 +444,12 @@ impl PipelineState {
             queue: Queue::new(),
             phase: AtomicPhase::new(Phase::Running),
             unfinished: AtomicUsize::new(reads.max(1)),
-            outputs: OnceLock::new(),
             progress: Mutex::new(OutputProgress {
                 readers: readers.iter().map(|&id| (id, Vec::new())).collect(),
                 ports: Vec::new(),
             }),
             acknowledged: AtomicUsize::new(0),
         }
-    }
-
-    /// The first plan walk or direct publication fixes the output order for this run.
-    fn outputs(&self, build: impl FnOnce() -> Vec<Output>) -> &[Output] {
-        self.outputs.get_or_init(|| {
-            let outputs = build();
-            self.progress()
-                .ports
-                .resize_with(outputs.len(), Publication::default);
-            outputs.into_boxed_slice()
-        })
     }
 
     fn progress(&self) -> MutexGuard<'_, OutputProgress> {
@@ -604,6 +592,7 @@ impl Dispatcher {
             .into_iter()
             .zip(readers)
             .map(|(reads, readers)| PipelineInfo {
+                outputs: Box::default(),
                 reads,
                 readers,
                 ordered: false,
@@ -722,6 +711,58 @@ impl Dispatcher {
             read.0
         );
         self.infos[reader.0].follows.push(read.0);
+    }
+
+    /// Each producer fixes its ports before the planner walks any reader routes.
+    fn plan_outputs(&mut self, reach: &mut Reach<'_>) {
+        for id in 0..self.infos.len() {
+            if !self.infos[id].readers.is_empty() {
+                reach(PipelineId(id), &mut |breaker, _| {
+                    let producer = breaker
+                        .as_producer()
+                        .expect("a read pipeline produces output");
+                    self.set_outputs(id, producer.outputs());
+                });
+            }
+        }
+    }
+
+    fn set_outputs(&mut self, id: usize, outputs: Vec<Output>) {
+        let progress = self.states[id]
+            .progress
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        progress
+            .ports
+            .resize_with(outputs.len(), Publication::default);
+        self.infos[id].outputs = outputs.into_boxed_slice();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_source(mut self, source: &dyn Breaker) -> Self {
+        if let Some(producer) = source.as_producer() {
+            self.set_outputs(0, producer.outputs());
+        }
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scripted(mut self) -> Self {
+        use crate::interpreter::BaseType;
+        for id in 0..self.infos.len() {
+            let readers = &self.infos[id].readers;
+            if readers.is_empty() {
+                continue;
+            }
+            let tiling = Tiling::data_function(
+                Extent::Base(BaseType::UInt),
+                Tiling::cells(Extent::Base(BaseType::Int)),
+            );
+            let downstream =
+                crate::interpreter::tile_operators::test_helpers::entries(readers, &tiling);
+            self.set_outputs(id, vec![Output { tiling, downstream }]);
+        }
+        self
     }
 
     /// Record that the planner walked the pushes of `read`, a pipeline `reader` reads, and whether
@@ -1328,8 +1369,7 @@ impl Dispatcher {
         let mut landing = Landing::push(self, PipelineId(pipeline));
         let state = &self.states[pipeline];
         for Push { port, morsels } in pending {
-            let target =
-                &state.outputs.get().expect("each push has a planned output")[*port].downstream;
+            let target = &self.infos[pipeline].outputs[*port].downstream;
             for guard in morsels {
                 let projection = Projection::of(guard).unwrap_or_else(|why| {
                     self.refuse(format!(
@@ -1576,11 +1616,7 @@ impl Pushes<'_> {
 
     /// Outputs are fixed for the lifetime of the plan.
     pub(crate) fn output_count(&self) -> usize {
-        self.dispatcher.states[self.pipeline]
-            .outputs
-            .get()
-            .expect("publications require a plan")
-            .len()
+        self.dispatcher.infos[self.pipeline].outputs.len()
     }
 
     pub(crate) fn has_readers(&self) -> bool {
@@ -1613,9 +1649,7 @@ impl Pushes<'_> {
         let (complete, terminal) = breaker.publication();
         let spelled = spelled_part(&complete).unwrap_or_else(|| breaker.tiling().empty_guard());
         self.unspelled = Projection::of(&complete).is_err() && !complete.is_empty();
-        self.push_region(breaker, &spelled, |guard, rows| {
-            breaker.morsels(guard, rows)
-        });
+        self.publish(0, &spelled, |guard, rows| breaker.morsels(guard, rows));
         if terminal && !self.unspelled && !spelled.is_universal() {
             self.close_released(0, breaker.tiling());
         }
@@ -1645,11 +1679,8 @@ impl Pushes<'_> {
         if !self.has_readers() {
             return;
         }
-        let state = &self.dispatcher.states[self.pipeline];
-        let output = state
+        let output = self.dispatcher.infos[self.pipeline]
             .outputs
-            .get()
-            .expect("the dispatcher plans every publication")
             .get(port)
             .expect("a planned output pushes to a consumer");
         debug_assert!(
@@ -1685,16 +1716,6 @@ impl Pushes<'_> {
         );
         self.pending.push(Push { port, morsels });
     }
-    pub(crate) fn push_region<B: BreakingProducer + ?Sized>(
-        &mut self,
-        breaker: &B,
-        region: &TileGuard,
-        cut: impl FnOnce(&TileGuard, usize) -> Vec<TileGuard>,
-    ) {
-        let state = &self.dispatcher.states[self.pipeline];
-        state.outputs(|| breaker.outputs());
-        self.publish(0, region, cut);
-    }
     #[cfg(test)]
     pub(crate) fn push(
         &mut self,
@@ -1704,20 +1725,6 @@ impl Pushes<'_> {
         if !self.has_readers() || guard.is_empty() {
             return;
         }
-        let readers = &self.dispatcher.infos[self.pipeline].readers;
-        self.dispatcher.states[self.pipeline].outputs(|| {
-            use crate::interpreter::BaseType;
-            let tiling = Tiling::data_function(
-                Extent::Base(BaseType::UInt),
-                Tiling::cells(Extent::Base(BaseType::Int)),
-            );
-            vec![Output {
-                downstream: crate::interpreter::tile_operators::test_helpers::entries(
-                    readers, &tiling,
-                ),
-                tiling,
-            }]
-        });
         let mut fresh = false;
         self.publish(0, guard, |delta, rows| {
             fresh = delta == guard;
@@ -2138,22 +2145,17 @@ pub(crate) enum Event {
 /// debug build, when a morsel's guard is not a guard of the tiling its breaker's input answers,
 /// when a pipeline consumes a region it consumed before, or when a breaker's morsels do not
 /// partition its final guard; and at any of the invariants [`finish_pipeline`] asserts.
-pub fn run(dispatcher: &Dispatcher, breakers: &[BreakerHandle]) {
+pub fn run(dispatcher: &mut Dispatcher, breakers: &[BreakerHandle]) {
     in_a_run(|| {
         assert_eq!(
             breakers.len(),
             dispatcher.infos.len(),
             "one breaker per pipeline"
         );
-        for (id, (info, breaker)) in dispatcher.infos.iter().zip(breakers).enumerate() {
-            let Some(producer) = breaker.as_producer() else {
-                continue;
-            };
-            if info.readers.is_empty() {
-                continue;
-            }
+        dispatcher.plan_outputs(&mut handles(breakers));
+        for (id, info) in dispatcher.infos.iter().enumerate() {
             let state = &dispatcher.states[id];
-            let ports = state.outputs(|| producer.outputs());
+            let ports = &info.outputs;
             for &reader in &info.readers {
                 state.progress().plan_reader(ports, reader);
             }
@@ -2498,13 +2500,14 @@ mod tests {
             dispatcher.begin_finish(p);
         }
         dispatcher.finish(dispatcher.pushes(PipelineId(0)));
-        let mut pushes = dispatcher.pushes(PipelineId(1));
-        dispatcher.states[1].outputs(|| {
+        dispatcher.set_outputs(
+            1,
             vec![Output {
                 tiling: crate::interpreter::tile_operators::growing::ints(),
                 downstream: Arc::new(LastPush { reader }),
-            }]
-        });
+            }],
+        );
+        let mut pushes = dispatcher.pushes(PipelineId(1));
         pushes.publish(0, &keys_between(0, 0), |guard, _| vec![guard.clone()]);
 
         dispatcher.finish(pushes);

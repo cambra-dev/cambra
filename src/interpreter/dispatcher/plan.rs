@@ -477,6 +477,7 @@ fn run_targets(
         Located::Chain(handle) => call(&**handle, InputId::ONLY),
     };
     let mut dispatcher = Dispatcher::new(planner.reads.clone(), morsel_rows);
+    dispatcher.plan_outputs(&mut reach);
     let mut planned = Vec::new();
     let mut sources: Vec<Leaf> = Vec::new();
     let mut registered = HashMap::new();
@@ -495,20 +496,11 @@ fn run_targets(
         let mut routed = false;
         for &read in &planner.reads[id] {
             let state = &dispatcher.states[read];
-            let outputs = state.outputs(|| {
-                let mut ports = Vec::new();
-                reach(PipelineId(read), &mut |breaker, _| {
-                    ports = breaker
-                        .as_producer()
-                        .expect("a read pipeline produces output")
-                        .outputs();
-                });
-                assert!(
-                    !ports.is_empty(),
-                    "a pipeline with readers publishes through at least one consumer"
-                );
-                ports
-            });
+            let outputs = &dispatcher.infos[read].outputs;
+            assert!(
+                !outputs.is_empty(),
+                "a pipeline with readers publishes through at least one consumer"
+            );
             let reached = state.progress().plan_reader(outputs, id);
             routed |= reached;
             dispatcher.plan_route(pipeline, PipelineId(read), reached);
@@ -1597,7 +1589,7 @@ mod tests {
 
     fn with_outputs(reads: Vec<Vec<usize>>, ports: &[Output]) -> Dispatcher {
         let mut dispatcher = Dispatcher::new(reads, 1);
-        dispatcher.states[0].outputs(|| ports.to_vec());
+        dispatcher.set_outputs(0, ports.to_vec());
         for id in 1..dispatcher.infos.len() {
             assert!(
                 dispatcher.states[0].progress().plan_reader(ports, id),
@@ -1808,10 +1800,14 @@ mod tests {
     #[test]
     fn finish_closes_a_silent_output_and_a_pull_only_feed() {
         let scalar = Tiling::cells(Extent::Base(BaseType::Int));
-        let d = Dispatcher::new(vec![vec![], vec![0], vec![0], vec![0]], 1);
+        let mut d = Dispatcher::new(vec![vec![], vec![0], vec![0], vec![0]], 1);
         let source = PipelineId(0);
+        d.set_outputs(
+            0,
+            vec![output(1, scalar.clone()), output(2, scalar.clone())],
+        );
         let state = &d.states[0];
-        let ports = state.outputs(|| vec![output(1, scalar.clone()), output(2, scalar.clone())]);
+        let ports = &d.infos[0].outputs;
         assert!(state.progress().plan_reader(ports, 1));
         assert!(state.progress().plan_reader(ports, 2));
         assert!(!state.progress().plan_reader(ports, 3));
@@ -2337,6 +2333,7 @@ mod tests {
                 call(&*output, InputId::ONLY);
             }
         };
+        dispatcher.plan_outputs(&mut reach);
         // An exhausted input brings no new regions and closes on the first poll.
         dispatcher.consumes_input(source, tiling.clone());
         dispatcher.consumes_input(sink, tiling);

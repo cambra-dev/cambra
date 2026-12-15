@@ -16,6 +16,7 @@ use std::sync::{Arc, Weak};
 use super::*;
 use crate::ccl::provenance::NodeId;
 use crate::interpreter::Prefix;
+use crate::interpreter::commit_operator::StoreOutput;
 use crate::interpreter::operator_graph::{share, value};
 use crate::{
     interpreter::{
@@ -39,6 +40,9 @@ use crate::{
 /// that and serves from the cache instead of recursively re-entering the
 /// inner producer.
 struct FanOutReentrancy {
+    /// Port zero is the store clock. Appending a view preserves the indices of
+    /// existing views across a handover, even when a slot disappears.
+    views: Vec<Arc<StoreOutput>>,
     /// Cache of the most-recently-returned tile from the inner producer,
     /// used to serve re-entrant `FanOutProducer::get_impl` calls.
     ///
@@ -153,6 +157,7 @@ fn serves(names: &[Named], reader: SlotReader) -> bool {
 
 /// A subscription's delivery and reclamation state. Only a named reader can have a successor.
 struct Subscription {
+    port: usize,
     consumer: SharedConsumer,
     release: TileGuard,
     current_values: bool,
@@ -458,6 +463,46 @@ pub struct Cycle {
 }
 
 impl Cycle {
+    pub(crate) fn views<R>(&self, read: impl FnOnce(&[Arc<StoreOutput>]) -> R) -> R {
+        let shared = self.shared.upgrade().expect(DEAD_RECURRENCE);
+        let state = shared.read().unwrap_or_else(PoisonError::into_inner);
+        read(
+            &state
+                .reentrancy
+                .as_ref()
+                .expect("a store fan-out is cyclic")
+                .views,
+        )
+    }
+
+    pub(crate) fn view_outputs(&self) -> Vec<crate::interpreter::dispatcher::Output> {
+        let shared = self.shared.upgrade().expect(DEAD_RECURRENCE);
+        let state = shared.read().unwrap_or_else(PoisonError::into_inner);
+        let views = &state
+            .reentrancy
+            .as_ref()
+            .expect("a store fan-out is cyclic")
+            .views;
+        // Group once per plan. Walking one output then visits only its subscribers.
+        let mut readers: Vec<_> = views.iter().map(|_| Vec::new()).collect();
+        for slot in &state.slots {
+            if slot.port != 0 && slot.live() {
+                readers[slot.port - 1].push(slot.subscriber.clone());
+            }
+        }
+        views
+            .iter()
+            .zip(readers)
+            .map(|(view, slots)| crate::interpreter::dispatcher::Output {
+                tiling: view.tiling(&self.tiling),
+                downstream: Arc::new(FanOutInput {
+                    shared: self.shared.clone(),
+                    slots: Some(slots),
+                }),
+            })
+            .collect()
+    }
+
     /// Make `tile` the snapshot a re-entrant pull of the fan-out is answered from, as a
     /// completed pull of the store does, and widen the release of every current-value slot by the
     /// history its reader no longer needs (`commit_operator::current_values_release`).
@@ -492,6 +537,9 @@ impl Cycle {
 
 /// The consumer a fan-out installs on its input.
 struct FanOutInput {
+    /// A planned store view follows its slots through compaction. The ordinary
+    /// input fans out to all live clock readers, including later subscribers.
+    slots: Option<Vec<Weak<std::sync::atomic::AtomicUsize>>>,
     shared: Weak<RwLock<FanOutShared>>,
 }
 
@@ -503,24 +551,36 @@ impl Consumer for FanOutInput {
         region: &Projection,
         landing: &mut crate::interpreter::dispatcher::Landing<'_>,
     ) {
-        for consumer in &reader_consumers(&self.shared) {
+        for consumer in &self.reader_consumers() {
             crate::interpreter::notifications::notify_shared(consumer, region, landing);
         }
     }
 }
 
-/// Clone the live consumers so the fan-out holds no lock while notifying them.
-fn reader_consumers(fan: &Weak<RwLock<FanOutShared>>) -> Vec<SharedConsumer> {
-    let Some(shared_rc) = fan.upgrade() else {
-        return Vec::new();
-    };
-    let shared = shared_rc.read().unwrap_or_else(PoisonError::into_inner);
-    shared
-        .slots
-        .iter()
-        .filter(|slot| slot.live())
-        .map(|slot| slot.consumer.clone())
-        .collect()
+impl FanOutInput {
+    /// Clones live consumers so the fan-out holds no lock while notifying them.
+    fn reader_consumers(&self) -> Vec<SharedConsumer> {
+        let Some(shared_rc) = self.shared.upgrade() else {
+            return Vec::new();
+        };
+        let shared = shared_rc.read().unwrap_or_else(PoisonError::into_inner);
+        if let Some(slots) = &self.slots {
+            return slots
+                .iter()
+                .filter_map(Weak::upgrade)
+                .map(|token| {
+                    let index = token.load(std::sync::atomic::Ordering::Relaxed);
+                    shared.slots[index].consumer.clone()
+                })
+                .collect();
+        }
+        shared
+            .slots
+            .iter()
+            .filter(|slot| slot.port == 0 && slot.live())
+            .map(|slot| slot.consumer.clone())
+            .collect()
+    }
 }
 
 /// RAII guard for the cyclic `FanOut` `subscribing_inner` flag.  Created
@@ -550,6 +610,7 @@ impl<'a> Drop for SubscribingInnerGuard<'a> {
 /// underlying operator.  Call [`FanOut::slot`] to get additional handles;
 /// subscribing to any handle will reuse the same inner producer.
 pub struct FanOut {
+    view: Option<Arc<StoreOutput>>,
     // shared-state-ok: the fan-out's own input operator, shared with the slots
     // that are views of this one operator. It holds an *operator*, not values
     // passed between operators — the same reason `CycleSlot` is legitimate.
@@ -585,6 +646,7 @@ impl FanOut {
         Self::new_with_reentrancy(
             input,
             Some(FanOutReentrancy {
+                views: Vec::new(),
                 cached_tile,
                 subscribing_inner: false,
             }),
@@ -608,9 +670,21 @@ impl FanOut {
             source_producers: Vec::new(),
         }));
         Self {
+            view: None,
             input,
             tiling,
             shared,
+        }
+    }
+
+    /// A view selects which publication wakes its slots. Each slot still reads
+    /// the same store and contributes its own release to the shared intersection.
+    pub fn view(&self, output: StoreOutput) -> Self {
+        Self {
+            view: Some(Arc::new(output)),
+            input: self.input.clone(),
+            tiling: self.tiling.clone(),
+            shared: self.shared.clone(),
         }
     }
 
@@ -729,6 +803,7 @@ impl FanOut {
         reader: Option<(Named, Option<SlotReader>)>,
     ) -> Arc<dyn TileOperator> {
         Arc::new(FanOutSlot {
+            view: self.view.clone(),
             hold,
             current_values,
             base: OperatorBase::new(self.tiling.clone()),
@@ -1005,6 +1080,7 @@ impl FanHold {
 }
 
 struct FanOutSlot {
+    view: Option<Arc<StoreOutput>>,
     // shared-state-ok: the same operator handle as [`FanOut::input`] and the same
     // mutable state as [`FanOut::shared`] — a slot is a view of one fan-out,
     // not a second one. Operators and their bookkeeping, not values.
@@ -1024,10 +1100,6 @@ impl FanOutSlot {
 }
 
 impl TileOperator for FanOutSlot {
-    fn store_outputs(&self) -> Option<Arc<crate::interpreter::commit_operator::StoreOutputs>> {
-        self.hold.with_input(|op| op.store_outputs())
-    }
-
     impl_operator_base!();
 
     /// A slot's record fields equal what its shared input's do.
@@ -1095,7 +1167,19 @@ impl TileOperator for FanOutSlot {
                     position: previous.and_then(|(_, history)| history.position.clone()),
                 })
             });
+            let port = self.view.as_ref().map_or(0, |view| {
+                let views = &mut shared
+                    .reentrancy
+                    .as_mut()
+                    .expect("only cyclic stores have views")
+                    .views;
+                views.iter().position(|v| v == view).unwrap_or_else(|| {
+                    views.push(view.clone());
+                    views.len() - 1
+                }) + 1
+            });
             shared.slots.push(Subscription {
+                port,
                 subscriber: Arc::downgrade(&slot),
                 consumer: Arc::from(consumer),
                 release: seed.clone(),
@@ -1144,6 +1228,7 @@ impl TileOperator for FanOutSlot {
             let inner = self.hold.subscribe_input(
                 intent_guard,
                 Box::new(FanOutInput {
+                    slots: None,
                     shared: shared_weak,
                 }),
                 cx,
@@ -1820,7 +1905,7 @@ impl MemoProducer {
         } else {
             held_after_release(delta, &obsolete, self.tiling())
         };
-        pushes.push_region(self, &remaining, |new, rows| match cut {
+        pushes.publish(0, &remaining, |new, rows| match cut {
             MemoCut::InputKeys(keys) => cut_at_keys(
                 new,
                 (0..keys.len()).map(|i| keys.index_at(i)),
@@ -2116,7 +2201,7 @@ mod nested_projection_tests {
             &tiling,
         );
         push_to(&mut memo, &[1]);
-        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 1);
+        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 1).with_source(&memo);
         let consume = |claim: Projection, expected: Projection| {
             let mut pushes = dispatcher.pushes(PipelineId(0));
             memo.consume_for_dispatch(InputId::ONLY, claim.guard(&tiling), &mut pushes);
@@ -2164,7 +2249,7 @@ mod nested_projection_tests {
             &tiling,
         );
         push_to(&mut memo, &[1]);
-        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 4);
+        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 4).with_source(&memo);
         let mut pushes = dispatcher.pushes(PipelineId(0));
         memo.consume_for_dispatch(InputId::ONLY, tiling.universal_guard(), &mut pushes);
         dispatcher.land(pushes);
@@ -3972,7 +4057,7 @@ mod projection_tests {
         memo.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
         memo.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
         push_to(&mut memo, &[1]);
-        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], usize::MAX);
+        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], usize::MAX).with_source(&memo);
         dispatcher.finish_by_hand(PipelineId(0), |pushes| memo.finish(InputId::ONLY, pushes));
         assert!(
             dispatcher.claim_any_morsel().is_some(),
@@ -4464,7 +4549,7 @@ mod consuming_tests {
         memo.release(TileGuard::Function(FunctionGuard::Codomain(Box::new(
             Keys(0, 1).guard(),
         ))));
-        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], usize::MAX);
+        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], usize::MAX).with_source(&memo);
         dispatcher.finish_by_hand(PipelineId(0), |pushes| pushes.push_final(&memo));
         let crate::interpreter::dispatcher::Next::Morsel(morsel) =
             dispatcher.try_claim(Some(PipelineId(1)))
@@ -4625,7 +4710,7 @@ mod consuming_tests {
         );
         memo.get(All.guard());
         push_to(&mut memo, &[1]);
-        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], usize::MAX);
+        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], usize::MAX).with_source(&memo);
         dispatcher.finish_by_hand(PipelineId(0), |pushes| memo.finish(InputId::ONLY, pushes));
         assert!(
             dispatcher.claim_any_morsel().is_some(),

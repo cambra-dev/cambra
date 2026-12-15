@@ -302,8 +302,9 @@ the breaker's final guard less the region its pipeline has pushed before (`Pushe
 Each reader therefore receives a decided row once.
 
 A sink has no outputs. Most producers have one. A store can publish several from one
-consume. Each entry in `BreakingProducer::outputs` has a stable index for the plan, a tiling
-and a downstream consumer. `Pushes::publish` reserves the exact difference between cumulative
+consume. Before walking reader routes, the planner records each producer's outputs in pipeline order.
+Each entry in `BreakingProducer::outputs` has a stable index, a tiling and a downstream
+consumer. `Pushes::publish` reserves the exact difference between cumulative
 completion and prior announcements under the publication lock. It releases that lock before
 cutting morsels or calling consumers. An absent key can be complete. Values stay in the producer.
 
@@ -323,6 +324,12 @@ The driver checks the step, item and snapshot and retries only with a newer visi
 A final-value output closes once every possible writer of that key has finished. A sparse
 change stream publishes the clock prefix, then the remaining absent tail at key closure.
 Carried streams continue through the store clock. These outputs all read one store snapshot.
+
+A reader subscribes to a view of the store fan-out. Its slot records both the port that wakes
+it and the release it contributes to reclamation. A decision wakes only slots for that writer.
+The driver still pulls the store snapshot and releases commit ticks through the same slot.
+A view gains a port on its first subscription. A later subscription to the same view shares the
+port and has its own release. Adding a view leaves the indices of earlier ports unchanged.
 
 Four records are authoritative:
 

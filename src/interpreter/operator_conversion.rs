@@ -1,6 +1,7 @@
 use crate::ccl::RecordEntry;
 use crate::ccl::infer::solver::Closed;
 use crate::ccl::{F_ENTRY_ACCESSES, Label};
+use crate::interpreter::commit_operator::StoreOutput;
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ReadInPipeline as _;
 use bit_set::BitSet;
@@ -4360,7 +4361,9 @@ fn build_commit_store(
             })?;
             let order = info.by_item.expect("a fed-back tap is keyed by item");
             let stream = Arc::new(StoreValueStream::new(
-                store_fan.recurrence_slot(),
+                store_fan
+                    .view(StoreOutput::Changes(info.runtime_key.clone()))
+                    .recurrence_slot(),
                 info.runtime_key.clone(),
                 info.value_extent.clone(),
                 false,
@@ -4413,7 +4416,9 @@ fn build_commit_store(
         let mut driver = TransactDriver::new(
             // The driver is placed inside this store by `set_writer` below, so
             // its read of the store is a recurrence rather than a reader.
-            store_fan.current_recurrence_slot(),
+            store_fan
+                .view(StoreOutput::Decisions(writer))
+                .current_recurrence_slot(),
             writer,
             source_op,
             w.read_keys.iter().map(runtime_key).collect(),
@@ -5906,6 +5911,9 @@ fn convert_store_settled_read(
         // publishes. A scalar read takes the store's current value once in each version, so its
         // slot replaces no reader; a read per row reads the rows its predecessor left.
         match levels_above {
+            0 if info.kind == StoreReadKind::Commit => fan
+                .view(StoreOutput::Final(runtime_key.clone()))
+                .current_slot(),
             0 => fan.current_slot(),
             _ => ctx.current_slot_read_by(&fan, reader),
         },
@@ -5945,8 +5953,13 @@ fn convert_store_read(
         // variable holds its value across ticks that wrote other keys, and a reply tap
         // appears only at the tick that wrote it.
         (StoreReadKind::Commit, Some((runtime_key, value_extent, carry_forward, by_item))) => {
+            let slot = if carry_forward {
+                ctx.slot_read_by(&fan, reader)
+            } else {
+                ctx.slot_read_by(&fan.view(StoreOutput::Changes(runtime_key.clone())), reader)
+            };
             let stream = Arc::new(StoreValueStream::new(
-                ctx.slot_read_by(&fan, reader),
+                slot,
                 runtime_key.clone(),
                 value_extent,
                 carry_forward,

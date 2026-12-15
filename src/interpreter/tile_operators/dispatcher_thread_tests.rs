@@ -121,7 +121,7 @@ impl Script {
                 dispatcher.order(PipelineId(pipeline));
             }
         }
-        dispatcher
+        dispatcher.scripted()
     }
 
     fn start(&self, dispatcher: &Dispatcher) {
@@ -472,8 +472,8 @@ fn single_threaded(script: &Script) -> (Outcome, usize) {
             )
         })
         .collect();
-    let dispatcher = script.dispatcher();
-    run(&dispatcher, &breakers);
+    let mut dispatcher = script.dispatcher();
+    run(&mut dispatcher, &breakers);
     let events = dispatcher.into_events();
     let mut consumed = vec![Vec::new(); script.count()];
     for event in &events {
@@ -1231,7 +1231,7 @@ fn a_source_notified_while_workers_claim() {
 
 fn notified_while_claimed(seed: u64, threads: usize) {
     let rows = 1 + (seed % 3) as usize;
-    let mut dispatcher = Dispatcher::new(vec![vec![], vec![0]], rows);
+    let mut dispatcher = Dispatcher::new(vec![vec![], vec![0]], rows).scripted();
     if seed.is_multiple_of(2) {
         dispatcher.order(PipelineId(0));
     }
@@ -1534,7 +1534,7 @@ fn pushes_of_one_pipeline_from_several_threads_push_each_key_once() {
 
 fn pushed_from_several_threads(seed: u64, threads: usize) {
     let rows = 1 + (seed % 3) as usize;
-    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], rows);
+    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], rows).scripted();
     let held = Arc::new(AtomicU64::new(0));
     let read = AtomicU64::new(0);
     thread::scope(|scope| {
@@ -1606,7 +1606,8 @@ fn a_reader_of_two_sources() {
 }
 
 fn read_from_two(seed: u64, threads: usize) {
-    let dispatcher = Dispatcher::new(vec![vec![], vec![], vec![0, 1]], 1 + (seed % 4) as usize);
+    let dispatcher =
+        Dispatcher::new(vec![vec![], vec![], vec![0, 1]], 1 + (seed % 4) as usize).scripted();
     let consumed = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
     let finishes = Mutex::new(Vec::new());
     // Each claim of a morsel, logged after the claim returns, and each finish, logged before
@@ -1696,7 +1697,7 @@ fn pushes_landed_while_workers_claim() {
 
 fn landed_while_claimed(seed: u64, threads: usize) {
     let rows = 1 + (seed % 3) as usize;
-    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], rows);
+    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], rows).scripted();
     let consumed = [AtomicU64::new(0), AtomicU64::new(0)];
     // The keys each landing pushed, logged before it lands, and the keys each claim of the
     // reader took, logged after the claim returns: (whether it is a landing, the keys).
@@ -1788,7 +1789,7 @@ fn rounds_in_one_dispatcher_step_after_their_body() {
 
 fn stepped_in_rounds(seed: u64, threads: usize) {
     const ROUNDS: u64 = 24;
-    let mut dispatcher = Dispatcher::new(vec![vec![], vec![0], vec![1]], 1);
+    let mut dispatcher = Dispatcher::new(vec![vec![], vec![0], vec![1]], 1).scripted();
     dispatcher.order(PipelineId(2));
     dispatcher.follow(PipelineId(2), PipelineId(1));
     // Positions the body consumed, and the positions the store stepped, in step order.
@@ -1878,7 +1879,7 @@ fn a_rows_rounds_keep_the_request_in_flight() {
 fn row_rounds(seed: u64, threads: usize) {
     const ROWS: u64 = 3;
     const POSITIONS: u64 = 8;
-    let mut dispatcher = Dispatcher::new(vec![vec![], vec![], vec![1], vec![2]], 1);
+    let mut dispatcher = Dispatcher::new(vec![vec![], vec![], vec![1], vec![2]], 1).scripted();
     dispatcher.order(PipelineId(0));
     dispatcher.order(PipelineId(3));
     dispatcher.follow(PipelineId(3), PipelineId(2));

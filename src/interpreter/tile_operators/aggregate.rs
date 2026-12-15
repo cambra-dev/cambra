@@ -1449,7 +1449,7 @@ impl MapAggregateProducer {
         self.input.release(released);
         if let Some((pushes, delta)) = publication {
             let held = held_after_release(delta, &self.obsolete_guard(), self.tiling());
-            pushes.push_region(self, &held, |new, rows| self.morsels(new, rows));
+            pushes.publish(0, &held, |new, rows| self.morsels(new, rows));
         }
     }
 }
@@ -1669,9 +1669,9 @@ mod tests {
             AggregateKind::Sum,
         );
         let (source, reader) = (PipelineId(0), PipelineId(1));
-        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 32);
         sums.base_mut()
             .pushing_to(Arc::new(Entry::new(reader, output.clone())));
+        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 32).with_source(&sums);
         let mut pushes = dispatcher.pushes(source);
         sums.consume_for_dispatch(InputId::ONLY, input_tiling.universal_guard(), &mut pushes);
         dispatcher.land(pushes);
@@ -1735,7 +1735,7 @@ mod tests {
         sums.base_mut()
             .pushing_to(Arc::new(Entry::new(reader, output.clone())));
         let chain: BreakerHandle = Arc::new(sums);
-        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 32);
+        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 32).with_source(&*chain);
         let consume = |region| {
             dispatcher.queue_for(source, &paths_guard(Predicate::qualified(point(0), region)));
             let morsel = dispatcher.claim_morsel(source).expect("input morsel");
@@ -3783,7 +3783,7 @@ mod aggregate_consuming_tests {
         aggregate.consume_in_pipeline(InputId::ONLY, keys_between(0, 4));
         aggregate.release(sum_tiling().universal_guard());
         push_to(&mut aggregate, &[1]);
-        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], usize::MAX);
+        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], usize::MAX).with_source(&aggregate);
         dispatcher.finish_by_hand(PipelineId(0), |pushes| {
             aggregate.finish(InputId::ONLY, pushes)
         });

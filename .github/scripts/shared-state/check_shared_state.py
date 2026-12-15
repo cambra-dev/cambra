@@ -121,7 +121,6 @@ EXPECTED_EXCEPTIONS = [
     # pipeline push disjoint regions. What crosses it is a guard naming a region, never a tile.
     ("src/interpreter/dispatcher.rs", "cell of `OutputProgress`"),
     # The plan installs these routes once. Only guards and delivery counts cross worker threads.
-    ("src/interpreter/dispatcher.rs", "cell of `Box<[Output]>`"),
     # The lock a dispatcher's sleeping worker waits under; it guards no data.
     ("src/interpreter/dispatcher.rs", "cell of `()`"),
     # The notification caches in front of a pairing operator's inputs (`SharedDelivered`) and of

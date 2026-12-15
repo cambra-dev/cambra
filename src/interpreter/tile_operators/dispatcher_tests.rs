@@ -69,8 +69,8 @@ fn run_over(reads: Vec<Vec<usize>>, breakers: &[BreakerHandle]) -> Vec<Event> {
 /// The events of a run of `breakers` over the pipelines `reads` describes, in morsels of at most
 /// `rows` held rows.
 fn run_cut(reads: Vec<Vec<usize>>, breakers: &[BreakerHandle], rows: usize) -> Vec<Event> {
-    let dispatcher = Dispatcher::new(reads, rows);
-    run(&dispatcher, breakers);
+    let mut dispatcher = Dispatcher::new(reads, rows);
+    run(&mut dispatcher, breakers);
     dispatcher.into_events()
 }
 
@@ -288,7 +288,7 @@ fn a_partly_released_breaker_pushes_only_what_is_left() {
     let memo = memo_over_rows(0..6, &[1]);
     memo.consume_impl(InputId::ONLY, ints().universal_guard());
     memo.release(keys_between(2, 3));
-    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
+    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED).with_source(&*memo);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| memo.finish(InputId::ONLY, pushes));
     let morsel = dispatcher
         .claim_any_morsel()
@@ -396,7 +396,7 @@ fn a_reader_takes_nothing_before_the_pipeline_it_follows_is_quiescent() {
     let reads = vec![vec![], vec![], vec![0, 1]];
     let mut dispatcher = Dispatcher::new(reads, UNBOUNDED);
     dispatcher.follow(PipelineId(2), PipelineId(1));
-    run(&dispatcher, &breakers);
+    run(&mut dispatcher, &breakers);
     let events = dispatcher.into_events();
     let first = events
         .iter()
@@ -477,7 +477,7 @@ fn finish_with_a_morsel_queued_panics() {
         breaker_with_readers(Scripted::holding(ints().universal_guard()), &[1]),
         Arc::new(Scripted::holding(ints().universal_guard())),
     ];
-    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
+    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED).with_source(&*breakers[0]);
     breakers[0].consume_impl(InputId::ONLY, ints().universal_guard());
     dispatcher.close(PipelineId(0));
     finish_pipeline(&dispatcher, &breakers, PipelineId(0));
@@ -505,8 +505,8 @@ fn finish_twice_panics() {
         breaker_with_readers(Scripted::holding(ints().universal_guard()), &[1]),
         Arc::new(Scripted::holding(ints().universal_guard())),
     ];
-    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
-    run(&dispatcher, &breakers);
+    let mut dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
+    run(&mut dispatcher, &breakers);
     finish_pipeline(&dispatcher, &breakers, PipelineId(1));
 }
 
@@ -611,8 +611,8 @@ fn a_reader_finishes_after_its_input_released_what_it_consumed() {
         breaker_with_readers(Scripted::holding(ints().universal_guard()), &[1]),
         Arc::new(Scripted::keeping(ints().universal_guard())),
     ];
-    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
-    run(&dispatcher, &breakers);
+    let mut dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
+    run(&mut dispatcher, &breakers);
 }
 
 /// A morsel whose guard is not of the tiling the breaker's input answers is refused.
@@ -625,8 +625,8 @@ fn a_morsel_of_another_tiling_is_refused() {
         aggregate_over(Box::new(Input::over(&source(0..6))), &sum_tiling(), &[1]),
         Arc::new(Scripted::holding(ints().universal_guard())),
     ];
-    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
-    run(&dispatcher, &breakers);
+    let mut dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
+    run(&mut dispatcher, &breakers);
 }
 
 #[test]
@@ -894,7 +894,7 @@ fn a_partly_released_source_pushes_morsels_over_what_is_left() {
     let memo = memo_over_rows(0..6, &[1]);
     memo.consume_impl(InputId::ONLY, ints().universal_guard());
     memo.release(keys_between(2, 3));
-    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 2);
+    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 2).with_source(&*memo);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| memo.finish(InputId::ONLY, pushes));
     let mut morsels = Vec::new();
     while let Some(morsel) = dispatcher.claim_any_morsel() {
@@ -909,7 +909,7 @@ fn a_partly_released_source_pushes_morsels_over_what_is_left() {
 fn a_breaker_of_one_value_pushes_one_morsel() {
     let sum = aggregate_over(Box::new(Input::over(&source(SPARSE))), &sum_tiling(), &[1]);
     sum.consume_impl(InputId::ONLY, ints().universal_guard());
-    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 1);
+    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 1).with_source(&*sum);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| sum.finish(InputId::ONLY, pushes));
     let morsel = dispatcher.claim_any_morsel().expect("one morsel");
     assert_eq!(morsel.guard, sum_tiling().universal_guard());
@@ -972,7 +972,7 @@ fn overlapping_morsels_are_refused() {
     let cut = vec![keys_between(0, 5), ints().universal_guard()];
     let mut breaker = Scripted::cutting(ints().universal_guard(), cut);
     push_to(&mut breaker, &[1]);
-    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 1);
+    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 1).with_source(&breaker);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| {
         breaker.finish(InputId::ONLY, pushes)
     });
@@ -985,7 +985,7 @@ fn overlapping_morsels_are_refused() {
 #[should_panic(expected = "the reader of pipeline 0 consumes each region once")]
 fn a_region_consumed_twice_is_refused() {
     let all = ints().universal_guard();
-    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
+    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED).scripted();
     dispatcher.finish_by_hand(PipelineId(0), |pushes| {
         for _ in 0..2 {
             pushes.push(&all, |guard, _| vec![guard.clone()]);
@@ -1000,7 +1000,7 @@ fn a_final_guard_pushed_twice_is_pushed_once() {
     let all = ints().universal_guard();
     let mut breaker = Scripted::holding(all);
     push_to(&mut breaker, &[1]);
-    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
+    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED).with_source(&breaker);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| {
         for _ in 0..2 {
             breaker.finish(InputId::ONLY, pushes);
@@ -1076,7 +1076,8 @@ fn ordered_reader() -> (Dispatcher, Vec<BreakerHandle>) {
         breaker_with_readers(scripted, &[1]),
         Arc::new(Scripted::holding(ints().universal_guard())),
     ];
-    let mut dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
+    let mut dispatcher =
+        Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED).with_source(&*breakers[0]);
     dispatcher.order(PipelineId(1));
     dispatcher.finish_by_hand(PipelineId(0), |pushes| {
         breakers[0].finish(InputId::ONLY, pushes)
@@ -1367,11 +1368,11 @@ fn a_limited_reader_is_refused() {
     Dispatcher::new(vec![vec![], vec![0]], 1).limit(PipelineId(1), 2);
 }
 
-/// A push lands only while its pipeline has not finished.
+/// Finish seals even a silent output, so a late push fails at reservation.
 #[test]
-#[should_panic(expected = "pipeline 0 lands its pushes before it finishes")]
-fn a_push_landed_after_the_finish_is_refused() {
-    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
+#[should_panic(expected = "a completed output reserves no new region")]
+fn a_push_reserved_after_the_finish_is_refused() {
+    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED).scripted();
     dispatcher.finish_by_hand(PipelineId(0), |_| {});
     let mut pushes = dispatcher.pushes(PipelineId(0));
     pushes.push(&keys_between(0, 1), |guard, _| vec![guard.clone()]);
@@ -1382,7 +1383,7 @@ fn a_push_landed_after_the_finish_is_refused() {
 #[test]
 #[should_panic(expected = "pipeline 0 lands its pushes through Dispatcher::land")]
 fn pushes_dropped_with_morsels_are_refused() {
-    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
+    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED).scripted();
     let mut pushes = dispatcher.pushes(PipelineId(0));
     pushes.push(&keys_between(0, 1), |guard, _| vec![guard.clone()]);
     drop(pushes);
@@ -1481,7 +1482,7 @@ fn a_push_lands_restated_by_the_chain_and_past_the_gate() {
     let shared = gated_entry(&input);
     let arm = forwarding_consumer_tagging(&shared, FieldKey::Index(1));
     scripted.base_mut().pushing_to(Arc::new(Boxed(arm)));
-    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
+    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED).with_source(&scripted);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| {
         scripted.finish(InputId::ONLY, pushes)
     });
@@ -1510,7 +1511,7 @@ fn a_push_naming_every_tag_whole_lands_universal() {
     let shared = gated_entry(&input);
     let path = forwarding_consumer_keeping_keys(&shared);
     scripted.base_mut().pushing_to(Arc::new(Boxed(path)));
-    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
+    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED).with_source(&scripted);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| {
         scripted.finish(InputId::ONLY, pushes)
     });
@@ -1604,7 +1605,7 @@ fn a_push_that_re_enters_its_chain_fails_the_run() {
     let mut scripted = Scripted::cutting(keys_between(0, 1), vec![keys_between(0, 1)]);
     let path = forwarding_consumer_keeping_keys(&shared);
     scripted.base_mut().pushing_to(Arc::new(Boxed(path)));
-    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
+    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED).with_source(&scripted);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| {
         scripted.finish(InputId::ONLY, pushes)
     });
@@ -1634,7 +1635,8 @@ fn a_push_reaches_every_slot_of_a_fan_out() {
         })
         .collect();
     scripted.base_mut().pushing_to(Arc::new(Through(input)));
-    let dispatcher = Dispatcher::new(vec![vec![], vec![0], vec![0]], UNBOUNDED);
+    let dispatcher =
+        Dispatcher::new(vec![vec![], vec![0], vec![0]], UNBOUNDED).with_source(&scripted);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| {
         scripted.finish(InputId::ONLY, pushes)
     });
@@ -1699,6 +1701,7 @@ fn planned_through(consumer: Box<dyn Consumer>, held: TileGuard) -> Dispatcher {
     dispatcher.plan_route(PipelineId(1), PipelineId(0), reached);
     let mut scripted = Scripted::holding(held);
     scripted.base_mut().pushing_to(consumer);
+    let dispatcher = dispatcher.with_source(&scripted);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| {
         scripted.finish(InputId::ONLY, pushes)
     });

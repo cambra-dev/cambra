@@ -103,12 +103,6 @@ pub use union::*;
 /// [`TileProducer`] by subscribing a [`Consumer`].  Operators are
 /// constructed at compile time; producers are created on demand at runtime.
 pub trait TileOperator: Send + Sync {
-    /// A flat transaction store and its slots offer decision and key outputs
-    /// in addition to the changelog. Induction stores publish by enclosing row.
-    fn store_outputs(&self) -> Option<Arc<crate::interpreter::commit_operator::StoreOutputs>> {
-        None
-    }
-
     /// Get the extent (type) of this operator.
     fn extent(&self) -> Extent {
         self.tiling().extent()
