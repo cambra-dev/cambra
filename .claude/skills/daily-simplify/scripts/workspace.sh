@@ -22,7 +22,9 @@
 # the vault's other jobs.
 #
 # The default workspace is `CAMBRA_REPO`, by default <srcs>/cambra. Every jj call runs against it
-# with --ignore-working-copy, so it never snapshots or rewrites the user's working copy.
+# with --ignore-working-copy, so it never snapshots or rewrites the user's working copy. The one
+# exception is `add`: jj cannot run `workspace add` with that flag, so `add` snapshots the default
+# workspace, which is a no-op when it is clean.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -58,25 +60,28 @@ case "${cmd}" in
     short="${2:-}"; check_name "${short}"
     base="${3:-main@origin}"
     name="$(ws_name "${short}")"; dir="$(ws_dir "${short}")"
-    if "${JJ[@]}" workspace list -T 'name ++ "\n"' | grep -qx "${name}"; then
+    # Capture the list before grepping: `grep -q` exits at its first match, and under pipefail a
+    # jj killed by SIGPIPE would fail the pipeline and read as "no such workspace".
+    listed="$("${JJ[@]}" workspace list -T 'name ++ "\n"')"
+    if grep -qx "${name}" <<< "${listed}"; then
       die "workspace ${name} already exists; run: workspace.sh remove ${short}"
     fi
     [[ -e "${dir}" ]] && die "${dir} exists but jj does not track it; inspect and delete it by hand"
-    # `workspace add` cannot check out under --ignore-working-copy: it registers the workspace
-    # at an empty root commit and then errors. Tolerate exactly that error, then move the new
-    # workspace onto <base> from inside it, which snapshots only the new (empty) checkout.
-    # The root-based commit is empty and undescribed, so `jj new` abandons it.
-    if ! err="$("${JJ[@]}" workspace add --name "${name}" "${dir}" 2>&1)"; then
-      grep -q 'must be able to update the working copy' <<< "${err}" || die "${err}"
-    fi
-    jj -R "${dir}" --config ui.editor=true new "${base}" >&2
+    # `workspace add` cannot run under --ignore-working-copy: jj 0.44 registers the workspace at an
+    # empty root commit and then errors, and later versions refuse before creating anything. So it
+    # runs without the flag, directly onto <base>, which creates the new working-copy commit atop
+    # it. The only cost is jj's usual snapshot of the default workspace (a no-op when it is
+    # clean). Everything else here still skips the default working copy.
+    jj -R "${REPO}" --config ui.editor=true --config ui.paginate=never \
+      workspace add --name "${name}" -r "${base}" "${dir}" >&2
     mkdir -p "${CACHE}/target-${short}"
     echo "${dir}"
     ;;
   remove)
     short="${2:-}"; check_name "${short}"
     name="$(ws_name "${short}")"; dir="$(ws_dir "${short}")"
-    if "${JJ[@]}" workspace list -T 'name ++ "\n"' | grep -qx "${name}"; then
+    listed="$("${JJ[@]}" workspace list -T 'name ++ "\n"')"  # not piped: see `add`
+    if grep -qx "${name}" <<< "${listed}"; then
       # The workspace's own commits that no bookmark keeps alive: a discarded attempt, or the empty
       # working-copy commit left on top of a pushed one. Abandoned commits stay recoverable by
       # commit id through `jj op log`.
