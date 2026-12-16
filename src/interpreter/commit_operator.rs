@@ -7000,25 +7000,20 @@ fn decided_paths(tile: &Tile) -> Vec<(Path, usize)> {
     out
 }
 
-/// Reads the transaction body's decision for attempt `step`.
-///
-/// The body returns a **decision record** `{writes: {𝑘: …}, __to_<defer>*}`
-/// ([`crate::ccl::ccl_utils::writer_decision`]), each write and each tap holding
-/// `` {`fired{𝑉} | `idle} ``: one record per position, as one column of records or a record
-/// of columns.
-///
-/// Returns one entry per `write_keys` key, carry keys then taps, and the decision's entry
-/// accesses. An entry holds the value the decision writes there where it fires, and `None` where
-/// it is `` `idle ``. A carry key's entry is the written value, and a tap's is its whole
-/// `` `fired `` value, which the store holds tag and all: the IR reads a tap through
-/// ``variant_project(`fired)``, so the stream's restriction to fired positions happens there, on
-/// a value whose type says what it is. `None` where the body has not decided `step`.
+/// A complete body row. Whole values and fired replies follow the writer's
+/// key order. An idle key has no value.
+struct BodyDecision {
+    writes: Vec<Option<Value>>,
+    entry_accesses: Option<Value>,
+}
+
+/// Read a decision only when every operand for this attempt is available.
 fn body_decision_at(
     tile: &Tile,
     step: u64,
     write_keys: &[Value],
     tap_fields: &[SmolStr],
-) -> Option<(Vec<Option<Value>>, Option<Value>)> {
+) -> Option<BodyDecision> {
     if !tile.is_data_function() {
         return None;
     }
@@ -7031,10 +7026,10 @@ fn body_decision_at(
         return None;
     };
     let writes = decision_writes(&decision, write_keys, tap_fields)?;
-    Some((
+    Some(BodyDecision {
         writes,
-        decision.get(&F_ENTRY_ACCESSES.runtime_key()).cloned(),
-    ))
+        entry_accesses: decision.get(&F_ENTRY_ACCESSES.runtime_key()).cloned(),
+    })
 }
 
 /// The rows of `body_tile` whose decisions are complete, with those
@@ -7366,6 +7361,21 @@ impl TransactWriterProducer {
         state.body_producer.release(guard);
     }
 
+    /// The proposal carries the bindings the body observed at its original tick.
+    fn proposal(&self, decision: BodyDecision, attempt: AttemptKey) -> InFlightProposal {
+        let mut writes = self.proposal_writes(decision.writes);
+        let entry_accesses = decision.entry_accesses.map(|plan| {
+            let (plan, originals) = EntryAccesses::from_value(plan);
+            let decision = plan.project(&mut writes, |key| originals[key].clone());
+            decision.into_value(&self.entry_extents, &plan.writes)
+        });
+        InFlightProposal {
+            writes,
+            entry_accesses,
+            attempt,
+        }
+    }
+
     /// The proposal carries fired tap values and the original item position.
     fn proposal_writes(&self, writes: Vec<Option<Value>>) -> HashMap<Value, Value> {
         // `write_keys` and the decision's writes are two views of the same store keys,
@@ -7469,33 +7479,9 @@ impl Breaker for TransactWriterProducer {
             // (`src/ccl/design/mutability.md`, "Every transaction takes a tick"). Validation
             // releases this attempt row. The outcome tells the driver whether to move past the
             // item or retry it at the current frontier.
-            let writes =
-                match body_decision_at(&body_tile, step, &self.write_keys, &self.tap_fields) {
-                    Some((writes, accesses)) => Some((self.proposal_writes(writes), accesses)),
-                    None => {
-                        // No decision at `step`. If the body is **terminal**, the
-                        // decision-body shape is genuinely unsupported (e.g. a reply
-                        // tap fed a list-/function-valued expression) — retrying would
-                        // re-read the same `None`, so fail loudly.
-                        if body_tile.is_terminal() {
-                            panic!(
-                                "commit operator: decision body produced no scalar/record \
-                             decision at step {step} — unsupported decision-body tile shape"
-                            );
-                        }
-                        // An open body can still publish a decision at this position. For
-                        // example, a sibling loop can supply its final accumulator value after
-                        // it finishes. The dependency notification wakes the writer to read
-                        // the pending position again.
-                        None
-                    }
-                };
-            if let Some((mut writes, entry_accesses)) = writes {
-                let entry_accesses = entry_accesses.map(|plan| {
-                    let (plan, originals) = EntryAccesses::from_value(plan);
-                    let decision = plan.project(&mut writes, |key| originals[key].clone());
-                    decision.into_value(&self.entry_extents, &plan.writes)
-                });
+            if let Some(decision) =
+                body_decision_at(&body_tile, step, &self.write_keys, &self.tap_fields)
+            {
                 // The store releases the preceding proposal before publishing its outcome.
                 debug_assert!(
                     state.emitted.is_empty(),
@@ -7503,14 +7489,16 @@ impl Breaker for TransactWriterProducer {
                 );
                 state.last_decided_step = Some(step);
                 // The writer holds the attempt row until validation releases its proposal.
-                state.emitted.push(InFlightProposal {
-                    writes,
-                    entry_accesses,
-                    attempt,
-                });
+                state.emitted.push(self.proposal(decision, attempt));
             } else {
                 // A visible key can still lack a decision. Only this attempt stays open.
                 complete = complete.minus(&Predicate::point(attempt.value()));
+                // A sibling loop can supply a final accumulator after this pull.
+                // Once the body closes no further dependency can wake the writer.
+                assert!(
+                    !body_tile.is_terminal(),
+                    "commit operator: decision body produced no scalar/record decision at step {step} — unsupported decision-body tile shape"
+                );
             }
         }
         self.debug_assert_position_invariant(state);
