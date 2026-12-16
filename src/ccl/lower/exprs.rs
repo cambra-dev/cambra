@@ -768,6 +768,27 @@ pub(super) fn lower_subscript(
     let collection = lower_expr(target, ctx)?;
     let key = lower_expr(index, ctx)?;
     if checked {
+        // The checked lookup reads the collection's `Values`
+        // (`src/ccl/design/collections.md`, "The `Indexable` trait").
+        let trait_ = ctx
+            .instances
+            .std_trait(crate::ccl::infer::solver::traits::StdTrait::Indexable);
+        let values = ctx.tag_machinery(
+            Expr::new(TypedExprNode::TraitFn {
+                operands: (0..trait_.arity()).map(|_| Type::Hole).collect(),
+                assoc: Vec::new(),
+                trait_,
+                function: "values".into(),
+                obligation: Default::default(),
+            }),
+            target.span,
+            "lower.indexable_values",
+        );
+        let collection = ctx.tag_machinery(
+            Expr::apply(collection, values),
+            target.span,
+            "lower.indexable_values",
+        );
         // Pair collection and key so point-free conversion can treat lookup as a morphism
         // from a zip. Record both manufactured nodes; the caller tags the Apply root.
         // See `src/ccl/design/provenance.md`, "The recorder".
@@ -793,7 +814,11 @@ pub(super) fn lower_subscript(
         );
         return Ok(Expr::apply(pair, op));
     }
-    // Evaluate the finite function at the point.
+    // The proven lookup applies the collection itself at the key, which for a structural
+    // collection is its own `Values`. Applied to `values(c)`, the key would meet the variable
+    // `values` answers in, and a generic definition's check reads that variable with the key's
+    // type as a second domain beside the collection's. A nominal collection's `Values` is not
+    // read here.
     Ok(Expr::apply(key, collection))
 }
 

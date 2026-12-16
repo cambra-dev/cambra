@@ -267,6 +267,11 @@ the parts the program then looks at. A read's region is the union of what its us
 - A `let` copying a selection binds it, whether `mut_read` minted the binder or the source wrote
   it (`s = x`), and each use of the binder selects from it as the same use of the read would. A
   copy is never an alias: `s` keeps the value `x` held where the read was performed.
+- A call the collection rule answers is its argument, so `x[k]`, which reads
+  `Indexable::values(x)` at `k`, selects the entry at `k`
+  ([A collection is answered off the table](type-inference.md#a-collection-is-answered-off-the-table)).
+  A call that an instance answers, or that the rule has not answered when inference leaves the
+  call, takes the value whole.
 - Any other use takes the value whole: an operand of a call, a constructor or an operator, a place
   declared from it (`local: Mut(V) := x`), a type naming a copy, and a copy nothing uses.
 

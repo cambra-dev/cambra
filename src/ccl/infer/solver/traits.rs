@@ -84,8 +84,8 @@ use smol_str::SmolStr;
 use crate::ccl::nominal::NominalDecl;
 use crate::ccl::ty::{TypeParam, TypeParamId};
 use crate::ccl::{
-    ArithmeticKind, BaseType, BinOpKind, CompareKind, FieldKey, InferVar, InferVarId, Name, Type,
-    TypedExpr, TypedExprNode, UnaryOpKind, provenance,
+    ArithmeticKind, BaseType, BinOpKind, CompareKind, FieldKey, FunKind, InferVar, InferVarId,
+    Name, Type, TypedExpr, TypedExprNode, UnaryOpKind, provenance,
 };
 
 use super::constrain::{ConstrainCache, ConstrainError, constrain_subtype};
@@ -148,6 +148,8 @@ impl fmt::Display for Assoc {
 pub enum StructuralReading {
     /// The collection rule: a structural collection is its own associated type.
     Collection,
+    /// The deferred comparison of a lookup key with a collection's positions.
+    LookupKey,
     /// A place's read type is its `Output`.
     PlaceValue,
 }
@@ -307,6 +309,24 @@ thread_local! {
         named: Vec::new(),
         products: ProductReading::None,
         structural_reading: Some(StructuralReading::PlaceValue),
+        method: false,
+        prelude_shadowed: false,
+    });
+    static LOOKUP_KEY: Trait = Trait::compiler(TraitDecl {
+        module: vec![SmolStr::new_static(STD_MODULE)],
+        name: "__LookupKey".into(),
+        span: Span::new(chl_parser::FileId::ROOT, 0, 0),
+        operands: vec![TypeParam::declared("Values"), TypeParam::declared("K")],
+        term_params: Vec::new(),
+        supplied_by: Supplier::Instances,
+        effect_assocs: Vec::new(),
+        assocs: Vec::new(),
+        assoc_bounds: Vec::new(),
+        functions: Vec::new(),
+        requires: Vec::new(),
+        named: Vec::new(),
+        products: ProductReading::None,
+        structural_reading: Some(StructuralReading::LookupKey),
         method: false,
         prelude_shadowed: false,
     });
@@ -526,6 +546,19 @@ impl Trait {
         PLACE_VALUE.with(Clone::clone)
     }
 
+    /// The deferred comparison of a lookup key with a collection's positions.
+    pub(crate) fn lookup_key() -> Trait {
+        LOOKUP_KEY.with(Clone::clone)
+    }
+
+    pub(crate) fn reads_lookup_key(&self) -> bool {
+        self.0.structural_reading == Some(StructuralReading::LookupKey)
+    }
+
+    fn reads_collection_shape(&self) -> bool {
+        self.reads_collections() || self.reads_lookup_key()
+    }
+
     fn reads_places(&self) -> bool {
         self.0.structural_reading == Some(StructuralReading::PlaceValue)
     }
@@ -574,7 +607,7 @@ impl Trait {
         ) || matches!(
             operand.peel_refinements(),
             Type::Fun {
-                fun_kind: crate::ccl::FunKind::Compute,
+                fun_kind: FunKind::Compute,
                 ..
             }
         ) {
@@ -1799,6 +1832,8 @@ pub struct TraitObligation {
     comparison_rule: RefCell<ComparisonRule>,
     /// The structural associated-type rule beside the nominal instance rows.
     structural_rule: Cell<StructuralRule>,
+    /// The position types for which a lookup has emitted its comparison requirement.
+    lookup_comparison_types: RefCell<Vec<Type>>,
     /// The type positions this obligation associates, one per name the trait
     /// declares. Empty for a trait that is a pure requirement — the mechanism then
     /// still narrows and still rejects, it simply determines nothing.
@@ -1928,7 +1963,7 @@ enum StructuralRule {
 
 impl StructuralRule {
     fn for_trait(trait_: &Trait) -> Self {
-        if trait_.reads_collections() || trait_.reads_places() {
+        if trait_.reads_collection_shape() || trait_.reads_places() {
             StructuralRule::Open
         } else {
             StructuralRule::Absent
@@ -2072,6 +2107,7 @@ impl TraitObligation {
                 ComparisonRule::Absent
             }),
             structural_rule: Cell::new(StructuralRule::for_trait(&trait_)),
+            lookup_comparison_types: RefCell::default(),
             assoc: assoc
                 .into_iter()
                 .map(|(name, ty)| AssocPosition {
@@ -2125,6 +2161,7 @@ impl TraitObligation {
             operands: RefCell::new(Vec::new()),
             comparison_rule: RefCell::new(original.comparison_rule.borrow().clone()),
             structural_rule: Cell::new(original.structural_rule.get()),
+            lookup_comparison_types: RefCell::default(),
             assoc: original
                 .assoc
                 .iter()
@@ -2464,6 +2501,7 @@ impl TraitObligation {
             position.deposited.set(false);
         }
         self.held.borrow_mut().clear();
+        self.lookup_comparison_types.borrow_mut().clear();
         true
     }
 
@@ -2484,8 +2522,8 @@ impl TraitObligation {
             let Some(Type::Infer(var)) = operand else {
                 continue;
             };
-            // Each edge's substitution is composed on the way down, so a family application
-            // is read in the operand's frame, its terms renamed as the edges rename them.
+            // Compose the bound substitutions on the way down. Each contribution is offered
+            // in the operand's frame.
             let mut stack = vec![(Rc::clone(var), crate::ccl::subst::Subst::id())];
             let mut seen = std::collections::HashSet::new();
             let mut contributions = Vec::new();
@@ -2495,21 +2533,19 @@ impl TraitObligation {
                 }
                 let lowers = Rc::clone(v.bounds(solver).lower());
                 for bound in lowers.iter() {
+                    let rendered = bound.render_subst(solver);
+                    let into = crate::ccl::subst::Subst::then(solver, &rendered, &frame);
                     match &bound.ty {
-                        Type::Infer(below) => {
-                            let rendered = bound.render_subst(solver);
-                            let into = crate::ccl::subst::Subst::then(solver, &rendered, &frame);
-                            stack.push((Rc::clone(below), into));
-                        }
-                        app @ Type::FamilyApp(_) => {
-                            let rendered = bound.render_subst(solver);
-                            let into = crate::ccl::subst::Subst::then(solver, &rendered, &frame);
+                        Type::Infer(below) => stack.push((Rc::clone(below), into)),
+                        ty => {
+                            if let Type::Infer(below) = ty.peel_refinements() {
+                                stack.push((Rc::clone(below), into.clone()));
+                            }
                             let at = into
                                 .copying(crate::ccl::Ids::Kept)
-                                .apply_type_in(solver, app);
+                                .apply_type_in(solver, ty);
                             contributions.push((at, bound.origin));
                         }
-                        other => contributions.push((other.clone(), bound.origin)),
                     }
                 }
             }
@@ -3467,6 +3503,70 @@ impl TraitObligation {
         for (pos, operand) in operands.iter().enumerate() {
             condition.watch(solver, operand, pos as u8);
         }
+    }
+
+    fn narrow_lookup_key(
+        self: &Rc<Self>,
+        solver: &mut Solver,
+        contribution: &Type,
+        cache: &mut ConstrainCache,
+    ) -> Result<(), ConstrainError> {
+        // A kind variable is a demand, not evidence of which positions the collection has.
+        // Another bound will deliver the concrete data function.
+        let Type::Fun { fun_kind, .. } = contribution.peel_refinements() else {
+            return Ok(());
+        };
+        if matches!(fun_kind, FunKind::Var(_)) {
+            return Ok(());
+        }
+        let Some(mut comparison) = lookup_comparison_types(solver, contribution) else {
+            return self.reject(0, contribution);
+        };
+        let key = self.operands.borrow()[1]
+            .clone()
+            .expect("lookup has a key operand");
+        let Type::Infer(key_var) = &key else {
+            unreachable!("a requirement's operand is a variable")
+        };
+        let level = key_var.level(solver);
+        let telescope = key_var.telescope.clone();
+        while let Some(position) = comparison.next(solver) {
+            if tags_a_part(&position) {
+                return self.reject(0, contribution);
+            }
+            // A position naming a witness that its view has not materialized would supply no
+            // comparison type outside that witness's binder. No program reaches one.
+            assert!(
+                crate::ccl::ty::free_witness_refs(&position, &[]).is_empty(),
+                "a lookup position names a witness its view has not materialized: {position}"
+            );
+            self.structural_rule.set(StructuralRule::Applied);
+            self.candidates.borrow_mut().clear();
+            {
+                let mut seen = self.lookup_comparison_types.borrow_mut();
+                if seen.contains(&position) {
+                    continue;
+                }
+                seen.push(position.clone());
+            }
+            let condition = TraitObligation::new(
+                &self.table,
+                self.table.std_trait(StdTrait::Equatable),
+                Vec::new(),
+                self.operator_node_id,
+                self.required_at,
+            );
+            condition.assume(&self.context.borrow());
+            let positions = [0, 1].map(|pos| {
+                let ty = Type::Infer(InferVar::fresh_in(solver, level, &telescope));
+                condition.watch(solver, &ty, pos);
+                ty
+            });
+            condition.try_deposit(solver, cache)?;
+            constrain_subtype(solver, &key, &positions[0], cache)?;
+            constrain_subtype(solver, &position, &positions[1], cache)?;
+        }
+        Ok(())
     }
 
     /// Answer the obligation by the collection rule: `contribution`, arriving at `pos`, is a
@@ -5341,35 +5441,38 @@ pub(super) fn link_watches(
             let bounds = lower.bounds(solver);
             (Rc::clone(bounds.lower()), Rc::clone(bounds.upper()))
         };
+        let rendered = |solver: &mut Solver, b: &crate::ccl::Bound| {
+            let into = b.render_subst(solver);
+            if into.is_id() {
+                b.ty.clone()
+            } else {
+                into.copying(crate::ccl::Ids::Kept)
+                    .apply_type_in(solver, &b.ty)
+            }
+        };
         let contributions: Vec<(Type, Option<crate::ccl::infer_var::Origin>)> = lowers
             .iter()
             .filter(|b| !matches!(b.ty, Type::Infer(_)))
-            // A family application reads terms, rendered where `lower` stands and read by each
-            // obligation in its operand's frame ([`deliver_in_frame`]).
-            .map(|b| match &b.ty {
-                Type::FamilyApp(_) => (
-                    b.render_subst(solver)
-                        .copying(crate::ccl::Ids::Kept)
-                        .apply_type_in(solver, &b.ty),
-                    b.origin,
-                ),
-                _ => (b.ty.clone(), b.origin),
-            })
+            // Each bound is rendered where `lower` stands and read by each obligation in its
+            // operand's frame ([`deliver_in_frame`]).
+            .map(|b| (rendered(solver, b), b.origin))
             .collect();
         // An obligation that reads upper bounds reads `lower`'s as [`notify_upper`] delivers
         // them.
-        let above: Vec<(Type, Option<crate::ccl::infer_var::Origin>)> =
-            uppers.iter().map(|b| (b.ty.clone(), b.origin)).collect();
+        let above: Vec<(Type, Option<crate::ccl::infer_var::Origin>)> = uppers
+            .iter()
+            .map(|b| (rendered(solver, b), b.origin))
+            .collect();
         let below: Vec<(Rc<InferVar>, crate::ccl::subst::Subst)> = lowers
             .iter()
-            .filter_map(|b| match &b.ty {
+            .filter_map(|b| match b.ty.peel_refinements() {
                 Type::Infer(v) if !v.is_barrier() => Some((Rc::clone(v), b.render_subst(solver))),
                 _ => None,
             })
             .collect();
         let barriers_below: Vec<Rc<InferVar>> = lowers
             .iter()
-            .filter_map(|b| match &b.ty {
+            .filter_map(|b| match b.ty.peel_refinements() {
                 Type::Infer(barrier) if barrier.is_barrier() => Some(Rc::clone(barrier)),
                 _ => None,
             })
@@ -5390,7 +5493,7 @@ pub(super) fn link_watches(
         }
         for (bound, origin) in &above {
             if reads_upper(solver, obligation, bound) {
-                deliver(solver, obligation, *pos, bound, *origin, cache)?;
+                deliver_in_frame(solver, obligation, *pos, lower, bound, *origin, cache)?;
             }
         }
     }
@@ -5466,12 +5569,7 @@ pub(super) fn notify_barrier_lower(
 
 /// Deliver a lower bound to every obligation watching `var`.
 ///
-/// Called from `constrain_go`'s lower-bound arm, with the contribution exactly as it
-/// was recorded. The two side substitutions are deliberately **not** applied: a
-/// substitution rewrites refinement-predicate interiors and Pi binder names, never
-/// the structural skeleton, so the base leaf this reads is invariant under every
-/// morphism the solver can compose. Materializing the bound into the holder's frame
-/// would cost a walk and change nothing.
+/// The contribution is read in the holder's frame.
 pub(super) fn notify_lower(
     solver: &mut Solver,
     var: &Rc<InferVar>,
@@ -5493,8 +5591,8 @@ pub(super) fn notify_lower(
 }
 
 /// [`deliver`] `contribution`, a type in `var`'s frame, read in the frame of the operand at
-/// `pos`: a family application's terms are renamed by the edges the watch was carried down
-/// ([`TraitObligation::frames`]). Every other contribution offers what it offers in any frame.
+/// `pos`: the edges the watch was carried down rename and discharge binders
+/// ([`TraitObligation::frames`]).
 fn deliver_in_frame(
     solver: &mut Solver,
     obligation: &Rc<TraitObligation>,
@@ -5504,14 +5602,12 @@ fn deliver_in_frame(
     value: Option<crate::ccl::infer_var::Origin>,
     cache: &mut ConstrainCache,
 ) -> Result<(), ConstrainError> {
-    if let Type::FamilyApp(_) = contribution.peel_refinements() {
-        let frame = obligation.frame_of(pos, var);
-        if !frame.is_id() {
-            let at = frame
-                .copying(crate::ccl::Ids::Kept)
-                .apply_type_in(solver, contribution);
-            return deliver(solver, obligation, pos, &at, value, cache);
-        }
+    let frame = obligation.frame_of(pos, var);
+    if !frame.is_id() {
+        let at = frame
+            .copying(crate::ccl::Ids::Kept)
+            .apply_type_in(solver, contribution);
+        return deliver(solver, obligation, pos, &at, value, cache);
     }
     deliver(solver, obligation, pos, contribution, value, cache)
 }
@@ -5539,7 +5635,7 @@ pub(super) fn notify_upper(
         .cloned()
         .collect();
     for (obligation, pos) in watches {
-        deliver(solver, &obligation, pos, bound, None, cache)?;
+        deliver_in_frame(solver, &obligation, pos, var, bound, None, cache)?;
     }
     Ok(())
 }
@@ -5548,7 +5644,7 @@ pub(super) fn notify_upper(
 /// collection or a place where it reads collections or places, and a nominal type where it is
 /// a method call ([`notify_upper`]).
 fn reads_upper(solver: &Solver, obligation: &TraitObligation, bound: &Type) -> bool {
-    (obligation.trait_.reads_collections() && is_structural_collection(solver, bound))
+    (obligation.trait_.reads_collection_shape() && is_structural_collection(solver, bound))
         || (obligation.trait_.reads_places() && bound.is_place())
         || (obligation.trait_.is_method() && matches!(bound.peel_refinements(), Type::Nominal(..)))
 }
@@ -5583,6 +5679,14 @@ fn offer(
     contribution: &Type,
     cache: &mut ConstrainCache,
 ) -> Result<(), ConstrainError> {
+    if obligation.trait_.reads_lookup_key() {
+        // The second operand is the key; the comparison conditions link to it.
+        // The collection supplies each condition when its position kind arrives.
+        if pos == 1 {
+            return Ok(());
+        }
+        return obligation.narrow_lookup_key(solver, contribution, cache);
+    }
     if obligation.is_arg_slot(pos) {
         return obligation.narrow_arg(solver, pos, contribution, cache);
     }
@@ -5623,6 +5727,110 @@ fn offer(
         Offered::Family(app) => obligation.narrow_family(solver, pos, app, cache),
         Offered::Unknown => Ok(()),
     }
+}
+
+/// Comparison types of the collection's actual positions. Alternatives of each binder
+/// are kept separately so checking a key does not allocate their cross-product.
+pub(crate) struct LookupComparison {
+    domains: Vec<Type>,
+    binders: Vec<(crate::ccl::ty::WitnessId, Vec<Type>)>,
+    indices: Option<Vec<usize>>,
+}
+
+impl LookupComparison {
+    pub(crate) fn next(&mut self, solver: &mut Solver) -> Option<Type> {
+        let indices = self.indices.as_mut()?;
+        let mut comparison = self.domains[indices[0]].clone();
+        for ((binder, choices), index) in self.binders.iter().zip(&indices[1..]).rev() {
+            comparison =
+                crate::ccl::ty::instantiate_witness(solver, &comparison, binder, &choices[*index]);
+        }
+        for at in (0..indices.len()).rev() {
+            let len = if at == 0 {
+                self.domains.len()
+            } else {
+                self.binders[at - 1].1.len()
+            };
+            indices[at] += 1;
+            if indices[at] < len {
+                return Some(comparison);
+            }
+            indices[at] = 0;
+        }
+        self.indices = None;
+        Some(comparison)
+    }
+}
+
+pub(crate) fn lookup_comparison_types(
+    solver: &mut Solver,
+    collection: &Type,
+) -> Option<LookupComparison> {
+    let Type::Fun {
+        fun_kind: FunKind::Data(witnesses),
+        domain,
+        ..
+    } = collection.peel_refinements()
+    else {
+        return None;
+    };
+    use super::constrain::kind_comparison_choices;
+    let domains = match domain.peel_refinements() {
+        Type::WitnessProjection(p) if p.witness().is_some() => {
+            let scope = p.term.ty.peel_refinements().sum()?;
+            kind_comparison_choices(solver, &p.witness()?.type_kind(), &scope[..p.position])?
+        }
+        _ => vec![crate::ccl::infer::solver::constrain::comparison_type(
+            solver, domain,
+        )],
+    };
+    // Only the binders a position reads vary it: the domain's, and those their choices read in
+    // turn. A binder's kind reads only the binders before it, so one pass from the last binder
+    // finds them all.
+    let mut read: Vec<crate::ccl::ty::WitnessId> = domains
+        .iter()
+        .flat_map(|d| crate::ccl::ty::free_witness_refs(d, &[]))
+        .collect();
+    let mut binders = Vec::new();
+    if let Some(witnesses) = witnesses {
+        for (index, witness) in witnesses.iter().enumerate().rev() {
+            if !read.contains(witness.id()) {
+                continue;
+            }
+            let choices =
+                kind_comparison_choices(solver, &witness.type_kind(), &witnesses[..index])?;
+            read.extend(
+                choices
+                    .iter()
+                    .flat_map(|c| crate::ccl::ty::free_witness_refs(c, &[])),
+            );
+            binders.push((*witness.id(), choices));
+        }
+        binders.reverse();
+    }
+    let indices = (!domains.is_empty() && binders.iter().all(|(_, cs)| !cs.is_empty()))
+        .then(|| vec![0; binders.len() + 1]);
+    Some(LookupComparison {
+        domains,
+        binders,
+        indices,
+    })
+}
+
+/// Whether a position of `collection` is a concatenation's, which no key compares with.
+pub(crate) fn positions_tag_their_parts(solver: &mut Solver, collection: &Type) -> bool {
+    lookup_comparison_types(solver, collection).is_some_and(|mut comparison| {
+        std::iter::from_fn(|| comparison.next(solver)).any(|position| tags_a_part(&position))
+    })
+}
+
+/// Whether `position` is a concatenation's position: a sum tagged with the part the position
+/// comes from (`docs/chl-spec.md`, "Ordered loops").
+pub(crate) fn tags_a_part(position: &Type) -> bool {
+    matches!(
+        position.peel_refinements(),
+        Type::Variant(tags, _) if tags.iter().any(|(tag, _)| matches!(tag, FieldKey::Index(_)))
+    )
 }
 
 /// Whether `ty`, refinements peeled, is a structural collection: a data function, a sum over
@@ -6272,6 +6480,113 @@ mod tests {
             Refinement::born(Rc::new(TypedExpr::lit(crate::ccl::Lit::Bool(true)))),
         );
         assert_eq!(offered_base(&refined), Some(&BaseType::String));
+    }
+
+    #[test]
+    fn specialization_replays_a_collection_in_the_lookup_operands_scope() {
+        use crate::ccl::infer_var::WitnessScope;
+        use crate::ccl::subst::Subst;
+        use crate::ccl::{Bound, TypeKind, Witness};
+
+        let solver = &mut Solver::new();
+        let cache = &mut ConstrainCache::new();
+        let source = fresh_var(solver, 0);
+        let Type::Infer(source_var) = &source else {
+            unreachable!()
+        };
+        let range = Type::UIntRange(3);
+        let witness = Witness::mint(TypeKind::Enumerated(vec![range.clone()]));
+        source_var.place_under(solver, WitnessScope::Binders(vec![*witness.id()]));
+        let collection = Type::data_fun(Type::WitnessRef(*witness.id()), Type::Base(BaseType::Int));
+        source_var
+            .bounds_mut(solver)
+            .lower_mut()
+            .push(Bound::conc(collection));
+        let specialized =
+            Subst::discharge_witness(witness.id(), &range).apply_type_in(solver, &source);
+
+        let node = provenance::NodeId::fresh();
+        let instances = Rc::new(crate::ccl::lower::std_instances());
+        let lookup = TraitObligation::new(
+            &instances,
+            Trait::lookup_key(),
+            Vec::new(),
+            node,
+            crate::ccl::infer_var::Origin::Node(node),
+        );
+        let key = fresh_var(solver, 0);
+        lookup.watch(solver, &specialized, 0);
+        lookup.watch(solver, &key, 1);
+        lookup.redeliver(solver, cache).unwrap();
+
+        assert_eq!(
+            &*lookup.lookup_comparison_types.borrow(),
+            &[Type::Base(BaseType::UInt)]
+        );
+    }
+
+    /// A bound reaches an obligation watching below a renaming edge in the operand's frame, for
+    /// a trait other than the lookup ([`deliver_in_frame`]): a borrowed place read through
+    /// `[𝑎 ↦ 𝑏]` reads a value whose predicate names `𝑏`.
+    #[test]
+    fn a_place_read_below_a_renaming_edge_reads_the_renamed_value() {
+        use crate::ccl::infer::solver::constrain_subtype;
+        use crate::ccl::infer_var::Telescope;
+        use crate::ccl::subst::Subst;
+
+        let solver = &mut Solver::new();
+        let cache = &mut ConstrainCache::new();
+        let (a, b) = (Name::fresh("a"), Name::fresh("b"));
+        let singleton = |n: &Name| {
+            Type::refined_one(
+                Type::Base(BaseType::Int),
+                Refinement::born(Rc::new(TypedExpr::binop(
+                    TypedExpr::var(Name::elem()),
+                    BinOpKind::Compare(CompareKind::Equals),
+                    TypedExpr::var(n.clone()),
+                ))),
+            )
+        };
+        let over = |n: &Name| Telescope::empty().extended(n.clone());
+        let source = Type::Infer(InferVar::fresh_in(solver, 0, &over(&a)));
+        let renamed = Subst::rename(a.clone(), b.clone()).apply_type_in(solver, &source);
+        assert_ne!(
+            renamed, source,
+            "the rename acts on a variable that can name `a`"
+        );
+
+        let node = provenance::NodeId::fresh();
+        let instances = Rc::new(crate::ccl::lower::std_instances());
+        let operand = Type::Infer(InferVar::fresh_in(solver, 0, &over(&b)));
+        let value = Type::Infer(InferVar::fresh_in(solver, 0, &over(&b)));
+        let read = TraitObligation::new(
+            &instances,
+            Trait::place_value(),
+            vec![(Assoc::output(), value.clone())],
+            node,
+            crate::ccl::infer_var::Origin::Node(node),
+        );
+        read.watch(solver, &operand, 0);
+        constrain_subtype(solver, &renamed, &operand, cache)
+            .expect("the renamed variable flows into the watched operand");
+        constrain_subtype(
+            solver,
+            &Type::mutable(Type::Base(BaseType::Unit), singleton(&a)),
+            &source,
+            cache,
+        )
+        .expect("a mutable variable is a place");
+
+        let Type::Infer(value) = &value else {
+            unreachable!()
+        };
+        let read: Vec<String> = value
+            .bounds(solver)
+            .lower()
+            .iter()
+            .map(|bound| bound.ty.to_string())
+            .collect();
+        assert_eq!(read, vec![singleton(&b).to_string()]);
     }
 
     /// A shape the table has no row for offers nothing rather than failing — see

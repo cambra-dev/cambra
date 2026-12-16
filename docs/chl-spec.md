@@ -1319,6 +1319,11 @@ A missing product field is a type error. Product projection and collection looku
 `t[0]` is rejected, not interpreted as `t.0`. Projections compose, as in `r.p.1` and `t.0.b`.
 An identifier cannot begin with a digit, so named and positional field syntax do not collide.
 
+The `Indexable` trait supplies the structural `Values` collection used by a lookup.
+Every structural collection supplies itself. The key and the collection's positions must be
+comparable by `Equatable`, each at its own type; lookup does not join them at a common supertype.
+For a record key, the field sets must agree.
+
 Checked lookup `c[k]` returns `Option::some` with the value when the key is present and `Option::none`
 when absent. For a set, the value is unit. Presence can be established before the domain is final;
 absence requires the final domain. A live feed with no final domain may never answer an absent-key
@@ -4506,7 +4511,7 @@ trait requirement names one as it names these, which `std` declares and the prel
 | `Equatable` | `==`, `!=`, `in`, `not in` | 2 | none | none | `Int`, `UInt`, `String`, `Bool`, and a tuple or record whose fields are `Equatable` |
 | `Orderable` | `<`, `<=`, `>`, `>=`, `max`, `min` | 2 | none | none | `Int`, `UInt`, `String`, `Bool`, and a tuple whose components are `Orderable` |
 | `Iterable` | `for`-in, a comprehension's `for` clause | 1 | `Elements` | `elements` | every collection, as its own `Elements` |
-| `Indexable` | none | 1 | `Values` | `values` | every collection, as its own `Values` |
+| `Indexable` | `c[k]`, `c[k]!` | 1 | `Values` | `values` | every collection, as its own `Values` |
 
 `max` and `min` place `Orderable(T, T)` on their element type `T`. A binary trait is satisfied by
 two operands of one listed type. A tuple or record satisfies `Equatable` only against the same
@@ -4530,6 +4535,15 @@ instance ([Equality and order](#equality-and-order)).
   `instance Iterable(Bag)` with `Elements = List(Int)` and `def elements(b): b.extract()`. An
   instance's `Elements` is a structural collection: a nominal `Elements` is an error at the
   instance.
+- **A subscript calls `Indexable`'s `values`.** `c[k]` and `c[k]!` read
+  `summon(Indexable(_))::values(c)` at `k`
+  ([3.9 Subscript and attribute access](#39-subscript-and-attribute-access)). A collection is its
+  own `Values`, and `values` returns it. An instance defines it for a nominal type:
+  `instance Indexable(Wrapped)` with `Values = List(Int)` and `def values(c): c.extract()`. An
+  instance's `Values` is a structural collection: a nominal `Values` is an error at the
+  instance. For a structural collection, `Values` and `Iterable`'s `Elements` are the same type.
+  A nominal type's instances choose them separately: `Elements` is the collection a loop walks,
+  and `Values` is the function a subscript reads.
 
 - **A named requirement binds its instance.** In `def total(S, s: S) => Int requires a: Area(S)`,
   `a` is the instance each call passes, and `a::area(s)` calls its `area`
@@ -4589,15 +4603,6 @@ instance ([Equality and order](#equality-and-order)).
 > ([6.3 Direction: collection types [Decided]](#63-direction-collection-types-decided)). Each
 > instance's `Elements` yields what [4.6 `for` — iteration](#46-for--iteration) lists for its
 > type.
-
-> **Direction [Decided] — subscripts read `Indexable`.** `Indexable(C)` associates the
-> key-to-value function of a collection of type `C` as `Values`, and `values` returns it. A
-> subscript `c[k]` reads `summon(Indexable(_))::values(c)` at `k`, so a nominal type with an
-> `Indexable` instance can be subscripted. Subscripts do not read the trait yet, and a program
-> reaches `values` only by calling it. For a structural collection, `Values` and `Iterable`'s
-> `Elements` are the same type, the collection itself. A nominal type's instances choose them
-> separately: `Elements` is the collection a loop walks, and `Values` is the function a
-> subscript reads.
 
 > **Direction [Open] — a nominal `Elements`.** An instance's `Elements` may be a nominal type
 > with an `Iterable` instance of its own, and a loop walks through instances until it reaches a

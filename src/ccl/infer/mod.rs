@@ -521,6 +521,21 @@ pub(super) fn map_constrain_err(
                 receiver: Some(found),
             }
         }
+        ConstrainError::NoTraitInstance { trait_, found, .. } if trait_.reads_lookup_key() => {
+            InferError::LookupPositionsNotComparable {
+                concatenated: solver::traits::positions_tag_their_parts(solver, &found),
+                collection: Box::new(found),
+            }
+        }
+        ConstrainError::NoTraitInstance { trait_, found, .. }
+            if trait_.is_std(solver::traits::StdTrait::Indexable)
+                && matches!(found.peel_refinements(), Type::Tuple(_) | Type::Record(_)) =>
+        {
+            InferError::ExpectedFunction {
+                found,
+                at: ctx_label.to_string(),
+            }
+        }
         ConstrainError::MethodCall(error) => *error,
         ConstrainError::NoTraitInstance {
             trait_,

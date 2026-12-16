@@ -713,6 +713,15 @@ pub enum InferError {
         /// The operator or trait function with no applicable instance, printed in the message.
         at: String,
     },
+    /// A checked lookup into a collection whose positions no key is known to compare with: a
+    /// collection whose positions are not known, or a concatenation, whose positions are tagged
+    /// with the part they come from (`docs/chl-spec.md`, "3.9 Subscript and attribute access").
+    LookupPositionsNotComparable {
+        /// The collection looked up in.
+        collection: Box<Type>,
+        /// Whether the positions are a concatenation's.
+        concatenated: bool,
+    },
     /// One value carries two or more trait requirements that no type satisfies at
     /// once — `\a -> (a + 1, a + "s")` needs `a` to be both `Int` and `String`, so the
     /// definition is ill-typed for every possible argument and is rejected with no
@@ -1101,6 +1110,7 @@ impl InferError {
                 each(found);
                 accepted.iter_mut().for_each(&mut each);
             }
+            InferError::LookupPositionsNotComparable { collection, .. } => each(collection),
             InferError::UnsatisfiableOperand { requirements } => {
                 requirements.iter_mut().for_each(&mut each_requirement)
             }
@@ -1979,6 +1989,25 @@ impl std::fmt::Debug for InferError {
                      the only type accepted there is {accepted}",
                     position + 1,
                 )
+            }
+            InferError::LookupPositionsNotComparable {
+                collection,
+                concatenated,
+            } => {
+                if *concatenated {
+                    write!(
+                        f,
+                        "Cannot look up a key in a concatenation: its positions are tagged with \
+                         the part they come from, so no key compares with them"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "Cannot look up a key in {}: its positions are not known to be \
+                         comparable with a key",
+                        w.ty(collection)
+                    )
+                }
             }
             InferError::InstanceAfterUse { function, instance } => write!(
                 f,

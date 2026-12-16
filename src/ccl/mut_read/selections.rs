@@ -32,6 +32,11 @@ pub(crate) enum Step<'a> {
     /// A checked lookup at a key. Its `Option` holds the entry rather than being a part of the
     /// operand, so nothing selects further.
     Checked(&'a Expr),
+    /// A call of the trait function `function`, whose trait has the collection rule. The call's
+    /// value is its operand's where the rule answers its obligation, and a function of the
+    /// operand's whole value where an instance does
+    /// (`src/ccl/design/type-inference.md`, "A collection is answered off the table").
+    Collection(&'a Expr),
 }
 
 /// The operand whose value `expr`'s value is a part of, and the step that selects it. Every other
@@ -49,6 +54,9 @@ pub(crate) fn selects(expr: &Expr) -> Option<(&Expr, Step<'_>)> {
                 _ => None,
             },
             TypedExprNode::Builtin(_) => None,
+            TypedExprNode::TraitFn { trait_, .. } if trait_.reads_collections() => {
+                Some((argument, Step::Collection(function)))
+            }
             _ => Some((function, Step::Entry(argument))),
         },
         _ => None,
@@ -69,6 +77,7 @@ pub(crate) fn copies(binding: &TypedBinding) -> bool {
 /// What a selection carries: the part of a read's value it names so far.
 pub(crate) trait Selected: Clone {
     /// Extend the selection by `step`, a [`Step::Field`], [`Step::Entry`] or [`Step::Checked`].
+    /// [`Step::Same`] and [`Step::Collection`] select nothing further.
     fn select(&mut self, step: &Step<'_>);
 }
 
@@ -173,6 +182,14 @@ pub(crate) trait Selecting {
                         taken.select(&step);
                         self.demand(taken);
                         return;
+                    }
+                    // A call the rule has not answered when it leaves the walk uses its operand
+                    // whole.
+                    Step::Collection(function) => {
+                        if !crate::ccl::infer::solve::answered_by_collection_rule(function) {
+                            self.demand(taken);
+                            return;
+                        }
                     }
                 }
                 taken

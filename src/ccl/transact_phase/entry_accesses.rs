@@ -153,7 +153,7 @@ struct Selection {
 impl Selected for Selection {
     fn select(&mut self, step: &Step<'_>) {
         self.path.push(match step {
-            Step::Same => return,
+            Step::Same | Step::Collection(_) => return,
             Step::Field(key) => Part::Field((*key).clone()),
             Step::Entry(key) | Step::Checked(key) => Part::Entry {
                 key: EvaluatedKey::of(key),
