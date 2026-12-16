@@ -1284,10 +1284,12 @@ pub enum Engines {
     /// value does: a carry at its first position folds to the seed, and an engine opened
     /// without one answers a value the recurrence never held.
     Store(Option<CommitEngine>),
-    /// One node per row of this level, in the order the drive opened them.
+    /// One node per row of this level, in key order.
     ///
-    /// A list rather than a map: the drive is sequential, so the row being added to is the
-    /// last, and rendering wants them in that order anyway.
+    /// Rows open as their first decision arrives or as the body calls them complete, and
+    /// neither follows key order: the body can call a row with no position complete before
+    /// an earlier row decides its first. Each row opens at its place in key order, the
+    /// order rendering reads them in.
     Rows(Vec<(Value, Engines)>),
 }
 
@@ -1383,28 +1385,16 @@ impl Engines {
         let Engines::Rows(rows) = self else {
             panic!("a path naming row {row} descends a level, got a store")
         };
-        // The drive reaches rows in ascending order and a released row leaves, so the row
-        // asked for is almost always the last.
-        let at = match rows.iter().rposition(|(r, _)| r == row) {
-            Some(at) => at,
-            None => {
-                assert!(
-                    rows.last().is_none_or(|(last, _)| {
-                        Position::new(row.clone()) > Position::new(last.clone())
-                    }),
-                    "a level's rows open in ascending order: opening row {row} at or below \
-                     {:?}, the last row opened",
-                    rows.last().map(|(last, _)| last)
-                );
-                let opened = if rest.is_empty() {
-                    Engines::Store(None)
-                } else {
-                    Engines::Rows(Vec::new())
-                };
-                rows.push((row.clone(), opened));
-                rows.len() - 1
-            }
-        };
+        let key = Position::new(row.clone());
+        let at = rows.partition_point(|(r, _)| Position::new(r.clone()) < key);
+        if rows.get(at).is_none_or(|(r, _)| r != row) {
+            let opened = if rest.is_empty() {
+                Engines::Store(None)
+            } else {
+                Engines::Rows(Vec::new())
+            };
+            rows.insert(at, (row.clone(), opened));
+        }
         rows[at].1.store_at(rest, seed)
     }
 
@@ -1895,7 +1885,8 @@ pub fn split_pair_domain(domain: &Extent) -> Option<(Extent, Extent)> {
     ))
 }
 
-/// The store a nested store is currently adding to — its last enclosing position.
+/// The store a nested store is currently adding to — its running row ([`running_row`]), or its
+/// last row where no row has decided a position.
 ///
 /// A flat store is returned unchanged, so a reader that does not care which it has may
 /// call this unconditionally. An empty collection answers with the empty store it tiles
@@ -1907,54 +1898,71 @@ pub fn current_row_store(store: &Tile) -> Tile {
     else {
         return store.clone();
     };
-    match domain.len() {
-        0 => codomain.as_ref().clone(),
-        // A level whose values are another level stands above the induction store: the store sits
-        // beneath it, so the descent continues into the last row's group rather than stopping at
-        // the collection standing there.
-        n if codomain.is_data_function() => current_row_store(&last_row_group(store, n - 1)),
-        n => store_row(codomain, n - 1, n),
+    let n = domain.len();
+    if n == 0 {
+        return codomain.as_ref().clone();
     }
+    let row = running_row(store).map_or(n - 1, |(row, _)| row);
+    // A level whose values are another level stands above the induction store: the store sits
+    // beneath it, so the descent continues into the row's group rather than stopping at the
+    // collection standing there.
+    if codomain.is_data_function() {
+        current_row_store(&row_group(store, row))
+    } else {
+        store_row(codomain, row, n)
+    }
+}
+
+/// The row of a nested store's level the drive is adding to, with the path it has decided
+/// through beneath that row: the last row that has decided a position. `None` where no row
+/// has.
+///
+/// The drive emits positions in path order, so that row is the one still running. It need
+/// not be the level's last row: rows stand in key order, and the body can call a later row
+/// with no position complete before this one ends, which opens it ([`Engines::Rows`]).
+fn running_row(level: &Tile) -> Option<(usize, Vec<Value>)> {
+    let Tile::DataFunction {
+        domain, codomain, ..
+    } = level
+    else {
+        return None;
+    };
+    let rows = domain.len();
+    (0..rows).rev().find_map(|row| {
+        let below = if codomain.is_data_function() {
+            frontier_path(&row_group(level, row))?.to_vec()
+        } else {
+            vec![store_frontier(&store_row(codomain, row, rows))?.into_value()]
+        };
+        Some((row, below))
+    })
 }
 
 /// Row `row`'s group of the level directly beneath `level`.
 ///
 /// [`Tile::group_at`] states it for a tile read from the top; this is the same operation
 /// one level down, which is how the store descent and the frontier walk step.
-fn last_row_group(level: &Tile, row: usize) -> Tile {
+fn row_group(level: &Tile, row: usize) -> Tile {
     level
         .group_at(CurryLevel::new(1), row)
         .unwrap_or_else(|| unreachable!("row {row} is one this level holds: {level:?}"))
         .into_owned()
 }
 
-/// The **path** an induction store has decided through: its last row at each level, and that
-/// store's last position.
+/// The **path** an induction store has decided through: its running row at each level
+/// ([`running_row`]), and that store's last position.
 ///
 /// An induction store with no rows above it answers with a path of one component, its own frontier.
 /// The path is the drive's cursor and nothing else's: it is not a tile key, so no predicate
 /// is written over it.
 pub fn frontier_path(store: &Tile) -> Option<Path> {
-    let Tile::DataFunction {
-        domain, codomain, ..
-    } = store
-    else {
+    let Tile::DataFunction { domain, .. } = store else {
         return Some(Path::from(vec![store_frontier(store)?.into_value()]));
     };
-    let rows = domain.len();
-    if rows == 0 {
-        return None;
-    }
-    // The last row is the one still running, the drive being sequential, so the frontier
-    // descends it. A level beneath is another level of rows, which recurs; the level above
-    // a store is where the positions are.
-    let last = domain.index_at(rows - 1);
-    let below = if codomain.is_data_function() {
-        frontier_path(&last_row_group(store, rows - 1))?.to_vec()
-    } else {
-        vec![store_frontier(&store_row(codomain, rows - 1, rows))?.into_value()]
-    };
-    Some(Path::from([vec![last], below].concat()))
+    // The frontier descends the running row. A level beneath is another level of rows, which
+    // recurs; the level above a store is where the positions are.
+    let (row, below) = running_row(store)?;
+    Some(Path::from([vec![domain.index_at(row)], below].concat()))
 }
 
 /// A source's items, keyed by the path that reaches each one.
@@ -3090,7 +3098,7 @@ impl TileOperator for InductionStore {
                 body_producer,
                 breaker: BreakerState::default(),
                 #[cfg(debug_assertions)]
-                stepped_through: None,
+                opened_rows: std::collections::HashSet::new(),
             }),
         })
     }
@@ -3124,11 +3132,10 @@ struct InductionState {
     body_producer: Box<dyn TileProducer>,
     /// What the store keeps to run as a pipeline breaker.
     breaker: BreakerState,
-    /// The highest path this induction store has stepped, for the check that rows open in
-    /// ascending path order and never reopen. Survives [`Engines::remove_covered`], which
-    /// moves [`decided_path`](InductionStoreProducer::decided_path) back when it drops the rows it names.
+    /// Every row this induction store has opened, for the check that a row never reopens.
+    /// Survives [`Engines::remove_covered`], which drops the rows a release names whole.
     #[cfg(debug_assertions)]
-    stepped_through: Option<Path>,
+    opened_rows: std::collections::HashSet<Path>,
 }
 
 impl InductionStoreProducer {
@@ -3136,7 +3143,8 @@ impl InductionStoreProducer {
     ///
     /// Every store opens here, whatever its depth: `resumed_after` is a position of the one
     /// store at the empty path, and a store under a row does not resume, so it is `None`
-    /// wherever `row` names one.
+    /// wherever `row` names one. A row under a level reads its seed only as it opens, so its
+    /// seed is released here ([`Self::release_seed_of`]).
     fn open_at<'a>(
         &self,
         state: &'a mut InductionState,
@@ -3149,64 +3157,75 @@ impl InductionStoreProducer {
              row {row:?} would open at {:?}",
             self.resumed_after
         );
+        if state.engines.get(row).is_none() {
+            #[cfg(debug_assertions)]
+            debug_assert!(
+                state.opened_rows.insert(row.clone()),
+                "an induction store never reopens a row: row {row:?} opened before and left the \
+                 tree"
+            );
+            self.release_seed_of(state, row);
+        }
         let resumed_after = self.resumed_after.clone();
         state.engines.store_at(row, &mut || {
             CommitEngine::seeded_at(resumed_after.clone(), seed.clone())
         })
     }
 
-    /// The region of the body's decisions this store has consumed, as the guard that
-    /// names it.
+    /// The positions of `row` through `through`, as the guard that names them: what the store
+    /// has consumed of that row.
     ///
-    /// A **prefix of the path**, because that is what a sequential drive delivers and so
-    /// what has been consumed: the enclosing positions before the head entirely, and within the
-    /// head row everything up to its last decided position. Saying it as a `Codomain`
-    /// instead would claim that prefix in *every* row, including rows that have delivered
-    /// nothing — and a release is a promise never to ask again.
-    fn consumed_guard(&self, decided: &Path) -> TileGuard {
-        domain_prefix_over(decided.to_vec(), &path_levels(self.tiling()))
+    /// Qualified by the row, because each row is a recurrence of its own and advances on its
+    /// own: a row's positions are consumed in order, and the rows are not. A row is released
+    /// whole only once the body calls it complete (`Self::step`).
+    fn consumed_guard(&self, row: &[Value], through: &Position) -> TileGuard {
+        let Tiling::Store { domain, .. } = self.tiling().values_at(CurryLevel::new(row.len()))
+        else {
+            unreachable!("the enclosing row selects an induction store")
+        };
+        let positions = Predicate::qualified(
+            Predicate::exactly(row),
+            Predicate::at_or_below_in(through.value().clone(), domain),
+        );
+        CurryLevel::new(row.len()).wrap_guard(TileGuard::Function(FunctionGuard::Domain(positions)))
     }
 
-    /// Release the seed streams through `decided`, whose rows are open and so read no seed
-    /// again.
+    /// Release the seed streams at `row`, which has opened and reads no seed again.
     ///
     /// A nested store's seed streams are keyed by the enclosing positions, so the region is
-    /// the rows through `decided`'s, each opened and reading its seed no more. The streams
-    /// are shared with the drive's reseeds, and a `FanOut` passes on only what every slot
-    /// has released, so a store holding them would pin the seed stream for the whole run.
-    /// An induction store with no rows above it reads one seed, whole, and releases it when the
-    /// body goes terminal.
-    fn release_seeds_through(&self, state: &mut InductionState, decided: &Path) {
-        let Some((row, _)) = decided.split_position().filter(|(row, _)| !row.is_empty()) else {
+    /// the row itself. The streams are shared with the drive's reseeds, and a `FanOut` passes
+    /// on only what every slot has released, so a store holding them would pin the seed stream
+    /// for the whole run. An induction store with no rows above it reads one seed, whole, and
+    /// releases it as it opens (`Self::step`).
+    fn release_seed_of(&self, state: &mut InductionState, row: &[Value]) {
+        let Some((key, above)) = row.split_last() else {
             return;
         };
+        let at = Predicate::qualified(Predicate::exactly(above), Predicate::point(key.clone()));
+        let guard =
+            CurryLevel::new(above.len()).wrap_guard(TileGuard::Function(FunctionGuard::Domain(at)));
         for (_, producer) in &mut state.seed_producers {
-            let levels = path_levels(producer.tiling());
-            producer.release(domain_prefix_over(row.to_vec(), &levels));
+            producer.release(guard.clone());
         }
     }
 
-    /// The path this induction store has decided through: the last row it opened at each level,
-    /// down to that store's watermark. `None` before anything is decided.
-    ///
-    /// The drive is sequential, so the last row of a level that has decided a position is
-    /// the one still running and every row before it is complete — which is what makes one
-    /// path the whole cursor. A row opened after it decided nothing, its inner loop having
-    /// no position, so it names no position to stand at.
-    fn decided_path(&self, state: &InductionState) -> Option<Path> {
-        fn walk(at: &Engines) -> Option<Vec<Value>> {
-            match at {
-                Engines::Store(engine) => {
-                    Some(vec![engine.as_ref()?.decided_watermark()?.value().clone()])
-                }
-                Engines::Rows(rows) => rows.iter().rev().find_map(|(row, below)| {
-                    let mut path = vec![row.clone()];
-                    path.extend(walk(below)?);
-                    Some(path)
-                }),
-            }
-        }
-        walk(&state.engines).map(Path::from)
+    /// The decisions in `body_tile` this store has not stepped: those past their row's
+    /// watermark, and those of a row that has not opened.
+    fn unstepped(&self, state: &InductionState, body_tile: &Tile) -> Vec<Path> {
+        decided_paths(body_tile)
+            .into_iter()
+            .map(|(path, _)| path)
+            .filter(|path| {
+                let Some((row, inner)) = path.split_position() else {
+                    unreachable!("a decision's path names a store and a position in it")
+                };
+                state
+                    .engines
+                    .get(row)
+                    .and_then(CommitEngine::decided_watermark)
+                    .is_none_or(|decided| Position::new(inner.clone()) > *decided)
+            })
+            .collect()
     }
 
     /// Each row's value before any of its positions, read from the per-key seed streams.
@@ -3308,23 +3327,18 @@ impl InductionStoreProducer {
         // **Every enclosing position opens**, a row whose inner loop runs no position included:
         // its store holds its seed and nothing else, which is the value the row's loop ends
         // at. Such a row has no decision to open it, so it opens once the body calls it
-        // complete. The drive is sequential, so every row the body calls complete precedes
-        // the one still running, and opening them before this pull's decisions keeps the
-        // rows opening in ascending order.
+        // complete, at its place among the rows ([`Engines::Rows`]): the body can call it
+        // complete before an earlier row decides its first position.
         if let Some(rows) = self.tiling().levels().checked_sub(1) {
             let complete = body_tile.completion_at(CurryLevel::new(rows));
-            let mut ready: Vec<&Path> = row_seeds
-                .keys()
-                .filter(|row| {
+            let ready: Vec<(Path, HashMap<Value, Value>)> = row_seeds
+                .iter()
+                .filter(|(row, _)| {
                     !row.is_empty()
                         && state.engines.get(row).is_none()
                         && complete.contains_path(row)
                 })
-                .collect();
-            ready.sort();
-            let ready: Vec<(Path, HashMap<Value, Value>)> = ready
-                .into_iter()
-                .map(|row| (row.clone(), row_seeds[row].clone()))
+                .map(|(row, seed)| (row.clone(), seed.clone()))
                 .collect();
             for (row, seed) in ready {
                 self.open_at(state, &row, &seed);
@@ -3339,7 +3353,11 @@ impl InductionStoreProducer {
         // or the latest earlier change). The driver emits one position per pull, so
         // this normally steps once; consuming a run costs nothing extra and keeps
         // the store's rule independent of that rate.
-        let started_at = self.decided_path(state);
+        //
+        // Each row is a recurrence of its own, with its own watermark, so a row's positions
+        // step in order and the rows need not. The drive emits the positions in path order,
+        // which is the order of `decided_paths`.
+        //
         // A decision names the store it belongs to and the position within it, as the path
         // down the levels the recurrence is indexed by. An induction store with no rows above it
         // has paths of one component, which is the whole of that statement at depth zero:
@@ -3348,6 +3366,7 @@ impl InductionStoreProducer {
             return self.render_store(state);
         };
         let mut waiting_for_seed = false;
+        let mut stepped_rows: Vec<Path> = Vec::new();
         for (path, idx) in decided_paths(&body_tile) {
             let Some((rows, inner)) = path.split_position() else {
                 unreachable!("a decision's path names a store and a position in it")
@@ -3384,20 +3403,6 @@ impl InductionStoreProducer {
                     }
                 },
             };
-            #[cfg(debug_assertions)]
-            {
-                debug_assert!(
-                    state
-                        .stepped_through
-                        .as_ref()
-                        .is_none_or(|high| path > *high),
-                    "an induction store steps its decisions in ascending path order and never \
-                     reopens a row: stepping {path:?} at or below {:?}, the highest path already \
-                     stepped",
-                    state.stepped_through
-                );
-                state.stepped_through = Some(path.clone());
-            }
             let write_set = self.write_set(writes);
             let engine = self.open_at(state, &row, &seed);
             engine.step(inner.clone(), write_set);
@@ -3422,18 +3427,25 @@ impl InductionStoreProducer {
                 .last_mut()
                 .expect("a store has positions");
             *positions = positions.union(&prefix);
+            if stepped_rows.last() != Some(&row) {
+                stepped_rows.push(row);
+            }
         }
-        // Reclaim the decisions just consumed. This release travels back through
-        // the body to the driver, which compacts its emitted window and releases
-        // the loop source in turn — the whole reclamation chain, on ordinary
-        // edges.
+        // Reclaim the decisions just consumed, each row through its watermark. This release
+        // travels back through the body to the driver, which compacts its emitted window and
+        // releases the loop source in turn — the whole reclamation chain, on ordinary edges.
         // A consuming nested store also releases its body by whole rows (below).
         let by_rows = matches!(state.engines, Engines::Rows(_));
-        if let Some(decided) = self.decided_path(state)
-            && Some(&decided) != started_at.as_ref()
-        {
-            state.body_producer.release(self.consumed_guard(&decided));
-            self.release_seeds_through(state, &decided);
+        for row in stepped_rows {
+            let through = state
+                .engines
+                .get(&row)
+                .and_then(CommitEngine::decided_watermark)
+                .expect("a row stepped this pull has decided a position")
+                .clone();
+            state
+                .body_producer
+                .release(self.consumed_guard(&row, &through));
         }
         if waiting_for_seed {
             return self.render_store(state);
@@ -3477,31 +3489,27 @@ impl InductionStoreProducer {
         // above having consumed all of it. That loop stops at the first position it cannot
         // decode as a decision, so a terminal stream with an undecodable row and decisions
         // past it would close the frontier early and drop them without a sound. The check
-        // reads paths, since an inner position repeats across rows; `decided_paths` is in
-        // drive order, so the first past the cursor is the lowest. It re-reads every decision,
-        // and runs on each step while the body is terminal and not yet released whole, which is
-        // one step once every decision is stepped.
+        // reads paths, since an inner position repeats across rows, each against its own row's
+        // watermark ([`Self::unstepped`]). It re-reads every decision, and runs on each step
+        // while the body is terminal and not yet released whole, which is one step once every
+        // decision is stepped.
         //
         // A terminal body whose every decision is stepped offers nothing more, so the store
-        // releases it whole. Its release through the decided path alone never names a position
-        // the loop's source filtered out, and a dispatcher's finish checks that the body has
-        // released every morsel the store consumed.
+        // releases it whole. Its release through each row's watermark alone never names a
+        // position the loop's source filtered out, and a dispatcher's finish checks that the
+        // body has released every morsel the store consumed.
         let seeds_complete = seeds_ready.first().is_none_or(Predicate::is_true);
+        let unstepped = self.unstepped(state, &body_tile);
         if seeds_complete
             && body_tile.is_terminal()
             && !state.body_producer.obsolete_guard().is_universal()
         {
-            let through = self.decided_path(state);
-            let undecided = decided_paths(&body_tile)
-                .into_iter()
-                .map(|(path, _)| path)
-                .find(|path| through.as_ref().is_none_or(|d| path > d));
             debug_assert!(
-                undecided.is_none(),
+                unstepped.is_empty(),
                 "induction store: the body's decision stream is terminal but still decides \
-                 {undecided:?}, past the watermark {through:?}"
+                 {unstepped:?}, past their rows' watermarks"
             );
-            if undecided.is_none() {
+            if unstepped.is_empty() {
                 state
                     .body_producer
                     .release(state.body_producer.tiling().universal_guard());
@@ -3509,12 +3517,6 @@ impl InductionStoreProducer {
         }
         // Release each complete enclosing row after consuming its decisions.
         if by_rows {
-            let through = self.decided_path(state);
-            let unstepped: Vec<Path> = decided_paths(&body_tile)
-                .into_iter()
-                .map(|(path, _)| path)
-                .filter(|path| through.as_ref().is_none_or(|decided| path > decided))
-                .collect();
             let rows: Vec<TileGuard> = (0..state.complete_rows.len() - 1)
                 .filter_map(|level| {
                     let complete = &state.complete_rows[level];
@@ -3523,7 +3525,7 @@ impl InductionStoreProducer {
                             .iter()
                             .all(|path| !complete.contains_path(&path[..=level])),
                         "induction store: the body calls rows complete that still decide \
-                         positions past the watermark {through:?}: {unstepped:?}"
+                         positions past their watermarks: {unstepped:?}"
                     );
                     let rows = unstepped.iter().fold(complete.clone(), |rows, path| {
                         match Projection::of_path(&path[..=level]) {
@@ -3550,14 +3552,11 @@ impl InductionStoreProducer {
         // it has none.
         if matches!(state.engines, Engines::Store(_)) {
             let level = state.complete_rows.len() - 1;
-            let through = self.decided_path(state);
-            let empty = decided_paths(&body_tile)
-                .into_iter()
-                .map(|(path, _)| path)
-                .filter(|path| through.as_ref().is_none_or(|decided| path > decided))
+            let empty = unstepped
+                .iter()
                 .fold(
                     state.complete_rows[level].clone(),
-                    |empty, path| match Projection::of_path(&path) {
+                    |empty, path| match Projection::of_path(path) {
                         Projection::Keys { keys, .. } => empty.minus(&keys),
                         other => unreachable!("a path's projection names its keys: {other:?}"),
                     },
@@ -3569,10 +3568,10 @@ impl InductionStoreProducer {
                 );
             }
         }
-        // A nested store's rows open as they are decided and release their seeds as they
-        // go (`release_seeds_through`); the rest go once the body is done, since a row that
-        // ran no position answers from the enclosing position's default instead. The induction
-        // store's own store released its seed when it opened.
+        // A nested store's rows release their seeds as they open ([`Self::release_seed_of`]);
+        // the rest go once the body is done, since a row that ran no position answers from the
+        // enclosing position's default instead. The induction store's own store released its
+        // seed when it opened.
         if seeds_complete && body_tile.is_terminal() && matches!(state.engines, Engines::Rows(_)) {
             for (_, producer) in &mut state.seed_producers {
                 producer.release(producer.tiling().universal_guard());
@@ -5996,8 +5995,8 @@ impl InductionDriverProducer {
         let store = state
             .store_producer
             .get(state.store_producer.tiling().universal_guard());
-        // An induction store is a collection of stores; the drive is sequential, so the one it is
-        // adding to is the last, and at depth zero it is the only one. Its frontier is the
+        // An induction store is a collection of stores; the one the drive is adding to is its
+        // running row (`running_row`), and at depth zero it is the only one. Its frontier is the
         // whole induction store's watermark — positions are sequenced across rows even though the
         // state is not. The drive's cursor is a path, so the frontier it compares against
         // must be one too: a row's own watermark says nothing about which row it belongs
