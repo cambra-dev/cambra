@@ -514,11 +514,9 @@ pub enum TypedExprNode {
     /// Introduced by [`crate::ccl::lambda_elim`] (and [`crate::ccl::planning`])
     /// to refer to combinators such as `id`, `zip`, `curry`, `apply`, the
     /// arithmetic / comparison / logic operators, the unary operators, and the
-    /// aggregations.  Replaces the earlier convention of using
-    /// [`TypedExprNode::Var`] with magic strings.  The wrapping
-    /// [`TypedExpr::ty`] holds the (typically polymorphic, instantiated at the
-    /// emission site) function type of the primitive — analogous to how
-    /// `Var(name)` carried its type before.
+    /// aggregations.  The wrapping [`TypedExpr::ty`] holds the (typically
+    /// polymorphic, instantiated at the emission site) function type of the
+    /// primitive.
     Builtin(Builtin),
 
     /// Curried function application: `f(x)` written `x ▷ f` in pipeline style.
@@ -575,7 +573,7 @@ pub enum TypedExprNode {
     /// implementation, which only honours `Fun(Refinement(_, _), _)`
     /// targets.  Either generalize to the full `𝑈 ⇒ 𝑇` semantics or
     /// rename narrower (`Refine`, `AssertDomain`).  See
-    /// `src/ccl/design/type-inference.md` for the migration plan.
+    /// `src/ccl/design/type-inference.md`, "General `𝑈 ⇒ 𝑇` cast".
     Cast {
         /// The value being re-viewed under `target`.
         value: Box<TypedExpr>,
@@ -1007,10 +1005,7 @@ pub enum TypedExprNode {
     /// type that happened to survive inference. A [`TypedExprNode::Let`] cannot bind
     /// one — an initializer that is a mutable variable *reads* there (derefs), exactly as a
     /// mutable variable read does in any other value position — so no discipline rule is
-    /// needed to reject the alias `b = a` would otherwise create. Before this node
-    /// existed, an introduction was a `Let` carrying a `Mut` annotation, and every
-    /// pass that needed to recognize one consulted that annotation as a proxy for
-    /// the declaration.
+    /// needed to reject the alias `b = a` would otherwise create.
     ///
     /// A `Lambda` param *can* still bind a mutable variable: that is a borrowed parameter,
     /// where the mutable variable genuinely crosses a function boundary.
@@ -1308,8 +1303,6 @@ impl TypedExprNode {
     /// invariant diagnostics (e.g. the node-id uniqueness tripwire) that name a
     /// node by kind without dumping its contents. Exhaustive on purpose so a new
     /// variant forces an entry here.
-    // Consumed by the id-uniqueness tripwires that land with pass adoption.
-    #[allow(dead_code)]
     pub(crate) fn kind_name(&self) -> &'static str {
         match self {
             TypedExprNode::Lit(_) => "Lit",
@@ -1494,7 +1487,7 @@ pub struct TypedExpr {
     pub(crate) site: Option<std::rc::Rc<crate::ccl::site::Site>>,
 }
 
-/// Type alias for backward compatibility. `Expr` is now [`TypedExpr`].
+/// Shorthand for [`TypedExpr`].
 pub type Expr = TypedExpr;
 
 /// Copying `node` copies the expression children the same way. Copying the type slots
@@ -3154,25 +3147,18 @@ impl TypedExpr {
         }
     }
 
-    /// Invoke `f` on each [`TypedBinding`] this node introduces directly — the
-    /// binder slots [`walk_children_mut`](Self::walk_children_mut) deliberately
-    /// does **not** visit: a `Lambda`/`Let`/`For` binder, each `LetRec` group
-    /// binder, and each `Case` branch's pattern binder. Does not recurse into
-    /// child expressions.
+    /// Invoke `f` on each [`TypedBinding`] this node introduces directly, which
+    /// [`walk_children_mut`](Self::walk_children_mut) does not visit: each `Comprehension`
+    /// generator target and `Lambda` parameter, the `Let`, `MutDecl` or `For` binding, each `LetRec`
+    /// or `DefGroup` group binder, each `Case` pattern binder, each `Try` handler binder, and each
+    /// `Transact` writer's fed-back binder. Does not recurse into child expressions.
     ///
-    /// This is the single source of truth for "which nodes bind names", so a
-    /// pass that must cover every binder's slot (a type-erasing pass, an
-    /// α-renamer, `uniquify`'s post-pass mint check) enumerates them here rather
-    /// than re-deriving the set. The match is **exhaustive with no wildcard
-    /// arm**, deliberately and for the same reason
-    /// [`crate::ccl::scope::for_each_scoped_item`] is: a `_ => {}` catch-all
-    /// would make a newly-added binding form silently invisible to every such
-    /// pass, which is exactly the failure mode both walks exist to prevent.
-    /// Whether the two agree on the declaration set is a test in
-    /// `crate::ccl::scope`.
+    /// Passes that must reach every binder's slot enumerate them here. The match has no wildcard
+    /// arm, like [`crate::ccl::scope::for_each_scoped_item`], so a new binding form must be listed
+    /// before it compiles. `crate::ccl::scope`'s `declared_binders_match_walk_bound_names` test
+    /// checks this set against the scoped walk.
     ///
-    /// Immutable analog of [`walk_binders_mut`](Self::walk_binders_mut), which
-    /// is kept in lockstep — a new binder-bearing variant appears in both.
+    /// [`walk_binders_mut`](Self::walk_binders_mut) is the mutable analog with the same arms.
     pub fn walk_binders<'a>(&'a self, mut f: impl FnMut(&'a TypedBinding)) {
         match &self.node {
             TypedExprNode::Comprehension { generators, .. } => {

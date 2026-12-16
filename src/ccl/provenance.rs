@@ -1253,7 +1253,6 @@ impl RecordingGuard {
     ///
     /// Invalid on a copy-only frame. The fusion test
     /// `a_fusion_gives_every_product_the_bipartite_product` exercises this channel.
-    #[allow(dead_code)]
     pub(crate) fn also_consumes(&self, id: NodeId) {
         if id == NodeId::PLACEHOLDER {
             return;
