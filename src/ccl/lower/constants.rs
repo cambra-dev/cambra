@@ -428,8 +428,7 @@ impl LoweringContext {
         let mut terms = Vec::new();
         for param in params {
             if let Some(annotation) = &param.annotation
-                && matches!(&annotation.ty.node, ChlExpr::Call { func, .. }
-                    if matches!(&func.node, ChlExpr::Name(n) if n == "Mut"))
+                && super::stmts::is_mut_annotation(annotation)
             {
                 return Err(refused(
                     param.name_span,
