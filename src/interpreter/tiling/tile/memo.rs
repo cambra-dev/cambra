@@ -7,6 +7,7 @@ use crate::interpreter::{Projection, tile_operators::guard_minus};
 // Track the tile on its worker thread; input tiles and the test oracle are independent.
 #[cfg(test)]
 thread_local! {
+    static MIXED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static OPEN_FIELD_APPENDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CACHE_SNAPSHOTS: std::cell::Cell<Option<(*const Tile, bool)>> = const { std::cell::Cell::new(None) };
 }
@@ -156,13 +157,21 @@ impl Tile {
         let arrived = incoming.to_guard();
         let known = self.memo_coverage_for(&arrived, tiling).union(released);
         let nested = nested_answer(&incoming, &arrived, projection);
+        let scope = incoming.memo_scope(&arrived);
         self.merge_stated_part(incoming);
         if let Some(nested) = nested {
             nested.merge_into(self, tiling);
         }
         // A mixed delivery can finish a row using fields already in the cache.
         // Record that evidence before closing a finite outer domain.
-        self.state_held_complete();
+        #[cfg(debug_assertions)]
+        let mut reference = self.clone();
+        self.state_mixed_completion(&scope);
+        #[cfg(debug_assertions)]
+        {
+            reference.state_held_complete();
+            debug_assert_eq!(*self, reference, "mixed append missed a completed path");
+        }
         self.close_memo_positions(tiling);
         // A closure can add a statement without adding a physical item.
         guard_minus(&arrived.union(&self.statements_guard(0)), &known)
@@ -245,6 +254,138 @@ impl Tile {
             && held.iter().all(|&key| !keys.contains(&Value::UInt(key)))
     }
 
+    /// A guard includes statements without physical rows, but can omit an open
+    /// key carrying no releasable values. Either can meet a part already cached.
+    fn memo_scope(&self, arrived: &TileGuard) -> TileGuard {
+        match (self, arrived) {
+            (Tile::Record { fields, .. }, TileGuard::Record(parts)) => TileGuard::Record(
+                fields
+                    .iter()
+                    .map(|(name, field)| (name.clone(), field.memo_scope(&parts[name])))
+                    .collect(),
+            ),
+            (Tile::Union(arms), TileGuard::Union(parts)) => {
+                TileGuard::Union(arms.map(|tag, arm| arm.tile.memo_scope(parts.get(tag).unwrap())))
+            }
+            (
+                Tile::DataFunction {
+                    domain, codomain, ..
+                },
+                _,
+            ) if codomain.holds_a_level() => {
+                let touched = arrived.touched_keys();
+                let keys = if touched.is_true() {
+                    touched
+                } else {
+                    touched.union(&outer_row_keys(domain))
+                };
+                TileGuard::Function(FunctionGuard::Domain(keys))
+            }
+            _ => TileGuard::Scalar(Predicate::False),
+        }
+    }
+
+    fn state_mixed_completion(&mut self, scope: &TileGuard) {
+        match (self, scope) {
+            (Tile::Record { fields, .. }, TileGuard::Record(parts)) => {
+                for (name, field) in fields {
+                    field.state_mixed_completion(&parts[name]);
+                }
+            }
+            (Tile::Union(arms), TileGuard::Union(parts)) => {
+                for (tag, arm) in arms.iter_mut() {
+                    arm.tile.state_mixed_completion(parts.get(tag).unwrap());
+                }
+            }
+            (
+                tile @ Tile::DataFunction { .. },
+                TileGuard::Function(FunctionGuard::Domain(keys)),
+            ) => {
+                let stated = tile.level_statement();
+                if stated.is_true() || keys.is_false() {
+                    return;
+                }
+                let Tile::DataFunction {
+                    domain,
+                    codomain,
+                    deleted,
+                    ..
+                } = tile
+                else {
+                    unreachable!()
+                };
+                if keys.is_true() {
+                    #[cfg(test)]
+                    MIXED_ROWS.set(MIXED_ROWS.get() + domain.len());
+                    tile.state_held_complete();
+                    return;
+                }
+                // A merge can reorder keys. Resolve indices in the merged domain.
+                let mut rows = memo_rows_for(domain, keys);
+                #[cfg(test)]
+                MIXED_ROWS.set(MIXED_ROWS.get() + rows.len());
+                if rows.len() == domain.len() {
+                    tile.state_held_complete();
+                    return;
+                }
+                rows.retain(|&i| !deleted.contains(i) && !stated.contains(&domain.index_at(i)));
+                if rows.is_empty() {
+                    return;
+                }
+                let mut selected = Tile::data_function(
+                    domain.select_indices(rows.iter().copied(), rows.len()),
+                    Box::new(codomain.select_rows(&rows)),
+                    stated,
+                    BitSet::new(),
+                );
+                selected.state_held_complete();
+                tile.take_memo_statements(selected);
+            }
+            _ => {}
+        }
+    }
+
+    /// A gather retains all original statements and their full key paths. Only
+    /// statements can change during the walk, including inside fields and arms.
+    fn take_memo_statements(&mut self, selected: Tile) {
+        match (self, selected) {
+            (
+                Tile::DataFunction {
+                    domain_predicate,
+                    codomain,
+                    ..
+                },
+                Tile::DataFunction {
+                    domain_predicate: new,
+                    codomain: values,
+                    ..
+                },
+            ) => {
+                *domain_predicate = new;
+                codomain.take_memo_statements(*values);
+            }
+            (
+                Tile::Record { fields, .. },
+                Tile::Record {
+                    fields: selected, ..
+                },
+            ) => {
+                for (name, field) in selected {
+                    fields.get_mut(&name).unwrap().take_memo_statements(field);
+                }
+            }
+            (Tile::Union(arms), Tile::Union(mut selected)) => {
+                for (tag, arm) in selected.iter_mut() {
+                    arms.get_mut(tag)
+                        .unwrap()
+                        .tile
+                        .take_memo_statements(arm.tile.take());
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Previously held facts relevant to this delivery or a row end it can establish.
     /// Statements may cover absent rows and so are retained even for an empty selection.
     fn memo_coverage_for(&self, arrived: &TileGuard, ty: &Tiling) -> TileGuard {
@@ -280,9 +421,7 @@ impl Tile {
         {
             return self.to_guard();
         }
-        let selected: Vec<_> = (0..domain.len())
-            .filter(|&i| touched.contains(&domain.index_at(i)))
-            .collect();
+        let selected = memo_rows_for(domain, &touched);
         if selected.is_empty() {
             return self.statements_guard(0);
         }
@@ -605,13 +744,7 @@ impl Tile {
         let Tile::DataFunction { domain, .. } = self else {
             unreachable!()
         };
-        let rows = if let Some(key) = keys.single_interval_value() {
-            find_parent(domain, key).into_iter().collect()
-        } else {
-            (0..domain.len())
-                .filter(|&row| keys.contains(&domain.index_at(row)))
-                .collect()
-        };
+        let rows = memo_rows_for(domain, keys);
         self.complete_selected_records(rows)
     }
 
@@ -1184,6 +1317,16 @@ impl<'a> ItemParents<'a> {
                 })
                 .collect(),
         )
+    }
+}
+
+fn memo_rows_for(domain: &Tile, keys: &Predicate) -> Vec<usize> {
+    if let Some(key) = keys.single_interval_value() {
+        find_parent(domain, key).into_iter().collect()
+    } else {
+        (0..domain.len())
+            .filter(|&row| keys.contains(&domain.index_at(row)))
+            .collect()
     }
 }
 
@@ -2577,6 +2720,79 @@ mod tests {
                 assert!(!cache.level_statement().contains(&first), "{cache:?}");
             }
         }
+    }
+
+    #[test]
+    fn mixed_append_checks_physical_and_statement_only_parents() {
+        let ty = customers_tiling(integer());
+        let mut cache = customers(&[7, 8, 9], &[0, 1, 2], &[1, 1, 1], &[70, 80, 90]);
+        let mut input = customers(&[7], &[0], &[2], &[71]);
+        let Tile::Record { fields, .. } = input.deepest_values_mut() else {
+            unreachable!()
+        };
+        let Tile::DataFunction {
+            domain_predicate, ..
+        } = fields.get_mut("history").unwrap()
+        else {
+            unreachable!()
+        };
+        *domain_predicate = Predicate::qualified(Predicate::point(Value::UInt(9)), Predicate::True);
+        let before = MIXED_ROWS.get();
+        cache.append_unreleased(input, &Projection::Everything, &ty);
+        assert_eq!(MIXED_ROWS.get() - before, 2);
+        assert_eq!(cache.level_statement(), Predicate::point(Value::UInt(9)));
+    }
+
+    #[test]
+    fn mixed_append_records_the_completed_item_inside_an_open_field() {
+        let item = Tiling::Record(
+            [
+                ("amount".into(), integer()),
+                ("sub".into(), keyed(integer())),
+            ]
+            .into(),
+        );
+        let ty = customers_tiling(item);
+        let mut cache = customers(&[7, 8, 9], &[0, 1, 2], &[1, 1, 1], &[70, 80, 90]);
+        let Tile::Record { fields, .. } = cache.deepest_values_mut() else {
+            unreachable!()
+        };
+        let values = fields.get_mut("history").unwrap().deepest_values_mut();
+        let sub = Tile::grouped(
+            vec![0, 0, 0],
+            Tile::from_uints(vec![]),
+            Box::new(Tile::from_ints(vec![])),
+            Predicate::False,
+            BitSet::new(),
+        );
+        *values = Tile::record([("amount".into(), values.take()), ("sub".into(), sub)].into());
+
+        // The input holds no physical rows. Closing sub completes [8, 1] using
+        // the cached amount. Its enclosing history can still grow.
+        let mut input = ty.empty_tile();
+        let Tile::Record { fields, .. } = input.deepest_values_mut() else {
+            unreachable!()
+        };
+        let Tile::Record { fields, .. } = fields.get_mut("history").unwrap().deepest_values_mut()
+        else {
+            unreachable!()
+        };
+        let Tile::DataFunction {
+            domain_predicate, ..
+        } = fields.get_mut("sub").unwrap()
+        else {
+            unreachable!()
+        };
+        let item = Predicate::exactly(&[Value::UInt(8), Value::UInt(1)]);
+        *domain_predicate = Predicate::qualified(item.clone(), Predicate::True);
+        let before = MIXED_ROWS.get();
+        cache.append_unreleased(input, &Projection::Everything, &ty);
+        assert_eq!(MIXED_ROWS.get() - before, 1);
+        assert!(cache.level_statement().is_false());
+        let Tile::Record { fields, .. } = cache.deepest_values_mut() else {
+            unreachable!()
+        };
+        assert_eq!(fields["history"].level_statement(), item);
     }
 
     #[test]
