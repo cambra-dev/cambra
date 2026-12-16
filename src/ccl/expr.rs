@@ -3821,7 +3821,9 @@ pub struct WriterSite {
     /// whose codomain elements are passed to [`Self::body`]. Sits *outside* the
     /// snapshot-parameter scope.
     pub source: TypedExpr,
-    /// The per-position decision — ``Fun(Tuple(snap…, item), {writes: {k: {`fired{new} |
+    /// After planning, executable lowering can replace a projected transaction write
+    /// with a tuple of guarded assignments. Before lowering the decision has type
+    /// ``Fun(Tuple(snap…, item), {writes: {k: {`fired{new} |
     /// `idle}…}, __to_<defer>*})``: reads the mutable variable snapshot and returns each
     /// key's write and each feed's tap, `` `fired `` where its path reaches it. A
     /// transaction that fires no write writes nothing at its tick, and an induction

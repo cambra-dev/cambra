@@ -454,15 +454,16 @@ eliminator, stated by content rather than by a "mirrors CHL" adjective.)
   intermediate index in a partial map, dependent codomains, and projected writes through refined or
   dependent containers that it cannot check. Product shape must be known where the write is emitted.
 
-  A projected assignment keeps its path until `mut_elim::resolve_write` rebuilds the root at
-  the statement. A sequential write uses the current binding. In a loop or transaction,
+  A projected assignment keeps its path until the statement. A transaction can emit a guarded
+  edit directly. When the body needs the updated value, `mut_elim::resolve_write` rebuilds
+  the root. A sequential write uses the current binding. In a loop or transaction,
   `WriterWalk` supplies the root and operands from the environment at that statement. Each
   enclosing product retains its other fields. An index replacement uses `insert`. An intermediate
   index first reads the existing entry.
 
   The write capability names the root and path. A literal or immutable value identifies an
   entry. A wildcard covers a key that has no name. Transaction planning captures the entry
-  accesses before the writer rebuilds the whole value.
+  accesses before the writer chooses how to represent the assignment.
 - `Begin { domain, body, commits_on }` — one transaction block, made a *single* statement
   (`ExprStmt(Begin{block}, rest)`), or bound by a `let` in value position
   ([A block in value position](#a-block-in-value-position)), so a loop body may freely mix a
@@ -964,11 +965,24 @@ whatever positions its writers name. `transact_phase::entry_accesses` takes each
 from the block capabilities that also select its storage keys. Projected cell writes retain their typed paths until the planner runs.
 A literal key becomes a constant in the decision. For a computed write on the block's statement
 spine, the planner binds the path's index operand once and uses that binding in the decision's entry
-keys. The subsequent expansion to a whole-map write uses the same binding. A computed read reuses
+keys. The assignment uses the same binding. A computed read reuses
 its key binding when the block's selections ([A read requires the parts its uses
 select](#a-read-requires-the-parts-its-uses-select)) reach a lookup that the decision evaluates and
 the key is in scope at the decision. Inference recorded the same selections on the read's mention,
 and planning refuses to name an entry where inference recorded the whole value.
+
+For a write such as `m[i].count := n`, the transaction walk keeps the typed place
+and emits the evaluated index, the field name and the new count. Each assignment
+has its own branch guard. The checked writer pairs these assignments with the
+snapshot in a `PlaceWrites` expression. After planning, executable lowering keeps
+only the assignments for a map whose original entries the body already observes.
+Other projected roots keep their base beside the assignments.
+The writer composes fired assignments in source order. A later replacement
+supersedes earlier changes below it. A later read of a written variable in the
+same block makes the walk build that variable's updated value in the body instead.
+
+The writer applies the changes to the captured variable before proposing
+a replacement or computing the changed map entries.
 
 The decision carries the evaluated keys in its `entry_accesses` field. Each retry evaluates
 the decision against its own snapshot and carries that attempt's keys into the proposal.
