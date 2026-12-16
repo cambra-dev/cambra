@@ -91,6 +91,7 @@ use crate::ccl::{
 
 use crate::ccl::Duplicate;
 use crate::ccl::infer::solver::smt::{BinderScope, ScopeEnv, guard_facts, smt_sub};
+use crate::ccl::scope::Binders;
 use std::collections::{HashMap, HashSet};
 
 // ---------------------------------------------------------------------------
@@ -110,7 +111,7 @@ use std::collections::{HashMap, HashSet};
 /// Literal product projections fold here when the product holds a function or a feed's read
 /// ([`fold_product_projection`]); `crate::ccl::simplify` folds ordinary data tuples.
 pub fn inline_compute_lambdas(expr: Expr) -> Expr {
-    let mut expr = inline_impl(expr, &mut BinderScope::default());
+    let mut expr = inline_impl(expr, &mut BinderScope::new("inlining"));
     reduce_parameter_list_calls_in_types(&mut expr, &PredMemo::new());
     let expr = crate::ccl::observe_world::eliminate(expr);
     inline_list_element_reads(expr, &PredMemo::new()).0
@@ -125,7 +126,10 @@ fn reduce_parameter_list_calls_in_types(expr: &mut Expr, memo: &PredMemo) {
         let mut expr = expr;
         expr.map_children(reduce);
         if calls_a_parameter_list(&expr) {
-            return reduce(beta_reduce_folded_call(expr, &mut BinderScope::default()));
+            return reduce(beta_reduce_folded_call(
+                expr,
+                &mut BinderScope::new("inlining a call in a type's predicate"),
+            ));
         }
         expr
     }
@@ -1193,7 +1197,7 @@ fn inline_children(
         });
         **argument = visit(std::mem::take(argument.as_mut()), scope);
     } else {
-        expr.map_children(|child| visit(child, scope));
+        scope.map_children(expr, visit);
     }
 }
 
@@ -1266,7 +1270,9 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
                 return inline_impl(body, scope);
             }
             let bound_expr = inline_impl(*bound_expr, scope);
-            let body = scope.under_let(&binding, &bound_expr, |scope| inline_impl(*body, scope));
+            let body = scope.under(Binders::Let(&binding, &bound_expr), |scope| {
+                inline_impl(*body, scope)
+            });
 
             // Alias: `let y = x` is pure α-renaming — substitute y → x in body
             // and drop the Let.  This must run before lambda_elim so that the
@@ -1517,42 +1523,11 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
                 .collect(),
         ),
 
-        TypedExprNode::For {
-            position,
-            target,
-            iter,
-            body,
-        } => {
-            let iter = Box::new(inline_impl(*iter, scope));
-            let body = Box::new(scope.under(&target.name, target.ty.clone(), |scope| {
-                inline_impl(*body, scope)
-            }));
-            TypedExprNode::For {
-                position,
-                target,
-                iter,
-                body,
-            }
-        }
-        TypedExprNode::Lambda { params, body } => {
-            let body = scope.under_params(&params, |scope| inline_impl(*body, scope));
-            TypedExprNode::Lambda {
-                params,
-                body: Box::new(body),
-            }
-        }
-        TypedExprNode::Try { body, handlers } => TypedExprNode::Try {
-            body: Box::new(inline_impl(*body, scope)),
-            handlers: handlers
-                .into_iter()
-                .map(|h| under_handler(scope, h, inline_impl))
-                .collect(),
-        },
-
         TypedExprNode::Error => crate::unexpected_error_node!(),
 
-        // All remaining variants: pure structural recursion, carrying the input
-        // id (a Preserve).  Atoms have no children, so this is a no-op for them.
+        // All remaining variants: pure structural recursion, each child under the binders
+        // the node puts over it, carrying the input id (a Preserve). Atoms have no children,
+        // so this is a no-op for them.
         node => {
             let calls_a_projection = matches!(
                 &node,
@@ -1667,30 +1642,12 @@ fn under_pattern<R>(
 ) -> R {
     match pattern {
         Some(pattern) => {
-            let (name, ty) = (pattern.binding.name.clone(), pattern.binding.ty.clone());
-            scope.under(&name, ty, |scope| f(Some(pattern), scope))
+            let depth = scope.enter(Binders::One(&pattern.binding));
+            let out = f(Some(pattern), scope);
+            scope.leave(depth);
+            out
         }
         None => f(None, scope),
-    }
-}
-
-/// `handler` with its body rewritten by `f` under the caught value's binder, bound at the type
-/// the clause catches.
-fn under_handler(
-    scope: &mut BinderScope,
-    handler: crate::ccl::Handler,
-    f: impl FnOnce(Expr, &mut BinderScope) -> Expr,
-) -> crate::ccl::Handler {
-    let crate::ccl::Handler {
-        catches,
-        binding,
-        body,
-    } = handler;
-    let body = scope.under(&binding.name, binding.ty.clone(), |scope| f(body, scope));
-    crate::ccl::Handler {
-        catches,
-        binding,
-        body,
     }
 }
 
@@ -1859,7 +1816,7 @@ fn inline_and_beta_reduce(
                 // shadowed — stop substituting inside
                 TypedExprNode::Lambda { params, body }
             } else {
-                let body = scope.under_params(&params, |scope| {
+                let body = scope.under(Binders::Params(&params), |scope| {
                     inline_and_beta_reduce(*body, name, lambda, scope, memo)
                 });
                 TypedExprNode::Lambda {
@@ -1878,7 +1835,7 @@ fn inline_and_beta_reduce(
             let new_body = if &binding.name == name {
                 *body
             } else {
-                scope.under_let(&binding, &new_bound, |scope| {
+                scope.under(Binders::Let(&binding, &new_bound), |scope| {
                     inline_and_beta_reduce(*body, name, lambda, scope, memo)
                 })
             };
@@ -1896,27 +1853,16 @@ fn inline_and_beta_reduce(
             if bindings.iter().any(|(b, _)| &b.name == name) {
                 TypedExprNode::LetRec { bindings, body }
             } else {
-                TypedExprNode::LetRec {
-                    bindings: bindings
-                        .into_iter()
-                        .map(|(b, def)| (b, inline_and_beta_reduce(def, name, lambda, scope, memo)))
-                        .collect(),
-                    body: Box::new(inline_and_beta_reduce(*body, name, lambda, scope, memo)),
-                }
+                let depth = scope.enter(Binders::Group(&bindings));
+                let bindings = bindings
+                    .into_iter()
+                    .map(|(b, def)| (b, inline_and_beta_reduce(def, name, lambda, scope, memo)))
+                    .collect();
+                let body = Box::new(inline_and_beta_reduce(*body, name, lambda, scope, memo));
+                scope.leave(depth);
+                TypedExprNode::LetRec { bindings, body }
             }
         }
-
-        TypedExprNode::Try { body, handlers } => TypedExprNode::Try {
-            body: Box::new(inline_and_beta_reduce(*body, name, lambda, scope, memo)),
-            handlers: handlers
-                .into_iter()
-                .map(|h| {
-                    under_handler(scope, h, |body, scope| {
-                        inline_and_beta_reduce(body, name, lambda, scope, memo)
-                    })
-                })
-                .collect(),
-        },
 
         TypedExprNode::Error => crate::unexpected_error_node!(),
 
@@ -1932,9 +1878,11 @@ fn inline_and_beta_reduce(
             let body = if &target.name == name || &*position == name {
                 body
             } else {
-                Box::new(scope.under(&target.name, target.ty.clone(), |scope| {
-                    inline_and_beta_reduce(*body, name, lambda, scope, memo)
-                }))
+                Box::new(
+                    scope.under(Binders::Loop(&position, &target, &iter), |scope| {
+                        inline_and_beta_reduce(*body, name, lambda, scope, memo)
+                    }),
+                )
             };
             TypedExprNode::For {
                 position,
@@ -2963,7 +2911,7 @@ mod tests {
             body,
             &Name::raw("f"),
             &lambda,
-            &mut BinderScope::default(),
+            &mut BinderScope::new("inlining"),
             &PredMemo::new(),
         );
         assert_alpha_eq(&result, &lambda, "the use is the lambda");
@@ -2990,7 +2938,7 @@ mod tests {
             call,
             &Name::raw("f"),
             &lambda,
-            &mut BinderScope::default(),
+            &mut BinderScope::new("inlining"),
             &PredMemo::new(),
         );
         assert_eq!(result, arg);
@@ -3024,7 +2972,7 @@ mod tests {
             call,
             &Name::raw("f"),
             &lambda,
-            &mut BinderScope::default(),
+            &mut BinderScope::new("inlining"),
             &PredMemo::new(),
         );
         assert_eq!(result, TypedExpr::lit(Lit::int(1)).with_ty(int));
@@ -3055,7 +3003,7 @@ mod tests {
             shadowed.duplicate(),
             &Name::raw("f"),
             &replacement,
-            &mut BinderScope::default(),
+            &mut BinderScope::new("inlining"),
             &PredMemo::new(),
         );
         assert_eq!(result, shadowed);
@@ -3159,12 +3107,16 @@ mod tests {
         )
         .with_ty(udf_ty.clone());
         let call = TypedExpr::apply(
-            TypedExpr::var("x").with_ty(place_ty),
+            TypedExpr::var("x").with_ty(place_ty.clone()),
             TypedExpr::var("id").with_ty(udf_ty),
         )
-        .with_ty(int);
+        .with_ty(int.clone());
+        // The call's argument is a parameter of the function the call stands in, so the
+        // query that decides the guard reads a binder the walk entered.
+        let user = TypedExpr::lambda("x", Occurrence::mint(), place_ty.clone(), call)
+            .with_ty(fn_ty(place_ty, int));
 
-        let _ = inline_compute_lambdas(TypedExpr::let_bind("id", Occurrence::mint(), lambda, call));
+        let _ = inline_compute_lambdas(TypedExpr::let_bind("id", Occurrence::mint(), lambda, user));
     }
 
     /// The complement: a parameter refinement the argument does *not* carry is a

@@ -113,17 +113,23 @@ use std::rc::Rc;
 pub enum Binders<'a> {
     /// No binder: the child sits in the node's own scope.
     Ambient,
-    /// A single binder — a [`Let`](TypedExprNode::Let) binding, a
-    /// [`Case`](TypedExprNode::Case) branch's payload.
+    /// A single binder that no definition comes with: a [`MutDecl`](TypedExprNode::MutDecl)'s,
+    /// a [`Case`](TypedExprNode::Case) branch's payload, a [`Try`](TypedExprNode::Try) clause's
+    /// exception.
     One(&'a TypedBinding),
+    /// A [`Let`](TypedExprNode::Let)'s binder and its definition, which the binder equals
+    /// wherever it is in scope.
+    Let(&'a TypedBinding, &'a TypedExpr),
     /// A prefix of a [`Lambda`](TypedExprNode::Lambda)'s parameters: all of them over the
     /// body, and the ones before it over a later parameter's type.
     Params(&'a [TypedBinding]),
     /// A [`For`](TypedExprNode::For)'s position and target, the position outer: what its body
-    /// sits under.
-    Loop(&'a Name, &'a TypedBinding),
-    /// A [`For`](TypedExprNode::For)'s position alone: what its target's type sits under.
-    Position(&'a Name),
+    /// sits under. The third field is the loop's source, whose domain the position ranges
+    /// over.
+    Loop(&'a Name, &'a TypedBinding, &'a TypedExpr),
+    /// A [`For`](TypedExprNode::For)'s position alone, with the loop's source: what its
+    /// target's type sits under.
+    Position(&'a Name, &'a TypedExpr),
     /// A whole mutually-recursive group: every member scopes over every child
     /// the group covers (see [`LetRec`](TypedExprNode::LetRec)).
     Group(&'a [(TypedBinding, TypedExpr)]),
@@ -147,10 +153,10 @@ impl<'a> Binders<'a> {
     pub fn shadows(self, name: &Name) -> bool {
         match self {
             Binders::Ambient => false,
-            Binders::One(b) => &b.name == name,
+            Binders::One(b) | Binders::Let(b, _) => &b.name == name,
             Binders::Params(ps) => ps.iter().any(|b| &b.name == name),
-            Binders::Loop(p, b) => p == name || &b.name == name,
-            Binders::Position(p) => p == name,
+            Binders::Loop(p, b, _) => p == name || &b.name == name,
+            Binders::Position(p, _) => p == name,
             Binders::Group(g) => g.iter().any(|(b, _)| &b.name == name),
             Binders::Generators(gs) => gs.iter().any(|g| &g.target.name == name),
             Binders::Fed(fed) => fed.iter().any(|(b, _)| &b.name == name),
@@ -166,10 +172,12 @@ impl<'a> Binders<'a> {
         const NO_PARAMS: &[TypedBinding] = &[];
         let (position, one, params, group, generators, fed) = match self {
             Binders::Ambient => (None, None, NO_PARAMS, EMPTY, NO_GENERATORS, NO_FED),
-            Binders::One(b) => (None, Some(b), NO_PARAMS, EMPTY, NO_GENERATORS, NO_FED),
+            Binders::One(b) | Binders::Let(b, _) => {
+                (None, Some(b), NO_PARAMS, EMPTY, NO_GENERATORS, NO_FED)
+            }
             Binders::Params(ps) => (None, None, ps, EMPTY, NO_GENERATORS, NO_FED),
-            Binders::Loop(p, b) => (Some(p), Some(b), NO_PARAMS, EMPTY, NO_GENERATORS, NO_FED),
-            Binders::Position(p) => (Some(p), None, NO_PARAMS, EMPTY, NO_GENERATORS, NO_FED),
+            Binders::Loop(p, b, _) => (Some(p), Some(b), NO_PARAMS, EMPTY, NO_GENERATORS, NO_FED),
+            Binders::Position(p, _) => (Some(p), None, NO_PARAMS, EMPTY, NO_GENERATORS, NO_FED),
             Binders::Group(g) => (None, None, NO_PARAMS, g, NO_GENERATORS, NO_FED),
             Binders::Generators(gs) => (None, None, NO_PARAMS, EMPTY, gs, NO_FED),
             Binders::Fed(fed) => (None, None, NO_PARAMS, EMPTY, NO_GENERATORS, fed),
@@ -192,7 +200,7 @@ impl<'a> Binders<'a> {
     pub fn is_empty(self) -> bool {
         match self {
             Binders::Ambient => true,
-            Binders::One(_) | Binders::Loop(..) | Binders::Position(_) => false,
+            Binders::One(_) | Binders::Let(..) | Binders::Loop(..) | Binders::Position(..) => false,
             Binders::Params(ps) => ps.is_empty(),
             Binders::Group(g) => g.is_empty(),
             Binders::Generators(gs) => gs.is_empty(),
@@ -211,14 +219,16 @@ impl<'a> Binders<'a> {
     pub fn is_same_scope(self, other: Binders<'_>) -> bool {
         match (self, other) {
             (Binders::Ambient, Binders::Ambient) => true,
-            (Binders::One(a), Binders::One(b)) => std::ptr::eq(a, b),
+            (Binders::One(a), Binders::One(b)) | (Binders::Let(a, _), Binders::Let(b, _)) => {
+                std::ptr::eq(a, b)
+            }
             (Binders::Params(a), Binders::Params(b)) => {
                 a.as_ptr() == b.as_ptr() && a.len() == b.len()
             }
-            (Binders::Loop(a0, a1), Binders::Loop(b0, b1)) => {
+            (Binders::Loop(a0, a1, _), Binders::Loop(b0, b1, _)) => {
                 std::ptr::eq(a0, b0) && std::ptr::eq(a1, b1)
             }
-            (Binders::Position(a), Binders::Position(b)) => std::ptr::eq(a, b),
+            (Binders::Position(a, _), Binders::Position(b, _)) => std::ptr::eq(a, b),
             (Binders::Group(a), Binders::Group(b)) => {
                 a.as_ptr() == b.as_ptr() && a.len() == b.len()
             }
@@ -460,20 +470,24 @@ where
                 under(f, body, Binders::Params(params));
             }
 
-            // `bound_expr` or `init` sits outside the binder's scope; the binder scopes over
-            // `body`. A `MutDecl`'s seed cannot reference the variable it seeds.
+            // `bound_expr` sits outside the binder's scope; the binder scopes over `body`.
             N::Let {
                 binding,
-                bound_expr: e,
+                bound_expr,
                 body,
+            } => {
+                open(f, bound_expr);
+                under(f, body, Binders::Let(binding, bound_expr));
             }
-            | N::MutDecl {
+            // As a `Let`, and the seed cannot reference the variable it seeds. The seed is
+            // the variable's first value and not its definition.
+            N::MutDecl {
                 binding,
-                init: e,
+                init,
                 body,
                 ..
             } => {
-                open(f, e);
+                open(f, init);
                 under(f, body, Binders::One(binding));
             }
 
@@ -496,11 +510,11 @@ where
                 for ty in std::iter::once(&target.ty).chain(target.annotation_ty()) {
                     f(ScopedItem::TypeSlot {
                         ty,
-                        binders: Binders::Position(position),
+                        binders: Binders::Position(position, iter),
                     });
                 }
                 open(f, iter);
-                under(f, body, Binders::Loop(position, target));
+                under(f, body, Binders::Loop(position, target, iter));
             }
 
             N::Case {
@@ -1317,8 +1331,10 @@ mod tests {
     }
 
     use super::*;
+    use crate::ccl::Duplicate;
     use crate::ccl::Occurrence;
     use crate::ccl::RecordEntry;
+    use crate::ccl::infer::solver::smt::BinderScope;
     use crate::ccl::{
         Branch, Builtin, Generator, Lit, Pattern, ProjKey, Type, TypedBinding, TypedExprNode as N,
         WriterSite,
@@ -1670,6 +1686,75 @@ mod tests {
                 "child enumeration diverged for `{}`",
                 variant_name(&e.node)
             );
+        }
+    }
+
+    /// A [`BinderScope`] that enters a scope binds each name the scope lists, and no other.
+    #[test]
+    fn a_binder_scope_enters_the_names_a_scope_lists() {
+        for e in corpus() {
+            for_each_scoped_item(&e, &mut |item| {
+                let (ScopedItem::Child { binders, .. } | ScopedItem::TypeSlot { binders, .. }) =
+                    item
+                else {
+                    return;
+                };
+                let mut scope = BinderScope::new("a test");
+                let depth = scope.enter(binders);
+                assert_eq!(
+                    scope.depth(),
+                    binders.names().count(),
+                    "`{}` enters a different number of binders than its scope lists",
+                    variant_name(&e.node)
+                );
+                for name in binders.names() {
+                    assert!(
+                        scope.contains_lexical(name),
+                        "`{}` does not enter `{name}`",
+                        variant_name(&e.node)
+                    );
+                }
+                scope.leave(depth);
+                assert_eq!(scope.depth(), 0);
+            });
+        }
+    }
+
+    /// [`BinderScope::map_children`] maps each child under the binders the scoped walk lists
+    /// for it, and leaves them all afterwards.
+    #[test]
+    fn a_binder_scope_maps_each_child_under_its_scope() {
+        for e in corpus() {
+            let mut listed: Vec<Vec<Name>> = Vec::new();
+            for_each_scoped_item(&e, &mut |item| {
+                if let ScopedItem::Child { binders, .. } = item {
+                    listed.push(binders.names().cloned().collect());
+                }
+            });
+            let mut mapped = e.clone_preserving_ids();
+            let mut scope = BinderScope::new("a test");
+            let mut listed = listed.into_iter();
+            scope.map_children(&mut mapped, |child, scope| {
+                let names = listed
+                    .next()
+                    .expect("the walks enumerate the same children");
+                assert_eq!(
+                    scope.depth(),
+                    names.len(),
+                    "a child of `{}` is mapped under a different number of binders",
+                    variant_name(&e.node)
+                );
+                for name in &names {
+                    assert!(
+                        scope.contains_lexical(name),
+                        "a child of `{}` is mapped outside `{name}`",
+                        variant_name(&e.node)
+                    );
+                }
+                child
+            });
+            assert!(listed.next().is_none());
+            assert_eq!(scope.depth(), 0);
         }
     }
 

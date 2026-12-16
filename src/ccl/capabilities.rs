@@ -5820,7 +5820,7 @@ mod tests {
             locals: [local.clone()].into(),
         };
         let region = Footprint::reference(addresses(&["a"]), None);
-        let scope = Default::default();
+        let scope = crate::ccl::infer::solver::smt::BinderScope::new("a test");
         assert!(region.overlaps_in(&root_a.into(), &scope, &storage));
         assert!(!region.overlaps_in(&root_b.into(), &scope, &storage));
         assert!(!region.overlaps_in(&local.into(), &scope, &storage));

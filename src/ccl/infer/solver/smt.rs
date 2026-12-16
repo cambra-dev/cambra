@@ -80,6 +80,7 @@ use std::collections::{HashMap, HashSet};
 use easy_smt::{Context, ContextBuilder, SExpr};
 
 use crate::ccl::Duplicate;
+use crate::ccl::scope::{Binders, ScopedItem, for_each_scoped_item};
 use crate::ccl::symbolic::symbolic;
 use smol_str::SmolStr;
 
@@ -319,19 +320,22 @@ pub(crate) fn is_literal_binding(e: &TypedExpr) -> bool {
 }
 
 /// The binders in scope where a query runs, each at the type the query assumes: the type it is
-/// bound at, and for a transparent `let` its definition as well ([`defined_as`]). The environment
-/// a pass walking a typed tree builds — inlining, and materialization deciding a membership — so a
-/// refinement inference discharged with a binder's facts is decided there with the same facts.
+/// bound at, and for a transparent `let` its definition as well ([`defined_as`]). A pass walking
+/// a typed tree builds one: coalescing, the borrow and ordering checks, and inlining. A
+/// refinement inference discharged with a binder's facts is then decided there with the same
+/// facts.
 ///
-/// An opaque binder's type is kept past its scope: a type lifted past the binder keeps its name.
-/// A walk enters a `let`'s binder, a lambda's parameters, a loop's target and a `match` arm's
-/// payload binder. Inlining asserts the proofs inference made
-/// (`inline::refinement_discharged_by`), so a binder inference proved with and the walk did not
-/// enter fails that assertion. A `letrec` group's binders are not entered and contribute no
-/// assumption. A `match` arm's facts are tracked
-/// ([`BinderScope::assuming`]).
-#[derive(Default)]
+/// [`BinderScope::enter`] is the one place a binder comes into scope, from the
+/// [`Binders`] that [`for_each_scoped_item`] states for the child being walked
+/// (`src/ccl/design/type-inference.md`, "A walk enters binders through one function"). A walk
+/// that visits a node's children itself passes the same value for the child it enters.
+///
+/// A query reads only binders the walk entered, which [`BinderScope::assert_binds`] checks in
+/// a debug build. An opaque binder's type is kept past its scope: a type lifted past the binder
+/// keeps its name. A `match` arm's facts are tracked ([`BinderScope::assuming`]).
 pub struct BinderScope {
+    /// The walk that builds the scope, for [`Self::assert_binds`]'s message.
+    walk: &'static str,
     frames: Vec<Frame>,
     opaque_binders: HashMap<Name, Type>,
     /// The facts in scope ([`ScopeEnv::facts`]), innermost last.
@@ -343,28 +347,93 @@ pub struct BinderScope {
 /// most binders a walk enters are never queried, and [`defined_as`] normalizes the definition.
 struct Frame {
     name: Name,
-    ty: Type,
+    /// `None` for a loop's position whose source's type states no domain: the name is in
+    /// scope and a query assumes nothing about it.
+    ty: Option<Type>,
     definition: Option<std::rc::Rc<TypedExpr>>,
+    /// Whether the binder's type is kept past its scope.
+    opaque: bool,
     assumed: std::cell::OnceCell<Type>,
 }
 
 impl Frame {
+    fn new(name: &Name, ty: Option<Type>) -> Self {
+        Frame {
+            name: name.clone(),
+            ty,
+            definition: None,
+            opaque: false,
+            assumed: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// A `let`'s binder: at its definition where it is transparent and `definition` states one,
+    /// and kept past its scope where it is opaque.
+    fn of_let(binding: &crate::ccl::TypedBinding, definition: Option<&TypedExpr>) -> Self {
+        let transparent = binding.transparency == crate::ccl::BindingTransparency::Transparent;
+        Frame {
+            definition: definition
+                .filter(|_| transparent)
+                .map(|e| std::rc::Rc::new(e.clone_preserving_ids())),
+            opaque: !transparent,
+            ..Frame::new(&binding.name, Some(binding.ty.clone()))
+        }
+    }
+
+    /// A loop's position, at the domain of the loop's source.
+    fn of_position(position: &Name, source: &TypedExpr) -> Self {
+        Frame::new(position, source.ty.domain())
+    }
+
+    /// The frames `binders` brings into scope, innermost last.
+    fn of(binders: Binders<'_>, out: &mut Vec<Frame>) {
+        let at_type = |b: &crate::ccl::TypedBinding| Frame::new(&b.name, Some(b.ty.clone()));
+        match binders {
+            Binders::Ambient => {}
+            Binders::One(binding) => out.push(at_type(binding)),
+            Binders::Let(binding, definition) => out.push(Frame::of_let(binding, Some(definition))),
+            Binders::Params(params) => out.extend(params.iter().map(at_type)),
+            Binders::Loop(position, target, source) => {
+                out.push(Frame::of_position(position, source));
+                out.push(at_type(target));
+            }
+            Binders::Position(position, source) => out.push(Frame::of_position(position, source)),
+            // A member's definition reads the group, so it is not stated as an equation.
+            Binders::Group(group) => out.extend(group.iter().map(|(b, _)| at_type(b))),
+            Binders::Generators(generators) => {
+                out.extend(generators.iter().map(|g| at_type(&g.target)))
+            }
+            Binders::Fed(fed) => out.extend(fed.iter().map(|(b, _)| at_type(b))),
+        }
+    }
+
     /// The type a query assumes for the binder.
-    fn assumed(&self, solver: &mut Solver) -> &Type {
-        match &self.definition {
-            None => &self.ty,
+    fn assumed(&self, solver: &mut Solver) -> Option<&Type> {
+        let ty = self.ty.as_ref()?;
+        Some(match &self.definition {
+            None => ty,
             Some(definition) => self
                 .assumed
-                .get_or_init(|| defined_as(solver, self.ty.clone(), definition)),
-        }
+                .get_or_init(|| defined_as(solver, ty.clone(), definition)),
+        })
     }
 }
 
 impl BinderScope {
+    /// The scope at a tree's root, for the walk named `walk`.
+    pub fn new(walk: &'static str) -> Self {
+        BinderScope {
+            walk,
+            frames: Vec::new(),
+            opaque_binders: HashMap::new(),
+            facts: Vec::new(),
+        }
+    }
+
     /// A binder in the current lexical environment. A key denotes a value in this
     /// activation; the opaque type facts retained after scope exit do not name that value.
     pub(crate) fn lexical_type(&self, solver: &mut Solver, name: &Name) -> Option<Type> {
-        self.lexical_frame(name).map(|f| f.assumed(solver)).cloned()
+        self.lexical_frame(name)?.assumed(solver).cloned()
     }
 
     pub(crate) fn contains_lexical(&self, name: &Name) -> bool {
@@ -375,45 +444,137 @@ impl BinderScope {
         self.frames.iter().rev().find(|f| &f.name == name)
     }
 
-    /// Enter `name`, bound at `ty`.
-    pub fn push(&mut self, name: &Name, ty: Type) {
-        self.frames.push(Frame {
-            name: name.clone(),
-            ty,
-            definition: None,
-            assumed: std::cell::OnceCell::new(),
-        });
+    /// The type a query assumes for `name`. `None` where the walk entered no binder of that
+    /// name, or entered one at no type: the query then assumes nothing about it.
+    pub(crate) fn assumed_type(&self, solver: &mut Solver, name: &Name) -> Option<Type> {
+        self.lexical_type(solver, name)
+            .or_else(|| self.opaque_binders.get(name).cloned())
     }
 
-    /// Enter a `let`'s binder: at its definition where it is transparent, and recorded past its
-    /// scope where it is opaque.
-    pub fn push_let(&mut self, binding: &crate::ccl::TypedBinding, definition: Option<&TypedExpr>) {
-        match binding.transparency {
-            crate::ccl::BindingTransparency::Transparent => self.frames.push(Frame {
-                name: binding.name.clone(),
-                ty: binding.ty.clone(),
-                definition: definition.map(|e| std::rc::Rc::new(e.clone_preserving_ids())),
-                assumed: std::cell::OnceCell::new(),
-            }),
-            crate::ccl::BindingTransparency::Opaque => {
-                self.opaque_binders
-                    .insert(binding.name.clone(), binding.ty.clone());
-                self.push(&binding.name, binding.ty.clone());
+    /// Check that the walk entered `name`, which a query reads.
+    ///
+    /// A name the walk did not enter answers [`Self::assumed_type`] with `None`, as a name
+    /// about which nothing is known does. A proof that needed the binder's facts then fails
+    /// far from the construct whose binder the walk left out.
+    #[track_caller]
+    pub(crate) fn assert_binds(&self, name: &Name) {
+        debug_assert!(
+            self.contains_lexical(name) || self.opaque_binders.contains_key(name),
+            "a query during {} reads `{name}`, which the walk did not enter; in scope: [{}]",
+            self.walk,
+            self.frames
+                .iter()
+                .map(|f| f.name.to_string())
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+    }
+
+    /// The number of binders in scope, for [`Self::leave`].
+    pub fn depth(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// Enter `binders`. Returns the depth [`Self::leave`] restores.
+    pub fn enter(&mut self, binders: Binders<'_>) -> usize {
+        let depth = self.frames.len();
+        Frame::of(binders, &mut self.frames);
+        self.keep_opaque(depth);
+        depth
+    }
+
+    /// Enter `name` at `ty`, for a name the caller states without a node's [`Binders`]: a
+    /// parameter of a function the walk builds in place, and a binder a typing run enters
+    /// (`Typing::scoped`). Returns the depth [`Self::leave`] restores.
+    pub fn enter_built(&mut self, name: &Name, ty: Type) -> usize {
+        let depth = self.frames.len();
+        self.frames.push(Frame::new(name, Some(ty)));
+        depth
+    }
+
+    /// Enter a `let`'s binder as a typing run states it (`Typing::scoped_let`), with no
+    /// `definition` where the right-hand side did not type. Returns the depth [`Self::leave`]
+    /// restores.
+    pub fn enter_let(
+        &mut self,
+        binding: &crate::ccl::TypedBinding,
+        definition: Option<&TypedExpr>,
+    ) -> usize {
+        let depth = self.frames.len();
+        self.frames.push(Frame::of_let(binding, definition));
+        self.keep_opaque(depth);
+        depth
+    }
+
+    /// Record the opaque binders among the frames from `depth` on, whose types outlive
+    /// their scope.
+    fn keep_opaque(&mut self, depth: usize) {
+        for frame in &self.frames[depth..] {
+            if let (true, Some(ty)) = (frame.opaque, &frame.ty) {
+                self.opaque_binders.insert(frame.name.clone(), ty.clone());
             }
         }
     }
 
-    /// Leave the innermost binder.
-    pub fn pop(&mut self) {
-        self.frames.pop();
+    /// Leave every binder entered since `depth`.
+    pub fn leave(&mut self, depth: usize) {
+        self.frames.truncate(depth);
     }
 
-    /// `f` under `name`, bound at `ty`.
-    pub fn under<R>(&mut self, name: &Name, ty: Type, f: impl FnOnce(&mut Self) -> R) -> R {
-        self.push(name, ty);
+    /// `f` under `binders`.
+    pub fn under<R>(&mut self, binders: Binders<'_>, f: impl FnOnce(&mut Self) -> R) -> R {
+        let depth = self.enter(binders);
         let out = f(self);
-        self.pop();
+        self.leave(depth);
         out
+    }
+
+    /// Replace each child of `expr` with `f` of it, under the binders `expr` puts over that
+    /// child ([`for_each_scoped_item`]). A `let`'s binder is entered at the definition `expr`
+    /// holds before `f` maps it.
+    pub fn map_children(
+        &mut self,
+        expr: &mut TypedExpr,
+        mut f: impl FnMut(TypedExpr, &mut Self) -> TypedExpr,
+    ) {
+        if !expr.binds_any() {
+            expr.map_children(|child| f(child, self));
+            return;
+        }
+        // Each run of children under one scope, as its first child's index and its frames.
+        // A scope's children are consecutive, so one set of frames serves the run.
+        let mut runs: Vec<(usize, Vec<Frame>)> = Vec::new();
+        let mut children = 0usize;
+        let mut previous: Option<Binders<'_>> = None;
+        for_each_scoped_item(&*expr, &mut |item| {
+            if let ScopedItem::Child { binders, .. } = item {
+                if !previous.is_some_and(|p| p.is_same_scope(binders)) {
+                    let mut frames = Vec::new();
+                    Frame::of(binders, &mut frames);
+                    runs.push((children, frames));
+                    previous = Some(binders);
+                }
+                children += 1;
+            }
+        });
+        let outer = self.frames.len();
+        let mut runs = runs.into_iter().peekable();
+        let mut at = 0usize;
+        expr.map_children(|child| {
+            if let Some((_, frames)) = runs.next_if(|(start, _)| *start == at) {
+                self.leave(outer);
+                self.frames.extend(frames);
+                self.keep_opaque(outer);
+            }
+            at += 1;
+            f(child, self)
+        });
+        self.leave(outer);
+        debug_assert_eq!(
+            at, children,
+            "`map_children` and `for_each_scoped_item` enumerate the same children: each \
+             scope's frames are paired with its children by position"
+        );
     }
 
     /// `f` with `facts` holding, in addition to those already in scope: a `match` arm's
@@ -441,41 +602,12 @@ impl BinderScope {
     pub fn truncate_facts(&mut self, depth: usize) {
         self.facts.truncate(depth);
     }
-
-    /// `f` under a lambda's `params`, each bound at its type.
-    pub fn under_params<R>(
-        &mut self,
-        params: &[crate::ccl::TypedBinding],
-        f: impl FnOnce(&mut Self) -> R,
-    ) -> R {
-        for p in params {
-            self.push(&p.name, p.ty.clone());
-        }
-        let out = f(self);
-        for _ in params {
-            self.pop();
-        }
-        out
-    }
-
-    /// `f` under a `let`'s binder ([`Self::push_let`]).
-    pub fn under_let<R>(
-        &mut self,
-        binding: &crate::ccl::TypedBinding,
-        definition: &crate::ccl::Expr,
-        f: impl FnOnce(&mut Self) -> R,
-    ) -> R {
-        self.push_let(binding, Some(definition));
-        let out = f(self);
-        self.pop();
-        out
-    }
 }
 
 impl ScopeEnv for BinderScope {
     fn binder_type(&self, solver: &mut Solver, name: &Name) -> Option<Type> {
-        self.lexical_type(solver, name)
-            .or_else(|| self.opaque_binders.get(name).cloned())
+        self.assert_binds(name);
+        self.assumed_type(solver, name)
     }
     fn facts(&self) -> Vec<TypedExpr> {
         self.facts
@@ -3078,6 +3210,75 @@ mod tests {
         TypedExpr::binop(l, BinOpKind::Arithmetic(ArithmeticKind::Add), r).with_ty(int())
     }
 
+    /// A query that reads a name the walk did not enter is reported with the walk's name.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(
+        expected = "a query during a test reads `x`, which the walk did not enter; in scope: [y]"
+    )]
+    fn a_query_reads_only_binders_the_walk_entered() {
+        let mut scope = BinderScope::new("a test");
+        scope.enter_built(&Name::raw("y"), int());
+        scope.binder_type(&mut Solver::new(), &Name::raw("x"));
+    }
+
+    /// A transparent `let`'s binder is assumed equal to its definition, and an opaque one's
+    /// type is kept after the walk leaves it.
+    #[test]
+    fn a_let_is_entered_by_its_transparency() {
+        use crate::ccl::{BindingTransparency, Occurrence, TypedBinding};
+        let solver = &mut Solver::new();
+        let binding = |name: &str, transparency| TypedBinding {
+            ty: int(),
+            transparency,
+            ..TypedBinding::new_unannotated(Name::raw(name), Occurrence::mint())
+        };
+        let mut scope = BinderScope::new("a test");
+        let (x, y) = (
+            binding("x", BindingTransparency::Transparent),
+            binding("y", BindingTransparency::Opaque),
+        );
+        let depth = scope.enter(Binders::Let(&x, &lit(2)));
+        scope.enter(Binders::Let(&y, &lit(2)));
+        let equals_x = [elem_cmp(
+            CompareKind::Equals,
+            TypedExpr::var(x.name.clone()).with_ty(int()),
+        )];
+        let equals_y = [elem_cmp(
+            CompareKind::Equals,
+            TypedExpr::var(y.name.clone()).with_ty(int()),
+        )];
+        let two = [elem_cmp(CompareKind::Equals, lit(2))];
+        assert!(try_sub(solver, &int(), &equals_x, &two, &scope).unwrap());
+        assert!(!try_sub(solver, &int(), &equals_y, &two, &scope).unwrap());
+        scope.leave(depth);
+        assert!(!scope.contains_lexical(&x.name) && !scope.contains_lexical(&y.name));
+        assert_eq!(scope.binder_type(solver, &y.name), Some(int()));
+    }
+
+    /// A loop's position is bound at the domain of the loop's source. Where the source's
+    /// type states no domain, the position is in scope and a query assumes nothing about it.
+    #[test]
+    fn a_loop_position_is_bound_at_its_sources_domain() {
+        use crate::ccl::{Occurrence, TypedBinding};
+        let solver = &mut Solver::new();
+        let position = Name::raw("i");
+        let target = TypedBinding {
+            ty: int(),
+            ..TypedBinding::new_unannotated(Name::raw("v"), Occurrence::mint())
+        };
+        let source = |ty: Type| TypedExpr::var(Name::raw("xs")).with_ty(ty);
+        for (source, position_ty) in [
+            (source(Type::fun(int(), int())), Some(int())),
+            (source(Type::Hole), None),
+        ] {
+            let mut scope = BinderScope::new("a test");
+            scope.enter(Binders::Loop(&position, &target, &source));
+            assert_eq!(scope.binder_type(solver, &position), position_ty);
+            assert_eq!(scope.binder_type(solver, &target.name), Some(int()));
+        }
+    }
+
     /// A `^` operator encodes as its unrefined sibling: `__elem == (𝑎 ^op 𝑏)` and
     /// `__elem == (𝑎 op 𝑏)` entail each other, for every operator with a `^` sibling.
     #[test]
@@ -3164,11 +3365,11 @@ mod tests {
     /// Whether `x == y` is contradictory with `x: left` and `y: right`.
     fn equality_refuted(left: Type, right: Type) -> bool {
         let solver = &mut Solver::new();
-        let mut scope = BinderScope::default();
+        let mut scope = BinderScope::new("a test");
         let x = Name::raw("x");
         let y = Name::raw("y");
-        scope.push(&x, left.clone());
-        scope.push(&y, right.clone());
+        scope.enter_built(&x, left.clone());
+        scope.enter_built(&y, right.clone());
         let facts = [TypedExpr::binop(
             TypedExpr::var(x).with_ty(left),
             BinOpKind::Compare(CompareKind::Equals),
@@ -3234,10 +3435,10 @@ mod tests {
         };
         for (z_ty, entailed) in [(variant(&["a"]), true), (variant(&["a", "b"]), false)] {
             let solver = &mut Solver::new();
-            let mut scope = BinderScope::default();
+            let mut scope = BinderScope::new("a test");
             let (y, z) = (Name::raw("y"), Name::raw("z"));
-            scope.push(&y, variant(&["a"]));
-            scope.push(&z, z_ty.clone());
+            scope.enter_built(&y, variant(&["a"]));
+            scope.enter_built(&z, z_ty.clone());
             let lhs = [equal_to(
                 &TypedExpr::var(y).with_ty(variant(&["a"])),
                 Mint::Throwaway,
