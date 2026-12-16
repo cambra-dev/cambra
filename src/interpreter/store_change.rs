@@ -21,6 +21,7 @@ impl Change {
     }
 
     /// A lookup needs only the edits to its entry since its last replacement or removal.
+    #[cfg(test)]
     pub(super) fn lookup<'a>(
         changes: impl Iterator<Item = &'a Self>,
         seed: Option<&Value>,
@@ -241,6 +242,7 @@ fn tagged(tag: Label, value: Value) -> Value {
     }
 }
 
+#[cfg(test)]
 fn entry<'a>(bindings: &'a [FuncBinding], key: &Value) -> Option<&'a Value> {
     bindings
         .iter()
@@ -248,6 +250,7 @@ fn entry<'a>(bindings: &'a [FuncBinding], key: &Value) -> Option<&'a Value> {
         .map(|binding| &binding.output)
 }
 
+#[cfg(test)]
 pub(super) fn map_entry<'a>(map: &'a Value, key: &Value) -> Option<&'a Value> {
     match map {
         Value::Function(bindings) => entry(bindings, key),

@@ -89,10 +89,11 @@ impl Changes {
 
     pub(super) fn engine(&mut self, row: &[Value], engine: &mut CommitEngine) -> Frontier {
         let frontier = Frontier {
-            decided: engine.decided.clone(),
-            first: engine.decided_positions.first().cloned(),
+            decided: engine.decided_watermark(),
+            first: engine.positions().next(),
         };
-        if let Some(writes) = &mut engine.base_writes {
+        if let History::Transaction(log) = &mut engine.history {
+            let writes = &mut log.base_writes;
             let mut capture = |key: &Value| {
                 let base = match &engine.base[key] {
                     CellValue::Whole(v) => Base::Whole(v.clone()),
@@ -129,7 +130,24 @@ impl Changes {
                     capture(key);
                 }
             }
-        } else if engine.dirty.is_none() {
+            if let Some(dirty) = &mut engine.dirty {
+                for pos in dirty.positions.drain() {
+                    let writes = log.writes(&pos);
+                    self.stores.push((row.to_vec(), Some(pos), writes));
+                }
+            } else {
+                engine.dirty = Some(Box::default());
+                for pos in log.positions() {
+                    let writes = log.writes(&pos);
+                    self.stores.push((row.to_vec(), Some(pos), writes));
+                }
+            }
+            return frontier;
+        }
+        let History::Induction(h) = &engine.history else {
+            unreachable!()
+        };
+        if engine.dirty.is_none() {
             self.seeds.push((
                 row.to_vec(),
                 engine
@@ -141,25 +159,24 @@ impl Changes {
         }
         if let Some(dirty) = &mut engine.dirty {
             for pos in dirty.positions.drain() {
-                let writes: Writes = engine
+                let writes: Writes = h
                     .changes
                     .iter()
                     .filter_map(|(k, log)| log.get(&pos).map(|v| (k.clone(), v.clone())))
                     .collect();
-                let keep =
-                    !writes.is_empty() || engine.decided_positions.binary_search(&pos).is_ok();
+                let keep = !writes.is_empty() || h.decided_positions.binary_search(&pos).is_ok();
                 self.stores
                     .push((row.to_vec(), Some(pos), keep.then_some(writes)));
             }
         } else {
             engine.dirty = Some(Box::default());
-            let mut positions: BTreeMap<Position, Writes> = engine
+            let mut positions: BTreeMap<Position, Writes> = h
                 .decided_positions
                 .iter()
                 .cloned()
                 .map(|p| (p, Writes::new()))
                 .collect();
-            for (key, log) in &engine.changes {
+            for (key, log) in &h.changes {
                 for (p, value) in log {
                     positions
                         .entry(p.clone())
@@ -198,8 +215,8 @@ impl Changes {
             return;
         };
         let mut keys = dirty.positions;
-        keys.extend(engine.decided_positions.iter().cloned());
-        for log in engine.changes.values() {
+        keys.extend(engine.positions());
+        for log in engine.induction().changes.values() {
             keys.extend(log.keys().cloned());
         }
         self.stores.push((row.to_vec(), None, None));
@@ -298,7 +315,7 @@ impl Restored {
         if row.seed.is_some() {
             return Err("unexpected induction seed in transaction store".into());
         }
-        let mut writes = Box::<BaseWrites>::default();
+        let mut writes = BaseWrites::default();
         let mut base = HashMap::new();
         for (key, (tick, value)) in self.bases.drain() {
             if let Some(tick) = tick {
@@ -330,27 +347,60 @@ impl Restored {
         if !self.entries.is_empty() {
             return Err("map entries without a map header".into());
         }
-        row.seed = Some(HashMap::new());
-        let mut e = Self::restore_row(row, f, Some(writes))?;
-        e.base = base;
-        for pair in e.decided_positions.windows(2) {
-            if next_commit_tick(&pair[0]) != pair[1] {
-                return Err("missing live transaction tick".into());
+        let head = f.decided.as_ref().unwrap().value().as_uint();
+        let first = match f.first.as_ref().map(Position::value) {
+            Some(Value::UInt(t)) if *t <= head => Some(*t),
+            None => None,
+            _ => return Err("invalid first transaction tick".into()),
+        };
+        for (p, w) in &row.positions {
+            if !matches!(p.value(), Value::UInt(_)) || (p.value().as_uint() == 0 && !w.is_empty()) {
+                return Err("invalid transaction tick or nonempty seed tick".into());
+            }
+            for change in w.values() {
+                if let Change::Replace(Value::Function(bindings)) = change {
+                    let mut inputs = std::collections::HashSet::with_capacity(bindings.len());
+                    if bindings
+                        .iter()
+                        .any(|binding| !inputs.insert(&binding.input))
+                    {
+                        return Err("duplicate map input in a transaction replacement".into());
+                    }
+                }
             }
         }
-        Ok(e)
+        row.positions
+            .sort_unstable_by_key(|(p, _)| p.value().as_uint());
+        if row.positions.first().map(|(p, _)| p.value().as_uint()) != first
+            || (first.is_some() && row.positions.last().unwrap().0.value().as_uint() != head)
+            || row
+                .positions
+                .windows(2)
+                .any(|w| w[0].0.value().as_uint().checked_add(1) != Some(w[1].0.value().as_uint()))
+        {
+            return Err("missing or duplicate transaction tick".into());
+        }
+        let first_tick = match first {
+            Some(t) => t,
+            None => head.checked_add(1).ok_or("commit clock exhausted")?,
+        };
+        let mut log = CommitLog::restored(first_tick, row.positions.len(), writes);
+        for (p, w) in row.positions {
+            log.append(&p, w.into_iter().collect());
+        }
+        Ok(CommitEngine {
+            base,
+            dirty: Some(Box::default()),
+            history: History::Transaction(Box::new(log)),
+        })
     }
 
     fn engine(&mut self, row: &[Value], f: Frontier) -> Result<CommitEngine, String> {
         let data = self.rows.remove(row).ok_or("missing engine row")?;
-        Self::restore_row(data, f, None)
+        Self::restore_row(data, f)
     }
 
-    fn restore_row(
-        mut data: Row,
-        f: Frontier,
-        base_writes: Option<Box<BaseWrites>>,
-    ) -> Result<CommitEngine, String> {
+    fn restore_row(mut data: Row, f: Frontier) -> Result<CommitEngine, String> {
         // Compare decoded values fallibly before inserting any into an ordered
         // engine log. Postcard bytes do not give the logical position order.
         let mut incomparable = false;
@@ -364,9 +414,11 @@ impl Restored {
             return Err("mixed or duplicate store positions".into());
         }
         let mut e = CommitEngine::seeded_at(f.decided, data.seed.ok_or("missing engine seed")?);
-        e.base_writes = base_writes;
+        let History::Induction(h) = &mut e.history else {
+            unreachable!()
+        };
         for (pos, writes) in data.positions {
-            if e.decided.as_ref().is_none_or(|last| {
+            if h.decided.as_ref().is_none_or(|last| {
                 !matches!(
                     last.value().partial_cmp(pos.value()),
                     Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
@@ -380,16 +432,16 @@ impl Restored {
                     .partial_cmp(pos.value())
                     .is_some_and(|ord| ord.is_le())
             }) {
-                e.decided_positions.push(pos.clone());
-            } else if e.base_writes.is_some() {
-                return Err("transaction changes overlap the reclaimed prefix".into());
+                h.decided_positions.push(pos.clone());
             } else if writes.is_empty() {
                 return Err("a reclaimed position must supply a carry".into());
             }
-            e.write_at(&pos, writes);
+            for (k, v) in writes {
+                h.changes.entry(k).or_default().insert(pos.clone(), v);
+            }
         }
-        if e.decided_positions.first() != f.first.as_ref()
-            || (f.first.is_some() && e.decided_positions.last() != e.decided.as_ref())
+        if h.decided_positions.first() != f.first.as_ref()
+            || (f.first.is_some() && h.decided_positions.last() != h.decided.as_ref())
         {
             return Err("restored domain disagrees with engine frontier".into());
         }
@@ -456,7 +508,7 @@ mod tests {
         assert_eq!(engine.read_as_of(&at(2), &y), Some(Value::UInt(8)));
         engine.gc_released_prefix(&at(2));
         engine = checkpoint(&mut rows, &mut engine);
-        assert!(engine.changes.is_empty());
+        assert!(engine.transactions().commits.is_empty());
         assert_eq!(rows.len(), 2);
         let read = |key, snapshot, observed| Proposal {
             snapshot: at(snapshot),
@@ -488,7 +540,7 @@ mod tests {
             .transaction(frontier)
             .unwrap();
         assert_eq!(engine.base[&key].materialize(), initial[&key]);
-        assert!(engine.changes.is_empty());
+        assert!(engine.transactions().commits.is_empty());
         assert_eq!(
             engine.attempt(Proposal {
                 snapshot: at(0),
@@ -610,7 +662,7 @@ mod tests {
                 ..Default::default()
             };
             let effect = Effect {
-                snapshot: engine.watermark().clone(),
+                snapshot: engine.watermark(),
                 writes: HashMap::new(),
             };
             assert_eq!(
@@ -627,7 +679,7 @@ mod tests {
                 .unwrap()
                 .transaction(frontier)
                 .unwrap();
-            let history = &engine.changes[&map];
+            let history = &engine.records(&map);
             assert!(
                 matches!(&history[&at(2)],Change::Entries(edits) if matches!(&edits[&account],Change::Fields(fields) if fields.len()==1 && fields.contains_key("balance"))),
                 "the unreleased suffix retains just the changed field"
@@ -643,8 +695,12 @@ mod tests {
             }
             assert_eq!(engine.read_as_of(&at(2), &map), Some(accounts(3, 4)));
             assert_eq!(
+                engine.transactions().lookup(&engine, &map, &account, 2),
+                Some(row(3, 4))
+            );
+            assert_eq!(
                 Change::lookup(
-                    history.values().rev(),
+                    history.values().copied().rev(),
                     engine.base[&map].binding(&account),
                     &account
                 ),
@@ -668,7 +724,7 @@ mod tests {
     }
 
     fn commit(engine: &mut CommitEngine, writes: HashMap<Value, Value>) {
-        let snapshot = engine.watermark().clone();
+        let snapshot = engine.watermark();
         engine.attempt(Proposal {
             snapshot,
             reads: HashMap::new(),
@@ -751,7 +807,7 @@ mod tests {
                 );
                 assert_eq!(
                     engine.watermark(),
-                    &at(1),
+                    at(1),
                     "a stale attempt consumes no tick"
                 );
                 let retry = engine.attempt_static(
@@ -771,7 +827,7 @@ mod tests {
             }
             assert_eq!(
                 engine.watermark(),
-                &at(2),
+                at(2),
                 "exactly one observation commits after the insertion"
             );
         }
@@ -789,7 +845,7 @@ mod tests {
     }
 
     fn edit_map(engine: &mut CommitEngine, k: u64, v: Option<u64>) {
-        let snapshot = engine.watermark().clone();
+        let snapshot = engine.watermark();
         let change = Change::bindings(vec![(Value::UInt(k), v.map(Value::UInt))]);
         let edits = HashMap::from([(Value::Unit, change)]);
         assert!(
@@ -1035,7 +1091,7 @@ mod tests {
         apply(&mut rows, initial);
         for keys in [&[2, 1, 4][..], &[], &[9, 7]] {
             commit(&mut engine, HashMap::from([(Value::Unit, map_of(keys))]));
-            engine.gc_released_prefix(&engine.watermark().clone());
+            engine.gc_released_prefix(&engine.watermark());
             let mut delta = Changes::default();
             let frontier = delta.engine(&[], &mut engine);
             apply(&mut rows, delta);
@@ -1101,7 +1157,7 @@ mod tests {
         let outcome = engine.attempt_static(
             std::slice::from_ref(&map),
             Effect {
-                snapshot: engine.watermark().clone(),
+                snapshot: engine.watermark(),
                 writes: HashMap::new(),
             },
             Some(decision),
@@ -1128,7 +1184,7 @@ mod tests {
             );
         }
         assert!(
-            engine.changes.is_empty()
+            engine.transactions().commits.is_empty()
                 && engine.base[&map].materialize() == Value::Function(vec![row(2), row(3)]),
             "recovery keeps the folded base"
         );
@@ -1162,7 +1218,7 @@ mod tests {
             let input = Value::UInt(tick % 3);
             let output = Value::UInt(tick);
             let effect = Effect {
-                snapshot: engine.watermark().clone(),
+                snapshot: engine.watermark(),
                 writes: HashMap::new(),
             };
             let decision = EntryDecision {
@@ -1198,7 +1254,7 @@ mod tests {
                 .unwrap();
             for tick in through + 1..=6 {
                 assert!(
-                    matches!(&engine.changes[&map][&at(tick)], Change::Entries(edits) if edits.len() == 1),
+                    matches!(&engine.records(&map)[&at(tick)], Change::Entries(edits) if edits.len() == 1),
                     "a retained tick stores just its changed binding"
                 );
                 assert_eq!(
@@ -1227,15 +1283,7 @@ mod tests {
             !restored.base.contains_key(&key),
             "a commit on another cell leaves the missing seed unresolved"
         );
-        restored
-            .base
-            .insert(key.clone(), CellValue::Whole(Value::UInt(100)));
-        restored
-            .base_writes
-            .as_mut()
-            .unwrap()
-            .dirty
-            .insert(key.clone());
+        restored.install_seed(key.clone(), Value::UInt(100));
         let mut second = Changes::default();
         let frontier = second.engine(&[], &mut restored);
         assert!(
@@ -1268,7 +1316,7 @@ mod tests {
         let mut saved = Restored::read(rows.clone().into_iter().rev().collect(), 0).unwrap();
         let prior = saved.engine(&[], before).unwrap();
         assert_eq!(
-            prior.decided_positions,
+            prior.induction().decided_positions,
             vec![at(2), at(8)],
             "a later release cannot change a detached domain"
         );
@@ -1278,17 +1326,17 @@ mod tests {
         let mut saved = Restored::read(rows.into_iter().collect(), 0).unwrap();
         let mut reopened = saved.engine(&[], after).unwrap();
         assert!(
-            reopened.decided_positions.is_empty(),
+            reopened.induction().decided_positions.is_empty(),
             "a fully reclaimed domain stays empty"
         );
         assert_eq!(
-            reopened.decided,
+            reopened.induction().decided,
             Some(at(8)),
             "an idle decision survives removal of the final live row"
         );
         assert!(
             matches!(
-                reopened.changes[&Value::Unit][&at(2)],
+                reopened.induction().changes[&Value::Unit][&at(2)],
                 Change::Replace(Value::UInt(3))
             ),
             "the latest carry source survives reclamation"
@@ -1317,6 +1365,76 @@ mod tests {
             saved.transaction(f).is_err(),
             "an Int cannot be a transaction tick"
         );
+    }
+
+    #[test]
+    fn first_whole_map_write_installs_a_reclaimed_base() {
+        let mut engine = CommitEngine::new(HashMap::new());
+        commit(&mut engine, HashMap::from([(Value::Unit, map_of(&[1, 2]))]));
+        engine.gc_released_prefix(&at(1));
+        let mut capture = Changes::default();
+        let frontier = capture.engine(&[], &mut engine);
+        let mut rows = BTreeMap::new();
+        apply(&mut rows, capture);
+        let engine = Restored::read(rows.into_iter().collect(), 0)
+            .unwrap()
+            .transaction(frontier)
+            .unwrap();
+        assert_eq!(
+            engine.read_as_of(&at(1), &Value::Unit),
+            Some(map_of(&[1, 2]))
+        );
+    }
+
+    #[test]
+    fn retained_ticks_include_the_seed_until_its_release() {
+        for head in 0..=8u64 {
+            for first in 0..=head + 1 {
+                let mut e = CommitEngine::new(HashMap::new());
+                let mut rows = BTreeMap::new();
+                for tick in 1..=head {
+                    let writes = if tick % 2 == 0 {
+                        HashMap::new()
+                    } else {
+                        HashMap::from([(Value::UInt(1), Value::UInt(tick))])
+                    };
+                    commit(&mut e, writes);
+                }
+                let mut initial = Changes::default();
+                initial.engine(&[], &mut e);
+                apply(&mut rows, initial);
+                if first > 0 {
+                    e.gc_released_prefix(&at(first - 1));
+                }
+                for phase in 0..3 {
+                    let last = head + phase;
+                    let expected = (first..=last).map(at).collect::<Vec<_>>();
+                    assert_eq!(
+                        e.positions().collect::<Vec<_>>(),
+                        expected,
+                        "the queue holds exactly the unreleased ticks"
+                    );
+                    let mut delta = Changes::default();
+                    let f = delta.engine(&[], &mut e);
+                    apply(&mut rows, delta);
+                    e = Restored::read(rows.clone().into_iter().rev().collect(), 0)
+                        .unwrap()
+                        .transaction(f)
+                        .unwrap();
+                    assert_eq!(
+                        e.watermark(),
+                        at(last),
+                        "a fully reclaimed log retains its frontier"
+                    );
+                    assert_eq!(
+                        e.positions().collect::<Vec<_>>(),
+                        expected,
+                        "the recovered domain contains empty commits and excludes released ticks"
+                    );
+                    commit(&mut e, HashMap::new());
+                }
+            }
+        }
     }
 
     #[test]
@@ -1362,7 +1480,7 @@ mod tests {
             .unwrap()
             .transaction(f)
             .unwrap();
-        assert!(reopened.changes.is_empty());
+        assert!(reopened.transactions().commits.is_empty());
         for (key, tick, value) in [(0, 2, 3), (1, 1, 2)] {
             assert_eq!(
                 reopened.base[&Value::UInt(key)].materialize(),
@@ -1425,5 +1543,53 @@ mod tests {
             rows.is_empty(),
             "dropping an engine deletes its seed and every previously saved position"
         );
+    }
+    #[test]
+    fn recovery_rejects_duplicate_bindings_in_a_live_replacement() {
+        let mut r = Restored::read(vec![], 0).unwrap();
+        let duplicates = Writes::from([(Value::Unit, Change::Replace(map_of(&[2, 2])))]);
+        r.rows.insert(
+            vec![],
+            Row {
+                seed: None,
+                positions: vec![(at(1), duplicates)],
+            },
+        );
+        assert!(
+            r.transaction(Frontier {
+                first: Some(at(1)),
+                decided: Some(at(1))
+            })
+            .is_err(),
+            "a map replacement has one value per input"
+        );
+    }
+    #[test]
+    fn direct_transaction_restore_checks_the_tick_interval_before_installation() {
+        for ticks in [
+            vec![1, 3],
+            vec![1, 2, 2, 3],
+            vec![2, 3],
+            vec![1, 2],
+            vec![0, 1, 2, 3],
+        ] {
+            let mut r = Restored::read(vec![], 0).unwrap();
+            let positions = ticks.into_iter().map(|t| (at(t), Writes::new())).collect();
+            r.rows.insert(
+                vec![],
+                Row {
+                    positions,
+                    seed: None,
+                },
+            );
+            assert!(
+                r.transaction(Frontier {
+                    first: Some(at(1)),
+                    decided: Some(at(3))
+                },)
+                    .is_err(),
+                "the recovered tick interval has no gaps, duplicates or outside ticks"
+            );
+        }
     }
 }

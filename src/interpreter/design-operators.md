@@ -1934,6 +1934,23 @@ still live: the current value is defined at the decided frontier, with no need f
 end. Terminality is a flag separate from the frontier watermark, so a terminal store with trailing
 carries is not undercounted.
 
+### The transaction clock
+
+The transaction store keeps one queue of committed write sets. Its first slot starts at tick
+zero with no writes. Each successful validation appends one slot, including a validation
+that writes nothing. Rejection leaves the queue unchanged. The retained ticks start at
+`first_tick` and number as many as the slots. An empty queue has decided through the tick
+immediately before `first_tick`.
+
+Readers release a prefix up to the first tick any reader still needs. The store folds that
+prefix into the base and advances `first_tick` by the number of removed slots. The entry
+index uses absolute ticks so the surviving offsets stay valid. A checkpoint records the
+frontier and first live tick, if any. Recovery checks the interval for gaps and duplicates
+and rebuilds the queue and entry index from the ordered records.
+
+Induction positions can have gaps. Each induction row records its positions and frontier
+separately.
+
 ### One changelog per key
 
 A `Tile::Store` holds a record with one field per store key — a mutable variable or a reply tap —
