@@ -302,16 +302,22 @@ such breakers, so a final sum still waits for the input it needs.
 
 ## Reading each row once
 
-A breaker publishes each region of its output once, and only once the region is final. A push names
-the breaker's final guard less the region its pipeline has pushed before (`Pushes::push_final`).
-Each reader therefore receives a decided row once.
+A breaker publishes each region once it is final. A sink has no outputs. Most producers have one.
+A store can publish several from one consume. Before walking reader routes, the planner records
+each producer's outputs in pipeline order. Each entry in `BreakingProducer::outputs` has a stable
+index, a tiling and a downstream consumer.
 
-A sink has no outputs. Most producers have one. A store can publish several from one
-consume. Before walking reader routes, the planner records each producer's outputs in pipeline order.
-Each entry in `BreakingProducer::outputs` has a stable index, a tiling and a downstream
-consumer. `Pushes::publish` reserves the exact difference between cumulative
-completion and prior announcements under the publication lock. It releases that lock before
-cutting morsels or calling consumers. An absent key can be complete. Values stay in the producer.
+Under the publication lock, `Pushes::reserve` subtracts prior announcements from the incoming
+guard. An empty difference changes nothing. For example, a worker can arrive with a snapshot
+through key 3 after a peer has announced through key 5. A snapshot that adds keys covers all
+earlier announcements and replaces the guard directly. This keeps a prefix in the form the
+producer built. A memo worker contributes only its own region, so the dispatcher takes the union
+of that contribution and the earlier announcements.
+
+The reservation covers the full difference, including absent keys and keys readers have released.
+After dropping the lock, the dispatcher removes released keys from delivery and cuts the rest into
+morsels. A reservation can therefore seal an output without sending a morsel. Values stay in the
+producer.
 
 Each producer contributes one feed to each reader. The planner records which outputs reach that
 reader. Universal completion seals an output against new regions. Earlier reservations may
@@ -339,8 +345,7 @@ port and has its own release. Adding a view leaves the indices of earlier ports 
 Four records are authoritative:
 
 - **Completion.** A breaker's `complete()` states what it has decided, including keys whose
-  payloads readers have released. `final_guard()` derives the region to publish from it, after
-  releases and resumed store positions.
+  payloads readers have released. Reclaiming a value preserves its completion.
 - **Publication history.** Each output has a `Publication::announced` guard and an outstanding
   reservation count in `OutputProgress`. Concurrent reservations cover disjoint regions.
 - **Queue history.** A queue holds its ready morsels and those in flight, and counts the morsels

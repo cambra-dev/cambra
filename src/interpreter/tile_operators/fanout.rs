@@ -2036,24 +2036,22 @@ impl MemoProducer {
         drop(cache);
         self.input.release(released);
         let Some(pushes) = pushes else { return };
-        let obsolete = self.obsolete_guard();
-        let remaining = if partial {
-            guard_minus(&delta, &obsolete)
-        } else {
-            held_after_release(delta, &obsolete, self.tiling())
-        };
-        pushes.publish(0, &remaining, |new, rows| match cut {
-            MemoCut::InputKeys(keys) => cut_at_keys(
-                new,
-                (0..keys.len()).map(|i| keys.index_at(i)),
-                rows,
-                self.tiling(),
-            ),
-            // The interval width may far exceed the live row count. Bound speculative cuts
-            // without reacquiring the cache to enumerate keys another worker may be appending.
-            MemoCut::Positions => morsels::cut_positions(new, rows, 64),
-            MemoCut::Single => vec![new.clone()],
-        });
+        pushes.contribute(
+            &delta,
+            Some(&self.obsolete_guard()),
+            |new, rows| match cut {
+                MemoCut::InputKeys(keys) => cut_at_keys(
+                    new,
+                    (0..keys.len()).map(|i| keys.index_at(i)),
+                    rows,
+                    self.tiling(),
+                ),
+                // The interval width may far exceed the live row count. Bound speculative cuts
+                // without reacquiring the cache to enumerate keys another worker may be appending.
+                MemoCut::Positions => morsels::cut_positions(new, rows, 64),
+                MemoCut::Single => vec![new.clone()],
+            },
+        );
     }
 }
 
@@ -2143,8 +2141,8 @@ impl BreakingProducer for MemoProducer {
     /// only once it is decided. A release of a collection's rows leaves its statement as it was,
     /// but a release of a scalar empties it, so the cache alone no longer states it. A release of
     /// some fields' cells beneath a row leaves the row in the cache, which states it, so only the
-    /// keys released whole are added (`keys_released_whole`). `final_guard` takes the released
-    /// region out again.
+    /// keys released whole are added (`keys_released_whole`). The dispatcher removes those keys
+    /// from delivery after reserving the newly completed region.
     fn complete(&self) -> TileGuard {
         let stated = self
             .cached_tile

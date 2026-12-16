@@ -1380,8 +1380,8 @@ mod pull_levels {
 /// difference, and so has a record of such guards, field by field, and a variant of them, arm by
 /// arm. Two guards of a collection's keys at any levels ([`Projection::of`]) differ as their
 /// projections do: a release up to the path `(𝑘, 𝑗)` leaves of the held row `𝑘` its paths past
-/// `𝑗`, which `TileGuard::closed_over` drops where the row's level is a finite range with no
-/// position past `𝑗` ([`BreakingProducer::final_guard`] closes it). A release with an arm of cells
+/// `𝑗`. [`for_delivery`] preserves this suffix as the row end even if the row has no more
+/// positions. A release with an arm of cells
 /// beneath keys, rather than of keys, is taken out of held keys by [`minus_disjoint_arms`], which
 /// panics where the difference leaves cells beneath a held key: that difference is a record guard,
 /// not the region of keys a breaker pushes. A shape that has no spelling panics: answering a
@@ -1660,7 +1660,7 @@ fn names_whole_keys(guard: &TileGuard) -> bool {
 }
 
 /// Keeps the still-held output of either a whole snapshot or one consume's contribution.
-fn held_after_release(held: TileGuard, obsolete: &TileGuard, tiling: &Tiling) -> TileGuard {
+pub(crate) fn for_delivery(held: TileGuard, obsolete: &TileGuard, tiling: &Tiling) -> TileGuard {
     let left = match names_collection_keys(obsolete) {
         true => match keys_released_whole(obsolete) {
             Some(released) if !held.is_empty() => guard_minus(&held, &released),
@@ -1918,15 +1918,13 @@ pub trait Breaker {
     /// that answers `None` pushes nothing, after a consume or at a finish.
     fn as_producer(&self) -> Option<&dyn BreakingProducer>;
 
-    /// Finish once the pipeline has consumed every morsel and nothing more can be queued for it,
-    /// the breaker's last call. The default pushes what a
-    /// producer's [`final_guard`](BreakingProducer::final_guard) names and no push named before,
-    /// in morsels ([`morsels`](TileProducer::morsels)); an empty guard
-    /// pushes nothing. It wakes no one.
+    /// The pipeline finishes once it has consumed every morsel and can receive no more.
+    /// The default calls [`BreakingProducer::push_output`] to reserve any remaining completion.
+    /// Readers receive only the morsels they still hold.
     ///
     /// # Panics
     ///
-    /// As [`BreakingProducer::final_guard`].
+    /// Panics if [`guard_minus`] cannot express the newly completed region.
     fn finish(&self, _input: InputId, pushes: &mut Pushes<'_>) {
         if let Some(producer) = self.as_producer() {
             producer.push_output(pushes);
@@ -1963,41 +1961,9 @@ pub trait BreakingProducer: TileProducer + Breaker {
         false
     }
 
-    /// The transaction store, driver and writer publish their complete clock or attempt prefix
-    /// even after release. Other producers publish the cells they still hold and the ends of
-    /// completed rows. Their guard is [`complete`](Self::complete) less the keys released whole
-    /// ([`keys_released_whole`]), closed over the producer's tiling
-    /// ([`TileGuard::closed_keeping_row_ends`]). A row released through its last position holds no cell, and
-    /// its remainder past the positions stays, so a push names the row's end. A key some of whose
-    /// cells a reader released, as a selector releases the fields it does not read, is still held,
-    /// so a push of the final guard names it. A release of a record, a scalar or an aggregation is
-    /// taken out of what is held as [`guard_minus`] takes it.
-    ///
-    /// # Panics
-    ///
-    /// Where the guard algebra has no exact difference of what is held and what is released
-    /// ([`guard_minus`]), or a release of a collection's keys has an arm that is no region of keys
-    /// and no codomain guard ([`keys_released_whole`]).
+    #[cfg(test)]
     fn final_guard(&self) -> TileGuard {
-        self.publication().0
-    }
-
-    /// Transaction readers need the complete clock or attempt prefix even after release.
-    fn publishes_released(&self) -> bool {
-        false
-    }
-
-    /// The publishable guard and logical end come from one completion observation.
-    /// A reader may already have released part or all of a terminal output.
-    fn publication(&self) -> (TileGuard, bool) {
-        let complete = self.complete();
-        let terminal = complete.is_universal();
-        let guard = if self.publishes_released() {
-            complete
-        } else {
-            held_after_release(complete, &self.obsolete_guard(), self.tiling())
-        };
-        (guard, terminal)
+        for_delivery(self.complete(), &self.obsolete_guard(), self.tiling())
     }
 
     /// Whether a driver publishes this producer's output after each consume. The default
