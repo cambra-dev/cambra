@@ -14,14 +14,14 @@ mod projection;
 mod tile;
 mod tiling_kind;
 
-pub use curry_level::*;
-pub use guard::*;
-pub use interval_sets::*;
-pub use missing_rows::*;
-pub use predicate::*;
-pub use projection::*;
-pub use tile::*;
-pub use tiling_kind::*;
+pub(crate) use curry_level::*;
+pub(crate) use guard::*;
+pub(crate) use interval_sets::*;
+pub(crate) use missing_rows::*;
+pub(crate) use predicate::*;
+pub(crate) use projection::*;
+pub(crate) use tile::*;
+pub(crate) use tiling_kind::*;
 
 /// Apply `f` to every value in a `HashMap`, producing a new map with the same keys.
 pub(crate) fn transform_hashmap_values<K: Clone + Eq + Hash, InputV, V, F: Fn(&InputV) -> V>(

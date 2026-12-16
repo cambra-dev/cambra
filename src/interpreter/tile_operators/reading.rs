@@ -26,7 +26,7 @@ use crate::interpreter::{BaseType, ColumnValue, Consumer, Extent, Value, fields_
 /// A position is held until no reader can ask for it again: until every reader has released
 /// every key whose first components are the position's ([`Extensions`]).
 #[derive(Debug)]
-pub struct ReadingSource {
+pub(crate) struct ReadingSource {
     kind: ReadingKind,
     /// The value taken at each position, by the position's [`components`].
     values: HashMap<Vec<Value>, i64>,
@@ -66,7 +66,7 @@ impl Reader {
 }
 
 impl ReadingSource {
-    pub fn new(kind: ReadingKind) -> Self {
+    pub(crate) fn new(kind: ReadingKind) -> Self {
         Self {
             kind,
             values: HashMap::new(),
@@ -74,7 +74,7 @@ impl ReadingSource {
         }
     }
 
-    pub fn kind(&self) -> ReadingKind {
+    pub(crate) fn kind(&self) -> ReadingKind {
         self.kind
     }
 
@@ -299,7 +299,7 @@ fn epoch_nanoseconds(sample: SystemTime) -> i64 {
 /// The values come from the call path's [`ReadingSource`], which every copy of the call reads.
 /// The keys above each value say which rows a release covers, and so when the source may forget
 /// a position.
-pub struct Readings {
+pub(crate) struct Readings {
     /// Output tiling: an `Int`, or `input`'s tiling with an `Int` at `level`.
     base: OperatorBase,
     /// The positions, one at each value at `level`, or `None` outside every loop.
@@ -311,7 +311,7 @@ pub struct Readings {
 
 impl Readings {
     /// The reading at the one position outside every loop.
-    pub fn once(source: Arc<RwLock<ReadingSource>>) -> Self {
+    pub(crate) fn once(source: Arc<RwLock<ReadingSource>>) -> Self {
         Self {
             base: OperatorBase::new(Tiling::cells(Extent::Base(BaseType::Int))),
             input: None,
@@ -321,7 +321,7 @@ impl Readings {
     }
 
     /// The reading at the position of each of `input`'s values at `level`.
-    pub fn at(
+    pub(crate) fn at(
         input: std::sync::Arc<dyn TileOperator>,
         source: Arc<RwLock<ReadingSource>>,
         level: CurryLevel,

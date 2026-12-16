@@ -25,12 +25,12 @@ mod parameters;
 mod scope;
 mod types;
 
-pub use check::*;
+pub(crate) use check::*;
 use imports::*;
-pub use interface::*;
-pub use link::*;
+pub(crate) use interface::*;
+pub(crate) use link::*;
 pub(super) use parameters::*;
-pub use scope::*;
+pub(crate) use scope::*;
 pub(super) use types::*;
 
 use super::{

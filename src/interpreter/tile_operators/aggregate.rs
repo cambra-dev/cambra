@@ -23,7 +23,7 @@ use crate::{
 ///
 /// Accumulation, completion, and release follow `src/interpreter/design-operators.md`,
 /// "Aggregation and extraction". [`ExtractAggregate`] reads the terminal result.
-pub struct Aggregate {
+pub(crate) struct Aggregate {
     /// The `DataFunction`-typed input whose codomain elements are aggregated.
     input: Arc<dyn TileOperator>,
     base: OperatorBase,
@@ -34,7 +34,7 @@ impl Aggregate {
     ///
     /// Panics if `input` does not have a `DataFunction` tiling, or if `kind`
     /// does not support the codomain element type.
-    pub fn new(input: Arc<dyn TileOperator>, kind: AggregateKind) -> Self {
+    pub(crate) fn new(input: Arc<dyn TileOperator>, kind: AggregateKind) -> Self {
         let err = || panic!("Cannot apply {kind:?} to non-function {:?}", input.tiling());
         let values = input.tiling().codomain().unwrap_or_else(err);
         let tiling = Tiling::Aggregation {
@@ -363,14 +363,18 @@ impl BreakingProducer for AggregateProducer {
 }
 
 /// Extracts a terminal result from an aggregation. Partial-result extraction is unsupported.
-pub struct ExtractAggregate {
+pub(crate) struct ExtractAggregate {
     input: Arc<dyn TileOperator>,
     base: OperatorBase,
     kind: AggregateKind,
 }
 
 impl ExtractAggregate {
-    pub fn new(input: Arc<dyn TileOperator>, kind: AggregateKind, only_terminal: bool) -> Self {
+    pub(crate) fn new(
+        input: Arc<dyn TileOperator>,
+        kind: AggregateKind,
+        only_terminal: bool,
+    ) -> Self {
         assert!(only_terminal, "partial aggregate extraction is unsupported");
         let tiling = Tiling::cells(input.extent());
         Self {
@@ -562,7 +566,7 @@ impl BreakingProducer for ExtractAggregateProducer {
 ///
 /// Preserves the enclosing levels and removes innermost keys whose aggregation is not terminal.
 /// See `src/interpreter/design-operators.md`, "Aggregation and extraction".
-pub struct MapExtractAggregate {
+pub(crate) struct MapExtractAggregate {
     input: Arc<dyn TileOperator>,
     /// The aggregation operation used to extract final values from accumulators.
     kind: AggregateKind,
@@ -574,7 +578,7 @@ impl MapExtractAggregate {
     ///
     /// `input` must be a collection chain ending in `Aggregation { accumulator: A }`, at
     /// whatever depth. The output replaces that aggregation with what it extracts to.
-    pub fn new(input: Arc<dyn TileOperator>, kind: AggregateKind) -> Self {
+    pub(crate) fn new(input: Arc<dyn TileOperator>, kind: AggregateKind) -> Self {
         assert!(
             input.tiling().is_data_function(),
             "MapExtractAggregate expected a collection input, got {}",
@@ -860,7 +864,7 @@ fn build_levels_from_paths(
 /// Accumulators use complete key paths to distinguish equal keys under different parents.
 /// Completion and release follow `src/interpreter/design-operators.md`,
 /// "Aggregation and extraction".
-pub struct MapAggregate {
+pub(crate) struct MapAggregate {
     /// The lookup-function input to aggregate per key.
     input: Arc<dyn TileOperator>,
     /// The aggregation operation (Sum, Max, …).
@@ -876,7 +880,7 @@ impl MapAggregate {
     /// `Aggregation` and the levels above it are left as they are
     /// ([`fold_innermost`]), so a two-level input yields
     /// `DataFunction { domain, codomain: Aggregation { .. } }`.
-    pub fn new(input: Arc<dyn TileOperator>, kind: AggregateKind) -> Self {
+    pub(crate) fn new(input: Arc<dyn TileOperator>, kind: AggregateKind) -> Self {
         // A collection whose values are not themselves a collection has no level above the
         // one being folded, which is `Aggregate`'s shape rather than this one's.
         let Tiling::DataFunction { codomain, .. } = input.tiling() else {

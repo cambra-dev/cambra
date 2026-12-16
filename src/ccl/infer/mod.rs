@@ -14,8 +14,8 @@
 //!
 //! # Operator types
 //!
-//! [`OperatorSchemes`] supplies polymorphic schemes for registered operators and
-//! projection cases. Uses instantiate those schemes independently. Arithmetic and
+//! [`OperatorSchemes`](schemes::OperatorSchemes) supplies polymorphic schemes for registered
+//! operators and projection cases. Uses instantiate those schemes independently. Arithmetic and
 //! comparison use trait requirements instead; see `src/ccl/design/type-inference.md`,
 //! "Traits".
 //!
@@ -30,7 +30,7 @@ mod emit;
 mod schemes;
 mod selection;
 pub(crate) mod solve;
-pub mod solver;
+pub(crate) mod solver;
 mod typing;
 
 // Public surface (consumed by `crate::ccl::infer`): the entry points, the check
@@ -39,17 +39,16 @@ mod typing;
 // which `crate::ccl::channelize` erases by substitution — no post-channelize
 // re-typing.)
 #[cfg(debug_assertions)]
-pub use api::debug_assert_no_free_witness;
-pub use api::*;
-pub use check::CheckMode;
+pub(crate) use api::debug_assert_no_free_witness;
+pub(crate) use api::*;
+pub(crate) use check::CheckMode;
 #[cfg(test)]
 pub(crate) use check::check_against_std;
-pub use schemes::OperatorSchemes;
 
 /// A type parameter of a module checked on its own, and how the check holds it
 /// (`docs/modules.md`, "Checking a module on its own").
 #[derive(Debug, Clone)]
-pub enum ModuleCheckParam {
+pub(crate) enum ModuleCheckParam {
     /// `T` with no kind written: one inference variable for the whole module,
     /// which its uses bound.
     Inferred(Rc<crate::ccl::ty::TypeParam>),
@@ -63,7 +62,7 @@ pub enum ModuleCheckParam {
 
 impl ModuleCheckParam {
     /// The declared parameter the module writes.
-    pub fn param(&self) -> &Rc<crate::ccl::ty::TypeParam> {
+    pub(crate) fn param(&self) -> &Rc<crate::ccl::ty::TypeParam> {
         match self {
             ModuleCheckParam::Inferred(param) | ModuleCheckParam::Opaque { param, .. } => param,
         }
@@ -727,7 +726,8 @@ pub(super) fn lit_base(lit: &Lit) -> Type {
 /// predicate would strand unresolved variables at the post-inference wall. Every type
 /// involved is known: both sides are the base and the comparison is `Bool`. The inner
 /// literal takes [`lit_base`] — refining *it* too would not terminate.
-pub fn lit_singleton(lit: &Lit) -> Type {
+#[cfg(test)]
+pub(crate) fn lit_singleton(lit: &Lit) -> Type {
     match singleton_predicate(lit) {
         Some(predicate) => Type::refined_one(lit_base(lit), Refinement::born(predicate)),
         None => lit_base(lit),
@@ -737,7 +737,7 @@ pub fn lit_singleton(lit: &Lit) -> Type {
 /// The bare predicate of `lit`'s singleton — `__elem == lit` — or `None` for
 /// `unit`, whose single inhabitant makes a singleton add nothing to its base.
 ///
-/// Split out from [`lit_singleton`] because the term is **ground**: fully typed at
+/// Split out from `lit_singleton` because the term is **ground**: fully typed at
 /// construction, closed but for [`crate::ccl::REFINEMENT_BINDER`], and a pure
 /// function of `lit`. That is what lets one `Rc` serve every occurrence of a
 /// literal value (`InferCtx::lit_singleton`) — nothing about an occurrence can

@@ -17,21 +17,21 @@ use std::rc::Rc;
 /// The public members a Module type names: its type members, and its other
 /// members with their types, each in the order written.
 #[derive(Debug, Clone, PartialEq)]
-pub struct ModuleType {
+pub(crate) struct ModuleType {
     pub types: Vec<TypeEntry>,
     pub entries: Vec<ModuleEntry>,
 }
 
 /// A type member a [`ModuleType`] names.
 #[derive(Debug, Clone, PartialEq)]
-pub struct TypeEntry {
+pub(crate) struct TypeEntry {
     pub name: SmolStr,
     pub form: TypeEntryForm,
 }
 
 /// What a [`TypeEntry`] states of its member.
 #[derive(Debug, Clone, PartialEq)]
-pub enum TypeEntryForm {
+pub(crate) enum TypeEntryForm {
     /// `Name = T`: the member is `T`, and the entries after it write `T`.
     Exact(Type),
     /// `Name <: T`, or `Name: Type` with no bound: the member is some type of
@@ -44,7 +44,7 @@ pub enum TypeEntryForm {
 
 impl TypeEntry {
     /// The type the entries after this one write for its member.
-    pub fn written(&self) -> Type {
+    pub(crate) fn written(&self) -> Type {
         match &self.form {
             TypeEntryForm::Exact(ty) => ty.clone(),
             TypeEntryForm::Abstract { param, .. } => Type::Param(Rc::clone(param)),
@@ -54,7 +54,7 @@ impl TypeEntry {
 
 /// One member a [`ModuleType`] names.
 #[derive(Debug, Clone, PartialEq)]
-pub struct ModuleEntry {
+pub(crate) struct ModuleEntry {
     pub name: SmolStr,
     /// The member's type, or for a member that is a run, its Module type.
     pub ty: AliasType,
@@ -62,7 +62,7 @@ pub struct ModuleEntry {
 
 /// What a type alias names: a type, or a Module type.
 #[derive(Debug, Clone, PartialEq)]
-pub enum AliasType {
+pub(crate) enum AliasType {
     Type(Type),
     Module(Rc<ModuleType>),
 }
@@ -70,7 +70,7 @@ pub enum AliasType {
 impl AliasType {
     /// Call `f` on each type this holds: the type, or each entry's, at every
     /// depth of Module type.
-    pub fn walk_types<'a>(&'a self, f: &mut impl FnMut(&'a Type)) {
+    pub(crate) fn walk_types<'a>(&'a self, f: &mut impl FnMut(&'a Type)) {
         match self {
             AliasType::Type(ty) => f(ty),
             AliasType::Module(module) => {
@@ -92,7 +92,7 @@ impl AliasType {
     }
 
     /// Mutable analog of [`walk_types`](Self::walk_types).
-    pub fn walk_types_mut(&mut self, f: &mut impl FnMut(&mut Type)) {
+    pub(crate) fn walk_types_mut(&mut self, f: &mut impl FnMut(&mut Type)) {
         match self {
             AliasType::Type(ty) => f(ty),
             AliasType::Module(module) => {
@@ -117,12 +117,12 @@ impl AliasType {
 
 impl ModuleType {
     /// The entry named `name`, if the Module type has one.
-    pub fn entry(&self, name: &str) -> Option<&ModuleEntry> {
+    pub(crate) fn entry(&self, name: &str) -> Option<&ModuleEntry> {
         self.entries.iter().find(|entry| entry.name == name)
     }
 
     /// The type member named `name`, if the Module type has one.
-    pub fn type_entry(&self, name: &str) -> Option<&TypeEntry> {
+    pub(crate) fn type_entry(&self, name: &str) -> Option<&TypeEntry> {
         self.types.iter().find(|entry| entry.name == name)
     }
 }

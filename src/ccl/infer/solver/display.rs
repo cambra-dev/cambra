@@ -28,7 +28,7 @@ use super::traits::TraitObligation;
 /// [`PolyType`] over declared parameters, as lowering writes one, with the joins and
 /// meets the notation cannot write recorded beside it.
 #[derive(Debug, Clone, PartialEq)]
-pub struct InferredPoly {
+pub(crate) struct InferredPoly {
     /// The type. Without parameters it is its body alone.
     pub poly: PolyType,
     /// The parameters that stand for a join or meet rather than for a variable. Each
@@ -40,7 +40,7 @@ pub struct InferredPoly {
 /// A join or meet the notation cannot write, which a diagnostic writes as its
 /// operands: `A ∨ Int`, `A ∨ B`, `A ∧ B`.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Join {
+pub(crate) struct Join {
     /// The parameter standing where the join or meet does.
     pub at: Rc<TypeParam>,
     /// `true` for a join (at a positive position), `false` for a meet.
@@ -51,7 +51,7 @@ pub struct Join {
 
 impl InferredPoly {
     /// Apply `f` to every type this holds.
-    pub fn map_types(&mut self, f: &mut impl FnMut(&mut Type)) {
+    pub(crate) fn map_types(&mut self, f: &mut impl FnMut(&mut Type)) {
         for t in self.poly.types_mut() {
             f(t);
         }
@@ -61,7 +61,10 @@ impl InferredPoly {
     }
 
     /// The text each join or meet is written as, given how a type is written.
-    pub fn join_texts(&self, mut write: impl FnMut(&Type) -> String) -> Vec<(TypeParamId, String)> {
+    pub(crate) fn join_texts(
+        &self,
+        mut write: impl FnMut(&Type) -> String,
+    ) -> Vec<(TypeParamId, String)> {
         self.joins
             .iter()
             .map(|j| {
@@ -192,7 +195,11 @@ fn name_capability_types(solver: &mut Solver, ty: &mut Type, named: &[(Type, Typ
     ty.walk_children_mut(|child| name_capability_types(solver, child, named));
 }
 
-pub fn poly_for_display(solver: &mut Solver, ty: &Type, cutoff: Level) -> Option<InferredPoly> {
+pub(crate) fn poly_for_display(
+    solver: &mut Solver,
+    ty: &Type,
+    cutoff: Level,
+) -> Option<InferredPoly> {
     let reach = Reach::of(solver, ty, cutoff);
     let (requirements, obligations): (Vec<TraitRequirement>, Vec<&Rc<TraitObligation>>) = reach
         .obligations
@@ -450,7 +457,7 @@ pub fn poly_for_display(solver: &mut Solver, ty: &Type, cutoff: Level) -> Option
 
 /// The trait obligations a scheme of `ty` over its variables above `cutoff` carries: the
 /// ones a variable it quantifies watches, which each use of the scheme copies.
-pub fn scheme_obligations(
+pub(crate) fn scheme_obligations(
     solver: &mut Solver,
     ty: &Type,
     cutoff: Level,

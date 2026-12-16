@@ -11,14 +11,13 @@
 //! ```
 
 use crate::interpreter::{
-    ArithmeticKind, BinOpKind, CompareKind, Extent, LogicKind,
-    tile_operators::{TileOperator, TileProducer},
+    ArithmeticKind, BinOpKind, CompareKind, LogicKind, tile_operators::TileProducer,
 };
-pub use crate::pretty_tree::{InspectNode, render, render_with_max_depth};
-
-/// Mode labels for variable subscription display.
-pub const MODE_ITERATION: &str = "iteration";
-pub const MODE_ARGUMENT: &str = "argument";
+#[cfg(test)]
+use crate::interpreter::{Extent, tile_operators::TileOperator};
+#[cfg(test)]
+pub(crate) use crate::pretty_tree::render;
+pub(crate) use crate::pretty_tree::{InspectNode, render_with_max_depth};
 
 // ---------------------------------------------------------------------------
 // Options
@@ -30,19 +29,19 @@ pub const MODE_ARGUMENT: &str = "argument";
 /// troubleshooting and clone-then-modify for per-subtree overrides —
 /// a debugging tool should itself be debuggable.
 #[derive(Debug, Clone)]
-pub struct VizOptions {
-    /// Include non-yield guard values (release, predicate, intent — can be verbose).
-    /// Yield guards are always shown since they are the primary progress signal.
-    pub show_guards: bool,
-    /// Include extent/type annotations
-    pub show_extents: bool,
+pub(crate) struct VizOptions {
     /// Maximum tree depth to render. Nodes beyond this depth are replaced
     /// with a truncation indicator. `None` means unlimited.
     pub max_depth: Option<usize>,
 }
 
 /// State shared by recursive calls within one graph inspection.
-pub struct Inspection<'a> {
+pub(crate) struct Inspection<'a> {
+    #[expect(
+        dead_code,
+        reason = "no renderer reads the options yet; removing the field takes the lifetime off \
+                  every `Inspection` in the tile operators"
+    )]
     pub options: &'a VizOptions,
     seen_fanouts: std::collections::HashSet<usize>,
     pub(crate) diagnostic: bool,
@@ -82,29 +81,7 @@ impl<'a> Inspection<'a> {
 impl Default for VizOptions {
     fn default() -> Self {
         VizOptions {
-            show_guards: false,
-            show_extents: true,
             max_depth: Some(15),
-        }
-    }
-}
-
-impl VizOptions {
-    /// All details hidden (minimal output).
-    pub fn minimal() -> Self {
-        VizOptions {
-            show_guards: false,
-            show_extents: false,
-            max_depth: Some(15),
-        }
-    }
-
-    /// All details shown (maximum verbosity).
-    pub fn verbose() -> Self {
-        VizOptions {
-            show_guards: true,
-            show_extents: true,
-            max_depth: None,
         }
     }
 }
@@ -114,7 +91,8 @@ impl VizOptions {
 // ---------------------------------------------------------------------------
 
 /// Format an Extent compactly for display.
-pub fn fmt_extent(extent: &Extent) -> String {
+#[cfg(test)]
+pub(crate) fn fmt_extent(extent: &Extent) -> String {
     match extent {
         Extent::Base(base) => base.keyword().to_string(),
         Extent::Function { domain, codomain } => {
@@ -149,7 +127,7 @@ pub fn fmt_extent(extent: &Extent) -> String {
 }
 
 /// Format a BinOpKind as its operator symbol.
-pub fn fmt_binop(op: &BinOpKind) -> &'static str {
+pub(crate) fn fmt_binop(op: &BinOpKind) -> &'static str {
     match op {
         BinOpKind::Arithmetic(ArithmeticKind::Add) => "+",
         BinOpKind::Arithmetic(ArithmeticKind::Sub) => "-",
@@ -177,22 +155,19 @@ pub fn fmt_binop(op: &BinOpKind) -> &'static str {
 // ---------------------------------------------------------------------------
 
 /// Pretty-print an operator tree with default options.
-pub fn pretty_tile_operator(op: &dyn TileOperator) -> String {
+#[cfg(test)]
+pub(crate) fn pretty_tile_operator(op: &dyn TileOperator) -> String {
     pretty_tile_operator_with(op, &VizOptions::default())
 }
 
 /// Pretty-print an operator tree with custom options.
-pub fn pretty_tile_operator_with(op: &dyn TileOperator, opts: &VizOptions) -> String {
+#[cfg(test)]
+pub(crate) fn pretty_tile_operator_with(op: &dyn TileOperator, opts: &VizOptions) -> String {
     render_with_max_depth(&op.inspect(opts), opts.max_depth)
 }
 
-/// Pretty-print a tile producer tree with default options.
-pub fn pretty_tile_producer(producer: &dyn TileProducer) -> String {
-    pretty_tile_producer_with(producer, &VizOptions::default())
-}
-
 /// Pretty-print a tile producer tree with custom options.
-pub fn pretty_tile_producer_with(producer: &dyn TileProducer, opts: &VizOptions) -> String {
+pub(crate) fn pretty_tile_producer_with(producer: &dyn TileProducer, opts: &VizOptions) -> String {
     render_with_max_depth(&producer.inspect(opts), opts.max_depth)
 }
 

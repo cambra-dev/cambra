@@ -169,7 +169,7 @@ fn has_type_residue(ty: &Type) -> bool {
 
 /// Errors that can arise while channelizing `Defer`/`Feed`/`Define` nodes.
 #[derive(Debug, PartialEq)]
-pub enum DeferError {
+pub(crate) enum DeferError {
     /// A deferred binding had no corresponding `Feed` or `Define` in its scope, and the program
     /// must define it ([`run_requiring`]).
     NoFeedOrDefine(Name),
@@ -214,7 +214,7 @@ impl fmt::Display for DeferError {
 
 impl DeferError {
     /// The deferred binding the error is about.
-    pub fn defer(&self) -> &Name {
+    pub(crate) fn defer(&self) -> &Name {
         match self {
             DeferError::NoFeedOrDefine(name)
             | DeferError::UndeterminedElement(name)
@@ -230,7 +230,7 @@ impl DeferError {
 
     /// The error's message, naming the deferred binding as `subject`,
     /// `deferred binding 'out'`.
-    pub fn message(&self, subject: &str) -> String {
+    pub(crate) fn message(&self, subject: &str) -> String {
         match self {
             DeferError::NoFeedOrDefine(_) => format!("{subject} has no feed or define"),
             DeferError::UndeterminedElement(_) => format!(
@@ -1164,14 +1164,17 @@ impl<'a> ChannelizeCtx<'a> {
 /// `Unit`-typed value that can be dropped.  Doing this in `channelize`
 /// (rather than leaving it for `simplify`) means no later pass needs to
 /// pattern-match `ExprStmt`.
-pub fn run(expr: Expr) -> Result<Expr, Located<DeferError>> {
+pub(crate) fn run(expr: Expr) -> Result<Expr, Located<DeferError>> {
     run_requiring(expr, &HashSet::new())
 }
 
 /// [`run`], where each deferred binding in `required` must have a feed or a define: its channel
 /// has no empty form, and one with neither is [`DeferError::NoFeedOrDefine`]. Every other
 /// deferred binding with neither is the empty collection.
-pub fn run_requiring(expr: Expr, required: &HashSet<Name>) -> Result<Expr, Located<DeferError>> {
+pub(crate) fn run_requiring(
+    expr: Expr,
+    required: &HashSet<Name>,
+) -> Result<Expr, Located<DeferError>> {
     check_predicate_defers(&expr, &mut HashSet::new())?;
     // Keying a contribution builds a function type per level over the same predicates, so one
     // memo serves every binder conversion of a predicate shared across them.

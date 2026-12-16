@@ -104,14 +104,14 @@ impl Drop for Window {
 /// Allocations the calling thread performs while running `body`. Other threads'
 /// allocations are not counted — see the module docs for why that is the
 /// measurement the assertions want.
-pub fn allocations(body: impl FnOnce()) -> usize {
+pub(crate) fn allocations(body: impl FnOnce()) -> usize {
     let _window = Window::open();
     body();
     ALLOCS.get().0
 }
 
 /// Bytes requested by allocations and reallocations on this thread during `body`.
-pub fn allocated_bytes(body: impl FnOnce()) -> usize {
+pub(crate) fn allocated_bytes(body: impl FnOnce()) -> usize {
     let _window = Window::open();
     body();
     ALLOCS.get().1

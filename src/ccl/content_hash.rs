@@ -11,11 +11,12 @@
 //!
 //! Binding scopes come from [`crate::ccl::scope::for_each_scoped_item`]. The implementation
 //! accepts every [`TypedExprNode`] variant without inspecting compiler phase metadata.
-//! [`hash_all`] recomputes each subterm independently; see `src/ccl/design/diffing.md`,
+//! `hash_all` recomputes each subterm independently; see `src/ccl/design/diffing.md`,
 //! "Standalone hashing is the matcher's precondition".
 
 use crate::ccl::Label;
 use crate::ccl::module_type::AliasType;
+#[cfg(test)]
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -26,12 +27,13 @@ use super::{Builtin, FunKind, Lit, Name, ProjKey, Type, TypedBinding, TypedExpr,
 /// A 64-bit term fingerprint under the chosen free-variable and structural hashing rules.
 /// Equal fingerprints can collide; they do not prove term equivalence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ContentHash(pub u64);
+pub(crate) struct ContentHash(pub u64);
 
 /// Pointer identity of a node within a borrowed tree, used as a side-table key
 /// — the same convention as [`crate::ccl::PredicateId`]. Valid only for the
 /// lifetime of the borrow the hashes were computed from; never dereferenced.
-pub type NodeId = *const TypedExpr;
+#[cfg(test)]
+pub(crate) type NodeId = *const TypedExpr;
 
 /// The standalone α-invariant content hash of a single (sub)term.
 ///
@@ -39,7 +41,7 @@ pub type NodeId = *const TypedExpr;
 /// environment: a variable bound *above* `e` is treated as free and hashed by
 /// [`hash_free_var`]. This is what makes a subterm match its twin in another
 /// program regardless of how deeply each sits — the GumTree precondition.
-pub fn content_hash(e: &TypedExpr) -> ContentHash {
+pub(crate) fn content_hash(e: &TypedExpr) -> ContentHash {
     ContentHash(hash_rel(
         e,
         &mut Vec::new(),
@@ -58,7 +60,7 @@ pub fn content_hash(e: &TypedExpr) -> ContentHash {
 /// share. A free variable then hashes to the correspondent of the binder it
 /// resolves to, so a binding renamed between versions is invisible, and a
 /// same-spelled binding of something else is not mistaken for it.
-pub fn resolved_hash(e: &TypedExpr, scope: &[(&Name, u64)]) -> ContentHash {
+pub(crate) fn resolved_hash(e: &TypedExpr, scope: &[(&Name, u64)]) -> ContentHash {
     ContentHash(hash_rel(
         e,
         &mut Vec::new(),
@@ -71,7 +73,7 @@ pub fn resolved_hash(e: &TypedExpr, scope: &[(&Name, u64)]) -> ContentHash {
 /// `scope` has the same correspondence-token contract as in [`resolved_hash`].
 /// Included fields and omitted type slots are specified in `src/ccl/design/diffing.md`,
 /// "Three hashes, three questions". Equal fingerprints do not prove equivalence.
-pub fn own_hash(e: &TypedExpr, scope: &[(&Name, u64)]) -> ContentHash {
+pub(crate) fn own_hash(e: &TypedExpr, scope: &[(&Name, u64)]) -> ContentHash {
     let free = FreeVars::ByBinder(scope);
     let env = &mut Vec::new();
     let wenv = &mut Vec::new();
@@ -91,7 +93,7 @@ pub fn own_hash(e: &TypedExpr, scope: &[(&Name, u64)]) -> ContentHash {
 /// the one place the hash's meaning is a choice rather than a consequence of
 /// the term.
 #[derive(Clone, Copy)]
-pub enum FreeVars<'r> {
+pub(crate) enum FreeVars<'r> {
     /// By the binder's stable spelling ([`Name::base`]). Context-free: a
     /// subterm hashes the same wherever it sits and in whichever program, which
     /// is exactly what a matcher looking for a subterm's twin needs.
@@ -107,12 +109,14 @@ pub enum FreeVars<'r> {
 /// The standalone [`content_hash`] of every subterm of `root`, keyed by node
 /// pointer identity ([`NodeId`]). The returned map borrows nothing but its keys
 /// are addresses into `root`, so it must not outlive `root`.
-pub fn hash_all(root: &TypedExpr) -> HashMap<NodeId, ContentHash> {
+#[cfg(test)]
+pub(crate) fn hash_all(root: &TypedExpr) -> HashMap<NodeId, ContentHash> {
     let mut out = HashMap::new();
     collect(root, &mut out);
     out
 }
 
+#[cfg(test)]
 fn collect(e: &TypedExpr, out: &mut HashMap<NodeId, ContentHash>) {
     out.insert(e as NodeId, content_hash(e));
     e.walk_children(|c| collect(c, out));

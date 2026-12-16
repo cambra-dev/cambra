@@ -5959,12 +5959,12 @@ mod clone_probe {
         static CLONES: Cell<usize> = const { Cell::new(0) };
     }
 
-    pub fn record() {
+    pub(super) fn record() {
         CLONES.with(|c| c.set(c.get() + 1));
     }
 
     /// Run `body`, returning how many clones it made.
-    pub fn count(body: impl FnOnce()) -> usize {
+    pub(super) fn count(body: impl FnOnce()) -> usize {
         CLONES.with(|c| c.set(0));
         body();
         CLONES.with(Cell::get)

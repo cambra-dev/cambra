@@ -13,7 +13,7 @@ use super::{RowIndex, column_value::retain_vec, column_view};
 /// Storage for a column of integers. A new column uses machine integers while its values fit.
 /// A promoted column retains its storage through row removal until it is cleared.
 #[derive(Clone)]
-pub struct IntColumn(Repr);
+pub(crate) struct IntColumn(Repr);
 
 #[derive(Clone)]
 enum Repr {
@@ -51,11 +51,11 @@ impl Default for IntColumn {
 }
 
 impl IntColumn {
-    pub fn small(values: Vec<i64>) -> Self {
+    pub(crate) fn small(values: Vec<i64>) -> Self {
         Self(Repr::Small(values))
     }
 
-    pub fn from_values(values: Vec<Int>) -> Self {
+    pub(crate) fn from_values(values: Vec<Int>) -> Self {
         if values.iter().all(|v| v.as_i64().is_some()) {
             Self::small(values.iter().filter_map(Int::to_i64).collect())
         } else {
@@ -63,33 +63,29 @@ impl IntColumn {
         }
     }
 
-    pub fn as_small(&self) -> Option<&[i64]> {
+    pub(crate) fn as_small(&self) -> Option<&[i64]> {
         match &self.0 {
             Repr::Small(values) => Some(values),
             Repr::Exact(_) => None,
         }
     }
 
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.view().len()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    pub fn get(&self, row: usize) -> Option<Int> {
+    pub(crate) fn get(&self, row: usize) -> Option<Int> {
         match &self.0 {
             Repr::Small(values) => values.get(row).copied().map(Int::small),
             Repr::Exact(values) => values.get(row).cloned(),
         }
     }
 
-    pub fn iter(&self) -> impl ExactSizeIterator<Item = Int> + '_ {
+    pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = Int> + '_ {
         self.view().iter()
     }
 
-    pub fn view(&self) -> IntView<'_> {
+    pub(crate) fn view(&self) -> IntView<'_> {
         match &self.0 {
             Repr::Small(v) => IntView::Small(View::Slice(v)),
             Repr::Exact(v) => IntView::Exact(View::Slice(v)),
@@ -298,38 +294,34 @@ impl IntColumn {
 
 /// A borrowed region of one integer column. Kernels dispatch on the representation once.
 #[derive(Clone, Copy, Debug)]
-pub enum IntView<'a> {
+pub(crate) enum IntView<'a> {
     Small(View<'a, i64>),
     Exact(View<'a, Int>),
 }
 
 impl<'a> IntView<'a> {
-    pub fn repeated(value: &'a Int, len: usize) -> Self {
+    pub(crate) fn repeated(value: &'a Int, len: usize) -> Self {
         match value.as_i64() {
             Some(value) => Self::Small(View::repeated(value, len)),
             None => Self::Exact(View::repeated(value, len)),
         }
     }
 
-    pub fn len(self) -> usize {
+    pub(crate) fn len(self) -> usize {
         match self {
             Self::Small(v) => v.len(),
             Self::Exact(v) => v.len(),
         }
     }
 
-    pub fn is_empty(self) -> bool {
-        self.len() == 0
-    }
-
-    pub fn get(self, row: RowIndex) -> Int {
+    pub(crate) fn get(self, row: RowIndex) -> Int {
         match self {
             Self::Small(v) => Int::small(*v.get(row)),
             Self::Exact(v) => v.get(row).clone(),
         }
     }
 
-    pub fn iter(self) -> impl ExactSizeIterator<Item = Int> + 'a {
+    pub(crate) fn iter(self) -> impl ExactSizeIterator<Item = Int> + 'a {
         self.iter_ref().map(Cow::into_owned)
     }
 
@@ -340,7 +332,7 @@ impl<'a> IntView<'a> {
         }
     }
 
-    pub fn range(self, range: Range<usize>) -> Self {
+    pub(crate) fn range(self, range: Range<usize>) -> Self {
         match self {
             Self::Small(v) => Self::Small(v.range(range)),
             Self::Exact(v) => Self::Exact(v.range(range)),

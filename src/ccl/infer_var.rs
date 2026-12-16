@@ -44,7 +44,7 @@ impl fmt::Display for InferVarId {
 /// `uniquify` gives term binders, and what makes derived structural equality still work
 /// for two types descending from one derivation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct WitnessBinderId(pub(crate) u32);
+pub(crate) struct WitnessBinderId(pub(crate) u32);
 
 impl fmt::Display for WitnessBinderId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -58,7 +58,7 @@ impl WitnessBinderId {}
 static WITNESS_BINDER_COUNTER: AtomicU32 = AtomicU32::new(0);
 
 /// Allocate a fresh, globally-unique [`WitnessBinderId`] — one per Σ built.
-pub fn fresh_witness_binder_id() -> WitnessBinderId {
+pub(crate) fn fresh_witness_binder_id() -> WitnessBinderId {
     WitnessBinderId(WITNESS_BINDER_COUNTER.fetch_add(1, Ordering::Relaxed))
 }
 
@@ -79,25 +79,15 @@ pub(crate) fn next_infer_var_id() -> InferVarId {
     InferVarId(INFER_VAR_COUNTER.load(Ordering::Relaxed))
 }
 
-/// Reset the inference variable counter to zero.
-///
-/// For use in tests that need predictable `InferVarId` values in output.
-/// Not safe to call concurrently — run such tests with `--test-threads=1`
-/// or use `serial_test` if order matters.
-#[cfg(test)]
-pub fn reset_infer_var_counter() {
-    INFER_VAR_COUNTER.store(0, Ordering::Relaxed);
-}
-
 /// Polymorphism scope level. Larger = more deeply nested. We currently keep
 /// every variable at level 0 (monomorphic `let`); the field is threaded
 /// through for a future let-poly extension.
-pub type Level = u32;
+pub(crate) type Level = u32;
 
 /// Where a bound, or a demand, came from: the source position a diagnostic's
 /// secondary label points at (`src/ccl/design/diagnostics.md`, "Secondary labels").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Origin {
+pub(crate) enum Origin {
     /// The expression whose typing rule recorded it.
     Node(crate::ccl::provenance::NodeId),
     /// A bound or a requirement written in a polymorphic type, which is not an
@@ -126,7 +116,7 @@ pub enum Origin {
 /// forward composition; the only inversions anywhere are of renames, which
 /// round-trip losslessly.
 #[derive(Debug, Clone)]
-pub struct Bound {
+pub(crate) struct Bound {
     /// Where the bounding side came from: for a lower bound, the expression the value
     /// flowing in came from; for an upper bound, what demanded it
     /// (`src/ccl/design/diagnostics.md`, "Secondary labels"). `None` for a bound no
@@ -151,7 +141,7 @@ pub struct Bound {
 /// substitutions are fixed once it is built, so the composite is too. Empty in a newly built
 /// bound, and filled on the first render.
 #[derive(Debug, Clone, Default)]
-pub struct RenderedSubst(std::cell::OnceCell<subst::Subst>);
+pub(crate) struct RenderedSubst(std::cell::OnceCell<subst::Subst>);
 
 impl Bound {
     /// `ty` with the **witness** half of `s` already applied, and `s` with that half
@@ -169,7 +159,7 @@ impl Bound {
     /// A concrete bound with identity morphisms on both sides — the ordinary,
     /// non-dependent case. Behaviourally a bare `Type` until a non-identity
     /// substitution rides the edge.
-    pub fn conc(ty: Type) -> Self {
+    pub(crate) fn conc(ty: Type) -> Self {
         Bound {
             origin: None,
             self_subst: subst::Subst::id(),
@@ -182,7 +172,7 @@ impl Bound {
     /// A bound whose *content* side carries an explicit morphism (holder side
     /// identity) — e.g. the dependent application's `result‹[x ↦ arg]›` lower
     /// edge.
-    pub fn with_subst(solver: &mut Solver, ty: Type, ty_subst: subst::Subst) -> Self {
+    pub(crate) fn with_subst(solver: &mut Solver, ty: Type, ty_subst: subst::Subst) -> Self {
         let (ty, ty_subst) = Self::force_witnesses(solver, &ty, &ty_subst);
         Bound {
             origin: None,
@@ -196,7 +186,7 @@ impl Bound {
     /// The bound a substitution suspended on the unresolved variable `v` takes: `v` under the
     /// whole of `s`, witness half included. Forcing that half applies `s` to `v`, which is the
     /// substitution being suspended, so it waits with the binder half until `v` resolves.
-    pub fn suspended_on(v: &Rc<InferVar>, s: subst::Subst) -> Self {
+    pub(crate) fn suspended_on(v: &Rc<InferVar>, s: subst::Subst) -> Self {
         Bound {
             origin: None,
             self_subst: subst::Subst::id(),
@@ -207,7 +197,7 @@ impl Bound {
     }
 
     /// A fully general two-sided edge.
-    pub fn edge(
+    pub(crate) fn edge(
         solver: &mut Solver,
         self_subst: subst::Subst,
         ty: Type,
@@ -224,7 +214,7 @@ impl Bound {
     }
 
     /// This bound, recording where its bounding side came from.
-    pub fn with_origin(mut self, origin: Option<Origin>) -> Self {
+    pub(crate) fn with_origin(mut self, origin: Option<Origin>) -> Self {
         self.origin = origin;
         self
     }
@@ -244,7 +234,7 @@ impl Bound {
     /// rendered content. An elimination the holder side performs does have an
     /// inverse on what the content can say of the holder: its read-back
     /// (`subst::Elim::ReadBack`).
-    pub fn render_subst(&self, solver: &mut Solver) -> subst::Subst {
+    pub(crate) fn render_subst(&self, solver: &mut Solver) -> subst::Subst {
         if self.self_subst.is_id() {
             return self.ty_subst.clone();
         }
@@ -435,7 +425,7 @@ impl Bound {
     /// The bound type expressed in the holder's context — see
     /// [`render_subst`](Self::render_subst).
     #[cfg(test)]
-    pub fn materialize(&self, solver: &mut Solver) -> Type {
+    pub(crate) fn materialize(&self, solver: &mut Solver) -> Type {
         self.render_subst(solver).apply_type_in(solver, &self.ty)
     }
 }
@@ -466,7 +456,7 @@ impl Bound {
 /// number of edges recorded, while the copies they replace were one per
 /// *visit*, and visits outnumber edges by orders of magnitude.
 #[derive(Debug, Clone)]
-pub struct InferBounds {
+pub(crate) struct InferBounds {
     lower: Rc<Vec<Bound>>,
     upper: Rc<Vec<Bound>>,
     /// **Kinding** constraints — `α :: 𝐾`, the kinds whatever this variable resolves
@@ -505,7 +495,7 @@ pub struct InferBounds {
 /// The guard is stored transported through the holder side's morphism, in the frame where the
 /// two sides meet, as the refinement arm compares predicates.
 #[derive(Debug, Clone)]
-pub struct GuardedBound {
+pub(crate) struct GuardedBound {
     pub guard: crate::ccl::ty::RefinementSet,
     pub bound: Bound,
 }
@@ -536,24 +526,24 @@ impl InferBounds {
     ///
     /// Handed out as the `Rc` itself: a walk clones it to read the list outside
     /// the `RefCell` borrow, which is a refcount bump.
-    pub fn lower(&self) -> &Rc<Vec<Bound>> {
+    pub(crate) fn lower(&self) -> &Rc<Vec<Bound>> {
         &self.lower
     }
 
     /// The upper bounds — `α <: U`, intersected at negative (input) positions.
     /// Shared like [`lower`](Self::lower).
-    pub fn upper(&self) -> &Rc<Vec<Bound>> {
+    pub(crate) fn upper(&self) -> &Rc<Vec<Bound>> {
         &self.upper
     }
 
     /// The lower bounds, for mutation — copy-on-write against any reader still
     /// holding the list.
-    pub fn lower_mut(&mut self) -> &mut Vec<Bound> {
+    pub(crate) fn lower_mut(&mut self) -> &mut Vec<Bound> {
         Rc::make_mut(&mut self.lower)
     }
 
     /// The upper bounds, for mutation — see [`lower_mut`](Self::lower_mut).
-    pub fn upper_mut(&mut self) -> &mut Vec<Bound> {
+    pub(crate) fn upper_mut(&mut self) -> &mut Vec<Bound> {
         Rc::make_mut(&mut self.upper)
     }
 
@@ -562,13 +552,13 @@ impl InferBounds {
     /// Distinct from [`lower_mut`](Self::lower_mut): the caller already owns the
     /// whole list, so there is nothing to copy out of a shared `Rc` and nothing
     /// of the old list to preserve.
-    pub fn set_lower(&mut self, bounds: Vec<Bound>) {
+    pub(crate) fn set_lower(&mut self, bounds: Vec<Bound>) {
         self.lower = Rc::new(bounds);
     }
 
     /// Install a freshly built upper-bound list — see
     /// [`set_lower`](Self::set_lower).
-    pub fn set_upper(&mut self, bounds: Vec<Bound>) {
+    pub(crate) fn set_upper(&mut self, bounds: Vec<Bound>) {
         self.upper = Rc::new(bounds);
     }
 }
@@ -607,7 +597,7 @@ impl Telescope {
 
     /// This scope with `binder` entered — the innermost lexical entry of the
     /// result.
-    pub fn extended(&self, binder: Name) -> Self {
+    pub(crate) fn extended(&self, binder: Name) -> Self {
         Telescope {
             lexical: Some(Rc::new(TelescopeNode {
                 binder,
@@ -618,19 +608,19 @@ impl Telescope {
     }
 
     /// Whether `name` is one of this scope's binders.
-    pub fn contains(&self, name: &Name) -> bool {
+    pub(crate) fn contains(&self, name: &Name) -> bool {
         self.iter().any(|binder| binder == name)
     }
 
     /// Add to `out` every name [`contains`](Self::contains) answers for.
-    pub fn extend_with_accounted(&self, out: &mut BTreeSet<Name>) {
+    pub(crate) fn extend_with_accounted(&self, out: &mut BTreeSet<Name>) {
         out.extend(self.iter().cloned());
     }
 
     /// This scope cut at `binder`'s entry: the scope whose innermost lexical entry is
     /// `binder`, and the lexical entries entered after it, innermost first. `None` when
     /// `binder` is not a lexical entry.
-    pub fn split_at(&self, binder: &Name) -> Option<(Telescope, Vec<Name>)> {
+    pub(crate) fn split_at(&self, binder: &Name) -> Option<(Telescope, Vec<Name>)> {
         let mut after = Vec::new();
         let mut cur = self;
         loop {
@@ -645,7 +635,7 @@ impl Telescope {
 
     /// This scope without the lexical entries `dropped` names, with `added` entered innermost
     /// (each that is not already an entry).
-    pub fn rescoped(
+    pub(crate) fn rescoped(
         &self,
         dropped: impl Fn(&Name) -> bool,
         added: impl IntoIterator<Item = Name>,
@@ -659,7 +649,7 @@ impl Telescope {
 
     /// This scope with `added` entered innermost, in order, each that is not already an entry.
     /// The result extends this scope's own nodes.
-    pub fn entered(&self, added: impl IntoIterator<Item = Name>) -> Telescope {
+    pub(crate) fn entered(&self, added: impl IntoIterator<Item = Name>) -> Telescope {
         added.into_iter().fold(
             self.clone(),
             |t, n| if t.contains(&n) { t } else { t.extended(n) },
@@ -673,14 +663,15 @@ impl Telescope {
     /// or below the innermost shared node is an entry of `self`, so only the entries `other`
     /// holds above that node are looked up. Finding the node walks each scope down from its
     /// innermost entry to the node's depth.
-    pub fn entered_from(&self, other: &Telescope) -> Telescope {
+    #[cfg(test)]
+    pub(crate) fn entered_from(&self, other: &Telescope) -> Telescope {
         self.entered_from_as(other, |n| n.clone())
     }
 
-    /// [`entered_from`](Self::entered_from), entering each of `other`'s entries under the name
+    /// `entered_from`, entering each of `other`'s entries under the name
     /// `name` gives it: an instance of a definition binds its own copy of each binder the
     /// definition binds.
-    pub fn entered_from_as(
+    pub(crate) fn entered_from_as(
         &self,
         other: &Telescope,
         mut name: impl FnMut(&Name) -> Name,
@@ -708,7 +699,7 @@ impl Telescope {
     }
 
     /// The lexical binders, innermost first.
-    pub fn iter(&self) -> impl Iterator<Item = &Name> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &Name> {
         let mut cur = &self.lexical;
         std::iter::from_fn(move || {
             let node = cur.as_ref()?;
@@ -893,7 +884,7 @@ pub(crate) fn enforce_bound_scope(
 /// stands for: a bound that reads such a binder on the variable is a user error, since nothing
 /// discharges a value's dependence on one (`docs/chl-spec.md`, "Family parameters").
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StandsFor {
+pub(crate) enum StandsFor {
     /// A declared type parameter, by its spelling.
     Param(smol_str::SmolStr),
     /// A hole in the constant family given for the family parameter of this spelling.
@@ -1020,14 +1011,14 @@ pub(crate) struct BarrierRecord {
 /// A function a variable is a part of, as what binds its witnesses: a funkind variable, whose
 /// binders exist once its arity does, or a written sum's binders.
 #[derive(Clone)]
-pub enum WitnessScope {
+pub(crate) enum WitnessScope {
     Kind(Rc<crate::ccl::ty::FunKindVar>),
     Binders(Vec<crate::ccl::ty::WitnessId>),
 }
 
 impl WitnessScope {
     /// The scope of a function of kind `kind`, where its kind may bind witnesses.
-    pub fn of_kind(kind: &crate::ccl::ty::FunKind) -> Option<Self> {
+    pub(crate) fn of_kind(kind: &crate::ccl::ty::FunKind) -> Option<Self> {
         match kind {
             crate::ccl::ty::FunKind::Var(k) => Some(WitnessScope::Kind(Rc::clone(k))),
             crate::ccl::ty::FunKind::Data(Some(ws)) => {
@@ -1169,7 +1160,7 @@ impl InferVar {
     /// proxying or freshening an existing one inherits that one's telescope
     /// via [`fresh_in`](Self::fresh_in), and emission mints through
     /// `InferCtx::fresh`, which passes the live scope.
-    pub fn fresh(solver: &mut Solver, level: Level) -> Rc<InferVar> {
+    pub(crate) fn fresh(solver: &mut Solver, level: Level) -> Rc<InferVar> {
         Self::fresh_in(solver, level, &Telescope::empty())
     }
 
@@ -1186,7 +1177,7 @@ impl InferVar {
     /// left saying they are this variable's. Freshening passes the copy of the original's
     /// kind ([`crate::ccl::infer::solver::scheme`]), which shares the instantiation's cache
     /// with the copied bounds and so relates to the same positions the original did.
-    pub fn fresh_over(
+    pub(crate) fn fresh_over(
         solver: &mut Solver,
         level: Level,
         telescope: &Telescope,
@@ -1207,7 +1198,7 @@ impl InferVar {
     /// Mint a barrier variable at `level`, standing in `telescope` with the binders `opaque`
     /// entered: its lower bounds may name them, and its resolution does not
     /// ([`InferVar::opaque`]).
-    pub fn barrier(
+    pub(crate) fn barrier(
         solver: &mut Solver,
         level: Level,
         telescope: &Telescope,
@@ -1219,7 +1210,7 @@ impl InferVar {
 
     /// [`InferVar::barrier`] over the kind `fun_kind`, as [`InferVar::fresh_over`] mints an
     /// ordinary variable over one.
-    pub fn barrier_over(
+    pub(crate) fn barrier_over(
         solver: &mut Solver,
         level: Level,
         telescope: &Telescope,
@@ -1239,22 +1230,22 @@ impl InferVar {
     }
 
     /// The kind of the function this variable may turn out to be ([`TypeVarFixed`]).
-    pub fn fun_kind(&self) -> &Rc<crate::ccl::ty::FunKindVar> {
+    pub(crate) fn fun_kind(&self) -> &Rc<crate::ccl::ty::FunKindVar> {
         &self.fixed.fun_kind
     }
 
     /// The opaque binders of a barrier variable ([`TypeVarFixed`]); `None` for any other.
-    pub fn opaque(&self) -> Option<&Rc<[Name]>> {
+    pub(crate) fn opaque(&self) -> Option<&Rc<[Name]>> {
         self.fixed.opaque.as_ref()
     }
 
     /// Whether this is a barrier variable ([`TypeVarFixed`]).
-    pub fn is_barrier(&self) -> bool {
+    pub(crate) fn is_barrier(&self) -> bool {
         self.fixed.opaque.is_some()
     }
 
     /// A barrier variable's upper bounds, each with its report ([`BarrierRecord::reports`]).
-    pub fn barrier_uppers(&self, solver: &Solver) -> Vec<BarrierUpper> {
+    pub(crate) fn barrier_uppers(&self, solver: &Solver) -> Vec<BarrierUpper> {
         let state = solver.infer_state(self);
         state
             .bounds
@@ -1283,12 +1274,12 @@ impl InferVar {
     }
 
     /// What the last check of this barrier variable found ([`BarrierRecord::checked`]).
-    pub fn checked(&self, solver: &Solver) -> Option<BarrierCheck> {
+    pub(crate) fn checked(&self, solver: &Solver) -> Option<BarrierCheck> {
         solver.infer_state(self).barrier.checked.borrow().clone()
     }
 
     /// Record what a check of this barrier variable found.
-    pub fn record_check(&self, solver: &Solver, check: BarrierCheck) {
+    pub(crate) fn record_check(&self, solver: &Solver, check: BarrierCheck) {
         *solver.infer_state(self).barrier.checked.borrow_mut() = Some(check);
     }
 }
@@ -1358,18 +1349,18 @@ impl InferVar {
         }
     }
     /// The lower and upper bounds recorded on this variable.
-    pub fn bounds<'s>(&self, solver: &'s Solver) -> &'s InferBounds {
+    pub(crate) fn bounds<'s>(&self, solver: &'s Solver) -> &'s InferBounds {
         &solver.infer_state(self).bounds
     }
 
     /// The bounds, for recording more.
-    pub fn bounds_mut<'s>(&self, solver: &'s mut Solver) -> &'s mut InferBounds {
+    pub(crate) fn bounds_mut<'s>(&self, solver: &'s mut Solver) -> &'s mut InferBounds {
         solver.note_bounds_write(self);
         &mut solver.infer_state_mut(self).bounds
     }
 
     /// The trait obligations watching this variable ([`InferState::watches`]).
-    pub fn watches<'s>(
+    pub(crate) fn watches<'s>(
         &self,
         solver: &'s Solver,
     ) -> &'s [(Rc<crate::ccl::infer::solver::traits::TraitObligation>, u8)] {
@@ -1377,7 +1368,7 @@ impl InferVar {
     }
 
     /// The watching obligations, for adding one.
-    pub fn watches_mut<'s>(
+    pub(crate) fn watches_mut<'s>(
         &self,
         solver: &'s mut Solver,
     ) -> &'s mut Vec<(Rc<crate::ccl::infer::solver::traits::TraitObligation>, u8)> {
@@ -1385,12 +1376,12 @@ impl InferVar {
     }
 
     /// The variables standing for this one under a substitution ([`InferState::suspensions`]).
-    pub fn suspensions<'s>(&self, solver: &'s Solver) -> &'s [(subst::Subst, Rc<InferVar>)] {
+    pub(crate) fn suspensions<'s>(&self, solver: &'s Solver) -> &'s [(subst::Subst, Rc<InferVar>)] {
         &solver.infer_state(self).suspensions
     }
 
     /// The suspensions, for appending one. Annotation diagnostics retain the earlier prefix.
-    pub fn suspensions_mut<'s>(
+    pub(crate) fn suspensions_mut<'s>(
         &self,
         solver: &'s mut Solver,
     ) -> &'s mut Vec<(subst::Subst, Rc<InferVar>)> {
@@ -1399,7 +1390,7 @@ impl InferVar {
     }
 
     /// Whether a witness binder this variable sits under may bind `w`.
-    pub fn may_name_witness(&self, solver: &Solver, w: &crate::ccl::ty::WitnessId) -> bool {
+    pub(crate) fn may_name_witness(&self, solver: &Solver, w: &crate::ccl::ty::WitnessId) -> bool {
         solver
             .infer_state(self)
             .witness_scopes
@@ -1408,7 +1399,7 @@ impl InferVar {
     }
 
     /// Whether this variable is a part of a function whose scope satisfies `f`.
-    pub fn in_witness_scope(
+    pub(crate) fn in_witness_scope(
         &self,
         solver: &Solver,
         f: impl Fn(&Solver, &WitnessScope) -> bool,
@@ -1421,7 +1412,10 @@ impl InferVar {
     }
 
     /// The funkind variables whose functions this variable is a part of.
-    pub fn witness_scope_kinds(&self, solver: &Solver) -> Vec<Rc<crate::ccl::ty::FunKindVar>> {
+    pub(crate) fn witness_scope_kinds(
+        &self,
+        solver: &Solver,
+    ) -> Vec<Rc<crate::ccl::ty::FunKindVar>> {
         solver
             .infer_state(self)
             .witness_scopes
@@ -1434,20 +1428,24 @@ impl InferVar {
     }
 
     /// Place a freshly minted variable under `scope`'s binders: it is a part of that function.
-    pub fn place_under(&self, solver: &mut Solver, scope: WitnessScope) {
+    pub(crate) fn place_under(&self, solver: &mut Solver, scope: WitnessScope) {
         solver.infer_state_mut(self).witness_scopes.push(scope);
     }
 
     /// Place every variable occurring in `ty` under the binders of a function of kind `kind`:
     /// `ty` is a part of that function, as built by a pass that copies such a function's type
     /// (an instantiation, an annotation's normalization).
-    pub fn place_parts_under(solver: &mut Solver, ty: &Type, kind: &crate::ccl::ty::FunKind) {
+    pub(crate) fn place_parts_under(
+        solver: &mut Solver,
+        ty: &Type,
+        kind: &crate::ccl::ty::FunKind,
+    ) {
         Self::place_parts_under_where(solver, ty, kind, &|_| true);
     }
 
     /// Place only variables accepted by `keep` under the function's witness scope. A copy
     /// uses this to preserve captured variables' placement while assigning its fresh parts.
-    pub fn place_parts_under_where(
+    pub(crate) fn place_parts_under_where(
         solver: &mut Solver,
         ty: &Type,
         kind: &crate::ccl::ty::FunKind,
@@ -1465,14 +1463,14 @@ impl InferVar {
 
     /// Carry `original`'s placement onto `self`, a copy of it at the same position (a proxy,
     /// a suspension).
-    pub fn inherit_witness_placement(&self, solver: &mut Solver, original: &InferVar) {
+    pub(crate) fn inherit_witness_placement(&self, solver: &mut Solver, original: &InferVar) {
         let scopes = solver.infer_state(original).witness_scopes.clone();
         solver.infer_state_mut(self).witness_scopes.extend(scopes);
     }
 
     /// [`Self::inherit_witness_placement`] keeping only the scopes `keep` accepts: a copy under
     /// a substitution that discharges a scope's binders has left that scope.
-    pub fn inherit_witness_placement_where(
+    pub(crate) fn inherit_witness_placement_where(
         &self,
         solver: &mut Solver,
         original: &InferVar,
@@ -1490,7 +1488,7 @@ impl InferVar {
 
     /// [`Self::inherit_witness_placement`] for a copy whose kinds and witnesses were renamed
     /// (a freshened copy): each scope through `kind` and `witness`.
-    pub fn inherit_witness_placement_renamed(
+    pub(crate) fn inherit_witness_placement_renamed(
         &self,
         solver: &mut Solver,
         original: &InferVar,
@@ -1512,7 +1510,7 @@ impl InferVar {
     }
 
     /// Whether the variable names one data domain ([`InferState::named_domain`]).
-    pub fn names_domain(&self, solver: &Solver) -> bool {
+    pub(crate) fn names_domain(&self, solver: &Solver) -> bool {
         solver.infer_state(self).named_domain
     }
 
@@ -1523,7 +1521,7 @@ impl InferVar {
 
     /// The type chosen outside every binder that this variable stands for
     /// ([`InferState::stands_for`]).
-    pub fn stands_for(&self, solver: &Solver) -> Option<StandsFor> {
+    pub(crate) fn stands_for(&self, solver: &Solver) -> Option<StandsFor> {
         solver.infer_state(self).stands_for.clone()
     }
 
@@ -1573,7 +1571,7 @@ pub(crate) fn test_barrier(
 /// An upper bound of a barrier variable ([`InferVar::opaque`]), with the error a failed check
 /// of it reports.
 #[derive(Debug, Clone)]
-pub struct BarrierUpper {
+pub(crate) struct BarrierUpper {
     pub bound: Bound,
     /// The error the edge that recorded the bound raises when it fails as it is drawn,
     /// given by that edge's caller after the edge
@@ -1584,7 +1582,8 @@ pub struct BarrierUpper {
 
 impl BarrierUpper {
     /// `bound`, with no report yet.
-    pub fn unreported(bound: Bound) -> Self {
+    #[cfg(test)]
+    pub(crate) fn unreported(bound: Bound) -> Self {
         BarrierUpper {
             bound,
             report: None,
@@ -1594,7 +1593,7 @@ impl BarrierUpper {
 
 /// The state [`InferVar::checked`] records after a check of a barrier variable.
 #[derive(Debug, Clone)]
-pub enum BarrierCheck {
+pub(crate) enum BarrierCheck {
     /// `resolution` was checked against the first `uppers` upper bounds, each
     /// successfully. `resolution` is `None` when there was nothing to check it
     /// against, or when it did not materialize.

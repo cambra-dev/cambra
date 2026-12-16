@@ -25,7 +25,7 @@ const INDENT_MID: &str = "│   ";
 /// Derives Debug and Clone so that the visualization IR itself can be
 /// inspected and snapshotted — a debugging tool should itself be debuggable.
 #[derive(Debug, Clone)]
-pub struct InspectNode {
+pub(crate) struct InspectNode {
     /// Node label, e.g. "Lambda(x)", "BinOp(+)"
     pub label: String,
     /// Generic display annotations shown after the label, e.g. ": Int → Int"
@@ -50,7 +50,7 @@ pub struct InspectNode {
 
 impl InspectNode {
     /// Create a new node with no annotations or children.
-    pub fn new(label: impl Into<String>) -> Self {
+    pub(crate) fn new(label: impl Into<String>) -> Self {
         InspectNode {
             label: label.into(),
             annotations: Vec::new(),
@@ -64,48 +64,30 @@ impl InspectNode {
     }
 
     /// Create a leaf node (no children).
-    pub fn leaf(label: impl Into<String>) -> Self {
+    pub(crate) fn leaf(label: impl Into<String>) -> Self {
         Self::new(label)
     }
 
     /// Add an annotation (shown after label on same line).
-    pub fn annotate(mut self, annotation: impl Into<String>) -> Self {
+    pub(crate) fn annotate(mut self, annotation: impl Into<String>) -> Self {
         self.annotations.push(annotation.into());
         self
     }
 
     /// Record how many values the node keeps of its own.
-    pub fn with_held_values(mut self, held: usize) -> Self {
+    pub(crate) fn with_held_values(mut self, held: usize) -> Self {
         self.held_values = Some(held);
         self
     }
 
     /// Set the tiling / output shape (shown as a subtitle in graphical renderers).
-    pub fn with_tiling(mut self, tiling: impl Into<String>) -> Self {
+    pub(crate) fn with_tiling(mut self, tiling: impl Into<String>) -> Self {
         self.tiling = Some(tiling.into());
         self
     }
 
-    /// Set the yield guard (always shown when present).
-    pub fn with_yield_guard(mut self, guard: impl Into<String>) -> Self {
-        self.yield_guard = Some(guard.into());
-        self
-    }
-
-    /// Set the obsolete/release guard (shown in verbose mode).
-    pub fn with_obsolete_guard(mut self, guard: impl Into<String>) -> Self {
-        self.obsolete_guard = Some(guard.into());
-        self
-    }
-
-    /// Set the intent guard (shown in verbose mode).
-    pub fn with_intent_guard(mut self, guard: impl Into<String>) -> Self {
-        self.intent_guard = Some(guard.into());
-        self
-    }
-
     /// Add a child with an edge label (empty string for no label).
-    pub fn child(mut self, edge: impl Into<String>, child: InspectNode) -> Self {
+    pub(crate) fn child(mut self, edge: impl Into<String>, child: InspectNode) -> Self {
         self.children.push((edge.into(), child));
         self
     }
@@ -124,7 +106,7 @@ impl std::fmt::Display for InspectNode {
 /// Render an [`InspectNode`] tree to a string with box-drawing connectors.
 ///
 /// Uses no depth limit; see [`render_with_max_depth`] for bounded rendering.
-pub fn render(node: &InspectNode) -> String {
+pub(crate) fn render(node: &InspectNode) -> String {
     render_with_max_depth(node, None)
 }
 
@@ -132,7 +114,7 @@ pub fn render(node: &InspectNode) -> String {
 ///
 /// Nodes beyond `max_depth` levels are replaced with a truncation indicator
 /// showing the count of elided descendants.
-pub fn render_with_max_depth(node: &InspectNode, max_depth: Option<usize>) -> String {
+pub(crate) fn render_with_max_depth(node: &InspectNode, max_depth: Option<usize>) -> String {
     let mut out = String::new();
     render_node(&mut out, node, "", 0, max_depth);
     out

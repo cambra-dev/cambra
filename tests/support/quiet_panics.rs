@@ -17,7 +17,7 @@ thread_local! {
 static INSTALL: Once = Once::new();
 
 /// Run `body` with this thread's panics kept off stderr.
-pub fn quietly<T>(body: impl FnOnce() -> T) -> T {
+pub(super) fn quietly<T>(body: impl FnOnce() -> T) -> T {
     INSTALL.call_once(|| {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {

@@ -21,7 +21,7 @@ use crate::interpreter::tiling::Tiling;
 
 /// How a downstream operator holds one of its inputs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EdgeKind {
+pub(crate) enum EdgeKind {
     /// An input the operator owns: an `Arc<dyn TileOperator>` no other operator holds.
     ///
     /// `deferred` marks an input wired through a [`CycleSlot`] after its owner was constructed.
@@ -38,7 +38,7 @@ pub enum EdgeKind {
 ///
 /// Named fields, vector positions, and store keys remain distinct even when their labels match.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum EdgeRole {
+pub(crate) enum EdgeRole {
     /// The field the consumer stores the input under, e.g. `"input"`,
     /// `"predicate"`, `"default"`.
     Named(&'static str),
@@ -61,14 +61,14 @@ impl std::fmt::Display for EdgeRole {
 
 /// One recorded input edge.
 #[derive(Clone, Debug)]
-pub struct InputEdge {
+pub(crate) struct InputEdge {
     pub(crate) role: EdgeRole,
     pub(crate) kind: EdgeKind,
     pub(crate) subscribed: NodeId,
 }
 
 /// One input edge, as the operator holding it states it.
-pub struct InputEdgeSpec<'a> {
+pub(crate) struct InputEdgeSpec<'a> {
     pub(crate) role: EdgeRole,
     pub(crate) kind: EdgeKind,
     pub(crate) target: &'a dyn TileOperator,
@@ -126,7 +126,7 @@ pub(crate) fn share<'a>(fan_input: &'a dyn TileOperator) -> InputEdgeSpec<'a> {
 
 /// An operator or compiled output boundary. An output field has a sink node but no operator.
 #[derive(Clone, Debug)]
-pub enum GraphNode {
+pub(crate) enum GraphNode {
     /// An operator, with the inputs it holds.
     Operator {
         id: NodeId,
@@ -148,13 +148,13 @@ pub enum GraphNode {
 /// order. A visited set prevents repeated emission and recursion through cycles. Each output's
 /// sink follows the traversal of its input.
 #[derive(Clone, Debug, Default)]
-pub struct OperatorGraph {
+pub(crate) struct OperatorGraph {
     nodes: Vec<GraphNode>,
 }
 
 impl OperatorGraph {
     /// Every node, in walk order.
-    pub fn nodes(&self) -> &[GraphNode] {
+    pub(crate) fn nodes(&self) -> &[GraphNode] {
         &self.nodes
     }
 
@@ -449,7 +449,9 @@ pub(crate) fn record_kept_operators(op: &dyn TileOperator) {
 /// iterates. A source the program iterates nowhere has no entry.
 ///
 /// Derived from the current graph, including any operators reused from an earlier version.
-pub fn source_nodes(graph: &OperatorGraph) -> std::collections::HashMap<String, Vec<NodeId>> {
+pub(crate) fn source_nodes(
+    graph: &OperatorGraph,
+) -> std::collections::HashMap<String, Vec<NodeId>> {
     use crate::interpreter::tile_operators::{IterateExtent, short_type_name};
 
     let mut out: std::collections::HashMap<String, Vec<NodeId>> = std::collections::HashMap::new();

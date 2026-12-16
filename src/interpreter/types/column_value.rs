@@ -16,7 +16,7 @@ use crate::ccl::{FieldKey, TagMap};
 use crate::interpreter::Tile;
 
 /// Returns whether the given FuncBindings represent a logical list.
-pub fn bindings_are_list(bindings: &[FuncBinding]) -> bool {
+pub(crate) fn bindings_are_list(bindings: &[FuncBinding]) -> bool {
     bindings
         .iter()
         .enumerate()
@@ -25,7 +25,7 @@ pub fn bindings_are_list(bindings: &[FuncBinding]) -> bool {
 
 /// A function binding represents a single input-output pair for a function
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct FuncBinding {
+pub(crate) struct FuncBinding {
     pub input: Value,
     pub output: Value,
 }
@@ -62,7 +62,7 @@ pub(crate) fn retain_vec<T>(v: &mut Vec<T>, mask: &[bool]) {
 /// Columnar data for vectorized execution.
 /// Each variant holds a typed batch of values produced during interpretation.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ColumnValue {
+pub(crate) enum ColumnValue {
     Units(usize),
     Ints(IntColumn),
     UInts(Vec<u64>),
@@ -75,7 +75,7 @@ use crate::interpreter::UnionArm;
 
 impl UnionArm {
     /// An arm occupying `rows` with `values` as their payloads.
-    pub fn new(rows: Vec<usize>, values: Tile) -> Self {
+    pub(crate) fn new(rows: Vec<usize>, values: Tile) -> Self {
         debug_assert_eq!(
             rows.len(),
             values.len(),
@@ -92,7 +92,7 @@ impl UnionArm {
     ///
     /// Empty and absent arms are interchangeable, so this exists only to keep a
     /// column built from an extent total over that extent's tags.
-    pub fn empty_for(extent: &Extent) -> Self {
+    pub(crate) fn empty_for(extent: &Extent) -> Self {
         UnionArm {
             rows: Vec::new(),
             tile: Tile::from_values(Vec::new(), extent),
@@ -103,7 +103,7 @@ impl UnionArm {
     ///
     /// The shape has to be preserved even when the rows are not, because a later
     /// payload `append` is a like-for-like column concatenation.
-    pub fn empty_like(&self) -> Self {
+    pub(crate) fn empty_like(&self) -> Self {
         UnionArm {
             rows: Vec::new(),
             tile: self.tile.empty_like(),
@@ -111,12 +111,12 @@ impl UnionArm {
     }
 
     /// The rows this arm carries, ascending.
-    pub fn rows(&self) -> &[usize] {
+    pub(crate) fn rows(&self) -> &[usize] {
         &self.rows
     }
 
     /// This arm's payload column, dense in `rows` order.
-    pub fn values(&self) -> &Tile {
+    pub(crate) fn values(&self) -> &Tile {
         &self.tile
     }
 
@@ -124,7 +124,7 @@ impl UnionArm {
     ///
     /// The whole point of storing `rows`: because it is ascending, this is a binary
     /// search rather than the scan a bare per-tag payload vector would force.
-    pub fn slot_of(&self, row: usize) -> Option<usize> {
+    pub(crate) fn slot_of(&self, row: usize) -> Option<usize> {
         self.rows.binary_search(&row).ok()
     }
 
@@ -132,7 +132,7 @@ impl UnionArm {
     ///
     /// Iterating an arm *is* iterating a slice of the partition; the enumeration
     /// index is the slot by the parallel-ascending invariant.
-    pub fn row_slots(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+    pub(crate) fn row_slots(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
         self.rows
             .iter()
             .copied()
@@ -176,7 +176,7 @@ impl UnionArm {
 
     /// Append ascending rows beyond the last carried row, with one payload per row.
     /// The caller keeps the enclosing union a partition.
-    pub fn extend_rows(
+    pub(crate) fn extend_rows(
         &mut self,
         rows: impl IntoIterator<Item = usize>,
         extend: impl FnOnce(&mut Tile),
@@ -196,30 +196,30 @@ impl UnionArm {
     }
 
     /// Number of rows this arm carries.
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.rows.len()
     }
 
     /// Whether this arm carries no rows.
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.rows.is_empty()
     }
 }
 
 impl ColumnValue {
-    pub fn ints(values: Vec<i64>) -> Self {
+    pub(crate) fn ints(values: Vec<i64>) -> Self {
         Self::Ints(IntColumn::small(values))
     }
 
-    pub fn from_int_values(values: Vec<Int>) -> Self {
+    pub(crate) fn from_int_values(values: Vec<Int>) -> Self {
         Self::Ints(IntColumn::from_values(values))
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         match self {
             Self::Ints(v) => v.len(),
             Self::UInts(v) => v.len(),
@@ -237,7 +237,7 @@ pub(super) fn union_row(arms: &TagMap<UnionArm>, row: usize) -> Option<(&FieldKe
 }
 
 impl Tile {
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.rows()
     }
 
@@ -325,13 +325,13 @@ impl Tile {
         }
     }
 
-    pub fn index_at(&self, i: usize) -> Value {
+    pub(crate) fn index_at(&self, i: usize) -> Value {
         self.value_at(i)
             .unwrap_or_else(|| panic!("expected a complete value at row {i}"))
     }
 
     /// Repeat a single-element `Tile` to the given length.
-    pub fn repeat(&self, n: usize) -> Tile {
+    pub(crate) fn repeat(&self, n: usize) -> Tile {
         assert_eq!(self.len(), 1, "repeat requires single-element Tile");
         match self {
             Tile::Scalar(ColumnValue::Units(_)) => Tile::Scalar(ColumnValue::Units(n)),
@@ -371,7 +371,7 @@ impl Tile {
     }
 
     /// The rows in `range`, copied into a column of their own.
-    pub fn slice(&self, range: Range<usize>) -> Tile {
+    pub(crate) fn slice(&self, range: Range<usize>) -> Tile {
         match self {
             Tile::Scalar(ColumnValue::Ints(v)) => {
                 let mut out = IntColumn::default();
@@ -405,7 +405,7 @@ impl Tile {
     }
 
     /// Append the rows of `other`, a column of the same shape, without consuming it.
-    pub fn extend_from(&mut self, other: &Tile) {
+    pub(crate) fn extend_from(&mut self, other: &Tile) {
         match (self, other) {
             (Tile::Scalar(ColumnValue::Ints(s)), Tile::Scalar(ColumnValue::Ints(o))) => {
                 s.extend_view(o.view())
@@ -426,7 +426,7 @@ impl Tile {
     /// Make room for `additional` more rows, so that appending them does not reallocate.
     ///
     /// A hint: a union grows its arms independently.
-    pub fn reserve(&mut self, additional: usize) {
+    pub(crate) fn reserve(&mut self, additional: usize) {
         match self {
             Tile::Scalar(ColumnValue::Ints(v)) => v.reserve(additional),
             Tile::Scalar(ColumnValue::UInts(v)) => v.reserve_exact(additional),
@@ -440,7 +440,7 @@ impl Tile {
     }
 
     /// Convert a Vec<Value> into typed Tile.
-    pub fn from_values(values: Vec<Value>, extent: &Extent) -> Tile {
+    pub(crate) fn from_values(values: Vec<Value>, extent: &Extent) -> Tile {
         match extent {
             Extent::Base(BaseType::Unit) => Tile::Scalar(ColumnValue::Units(values.len())),
             Extent::Base(BaseType::Bool) => Tile::Scalar(ColumnValue::Bools(
@@ -521,7 +521,11 @@ impl Tile {
     }
 
     /// Select elements at the given indices.
-    pub fn select_indices(&self, indices: impl Iterator<Item = usize>, indices_len: usize) -> Tile {
+    pub(crate) fn select_indices(
+        &self,
+        indices: impl Iterator<Item = usize>,
+        indices_len: usize,
+    ) -> Tile {
         match self {
             Tile::Scalar(ColumnValue::Units(_)) => Tile::Scalar(ColumnValue::Units(indices_len)),
             Tile::Scalar(ColumnValue::Bools(v)) => {
@@ -573,7 +577,7 @@ impl Tile {
     /// matches what `from_values(..., extent)` would have produced for the same
     /// data. `DataSourceDomain` extents are resolved to their element extent
     /// before comparison.
-    pub fn is_compatible_with_extent(&self, extent: &Extent) -> bool {
+    pub(crate) fn is_compatible_with_extent(&self, extent: &Extent) -> bool {
         let extent = match extent {
             Extent::DataSourceDomain(source) => source
                 .read()
@@ -611,22 +615,13 @@ impl Tile {
         }
     }
 
-    /// Return `true` if this column is a single scalar value that can broadcast.
-    /// Note: it's a bit unsafe that we are just using length for this, as it
-    /// could mask bugs where a vector column of length 1 could be treated as a
-    /// scalar.
-    /// TODO: consider adding an explicit Scalar variant to Tile to avoid this ambiguity.
-    pub fn is_scalar(&self) -> bool {
-        self.len() == 1
-    }
-
     /// Get the single value if this column contains exactly one element.
-    pub fn as_single(&self) -> Option<Value> {
+    pub(crate) fn as_single(&self) -> Option<Value> {
         (self.rows() == 1).then(|| self.value_at(0)).flatten()
     }
 
     /// Create a `Tile` from a single `Value`, wrapping it in a 1-element column.
-    pub fn single(value: Value) -> Self {
+    pub(crate) fn single(value: Value) -> Self {
         match value {
             // `Unit` has a dedicated dense column (`Units(n)`), which is the
             // canonical representation `from_values`/`empty_tile` produce for a
@@ -658,7 +653,7 @@ impl Tile {
     ///
     /// After the call, `self` is left in a valid but empty state.
     /// Note: this is quite expensive and should be used as a last resort.
-    pub fn drain_to_value_iter(&mut self) -> Box<dyn Iterator<Item = Value>> {
+    pub(crate) fn drain_to_value_iter(&mut self) -> Box<dyn Iterator<Item = Value>> {
         match self {
             Tile::Scalar(ColumnValue::Units(n)) => {
                 let count = *n;
@@ -708,7 +703,7 @@ impl Tile {
     }
 
     /// Append values to an integer column, promoting its storage when a value exceeds `i64`.
-    pub fn extend_ints(&mut self, values: impl IntoIterator<Item = Int>) {
+    pub(crate) fn extend_ints(&mut self, values: impl IntoIterator<Item = Int>) {
         match self {
             Tile::Scalar(ColumnValue::Ints(v)) => v.extend(values),
             other => panic!("expected an integer column, got {other:?}"),
@@ -716,17 +711,18 @@ impl Tile {
     }
 
     /// Create a `Tile` from a `Vec<i64>`.
-    pub fn from_ints(values: Vec<i64>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn from_ints(values: Vec<i64>) -> Self {
         Tile::Scalar(ColumnValue::ints(values))
     }
 
     /// Create a `Tile` from a `Vec<u64>`.
-    pub fn from_uints(values: Vec<u64>) -> Self {
+    pub(crate) fn from_uints(values: Vec<u64>) -> Self {
         Tile::Scalar(ColumnValue::UInts(values))
     }
 
     /// Create a `UInts` column carrying the numbers of `rows` (see [`Value::uint_from_row`]).
-    pub fn uints_from_rows(rows: impl IntoIterator<Item = RowIndex>) -> Self {
+    pub(crate) fn uints_from_rows(rows: impl IntoIterator<Item = RowIndex>) -> Self {
         Tile::Scalar(ColumnValue::UInts(
             rows.into_iter().map(uint_of_row).collect(),
         ))
@@ -741,7 +737,7 @@ impl Tile {
     /// # Example
     /// Given `{"a": [1, 2], "b": [3, 4]}`, returns
     /// `Records {"a": [1, 1, 2, 2], "b": [3, 4, 3, 4]}`.
-    pub fn cartesian_product(data: HashMap<SmolStr, Tile>) -> Tile {
+    pub(crate) fn cartesian_product(data: HashMap<SmolStr, Tile>) -> Tile {
         if data.is_empty() {
             return Tile::record(HashMap::new());
         }
@@ -768,7 +764,8 @@ impl Tile {
     }
 
     /// Construct a `Tile` containing the given string values.
-    pub fn strings(values: &[&str]) -> Tile {
+    #[cfg(test)]
+    pub(crate) fn strings(values: &[&str]) -> Tile {
         Tile::Scalar(ColumnValue::Strings(
             values.iter().map(|s| (*s).into()).collect(),
         ))
@@ -781,14 +778,16 @@ impl Tile {
     /// *is* its position. Takes the row-order tag list and derives each arm's
     /// `rows` from it, so callers describing a union row-by-row do not have to
     /// compute the partition themselves.
-    pub fn positional_union(tags: &[usize], variants: Vec<Tile>) -> Tile {
+    #[cfg(test)]
+    pub(crate) fn positional_union(tags: &[usize], variants: Vec<Tile>) -> Tile {
         let keys = (0..variants.len()).map(FieldKey::Index).collect();
         Tile::tagged_union(keys, tags, variants)
     }
 
     /// [`Self::positional_union`] with arm `j` keyed `keys[j]`: the shape a feed's channel
     /// produces, each arm keyed by its site's tag.
-    pub fn tagged_union(keys: Vec<FieldKey>, tags: &[usize], variants: Vec<Tile>) -> Tile {
+    #[cfg(test)]
+    pub(crate) fn tagged_union(keys: Vec<FieldKey>, tags: &[usize], variants: Vec<Tile>) -> Tile {
         assert_eq!(keys.len(), variants.len(), "one key per arm");
         let arms = keys
             .into_iter()
@@ -813,7 +812,7 @@ impl Tile {
     ///
     /// Needed where a column has to be created to match another's representation
     /// without an [`Extent`] in hand — appending a tag the receiver lacks.
-    pub fn empty_like(&self) -> Tile {
+    pub(crate) fn empty_like(&self) -> Tile {
         match self {
             Tile::Scalar(ColumnValue::Units(_)) => Tile::Scalar(ColumnValue::Units(0)),
             Tile::Scalar(ColumnValue::Ints(_)) => Tile::Scalar(ColumnValue::ints(Vec::new())),
@@ -830,7 +829,7 @@ impl Tile {
     }
 
     /// Remove every row, keeping the buffers of the columns that hold their rows in one.
-    pub fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         match self {
             Tile::Scalar(ColumnValue::Units(n)) => *n = 0,
             Tile::Scalar(ColumnValue::Ints(v)) => v.clear(),
@@ -852,7 +851,7 @@ impl Tile {
     /// Rebuilds such as `select_indices` and `retain`, and completed scalar
     /// program results, check the exact partition. `append` shifts an existing
     /// partition past the destination and checks only row count at column level.
-    pub fn debug_assert_union_invariants(&self) {
+    pub(crate) fn debug_assert_union_invariants(&self) {
         #[cfg(debug_assertions)]
         if let Tile::Union(arms) = self {
             let mut all: Vec<usize> = arms.values().flat_map(|a| a.rows().to_vec()).collect();
@@ -915,7 +914,7 @@ impl Tile {
         }
     }
 
-    pub fn append_column(&mut self, other: Tile) {
+    pub(crate) fn append_column(&mut self, other: Tile) {
         match (self, other) {
             (Tile::Scalar(ColumnValue::Units(s)), Tile::Scalar(ColumnValue::Units(o))) => *s += o,
             (Tile::Scalar(ColumnValue::Ints(s)), Tile::Scalar(ColumnValue::Ints(o))) => s.append(o),
@@ -965,7 +964,7 @@ impl Tile {
     /// Retain only elements where `mask[i]` is true, in-place.
     ///
     /// Preserves the relative order of the kept elements.
-    pub fn retain(&mut self, mask: &[bool]) {
+    pub(crate) fn retain(&mut self, mask: &[bool]) {
         assert_eq!(
             mask.len(),
             self.len(),
@@ -1020,7 +1019,7 @@ impl Tile {
     /// the key type needs an explicit match arm here.
     ///
     /// Drains `self` as a side effect (the column is left empty after the call).
-    pub fn transform_by_map(&mut self, map_keys: Tile, map_values: Tile) -> Tile {
+    pub(crate) fn transform_by_map(&mut self, map_keys: Tile, map_values: Tile) -> Tile {
         let indices: Vec<usize> = match (self, map_keys) {
             (Tile::Scalar(ColumnValue::UInts(v)), Tile::Scalar(ColumnValue::UInts(mk))) => {
                 let pos: HashMap<u64, usize> =
@@ -1080,7 +1079,7 @@ impl Tile {
     ///
     /// Delegates entirely to [`Tile::select_indices`], so `map` may be
     /// any `Tile` variant.  Drains `self` as a side effect.
-    pub fn transform_by_list(&mut self, map: Tile) -> Tile {
+    pub(crate) fn transform_by_list(&mut self, map: Tile) -> Tile {
         let Tile::Scalar(ColumnValue::UInts(v)) = self else {
             panic!("transform_by_list: input must be UInts, got {self:?}")
         };
@@ -1090,7 +1089,7 @@ impl Tile {
     }
 
     /// Returns the booleans if this Tile is a `Bools` column.
-    pub fn as_bools(&self) -> Option<&[bool]> {
+    pub(crate) fn as_bools(&self) -> Option<&[bool]> {
         if let Tile::Scalar(ColumnValue::Bools(b)) = self {
             Some(b)
         } else {

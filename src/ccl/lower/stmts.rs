@@ -5029,7 +5029,7 @@ fn collect_variant_arms(
 /// [`lower_type_application`] its head. `builtin_type_names_are_refused` iterates
 /// this slice, so the test cannot drift from it; nothing catches a constructor
 /// added to [`lower_type_application`] and omitted here.
-pub const RESERVED_TYPE_NAMES: &[&str] = &[
+pub(crate) const RESERVED_TYPE_NAMES: &[&str] = &[
     "Array",
     "Collection",
     "Context",
@@ -5050,7 +5050,7 @@ pub const RESERVED_TYPE_NAMES: &[&str] = &[
 /// The base types come from [`BaseType::from_keyword`], which is their single
 /// source; [`RESERVED_TYPE_NAMES`] carries the rest. An alias name and a built-in
 /// name therefore never both resolve.
-pub fn is_builtin_type_name(name: &str) -> bool {
+pub(crate) fn is_builtin_type_name(name: &str) -> bool {
     BaseType::from_keyword(name).is_some() || RESERVED_TYPE_NAMES.contains(&name)
 }
 

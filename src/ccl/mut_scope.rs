@@ -19,30 +19,30 @@ use crate::ccl::{Expr, Name, StorageKind, TypedBinding, TypedExprNode};
 
 /// The mutable variables in scope, by the binder that introduced them.
 #[derive(Clone, Default)]
-pub struct Muts {
+pub(crate) struct Muts {
     /// Whether a call can write each variable through a capture.
     vars: HashMap<Name, bool>,
 }
 
 impl Muts {
     /// No mutable variable.
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
     /// Whether `name` is a mutable variable in scope.
-    pub fn contains(&self, name: &Name) -> bool {
+    pub(crate) fn contains(&self, name: &Name) -> bool {
         self.vars.contains_key(name)
     }
 
     /// Mutable variables that an unresolved callback may write through captures.
-    pub fn captured_writers(&self) -> impl Iterator<Item = &Name> {
+    pub(crate) fn captured_writers(&self) -> impl Iterator<Item = &Name> {
         self.vars
             .iter()
             .filter_map(|(name, captured)| captured.then_some(name))
     }
 
-    pub fn can_be_written_by_capture(&self, name: &Name) -> bool {
+    pub(crate) fn can_be_written_by_capture(&self, name: &Name) -> bool {
         self.vars.get(name).copied().unwrap_or(false)
     }
 
@@ -72,7 +72,7 @@ impl Muts {
 /// Is `e` a bare reference to a mutable variable — the shape a borrowed argument
 /// requires (`src/ccl/design/mutability.md`, "A mutable variable read is an
 /// explicit operation")?
-pub fn is_mut_var(e: &Expr, muts: &Muts) -> bool {
+pub(crate) fn is_mut_var(e: &Expr, muts: &Muts) -> bool {
     matches!(&e.node, TypedExprNode::Var(name) if muts.contains(name))
 }
 
@@ -83,7 +83,7 @@ pub fn is_mut_var(e: &Expr, muts: &Muts) -> bool {
 /// The declared type is read the way `infer::emit`'s `emit_lambda` reads it:
 /// the annotation when there is one, and the binder's own slot otherwise
 /// (`crate::ccl::lower::functions`, `lower_params`, stamps both).
-pub fn is_mut_param(param: &TypedBinding) -> bool {
+pub(crate) fn is_mut_param(param: &TypedBinding) -> bool {
     let ty = param.annotation_ty().unwrap_or(&param.ty);
     ty.mut_value_type().is_some()
         || (param.parameter_mode == crate::ccl::place::ParameterMode::Borrow
@@ -98,7 +98,7 @@ pub fn is_mut_param(param: &TypedBinding) -> bool {
 /// Every mutable variable `e` binds: each [`TypedExprNode::MutDecl`] binder, and each `Lambda`
 /// parameter annotated `Mut(…)` ([`is_mut_param`]). Post-uniquify a name is bound once, so the
 /// set answers "is this `Var` a mutable variable?" anywhere in `e`, without walking scopes.
-pub fn bound_in(e: &Expr) -> Muts {
+pub(crate) fn bound_in(e: &Expr) -> Muts {
     fn go(e: &Expr, out: &mut Muts) {
         match &e.node {
             TypedExprNode::MutDecl {
@@ -127,14 +127,14 @@ pub fn bound_in(e: &Expr) -> Muts {
 }
 
 /// The mutable declaration's body has its variable in scope.
-pub fn with_storage(muts: &Muts, binding: &TypedBinding, storage: StorageKind) -> Muts {
+pub(crate) fn with_storage(muts: &Muts, binding: &TypedBinding, storage: StorageKind) -> Muts {
     let mut out = muts.clone();
     out.vars.insert(binding.name.clone(), storage.is_cell());
     out
 }
 
 /// A parameter scope: `muts` plus each borrowed mutable parameter, or `muts` itself when none is.
-pub fn under_params<'a>(muts: &'a Muts, params: &[TypedBinding]) -> Cow<'a, Muts> {
+pub(crate) fn under_params<'a>(muts: &'a Muts, params: &[TypedBinding]) -> Cow<'a, Muts> {
     if params.iter().any(is_mut_param) {
         Cow::Owned(muts.with_bindings(params.iter().filter(|p| is_mut_param(p))))
     } else {
@@ -145,7 +145,7 @@ pub fn under_params<'a>(muts: &'a Muts, params: &[TypedBinding]) -> Cow<'a, Muts
 /// Before inference, an ordinary call or an indirect reference write or loan
 /// may write captured cells. Primitive applications expose their operands and
 /// do not call a captured writer.
-pub fn may_write_captured(expr: &Expr) -> bool {
+pub(crate) fn may_write_captured(expr: &Expr) -> bool {
     if matches!(&expr.node, TypedExprNode::MutWrite { place, .. } | TypedExprNode::Borrow(place) if place.binding().is_none())
     {
         return true;

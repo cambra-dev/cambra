@@ -8856,7 +8856,7 @@ fn planned_entry_accesses(code: &str) -> Vec<Option<Type>> {
                 };
                 fields
                     .iter()
-                    .find(|(label, _)| label == cambra::ccl::F_ENTRY_ACCESSES)
+                    .find(|(label, _)| *label == cambra::ccl::F_ENTRY_ACCESSES)
                     .map(|(_, ty)| ty.clone())
             }));
         }

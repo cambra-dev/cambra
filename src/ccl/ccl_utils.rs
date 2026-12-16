@@ -22,7 +22,7 @@ use crate::ccl::{Duplicate, Ids};
 /// exactly where some path reaches it. Short-circuits a literal `true` path and skips a
 /// literal `false`, so a spine write folds to `true` (not `true or true or …`). `empty` is
 /// the value of an empty disjunction.
-pub fn disjoin(paths: impl IntoIterator<Item = Expr>, empty: bool, bool_ty: &Type) -> Expr {
+pub(crate) fn disjoin(paths: impl IntoIterator<Item = Expr>, empty: bool, bool_ty: &Type) -> Expr {
     let lit = |b: bool| Expr::new(TypedExprNode::Lit(Lit::Bool(b))).with_ty(bool_ty.clone());
     let mut acc: Option<Expr> = None;
     for p in paths {
@@ -250,12 +250,12 @@ pub(crate) fn writer_decision(
 /// Whether `label` names a tap of a [`writer_decision`]: any field but the two it builds from
 /// the writer's own operands, `writes` and `entry_accesses`.
 pub(crate) fn is_decision_tap(label: &Label) -> bool {
-    label != F_WRITES && label != F_ENTRY_ACCESSES
+    *label != F_WRITES && *label != F_ENTRY_ACCESSES
 }
 
 /// The type of field `field` of a writer decision's record type `decision_ty`, peeling its
 /// refinements ([`writer_decision`]).
-pub fn decision_field_ty(decision_ty: &Type, field: &Label) -> Type {
+pub(crate) fn decision_field_ty(decision_ty: &Type, field: &Label) -> Type {
     match decision_ty.peel_refinements() {
         Type::Record(fields) => fields
             .iter()
@@ -270,7 +270,7 @@ pub fn decision_field_ty(decision_ty: &Type, field: &Label) -> Type {
 /// The steps of a view of key `key`'s writes out of a decision history:
 /// ``.writes ≫ .𝑘 ≫ variant_project(`fired)``, which holds the value at the positions that
 /// write the key and drops the rest ([`writer_decision`]).
-pub fn write_view_steps(decision_ty: &Type, key: &Label, value_ty: &Type) -> Vec<Expr> {
+pub(crate) fn write_view_steps(decision_ty: &Type, key: &Label, value_ty: &Type) -> Vec<Expr> {
     let writes_ty = decision_field_ty(decision_ty, &F_WRITES);
     let tap_ty = tap_variant_ty(value_ty.clone());
     vec![
@@ -284,7 +284,7 @@ pub fn write_view_steps(decision_ty: &Type, key: &Label, value_ty: &Type) -> Vec
 ///
 /// Tag order is `fired`=0, `idle`=1 — the positions [`tap_fired`]/[`tap_idle`]
 /// inject and `body_decision_at` decodes.
-pub fn tap_variant_ty(value_ty: Type) -> Type {
+pub(crate) fn tap_variant_ty(value_ty: Type) -> Type {
     Type::variant(vec![
         (FieldKey::Name(V_FIRED), value_ty),
         (FieldKey::Name(V_IDLE), Type::Base(BaseType::Unit)),
@@ -294,7 +294,7 @@ pub fn tap_variant_ty(value_ty: Type) -> Type {
 /// `` `fired(value) `` — a tap carrying its fed value at `value_ty`, which `value` inhabits: a
 /// write states its variable's declared type and a feed its row type, either of which may be
 /// wider than the value's own type, refined by the values it was computed from.
-pub fn tap_fired(value: Expr, value_ty: Type) -> Expr {
+pub(crate) fn tap_fired(value: Expr, value_ty: Type) -> Expr {
     let ty = tap_variant_ty(value_ty.clone());
     let wrap = Expr::builtin(Builtin::VariantWrap(FieldKey::Name(V_FIRED)))
         .with_ty(Type::fun(value_ty, ty.clone()));
@@ -303,7 +303,7 @@ pub fn tap_fired(value: Expr, value_ty: Type) -> Expr {
 
 /// `` `idle `` — a tap that did not fire, at the fed value type `𝑉` the firing
 /// positions carry.
-pub fn tap_idle(value_ty: Type) -> Expr {
+pub(crate) fn tap_idle(value_ty: Type) -> Expr {
     let ty = tap_variant_ty(value_ty);
     let wrap = Expr::builtin(Builtin::VariantWrap(FieldKey::Name(V_IDLE)))
         .with_ty(Type::fun(Type::Base(BaseType::Unit), ty.clone()));
@@ -436,7 +436,7 @@ pub(crate) fn gate_values(
 /// One history has several spellings — the binding, the record field holding it, the
 /// tuple slot a causal accessor reads it from — and they have to agree, so they all say
 /// this rather than each reaching for [`Type::fun`].
-pub fn history_ty(domain_ty: &Type, value_ty: &Type) -> Type {
+pub(crate) fn history_ty(domain_ty: &Type, value_ty: &Type) -> Type {
     Type::data_fun(domain_ty.clone(), value_ty.clone())
 }
 
@@ -480,7 +480,7 @@ pub(crate) fn statement_tag_cases_to_guards(vars: &mut dyn Vars, expr: Expr) -> 
 /// domain a fanned-out conditional feed produces
 /// ([`crate::ccl::channelize`]). `` `idle `` positions drop out of the eliminated
 /// collection, so the `` `fired `` payload need answer nowhere else.
-pub fn fired_project(value_ty: Type) -> Expr {
+pub(crate) fn fired_project(value_ty: Type) -> Expr {
     let tap_ty = tap_variant_ty(value_ty.clone());
     Expr::builtin(Builtin::VariantProject(FieldKey::Name(V_FIRED)))
         .with_ty(Type::fun(tap_ty, value_ty))
@@ -2008,7 +2008,7 @@ pub(crate) fn debug_assert_no_iteration_markers_in_type(ty: &Type) {
     }
     fn go(ty: &Type) {
         if let Type::Refinement(_, refinements) = ty {
-            for r in refinements {
+            for r in refinements.iter() {
                 debug_assert!(
                     !expr_has_marker(&r.predicate),
                     "iteration/restrict marker leaked into a refinement predicate: {}",
@@ -2039,13 +2039,13 @@ pub(crate) fn debug_assert_no_iteration_markers(expr: &Expr) {
 
 /// Builds an application of a primitive combinator, setting the types based on
 /// the input expression's type and the provided output type.
-pub fn apply_primitive(expr: Expr, primitive: Builtin, output_ty: Type) -> Expr {
+pub(crate) fn apply_primitive(expr: Expr, primitive: Builtin, output_ty: Type) -> Expr {
     apply_function(expr, Expr::builtin(primitive), output_ty)
 }
 
 /// Builds an application of a function, setting the types based on the input
 /// expression's type and the provided output type.
-pub fn apply_function(expr: Expr, function: Expr, output_ty: Type) -> Expr {
+pub(crate) fn apply_function(expr: Expr, function: Expr, output_ty: Type) -> Expr {
     let expr_ty = expr.ty.clone();
     Expr::apply(
         expr,
@@ -2065,7 +2065,7 @@ pub fn apply_function(expr: Expr, function: Expr, output_ty: Type) -> Expr {
 /// Shared by [`crate::ccl::channelize`] (feed fan-out), [`crate::ccl::lambda_elim`]
 /// (value-`Case` compilation), and the transaction path walk — every conditional
 /// fan-out in the pipeline partitions its domain with the same encoding.
-pub fn synthesize_arm_predicate(guard: &Expr, prior: &[Expr]) -> Expr {
+pub(crate) fn synthesize_arm_predicate(guard: &Expr, prior: &[Expr]) -> Expr {
     let bool_ty = Type::Base(BaseType::Bool);
     let mut pred = guard.duplicate();
     for g in prior {
@@ -2097,7 +2097,7 @@ fn is_trailing_nested_case(b: &Branch) -> bool {
 /// The first-match encoding ([`synthesize_arm_predicate`]) composes the guards
 /// correctly across the flattened arms. Used by the C-form value-`Case` compilation
 /// ([`crate::ccl::lambda_elim`]) and conditional realization ([`crate::ccl::planning`]).
-pub fn flatten_trailing_value_case(mut branches: Vec<Branch>) -> Vec<Branch> {
+pub(crate) fn flatten_trailing_value_case(mut branches: Vec<Branch>) -> Vec<Branch> {
     while branches.last().is_some_and(is_trailing_nested_case) {
         let last = branches.pop().expect("checked non-empty via last()");
         if let TypedExprNode::Case {
@@ -2116,7 +2116,7 @@ pub fn flatten_trailing_value_case(mut branches: Vec<Branch>) -> Vec<Branch> {
 /// (`emit_compose`): a chain's domain is the head's domain, so the chain denotes
 /// a collection exactly when the head does. Mapping a function over a collection
 /// (`xs ≫ f`) leaves a collection; a chain of compute functions stays a compute function.
-pub fn typed_compose_in(vars: &mut dyn Vars, elts: Vec<Expr>) -> Expr {
+pub(crate) fn typed_compose_in(vars: &mut dyn Vars, elts: Vec<Expr>) -> Expr {
     let fun_kind = match &elts[0].ty {
         Type::Fun { fun_kind, .. } => fun_kind.clone(),
         _ => crate::ccl::ty::FunKind::Compute,
@@ -2127,7 +2127,7 @@ pub fn typed_compose_in(vars: &mut dyn Vars, elts: Vec<Expr>) -> Expr {
 
 /// [`typed_compose_in`] outside every typing run, through
 /// [`Closed`](crate::ccl::infer::solver::Closed).
-pub fn typed_compose(elts: Vec<Expr>) -> Expr {
+pub(crate) fn typed_compose(elts: Vec<Expr>) -> Expr {
     typed_compose_in(&mut Closed::default(), elts)
 }
 
@@ -2704,7 +2704,7 @@ pub(crate) fn compose_typed_or_hole(elts: Vec<Expr>) -> Expr {
 /// Returned expression has type `domain ⇒ Bool`.  Used by [`crate::ccl::planning`]
 /// when emitting `iterate(pred)` at an unrefined iteration site, and matched by
 /// op-conversion via [`is_trivially_true_predicate`] to skip the predicate's filter.
-pub fn trivially_true_predicate(domain: Type) -> Expr {
+pub(crate) fn trivially_true_predicate(domain: Type) -> Expr {
     let bool_ty = Type::Base(BaseType::Bool);
     let true_lit = Expr::lit(Lit::Bool(true)).with_ty(bool_ty.clone());
     apply_primitive(true_lit, Builtin::Const, Type::fun(domain, bool_ty))
@@ -2713,7 +2713,7 @@ pub fn trivially_true_predicate(domain: Type) -> Expr {
 /// Returns `true` if `expr` is the trivially-true predicate `true ▷ const`
 /// (the canonical predicate emitted at unrefined iteration sites by
 /// [`crate::ccl::planning`]).
-pub fn is_trivially_true_predicate(expr: &Expr) -> bool {
+pub(crate) fn is_trivially_true_predicate(expr: &Expr) -> bool {
     let TypedExprNode::Apply { argument, function } = &expr.node else {
         return false;
     };
@@ -2743,7 +2743,7 @@ pub fn is_trivially_true_predicate(expr: &Expr) -> bool {
 /// under [`crate::ccl::infer::typecheck`], so the symmetric
 /// `{D | p} ⤇ {D | p}` shape composes cleanly against either a refined
 /// or unrefined adjacent edge.
-pub fn make_iterate(predicate: Expr) -> Expr {
+pub(crate) fn make_iterate(predicate: Expr) -> Expr {
     let domain = predicate
         .ty
         .domain()
@@ -2791,13 +2791,13 @@ pub fn make_iterate(predicate: Expr) -> Expr {
 /// Chain-head iteration is the separate [`make_iterate`] form.
 ///
 /// [`typecheck`]: crate::ccl::infer::typecheck
-pub fn make_restrict_in(vars: &mut dyn Vars, predicate: Expr, upstream: Expr) -> Expr {
+pub(crate) fn make_restrict_in(vars: &mut dyn Vars, predicate: Expr, upstream: Expr) -> Expr {
     make_restrict_stating(vars, predicate.duplicate(), predicate, upstream)
 }
 
 /// [`make_restrict_in`] outside every typing run, through
 /// [`Closed`](crate::ccl::infer::solver::Closed).
-pub fn make_restrict(predicate: Expr, upstream: Expr) -> Expr {
+pub(crate) fn make_restrict(predicate: Expr, upstream: Expr) -> Expr {
     make_restrict_in(&mut Closed::default(), predicate, upstream)
 }
 
@@ -2806,7 +2806,7 @@ pub fn make_restrict(predicate: Expr, upstream: Expr) -> Expr {
 /// Planning applies a predicate it has planned and states it as compiled
 /// (`src/ccl/design/optimization.md`, "Planning a lifted term"). The two denote one function,
 /// so `stated` also supplies the domain.
-pub fn make_restrict_stating(
+pub(crate) fn make_restrict_stating(
     vars: &mut dyn Vars,
     stated: Expr,
     predicate: Expr,
@@ -2882,7 +2882,7 @@ pub fn make_restrict_stating(
 /// rather than replacing them; see there for how the rewrite is threaded down the
 /// combinator's function spine so the post-planning `typecheck` reconstructs it.
 /// No runtime node is added (the combinators are type-level).
-pub fn refine_extent(vars: &mut dyn Vars, morphism: Expr, bare_predicate: &Expr) -> Expr {
+pub(crate) fn refine_extent(vars: &mut dyn Vars, morphism: Expr, bare_predicate: &Expr) -> Expr {
     let Type::Fun {
         domain, codomain, ..
     } = &morphism.ty
@@ -2914,7 +2914,7 @@ pub fn refine_extent(vars: &mut dyn Vars, morphism: Expr, bare_predicate: &Expr)
 /// the new result must be threaded all the way down the spine, not just onto
 /// the outermost node — otherwise the post-planning `typecheck` sees an
 /// internally-inconsistent node it cannot reconstruct.
-pub fn set_codomain(vars: &mut dyn Vars, morphism: Expr, new_codomain: Type) -> Expr {
+pub(crate) fn set_codomain(vars: &mut dyn Vars, morphism: Expr, new_codomain: Type) -> Expr {
     let domain = morphism
         .ty
         .domain()
@@ -2926,7 +2926,7 @@ pub fn set_codomain(vars: &mut dyn Vars, morphism: Expr, new_codomain: Type) -> 
 /// Re-stamp a morphism's whole extent — domain and codomain — threading the new
 /// type down the combinator's function spine. See [`set_codomain`], which fixes
 /// the domain, and [`refine_extent`], which refines both.
-pub fn set_extent(
+pub(crate) fn set_extent(
     vars: &mut dyn Vars,
     mut morphism: Expr,
     domain: Type,
@@ -3182,7 +3182,7 @@ pub(crate) fn strip_refinements(ty: &Type) -> Type {
 /// element. This is the one shape a [`Refinement`] ever stores — a function `p`
 /// lives only in a *term* (an `Apply(p, Iterate/Restrict)` argument), never in a
 /// refinement type. `planning::fn_of_bare_predicate` is the inverse.
-pub fn bare_predicate_of_fn(base: &Type, predicate: Expr) -> Expr {
+pub(crate) fn bare_predicate_of_fn(base: &Type, predicate: Expr) -> Expr {
     let elem = Expr::var(Name::elem()).with_ty(base.clone());
     Expr::apply(elem, predicate).with_ty(Type::Base(BaseType::Bool))
 }
@@ -3204,7 +3204,7 @@ pub fn bare_predicate_of_fn(base: &Type, predicate: Expr) -> Expr {
 /// left the recorded type disagreeing with the post-pass typecheck's
 /// reconstruction (value-refinements ∪ target-refinements). Deriving both slots from
 /// the term repairs both at once.
-pub fn canonicalize_cast_types(vars: &mut dyn Vars, expr: &mut Expr) {
+pub(crate) fn canonicalize_cast_types(vars: &mut dyn Vars, expr: &mut Expr) {
     expr.walk_children_mut(|x| canonicalize_cast_types(vars, x));
     match &expr.node {
         TypedExprNode::Cast { .. } => {
@@ -3367,7 +3367,7 @@ pub(crate) fn refine_with(base: Type, predicate: &Expr) -> Type {
 ///
 /// [`is_trivially_true_predicate`] recognises the predicate *function*; a
 /// refinement stores it applied to the element binder, so it needs peeling first.
-pub fn is_trivially_true_bare_predicate(bare: &Expr) -> bool {
+pub(crate) fn is_trivially_true_bare_predicate(bare: &Expr) -> bool {
     matches!(&bare.node, TypedExprNode::Apply { argument, function }
         if matches!(&argument.node, TypedExprNode::Var(n) if n.is_elem())
             && is_trivially_true_predicate(function))
@@ -3375,7 +3375,7 @@ pub fn is_trivially_true_bare_predicate(bare: &Expr) -> bool {
 
 /// Is `bare` constant in the element, `__elem ▷ (𝑔 ▷ const)`? A domain refined by one keeps
 /// every element or none, which is how a branch condition restricts its collection.
-pub fn is_element_constant_bare_predicate(bare: &Expr) -> bool {
+pub(crate) fn is_element_constant_bare_predicate(bare: &Expr) -> bool {
     let TypedExprNode::Apply { argument, function } = &bare.node else {
         return false;
     };
@@ -3415,7 +3415,7 @@ pub fn refine_with_bare(base: Type, bare_predicate: &Expr) -> Type {
 /// return, `subst`'s inert-subtree and vacuous-predicate checks), so a type slot the walk
 /// did not read would be one those passes silently decline to rewrite: it reads every slot
 /// [`Expr::walk_type_slots`] does.
-pub fn count_free(name: &Name, expr: &Expr) -> usize {
+pub(crate) fn count_free(name: &Name, expr: &Expr) -> usize {
     crate::ccl::free_names::count(name, expr, crate::ccl::free_names::EVERY_READ)
 }
 
@@ -3424,7 +3424,7 @@ pub fn count_free(name: &Name, expr: &Expr) -> usize {
 ///
 /// Thin wrapper around [`count_free`]; see that function for the exact
 /// shadowing rules.
-pub fn is_free(name: &Name, expr: &Expr) -> bool {
+pub(crate) fn is_free(name: &Name, expr: &Expr) -> bool {
     count_free(name, expr) > 0
 }
 
@@ -3434,7 +3434,7 @@ pub fn is_free(name: &Name, expr: &Expr) -> bool {
 /// Every occurrence is free: a witness is bound by a Σ, which is a type, so nothing in a
 /// *term* binds one. A type slot that carries its own Σ is handled inside
 /// [`crate::ccl::ty::free_witness_refs`], which excludes what that Σ binds.
-pub fn free_witnesses(expr: &Expr) -> BTreeSet<crate::ccl::ty::WitnessId> {
+pub(crate) fn free_witnesses(expr: &Expr) -> BTreeSet<crate::ccl::ty::WitnessId> {
     fn go(e: &Expr, out: &mut BTreeSet<crate::ccl::ty::WitnessId>) {
         e.walk_type_slots(|ty| out.extend(crate::ccl::ty::free_witness_refs(ty, &[])));
         e.walk_children(|c| go(c, out));
@@ -3541,7 +3541,7 @@ fn base_at<'a>(base: &'a Type, path: &[ProjKey]) -> Option<&'a Type> {
 /// `|candidates| × |expr|`, worth 10–22% of whole-program compile time at the widths the
 /// mutability phases reach and growing with block length (see
 /// [`crate::ccl::subst::Subst::discharge_env_in_place`]).
-pub fn free_among<'a>(
+pub(crate) fn free_among<'a>(
     candidates: impl IntoIterator<Item = &'a Name>,
     expr: &Expr,
 ) -> BTreeSet<Name> {
@@ -3557,7 +3557,7 @@ pub fn free_among<'a>(
 /// body's type. The latter is the **Pi-const** case: the value is a `const` and
 /// the binder rides the type as a Pi binder (a dependent refinement), e.g. after
 /// pairing rewrites a partition predicate onto a pair domain.
-pub fn is_free_in_value(name: &Name, expr: &Expr) -> bool {
+pub(crate) fn is_free_in_value(name: &Name, expr: &Expr) -> bool {
     count_free_in_value(name, expr) > 0
 }
 
@@ -3571,14 +3571,14 @@ pub fn is_free_in_value(name: &Name, expr: &Expr) -> bool {
 /// establish by construction, and one whose violation is otherwise found much later —
 /// a reference that escaped its binder survives every typecheck and surfaces as an
 /// unrecognised variable in op-conversion.
-pub fn free_names_in_value(expr: &Expr) -> BTreeSet<Name> {
+pub(crate) fn free_names_in_value(expr: &Expr) -> BTreeSet<Name> {
     crate::ccl::free_names::names(expr, crate::ccl::free_names::VALUE_READS)
 }
 
 /// Whether a refinement on `ty` reads a name besides an element it refines, `__elem` or an outer
 /// one's `__elem^𝑛`: a domain that a binding outside it narrows, as a group's keys read the
 /// group's key, or a filter over a let-bound list reads the list.
-pub fn refinement_reads_its_scope(ty: &Type) -> bool {
+pub(crate) fn refinement_reads_its_scope(ty: &Type) -> bool {
     ty.refinements().iter().any(|r| {
         free_names(&r.predicate)
             .iter()
@@ -3603,14 +3603,14 @@ pub fn refinement_reads_its_scope(ty: &Type) -> bool {
 /// A predicate's element references are read as from outside its refinement, as
 /// [`count_free`] counts them: its own element is bound, and `__elem^𝑛` for `𝑛 > 0` is
 /// `__elem^(𝑛-1)` there.
-pub fn free_names(expr: &Expr) -> BTreeSet<Name> {
+pub(crate) fn free_names(expr: &Expr) -> BTreeSet<Name> {
     crate::ccl::free_names::names(expr, crate::ccl::free_names::EVERY_READ)
 }
 
 /// [`free_names`] without the names a `Feed`, `Define` or `MutWrite` writes: the variables
 /// `expr` reads. A projected write reads its root to retain the parts it does not replace;
 /// a whole write names its target without reading it.
-pub fn free_reads(expr: &Expr) -> BTreeSet<Name> {
+pub(crate) fn free_reads(expr: &Expr) -> BTreeSet<Name> {
     crate::ccl::free_names::names(
         expr,
         crate::ccl::free_names::Reads {
@@ -3641,7 +3641,7 @@ pub(crate) fn count_free_in_value(name: &Name, expr: &Expr) -> usize {
 /// An element reference is read as from where `ty` stands: inside a refinement in
 /// `ty`, `name = __elem^𝑛` is `__elem^(𝑛+1)`, so a predicate's own `__elem` is never
 /// free in `ty` and a nested `__elem^1` reads `__elem` free.
-pub fn is_free_in_type(name: &Name, ty: &Type) -> bool {
+pub(crate) fn is_free_in_type(name: &Name, ty: &Type) -> bool {
     crate::ccl::free_names::count_in_type(name, ty) > 0
 }
 
@@ -3664,12 +3664,12 @@ pub fn is_free_in_type(name: &Name, ty: &Type) -> bool {
 /// walks the type itself.
 /// See [`walk_refined_predicates_mut`] for the rebuilding variant used by
 /// [`crate::ccl::inline`].
-pub fn walk_refined_predicates<F>(ty: &Type, visited: &mut HashSet<PredicateId>, f: &mut F)
+pub(crate) fn walk_refined_predicates<F>(ty: &Type, visited: &mut HashSet<PredicateId>, f: &mut F)
 where
     F: FnMut(&Expr, &mut HashSet<PredicateId>),
 {
     if let Type::Refinement(_, refinements) = ty {
-        for refinement in refinements {
+        for refinement in refinements.iter() {
             if visited.insert(refinement.predicate_id()) {
                 f(&refinement.predicate, visited);
             }
@@ -3688,7 +3688,7 @@ where
 /// See `src/ccl/design/type-inference.md`, "Predicate memo contexts" and
 /// "Predicate rebuild completion". Default rebuilds freshen IDs; replacing mode
 /// has the stronger traversal obligation specified by [`Self::replacing`].
-pub struct PredMemo<C = ()>(Rc<RefCell<MemoStore<C>>>);
+pub(crate) struct PredMemo<C = ()>(Rc<RefCell<MemoStore<C>>>);
 
 impl<C> Clone for PredMemo<C> {
     /// Another handle on the *same* memo — not a copy of it.
@@ -3715,7 +3715,7 @@ impl<C> PredMemo<C> {
     /// the next pipeline boundary (`assert_unique_node_ids`). `uniquify` also checks ID
     /// preservation itself. The default mode derives each copy from its origin instead; see
     /// `src/ccl/design/provenance.md`, "Walking the ids".
-    pub fn replacing() -> Self {
+    pub(crate) fn replacing() -> Self {
         let m = Self::default();
         m.0.borrow_mut().replacing = true;
         m
@@ -3743,7 +3743,7 @@ impl<C> PredMemo<C> {
 /// Constraint emission uses it for per-occurrence obligations; see
 /// `src/ccl/design/type-inference.md`, "Predicate memo contexts".
 #[derive(Clone, Default)]
-pub struct TermMemo(PredMemo<()>);
+pub(crate) struct TermMemo(PredMemo<()>);
 
 /// The memo's actual storage, reached only through a handle.
 struct MemoStore<C> {
@@ -3777,7 +3777,7 @@ impl<C> MemoStore<C> {
 }
 
 impl<C: PartialEq + Clone> PredMemo<C> {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
@@ -3794,7 +3794,7 @@ impl<C: PartialEq + Clone> PredMemo<C> {
     /// TODO(discarded-copy): a no-change miss still clones before calling `f`.
     /// In deriving mode those copied nodes can leave unused provenance rows.
     /// See `src/ccl/design/type-inference.md`, "Predicate rebuild completion".
-    pub fn rebuild(
+    pub(crate) fn rebuild(
         &self,
         refinement: &mut (impl HeldTerm + ?Sized),
         context: &C,
@@ -3857,16 +3857,12 @@ impl<C: PartialEq + Clone> PredMemo<C> {
 }
 
 impl TermMemo {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Always run `f` on a copy, then install the first result for this origin.
     ///
     /// Ordinary callback return completes installation; unwinding does not.
     /// Later copies are discarded after their callbacks, retaining per-occurrence
     /// effects without splitting the shared allocation.
-    pub fn rebuild_always(&self, refinement: &mut impl HeldTerm, f: impl FnOnce(&mut Expr)) {
+    pub(crate) fn rebuild_always(&self, refinement: &mut impl HeldTerm, f: impl FnOnce(&mut Expr)) {
         let keepalive = Rc::clone(refinement.held());
         // Copy and rewrite under the memo's declared intent; see `rebuild`.
         let pred = if self.0.is_replacing() {
@@ -3943,10 +3939,11 @@ pub(crate) fn derivation_origin(solver: &Solver, predicate: &Rc<Expr>) -> Rc<Exp
 /// Visits all expression type slots and recursively visits predicate terms.
 /// Structural equality is not used for deduplication; distinct allocations can
 /// represent equal refinements. See `tests/it/predicate_sharing.rs`.
-pub fn reachable_refinements(expr: &Expr) -> Vec<Refinement> {
+#[cfg(test)]
+pub(crate) fn reachable_refinements(expr: &Expr) -> Vec<Refinement> {
     fn in_type(ty: &Type, out: &mut Vec<Refinement>, seen: &mut HashSet<PredicateId>) {
         if let Type::Refinement(_, refinements) = ty {
-            for r in refinements {
+            for r in refinements.iter() {
                 if seen.insert(r.predicate_id()) {
                     out.push(r.clone());
                     // A predicate's own subexpressions carry further refinements.
@@ -3972,7 +3969,8 @@ pub fn reachable_refinements(expr: &Expr) -> Vec<Refinement> {
 /// by a collapse elsewhere. Structural-equality tests check distinct allocations
 /// separately; see `src/ccl/design/type-inference.md`,
 /// "Sharing is an invariant, not an optimization detail".
-pub fn distinct_predicate_rcs(expr: &Expr) -> usize {
+#[cfg(test)]
+pub(crate) fn distinct_predicate_rcs(expr: &Expr) -> usize {
     reachable_refinements(expr).len()
 }
 
@@ -3982,7 +3980,7 @@ pub fn distinct_predicate_rcs(expr: &Expr) -> usize {
 ///
 /// Returns the combined rebuild change signals for fixpoint callers, subject to
 /// [`PredMemo::rebuild`]'s cache-hit behavior. Do not create a fresh memo per slot.
-pub fn walk_refined_predicates_mut<C, F>(
+pub(crate) fn walk_refined_predicates_mut<C, F>(
     ty: &mut Type,
     memo: &PredMemo<C>,
     context: &C,
@@ -4009,7 +4007,12 @@ where
 /// does: substituting a binder's definition, simplifying, eliminating lambdas. A rewrite that
 /// changes a sum's type (erasing a determined `box`) takes the refinement-only walk and
 /// replaces the projection whole.
-pub fn walk_held_terms_mut<C, F>(ty: &mut Type, memo: &PredMemo<C>, context: &C, f: &mut F) -> bool
+pub(crate) fn walk_held_terms_mut<C, F>(
+    ty: &mut Type,
+    memo: &PredMemo<C>,
+    context: &C,
+    f: &mut F,
+) -> bool
 where
     C: PartialEq + Clone,
     F: FnMut(&mut Expr, &PredMemo<C>) -> bool,

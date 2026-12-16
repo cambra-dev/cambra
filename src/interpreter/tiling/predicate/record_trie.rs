@@ -458,7 +458,7 @@ impl Field {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RecordTrie {
+pub(crate) struct RecordTrie {
     fields: Arc<[Field]>,
     root: Node,
 }

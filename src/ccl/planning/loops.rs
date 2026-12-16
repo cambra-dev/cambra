@@ -178,7 +178,7 @@ fn fired_value_ty(ty: &Type) -> Type {
     match ty.peel_refinements() {
         Type::Variant(tags, _) => tags
             .iter()
-            .find(|(k, _)| matches!(k, crate::ccl::FieldKey::Name(n) if n == crate::ccl::V_FIRED))
+            .find(|(k, _)| matches!(k, crate::ccl::FieldKey::Name(n) if *n == crate::ccl::V_FIRED))
             .map(|(_, v)| v.clone())
             .unwrap_or_else(|| panic!("letrec recognition: a write is fired or idle: {ty}")),
         other => panic!("letrec recognition: a write is fired or idle: {other}"),
@@ -1506,7 +1506,7 @@ fn recognize_group(h: TypedBinding, def: Expr, letrec_body: Expr) -> Expr {
     // recurrence's own type declares it writes — rather than off the snapshot reads, of
     // which a constant decision makes none.
     let Some((_, Type::Record(write_field_tys))) =
-        payload_field_tys.iter().find(|(n, _)| n == F_WRITES)
+        payload_field_tys.iter().find(|(n, _)| *n == F_WRITES)
     else {
         panic!("letrec recognition: a decision carries a `writes` record: {payload_ty}");
     };
@@ -2015,7 +2015,7 @@ fn peel_view_steps(e: &Expr, h: &Name) -> Option<Vec<Expr>> {
 fn history_read_replacement(steps: &[Expr], reads: &HistReads<'_>) -> Option<(Expr, usize)> {
     let hist_ty = reads.hist_ty;
     match steps {
-        [first, second, third, ..] if matches!(&first.node, TypedExprNode::Proj(ProjKey::Field(f)) if f == F_WRITES) =>
+        [first, second, third, ..] if matches!(&first.node, TypedExprNode::Proj(ProjKey::Field(f)) if *f == F_WRITES) =>
         {
             let TypedExprNode::Proj(ProjKey::Field(acc)) = &second.node else {
                 return None;

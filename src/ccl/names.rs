@@ -82,7 +82,7 @@ impl fmt::Debug for Uid {
 /// A name carrying semantics beyond "a binder." Each variant has a canonical
 /// spelling and is constructed only through its dedicated [`Name`] constructor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ReservedName {
+pub(crate) enum ReservedName {
     /// A reference to a refinement's element, spelled `__elem`, indexed by the refinements
     /// crossed: `Elem(0)` is the element of the refinement whose predicate holds the
     /// reference, `Elem(n)` the element of the refinement `n` further out. One shared name
@@ -93,9 +93,9 @@ pub enum ReservedName {
 
 impl ReservedName {
     /// The canonical source-disjoint spelling.
-    pub fn spelling(self) -> &'static str {
+    pub(crate) fn spelling(self) -> &'static str {
         match self {
-            ReservedName::Elem(_) => "__elem",
+            ReservedName::Elem(_) => crate::ccl::REFINEMENT_BINDER,
         }
     }
 }
@@ -220,7 +220,7 @@ impl PiRef {
     /// reference a conversion mints carries the binder it abstracted
     /// ([`Name::pi_bound`]), so this is for a test naming a reference directly, and
     /// what it exercises is that the spelling decides nothing.
-    pub fn bare(index: u32) -> Self {
+    pub(crate) fn bare(index: u32) -> Self {
         PiRef {
             index,
             component: None,
@@ -257,7 +257,7 @@ impl std::hash::Hash for PiRef {
 
 /// The metadata of a [`Name::Unique`] beyond its spelling.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct UniqueMeta {
+pub(crate) struct UniqueMeta {
     /// The imported module or the run whose top-level member it binds, and `None`
     /// for any other binder: a local, or a member of the root (`docs/modules.md`,
     /// "Names carry their home").
@@ -270,7 +270,7 @@ pub struct UniqueMeta {
 /// Where a module's top-level member lives (`docs/modules.md`, "Names carry
 /// their home").
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Home {
+pub(crate) enum Home {
     /// The shared import of an imported module.
     Import(SharedImport),
     /// A run a `run` statement declares, by its run path.
@@ -289,7 +289,7 @@ impl fmt::Display for Home {
 /// The shared import of an imported module: one per module and distinct set of
 /// arguments its imports pass (`docs/chl-spec.md`, "9.2 Imports").
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SharedImport {
+pub(crate) struct SharedImport {
     pub module: ModulePath,
     /// Each argument, by its parameter, in parameter-name order.
     pub arguments: Arc<[(SmolStr, KeyArgument)]>,
@@ -298,7 +298,7 @@ pub struct SharedImport {
 /// An argument an import passes, as its shared import's key holds it: a constant
 /// (`docs/chl-spec.md`, "9.2 Imports").
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum KeyArgument {
+pub(crate) enum KeyArgument {
     Lit(Lit),
     /// An import name, passed as a value of its Module type: the shared import it
     /// reaches.
@@ -317,7 +317,7 @@ pub enum KeyArgument {
 /// [`TypeKeys`] gives, which is one compilation's. The type itself stays out of the key,
 /// since a [`Name`]'s home holds the key and a type is neither `Send` nor `Sync`.
 #[derive(Clone, Debug)]
-pub struct TypeKey {
+pub(crate) struct TypeKey {
     id: u32,
     written: SmolStr,
 }
@@ -359,11 +359,11 @@ impl Ord for TypeKey {
 /// The keys of the type arguments one compilation's imports pass, one per canonical type
 /// ([`TypeKey`]).
 #[derive(Default)]
-pub struct TypeKeys(std::collections::HashMap<Type, TypeKey>);
+pub(crate) struct TypeKeys(std::collections::HashMap<Type, TypeKey>);
 
 impl TypeKeys {
     /// The key of the type argument `ty`, which equal types written differently share.
-    pub fn key(&mut self, ty: &Type) -> TypeKey {
+    pub(crate) fn key(&mut self, ty: &Type) -> TypeKey {
         let canonical = ty.canonical();
         let id = u32::try_from(self.0.len()).expect("fewer than 2^32 type arguments");
         self.0
@@ -379,7 +379,7 @@ impl TypeKeys {
 impl SharedImport {
     /// The shared import an import of `module` with no arguments reaches.
     #[cfg(test)]
-    pub fn of(module: ModulePath) -> Self {
+    pub(crate) fn of(module: ModulePath) -> Self {
         SharedImport {
             module,
             arguments: Arc::new([]),
@@ -418,21 +418,21 @@ impl fmt::Display for SharedImport {
 /// The run names from the root to a run, `eu` or `eu::inv`
 /// (`docs/chl-spec.md`, "9.1 Vocabulary"). The root's run path is empty.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RunPath(Arc<[SmolStr]>);
+pub(crate) struct RunPath(Arc<[SmolStr]>);
 
 impl RunPath {
     /// The run path of the run `name` that the run at `self` declares.
-    pub fn child(&self, name: impl Into<SmolStr>) -> RunPath {
+    pub(crate) fn child(&self, name: impl Into<SmolStr>) -> RunPath {
         RunPath(self.0.iter().cloned().chain([name.into()]).collect())
     }
 
     /// The run's own name, the path's last segment, or `None` for the root.
-    pub fn last(&self) -> Option<&SmolStr> {
+    pub(crate) fn last(&self) -> Option<&SmolStr> {
         self.0.last()
     }
 
     /// Whether this is `outer` or a run `outer` declares, directly or through other runs.
-    pub fn is_within(&self, outer: &RunPath) -> bool {
+    pub(crate) fn is_within(&self, outer: &RunPath) -> bool {
         self.0.starts_with(&outer.0)
     }
 }
@@ -515,7 +515,7 @@ impl Name {
 
     /// [`Name::fresh`] for a binder whose home is `home`: the top-level member
     /// `base` of an imported module or a run.
-    pub fn fresh_in(base: impl Into<SmolStr>, home: Option<Arc<Home>>) -> Self {
+    pub(crate) fn fresh_in(base: impl Into<SmolStr>, home: Option<Arc<Home>>) -> Self {
         Name::Unique {
             base: base.into(),
             uid: Uid::fresh(),
@@ -569,7 +569,7 @@ impl Name {
     /// re-mints a binder it copies or renames gives the copy, so the copy keeps
     /// its display and its [`field_key`](Self::field_key). A synthetic binder's copy is
     /// synthetic of the same kind.
-    pub fn fresh_like(name: &Name) -> Self {
+    pub(crate) fn fresh_like(name: &Name) -> Self {
         match name {
             Name::Unique { base, meta, .. } => Name::Unique {
                 base: base.clone(),
@@ -583,7 +583,7 @@ impl Name {
 
     /// The imported module or run whose top-level member this binds, if it
     /// binds one.
-    pub fn home(&self) -> Option<&Home> {
+    pub(crate) fn home(&self) -> Option<&Home> {
         match self {
             Name::Unique {
                 meta: Some(meta), ..
@@ -596,7 +596,7 @@ impl Name {
     /// a binder to where a copy of it may already be bound. A synthetic binder keeps its kind,
     /// which later rules read ([`Self::is_anf_temp`]), a uniquified one keeps its home
     /// ([`Self::fresh_like`]), and a raw one becomes a uniquified binder of its spelling.
-    pub fn refreshed(&self) -> Self {
+    pub(crate) fn refreshed(&self) -> Self {
         match self {
             Name::Raw(_) | Name::Unique { .. } => Self::fresh_like(self),
             Name::Synthetic { kind, .. } => Self::synthetic(kind.clone()),
@@ -614,7 +614,7 @@ impl Name {
 
     /// The element of the refinement `up` refinements out from the one whose predicate holds
     /// the reference.
-    pub fn elem_at(up: u32) -> Self {
+    pub(crate) fn elem_at(up: u32) -> Self {
         Name::Reserved(ReservedName::Elem(up))
     }
 
@@ -628,60 +628,61 @@ impl Name {
     }
 
     /// The tupled binder merging `λx→λy→…` (lambda elimination).
-    pub fn pair() -> Self {
+    pub(crate) fn pair() -> Self {
         Self::synthetic(SyntheticKind::Pair)
     }
 
     /// A monomorphization specialization of the generalized `let` bound to
     /// `source` — its name rides on the `kind` as provenance.
-    pub fn mono(source: Name) -> Self {
+    pub(crate) fn mono(source: Name) -> Self {
         Self::synthetic(SyntheticKind::Mono(Box::new(source)))
     }
 
     /// A lambda/binding floated out during channelization.
-    pub fn floated() -> Self {
+    #[cfg(test)]
+    pub(crate) fn floated() -> Self {
         Self::synthetic(SyntheticKind::FloatedDefer)
     }
 
     /// The solver's fresh dependent-application binder
     /// (`(__arg: d) ⇒ result`, discharged to the argument), carrying the variable
     /// passed for it where the argument is one.
-    pub fn solver_arg(passed: Option<&Name>) -> Self {
+    pub(crate) fn solver_arg(passed: Option<&Name>) -> Self {
         Self::synthetic(SyntheticKind::SolverArg(passed.cloned().map(Box::new)))
     }
 
     /// A-normalization's fresh binder for a compound sub-expression hoisted
     /// out of a position ANF requires be atomic.
-    pub fn anf_temp() -> Self {
+    pub(crate) fn anf_temp() -> Self {
         Self::synthetic(SyntheticKind::AnfTemp)
     }
 
     /// A fresh binder for the outer index position of a comprehension's
     /// encoding ([`crate::ccl::comprehension`]).
-    pub fn iter_record() -> Self {
+    pub(crate) fn iter_record() -> Self {
         Self::synthetic(SyntheticKind::IterRecord)
     }
 
     /// The binder naming the value a block's mutable-variable reads denote over
     /// one segment ([`crate::ccl::mut_read`]).
-    pub fn mut_read() -> Self {
+    pub(crate) fn mut_read() -> Self {
         Self::synthetic(SyntheticKind::MutRead)
     }
 
     /// The binder for a lambda's result under a barrier-variable annotation
     /// ([`crate::ccl::opaque_output`]).
-    pub fn output() -> Self {
+    pub(crate) fn output() -> Self {
         Self::synthetic(SyntheticKind::Output)
     }
 
     /// A written result annotation after inference has checked its value-read semantics.
-    pub fn written_output() -> Self {
+    pub(crate) fn written_output() -> Self {
         Self::synthetic(SyntheticKind::WrittenOutput)
     }
 
     /// Is this a binder [`crate::ccl::anf`] minted for a hoisted
     /// sub-expression?
-    pub fn is_anf_temp(&self) -> bool {
+    pub(crate) fn is_anf_temp(&self) -> bool {
         matches!(
             self,
             Name::Synthetic {
@@ -695,7 +696,7 @@ impl Name {
     ///
     /// Asked by [`crate::ccl::mut_read::unbind`], which substitutes one back
     /// past the write that ended its segment.
-    pub fn is_mut_read(&self) -> bool {
+    pub(crate) fn is_mut_read(&self) -> bool {
         matches!(
             self,
             Name::Synthetic {
@@ -709,12 +710,12 @@ impl Name {
     ///
     /// Asked by [`crate::ccl::opaque_output::output_body`].
     /// The variable exception elimination gives a loop whose body may raise.
-    pub fn exception_loop() -> Self {
+    pub(crate) fn exception_loop() -> Self {
         Self::synthetic(SyntheticKind::ExceptionLoop)
     }
 
     /// Is this the variable exception elimination gives a loop whose body may raise?
-    pub fn is_exception_loop(&self) -> bool {
+    pub(crate) fn is_exception_loop(&self) -> bool {
         matches!(
             self,
             Name::Synthetic {
@@ -724,7 +725,7 @@ impl Name {
         )
     }
 
-    pub fn is_output(&self) -> bool {
+    pub(crate) fn is_output(&self) -> bool {
         matches!(
             self,
             Name::Synthetic {
@@ -736,13 +737,13 @@ impl Name {
 
     /// A binder for one component of a split product (the inliner's
     /// `SyntheticKind::Component`).
-    pub fn component() -> Self {
+    pub(crate) fn component() -> Self {
         Self::synthetic(SyntheticKind::Component)
     }
 
     /// The variable a `match`'s scrutinee is bound to in lambda elimination
     /// ([`SyntheticKind::Scrutinee`]).
-    pub fn scrutinee() -> Self {
+    pub(crate) fn scrutinee() -> Self {
         Self::synthetic(SyntheticKind::Scrutinee)
     }
 
@@ -758,7 +759,7 @@ impl Name {
     /// alone — a test naming a reference directly. The assertion holds that:
     /// a caller wanting the index wants [`Display`](fmt::Display) (`#0`), which
     /// needs a formatter and so cannot be answered here.
-    pub fn base(&self) -> &str {
+    pub(crate) fn base(&self) -> &str {
         match self {
             Name::Raw(s) => s,
             Name::Unique { base, .. } => base,
@@ -786,7 +787,7 @@ impl Name {
     /// double-underscore name ([`source_spelling`](Self::source_spelling)), so
     /// minting into that namespace rules the collision out rather than checking
     /// for it.
-    pub fn defer_tap_field(&self, index: usize) -> crate::ccl::Label {
+    pub(crate) fn defer_tap_field(&self, index: usize) -> crate::ccl::Label {
         crate::ccl::Label::new(format!("__to_{}_{}", self.base(), index))
     }
 
@@ -802,7 +803,7 @@ impl Name {
     /// ([`crate::inspector_model`]'s binder sites) and a binding whose name can
     /// address state across a version swap
     /// ([`VarPath`](crate::interpreter::operator_conversion::VarPath)).
-    pub fn source_spelling(&self) -> Option<&str> {
+    pub(crate) fn source_spelling(&self) -> Option<&str> {
         match self {
             Name::Unique { base, .. } if !base.starts_with("__") => Some(base),
             _ => None,
@@ -841,7 +842,7 @@ impl Name {
 
     /// A fresh binder whose [`Self::field_key`] is `label`: one spelled as the label,
     /// homed in the label's run or shared import when it has one.
-    pub fn fresh_for_field(label: &crate::ccl::Label) -> Self {
+    pub(crate) fn fresh_for_field(label: &crate::ccl::Label) -> Self {
         let home = label
             .run()
             .map(|run| Home::Run(run.clone()))
@@ -852,17 +853,17 @@ impl Name {
 
     /// Is this a raw (un-uniquified) lowering name? The "still needs minting"
     /// sentinel uniquification keys on.
-    pub fn is_raw(&self) -> bool {
+    pub(crate) fn is_raw(&self) -> bool {
         matches!(self, Name::Raw(_))
     }
 
     /// Is this the element of the refinement whose predicate holds it?
-    pub fn is_elem(&self) -> bool {
+    pub(crate) fn is_elem(&self) -> bool {
         self.elem_index() == Some(0)
     }
 
     /// The refinements crossed to the element this reads, if it reads one.
-    pub fn elem_index(&self) -> Option<u32> {
+    pub(crate) fn elem_index(&self) -> Option<u32> {
         match self {
             Name::Reserved(ReservedName::Elem(up)) => Some(*up),
             _ => None,
@@ -872,7 +873,7 @@ impl Name {
     /// A reference to the enclosing function `index` crossings out, spelled by
     /// `binder` — what [`crate::ccl::subst::close_pi_binder`] mints when it
     /// abstracts `binder`.
-    pub fn pi_bound(index: u32, binder: &Name) -> Self {
+    pub(crate) fn pi_bound(index: u32, binder: &Name) -> Self {
         Name::PiBound(PiRef {
             index,
             component: None,
@@ -882,7 +883,7 @@ impl Name {
 
     /// A reference to component `component` of the input of the function `index` crossings
     /// out, a `FunBinder::Parameters` naming it `binder`.
-    pub fn pi_component(index: u32, component: u32, binder: &Name) -> Self {
+    pub(crate) fn pi_component(index: u32, component: u32, binder: &Name) -> Self {
         Name::PiBound(PiRef {
             index,
             component: Some(component),
@@ -892,12 +893,12 @@ impl Name {
 
     /// [`pi_bound`](Self::pi_bound) with no spelling — for a site holding no
     /// binder to read one off. Equal to any `PiBound` at the same index.
-    pub fn pi_bound_bare(index: u32) -> Self {
+    pub(crate) fn pi_bound_bare(index: u32) -> Self {
         Name::PiBound(PiRef::bare(index))
     }
 
     /// The de Bruijn index if this is a [`Name::PiBound`] reference.
-    pub fn pi_bound_index(&self) -> Option<u32> {
+    pub(crate) fn pi_bound_index(&self) -> Option<u32> {
         match self {
             Name::PiBound(r) => Some(r.index),
             _ => None,
@@ -905,7 +906,7 @@ impl Name {
     }
 
     /// The component a [`Name::PiBound`] reference reads, if it reads one.
-    pub fn pi_bound_component(&self) -> Option<u32> {
+    pub(crate) fn pi_bound_component(&self) -> Option<u32> {
         match self {
             Name::PiBound(r) => r.component,
             _ => None,
@@ -915,7 +916,7 @@ impl Name {
     /// Is this the tupled binder lambda elimination mints ([`SyntheticKind::Pair`])?
     /// Used to assert that this `Uid::fresh()`-minted binder never survives into
     /// an equality-compared predicate *term* (see [`crate::ccl::planning`]).
-    pub fn is_synthetic_pair(&self) -> bool {
+    pub(crate) fn is_synthetic_pair(&self) -> bool {
         matches!(
             self,
             Name::Synthetic {
@@ -987,16 +988,16 @@ impl fmt::Display for Name {
 /// The empty name spells nothing. It is what a module's own Module-typed
 /// parameter's entries are spelled under (`Qualifier::view_base`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
-pub struct QualifiedName(Vec<SmolStr>);
+pub(crate) struct QualifiedName(Vec<SmolStr>);
 
 impl QualifiedName {
     /// The spelling of the name `name` alone.
-    pub fn new(name: impl Into<SmolStr>) -> Self {
+    pub(crate) fn new(name: impl Into<SmolStr>) -> Self {
         QualifiedName(vec![name.into()])
     }
 
     /// `q` as written.
-    pub fn of(q: &ParserQualifiedName) -> Self {
+    pub(crate) fn of(q: &ParserQualifiedName) -> Self {
         QualifiedName(
             q.qualifier
                 .iter()
@@ -1008,14 +1009,14 @@ impl QualifiedName {
 
     /// The spelling of `name` through this one: `cart` and `total` spell
     /// `cart::total`.
-    pub fn child(&self, name: impl Into<SmolStr>) -> Self {
+    pub(crate) fn child(&self, name: impl Into<SmolStr>) -> Self {
         let mut segments = self.0.clone();
         segments.push(name.into());
         QualifiedName(segments)
     }
 
     /// The spelling of `segments`, as written.
-    pub fn of_segments(segments: &[Spanned<SmolStr>]) -> Self {
+    pub(crate) fn of_segments(segments: &[Spanned<SmolStr>]) -> Self {
         QualifiedName(
             segments
                 .iter()
@@ -1026,41 +1027,41 @@ impl QualifiedName {
 
     /// This spelling without the segments of `prefix` before it, if it starts
     /// with them and has more: `c::count` under `c` is `count`.
-    pub fn strip_prefix(&self, prefix: &QualifiedName) -> Option<QualifiedName> {
+    pub(crate) fn strip_prefix(&self, prefix: &QualifiedName) -> Option<QualifiedName> {
         let rest = self.0.strip_prefix(prefix.0.as_slice())?;
         (!rest.is_empty()).then(|| QualifiedName(rest.to_vec()))
     }
 
     /// The first segment, and the spelling of the rest, empty for one segment.
-    pub fn split_first(&self) -> Option<(&SmolStr, QualifiedName)> {
+    pub(crate) fn split_first(&self) -> Option<(&SmolStr, QualifiedName)> {
         let (first, rest) = self.0.split_first()?;
         Some((first, QualifiedName(rest.to_vec())))
     }
 
     /// Whether it has no segment: the prefix of a spelling a module writes
     /// alone.
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
     /// `rest` spelled through this one.
-    pub fn then(&self, rest: &QualifiedName) -> Self {
+    pub(crate) fn then(&self, rest: &QualifiedName) -> Self {
         QualifiedName(self.0.iter().chain(&rest.0).cloned().collect())
     }
 
     /// Its segments, outermost qualifier first.
-    pub fn segments(&self) -> &[SmolStr] {
+    pub(crate) fn segments(&self) -> &[SmolStr] {
         &self.0
     }
 
     /// The raw name a reference with this spelling lowers to.
-    pub fn raw(&self) -> Name {
+    pub(crate) fn raw(&self) -> Name {
         Name::raw(self.to_string())
     }
 
     /// The raw name `raw`, written in the module this spelling reaches, as a
     /// raw name spelled through this one: `m` and `limit` give `m::limit`.
-    pub fn qualify(&self, raw: &str) -> Name {
+    pub(crate) fn qualify(&self, raw: &str) -> Name {
         Name::raw(format!("{self}::{raw}"))
     }
 }

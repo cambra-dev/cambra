@@ -41,7 +41,7 @@ use crate::util::cyclic_components;
 /// bindings' bodies leads back to the start without ever passing through a
 /// `get_prev_*` guard, so the group has no well-founded solution.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LetRecCausalityError {
+pub(crate) struct LetRecCausalityError {
     /// The binding names on the cycle, in group declaration order. A
     /// single name is a non-causal self-reference.
     pub cycle: Vec<Name>,
@@ -73,7 +73,7 @@ fn is_causal_builtin(b: &Builtin) -> bool {
 /// recurrent state. A guard-free group is a channel cluster, which `channelize` emits. A guard
 /// inside a nested `LetRec` is that group's own: a channel fed a value a loop computes holds
 /// the loop's group in its definition and is still a channel cluster.
-pub fn group_has_causal(bindings: &[(TypedBinding, TypedExpr)]) -> bool {
+pub(crate) fn group_has_causal(bindings: &[(TypedBinding, TypedExpr)]) -> bool {
     fn uses_causal(e: &TypedExpr) -> bool {
         match &e.node {
             TypedExprNode::Builtin(b) => is_causal_builtin(b),
@@ -93,7 +93,7 @@ pub fn group_has_causal(bindings: &[(TypedBinding, TypedExpr)]) -> bool {
 /// (respecting binder shadowing); type-slot refinement predicates do not
 /// participate — the reference graph tracks evaluation dependencies, which
 /// live in the term.
-pub fn check_letrec_causal(
+pub(crate) fn check_letrec_causal(
     bindings: &[(TypedBinding, TypedExpr)],
 ) -> Result<(), Vec<LetRecCausalityError>> {
     let index_of: HashMap<&Name, usize> = bindings

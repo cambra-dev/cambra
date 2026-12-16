@@ -278,7 +278,7 @@ pub(crate) fn check_sink(code: &str, expected: &str) {
 /// Check that the compiler produces an expected error on a program.
 /// Use this for negative tests and for program features that have
 /// only been partially implemented.
-pub fn check_compile_error(code: &str, needle: &str) {
+pub(super) fn check_compile_error(code: &str, needle: &str) {
     let msg = compile_panic(code);
     assert!(
         msg.contains(needle),
@@ -287,7 +287,7 @@ pub fn check_compile_error(code: &str, needle: &str) {
 }
 
 /// What the compiler panics with on `code`: a rendered compile error, or a pass's own panic.
-pub fn compile_panic(code: &str) -> String {
+pub(super) fn compile_panic(code: &str) -> String {
     match panic::catch_unwind(AssertUnwindSafe(|| run_pipeline(code))) {
         Ok(_) => panic!("expected compile_program to panic; program ran to completion"),
         Err(payload) => panic_message(&*payload),

@@ -193,7 +193,7 @@ fn send_response(
 // ---------------------------------------------------------------------------
 
 /// What the dispatcher thread sends a route.
-pub enum RouteMessage {
+pub(crate) enum RouteMessage {
     /// A request for the route, with its body read off.
     Request(Value, Box<tiny_http::Request>),
     /// The dispatcher stopped for a reason other than the program releasing the port, so no
@@ -231,7 +231,7 @@ struct RouteTable {
 /// long as some version of it binds a route there; dropping the last handle closes the
 /// socket rather than leaving the address answering 404 forever (see
 /// [`SourceSinkRegistry`](crate::ccl::context::SourceSinkRegistry)).
-pub struct SharedHttpServer {
+pub(crate) struct SharedHttpServer {
     /// The routing table, behind a `Mutex` so that routes can be registered after the
     /// dispatcher thread is running.
     routes: RouteMap,
@@ -256,7 +256,7 @@ impl SharedHttpServer {
     /// Binding before the spawn means a port-in-use or permission error is
     /// returned immediately at construction rather than causing a silent hang
     /// after the program appears to start successfully.
-    pub fn new(port: u16) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+    pub(crate) fn new(port: u16) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let server = Arc::new(Server::http(format!("0.0.0.0:{port}"))?);
         debug!("HTTP server listening on 0.0.0.0:{port}");
 
@@ -363,7 +363,7 @@ impl SharedHttpServer {
     /// Each request matching the route arrives on the returned channel as a
     /// [`RouteMessage::Request`]. A route registered after the dispatcher failed receives that
     /// failure at once.
-    pub fn register(&self, method: String, path: String) -> Receiver<RouteMessage> {
+    pub(crate) fn register(&self, method: String, path: String) -> Receiver<RouteMessage> {
         debug_assert_eq!(
             route_path(&path).as_deref(),
             Ok(path.as_str()),
@@ -400,7 +400,7 @@ impl SharedHttpServer {
     /// stops the scheduler polling the route's source in the same step, as
     /// [`GlobalContext::retire_routes_absent_from`](crate::ccl::context::GlobalContext::retire_routes_absent_from)
     /// does.
-    pub fn unregister(&self, method: &str, path: &str) {
+    pub(crate) fn unregister(&self, method: &str, path: &str) {
         self.routes
             .lock()
             .unwrap()
@@ -430,12 +430,12 @@ impl SharedHttpServer {
 /// It answers the type questions lowering and inference put to a source and nothing else, which
 /// is all a compile that stops above operator conversion asks. Reaching a runtime method means one
 /// escaped into an operator graph, so each is [`unreachable`].
-pub struct UnopenedRoute {
+pub(crate) struct UnopenedRoute {
     id: String,
 }
 
 impl UnopenedRoute {
-    pub fn new(id: String) -> Self {
+    pub(crate) fn new(id: String) -> Self {
         Self { id }
     }
 }
@@ -494,7 +494,7 @@ impl DataSourceDomainExtentImpl for UnopenedRoute {
 
 /// The reply sink of an [`UnopenedRoute`]. Dispatching to it would mean a version
 /// nobody installed answering a request.
-pub struct UnopenedRouteSink;
+pub(crate) struct UnopenedRouteSink;
 
 impl DataSink for UnopenedRouteSink {
     fn process(&self, _tile: &Tile) {
@@ -577,7 +577,7 @@ impl Drop for ReportPanic {
 /// `tests/it/reserve_port.rs` pins: were it to lapse, this allocator would go back
 /// to handing one port to two callers, and the flakiness would return unchanged.
 #[cfg(test)]
-pub fn reserve_test_port() -> u16 {
+pub(crate) fn reserve_test_port() -> u16 {
     use std::{fs::File, net::TcpListener, sync::Mutex};
 
     /// Below the lowest `ip_local_port_range` floor in practice (32768 on
@@ -642,7 +642,7 @@ pub fn reserve_test_port() -> u16 {
 ///
 /// Holds the live `tiny_http::Request` objects (one per pending request) until
 /// the CCL program produces a response for them.
-pub struct HttpServerSharedState {
+pub(crate) struct HttpServerSharedState {
     /// Map from request index to the still-open `tiny_http::Request`.
     // shared-state-ok: the external-world boundary, where side effects live by
     // design. It holds the *socket* a request arrived on, not a value the program
@@ -682,7 +682,7 @@ impl HttpServerSharedState {
 /// Why `method` cannot be an HTTP method, or `Ok` if it can: a method is a token
 /// (RFC 9110, "5.6.2. Tokens"), and it is case-sensitive (RFC 9110, "9.1. Overview"), so
 /// `GET` and `get` are two methods.
-pub fn check_method(method: &str) -> Result<(), String> {
+pub(crate) fn check_method(method: &str) -> Result<(), String> {
     let tchar = |c: char| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c);
     if method.is_empty() || !method.chars().all(tchar) {
         return Err(format!(
@@ -698,7 +698,7 @@ pub fn check_method(method: &str) -> Result<(), String> {
 /// is decoded, every other percent-encoding takes uppercase hex digits, and `.` and `..`
 /// segments are removed: `/a%62`, `/ab` and `/x/../ab` are one path. A trailing `/` is kept,
 /// so `/ping` and `/ping/` are two paths.
-pub fn route_path(path: &str) -> Result<String, String> {
+pub(crate) fn route_path(path: &str) -> Result<String, String> {
     if !path.starts_with('/') {
         return Err(format!("an HTTP path begins with `/`, got {path:?}"));
     }
@@ -859,7 +859,7 @@ impl DataSink for HttpServerSharedState {
 ///
 /// The domain is `UInt` (request indices 0, 1, 2, …). Each output is a complete
 /// `(method, target, headers, body)` tuple.
-pub struct HttpServerDataSource {
+pub(crate) struct HttpServerDataSource {
     /// Shared buffer, indexing, and predicate bookkeeping.
     buf: UIntStreamBuffer<Value>,
 
@@ -882,7 +882,7 @@ impl HttpServerDataSource {
     ///
     /// Registers the route with the provided [`SharedHttpServer`] instead of
     /// spawning a new server.  `id` is the canonical source name (used by `get_id`).
-    pub fn new(server: &SharedHttpServer, method: String, path: String, id: String) -> Self {
+    pub(crate) fn new(server: &SharedHttpServer, method: String, path: String, id: String) -> Self {
         let receiver = server.register(method, path);
         let shared = Arc::new(HttpServerSharedState::new());
 
@@ -895,7 +895,7 @@ impl HttpServerDataSource {
     }
 
     /// Return the [`DataSink`] that dispatches HTTP responses for this source.
-    pub fn sink(&self) -> Arc<dyn DataSink> {
+    pub(crate) fn sink(&self) -> Arc<dyn DataSink> {
         self.shared.clone()
     }
 

@@ -22,7 +22,7 @@ use crate::{
 ///
 /// A constant is a tile at whatever shape its tiling names: a scalar for a literal value,
 /// and levels for a collection a literal writes out in full ([`Constant::collection`]).
-pub struct Constant {
+pub(crate) struct Constant {
     /// The fixed tile emitted on every `get`.
     tile: Tile,
     base: OperatorBase,
@@ -36,7 +36,7 @@ impl Constant {
     /// arm set it belongs to, and a `Value::Function` binding table knows its own
     /// keys but not the domain they are drawn from. Every caller has the node's type,
     /// which does.
-    pub fn new(value: Value, extent: Extent) -> Self {
+    pub(crate) fn new(value: Value, extent: Extent) -> Self {
         Self::of(
             Tile::from_values(vec![value], &extent),
             Tiling::cells(extent),
@@ -45,7 +45,7 @@ impl Constant {
 
     /// A constant collection: the table a list literal denotes, emitted as the tile it is
     /// rather than as a column of materialized values something downstream has to open.
-    pub fn collection(tile: Tile, tiling: Tiling) -> Self {
+    pub(crate) fn collection(tile: Tile, tiling: Tiling) -> Self {
         Self::of(tile, tiling)
     }
 
@@ -61,7 +61,7 @@ impl Constant {
     ///
     /// Which of the two a constant is cannot be read off the value, so the call site states
     /// it.
-    pub fn from_bindings(bindings: Value, extent: Extent) -> Self {
+    pub(crate) fn from_bindings(bindings: Value, extent: Extent) -> Self {
         let (Value::Function(table), Extent::Function { domain, codomain }) = (&bindings, &extent)
         else {
             panic!(
@@ -108,6 +108,7 @@ impl Constant {
 impl TileOperator for Constant {
     impl_operator_base!();
 
+    #[cfg(test)]
     fn inspect_annotation(&self) -> Option<String> {
         Some(match self.as_value() {
             Some(v) => v.to_string(),
@@ -239,7 +240,7 @@ impl TileProducer for ConstantProducer {
 /// `variant_extents` states every arm of the result. The selected arm holds the input and the
 /// other arms are empty. Scalar payloads form a union column. If an arm holds a collection,
 /// the union retains arm tiles and the collection can grow before it is complete.
-pub struct VariantWrap {
+pub(crate) struct VariantWrap {
     /// The payload operator feeding `variants[tag]`.
     input: Arc<dyn TileOperator>,
     /// The tag being constructed.
@@ -257,7 +258,7 @@ impl VariantWrap {
     /// Place `input` at `tag` in the union `variant_extents` states, under `level` enclosing
     /// levels. The enclosing levels keep their keys. Scalar payloads form a union column;
     /// a collection payload remains a tile inside its arm.
-    pub fn new_at(
+    pub(crate) fn new_at(
         input: Arc<dyn TileOperator>,
         tag: FieldKey,
         variant_extents: TagMap<Extent>,
@@ -318,6 +319,7 @@ fn fields_arrived(tile: &Tile) -> bool {
 impl TileOperator for VariantWrap {
     impl_operator_base!();
 
+    #[cfg(test)]
     fn inspect_annotation(&self) -> Option<String> {
         Some(format!("tag {}", self.tag))
     }
@@ -670,7 +672,7 @@ fn in_union_arm(guard: TileGuard, level: usize, tag: &FieldKey, union: &Tiling) 
 /// and a **flat** [`UnionOperator`] re-totals the disjoint per-tag sub-domains
 /// back to the full domain (the tags partition it exhaustively, so the union is
 /// total by construction).
-pub struct VariantProject {
+pub(crate) struct VariantProject {
     /// The scrutinee operator, producing a `Scalar(Union)` tile or a
     /// `DataFunction { D ⇒ Scalar(Union) }` tile.
     input: Arc<dyn TileOperator>,
@@ -706,7 +708,7 @@ impl VariantProject {
     /// width-subtype of what the `match` was written for simply never produces the
     /// tag, and the projection is empty; the operator still needs a codomain
     /// extent to describe that empty result, and only the type knows it.
-    pub fn new(input: Arc<dyn TileOperator>, tag: FieldKey, payload_extent: Extent) -> Self {
+    pub(crate) fn new(input: Arc<dyn TileOperator>, tag: FieldKey, payload_extent: Extent) -> Self {
         // The scrutinee is a union, either bare or as the values of a function of any
         // arity. The output keeps that arity and narrows only the codomain, so a union
         // per innermost element projects per innermost element.
@@ -757,6 +759,7 @@ impl VariantProject {
 impl TileOperator for VariantProject {
     impl_operator_base!();
 
+    #[cfg(test)]
     fn inspect_annotation(&self) -> Option<String> {
         Some(format!("arm {}", self.tag))
     }
@@ -1076,7 +1079,7 @@ impl VariantProjectProducer {
 ///
 /// **An absent arm is not an error** — it answers `false` everywhere, matching
 /// [`VariantProject`]'s empty projection on a width-subtype scrutinee.
-pub struct VariantIs {
+pub(crate) struct VariantIs {
     /// The scrutinee operator, producing a union (a column or arm tiles), bare or under
     /// any number of collection levels.
     input: Arc<dyn TileOperator>,
@@ -1092,7 +1095,7 @@ impl VariantIs {
     /// scrutinee's shape with `Bool` in place of the union: a test answers every position, so
     /// it keeps every key, and a scalar scrutinee gets a scalar answer. [`VariantProject`]
     /// differs on a collection payload, which it hands out with the payload's own keys.
-    pub fn new(input: Arc<dyn TileOperator>, tag: FieldKey) -> Self {
+    pub(crate) fn new(input: Arc<dyn TileOperator>, tag: FieldKey) -> Self {
         let tiling = input.tiling();
         assert!(
             matches!(tiling.deepest_values(), Tiling::Union(_)),
@@ -1112,6 +1115,7 @@ impl VariantIs {
 impl TileOperator for VariantIs {
     impl_operator_base!();
 
+    #[cfg(test)]
     fn inspect_annotation(&self) -> Option<String> {
         Some(format!("is arm {}", self.tag))
     }

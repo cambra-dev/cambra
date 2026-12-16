@@ -206,7 +206,7 @@ impl StoreChange {
     }
 
     pub(super) fn encoded(value: &Value) -> bool {
-        matches!(value, Value::Union { tag: FieldKey::Name(tag), .. } if tag == REPLACE || tag == ENTRIES)
+        matches!(value, Value::Union { tag: FieldKey::Name(tag), .. } if *tag == REPLACE || *tag == ENTRIES)
     }
 }
 

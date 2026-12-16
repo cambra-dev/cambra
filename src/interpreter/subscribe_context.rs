@@ -6,7 +6,7 @@ use super::{SourceRegistry, value_probe::ProbeSlot};
 /// source producers each compilation and fan-out registered. A `GlobalContext` owns one as long
 /// as it lives, and lends it to every `TileOperator::subscribe` of its compilations.
 #[derive(Default)]
-pub struct SubscribeContext {
+pub(crate) struct SubscribeContext {
     pub(crate) probes: ProbeSlot,
     /// The source producers registered under each subscription still in progress, innermost last
     /// ([`begin_source_producers`](Self::begin_source_producers)).
@@ -16,13 +16,13 @@ pub struct SubscribeContext {
 }
 
 impl SubscribeContext {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
     /// The probe slot every producer subscribed under this context holds. Every `subscribe`
     /// receives the context, so a producer takes the slot at construction with no ambient state.
-    pub fn probes(&self) -> &ProbeSlot {
+    pub(crate) fn probes(&self) -> &ProbeSlot {
         &self.probes
     }
 
@@ -34,7 +34,7 @@ impl SubscribeContext {
     /// compilation the producers its outputs registered (`src/ccl/design/program-evolution.md`,
     /// "Routes across branches"). Frames nest, because a fan-out's input is subscribed from inside
     /// a compilation's.
-    pub fn begin_source_producers(&mut self) {
+    pub(crate) fn begin_source_producers(&mut self) {
         self.producer_frames.push(Vec::new());
     }
 
@@ -42,7 +42,7 @@ impl SubscribeContext {
     ///
     /// The producers are also added to the enclosing frame, so a frame's record covers every
     /// producer registered below it, including those under a nested fan-out.
-    pub fn end_source_producers(&mut self) -> Vec<String> {
+    pub(crate) fn end_source_producers(&mut self) -> Vec<String> {
         let producers = self
             .producer_frames
             .pop()
@@ -57,14 +57,14 @@ impl SubscribeContext {
     ///
     /// A registration outside every frame is attributed to nothing. Only a subscription made
     /// outside a compilation does that, which a test that subscribes an operator by hand is.
-    pub fn note_source_producer(&mut self, producer: String) {
+    pub(crate) fn note_source_producer(&mut self, producer: String) {
         if let Some(frame) = self.producer_frames.last_mut() {
             frame.push(producer);
         }
     }
 
     /// The sources and notification registrations owned by this context.
-    pub fn source_registry(&mut self) -> &mut SourceRegistry {
+    pub(crate) fn source_registry(&mut self) -> &mut SourceRegistry {
         &mut self.sources
     }
 }

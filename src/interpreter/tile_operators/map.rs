@@ -23,7 +23,7 @@ use crate::{
 ///
 /// The result takes the place of the value the function was applied to, so the function's
 /// own levels come to sit under the input's.
-pub struct MapResult {
+pub(crate) struct MapResult {
     /// Output tiling matches `input` tiling, transforming the codomain according to `function`.
     base: OperatorBase,
     /// The function input to iterate over.
@@ -41,7 +41,7 @@ impl MapResult {
     /// Not read off `input`'s tiling: an argument may be a collection of its own, whose
     /// levels a descent to the input's values would take for more of the iteration. The
     /// codomain of `function` takes the argument's place, beneath the levels above it.
-    pub fn new_at(
+    pub(crate) fn new_at(
         input: Arc<dyn TileOperator>,
         function: Arc<dyn TileOperator>,
         level: CurryLevel,
@@ -917,7 +917,7 @@ impl TileProducer for MapResultProducer {
 ///
 /// A collection constant streams: each row holds what has arrived of it, and no row is
 /// complete until it is. Every row reads all of it, so it is released once everything is.
-pub struct MapResultToConst {
+pub(crate) struct MapResultToConst {
     /// Output tiling matches `input` tiling, with the values at `level` transformed.
     base: OperatorBase,
     /// The function input to iterate over.
@@ -932,7 +932,7 @@ pub struct MapResultToConst {
 
 /// The type fof MapResultToConst operation to perform
 #[derive(Debug, Clone, Copy)]
-pub enum MapResultToConstMode {
+pub(crate) enum MapResultToConstMode {
     /// Replace the codomain with the constant
     Replace,
     /// Replace the codomain x with (constant, x)
@@ -944,7 +944,7 @@ pub enum MapResultToConstMode {
 impl MapResultToConst {
     /// Replace, or pair with the constant, each of `input`'s values at `level`: the
     /// iteration the node sits in, which the caller states from where it is in the program.
-    pub fn new_at(
+    pub(crate) fn new_at(
         input: Arc<dyn TileOperator>,
         constant: Arc<dyn TileOperator>,
         mode: MapResultToConstMode,
@@ -1319,7 +1319,7 @@ fn projected_extent(paths: &[FieldPath], values: Extent) -> Extent {
 ///
 /// Notification at subscription time: if the source already has data when
 /// `subscribe` is called, the consumer is notified immediately.
-pub struct MapResultWithSource {
+pub(crate) struct MapResultWithSource {
     input: Arc<dyn TileOperator>,
     /// The data source providing both domain keys and value lookup.
     source: Arc<RwLock<dyn DataSourceDomainExtentImpl>>,
@@ -1337,16 +1337,17 @@ impl MapResultWithSource {
     ///
     /// The output tiling is derived from the source's
     /// [`output_value_extent`](DataSourceDomainExtentImpl::output_value_extent).
-    pub fn new(
+    #[cfg(test)]
+    pub(crate) fn new(
         source: Arc<RwLock<dyn DataSourceDomainExtentImpl>>,
         input: Arc<dyn TileOperator>,
     ) -> Self {
         Self::projecting(source, input, Vec::new())
     }
 
-    /// [`new`](Self::new) reading only the leaves at `fields` of the source's values: the whole
+    /// `new` reading only the leaves at `fields` of the source's values: the whole
     /// value for none, that leaf alone for one, and the tuple of them for several.
-    pub fn projecting(
+    pub(crate) fn projecting(
         source: Arc<RwLock<dyn DataSourceDomainExtentImpl>>,
         input: Arc<dyn TileOperator>,
         fields: Vec<FieldPath>,

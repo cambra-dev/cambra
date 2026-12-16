@@ -19,7 +19,7 @@ pub(crate) fn ensure_sufficient_stack<R>(f: impl FnOnce() -> R) -> R {
 ///
 /// If every key is a dense `_0`…`_n` sequence, emits `{v0, v1, …}`; otherwise
 /// emits `{name: value, …}` with fields sorted alphabetically.
-pub fn fmt_record<V: std::fmt::Display>(
+pub(crate) fn fmt_record<V: std::fmt::Display>(
     f: &mut std::fmt::Formatter<'_>,
     fields: &HashMap<SmolStr, V>,
 ) -> std::fmt::Result {
@@ -65,7 +65,7 @@ pub fn fmt_record<V: std::fmt::Display>(
 /// `match` with a default arm makes. It renders a trailing `| …` so a demand
 /// never reads as an exact sum. Only a *demand* is ever open; every producer of
 /// a sum is closed, and the runtime `Extent` cannot be open at all.
-pub fn fmt_variant_arms(
+pub(crate) fn fmt_variant_arms(
     f: &mut std::fmt::Formatter<'_>,
     arms: impl Iterator<Item = (String, Option<String>)>,
     open: bool,
@@ -85,8 +85,8 @@ pub fn fmt_variant_arms(
 
 /// A stack of named-binding scopes supporting lexical shadowing.
 ///
-/// Scopes are entered and exited exclusively through [`enter_scope`](Self::enter_scope),
-/// which returns a [`ScopeGuard`] that pops the scope automatically on drop.
+/// Scopes are entered and exited exclusively through `enter_scope`,
+/// which returns a `ScopeGuard` that pops the scope automatically on drop.
 /// [`bind`](Self::bind) records a name→value mapping in the innermost scope;
 /// [`lookup`](Self::lookup) searches from innermost to outermost, returning the first match.
 ///
@@ -111,7 +111,7 @@ pub fn fmt_variant_arms(
 /// // `scope` drops here, popping the outer scope.
 /// // The stack is now empty; `stack` can be dropped cleanly.
 /// ```
-pub struct ScopeStack<K, V> {
+pub(crate) struct ScopeStack<K, V> {
     /// Scope stack; innermost scope is last.
     scopes: Vec<HashMap<K, V>>,
 }
@@ -129,11 +129,13 @@ pub struct ScopeStack<K, V> {
 /// Must be bound to a variable; if dropped immediately (e.g. used as a
 /// temporary), the scope opens and closes before any bindings are added,
 /// silently falling back to the outer scope.
+#[cfg(test)]
 #[must_use = "ScopeGuard pops the scope on drop; if unused, the scope closes immediately"]
-pub struct ScopeGuard<'a, K: Eq + std::hash::Hash + std::fmt::Debug, V> {
+pub(crate) struct ScopeGuard<'a, K: Eq + std::hash::Hash + std::fmt::Debug, V> {
     stack: &'a mut ScopeStack<K, V>,
 }
 
+#[cfg(test)]
 impl<'a, K: Eq + std::hash::Hash + std::fmt::Debug, V> std::ops::Deref for ScopeGuard<'a, K, V> {
     type Target = ScopeStack<K, V>;
     fn deref(&self) -> &Self::Target {
@@ -141,12 +143,14 @@ impl<'a, K: Eq + std::hash::Hash + std::fmt::Debug, V> std::ops::Deref for Scope
     }
 }
 
+#[cfg(test)]
 impl<'a, K: Eq + std::hash::Hash + std::fmt::Debug, V> std::ops::DerefMut for ScopeGuard<'a, K, V> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.stack
     }
 }
 
+#[cfg(test)]
 impl<'a, K: Eq + std::hash::Hash + std::fmt::Debug, V> Drop for ScopeGuard<'a, K, V> {
     fn drop(&mut self) {
         // Invariant: `enter_scope` always pushes before handing out this guard,
@@ -158,7 +162,7 @@ impl<'a, K: Eq + std::hash::Hash + std::fmt::Debug, V> Drop for ScopeGuard<'a, K
 
 impl<K: Eq + std::hash::Hash + std::fmt::Debug, V> ScopeStack<K, V> {
     /// Create a new, empty scope stack.
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         ScopeStack { scopes: Vec::new() }
     }
 
@@ -167,14 +171,15 @@ impl<K: Eq + std::hash::Hash + std::fmt::Debug, V> ScopeStack<K, V> {
     /// The scope is pushed immediately and popped when the returned [`ScopeGuard`]
     /// goes out of scope. `&mut guard` deref-coerces to `&mut ScopeStack<V>`, so
     /// the guard can be passed directly to functions expecting `&mut ScopeStack<V>`.
-    pub fn enter_scope(&mut self) -> ScopeGuard<'_, K, V> {
+    #[cfg(test)]
+    pub(crate) fn enter_scope(&mut self) -> ScopeGuard<'_, K, V> {
         self.push_scope();
         ScopeGuard { stack: self }
     }
 
     /// Push a fresh scope without returning a guard.
     ///
-    /// Prefer [`enter_scope`](Self::enter_scope) when possible; this is a lower-level
+    /// Prefer `enter_scope` when possible; this is a lower-level
     /// escape hatch for wrapper types (e.g. [`OpConversionContext`](crate::interpreter::operator_conversion::OpConversionContext))
     /// that need to manage scopes on a field while the wrapper itself is borrowed.
     pub(crate) fn push_scope(&mut self) {
@@ -184,7 +189,7 @@ impl<K: Eq + std::hash::Hash + std::fmt::Debug, V> ScopeStack<K, V> {
     /// Pop the innermost scope.
     ///
     /// Panics on underflow (unless already panicking).  Prefer the drop of a
-    /// [`ScopeGuard`] over calling this directly.
+    /// `ScopeGuard` over calling this directly.
     pub(crate) fn pop_scope(&mut self) {
         if !std::thread::panicking() {
             let popped = self
@@ -203,7 +208,7 @@ impl<K: Eq + std::hash::Hash + std::fmt::Debug, V> ScopeStack<K, V> {
     ///
     /// Panics if called outside of an active scope (no scopes pushed).
     /// In debug builds, also panics if `name` is already bound in the current scope.
-    pub fn bind(&mut self, name: impl Into<K>, value: V) {
+    pub(crate) fn bind(&mut self, name: impl Into<K>, value: V) {
         let name = name.into();
         debug!("Binding '{name:?}' in scope");
         let scope = self
@@ -254,7 +259,7 @@ impl<K: Eq + std::hash::Hash + std::fmt::Debug, V> ScopeStack<K, V> {
     }
 
     /// Look up `name` from innermost scope outward, returning the first match.
-    pub fn lookup<Q>(&self, name: &Q) -> Option<&V>
+    pub(crate) fn lookup<Q>(&self, name: &Q) -> Option<&V>
     where
         K: std::borrow::Borrow<Q>,
         Q: Eq + std::hash::Hash + ?Sized,

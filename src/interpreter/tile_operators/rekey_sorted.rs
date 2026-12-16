@@ -34,7 +34,7 @@ use std::sync::PoisonError;
 /// the continuous prefix of positions the input states complete. On the consuming path the
 /// position-to-key mappings above a gap therefore stay held until the gap closes, although their
 /// positions may already be released.
-pub struct RekeySorted {
+pub(crate) struct RekeySorted {
     /// Output tiling: `DataFunction { domain: 𝐽, codomain: 𝑉 }`.
     base: OperatorBase,
     /// The pairs, `DataFunction { domain: 𝐾, codomain: (𝐽, 𝑉) }`.
@@ -45,7 +45,7 @@ pub struct RekeySorted {
 
 /// How the new keys of [`RekeySorted`]'s input are ordered against its positions.
 #[derive(Clone, Copy)]
-pub enum KeyOrder {
+pub(crate) enum KeyOrder {
     /// Each position carries a key above every key at the positions before it.
     Rising,
     /// The keys come in any order.
@@ -58,7 +58,7 @@ impl KeyOrder {
     /// Any other source's need not be: a product's, a record of its dimensions' positions, and a
     /// concatenation's, a union of its parts', deliver their parts independently, and a keyed
     /// collection's keys, a group-by's say, arrive as their groups complete.
-    pub fn of_items(positions: &Extent) -> KeyOrder {
+    pub(crate) fn of_items(positions: &Extent) -> KeyOrder {
         match positions {
             Extent::Base(BaseType::UInt) | Extent::UIntRange(_) => KeyOrder::Rising,
             _ => KeyOrder::Any,
@@ -67,7 +67,7 @@ impl KeyOrder {
 }
 
 impl RekeySorted {
-    pub fn new(input: Arc<dyn TileOperator>, order: KeyOrder) -> Self {
+    pub(crate) fn new(input: Arc<dyn TileOperator>, order: KeyOrder) -> Self {
         let tiling = rekeyed_tiling(input.tiling());
         Self {
             base: OperatorBase::new(tiling),

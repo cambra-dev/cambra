@@ -2422,7 +2422,7 @@ impl LoweringContext {
 /// the prelude reaches, lowered afresh on each call ([`crate::ccl::lower::modules::lower_program`]
 /// of a program of one literal).
 #[cfg(test)]
-pub fn std_instances() -> InstanceTable {
+pub(crate) fn std_instances() -> InstanceTable {
     let mut ctx = LoweringContext::default();
     let program = crate::ccl::load::LoadedProgram::test("1");
     modules::lower_program(&program, &mut ctx)

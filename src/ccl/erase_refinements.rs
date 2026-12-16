@@ -11,7 +11,7 @@ use crate::ccl::infer::solver::Closed;
 use crate::ccl::{Expr, Type, TypedExprNode};
 
 /// Run the phase over a post-`mut_elim` tree.
-pub fn run(mut expr: Expr) -> Expr {
+pub(crate) fn run(mut expr: Expr) -> Expr {
     erase_refinements(&mut expr);
     expr
 }

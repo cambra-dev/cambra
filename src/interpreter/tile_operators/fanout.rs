@@ -107,13 +107,13 @@ pub(crate) struct FanOutShared {
 /// "Where a rebuilt reader picks up"). A term mints at most one slot of a fan-out a reload can
 /// keep, which subscribing asserts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SlotReader {
+pub(crate) struct SlotReader {
     node: NodeId,
 }
 
 impl SlotReader {
     /// The slot the term at `node` mints.
-    pub fn new(node: NodeId) -> Self {
+    pub(crate) fn new(node: NodeId) -> Self {
         Self { node }
     }
 }
@@ -123,7 +123,7 @@ impl SlotReader {
 /// A fan-out drops the names a version gave its readers once that version is not held, at its
 /// next alias or compaction ([`FanOut::alias_readers`]).
 #[derive(Clone, Default)]
-pub struct Version(Arc<()>);
+pub(crate) struct Version(Arc<()>);
 
 /// A name that a version gives the reader of a slot ([`ReaderHistory::names`]).
 #[derive(Clone)]
@@ -439,7 +439,7 @@ impl Drop for StoreBorrow<'_> {
 }
 
 /// A cyclic fan-out as a reader slot of it names it to a planner (`TileProducer::store_read`).
-pub struct StoreRead {
+pub(crate) struct StoreRead {
     /// The fan-out's id, which every slot's producer names.
     pub(crate) fan: usize,
     /// The store, the fan-out's input.
@@ -451,7 +451,7 @@ pub struct StoreRead {
 /// a re-entrant pull is answered from, and it names the fan-out its recurrence slots read, so the
 /// store can have the operators inside its cycle read again before a step.
 #[derive(Clone)]
-pub struct Cycle {
+pub(crate) struct Cycle {
     shared: Weak<RwLock<FanOutShared>>,
     /// The store's tiling, the fan-out's.
     tiling: Tiling,
@@ -552,7 +552,7 @@ impl<'a> Drop for SubscribingInnerGuard<'a> {
 /// Allows for creating multiple TileOperators that all point to the same
 /// underlying operator.  Call [`FanOut::slot`] to get additional handles;
 /// subscribing to any handle will reuse the same inner producer.
-pub struct FanOut {
+pub(crate) struct FanOut {
     // shared-state-ok: the fan-out's own input operator, shared with the slots
     // that are views of this one operator. It holds an *operator*, not values
     // passed between operators — the same reason `CycleSlot` is legitimate.
@@ -569,7 +569,7 @@ impl FanOut {
     /// cyclic-mode overhead.  If a slot of this fan-out ends up
     /// feeding back into its own input (e.g. a store recurrence closing
     /// through the fan-out), use [`FanOut::new_cyclic`] instead.
-    pub fn new(input: Arc<dyn TileOperator>) -> Self {
+    pub(crate) fn new(input: Arc<dyn TileOperator>) -> Self {
         Self::new_with_reentrancy(input, None)
     }
 
@@ -583,7 +583,7 @@ impl FanOut {
     /// the induction store. The slot that closes the cycle is a
     /// [`recurrence_slot`](Self::recurrence_slot), not a
     /// [`slot`](Self::slot).
-    pub fn new_cyclic(input: Arc<dyn TileOperator>) -> Self {
+    pub(crate) fn new_cyclic(input: Arc<dyn TileOperator>) -> Self {
         let cached_tile = Arc::new(input.tiling().empty_tile());
         Self::new_with_reentrancy(
             input,
@@ -625,7 +625,7 @@ impl FanOut {
     /// the fan-out. An operator that this fan-out's own input chain contains
     /// takes a [`recurrence_slot`](Self::recurrence_slot) instead — see
     /// [`FanHold`].
-    pub fn slot(&self) -> Arc<dyn TileOperator> {
+    pub(crate) fn slot(&self) -> Arc<dyn TileOperator> {
         self.slot_holding(
             FanHold::Reader {
                 shared: self.shared.clone(), // shares the Arc — always connected
@@ -642,7 +642,7 @@ impl FanOut {
     ///
     /// For a reader of a fan-out a reload can keep: a binding, a store or an iteration input
     /// ([`OperatorMap`](crate::interpreter::operator_conversion::OperatorMap)).
-    pub fn slot_read_by(
+    pub(crate) fn slot_read_by(
         &self,
         reader: SlotReader,
         predecessor: Option<SlotReader>,
@@ -663,7 +663,7 @@ impl FanOut {
     /// A store's driver and its writer read the store they are part of, to
     /// recover each position's prior value. Such a reader must not own the
     /// fan-out — see [`FanHold`].
-    pub fn recurrence_slot(&self) -> Arc<dyn TileOperator> {
+    pub(crate) fn recurrence_slot(&self) -> Arc<dyn TileOperator> {
         self.slot_holding(
             FanHold::Recurrence {
                 shared: Arc::downgrade(&self.shared),
@@ -729,7 +729,7 @@ impl FanOut {
         })
     }
 
-    pub fn tiling(&self) -> &Tiling {
+    pub(crate) fn tiling(&self) -> &Tiling {
         &self.tiling
     }
 
@@ -738,7 +738,7 @@ impl FanOut {
     /// For a caller that wants the subgraph rather than a place in it: a slot
     /// is minted fresh on every call, so reaching the input through one would
     /// answer about a node that did not exist a moment ago.
-    pub fn with_input<R>(&self, f: impl FnOnce(&dyn TileOperator) -> R) -> R {
+    pub(crate) fn with_input<R>(&self, f: impl FnOnce(&dyn TileOperator) -> R) -> R {
         f(&*self.input)
     }
 
@@ -750,7 +750,7 @@ impl FanOut {
     /// fan's consumers last saw. A store's value is carried on its fan, so this
     /// is how a version replacing this program reads what its variables hold
     /// without a second channel out of the operator.
-    pub fn cached_tile(&self) -> Option<Tile> {
+    pub(crate) fn cached_tile(&self) -> Option<Tile> {
         self.shared
             .read()
             .unwrap_or_else(PoisonError::into_inner)
@@ -799,7 +799,7 @@ impl FanOut {
     /// iteration looks like. The handover carries such an operator either way: a
     /// store that can no longer produce still holds the value its variables hand
     /// on.
-    pub fn released_in_full(&self) -> bool {
+    pub(crate) fn released_in_full(&self) -> bool {
         self.shared
             .read()
             .unwrap_or_else(PoisonError::into_inner)
@@ -819,7 +819,7 @@ impl FanOut {
     /// position to start above. A drive that finished the iteration is not one of those cases:
     /// the position it got to is kept past the universal release that closed it
     /// ([`ReaderHistory::position`]).
-    pub fn released_position_of(&self, reader: SlotReader) -> Option<Position> {
+    pub(crate) fn released_position_of(&self, reader: SlotReader) -> Option<Position> {
         let shared = self.shared.read().unwrap_or_else(PoisonError::into_inner);
         shared
             .release_of(reader)
@@ -862,7 +862,7 @@ impl FanOut {
 
     /// What the slot that served `reader` released, live, dead or retired; `None` where no
     /// slot served it.
-    pub fn released_by(&self, reader: SlotReader) -> Option<TileGuard> {
+    pub(crate) fn released_by(&self, reader: SlotReader) -> Option<TileGuard> {
         let shared = self.shared.read().unwrap_or_else(PoisonError::into_inner);
         shared.release_of(reader).map(|(guard, _)| guard.clone())
     }
@@ -876,7 +876,7 @@ impl FanOut {
     /// drops the names of every version no longer held.
     ///
     /// [`OpConversionContext::keep_region`]: crate::interpreter::operator_conversion::OpConversionContext
-    pub fn alias_readers(&self, renamed: &HashMap<NodeId, NodeId>, version: &Version) {
+    pub(crate) fn alias_readers(&self, renamed: &HashMap<NodeId, NodeId>, version: &Version) {
         let mut shared = self.shared.write().unwrap_or_else(PoisonError::into_inner);
         for history in shared.histories_mut() {
             let readers = &mut history.names;
@@ -895,7 +895,7 @@ impl FanOut {
     /// End a version handover: the slots it found dead, and the ones that died while it was open,
     /// stop holding the reclamation intersection back and are dropped, now that every replacement
     /// has subscribed and started at its predecessor's release.
-    pub fn settle_handover(&self) {
+    pub(crate) fn settle_handover(&self) {
         let mut shared = self.shared.write().unwrap_or_else(PoisonError::into_inner);
         shared.retired = None;
         shared.compact();
@@ -904,7 +904,7 @@ impl FanOut {
     /// The name of every producer registered with a data source from inside
     /// this fan-out's input chain, nested fan-outs included, when the chain was
     /// subscribed. Empty before the first subscription.
-    pub fn source_producers(&self) -> Vec<String> {
+    pub(crate) fn source_producers(&self) -> Vec<String> {
         self.shared
             .read()
             .unwrap_or_else(PoisonError::into_inner)
@@ -919,7 +919,7 @@ impl FanOut {
     /// [`settle_handover`](Self::settle_handover): until then every slot that served a reader holds
     /// the reclamation intersection back, dead or alive, so a replacement starts at a guard nothing
     /// has reclaimed past. A subscriber the reload carried forward keeps its guard.
-    pub fn reopen(&self) {
+    pub(crate) fn reopen(&self) {
         let mut shared = self.shared.write().unwrap_or_else(PoisonError::into_inner);
         shared.retired.get_or_insert_default();
         shared.compact();
@@ -1028,6 +1028,7 @@ impl TileOperator for FanOutSlot {
         self.hold.with_input(|op| visit(share(op)));
     }
 
+    #[cfg(test)]
     fn inspect_in(&self, walk: &mut Inspection<'_>) -> InspectNode {
         let id = self
             .shared()
@@ -1608,14 +1609,14 @@ fn release_shared(shared_rc: &Arc<RwLock<FanOutShared>>) {
 /// consumer, but caches it so that the data doesn't have to be recomputed.
 /// This involves storing the current Tile, merging new Tiles in as they arrive,
 /// and immediately releasing upstream according to the received Tiles.
-pub struct Memo {
+pub(crate) struct Memo {
     pub input: Arc<dyn TileOperator>,
     /// The tiling is `input`'s, forwarded unchanged.
     base: OperatorBase,
 }
 
 impl Memo {
-    pub fn new(input: Arc<dyn TileOperator>) -> Self {
+    pub(crate) fn new(input: Arc<dyn TileOperator>) -> Self {
         let tiling = input.tiling().clone();
         Self {
             base: OperatorBase::new(tiling),

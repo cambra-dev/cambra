@@ -138,7 +138,7 @@ fn prefix(document: &str) -> String {
 /// legal), and every node's `rewritten` tag in the observed vocabulary.
 /// Panics naming the offending path otherwise. Does not assert
 /// program-specific content — that is each caller's job.
-pub fn assert_snapshot_shape(v: &Value) {
+pub(crate) fn assert_snapshot_shape(v: &Value) {
     assert_snapshot_shape_at(v, "");
 }
 
@@ -147,7 +147,7 @@ pub fn assert_snapshot_shape(v: &Value) {
 ///
 /// A sweep drives many payloads through one call site, so a path rooted at the
 /// payload names no document. `""` is the single-payload case.
-pub fn assert_snapshot_shape_at(v: &Value, document: &str) {
+pub(crate) fn assert_snapshot_shape_at(v: &Value, document: &str) {
     let doc = prefix(document);
     assert_common_shape(v, &doc);
 
@@ -269,13 +269,13 @@ pub fn assert_snapshot_shape_at(v: &Value, document: &str) {
 /// retired top-level `ir`/`spanIndex` absent, empty `panes`/`paneLinks`,
 /// `payloadKind: "failed"`. `paneLinks` is empty but present: no payload
 /// ever omits the field.
-pub fn assert_degraded_snapshot_shape(v: &Value) {
+pub(crate) fn assert_degraded_snapshot_shape(v: &Value) {
     assert_degraded_snapshot_shape_at(v, "");
 }
 
 /// [`assert_degraded_snapshot_shape`], with `document` naming the payload under
 /// test — see [`assert_snapshot_shape_at`].
-pub fn assert_degraded_snapshot_shape_at(v: &Value, document: &str) {
+pub(crate) fn assert_degraded_snapshot_shape_at(v: &Value, document: &str) {
     let doc = prefix(document);
     assert_common_shape(v, &doc);
     assert!(v.get("ir").is_none(), "{doc}the wire has no top-level ir");
@@ -746,7 +746,7 @@ const SOURCE_WINDOW_KEYS: [&str; 5] = ["nodeIds", "name", "total", "dropped", "r
 /// ascending `nodeId`, each node's probes in ascending `producerId`, and every
 /// `total` equal to its rows plus `dropped`. Panics naming the offending path
 /// otherwise.
-pub fn assert_probe_frame_shape(v: &Value) {
+pub(crate) fn assert_probe_frame_shape(v: &Value) {
     assert_exact_keys(v, &PROBE_FRAME_KEYS, "frame");
     assert!(v["version"].is_u64(), "frame.version is a number");
     assert!(v["published"].is_u64(), "frame.published is a number");

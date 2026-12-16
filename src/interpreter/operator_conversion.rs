@@ -112,7 +112,7 @@ use std::{
 ///
 /// Currently unsupported:
 /// - Recursion
-pub fn convert_to_operators(
+pub(crate) fn convert_to_operators(
     expr: &Expr,
     ctx: &mut OpConversionContext,
 ) -> Result<Arc<dyn TileOperator>, ConversionError> {
@@ -128,7 +128,7 @@ pub fn convert_to_operators(
 }
 
 /// One compiled operator per program output.
-pub type OutputOperators = Vec<(SmolStr, Arc<dyn TileOperator>)>;
+pub(crate) type OutputOperators = Vec<(SmolStr, Arc<dyn TileOperator>)>;
 
 /// The program's value: its top-level bindings, then the value they are bound over, which the
 /// main output reads ([`OpConversionContext::bind_output`]).
@@ -229,7 +229,7 @@ fn compile_let_binding(
 /// The expression must consist of zero or more `Let` bindings followed by an
 /// [`Record`](TypedExprNode::Record); any other shape returns
 /// [`ConversionError::Unsupported`].
-pub fn convert_outputs_to_operators(
+pub(crate) fn convert_outputs_to_operators(
     expr: &Expr,
     ctx: &mut OpConversionContext,
 ) -> Result<OutputOperators, ConversionError> {
@@ -282,7 +282,7 @@ fn convert_outputs(
 
 /// Errors that can occur during CCL → operator-graph compilation.
 #[derive(Debug, Clone, PartialEq)]
-pub enum ConversionError {
+pub(crate) enum ConversionError {
     /// The CCL node or construct is not yet supported by this compilation pass.
     Unsupported(String),
     /// A type-level inconsistency was detected.
@@ -480,7 +480,7 @@ struct StoreReadInfo {
 /// resolve [`Type::DataSource`] names to [`Extent::DataSourceDomain`] extents
 /// at compile time.
 #[derive(Default)]
-pub struct OpConversionContext {
+pub(crate) struct OpConversionContext {
     /// The level the node being converted sits at: how many levels of its input are the
     /// iteration it is lifted over, rather than part of the element it takes. The AST
     /// around the node sets it and no tiling is read for it
@@ -615,7 +615,7 @@ pub(crate) struct OpenIteration {
 /// "The branch table"). Every [`Recorded`] holds its operator by `Arc`, so a
 /// clone builds nothing and the two copies hold the same operators.
 #[derive(Default, Clone)]
-pub struct OperatorMap {
+pub(crate) struct OperatorMap {
     /// What the graph holds, by the node it was built from.
     entries: HashMap<NodeId, Recorded>,
     /// The version this map is the graph of, which names its readers in the fan-outs they read
@@ -628,7 +628,7 @@ pub struct OperatorMap {
 /// operator map with every fan reopened, and the value each mutable variable
 /// held at handover. Built only by [`OperatorMap::handover`].
 #[derive(Default)]
-pub struct Offer {
+pub(crate) struct Offer {
     operators: OperatorMap,
     /// The value each mutable variable hands to the variable that replaces it, by
     /// identity, read off the stores at handover.
@@ -662,7 +662,7 @@ impl OperatorMap {
     ///
     /// By reference, because the map offered to branch-and-reload is the
     /// parent's, which stays the parent's.
-    pub fn handover(&self) -> Offer {
+    pub(crate) fn handover(&self) -> Offer {
         for entry in self.entries.values() {
             entry.fan().reopen();
         }
@@ -678,7 +678,7 @@ impl OperatorMap {
     /// What an entry holds: an operator is alive while some operator map lists
     /// it, which is what a branch's operator count and its sharing are counted
     /// over.
-    pub fn operators(&self) -> Vec<Arc<FanOut>> {
+    pub(crate) fn operators(&self) -> Vec<Arc<FanOut>> {
         let mut out: Vec<Arc<FanOut>> = Vec::new();
         for entry in self.entries.values() {
             let fan = entry.fan();
@@ -691,7 +691,7 @@ impl OperatorMap {
 
     /// The name of every data-source producer the operators this map holds
     /// registered ([`FanOut::source_producers`]).
-    pub fn source_producers(&self) -> HashSet<String> {
+    pub(crate) fn source_producers(&self) -> HashSet<String> {
         self.operators()
             .iter()
             .flat_map(|fan| fan.source_producers())
@@ -713,7 +713,7 @@ impl OperatorMap {
     /// a variable no position has written has no value at the frontier. Either
     /// way its replacement reads its init, which is what it would have read
     /// anyway.
-    pub fn live_state(&self) -> HashMap<VarPath, Value> {
+    pub(crate) fn live_state(&self) -> HashMap<VarPath, Value> {
         let mut out: HashMap<VarPath, Value> = HashMap::new();
         for info in self.stores() {
             let Some(tile) = info.fan.cached_tile() else {
@@ -814,7 +814,7 @@ identities is not distinguishing them",
 /// against the previous version's and every node inside one can be looked up
 /// here — see [`keep_region`](OpConversionContext::keep_region).
 #[derive(Default)]
-pub struct Correspondence {
+pub(crate) struct Correspondence {
     previous: HashMap<NodeId, NodeId>,
 }
 
@@ -889,7 +889,7 @@ struct IterationInput {
 
 /// How much of the previous version's graph a compilation kept.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ReuseTally {
+pub(crate) struct ReuseTally {
     /// Bindings, stores and iteration inputs taken from the previous version
     /// rather than built.
     pub kept: usize,
@@ -947,7 +947,7 @@ impl Drop for OpConversionContextGuard<'_> {
 
 impl OpConversionContext {
     /// Create a new empty context with no registered sources.
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
@@ -964,7 +964,7 @@ impl OpConversionContext {
     /// identity the guard checked it against rather than under a second
     /// derivation of one, and so a rebuild is declined against the same reading
     /// of the tree the guard refused against.
-    pub fn set_var_paths(&mut self, expr: &Expr) {
+    pub(crate) fn set_var_paths(&mut self, expr: &Expr) {
         let identities = state_identities(expr);
         self.var_paths = identities.variable_paths();
         self.load_from_values = identities.load_from_values(
@@ -997,7 +997,7 @@ impl OpConversionContext {
     /// Conversion keeps an operator where the node it is converting corresponds
     /// to one the running graph was built from — see [`Correspondence`]. Called
     /// once, before conversion begins, and not at all for a first compilation.
-    pub fn set_correspondence(&mut self, diff: &Diff<'_>) {
+    pub(crate) fn set_correspondence(&mut self, diff: &Diff<'_>) {
         self.correspondence = Correspondence::of(diff);
     }
 
@@ -1005,7 +1005,7 @@ impl OpConversionContext {
     ///
     /// After registration, [`Type::DataSource`] resolves to
     /// [`Extent::DataSourceDomain`] in [`Self::extent_of`].
-    pub fn register_source(
+    pub(crate) fn register_source(
         &mut self,
         name: impl Into<String>,
         impl_: Arc<RwLock<dyn DataSourceDomainExtentImpl>>,
@@ -1013,7 +1013,7 @@ impl OpConversionContext {
         self.sources.insert(name.into(), impl_);
     }
 
-    pub fn get_source(
+    pub(crate) fn get_source(
         &self,
         name: &str,
     ) -> Result<Arc<RwLock<dyn DataSourceDomainExtentImpl>>, ConversionError> {
@@ -1578,7 +1578,11 @@ in it has a correspondent",
     ///
     /// `predecessor` is the operator map the reload would offer: the reloaded
     /// branch's own, or the parent's for branch-and-reload.
-    pub fn state_conflicts(&self, predecessor: &OperatorMap, planned: &Expr) -> Vec<StateConflict> {
+    pub(crate) fn state_conflicts(
+        &self,
+        predecessor: &OperatorMap,
+        planned: &Expr,
+    ) -> Vec<StateConflict> {
         let identities = state_identities(planned);
         let declared = identities.declared();
         let held = predecessor.live_state();
@@ -1712,7 +1716,7 @@ in it has a correspondent",
     ///
     /// `predecessor` is the operator map the reload would offer, and `previous`
     /// the tree its graph was built from.
-    pub fn unreadable_inputs(
+    pub(crate) fn unreadable_inputs(
         &self,
         predecessor: &OperatorMap,
         previous: &Expr,
@@ -1832,7 +1836,7 @@ in it has a correspondent",
     /// and an entry holding it is what keeps an operator alive, so the context
     /// keeps no second reference: the store table is keyed by this tree's
     /// binders and nothing reads it after conversion.
-    pub fn take_operator_map(&mut self) -> OperatorMap {
+    pub(crate) fn take_operator_map(&mut self) -> OperatorMap {
         debug_assert!(
             self.offer.operators.entries.is_empty(),
             "the offer is released before the operator map is taken, so no operator \
@@ -1867,7 +1871,7 @@ the compilation declined outlives it here"
     /// ([`DataSourceDomainExtentImpl::producer_retirement`](crate::interpreter::DataSourceDomainExtentImpl::producer_retirement)),
     /// so dropping the offer drops the records. What was kept is unaffected: the
     /// compilation that kept it holds its own reference.
-    pub fn release_offer(&mut self) {
+    pub(crate) fn release_offer(&mut self) {
         self.offered = self
             .offer
             .operators
@@ -1880,13 +1884,13 @@ the compilation declined outlives it here"
     }
 
     /// Seed this context with what a previous version offered.
-    pub fn accept_offer(&mut self, offer: Offer) {
+    pub(crate) fn accept_offer(&mut self, offer: Offer) {
         self.offer = offer;
     }
 
     /// How much of the previous version's graph this compilation kept. `0` kept
     /// for a first compilation, which inherits nothing.
-    pub fn reuse(&self) -> ReuseTally {
+    pub(crate) fn reuse(&self) -> ReuseTally {
         self.reuse
     }
 
@@ -1978,7 +1982,7 @@ the compilation declined outlives it here"
     /// so that compound types such as `Tuple([Refinement(...), Refinement(...)])`
     /// never produce empty, unsubscribed [`crate::interpreter::Restriction`] objects that would
     /// panic when iterated.
-    pub fn extent_of(&self, ty: &Type) -> Result<Extent, ConversionError> {
+    pub(crate) fn extent_of(&self, ty: &Type) -> Result<Extent, ConversionError> {
         self.extent_in(ty, DependentTuples::Refuse)
     }
 
@@ -4476,7 +4480,7 @@ fn build_commit_store(
 /// state has to survive. Content still decides whether a *site* is the one that held a value,
 /// which is a narrower question than which store a value belongs to — see [`site_moved`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct VarPath {
+pub(crate) struct VarPath {
     /// The scope the store stands in, outermost first ([`scope_segments`]).
     scope: Vec<String>,
     /// The variable's own spelling — [`Name::field_key`].
@@ -4614,7 +4618,7 @@ fn site_moved(
 
 /// What a version declares a mutable variable as — enough to decide whether the
 /// running program's value can be seeded into it.
-pub struct DeclaredVariable {
+pub(crate) struct DeclaredVariable {
     ty: Type,
     /// The declaring site's [`content_hash`], as [`MutableVariable::site`].
     site: ContentHash,
@@ -4654,7 +4658,7 @@ fn writer_sources(expr: &Expr) -> HashMap<NodeId, Vec<&Expr>> {
 /// term reading a mutable variable is unrecomputable through the `Transact` that
 /// declares it — the store folds a source, and a rebuilt store folding the suffix
 /// holds a different value.
-pub fn reads_a_source(node: &TypedExprNode) -> bool {
+pub(crate) fn reads_a_source(node: &TypedExprNode) -> bool {
     matches!(node, TypedExprNode::Source(..))
 }
 
@@ -4670,7 +4674,7 @@ pub fn reads_a_source(node: &TypedExprNode) -> bool {
 /// Asked of every node rather than of one, because the seed reaches the store
 /// through the bindings between: `@LoadFrom` binds a `let`, and the declaration
 /// that uses it names that binding rather than containing the leaf.
-pub fn is_a_load(node: &TypedExprNode) -> bool {
+pub(crate) fn is_a_load(node: &TypedExprNode) -> bool {
     matches!(node, TypedExprNode::LoadFrom(_))
 }
 
@@ -4682,7 +4686,7 @@ pub fn is_a_load(node: &TypedExprNode) -> bool {
 /// between, and a term's answer is otherwise its children's. A name the walk
 /// never saw bound answers `false` for every leaf: a free name at this point is
 /// a builtin, and the tree reaching planning is point-free.
-pub fn nodes_reaching<const N: usize>(
+pub(crate) fn nodes_reaching<const N: usize>(
     expr: &Expr,
     leaves: [fn(&TypedExprNode) -> bool; N],
 ) -> [HashSet<NodeId>; N] {
@@ -5084,7 +5088,7 @@ impl<'e> StateIdentities<'e> {
 /// the position restarts, since a position only means something in the domain it
 /// was counted in.
 #[derive(Debug)]
-pub enum StateConflict {
+pub(crate) enum StateConflict {
     /// The new version does not declare it, so its value has nowhere to be
     /// seeded and would be discarded.
     Dropped { path: VarPath },
@@ -5165,7 +5169,7 @@ pub enum StateConflict {
 /// choice visible until the source can state it — see
 /// [`unreadable_inputs`](OpConversionContext::unreadable_inputs).
 #[derive(Debug, Clone, PartialEq)]
-pub struct UnreadableInput {
+pub(crate) struct UnreadableInput {
     /// The variable the loop accumulates into.
     pub path: VarPath,
     /// The positions of its input it will not see.
@@ -5175,7 +5179,7 @@ pub struct UnreadableInput {
 /// The positions of a loop's input a variable will not see: a prefix where the
 /// version it replaces released one, and the exact positions it released otherwise.
 #[derive(Debug, Clone, PartialEq)]
-pub enum MissingRegion {
+pub(crate) enum MissingRegion {
     /// The first `n` elements of a stream indexed from `0`.
     Elements(u64),
     /// Every position through this one, of a domain whose positions are not counted.

@@ -27,15 +27,15 @@ use crate::{
 /// `final_or_default` dispatches on. The codomain does the opposite: the arms are
 /// alternative values at one row, so it is their **join** — but that join is
 /// already computed, by inference, and stamped on the union node as its value
-/// type. It is passed in rather than re-derived here (see [`new`](Self::new)).
-pub struct UnionOperator {
+/// type. It is passed in rather than re-derived here (see `new`).
+pub(crate) struct UnionOperator {
     base: OperatorBase,
     /// Input operators; each must have a `DataFunction` tiling.
     inputs: Vec<Arc<dyn TileOperator>>,
     /// The tag of each input's arm of the coproduct domain, in input order: positional, or
     /// the tags the union node's type names, a channel's sites (`crate::ccl::site`).
     tags: Vec<FieldKey>,
-    /// Flat-merge mode (see [`new_flat`](Self::new_flat) and
+    /// Flat-merge mode (see `new_flat` and
     /// [`new_flat_over`](Self::new_flat_over)): arms with disjoint keys, merged into a
     /// single flat `DataFunction` (sorted by domain key) over the domain they share or a
     /// declared bound, rather than a tagged `Tile::Union`.
@@ -58,13 +58,14 @@ impl UnionOperator {
     /// ran a second join over a weaker lattice, which disagreed: `Extent` has no
     /// record rule, so arms at different record widths came out a positional sum
     /// where the type layer said `{a: Int}`.
-    pub fn new(inputs: Vec<Arc<dyn TileOperator>>, declared_codomain: Extent) -> Self {
+    #[cfg(test)]
+    pub(crate) fn new(inputs: Vec<Arc<dyn TileOperator>>, declared_codomain: Extent) -> Self {
         let tags = positional(inputs.len());
         Self::new_tagged(inputs, tags, declared_codomain)
     }
 
-    /// [`new`](Self::new), each input's arm tagged by `tags` rather than by its position.
-    pub fn new_tagged(
+    /// `new`, each input's arm tagged by `tags` rather than by its position.
+    pub(crate) fn new_tagged(
         inputs: Vec<Arc<dyn TileOperator>>,
         tags: Vec<FieldKey>,
         declared_codomain: Extent,
@@ -263,13 +264,13 @@ impl UnionOperator {
         }
     }
 
-    /// Collapse the coproduct domain [`new`](Self::new) built back to one extent: the one
+    /// Collapse the coproduct domain `new` built back to one extent: the one
     /// the arms share, or `declared_domain` where one is given.
     ///
     /// With no declared domain, sharing one is the precondition — the arms are disjoint
     /// slices of one collection, which is what makes the merge a reassembly rather than a
     /// concatenation — so this is a check, not a reconciliation. Arms that genuinely differ
-    /// are a copairing, and [`new`](Self::new) is the constructor for those.
+    /// are a copairing, and `new` is the constructor for those.
     ///
     /// A `declared_domain` is the bound the arms' keys range over where their domains
     /// differ, the legs of a realized sum ([`new_flat_over`](Self::new_flat_over)). The
@@ -316,7 +317,8 @@ impl UnionOperator {
     /// ([`new_flat_over`](Self::new_flat_over)). (The tagged [`new`](Self::new)
     /// is for a sourceless union whose arms have genuinely distinct extents — a Σ /
     /// C-form dispatch read by `final_or_default`.)
-    pub fn new_flat(inputs: Vec<Arc<dyn TileOperator>>, declared_codomain: Extent) -> Self {
+    #[cfg(test)]
+    pub(crate) fn new_flat(inputs: Vec<Arc<dyn TileOperator>>, declared_codomain: Extent) -> Self {
         Self::new_flat_at(inputs, declared_codomain, CurryLevel::OUTERMOST)
     }
 
@@ -326,7 +328,8 @@ impl UnionOperator {
     /// [`Zip::new_at`](super::Zip::new_at): the arms of a partition agree below the
     /// merged level just as readily as at it, so their own shapes cannot say where the
     /// merge belongs.
-    pub fn new_flat_at(
+    #[cfg(test)]
+    pub(crate) fn new_flat_at(
         inputs: Vec<Arc<dyn TileOperator>>,
         declared_codomain: Extent,
         level: CurryLevel,
@@ -334,14 +337,14 @@ impl UnionOperator {
         Self::new_flat_over(inputs, None, declared_codomain, level)
     }
 
-    /// [`new_flat_at`](Self::new_flat_at) whose merged keys range over `declared_domain`
+    /// `new_flat_at` whose merged keys range over `declared_domain`
     /// where one is given, rather than over the one domain the arms share.
     ///
     /// The legs of a realized sum are the case: each is over its own arm's domain, at most
     /// one holds rows (their first-match gates are disjoint), and the merged collection is
     /// keyed as that leg is, under the bound the sum's type declares
     /// (`src/ccl/design/collections.md`, "Compiling a conditional collection").
-    pub fn new_flat_over(
+    pub(crate) fn new_flat_over(
         inputs: Vec<Arc<dyn TileOperator>>,
         declared_domain: Option<Extent>,
         declared_codomain: Extent,
@@ -594,12 +597,12 @@ impl TileOperator for UnionOperator {
 /// into a single tile with a `Tile::Union` domain and interleaved codomain.
 struct UnionProducer {
     base: ProducerBase,
-    /// The level the union merges at — see [`UnionOperator::new_flat_at`].
+    /// The level the union merges at — see `UnionOperator::new_flat_at`.
     level: CurryLevel,
     inputs: Vec<Box<dyn TileProducer>>,
     /// Each input's arm's tag ([`UnionOperator::new_tagged`]).
     tags: Vec<FieldKey>,
-    /// Flat-merge mode (see [`UnionOperator::new_flat`]).
+    /// Flat-merge mode (see `UnionOperator::new_flat`).
     flat: bool,
 }
 

@@ -23,7 +23,7 @@ use std::sync::PoisonError;
 /// rather than answers with a smaller region (`src/interpreter/design-operators.md`, "Guard
 /// operations are exact").
 #[derive(Clone, Debug, PartialEq)]
-pub enum Projection {
+pub(crate) enum Projection {
     /// The producer's whole tile.
     Everything,
     /// No part of it.
@@ -107,7 +107,7 @@ impl Projection {
     /// A domain guard names the keys of the outermost collection, and one inside `𝑛` codomain
     /// guards the keys of level `𝑛` ([`CurryLevel::wrap_guard`]). An `Or` of such arms names
     /// their union at the deepest of their levels.
-    pub fn of(guard: &TileGuard) -> Result<Self, String> {
+    pub(crate) fn of(guard: &TileGuard) -> Result<Self, String> {
         if guard.is_universal() {
             return Ok(Projection::Everything);
         }
@@ -126,7 +126,7 @@ impl Projection {
     /// Whole collection keys named by a release, including collections inside record fields.
     /// A release of individual scalar cells beneath a row does not announce the row. A
     /// universal release announces the whole subscription, including a keyless output.
-    pub fn keys_named_whole(guard: &TileGuard, tiling: &Tiling) -> Self {
+    pub(crate) fn keys_named_whole(guard: &TileGuard, tiling: &Tiling) -> Self {
         if guard.is_universal() {
             return Projection::Everything;
         }
@@ -204,7 +204,7 @@ impl Projection {
     /// Whether [`of`](Self::of) may answer the keys of a level beneath the outermost for
     /// `guard`. It answers such keys only through an arm inside a codomain guard, so `false`
     /// where no arm of `guard` is one; the test copies no predicate, unlike `of`.
-    pub fn may_name_inner_level(guard: &TileGuard) -> bool {
+    pub(crate) fn may_name_inner_level(guard: &TileGuard) -> bool {
         let arms = match guard {
             TileGuard::Or(arms) => arms.as_slice(),
             single => std::slice::from_ref(single),
@@ -269,7 +269,7 @@ impl Projection {
     ///
     /// Where a [`Within`](Projection::Within) names a part of the values at its keys that
     /// `tiling` has no spelling of.
-    pub fn guard(&self, tiling: &Tiling) -> TileGuard {
+    pub(crate) fn guard(&self, tiling: &Tiling) -> TileGuard {
         match self {
             Projection::Everything => tiling.universal_guard(),
             Projection::Nothing => tiling.empty_guard(),
@@ -448,7 +448,7 @@ impl Projection {
     ///
     /// The operator pulls its input there and cuts its answer to this projection after; pulling
     /// more is sound for a `get`.
-    pub fn above(&self, level: CurryLevel) -> Projection {
+    pub(crate) fn above(&self, level: CurryLevel) -> Projection {
         match self {
             Projection::Or(arms) => Projection::any_of(arms.iter().map(|arm| arm.above(level))),
             Projection::Keys { level: own, keys }
@@ -477,7 +477,7 @@ impl Projection {
     /// Where a producer does not restate the level this projection names, `TileProducer::get`
     /// pulls it at the projection this function returns and cuts the answer to this projection;
     /// pulling more is sound for a `get`.
-    pub fn restated_by(&self, restates: &Restates) -> Projection {
+    pub(crate) fn restated_by(&self, restates: &Restates) -> Projection {
         let Some(own) = self.level() else {
             return self.clone();
         };
@@ -533,7 +533,7 @@ impl Projection {
     }
 
     /// The level whose keys this projection names, `None` for everything and nothing.
-    pub fn level(&self) -> Option<CurryLevel> {
+    pub(crate) fn level(&self) -> Option<CurryLevel> {
         match self {
             Projection::Keys { level, .. } | Projection::Within { level, .. } => Some(*level),
             Projection::Or(arms) => arms.iter().filter_map(Projection::level).max(),
@@ -542,7 +542,7 @@ impl Projection {
     }
 
     /// The projection of `self` within `other`: what both name.
-    pub fn intersect(&self, other: &Projection) -> Projection {
+    pub(crate) fn intersect(&self, other: &Projection) -> Projection {
         if let Some(part) = self.over_arms(other, Projection::intersect) {
             return part;
         }
@@ -561,7 +561,7 @@ impl Projection {
     }
 
     /// What `self` names that `other` does not: the region still unread after a read at `other`.
-    pub fn minus(&self, other: &Projection) -> Projection {
+    pub(crate) fn minus(&self, other: &Projection) -> Projection {
         if let Some(part) = self.over_arms(other, Projection::minus) {
             return part;
         }
@@ -581,7 +581,7 @@ impl Projection {
 
     /// The projection naming what either names: the region a memo has read or must read
     /// again.
-    pub fn union(&self, other: &Projection) -> Projection {
+    pub(crate) fn union(&self, other: &Projection) -> Projection {
         if let Some(part) = self.over_arms(other, Projection::union) {
             return part;
         }
@@ -634,7 +634,7 @@ impl Projection {
     /// The region of a tagged union that `self`, a region of the union's arm under `tag`, names:
     /// the same paths with their outermost key under the tag. The arm's
     /// [`Everything`](Self::Everything) is every key under the tag, and no key under another.
-    pub fn tagged(&self, tag: &FieldKey) -> Projection {
+    pub(crate) fn tagged(&self, tag: &FieldKey) -> Projection {
         match self {
             Projection::Or(arms) => Projection::any_of(arms.iter().map(|arm| arm.tagged(tag))),
             // The tag stands on the keys, so the part of the values beneath them is unchanged.
@@ -660,7 +660,7 @@ impl Projection {
 
     /// The projection naming the outermost keys `keys` admits ([`keys_at`](Self::keys_at) at the
     /// outermost level).
-    pub fn admitting(keys: Predicate) -> Projection {
+    pub(crate) fn admitting(keys: Predicate) -> Projection {
         Projection::keys_at(CurryLevel::OUTERMOST, keys)
     }
 
@@ -670,7 +670,7 @@ impl Projection {
     /// # Panics
     ///
     /// For an empty path, which names no level.
-    pub fn of_path(path: &[Value]) -> Projection {
+    pub(crate) fn of_path(path: &[Value]) -> Projection {
         let (last, above) = path.split_last().expect("a path names a key at its level");
         let enclosing = above.iter().fold(Predicate::True, |enclosing, key| {
             Predicate::qualified(enclosing, Predicate::point(key.clone()))
@@ -688,7 +688,7 @@ impl Projection {
     /// # Panics
     ///
     /// For keys that name a path through more levels than lie above `level`.
-    pub fn keys_at(level: CurryLevel, keys: Predicate) -> Projection {
+    pub(crate) fn keys_at(level: CurryLevel, keys: Predicate) -> Projection {
         assert!(
             qualifying_levels(&keys) <= level.index(),
             "keys at {level} name a path through at most {} levels above: {keys:?}",
@@ -715,7 +715,7 @@ impl Projection {
     /// The keys of `level` that `keys` admits with the part `values` names of each one's value,
     /// normalized: nothing where either names nothing, and [`keys_at`](Self::keys_at) where
     /// `values` is everything.
-    pub fn within(level: CurryLevel, keys: Predicate, values: Projection) -> Projection {
+    pub(crate) fn within(level: CurryLevel, keys: Predicate, values: Projection) -> Projection {
         match values {
             _ if keys.is_false() => Projection::Nothing,
             Projection::Nothing => Projection::Nothing,
@@ -739,7 +739,7 @@ impl Projection {
     ///
     /// Where a projection of a record of values is unioned with keys or a part of the values at
     /// keys, which no one tile has both of.
-    pub fn any_of(arms: impl IntoIterator<Item = Projection>) -> Projection {
+    pub(crate) fn any_of(arms: impl IntoIterator<Item = Projection>) -> Projection {
         let mut pending: std::collections::VecDeque<Projection> = arms.into_iter().collect();
         let mut merged: Vec<Projection> = Vec::new();
         while let Some(arm) = pending.pop_front() {
@@ -868,7 +868,7 @@ impl Projection {
 
     /// Whether this projection names part of some value: a [`Within`](Self::Within) or an `Or`
     /// with one.
-    pub fn names_part_of_values(&self) -> bool {
+    pub(crate) fn names_part_of_values(&self) -> bool {
         match self {
             Projection::Within { .. } => true,
             Projection::Or(arms) => arms.iter().any(Projection::names_part_of_values),
@@ -877,7 +877,7 @@ impl Projection {
     }
 
     /// The enclosing keys a whole-value kernel may pull before cutting its answer.
-    pub fn rows(&self) -> Projection {
+    pub(crate) fn rows(&self) -> Projection {
         Projection::any_of(self.arms().into_iter().map(|arm| match arm {
             Projection::Within { level, keys, .. } => Projection::keys_at(level, keys),
             other => other,
@@ -1222,7 +1222,7 @@ pub(crate) fn skeleton(guards: &[&TileGuard]) -> Option<Tiling> {
 /// sent to its `get` may name keys ([`TileProducer::restates`]).
 ///
 /// [`TileProducer::restates`]: crate::interpreter::tile_operators::TileProducer::restates
-pub enum Restates {
+pub(crate) enum Restates {
     /// The outermost collection's keys only.
     Outermost,
     /// The outermost collection's keys and the keys of every level above the given one. A
@@ -1235,7 +1235,7 @@ pub enum Restates {
 
 impl Restates {
     /// Whether a projection of the keys of `level` names keys this declaration excludes.
-    pub fn refuses(&self, level: CurryLevel) -> bool {
+    pub(crate) fn refuses(&self, level: CurryLevel) -> bool {
         match self {
             Restates::Outermost => level != CurryLevel::OUTERMOST,
             Restates::Above(own) => level != CurryLevel::OUTERMOST && level >= *own,
@@ -1247,7 +1247,7 @@ impl Restates {
     /// [`Projection::restated_by`] pulls a projection of `level`'s keys at. Every declaration
     /// restates the outermost keys, and one that refuses a level refuses every level beneath it,
     /// so every level beneath the answer down to `level` is refused.
-    pub fn nearest(&self, level: CurryLevel) -> CurryLevel {
+    pub(crate) fn nearest(&self, level: CurryLevel) -> CurryLevel {
         let mut nearest = level;
         while self.refuses(nearest) {
             nearest = nearest
@@ -1421,14 +1421,14 @@ impl TileGuard {
 
     /// The projection this guard names, for a producer that restates the outermost keys only
     /// ([`Restates::Outermost`]), or a panic naming `producer` and the guard.
-    pub fn projection(&self, producer: &str) -> Projection {
+    pub(crate) fn projection(&self, producer: &str) -> Projection {
         self.projection_restating(&Restates::Outermost, || producer.to_owned())
     }
 
     /// The projection this guard names, for `producer`, at the levels its
     /// [`restates`](crate::interpreter::tile_operators::TileProducer::restates) declares, or a
     /// panic naming `producer` and the guard.
-    pub fn projection_for(
+    pub(crate) fn projection_for(
         &self,
         producer: &(impl crate::interpreter::tile_operators::TileProducer + ?Sized),
     ) -> Projection {
@@ -1471,7 +1471,8 @@ impl Tile {
     /// # Panics
     ///
     /// For a tile with no outermost collection, which has no keys to cut at.
-    pub fn restrict_to_keys(&mut self, keys: &Predicate) {
+    #[cfg(test)]
+    pub(crate) fn restrict_to_keys(&mut self, keys: &Predicate) {
         self.restrict_to_paths(CurryLevel::OUTERMOST, keys);
     }
 
@@ -1487,7 +1488,8 @@ impl Tile {
     /// # Panics
     ///
     /// For a tile with no collection at `level`.
-    pub fn restrict_to_paths(&mut self, level: CurryLevel, keys: &Predicate) {
+    #[cfg(test)]
+    pub(crate) fn restrict_to_paths(&mut self, level: CurryLevel, keys: &Predicate) {
         let tile = self.take();
         *self = Self::gather_keys(Cow::Owned(tile), level, keys);
         self.restrict_statements(level, keys);
@@ -1602,16 +1604,21 @@ impl Tile {
     /// [`restrict_to`](Self::restrict_to) would leave stated there. A statement that a key outside
     /// the projection is complete, or absent, is one the pull did not ask for, and a consumer that
     /// merges answers would take it as settling a key it has not read.
-    pub fn within(&self, projection: &Projection) -> Result<(), String> {
+    #[cfg(test)]
+    pub(crate) fn within(&self, projection: &Projection) -> Result<(), String> {
         self.cells_within(projection)?;
         self.statements_within(projection, None)
     }
 
-    /// [`within`](Self::within) for a tile of a producer with `tiling`, whose outermost keys the
+    /// `within` for a tile of a producer with `tiling`, whose outermost keys the
     /// tiling bounds: a statement of the outermost level outside the projection lies outside it
     /// only where it names a key of the tiling's domain. A union's domain carries its tags, so a
     /// statement of the arms past them names no key.
-    pub fn within_over(&self, projection: &Projection, tiling: &Tiling) -> Result<(), String> {
+    pub(crate) fn within_over(
+        &self,
+        projection: &Projection,
+        tiling: &Tiling,
+    ) -> Result<(), String> {
         if let (Projection::Arms(parts), Tile::Union(arms), Tiling::Union(types)) =
             (projection, self, tiling)
         {
@@ -1747,7 +1754,7 @@ impl Tile {
         }
     }
 
-    /// [`within`](Self::within) for the completeness the tile states, closing the outermost
+    /// `within` for the completeness the tile states, closing the outermost
     /// level's over `tiling` where one is given ([`within_over`](Self::within_over)).
     fn statements_within(
         &self,
@@ -2025,28 +2032,35 @@ impl Tile {
     }
 
     /// Cut this tile to the requested values and the completeness it can restate there.
-    pub fn restrict_to(&mut self, projection: &Projection, tiling: &Tiling) {
+    pub(crate) fn restrict_to(&mut self, projection: &Projection, tiling: &Tiling) {
         *self = projection.apply(self.take(), tiling);
     }
 }
 
-impl<'a> From<&'a Tile> for Cow<'a, Tile> {
-    fn from(tile: &'a Tile) -> Self {
-        Cow::Borrowed(tile)
+/// A tile [`Projection::apply`] takes, owned or borrowed. A crate trait rather than
+/// `From<Tile> for Cow<Tile>`: an impl of a public trait for a public type makes the types it
+/// names reachable, so rustc would count `Tile` and everything its methods name as exported.
+pub(crate) trait TileArg<'a> {
+    fn into_cow(self) -> Cow<'a, Tile>;
+}
+
+impl<'a> TileArg<'a> for &'a Tile {
+    fn into_cow(self) -> Cow<'a, Tile> {
+        Cow::Borrowed(self)
     }
 }
 
-impl From<Tile> for Cow<'_, Tile> {
-    fn from(tile: Tile) -> Self {
-        Cow::Owned(tile)
+impl<'a> TileArg<'a> for Tile {
+    fn into_cow(self) -> Cow<'a, Tile> {
+        Cow::Owned(self)
     }
 }
 
 impl Projection {
     /// An owned tile contributes its existing buffers; a borrowed tile contributes the
     /// requested cells. Both obey the same projection and completion rules.
-    pub fn apply<'a>(&self, tile: impl Into<Cow<'a, Tile>>, tiling: &Tiling) -> Tile {
-        let mut answer = self.gather(tile.into(), tiling);
+    pub(crate) fn apply<'a>(&self, tile: impl TileArg<'a>, tiling: &Tiling) -> Tile {
+        let mut answer = self.gather(tile.into_cow(), tiling);
         self.finish(&mut answer, tiling);
         answer
     }
@@ -2247,7 +2261,7 @@ fn dense_interval(
 }
 
 /// Cut what `tile` and the levels beneath it state to the paths of `level` that `keys` admits
-/// ([`Tile::restrict_to_paths`]). `tile` is `depth` levels in. `whole` holds, per level above
+/// (`Tile::restrict_to_paths`). `tile` is `depth` levels in. `whole` holds, per level above
 /// `level`, the keys every path beneath which `keys` admits ([`whole_above`]). `beneath` is what
 /// the levels above `tile` stated of paths at `level`, cut to `keys`.
 fn cut_statements(

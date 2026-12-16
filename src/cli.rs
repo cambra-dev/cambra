@@ -408,7 +408,7 @@ fn run_program(
             };
             let ended = live.run(rows, &print_main, &mut driver);
             match ended {
-                Ok(Ended::Paused(_)) => {}
+                Ok(Ended::Paused) => {}
                 Ok(Ended::Done(_)) if pending.is_none() && live.poll_finished() => break,
                 // Nothing runs until a request changes the table.
                 Ok(Ended::Done(_)) => {

@@ -5,7 +5,7 @@ use crate::interpreter::Tile;
 use smol_str::SmolStr;
 use std::collections::HashMap;
 
-pub use crate::scalar_ops::{ArithmeticKind, BinOpKind, CompareKind, LogicKind};
+pub(crate) use crate::scalar_ops::{ArithmeticKind, BinOpKind, CompareKind, LogicKind};
 use crate::scalar_ops::{
     zip_big_arithmetic, zip_big_uint_difference, zip_bool_compare, zip_bool_logic, zip_compare,
     zip_concat, zip_int_arithmetic, zip_uint_arithmetic, zip_uint_difference,
@@ -15,7 +15,7 @@ use crate::view::View;
 use super::{BaseType, ColumnValue, ColumnView, Extent, IntColumn, IntView, Value};
 
 /// Output extent for an operation over the left operand's extent.
-pub fn binop_output_extent(op: BinOpKind, left: &Extent) -> Extent {
+pub(crate) fn binop_output_extent(op: BinOpKind, left: &Extent) -> Extent {
     let mut left = left;
     while let Extent::Restricted { base, .. } = left {
         left = base;
@@ -35,7 +35,7 @@ pub fn binop_output_extent(op: BinOpKind, left: &Extent) -> Extent {
 }
 
 /// The empty column that holds the operation's result.
-pub fn binop_result_column(op: BinOpKind, left: &ColumnView) -> Tile {
+pub(crate) fn binop_result_column(op: BinOpKind, left: &ColumnView) -> Tile {
     Tile::from_values(
         Vec::new(),
         &binop_output_extent(op, &Extent::Base(left.base_type())),
@@ -78,7 +78,12 @@ macro_rules! int_views {
 /// still-empty final read): the result would read as terminal instead of waiting. The sibling
 /// half of this invariant is that `MapResultToConstProducer` emits an empty non-terminal tile
 /// rather than broadcasting an absent constant.
-pub fn apply_binop_views(op: BinOpKind, left: &ColumnView, right: &ColumnView, out: &mut Tile) {
+pub(crate) fn apply_binop_views(
+    op: BinOpKind,
+    left: &ColumnView,
+    right: &ColumnView,
+    out: &mut Tile,
+) {
     let rows = left.len().min(right.len());
     let (left, right) = (left.prefix(rows), right.prefix(rows));
     match (op, left, right, out) {
@@ -262,7 +267,7 @@ fn order_rows(op: CompareKind, left: &Tile, right: &Tile) -> Vec<bool> {
 }
 
 /// Whether the ordering comparison `op` holds of two values that compare as `ord`.
-pub fn order_holds(op: CompareKind, ord: std::cmp::Ordering) -> bool {
+pub(crate) fn order_holds(op: CompareKind, ord: std::cmp::Ordering) -> bool {
     match op {
         CompareKind::Less => ord.is_lt(),
         CompareKind::LessOrEq => ord.is_le(),
@@ -277,7 +282,7 @@ pub fn order_holds(op: CompareKind, ord: std::cmp::Ordering) -> bool {
 /// Apply a binary operation element-wise on two `Tile`s, into a newly allocated column.
 ///
 /// Neither operand's buffer is reused.
-pub fn apply_binop_column(op: BinOpKind, left: &Tile, right: &Tile) -> Tile {
+pub(crate) fn apply_binop_column(op: BinOpKind, left: &Tile, right: &Tile) -> Tile {
     let mut out = binop_result_column_of(op, left);
     apply_binop_into(op, left, right, &mut out);
     out

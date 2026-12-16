@@ -7,20 +7,18 @@
 //! Each compiles the whole module and leaves some items unused; those items carry
 //! an `allow(dead_code)` naming the one that uses them.
 
-use cambra::ccl::Occurrence;
 use std::rc::Rc;
 
-use cambra::ccl::Duplicate;
-use cambra::ccl::infer::solver::Solver;
-use cambra::ccl::{
-    BaseType, BinOpKind, CompareKind, FieldKey, FunKind, FunKindVar, Lit, Name, Openness,
-    Refinement, Type, TypeKind, TypedExpr, UnaryOpKind, ccl_utils,
+use cambra::{
+    BaseType, BinOpKind, CompareKind, Duplicate, FieldKey, FunKind, FunKindVar, Lit, Name,
+    Occurrence, Openness, Refinement, Solver, Type, TypeKind, TypedExpr, UnaryOpKind, make_cast,
+    refined_data_fun,
 };
 
 /// A seed or case count from the environment, or `default`. Every harness here
 /// is replayable from its seed, which means every harness reads the same two
 /// knobs; one reader keeps them spelled once.
-pub fn env_or<T: std::str::FromStr>(key: &str, default: T) -> T {
+pub(super) fn env_or<T: std::str::FromStr>(key: &str, default: T) -> T {
     std::env::var(key)
         .ok()
         .and_then(|s| s.parse().ok())
@@ -28,13 +26,13 @@ pub fn env_or<T: std::str::FromStr>(key: &str, default: T) -> T {
 }
 
 /// xorshift64* — deterministic, dependency-free.
-pub struct Rng(pub u64);
+pub(super) struct Rng(pub u64);
 
 impl Rng {
-    pub fn new(seed: u64) -> Self {
+    pub(super) fn new(seed: u64) -> Self {
         Rng(seed | 1)
     }
-    pub fn next(&mut self) -> u64 {
+    pub(super) fn next(&mut self) -> u64 {
         let mut x = self.0;
         x ^= x >> 12;
         x ^= x << 25;
@@ -42,10 +40,10 @@ impl Rng {
         self.0 = x;
         x.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
-    pub fn below(&mut self, n: u64) -> u64 {
+    pub(super) fn below(&mut self, n: u64) -> u64 {
         self.next() % n
     }
-    pub fn chance(&mut self, num: u64, den: u64) -> bool {
+    pub(super) fn chance(&mut self, num: u64, den: u64) -> bool {
         self.below(den) < num
     }
 }
@@ -62,7 +60,7 @@ impl Rng {
 /// compound ones reached through a bounded recursion so a binder reference can
 /// sit under a projection or a call — which is where a walk that names the node
 /// kinds it descends stops seeing it.
-pub fn gen_pred(rng: &mut Rng) -> Rc<TypedExpr> {
+pub(super) fn gen_pred(rng: &mut Rng) -> Rc<TypedExpr> {
     gen_pred_at(rng, 2)
 }
 
@@ -130,7 +128,7 @@ fn gen_pred_at(rng: &mut Rng, depth: u32) -> Rc<TypedExpr> {
         // A cast whose target refines its domain — the embedded-collection shape
         // whose target predicates `eq_term_modulo_ty_slots` compares.
         9 => {
-            let target = ccl_utils::refined_data_fun(
+            let target = refined_data_fun(
                 Type::Base(BaseType::Int),
                 (*gen_pred_at(rng, depth - 1)).duplicate(),
                 Type::Base(BaseType::Int),
@@ -139,7 +137,7 @@ fn gen_pred_at(rng: &mut Rng, depth: u32) -> Rc<TypedExpr> {
                 FunKind::Data(None),
             );
             Rc::new(
-                ccl_utils::make_cast((*gen_pred_at(rng, depth - 1)).duplicate(), target)
+                make_cast((*gen_pred_at(rng, depth - 1)).duplicate(), target)
                     .with_ty(Type::Base(BaseType::Int)),
             )
         }
@@ -154,7 +152,7 @@ fn gen_pred_at(rng: &mut Rng, depth: u32) -> Rc<TypedExpr> {
     }
 }
 
-pub fn gen_leaf(rng: &mut Rng) -> Type {
+pub(super) fn gen_leaf(rng: &mut Rng) -> Type {
     match rng.below(6) {
         0 => Type::Base(BaseType::Int),
         1 => Type::Base(BaseType::Bool),
@@ -173,7 +171,7 @@ pub fn gen_leaf(rng: &mut Rng) -> Type {
 /// the far side, or whether it still does when it arrives after the edge. Drawing
 /// from a pool gives a set a few variables spread across many constraints, so a
 /// pin recorded by one is read through another.
-pub struct KindVarPool(Vec<Rc<FunKindVar>>);
+pub(super) struct KindVarPool(Vec<Rc<FunKindVar>>);
 
 impl Default for KindVarPool {
     fn default() -> Self {
@@ -182,7 +180,7 @@ impl Default for KindVarPool {
 }
 
 impl KindVarPool {
-    pub fn new() -> Self {
+    pub(super) fn new() -> Self {
         KindVarPool(Vec::new())
     }
 
@@ -194,7 +192,7 @@ impl KindVarPool {
             let i = rng.below(self.0.len() as u64) as usize;
             return Rc::clone(&self.0[i]);
         }
-        let v = FunKindVar::fresh(solver, 0, &cambra::ccl::Telescope::empty());
+        let v = FunKindVar::fresh(solver, 0, &cambra::Telescope::empty());
         self.0.push(Rc::clone(&v));
         v
     }
@@ -207,7 +205,7 @@ impl KindVarPool {
 /// are unreachable without this. A kind variable holds mutable state behind an
 /// `Rc` (its pin, and the variables it is related to), which is why a generator
 /// that replays re-runs rather than cloning.
-pub fn maybe_kind_var_from(
+pub(super) fn maybe_kind_var_from(
     rng: &mut Rng,
     pool: &mut KindVarPool,
     solver: &mut Solver,
@@ -237,7 +235,7 @@ pub fn maybe_kind_var_from(
 /// a harness whose cases are independent and share nothing.
 // Used by `differential_oracle` only.
 #[allow(dead_code)]
-pub fn maybe_kind_var(rng: &mut Rng, solver: &mut Solver, t: Type) -> Type {
+pub(super) fn maybe_kind_var(rng: &mut Rng, solver: &mut Solver, t: Type) -> Type {
     maybe_kind_var_from(rng, &mut KindVarPool::new(), solver, t)
 }
 
@@ -250,7 +248,7 @@ pub fn maybe_kind_var(rng: &mut Rng, solver: &mut Solver, t: Type) -> Type {
 /// reach `FunKindVar::record_sum`, the witness scope change a kind edge carries, or
 /// `TypeKindVar` at all.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Fragment {
+pub(super) enum Fragment {
     /// Everything the model's `Ty` expresses, and nothing else.
     // Constructed by `differential_oracle` only.
     #[allow(dead_code)]
@@ -261,7 +259,7 @@ pub enum Fragment {
     WithSums,
 }
 
-pub fn gen_ty(rng: &mut Rng, depth: u32, fragment: Fragment) -> Type {
+pub(super) fn gen_ty(rng: &mut Rng, depth: u32, fragment: Fragment) -> Type {
     if depth == 0 || rng.chance(1, 3) {
         return gen_leaf(rng);
     }
@@ -313,7 +311,7 @@ pub fn gen_ty(rng: &mut Rng, depth: u32, fragment: Fragment) -> Type {
                 fun_kind,
                 domain: Box::new(domain),
                 codomain: Box::new(codomain),
-                capabilities: cambra::ccl::capabilities::Capabilities::none(),
+                capabilities: cambra::Capabilities::none(),
             }
         }
         1 => Type::Tuple(
@@ -366,7 +364,7 @@ pub fn gen_ty(rng: &mut Rng, depth: u32, fragment: Fragment) -> Type {
 
 /// A small directed edit of `t` — targets the width/refinement rules, where
 /// near-miss pairs have the interesting verdicts.
-pub fn edit(rng: &mut Rng, t: &Type, fragment: Fragment) -> Type {
+pub(super) fn edit(rng: &mut Rng, t: &Type, fragment: Fragment) -> Type {
     match rng.below(4) {
         // Add a refinement layer (rhs gains a demand / lhs gains a supply).
         0 => Type::refined_one(t.clone(), Refinement::born(gen_pred(rng))),
@@ -404,7 +402,7 @@ pub fn edit(rng: &mut Rng, t: &Type, fragment: Fragment) -> Type {
 /// domain/codomain-level edits that exercise contravariance.
 // Used by `it` only.
 #[allow(dead_code)]
-pub fn partner(rng: &mut Rng, t: &Type, fragment: Fragment) -> Type {
+pub(super) fn partner(rng: &mut Rng, t: &Type, fragment: Fragment) -> Type {
     match rng.below(8) {
         0 | 1 => t.clone(),
         2 | 3 => edit(rng, t, fragment),

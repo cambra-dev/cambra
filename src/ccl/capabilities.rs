@@ -37,7 +37,7 @@ use crate::ccl::{
 /// A conditional requirement has a stable identity while its operands are inferred. Its
 /// instantiations have separate identities; renamed and rendered views share its proof state.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Requirement {
+pub(crate) struct Requirement {
     trait_: Trait,
     operands: RequirementOperands,
 }
@@ -54,7 +54,7 @@ enum RequirementOperands {
 /// The operands and scope of one conditional ordering requirement. Its capability variable
 /// survives discharge of the body's outward capabilities.
 #[derive(Debug, Clone)]
-pub struct OrderableIfRequiredBy {
+pub(crate) struct OrderableIfRequiredBy {
     pub(crate) id: u32,
     /// The solver of the run that made the requirement, which holds its proof state
     /// ([`OrderingState`]). `None` for one lowering wrote, which a run makes its own copy of
@@ -289,7 +289,7 @@ impl Requirement {
         }
     }
 
-    pub fn ordering(&self) -> Option<&Rc<OrderableIfRequiredBy>> {
+    pub(crate) fn ordering(&self) -> Option<&Rc<OrderableIfRequiredBy>> {
         match &self.operands {
             RequirementOperands::Ordering(order) => Some(order),
             _ => None,
@@ -389,7 +389,7 @@ impl Requirement {
         clippy::mutable_key_type,
         reason = "requirements hash conditional operands by stable identity"
     )]
-    pub fn is_satisfied(&self, vars: &mut dyn Vars) -> bool {
+    pub(crate) fn is_satisfied(&self, vars: &mut dyn Vars) -> bool {
         let Some(r) = self.ordering() else {
             return false;
         };
@@ -421,7 +421,7 @@ impl Requirement {
 
     /// The snapshot of a transaction in the realm `realm`, which a `with begin(realm):` block
     /// supplies to its body.
-    pub fn transaction_in(realm: &crate::ccl::Type) -> Requirement {
+    pub(crate) fn transaction_in(realm: &crate::ccl::Type) -> Requirement {
         debug_assert!(
             !realm.is_txn(),
             "a transaction requirement names its realm, not its commit domain"
@@ -430,7 +430,7 @@ impl Requirement {
     }
 
     /// The transaction a block whose commit domain is `domain` supplies to its body.
-    pub fn transaction_of_domain(domain: &crate::ccl::Type) -> Requirement {
+    pub(crate) fn transaction_of_domain(domain: &crate::ccl::Type) -> Requirement {
         Self::transaction_in(
             domain
                 .transaction_realm()
@@ -439,7 +439,7 @@ impl Requirement {
     }
 
     /// The realm of the transaction this requires, if it requires one.
-    pub fn transaction_realm(&self) -> Option<&crate::ccl::Type> {
+    pub(crate) fn transaction_realm(&self) -> Option<&crate::ccl::Type> {
         match &self.operands {
             RequirementOperands::Types(args) if self.trait_ == Trait::transaction() => {
                 Some(&args[0])
@@ -453,32 +453,33 @@ impl Requirement {
     }
 
     /// An input from outside the program: opening a source, or a reading.
-    pub fn observe_world() -> Requirement {
+    pub(crate) fn observe_world() -> Requirement {
         Requirement::of_types(Trait::observe_world(), Vec::new())
     }
 
     /// The history of the root cell `x` binds, which the run supplies and a read
     /// of it reads.
-    pub fn read_cell(x: Name) -> Requirement {
+    #[cfg(test)]
+    pub(crate) fn read_cell(x: Name) -> Requirement {
         Self::read_cell_region(x.into())
     }
 
     /// Whether this reads a root cell, rather than an induction variable.
-    pub fn reads_cell(&self) -> bool {
+    pub(crate) fn reads_cell(&self) -> bool {
         self.trait_ == Trait::read_cell()
     }
 
-    pub fn read_cell_region(region: Footprint) -> Requirement {
+    pub(crate) fn read_cell_region(region: Footprint) -> Requirement {
         Self::read_region_of(Trait::read_cell(), region)
     }
 
     /// A position in the history of the induction variable `x` binds, which a read of it stands
     /// at.
-    pub fn read(x: Name) -> Requirement {
+    pub(crate) fn read(x: Name) -> Requirement {
         Self::read_region(x.into())
     }
 
-    pub fn read_region(region: Footprint) -> Requirement {
+    pub(crate) fn read_region(region: Footprint) -> Requirement {
         Self::read_region_of(Trait::read(), region)
     }
 
@@ -490,7 +491,7 @@ impl Requirement {
         }
     }
 
-    pub fn footprint(&self) -> Option<&Footprint> {
+    pub(crate) fn footprint(&self) -> Option<&Footprint> {
         match &self.operands {
             RequirementOperands::Region(region) => Some(region),
             _ => None,
@@ -498,7 +499,7 @@ impl Requirement {
     }
 
     /// This requirement with `f` applied to each term argument.
-    pub fn map_terms(&self, f: &mut dyn FnMut(&Name) -> Name) -> Requirement {
+    pub(crate) fn map_terms(&self, f: &mut dyn FnMut(&Name) -> Name) -> Requirement {
         if let Some(order) = self.ordering() {
             let capabilities = match order.capabilities.repr() {
                 Repr::Written(w) => Capabilities::written(w.map_names(f)),
@@ -514,7 +515,7 @@ impl Requirement {
         }
     }
 
-    pub fn trait_(&self) -> &Trait {
+    pub(crate) fn trait_(&self) -> &Trait {
         &self.trait_
     }
 }
@@ -556,7 +557,7 @@ impl Ord for Requirement {
 
 /// An output of a call besides its result (`docs/chl-spec.md`, "6.9 Capabilities").
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Effect {
+pub(crate) enum Effect {
     /// A write to the induction variable the name binds.
     Write(Footprint),
     /// A write to the root cell the name binds, which belongs to the run, so no
@@ -581,7 +582,7 @@ pub enum Effect {
 /// its capabilities, the type freshened with the rest of its type, and the copy is a new instance
 /// ([`Raised::instantiated`]).
 #[derive(Debug, Clone)]
-pub struct Raised {
+pub(crate) struct Raised {
     pub site: NodeId,
     pub instance: ExceptionInstance,
     pub ty: crate::ccl::Type,
@@ -590,7 +591,7 @@ pub struct Raised {
 /// Which copy of a `raise`'s exception an exception is: each copy it was made by, innermost
 /// first. Empty for the exception the definition holding the `raise` records.
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ExceptionInstance(Rc<[InstanceStep]>);
+pub(crate) struct ExceptionInstance(Rc<[InstanceStep]>);
 
 /// One copy an [`ExceptionInstance`] was made by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -612,7 +613,7 @@ static UNATTRIBUTED_INSTANCE_COUNTER: AtomicU32 = AtomicU32::new(0);
 
 impl Raised {
     /// The exception raised at `site`, of type `ty`, as the definition holding it records it.
-    pub fn at(site: NodeId, ty: crate::ccl::Type) -> Self {
+    pub(crate) fn at(site: NodeId, ty: crate::ccl::Type) -> Self {
         Self {
             site,
             instance: ExceptionInstance::default(),
@@ -626,7 +627,7 @@ impl Raised {
     /// The instance is this one copied for the use at `at`: every copy made for one use, its
     /// instantiation's and its specialization's alike, is one exception, and two uses are two.
     /// A copy no use makes is an exception of its own.
-    pub fn instantiated(&self, ty: crate::ccl::Type, at: Option<NodeId>) -> Self {
+    pub(crate) fn instantiated(&self, ty: crate::ccl::Type, at: Option<NodeId>) -> Self {
         let step = match at {
             Some(at) => InstanceStep::Use(at),
             None => InstanceStep::Unattributed(
@@ -641,13 +642,13 @@ impl Raised {
     }
 
     /// What identifies this exception: where it is raised, and which copy it is.
-    pub fn key(&self) -> (NodeId, ExceptionInstance) {
+    pub(crate) fn key(&self) -> (NodeId, ExceptionInstance) {
         (self.site, self.instance.clone())
     }
 
     /// The type this exception is raised at, once emission has resolved it. `None` while it
     /// does not resolve.
-    pub fn resolved(&self, vars: &mut dyn Vars) -> Option<crate::ccl::Type> {
+    pub(crate) fn resolved(&self, vars: &mut dyn Vars) -> Option<crate::ccl::Type> {
         vars.solving(|solver| crate::ccl::infer::solve::resolve_var_type(solver, &self.ty))
             .ok()
             .filter(|ty| !crate::ccl::subst::type_contains_infer(ty))
@@ -675,7 +676,7 @@ impl Raised {
 /// exception travels to its handler in the outcome of each call and iteration it leaves, which
 /// holds data. A collection is data, a type parameter is whatever its instantiation is, and a
 /// variable still open is decided where its type is.
-pub fn uncompiled_exception_part(ty: &crate::ccl::Type) -> Option<&crate::ccl::Type> {
+pub(crate) fn uncompiled_exception_part(ty: &crate::ccl::Type) -> Option<&crate::ccl::Type> {
     use crate::ccl::Type;
     match ty {
         Type::Refinement(base, _) => uncompiled_exception_part(base),
@@ -822,18 +823,18 @@ impl Effect {
     /// `AffectWorld` as a contribution to a feed reads it through this or
     /// [`Self::contributes_to_a_sink`], so a change that adds another producer finds each reader
     /// from here and decides it.
-    pub fn contributes_to_a_feed(&self) -> bool {
+    pub(crate) fn contributes_to_a_feed(&self) -> bool {
         matches!(self, Effect::Append(_)) || self.contributes_to_a_sink()
     }
 
     /// Whether this is a contribution to a feed a sink binds: `AffectWorld`, under the invariant
     /// [`Self::contributes_to_a_feed`] states.
-    pub fn contributes_to_a_sink(&self) -> bool {
+    pub(crate) fn contributes_to_a_sink(&self) -> bool {
         matches!(self, Effect::AffectWorld)
     }
 
     /// The variable this names: `x` in `Write(x)`, `WriteCell(x)` and `Append(x)`.
-    pub fn variable(&self) -> Option<&Name> {
+    pub(crate) fn variable(&self) -> Option<&Name> {
         match self {
             Effect::Write(x) | Effect::WriteCell(x) => x.binding(),
             Effect::Append(x) => Some(x),
@@ -841,7 +842,7 @@ impl Effect {
         }
     }
 
-    pub fn footprint(&self) -> Option<&Footprint> {
+    pub(crate) fn footprint(&self) -> Option<&Footprint> {
         match self {
             Effect::Write(p) | Effect::WriteCell(p) => Some(p),
             _ => None,
@@ -898,7 +899,7 @@ impl Effect {
 /// and effect `discharged` holds of: what a pass that compiles a construct away no longer leaves
 /// for anything to require or cause (`src/ccl/design/type-inference.md`, "Discharging
 /// capabilities").
-pub fn discharge(expr: &mut crate::ccl::Expr, discharged: &impl Fn(&Capability) -> bool) {
+pub(crate) fn discharge(expr: &mut crate::ccl::Expr, discharged: &impl Fn(&Capability) -> bool) {
     fn less(
         capabilities: &Capabilities,
         discharged: &impl Fn(&Capability) -> bool,
@@ -943,7 +944,8 @@ pub fn discharge(expr: &mut crate::ccl::Expr, discharged: &impl Fn(&Capability) 
     reason = "an `Item` reaches a `Type` only through an exception's type or a requirement's \
               trait declaration, and both hash and order by what never changes"
 )]
-pub fn assert_monotone_in(
+#[cfg(debug_assertions)]
+pub(crate) fn assert_monotone_in(
     vars: &mut dyn Vars,
     expr: &crate::ccl::Expr,
     sinks: &HashSet<Name>,
@@ -1055,7 +1057,8 @@ pub fn assert_monotone_in(
 
 /// [`assert_monotone_in`] outside every typing run, through
 /// [`Closed`](crate::ccl::infer::solver::Closed).
-pub fn assert_monotone(expr: &crate::ccl::Expr, sinks: &HashSet<Name>, after: &str) {
+#[cfg(debug_assertions)]
+pub(crate) fn assert_monotone(expr: &crate::ccl::Expr, sinks: &HashSet<Name>, after: &str) {
     assert_monotone_in(&mut Closed::default(), expr, sinks, after)
 }
 
@@ -1064,7 +1067,8 @@ pub fn assert_monotone(expr: &crate::ccl::Expr, sinks: &HashSet<Name>, after: &s
 /// discharge capabilities, `transact_phase`, `mut_elim` and `channelize`, leave a program this holds
 /// of, which `lambda_elim` and every pass after it rely on
 /// (`src/ccl/design/type-inference.md`, "Discharging capabilities").
-pub fn assert_discharged(vars: &mut dyn Vars, expr: &crate::ccl::Expr) {
+#[cfg(debug_assertions)]
+pub(crate) fn assert_discharged(vars: &mut dyn Vars, expr: &crate::ccl::Expr) {
     fn residue(vars: &mut dyn Vars, capabilities: &Capabilities) -> Option<CapabilitySet> {
         let mut set = capabilities.set_in(vars);
         set.requires.remove(&Requirement::observe_world());
@@ -1095,7 +1099,7 @@ pub fn assert_discharged(vars: &mut dyn Vars, expr: &crate::ccl::Expr) {
 /// Whether `name` is named by the capabilities of a node in `expr` or of a function type it carries:
 /// a name a term substitution renames even where no term mentions it, as in a call of a
 /// closure that writes it.
-pub fn names_in_tree(name: &Name, expr: &crate::ccl::Expr) -> bool {
+pub(crate) fn names_in_tree(name: &Name, expr: &crate::ccl::Expr) -> bool {
     fn in_type(name: &Name, ty: &crate::ccl::Type) -> bool {
         let here =
             matches!(ty, crate::ccl::Type::Fun { capabilities, .. } if capabilities.names(name));
@@ -1113,7 +1117,7 @@ pub fn names_in_tree(name: &Name, expr: &crate::ccl::Expr) -> bool {
 
 impl Capabilities {
     /// Whether a written or known capability names `name`, including exclusions from tops.
-    pub fn names(&self, name: &Name) -> bool {
+    pub(crate) fn names(&self, name: &Name) -> bool {
         match self.repr() {
             Repr::Children(children) => children.parts.iter().any(|(part, _)| part.names(name)),
             _ => self
@@ -1125,7 +1129,7 @@ impl Capabilities {
     /// This with the induction-family capabilities on each variable in `cells` restated in the
     /// family of a root cell: `Write(x)` as `WriteCell(x)` and a read of `x` as a read of its
     /// history.
-    pub fn in_cell_family(&self, cells: &dyn Fn(&Name) -> bool) -> Capabilities {
+    pub(crate) fn in_cell_family(&self, cells: &dyn Fn(&Name) -> bool) -> Capabilities {
         use crate::ccl::place::FootprintRoot;
         let names_a_cell = |region: &Footprint| matches!(&region.root, FootprintRoot::Binding(name) if cells(name));
         let set = match self.repr() {
@@ -1164,7 +1168,7 @@ impl Capabilities {
 
     /// Restate a capability at the place substituted for its root. A plain name
     /// is a whole-place prefix. An erased root drops what names it.
-    pub fn mapped(
+    pub(crate) fn mapped(
         &self,
         map: &impl Fn(&Name) -> Option<Footprint>,
         map_key: &impl Fn(&Name) -> Option<EvaluatedKey>,
@@ -1315,7 +1319,7 @@ fn caught_by(vars: &mut dyn Vars, clauses: &[crate::ccl::Type], effect: &Effect)
 ///
 /// A child whose capabilities are still a variable leaves the result a [`Repr::Children`], read
 /// as the variable is, so building a node reads no variable.
-pub fn of_children(vars: &mut dyn Vars, expr: &crate::ccl::Expr) -> Capabilities {
+pub(crate) fn of_children(vars: &mut dyn Vars, expr: &crate::ccl::Expr) -> Capabilities {
     use crate::ccl::TypedExprNode as N;
     if matches!(expr.node, N::Lambda { .. }) {
         return Capabilities::none();
@@ -1342,7 +1346,7 @@ pub fn of_children(vars: &mut dyn Vars, expr: &crate::ccl::Expr) -> Capabilities
 
 /// What a node whose children's capabilities are `parts` requires and causes, when the node itself
 /// neither adds nor discharges anything: a statement sequence, say.
-pub fn of_parts_in(vars: &mut dyn Vars, parts: &[&Capabilities]) -> Capabilities {
+pub(crate) fn of_parts_in(vars: &mut dyn Vars, parts: &[&Capabilities]) -> Capabilities {
     let children = Children::new(
         parts.iter().map(|part| ((*part).clone(), None)).collect(),
         None,
@@ -1356,13 +1360,13 @@ pub fn of_parts_in(vars: &mut dyn Vars, parts: &[&Capabilities]) -> Capabilities
 
 /// [`of_parts_in`] outside every typing run, through
 /// [`Closed`](crate::ccl::infer::solver::Closed).
-pub fn of_parts(parts: &[&Capabilities]) -> Capabilities {
+pub(crate) fn of_parts(parts: &[&Capabilities]) -> Capabilities {
     of_parts_in(&mut Closed::default(), parts)
 }
 
 /// What a feed into `target` of a value whose capabilities are `value` requires and causes: an
 /// append to `target`, and what computing the value does.
-pub fn of_feed_in(vars: &mut dyn Vars, target: &Name, value: &Capabilities) -> Capabilities {
+pub(crate) fn of_feed_in(vars: &mut dyn Vars, target: &Name, value: &Capabilities) -> Capabilities {
     let mut set = value.set_in(vars);
     set.causes.insert(Effect::Append(target.clone()));
     Capabilities::known(set)
@@ -1370,14 +1374,14 @@ pub fn of_feed_in(vars: &mut dyn Vars, target: &Name, value: &Capabilities) -> C
 
 /// [`of_feed_in`] outside every typing run, through
 /// [`Closed`](crate::ccl::infer::solver::Closed).
-pub fn of_feed(target: &Name, value: &Capabilities) -> Capabilities {
+pub(crate) fn of_feed(target: &Name, value: &Capabilities) -> Capabilities {
     of_feed_in(&mut Closed::default(), target, value)
 }
 
 /// A declared type parameter standing for a clause (`docs/chl-spec.md`, "Kinds and bounds"):
 /// `E <: Effect` in a `causes` clause, `R <: Context` in a `requires` clause.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ClauseParam {
+pub(crate) struct ClauseParam {
     pub param: Rc<crate::ccl::ty::TypeParam>,
     /// Whether it is bounded by `Effect` and stands in a `causes` clause.
     pub of_causes: bool,
@@ -1388,7 +1392,7 @@ pub struct ClauseParam {
 
 impl ClauseParam {
     /// `param`, standing in the clause `of_causes` gives, whole.
-    pub fn whole(param: Rc<crate::ccl::ty::TypeParam>, of_causes: bool) -> ClauseParam {
+    pub(crate) fn whole(param: Rc<crate::ccl::ty::TypeParam>, of_causes: bool) -> ClauseParam {
         ClauseParam {
             param,
             of_causes,
@@ -1399,7 +1403,7 @@ impl ClauseParam {
 
 /// The requirements and effects a function type states.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
-pub struct CapabilitySet {
+pub(crate) struct CapabilitySet {
     pub requires: BTreeSet<Requirement>,
     pub causes: BTreeSet<Effect>,
     /// The declared parameters the clauses name, `E` in `causes E`.
@@ -1420,7 +1424,7 @@ pub struct CapabilitySet {
 
 impl CapabilitySet {
     /// Each requirement, then each effect.
-    pub fn items(&self) -> impl Iterator<Item = Capability> + '_ {
+    pub(crate) fn items(&self) -> impl Iterator<Item = Capability> + '_ {
         self.requires
             .iter()
             .map(|r| Capability::Requires(r.clone()))
@@ -1431,12 +1435,12 @@ impl CapabilitySet {
 
     /// The tops of one direction: the `causes` clause's (`of_causes`) or the `requires`
     /// clause's.
-    pub fn tops_of(&self, of_causes: bool) -> impl Iterator<Item = &Every> + '_ {
+    pub(crate) fn tops_of(&self, of_causes: bool) -> impl Iterator<Item = &Every> + '_ {
         self.tops.iter().filter(move |t| t.of_causes == of_causes)
     }
 
     /// Whether this set lists `item`, or holds it through one of its tops.
-    pub fn states(&self, vars: &mut dyn Vars, item: &Capability) -> bool {
+    pub(crate) fn states(&self, vars: &mut dyn Vars, item: &Capability) -> bool {
         let listed = match item {
             Capability::Requires(r) => {
                 self.requires.contains(r) || self.requires.iter().any(|s| r.implied_by(vars, s))
@@ -1459,14 +1463,14 @@ impl CapabilitySet {
     }
 
     /// Whether any item in this set may overlap `item`, including tops and clause parameters.
-    pub fn may_include(&self, item: &Capability) -> bool {
+    pub(crate) fn may_include(&self, item: &Capability) -> bool {
         self.items()
             .any(|stated| stated.may_include(&mut Closed::default(), item))
     }
 
     /// Whether this causes nothing: it lists no effect, and holds no top or clause variable of
     /// the `causes` clause, which stand for effects as a listed one does.
-    pub fn causes_nothing(&self) -> bool {
+    pub(crate) fn causes_nothing(&self) -> bool {
         self.causes.is_empty()
             && self.tops_of(true).next().is_none()
             && !self.params.iter().any(|p| p.of_causes)
@@ -1474,7 +1478,7 @@ impl CapabilitySet {
 
     /// Whether this may raise: it lists a `Raise`, holds a top meeting `Raise(*)`, or holds a
     /// clause variable of the `causes` clause whose bound does not take `Raise(*)` away.
-    pub fn may_raise(&self, vars: &mut dyn Vars) -> bool {
+    pub(crate) fn may_raise(&self, vars: &mut dyn Vars) -> bool {
         let raise = Capability::Every(Family::Raise.top());
         self.causes.iter().any(|e| matches!(e, Effect::Raise(_)))
             || self.tops.iter().any(|top| top.overlaps_in(vars, &raise))
@@ -1531,7 +1535,7 @@ impl CapabilitySet {
     }
 
     /// This set with its typed operands at the types their bounds resolve to.
-    pub fn with_types_resolved(mut self, solver: &mut Solver) -> CapabilitySet {
+    pub(crate) fn with_types_resolved(mut self, solver: &mut Solver) -> CapabilitySet {
         self = self.map_types(&mut |ty| resolve_operand_type(solver, ty));
         self.causes = std::mem::take(&mut self.causes)
             .into_iter()
@@ -1555,7 +1559,7 @@ impl CapabilitySet {
         reason = "a `Capability` reaches a `Type` only through its requirement's trait declaration, \
                   and a trait hashes and orders by its module path and name"
     )]
-    pub fn normalized(mut self, vars: &mut dyn Vars) -> CapabilitySet {
+    pub(crate) fn normalized(mut self, vars: &mut dyn Vars) -> CapabilitySet {
         self.requires.retain(|r| !r.is_satisfied(vars));
         let listed: Vec<Capability> = self
             .items()
@@ -1626,7 +1630,7 @@ impl CapabilitySet {
 
     /// Hold `every`, beside the tops this holds already: a top of its family and direction
     /// joins it, and a top one of them holds is dropped.
-    pub fn add_every_in(&mut self, vars: &mut dyn Vars, every: Every) {
+    pub(crate) fn add_every_in(&mut self, vars: &mut dyn Vars, every: Every) {
         let mut every = every;
         let same: Vec<Every> = self
             .tops
@@ -1654,11 +1658,11 @@ impl CapabilitySet {
 
     /// [`Self::add_every_in`] outside every typing run, through
     /// [`Closed`](crate::ccl::infer::solver::Closed).
-    pub fn add_every(&mut self, every: Every) {
+    pub(crate) fn add_every(&mut self, every: Every) {
         self.add_every_in(&mut Closed::default(), every)
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.requires.is_empty()
             && self.causes.is_empty()
             && self.params.is_empty()
@@ -1668,7 +1672,7 @@ impl CapabilitySet {
             && self.tops.is_empty()
     }
 
-    pub fn union(&self, vars: &mut dyn Vars, other: &CapabilitySet) -> CapabilitySet {
+    pub(crate) fn union(&self, vars: &mut dyn Vars, other: &CapabilitySet) -> CapabilitySet {
         let mut capability_vars = self.vars.clone();
         capability_vars.extend(other.vars.iter().map(|(k, v)| (*k, Rc::clone(v))));
         let mut out = CapabilitySet {
@@ -1696,7 +1700,7 @@ impl CapabilitySet {
 
     /// This set less each requirement and effect `other` states, and each top and clause
     /// variable it lists.
-    pub fn without(&self, vars: &mut dyn Vars, other: &CapabilitySet) -> CapabilitySet {
+    pub(crate) fn without(&self, vars: &mut dyn Vars, other: &CapabilitySet) -> CapabilitySet {
         let mut out = self.clone();
         out.requires
             .retain(|r| !other.states(vars, &Capability::Requires(r.clone())));
@@ -1709,7 +1713,7 @@ impl CapabilitySet {
 
     /// What both sets hold: the items both list, each item one lists that a top of the other
     /// holds, and where two tops meet, what both hold.
-    pub fn intersection(&self, solver: &mut Solver, other: &CapabilitySet) -> CapabilitySet {
+    pub(crate) fn intersection(&self, solver: &mut Solver, other: &CapabilitySet) -> CapabilitySet {
         let mut both = |a: &CapabilitySet, b: &CapabilitySet, item: &Capability| {
             a.states(solver, item) && b.states(solver, item)
         };
@@ -1780,7 +1784,7 @@ impl CapabilitySet {
 /// A family of capabilities its top, `Write(*)` for writes, holds every one of
 /// (`docs/chl-spec.md`, "Writing requirements and effects").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Family {
+pub(crate) enum Family {
     /// `Read(x)` for every induction variable `x`.
     Read,
     /// `Write(x)` for every induction variable `x`.
@@ -1797,12 +1801,12 @@ pub enum Family {
 
 impl Family {
     /// Whether this family's capabilities are effects rather than requirements.
-    pub fn of_causes(self) -> bool {
+    pub(crate) fn of_causes(self) -> bool {
         !matches!(self, Family::Read | Family::ReadCell)
     }
 
     /// This family's top, `Write(*)`.
-    pub fn top(self) -> Every {
+    pub(crate) fn top(self) -> Every {
         Every {
             of_causes: self.of_causes(),
             family: Some(self),
@@ -1812,7 +1816,7 @@ impl Family {
     }
 
     /// This family's top over the state of one run, `WriteCell(inv::*)`.
-    pub fn owned_top(self, owner: Owner) -> Every {
+    pub(crate) fn owned_top(self, owner: Owner) -> Every {
         debug_assert!(
             matches!(self, Family::ReadCell | Family::WriteCell),
             "only a transactional family's top is a run's"
@@ -1861,7 +1865,7 @@ impl fmt::Display for Family {
 /// `WriteCell(inv::*)`: every root cell of the run and of the runs it declares
 /// (`docs/chl-spec.md`, "Writing requirements and effects").
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Owner {
+pub(crate) enum Owner {
     /// A run, by its home. A shared import holds no root cell.
     Home(Home),
     /// The run a qualifier of the module being lowered reaches, a run it declares or a
@@ -1908,7 +1912,7 @@ impl fmt::Display for Owner {
 /// family's, `Write(*)`, every write; less what `except` takes away (`docs/chl-spec.md`,
 /// "Writing requirements and effects").
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Every {
+pub(crate) struct Every {
     /// Of effects rather than requirements.
     pub of_causes: bool,
     /// The family it holds, or `None` for every capability of its direction.
@@ -1922,7 +1926,7 @@ pub struct Every {
 
 impl Every {
     /// `Effect` (`of_causes`) or `Context`, taking nothing away.
-    pub fn of_direction(of_causes: bool) -> Every {
+    pub(crate) fn of_direction(of_causes: bool) -> Every {
         Every {
             of_causes,
             family: None,
@@ -1961,7 +1965,7 @@ impl Every {
 
     /// Whether this holds `item`: one of its direction and family that `except` does not take
     /// away, or, for another top, one that holds nothing this does not.
-    pub fn holds(&self, vars: &mut dyn Vars, item: &Capability) -> bool {
+    pub(crate) fn holds(&self, vars: &mut dyn Vars, item: &Capability) -> bool {
         if item.of_causes() != self.of_causes {
             return false;
         }
@@ -1998,7 +2002,7 @@ impl Every {
 
     /// Whether this and `item` hold a capability in common: a top meets a family top unless
     /// it takes the family away, since no list of capabilities exhausts a family.
-    pub fn overlaps_in(&self, vars: &mut dyn Vars, item: &Capability) -> bool {
+    pub(crate) fn overlaps_in(&self, vars: &mut dyn Vars, item: &Capability) -> bool {
         match item {
             Capability::Every(other) => self.meet(vars, other).is_some(),
             item if item.footprint().is_some() => {
@@ -2010,24 +2014,24 @@ impl Every {
 
     /// [`Self::overlaps_in`] outside every typing run, through
     /// [`Closed`](crate::ccl::infer::solver::Closed).
-    pub fn overlaps(&self, item: &Capability) -> bool {
+    pub(crate) fn overlaps(&self, item: &Capability) -> bool {
         self.overlaps_in(&mut Closed::default(), item)
     }
 
     /// Whether this holds a capability naming a mutable variable: a write or a read.
-    pub fn names_mutable_variables(&self, solver: &mut Solver) -> bool {
+    pub(crate) fn names_mutable_variables(&self, solver: &mut Solver) -> bool {
         [Family::Read, Family::Write]
             .into_iter()
             .any(|f| self.overlaps_in(solver, &Capability::Every(f.top())))
     }
 
     /// Whether this holds a capability naming a feed: an append.
-    pub fn names_feeds(&self, solver: &mut Solver) -> bool {
+    pub(crate) fn names_feeds(&self, solver: &mut Solver) -> bool {
         self.overlaps_in(solver, &Capability::Every(Family::Append.top()))
     }
 
     /// Whether this raises every type: it holds `Raise(*)`.
-    pub fn raises_anything(&self, solver: &mut Solver) -> bool {
+    pub(crate) fn raises_anything(&self, solver: &mut Solver) -> bool {
         self.holds(solver, &Capability::Every(Family::Raise.top()))
     }
 
@@ -2058,14 +2062,18 @@ impl Every {
         reason = "a `Capability` reaches a `Type` only through its requirement's trait declaration, \
                   and a trait hashes and orders by its module path and name"
     )]
-    pub fn less(&self, vars: &mut dyn Vars, items: impl IntoIterator<Item = Capability>) -> Every {
+    pub(crate) fn less(
+        &self,
+        vars: &mut dyn Vars,
+        items: impl IntoIterator<Item = Capability>,
+    ) -> Every {
         let mut except = self.except.clone();
         except.extend(items);
         self.with_except(vars, except)
     }
 
     /// Whether `except` takes all of this away.
-    pub fn is_taken(&self, vars: &mut dyn Vars) -> bool {
+    pub(crate) fn is_taken(&self, vars: &mut dyn Vars) -> bool {
         let bare = Every {
             except: BTreeSet::new(),
             ..self.clone()
@@ -2095,7 +2103,7 @@ impl Every {
 
     /// The top holding what both this and `other` hold, `None` when they hold nothing in
     /// common: the narrower family, less what either takes away.
-    pub fn meet(&self, vars: &mut dyn Vars, other: &Every) -> Option<Every> {
+    pub(crate) fn meet(&self, vars: &mut dyn Vars, other: &Every) -> Option<Every> {
         if self.of_causes != other.of_causes {
             return None;
         }
@@ -2128,7 +2136,7 @@ impl Every {
     reason = "a `Capability` reaches a `Type` only through its requirement's trait declaration, \
               and a trait hashes and orders by its module path and name"
 )]
-pub fn pruned(
+pub(crate) fn pruned(
     vars: &mut dyn Vars,
     items: impl IntoIterator<Item = Capability>,
 ) -> BTreeSet<Capability> {
@@ -2151,7 +2159,7 @@ pub fn pruned(
     reason = "a `Capability` reaches a `Type` only through its requirement's trait declaration, \
               and a trait hashes and orders by its module path and name"
 )]
-pub fn except_text(vars: &mut dyn Vars, except: &BTreeSet<Capability>) -> String {
+pub(crate) fn except_text(vars: &mut dyn Vars, except: &BTreeSet<Capability>) -> String {
     let taken: Vec<String> = except.iter().map(|c| c.rendered(vars)).collect();
     match taken.as_slice() {
         [] => String::new(),
@@ -2168,7 +2176,11 @@ pub fn except_text(vars: &mut dyn Vars, except: &BTreeSet<Capability>) -> String
     reason = "a `Capability` reaches a `Type` only through its requirement's trait declaration, \
               and a trait hashes and orders by its module path and name"
 )]
-pub fn taken_away(vars: &mut dyn Vars, item: &Capability, except: &BTreeSet<Capability>) -> bool {
+pub(crate) fn taken_away(
+    vars: &mut dyn Vars,
+    item: &Capability,
+    except: &BTreeSet<Capability>,
+) -> bool {
     except.iter().any(|e| e.holds(vars, item))
 }
 
@@ -2180,7 +2192,7 @@ pub struct Capabilities(Rc<Repr>);
 
 /// What a [`Capabilities`] is.
 #[derive(Debug, PartialEq, Eq, Hash)]
-pub enum Repr {
+pub(crate) enum Repr {
     /// A set the type states.
     Known(CapabilitySet),
     /// A set inference is still collecting (`src/ccl/design/type-inference.md`,
@@ -2204,7 +2216,7 @@ pub(crate) type ReadValues = HashMap<*const Repr, (Capabilities, CapabilitySet)>
 
 /// The parts a [`Repr::Children`] unions.
 #[derive(Debug)]
-pub struct Children {
+pub(crate) struct Children {
     /// Each part, with the clauses of the `try` whose body it is: what they catch stays out.
     parts: Vec<(Capabilities, Option<Rc<[crate::ccl::Type]>>)>,
     /// The transaction requirement the block supplies to its body.
@@ -2341,7 +2353,7 @@ impl Children {
 /// The clauses a function type or a `def` writes (`docs/chl-spec.md`, "Writing requirements
 /// and effects").
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Written {
+pub(crate) struct Written {
     /// The requirements and effects the clauses list.
     pub set: CapabilitySet,
     /// Whether the `requires` clause, and the `causes` clause, admit what inference adds: a
@@ -2361,7 +2373,7 @@ pub struct Written {
 
 /// Whose signature bounds an instance's function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Signature {
+pub(crate) enum Signature {
     /// A trait a program declares, whose signature is written in it.
     Written,
     /// One of the compiler's traits, an operator's or `Iterable`, written nowhere in a program.
@@ -2370,7 +2382,7 @@ pub enum Signature {
 
 /// One requirement or effect, as a [`CapabilityVar`] records it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Capability {
+pub(crate) enum Capability {
     Requires(Requirement),
     Causes(Effect),
     /// A declared parameter of a definition being emitted, which stands rigidly for what
@@ -2432,7 +2444,7 @@ impl Capability {
     }
 
     /// Whether this is an effect rather than a requirement.
-    pub fn of_causes(&self) -> bool {
+    pub(crate) fn of_causes(&self) -> bool {
         match self {
             Capability::Requires(_) => false,
             Capability::Causes(_) => true,
@@ -2729,7 +2741,7 @@ impl Capability {
     }
 
     /// Whether this may contain `item`, including what a top or clause parameter allows.
-    pub fn may_include(&self, vars: &mut dyn Vars, item: &Capability) -> bool {
+    pub(crate) fn may_include(&self, vars: &mut dyn Vars, item: &Capability) -> bool {
         match self {
             Capability::Every(top) => top.overlaps_in(vars, item),
             Capability::Param(param) => Every::of_direction(param.of_causes)
@@ -2750,7 +2762,7 @@ impl Capability {
     }
 
     /// Whether this may write a mutable variable or contribute to a feed.
-    pub fn may_act_on_a_place(&self, vars: &mut dyn Vars) -> bool {
+    pub(crate) fn may_act_on_a_place(&self, vars: &mut dyn Vars) -> bool {
         [Family::Write, Family::WriteCell, Family::Append]
             .into_iter()
             .any(|family| self.may_include(vars, &Capability::Every(family.top())))
@@ -2766,7 +2778,7 @@ impl Capability {
     /// where its variable is bound outside the iteration, which the caller decides. A clause
     /// parameter is not one: each use decides what it holds, through the loop's `OrderableIfRequiredBy`
     /// requirement.
-    pub fn orders_a_loop(&self, solver: &mut Solver) -> bool {
+    pub(crate) fn orders_a_loop(&self, solver: &mut Solver) -> bool {
         match self {
             Capability::Causes(e) => Self::ORDERING
                 .into_iter()
@@ -2781,7 +2793,7 @@ impl Capability {
     /// Whether a loop whose body causes this may be ordered by it: what
     /// [`orders_a_loop`](Self::orders_a_loop), or a clause parameter whose bound, less its
     /// `except`, may hold such a capability.
-    pub fn may_order_a_loop(&self, vars: &mut dyn Vars) -> bool {
+    pub(crate) fn may_order_a_loop(&self, vars: &mut dyn Vars) -> bool {
         Self::ORDERING
             .into_iter()
             .any(|family| self.may_include(vars, &Capability::Every(family.top())))
@@ -2793,7 +2805,7 @@ impl Capability {
 /// Equality, ordering and hashing leave out [`at`](Self::at): where a capability entered does not
 /// make it another capability, and a set keeps the first place it entered.
 #[derive(Debug, Clone)]
-pub struct LocatedCapability {
+pub(crate) struct LocatedCapability {
     pub item: Capability,
     /// The node where the capability entered the variable holding it: the statement recording
     /// it, or the call an edge carried it through. `None` for one a type states.
@@ -2834,7 +2846,7 @@ impl Hash for LocatedCapability {
 
 /// How an edge restates the entry keys of what crosses it.
 #[derive(Debug, Clone, PartialEq)]
-pub enum KeyTransport {
+pub(crate) enum KeyTransport {
     /// A constraint between two types: the substitutions the edge reads its two ends under, as
     /// a type edge's bound carries them ([`Bound::edge`](crate::ccl::infer_var::Bound::edge)). A
     /// key leaves under `source`, which states it in the edge's common frame, and is read at the
@@ -2917,7 +2929,7 @@ impl KeyTransport {
 /// What an edge into a [`CapabilityVar`] lets through
 /// (`src/ccl/design/type-inference.md`, "Capability variables").
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Filter {
+pub(crate) struct Filter {
     /// How the edge restates entry keys; `None` keeps them.
     pub keys: Option<Rc<KeyTransport>>,
     /// A clause parameter receives capabilities of its own direction.
@@ -2950,7 +2962,7 @@ pub struct Filter {
 /// is. The types resolve as emission constrains them, and an exception whose type does not
 /// resolve yet passes; [`capability_types_settled`] marks the point after which every one does.
 #[derive(Debug)]
-pub struct Catch {
+pub(crate) struct Catch {
     /// The `try`.
     node: NodeId,
     clauses: Vec<crate::ccl::Type>,
@@ -2966,19 +2978,19 @@ impl Eq for Catch {}
 
 /// Invalidate capability resolutions computed before type inference settled. Type-dependent
 /// filters can now discharge transaction requirements and catch exceptions their types match.
-pub fn capability_types_settled(solver: &mut Solver) {
+pub(crate) fn capability_types_settled(solver: &mut Solver) {
     solver.capability_run_mut().settled = true;
 }
 
 impl Catch {
     /// The catch of the `try` at `node`, whose clauses catch `clauses`.
-    pub fn new(node: NodeId, clauses: Vec<crate::ccl::Type>) -> Self {
+    pub(crate) fn new(node: NodeId, clauses: Vec<crate::ccl::Type>) -> Self {
         Catch { node, clauses }
     }
 
     /// This catch at a use of the definition holding its `try`, its clauses' types `clauses`
     /// instantiated as the use's copy of the definition instantiates its types.
-    pub fn instantiated(&self, clauses: Vec<crate::ccl::Type>) -> Self {
+    pub(crate) fn instantiated(&self, clauses: Vec<crate::ccl::Type>) -> Self {
         Catch {
             node: self.node,
             clauses,
@@ -2986,7 +2998,7 @@ impl Catch {
     }
 
     /// The types the clauses catch.
-    pub fn clauses(&self) -> &[crate::ccl::Type] {
+    pub(crate) fn clauses(&self) -> &[crate::ccl::Type] {
         &self.clauses
     }
 
@@ -3036,7 +3048,7 @@ pub(crate) fn sent(
 
 /// A `try` clause taking part of an exception's type ([`Sent::Partly`]).
 #[derive(Debug, Clone)]
-pub struct PartlyCaught {
+pub(crate) struct PartlyCaught {
     /// The `try`.
     pub node: NodeId,
     /// The type the clause catches.
@@ -3094,7 +3106,7 @@ pub(crate) fn partly_caught(solver: &mut Solver) -> Vec<PartlyCaught> {
 
 impl Filter {
     /// Whether the edge holds: its kind, if it waits on one, resolved to data.
-    pub fn holds(&self, vars: &mut dyn Vars) -> bool {
+    pub(crate) fn holds(&self, vars: &mut dyn Vars) -> bool {
         self.when_data
             .as_ref()
             .is_none_or(|kind| kind.resolved_in(vars).is_data())
@@ -3103,7 +3115,7 @@ impl Filter {
     /// `capability` as it leaves this edge, or `None` where the edge stops it. A top passes less
     /// what the edge discharges, as its items would (`docs/chl-spec.md`, "Discharging
     /// requirements and effects"), and a top or a clause variable less what its `except` takes.
-    pub fn pass(
+    pub(crate) fn pass(
         &self,
         vars: &mut dyn Vars,
         capability: &LocatedCapability,
@@ -3251,7 +3263,7 @@ impl Filter {
     }
 
     /// Whether `capability` passes this edge.
-    pub fn admits(&self, vars: &mut dyn Vars, capability: &LocatedCapability) -> bool {
+    pub(crate) fn admits(&self, vars: &mut dyn Vars, capability: &LocatedCapability) -> bool {
         if self
             .of_causes
             .is_some_and(|direction| direction != capability.item.of_causes())
@@ -3305,7 +3317,7 @@ pub(crate) fn next_capability_var_id() -> CapabilityVarId {
 /// site expects of its callee. The handle is a solver variable ([`SolverVar`]) carrying nothing
 /// besides; what has been recorded on it is a [`CapabilityState`] in the [`Solver`] that minted
 /// it, the only solver that reads it.
-pub type CapabilityVar = SolverVar<Capabilities>;
+pub(crate) type CapabilityVar = SolverVar<Capabilities>;
 
 impl Solved for Capabilities {
     type Id = CapabilityVarId;
@@ -3350,7 +3362,7 @@ pub(crate) struct CapabilityState {
 
 /// A set a [`CapabilityVar`] may not exceed, and what a failure reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Upper {
+pub(crate) struct Upper {
     pub set: CapabilitySet,
     /// Whether the bound holds of the requirements, and of the effects: a `def` may write
     /// `only` on one clause and leave the other a lower bound.
@@ -3364,7 +3376,7 @@ pub struct Upper {
 
 impl Upper {
     /// Whether `item` is within this bound.
-    pub fn admits(&self, vars: &mut dyn Vars, item: &Capability) -> bool {
+    pub(crate) fn admits(&self, vars: &mut dyn Vars, item: &Capability) -> bool {
         if let Capability::Requires(r) = item
             && r.is_satisfied(vars)
         {
@@ -3426,7 +3438,7 @@ impl Upper {
 /// Where a failed [`Upper`] is written. The first capability beyond it is reported at the node
 /// where it entered the variable, with this as the secondary label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Blame {
+pub(crate) enum Blame {
     /// A `def`'s `only` clause.
     Clause(chl_parser::ast::Span),
     /// The trait's signature bounding an instance's function, where a program writes it: `None`
@@ -3450,7 +3462,7 @@ pub enum Blame {
 
 /// An [`Upper`] that a variable's capabilities exceed.
 #[derive(Debug, Clone)]
-pub struct Exceeded {
+pub(crate) struct Exceeded {
     /// The first capability beyond the bound.
     pub capability: LocatedCapability,
     pub blame: Blame,
@@ -3487,7 +3499,11 @@ pub(crate) fn exceeded_uppers(solver: &mut Solver) -> Vec<Exceeded> {
 
 impl CapabilityVar {
     /// Mint a capability variable at `level`, standing in `telescope`.
-    pub fn fresh(solver: &mut Solver, level: Level, telescope: &Telescope) -> Rc<CapabilityVar> {
+    pub(crate) fn fresh(
+        solver: &mut Solver,
+        level: Level,
+        telescope: &Telescope,
+    ) -> Rc<CapabilityVar> {
         CapabilityVar::mint(
             solver,
             level,
@@ -3566,7 +3582,7 @@ impl CapabilityVar {
 
     /// Mark this variable as a written function type's whose clause ends in `_`, written at
     /// `at`.
-    pub fn mark_hole(&self, solver: &mut Solver, at: chl_parser::ast::Span) {
+    pub(crate) fn mark_hole(&self, solver: &mut Solver, at: chl_parser::ast::Span) {
         self.state_mut(solver).hole = Some(at);
     }
 
@@ -3574,7 +3590,7 @@ impl CapabilityVar {
     /// edges between: a `_` whose capabilities reach a bounded clause admits only what that
     /// clause does, besides what an edge on the way discharges, so each use's argument meets
     /// the bound where it is passed (`docs/chl-spec.md`, "Writing requirements and effects").
-    pub fn bound_holes_reaching(self: &Rc<Self>, solver: &mut Solver) {
+    pub(crate) fn bound_holes_reaching(self: &Rc<Self>, solver: &mut Solver) {
         let uppers = self.uppers(solver);
         if uppers.is_empty() {
             return;
@@ -3658,7 +3674,7 @@ impl CapabilityVar {
 
     /// Bound this variable by `upper`. A set already bounding it is not recorded again, so
     /// a `def`'s `only` clause and the annotation stamping it report once.
-    pub fn bound_above(self: &Rc<Self>, solver: &mut Solver, upper: Upper) {
+    pub(crate) fn bound_above(self: &Rc<Self>, solver: &mut Solver, upper: Upper) {
         let uppers = &self.state(solver).uppers;
         if uppers.iter().any(|u| {
             u.set == upper.set
@@ -3676,14 +3692,14 @@ impl CapabilityVar {
     }
 
     /// The sets bounding this variable.
-    pub fn uppers(&self, solver: &Solver) -> Vec<Upper> {
+    pub(crate) fn uppers(&self, solver: &Solver) -> Vec<Upper> {
         self.state(solver).uppers.clone()
     }
 
     /// Note that this variable is a copy the use at `at` made of a definition's: a block's
     /// bound on it is failed by what the use passes, so it is reported there. A copy is noted by
     /// the use that made it; a later instantiation reaching the same variable keeps that use.
-    pub fn note_use(&self, solver: &mut Solver, at: NodeId) {
+    pub(crate) fn note_use(&self, solver: &mut Solver, at: NodeId) {
         for upper in self.state_mut(solver).uppers.iter_mut() {
             if let Blame::NestedTransaction { used_at, .. } = &mut upper.blame
                 && used_at.is_none()
@@ -3696,7 +3712,7 @@ impl CapabilityVar {
     /// The scope the variable is minted in: a capability naming a variable enters it only where
     /// this binds that variable ([`CapabilityVar::in_scope`]). A function type's variable is
     /// minted outside the function, so its parameters and its body's variables are not in it.
-    pub fn telescope(&self) -> &Telescope {
+    pub(crate) fn telescope(&self) -> &Telescope {
         &self.telescope
     }
 
@@ -3705,7 +3721,7 @@ impl CapabilityVar {
     /// "Discharging requirements and effects"), so what names a variable stops at the first
     /// capability variable minted outside its binder. The root scope binds every run-owned
     /// variable, so one is in every scope (`InferCtx::enter_run_owned`).
-    pub fn in_scope(&self, capability: &Capability) -> bool {
+    pub(crate) fn in_scope(&self, capability: &Capability) -> bool {
         !capability.names_outside(&self.telescope)
     }
 
@@ -3716,7 +3732,7 @@ impl CapabilityVar {
     }
 
     /// Record `capability` on this variable.
-    pub fn record(&self, solver: &mut Solver, mut capability: LocatedCapability) {
+    pub(crate) fn record(&self, solver: &mut Solver, mut capability: LocatedCapability) {
         capability.item = capability
             .item
             .within_key_scope(&|name| self.binds_key(name));
@@ -3728,7 +3744,7 @@ impl CapabilityVar {
     }
 
     /// Record that what `source` holds, through `filter`, is held here too.
-    pub fn flows_from(
+    pub(crate) fn flows_from(
         self: &Rc<Self>,
         solver: &mut Solver,
         source: &Rc<CapabilityVar>,
@@ -3766,7 +3782,7 @@ impl CapabilityVar {
         reason = "a `Capability` reaches a `Type` only through its requirement's trait declaration, \
                   and a trait hashes and orders by its module path and name"
     )]
-    pub fn resolved(&self, solver: &mut Solver) -> BTreeSet<LocatedCapability> {
+    pub(crate) fn resolved(&self, solver: &mut Solver) -> BTreeSet<LocatedCapability> {
         self.resolve(solver, None, true)
             .into_iter()
             .filter(|c| !matches!(&c.item, Capability::Requires(r) if r.is_satisfied(solver)))
@@ -4027,7 +4043,7 @@ impl CapabilityVar {
 
     /// This variable and every variable flowing into it, through edges whose filters hold
     /// or do not.
-    pub fn reaching(
+    pub(crate) fn reaching(
         self: &Rc<Self>,
         solver: &Solver,
     ) -> BTreeMap<CapabilityVarId, Rc<CapabilityVar>> {
@@ -4045,7 +4061,7 @@ impl CapabilityVar {
 
     /// Whether an upper bound closes the requirements, and the effects, this variable
     /// holds: a written clause without `_` states them exactly.
-    pub fn closed(&self, solver: &Solver) -> (bool, bool) {
+    pub(crate) fn closed(&self, solver: &Solver) -> (bool, bool) {
         let uppers = &self.state(solver).uppers;
         (
             uppers.iter().any(|u| u.of_requires),
@@ -4054,7 +4070,11 @@ impl CapabilityVar {
     }
 
     /// Whether `pred` holds of this variable or of any variable flowing into it.
-    pub fn reaches(&self, solver: &Solver, pred: &dyn Fn(&Solver, &CapabilityVar) -> bool) -> bool {
+    pub(crate) fn reaches(
+        &self,
+        solver: &Solver,
+        pred: &dyn Fn(&Solver, &CapabilityVar) -> bool,
+    ) -> bool {
         let mut seen = HashSet::new();
         let mut stack: Vec<Rc<CapabilityVar>> =
             self.incoming(solver).into_iter().map(|(v, _)| v).collect();
@@ -4080,18 +4100,18 @@ impl CapabilityVar {
         reason = "a `Capability` reaches a `Type` only through its requirement's trait declaration, \
                   and a trait hashes and orders by its module path and name"
     )]
-    pub fn own(&self, solver: &Solver) -> BTreeSet<LocatedCapability> {
+    pub(crate) fn own(&self, solver: &Solver) -> BTreeSet<LocatedCapability> {
         self.state(solver).own.clone()
     }
 
     /// The edges into this variable.
-    pub fn incoming(&self, solver: &Solver) -> Vec<(Rc<CapabilityVar>, Filter)> {
+    pub(crate) fn incoming(&self, solver: &Solver) -> Vec<(Rc<CapabilityVar>, Filter)> {
         self.state(solver).incoming.clone()
     }
 
     /// The variables this one flows into, each with the edge's filter
     /// ([`CapabilityState`]'s `outgoing`).
-    pub fn outgoing(&self, solver: &Solver) -> Vec<(Rc<CapabilityVar>, Filter)> {
+    pub(crate) fn outgoing(&self, solver: &Solver) -> Vec<(Rc<CapabilityVar>, Filter)> {
         self.state(solver).outgoing.clone()
     }
 }
@@ -4102,7 +4122,10 @@ impl CapabilityVar {
     reason = "a `Capability` reaches a `Type` only through its requirement's trait declaration, \
               and a trait hashes and orders by its module path and name"
 )]
-pub fn set_of(vars: &mut dyn Vars, capabilities: &BTreeSet<LocatedCapability>) -> CapabilitySet {
+pub(crate) fn set_of(
+    vars: &mut dyn Vars,
+    capabilities: &BTreeSet<LocatedCapability>,
+) -> CapabilitySet {
     let mut set = CapabilitySet::default();
     for l in capabilities {
         match &l.item {
@@ -4130,15 +4153,15 @@ impl Capabilities {
         Capabilities(NONE.with(Rc::clone))
     }
 
-    pub fn known(set: CapabilitySet) -> Capabilities {
+    pub(crate) fn known(set: CapabilitySet) -> Capabilities {
         Capabilities(Rc::new(Repr::Known(set)))
     }
 
-    pub fn var(v: Rc<CapabilityVar>) -> Capabilities {
+    pub(crate) fn var(v: Rc<CapabilityVar>) -> Capabilities {
         Capabilities(Rc::new(Repr::Var(v)))
     }
 
-    pub fn written(written: Written) -> Capabilities {
+    pub(crate) fn written(written: Written) -> Capabilities {
         Capabilities(Rc::new(Repr::Written(written)))
     }
 
@@ -4157,7 +4180,7 @@ impl Capabilities {
     }
 
     /// Whether reading this reads a variable: it is one, or a union holding one.
-    pub fn is_pending(&self) -> bool {
+    pub(crate) fn is_pending(&self) -> bool {
         matches!(self.repr(), Repr::Var(_) | Repr::Children(_))
     }
 
@@ -4179,13 +4202,13 @@ impl Capabilities {
         set
     }
 
-    pub fn repr(&self) -> &Repr {
+    pub(crate) fn repr(&self) -> &Repr {
         &self.0
     }
 
     /// This with each clause parameter `respell` maps replaced, in a set the type states or
     /// a program writes. A variable inference is still collecting is kept.
-    pub fn with_params_respelled(
+    pub(crate) fn with_params_respelled(
         &self,
         respell: &impl Fn(&crate::ccl::ty::TypeParam) -> Option<Rc<crate::ccl::ty::TypeParam>>,
     ) -> Capabilities {
@@ -4214,7 +4237,7 @@ impl Capabilities {
     }
 
     /// Whether this states nothing: what every data function's type states.
-    pub fn is_none(&self, solver: &mut Solver) -> bool {
+    pub(crate) fn is_none(&self, solver: &mut Solver) -> bool {
         match self.repr() {
             Repr::Known(set) => set.is_empty(),
             Repr::Var(v) => v.resolved(solver).is_empty(),
@@ -4224,7 +4247,7 @@ impl Capabilities {
     }
 
     /// The set this states, a variable read as what has been recorded so far.
-    pub fn set_in(&self, vars: &mut dyn Vars) -> CapabilitySet {
+    pub(crate) fn set_in(&self, vars: &mut dyn Vars) -> CapabilitySet {
         match self.repr() {
             Repr::Known(set) => set.clone(),
             Repr::Var(v) => v.resolved_set(vars.solver_mut()),
@@ -4235,7 +4258,7 @@ impl Capabilities {
 
     /// [`Self::set_in`] outside every typing run, through
     /// [`Closed`](crate::ccl::infer::solver::Closed).
-    pub fn set(&self) -> CapabilitySet {
+    pub(crate) fn set(&self) -> CapabilitySet {
         self.set_in(&mut Closed::default())
     }
 
@@ -4256,7 +4279,7 @@ impl Capabilities {
 
     /// Each requirement and effect this states, as a capability naming no depth: a known set
     /// comes from a type already materialized, whose variables no scope here binds.
-    pub fn capabilities_of(
+    pub(crate) fn capabilities_of(
         vars: &mut dyn Vars,
         capabilities: &Capabilities,
     ) -> Vec<LocatedCapability> {
@@ -4268,31 +4291,6 @@ impl Capabilities {
             .chain(set.tops.iter().cloned().map(Capability::Every))
             .map(|item| LocatedCapability { item, at: None })
             .collect()
-    }
-
-    /// The level of a variable, the deepest of a union's parts, and 0 for a known set.
-    pub fn level(&self, solver: &Solver) -> Level {
-        match self.repr() {
-            Repr::Known(_) | Repr::Written(_) => 0,
-            Repr::Var(v) => v.level(solver),
-            Repr::Children(children) => children
-                .parts
-                .iter()
-                .map(|(part, _)| part.level(solver))
-                .max()
-                .unwrap_or(0),
-        }
-    }
-
-    /// This with each part that is not a union, a variable, a known set or written clauses,
-    /// replaced by `f`'s answer, a union's parts included.
-    pub fn map_leaves(&self, f: &mut dyn FnMut(&Capabilities) -> Capabilities) -> Capabilities {
-        match self.repr() {
-            Repr::Children(children) => Capabilities(Rc::new(Repr::Children(
-                children.map_parts(&mut |part| part.map_leaves(f)),
-            ))),
-            Repr::Var(_) | Repr::Known(_) | Repr::Written(_) => f(self),
-        }
     }
 
     /// Map a union's parts and the types each part catches.
@@ -4314,22 +4312,6 @@ impl Capabilities {
                 .collect(),
             children.transaction.clone(),
         ))))
-    }
-
-    /// This with each variable it reads replaced by `f`'s answer, a union's parts included: a
-    /// clone takes its use's copies of a definition's variables
-    /// ([`crate::ccl::infer::solver::scheme`]'s `freshen_expr_type_slots`).
-    pub fn map_vars(
-        &self,
-        f: &mut dyn FnMut(&Rc<CapabilityVar>) -> Rc<CapabilityVar>,
-    ) -> Capabilities {
-        match self.repr() {
-            Repr::Var(v) => Capabilities::var(f(v)),
-            Repr::Children(children) => Capabilities(Rc::new(Repr::Children(
-                children.map_parts(&mut |part| part.map_vars(f)),
-            ))),
-            Repr::Known(_) | Repr::Written(_) => self.clone(),
-        }
     }
 }
 
@@ -4398,14 +4380,14 @@ impl fmt::Display for Effect {
 impl Capability {
     /// Whether this names a variable `scope` does not bind: one whose history ends before what
     /// stands in `scope` does.
-    pub fn names_outside(&self, scope: &Telescope) -> bool {
+    pub(crate) fn names_outside(&self, scope: &Telescope) -> bool {
         self.variable().is_some_and(|x| !scope.contains(x))
     }
 
     /// The effect this causes on a place, a write of a mutable variable or an append to a feed,
     /// if it is one. No place's value type holds a function type causing one
     /// (`docs/chl-spec.md`, "Places and values").
-    pub fn effect_on_a_place(&self) -> Option<&Effect> {
+    pub(crate) fn effect_on_a_place(&self) -> Option<&Effect> {
         match self {
             Capability::Causes(effect)
                 if effect.footprint().is_some() || effect.variable().is_some() =>
@@ -4418,7 +4400,7 @@ impl Capability {
 
     /// The variable this names: `x` in `Write(x)`, `WriteCell(x)`, `Append(x)`, `Read(x)` and
     /// `ReadCell(x)`.
-    pub fn variable(&self) -> Option<&Name> {
+    pub(crate) fn variable(&self) -> Option<&Name> {
         match self {
             Capability::Requires(r) => r.footprint().and_then(Footprint::binding),
             Capability::Causes(effect) => effect.variable(),
@@ -4430,7 +4412,7 @@ impl Capability {
 impl CapabilitySet {
     /// Each variable this set's capabilities name, those its tops and clause variables take
     /// away included.
-    pub fn names(&self) -> Vec<&Name> {
+    pub(crate) fn names(&self) -> Vec<&Name> {
         self.region_names(true)
     }
 
@@ -4488,7 +4470,7 @@ impl CapabilitySet {
 
 impl Capabilities {
     /// The set a known `Capabilities` states, or `None` for a variable or written clauses.
-    pub fn known_set(&self) -> Option<&CapabilitySet> {
+    pub(crate) fn known_set(&self) -> Option<&CapabilitySet> {
         match self.repr() {
             Repr::Known(set) => Some(set),
             Repr::Var(_) | Repr::Written(_) | Repr::Children(_) => None,
@@ -4497,7 +4479,7 @@ impl Capabilities {
 
     /// A known set with `f` applied to each variable it names, as [`Written::map_names`] does
     /// to written clauses.
-    pub fn map_known_names(&self, f: impl FnMut(&Name) -> Name) -> Capabilities {
+    pub(crate) fn map_known_names(&self, f: impl FnMut(&Name) -> Name) -> Capabilities {
         let set = self
             .known_set()
             .expect("only a known set's names are mapped")
@@ -4516,7 +4498,7 @@ impl Capabilities {
 
 impl Written {
     /// These clauses with `f` applied to each variable they name.
-    pub fn map_names(&self, mut f: impl FnMut(&Name) -> Name) -> Written {
+    pub(crate) fn map_names(&self, mut f: impl FnMut(&Name) -> Name) -> Written {
         let causes = self
             .set
             .causes
@@ -4564,7 +4546,7 @@ impl Written {
     }
 
     /// Each requirement and effect the clauses list.
-    pub fn items(&self) -> impl Iterator<Item = Capability> + '_ {
+    pub(crate) fn items(&self) -> impl Iterator<Item = Capability> + '_ {
         self.set.items()
     }
 }
@@ -4608,7 +4590,7 @@ impl fmt::Display for Capabilities {
     reason = "a `Capability` reaches a `Type` only through its requirement's trait declaration, \
               and a trait hashes and orders by its module path and name"
 )]
-pub fn clauses(
+pub(crate) fn clauses(
     vars: &mut dyn Vars,
     mut traits: Vec<String>,
     capabilities: &Capabilities,
@@ -4705,7 +4687,7 @@ pub fn clauses(
 /// replaced by what `f` gives for it, where it gives one: a Module type's `Module::*` by the
 /// parameter it types, and a qualifier by the run it reaches once a run of its module is
 /// created.
-pub fn replace_owners(ty: &mut crate::ccl::Type, f: &impl Fn(&Owner) -> Option<Owner>) {
+pub(crate) fn replace_owners(ty: &mut crate::ccl::Type, f: &impl Fn(&Owner) -> Option<Owner>) {
     fn in_item(item: &Capability, f: &impl Fn(&Owner) -> Option<Owner>) -> Capability {
         match item {
             Capability::Every(top) => Capability::Every(in_top(top, f)),
@@ -4746,7 +4728,7 @@ pub fn replace_owners(ty: &mut crate::ccl::Type, f: &impl Fn(&Owner) -> Option<O
 /// whose addresses are sites of `own` cells alone, by the cell `cells` names at each, and each
 /// top over a run the module declares, which no other module can name either
 /// (`docs/chl-spec.md`, "9.14 Checking a module on its own").
-pub fn own_state_as_module(
+pub(crate) fn own_state_as_module(
     vars: &mut dyn Vars,
     ty: &mut crate::ccl::Type,
     own: &impl Fn(&Name) -> bool,

@@ -144,7 +144,7 @@ fn distinct_predicate_terms(expr: &Expr) -> Vec<Vec<crate::ccl::provenance::Node
 /// each module's tree, and the pipeline runs it again on the linked program
 /// before channelization. The pass is idempotent, so the second run changes
 /// nothing lowering minted.
-pub fn run(expr: Expr) -> Expr {
+pub(crate) fn run(expr: Expr) -> Expr {
     run_in(expr, &HashMap::new(), None)
 }
 
@@ -158,7 +158,7 @@ pub fn run(expr: Expr) -> Expr {
 /// with it as their [`Name::home`]. A top-level binder is one on the module's
 /// spine, the chain of `let`, `MutDecl`, statement, `LetType`, and `DefGroup`
 /// bodies from the root of `expr`.
-pub fn run_in(mut expr: Expr, scope: &HashMap<String, Name>, home: Option<Home>) -> Expr {
+pub(crate) fn run_in(mut expr: Expr, scope: &HashMap<String, Name>, home: Option<Home>) -> Expr {
     debug_assert!(
         scope.values().all(|name| !name.is_raw()),
         "uniquify: a scope entry is a minted name"

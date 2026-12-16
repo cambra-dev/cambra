@@ -38,7 +38,7 @@ use crate::interpreter::{
 };
 
 /// The route the pane connects to.
-pub const LIVE_PATH: &str = "/api/live";
+pub(crate) const LIVE_PATH: &str = "/api/live";
 
 /// The newest frame, and a count of how many have been published.
 ///
@@ -85,7 +85,7 @@ const HEARTBEAT: Duration = Duration::from_secs(5);
 
 /// A handle the driver publishes through.
 #[derive(Clone)]
-pub struct LiveChannel {
+pub(crate) struct LiveChannel {
     latest: Arc<Latest>,
     connections: Connections,
     /// Writers that have not exited. Counted apart from `connections`, which
@@ -97,7 +97,7 @@ pub struct LiveChannel {
 impl LiveChannel {
     /// Render the probe table's current state and wake every connection's
     /// writer.
-    pub fn publish_probes(&self, probes: &ProbeTable, sources: &[SourceWindow]) {
+    pub(crate) fn publish_probes(&self, probes: &ProbeTable, sources: &[SourceWindow]) {
         self.send(probes, sources, false);
     }
 
@@ -107,7 +107,7 @@ impl LiveChannel {
     /// idle: the process parks after the run so the socket stays open and
     /// goes quiet. A reader cannot infer "nothing more will ever arrive" from
     /// silence, so the run says so.
-    pub fn publish_final_probes(&self, probes: &ProbeTable, sources: &[SourceWindow]) {
+    pub(crate) fn publish_final_probes(&self, probes: &ProbeTable, sources: &[SourceWindow]) {
         self.send(probes, sources, true);
     }
 
@@ -130,7 +130,7 @@ impl LiveChannel {
     /// Called when probing switches off. The newest frame renders a table that
     /// switch drops, and a client connecting later would otherwise be sent
     /// readings from before it connected as current state.
-    pub fn forget_frame(&self) {
+    pub(crate) fn forget_frame(&self) {
         *self.latest.frame.lock().expect("live frame lock") = None;
     }
 
@@ -140,18 +140,12 @@ impl LiveChannel {
     /// `/api/snapshot` with, after that payload is installed. A frame stamped
     /// first would send a client to refetch a payload the server does not yet
     /// have.
-    pub fn follow(&self, version: u64) {
+    pub(crate) fn follow(&self, version: u64) {
         self.latest.version.store(version, Ordering::Release);
     }
 
-    /// Frames published so far, for tests and for a client asking whether it is
-    /// behind.
-    pub fn published(&self) -> u64 {
-        self.latest.published.load(Ordering::Acquire)
-    }
-
     /// Whether any client is connected, which is what switches probing on.
-    pub fn is_watched(&self) -> bool {
+    pub(crate) fn is_watched(&self) -> bool {
         self.watchers.load(Ordering::Acquire) > 0
     }
 }
@@ -169,14 +163,14 @@ fn wake_all(connections: &Connections) {
 }
 
 /// The live channel and the connections it wakes.
-pub struct LiveServer {
+pub(crate) struct LiveServer {
     channel: LiveChannel,
     heartbeat: Duration,
 }
 
 impl LiveServer {
     /// Create the server. It spawns nothing until a client connects.
-    pub fn start() -> Self {
+    pub(crate) fn start() -> Self {
         Self::with_heartbeat(HEARTBEAT)
     }
 
@@ -192,7 +186,7 @@ impl LiveServer {
     }
 
     /// The handle to publish through.
-    pub fn channel(&self) -> LiveChannel {
+    pub(crate) fn channel(&self) -> LiveChannel {
         self.channel.clone()
     }
 
@@ -202,7 +196,7 @@ impl LiveServer {
     /// A request carrying no `Sec-WebSocket-Key` is not an upgrade, and gets a
     /// 400 rather than being left hanging — a plain `GET /api/live` from a
     /// browser address bar reaches this.
-    pub fn accept(&self, request: Request) -> io::Result<()> {
+    pub(crate) fn accept(&self, request: Request) -> io::Result<()> {
         let Some(key) = websocket_key(&request) else {
             return not_an_upgrade(request);
         };
@@ -246,13 +240,9 @@ impl LiveServer {
         Ok(())
     }
 
-    /// Frames published through this server's channel.
-    pub fn published(&self) -> u64 {
-        self.channel.published()
-    }
-
     /// Connections whose writer has not exited.
-    pub fn connection_count(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn connection_count(&self) -> usize {
         self.channel.watchers.load(Ordering::Acquire)
     }
 }

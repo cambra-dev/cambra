@@ -92,7 +92,7 @@ use crate::ccl::{
 
 /// The answer to an entailment query, the only outcome a caller sees.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Entailment {
+pub(crate) enum Entailment {
     /// The solver proved the entailment.
     Proven,
     /// The solver found a counterexample.
@@ -105,7 +105,7 @@ pub enum Entailment {
 
 impl Entailment {
     /// Whether the entailment was proven.
-    pub fn proven(&self) -> bool {
+    pub(crate) fn proven(&self) -> bool {
         *self == Entailment::Proven
     }
 
@@ -124,7 +124,7 @@ impl Entailment {
 
 /// Why the solver answered `unknown`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Undecided {
+pub(crate) enum Undecided {
     /// The query used up its resource limit, [`RLIMIT`].
     ResourceLimit,
     /// The solver gave up for the reason it names (Z3's `:reason-unknown`), such as an
@@ -175,7 +175,7 @@ impl std::fmt::Display for SmtError {
 /// encountered that cannot be represented by `Sort`, the check fails
 /// fast.
 #[derive(Debug, Clone)]
-pub enum Sort {
+pub(crate) enum Sort {
     Bool,
     Int,
     /// Represented as `Int` where `0 <= _ <= u64::MAX`.
@@ -285,7 +285,7 @@ pub trait ScopeEnv {
 /// no assumption, which only weakens a query. A `match` arm's facts are tracked
 /// ([`BinderScope::assuming`]).
 #[derive(Default)]
-pub struct BinderScope {
+pub(crate) struct BinderScope {
     frames: Vec<Frame>,
     opaque_binders: HashMap<Name, Type>,
     /// The facts in scope ([`ScopeEnv::facts`]), innermost last.
@@ -330,7 +330,7 @@ impl BinderScope {
     }
 
     /// Enter `name`, bound at `ty`.
-    pub fn push(&mut self, name: &Name, ty: Type) {
+    pub(crate) fn push(&mut self, name: &Name, ty: Type) {
         self.frames.push(Frame {
             name: name.clone(),
             ty,
@@ -341,7 +341,11 @@ impl BinderScope {
 
     /// Enter a `let`'s binder: at its definition where it is transparent, and recorded past its
     /// scope where it is opaque.
-    pub fn push_let(&mut self, binding: &crate::ccl::TypedBinding, definition: &crate::ccl::Expr) {
+    pub(crate) fn push_let(
+        &mut self,
+        binding: &crate::ccl::TypedBinding,
+        definition: &crate::ccl::Expr,
+    ) {
         match binding.transparency {
             crate::ccl::BindingTransparency::Transparent => self.frames.push(Frame {
                 name: binding.name.clone(),
@@ -358,21 +362,17 @@ impl BinderScope {
     }
 
     /// Leave the innermost binder.
-    pub fn pop(&mut self) {
+    pub(crate) fn pop(&mut self) {
         self.frames.pop();
-    }
-
-    /// `f` under `name`, bound at `ty`.
-    pub fn under<R>(&mut self, name: &Name, ty: Type, f: impl FnOnce(&mut Self) -> R) -> R {
-        self.push(name, ty);
-        let out = f(self);
-        self.pop();
-        out
     }
 
     /// `f` with `facts` holding, in addition to those already in scope: a `match` arm's
     /// facts about the value it matched ([`crate::ccl::nominal::typed_case_facts`]).
-    pub fn assuming<R>(&mut self, facts: Vec<TypedExpr>, f: impl FnOnce(&mut Self) -> R) -> R {
+    pub(crate) fn assuming<R>(
+        &mut self,
+        facts: Vec<TypedExpr>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
         let depth = self.facts.len();
         self.facts.extend(facts);
         let out = f(self);
@@ -381,23 +381,23 @@ impl BinderScope {
     }
 
     /// The number of facts in scope, for [`Self::truncate_facts`].
-    pub fn facts_len(&self) -> usize {
+    pub(crate) fn facts_len(&self) -> usize {
         self.facts.len()
     }
 
     /// Add `facts` to those in scope, until [`Self::truncate_facts`] removes them: for a walk
     /// whose recursion does not run inside [`Self::assuming`]'s closure.
-    pub fn extend_facts(&mut self, facts: Vec<TypedExpr>) {
+    pub(crate) fn extend_facts(&mut self, facts: Vec<TypedExpr>) {
         self.facts.extend(facts);
     }
 
     /// Keep only the first `depth` facts in scope.
-    pub fn truncate_facts(&mut self, depth: usize) {
+    pub(crate) fn truncate_facts(&mut self, depth: usize) {
         self.facts.truncate(depth);
     }
 
     /// `f` under a lambda's `params`, each bound at its type.
-    pub fn under_params<R>(
+    pub(crate) fn under_params<R>(
         &mut self,
         params: &[crate::ccl::TypedBinding],
         f: impl FnOnce(&mut Self) -> R,
@@ -413,7 +413,7 @@ impl BinderScope {
     }
 
     /// `f` under a `let`'s binder ([`Self::push_let`]).
-    pub fn under_let<R>(
+    pub(crate) fn under_let<R>(
         &mut self,
         binding: &crate::ccl::TypedBinding,
         definition: &crate::ccl::Expr,
@@ -469,7 +469,7 @@ impl ScopeEnv for NoScope {
 /// back, so a check after that pass assumes what inference assumed.
 ///
 /// [`normal_form`]: crate::ccl::ccl_utils::normal_form
-pub fn defined_as(solver: &mut Solver, ty: Type, definition: &TypedExpr) -> Type {
+pub(crate) fn defined_as(solver: &mut Solver, ty: Type, definition: &TypedExpr) -> Type {
     let definition = if in_term_fragment(definition) {
         definition.clone_preserving_ids()
     } else {
@@ -746,7 +746,7 @@ fn ctor_position(ty: &Type, ctor: &str) -> Option<usize> {
 /// [`Entailment::Refuted`] is a counterexample the solver produced.
 ///
 /// [`REFINEMENT_BINDER`]: crate::ccl::REFINEMENT_BINDER
-pub fn smt_sub(
+pub(crate) fn smt_sub(
     solver: &mut Solver,
     base: &Type,
     lhs: &[Refinement],
@@ -772,7 +772,7 @@ fn try_sub(
 /// the encoded fragment is left out of the antecedent rather than failing the query, as a
 /// scope assumption is: `{Int | __elem == 1}` under the guard `__elem in kvs` is below
 /// `{Int | __elem > 0}` by its own predicate, and the membership has no encoding.
-pub fn smt_sub_guarded(
+pub(crate) fn smt_sub_guarded(
     solver: &mut Solver,
     base: &Type,
     lhs: &[Refinement],
@@ -808,7 +808,7 @@ fn try_sub_guarded(
 /// encode at one SMT sort, so a `target` whose sort differs from `base`'s in its SMT sort
 /// is [`Entailment::Unreadable`]. `{UInt | 𝑝} <: 0..𝑛` is the query this answers: the
 /// subject is a `UInt` assumed to satisfy `𝑝` and demanded to be below `𝑛`.
-pub fn smt_sub_at(
+pub(crate) fn smt_sub_at(
     solver: &mut Solver,
     base: &Type,
     target: &Type,
@@ -838,7 +838,7 @@ fn try_sub_at(
 /// [`Entailment::Proven`] is the solver's proof that no value reaches a position under `scope`.
 /// What `Γ` holds is demand-driven, as in every query: the facts are translated first, and the
 /// types of the names they read join `Γ` as they are read.
-pub fn refuted(solver: &mut Solver, scope: &dyn ScopeEnv) -> Entailment {
+pub(crate) fn refuted(solver: &mut Solver, scope: &dyn ScopeEnv) -> Entailment {
     Entailment::of(try_refuted(solver, scope))
 }
 
@@ -863,7 +863,7 @@ fn try_refuted(solver: &mut Solver, scope: &dyn ScopeEnv) -> Result<bool, SmtErr
 }
 
 /// `inner` with `facts` added to the ones it holds.
-pub struct WithFacts<'a> {
+pub(crate) struct WithFacts<'a> {
     pub inner: &'a dyn ScopeEnv,
     pub facts: &'a [TypedExpr],
 }

@@ -30,7 +30,7 @@ use cambra::{
 
 /// Compile a sink program and retain its resource context for dispatched execution.
 /// The sinks stop when the returned program is dropped.
-pub fn compile_sink(source: &str) -> SinkProgram {
+pub(super) fn compile_sink(source: &str) -> SinkProgram {
     let mut ctx = GlobalContext::default();
     let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(source);
@@ -47,7 +47,7 @@ pub fn compile_sink(source: &str) -> SinkProgram {
 /// [`compile_sink`] is the right helper when a test only runs one version. This
 /// one hands back the program, which [`LiveProgram::reload`] needs and which the
 /// caller must keep alive alongside the context.
-pub fn start_sink(source: &str) -> (GlobalContext, LiveProgram) {
+pub(super) fn start_sink(source: &str) -> (GlobalContext, LiveProgram) {
     let mut ctx = GlobalContext::default();
     let loaded = LoadedProgram::test(source);
     let program =
@@ -59,19 +59,19 @@ pub fn start_sink(source: &str) -> (GlobalContext, LiveProgram) {
 /// library, under `cfg(test)`, so this module and `tests/it/http_server.rs`
 /// share one implementation — see [`reserve_test_port`] for why the naive
 /// "bind `:0` and close" allocator is not safe here.
-pub use cambra::interpreter::http_server::reserve_test_port;
+pub(super) use cambra::interpreter::http_server::reserve_test_port;
 
 /// Send a raw HTTP/1.1 GET request and return the response body.  Uses a
 /// plain `TcpStream` so we don't need an HTTP-client crate as a dev
 /// dependency.
-pub fn http_get(port: u16, path: &str) -> String {
+pub(super) fn http_get(port: u16, path: &str) -> String {
     let request =
         format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
     raw_http(port, &request)
 }
 
 /// Send a raw HTTP/1.1 POST with `body` and return the response body.
-pub fn http_post(port: u16, path: &str, body: &str) -> String {
+pub(super) fn http_post(port: u16, path: &str, body: &str) -> String {
     let request = format!(
         "POST {path} HTTP/1.1\r\n\
          Host: 127.0.0.1:{port}\r\n\
@@ -84,7 +84,7 @@ pub fn http_post(port: u16, path: &str, body: &str) -> String {
     raw_http(port, &request)
 }
 
-pub fn raw_http(port: u16, request: &str) -> String {
+pub(super) fn raw_http(port: u16, request: &str) -> String {
     raw_http_response(port, request)
         .split_once("\r\n\r\n")
         .map(|(_, body)| body.to_string())
@@ -98,7 +98,7 @@ pub fn raw_http(port: u16, request: &str) -> String {
 /// output wants. Use this one where the status code is the contract — the control
 /// port distinguishes an accepted request from a rejected one by status, and a
 /// body-only reading cannot tell them apart.
-pub fn raw_http_response(port: u16, request: &str) -> String {
+pub(super) fn raw_http_response(port: u16, request: &str) -> String {
     let mut stream =
         TcpStream::connect(format!("127.0.0.1:{port}")).expect("failed to connect to test server");
     stream
@@ -114,7 +114,7 @@ pub fn raw_http_response(port: u16, request: &str) -> String {
 
 /// Run `program` until `rx` delivers a value or `timeout` elapses.
 /// The observer checks the response channel at drained dispatcher boundaries.
-pub fn drive_until<T>(
+pub(super) fn drive_until<T>(
     program: &mut impl DispatchProgram,
     rx: &mpsc::Receiver<T>,
     timeout: Duration,
@@ -122,7 +122,7 @@ pub fn drive_until<T>(
     drive_until_named(program, rx, timeout, "sink response")
 }
 
-pub fn drive_until_named<T>(
+pub(super) fn drive_until_named<T>(
     program: &mut impl DispatchProgram,
     rx: &mpsc::Receiver<T>,
     timeout: Duration,
@@ -142,7 +142,7 @@ pub fn drive_until_named<T>(
 }
 
 /// Run available work and pause at the first drained boundary.
-pub fn dispatch_until_idle(program: &mut impl DispatchProgram) {
+pub(super) fn dispatch_until_idle(program: &mut impl DispatchProgram) {
     struct Pause;
     impl cambra::interpreter::dispatcher::RunObserver for Pause {
         fn drained(&mut self, _: bool) -> std::ops::ControlFlow<()> {
@@ -152,12 +152,12 @@ pub fn dispatch_until_idle(program: &mut impl DispatchProgram) {
     program.dispatch(&mut Pause);
 }
 
-pub struct SinkProgram {
+pub(super) struct SinkProgram {
     _context: GlobalContext,
     program: cambra::ccl::context::CompiledProgram,
 }
 
-pub trait DispatchProgram {
+pub(super) trait DispatchProgram {
     fn dispatch(&mut self, observer: &mut dyn cambra::interpreter::dispatcher::RunObserver);
 }
 
@@ -225,7 +225,7 @@ impl<T> cambra::interpreter::dispatcher::RunObserver for Response<'_, T> {
 /// [`drive_until`] with the channel and the thread it always comes with: a
 /// request blocks on a response the scheduler has not computed yet, so the
 /// requests have to run somewhere other than the thread doing the driving.
-pub fn exchange<T, F>(program: &mut impl DispatchProgram, requests: F) -> T
+pub(super) fn exchange<T, F>(program: &mut impl DispatchProgram, requests: F) -> T
 where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
@@ -236,13 +236,13 @@ where
 }
 
 /// The main-output consumer a sink-only program never uses.
-pub fn no_main() -> Box<dyn Consumer> {
+pub(super) fn no_main() -> Box<dyn Consumer> {
     Box::new(|| {})
 }
 
 /// A compiled program driven to a drained boundary, with its observed main output retained.
 /// Releasing the observation drops it from the test's view; the dispatcher owns graph releases.
-pub struct ProgramRunner {
+pub(super) struct ProgramRunner {
     program: cambra::ccl::context::CompiledProgram,
     root: std::sync::Arc<
         std::sync::RwLock<Option<Box<dyn cambra::interpreter::tile_operators::TileProducer>>>,
@@ -263,7 +263,7 @@ impl cambra::interpreter::DataSink for ObservedMain {
 }
 
 impl ProgramRunner {
-    pub fn new(mut program: cambra::ccl::context::CompiledProgram) -> Self {
+    pub(super) fn new(mut program: cambra::ccl::context::CompiledProgram) -> Self {
         let producer = program
             .main_mut()
             .expect("a main output")
@@ -280,17 +280,17 @@ impl ProgramRunner {
     }
 
     /// Inspect available values without advancing a pipeline breaker.
-    pub fn tiling(&self) -> &cambra::interpreter::Tiling {
+    pub(super) fn tiling(&self) -> &cambra::interpreter::Tiling {
         &self.tiling
     }
 
-    pub fn discard_observed(&mut self, guard: cambra::interpreter::TileGuard) {
+    pub(super) fn discard_observed(&mut self, guard: cambra::interpreter::TileGuard) {
         if let Some(tile) = self.output.0.lock().unwrap().as_mut() {
             tile.remove_guarded(guard);
         }
     }
 
-    pub fn inspect(&self) -> cambra::pretty_tree::InspectNode {
+    pub(super) fn inspect(&self) -> cambra::pretty_tree::InspectNode {
         self.root
             .read()
             .unwrap_or_else(PoisonError::into_inner)
@@ -299,7 +299,7 @@ impl ProgramRunner {
             .inspect(&cambra::pretty_graph::VizOptions::default())
     }
 
-    pub fn run(&mut self) -> cambra::interpreter::Tile {
+    pub(super) fn run(&mut self) -> cambra::interpreter::Tile {
         struct Pause;
         impl cambra::interpreter::dispatcher::RunObserver for Pause {
             fn drained(&mut self, _: bool) -> std::ops::ControlFlow<()> {
@@ -330,7 +330,7 @@ impl ProgramRunner {
 }
 
 /// Run a selected branch to a drained boundary and observe this run's emitted main tiles.
-pub fn run_branch_to_idle(live: &mut LiveProgram, name: &str) -> cambra::interpreter::Tile {
+pub(super) fn run_branch_to_idle(live: &mut LiveProgram, name: &str) -> cambra::interpreter::Tile {
     struct Pause;
     impl cambra::interpreter::dispatcher::RunObserver for Pause {
         fn drained(&mut self, _: bool) -> std::ops::ControlFlow<()> {
@@ -354,7 +354,7 @@ pub fn run_branch_to_idle(live: &mut LiveProgram, name: &str) -> cambra::interpr
 }
 
 /// Deliver a decided source prefix while leaving the stream open for later batches.
-pub trait PublishRows {
+pub(super) trait PublishRows {
     fn publish_rows(&mut self, rows: &[(cambra::interpreter::Value, cambra::interpreter::Value)]);
 }
 impl PublishRows for cambra::interpreter::TestDataSource {

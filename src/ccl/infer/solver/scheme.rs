@@ -42,7 +42,7 @@ use crate::ccl::{Bound, InferVar, InferVarId, Level, Refinement, Type, TypedExpr
 /// (`infer::context::scoped_let`) and `instantiate`d per use. See
 /// `design/type-inference.md` for the rationale.
 #[derive(Debug, Clone)]
-pub struct PolyScheme {
+pub(crate) struct PolyScheme {
     /// Quantification cutoff: vars in `body` at level > `self.level`
     /// are universally quantified.
     pub level: Level,
@@ -59,7 +59,7 @@ pub struct PolyScheme {
 }
 
 /// One use's copy of a [`PolyScheme`] ([`PolyScheme::instantiate_with_params`]).
-pub struct Instance {
+pub(crate) struct Instance {
     /// The body, freshened.
     pub ty: Type,
     /// Each type parameter's instantiation with its bound, freshened through the
@@ -82,12 +82,12 @@ pub struct Instance {
 impl PolyScheme {
     /// A monotype scheme: no quantified variables. Convenience for
     /// scalar operator types like `Bool → Bool`.
-    pub fn mono(body: Type) -> Self {
+    pub(crate) fn mono(body: Type) -> Self {
         Self::poly(0, body)
     }
 
     /// Construct a polytype with the given quantification cutoff.
-    pub fn poly(level: Level, body: Type) -> Self {
+    pub(crate) fn poly(level: Level, body: Type) -> Self {
         Self {
             level,
             body,
@@ -104,7 +104,7 @@ impl PolyScheme {
     }
 
     /// This scheme stating `requires`, a polymorphic annotation's `requires` clause.
-    pub fn with_requires(self, requires: Vec<Rc<TraitRequirement>>) -> Self {
+    pub(crate) fn with_requires(self, requires: Vec<Rc<TraitRequirement>>) -> Self {
         Self { requires, ..self }
     }
 
@@ -114,7 +114,7 @@ impl PolyScheme {
     /// Called at every use site of the scheme to ensure each occurrence
     /// gets independent constraints (e.g. two uses of `Compare` can
     /// compare `Int`s and `String`s respectively without conflict).
-    pub fn instantiate(&self, solver: &mut Solver, current_level: Level) -> Type {
+    pub(crate) fn instantiate(&self, solver: &mut Solver, current_level: Level) -> Type {
         #[cfg(debug_assertions)]
         let before = Minted::now();
         let mut cache = FreshenCache::new();
@@ -148,7 +148,7 @@ impl PolyScheme {
     /// variable a copy could inherit a scope from. Every other variable stands there too,
     /// under the binders its original stood under inside the definition
     /// ([`FreshenCache::use_telescope`]).
-    pub fn instantiate_with_params(
+    pub(crate) fn instantiate_with_params(
         &self,
         solver: &mut Solver,
         current_level: Level,
@@ -275,7 +275,7 @@ impl PolyScheme {
     /// [`instantiate_with_params`](Self::instantiate_with_params), whose variables keep the
     /// binders the definition's own stood under, entered after the use site's
     /// ([`FreshenCache::use_telescope`]).
-    pub fn instantiate_in(
+    pub(crate) fn instantiate_in(
         &self,
         solver: &mut Solver,
         current_level: Level,
@@ -496,7 +496,7 @@ pub(crate) fn assert_copied_apart_from(
 /// and each quantified channel-domain name ([`Type::ChanDom`]) maps to its
 /// single fresh (or pre-seeded — see [`seed_chan_dom_pairings`]) rename.
 #[derive(Default)]
-pub struct FreshenCache {
+pub(crate) struct FreshenCache {
     /// The first variable this freshening can mint. Earlier variables keep their existing
     /// witness scopes when a function carrying them is copied.
     pub first_var: Option<InferVarId>,
@@ -604,7 +604,7 @@ pub struct FreshenCache {
 
 /// A recorded copy's lifecycle, in the same map that makes it reachable.
 /// Proof copies and handles seeded by a caller are installed directly.
-pub enum CopyEntry {
+pub(crate) enum CopyEntry {
     Minting,
     Minted(Held),
     Installing(Held),
@@ -626,7 +626,7 @@ pub(crate) struct WaitingOrdering {
 }
 
 impl FreshenCache {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
@@ -689,7 +689,7 @@ impl FreshenCache {
     }
 
     /// This freshening's copy of `original`, if it has made one.
-    pub fn copy_of<K: HeldKind + Clone>(&self, original: &K) -> Option<K> {
+    pub(crate) fn copy_of<K: HeldKind + Clone>(&self, original: &K) -> Option<K> {
         self.copies
             .get(&original.held_key())
             .and_then(CopyEntry::held)
@@ -698,7 +698,7 @@ impl FreshenCache {
     }
 
     /// Record `copy` as this freshening's copy of `original`.
-    pub fn record_copy<K: HeldKind>(&mut self, original: &K, copy: K) {
+    pub(crate) fn record_copy<K: HeldKind>(&mut self, original: &K, copy: K) {
         let previous = self
             .copies
             .insert(original.held_key(), CopyEntry::Installed(copy.into_held()));
@@ -711,7 +711,7 @@ impl FreshenCache {
     }
 
     /// Each copy of one kind of handle, by its original's key.
-    pub fn copies<K: HeldKind + Clone>(&self) -> impl Iterator<Item = (HeldKey, K)> + '_ {
+    pub(crate) fn copies<K: HeldKind + Clone>(&self) -> impl Iterator<Item = (HeldKey, K)> + '_ {
         self.copies
             .iter()
             .filter_map(|(key, entry)| K::from_held(entry.held()?).map(|k| (*key, k.clone())))
@@ -790,7 +790,10 @@ impl FreshenCache {
     /// Name afresh each of `names` that is the copied definition's own binder
     /// ([`is_definition_binder`]): a clone's term binders, named before its types are copied so
     /// the two agree.
-    pub fn name_definition_binders(&mut self, names: impl IntoIterator<Item = crate::ccl::Name>) {
+    pub(crate) fn name_definition_binders(
+        &mut self,
+        names: impl IntoIterator<Item = crate::ccl::Name>,
+    ) {
         if let Some(scope) = self.definition_site.clone() {
             for n in names {
                 assert!(
@@ -835,7 +838,7 @@ fn is_definition_binder(site: &Telescope, n: &crate::ccl::Name) -> bool {
 
 /// The level [`freshen_above`] assigns to each fresh variable it mints.
 #[derive(Clone, Copy)]
-pub enum FreshenLevel {
+pub(crate) enum FreshenLevel {
     /// Mint every fresh variable at this one level. Use-site instantiation
     /// wants the copy to live at the *use's* level so it integrates with that
     /// site's constraints.
@@ -855,7 +858,7 @@ pub enum FreshenLevel {
 
 impl FreshenLevel {
     /// The level a fresh copy of something at `original` is minted at.
-    pub fn level_of(self, original: Level) -> Level {
+    pub(crate) fn level_of(self, original: Level) -> Level {
         match self {
             FreshenLevel::At(level) => level,
             FreshenLevel::Preserve => original,
@@ -1833,7 +1836,7 @@ fn freshen_family_app(
 /// at `target`, reusing `cache` so a variable reached twice freshens once.
 ///
 /// A type wholly at or below `lim` is returned unchanged.
-pub fn freshen_above(
+pub(crate) fn freshen_above(
     solver: &mut Solver,
     lim: Level,
     ty: &Type,
@@ -2738,7 +2741,7 @@ fn freshen_refinement_predicate(
 /// in the AST. A definition's interior carries variables (e.g. `Proj` seeds)
 /// that never appear in its root type; missing them would leave a clone with a
 /// mix of fresh and original variables and coalesce to an unresolved type.
-pub fn freshen_expr_type_slots(
+pub(crate) fn freshen_expr_type_slots(
     solver: &mut Solver,
     expr: &mut TypedExpr,
     lim: Level,
@@ -2796,7 +2799,7 @@ fn freshen_obligation(
 /// collapsed union) is skipped — the clone then mints a fresh name there and
 /// any stale consumer name surfaces at the post-channelize strict typecheck
 /// rather than silently.
-pub fn seed_chan_dom_pairings(
+pub(crate) fn seed_chan_dom_pairings(
     solver: &mut Solver,
     use_ty: &Type,
     def_ty: &Type,

@@ -154,7 +154,7 @@ use crate::ccl::{
 };
 
 /// Bind every block's mutable-variable reads. See the module docs.
-pub fn run(expr: Expr) -> Expr {
+pub(crate) fn run(expr: Expr) -> Expr {
     // One recording covers every binding this pass mints: they are all the same
     // rewrite (naming the value a read denotes), so nothing inside needs a
     // narrower scope.
@@ -637,7 +637,7 @@ fn rebuilder(e: &Expr) -> impl Fn(TypedExprNode) -> Expr + use<> {
 /// and respelling it `x` reports a name the program does not use at that point,
 /// so the rename covers the binders [`run`] and [`crate::ccl::anf`] mint — those
 /// with no source spelling.
-pub fn read_respelling(expr: &Expr, ids: crate::ccl::Ids) -> Subst {
+pub(crate) fn read_respelling(expr: &Expr, ids: crate::ccl::Ids) -> Subst {
     let mut out = Subst::id().copying(ids);
     respell(expr, &Muts::new(), &mut out);
     out
@@ -715,7 +715,7 @@ fn respell(expr: &Expr, muts: &Muts, out: &mut Subst) {
 /// [`run`] sealed holds its read at that read's source position, and its uses
 /// carry no such ordering (module docs, "A read A-normalization already
 /// named"); [`Name::is_mut_read`] is what separates the two.
-pub fn unbind(expr: Expr) -> Expr {
+pub(crate) fn unbind(expr: Expr) -> Expr {
     let root_id = expr.node_id();
     let _g = provenance::enter(root_id, "mut_read.unbind", Nature::Machinery);
     unbind_go(expr)

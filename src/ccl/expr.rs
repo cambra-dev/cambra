@@ -20,7 +20,7 @@ use crate::chl_parser::ast::Span;
 /// Storage introduced by a mutable declaration, independent of its history domain.
 /// A borrowed parameter introduces no storage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum StorageKind {
+pub(crate) enum StorageKind {
     /// A local accumulator sequenced by its writing loop or statement spine.
     Induction,
     /// A run-owned cell; borrowing it lends its content in the current transaction.
@@ -28,7 +28,7 @@ pub enum StorageKind {
 }
 
 impl StorageKind {
-    pub fn is_cell(self) -> bool {
+    pub(crate) fn is_cell(self) -> bool {
         matches!(self, Self::Cell)
     }
 }
@@ -39,7 +39,7 @@ impl StorageKind {
 /// decision writes it. A slot therefore carries which variable it belongs to, which is what
 /// lets a second compilation of one program match a store's contents back to its
 /// declarations.
-pub const F_WRITES: Label = Label::fixed("writes");
+pub(crate) const F_WRITES: Label = Label::fixed("writes");
 pub(crate) const F_ENTRY_ACCESSES: Label = Label::fixed("entry_accesses");
 /// The fields of the [`F_ENTRY_ACCESSES`] record: the entry keys a block reads, and the entry
 /// keys it writes, each a record from a map's storage key to the tuple of its keys.
@@ -56,10 +56,10 @@ pub(crate) const F_ENTRY_WRITES: Label = Label::fixed("writes");
 // `crate::ccl::ccl_utils::writer_decision` for why a companion `Bool` gate cannot carry a
 // domain-restricted value.
 /// The tag of a write or a tap that fired at this position, carrying its value.
-pub const V_FIRED: Label = Label::fixed("fired");
+pub(crate) const V_FIRED: Label = Label::fixed("fired");
 /// The tag of a write or a tap that did not fire at this position. Nullary: it has no
 /// value.
-pub const V_IDLE: Label = Label::fixed("idle");
+pub(crate) const V_IDLE: Label = Label::fixed("idle");
 
 // Field names of a **commit-record** binding — the intermediate representation
 // [`crate::ccl::transact_phase`] emits and [`crate::ccl::planning::plan_loops`]
@@ -72,22 +72,22 @@ pub const V_IDLE: Label = Label::fixed("idle");
 // reach recognition; `time` records the commit clock for the model's honesty.
 /// The `time` field of a commit-record binding — the transaction's commit time
 /// `begin(r)`, at which the writer's mutable variable snapshots are read.
-pub const F_TIME: Label = Label::fixed("time");
+pub(crate) const F_TIME: Label = Label::fixed("time");
 /// The `write_targets` field of a commit-record binding — a positional tuple of
 /// the write-set keys' history bindings (`write_targets.i` is the history of
 /// `write_keys[i]`), the encoding recognition reads a site's `write_keys` off.
-pub const F_WRITE_TARGETS: Label = Label::fixed("write_targets");
+pub(crate) const F_WRITE_TARGETS: Label = Label::fixed("write_targets");
 /// The `decision` field of a commit-record binding — the writer's verbatim
 /// `{writes, __to_<defer>*}` decision, applied to the mutable variable snapshot at the
 /// commit time. Recognition lifts the writer body out of it.
-pub const F_DECISION: Label = Label::fixed("decision");
+pub(crate) const F_DECISION: Label = Label::fixed("decision");
 /// The `write` field of a **per-key commit view** — the value a site's transaction writes
 /// to one mutable variable key (``decision ▷ .writes ▷ .k ▷ variant_project(`fired)``). A
 /// key's history binding searches the `⧺`-merged per-key views of every site writing it:
 /// `{time, write}` per transaction that writes the key (the ``variant_project(`fired)``
 /// eliminator drops the rest), the exact record shape the design doc gives `get_prev_txn`'s
 /// history argument.
-pub const F_WRITE: Label = Label::fixed("write");
+pub(crate) const F_WRITE: Label = Label::fixed("write");
 
 /// Whether a binder's references may be discharged to its definiens.
 ///
@@ -102,7 +102,7 @@ pub const F_WRITE: Label = Label::fixed("write");
 /// lambda parameter has no definiens to withhold, and a
 /// [`TypedExprNode::MutDecl`] has none inference can write down.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BindingTransparency {
+pub(crate) enum BindingTransparency {
     /// The entry carries its definiens. Written `x = e` in CHL.
     Transparent,
     /// The entry withholds it. Written `x ^= e` in CHL.
@@ -151,7 +151,7 @@ impl Occurrence {
     }
 
     /// The occurrence's provenance identity.
-    pub fn id(&self) -> NodeId {
+    pub(crate) fn id(&self) -> NodeId {
         self.0
     }
 }
@@ -250,7 +250,7 @@ impl<A: Duplicate, B: Duplicate> Duplicate for (A, B) {
 /// expression the source writes, `String` in `x: String = 5`. Inference reconciles the
 /// type and clears the annotation, so the occurrence lives from lowering to inference.
 #[derive(Debug, PartialEq)]
-pub struct Annotation {
+pub(crate) struct Annotation {
     /// The annotated type.
     pub ty: Type,
     /// Where the source writes it.
@@ -259,7 +259,7 @@ pub struct Annotation {
 
 impl Annotation {
     /// `ty` at `occurrence`.
-    pub fn new(ty: Type, occurrence: Occurrence) -> Self {
+    pub(crate) fn new(ty: Type, occurrence: Occurrence) -> Self {
         Annotation { ty, occurrence }
     }
 }
@@ -333,7 +333,7 @@ impl PartialEq for TypedBinding {
 /// # Panics
 ///
 /// When the lambda has a list of other than one parameter.
-pub fn one_param(params: &[TypedBinding]) -> &TypedBinding {
+pub(crate) fn one_param(params: &[TypedBinding]) -> &TypedBinding {
     match params {
         [param] => param,
         _ => panic!(
@@ -344,7 +344,7 @@ pub fn one_param(params: &[TypedBinding]) -> &TypedBinding {
 }
 
 /// [`one_param`], mutably.
-pub fn one_param_mut(params: &mut [TypedBinding]) -> &mut TypedBinding {
+pub(crate) fn one_param_mut(params: &mut [TypedBinding]) -> &mut TypedBinding {
     let len = params.len();
     match params {
         [param] => param,
@@ -353,7 +353,7 @@ pub fn one_param_mut(params: &mut [TypedBinding]) -> &mut TypedBinding {
 }
 
 /// [`one_param`], by value.
-pub fn into_one_param(params: Vec<TypedBinding>) -> TypedBinding {
+pub(crate) fn into_one_param(params: Vec<TypedBinding>) -> TypedBinding {
     let len = params.len();
     <[TypedBinding; 1]>::try_from(params)
         .map(|[param]| param)
@@ -365,7 +365,7 @@ impl TypedBinding {
     ///
     /// Use this at lowering time when no type is yet known. The inference pass
     /// converts the `Hole` to a registered inference variable before type-checking.
-    pub fn new_unannotated(name: impl Into<Name>, occurrence: Occurrence) -> Self {
+    pub(crate) fn new_unannotated(name: impl Into<Name>, occurrence: Occurrence) -> Self {
         TypedBinding {
             parameter_mode: Default::default(),
             name: name.into(),
@@ -381,7 +381,7 @@ impl TypedBinding {
     ///
     /// Use this at lowering time when the source carries an explicit type annotation
     /// (e.g. `x: Int = expr`). `ty` is still [`Type::Hole`] — the inference pass fills it in.
-    pub fn new_annotated(
+    pub(crate) fn new_annotated(
         name: impl Into<Name>,
         occurrence: Occurrence,
         annotation: Annotation,
@@ -398,12 +398,12 @@ impl TypedBinding {
     }
 
     /// Attach a user annotation to an already-constructed binding.
-    pub fn declare(&mut self, annotation: Annotation) {
+    pub(crate) fn declare(&mut self, annotation: Annotation) {
         self.user_annotation = Some(annotation);
     }
 
     /// The annotated type, without the annotation's occurrence.
-    pub fn annotation_ty(&self) -> Option<&Type> {
+    pub(crate) fn annotation_ty(&self) -> Option<&Type> {
         self.user_annotation.as_ref().map(|a| &a.ty)
     }
 }
@@ -425,14 +425,16 @@ pub struct CallObligation(
 
 impl CallObligation {
     /// The obligation `obligation` placed for a call.
-    pub fn placed(
+    pub(crate) fn placed(
         obligation: std::rc::Rc<crate::ccl::infer::solver::traits::TraitObligation>,
     ) -> Self {
         CallObligation(Some(obligation))
     }
 
     /// The obligation, if emission placed one.
-    pub fn get(&self) -> Option<&std::rc::Rc<crate::ccl::infer::solver::traits::TraitObligation>> {
+    pub(crate) fn get(
+        &self,
+    ) -> Option<&std::rc::Rc<crate::ccl::infer::solver::traits::TraitObligation>> {
         self.0.as_ref()
     }
 }
@@ -441,7 +443,7 @@ impl TypedExprNode {
     /// The children denote a set, so the content hash is permutation-invariant over them and
     /// the differ reports no permutation of them as a move. See `src/ccl/design/diffing.md`,
     /// "Order-insensitivity where the language is".
-    pub fn has_unordered_children(&self) -> bool {
+    pub(crate) fn has_unordered_children(&self) -> bool {
         matches!(
             self,
             TypedExprNode::Record(_)
@@ -452,7 +454,7 @@ impl TypedExprNode {
 
     /// The slot holding the obligation of the call this node makes, for a node a trait
     /// answers: a trait function, an operator, a method.
-    pub fn call_obligation(&self) -> Option<&CallObligation> {
+    pub(crate) fn call_obligation(&self) -> Option<&CallObligation> {
         match self {
             TypedExprNode::TraitFn { obligation, .. }
             | TypedExprNode::BinOp { obligation, .. }
@@ -463,7 +465,7 @@ impl TypedExprNode {
     }
 
     /// Mutable analog of [`call_obligation`](Self::call_obligation).
-    pub fn call_obligation_mut(&mut self) -> Option<&mut CallObligation> {
+    pub(crate) fn call_obligation_mut(&mut self) -> Option<&mut CallObligation> {
         match self {
             TypedExprNode::TraitFn { obligation, .. }
             | TypedExprNode::BinOp { obligation, .. }
@@ -1377,7 +1379,7 @@ impl TypedExprNode {
 /// What an [`Occurrence`] a node holds is the occurrence of
 /// ([`TypedExpr::walk_occurrences`]).
 #[derive(Clone, Copy, Debug)]
-pub enum OccurrenceOf<'a> {
+pub(crate) enum OccurrenceOf<'a> {
     /// The name the binder introduces: a binding occurrence.
     Binder(&'a TypedBinding),
     /// The type the binder's annotation writes.
@@ -1402,7 +1404,7 @@ pub enum OccurrenceOf<'a> {
 /// One field of a [`TypedExprNode::Record`]: its label, the label occurrence, and the
 /// value.
 #[derive(Debug, PartialEq)]
-pub struct RecordEntry {
+pub(crate) struct RecordEntry {
     /// The field's label.
     pub label: Label,
     /// Where the source writes the label.
@@ -1413,7 +1415,11 @@ pub struct RecordEntry {
 
 impl RecordEntry {
     /// The entry `label: value`, its label at `label_occurrence`.
-    pub fn new(label: impl Into<Label>, label_occurrence: Occurrence, value: TypedExpr) -> Self {
+    pub(crate) fn new(
+        label: impl Into<Label>,
+        label_occurrence: Occurrence,
+        value: TypedExpr,
+    ) -> Self {
         RecordEntry {
             label: label.into(),
             label_occurrence,
@@ -1423,7 +1429,7 @@ impl RecordEntry {
 
     /// The entries of a record a pass builds, each label occurrence minted under the
     /// open recording: the labels are ones the compiler writes, not the source.
-    pub fn minted(fields: impl IntoIterator<Item = (Label, TypedExpr)>) -> Vec<RecordEntry> {
+    pub(crate) fn minted(fields: impl IntoIterator<Item = (Label, TypedExpr)>) -> Vec<RecordEntry> {
         fields
             .into_iter()
             .map(|(label, value)| RecordEntry::new(label, Occurrence::mint(), value))
@@ -1442,7 +1448,7 @@ impl RecordEntry {
 /// binder form every other CCL binding position uses: destructuring patterns are
 /// resolved by lowering, and CCL carries no spans.
 #[derive(Debug, PartialEq)]
-pub struct Generator {
+pub(crate) struct Generator {
     /// The iteration binder, bound to each element of `iter`.
     pub target: TypedBinding,
     /// The iteration source — a `Fun(D, T)` whose domain drives the generator.
@@ -1901,7 +1907,7 @@ impl TypedExpr {
     ///
     /// `Hole` is the lowering-phase placeholder. The inference pass converts it to a
     /// registered [`Type::Infer`] variable before type-checking begins.
-    pub fn new(node: TypedExprNode) -> Self {
+    pub(crate) fn new(node: TypedExprNode) -> Self {
         let node_id = NodeId::fresh();
         crate::ccl::provenance::on_mint(node_id);
         let mut out = TypedExpr {
@@ -2038,7 +2044,7 @@ impl TypedExpr {
     }
 
     /// The stable provenance id of this node (see [`crate::ccl::provenance`]).
-    pub fn node_id(&self) -> NodeId {
+    pub(crate) fn node_id(&self) -> NodeId {
         self.node_id
     }
 
@@ -2075,7 +2081,7 @@ impl TypedExpr {
     /// Set the user annotation on this expression, consuming and returning it.
     ///
     /// Used to attach a user-written type annotation in tests.
-    pub fn with_user_annotation(self, annotation: Type) -> Self {
+    pub(crate) fn with_user_annotation(self, annotation: Type) -> Self {
         TypedExpr {
             user_annotation: Some(annotation),
             ..self
@@ -2098,22 +2104,22 @@ impl TypedExpr {
     /// [`TypedExpr::with_ty`]; the constructor itself leaves [`TypedExpr::ty`]
     /// as [`Type::Hole`], matching how the previous magic-string `Var`-based
     /// emission worked.
-    pub fn builtin(b: Builtin) -> Self {
+    pub(crate) fn builtin(b: Builtin) -> Self {
         Self::new(TypedExprNode::Builtin(b))
     }
 
     /// Construct a [`TypedExprNode::LoadFrom`] reference to `name`.
-    pub fn load_from(name: impl Into<String>) -> Self {
+    pub(crate) fn load_from(name: impl Into<String>) -> Self {
         Self::new(TypedExprNode::LoadFrom(name.into()))
     }
 
     /// Construct a list literal expression.
-    pub fn list(elts: Vec<Self>) -> Self {
+    pub(crate) fn list(elts: Vec<Self>) -> Self {
         Self::new(TypedExprNode::List(elts))
     }
 
     /// Construct an aggregate expression.
-    pub fn aggregate(input: Self, kind: AggregateKind) -> Self {
+    pub(crate) fn aggregate(input: Self, kind: AggregateKind) -> Self {
         Self::new(TypedExprNode::Aggregate {
             input: Box::new(input),
             kind,
@@ -2122,7 +2128,7 @@ impl TypedExpr {
 
     /// Construct `expr; body` at the type of a value read of `body`.
     /// Both history kinds read through the shared `Type::read_value_type` rule.
-    pub fn expr_stmt(expr: Self, body: Self) -> Self {
+    pub(crate) fn expr_stmt(expr: Self, body: Self) -> Self {
         let ty = body.ty.read_value_type().clone();
         Self::new(TypedExprNode::ExprStmt {
             expr: Box::new(expr),
@@ -2147,11 +2153,15 @@ impl TypedExpr {
     }
 
     /// Construct a whole-variable write, `x := value`.
-    pub fn mut_write(name: impl Into<Name>, name_occurrence: Occurrence, value: Self) -> Self {
+    pub(crate) fn mut_write(
+        name: impl Into<Name>,
+        name_occurrence: Occurrence,
+        value: Self,
+    ) -> Self {
         Self::mut_write_place(Place::whole(name, name_occurrence), value)
     }
 
-    pub fn mut_write_place(place: Place, value: Self) -> Self {
+    pub(crate) fn mut_write_place(place: Place, value: Self) -> Self {
         Self::new(TypedExprNode::MutWrite {
             place,
             value: Box::new(value),
@@ -2159,7 +2169,8 @@ impl TypedExpr {
     }
 
     /// Construct a keyed write, `name[key] := value`.
-    pub fn mut_write_keyed(
+    #[cfg(test)]
+    pub(crate) fn mut_write_keyed(
         name: impl Into<Name>,
         name_occurrence: Occurrence,
         key: Self,
@@ -2174,12 +2185,12 @@ impl TypedExpr {
         )
     }
 
-    pub fn feed(name: impl Into<Name>, name_occurrence: Occurrence, value: Self) -> Self {
+    pub(crate) fn feed(name: impl Into<Name>, name_occurrence: Occurrence, value: Self) -> Self {
         Self::feed_at(name, name_occurrence, value, None)
     }
 
     /// [`Self::feed`] at `site`, the place in the program the feed is ([`crate::ccl::site`]).
-    pub fn feed_at(
+    pub(crate) fn feed_at(
         name: impl Into<Name>,
         name_occurrence: Occurrence,
         value: Self,
@@ -2205,7 +2216,7 @@ impl TypedExpr {
     }
 
     /// Construct a define expression.
-    pub fn define(name: impl Into<Name>, name_occurrence: Occurrence, value: Self) -> Self {
+    pub(crate) fn define(name: impl Into<Name>, name_occurrence: Occurrence, value: Self) -> Self {
         let name = name.into();
         let capabilities = crate::ccl::capabilities::of_feed(&name, &value.capabilities);
         let own = crate::ccl::capabilities::of_feed(
@@ -2225,7 +2236,7 @@ impl TypedExpr {
 
     /// Construct the marker of a transaction block over `body`, whose commit domain is `domain`,
     /// `Txn(R)` for the block's realm `R`.
-    pub fn begin(domain: Type, body: Self) -> Self {
+    pub(crate) fn begin(domain: Type, body: Self) -> Self {
         debug_assert!(domain.is_txn(), "a block's domain is a commit domain");
         Self::new(TypedExprNode::Begin {
             domain,
@@ -2241,7 +2252,7 @@ impl TypedExpr {
     /// while letting the surrounding tree keep being lowered. The placeholder
     /// is only valid while the accompanying error list is non-empty; see the
     /// [`TypedExprNode::Error`] doc for the contract.
-    pub fn error() -> Self {
+    pub(crate) fn error() -> Self {
         Self::new(TypedExprNode::Error)
     }
 
@@ -2250,7 +2261,8 @@ impl TypedExpr {
     /// Desugars directly to `Compose([source, Lambda(iter_var, body)])`, the form lowering
     /// gives a loop. The comprehension phase indexes it by its position before inference
     /// ([`crate::ccl::comprehension`]).
-    pub fn for_loop(
+    #[cfg(test)]
+    pub(crate) fn for_loop(
         iter_var: impl Into<Name>,
         occurrence: Occurrence,
         source: Self,
@@ -2268,7 +2280,7 @@ impl TypedExpr {
     /// inference both fields hold the same type; [`crate::ccl::context::compile_program`] reads
     /// `binding.ty` as the authoritative slot. In normal lowering both start as
     /// [`Type::Infer`] and inference fills them together.
-    pub fn let_bind(
+    pub(crate) fn let_bind(
         name: impl Into<Name>,
         occurrence: Occurrence,
         bound_expr: Self,
@@ -2285,7 +2297,7 @@ impl TypedExpr {
 
     /// [`let_bind`](Self::let_bind) at a chosen [`BindingTransparency`] — the
     /// form `x ^= e` lowers through.
-    pub fn let_bind_with(
+    pub(crate) fn let_bind_with(
         name: impl Into<Name>,
         occurrence: Occurrence,
         bound_expr: Self,
@@ -2325,7 +2337,7 @@ impl TypedExpr {
     /// As with [`expr_stmt`](Self::expr_stmt), the node's type is its body's: a
     /// `let` evaluates to its continuation, its type lifted out of the binder's scope
     /// ([`closed_let_type`](crate::ccl::ccl_utils::closed_let_type)).
-    pub fn let_in(binding: TypedBinding, def: Self, body: Self) -> Self {
+    pub(crate) fn let_in(binding: TypedBinding, def: Self, body: Self) -> Self {
         let ty = crate::ccl::ccl_utils::closed_let_type(
             &mut Closed::default(),
             &binding,
@@ -2343,7 +2355,7 @@ impl TypedExpr {
     /// [`let_in`](Self::let_in) at a **preserved** identity: the same logical
     /// binding rebuilt at a new spine position, carrying `node_id` rather than
     /// minting. See [`preserve`](Self::preserve).
-    pub fn let_in_preserving(
+    pub(crate) fn let_in_preserving(
         node_id: NodeId,
         binding: TypedBinding,
         def: Self,
@@ -2368,7 +2380,7 @@ impl TypedExpr {
 
     /// Construct a [`TypedExprNode::LetType`] — the type alias `name = ty`, declared
     /// over `body`.
-    pub fn let_type(name: impl Into<String>, ty: AliasType, body: Self) -> Self {
+    pub(crate) fn let_type(name: impl Into<String>, ty: AliasType, body: Self) -> Self {
         Self::new(TypedExprNode::LetType {
             name: name.into(),
             ty,
@@ -2381,7 +2393,7 @@ impl TypedExpr {
     ///
     /// `history` is the internal `Mut(V, D)` history: the content type `V`
     /// and the local sequencing domain `D`, each a hole when inferred.
-    pub fn mut_decl(
+    pub(crate) fn mut_decl(
         name: impl Into<Name>,
         occurrence: Occurrence,
         history: Type,
@@ -2400,7 +2412,7 @@ impl TypedExpr {
 
     /// Introduce overwrite storage of the given kind, retaining the internal history
     /// type shared by local accumulators and cells.
-    pub fn storage_decl(
+    pub(crate) fn storage_decl(
         storage: StorageKind,
         name: impl Into<Name>,
         occurrence: Occurrence,
@@ -2426,7 +2438,7 @@ impl TypedExpr {
 
     /// This mutable variable introduction with its binding written at `site`
     /// ([`TypedBinding::site`]).
-    pub fn declared_at(mut self, site: std::rc::Rc<crate::ccl::site::Site>) -> Self {
+    pub(crate) fn declared_at(mut self, site: std::rc::Rc<crate::ccl::site::Site>) -> Self {
         let TypedExprNode::MutDecl { binding, .. } = &mut self.node else {
             panic!("only a mutable variable introduction is declared at a site");
         };
@@ -2439,7 +2451,7 @@ impl TypedExpr {
     /// Like [`Self::let_bind`] but sets [`TypedBinding::user_annotation`] to `annotation`.
     /// Inference validates that the inferred type of `bound_expr` is compatible with
     /// `annotation` and raises [`crate::ccl::infer::InferError::AnnotationMismatch`] on conflict.
-    pub fn let_bind_annotated(
+    pub(crate) fn let_bind_annotated(
         name: impl Into<Name>,
         occurrence: Occurrence,
         bound_expr: Self,
@@ -2459,7 +2471,8 @@ impl TypedExpr {
     /// `body` (mutual recursion); the caller is responsible for the
     /// causality well-formedness condition
     /// ([`crate::ccl::letrec::check_letrec_causal`]).
-    pub fn letrec(bindings: Vec<(TypedBinding, Self)>, body: Self) -> Self {
+    #[cfg(test)]
+    pub(crate) fn letrec(bindings: Vec<(TypedBinding, Self)>, body: Self) -> Self {
         Self::new(TypedExprNode::LetRec {
             bindings,
             body: Box::new(body),
@@ -2467,7 +2480,7 @@ impl TypedExpr {
     }
 
     /// Construct a [`TypedExprNode::DefGroup`] of an `impl` or `instance` block's functions.
-    pub fn def_group(bindings: Vec<(TypedBinding, Self)>, body: Self) -> Self {
+    pub(crate) fn def_group(bindings: Vec<(TypedBinding, Self)>, body: Self) -> Self {
         Self::new(TypedExprNode::DefGroup {
             bindings,
             body: Box::new(body),
@@ -2475,12 +2488,12 @@ impl TypedExpr {
     }
 
     /// Construct a tuple expression.
-    pub fn tuple(elts: Vec<Self>) -> Self {
+    pub(crate) fn tuple(elts: Vec<Self>) -> Self {
         Self::new(TypedExprNode::Tuple(elts))
     }
 
     /// Construct a call's argument list ([`TypedExprNode::Arguments`]).
-    pub fn arguments(elts: Vec<Self>) -> Self {
+    pub(crate) fn arguments(elts: Vec<Self>) -> Self {
         Self::new(TypedExprNode::Arguments(elts))
     }
 
@@ -2492,7 +2505,7 @@ impl TypedExpr {
     /// filter stands in the predicate of its source's type: each shared predicate once, its
     /// copies pointed at the one rewrite, so a predicate keeps its identity across the types
     /// that carry it.
-    pub fn erase_argument_lists(&mut self) {
+    pub(crate) fn erase_argument_lists(&mut self) {
         self.erase_argument_lists_under(&crate::ccl::ccl_utils::PredMemo::replacing());
     }
 
@@ -2543,7 +2556,7 @@ impl TypedExpr {
 
     /// `binder ▷ .i`: component `i` of the tuple `binder` binds, typed `tuple_ty`
     /// ([`Self::projection_of`]).
-    pub fn projection(binder: &Name, tuple_ty: &Type, i: usize) -> Self {
+    pub(crate) fn projection(binder: &Name, tuple_ty: &Type, i: usize) -> Self {
         let mut var = Self::var(binder.clone());
         var.ty = tuple_ty.clone();
         Self::projection_of(&var, i)
@@ -2556,7 +2569,7 @@ impl TypedExpr {
     /// # Panics
     ///
     /// When `tuple`'s type is not a product with a component `i`.
-    pub fn projection_of(tuple: &Self, i: usize) -> Self {
+    pub(crate) fn projection_of(tuple: &Self, i: usize) -> Self {
         let projection = tuple
             .ty
             .projection_type(i)
@@ -2590,7 +2603,7 @@ impl TypedExpr {
         ))
     }
 
-    pub fn borrow(place: Place) -> Self {
+    pub(crate) fn borrow(place: Place) -> Self {
         Self::new(TypedExprNode::Borrow(place))
     }
 
@@ -2599,7 +2612,7 @@ impl TypedExpr {
     /// `exprs` must contain at least two morphisms. The composition is
     /// left-to-right: `exprs[0]` is applied first, `exprs[1]` second, and so
     /// on.
-    pub fn compose(exprs: Vec<Self>) -> Self {
+    pub(crate) fn compose(exprs: Vec<Self>) -> Self {
         debug_assert!(exprs.len() >= 2, "Compose requires at least two morphisms");
         Self::new(TypedExprNode::Compose(exprs))
     }
@@ -2610,7 +2623,7 @@ impl TypedExpr {
     /// join of joins is not automatically one flat join, because flattening would
     /// silently merge two separately-established disjointness claims into one
     /// unchecked claim over the whole set.
-    pub fn disjoint_join(operands: Vec<TypedExpr>) -> Self {
+    pub(crate) fn disjoint_join(operands: Vec<TypedExpr>) -> Self {
         assert!(
             !operands.is_empty(),
             "DisjointJoin requires at least one operand"
@@ -2634,7 +2647,7 @@ impl TypedExpr {
     /// invariant (lambda elimination doesn't introduce nesting; it
     /// either preserves a top-level node or rewrites the whole thing
     /// to the point-free `Apply(Tuple, Builtin)` form).
-    pub fn copair(operands: Vec<Self>) -> Self {
+    pub(crate) fn copair(operands: Vec<Self>) -> Self {
         let flat: Vec<Self> = operands
             .into_iter()
             .flat_map(|op| match op.node {
@@ -2673,7 +2686,7 @@ impl TypedExpr {
     ///
     /// Lowering goes through [`crate::ccl::ccl_utils::make_cast`]; this is the
     /// bare constructor it builds on.
-    pub fn cast(value: TypedExpr, target: Type) -> Self {
+    pub(crate) fn cast(value: TypedExpr, target: Type) -> Self {
         Self::new(TypedExprNode::Cast {
             value: Box::new(value),
             target,
@@ -2715,7 +2728,7 @@ impl TypedExpr {
 
     /// A compute [`TypedExprNode::Lambda`] over `params`, typed by
     /// [`Type::fun_of_params`].
-    pub fn lambda_of(params: Vec<TypedBinding>, body: TypedExpr) -> Self {
+    pub(crate) fn lambda_of(params: Vec<TypedBinding>, body: TypedExpr) -> Self {
         let ty = Type::fun_of_params(
             params
                 .iter()
@@ -2732,7 +2745,7 @@ impl TypedExpr {
     }
 
     /// [`Self::lambda`] whose parameter is declared `annotation` ([`TypedBinding::declare`]).
-    pub fn lambda_declared(
+    pub(crate) fn lambda_declared(
         param: impl Into<Name>,
         occurrence: Occurrence,
         param_ty: Type,
@@ -2751,7 +2764,7 @@ impl TypedExpr {
     ///
     /// Produces a singleton variant value at the inference layer. Width-
     /// subtyping flows it into any consumer expecting a superset of tags.
-    pub fn variant_ctor(
+    pub(crate) fn variant_ctor(
         tag: impl Into<Label>,
         tag_occurrence: Occurrence,
         payload: TypedExpr,
@@ -2765,7 +2778,7 @@ impl TypedExpr {
 
     /// Construct a [`TypedExprNode::NominalCtor`] building a value of the nominal type
     /// `decl` with its constructor `ctor`.
-    pub fn nominal_ctor(
+    pub(crate) fn nominal_ctor(
         decl: std::rc::Rc<crate::ccl::nominal::NominalDecl>,
         ctor: impl Into<SmolStr>,
         payload: TypedExpr,
@@ -2779,7 +2792,7 @@ impl TypedExpr {
 
     /// Construct a pattern-matching [`TypedExprNode::Case`] node — a `Case`
     /// with a scrutinee whose branches carry structural [`Pattern`]s.
-    pub fn match_expr(scrutinee: TypedExpr, branches: Vec<Branch>) -> Self {
+    pub(crate) fn match_expr(scrutinee: TypedExpr, branches: Vec<Branch>) -> Self {
         Self::new(TypedExprNode::Case {
             scrutinee: Some(Box::new(scrutinee)),
             branches,
@@ -2965,7 +2978,7 @@ impl TypedExpr {
     /// combinators. It heap-allocates once per internal node, so prefer
     /// `walk_children` anywhere on the compile path; this form is for cold
     /// consumers (the inspector's snapshot queries).
-    pub fn child_exprs(&self) -> Vec<&TypedExpr> {
+    pub(crate) fn child_exprs(&self) -> Vec<&TypedExpr> {
         // Most nodes have ≤ 2 children; the few n-ary variants grow from there.
         let mut out = Vec::with_capacity(2);
         self.walk_children(|c| out.push(c));
@@ -2977,7 +2990,7 @@ impl TypedExpr {
     /// Short-circuits the recursive predicate cheaply: once a match is found,
     /// `walk_children` still finishes iterating remaining siblings but does
     /// not invoke `f` on them.
-    pub fn any_child(&self, mut f: impl FnMut(&TypedExpr) -> bool) -> bool {
+    pub(crate) fn any_child(&self, mut f: impl FnMut(&TypedExpr) -> bool) -> bool {
         let mut found = false;
         self.walk_children(|e| {
             if !found && f(e) {
@@ -3004,7 +3017,7 @@ impl TypedExpr {
     /// already represents a "done" state (e.g. `acc.or_else(|| find(child))`
     /// for an `Option<&Expr>` finder).  The closure is only invoked for direct
     /// children of the current node; structural recursion is the caller's job.
-    pub fn fold_children<T>(&self, init: T, mut f: impl FnMut(T, &TypedExpr) -> T) -> T {
+    pub(crate) fn fold_children<T>(&self, init: T, mut f: impl FnMut(T, &TypedExpr) -> T) -> T {
         // Threaded via `Option` so we can move `acc` through a `FnMut` closure
         // without requiring `T: Default`.  Both `take`/`expect` pairs are safe:
         // `walk_children` calls the closure synchronously and `acc` is always
@@ -3039,7 +3052,7 @@ impl TypedExpr {
     /// method.
     ///
     /// The stack grows on demand, as in `walk_children`.
-    pub fn walk_children_mut<'a>(&'a mut self, f: impl FnMut(&'a mut TypedExpr)) {
+    pub(crate) fn walk_children_mut<'a>(&'a mut self, f: impl FnMut(&'a mut TypedExpr)) {
         crate::util::ensure_sufficient_stack(|| self.walk_children_mut_here(f))
     }
 
@@ -3185,7 +3198,7 @@ impl TypedExpr {
     ///
     /// Immutable analog of [`walk_binders_mut`](Self::walk_binders_mut), which
     /// is kept in lockstep — a new binder-bearing variant appears in both.
-    pub fn walk_binders<'a>(&'a self, mut f: impl FnMut(&'a TypedBinding)) {
+    pub(crate) fn walk_binders<'a>(&'a self, mut f: impl FnMut(&'a TypedBinding)) {
         match &self.node {
             TypedExprNode::Comprehension { generators, .. } => {
                 generators.iter().for_each(|g| f(&g.target));
@@ -3253,7 +3266,7 @@ impl TypedExpr {
     /// Every name a node anywhere in this tree binds, of any kind: each node's
     /// [`walk_bound_names`](Self::walk_bound_names), through
     /// [`walk_children`](Self::walk_children).
-    pub fn all_bound_names(&self) -> std::collections::HashSet<Name> {
+    pub(crate) fn all_bound_names(&self) -> std::collections::HashSet<Name> {
         fn collect(e: &TypedExpr, out: &mut std::collections::HashSet<Name>) {
             e.walk_bound_names(|n| {
                 out.insert(n.clone());
@@ -3274,7 +3287,10 @@ impl TypedExpr {
     /// Exhaustive with no wildcard arm, for the reason `walk_binders` is: a node that
     /// holds a name and is missing here holds an occurrence no id walk reaches
     /// (`src/ccl/design/provenance.md`, "Walking the ids with occurrences").
-    pub fn walk_occurrences<'a>(&'a self, mut f: impl FnMut(&'a Occurrence, OccurrenceOf<'a>)) {
+    pub(crate) fn walk_occurrences<'a>(
+        &'a self,
+        mut f: impl FnMut(&'a Occurrence, OccurrenceOf<'a>),
+    ) {
         self.walk_binders(|b| {
             f(&b.occurrence, OccurrenceOf::Binder(b));
             if let Some(annotation) = &b.user_annotation {
@@ -3365,14 +3381,14 @@ impl TypedExpr {
     /// Invoke `f` on each id this node holds: its own `node_id`, then each
     /// occurrence in [`walk_occurrences`](Self::walk_occurrences) order. Every walk that
     /// enumerates a tree's ids is built on this, so each reaches the occurrences.
-    pub fn for_each_own_id(&self, mut f: impl FnMut(NodeId)) {
+    pub(crate) fn for_each_own_id(&self, mut f: impl FnMut(NodeId)) {
         f(self.node_id);
         self.walk_occurrences(|occurrence, _| f(occurrence.id()));
     }
 
     /// Mutable analog of [`walk_binders`](Self::walk_binders) — same
     /// declaration set, same deliberate exhaustiveness.
-    pub fn walk_binders_mut(&mut self, mut f: impl FnMut(&mut TypedBinding)) {
+    pub(crate) fn walk_binders_mut(&mut self, mut f: impl FnMut(&mut TypedBinding)) {
         match &mut self.node {
             TypedExprNode::Comprehension { generators, .. } => {
                 generators.iter_mut().for_each(|g| f(&mut g.target));
@@ -3444,7 +3460,7 @@ impl TypedExpr {
     /// ([`Type::walk_held_terms`]), a refinement's predicate or a projection's sum, then the
     /// conditional a [`TypedExprNode::Realized`] stages. Term walks reach none of them; id
     /// enumeration must reach all of them.
-    pub fn walk_held_terms<'a>(&'a self, f: &mut impl FnMut(&'a std::rc::Rc<TypedExpr>)) {
+    pub(crate) fn walk_held_terms<'a>(&'a self, f: &mut impl FnMut(&'a std::rc::Rc<TypedExpr>)) {
         self.walk_type_slots(|t| t.walk_held_terms(f));
         if let TypedExprNode::Realized { staged, .. } = &self.node {
             f(staged);
@@ -3493,8 +3509,8 @@ impl TypedExpr {
     /// Callers that also need slots reachable *through* a type (a `Fun` domain, a
     /// refinement predicate's own type slots) compose this with
     /// [`Type::walk_children`] — see
-    /// [`crate::ccl::ccl_utils::distinct_predicate_rcs`].
-    pub fn walk_type_slots<'a>(&'a self, mut f: impl FnMut(&'a Type)) {
+    /// `crate::ccl::ccl_utils::distinct_predicate_rcs`.
+    pub(crate) fn walk_type_slots<'a>(&'a self, mut f: impl FnMut(&'a Type)) {
         self.walk_ambient_type_slots(&mut f);
         let scoped = match &self.node {
             TypedExprNode::For { target, .. } => std::slice::from_ref(target),
@@ -3514,7 +3530,7 @@ impl TypedExpr {
     /// parameters after the first, which the ones before them scope over
     /// ([`crate::ccl::scope::ScopedItem::TypeSlot`]). A walk reading the names a type reads
     /// takes these here and the others from [`crate::ccl::scope::for_each_scoped_item`].
-    pub fn walk_ambient_type_slots<'a>(&'a self, mut f: impl FnMut(&'a Type)) {
+    pub(crate) fn walk_ambient_type_slots<'a>(&'a self, mut f: impl FnMut(&'a Type)) {
         f(&self.ty);
         if let Some(annotation) = &self.user_annotation {
             f(annotation);
@@ -3576,7 +3592,7 @@ impl TypedExpr {
 
     /// The nominal declarations this node holds outside its type slots: constructor heads,
     /// constructor patterns and method candidates. Child expressions are visited separately.
-    pub fn walk_nominal_decls_mut(
+    pub(crate) fn walk_nominal_decls_mut(
         &mut self,
         mut f: impl FnMut(&mut std::rc::Rc<crate::ccl::nominal::NominalDecl>),
     ) {
@@ -3605,7 +3621,7 @@ impl TypedExpr {
     /// Mutable analog of [`walk_type_slots`](Self::walk_type_slots), for passes
     /// that rewrite type slots in place. Kept in lockstep with it — any new
     /// type-slot-bearing variant must appear in both.
-    pub fn walk_type_slots_mut(&mut self, mut f: impl FnMut(&mut Type)) {
+    pub(crate) fn walk_type_slots_mut(&mut self, mut f: impl FnMut(&mut Type)) {
         self.walk_ambient_type_slots_mut(&mut f);
         if let TypedExprNode::For { target, .. } = &mut self.node {
             f(&mut target.ty);
@@ -3616,7 +3632,7 @@ impl TypedExpr {
     }
 
     /// Mutable analog of [`Self::walk_ambient_type_slots`].
-    pub fn walk_ambient_type_slots_mut(&mut self, mut f: impl FnMut(&mut Type)) {
+    pub(crate) fn walk_ambient_type_slots_mut(&mut self, mut f: impl FnMut(&mut Type)) {
         f(&mut self.ty);
         if let Some(annotation) = &mut self.user_annotation {
             f(annotation);
@@ -3668,7 +3684,7 @@ impl TypedExpr {
 
     /// The name of every binder this node declares, outermost first: a `For`'s position, which
     /// is a name alone, then each [`walk_binders`](Self::walk_binders) binder's.
-    pub fn walk_bound_names<'a>(&'a self, mut f: impl FnMut(&'a Name)) {
+    pub(crate) fn walk_bound_names<'a>(&'a self, mut f: impl FnMut(&'a Name)) {
         if let TypedExprNode::For { position, .. } = &self.node {
             f(position);
         }
@@ -3681,7 +3697,7 @@ impl TypedExpr {
     /// [`crate::ccl::scope::for_each_scoped_item_mut`], which skips its
     /// scope-collection pass entirely for the overwhelmingly common node that
     /// binds nothing).
-    pub fn binds_any(&self) -> bool {
+    pub(crate) fn binds_any(&self) -> bool {
         let mut binds = false;
         self.walk_bound_names(|_| binds = true);
         binds
@@ -3690,7 +3706,7 @@ impl TypedExpr {
     /// Each binding statement of the chain this node heads, in order: each `Let`, `MutDecl`
     /// and `DefGroup`, through each `ExprStmt` to the statement after it, down to the chain's
     /// last expression. A module's top level is such a chain.
-    pub fn chain_statements(&self) -> Vec<&TypedExpr> {
+    pub(crate) fn chain_statements(&self) -> Vec<&TypedExpr> {
         let mut statements = Vec::new();
         let mut at = self;
         loop {
@@ -3709,7 +3725,7 @@ impl TypedExpr {
 
     /// The binder of each statement of the chain this node heads, in order
     /// ([`chain_statements`](Self::chain_statements)).
-    pub fn chain_binders(&self) -> Vec<&TypedBinding> {
+    pub(crate) fn chain_binders(&self) -> Vec<&TypedBinding> {
         let mut binders = Vec::new();
         for statement in self.chain_statements() {
             match &statement.node {
@@ -3734,7 +3750,7 @@ impl TypedExpr {
     /// ```ignore
     /// let changed = expr.fold_children_mut(false, |c, e| c | rewrite_once(e));
     /// ```
-    pub fn fold_children_mut<T>(
+    pub(crate) fn fold_children_mut<T>(
         &mut self,
         init: T,
         mut f: impl FnMut(T, &mut TypedExpr) -> T,
@@ -3757,7 +3773,7 @@ impl TypedExpr {
     /// [`crate::ccl::lambda_elim::substitute`] — the caller writes
     /// `expr.map_children(|c| transform(c, args))` instead of plumbing
     /// `mem::take` and `walk_children_mut` by hand.
-    pub fn map_children(&mut self, mut f: impl FnMut(TypedExpr) -> TypedExpr) {
+    pub(crate) fn map_children(&mut self, mut f: impl FnMut(TypedExpr) -> TypedExpr) {
         self.walk_children_mut(|child| {
             *child = f(std::mem::take(child));
         });
@@ -3770,7 +3786,7 @@ impl TypedExpr {
     /// still pass through `walk_children_mut`, but cheaply — just an `is_ok`
     /// check), and the error is returned from this method.  Children
     /// transformed before the failure remain in place.
-    pub fn try_map_children<E>(
+    pub(crate) fn try_map_children<E>(
         &mut self,
         mut f: impl FnMut(TypedExpr) -> Result<TypedExpr, E>,
     ) -> Result<(), E> {
@@ -3812,7 +3828,7 @@ impl Default for TypedExpr {
 /// One key of a [`TypedExprNode::Transact`] — a single scalar mutable variable sharing
 /// the mutable variable's sequencing domain.
 #[derive(Debug, PartialEq)]
-pub struct TransactKey {
+pub(crate) struct TransactKey {
     /// The key — the (α-uniquified) `Name` of the mutable variable. A read of the
     /// variable projects [`Name::field_key`] of the history record (`__hist.k`).
     pub name: Name,
@@ -3830,7 +3846,7 @@ pub struct TransactKey {
 /// mutation-loop accumulator arm but reading the *shared* mutable variables rather than a
 /// private accumulator.
 #[derive(Debug, PartialEq)]
-pub struct WriterSite {
+pub(crate) struct WriterSite {
     /// An induction accumulator orders the transactions of its enclosing loop by position.
     pub ordered: bool,
     /// The writer's **read-set**: the mutable variable keys whose snapshot value the body
@@ -3875,7 +3891,7 @@ pub struct WriterSite {
 ///   `true` (the structural match alone decides the branch);
 /// - both — `case .Tag(x) if x > 0:`, matching structure and logic at once.
 #[derive(Debug, PartialEq)]
-pub struct Branch {
+pub(crate) struct Branch {
     /// Optional structural pattern. Requires the enclosing `Case` to have a
     /// scrutinee; `None` for a purely logical branch.
     pub pattern: Option<Pattern>,
@@ -3891,7 +3907,7 @@ pub struct Branch {
 /// One clause of a [`TypedExprNode::Try`]: the type it catches, the exception's binder,
 /// and the value it gives in place of the body's.
 #[derive(Debug, PartialEq)]
-pub struct Handler {
+pub(crate) struct Handler {
     /// The type the clause catches: each exception whose type is a subtype of it.
     pub catches: Type,
     /// The caught exception, at `catches`. A clause that names none binds a fresh name
@@ -3902,7 +3918,7 @@ pub struct Handler {
 
 /// One type's method a [`TypedExprNode::Method`] may resolve to.
 #[derive(Debug, PartialEq)]
-pub struct MethodCandidate {
+pub(crate) struct MethodCandidate {
     /// The nominal type declaring the method.
     pub decl: std::rc::Rc<crate::ccl::nominal::NominalDecl>,
     /// The number of value parameters the method declares after `self`.
@@ -3923,7 +3939,7 @@ pub struct MethodCandidate {
 /// variants: a tag relates the scrutinee to a structural variant, and a constructor to its
 /// declaration ([`crate::ccl::infer`]'s `emit_case`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum PatternHead {
+pub(crate) enum PatternHead {
     /// `` `tag ``: a tag of a structural variant.
     Tag(Label),
     /// `N::c`: the constructor `ctor` of the nominal type `decl`. Every head of one `Case`
@@ -3947,7 +3963,7 @@ impl std::fmt::Display for PatternHead {
 impl PatternHead {
     /// The tag a matching row carries: the tag itself, or the constructor's
     /// ([`crate::ccl::nominal::NominalDecl::tag`]).
-    pub fn tag(&self) -> Label {
+    pub(crate) fn tag(&self) -> Label {
         match self {
             PatternHead::Tag(tag) => tag.clone(),
             PatternHead::Constructor { decl, ctor } => decl.tag(ctor),
@@ -3963,7 +3979,7 @@ impl PatternHead {
 /// binds the payload to `binding.name`; `binding.ty` is filled in by
 /// inference to the per-tag narrowed payload type.
 #[derive(Debug, PartialEq)]
-pub struct Pattern {
+pub(crate) struct Pattern {
     /// What this branch matches; its tag must agree with one of the scrutinee's.
     pub head: PatternHead,
     /// The head occurrence: where the arm writes the tag or the constructor.
@@ -3986,7 +4002,7 @@ pub struct Pattern {
 
 impl Pattern {
     /// The tag a matching row carries ([`PatternHead::tag`]).
-    pub fn tag(&self) -> Label {
+    pub(crate) fn tag(&self) -> Label {
         self.head.tag()
     }
 }

@@ -37,7 +37,7 @@ enum CoOccItem {
 ///
 /// Recursive variables must not merge with non-recursive ones, though the current
 /// solver does not supply recursive types for that path.
-pub fn simplify_type(cty: CompactGraph) -> CompactGraph {
+pub(crate) fn simplify_type(cty: CompactGraph) -> CompactGraph {
     simplify_type_pinning(cty, &BTreeSet::new())
 }
 
@@ -45,7 +45,7 @@ pub fn simplify_type(cty: CompactGraph) -> CompactGraph {
 /// reached a position. Dropping every variable there would make coalescing mint an unrelated
 /// placeholder at each read, so the annotation check could not recognize one undetermined
 /// variable across its uses.
-pub fn simplify_type_for_resolution(mut cty: CompactGraph) -> CompactGraph {
+pub(crate) fn simplify_type_for_resolution(mut cty: CompactGraph) -> CompactGraph {
     fn collect(ct: &mut CompactType, pinned: &mut BTreeSet<InferVarId>) {
         if ct.refinements.is_none() {
             pinned.extend(ct.vars.iter().copied());
@@ -71,7 +71,10 @@ pub fn simplify_type_for_resolution(mut cty: CompactGraph) -> CompactGraph {
 /// A trait requirement on a variable is such information, and a variable that
 /// occurs at one polarity of the term may be what links it to the requirement
 /// (`super::display`).
-pub fn simplify_type_pinning(cty: CompactGraph, pinned: &BTreeSet<InferVarId>) -> CompactGraph {
+pub(crate) fn simplify_type_pinning(
+    cty: CompactGraph,
+    pinned: &BTreeSet<InferVarId>,
+) -> CompactGraph {
     // A variable a pinned one merges into stands for it, so it is pinned too.
     let mut pinned = pinned.clone();
     // All variable UIDs encountered during the walk.
@@ -382,7 +385,7 @@ fn simplify_analyze(
     }
     // A nominal type's arguments recurse at the polarity their variance gives them
     // (`CompactType::nominal`).
-    for (decl, args) in &ct.nominal {
+    for (decl, args) in ct.nominal.iter() {
         for (arg, v) in args.iter().zip(decl.sided_variances()) {
             let pol = v.polarity(pol);
             simplify_analyze(

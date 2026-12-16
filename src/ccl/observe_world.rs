@@ -31,7 +31,7 @@ use crate::ccl::{Builtin, Expr, Name, Type, TypedExprNode, provenance};
 /// collection's definition where the collection is read (`inline_list_element_reads`): such a
 /// read stands in loops the collection's own loops do not, and the reading inside is at the
 /// collection's position, which the substitution makes the read's key.
-pub fn eliminate(mut expr: Expr) -> Expr {
+pub(crate) fn eliminate(mut expr: Expr) -> Expr {
     bind(&mut expr, &mut Vec::new(), false);
     let memo = PredMemo::new();
     in_filters(&mut expr, &memo);
@@ -40,7 +40,7 @@ pub fn eliminate(mut expr: Expr) -> Expr {
 }
 
 /// Refuse a reading in a comprehension's filter under another loop.
-pub fn check_filters(expr: &Expr) -> Result<(), String> {
+pub(crate) fn check_filters(expr: &Expr) -> Result<(), String> {
     filters_under_a_loop(expr, &mut 0)
 }
 

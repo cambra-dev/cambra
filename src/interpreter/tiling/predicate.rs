@@ -3,13 +3,14 @@
 
 mod record;
 mod record_trie;
-pub use record::RecordPredicate;
+pub(crate) use record::RecordPredicate;
 use record_trie::{Op, RecordTrie};
 use smol_str::SmolStr;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::PoisonError;
 
+#[cfg(test)]
 use bit_set::BitSet;
 use intervalsets::{
     Bounding, Interval, IntervalSet, MaybeEmpty, Side,
@@ -18,12 +19,11 @@ use intervalsets::{
 };
 
 use super::interval_sets::{holds, right_ends_ascend, single_interval_set};
+#[cfg(test)]
+use crate::interpreter::transform_hashmap_values;
 use crate::{
     ccl::{BaseType, FieldKey, TagMap},
-    interpreter::{
-        ColumnValue, Extent, HasDifference, Position, Tile, Tiling, UnionArm, Value,
-        transform_hashmap_values,
-    },
+    interpreter::{ColumnValue, Extent, HasDifference, Position, Tile, Tiling, UnionArm, Value},
 };
 
 /// Whether two predicates admit the same values, whatever each is spelled as.
@@ -233,7 +233,7 @@ impl NormalizingUnion {
 /// [`subsumes`](Self::subsumes) tests containment.
 /// See `src/interpreter/design-operators.md`, "Predicate".
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Predicate {
+pub(crate) enum Predicate {
     True,
     False,
     /// An ordered scalar key's admitted values. Never built over records: a record key is
@@ -272,7 +272,7 @@ pub enum Predicate {
 }
 
 /// A region of an ordered domain that is a prefix of it ([`Predicate::as_prefix_in`]).
-pub enum Prefix {
+pub(crate) enum Prefix {
     /// No position.
     Nothing,
     /// Every position at or below this one.
@@ -294,7 +294,7 @@ impl Predicate {
     /// Exact: a region is `Through(𝑣)` only where it equals `at_or_below_in(𝑣, extent)`, so a
     /// release of the positions `{0, 2}` is no prefix. A prefix cursor seeded from a region
     /// asserts it through this rather than widening it to the region's upper bound.
-    pub fn as_prefix_in(&self, extent: Option<&Extent>) -> Option<Prefix> {
+    pub(crate) fn as_prefix_in(&self, extent: Option<&Extent>) -> Option<Prefix> {
         match self {
             Predicate::False => Some(Prefix::Nothing),
             Predicate::True => Some(Prefix::All),
@@ -312,7 +312,7 @@ impl Predicate {
     /// `None` for a predicate with no concrete upper bound (`True`, `False`). `True` is
     /// the terminal release, after which the consumer pulls no more, so there is no
     /// position to advance past.
-    pub fn max_released_position(&self) -> Option<Position> {
+    pub(crate) fn max_released_position(&self) -> Option<Position> {
         match self {
             Predicate::Intervals(iset) => iset
                 .intervals()
@@ -385,7 +385,7 @@ impl Predicate {
     /// The union of `arms`: `False` for none, and one [`flatten_or`](Self::flatten_or) over
     /// all of them otherwise. Folding [`union`](Self::union) instead re-runs the join and
     /// subsumption pass on every step, which is quadratic in the arms each time.
-    pub fn union_all(arms: Vec<Predicate>) -> Predicate {
+    pub(crate) fn union_all(arms: Vec<Predicate>) -> Predicate {
         if arms.is_empty() {
             Predicate::False
         } else {
@@ -396,7 +396,7 @@ impl Predicate {
     /// Builds a `Predicate` from a list of arms, flattening any nested `Or`
     /// variants.  Returns the single element directly when `arms` has length
     /// one to avoid gratuitous wrapping.
-    pub fn flatten_or(arms: Vec<Predicate>) -> Predicate {
+    pub(crate) fn flatten_or(arms: Vec<Predicate>) -> Predicate {
         assert!(!arms.is_empty(), "flatten_or called with no arms");
         if let Some(trie) = RecordTrie::boxes(&arms) {
             return trie;
@@ -430,7 +430,7 @@ impl Predicate {
     /// This region of paths read `levels` levels further in: every path extending one it
     /// admits. What a statement about a level's keys says of the levels beneath them, since
     /// completeness closes downward.
-    pub fn descend(&self, levels: usize) -> Predicate {
+    pub(crate) fn descend(&self, levels: usize) -> Predicate {
         (0..levels).fold(self.clone(), |region, _| {
             Predicate::qualified(region, Predicate::True)
         })
@@ -438,7 +438,7 @@ impl Predicate {
 
     /// Keep a predicate per named field, including empty fields. Structural
     /// operations such as permutation and reshape read these components individually.
-    pub fn record(fields: HashMap<SmolStr, Predicate>) -> Self {
+    pub(crate) fn record(fields: HashMap<SmolStr, Predicate>) -> Self {
         Self::Record(RecordPredicate::Factorized(fields))
     }
 
@@ -456,7 +456,7 @@ impl Predicate {
     ///
     /// An `enclosing` that admits everything says nothing, so the arm is dropped and
     /// `here` alone spells the same region. Either side empty admits nothing.
-    pub fn qualified(enclosing: Predicate, here: Predicate) -> Predicate {
+    pub(crate) fn qualified(enclosing: Predicate, here: Predicate) -> Predicate {
         if enclosing.is_false() || here.is_false() {
             return Predicate::False;
         }
@@ -471,7 +471,7 @@ impl Predicate {
 
     /// A union predicate in canonical form: `tags` for the tags named, `rest` for every other.
     /// A tag stating what `rest` does is dropped, and one naming nothing collapses to `rest`.
-    pub fn tagged(tags: TagMap<Predicate>, rest: bool) -> Predicate {
+    pub(crate) fn tagged(tags: TagMap<Predicate>, rest: bool) -> Predicate {
         let kept: Vec<(FieldKey, Predicate)> = tags
             .iter()
             .filter(|(_, p)| p.as_bool() != Some(rest))
@@ -489,7 +489,7 @@ impl Predicate {
 
     /// A union predicate over `tags`, which name every tag of the domain: `rest` is vacuous,
     /// so every tag `True` is `True` and every tag `False` is `False`.
-    pub fn over_every_tag(tags: TagMap<Predicate>) -> Predicate {
+    pub(crate) fn over_every_tag(tags: TagMap<Predicate>) -> Predicate {
         let rest = tags.values().all(Predicate::is_true);
         Predicate::tagged(tags, rest)
     }
@@ -580,7 +580,7 @@ impl Predicate {
     /// The part of this predicate that says the same under every enclosing path: its
     /// unqualified arms, all of it where it is unqualified, and nothing where it is
     /// qualified throughout.
-    pub fn unqualified_arms(&self) -> Predicate {
+    pub(crate) fn unqualified_arms(&self) -> Predicate {
         match self {
             Predicate::Or(arms) => Predicate::union_all(
                 arms.iter()
@@ -598,7 +598,7 @@ impl Predicate {
     /// What [`contains`](Self::contains) checks before reading a bare key: a bare key does
     /// not say which enclosing path it sits under, so it cannot answer for a qualified
     /// predicate.
-    pub fn qualifies(&self) -> bool {
+    pub(crate) fn qualifies(&self) -> bool {
         match self {
             Predicate::Qualified { .. } => true,
             Predicate::Or(arms) => arms.iter().any(Predicate::qualifies),
@@ -628,7 +628,7 @@ impl Predicate {
     /// where the spelling shows it — a union of arms that together cover everything but
     /// none alone answers `None` — so a caller needing the exact answer asks
     /// [`subsumes`](Self::subsumes).
-    pub fn as_bool(&self) -> Option<bool> {
+    pub(crate) fn as_bool(&self) -> Option<bool> {
         match self {
             Predicate::False => Some(false),
             Predicate::True => Some(true),
@@ -680,12 +680,12 @@ impl Predicate {
     }
 
     // Returns whether `self` is equivalent to Predicate::True
-    pub fn is_true(&self) -> bool {
+    pub(crate) fn is_true(&self) -> bool {
         self.as_bool().unwrap_or(false)
     }
 
     // Returns whether `self` is equivalent to Predicate::False
-    pub fn is_false(&self) -> bool {
+    pub(crate) fn is_false(&self) -> bool {
         // An empty trie result is represented by False. Inspecting its dictionary
         // is only needed to decide whether a nonempty index covers its whole domain.
         match self {
@@ -694,7 +694,10 @@ impl Predicate {
         }
     }
 
-    pub fn split_record<V>(&self, fields: &HashMap<SmolStr, V>) -> HashMap<SmolStr, Predicate> {
+    pub(crate) fn split_record<V>(
+        &self,
+        fields: &HashMap<SmolStr, V>,
+    ) -> HashMap<SmolStr, Predicate> {
         if let Some(all) = self.as_bool() {
             return fields
                 .keys()
@@ -719,7 +722,7 @@ impl Predicate {
     }
 
     /// Returns the predicate that admits exactly the values accepted by both `self` and `other`.
-    pub fn intersect(&self, other: &Predicate) -> Predicate {
+    pub(crate) fn intersect(&self, other: &Predicate) -> Predicate {
         match (self, other) {
             // True is the universal predicate: identity under intersection.
             (Predicate::True, p) | (p, Predicate::True) => p.clone(),
@@ -750,7 +753,7 @@ impl Predicate {
     /// Returns the predicate that admits values in `self` but not in `other` (set difference).
     ///
     /// `self ∖ other = { x | x ∈ self ∧ x ∉ other }`
-    pub fn minus(&self, other: &Predicate) -> Predicate {
+    pub(crate) fn minus(&self, other: &Predicate) -> Predicate {
         match (self, other) {
             // p ∖ ∅ = p
             (s, o) if o.is_false() => s.clone(),
@@ -806,7 +809,7 @@ impl Predicate {
     }
 
     /// Returns the predicate that admits exactly the values accepted by either `self` or `other`.
-    pub fn union(&self, other: &Predicate) -> Predicate {
+    pub(crate) fn union(&self, other: &Predicate) -> Predicate {
         match (self, other) {
             // True is the universal predicate: annihilator under union.
             (Predicate::True, _) | (_, Predicate::True) => Predicate::True,
@@ -864,7 +867,7 @@ impl Predicate {
     /// Only [`Qualified`](Self::Qualified) reads more than its last component: every
     /// other arm describes a key value under every enclosing path, so an unqualified
     /// predicate answers for the key alone.
-    pub fn contains_path(&self, path: &[Value]) -> bool {
+    pub(crate) fn contains_path(&self, path: &[Value]) -> bool {
         match self {
             Predicate::True => true,
             Predicate::False => false,
@@ -887,7 +890,7 @@ impl Predicate {
     /// rather than answered approximately: the key does not say which enclosing path it
     /// sits under, and a conservative `false` would make a release build disagree with a
     /// debug one about a value the caller acts on.
-    pub fn contains(&self, value: &Value) -> bool {
+    pub(crate) fn contains(&self, value: &Value) -> bool {
         match self {
             Predicate::True => true,
             Predicate::False => false,
@@ -919,7 +922,7 @@ impl Predicate {
     /// region no single arm covers, so where no arm answers alone the question becomes whether
     /// `other ∖ self` is empty. Two predicates over different domains have no answer, and
     /// [`minus`](Self::minus) refuses them.
-    pub fn subsumes(&self, other: &Predicate) -> bool {
+    pub(crate) fn subsumes(&self, other: &Predicate) -> bool {
         match (self, other) {
             // Everything subsumes the empty set, and the universal set subsumes everything.
             (_, o) if o.is_false() => true,
@@ -1259,7 +1262,7 @@ impl Predicate {
 
     /// The `v` this is [`at_or_below`](Self::at_or_below), where it is one — the watermark
     /// a prefix release or a store's frontier names.
-    pub fn as_at_or_below(&self) -> Option<Value> {
+    pub(crate) fn as_at_or_below(&self) -> Option<Value> {
         let Predicate::Intervals(iset) = self else {
             return None;
         };
@@ -1392,7 +1395,7 @@ impl Predicate {
     /// Whether this predicate admits every position of `positions`, a set of `UInt` positions
     /// whose every run is bounded: the region states every key of a domain whose extent is
     /// `positions` (`Extent::UIntRange`), though it is not `True`.
-    pub fn covers_positions(&self, positions: &IntervalSet<u64>) -> bool {
+    pub(crate) fn covers_positions(&self, positions: &IntervalSet<u64>) -> bool {
         positions.intervals().iter().all(|run| {
             let (Some(first), Some(last)) = (run.left(), run.right()) else {
                 return false;
@@ -1420,7 +1423,7 @@ impl Predicate {
     /// ([`Componentwise`]), one per field: `≤ (𝑎, 𝑏)` is `{_0 < 𝑎} ∪ {_0 = 𝑎, _1 ≤ 𝑏}`. That is the
     /// construction [`domain_prefix`](super::domain_prefix) takes across levels, taken across
     /// fields.
-    pub fn at_or_below(v: Value) -> Predicate {
+    pub(crate) fn at_or_below(v: Value) -> Predicate {
         Predicate::up_to(v, true, None, None)
     }
 
@@ -1432,7 +1435,7 @@ impl Predicate {
     /// three-tag union is `tagged({0: True, 1: ≤ 𝑣})` with no `rest`. Every tag is named,
     /// since one `rest` covers every unnamed tag alike and cannot tell those before `𝑡` from
     /// those after it. A record key's fields recurse with their own domains.
-    pub fn at_or_below_in(v: Value, extent: &Extent) -> Predicate {
+    pub(crate) fn at_or_below_in(v: Value, extent: &Extent) -> Predicate {
         Predicate::up_to(v, true, Some(extent), None)
     }
 
@@ -1557,7 +1560,7 @@ impl Predicate {
     ///
     /// Each scalar value becomes a point interval; records are split field-by-field. An integer
     /// column is sorted and merged as integers, since a column of keys can hold millions.
-    pub fn from_column_value(cv: &Tile) -> Predicate {
+    pub(crate) fn from_column_value(cv: &Tile) -> Predicate {
         match cv {
             // Unit is a single-value type; any Unit value satisfies the predicate.
             Tile::Scalar(ColumnValue::Units(len)) => {
@@ -1632,7 +1635,7 @@ impl Predicate {
     /// One extent, so a predicate naming an enclosing path is **not** applicable: the domain it
     /// claims has levels this one does not. [`is_applicable_over`](Self::is_applicable_over) is the
     /// form that carries them.
-    pub fn is_applicable_to(&self, extent: &Extent) -> bool {
+    pub(crate) fn is_applicable_to(&self, extent: &Extent) -> bool {
         self.is_applicable_over(std::slice::from_ref(extent))
     }
 
@@ -1643,7 +1646,7 @@ impl Predicate {
     /// enclosing path is checked against that path's extents, so a component read
     /// against the wrong level is refused here rather than at the value that trips over
     /// it. Every other arm describes the innermost level alone.
-    pub fn is_applicable_over(&self, extents: &[Extent]) -> bool {
+    pub(crate) fn is_applicable_over(&self, extents: &[Extent]) -> bool {
         match self {
             Predicate::Qualified { enclosing, here } => {
                 let Some((own, above)) = extents.split_last() else {
@@ -1905,7 +1908,8 @@ fn joined(a: &Interval<Value>, b: &Interval<Value>) -> Option<Interval<Value>> {
 /// function among them — reordering its outermost level would have to carry every group with
 /// it. This is needed wherever row order depends on [`HashMap`] iteration order (e.g. GroupBy,
 /// MapSource) or on the order a breaker took its rows in.
-pub fn sort_function_by_domain(tile: Tile) -> Tile {
+#[cfg(test)]
+pub(crate) fn sort_function_by_domain(tile: Tile) -> Tile {
     /// `column` with its rows in `order`, or `None` for a column this helper does not reorder.
     fn permuted(column: &Tile, order: &[usize]) -> Option<Tile> {
         fn pick<T: Clone>(values: &[T], order: &[usize]) -> Vec<T> {

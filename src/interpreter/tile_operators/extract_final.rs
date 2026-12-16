@@ -19,7 +19,7 @@ use std::sync::PoisonError;
 /// See `src/interpreter/design-operators.md`, "Final-value extraction", for ordering, fallback,
 /// and release. Induction histories use
 /// [`StoreFinalRead`](crate::interpreter::commit_operator::StoreFinalRead) instead.
-pub struct ExtractFinal {
+pub(crate) struct ExtractFinal {
     /// Operator producing the `DataFunction` tiling to extract from.
     source: Arc<dyn TileOperator>,
     /// Fallback for a terminal source with no live positions. Its extent must be included
@@ -34,7 +34,7 @@ impl ExtractFinal {
     ///
     /// Panics if `source` is not a collection. Debug-asserts that its codomain extent includes
     /// the default's extent. The output has the source's codomain tiling.
-    pub fn new(source: Arc<dyn TileOperator>, default: Arc<dyn TileOperator>) -> Self {
+    pub(crate) fn new(source: Arc<dyn TileOperator>, default: Arc<dyn TileOperator>) -> Self {
         let tiling = Self::source_codomain_tiling(source.as_ref());
         // Non-collection defaults are normalized through `scalar_tile_to_column_value`.
         // Record layouts may differ, and a variant default may carry fewer arms than the
@@ -56,7 +56,7 @@ impl ExtractFinal {
     ///
     /// Exhaustive tag partitions satisfy this precondition. A terminal empty source panics
     /// during extraction. Construction panics if `source` is not a collection.
-    pub fn without_default(source: Arc<dyn TileOperator>) -> Self {
+    pub(crate) fn without_default(source: Arc<dyn TileOperator>) -> Self {
         let tiling = Self::source_codomain_tiling(source.as_ref());
         Self {
             base: OperatorBase::new(tiling),

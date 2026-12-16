@@ -192,22 +192,22 @@ impl<'a, 'r> SymbolicOpts<'a, 'r> {
 
 /// Render a CCL expression as a symbolic string, outside every run: a variable reads as
 /// minted ([`RenderCtx::detached`]).
-pub fn symbolic(expr: &Expr) -> String {
+pub(crate) fn symbolic(expr: &Expr) -> String {
     symbolic_in(&RenderCtx::detached(), expr)
 }
 
 /// [`symbolic`], reading variables through `ctx`.
-pub fn symbolic_in(ctx: &RenderCtx<'_>, expr: &Expr) -> String {
+pub(crate) fn symbolic_in(ctx: &RenderCtx<'_>, expr: &Expr) -> String {
     fmt(expr, Precedence::Lowest, &SymbolicOpts::new(ctx))
 }
 
 /// Render a CCL expression as a symbolic string, with each node's type.
-pub fn symbolic_typed(expr: &Expr) -> String {
+pub(crate) fn symbolic_typed(expr: &Expr) -> String {
     symbolic_typed_in(&RenderCtx::detached(), expr)
 }
 
 /// [`symbolic_typed`], reading variables through `ctx`.
-pub fn symbolic_typed_in(ctx: &RenderCtx<'_>, expr: &Expr) -> String {
+pub(crate) fn symbolic_typed_in(ctx: &RenderCtx<'_>, expr: &Expr) -> String {
     fmt(
         expr,
         Precedence::Lowest,

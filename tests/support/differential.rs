@@ -15,7 +15,7 @@ use chl_interp::{Collection, Value};
 
 /// What the compiler made of a program.
 #[derive(Debug)]
-pub enum Compiled {
+pub(super) enum Compiled {
     Value(Value),
     /// The compile errors, rendered.
     Rejected(String),
@@ -37,7 +37,7 @@ impl std::fmt::Display for Compiled {
 }
 
 /// Compile and dispatch `source`, answering what sink `out` observed.
-pub fn run_compiled(source: &str) -> Compiled {
+pub(super) fn run_compiled(source: &str) -> Compiled {
     let mut ctx = GlobalContext::default();
     let sink = ctx.register_test_sink("out");
     let loaded = cambra::ccl::load::LoadedProgram::test(source);
@@ -70,7 +70,7 @@ fn read_out(program: &CompiledProgram, sink: &TestSink) -> Compiled {
 }
 
 /// What a dispatched run made of a program.
-pub enum Dispatched {
+pub(super) enum Dispatched {
     /// What the run made of it, as [`run_compiled`] reports it.
     Ran(Compiled),
     /// Why the planner refused it.
@@ -96,7 +96,7 @@ impl std::fmt::Display for Dispatched {
 
 /// Compile `source` for a dispatched run and run its pipelines at morsels of `rows`
 /// (`cambra::interpreter::dispatcher::run_program`), answering what sink `out` observed.
-pub fn run_dispatched(source: &str, rows: usize) -> Dispatched {
+pub(super) fn run_dispatched(source: &str, rows: usize) -> Dispatched {
     let mut ctx = GlobalContext::default();
     let sink = ctx.register_test_sink("out");
     let consumer: Box<dyn Consumer> = Box::new(|| {});
@@ -119,7 +119,7 @@ pub fn run_dispatched(source: &str, rows: usize) -> Dispatched {
 ///
 /// Two values are the same where they compare equal, so a commit time compares by its rank
 /// (`chl_interp::Value`); any other outcome is the same where it renders the same.
-pub fn dispatch(source: &str) -> Dispatched {
+pub(super) fn dispatch(source: &str) -> Dispatched {
     let one = run_dispatched(source, 1);
     let every = run_dispatched(source, usize::MAX);
     let same = match (&one, &every) {
@@ -144,7 +144,7 @@ const DISPATCH_REFUSED: &str = include_str!(concat!(
 
 /// Check each morsel size independently when the program admits several legal serializations.
 /// A planner refusal must match the running test's entry in [`DISPATCH_REFUSED`].
-pub fn check_dispatched_outcomes(source: &str, expected: &[&str]) {
+pub(super) fn check_dispatched_outcomes(source: &str, expected: &[&str]) {
     let test = std::thread::current()
         .name()
         .unwrap_or("an unnamed thread")
@@ -182,7 +182,7 @@ pub fn check_dispatched_outcomes(source: &str, expected: &[&str]) {
 }
 
 /// Run `source` through the differential interpreter, answering what sink `out` observed.
-pub fn run_interpreted(source: &str) -> Result<Value, String> {
+pub(super) fn run_interpreted(source: &str) -> Result<Value, String> {
     let mut obs = chl_interp::run(source).map_err(|e| e.to_string())?;
     obs.remove("out")
         .ok_or_else(|| "the program declares no sink `out`".to_string())
@@ -192,7 +192,7 @@ pub fn run_interpreted(source: &str) -> Result<Value, String> {
 ///
 /// `UInt` reads as `Int`: a key the compiler numbers is the key the interpreter numbers, and
 /// the two integer types differ only in representation.
-pub fn convert(v: TileValue, ty: &Type) -> Value {
+pub(super) fn convert(v: TileValue, ty: &Type) -> Value {
     match (v, ty.peel_refinements()) {
         (
             TileValue::Function(bindings),

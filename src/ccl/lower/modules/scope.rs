@@ -7,7 +7,7 @@ use crate::ccl::ProjKey;
 /// The module being lowered: whose labels its unqualified ones are, the
 /// modules its names reach, and the members its `use` names reach.
 #[derive(Debug, Clone, Default)]
-pub struct ModuleScope {
+pub(crate) struct ModuleScope {
     /// The module an unqualified label belongs to, or `None` for the root's
     /// namespace ([`Label`]).
     pub labels: Option<ModulePath>,
@@ -23,7 +23,7 @@ pub struct ModuleScope {
 
 /// What a `use` name reaches.
 #[derive(Debug, Clone)]
-pub struct Use {
+pub(crate) struct Use {
     pub reached: Reached,
     /// The `use` item that binds the name.
     pub item: Span,
@@ -33,7 +33,7 @@ pub struct Use {
 
 /// The member a `use` item names, with its declaration category when known.
 #[derive(Debug, Clone)]
-pub enum Reached {
+pub(crate) enum Reached {
     /// A member whose declaration category is unknown because its module has errors.
     Unavailable {
         qualifier: Box<Qualifier>,
@@ -62,7 +62,7 @@ pub enum Reached {
 /// Module-typed parameter, a member bound to one, or a `use` name of a member
 /// bound to one (`docs/chl-spec.md`, "9.6 Qualified references").
 #[derive(Debug, Clone)]
-pub struct Qualifier {
+pub(crate) struct Qualifier {
     /// The module whose members it reaches, whose labels it qualifies.
     pub module: ModulePath,
     /// The module's file, or `None` when loading found none.
@@ -94,7 +94,7 @@ pub struct Qualifier {
 
 /// How a [`Qualifier`]'s name is bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum QualifierKind {
+pub(crate) enum QualifierKind {
     Import,
     Run,
     Parameter,
@@ -110,7 +110,7 @@ pub enum QualifierKind {
 impl QualifierKind {
     /// Whether the name is in scope from its statement down, as an evaluation
     /// is, rather than throughout its module.
-    pub fn sequential(self) -> bool {
+    pub(crate) fn sequential(self) -> bool {
         matches!(
             self,
             QualifierKind::Run | QualifierKind::Binding | QualifierKind::Use { run: true }
@@ -118,7 +118,7 @@ impl QualifierKind {
     }
 
     /// The name's kind, as a diagnostic says it.
-    pub fn describe(self) -> &'static str {
+    pub(crate) fn describe(self) -> &'static str {
         match self {
             QualifierKind::Import => "an import name",
             QualifierKind::Run => "a run name",

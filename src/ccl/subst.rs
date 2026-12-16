@@ -104,7 +104,7 @@ use crate::ccl::{
 use crate::ccl::{Duplicate, Ids};
 
 /// A term binder name.
-pub type Binder = Name;
+pub(crate) type Binder = Name;
 
 /// A single mapping target: a **rename** to another binder (invertible) or a
 /// **discharge** to a term (one-way).
@@ -115,7 +115,7 @@ pub type Binder = Name;
 /// construction: inversion legality is type-enforced, and "the rename part"
 /// means precisely the entries constructed as correspondences.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Mapping {
+pub(crate) enum Mapping {
     /// `binder ↦ other binder` — a correspondence between frames. Invertible.
     Rename(Binder),
     /// `binder ↦ argument` — discharge a binder to a value term or a lent place. No inverse.
@@ -155,7 +155,7 @@ pub enum Mapping {
 /// ([`Subst::then`]), so compaction reports a join with no answer as the construct's own
 /// ([`crate::ccl::infer::solver::compact::JoinViolation`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum JoinSite {
+pub(crate) enum JoinSite {
     /// A contribution to a feed or mutable variable crossing the binders after its target,
     /// or a lower bound leaving the scope of a function's binder.
     Contribution,
@@ -211,7 +211,7 @@ impl ImageTable {
 /// them as one enum is what keeps the two from growing separate traversals — the walk that
 /// applies a rename is the walk that applies a discharge.
 #[derive(Debug, Clone, PartialEq)]
-pub enum WitnessMapping {
+pub(crate) enum WitnessMapping {
     /// `binder ↦ other binder` — a change of scope. Invertible.
     Rename(crate::ccl::ty::WitnessId),
     /// `binder ↦ domain` — instantiate the sum at one of its candidates. No inverse.
@@ -377,7 +377,7 @@ type WitnessMap = BTreeMap<crate::ccl::ty::WitnessId, WitnessMapping>;
 /// A simultaneous substitution `{binder ↦ mapping, …}`. An absent binder maps
 /// to itself (the identity). The empty map is [`Subst::id`].
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Subst {
+pub(crate) struct Subst {
     binders: BTreeMap<Binder, Mapping>,
     /// Witness binders this substitution renames — the **scope change** between two sums.
     ///
@@ -403,7 +403,7 @@ pub struct Subst {
 /// plain. A plain collection is the sum over no binders, so it is unchanged. See
 /// `src/ccl/design/collections.md`, "Projecting a sum's witness".
 #[derive(Clone, Debug, PartialEq)]
-pub enum Elim {
+pub(crate) enum Elim {
     /// Not yet at a function: it acts on the outermost function of whatever it is applied to.
     Top(Rc<TypedExpr>),
     /// Inside a function whose funkind is the variable `κ`: each of `κ`'s binders `σᵢ` is
@@ -510,7 +510,7 @@ fn projects_alike(a: &Rc<TypedExpr>, b: &Rc<TypedExpr>) -> bool {
 impl Subst {
     /// The identity substitution — a perfect no-op. `apply_*` on it returns the
     /// input structurally unchanged.
-    pub fn id() -> Self {
+    pub(crate) fn id() -> Self {
         Subst {
             binders: BTreeMap::new(),
             witnesses: BTreeMap::new(),
@@ -520,7 +520,7 @@ impl Subst {
     }
 
     /// `unbox(𝑐)`'s action on `𝑐`'s collection type ([`Elim`]).
-    pub fn eliminating(term: Rc<TypedExpr>) -> Self {
+    pub(crate) fn eliminating(term: Rc<TypedExpr>) -> Self {
         Subst {
             elims: vec![Elim::Top(term)],
             ..Subst::id()
@@ -604,7 +604,7 @@ impl Subst {
     /// What an edge between a sum and the function consuming it records: the sum's body names
     /// its own binder, the function names the one it indexes by, and the two are related by
     /// this map rather than by being the same object.
-    pub fn extended_witness_rename(
+    pub(crate) fn extended_witness_rename(
         &self,
         from: &crate::ccl::ty::WitnessId,
         to: &crate::ccl::ty::WitnessId,
@@ -621,7 +621,7 @@ impl Subst {
     ///
     /// The sum binding `binder` is opened by the same application: see
     /// [`WitnessMapping::Discharge`].
-    pub fn extended_witness_discharge(
+    pub(crate) fn extended_witness_discharge(
         &self,
         binder: &crate::ccl::ty::WitnessId,
         candidate: &Type,
@@ -652,12 +652,12 @@ impl Subst {
     }
 
     /// The discharge `[binder ↦ candidate]` alone.
-    pub fn discharge_witness(binder: &crate::ccl::ty::WitnessId, candidate: &Type) -> Subst {
+    pub(crate) fn discharge_witness(binder: &crate::ccl::ty::WitnessId, candidate: &Type) -> Subst {
         Subst::id().extended_witness_discharge(binder, candidate)
     }
 
     /// The rename `[from ↦ to]` on witnesses alone.
-    pub fn rename_witness(
+    pub(crate) fn rename_witness(
         from: &crate::ccl::ty::WitnessId,
         to: &crate::ccl::ty::WitnessId,
     ) -> Subst {
@@ -667,7 +667,7 @@ impl Subst {
     /// This substitution without its witness half, or `None` if it has none — with the
     /// pair [`apply_witnesses`](Self::apply_witnesses), for splitting the α-conversion
     /// (which can be forced now) from the binder half (which cannot).
-    pub fn without_witnesses(&self) -> Option<Subst> {
+    pub(crate) fn without_witnesses(&self) -> Option<Subst> {
         if self.witnesses.is_empty() {
             return None;
         }
@@ -687,7 +687,7 @@ impl Subst {
     }
 
     /// `ty` with only this substitution's witness renaming applied.
-    pub fn apply_witnesses(&self, vars: &mut dyn Vars, ty: &Type) -> Type {
+    pub(crate) fn apply_witnesses(&self, vars: &mut dyn Vars, ty: &Type) -> Type {
         // An elimination inside a kind acts on that kind's binders, as a witness mapping does.
         let kind_elims: Vec<Elim> = self
             .elims
@@ -708,7 +708,8 @@ impl Subst {
     }
 
     /// The witness half, rendered `from -> to` per entry. Diagnostic only.
-    pub fn render_witnesses(&self) -> String {
+    #[cfg(debug_assertions)]
+    pub(crate) fn render_witnesses(&self) -> String {
         let render = |m: &WitnessMap| {
             m.iter()
                 .map(|(from, to)| match to {
@@ -731,12 +732,12 @@ impl Subst {
     /// Is this the identity? Callers fast-path the common (non-dependent) case
     /// on this so that ordinary code paths are byte-identical to a world
     /// without substitutions.
-    pub fn is_id(&self) -> bool {
+    pub(crate) fn is_id(&self) -> bool {
         self.binders.is_empty() && self.witnesses.is_empty() && self.elims.is_empty()
     }
 
     /// A rename `[from ↦ to]` — a bijection on binders, hence invertible.
-    pub fn rename(from: impl Into<Name>, to: impl Into<Name>) -> Self {
+    pub(crate) fn rename(from: impl Into<Name>, to: impl Into<Name>) -> Self {
         let from = from.into();
         debug_assert_no_pi_bound(&from);
         let mut m = BTreeMap::new();
@@ -755,7 +756,7 @@ impl Subst {
     ///
     /// `term` is shared where the caller holds it in an `Rc`: a template is read, never
     /// rewritten in place.
-    pub fn discharge(binder: impl Into<Name>, term: impl Into<Rc<TypedExpr>>) -> Self {
+    pub(crate) fn discharge(binder: impl Into<Name>, term: impl Into<Rc<TypedExpr>>) -> Self {
         let binder = binder.into();
         debug_assert_no_pi_bound(&binder);
         let mut m = BTreeMap::new();
@@ -767,7 +768,7 @@ impl Subst {
     /// with no composition between them, so a term in the range is plugged in as it stands.
     ///
     /// The terms, and every copy the substitution makes of them, are copied as `ids` says.
-    pub fn discharging(env: &HashMap<Name, TypedExpr>, ids: Ids) -> Self {
+    pub(crate) fn discharging(env: &HashMap<Name, TypedExpr>, ids: Ids) -> Self {
         Subst::of_binders(
             env.iter()
                 .map(|(name, term)| {
@@ -781,13 +782,13 @@ impl Subst {
 
     /// `[binder ↦ join]`: the type leaves `binder`'s scope as the join over every value
     /// it takes ([`Mapping::Join`]).
-    pub fn join(binder: impl Into<Name>) -> Self {
+    pub(crate) fn join(binder: impl Into<Name>) -> Self {
         Self::join_from(binder, JoinSite::Contribution)
     }
 
     /// [`Self::join`] for a `match` arm's result leaving the scope of its pattern binder
     /// ([`JoinSite::Arm`]).
-    pub fn join_arm(binder: impl Into<Name>) -> Self {
+    pub(crate) fn join_arm(binder: impl Into<Name>) -> Self {
         Self::join_from(binder, JoinSite::Arm)
     }
 
@@ -801,7 +802,7 @@ impl Subst {
 
     /// `[binder ↦ join]` where the target's key determines the binder as `at_key`
     /// ([`Mapping::Join`]).
-    pub fn join_at_key(binder: impl Into<Name>, at_key: TypedExpr) -> Self {
+    pub(crate) fn join_at_key(binder: impl Into<Name>, at_key: TypedExpr) -> Self {
         let binder = binder.into();
         debug_assert_no_pi_bound(&binder);
         let mut m = BTreeMap::new();
@@ -813,7 +814,7 @@ impl Subst {
     }
 
     /// The binders this substitution joins over with no term at the key ([`Mapping::Join`]).
-    pub fn unkeyed_joined_binders(&self) -> impl Iterator<Item = &Binder> {
+    pub(crate) fn unkeyed_joined_binders(&self) -> impl Iterator<Item = &Binder> {
         self.binders
             .iter()
             .filter(|(_, m)| matches!(m, Mapping::Join(None, _)))
@@ -821,7 +822,7 @@ impl Subst {
     }
 
     /// Whether a binder this substitution joins over occurs free in `e`.
-    pub fn joins_in(&self, e: &TypedExpr) -> bool {
+    pub(crate) fn joins_in(&self, e: &TypedExpr) -> bool {
         self.binders
             .iter()
             .any(|(k, m)| matches!(m, Mapping::Join(..)) && is_free(k, e))
@@ -829,7 +830,7 @@ impl Subst {
 
     /// Whether a binder this substitution joins over with no term at the key occurs free
     /// in `e`.
-    pub fn joins_unkeyed_in(&self, e: &TypedExpr) -> bool {
+    pub(crate) fn joins_unkeyed_in(&self, e: &TypedExpr) -> bool {
         self.binders
             .iter()
             .any(|(k, m)| matches!(m, Mapping::Join(None, _)) && is_free(k, e))
@@ -837,7 +838,7 @@ impl Subst {
 
     /// The binders this substitution joins over that occur free in `e`, with or without a term
     /// at the key: the ones a position other than a collection's domain has no answer for.
-    pub fn joined_over_in(&self, e: &TypedExpr) -> Vec<Name> {
+    pub(crate) fn joined_over_in(&self, e: &TypedExpr) -> Vec<Name> {
         self.binders
             .iter()
             .filter(|(k, m)| matches!(m, Mapping::Join(..)) && is_free(k, e))
@@ -847,7 +848,7 @@ impl Subst {
 
     /// The binders this substitution joins over with no term at the key that occur free in
     /// `e`: the ones a collection's domain naming them has no answer for.
-    pub fn joined_in(&self, e: &TypedExpr) -> Vec<Name> {
+    pub(crate) fn joined_in(&self, e: &TypedExpr) -> Vec<Name> {
         self.binders
             .iter()
             .filter(|(k, m)| matches!(m, Mapping::Join(None, _)) && is_free(k, e))
@@ -857,20 +858,20 @@ impl Subst {
 
     /// Whether `r`'s predicate names a binder this substitution joins over, other than
     /// the refinement's own element.
-    pub fn joins_refinement(&self, r: &crate::ccl::Refinement) -> bool {
+    pub(crate) fn joins_refinement(&self, r: &crate::ccl::Refinement) -> bool {
         self.shadow(&Name::elem()).joins_in(&r.predicate)
     }
 
     /// Whether `r`'s predicate names a binder this substitution joins over with no term at
     /// the key, other than the refinement's own element.
-    pub fn joins_unkeyed_refinement(&self, r: &crate::ccl::Refinement) -> bool {
+    pub(crate) fn joins_unkeyed_refinement(&self, r: &crate::ccl::Refinement) -> bool {
         self.shadow(&Name::elem()).joins_unkeyed_in(&r.predicate)
     }
 
     /// This substitution without its [`Mapping::Join`] entries: what applies inside a
     /// position where a joined binder's refinement is kept for the caller to report
     /// rather than dropped.
-    pub fn without_joins(&self) -> Cow<'_, Subst> {
+    pub(crate) fn without_joins(&self) -> Cow<'_, Subst> {
         if !self
             .binders
             .values()
@@ -892,7 +893,7 @@ impl Subst {
     }
 
     /// The binder this substitution renames `binder` to, when it renames it.
-    pub fn renamed(&self, binder: &Name) -> Option<&Binder> {
+    pub(crate) fn renamed(&self, binder: &Name) -> Option<&Binder> {
         match self.binders.get(binder)? {
             Mapping::Rename(to) => Some(to),
             Mapping::Discharge(_) | Mapping::Join(..) => None,
@@ -902,7 +903,7 @@ impl Subst {
     /// This substitution as it acts on a collection's domain, where a join has no answer: a
     /// joined binder with a term at the key is discharged to it, and one without is left in
     /// place for compaction to report ([`Mapping::Join`]).
-    pub fn in_data_domain(&self) -> Cow<'_, Subst> {
+    pub(crate) fn in_data_domain(&self) -> Cow<'_, Subst> {
         if !self
             .binders
             .values()
@@ -931,7 +932,7 @@ impl Subst {
     /// The construct joining `binders`, each of which this substitution joins over:
     /// [`JoinSite::Arm`] where there is one and every one leaves a `match` arm, and otherwise
     /// [`JoinSite::Contribution`].
-    pub fn join_site<'a>(&self, binders: impl IntoIterator<Item = &'a Name>) -> JoinSite {
+    pub(crate) fn join_site<'a>(&self, binders: impl IntoIterator<Item = &'a Name>) -> JoinSite {
         let mut binders = binders.into_iter().peekable();
         let arm = binders.peek().is_some()
             && binders.all(|b| {
@@ -1040,7 +1041,7 @@ impl Subst {
     /// Eliminations and witness mappings act on whatever sum the type holds, which names alone
     /// do not show, so this reads neither: a caller whose substitution has them
     /// ([`has_witnesses`](Self::has_witnesses)) applies it.
-    pub fn names_after(&self, names: impl IntoIterator<Item = Name>) -> BTreeSet<Name> {
+    pub(crate) fn names_after(&self, names: impl IntoIterator<Item = Name>) -> BTreeSet<Name> {
         let mut out = BTreeSet::new();
         for n in names {
             match self.binders.get(&n) {
@@ -1054,7 +1055,7 @@ impl Subst {
     }
 
     /// The binders this substitution acts on (its source domain).
-    pub fn binders(&self) -> impl Iterator<Item = &Binder> {
+    pub(crate) fn binders(&self) -> impl Iterator<Item = &Binder> {
         self.binders.keys()
     }
 
@@ -1132,7 +1133,7 @@ impl Subst {
     }
 
     /// Whether this substitution renames or discharges any of `names`.
-    pub fn maps_any(&self, names: &BTreeSet<Binder>) -> bool {
+    pub(crate) fn maps_any(&self, names: &BTreeSet<Binder>) -> bool {
         self.binders.keys().any(|k| names.contains(k))
     }
 
@@ -1145,7 +1146,11 @@ impl Subst {
     /// ([`Self::discharges_meet`]). Each side's renames invert, so its half of the pair undoes them
     /// before taking its share of the meeting: two copies of one definition rename its binders to
     /// their own, and their discharges meet in the frame both renamed from.
-    pub fn common_instance(&self, vars: &mut dyn Vars, other: &Subst) -> Option<(Subst, Subst)> {
+    pub(crate) fn common_instance(
+        &self,
+        vars: &mut dyn Vars,
+        other: &Subst,
+    ) -> Option<(Subst, Subst)> {
         let (mine, my_renames_undone) = self.discharges_then_renames(vars)?;
         let (theirs, their_renames_undone) = other.discharges_then_renames(vars)?;
         let (for_mine, for_theirs) = mine.discharges_meet(vars, &theirs)?;
@@ -1234,7 +1239,7 @@ impl Subst {
     /// Whether this substitution has a witness half: witness mappings, or eliminations of
     /// sums through terms ([`Elim`]). Either acts on whatever sum a variable resolves to, so
     /// no set of names below the variable bounds what it reaches.
-    pub fn has_witnesses(&self) -> bool {
+    pub(crate) fn has_witnesses(&self) -> bool {
         !self.witnesses.is_empty() || !self.elims.is_empty()
     }
 
@@ -1243,7 +1248,7 @@ impl Subst {
     /// its term at the key, and any other itself. What a
     /// substitution applied *after* this one can act on, of a term whose free names are
     /// `names`.
-    pub fn image_of(&self, names: &BTreeSet<Binder>) -> BTreeSet<Binder> {
+    pub(crate) fn image_of(&self, names: &BTreeSet<Binder>) -> BTreeSet<Binder> {
         let mut out = BTreeSet::new();
         for n in names {
             match self.binders.get(n) {
@@ -1272,7 +1277,7 @@ impl Subst {
     /// copies — see `solver::scheme::freshen_subst_payloads`, called from `freshen_above`'s
     /// bound-copying arm. Each payload visited gets a new `Rc` ([`Mapping::Discharge`] says
     /// why).
-    pub fn for_each_discharge_term_mut(&mut self, f: &mut impl FnMut(&mut TypedExpr)) {
+    pub(crate) fn for_each_discharge_term_mut(&mut self, f: &mut impl FnMut(&mut TypedExpr)) {
         for m in self.binders.values_mut() {
             match m {
                 Mapping::Discharge(t) | Mapping::Join(Some(t), _) => {
@@ -1431,7 +1436,7 @@ impl Subst {
     /// This substitution with its witness half rewritten: every binder, a key or a
     /// rename's target, through `binder`, every kind an elimination names through `kind`, and
     /// every discharge's type through `candidate`.
-    pub fn map_witness_half(
+    pub(crate) fn map_witness_half(
         &self,
         binder: impl Fn(&crate::ccl::ty::WitnessId) -> crate::ccl::ty::WitnessId,
         kind: impl Fn(&Rc<crate::ccl::ty::FunKindVar>) -> Rc<crate::ccl::ty::FunKindVar>,
@@ -1485,7 +1490,7 @@ impl Subst {
     /// factoring [`crate::ccl::infer::solver`]'s closure bridge uses to
     /// reconcile two composite holder-side morphisms that share their
     /// discharge part but differ in correspondence renames.
-    pub fn split_renames(&self) -> (Subst, Subst) {
+    pub(crate) fn split_renames(&self) -> (Subst, Subst) {
         let (ren, term): (BTreeMap<_, _>, BTreeMap<_, _>) = self
             .binders
             .iter()
@@ -1534,7 +1539,7 @@ impl Subst {
     /// their introduction site, so this requires two distinct dependent
     /// functions with colliding argument spellings meeting at one position —
     /// the domain-join territory that O1/O4 owns anyway.)
-    pub fn eq_modulo_ty_slots(&self, other: &Subst) -> bool {
+    pub(crate) fn eq_modulo_ty_slots(&self, other: &Subst) -> bool {
         // The witness half carries no captured term, so it compares exactly.
         let elims_agree = self.elims.len() == other.elims.len()
             && self.elims.iter().zip(&other.elims).all(|pair| match pair {
@@ -1630,12 +1635,13 @@ impl Subst {
     }
 
     /// How many term binders it maps.
-    pub fn binder_count(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn binder_count(&self) -> usize {
         self.binders.len()
     }
 
     /// This substitution's entries for `names`, without its witness mappings.
-    pub fn restricted_to(&self, names: &BTreeSet<Binder>) -> Subst {
+    pub(crate) fn restricted_to(&self, names: &BTreeSet<Binder>) -> Subst {
         Subst {
             binders: self
                 .binders
@@ -1653,7 +1659,7 @@ impl Subst {
     /// function `(a;b)(t) = b(a(t))`. The composite records its action on every
     /// binder either map touches (so intermediate correspondence binders are
     /// faithfully carried; design §3.6 "force before combine").
-    pub fn then(vars: &mut dyn Vars, a: &Subst, b: &Subst) -> Subst {
+    pub(crate) fn then(vars: &mut dyn Vars, a: &Subst, b: &Subst) -> Subst {
         if a.is_id() {
             return b.clone();
         }
@@ -1826,7 +1832,7 @@ impl Subst {
     /// Extend this substitution with a fresh binder correspondence `k ↦ x`
     /// (the Pi-vs-Pi binder alignment derived in the codomain edge). `k` is a
     /// newly-scoped binder, so this is an insert, not a composition.
-    pub fn extended_rename(&self, k: impl Into<Name>, x: impl Into<Name>) -> Subst {
+    pub(crate) fn extended_rename(&self, k: impl Into<Name>, x: impl Into<Name>) -> Subst {
         let mut out = self.clone();
         out.binders.insert(k.into(), Mapping::Rename(x.into()));
         out
@@ -1846,7 +1852,7 @@ impl Subst {
     /// `complete_annotation` copies an initializer's codomain under an annotation's
     /// binder, and copying it unaligned binds nothing and captures the initializer's
     /// name (`src/ccl/design/type-inference.md`, "The invariant").
-    pub fn aligned(&self, from: &Option<Name>, to: &Option<Name>) -> Subst {
+    pub(crate) fn aligned(&self, from: &Option<Name>, to: &Option<Name>) -> Subst {
         match (from, to) {
             (Some(k), Some(x)) => self.extended_rename(k, x),
             _ => self.clone(),
@@ -1857,7 +1863,7 @@ impl Subst {
     /// crosses into the scope of `to`, name for name, a whole input's or each parameter's of two
     /// lists of one length. Binders of other shapes share no name: two functions of different
     /// parameter lists do not relate.
-    pub fn aligned_binders(&self, from: &FunBinder, to: &FunBinder) -> Subst {
+    pub(crate) fn aligned_binders(&self, from: &FunBinder, to: &FunBinder) -> Subst {
         match (from, to) {
             (FunBinder::Whole(k), FunBinder::Whole(x)) => self.extended_rename(k, x),
             (FunBinder::Parameters(ks), FunBinder::Parameters(xs)) if ks.len() == xs.len() => ks
@@ -1887,7 +1893,7 @@ impl Subst {
     /// Transport never inverts a discharge: where two views of one variable
     /// have no common instance, the closure bridge draws no edge between them
     /// ([`Subst::common_instance`]).
-    pub fn invert(&self) -> Option<Subst> {
+    pub(crate) fn invert(&self) -> Option<Subst> {
         if !self.elims.is_empty() {
             return None; // an elimination has no inverse
         }
@@ -1932,7 +1938,7 @@ impl Subst {
     /// here rather than left dangling for the §6.2 scope-validity check to
     /// catch. (That check accordingly demotes to a debug assert — see
     /// `check_scope_valid`.)
-    pub fn apply_expr_in(&self, vars: &mut dyn Vars, e: &TypedExpr) -> TypedExpr {
+    pub(crate) fn apply_expr_in(&self, vars: &mut dyn Vars, e: &TypedExpr) -> TypedExpr {
         if !self.elims.is_empty() {
             return self.without_elim(vars).apply_expr_in(vars, e);
         }
@@ -1983,7 +1989,7 @@ impl Subst {
 
     /// [`Self::apply_expr_in`] outside every typing run, through
     /// [`Closed`](crate::ccl::infer::solver::Closed).
-    pub fn apply_expr(&self, e: &TypedExpr) -> TypedExpr {
+    pub(crate) fn apply_expr(&self, e: &TypedExpr) -> TypedExpr {
         self.apply_expr_in(&mut Closed::default(), e)
     }
 
@@ -2824,7 +2830,7 @@ impl Subst {
     /// `Compose.ty == Fun(first_domain, last_codomain)` invariant must follow) —
     /// the function type's `FunKind` and Pi binder are preserved, since those belong to
     /// the composition and not to its elements.
-    pub fn rewrite_expr_in(&self, vars: &mut dyn Vars, e: &mut TypedExpr) {
+    pub(crate) fn rewrite_expr_in(&self, vars: &mut dyn Vars, e: &mut TypedExpr) {
         if !self.elims.is_empty() {
             return self.without_elim(vars).rewrite_expr_in(vars, e);
         }
@@ -2836,14 +2842,14 @@ impl Subst {
 
     /// [`Self::rewrite_expr_in`] outside every typing run, through
     /// [`Closed`](crate::ccl::infer::solver::Closed).
-    pub fn rewrite_expr(&self, e: &mut TypedExpr) {
+    pub(crate) fn rewrite_expr(&self, e: &mut TypedExpr) {
         self.rewrite_expr_in(&mut Closed::default(), e)
     }
 
     /// Substitute in place only if the binder occurs free. The stored template
     /// preserves IDs; replacing occurrences retain their root IDs and freshen
     /// replacement interiors. A vacuous substitution does not clone the template.
-    pub fn discharge_in_place_in(
+    pub(crate) fn discharge_in_place_in(
         vars: &mut dyn Vars,
         e: &mut TypedExpr,
         binder: &Name,
@@ -2859,7 +2865,7 @@ impl Subst {
 
     /// [`Self::discharge_in_place_in`] outside every typing run, through
     /// [`Closed`](crate::ccl::infer::solver::Closed).
-    pub fn discharge_in_place(e: &mut TypedExpr, binder: &Name, term: &TypedExpr) {
+    pub(crate) fn discharge_in_place(e: &mut TypedExpr, binder: &Name, term: &TypedExpr) {
         Self::discharge_in_place_in(&mut Closed::default(), e, binder, term)
     }
 
@@ -2872,7 +2878,7 @@ impl Subst {
     /// Occurrence roots retain IDs; replacement interiors are copied as `ids` states.
     /// The typedness and capture assertions remain active in release builds.
     /// See `src/ccl/design/provenance.md`, "Duplication", for placement identities.
-    pub fn discharge_env_in_place_in(
+    pub(crate) fn discharge_env_in_place_in(
         vars: &mut dyn Vars,
         mut e: TypedExpr,
         env: &HashMap<Name, TypedExpr>,
@@ -2892,7 +2898,7 @@ impl Subst {
 
     /// [`Self::discharge_env_in_place_in`] outside every typing run, through
     /// [`Closed`](crate::ccl::infer::solver::Closed).
-    pub fn discharge_env_in_place(
+    pub(crate) fn discharge_env_in_place(
         e: TypedExpr,
         env: &HashMap<Name, TypedExpr>,
         ids: Ids,
@@ -2902,7 +2908,7 @@ impl Subst {
 
     /// Substitute into `ty`, a type standing where `env`'s names are in scope. Include only
     /// environment keys free in it.
-    pub fn discharge_env_in_type(
+    pub(crate) fn discharge_env_in_type(
         vars: &mut dyn Vars,
         ty: &Type,
         env: &HashMap<Name, TypedExpr>,
@@ -2922,7 +2928,7 @@ impl Subst {
     /// An expression walk cannot reach a binding held separately from its definition.
     /// Both slots are in the enclosing scope, so this does not shadow the binding's
     /// own name. Include only environment keys free in either slot.
-    pub fn discharge_env_in_binder_in(
+    pub(crate) fn discharge_env_in_binder_in(
         vars: &mut dyn Vars,
         b: &mut TypedBinding,
         env: &HashMap<Name, TypedExpr>,
@@ -2947,7 +2953,7 @@ impl Subst {
 
     /// [`Self::discharge_env_in_binder_in`] outside every typing run, through
     /// [`Closed`](crate::ccl::infer::solver::Closed).
-    pub fn discharge_env_in_binder(b: &mut TypedBinding, env: &HashMap<Name, TypedExpr>) {
+    pub(crate) fn discharge_env_in_binder(b: &mut TypedBinding, env: &HashMap<Name, TypedExpr>) {
         Self::discharge_env_in_binder_in(&mut Closed::default(), b, env)
     }
 
@@ -3318,7 +3324,7 @@ impl Subst {
     /// check's reconcile pass. Two *different* discharges of one polymorphic
     /// refinement — `g(0)` vs `g(1)` — rewrite to structurally distinct
     /// predicates and stay distinguished for the same reason (O4).
-    pub fn force_refinement(
+    pub(crate) fn force_refinement(
         &self,
         vars: &mut dyn Vars,
         r: &crate::ccl::Refinement,
@@ -3423,7 +3429,7 @@ impl Subst {
     ///
     /// The witness half rides through untouched: a term binder and a witness binder are
     /// different sorts, and a `Name` shadows nothing in the other one.
-    pub fn shadow(&self, binder: &Name) -> Subst {
+    pub(crate) fn shadow(&self, binder: &Name) -> Subst {
         if !self.binders.contains_key(binder) {
             return self.clone();
         }
@@ -3439,7 +3445,7 @@ impl Subst {
     /// a kind it corresponds to. Below the function that binds it the name denotes the
     /// binder itself, so carrying the entry on renames occurrences of a bound name to a
     /// sibling scope's spelling and the function binds a name its own domain no longer says.
-    pub fn shadow_witnesses(&self, ids: &[crate::ccl::ty::WitnessId]) -> Subst {
+    pub(crate) fn shadow_witnesses(&self, ids: &[crate::ccl::ty::WitnessId]) -> Subst {
         if ids.iter().all(|id| !self.maps_witness(id)) {
             return self.clone();
         }
@@ -3473,7 +3479,10 @@ impl Subst {
     /// load-bearing, not a micro-optimization: `to_mut()` on a `Cow::Borrowed`
     /// clones unconditionally, so calling it before knowing there is something to
     /// remove would allocate on every crossing and the `Cow` would buy nothing.
-    pub fn shadow_all<'a>(&self, binders: impl IntoIterator<Item = &'a Name>) -> Cow<'_, Subst> {
+    pub(crate) fn shadow_all<'a>(
+        &self,
+        binders: impl IntoIterator<Item = &'a Name>,
+    ) -> Cow<'_, Subst> {
         let mut out = Cow::Borrowed(self);
         for b in binders {
             if out.binders.contains_key(b) {
@@ -3488,7 +3497,7 @@ impl Subst {
     /// (shadowing the Pi binder) and refinement predicates. Leaves atoms and
     /// type *variables* untouched — a term substitution never relabels
     /// `Infer`/`Hole` slots; those belong to freshening.
-    pub fn apply_type_in(&self, vars: &mut dyn Vars, ty: &Type) -> Type {
+    pub(crate) fn apply_type_in(&self, vars: &mut dyn Vars, ty: &Type) -> Type {
         if self.is_id() {
             return ty.clone();
         }
@@ -3497,7 +3506,7 @@ impl Subst {
 
     /// [`Self::apply_type_in`] outside every typing run, through
     /// [`Closed`](crate::ccl::infer::solver::Closed).
-    pub fn apply_type(&self, ty: &Type) -> Type {
+    pub(crate) fn apply_type(&self, ty: &Type) -> Type {
         self.apply_type_in(&mut Closed::default(), ty)
     }
 
@@ -3838,7 +3847,7 @@ impl Subst {
     /// data, so a refinement there naming a joined binder has no join: it names the binder's
     /// term at the key where there is one, and is kept naming the binder, for compaction to
     /// report, where there is none ([`Subst::in_data_domain`]).
-    pub fn apply_domain(
+    pub(crate) fn apply_domain(
         &self,
         vars: &mut dyn Vars,
         fun_kind: &crate::ccl::ty::FunKind,
@@ -4019,13 +4028,13 @@ fn is_var_named(e: &TypedExpr, name: &Name) -> bool {
 
 /// The free term-variable names of `ty`: the names the terms it holds read that no binder
 /// of `ty` or of those terms binds ([`crate::ccl::free_names`]).
-pub fn type_free_vars(ty: &Type) -> BTreeSet<Binder> {
+pub(crate) fn type_free_vars(ty: &Type) -> BTreeSet<Binder> {
     crate::ccl::free_names::names_in_type(ty)
 }
 
 /// The indices of the element references `t` reads free: `0` for the element of the
 /// refinement whose predicate holds `t`, one more per refinement further out.
-pub fn free_elem_indices(t: &TypedExpr) -> BTreeSet<u32> {
+pub(crate) fn free_elem_indices(t: &TypedExpr) -> BTreeSet<u32> {
     crate::ccl::ccl_utils::free_names(t)
         .iter()
         .filter_map(Name::elem_index)
@@ -4034,7 +4043,7 @@ pub fn free_elem_indices(t: &TypedExpr) -> BTreeSet<u32> {
 
 /// `t` placed under `by` more refinements: every element reference it reads free is `by`
 /// refinements further out.
-pub fn shift_elems(vars: &mut dyn Vars, t: &TypedExpr, by: u32, ids: Ids) -> TypedExpr {
+pub(crate) fn shift_elems(vars: &mut dyn Vars, t: &TypedExpr, by: u32, ids: Ids) -> TypedExpr {
     let free = free_elem_indices(t);
     if by == 0 || free.is_empty() {
         return t.copied(ids);
@@ -4079,7 +4088,7 @@ pub(crate) fn infer_var_scopes(e: &TypedExpr) -> BTreeSet<Name> {
 ///
 /// The refinement binds [`Name::elem`] over its base, so `__elem` is bound, not
 /// free, inside the predicate.
-pub fn refinement_free_vars(r: &crate::ccl::Refinement) -> BTreeSet<Binder> {
+pub(crate) fn refinement_free_vars(r: &crate::ccl::Refinement) -> BTreeSet<Binder> {
     crate::ccl::free_names::names_in_refinement(r)
 }
 
@@ -4094,7 +4103,7 @@ pub fn refinement_free_vars(r: &crate::ccl::Refinement) -> BTreeSet<Binder> {
 /// that reaches a check is reported as
 /// [`InferError::UnresolvedBoundedHole`](crate::ccl::infer::InferError::UnresolvedBoundedHole),
 /// not by this test.
-pub fn type_contains_infer(ty: &Type) -> bool {
+pub(crate) fn type_contains_infer(ty: &Type) -> bool {
     ty.holds_type(&Type::is_unresolved_variable)
 }
 
@@ -4110,7 +4119,7 @@ pub fn type_contains_infer(ty: &Type) -> bool {
 /// Note this asks about the codomain alone: [`type_free_vars`] on the whole `Fun`
 /// binds the Pi name over the codomain, which is the very reference in question.
 #[cfg(debug_assertions)]
-pub fn name_spelled_stored_binders(ty: &Type) -> Vec<Binder> {
+pub(crate) fn name_spelled_stored_binders(ty: &Type) -> Vec<Binder> {
     fn go(ty: &Type, out: &mut Vec<Binder>, visited: &mut BTreeSet<PredicateId>) {
         if let Type::Fun {
             binder: FunBinder::Whole(b),
@@ -4149,7 +4158,7 @@ pub fn name_spelled_stored_binders(ty: &Type) -> Vec<Binder> {
 /// set rather than a yes/no, to name the unbound variables in its diagnostic. `in_scope` is
 /// a predicate rather than a set so a caller whose scope is not one needs no set built to
 /// ask.
-pub fn scope_gaps(ty: &Type, in_scope: impl Fn(&Binder) -> bool) -> BTreeSet<Binder> {
+pub(crate) fn scope_gaps(ty: &Type, in_scope: impl Fn(&Binder) -> bool) -> BTreeSet<Binder> {
     let mut free = type_free_vars(ty);
     free.retain(|n| !in_scope(n));
     free
@@ -4200,7 +4209,12 @@ pub fn close_pi_binder(vars: &mut dyn Vars, binder: &Name, ty: &Type, ids: Ids) 
 /// Close `ty`'s references to `binder`, the binder of the function it is the codomain of, into
 /// indices ([`close_pi_binder`] for any [`FunBinder`]): the whole input's name and a projection
 /// `p.𝑗` of it, and the name of component `𝑗`, become their references.
-pub fn close_at_binder(vars: &mut dyn Vars, binder: &FunBinder, ty: &Type, ids: Ids) -> Type {
+pub(crate) fn close_at_binder(
+    vars: &mut dyn Vars,
+    binder: &FunBinder,
+    ty: &Type,
+    ids: Ids,
+) -> Type {
     close_at_binders(vars, std::slice::from_ref(binder), ty, ids)
 }
 
@@ -4219,7 +4233,7 @@ fn close_at_binders(vars: &mut dyn Vars, binders: &[FunBinder], ty: &Type, ids: 
 
 /// `binder` with a fresh name for each component it leaves unnamed, the names a codomain is
 /// opened at.
-pub fn named_binder(binder: &FunBinder) -> FunBinder {
+pub(crate) fn named_binder(binder: &FunBinder) -> FunBinder {
     let named = |cs: &[Option<Name>]| -> Vec<Option<Name>> {
         cs.iter()
             .map(|n| Some(n.clone().unwrap_or_else(|| Name::fresh("__component"))))
@@ -4235,7 +4249,7 @@ pub fn named_binder(binder: &FunBinder) -> FunBinder {
 /// the whole input becomes its name, or the tuple of the components' names, and a reference to
 /// a component becomes the component's name, or the projection of the input's name. `binder`
 /// names every component ([`named_binder`]).
-pub fn open_at_binder_in(
+pub(crate) fn open_at_binder_in(
     vars: &mut dyn Vars,
     binder: &FunBinder,
     domain: &Type,
@@ -4271,7 +4285,7 @@ pub fn open_at_binder_in(
 
 /// [`open_at_binder_in`] outside every typing run, through
 /// [`Closed`](crate::ccl::infer::solver::Closed).
-pub fn open_at_binder(binder: &FunBinder, domain: &Type, codomain: &Type, ids: Ids) -> Type {
+pub(crate) fn open_at_binder(binder: &FunBinder, domain: &Type, codomain: &Type, ids: Ids) -> Type {
     open_at_binder_in(&mut Closed::default(), binder, domain, codomain, ids)
 }
 
@@ -4279,7 +4293,7 @@ pub fn open_at_binder(binder: &FunBinder, domain: &Type, codomain: &Type, ids: I
 /// whole input's over `domain`, or each component's over its component of `domain`, a
 /// dependent tuple's opened at the names before it. `binder` names every component
 /// ([`named_binder`]).
-pub fn binder_scope(
+pub(crate) fn binder_scope(
     solver: &mut Solver,
     binder: &FunBinder,
     domain: &Type,
@@ -4313,7 +4327,7 @@ pub fn binder_scope(
 
 /// Whether `codomain`, read off a function binding `binder`, reads it — closed or
 /// name-spelled ([`codomain_depends_on`] for any [`FunBinder`]).
-pub fn binder_reads(binder: &FunBinder, codomain: &Type) -> bool {
+pub(crate) fn binder_reads(binder: &FunBinder, codomain: &Type) -> bool {
     references_enclosing_function(codomain) || {
         let free = type_free_vars(codomain);
         binder.names().any(|n| free.contains(n))
@@ -4322,7 +4336,7 @@ pub fn binder_reads(binder: &FunBinder, codomain: &Type) -> bool {
 
 /// Plug `argument` in for `binder` throughout `codomain` ([`discharge_codomain`] for any
 /// [`FunBinder`]): a component reads `argument`'s component, off a tuple former or projected.
-pub fn discharge_at_binder_in(
+pub(crate) fn discharge_at_binder_in(
     vars: &mut dyn Vars,
     binder: &FunBinder,
     argument: &TypedExpr,
@@ -4377,7 +4391,11 @@ pub fn discharge_at_binder_in(
 
 /// [`discharge_at_binder_in`] outside every typing run, through
 /// [`Closed`](crate::ccl::infer::solver::Closed).
-pub fn discharge_at_binder(binder: &FunBinder, argument: &TypedExpr, codomain: &Type) -> Type {
+pub(crate) fn discharge_at_binder(
+    binder: &FunBinder,
+    argument: &TypedExpr,
+    codomain: &Type,
+) -> Type {
     discharge_at_binder_in(&mut Closed::default(), binder, argument, codomain)
 }
 
@@ -4385,7 +4403,7 @@ pub fn discharge_at_binder(binder: &FunBinder, argument: &TypedExpr, codomain: &
 /// a reference to binder `𝑗` of `𝑛` becomes `PiBound(𝑛 − 1 − 𝑗)` plus the crossings walked inside
 /// `ty`. [`close_pi_binder`] is the one-binder case, and a [`Type::Family`]'s body is closed
 /// over all its binders at once ([`Type::family`]).
-pub fn close_pi_binders(
+pub(crate) fn close_pi_binders(
     vars: &mut dyn Vars,
     binders: &[Option<Name>],
     ty: &Type,
@@ -4397,7 +4415,7 @@ pub fn close_pi_binders(
 
 /// A family's body, stored under `n` binders, with binder `𝑗` opened at what `at(𝑗)` maps it
 /// to, outermost first: the body reaches binder `𝑗` at `𝑛 − 1 − 𝑗` ([`Type::Family`]).
-pub fn open_family_body(
+pub(crate) fn open_family_body(
     vars: &mut dyn Vars,
     binders: &[(Option<Name>, Type)],
     body: &Type,
@@ -4417,7 +4435,7 @@ pub fn open_family_body(
 /// The body is opened at the family's own binder names and then renamed to `names`, not opened
 /// at `names` directly: a variable in the body may read the family's binders by name, and only
 /// the rename reaches it, suspending on it as an application's does ([`discharge_binders`]).
-pub fn family_at_names(vars: &mut dyn Vars, family: &Type, names: &[Name]) -> Type {
+pub(crate) fn family_at_names(vars: &mut dyn Vars, family: &Type, names: &[Name]) -> Type {
     let Type::Family { binders, body } = family else {
         panic!("a family is opened at its binders: {family}")
     };
@@ -4450,7 +4468,10 @@ pub fn family_at_names(vars: &mut dyn Vars, family: &Type, names: &[Name]) -> Ty
 /// under `requires forall (k: K) V(k) <: U` (`docs/chl-spec.md`, "Family parameters"); `None`
 /// where the parameter
 /// states no such bound.
-pub fn family_bound_at(solver: &mut Solver, app: &crate::ccl::ty::FamilyApp) -> Option<Type> {
+pub(crate) fn family_bound_at(
+    solver: &mut Solver,
+    app: &crate::ccl::ty::FamilyApp,
+) -> Option<Type> {
     let bound @ Type::Family { binders, .. } = app.param.bound.as_ref()? else {
         return None;
     };
@@ -4472,7 +4493,7 @@ pub fn family_bound_at(solver: &mut Solver, app: &crate::ccl::ty::FamilyApp) -> 
 /// variable in `ty` suspends on the substitution, which is how an application reads a family
 /// whose instance inference has not yet found, and a rename is what lets the bounds that
 /// suspension receives reach the family's own variable.
-pub fn discharge_binders(
+pub(crate) fn discharge_binders(
     vars: &mut dyn Vars,
     binders: &[Name],
     ty: &Type,
@@ -4512,7 +4533,7 @@ pub fn discharge_binders(
 /// bound by functions inside `ty` are strictly smaller at their references and
 /// stay untouched; no index shifts, because opening only ever removes the
 /// enclosing function.
-pub fn open_pi_binder_in(
+pub(crate) fn open_pi_binder_in(
     vars: &mut dyn Vars,
     target: &Mapping,
     domain: &Type,
@@ -4528,7 +4549,7 @@ pub fn open_pi_binder_in(
 
 /// [`open_pi_binder_in`] outside every typing run, through
 /// [`Closed`](crate::ccl::infer::solver::Closed).
-pub fn open_pi_binder(target: &Mapping, domain: &Type, ty: &Type, ids: Ids) -> Type {
+pub(crate) fn open_pi_binder(target: &Mapping, domain: &Type, ty: &Type, ids: Ids) -> Type {
     open_pi_binder_in(&mut Closed::default(), target, domain, ty, ids)
 }
 
@@ -4544,7 +4565,7 @@ pub fn open_pi_binder(target: &Mapping, domain: &Type, ty: &Type, ids: Ids) -> T
 /// the type it ranges over (a component's own type opened as the component is), so a
 /// reader can put them in scope as a term's binders are. A child visited as stored is
 /// borrowed, and an opened one is a fresh copy, owned.
-pub fn walk_children_opened<'t>(
+pub(crate) fn walk_children_opened<'t>(
     solver: &mut Solver,
     ty: &'t Type,
     mut visit: impl FnMut(&[(Name, Type)], Cow<'t, Type>),
@@ -4616,7 +4637,7 @@ pub fn walk_children_opened<'t>(
 
 /// A name for each component of a dependent tuple, to open the components after it at: its
 /// own, or a fresh one for a component stored without one.
-pub fn tuple_component_names(components: &[(Option<Name>, Type)]) -> Vec<Name> {
+pub(crate) fn tuple_component_names(components: &[(Option<Name>, Type)]) -> Vec<Name> {
     components
         .iter()
         .map(|(n, _)| n.clone().unwrap_or_else(|| Name::fresh("__component")))
@@ -4627,7 +4648,7 @@ pub fn tuple_component_names(components: &[(Option<Name>, Type)]) -> Vec<Name> {
 /// the form a rewrite of a function's codomain works in (`src/ccl/design/type-inference.md`,
 /// "Where the conversions run"). A rewrite that reads the stored form instead carries the
 /// codomain's indices under whatever crossings it adds, where they name another function.
-pub fn map_opened_codomain(
+pub(crate) fn map_opened_codomain(
     vars: &mut dyn Vars,
     binder: &FunBinder,
     domain: &Type,
@@ -4649,7 +4670,7 @@ pub fn map_opened_codomain(
 /// # Panics
 ///
 /// When the body reads a binder and some binder has no name to open it at.
-pub fn opened_family_body(
+pub(crate) fn opened_family_body(
     vars: &mut dyn Vars,
     binders: &[(Option<Name>, Type)],
     body: &Type,
@@ -4676,7 +4697,7 @@ pub fn opened_family_body(
 
 /// Run `edit` on a stored family body in its opened form ([`opened_family_body`]) and store
 /// the result closed again: [`map_opened_codomain`] for the binders of a [`Type::Family`].
-pub fn map_opened_family_body(
+pub(crate) fn map_opened_family_body(
     vars: &mut dyn Vars,
     binders: &[(Option<Name>, Type)],
     body: &mut Type,
@@ -4695,7 +4716,7 @@ pub fn map_opened_family_body(
 /// `𝑘 − 1 − 𝑗` (`src/ccl/design/type-inference.md`, "Representation"). Indices
 /// already present are left alone, so closing is the identity on components
 /// copied from a closed Pi chain.
-pub fn close_tuple_components(
+pub(crate) fn close_tuple_components(
     vars: &mut dyn Vars,
     components: &mut [(Option<Name>, Type)],
     ids: Ids,
@@ -4722,7 +4743,7 @@ pub fn close_tuple_components(
 /// earlier one. A reference in component `𝑘` to a binder around the tuple crosses the `𝑘`
 /// components before it, and crosses nothing in the plain tuple, so it comes `𝑘` closer
 /// (`src/ccl/design/type-inference.md`, "Representation").
-pub fn tuple_of_components(
+pub(crate) fn tuple_of_components(
     vars: &mut dyn Vars,
     components: Vec<(Option<Name>, Type)>,
     ids: Ids,
@@ -4741,7 +4762,7 @@ pub fn tuple_of_components(
 
 /// Move references to binders around `ty` past `by` new binders. References to binders
 /// introduced inside `ty` keep their distances.
-pub fn weaken_pi_binders<'t>(vars: &mut dyn Vars, ty: &'t Type, by: u32) -> Cow<'t, Type> {
+pub(crate) fn weaken_pi_binders<'t>(vars: &mut dyn Vars, ty: &'t Type, by: u32) -> Cow<'t, Type> {
     if by == 0 || !references_binder_within(ty, u32::MAX) {
         return Cow::Borrowed(ty);
     }
@@ -4759,7 +4780,7 @@ pub fn weaken_pi_binders<'t>(vars: &mut dyn Vars, ty: &'t Type, by: u32) -> Cow<
 /// a dependent tuple opens component `𝑘`'s earlier components outermost first,
 /// component `𝑗` at depth `𝑘 − 1 − 𝑗`; opening the outermost remaining binder
 /// changes no distance to the ones inside it, so no index shifts.
-pub fn open_pi_binder_at(
+pub(crate) fn open_pi_binder_at(
     vars: &mut dyn Vars,
     target: &Mapping,
     domain: &Type,
@@ -4778,7 +4799,7 @@ pub fn open_pi_binder_at(
 /// reference to component `𝑗` becomes what `at(𝑗, opened_𝑗)` maps it to, outermost first,
 /// where `opened_𝑗` is component `𝑗` already opened (`src/ccl/design/type-inference.md`,
 /// "Projection").
-pub fn open_tuple_components(
+pub(crate) fn open_tuple_components(
     vars: &mut dyn Vars,
     components: &[(Option<Name>, Type)],
     mut at: impl FnMut(usize, &Type) -> Mapping,
@@ -4799,14 +4820,14 @@ pub fn open_tuple_components(
 /// `binder` names the value a pairing `⟨𝑓₀, 𝑓₁, …⟩` built, so `components[𝑘]` is `𝑎 ▷ 𝑓ₖ`
 /// for its input `𝑎`. A bare reference to `binder` stays. The rewrite a pass performs where
 /// it removes the binder of a pairing's value, so nothing reads that binder after it.
-pub fn rewrite_pairing_projections(binder: &Name, components: &[TypedExpr], ty: &mut Type) {
+pub(crate) fn rewrite_pairing_projections(binder: &Name, components: &[TypedExpr], ty: &mut Type) {
     rewrite_pairing_projections_memo(binder, components, ty, &PredMemo::new());
 }
 
 /// [`rewrite_pairing_projections`] through `memo`, so a predicate shared across the types a
 /// caller rewrites for one `binder` and `components` is rebuilt once and stays shared. The
 /// memo is good for that one rewrite only: its entries are keyed by predicate alone.
-pub fn rewrite_pairing_projections_memo(
+pub(crate) fn rewrite_pairing_projections_memo(
     binder: &Name,
     components: &[TypedExpr],
     ty: &mut Type,
@@ -4850,7 +4871,7 @@ pub fn rewrite_pairing_projections_memo(
 
 /// `codomain`, read off a function binding `fun_binder`, spelled at the name `to`: what a
 /// binder of that name sees the function return at it.
-pub fn codomain_renamed(
+pub(crate) fn codomain_renamed(
     vars: &mut dyn Vars,
     fun_binder: &FunBinder,
     domain: &Type,
@@ -4889,7 +4910,7 @@ fn open_codomain_at(vars: &mut dyn Vars, binder: &Name, domain: &Type, codomain:
 /// predicate — each holding the morphism and the codomain it just read off it.
 /// A non-dependent morphism and an index-free codomain pass through untouched,
 /// so a caller with nothing to open pays a scan.
-pub fn open_codomain_in(vars: &mut dyn Vars, morphism: &Type, codomain: &Type) -> Type {
+pub(crate) fn open_codomain_in(vars: &mut dyn Vars, morphism: &Type, codomain: &Type) -> Type {
     match morphism.peel_refinements() {
         Type::Fun { binder, domain, .. }
             if !binder.is_none() && references_enclosing_function(codomain) =>
@@ -4915,7 +4936,7 @@ pub fn open_codomain_in(vars: &mut dyn Vars, morphism: &Type, codomain: &Type) -
 
 /// [`open_codomain_in`] outside every typing run, through
 /// [`Closed`](crate::ccl::infer::solver::Closed).
-pub fn open_codomain(morphism: &Type, codomain: &Type) -> Type {
+pub(crate) fn open_codomain(morphism: &Type, codomain: &Type) -> Type {
     open_codomain_in(&mut Closed::default(), morphism, codomain)
 }
 
@@ -4965,7 +4986,7 @@ thread_local! {
 /// ([`with_transport_memo`]). Keyed by the predicate's allocation; each entry keeps its origin
 /// alive, so the allocation is not reused while the memo stands.
 #[derive(Default)]
-pub struct TransportMemo {
+pub(crate) struct TransportMemo {
     entries: HashMap<PredicateId, Vec<(Rc<TypedExpr>, Subst, crate::ccl::Refinement)>>,
 }
 
@@ -5662,7 +5683,7 @@ fn component_of(
 /// application convert exactly the references this finds. A site deciding
 /// whether to *keep* a function's binder wants [`codomain_depends_on`], which
 /// also admits a name-spelled codomain.
-pub fn references_enclosing_function(ty: &Type) -> bool {
+pub(crate) fn references_enclosing_function(ty: &Type) -> bool {
     references_binder_within(ty, 1)
 }
 
@@ -5671,7 +5692,7 @@ pub fn references_enclosing_function(ty: &Type) -> bool {
 /// below `within`? `within = 1` is [`references_enclosing_function`]; a
 /// dependent tuple's component `𝑘` depends on an earlier component exactly
 /// when this holds at `within = 𝑘`.
-pub fn references_binder_within(ty: &Type, within: u32) -> bool {
+pub(crate) fn references_binder_within(ty: &Type, within: u32) -> bool {
     fn ty_scan(
         ty: &Type,
         depth: u32,
@@ -5783,13 +5804,13 @@ pub fn references_binder_within(ty: &Type, within: u32) -> bool {
 /// The two callers are the two places a function is rebuilt around a codomain
 /// computed elsewhere: `coalesce_compact_go` assembling a `Fun` from a compact
 /// view, and `lambda_elim` re-attaching an eliminated lambda's Pi.
-pub fn codomain_depends_on(binder: &Name, codomain: &Type) -> bool {
+pub(crate) fn codomain_depends_on(binder: &Name, codomain: &Type) -> bool {
     references_enclosing_function(codomain) || type_free_vars(codomain).contains(binder)
 }
 
 /// Whether `ty` is a function whose codomain reads its input, `(𝑘: 𝐾) ⇒ 𝐶[𝑘]`, under any
 /// refinements ([`codomain_depends_on`]).
-pub fn is_dependent(ty: &Type) -> bool {
+pub(crate) fn is_dependent(ty: &Type) -> bool {
     matches!(
         ty.peel_refinements(),
         Type::Fun { binder: FunBinder::Whole(k), codomain, .. } if codomain_depends_on(k, codomain)
@@ -5803,7 +5824,7 @@ pub fn is_dependent(ty: &Type) -> bool {
 /// [`open_pi_binder`]; a name-spelled one substitutes by name. A codomain naming it in
 /// neither form comes back unchanged, so a caller need not case-split on whether the
 /// codomain is dependent at all.
-pub fn discharge_codomain_in(
+pub(crate) fn discharge_codomain_in(
     vars: &mut dyn Vars,
     binder: &Name,
     argument: &TypedExpr,
@@ -5835,7 +5856,7 @@ pub fn discharge_codomain_in(
 
 /// [`discharge_codomain_in`] outside every typing run, through
 /// [`Closed`](crate::ccl::infer::solver::Closed).
-pub fn discharge_codomain(binder: &Name, argument: &TypedExpr, codomain: &Type) -> Type {
+pub(crate) fn discharge_codomain(binder: &Name, argument: &TypedExpr, codomain: &Type) -> Type {
     discharge_codomain_in(&mut Closed::default(), binder, argument, codomain)
 }
 
@@ -5958,12 +5979,12 @@ mod capture_assert_probe {
         static COUNT: Cell<usize> = const { Cell::new(0) };
     }
 
-    pub fn bump() {
+    pub(super) fn bump() {
         COUNT.with(|c| c.set(c.get() + 1));
     }
 
     /// Run `body`, returning how many capture assertions it performed.
-    pub fn count(body: impl FnOnce()) -> usize {
+    pub(super) fn count(body: impl FnOnce()) -> usize {
         COUNT.with(|c| c.set(0));
         body();
         COUNT.with(Cell::get)

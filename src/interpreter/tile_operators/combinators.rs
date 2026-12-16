@@ -21,7 +21,7 @@ use crate::interpreter::{
 /// For an input `domain → codomain`, `Converse` produces a
 /// `DataFunction { domain: codomain, codomain: domain }`.  Each codomain
 /// value maps to the list of domain values that produce it.
-pub struct Converse {
+pub(crate) struct Converse {
     /// Output tiling: `DataFunction { domain: input.codomain, codomain: input.domain }`,
     /// beneath the standing levels above `level`.
     base: OperatorBase,
@@ -33,14 +33,14 @@ pub struct Converse {
 
 impl Converse {
     /// Create a `Converse` operator that inverts `input`.
-    pub fn new(input: Arc<dyn TileOperator>) -> Self {
+    pub(crate) fn new(input: Arc<dyn TileOperator>) -> Self {
         Self::new_at(input, CurryLevel::OUTERMOST)
     }
 
     /// [`Converse::new`] at `level`, leaving every level above it standing: each enclosing
     /// row's collection is inverted on its own. A group-by whose source varies per row of
     /// an enclosing collection is this.
-    pub fn new_at(input: Arc<dyn TileOperator>, level: CurryLevel) -> Self {
+    pub(crate) fn new_at(input: Arc<dyn TileOperator>, level: CurryLevel) -> Self {
         let (domain, codomain) = input
             .tiling()
             .values_at(level)
@@ -559,7 +559,7 @@ impl TileProducer for ConverseProducer {
 ///
 /// Takes a `DataFunction(domain → codomain)` and produces `DataFunction(domain → Scalar(domain))`.
 /// The output domain is unchanged; the codomain becomes a scalar version of the same domain values.
-pub struct MapDomain {
+pub(crate) struct MapDomain {
     /// Output tiling: `DataFunction { domain, codomain: Scalar(domain) }`, beneath the
     /// standing levels above `level`.
     base: OperatorBase,
@@ -571,13 +571,13 @@ pub struct MapDomain {
 
 impl MapDomain {
     /// Create a `MapDomain` operator that replaces the codomain with the domain values.
-    pub fn new(input: Arc<dyn TileOperator>) -> Self {
+    pub(crate) fn new(input: Arc<dyn TileOperator>) -> Self {
         Self::new_at(input, CurryLevel::OUTERMOST)
     }
 
     /// [`MapDomain::new`] at `level`, leaving every level above it standing: each enclosing
     /// row's collection is re-viewed at its own keys.
-    pub fn new_at(input: Arc<dyn TileOperator>, level: CurryLevel) -> Self {
+    pub(crate) fn new_at(input: Arc<dyn TileOperator>, level: CurryLevel) -> Self {
         let Tiling::DataFunction { domain, .. } = input.tiling().values_at(level) else {
             panic!(
                 "MapDomain expected a function tiling at {level}, got {:?}",
@@ -734,7 +734,7 @@ fn release_key_positions(
 ///
 /// Takes `A ⤇ B ⤇ C` and produces `{_0: A, _1: B} ⤇ C`: the two key extents are packed
 /// into a record key, and the values stand as they were.
-pub struct Uncurry {
+pub(crate) struct Uncurry {
     /// Output tiling: `DataFunction { domain: Record { _0: A, _1: B }, codomain: Scalar(C) }`,
     /// beneath the standing levels above `level`.
     base: OperatorBase,
@@ -746,7 +746,7 @@ pub struct Uncurry {
 
 impl Uncurry {
     /// Create an `Uncurry` operator that flattens two collection levels into one.
-    pub fn new(input: Arc<dyn TileOperator>) -> Self {
+    pub(crate) fn new(input: Arc<dyn TileOperator>) -> Self {
         Self::new_at(input, CurryLevel::OUTERMOST)
     }
 
@@ -755,7 +755,7 @@ impl Uncurry {
     /// A nest three deep pairs the innermost loop's positions with the loop around them,
     /// under the outermost as a standing level — so which two levels pair is the caller's
     /// to say, not always the top two.
-    pub fn new_at(input: Arc<dyn TileOperator>, level: CurryLevel) -> Self {
+    pub(crate) fn new_at(input: Arc<dyn TileOperator>, level: CurryLevel) -> Self {
         // Flattening pairs a collection with the one inside it, so it takes exactly that:
         // a collection whose values are a collection. A deeper one flattens a level at a
         // time.
@@ -1109,7 +1109,7 @@ impl UncurryProducer {
 /// TODO we should replace the function-value form with a Restrict node that filters based
 /// on a function of the domain, rather than this which filters based on a function of the
 /// codomain.
-pub struct Filter {
+pub(crate) struct Filter {
     /// Output tiling, equal to the input tiling (filtering preserves the type).
     base: OperatorBase,
     /// The function input to filter.
@@ -1126,7 +1126,7 @@ impl Filter {
     /// Panics unless `predicate` answers exactly the keys at `level`: a function value only
     /// at the outermost level, and a collection whose innermost level is `level`, of an
     /// input that holds it.
-    pub fn new_at(
+    pub(crate) fn new_at(
         input: Arc<dyn TileOperator>,
         predicate: Arc<dyn TileOperator>,
         level: CurryLevel,
@@ -1470,7 +1470,7 @@ fn predicate_release(guard: TileGuard, predicate: &Tiling) -> TileGuard {
 /// The predicate operator must produce a `DataFunction { domain: D, codomain: Bool }`.
 /// `Restrict` returns `DataFunction { domain: D', codomain: D' }` where D' ⊆ D is the
 /// subset of domain elements for which the predicate is `true`.
-pub struct Restrict {
+pub(crate) struct Restrict {
     /// Output tiling — `DataFunction(D, D)` mirroring an [`IterateExtent`] over D.
     base: OperatorBase,
     /// The boolean predicate over the domain to restrict.
@@ -1481,7 +1481,7 @@ impl Restrict {
     /// Create a `Restrict` from a predicate operator.
     ///
     /// Panics unless `predicate` has a one-level `DataFunction` tiling.
-    pub fn new(predicate: Arc<dyn TileOperator>) -> Self {
+    pub(crate) fn new(predicate: Arc<dyn TileOperator>) -> Self {
         let domain_extent = match predicate.tiling() {
             Tiling::DataFunction { domain, codomain } if !codomain.holds_a_level() => {
                 domain.clone()
@@ -1724,7 +1724,7 @@ fn pair_one_level(outer: &Tile, inner: &Tile, second: Paired) -> Tile {
 /// What a [`Product`] pair holds beside the outer row's value: the key of the row's inner
 /// collection, or the value that collection holds at that key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Paired {
+pub(crate) enum Paired {
     Key,
     Value,
 }
@@ -1748,7 +1748,7 @@ pub enum Paired {
 /// A collection every row reads, a correlated inner comprehension's inner source, reaches
 /// this as one copy per row: `const` lifts it beside each row (`MapResultToConst`), which
 /// streams it into every row as it arrives and releases it once everything is released.
-pub struct Product {
+pub(crate) struct Product {
     /// Output tiling: the outer's levels down to its rows, the inner domain beneath them,
     /// then the pairs.
     base: OperatorBase,
@@ -1770,7 +1770,7 @@ impl Product {
     /// Not read off `outer`'s tiling: a row's value may be a collection of its own — a
     /// binding holding one per row, lifted into the loop beneath — so `outer` can carry
     /// levels below the row that the pairing does not go beneath.
-    pub fn per_row_at(
+    pub(crate) fn per_row_at(
         outer: Arc<dyn TileOperator>,
         inner: Arc<dyn TileOperator>,
         paired: CurryLevel,
@@ -1809,7 +1809,7 @@ impl Product {
     /// comprehension (`src/ccl/planning/correlated.rs`). The output keeps the collection's
     /// keys as the paired level, so each row's result is a collection over its own
     /// collection's domain.
-    pub fn per_row_values_at(
+    pub(crate) fn per_row_values_at(
         outer: Arc<dyn TileOperator>,
         inner: Arc<dyn TileOperator>,
         paired: CurryLevel,

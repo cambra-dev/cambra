@@ -22,7 +22,7 @@ use crate::ccl::{
 use crate::ccl::FieldKey;
 use crate::ccl::FunBinder;
 use crate::ccl::ty::KindConnective;
-pub use crate::ccl::ty::KindPin;
+pub(crate) use crate::ccl::ty::KindPin;
 
 // ---------------------------------------------------------------------------
 // CompactType + compact_type: bound-graph flattening
@@ -266,7 +266,7 @@ impl CompactTypeKind {
     /// production configuration is the ungated one. The oracle is the only thing that compares
     /// this operation against the model — the polar merge's oracle cannot, since the model's
     /// compact form has no Σ binder slot to carry a kind.
-    #[cfg(any(test, feature = "test-helpers"))]
+    #[cfg(feature = "test-helpers")]
     pub fn merge_kinds(
         solver: &mut Solver,
         pol: bool,
@@ -585,7 +585,7 @@ pub struct CompactDepTuple {
 /// [`CompactFun::binder`]'s are; the body's references to the binders are indices by the time they
 /// land.
 #[derive(Debug, Clone, PartialEq)]
-pub struct CompactFamily {
+pub(crate) struct CompactFamily {
     pub names: Vec<Option<Name>>,
     pub domains: Vec<CompactType>,
     pub body: Box<CompactType>,
@@ -652,7 +652,7 @@ pub struct CompactFun {
 /// ([`CompactType::met_refinements`]) — an **unordered** pair, for the reason
 /// [`CombinedDomains`] is one.
 #[derive(Debug, Clone)]
-pub struct MetRefinements(Box<(RefinementSet, RefinementSet)>);
+pub(crate) struct MetRefinements(Box<(RefinementSet, RefinementSet)>);
 
 impl MetRefinements {
     /// The two sets, in the order they were met — a rendering order, never an identity.
@@ -676,7 +676,7 @@ impl PartialEq for MetRefinements {
 /// tuple will not do here. Boxed: every function slot carries the `Option` and almost none
 /// of them fill it.
 #[derive(Debug, Clone)]
-pub struct CombinedDomains(Box<(CompactType, CompactType)>);
+pub(crate) struct CombinedDomains(Box<(CompactType, CompactType)>);
 
 impl CombinedDomains {
     fn new(a: CompactType, b: CompactType) -> Self {
@@ -1027,7 +1027,7 @@ impl CompactFun {
 /// many births as contributions reach it, and a chain of conditionals reaches each with all of
 /// the chain's, so collecting them on every compaction costs a copy of the chain per position.
 #[derive(Debug, Clone, Default)]
-pub struct ContributionOrigins {
+pub(crate) struct ContributionOrigins {
     born: BTreeMap<BornAt, Vec<Type>>,
     unknown: bool,
 }
@@ -1035,7 +1035,7 @@ pub struct ContributionOrigins {
 /// One birth [`ContributionOrigins`] records: an expression, or a bound or requirement written
 /// in a polymorphic type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum BornAt {
+pub(crate) enum BornAt {
     Node(crate::ccl::provenance::NodeId),
     Written(chl_parser::source_map::FileId, usize, usize),
 }
@@ -1087,13 +1087,15 @@ impl ContributionOrigins {
     }
 
     /// The births, or `None` where some contribution's is unknown or there is none.
-    pub fn known(&self) -> Option<BTreeSet<BornAt>> {
+    pub(crate) fn known(&self) -> Option<BTreeSet<BornAt>> {
         (!self.unknown && !self.born.is_empty()).then(|| self.born.keys().copied().collect())
     }
 
     /// Each known birth and the bound recorded there, including known births of a
     /// position whose other contributions have no origin.
-    pub fn contributions(&self) -> impl Iterator<Item = (crate::ccl::infer_var::Origin, &Type)> {
+    pub(crate) fn contributions(
+        &self,
+    ) -> impl Iterator<Item = (crate::ccl::infer_var::Origin, &Type)> {
         self.born.iter().flat_map(|(at, types)| {
             let origin = match *at {
                 BornAt::Node(node) => crate::ccl::infer_var::Origin::Node(node),
@@ -1413,7 +1415,8 @@ pub struct CompactVariant {
 impl CompactVariant {
     /// A **closed** arm set — every producer of a sum, and every variant
     /// contribution that did not come from an open demand.
-    pub fn closed(tags: BTreeMap<FieldKey, CompactType>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn closed(tags: BTreeMap<FieldKey, CompactType>) -> Self {
         Self {
             tags,
             openness: Openness::Closed,
@@ -1559,7 +1562,7 @@ impl CompactType {
     /// folds one anyway, to diff each step against the model's `merge`. The
     /// feature gate adds this door rather than widening the merge's own
     /// visibility, so the production configuration is the ungated one.
-    #[cfg(any(test, feature = "test-helpers"))]
+    #[cfg(feature = "test-helpers")]
     pub fn merge_bounds(
         solver: &mut Solver,
         pol: bool,
@@ -2315,7 +2318,7 @@ pub struct CompactGraph {
 /// A refinement naming joined binders where the join does not exist: a data function's
 /// domain, whose keys differ per value of the binders, or a position the join narrows.
 #[derive(Debug, Clone)]
-pub struct JoinViolation {
+pub(crate) struct JoinViolation {
     /// The joined binders the refinement names.
     pub binders: Vec<Name>,
     /// The refinement, as written.
@@ -2328,7 +2331,7 @@ pub struct JoinViolation {
 
 /// Where a [`JoinViolation`]'s refinement stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum JoinedPosition {
+pub(crate) enum JoinedPosition {
     /// A data function's domain: the refinement states the collection's keys.
     Keys,
     /// A compute function's domain, or a position under an odd number of them. Dropping the
@@ -2359,7 +2362,7 @@ pub fn compact_type(solver: &mut Solver, ty: &Type) -> CompactGraph {
 
 /// [`compact_type`], with each position's [`ContributionOrigins`] collected: what a failure
 /// reported at a position reads.
-pub fn compact_type_with_origins(solver: &mut Solver, ty: &Type) -> CompactGraph {
+pub(crate) fn compact_type_with_origins(solver: &mut Solver, ty: &Type) -> CompactGraph {
     compact_type_with(solver, ty, true, false, true)
 }
 
@@ -2376,14 +2379,14 @@ pub fn compact_type_with_origins(solver: &mut Solver, ty: &Type) -> CompactGraph
 /// Suppressing it walk-wide rather than at the entry is the same thing:
 /// [`fallback_allowed`] already confines the collapse to the entered position, so
 /// disabling it there disables it everywhere.
-pub fn compact_type_polarity_only(solver: &mut Solver, ty: &Type) -> CompactGraph {
+pub(crate) fn compact_type_polarity_only(solver: &mut Solver, ty: &Type) -> CompactGraph {
     compact_type_with(solver, ty, false, false, false)
 }
 
 /// [`compact_type_polarity_only`], with each function position's capabilities also holding the
 /// capability variables standing at it, which a rendering of a polymorphic type names
 /// (`src/ccl/design/type-inference.md`, "Polymorphism and materialization").
-pub fn compact_type_for_display(solver: &mut Solver, ty: &Type) -> CompactGraph {
+pub(crate) fn compact_type_for_display(solver: &mut Solver, ty: &Type) -> CompactGraph {
     compact_type_with(solver, ty, false, true, false)
 }
 
@@ -2763,7 +2766,7 @@ fn consulted_in(
         Type::Refinement(inner, refinements) => {
             let mut out = consulted_in(solver, inner, pol, at, barriers)?;
             out.reads.witnesses = true;
-            for r in refinements {
+            for r in refinements.iter() {
                 out.reads
                     .names
                     .extend(crate::ccl::subst::infer_var_scopes(&r.predicate));
@@ -3562,7 +3565,7 @@ fn compact_type_kind(
 /// Every kind variable's binder correspondence, one per line. Diagnostic only — the
 /// substitution half of [`crate::ccl::ty::dump_kind_vars`], which shows only the edges.
 #[cfg(debug_assertions)]
-pub fn dump_kind_correspondences(solver: &mut Solver) -> String {
+pub(crate) fn dump_kind_correspondences(solver: &mut Solver) -> String {
     let mut out = String::new();
     for v in solver.funkind_vars().to_vec() {
         let kind = crate::ccl::ty::FunKind::Var(Rc::clone(&v));
@@ -3926,7 +3929,7 @@ fn compact_go_inner(
         // fresh predicate from the (freshened) bound's content directly.
         Type::Refinement(inner, refinements) => {
             let mut ct = compact_go(solver, inner, pol, subst_acc, pos, st);
-            for r in refinements {
+            for r in refinements.iter() {
                 // **A refinement naming a joined binder** states something per value of the
                 // binder. In a sum's candidate the candidate widens; in a data domain there
                 // is no join, since each value has its own keys, unless the target's key
@@ -4812,17 +4815,17 @@ mod carried_probe {
         static CARRIED: Cell<usize> = const { Cell::new(0) };
     }
 
-    pub fn arrive(entries: usize) {
+    pub(super) fn arrive(entries: usize) {
         ARRIVED.with(|c| c.set(c.get() + entries));
     }
 
-    pub fn carry(entries: usize) {
+    pub(super) fn carry(entries: usize) {
         CARRIED.with(|c| c.set(c.get() + entries));
     }
 
     /// Run `body`, returning how many entries the walks it ran brought to a variable and how
     /// many they carried on, each summed over every variable reached.
-    pub fn count(body: impl FnOnce()) -> (usize, usize) {
+    pub(super) fn count(body: impl FnOnce()) -> (usize, usize) {
         ARRIVED.with(|c| c.set(0));
         CARRIED.with(|c| c.set(0));
         body();
@@ -4840,12 +4843,12 @@ mod expansions_probe {
         static EXPANDED: Cell<usize> = const { Cell::new(0) };
     }
 
-    pub fn expand() {
+    pub(super) fn expand() {
         EXPANDED.with(|c| c.set(c.get() + 1));
     }
 
     /// Run `body`, returning how many variables the compactions it ran expanded.
-    pub fn count(body: impl FnOnce()) -> usize {
+    pub(super) fn count(body: impl FnOnce()) -> usize {
         EXPANDED.with(|c| c.set(0));
         body();
         EXPANDED.with(Cell::get)

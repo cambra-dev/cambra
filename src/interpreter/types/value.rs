@@ -19,7 +19,7 @@ use super::{ColumnValue, FuncBinding, RowIndex, bindings_are_list, uint_of_row};
 use crate::interpreter::tile_operators::{materialize_collections, open_collections};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum FunctionDef {
+pub(crate) enum FunctionDef {
     BinOp(BinOpKind),
     /// A fused chain of element-wise operations over one column
     /// ([`crate::interpreter::operator_conversion`] builds it from a `zip` of pointwise arms).
@@ -45,7 +45,9 @@ pub enum FunctionDef {
 /// The order depends only on the set of names. Callers pass a `HashMap`'s keys, and two maps with
 /// the same keys can iterate them in different orders, so a tie left to the input order would
 /// flatten two equal records differently.
-pub fn fields_in_order<'a>(names: impl IntoIterator<Item = &'a SmolStr>) -> Vec<&'a SmolStr> {
+pub(crate) fn fields_in_order<'a>(
+    names: impl IntoIterator<Item = &'a SmolStr>,
+) -> Vec<&'a SmolStr> {
     let mut names: Vec<&SmolStr> = names.into_iter().collect();
     let position = |k: &SmolStr| k.strip_prefix('_').and_then(|i| i.parse::<usize>().ok());
     if names.iter().all(|k| position(k).is_some()) {
@@ -62,7 +64,7 @@ pub fn fields_in_order<'a>(names: impl IntoIterator<Item = &'a SmolStr>) -> Vec<
 /// no field order of its own, so the constructor's tag carries the declaration's
 /// ([`crate::ccl::Label::payload_order`]).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum ValueOrder {
+pub(crate) enum ValueOrder {
     /// By [`Value`]'s own comparison.
     Natural,
     /// A product's fields, compared in this order, each by its own order.
@@ -71,7 +73,7 @@ pub enum ValueOrder {
 
 impl ValueOrder {
     /// `a` against `b`, two payloads of the constructor this order was recorded for.
-    pub fn compare(&self, a: &Value, b: &Value) -> Ordering {
+    pub(crate) fn compare(&self, a: &Value, b: &Value) -> Ordering {
         match (self, a, b) {
             (ValueOrder::Natural, a, b) => a.partial_cmp(b).unwrap_or_else(|| {
                 panic!("two values of one orderable type compare, but `{a}` and `{b}` do not")
@@ -199,7 +201,8 @@ impl FunctionDef {
         input
     }
 
-    pub fn apply(&self, input: Tile) -> Tile {
+    #[cfg(test)]
+    pub(crate) fn apply(&self, input: Tile) -> Tile {
         self.apply_selected(self.select_input(input))
     }
 
@@ -235,13 +238,13 @@ impl FunctionDef {
     }
 
     /// Apply this function to an argument **tile**, for an argument carrying a collection as
-    /// a level — which a column has nowhere to put, so [`Self::apply`] cannot be handed one.
+    /// a level — which a column has nowhere to put, so `Self::apply` cannot be handed one.
     /// `argument_extent` is the argument's extent, which types the written values.
     ///
     /// Only [`Self::Insert`] has a level-shaped argument: a keyed write's collection operand
     /// reaches it opened when the store read that produced it was. The rest read columns,
     /// and a level arriving at one is a defect rather than a case to cover.
-    pub fn apply_tile(&self, input: Tile, argument_extent: &Extent) -> Tile {
+    pub(crate) fn apply_tile(&self, input: Tile, argument_extent: &Extent) -> Tile {
         let FunctionDef::Insert = self else {
             panic!("{self} takes a column argument; a level reaching it is a shape error")
         };
@@ -357,7 +360,7 @@ impl std::fmt::Display for FunctionDef {
 
 /// Values in CCL
 #[derive(Clone, PartialEq, Eq)]
-pub enum Value {
+pub(crate) enum Value {
     Int(Int),
     UInt(u64),
     String(SmolStr),
@@ -509,21 +512,21 @@ impl PartialOrd for Value {
 /// what an ordered map keyed by position needs. Comparing positions of two different
 /// domains panics, naming the store or stream whose domain is not one domain.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Position(Value);
+pub(crate) struct Position(Value);
 
 impl Position {
     /// The position at `value`.
-    pub fn new(value: Value) -> Self {
+    pub(crate) fn new(value: Value) -> Self {
         Position(value)
     }
 
     /// The position's value, for the columns and predicates that carry it.
-    pub fn value(&self) -> &Value {
+    pub(crate) fn value(&self) -> &Value {
         &self.0
     }
 
     /// The position's value, consuming it — what a predicate or column key takes by value.
-    pub fn into_value(self) -> Value {
+    pub(crate) fn into_value(self) -> Value {
         self.0
     }
 }
@@ -577,21 +580,14 @@ impl PartialOrd for Position {
 /// guard names a region, one arm per level, and asks whether it covers the path
 /// (`TileGuard::covers_path`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
-pub struct Path(Vec<Value>);
+pub(crate) struct Path(Vec<Value>);
 
 impl Path {
     /// The position within the store this path reaches, and the rows leading to it.
     ///
     /// `None` for an empty path, which names no store and so no position.
-    pub fn split_position(&self) -> Option<(&[Value], &Value)> {
+    pub(crate) fn split_position(&self) -> Option<(&[Value], &Value)> {
         self.0.split_last().map(|(pos, rows)| (rows, pos))
-    }
-
-    /// This path with `component` appended — one level deeper.
-    pub fn then(&self, component: Value) -> Path {
-        let mut next = self.0.clone();
-        next.push(component);
-        Path(next)
     }
 }
 
@@ -738,14 +734,14 @@ impl From<bool> for Value {
 }
 
 impl Value {
-    pub fn as_bool(&self) -> bool {
+    pub(crate) fn as_bool(&self) -> bool {
         match self {
             Value::Bool(b) => *b,
             _ => panic!("Not bool: {self:?}"),
         }
     }
 
-    pub fn as_int(&self) -> &Int {
+    pub(crate) fn as_int(&self) -> &Int {
         match self {
             Value::Int(i) => i,
             _ => panic!("Not int: {self:?}"),
@@ -754,25 +750,26 @@ impl Value {
 
     /// The `UInt` carrying the same number as `row`. Lossless: `usize` is at most 64 bits on
     /// every supported host.
-    pub fn uint_from_row(row: RowIndex) -> Self {
+    pub(crate) fn uint_from_row(row: RowIndex) -> Self {
         Value::UInt(uint_of_row(row))
     }
 
-    pub fn as_uint(&self) -> u64 {
+    pub(crate) fn as_uint(&self) -> u64 {
         match self {
             Value::UInt(i) => *i,
             _ => panic!("Not uint: {self:?}"),
         }
     }
 
-    pub fn as_string(&self) -> &SmolStr {
+    pub(crate) fn as_string(&self) -> &SmolStr {
         match self {
             Value::String(s) => s,
             _ => panic!("Not string: {self:?}"),
         }
     }
 
-    pub fn as_function(&self) -> &Vec<FuncBinding> {
+    #[cfg(test)]
+    pub(crate) fn as_function(&self) -> &Vec<FuncBinding> {
         match self {
             Value::Function(v) => v,
             _ => panic!("Not function: {self:?}"),
@@ -785,7 +782,8 @@ impl Value {
     /// fed by several workers merges each package's answer in the order the packages land, so a
     /// reader of the output takes it in key order. A collection whose keys do not compare with
     /// one another keeps its order ([`keys_compare`]).
-    pub fn in_key_order(self) -> Value {
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn in_key_order(self) -> Value {
         match self {
             Value::Function(bindings) => {
                 let mut bindings: Vec<FuncBinding> = bindings
@@ -826,6 +824,7 @@ impl Value {
 /// the exception: two keys whose tags both differ from the first key's tag are compared by
 /// payload, which the check does not read. Such keys still compare where each arm of the union
 /// stores one type. A collection's keys are values of its key type, which meets that bound.
+#[cfg(any(debug_assertions, test))]
 fn keys_compare(bindings: &[FuncBinding]) -> bool {
     fn orderable(value: &Value) -> bool {
         match value {

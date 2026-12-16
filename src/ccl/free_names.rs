@@ -332,7 +332,7 @@ impl<'m> Walk<'m> {
                 });
             }
             Type::Refinement(base, refinements) => {
-                for r in refinements {
+                for r in refinements.iter() {
                     self.held(&r.predicate, true);
                 }
                 self.ty(base);

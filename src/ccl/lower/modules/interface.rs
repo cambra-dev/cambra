@@ -10,7 +10,7 @@ use crate::ccl::lower::constants::Refused;
 /// What a module declares, for the modules that reach it (`docs/modules.md`,
 /// "The module interface").
 #[derive(Debug)]
-pub struct Interface {
+pub(crate) struct Interface {
     pub(super) routes: Vec<super::super::http::HttpRoute>,
     pub module: ModulePath,
     /// Parsing omitted declarations, so a missing entry does not establish absence.
@@ -48,7 +48,7 @@ pub struct Interface {
 
 /// One parameter of a module.
 #[derive(Debug, Clone)]
-pub struct Parameter {
+pub(crate) struct Parameter {
     pub name: SmolStr,
     /// The `param` statement.
     pub declared: Span,
@@ -59,7 +59,7 @@ pub struct Parameter {
 
 /// What a module's parameter takes (`docs/chl-spec.md`, "9.4 Parameters").
 #[derive(Debug, Clone)]
-pub enum ParameterKind {
+pub(crate) enum ParameterKind {
     /// A value, with its annotated type as its module lowered it, if it has one.
     Value {
         ty: Option<Type>,
@@ -90,7 +90,7 @@ pub enum ParameterKind {
 /// A `const param`: the parameter as the nominal types that reach it record it, and its
 /// default, if it has one, as a term over the parameters above it.
 #[derive(Debug, Clone)]
-pub struct ConstParameter {
+pub(crate) struct ConstParameter {
     pub param: ConstParam,
     pub default: Option<ConstTerm>,
 }
@@ -99,14 +99,14 @@ pub struct ConstParameter {
 /// writes them: the type each type parameter takes, and the term each `const` parameter
 /// takes (`docs/chl-spec.md`, "Nominal type identity"). Each is by parameter.
 #[derive(Debug, Clone, Default)]
-pub struct Arguments {
+pub(crate) struct Arguments {
     pub types: HashMap<TypeParamId, Type>,
     pub consts: HashMap<TypeParamId, ConstTerm>,
 }
 
 impl Arguments {
     /// The arguments `types` alone, for a site that gives no `const` parameter one.
-    pub fn of_types(types: HashMap<TypeParamId, Type>) -> Arguments {
+    pub(crate) fn of_types(types: HashMap<TypeParamId, Type>) -> Arguments {
         Arguments {
             types,
             consts: HashMap::new(),
@@ -114,18 +114,18 @@ impl Arguments {
     }
 
     /// Whether it gives no parameter anything.
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.types.is_empty() && self.consts.is_empty()
     }
 }
 
 /// [`Arguments`], shared by each qualifier that reaches the one run.
-pub type ReachedArguments = Rc<Arguments>;
+pub(crate) type ReachedArguments = Rc<Arguments>;
 
 impl Parameter {
     /// The type the abstract type member `member` of its Module type takes
     /// from its default, by the member's spelling, if it has one.
-    pub fn default_type(&self, member: &QualifiedName) -> Option<&Type> {
+    pub(crate) fn default_type(&self, member: &QualifiedName) -> Option<&Type> {
         match &self.kind {
             ParameterKind::Module { default_types, .. } => default_types.get(member),
             ParameterKind::Value { .. } | ParameterKind::Type { .. } => None,
@@ -133,7 +133,7 @@ impl Parameter {
     }
 
     /// The `const` parameter it is, if it is one.
-    pub fn constant(&self) -> Option<&ConstParameter> {
+    pub(crate) fn constant(&self) -> Option<&ConstParameter> {
         match &self.kind {
             ParameterKind::Value { constant, .. } => constant.as_ref(),
             ParameterKind::Module { .. } | ParameterKind::Type { .. } => None,
@@ -141,12 +141,12 @@ impl Parameter {
     }
 
     /// Whether it takes a type.
-    pub fn is_type(&self) -> bool {
+    pub(crate) fn is_type(&self) -> bool {
         matches!(self.kind, ParameterKind::Type { .. })
     }
 
     /// Its annotated type, if it takes a value and has one.
-    pub fn annotation(&self) -> Option<&Type> {
+    pub(crate) fn annotation(&self) -> Option<&Type> {
         match &self.kind {
             ParameterKind::Value { ty, .. } => ty.as_ref(),
             ParameterKind::Module { .. } | ParameterKind::Type { .. } => None,
@@ -154,7 +154,7 @@ impl Parameter {
     }
 
     /// Its Module type, if it takes a module.
-    pub fn module(&self) -> Option<&Rc<ModuleType>> {
+    pub(crate) fn module(&self) -> Option<&Rc<ModuleType>> {
         match &self.kind {
             ParameterKind::Module { ty, .. } => Some(ty),
             ParameterKind::Value { .. } | ParameterKind::Type { .. } => None,
@@ -163,7 +163,7 @@ impl Parameter {
 
     /// Its default, if it takes a module and has one: the module it names, as
     /// its module spells it.
-    pub fn module_default(&self) -> Option<&QualifiedName> {
+    pub(crate) fn module_default(&self) -> Option<&QualifiedName> {
         match &self.kind {
             ParameterKind::Module { default, .. } => default.as_ref(),
             ParameterKind::Value { .. } | ParameterKind::Type { .. } => None,
@@ -211,7 +211,7 @@ impl Parameter {
 /// A top-level member bound to a module, `pub audit = a`
 /// (`docs/chl-spec.md`, "9.3 Runs").
 #[derive(Debug, Clone)]
-pub struct ModuleBinding {
+pub(crate) struct ModuleBinding {
     pub public: bool,
     /// The statement that binds it.
     pub declared: Span,
@@ -235,7 +235,7 @@ pub struct ModuleBinding {
 /// binds for it, `audit::count`, a module as its own view, and a type member as
 /// the type its module writes for it.
 #[derive(Debug, Clone, Default)]
-pub struct ModuleView {
+pub(crate) struct ModuleView {
     pub values: HashMap<SmolStr, QualifiedName>,
     pub modules: HashMap<SmolStr, Rc<ModuleView>>,
     pub types: HashMap<SmolStr, Type>,
@@ -303,7 +303,7 @@ pub(super) const IMPORT_MODULE: &str = "an import name";
 
 /// One member of a module: a binding at its top level.
 #[derive(Debug, Clone)]
-pub struct Member {
+pub(crate) struct Member {
     pub public: bool,
     /// The statement that binds it.
     pub declared: Span,
@@ -311,7 +311,7 @@ pub struct Member {
 
 /// One top-level type alias of a module.
 #[derive(Debug, Clone)]
-pub struct TypeMember {
+pub(crate) struct TypeMember {
     /// The type it names, as its module lowered it: a name its predicates read
     /// is spelled as the module spells it (`docs/modules.md`, "Imported aliases
     /// are closed over their module").
@@ -328,7 +328,7 @@ pub struct TypeMember {
 /// constructors, and the `new` and `extract` of the single-constructor form, are public
 /// when the type is.
 #[derive(Debug, Clone)]
-pub struct NominalMember {
+pub(crate) struct NominalMember {
     pub decl: Rc<crate::ccl::nominal::NominalDecl>,
     pub public: bool,
     /// The `type` statement.
@@ -438,7 +438,7 @@ impl NominalMember {
 
 /// One trait a module declares (`docs/chl-spec.md`, "Traits and instances across modules \[Decided\]").
 #[derive(Debug, Clone)]
-pub struct TraitMember {
+pub(crate) struct TraitMember {
     pub trait_: crate::ccl::infer::solver::traits::Trait,
     pub public: bool,
     /// The `trait` statement.
@@ -526,7 +526,7 @@ impl TraitMember {
 
 /// One associated function of a [`NominalMember`].
 #[derive(Debug, Clone)]
-pub struct AssociatedMember {
+pub(crate) struct AssociatedMember {
     pub public: bool,
     /// The `def`.
     pub declared: Span,
@@ -538,7 +538,7 @@ pub struct AssociatedMember {
 
 /// A reference to another module's member, spelled through its qualifier.
 #[derive(Debug, Clone)]
-pub struct Reference {
+pub(crate) struct Reference {
     pub name: QualifiedName,
 }
 
@@ -583,7 +583,7 @@ impl Interface {
 
     /// The value parameters whose annotation leaves part of their type to `_`, whose types
     /// a check infers from the module's uses.
-    pub fn inferred_parameters(&self) -> impl Iterator<Item = &SmolStr> {
+    pub(crate) fn inferred_parameters(&self) -> impl Iterator<Item = &SmolStr> {
         self.parameters
             .iter()
             .filter(|p| match &p.kind {
@@ -611,13 +611,13 @@ impl Interface {
     }
 
     /// Whether `name` is a public value member.
-    pub fn is_public(&self, name: &str) -> bool {
+    pub(crate) fn is_public(&self, name: &str) -> bool {
         self.members.get(name).is_some_and(|member| member.public)
     }
 
     /// The statement of the public member or public associated function `binding`, if it is
     /// one.
-    pub fn public_declaration(&self, binding: &str) -> Option<Span> {
+    pub(crate) fn public_declaration(&self, binding: &str) -> Option<Span> {
         if let Some(member) = self.members.get(binding).filter(|m| m.public) {
             return Some(member.declared);
         }
@@ -631,12 +631,12 @@ impl Interface {
     }
 
     /// Whether the module declares the trait `name` without `pub`.
-    pub fn is_private_trait(&self, name: &str) -> bool {
+    pub(crate) fn is_private_trait(&self, name: &str) -> bool {
         self.traits.get(name).is_some_and(|t| !t.public)
     }
 
     /// The statement declaring the trait `name`, which the module declares.
-    pub fn trait_declared(&self, name: &str) -> Span {
+    pub(crate) fn trait_declared(&self, name: &str) -> Span {
         self.traits[name].declared
     }
 
@@ -662,7 +662,7 @@ impl Interface {
 
     /// Whether `binding`, `Price::discounted`, is a public associated function of a public
     /// nominal type the module declares.
-    pub fn is_public_function(&self, binding: &str) -> bool {
+    pub(crate) fn is_public_function(&self, binding: &str) -> bool {
         let Some((ty, function)) = binding.split_once("::") else {
             return false;
         };
@@ -704,7 +704,7 @@ impl Interface {
     ///
     /// If `contracts` lacks a public value member's or associated function's: every
     /// one is a binder of the module's check tree.
-    pub fn written(
+    pub(crate) fn written(
         &self,
         contracts: &HashMap<SmolStr, Contract>,
         cells: &HashMap<Label, Name>,
@@ -1056,7 +1056,7 @@ pub(super) fn top_level_types(chain: &Expr) -> HashMap<&str, &AliasType> {
 
 /// One binding at a module's top level, as the source writes it.
 #[derive(Debug, Clone)]
-pub struct TopLevelBinding {
+pub(crate) struct TopLevelBinding {
     pub name: SmolStr,
     /// The statement that binds the name.
     pub span: Span,
@@ -1067,7 +1067,7 @@ pub struct TopLevelBinding {
 
 /// The value bindings of `stmts`, a module's top level, in order. A type alias
 /// is a type member rather than a value, so it is not one.
-pub fn top_level_bindings(stmts: &[Spanned<ChlStmt>]) -> Vec<TopLevelBinding> {
+pub(crate) fn top_level_bindings(stmts: &[Spanned<ChlStmt>]) -> Vec<TopLevelBinding> {
     fn names(target: &Spanned<AssignTarget>, out: &mut Vec<(SmolStr, Span)>) {
         match &target.node {
             AssignTarget::Name(n) => out.push((n.clone(), target.span)),
@@ -1123,7 +1123,7 @@ pub fn top_level_bindings(stmts: &[Spanned<ChlStmt>]) -> Vec<TopLevelBinding> {
 }
 
 /// The type aliases `stmts`, a module's top level, declares, in order.
-pub fn top_level_aliases(stmts: &[Spanned<ChlStmt>]) -> Vec<TopLevelBinding> {
+pub(crate) fn top_level_aliases(stmts: &[Spanned<ChlStmt>]) -> Vec<TopLevelBinding> {
     stmts
         .iter()
         .filter_map(|stmt| {
@@ -1151,7 +1151,7 @@ pub fn top_level_aliases(stmts: &[Spanned<ChlStmt>]) -> Vec<TopLevelBinding> {
 }
 
 /// The nominal types `stmts`, a module's top level, declares, in order.
-pub fn top_level_nominal_types(stmts: &[Spanned<ChlStmt>]) -> Vec<TopLevelBinding> {
+pub(crate) fn top_level_nominal_types(stmts: &[Spanned<ChlStmt>]) -> Vec<TopLevelBinding> {
     stmts
         .iter()
         .filter_map(|stmt| {
@@ -1173,7 +1173,7 @@ pub fn top_level_nominal_types(stmts: &[Spanned<ChlStmt>]) -> Vec<TopLevelBindin
 }
 
 /// The traits `stmts`, a module's top level, declares, in order.
-pub fn top_level_traits(stmts: &[Spanned<ChlStmt>]) -> Vec<TopLevelBinding> {
+pub(crate) fn top_level_traits(stmts: &[Spanned<ChlStmt>]) -> Vec<TopLevelBinding> {
     stmts
         .iter()
         .filter_map(|stmt| {
@@ -1196,7 +1196,7 @@ pub fn top_level_traits(stmts: &[Spanned<ChlStmt>]) -> Vec<TopLevelBinding> {
 
 /// The errors of a public name bound more than once at a module's top level
 /// (`docs/chl-spec.md`, "9.5 Visibility"), one at each later binding.
-pub fn public_names_bound_twice(bindings: &[TopLevelBinding]) -> Vec<LoweringError> {
+pub(crate) fn public_names_bound_twice(bindings: &[TopLevelBinding]) -> Vec<LoweringError> {
     let mut errors = Vec::new();
     for (i, later) in bindings.iter().enumerate() {
         let Some(earlier) = bindings[..i].iter().find(|b| b.name == later.name) else {

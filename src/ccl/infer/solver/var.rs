@@ -144,7 +144,7 @@ impl<V: Recorded> SolverVar<V> {
     /// The scope level the variable stands at. A monomorphic binding claims its right-hand
     /// side's variables by lowering them
     /// ([`lower_levels`](crate::ccl::infer::solver::constrain::lower_levels)).
-    pub fn level(&self, solver: &Solver) -> Level {
+    pub(crate) fn level(&self, solver: &Solver) -> Level {
         solver
             .var_state(self)
             .lowered_to
@@ -154,7 +154,7 @@ impl<V: Recorded> SolverVar<V> {
     /// Lower this variable's level to `level`, when a type at a shallower level comes to hold
     /// it: it is no longer local to the scope it was minted in, so an instantiation of that
     /// scope's scheme shares it rather than copying it. A higher level leaves it where it is.
-    pub fn lower_level(&self, solver: &mut Solver, level: Level) {
+    pub(crate) fn lower_level(&self, solver: &mut Solver, level: Level) {
         if self.level(solver) > level {
             solver.var_state_mut(self).lowered_to = Some(level);
             V::lowered(solver, self, level);

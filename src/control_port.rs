@@ -68,7 +68,7 @@ use crate::util::bound_port;
 
 /// What a control-port client asked for.
 #[derive(Debug, PartialEq)]
-pub enum ControlRequest {
+pub(crate) enum ControlRequest {
     /// Report how `code` differs from `branch`'s current version, comparing at
     /// `phase`.
     Diff {
@@ -102,7 +102,7 @@ pub enum ControlRequest {
 impl ControlRequest {
     /// Whether the request changes what a branch runs or what the table holds,
     /// which is what makes it require `POST`.
-    pub fn mutates(&self) -> bool {
+    pub(crate) fn mutates(&self) -> bool {
         match self {
             ControlRequest::Reload { .. }
             | ControlRequest::Branch { .. }
@@ -129,7 +129,7 @@ fn require_post(method: &str, request: &ControlRequest) -> Result<(), ControlRep
 
 /// Whether a request with these headers may reach the control port; see the
 /// module docs, "Who may send a request".
-pub fn admit(
+pub(crate) fn admit(
     host: Option<&str>,
     origin: Option<&str>,
     fetch_site: Option<&str>,
@@ -159,7 +159,7 @@ pub fn admit(
 /// loopback as a same-origin request, so every server that runs code a request
 /// carries checks this first. The control port and the inspector's
 /// `POST /api/reload` both do.
-pub fn loopback_host(host: Option<&str>) -> Result<&str, ControlReply> {
+pub(crate) fn loopback_host(host: Option<&str>) -> Result<&str, ControlReply> {
     host.filter(|host| is_loopback_host(host)).ok_or_else(|| {
         ControlReply::with_status(
             403,
@@ -173,7 +173,7 @@ pub fn loopback_host(host: Option<&str>) -> Result<&str, ControlReply> {
 
 /// Whether a `Host` header names this machine's loopback: `localhost`, a name
 /// under `.localhost`, or a loopback address, with or without a port.
-pub fn is_loopback_host(host: &str) -> bool {
+pub(crate) fn is_loopback_host(host: &str) -> bool {
     let name = if let Some(bracketed) = host.strip_prefix('[') {
         match bracketed.split_once(']') {
             Some((address, _)) => address,
@@ -194,7 +194,7 @@ pub fn is_loopback_host(host: &str) -> bool {
 }
 
 /// The value of the header `name` on `request`, if it carries one.
-pub fn header_value(request: &tiny_http::Request, name: &str) -> Option<String> {
+pub(crate) fn header_value(request: &tiny_http::Request, name: &str) -> Option<String> {
     request
         .headers()
         .iter()
@@ -209,7 +209,7 @@ pub fn header_value(request: &tiny_http::Request, name: &str) -> Option<String> 
 /// `/api/reload` sends all four, so the page can mark a rejected version's
 /// spans and say how much of the program an accepted one kept.
 #[derive(Debug)]
-pub struct ControlReply {
+pub(crate) struct ControlReply {
     pub status: u16,
     pub body: String,
     /// A posted version's compile errors, against the posted text. Empty for
@@ -232,20 +232,20 @@ impl ControlReply {
     }
 
     /// A `200` carrying `body`.
-    pub fn ok(body: impl Into<String>) -> Self {
+    pub(crate) fn ok(body: impl Into<String>) -> Self {
         Self::with_status(200, body)
     }
 
     /// A `400` carrying `body` — the request named a version the running
     /// program cannot compile or cannot take over the running state, or asked
     /// for something the branch table refuses.
-    pub fn rejected(body: impl Into<String>) -> Self {
+    pub(crate) fn rejected(body: impl Into<String>) -> Self {
         Self::with_status(400, body)
     }
 
     /// A `404` carrying `body` — an unknown path, or a branch name the table
     /// does not hold.
-    pub fn not_found(body: impl Into<String>) -> Self {
+    pub(crate) fn not_found(body: impl Into<String>) -> Self {
         Self::with_status(404, body)
     }
 
@@ -313,7 +313,7 @@ fn posted_rejection(error: &ReloadError, posted: &LoadedProgram) -> String {
 /// The main loop's half of the control port, a library function so a test can
 /// drive every verb without a socket. A reload or creation takes effect in the next
 /// [`LiveProgram::run`].
-pub fn service(
+pub(crate) fn service(
     request: &ControlRequest,
     ctx: &mut GlobalContext,
     live: &mut LiveProgram,
@@ -390,19 +390,19 @@ pub fn service(
 /// Consumed by [`answer`](Self::answer), so a serviced request cannot be left
 /// unanswered by accident; dropping one instead unblocks the server thread with
 /// a `503`.
-pub struct ControlMessage {
+pub(crate) struct ControlMessage {
     request: ControlRequest,
     reply: Option<SyncSender<ControlReply>>,
 }
 
 impl ControlMessage {
     /// What was asked.
-    pub fn request(&self) -> &ControlRequest {
+    pub(crate) fn request(&self) -> &ControlRequest {
         &self.request
     }
 
     /// Answer the request and release the server thread.
-    pub fn answer(mut self, reply: ControlReply) {
+    pub(crate) fn answer(mut self, reply: ControlReply) {
         if let Some(tx) = self.reply.take() {
             let _ = tx.send(reply);
         }
@@ -436,13 +436,13 @@ fn bind(port: u16) -> Result<tiny_http::Server, Box<dyn std::error::Error + Send
 /// when the run has a control port, so a reload from either reaches the one
 /// queue the main loop services and the one [`service`] that answers it.
 #[derive(Clone)]
-pub struct ControlClient {
+pub(crate) struct ControlClient {
     tx: SyncSender<ControlMessage>,
 }
 
 impl ControlClient {
     /// Send `request` and block until the main loop answers it.
-    pub fn ask(&self, request: ControlRequest) -> ControlReply {
+    pub(crate) fn ask(&self, request: ControlRequest) -> ControlReply {
         let (reply_tx, reply_rx) = sync_channel::<ControlReply>(0);
         let message = ControlMessage {
             request,
@@ -476,7 +476,7 @@ impl ControlClient {
 ///
 /// Holding one keeps the channel open; dropping it makes every later request
 /// fail rather than hang.
-pub struct ControlPort {
+pub(crate) struct ControlPort {
     rx: Receiver<ControlMessage>,
     client: ControlClient,
 }
@@ -487,7 +487,7 @@ impl ControlPort {
     /// Binds before spawning the dispatcher, so a port already in use is an
     /// error the caller reports rather than a panic on a detached thread that
     /// leaves the program running with no control port and nothing saying so.
-    pub fn new(port: u16) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+    pub(crate) fn new(port: u16) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let (tx, rx) = sync_channel::<ControlMessage>(0);
         let client = ControlClient { tx };
         let server = bind(port)?;
@@ -530,7 +530,7 @@ impl ControlPort {
 
     /// A handle that sends requests to this port's main loop, for a server
     /// other than the control port's own.
-    pub fn client(&self) -> ControlClient {
+    pub(crate) fn client(&self) -> ControlClient {
         self.client.clone()
     }
 
@@ -538,7 +538,7 @@ impl ControlPort {
     ///
     /// Non-blocking: the main loop calls this at a tick boundary and carries on
     /// when nothing is queued.
-    pub fn poll(&self) -> Option<ControlMessage> {
+    pub(crate) fn poll(&self) -> Option<ControlMessage> {
         self.rx.try_recv().ok()
     }
 }
@@ -555,7 +555,7 @@ impl ControlPort {
 /// One table rather than a lookup beside a list of spellings, so the set a
 /// caller may name, the set the rejection diagnostic offers, and the set
 /// `every_offered_phase_is_a_diff_point` exercises are the same set.
-pub const OFFERED_PHASES: &[(&str, Phase)] = &[
+pub(crate) const OFFERED_PHASES: &[(&str, Phase)] = &[
     ("lowered", Phase::Lower),
     ("inferred", Phase::Infer),
     ("inlined", Phase::Inline),
@@ -569,10 +569,10 @@ pub const OFFERED_PHASES: &[(&str, Phase)] = &[
 /// consumes. The mutability and channelization rewrites are complete there and
 /// an edit still localizes the way it does further up — see
 /// `src/ccl/design/diffing.md`, "Which phase to diff".
-pub const DEFAULT_PHASE: Phase = Phase::Channelize;
+pub(crate) const DEFAULT_PHASE: Phase = Phase::Channelize;
 
 /// The phase a `phase=` spelling names, or `None` when it names none.
-pub fn phase_from_name(name: &str) -> Option<Phase> {
+pub(crate) fn phase_from_name(name: &str) -> Option<Phase> {
     OFFERED_PHASES
         .iter()
         .find(|(spelling, _)| *spelling == name)
@@ -581,7 +581,7 @@ pub fn phase_from_name(name: &str) -> Option<Phase> {
 
 /// The `phase=` spelling that names `phase`, or `None` for a phase `/diff`
 /// does not offer.
-pub fn phase_spelling(phase: Phase) -> Option<&'static str> {
+pub(crate) fn phase_spelling(phase: Phase) -> Option<&'static str> {
     OFFERED_PHASES
         .iter()
         .find(|(_, offered)| *offered == phase)

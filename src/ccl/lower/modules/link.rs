@@ -13,15 +13,15 @@ use crate::ccl::{BaseType, BinOpKind, CompareKind, PredicateId, Refinement};
 /// a run of it goes. While the chain is built, a statement is lowered around it,
 /// where the chain below the statement goes (`lower_around_module_body`, in `lower/stmts.rs`).
 /// The linker finds the placeholder at the end of the spine.
-pub const MODULE_BODY: &str = "__module_body";
+pub(crate) const MODULE_BODY: &str = "__module_body";
 
 /// The placeholder [`MODULE_BODY`] as an expression.
-pub fn module_body() -> Expr {
+pub(crate) fn module_body() -> Expr {
     Expr::var(Name::raw(MODULE_BODY))
 }
 
 /// Whether `expr` is the placeholder [`MODULE_BODY`].
-pub fn is_module_body(expr: &Expr) -> bool {
+pub(crate) fn is_module_body(expr: &Expr) -> bool {
     matches!(&expr.node, TypedExprNode::Var(Name::Raw(s)) if s == MODULE_BODY)
 }
 
@@ -103,7 +103,7 @@ fn in_run(e: &mut Expr, run: &RunPath) {
 }
 
 /// `chain` with `body` in place of its one placeholder, at the end of its spine.
-pub fn fill_module_body(mut chain: Expr, body: Expr) -> Expr {
+pub(crate) fn fill_module_body(mut chain: Expr, body: Expr) -> Expr {
     let mut at = &mut chain;
     while !is_module_body(at) {
         at = spine_body_mut(at).expect("the placeholder of a module's chain stands on its spine");
@@ -544,7 +544,7 @@ pub(super) fn in_source_order(errors: Vec<LoweringError>) -> Vec<LoweringError> 
 /// in link order outermost. Contained errors retain their module's interface and chain.
 /// A module without usable lowering has no interface; its references become placeholders
 /// without adding errors.
-pub fn lower_program(program: &LoadedProgram, ctx: &mut LoweringContext) -> LoweringResult {
+pub(crate) fn lower_program(program: &LoadedProgram, ctx: &mut LoweringContext) -> LoweringResult {
     let sources = program.sources();
     let root = sources.root();
     ctx.prelude_names_declared = program.prelude_names_declared();
@@ -1041,7 +1041,7 @@ pub(super) struct LoweredModule {
 /// errors a pass after linking raises in its copy (`docs/modules.md`,
 /// "Diagnostics").
 #[derive(Debug, Default)]
-pub struct RunSites {
+pub(crate) struct RunSites {
     /// Each run's `run` statement, or each `import` that reaches a shared import,
     /// with its label's text, by the run's home.
     pub statements: HashMap<Home, Vec<(Span, String)>>,

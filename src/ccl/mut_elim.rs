@@ -143,7 +143,7 @@ impl StmtSite {
 /// Trees without `For` nodes pass through untouched. Panics on malformed
 /// marker shapes — lowering guarantees them, so a violation is a compiler
 /// bug, not a user error.
-pub fn run(expr: Expr) -> Expr {
+pub(crate) fn run(expr: Expr) -> Expr {
     let expr = put_writes_on_spines(expr);
     assert_writes_on_spines(&expr, Spine::OutsideLoops);
     let mut declared = Declared::of(&expr);
@@ -1510,7 +1510,7 @@ fn normalize_bare_write(
 /// sum takes its seed field by field, so `(a=5, b=box(m))` against `{a: Int, b: Map(𝐾, 𝑉)}`
 /// restates `b`'s introduction at the field's sum. A value that is not a product literal is
 /// bound once and rebuilt from its projections.
-pub fn prepare_mutable_writes(expr: &mut Expr, cells: &HashSet<Name>) {
+pub(crate) fn prepare_mutable_writes(expr: &mut Expr, cells: &HashSet<Name>) {
     let mut value_tys: HashMap<Name, Type> = HashMap::new();
     collect_mut_value_types(expr, &mut value_tys);
     view_values_at(expr, &value_tys);

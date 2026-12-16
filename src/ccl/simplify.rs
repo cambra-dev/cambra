@@ -124,7 +124,7 @@ fn is_iteration(expr: &Expr) -> bool {
 /// every rule fires; afterwards the always-safe rules still absorb the `id` /
 /// nested-`Compose` leftovers from the hash-join rewrite's
 /// `replace_tuple_project_with_id`.)
-pub fn simplify(mut expr: Expr) -> Expr {
+pub(crate) fn simplify(mut expr: Expr) -> Expr {
     // One [`PredMemo`] per `simplify_once` tree-walk (fresh each iteration, since
     // the previous iteration's rebuilds are this one's origins): every
     // occurrence of a shared predicate `Rc` in the tree simplifies once and
