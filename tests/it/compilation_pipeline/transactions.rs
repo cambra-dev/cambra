@@ -6632,16 +6632,8 @@ fn a_keyed_write_reaches_a_transactional_store() {
 
 /// Two transactions writing **different** keys of one map, both landing.
 ///
-/// The sibling above rewrites one key, so a transaction computing its write from the seed
-/// instead of from the previous transaction's collection would produce the same answer
-/// there. Here it would not: `m` is in each writer's read footprint because
-/// `desugar_keyed_writes` rewrote the write to `m := insert(m, k, v)`, and that is what
-/// carries key `3` past the transaction that writes key `4`.
-///
-/// This is the whole-collection footprint's own coverage. Narrowing it to the written key
-/// is future work (`src/ccl/design/mutability.md`, "Future work"), and its failure mode is
-/// silent — a narrowed writer that reads too little still commits, just from a stale
-/// collection — so this case has to keep passing across that change.
+/// The first transaction inserts key `3`. Inserting key `4` must preserve the first binding,
+/// even if both writers started from the same snapshot.
 #[test]
 fn keyed_writes_at_distinct_keys_compose_across_transactions() {
     let value = final_mut_var_value(indoc! {r#"
@@ -6739,8 +6731,7 @@ fn a_one_entry_seed_reaches_a_transactional_keyed_write() {
 ///
 /// The write crosses a function boundary, so the mutable variable's own value type is what the
 /// write is typed against — the parameter binder carries `Mut(Σ (σ : SubtypesOf(Int)). (σ
-/// ⤇ Int), _)`, not the seed's concrete key domain — and `desugar_keyed_writes` reads that
-/// binder as well as the `MutDecl`, both being binders of a mutable variable.
+/// ⤇ Int), _)`. The assignment uses that binder's domain.
 ///
 /// The seed holds **two** entries deliberately. A single-entry `map(…)` literal resolves
 /// its key type to that key's own singleton, so the present-key domain reads `{Int | __elem
@@ -9158,5 +9149,24 @@ fn an_array_cell_commits_whole() {
     assert_eq!(
         uint_int_entries(final_mut_var_value(code)),
         [(0, 7), (1, 9)]
+    );
+}
+
+#[test]
+fn direct_path_conditional_read_after_write() {
+    check_scalar(
+        indoc! {r#"
+        m: Cell(Map(Int, Int)) := empty_map()
+        result: Cell(Int) := 0
+        for x in [2, 3]:
+            with begin():
+                if x < 3:
+                    m[1] := x + 1
+                else:
+                    m[2] := x + 1
+                result := sum(m)
+        await_final(result)
+    "#},
+        Value::int(7),
     );
 }

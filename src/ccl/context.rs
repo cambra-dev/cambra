@@ -3512,7 +3512,7 @@ fn run_passes(
         let (mut expr, storage_keys) = transact_phase::split_product_cells(expr, &root_cells);
         // A mutable variable's seed and writes enter the value type its binder declares — a
         // concrete collection reaches an abstract one only through an introduction.
-        mut_elim::prepare_mutable_writes(&mut expr, &storage_keys);
+        mut_elim::prepare_mutable_writes(&mut expr);
         transact_phase::run(expr, &storage_keys, ctx.lowering.std_option.as_ref())
     })
     .map_err(|error| blame.unsupported(error, None))?;

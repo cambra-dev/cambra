@@ -15,6 +15,46 @@ use rstest_log::rstest;
 use super::helpers::*;
 
 #[test]
+fn sequential_and_loop_writes_share_the_current_root() {
+    use cambra::ccl::{
+        Expr, TypedExprNode,
+        context::{Phase, compile_to},
+    };
+
+    fn count_paths(expr: &Expr) -> usize {
+        let mut count = usize::from(
+            matches!(&expr.node, TypedExprNode::MutWrite { place, .. } if !place.is_whole()),
+        );
+        expr.walk_children(|child| count += count_paths(child));
+        count
+    }
+
+    let code = indoc! {r#"
+        r: Mut({a: Int, b: Int}) := (a=1, b=2)
+        r.b := 3
+        for i in [1, 2]:
+            r.a += r.b
+            r.b := r.a + i
+        r.a := r.a + r.b
+        r.a * 100 + r.b
+    "#};
+    let program = LoadedProgram::test(code);
+    let planned = compile_to(&program, Phase::Transact).expect("plan transactions");
+    assert_eq!(
+        count_paths(&planned),
+        4,
+        "each assignment retains its path until mutation lowering"
+    );
+    let lowered = compile_to(&program, Phase::Letrec).expect("lower mutations");
+    assert_eq!(
+        count_paths(&lowered),
+        0,
+        "mutation lowering resolves every assignment path"
+    );
+    check_scalar(code, Value::int(2011));
+}
+
+#[test]
 fn nested_whole_borrowed_writes_reach_the_continuation() {
     check_scalar(
         indoc! {r#"
