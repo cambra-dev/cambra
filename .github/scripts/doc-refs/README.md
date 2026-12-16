@@ -59,10 +59,19 @@ counts as resolved — only a mention that matches *nothing* is flagged, since t
 point is to catch deleted/renamed files, not to demand precise paths in prose.
 Mentions inside fenced code (or matching nothing path-like) are not checked.
 
+**D. No section numbers in source.** A `§` followed by a digit in a `.rs` or
+`.cambra` file is an error, in a comment or a string literal, so a panic message
+is covered too. No heading carries a number the checker reads, so cite the
+heading by its exact title instead. A `§N` directly after an author and a year
+cites a paper and is allowed: `Parreaux 2020 §3.4`, `Pierce et al. 2002, §15`.
+A `§N` in front of a quoted title is still an error; drop the number. Docs are
+not checked: `docs/chl-spec.md` numbers its own headings and cites them by
+number.
+
 ## Opting a line out
 
 A line carrying a `doc-refs-ignore` marker (in Markdown, an HTML comment —
-`<!-- doc-refs-ignore -->`) is skipped by **all three** checks. It is for the
+`<!-- doc-refs-ignore -->`) is skipped by **all four** checks. It is for the
 cases a pure existence check can't distinguish from rot: a deliberate mention of
 a deleted or renamed file (migration notes), an illustrative example path, and
 prose that demonstrates the reference syntax itself. Fencing the example works

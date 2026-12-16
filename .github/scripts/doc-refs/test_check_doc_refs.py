@@ -564,6 +564,57 @@ class TestRustCommentScanner(unittest.TestCase):
         self.assertIn('"Application\n shape"', comment.text)
 
 
+class TestSectionNumbers(CheckerCase):
+    """Check D: a `§N` in a Rust or CHL source names nothing the checker can resolve."""
+
+    def check(self, files, checks=None):
+        return super().check(files, checks or (c.check_section_numbers,))
+
+    def test_section_number_in_a_comment_is_reported(self):
+        self.assertOneProblem(
+            {"a.rs": "// the move site (design §6.2)\nfn f() {}\n"},
+            "a.rs:1",
+            "section number '§6.2'",
+        )
+
+    def test_section_number_in_a_string_literal_is_reported(self):
+        # A panic message is read by whoever hits it, so its citation rots the same way.
+        self.assertOneProblem(
+            {"a.rs": 'fn f() { panic!("scope violation (design §6.2)") }\n'},
+            "a.rs:1",
+        )
+
+    def test_section_number_before_a_quoted_title_is_reported(self):
+        # The title would be checked where a doc path precedes it, but the number never is.
+        self.assertOneProblem(
+            {"a.rs": '// `d.md`, §2 "Atoms"\n', "d.md": "# Atoms\n"},
+            "section number '§2'",
+        )
+
+    def test_section_number_after_an_author_and_a_year_cites_a_paper(self):
+        self.assertClean(
+            {
+                "a.rs": """
+                    // (see Parreaux 2020 §3.4)
+                    // Pierce et al. 2002, §15.3
+                    // Odersky and Zenger 2005 §2
+                    """
+            }
+        )
+
+    def test_author_without_a_year_is_reported(self):
+        self.assertOneProblem({"a.rs": "// see Parreaux §3.4\n"}, "section number '§3.4'")
+
+    def test_ignore_marker_skips_the_line(self):
+        self.assertClean({"a.rs": "// §4 of the old notes  doc-refs-ignore: quoted\n"})
+
+    def test_chl_source_is_checked(self):
+        self.assertOneProblem({"a.cambra": "# per §6.4\nx = 1\n"}, "a.cambra:1")
+
+    def test_markdown_is_not_checked(self):
+        self.assertClean({"d.md": "# Title\n\nSee §4.\n"})
+
+
 class TestSourcePathToken(unittest.TestCase):
     """The `_SRC_PATH` gate for check C — accept real path tokens, reject prose."""
 
