@@ -1194,7 +1194,10 @@ impl BreakingProducer for CommitProducer {
         }
     }
 
-    /// What `complete` names, whatever its readers released.
+    /// [`complete`](BreakingProducer::complete) whole, not the trait default's `complete` less
+    /// [`obsolete_guard`](TileProducer::obsolete_guard). A release of the store reclaims its
+    /// changelog and leaves its watermark (`CommitEngine::gc_released_prefix`); see
+    /// `src/interpreter/design-operators.md`, "A store as a breaker".
     fn final_guard(&self) -> TileGuard {
         self.complete()
     }
@@ -6677,6 +6680,8 @@ impl BreakingProducer for TransactDriverProducer {
         state.rendered.to_guard()
     }
 
+    /// [`complete`](BreakingProducer::complete) whole, not the trait default's `complete` less
+    /// [`obsolete_guard`](TileProducer::obsolete_guard).
     fn final_guard(&self) -> TileGuard {
         self.complete()
     }
@@ -7756,6 +7761,8 @@ impl BreakingProducer for TransactWriterProducer {
         self.render(state).to_guard()
     }
 
+    /// [`complete`](BreakingProducer::complete) whole, not the trait default's `complete` less
+    /// [`obsolete_guard`](TileProducer::obsolete_guard).
     fn final_guard(&self) -> TileGuard {
         self.complete()
     }
