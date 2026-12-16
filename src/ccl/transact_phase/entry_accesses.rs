@@ -405,6 +405,7 @@ impl Captures {
             }
         });
         let mut captures = Vec::new();
+        let mut terms = Vec::new();
         spine_writes(block, &mut |id, place| {
             if place.binding() == Some(name)
                 && let Some(key) = entry_key(place)
@@ -412,16 +413,18 @@ impl Captures {
                 && (keeps(key) || matches!(key.node, Node::Lit(_) | Node::Var(_)))
             {
                 writes.remove(&id);
-                captures.push((id, Name::fresh("__entry_key")));
+                if let Some(EvaluatedKey::Value(name)) = EvaluatedKey::of(key) {
+                    terms.push(tvar(&name, Type::Base(base.clone())));
+                } else {
+                    let name = Name::fresh("__entry_key");
+                    terms.push(tvar(&name, Type::Base(base.clone())));
+                    captures.push((id, name));
+                }
             }
         });
-        if !writes.is_empty() || captures.is_empty() {
+        if !writes.is_empty() || terms.is_empty() {
             return None;
         }
-        let terms = captures
-            .iter()
-            .map(|(_, name)| tvar(name, Type::Base(base.clone())))
-            .collect();
         self.keys.extend(captures);
         Some(terms)
     }
@@ -474,7 +477,11 @@ pub(super) fn plan(
     if !closed(set) || !closed(additional) {
         return None;
     }
-    let observe = |name: &Name, keys: Vec<Expr>| {
+    // A read and a write at the same immutable key use one binding from this
+    // snapshot. An ordinary body lookup can see earlier writes and stays separate.
+    let mut observations = HashMap::new();
+    let mut bindings = Vec::new();
+    let mut observe = |name: &Name, keys: Vec<Expr>| {
         use crate::ccl::{Builtin, Duplicate};
         let index = reads
             .iter()
@@ -490,11 +497,26 @@ pub(super) fn plan(
         tuple(
             keys.into_iter()
                 .map(|key| {
+                    let identity = EvaluatedKey::of(&key).map(|key| (index, key));
+                    if let Some(id) = &identity
+                        && let Some((name, ty)) = observations.get(id)
+                    {
+                        return tvar(name, Type::clone(ty));
+                    }
                     let pair = tuple(vec![param.snapshot(index), key.duplicate()]);
                     let lookup = Expr::builtin(Builtin::LookupChecked)
                         .with_ty(Type::fun(pair.ty.clone(), answer.clone()));
                     let original = Expr::apply(pair, lookup).with_ty(answer.clone());
-                    tuple(vec![key, original])
+                    let observed = tuple(vec![key, original]);
+                    let Some(id) = identity else {
+                        return observed;
+                    };
+                    let var = Name::fresh("__original");
+                    let ty = observed.ty.clone();
+                    observations.insert(id, (var.clone(), ty.clone()));
+                    let term = tvar(&var, ty.clone());
+                    bindings.push((binding(var, ty), observed));
+                    term
                 })
                 .collect(),
         )
@@ -553,7 +575,14 @@ pub(super) fn plan(
     if !entry_writes.is_empty() {
         fields.push((crate::ccl::F_ENTRY_WRITES, record(entry_writes)));
     }
-    (!fields.is_empty()).then(|| record(fields))
+    (!fields.is_empty()).then(|| {
+        bindings
+            .into_iter()
+            .rev()
+            .fold(record(fields), |body, (name, value)| {
+                Expr::let_in(name, value, body)
+            })
+    })
 }
 
 fn tuple(keys: Vec<Expr>) -> Expr {
