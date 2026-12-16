@@ -1,4 +1,5 @@
-//! Refinement-predicate compilation (design §6.3 / §6.5).
+//! Refinement-predicate compilation (`src/ccl/design/type-inference.md`,
+//! "Predicate compilation after lambda elimination").
 //!
 //! Predicates ride the pipeline as bare expressions over the implicit
 //! `REFINEMENT_BINDER`; planning compiles each to point-free form by running
@@ -104,7 +105,7 @@ fn term_mentions_pair_binder(e: &Expr, referenced: &HashSet<Name>) -> bool {
 }
 
 /// Compile every refinement predicate reachable from `expr` by running the
-/// lambda-elim → simplify sub-pipeline on it (design §6.3/§6.5).
+/// lambda-elim → simplify sub-pipeline on it.
 ///
 /// Refinement predicates ride the pipeline as bare expressions over the implicit
 /// `REFINEMENT_BINDER`; this normalizes each to `__elem ▷ p` with a point-free

@@ -1,4 +1,5 @@
-//! Iteration-site materialisation walk (design §6.5).
+//! Iteration-site materialisation walk (`src/ccl/design/optimization.md`,
+//! "Iteration-Site Marking (`insert_iterate_markers`)").
 //!
 //! [`insert_iterate_markers`] walks the post-lambda-elim CCL and makes every
 //! iteration site iteration-bearing, dispatching at each site via
@@ -540,21 +541,21 @@ pub(super) fn wrap_with_iterate(
 
     // Specialised iteration strategies come first: try the hash/loop-join
     // rewrite when the domain is a refined tuple whose **pointful** predicate
-    // decomposes into equality join conditions (design §6.5 — the recognizer
-    // matches the lambda form directly). Both this and the default
+    // decomposes into equality join conditions (the recognizer matches the
+    // lambda form directly). Both this and the default
     // `iterate(predicate)` fall-through are choosing how to materialise the same
     // iteration site — hash join is just a more efficient strategy when the type
     // structure permits.
     if try_hash_join_rewrite(expr, &domain_ty, ctx)? {
         return Ok(());
     }
-    // Generic fallback. Now compile the site's refinement predicates (design
-    // §6.5: "run the lambda-elim → simplify sub-pipeline on the lifted predicate
-    // when a refined type is iterated") so the iterate/restrict lowering below
+    // Generic fallback. Now compile the site's refinement predicates, running the
+    // lambda-elim → simplify sub-pipeline on each lifted predicate of the iterated
+    // refined type, so the iterate/restrict lowering below
     // consumes point-free predicates. (Group-by and join sites matched the
     // pointful form and were already rewritten.)
     //
-    // NOT YET HANDLED here: §6.5's binder-*lifting* for the loop-join fallback —
+    // NOT YET HANDLED here: binder-*lifting* for the loop-join fallback —
     // hoisting an enclosing `Fun`-binder that is *not* in scope at the iteration
     // site into the predicate's parameter list (matrix case F: a returned filter
     // capting an outer binder, iterated outside that binder's scope). The

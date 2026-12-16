@@ -1083,15 +1083,16 @@ fn bridge_holder_gap(
     // routes arise without any dependent types in play: every application
     // mints its discharge edge unconditionally (vacuous when the codomain is
     // non-dependent), composition faithfully records its action on
-    // intermediate binders (§3.6), and extrude's level-crossing proxies and
+    // intermediate binders (`src/ccl/design/type-inference.md`,
+    // "A composition maps each binder one way"), and extrude's level-crossing proxies and
     // specialization clones copy bound lists — so one variable
     // receives the same content under composites that differ only in which
     // fresh expected binders and correspondences each route threaded. Such
     // entries are inert on all content (nothing references the minted
     // binders); reconciling them is bookkeeping, not semantics. The extra
     // composite entries the bridge result carries are likewise inert on
-    // content that doesn't mention the intermediate binders free (the §3.6
-    // freshness discipline).
+    // content that doesn't mention the intermediate binders free: those binders are fresh
+    // (`src/ccl/design/type-inference.md`, "Every binder is bound in one place").
     let (lo_ren, lo_term) = lo.split_renames();
     let (hi_ren, hi_term) = hi.split_renames();
     // Term parts compare modulo type slots: a discharge captures its argument
@@ -2481,7 +2482,8 @@ fn constrain_go_impl(
 
         // Function: contravariant on domain, covariant on codomain. The
         // codomain edge *derives* the binder correspondence — aligning the two
-        // Pi binders `k ↦ x` — and carries it onward (design §3.6); the domain
+        // Pi binders `k ↦ x` — and carries it onward (`src/ccl/design/type-inference.md`,
+        // "Native bound edges and closure"); the domain
         // edge flips with the polarity by **swapping the two sides'
         // morphisms** — no inversion, so a discharge crosses a domain edge
         // intact. When neither side is a Pi (both names `None`) the
@@ -3555,8 +3557,7 @@ fn constrain_go_impl(
         // bridge corner — for ordinary chained defer functions. The cost is
         // that a binder-dependent refinement *inside* a fed value's type is
         // not discharged across the place type — out of scope alongside the
-        // filter-feed-through-UDF gaps (see design/mutability.md §4 and the
-        // `ccl/channelize.rs` module docs).)
+        // filter-feed-through-UDF gaps (see the `ccl/channelize.rs` module docs).)
         // Nothing but a feed place satisfies a feed requirement. Its explicit read yields a
         // collection value, which cannot be borrowed as a place
         // (`g(5)` or `g([1, 2])` where `g` feeds its parameter, `x = [1, 2]; x << 3`). A

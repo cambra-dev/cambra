@@ -5789,9 +5789,9 @@ impl Typing for InferCtx {
         // correspondence and reaches the predicate at *every* polarity and in
         // *every* constraint order — including the opaque/higher-order case
         // where `fn_ty` is still a variable here and its concrete Pi arrives
-        // only later (design O3). The fresh binder also keeps the §3.6
-        // global-freshness discipline (reusing a function's own binder as the
-        // expected binder would violate it).
+        // only later. The binder is fresh even when `fn_ty` is known: reusing the function's
+        // own binder would conflate the application's correspondence with that binder's scope
+        // (`src/ccl/design/type-inference.md`, "Dependent application and reconstruction").
         // **The demand adopts the kind the node declared**, where there is one. Minting a
         // second variable describes one consumption twice; see [`Typing::apply`].
         let demand_kind = match kind {
@@ -5905,7 +5905,8 @@ impl Typing for InferCtx {
         // The application's type is `result` with the binder discharged to the
         // argument. The discharge rides a fresh var's lower edge and fires at
         // coalesce, composing with the correspondence rename `[k ↦ x]` to the
-        // effective `[k ↦ argument]` (design §5.2). For a non-dependent codomain
+        // effective `[k ↦ argument]` (`src/ccl/design/type-inference.md`,
+        // "Dependent application and reconstruction"). For a non-dependent codomain
         // `result` does not mention `x`, so the discharge is vacuous.
         let applied = self.fresh();
         // `fresh()` always yields an `Infer` var; the discharge *must* be

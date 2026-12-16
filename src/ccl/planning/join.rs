@@ -1,4 +1,4 @@
-//! Hash/loop-join planning (design §6.5).
+//! Hash/loop-join planning (`src/ccl/design/optimization.md`, "Hash Joins").
 //!
 //! The specialised iteration strategy folded into the materialisation walk:
 //! when a site's domain is a refined tuple whose predicate decomposes into
@@ -19,7 +19,7 @@ use crate::ccl::Duplicate;
 
 /// Splits a (pointful) join predicate into equality join conditions and
 /// residual predicates, each compiled to a point-free morphism over the tuple
-/// domain (design §6.5).
+/// domain.
 ///
 /// The predicate is **bare** — the refinement binds the implicit
 /// REFINEMENT_BINDER as the record `rec`, of type `rec_ty` — and has the shape

@@ -313,7 +313,8 @@ where
             .boxed();
 
         // Record value `(name=value, …)`: the parentheses are the product
-        // constructor and `=` binds a named field (§2.4). Tried before the
+        // constructor and `=` binds a named field (`docs/chl-spec.md`, "2.4 Atoms").
+        // Tried before the
         // plain-expression tail below; `name` not followed by `=` (e.g. `(x)`,
         // `(x, y)`, `(x == y)`) falls through to a group/tuple.
         let record_field = qualified_name()
@@ -407,7 +408,8 @@ where
             .boxed();
 
         // Brace literal `{ … }` — always **type** syntax (record values are
-        // `(x=1)`, §2.4; maps are constructed with `map([k: v])`). One production covers every
+        // `(x=1)`; maps are constructed with `map([k: v])`; `docs/chl-spec.md`, "2.4 Atoms").
+        // One production covers every
         // brace form, classified after the fact by whether its items carry a
         // `: value`:
         //
@@ -443,9 +445,11 @@ where
                     .collect::<Vec<_>>()
                     .then(just(Token::Comma).or_not())
                     // A `where p` clause turns the brace into a refinement type
-                    // `{ T where p }` (§6.4). It binds looser than everything in
+                    // `{ T where p }` (`docs/chl-spec.md`, "6.4 Refinement syntax").
+                    // It binds looser than everything in
                     // `p`, which extends to the closing `}` (newlines are already
-                    // suppressed inside brackets, §1.4), so `bracketed_expr`
+                    // suppressed inside brackets; `docs/chl-spec.md`,
+                    // "1.4 Implicit line continuation"), so `bracketed_expr`
                     // greedily consumes the predicate up to `}`. A one-line
                     // `match` predicate takes that `}` as its arm-list terminator.
                     .then(
@@ -567,7 +571,8 @@ where
             .boxed();
 
         // A brace group in **standalone** type position, where `{…}` is always a
-        // product and never grouping (§2.4): a one-element product therefore
+        // product and never grouping (`docs/chl-spec.md`, "2.4 Atoms"): a one-element
+        // product therefore
         // carries the comma that says so, and a comma-free `{T}` has no other
         // reading left to it.
         //
@@ -617,7 +622,8 @@ where
         //     rather than the payload type's. That is the one form a standalone
         //     type rejects, which is why it is free to mean this here.
         // `Module{name: T, Name = T, Name <: T, Name: K, …}` — a Module type
-        // (§9.8), an entry per member; `Module{}` has no members. Braces that
+        // (`docs/chl-spec.md`, "9.8 Module types"), an entry per member; `Module{}` has no
+        // members. Braces that
         // hold anything else parse as a brace literal, refused here.
         let module_entry = qualified_name()
             .then(choice((
@@ -1043,7 +1049,10 @@ where
             .map_with(|value, e| Spanned::new(e.span(), Expr::Yield(Box::new(value))))
             .boxed();
 
-        // ---- Function types `T => U` and `T |=> U` (annotation-only; §4.1, §6.3) ----
+        // ---- Function types `T => U` and `T |=> U` (annotation-only) ----
+        //
+        // `docs/chl-spec.md`, "4.1 `def` — function definition" and
+        // "6.3 Direction: collection types [Decided]".
         //
         // The loosest binary form, below `feed`. Right-associative: the codomain
         // is the whole `expr`, so `A => B => C` is `A => (B => C)`. `=>` in a
@@ -5218,7 +5227,8 @@ mod tests {
 
     #[test]
     fn refinement_type_parses() {
-        // `{ T where p }` (§6.4): a base type, `where`, and a predicate over the
+        // `{ T where p }` (`docs/chl-spec.md`, "6.4 Refinement syntax"): a base type,
+        // `where`, and a predicate over the
         // anonymous subject `_`. The single colon-free base does *not* hit the
         // `{T}`-needs-a-comma diagnostic once a `where` clause is present.
         let Expr::BraceRefinement { base, predicate } = parse_e("{Int where _ != 0}").node else {
@@ -5254,7 +5264,7 @@ mod tests {
 
     #[test]
     fn function_type_parses() {
-        // `T => U` (§4.1, §6): a domain and a codomain around the `=>` arrow.
+        // `T => U`: a domain and a codomain around the `=>` arrow.
         let Expr::FunctionType {
             domain, codomain, ..
         } = parse_e("Int => Bool").node
@@ -5290,7 +5300,7 @@ mod tests {
 
     #[test]
     fn data_function_type_parses() {
-        // `T |=> U` (§6.3): the data arrow, one token, beside `=>`.
+        // `T |=> U`: the data arrow, one token, beside `=>`.
         let Expr::FunctionType {
             domain,
             arrow: Arrow::Data,
@@ -6090,7 +6100,7 @@ mod tests {
     fn variant_arm_takes_a_brace_field_list() {
         // A tag's braces are the payload type's own braces, elided. So a lone
         // comma-free item leaves the *bare* type as the payload — `{T}` is not a
-        // product (§2.4), which is what frees those braces to be the tag's —
+        // product (`docs/chl-spec.md`, "2.4 Atoms"), which is what frees those braces to be the tag's —
         // while every other brace form is a braced type in its own right.
         let payload_of = |src: &str| match parse_e(src).node {
             Expr::VariantCtor { payload, .. } => match payload.expect("payload") {
@@ -6503,7 +6513,8 @@ mod tests {
     }
 
     /// A tag's parens are the product term's, so a constructor reads like a call
-    /// (§3.8): several values need no second bracket, and the one payload slot is
+    /// (`docs/chl-spec.md`, "6.5 Variants"): several values need no second bracket,
+    /// and the one payload slot is
     /// filled by the product they form.
     #[test]
     fn multi_value_ctor_carries_the_product() {

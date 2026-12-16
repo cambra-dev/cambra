@@ -479,7 +479,8 @@ fn test_generator_function(#[case] code: &str, #[case] expected: Tile) {
     check_tile(code, expected);
 }
 
-// Mutability design notes, §4b — generator with loop-carried mutable state.  The body
+// A generator with loop-carried mutable state (`src/ccl/design/lowering.md`,
+// "Mutation-accumulation loops").  The body
 // mutates a pre-loop variable (`total += item`) and yields its updated
 // value each iteration, producing a running-total stream.  This routes
 // through the causal `LetRec` the unified phase emits (recognized onto the

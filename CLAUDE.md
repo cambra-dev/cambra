@@ -212,10 +212,11 @@ wherever it sits, including hanging off a link — both halves of `[mutability.m
 **Never reference something uncheckable — it rots silently because nothing can
 validate it.** Specifically avoid:
 
-- *Section numbers across docs* (`§4.6`) — cite the heading (anchor link or
-  quoted title) instead. (Existing `§`-refs are being migrated to links as a
-  follow-up; don't add new ones.) A `§` *followed by a quoted title* is now
-  checked on the title, but the number in front of it still isn't — drop it.
+- *Section numbers* (`§4.6`) — cite the heading (anchor link or quoted title)
+  instead. `./ci.sh doc_refs` rejects a `§` followed by a digit anywhere in a
+  `.rs` or `.cambra` file, a quoted title after it included; a `§N` right after
+  an author and a year (`Parreaux 2020 §3.4`) cites a paper and passes. Docs are
+  not checked yet, so don't add new `§`-refs there either.
 - *Transient identifiers*, which are wrong almost immediately: PR-stack positions
   ("the PR above/below", "PR 3 in the stack"), PR/issue numbers used as if they
   were stable section markers, review-comment numbers, and dated notes ("the

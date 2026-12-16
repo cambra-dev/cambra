@@ -734,7 +734,7 @@ pub struct LoweringContext {
     pub(super) unannotated_parameters: HashMap<String, usize>,
 
     /// Whether lowering is currently inside a refinement predicate `{T where p}`
-    /// (§6.4). The predicate's anonymous subject is written `_`, and while this
+    /// (`docs/chl-spec.md`, "6.4 Refinement syntax"). The predicate's anonymous subject is written `_`, and while this
     /// flag is set a bare `_` in *term* position lowers to the reserved
     /// refinement binder [`crate::ccl::REFINEMENT_BINDER`] (`Name::elem()`)
     /// rather than an ordinary variable named `_`. Set only around the predicate
