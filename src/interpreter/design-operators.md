@@ -1860,7 +1860,9 @@ its keys. The operator validates proposals and serializes commits on the store's
   transaction source, folds `(frontier, snapshot)` for the site's read keys out of the cyclic store,
   and produces the decision body's `(snap…, item)` input. Each attempt has a key
   `(step, item position, snapshot tick)`. The step increases even when a retry repeats an item
-  or a source delivers positions out of order. Each step has exactly one key. A release through
+  or a source delivers positions out of order. Each step has exactly one key. The driver writes
+  the three fields of `AttemptKey` directly into the domain columns. The writer finds the largest
+  step and reads the item position and snapshot tick from that row. A release through
   a step covers all item positions and snapshot ticks at that step and every earlier one. The driver
   releases each finished source key when the store reports that its attempt committed. The
   driver reads the outcome for its writer, proposal step, item and snapshot. A stale decision leaves the
