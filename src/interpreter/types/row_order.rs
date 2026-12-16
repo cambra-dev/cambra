@@ -2,10 +2,10 @@
 
 use std::{cmp::Ordering, collections::HashMap};
 
-use bit_set::BitSet;
 use smol_str::SmolStr;
 
-use super::{ColumnValue, Value, ValueOrder, field_slot, fields_in_order, union_row};
+use super::{ColumnValue, Value, ValueOrder, fields_in_order, union_row};
+use crate::interpreter::tiling::{MissingRows, field_slot};
 use crate::{ccl::FieldKey, int::Int, interpreter::Tile};
 
 #[derive(Clone, Copy)]
@@ -30,7 +30,7 @@ enum Cell<'a> {
 enum Record<'a> {
     Columns(
         &'a HashMap<SmolStr, Tile>,
-        &'a HashMap<SmolStr, BitSet>,
+        &'a HashMap<SmolStr, MissingRows>,
         usize,
     ),
     Boxed(&'a HashMap<SmolStr, Value>),

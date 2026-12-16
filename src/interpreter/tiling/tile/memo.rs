@@ -538,15 +538,8 @@ impl Tile {
                         "memo received a value for an already completed key at {path:?}"
                     );
                 }
-                let physical = |field: &Tile, absent: Option<&BitSet>, i: usize| {
-                    if let Some(bits) = absent {
-                        if bits.contains(i) {
-                            return None;
-                        }
-                        let i = i - bits.iter().take_while(|&r| r < i).count();
-                        return (i < field.rows()).then_some(i);
-                    }
-                    (i < field.rows()).then_some(i)
+                let physical = |field: &Tile, absent: Option<&MissingRows>, i: usize| {
+                    crate::interpreter::tiling::field_slot(absent, i).filter(|&i| i < field.rows())
                 };
                 let released_fields = release.as_ref().and_then(|p| p.record.as_ref());
                 if path.len() >= 2 {
@@ -2384,7 +2377,7 @@ mod tests {
         };
         // The scalar was released at 7. Only 8 still has an open sibling collection.
         fields.insert("id".into(), Tile::from_ints(vec![8, 9]));
-        absent.insert("id".into(), BitSet::from_iter([0]));
+        absent.insert("id".into(), MissingRows::from_iter([0]));
         fields.insert(
             "orders".into(),
             Tile::grouped(

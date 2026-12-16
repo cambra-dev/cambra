@@ -3,13 +3,12 @@ use crate::interpreter::ColumnValue;
 use crate::interpreter::Tile;
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ReadInPipeline as _;
+use crate::interpreter::tiling::MissingRows;
 use smol_str::SmolStr;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::interpreter::tiling::KeysFollow;
-
-use bit_set::BitSet;
 
 use super::*;
 use crate::interpreter::operator_graph::{value, value_at};
@@ -764,7 +763,7 @@ impl ZipProducer {
                     }
                 }
                 let mut codomains: Vec<Tile> = Vec::with_capacity(filtered_tiles.len());
-                let mut absent: HashMap<SmolStr, BitSet> = HashMap::new();
+                let mut absent: HashMap<SmolStr, MissingRows> = HashMap::new();
                 // What a level inside a value states is the pair's to say only beneath the rows it
                 // pairs: a row one arm states something about and the pair does not hold yet
                 // arrives later.
@@ -1228,11 +1227,11 @@ fn limit_keys_at(guard: TileGuard, depth: usize, released: &Predicate) -> TileGu
 /// the value's cell `cells[r]`, and holds none where that is `None`. A scalar answers the
 /// rows it holds none at, for the record it is a field of to state; a record states its own
 /// fields'.
-fn align_keyless(values: Tile, cells: &[Option<usize>]) -> (Tile, Option<BitSet>) {
+fn align_keyless(values: Tile, cells: &[Option<usize>]) -> (Tile, Option<MissingRows>) {
     match values {
         column @ Tile::Scalar(_) => {
             let picked: Vec<usize> = cells.iter().flatten().copied().collect();
-            let missing: BitSet = (0..cells.len()).filter(|&r| cells[r].is_none()).collect();
+            let missing: MissingRows = (0..cells.len()).filter(|&r| cells[r].is_none()).collect();
             let n = picked.len();
             (
                 column.select_indices(picked.into_iter(), n),
@@ -2588,7 +2587,7 @@ mod tests {
                         ),
                     ),
                 ]),
-                absent: HashMap::from([("a".into(), BitSet::from_iter([0]))]),
+                absent: HashMap::from([("a".into(), MissingRows::from_iter([0]))]),
             }),
             Predicate::False,
             BitSet::new(),
@@ -3295,7 +3294,7 @@ mod tests {
         };
         assert_eq!(
             absent.get(&tuple_field(0)),
-            Some(&BitSet::from_iter([0])),
+            Some(&MissingRows::from_iter([0])),
             "the scalar field's cell at key 0 was released: {codomain:?}"
         );
         // Releasing key 0 whole reaches both arms as key 0.
@@ -3709,7 +3708,7 @@ mod tests {
         };
         for (arm, missing, value) in [(0, 7, 109), (1, 9, 207)] {
             let at = keys.iter().position(|k| *k == missing).unwrap();
-            assert_eq!(absent[&tuple_field(arm)], BitSet::from_iter([at]));
+            assert_eq!(absent[&tuple_field(arm)], MissingRows::from_iter([at]));
             assert_eq!(
                 fields[&tuple_field(arm)],
                 Tile::Scalar(ColumnValue::ints(vec![value]))
@@ -3785,7 +3784,7 @@ mod tests {
             fields[&tuple_field(1)],
             Tile::Scalar(ColumnValue::ints(vec![209, 207]))
         );
-        let missing: BitSet = if release_whole_field {
+        let missing: MissingRows = if release_whole_field {
             [0, 1].as_slice()
         } else {
             &[1]
@@ -4125,7 +4124,7 @@ mod tests {
         };
         assert_eq!(
             absent.get(&tuple_field(0)),
-            Some(&BitSet::from_iter([0, 1])),
+            Some(&MissingRows::from_iter([0, 1])),
             "no row holds a cell of the field given back: {out:?}"
         );
         let Some(Tile::DataFunction { codomain, .. }) = fields.get(&tuple_field(1)) else {
@@ -4303,7 +4302,7 @@ mod projection_tests {
                 ),
             ]))),
             Predicate::True,
-            BitSet::new(),
+            bit_set::BitSet::new(),
         );
         let in_tiling = Tiling::data_function(
             Extent::uint_range(ROWS),
