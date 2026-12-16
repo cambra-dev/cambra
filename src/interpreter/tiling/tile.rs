@@ -662,17 +662,7 @@ impl Tile {
                     if !field.holds_a_level() {
                         continue;
                     }
-                    if let Some(missing) = absent.get(name) {
-                        let present = rows
-                            .iter()
-                            .enumerate()
-                            .filter(|(i, _)| !missing.contains(*i))
-                            .map(|(_, path)| path.clone())
-                            .collect::<Vec<_>>();
-                        field.state_held_complete_under(&present, inherited);
-                    } else {
-                        field.state_held_complete_under(rows, inherited);
-                    }
+                    field.state_held_complete_under(&pack(rows, absent.get(name)), inherited);
                 }
             }
             Tile::Union(arms) => {
@@ -995,17 +985,7 @@ impl Tile {
                                 absent.remove(name);
                             }
                         } else if field.has_record_state() {
-                            if let Some(missing) = absent.get(name) {
-                                let present = paths
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(r, _)| !missing.contains(*r))
-                                    .map(|(_, path)| path.clone())
-                                    .collect::<Vec<_>>();
-                                walk(field, &present, closed, keyed);
-                            } else {
-                                walk(field, paths, closed, keyed);
-                            }
+                            walk(field, &pack(paths, absent.get(name)), closed, keyed);
                         }
                     }
                 }
@@ -1849,16 +1829,9 @@ impl Tile {
                                 t.retain_field_rows(absent.entry(k.clone()).or_default(), &keep);
                             }
                         }
-                        if let Some(missing) = absent.get(k) {
-                            let paths = row_paths
-                                .iter()
-                                .enumerate()
-                                .filter(|(r, _)| !missing.contains(*r))
-                                .map(|(_, path)| path.clone())
-                                .collect::<Vec<_>>();
-                            t.remove_guarded_under(g, &paths, under_a_level);
-                            continue;
-                        }
+                        let paths = pack(row_paths, absent.get(k));
+                        t.remove_guarded_under(g, &paths, under_a_level);
+                        continue;
                     }
                     t.remove_guarded_under(g, row_paths, under_a_level);
                 }
@@ -3301,19 +3274,7 @@ impl Tile {
                     .iter()
                     .map(|(name, field)| {
                         let held = match field {
-                            Tile::Union(_) => {
-                                if let Some(missing) = absent.get(name) {
-                                    let paths = row_paths
-                                        .iter()
-                                        .enumerate()
-                                        .filter(|(r, _)| !missing.contains(*r))
-                                        .map(|(_, path)| path.clone())
-                                        .collect::<Vec<_>>();
-                                    field.held_guard(&paths)
-                                } else {
-                                    field.held_guard(row_paths)
-                                }
-                            }
+                            Tile::Union(_) => field.held_guard(&pack(row_paths, absent.get(name))),
                             _ if field.holds_a_level() => field.held_guard(row_paths),
                             Tile::Record { .. } => field.held_guard(row_paths),
                             _ if field.is_row_field() && field.rows() != 0 => {
@@ -3852,17 +3813,7 @@ impl Tile {
                 let named: HashMap<&SmolStr, TileGuard> = fields
                     .iter()
                     .filter_map(|(name, field)| {
-                        let guard = if let Some(missing) = absent.get(name) {
-                            let paths: Vec<_> = row_paths
-                                .iter()
-                                .enumerate()
-                                .filter(|(row, _)| !missing.contains(*row))
-                                .map(|(_, path)| path.clone())
-                                .collect();
-                            field.deleted_guard_under(&paths)
-                        } else {
-                            field.deleted_guard_under(row_paths)
-                        };
+                        let guard = field.deleted_guard_under(&pack(row_paths, absent.get(name)));
                         Some((name, guard?))
                     })
                     .collect();
@@ -4232,6 +4183,24 @@ fn record_rows(fields: &HashMap<SmolStr, Tile>, absent: &HashMap<SmolStr, BitSet
         .map(|(name, field)| field.rows() + absent.get(name).map_or(0, BitSet::len))
         .max()
         .unwrap_or(0)
+}
+
+/// What a packed field holds at each of its own rows, taken from `per_row`, which holds it at
+/// each record row: a field holding no cell at the record rows in `missing` keeps its cells in
+/// record-row order with those rows skipped, so its own row `𝑖` is the `𝑖`-th record row outside
+/// `missing`. With no `missing`, every record row holds a cell.
+pub(crate) fn pack<'p, T: Clone>(per_row: &'p [T], missing: Option<&BitSet>) -> Cow<'p, [T]> {
+    match missing {
+        None => Cow::Borrowed(per_row),
+        Some(missing) => Cow::Owned(
+            per_row
+                .iter()
+                .enumerate()
+                .filter(|(row, _)| !missing.contains(*row))
+                .map(|(_, held)| held.clone())
+                .collect(),
+        ),
+    }
 }
 
 /// For each of `rows` rows, the position of its cell in a column holding none at `missing`.
@@ -4850,26 +4819,13 @@ fn valid_over_settled(
             {
                 return false;
             }
-            let packed_paths = row_paths.map(|paths| {
-                paths
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| !missing.contains(*i))
-                    .map(|(_, p)| p.clone())
-                    .collect::<Vec<_>>()
-            });
-            let packed_settled: Vec<_> = settled
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| !missing.contains(*i))
-                .map(|(_, flag)| *flag)
-                .collect();
+            let field_paths = row_paths.map(|paths| pack(paths, Some(missing)));
             valid_over_settled(
                 field,
                 field.rows(),
-                packed_paths.as_deref(),
+                field_paths.as_deref(),
                 above,
-                &packed_settled,
+                &pack(settled, Some(missing)),
             )
         }),
         // Every row carries one tag, or none has arrived yet; each arm's rows are ascending and

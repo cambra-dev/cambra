@@ -522,17 +522,8 @@ fn completion_view(tile: &Tile) -> (HashMap<NodeKey, CompletionNode>, HashMap<En
                 for (name, field) in fields {
                     let mut label = label.to_vec();
                     label.push(LabelStep::Field(name.clone()));
-                    if let Some(missing) = absent.get(name) {
-                        let present: Vec<_> = rows
-                            .iter()
-                            .enumerate()
-                            .filter(|(r, _)| !missing.contains(*r))
-                            .map(|(_, path)| path.clone())
-                            .collect();
-                        walk(field, &label, level, &present, above, nodes, entries);
-                    } else {
-                        walk(field, &label, level, rows, above, nodes, entries);
-                    }
+                    let rows = crate::interpreter::tiling::pack(rows, absent.get(name));
+                    walk(field, &label, level, &rows, above, nodes, entries);
                 }
             }
             // A row's tag is an entry of its own, so a row that changes tags is caught, and each
