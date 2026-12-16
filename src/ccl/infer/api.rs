@@ -1552,6 +1552,56 @@ fn call_arity_hint(ctx: &str, expected: &Type, found: &Type) -> Option<String> {
     })
 }
 
+/// The note for a key domain that a `Map` or `Set` key type refuses because the domain has a
+/// record field the key type does not name. Record width subtyping holds elsewhere, so the
+/// mismatch alone does not say why: the collection compares its keys by every field they carry
+/// (`src/ccl/design/collections.md`, "The six collection types").
+fn extra_key_field_note(
+    expected: &Type,
+    found: &Type,
+    w: &crate::ccl::chl_print::Writer,
+) -> Option<String> {
+    let [witness] = expected.sum()? else {
+        return None;
+    };
+    let crate::ccl::ty::TypeKind::LosslessSubtypesOf(key) = witness.type_kind() else {
+        return None;
+    };
+    let path = extra_field(found, &key)?;
+    Some(format!(
+        "note: the key type `{}` has no field `{path}`, and a `Map` or `Set` compares its keys \
+         by every field they carry",
+        w.ty(&key)
+    ))
+}
+
+/// The path to the first record field of `found` that `key` does not name, through the fields,
+/// tuple positions and variant arms the two share.
+fn extra_field(found: &Type, key: &Type) -> Option<String> {
+    match (found.peel_refinements(), key.peel_refinements()) {
+        (Type::Record(found), Type::Record(key)) => {
+            found
+                .iter()
+                .find_map(|(name, ty)| match key.iter().find(|(n, _)| n == name) {
+                    None => Some(name.name().to_string()),
+                    Some((_, key_ty)) => {
+                        extra_field(ty, key_ty).map(|path| format!("{}.{path}", name.name()))
+                    }
+                })
+        }
+        (Type::Tuple(found), Type::Tuple(key)) if found.len() == key.len() => found
+            .iter()
+            .zip(key)
+            .enumerate()
+            .find_map(|(i, (f, k))| extra_field(f, k).map(|path| format!("{i}.{path}"))),
+        (Type::Variant(found, _), Type::Variant(key, _)) => found.iter().find_map(|(tag, ty)| {
+            let (_, key_ty) = key.iter().find(|(t, _)| t == tag)?;
+            extra_field(ty, key_ty).map(|path| format!("{tag}.{path}"))
+        }),
+        _ => None,
+    }
+}
+
 /// The hint for a product mismatch: named versus positional fields, incompatible tuple widths,
 /// or a fixed-width tuple required from an open tuple bound. A type parameter found is read at
 /// its bound, which is all its definition knows.
@@ -1874,6 +1924,9 @@ impl std::fmt::Debug for InferError {
                     )?;
                     if let Some(hint) = product_keying_hint(expected, found) {
                         write!(f, "\n  {hint}")?;
+                    }
+                    if let Some(note) = extra_key_field_note(expected, found, &w) {
+                        write!(f, "\n  {note}")?;
                     }
                     if let Some(hint) = call_arity_hint(ctx, expected, found) {
                         write!(f, "\n  {hint}")?;
@@ -5524,7 +5577,7 @@ mod tests {
     }
 
     /// `λ (m: Map(Int, Str)) → m` and the `Set` analog: the `Map` Σ
-    /// (`Σ (𝐷: SubtypesOf(𝐾)). 𝐷 ⤇ 𝑉`) is accepted as a parameter annotation and
+    /// (`Σ (𝐷: LosslessSubtypesOf(𝐾)). 𝐷 ⤇ 𝑉`) is accepted as a parameter annotation and
     /// round-trips through the compact/coalesce carrier with its witness **kind**
     /// (including the key type) and codomain preserved.
     #[test]
@@ -5555,7 +5608,7 @@ mod tests {
                 panic!("expected a function type, got {ty}");
             };
             // Both the param and the returned body re-form the Σ with the
-            // `SubtypesOf` witness kind — carrying its key type — not a plain data
+            // `LosslessSubtypesOf` witness kind — carrying its key type — not a plain data
             // function and not some other kind.
             for slot in [domain.as_ref(), codomain.as_ref()] {
                 // A sum is a data function carrying its binders, so the kind is read off
@@ -5563,10 +5616,10 @@ mod tests {
                 assert!(
                     slot.sum().is_some_and(|ws| matches!(
                         ws.first().map(|w| w.type_kind()),
-                        Some(crate::ccl::ty::TypeKind::SubtypesOf(k))
+                        Some(crate::ccl::ty::TypeKind::LosslessSubtypesOf(k))
                             if *k == Type::Base(BaseType::Int)
                     )),
-                    "a `Map` param should stay a SubtypesOf(Int) Σ, got {slot}"
+                    "a `Map` param should stay a LosslessSubtypesOf(Int) Σ, got {slot}"
                 );
             }
         }

@@ -766,9 +766,9 @@ fn lower_decl_requirements(
         .map(|(i, p)| PolyParam {
             param: Rc::clone(p),
             kind: if p.arity == 0 {
-                TypeKind::Type
+                TypeKind::Type.into()
             } else {
-                TypeKind::family(head.family_domains(i).to_vec(), None)
+                crate::ccl::ty::TypeParamKind::family(head.family_domains(i).to_vec(), None)
             },
             bound_at: None,
         })
@@ -1975,7 +1975,7 @@ fn bind_function_of(
                 .iter()
                 .map(|p| PolyParam {
                     param: Rc::clone(p),
-                    kind: TypeKind::Type,
+                    kind: TypeKind::Type.into(),
                     bound_at: None,
                 })
                 .collect(),

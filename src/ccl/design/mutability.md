@@ -246,7 +246,7 @@ mutable variable holds a binder of its own, so a read binder's definiens is then
 `mut_read::reveal` makes every opaque binder transparent: a type lifted past one reads its
 definiens, as past any `let`. A value a loop computes is read through the loop's history, which no
 term outside the loop spells. A type that leaves its scope holds a sum over the domains it could
-have, `Σ (𝐷 : SubtypesOf(𝐵)). 𝐷 ⤇ 𝑉`, and a fact about a value naming it is dropped; a `box`
+have, `Σ (𝐷 : LosslessSubtypesOf(𝐵)). 𝐷 ⤇ 𝑉`, and a fact about a value naming it is dropped; a `box`
 introduces the sum where the value crosses, at the scope's result or at a feed to a channel declared
 outside it. A tuple or record holding such a collection is boxed at each component, spelled out by
 its projections where it is not a literal, and a list literal at each element.
@@ -553,14 +553,14 @@ Typing:
 
 #### A mutable collection's key set varies with the position
 
-`Mut(𝐶, 𝑆)` for a `Map` denotes `𝑆 ⇒ Σ (𝐷 : SubtypesOf(𝐾)). 𝐷 ⤇ 𝑉`, the sum sitting in the
+`Mut(𝐶, 𝑆)` for a `Map` denotes `𝑆 ⇒ Σ (𝐷 : LosslessSubtypesOf(𝐾)). 𝐷 ⤇ 𝑉`, the sum sitting in the
 codomain. A value of a sum is a domain paired with a map over it, so the history yields a
 different pair at each position and the key set varies with the position. This is the
 quantifier order `∀s. ∃𝐷`, and it admits exactly the histories a mutable variable has.
 
 Every contribution injects by kind containment: the seed names one key domain, each write
-names another, and both are members of `SubtypesOf(𝐾)`. So the single value type on `Mut` needs no
-per-position reconciliation — nothing has to relate a write's domain to the seed's.
+names another, and both are members of `LosslessSubtypesOf(𝐾)`. So the single value type on `Mut`
+needs no per-position reconciliation — nothing has to relate a write's domain to the seed's.
 
 **The type does not name the domain at a position, and cannot be made to.** A sum is what a
 collection type says when it forgets its domain — the same job `List(𝑇)` does for a length —
@@ -570,7 +570,7 @@ has no subject here. Reaching them replaces this type rather than extending it. 
 checked `m[k]`, answering `Option(𝑉)` with no membership proof.
 
 Two forms that would name it are rejected on what they require. A **position-indexed
-family**, `Σ (𝐷 : 𝑆 ⇒ SubtypesOf(𝐾)). ((s: 𝑆) ⇒ 𝐷(s) ⤇ 𝑉)`, needs the witness to range over
+family**, `Σ (𝐷 : 𝑆 ⇒ LosslessSubtypesOf(𝐾)). ((s: 𝑆) ⇒ 𝐷(s) ⤇ 𝑉)`, needs the witness to range over
 functions from positions to domains, so it needs type-level functions and their application.
 A **refinement naming the position**, `(s: 𝑆) ⇒ ({𝐾 | present(s)} ⤇ 𝑉)`, needs only machinery
 that exists — the Pi binder and a refinement carrying a term — but needs a position term in

@@ -56,6 +56,7 @@ pub mod smt;
 pub mod spec_key;
 pub mod state;
 pub mod traits;
+pub(crate) mod type_kinds;
 pub mod var;
 
 // Re-export every symbol that external modules reach through the

@@ -1786,13 +1786,17 @@ fn freshen_family_app(
                     .bound
                     .as_ref()
                     .map(|b| freshen_above(solver, lim, b, target, cache));
+                let kind = param.type_kind.as_deref().map(|kind| {
+                    kind.map_children(|ty| freshen_above(solver, lim, ty, target, cache))
+                });
                 let p = crate::ccl::ty::TypeParam::opened_family(
                     param.spelling.clone(),
                     target.level_of(param.level()),
                     bound,
                     param.bound_at,
                     param.arity,
-                );
+                )
+                .with_type_kind(kind);
                 cache
                     .params
                     .insert(param.id, (Rc::clone(param), Type::Param(Rc::clone(&p))));
@@ -2097,12 +2101,18 @@ pub fn freshen_above(
                         .bound
                         .as_ref()
                         .map(|b| freshen_above(solver, lim, b, target, cache));
-                    Type::Param(crate::ccl::ty::TypeParam::opened(
-                        param.spelling.clone(),
-                        target.level_of(param.level()),
-                        bound,
-                        param.bound_at,
-                    ))
+                    let kind = param.type_kind.as_deref().map(|kind| {
+                        kind.map_children(|ty| freshen_above(solver, lim, ty, target, cache))
+                    });
+                    Type::Param(
+                        crate::ccl::ty::TypeParam::opened(
+                            param.spelling.clone(),
+                            target.level_of(param.level()),
+                            bound,
+                            param.bound_at,
+                        )
+                        .with_type_kind(kind),
+                    )
                 }
             };
             cache

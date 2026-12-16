@@ -153,7 +153,7 @@ pub(crate) fn materialize_root_refs(mut expr: Expr) -> Expr {
 /// each position of its domain, so inference stamps the binder's value type without the
 /// refinements any one contribution carries: a mutable variable seeded at `Int@100` binds
 /// `Mut(Int, _)`, and a keyed one seeded at a concrete map binds
-/// `Mut(Σ (σ : SubtypesOf(𝐾)). (σ ⤇ 𝑉), _)`.
+/// `Mut(Σ (σ : LosslessSubtypesOf(𝐾)). (σ ⤇ 𝑉), _)`.
 fn mut_var_value_ty(mut ty: &Type) -> Type {
     while let Some(value) = ty.mut_value_type() {
         ty = value;

@@ -663,7 +663,7 @@ fn imply_declaration_requirements(
         if stated
             .params
             .iter()
-            .any(|p| p.kind.children().iter().any(reads_anonymous))
+            .any(|p| p.kind.children().any(reads_anonymous))
             || stated.requires.iter().any(|r| {
                 r.args
                     .iter()
@@ -700,7 +700,8 @@ fn imply_declaration_requirements(
                 continue;
             }
             let domains = slot.kind.family_domains().unwrap_or_default().to_vec();
-            slot.kind = crate::ccl::ty::TypeKind::family(domains, Some(respell(bound, &renames)));
+            slot.kind =
+                crate::ccl::ty::TypeParamKind::family(domains, Some(respell(bound, &renames)));
             slot.bound_at = p.bound_at;
         }
         for m in stated.params.iter().skip(decl.params().len()) {

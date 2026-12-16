@@ -2907,11 +2907,16 @@ A builtin differs from a declared nominal type in four ways:
   ([Trait requirements](#trait-requirements)). A declared type satisfies the traits its module
   declares instances of ([Declaring an instance](#declaring-an-instance)).
 - **Stated variances.** A declared type's variance is read off its constructors' parameter types,
-  and a builtin has none to read, so each is stated. `Set(K)` is covariant in `K`, and `Map(K, V)`
-  in both `K` and `V`: a map over keys below `K` is a map over keys below any supertype of `K`.
-  `FullMap(K, V)` is invariant in `K`, since its key type is its domain and a collection's domain
-  is its data. Two `FullMap`s over one key type relate key by key: `FullMap(K, V₁)` is a subtype
-  of `FullMap(K, V₂)` when, at every key `k`, `V₁` at `k` is a subtype of `V₂` at `k`.
+  and a builtin has none to read, so each is stated. The keys of a `Set(K)` or a `Map(K, V)` have
+  a type below `K` that keeps distinct keys distinct: no step from it to `K` drops a record field
+  or a tuple position. So `Map({Int where _ > 0}, V)` is a `Map(Int, V)`,
+  `` Map({`red}, V) `` is a `` Map({`red | `green}, V) ``, and `Map({x: Int, y: Int}, V)` is not a
+  `Map({x: Int}, V)`, whose keys compare without the field `y`. `Map(K, V)` is covariant in `V`.
+  A declared type holding a `Set(K)` or a `Map(K, _)` is invariant in `K`. `FullMap(K, V)` is
+  invariant in `K`, since its key type is its domain and a
+  collection's domain is its data. Two `FullMap`s over one key type relate key by key:
+  `FullMap(K, V₁)` is a subtype of `FullMap(K, V₂)` when, at every key `k`, `V₁` at `k` is a
+  subtype of `V₂` at `k`.
 
 General contextual parameters for equality and ordering belong to the planned operation
 interface, not the compiler's implemented arithmetic trait tables.
