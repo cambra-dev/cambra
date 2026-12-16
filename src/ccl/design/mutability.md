@@ -981,8 +981,9 @@ The writer composes fired assignments in source order. A later replacement
 supersedes earlier changes below it. A later read of a written variable in the
 same block makes the walk build that variable's updated value in the body instead.
 
-The writer applies the changes to the captured variable before proposing
-a replacement or computing the changed map entries.
+For a map with entry validation the writer applies each change to its observed
+binding and proposes only changed entries. For other projected writes it applies
+the changes to the whole variable before proposing a replacement.
 
 The decision carries the evaluated keys in its `entry_accesses` field. Each retry evaluates
 the decision against its own snapshot and carries that attempt's keys into the proposal.

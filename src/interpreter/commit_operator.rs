@@ -197,38 +197,12 @@ impl EntryAccesses {
     fn project(
         &self,
         writes: &mut HashMap<Value, Value>,
-        mut snapshot: impl FnMut(&Value) -> Value,
+        mut decision: EntryDecision,
+        snapshot: impl Fn(&Value) -> Value,
+        lookup: impl Fn(&Value, &Value) -> Option<Value>,
     ) -> EntryDecision {
-        let mut decision = EntryDecision::default();
-        for key in self
-            .reads
-            .keys()
-            .chain(self.writes.keys().filter(|k| !self.reads.contains_key(*k)))
-        {
-            let edit = if let Some(keys) = self.writes.get(key)
-                && let Some(value) = writes.remove(key)
-            {
-                Some((keys, value))
-            } else {
-                None
-            };
-            if edit.is_none() && !self.reads.contains_key(key) {
-                continue;
-            }
-            let original = snapshot(key);
-            if let Some(reads) = self.reads.get(key) {
-                let mut observed = Vec::new();
-                for entry in reads
-                    .iter()
-                    .chain(edit.iter().flat_map(|(keys, _)| keys.iter()))
-                {
-                    if !observed.iter().any(|(k, _)| k == entry) {
-                        observed.push((entry.clone(), map_entry(&original, entry).cloned()));
-                    }
-                }
-                decision.observed.insert(key.clone(), observed);
-            }
-            if let Some((keys, candidate)) = edit {
+        for (key, keys) in &self.writes {
+            if let Some(candidate) = writes.remove(key) {
                 let restrict = |mut map: Value| {
                     let Value::Function(entries) = &mut map else {
                         unreachable!("planned entries belong to maps")
@@ -236,15 +210,43 @@ impl EntryAccesses {
                     entries.retain(|pair| keys.contains(&pair.input));
                     map
                 };
-                let StoreChange::Entries(changes) =
-                    StoreChange::between_entries(&restrict(original), restrict(candidate), keys)
-                else {
+                let StoreChange::Entries(edits) = StoreChange::between_entries(
+                    &restrict(snapshot(key)),
+                    restrict(candidate),
+                    keys,
+                ) else {
                     unreachable!("a planned map write yields entry edits")
                 };
-                decision.edits.insert(key.clone(), changes);
+                decision.edits.insert(key.clone(), edits);
             }
         }
+        for (key, reads) in &self.reads {
+            let mut observed = Vec::new();
+            // A fired map validates all candidates, including unfired branches.
+            let candidates = self
+                .writes
+                .get(key)
+                .filter(|_| decision.edits.contains_key(key));
+            for entry in reads.iter().chain(candidates.into_iter().flatten()) {
+                if !observed.iter().any(|(k, _)| k == entry) {
+                    observed.push((entry.clone(), lookup(key, entry)));
+                }
+            }
+            decision.observed.insert(key.clone(), observed);
+        }
+
         decision
+    }
+
+    #[cfg(test)]
+    fn project_values(
+        &self,
+        writes: &mut HashMap<Value, Value>,
+        snapshot: impl Fn(&Value) -> Value,
+    ) -> EntryDecision {
+        self.project(writes, EntryDecision::default(), &snapshot, |key, entry| {
+            map_entry(&snapshot(key), entry).cloned()
+        })
     }
 }
 
@@ -595,7 +597,7 @@ impl CommitEngine {
                 keys.push(k.clone());
             }
         }
-        let entries = plan.project(&mut p.writes, |key| {
+        let entries = plan.project_values(&mut p.writes, |key| {
             p.reads
                 .get(key)
                 .cloned()
@@ -7400,13 +7402,29 @@ impl TransactWriterProducer {
         );
         let entry_accesses = decision.entry_accesses.map(|plan| {
             let (plan, originals) = EntryAccesses::from_value(plan);
+            let mut direct = EntryDecision::default();
+            let lookup = |key: &Value, entry: &Value| map_entry(&originals[key], entry).cloned();
             for (key, change) in decision.changes {
-                let value = change
-                    .apply(Some(originals[&key].clone()))
-                    .expect("the entry plan supplies the projected base");
-                writes.insert(key, value);
+                let Change::Entries(edits) = change else {
+                    unreachable!("only a planned map edit omits its whole base")
+                };
+                let mut actual = Vec::new();
+                for (entry, change) in edits {
+                    assert!(
+                        plan.writes[&key].contains(&entry),
+                        "each fired entry belongs to the planned write set"
+                    );
+                    let prior = lookup(&key, &entry);
+                    let value = change
+                        .apply(prior.clone())
+                        .expect("the observed binding supplies the entry base");
+                    if prior.as_ref() != Some(&value) {
+                        actual.push((entry, Some(value)));
+                    }
+                }
+                direct.edits.insert(key, actual);
             }
-            let decision = plan.project(&mut writes, |key| originals[key].clone());
+            let decision = plan.project(&mut writes, direct, |key| originals[key].clone(), lookup);
             decision.into_value(&self.entry_extents, &plan.writes)
         });
         InFlightProposal {
@@ -8391,7 +8409,22 @@ mod tests {
         };
         let mut writes =
             HashMap::from([(map.clone(), int_map(&[(1, 10), (2, 20), (3, 30), (5, 50)]))]);
-        let decision = access.project(&mut writes, |_| original.clone());
+        let whole = access.project_values(&mut writes, |_| original.clone());
+        let direct = EntryDecision {
+            edits: HashMap::from([(map.clone(), vec![(int(5), Some(int(50)))])]),
+            ..EntryDecision::default()
+        };
+        let decision = access.project(
+            &mut writes,
+            direct,
+            |_| panic!("direct entry validation must not request the whole map"),
+            |key, entry| {
+                assert_eq!(key, &map);
+                map_entry(&original, entry).cloned()
+            },
+        );
+        assert_eq!(decision.observed, whole.observed);
+        assert_eq!(decision.edits, whole.edits);
         assert!(
             writes.is_empty(),
             "an entry proposal carries no map replacement"

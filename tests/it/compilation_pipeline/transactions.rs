@@ -9528,6 +9528,95 @@ fn direct_path_conditional_reply_sees_the_executed_write() {
 }
 
 #[test]
+fn direct_path_live_keys_are_evaluated_per_event_before_source_close() {
+    let code = indoc! {r#"
+        def or_zero(o: Option(Int)) => Int:
+            match o:
+                case Option::some(v): v
+                case Option::none: 0
+        counts: Cell(Map(Int, Int)) := empty_map()
+        replies: Feed(_)
+        for idx in source1():
+            with begin():
+                next_count = or_zero(counts[idx]) + 1
+                counts[idx] := next_count
+                replies << next_count
+        replies
+    "#};
+    let mut ctx = GlobalContext::default();
+    let src = TestDataSource::new(
+        "source1",
+        Type::Base(BaseType::Int),
+        Extent::Base(BaseType::Int),
+    );
+    ctx.register_source(src.clone());
+    let loaded = LoadedProgram::test(code);
+    let compiled = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    fn contains_packet(e: &cambra::ccl::Expr) -> bool {
+        if let cambra::ccl::TypedExprNode::Transact { writers, .. } = &e.node {
+            for w in writers {
+                let Some(Type::Record(fields)) = w.body.ty.codomain() else {
+                    continue;
+                };
+                let accesses = fields
+                    .iter()
+                    .find(|(k, _)| *k == cambra::ccl::F_ENTRY_ACCESSES)
+                    .map(|(_, ty)| ty);
+                if planned_map_entries(accesses, "writes", "counts") != Some(1) {
+                    continue;
+                }
+                for (key, t) in fields {
+                    if key == cambra::ccl::F_WRITES
+                        && let Type::Record(slots) = t
+                        && slots.iter().any(|(_, ty)| matches!(ty, Type::Tuple(_)))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        e.any_child(contains_packet)
+    }
+    assert!(
+        contains_packet(&compiled.ast),
+        "the live write actually uses a direct assignment packet"
+    );
+    let mut runner = crate::it::serving::ProgramRunner::new(compiled);
+    for (i, key) in [2, 9, 2].into_iter().enumerate() {
+        let pos = Value::UInt(i as u64);
+        {
+            let mut input = src.write().unwrap_or_else(PoisonError::into_inner);
+            input.add_data(&[(pos.clone(), Value::int(key))]);
+            input.set_yield_predicate(Predicate::at_or_below(pos));
+        }
+        let mut tile = runner.run();
+        tile.compact();
+        assert!(
+            !tile.is_terminal(),
+            "an open input may still supply requests"
+        );
+        let Tile::DataFunction {
+            domain, codomain, ..
+        } = &tile
+        else {
+            panic!("replies are keyed by request")
+        };
+        let row = (0..domain.len())
+            .find(|&j| domain.index_at(j) == Value::UInt(i as u64))
+            .expect("each request receives a reply before the next arrives");
+        assert_eq!(
+            codomain.index_at(row),
+            Value::int([1, 1, 2][i]),
+            "only earlier occurrences of this map key contribute"
+        );
+    }
+    src.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set_yield_predicate(Predicate::True);
+    assert!(runner.run().is_terminal());
+}
+
+#[test]
 fn direct_path_root_replacement_discards_earlier_assignments() {
     check_scalar(
         indoc! {r#"
@@ -9539,5 +9628,20 @@ fn direct_path_root_replacement_discards_earlier_assignments() {
         sum(await_final(m))
     "#},
         Value::int(7),
+    );
+}
+
+#[test]
+fn direct_path_idle_assignment_leaves_the_map_unchanged() {
+    check_scalar(
+        indoc! {r#"
+        m: Cell(Map(Int, Int)) := box(map([(1, 8)]))
+        for x in [1, 2]:
+            with begin():
+                if x > 2:
+                    m[1] := x
+        sum(await_final(m))
+    "#},
+        Value::int(8),
     );
 }
