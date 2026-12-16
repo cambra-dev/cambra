@@ -10,7 +10,8 @@
 # Other sessions write to the same jj repo concurrently, so "the default working copy was not
 # touched" is checked through the op log rather than by comparing before/after state: every
 # operation this test issued must either carry --ignore-working-copy or target the scout
-# directory.
+# directory. The exception is `workspace add`, which jj cannot run with --ignore-working-copy; it
+# snapshots the default workspace only.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -46,8 +47,8 @@ base="$("${JJ[@]}" log -r 'main@origin' --no-graph -T 'commit_id')"
 got_dir="$("${WSH}" add scout 2> /dev/null)"
 
 check "add prints the workspace dir" test "${got_dir}" = "${DIR}"
-check "workspace simplify-scout is registered" \
-  bash -c "\"\$@\" workspace list -T 'name ++ \"\n\"' | grep -qx simplify-scout" _ "${JJ[@]}"
+listed="$("${JJ[@]}" workspace list -T 'name ++ "\n"')"
+check "workspace simplify-scout is registered" grep -qx simplify-scout <<< "${listed}"
 
 parents="$("${JJ[@]}" log -r 'parents(simplify-scout@)' --no-graph -T 'commit_id ++ "\n"')"
 check "scout @ has exactly one parent, main@origin (${base:0:12})" test "${parents}" = "${base}"
