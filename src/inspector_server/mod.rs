@@ -27,7 +27,7 @@
 //! # The frontend is a sibling directory, not a crate
 //!
 //! `web/` is the TypeScript frontend and its build; the bundle
-//! it produces is embedded by [`serve`]. It is a JS project rather than a
+//! it produces is embedded by [`mod@serve`]. It is a JS project rather than a
 //! workspace member because the Rust half of the inspector is this module.
 
 pub mod live;
@@ -44,7 +44,7 @@ use crate::inspector_model::InspectedProgram;
 /// Build the `/api/snapshot` payload for a compiled program and serialize it to
 /// a JSON string.
 ///
-/// This is the build-then-serialize entry [`serve`] calls per
+/// This is the build-then-serialize entry [`serve()`] calls per
 /// request. `name` becomes the payload's `source.name` (the program's display
 /// name). Serialization is infallible for this payload (it is plain data — no
 /// maps with non-string keys, no custom errors), so a failure is a bug; we

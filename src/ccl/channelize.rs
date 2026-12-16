@@ -273,7 +273,7 @@ impl DeferError {
 /// arm patterns for the next pass to convert at its own consumption point.
 ///
 /// The `Case`'s own type carries across the swap: a `Feed` types as `Unit`
-/// ([`crate::ccl::infer::emit`], the `Feed` rule), so replacing one with `unit` leaves
+/// (`ccl::infer`'s `emit` module, the `Feed` rule), so replacing one with `unit` leaves
 /// every arm at the type the `Case` already has.
 ///
 /// Takes the body by value. The caller drops it, and a duplicate ([`Duplicate::duplicate`])

@@ -3819,7 +3819,7 @@ fn use_instance_function(expr: &mut Expr, instance: &TraitInstance, ctx: &mut Co
 /// specializes here.
 ///
 /// This can't delegate the type-walk to
-/// [`walk_refined_predicates_mut`]: its per-predicate transform is
+/// [`walk_refined_predicates_mut`](crate::ccl::ccl_utils::walk_refined_predicates_mut): its per-predicate transform is
 /// `coalesce_node`, which needs `&mut CoalesceCtx` — and the memo lives *in*
 /// that ctx, so the combinator's `&mut PredMemo` and the transform's `&mut ctx`
 /// would alias. Pulling the memo out would force it through `coalesce_node`'s

@@ -1750,7 +1750,7 @@ const PROVENANCE_ENV: &str = "CAMBRA_PROVENANCE";
 /// Names the [`ProvenanceAudit`] span to open, e.g. `full`.
 const PROVENANCE_AUDIT_ENV: &str = "CAMBRA_PROVENANCE_AUDIT";
 
-/// Gates [`MaterializedPanes::gated_pane_pairs`]'s leak classes on **every**
+/// Gates [`MaterializedPanes::gated_pane_pairs`](crate::ccl::panes::MaterializedPanes::gated_pane_pairs)'s leak classes on **every**
 /// compile, making the gate's corpus whatever the caller compiles: on by default in a debug
 /// test build, off there with `=0`, and on in any other build with `=1`.
 const PROVENANCE_GATE_ENV: &str = "CAMBRA_PROVENANCE_GATE";

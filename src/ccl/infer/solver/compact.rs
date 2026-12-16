@@ -1235,7 +1235,7 @@ pub struct CompactType {
 
 /// Call `f` on every position directly under `ct`, with its polarity: fields and
 /// payloads as `ct`, a function's domain and its binders' kinds opposite, its codomain
-/// as `ct`, a history's parts as `ct` (the polarities [`super::simplify_type`] reads).
+/// as `ct`, a history's parts as `ct` (the polarities [`super::simplify_type::simplify_type`] reads).
 /// Stops at the first `None`.
 pub(super) fn for_each_child(
     ct: &mut CompactType,
@@ -3489,7 +3489,7 @@ fn kind_at(
     }
 }
 
-/// A [`TypeKind`] as a [`CompactTypeKind`]: every type it carries decomposed into the
+/// A [`TypeKind`](crate::ccl::ty::TypeKind) as a [`CompactTypeKind`]: every type it carries decomposed into the
 /// lattice, the kind itself crossing as itself. The one conversion, so a kind reaching the
 /// carrier as a Σ's witness and one reaching it as a *kinding constraint* on a free
 /// witness become the same thing — which is what lets binding read either.

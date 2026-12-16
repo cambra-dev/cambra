@@ -512,8 +512,7 @@ pub(super) trait Typing: crate::ccl::infer_var::TelescopeWalk + Sized {
         0
     }
 
-    /// Settle the links minted since `start` was [`pending_effect_links`]
-    /// (Self::pending_effect_links), a definition of type `scheme` generalizing: one whose
+    /// Settle the links minted since `start` was [`pending_effect_links`](Self::pending_effect_links), a definition of type `scheme` generalizing: one whose
     /// obligation is answered is settled, one whose obligation the scheme carries is left to
     /// each use as a member of the requirement the scheme states, and any other takes what
     /// every instance still answering it does.

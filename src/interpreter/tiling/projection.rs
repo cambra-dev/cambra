@@ -1124,7 +1124,7 @@ fn guard_beneath_keys(guard: &TileGuard, keys: &Predicate, depth: usize) -> Tile
 }
 
 /// The shape of the collection levels, record fields and variant arms `guards` name, as a tiling
-/// whose extents are placeholders, for a difference that reads leaves ([`Leaves`]) where no tiling
+/// whose extents are placeholders, for a difference that names part of some values ([`Projection::names_part_of_values`]) where no tiling
 /// is at hand. A record guard closed over its tiling lists every field, so the fields read off one
 /// are the record's. `None` where two guards disagree on the shape at some step.
 pub(crate) fn skeleton(guards: &[&TileGuard]) -> Option<Tiling> {

@@ -157,7 +157,7 @@ impl Branch {
     /// only strong owners of this version's sink consumers: an operator the next
     /// version carries forward reaches them only through a weak handle, so once
     /// they are dropped it wakes nothing, and a pull already queued finds no
-    /// producer ([`SinkConsumer`](crate::interpreter::SinkConsumer)).
+    /// producer ([`SinkConsumer`](crate::interpreter::sinks::SinkConsumer)).
     ///
     /// Each sink consumer belongs to exactly one entry, because it is built by
     /// the compilation of one version and branch-and-reload builds the new

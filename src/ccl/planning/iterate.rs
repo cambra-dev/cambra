@@ -714,7 +714,7 @@ fn all_witnesses_realized(
 ///    input, `⊔ᵢ (π̂ᵢ ▷ filter_values ≫ 𝑒ᵢ)`: its legs read the element stream fed to
 ///    the join, so one standing at a site needs an `iterate` over its domain. A `let`
 ///    binding a conditional chosen per row binds that shape.
-/// 3. `Var` references bound to a **collection** ([`FunKind::Data`]) —
+/// 3. `Var` references bound to a **collection** ([`FunKind::Data`](crate::ccl::ty::FunKind::Data)) —
 ///    op-conversion's `Var` arm returns its bound op directly under
 ///    `input=None`, and that bound op was itself iterate-wrapped at its
 ///    let-bind site. A `Var` typed as a compute function has no such wrapping behind it,

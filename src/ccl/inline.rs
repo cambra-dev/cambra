@@ -2101,7 +2101,7 @@ fn is_name_in_function_position(expr: &Expr, name: &Name) -> bool {
 /// copies legitimately differ in inference metadata. A demand the argument entails
 /// without matching it — `Int@6` against `{Int | __elem == 1 + 5}` — goes to the
 /// same semantic fallback the deficit rule uses during inference ([`smt_sub`]), under
-/// the binders in scope at the call ([`Scope`]). An argument A-normalization named reads
+/// the binders in scope at the call ([`BinderScope`]). An argument A-normalization named reads
 /// a binder (`__anf ^+ 2`, where `__anf = 1 ^+ 3`), and only the scope says what it is.
 ///
 /// Both sides have their transparent `let` bindings discharged first

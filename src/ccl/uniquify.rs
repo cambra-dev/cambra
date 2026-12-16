@@ -708,10 +708,10 @@ fn for_each_predicate(ty: &Type, f: &mut impl FnMut(&Refinement)) {
     ty.walk_children(|c| for_each_predicate(c, f));
 }
 
-/// Collect the sorted multiset of every node's [`NodeId`] reachable from
+/// Collect the sorted multiset of every node's [`NodeId`](crate::ccl::provenance::NodeId) reachable from
 /// `expr`, covering every node [`Uniquifier::expr`] visits — the main
-/// expression tree *and* the [`TypedExpr`]s living inside the refinement
-/// predicates of every slot [`TypedExpr::walk_type_slots`] reaches (which
+/// expression tree *and* the [`TypedExpr`](crate::ccl::TypedExpr)s living inside the refinement
+/// predicates of every slot [`TypedExpr::walk_type_slots`](crate::ccl::TypedExpr::walk_type_slots) reaches (which
 /// uniquify rebuilds in place). Sorting makes the
 /// result order-independent so the before/after comparison checks set identity
 /// with 1:1 multiplicity, not traversal order.

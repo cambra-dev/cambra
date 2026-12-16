@@ -890,7 +890,7 @@ impl Qualifier {
 
     /// `decl`, a nominal type of the module this reaches, as the instance this
     /// reaches: its implicit arguments are the types the run or shared import gives
-    /// its module's type parameters ([`NominalDecl::substituted`]).
+    /// its module's type parameters ([`NominalDecl::substituted`](crate::ccl::nominal::NominalDecl::substituted)).
     pub(in crate::ccl::lower) fn instance(
         &self,
         decl: &Rc<crate::ccl::nominal::NominalDecl>,

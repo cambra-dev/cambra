@@ -518,7 +518,7 @@ pub struct LoweringContext {
     /// Sink bindings discovered during lowering, keyed by the CCL `Let`-binding name
     /// that holds the deferred responses computation (e.g. `"responses"`).  Each entry
     /// pairs the binding name with the [`DataSink`] that should receive the computed
-    /// tiles (e.g. [`HttpServerSharedState`]).  Drained by
+    /// tiles (e.g. [`HttpServerSharedState`](crate::interpreter::http_server::HttpServerSharedState)).  Drained by
     /// [`take_sink_bindings`](Self::take_sink_bindings) after `lower_program` returns.
     ///
     /// `pub(super)` so the statement submodule can inspect it when deciding

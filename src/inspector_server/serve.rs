@@ -155,9 +155,8 @@ fn build_bodies(program: &LoadedProgram) -> Bodies {
     }
 }
 
-/// The `{"diagnostics":[...]}` body — the same envelope the standalone
-/// [`diagnose_json`](crate::diagnose_json) entry produces, built here directly
-/// from the diagnostics we already hold (no recompile).
+/// The `{"diagnostics":[...]}` body, built directly from the diagnostics we already hold
+/// (no recompile).
 fn diagnostics_body(diagnostics: &[Diagnostic]) -> String {
     serde_json::to_string(&serde_json::json!({ "diagnostics": diagnostics }))
         .expect("diagnostics payload serializes")

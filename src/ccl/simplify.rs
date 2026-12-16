@@ -128,8 +128,8 @@ pub fn simplify(mut expr: Expr) -> Expr {
     // One [`PredMemo`] per `simplify_once` tree-walk (fresh each iteration, since
     // the previous iteration's rebuilds are this one's origins): every
     // occurrence of a shared predicate `Rc` in the tree simplifies once and
-    // stays shared. A fresh memo *per node* (the previous shape) re-shared only
-    // within a node and split the sharing across the tree.
+    // stays shared. A memo per node would re-share only within a node and split
+    // the sharing across the tree.
     loop {
         let memo = PredMemo::new();
         if !simplify_once(&mut expr, &memo).0 {
@@ -1855,7 +1855,7 @@ fn try_product_eta(expr: &mut Expr) -> bool {
 ///
 /// Distributes a zip composition across another zip, but only when the left side
 /// is itself a zip and the right-side arms will simplify nicely after the composition.
-/// This latter property is called "simplifying" here and is defined in the `arm_is_simplifying` helper.
+/// This latter property is called "simplifying" here and is defined in the nested `is_simplifying` helper.
 ///
 /// After this rule is applied, product_beta will be able to perform further simplification.
 ///
@@ -2138,12 +2138,12 @@ fn restate_behind(f: &mut Expr, curry_ty: &Type) -> Restated {
 /// Flatten a [`TypedExprNode::Compose`] whose elements contain nested
 /// `Compose` nodes, expanding them into a single flat list.
 ///
-/// Called bottom-up by [`flatten_all`] after CCC simplification. The CCC
-/// rules produce new two-element `Compose` nodes via [`compose`]; if any of
-/// their arguments were already `Compose` nodes, the result is a nested
-/// `Compose` that this function normalizes. A morphism's type names no binder of another
-/// (`src/ccl/design/ir.md`, "Every stored type is well-scoped"), so splicing a chain in
-/// changes no type.
+/// One of [`apply_simplification_rules`]' always-safe rules, which [`simplify_once`] applies to
+/// each node after simplifying its children. Other rules build new `Compose` nodes via
+/// [`Expr::compose`]; if any of their elements were already `Compose` nodes, the result is a
+/// nested `Compose` that this function normalizes. A morphism's type names no binder of another
+/// (`src/ccl/design/ir.md`, "Every stored type is well-scoped"), so splicing a chain in changes no
+/// type.
 fn try_flatten_compose(expr: &mut Expr) -> bool {
     let TypedExprNode::Compose(elts) = &expr.node else {
         return false;

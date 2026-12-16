@@ -27,7 +27,7 @@
 //! applying it at the pair's `.1`, and that source re-viewed at its own domain,
 //! `map_domain(𝑠)`, is `𝐾`. A type cannot stand in for it in general: a list literal's
 //! domain is an index range, which `extent_of` reads straight off as a bound
-//! [`IterateExtent`] can enumerate, but a map's is the membership refinement
+//! [`IterateExtent`](crate::interpreter::tile_operators::IterateExtent) can enumerate, but a map's is the membership refinement
 //! `{𝐾 | 𝑘 ▷ (𝑚 ▷ collection_contains)}`, whose keys are in the data.
 //!
 //! **A body that never applies the inner source leaves nothing to name.** `sum([r for v in

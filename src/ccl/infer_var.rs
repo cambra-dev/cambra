@@ -67,7 +67,7 @@ static INFER_VAR_COUNTER: AtomicU32 = AtomicU32::new(0);
 
 /// Allocate a fresh, globally-unique [`InferVarId`].
 ///
-/// Called by [`Type::infer`] (test helper) and
+/// Called by `Type::infer` (test helper) and
 /// [`crate::ccl::infer::solver::coalesce`] (which mints fresh ids for
 /// any inference variable that survives simplification).
 pub(crate) fn fresh_infer_var_id() -> InferVarId {

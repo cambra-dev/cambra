@@ -16,7 +16,7 @@
 //! That link is the node's provenance across the phase.
 //!
 //! The link is a [`ProvenanceMap<NodeId, NodeId>`] folded at the pane boundary by
-//! [`collapse`](crate::ccl::provenance::collapse) — one per adjacent pane pair,
+//! [`fold`](crate::ccl::provenance::fold) — one per adjacent pane pair,
 //! materialized on [`CompiledProgram`](crate::ccl::context::CompiledProgram) via
 //! `materialize_panes`. The wire ships it verbatim, so a surviving node's
 //! cross-pane link is a `[id, id]` self-edge and a genuine identity change
