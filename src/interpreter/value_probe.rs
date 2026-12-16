@@ -784,19 +784,15 @@ fn write_fields(
     out.write_str(")")
 }
 
-/// Field `name` of `record` at row `i`. A field absent at some rows holds the
-/// other rows' cells in order, so row `i` sits at `i` less the absent rows
-/// below it.
+/// Field `name` of `record` at row `i`, `<absent>` where the field holds no cell there.
 fn write_field(record: &Tile, name: &str, i: usize, out: &mut Bounded) -> fmt::Result {
     let Tile::Record { fields, absent } = record else {
         unreachable!("a field is read off a record, got {record:?}")
     };
-    let absent = absent.get(name);
-    if absent.is_some_and(|rows| rows.contains(i)) {
-        return out.write_str("<absent>");
+    match crate::interpreter::tiling::field_slot(absent.get(name), i) {
+        Some(slot) => write_position(&fields[name], slot, out),
+        None => out.write_str("<absent>"),
     }
-    let below = absent.map_or(0, |rows| rows.iter().take_while(|&row| row < i).count());
-    write_position(&fields[name], i - below, out)
 }
 
 /// A store's keys, sorted: its state is a `HashMap`, whose iteration order

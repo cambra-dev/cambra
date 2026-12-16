@@ -305,7 +305,7 @@ fn fields_arrived(tile: &Tile) -> bool {
         Tile::Record { fields, absent } => {
             // A cell released from a field is absent there, not missing (`Tile::Record`).
             let rows = |name: &SmolStr, field: &Tile| {
-                field.rows() + absent.get(name).map_or(0, BitSet::len)
+                crate::interpreter::tiling::field_record_rows(absent.get(name), field.rows())
             };
             let missing = fields.iter().any(|(name, field)| rows(name, field) == 0);
             let present = fields.iter().any(|(name, field)| rows(name, field) > 0);
