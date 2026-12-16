@@ -637,12 +637,8 @@ impl ZipProducer {
                 // column), filter every tile down to it, and only then build
                 // the combined codomain record.
                 //
-                // We separately intersect the inputs' `domain_predicate`s for
-                // the *output* tile's predicate — that's purely forward-
-                // looking finality, not what governs which rows to keep,
-                // because a non-terminal input (e.g. an incremental data
-                // source) carries `domain_predicate: False` alongside
-                // fully-valid concrete rows.
+                // Presence decides which rows to keep. Completion decides what the pair
+                // can promise about them, even after their values have been released.
                 let (presence, arm_keys) = if let Some(rows) = flat_rows {
                     (rows.paired, rows.arm_keys)
                 } else {
@@ -694,6 +690,9 @@ impl ZipProducer {
                 };
                 let intersect_pred = tiles
                     .iter()
+                    // A held collection can prove a key complete even when the arm's
+                    // outer statement omits it. Forward that evidence to readers of completion_at.
+                    // A scalar arm can give back its cell while the pair is still open.
                     .map(|tile| {
                         if tile.values_at(CurryLevel::new(1)).holds_a_level() {
                             tile.complete_keys()
@@ -715,7 +714,9 @@ impl ZipProducer {
                 let mut standing: Vec<Predicate> = Vec::new();
                 for (arm, mut filtered) in tiles.into_iter().enumerate() {
                     for depth in 1..self.level.index() {
-                        let stated = filtered.values_at(CurryLevel::new(depth)).level_statement();
+                        // What the levels above state counts too: a merge drops a statement
+                        // beneath a path an enclosing level states.
+                        let stated = filtered.completion_at(CurryLevel::new(depth));
                         match standing.get_mut(depth - 1) {
                             Some(meet) => *meet = meet.intersect(&stated),
                             None => standing.push(stated),
@@ -902,13 +903,7 @@ impl ZipProducer {
                     .iter()
                     .any(|i| i.tiling().values_at(self.level).holds_a_level())
                 {
-                    let Tile::DataFunction {
-                        domain_predicate, ..
-                    } = out.values_at(rows_level)
-                    else {
-                        unreachable!("the pair stands beneath a collection")
-                    };
-                    let vouched = paired.union(domain_predicate);
+                    let vouched = paired.union(&out.completion_at(rows_level));
                     qualify_beneath(out.values_at_mut(self.level), &vouched);
                 }
                 out
@@ -3113,6 +3108,48 @@ mod tests {
                 assert!(!complete.contains_path(&[withheld, Value::UInt(9)]));
             }
         }
+    }
+
+    #[test]
+    fn zip_states_a_pair_completed_by_held_collections_only() {
+        let uint = Extent::Base(BaseType::UInt);
+        let collection = |values| Tiling::data_function(uint.clone(), values);
+        let items = collection(Tiling::Scalar(uint.clone()));
+        let arm = |whole: Predicate| -> Box<dyn TileProducer> {
+            let tile = Tile::data_function(
+                Tile::from_uints(vec![0, 1]),
+                Box::new(Tile::grouped(
+                    vec![0, 1],
+                    Tile::from_uints(vec![5, 5]),
+                    Box::new(Tile::from_uints(vec![7, 8])),
+                    Predicate::qualified(whole, Predicate::True),
+                    BitSet::new(),
+                )),
+                Predicate::False,
+                BitSet::new(),
+            );
+            assert!(tile.level_statement().is_false());
+            assert!(tile.complete_keys().contains(&Value::UInt(0)));
+            Box::new(QuietSpy::new(tile, collection(items.clone())).0)
+        };
+        let pair_type = collection(Tiling::Record(
+            [
+                (tuple_field(0), items.clone()),
+                (tuple_field(1), items.clone()),
+            ]
+            .into(),
+        ));
+        let mut zip = ZipProducer {
+            base: ProducerBase::unowned(ZipProducer::alloc_id(), &pair_type),
+            names: vec![tuple_field(0), tuple_field(1)],
+            inputs: vec![arm(Predicate::True), arm(Predicate::point(Value::UInt(0)))],
+            level: CurryLevel::new(1),
+            state: Mutex::new(ZipState::new(2)),
+        };
+        let out = zip.read_in_pipeline(pair_type.universal_guard());
+        let stated = out.completion_at(CurryLevel::OUTERMOST);
+        assert!(stated.contains(&Value::UInt(0)), "{out:?}");
+        assert!(!stated.contains(&Value::UInt(1)), "{out:?}");
     }
 
     #[test]

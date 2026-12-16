@@ -612,7 +612,8 @@ is that arm tile's level, so it grows as it arrives. A variant with no collectio
 stays a `ColumnValue::Union` column. `Tiling::from_extent` chooses between the two by
 `Extent::holds_a_collection`. A union column emits each row once its payload is complete,
 including its aggregates and record fields. At level zero the whole payload must be terminal;
-under enclosing keys, complete rows emit independently.
+under enclosing keys, complete rows emit independently. A later pull carrying only a completion
+statement preserves the statement and emits no payload or tag.
 
 `VariantWrap` places its payload, at the level the payload's type names, as the wrapped tag's arm
 over every row. Every other arm is present and empty, so the union is total over its tags.
@@ -1025,21 +1026,32 @@ of a record field, has not arrived. The selector states only the rows it holds: 
 arrives is the input's statement of its keys, so over an outer live source the selected collection
 stays open until that source's rows are complete.
 
-A level's statement need not name every complete path it holds. A held path is also complete where
-its value is complete (`Tile::rows_complete`), whether or not any statement names it. A scalar is
-complete once held, an accumulator once terminal, and a store once its domain is closed. A record
-row is complete once every field has arrived and is complete, including fields that completed in
-separate deliveries. A collection value is complete once its level states every key beneath the
-path, apart from held keys whose values are complete. Unless its keys follow the level beneath
+A held path is complete where its value is complete (`Tile::rows_complete`). A scalar is complete
+once held, an accumulator once terminal, and a store once its domain is closed. A record row is
+complete once every field has arrived and is complete, including fields that completed in separate
+deliveries. A collection value is complete once its level states every key beneath the path, apart
+from held keys whose values are complete. Unless its keys follow the level beneath
 ([Keys that follow the level beneath](#keys-that-follow-the-level-beneath)), a statement at a deeper
 level does not complete it: the collection can still gain a key whose group is empty. The release
 guard does not decide completeness. It names a value whole once everything beneath it is
 releasable ([Guard normalization](#guard-normalization)), and a releasable value can still grow.
-`Tile::complete_paths_at` reads both sources at a level: the paths `completion_at` states, and the
-held paths whose values are complete. `Tile::complete_keys` is its answer at the outermost level,
-and `Tile::complete_key_set` answers the same question there one key at a time. An operator
-deciding whether a held key is complete reads one of the two rather than the statement alone, as
-`MapResult` does through `complete_key_set` to settle an argument.
+
+A consumer asks `Tile::complete_paths_at` for the union of stated paths and held paths whose
+values are complete. `complete_keys` gives the outermost predicate, and `complete_key_set`
+answers the same question one key at a time. `completion_at` reads the explicit statements,
+including statements inherited from enclosing levels.
+
+When an operator places a collection-valued payload beneath keys, `replace_values_at` records
+the paths the new payload completes. A merge records that evidence on the incoming delivery.
+A row can also become complete through the combination of two deliveries. On ordinary tiles
+the values carry that evidence until `remove_guarded` records it before release, including
+inside record fields and variant arms.
+
+Memo records completion of collection-valued rows during append, while it holds the cache
+write lock. When an item closes a collection field, the other fields already held can finish
+the record. A statement alone can do the same. A reader of the whole row can therefore use
+`completion_at` immediately. Releasing cached values preserves those statements without
+walking the cache again to discover them.
 
 ## The notification contract
 

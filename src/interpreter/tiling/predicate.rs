@@ -762,8 +762,14 @@ impl Predicate {
             | (_, Predicate::Record(RecordPredicate::Indexed(trie))) => {
                 trie.apply(self, other, Op::Minus)
             }
+            // A single point minus an interval set is a membership test.
+            // intervalsets takes quadratic time to subtract many disjoint runs.
             (Predicate::Intervals(a), Predicate::Intervals(b)) => {
-                Predicate::intervals(a.difference(b))
+                match self.single_interval_value() {
+                    Some(key) if holds(b, key) => Predicate::False,
+                    Some(_) => self.clone(),
+                    None => Predicate::intervals(a.difference(b)),
+                }
             }
             // U ∖ Intervals(s): everything not in s — representable as the complement.
             (s, Predicate::Intervals(i)) if s.is_true() => Predicate::intervals(i.complement()),
@@ -1226,8 +1232,7 @@ impl Predicate {
         }
     }
 
-    /// The exact bounds of a single closed UInt interval, including a single key.
-    pub(crate) fn as_uint_range(&self) -> Option<std::ops::RangeInclusive<u64>> {
+    fn closed_interval_bounds(&self) -> Option<(&Value, &Value)> {
         let Self::Intervals(set) = self else {
             return None;
         };
@@ -1235,10 +1240,19 @@ impl Predicate {
             return None;
         };
         let (left, right) = (run.left()?, run.right()?);
-        match (left.value(), right.value()) {
-            (Value::UInt(first), Value::UInt(last)) if left.is_closed() && right.is_closed() => {
-                Some(*first..=*last)
-            }
+        (left.is_closed() && right.is_closed()).then(|| (left.value(), right.value()))
+    }
+
+    /// The only admitted scalar when this is a closed point interval.
+    pub(crate) fn single_interval_value(&self) -> Option<&Value> {
+        let (left, right) = self.closed_interval_bounds()?;
+        (left == right).then_some(left)
+    }
+
+    /// The exact bounds of a single closed UInt interval, including a single key.
+    pub(crate) fn as_uint_range(&self) -> Option<std::ops::RangeInclusive<u64>> {
+        match self.closed_interval_bounds()? {
+            (Value::UInt(first), Value::UInt(last)) => Some(*first..=*last),
             _ => None,
         }
     }
@@ -3931,6 +3945,32 @@ mod tests {
             Predicate::False
         );
         assert_eq!(Predicate::False.minus(&Predicate::True), Predicate::False);
+    }
+
+    #[test]
+    fn minus_single_string_key_respects_open_bounds_and_gaps() {
+        let key = |s: &str| Value::String(s.into());
+        let closed = Predicate::intervals(IntervalSet::new(vec![
+            Interval::closed_open(key("b"), key("d")),
+            Interval::open_closed(key("f"), key("h")),
+        ]));
+        for s in ["b", "c", "g", "h"] {
+            assert_eq!(Predicate::point(key(s)).minus(&closed), Predicate::False);
+        }
+        for s in ["a", "d", "e", "f", "i"] {
+            let point = Predicate::point(key(s));
+            assert_eq!(point.minus(&closed), point);
+        }
+    }
+
+    #[test]
+    fn minus_closed_parents_keeps_only_the_new_memo_path() {
+        let parents =
+            Predicate::from_column_value(&Tile::from_uints((0..256).step_by(2).collect()));
+        let path = |parent| Predicate::qualified(only(parent), only(7));
+        let closed = parents.descend(1);
+        assert!(path(254).minus(&closed).is_false());
+        assert_eq!(path(253).minus(&closed), path(253));
     }
 
     #[test]
