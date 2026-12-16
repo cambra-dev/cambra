@@ -9209,3 +9209,22 @@ fn an_array_cell_commits_whole() {
         [(0, 7), (1, 9)]
     );
 }
+
+#[test]
+fn direct_path_conditional_read_after_write() {
+    check_scalar(
+        indoc! {r#"
+        m: Cell(Map(Int, Int)) := empty_map()
+        result: Cell(Int) := 0
+        for x in [2, 3]:
+            with begin():
+                if x < 3:
+                    m[1] := x + 1
+                else:
+                    m[2] := x + 1
+                result := sum(m)
+        await_final(result)
+    "#},
+        Value::int(7),
+    );
+}
