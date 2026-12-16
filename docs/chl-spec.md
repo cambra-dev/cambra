@@ -4501,6 +4501,7 @@ trait requirement names one as it names these, which `std` declares and the prel
 | `Equatable` | `==`, `!=`, `in`, `not in` | 2 | none | none | `Int`, `UInt`, `String`, `Bool`, and a tuple or record whose fields are `Equatable` |
 | `Orderable` | `<`, `<=`, `>`, `>=`, `max`, `min` | 2 | none | none | `Int`, `UInt`, `String`, `Bool`, and a tuple whose components are `Orderable` |
 | `Iterable` | `for`-in, a comprehension's `for` clause | 1 | `Elements` | `elements` | every collection, as its own `Elements` |
+| `Indexable` | none | 1 | `Values` | `values` | every collection, as its own `Values` |
 
 `max` and `min` place `Orderable(T, T)` on their element type `T`. A binary trait is satisfied by
 two operands of one listed type. A tuple or record satisfies `Equatable` only against the same
@@ -4583,6 +4584,15 @@ instance ([Equality and order](#equality-and-order)).
 > ([6.3 Direction: collection types [Decided]](#63-direction-collection-types-decided)). Each
 > instance's `Elements` yields what [4.6 `for` — iteration](#46-for--iteration) lists for its
 > type.
+
+> **Direction [Decided] — subscripts read `Indexable`.** `Indexable(C)` associates the
+> key-to-value function of a collection of type `C` as `Values`, and `values` returns it. A
+> subscript `c[k]` reads `summon(Indexable(_))::values(c)` at `k`, so a nominal type with an
+> `Indexable` instance can be subscripted. Subscripts do not read the trait yet, and a program
+> reaches `values` only by calling it. For a structural collection, `Values` and `Iterable`'s
+> `Elements` are the same type, the collection itself. A nominal type's instances choose them
+> separately: `Elements` is the collection a loop walks, and `Values` is the function a
+> subscript reads.
 
 > **Direction [Open] — a nominal `Elements`.** An instance's `Elements` may be a nominal type
 > with an `Iterable` instance of its own, and a loop walks through instances until it reaches a
@@ -7178,7 +7188,8 @@ and values that the compiler supplies by path. Only `std` declares builtin trait
 
 - **A `@Builtin` trait** holds of types beyond its instances: `Equatable` of a product whose
   components are `Equatable`, `Orderable` of a tuple whose components are `Orderable`, and
-  `Iterable` of every structural collection, as its own `Elements`.
+  `Iterable` of every structural collection, as its own `Elements`, and `Indexable` as its
+  own `Values`.
 - **A `@Builtin` instance** is for base types, and runs a primitive for each function its trait
   declares: `@Builtin instance Addable(String, String)` concatenates. Its block defines the
   trait's associated types and no function. An instance of a trait that declares no function

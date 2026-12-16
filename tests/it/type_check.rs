@@ -3665,7 +3665,8 @@ fn arms_passed_as_parameters_are_reported_with_their_own_domains() {
 
 /// Consumed arms under one filter are one domain, and join: written inline, bound by `let`, or
 /// passed as a definition's parameters. Each comprehension over `xs` reads one shared
-/// A-normalization temp, so the two filters are one predicate.
+/// A-normalization temp, so the two filters are one predicate. Two `Indexable::values` reads of
+/// `xs` share one temp in the same way.
 #[rstest]
 #[case::inline(indoc! {"
     xs = [1, 2, 3]
@@ -3684,6 +3685,13 @@ fn arms_passed_as_parameters_are_reported_with_their_own_domains() {
         sum(a if c else b)
     xs = [1, 2, 3]
     f(1 > 0, [x for x in xs if x > 1], [x for x in xs if x > 1])
+"})]
+#[case::values(indoc! {"
+    xs = [1, 2, 3]
+    c = 1 > 0
+    a = [x for x in summon(Indexable(_))::values(xs) if x > 1]
+    b = [x for x in summon(Indexable(_))::values(xs) if x > 1]
+    sum(a if c else b)
 "})]
 fn consumed_arms_with_one_filter_join(#[case] code: &str) {
     assert_eq!(infer_program(code), int());

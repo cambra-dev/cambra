@@ -206,3 +206,13 @@ instance Negatable(Int):
 pub trait Iterable(C):
     Elements <: _ |=> _
     def elements(c: C) => Elements
+
+
+# --- Indexing ----------------------------------------------------------------------------------
+
+# `values(c)` returns the key-to-value function of `c`. A structural collection returns itself,
+# and a nominal type returns what its instance of `Indexable` defines.
+@Builtin
+pub trait Indexable(C):
+    Values <: _ |=> _
+    def values(c: C) => Values

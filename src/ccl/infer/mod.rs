@@ -378,9 +378,8 @@ fn resolve_predicate_types_inside(
     path: &mut Vec<Rc<TypedExpr>>,
 ) {
     fn resolve_expr(solver: &mut Solver, e: &mut TypedExpr, path: &mut Vec<Rc<TypedExpr>>) {
-        // A collection's `elements` call is the identity, which coalescing drops; the message
-        // reads the collection as the program spells it.
-        while let Some(collection) = solve::elements_of_a_collection(e) {
+        // A call the collection rule answers reads as its argument, as coalescing makes it.
+        while let Some(collection) = solve::collection_rule_argument(e) {
             *e = collection;
         }
         if let Ok(resolved) = resolve_var_type(solver, &e.ty) {

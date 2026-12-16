@@ -425,6 +425,17 @@ trait tables. General contextual-parameter/typeclass resolution remains future w
 The suggested re-pairing of an existing keyed domain is a representation plan, not an implemented
 runtime-free conversion API. No surface view constructor should be inferred from these names.
 
+### The `Indexable` trait
+
+`Indexable(C)` associates the key-to-value function of a collection as `Values`.
+`summon(Indexable(_))::values(c)` returns a structural collection unchanged or reads the
+function supplied by a declared instance. The result is a structural collection.
+[The collection rule](type-inference.md#a-collection-is-answered-off-the-table) relates the
+operand to the associated type without resolving it during emission.
+
+Routing subscripts through this trait and typing their presence condition by membership in the
+keys remain planned.
+
 ## Lookup: membership discharge
 
 The proven lookup `c[k]!` lowers as function application. It requires the key type to be below

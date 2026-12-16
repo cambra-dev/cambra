@@ -549,6 +549,7 @@ const BUILTIN_FUNCTIONS: &[(&str, &str, &[usize])] = &[
     ("Exponentiable", "pow", &[0, 1]),
     ("Negatable", "neg", &[0]),
     ("Iterable", "elements", &[0]),
+    ("Indexable", "values", &[0]),
 ];
 
 /// The function of an operator's trait an arithmetic operator calls (`docs/chl-spec.md`,
@@ -4011,8 +4012,8 @@ fn builtin_function(
         ("Multipliable", "mul") => pair(values).map(|(l, r)| binop(BinOp::Mul, l, r))?,
         ("Divisible", "div") => pair(values).map(|(l, r)| binop(BinOp::FloorDiv, l, r))?,
         ("Exponentiable", "pow") => pair(values).map(|(l, r)| binop(BinOp::Pow, l, r))?,
-        // A collection is its own `Elements` (`docs/chl-spec.md`, "Trait requirements").
-        ("Iterable", "elements") => match values {
+        // A structural collection is its own `Elements` and `Values`.
+        ("Iterable", "elements") | ("Indexable", "values") => match values {
             [c @ Value::Collection(_)] => Ok(c.clone()),
             _ => return None,
         },
@@ -4491,6 +4492,22 @@ mod tests {
             v.to_string(),
             "[`out<<(()): 9, `out<<#1(()): 12, `out<<#2(()): 15]"
         );
+    }
+
+    #[test]
+    fn indexable_reads_the_structural_values() {
+        let v = out(indoc! {r#"
+            out = test_sink()
+            type Wrapped = List(Int)
+            instance Indexable(Wrapped):
+                Values = List(Int)
+                def values(c):
+                    c.extract()
+            def total(c):
+                sum(summon(Indexable(_))::values(c))
+            out << total([1, 2, 3]) + total(Wrapped::new(box([4, 5])))
+        "#});
+        assert_eq!(v.to_string(), "[(): 15]");
     }
 
     /// A `for` binder takes a constructor pattern apart, as the compiler does.

@@ -87,12 +87,13 @@ rule.
 ## Missing builtins and statements
 
 The builtin functions are `sum`, `max`, `min`, `groupby`, `set`, `map`, `box`, `empty_map`,
-`int_to_uint`, `await_final`, `begin` and `summon`; any other name is unbound. `Option`
-and the operator traits come from `std` and need no import. `std::http::serve` is the one std
-module a program runs. `std::http` holds the request and response types and the helpers that build
-a response, such as `http::ok_text`, `std::string` the string functions, `std::encoding` the
-encodings, `std::hash` the hashes, `std::math` the integer functions, `std::time` the clock and
-durations, `std::random` random values, and `std::io` standard input and output
+`int_to_uint`, `await_final`, `begin` and `summon`; any other name is unbound. `Option` and the
+operator traits, `Iterable` and `Indexable` come from `std` and need no import. `std::http::serve`
+is the one std module a program runs. `std::http` holds the request and response types and the
+helpers that build a response, such as `http::ok_text`, `std::string` the string functions,
+`std::encoding` the encodings, `std::hash` the hashes, `std::math` the integer functions,
+`std::time` the clock and durations, `std::random` random values, and `std::io` standard input and
+output
 ([9.16 The std root](../../../../docs/chl-spec.md#916-the-std-root)).
 
 | Python habit | CHL | Diagnostic for the habit |
