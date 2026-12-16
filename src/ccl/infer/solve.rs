@@ -13,9 +13,10 @@ use crate::ccl::infer::InferError;
 use crate::ccl::infer::emit::read_through;
 use crate::ccl::infer::solver::barrier::EdgeReport;
 use crate::ccl::infer::solver::coalesce::FailedPosition;
+use crate::ccl::infer::solver::smt::Mint;
 use crate::ccl::infer::solver::traits::{
     Answer, Assoc, Implementation, InstanceBody, InstanceHead, InstanceTable, OperatorCall,
-    Signature, TraitInstance, function_over, replace_params,
+    RecordCopy, Signature, TraitInstance, function_over, replace_params,
 };
 use crate::ccl::infer::solver::{
     CoalesceError, ConstrainCache, FreshenCache, FreshenLevel, SpecKey, coalesce_compact,
@@ -162,6 +163,9 @@ pub(super) struct CoalesceCtx {
     /// the mark and read as surviving, though they die with the clone. Asking each
     /// frame what it is, at the moment it is created, is immune to that.
     discarding: bool,
+    /// The record copy's function the application the walk is at applies, which that
+    /// application reads with its operands ([`read_applied_copy`]) and its own node leaves.
+    applied_copy: Option<NodeId>,
     /// The specializations whose clones the walk is inside, outermost first: each
     /// one's use and the map from its clone's nodes to the definition's. A held
     /// error records them, so an error a use causes inside a clone is reported at the
@@ -1624,6 +1628,7 @@ pub(super) fn coalesce_pass(
         pred_memo: PredMemo::new(),
         coalesced_by_origin: HashMap::new(),
         discarding: false,
+        applied_copy: None,
         specializing: Vec::new(),
         placed: Vec::new(),
         opaque_params_at: Vec::new(),
@@ -2792,6 +2797,7 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
     // Mirror emission's levels: let RHSs and mutable initializers are one level
     // deeper; their bodies return to the enclosing level. This lets
     // `should_generalize` recognize the same generalized lets as emission.
+    let mut applied_copy = None;
     match &mut expr.node {
         TypedExprNode::Comprehension { .. } => {
             unreachable!("a Comprehension reached inference; the comprehension phase eliminates it")
@@ -2807,6 +2813,10 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
         | TypedExprNode::Reading(_)
         | TypedExprNode::Proj(_) => {}
         TypedExprNode::Apply { function, argument } => {
+            applied_copy = copy_answering(function);
+            if applied_copy.is_some() {
+                ctx.applied_copy = Some(function.node_id());
+            }
             coalesce_node(solver, function, level, ctx);
             coalesce_node(solver, argument, level, ctx);
             // A projection requirement does not determine its input's width.
@@ -3569,15 +3579,22 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
         obligation,
         ..
     } = &expr.node
-        && !ctx.discarding
     {
+        let applied = ctx.applied_copy == Some(expr.node_id());
         match obligation.get().map(|o| o.answer()) {
+            // The call applying a copy's function reads the copy ([`read_applied_copy`]).
+            Some(Answer::Record(_)) if applied => {}
+            Some(Answer::Record(copy)) => build_record_copy(solver, expr, copy, ctx),
+            _ if ctx.discarding => {}
             Some(Answer::Instance(instance)) => build_instance_function(solver, expr, &instance),
             _ => ctx.push_error(InferError::UnresolvedTraitFunction {
                 trait_: trait_.to_string(),
                 function: function.to_string(),
             }),
         }
+    }
+    if let Some(copy) = applied_copy {
+        read_applied_copy(solver, expr, copy, ctx);
     }
     if !ctx.discarding {
         run_instance_primitive(expr, &ctx.instances);
@@ -3887,6 +3904,239 @@ fn build_instance_function(solver: &mut Solver, expr: &mut Expr, instance: &Trai
         );
         body.build(solver, &expr.ty)
     };
+    let Expr { node, ty, .. } = built;
+    *expr = Expr::preserve(id, node).with_ty(ty);
+}
+
+/// The receiver's type `𝐴` and the argument's type `𝐵` of a record copy whose function has the
+/// resolved type `function`, `(𝐴, 𝐵) ⇒ 𝐶`. `None` when the type has another shape, as a
+/// definition's own walk leaves it where an operand is the definition's type variable.
+fn copy_operand_types(function: &Type) -> Option<(Type, Type)> {
+    let Type::Fun { domain, .. } = function.peel_refinements() else {
+        return None;
+    };
+    let Type::Tuple(parts) = domain.peel_refinements() else {
+        return None;
+    };
+    let [receiver, argument] = parts.as_slice() else {
+        return None;
+    };
+    let record = |ty: &Type| matches!(ty.peel_refinements(), Type::Record(_));
+    (record(receiver) && record(argument)).then(|| (receiver.clone(), argument.clone()))
+}
+
+/// The copy a call's function makes, when the function is a `TraitFn` the record rule answers.
+fn copy_answering(function: &Expr) -> Option<RecordCopy> {
+    let TypedExprNode::TraitFn { obligation, .. } = &function.node else {
+        return None;
+    };
+    match obligation.get()?.answer() {
+        Answer::Record(copy) => Some(copy),
+        _ => None,
+    }
+}
+
+/// Replace the call `args(𝑟, 𝑠) ▷ 𝑓`, whose function the record rule answers with `copy`, with
+/// the record it makes, `(𝑙: 𝑠.𝑙, …, 𝑚: 𝑟.𝑚, …)`, at the call's type
+/// ([`copy_as_record`](crate::ccl::ccl_utils::copy_as_record)), and check a replacing copy
+/// against its receiver's type ([`check_replacing_copy`]). An operand is an atom wherever
+/// A-normalization ran, so each read copies a name; a predicate's operand is copied whole. The
+/// record the tree keeps names each read ([`with_named_reads`]).
+///
+/// A walk whose types are dropped checks the copy and leaves the call.
+fn read_applied_copy(
+    solver: &mut Solver,
+    expr: &mut Expr,
+    copy: RecordCopy,
+    ctx: &mut CoalesceCtx,
+) {
+    let TypedExprNode::Apply { function, argument } = &expr.node else {
+        unreachable!("`read_applied_copy` is called on an application")
+    };
+    let Some((receiver, copying)) = copy_operand_types(&function.ty) else {
+        assert!(
+            ctx.discarding,
+            "`{}` resolves to a function of two records, got {}",
+            copy.function(),
+            function.ty
+        );
+        return;
+    };
+    // A predicate's call holds its operands as a tuple (`Expr::erase_argument_lists`).
+    let (TypedExprNode::Arguments(operands) | TypedExprNode::Tuple(operands)) = &argument.node
+    else {
+        panic!("`{}` is called with its two operands", copy.function());
+    };
+    let [of, with] = operands.as_slice() else {
+        panic!("`{}` is called with its two operands", copy.function());
+    };
+    let id = expr.node_id();
+    let record = {
+        let _f = crate::ccl::provenance::enter(
+            id,
+            "infer.record_copy",
+            crate::ccl::provenance::Nature::Machinery,
+        );
+        crate::ccl::ccl_utils::copy_as_record(
+            copy,
+            (of, &receiver),
+            (with, &copying),
+            Mint::Recorded,
+            &|operand| operand.copied(crate::ccl::Ids::Fresh),
+        )
+        .expect("both operands' types are record types")
+    };
+    if copy == RecordCopy::Replacing {
+        check_replacing_copy(solver, &record, &receiver, &copying, ctx);
+    }
+    if !ctx.discarding {
+        let ty = std::mem::replace(&mut expr.ty, Type::Hole);
+        let _f = crate::ccl::provenance::enter(
+            id,
+            "infer.record_copy",
+            crate::ccl::provenance::Nature::Machinery,
+        );
+        let copy = with_named_reads(record, &ty);
+        *expr = Expr::preserve(id, copy.node).with_ty(ty);
+    }
+}
+
+/// `record`, a copy [`copy_as_record`](crate::ccl::ccl_utils::copy_as_record) built, with each
+/// field's read bound to a name ahead of it, `let 𝑥 = 𝑟.𝑚 in … (𝑚: 𝑥, …)`, at `ty`.
+/// A-normalization names every compound operand before inference, and the passes after inference
+/// take a record's entries as names (`crate::ccl::anf`), so a copy built after it names its own
+/// reads. The caller's provenance recording covers the nodes built here.
+fn with_named_reads(record: Expr, ty: &Type) -> Expr {
+    let TypedExprNode::Record(mut entries) = record.node else {
+        unreachable!("`copy_as_record` builds a record")
+    };
+    let mut reads = Vec::new();
+    for entry in &mut entries {
+        if crate::ccl::anf::is_atomic_term(&entry.value) {
+            continue;
+        }
+        let name = Name::anf_temp();
+        let read = Expr::var(name.clone()).with_ty(entry.value.ty.clone());
+        let value = std::mem::replace(&mut entry.value, read);
+        let mut binding = TypedBinding::new_unannotated(name, crate::ccl::Occurrence::mint());
+        binding.ty = value.ty.clone();
+        reads.push((binding, value));
+    }
+    let record = Expr::new(TypedExprNode::Record(entries)).with_ty(ty.clone());
+    reads
+        .into_iter()
+        .rev()
+        .fold(record, |copy, (binding, value)| {
+            Expr::let_in(binding, value, copy).with_ty(ty.clone())
+        })
+}
+
+/// Check the record `copy` that `𝑟.replacing(𝑠)` makes against its receiver's type `receiver`,
+/// which the copy has (`docs/chl-spec.md`, "Replacing and appending fields"). The check reads
+/// each field as the term that computes it (`src/ccl/design/type-inference.md`, "A check reads a
+/// term as its value"), under the binders in scope at the call.
+///
+/// A failure at a field is reported as that field's mismatch, at the types inference gave. A
+/// failure of a whole-record refinement alone is reported as the copy's.
+fn check_replacing_copy(
+    solver: &mut Solver,
+    copy: &Expr,
+    receiver: &Type,
+    argument: &Type,
+    ctx: &mut CoalesceCtx,
+) {
+    let read = crate::ccl::infer::solver::smt::equal_to_term(
+        solver,
+        copy,
+        &copy.ty,
+        receiver,
+        Mint::Throwaway,
+    );
+    let error = {
+        let scope = ResolvingScope(&ctx.binders);
+        let below = |solver: &mut Solver, found: &Type, demand: &Type| {
+            constrain_subtype_in(solver, found, demand, &mut ConstrainCache::new(), &scope)
+        };
+        if below(solver, &read, receiver).is_ok() {
+            return;
+        }
+        let fields = receiver.peel_refinements();
+        match below(solver, &read, fields) {
+            Ok(()) => InferError::CopyRefinement {
+                receiver: Box::new(receiver.clone()),
+                argument: Box::new(argument.clone()),
+            },
+            Err(read_error) => {
+                let error = below(solver, &copy.ty, fields).err().unwrap_or(read_error);
+                map_constrain_err(solver, error, "Replaces::replacing")
+            }
+        }
+    };
+    ctx.push_error(error);
+}
+
+/// Replace a `TraitFn` the record rule answers, and no call applies, with the function that
+/// makes its copy, at the node's type `(𝐴, 𝐵) ⇒ 𝐶`: `λ (a, b) → (𝑙: b.𝑙, …, 𝑚: a.𝑚, …)`
+/// ([`copy_as_record`](crate::ccl::ccl_utils::copy_as_record)). A replacing copy is checked
+/// against `𝐴` with the parameters in scope at their types ([`check_replacing_copy`]).
+fn build_record_copy(
+    solver: &mut Solver,
+    expr: &mut Expr,
+    copy: RecordCopy,
+    ctx: &mut CoalesceCtx,
+) {
+    let Some((receiver, argument)) = copy_operand_types(&expr.ty) else {
+        assert!(
+            ctx.discarding,
+            "`{}` resolves to a function of two records, got {}",
+            copy.function(),
+            expr.ty
+        );
+        return;
+    };
+    let id = expr.node_id();
+    let _f = crate::ccl::provenance::enter(
+        id,
+        "infer.record_copy",
+        crate::ccl::provenance::Nature::Machinery,
+    );
+    let names = [Name::fresh("__copied"), Name::fresh("__copying")];
+    let parameter = |name: &Name, ty: &Type| Expr::var(name.clone()).with_ty(ty.clone());
+    let body = crate::ccl::ccl_utils::copy_as_record(
+        copy,
+        (&parameter(&names[0], &receiver), &receiver),
+        (&parameter(&names[1], &argument), &argument),
+        Mint::Recorded,
+        &|operand| match &operand.node {
+            TypedExprNode::Var(name) => parameter(name, &operand.ty),
+            _ => unreachable!("the function's operands are its parameters"),
+        },
+    )
+    .expect("both operands' types are record types");
+    if copy == RecordCopy::Replacing {
+        ctx.binders.push(&names[0], receiver.clone());
+        ctx.binders.push(&names[1], argument.clone());
+        check_replacing_copy(solver, &body, &receiver, &argument, ctx);
+        ctx.binders.pop();
+        ctx.binders.pop();
+    }
+    if ctx.discarding {
+        return;
+    }
+    let Some(codomain) = expr.ty.codomain() else {
+        unreachable!("matched a function type above")
+    };
+    let params = names
+        .into_iter()
+        .zip([receiver, argument])
+        .map(|(name, part)| {
+            let mut param = TypedBinding::new_unannotated(name, crate::ccl::Occurrence::mint());
+            param.ty = part;
+            param
+        })
+        .collect();
+    let body = with_named_reads(body, &codomain);
+    let built = Expr::lambda_of(params, body).with_ty(expr.ty.clone());
     let Expr { node, ty, .. } = built;
     *expr = Expr::preserve(id, node).with_ty(ty);
 }
