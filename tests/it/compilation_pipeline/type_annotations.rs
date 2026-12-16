@@ -59,6 +59,13 @@ fn a_failed_open_key_membership_reports_the_collection_annotation() {
         f(n, n ^+ 4)
     g(1)
 "#})]
+// The argument is checked as the sum that computes it
+// (`src/ccl/design/type-inference.md`, "A check reads a term as its value").
+#[case::a_sum(indoc! {r#"
+    def g(n: Int) => Int:
+        f(n, n + 4)
+    g(1)
+"#})]
 #[case::annotated_higher_order(indoc! {r#"
     def apply(fn: (a: Int, b: {Int where _ >= a}) => Int, x: Int, y: {Int where _ >= x}):
         fn(x, y)
@@ -81,9 +88,9 @@ fn dependent_parameters_take_their_arguments(#[case] call: &str) {
         1
     f(one(), 5)
 "#}, "Type mismatch for this call")]
-#[case::an_unrefined_sum(indoc! {r#"
+#[case::a_sum_below_the_bound(indoc! {r#"
     def g(n: Int) => Int:
-        f(n, n + 4)
+        f(n, n - 4)
     g(1)
 "#}, "expected {Int where _ >= n}, found Int")]
 
@@ -424,41 +431,46 @@ fn function_type_in_value_position_is_rejected() {
     )
 }
 
-// This test fails because the output of _ + _ is currently unrefined.
-// Once that is fixed, it should fail for the different reason that
-// the argument b is not >= 0.
+/// The body `a + b` is checked as that sum, so `b >= 0` entails the output annotation.
 #[test]
-fn output_annotation_naming_a_parameter_not_entailed() {
-    check_compile_error(
+fn an_output_annotation_naming_a_parameter_is_entailed_by_the_body() {
+    check_scalar(
         indoc::indoc! {r#"
-
             def sum_up(a: Int, b: {Int where _ >= 0}) => {Int where _ >= a}:
                 a + b
 
-            x = (3,-1)
-
-            sum_up(x)
+            sum_up(3, 1)
             "#},
-        "Annotation mismatch: annotated as {Int where _ >= a}, but inferred as Int",
+        Value::int(4),
     )
 }
 
-// The refinement body in the output type of `test` should be well
-// typed, refering only to `x` which is in its scope.
-//
-// Currently the test still fails afterward, since `x + 1` does not
-// get refined.
+/// An argument below the parameter's bound is refused at the call.
 #[test]
-fn pi_type_scope() {
+fn an_argument_below_a_parameters_bound_is_refused() {
     check_compile_error(
         indoc::indoc! {r#"
+            def sum_up(a: Int, b: {Int where _ >= 0}) => {Int where _ >= a}:
+                a + b
 
+            sum_up(3, -1)
+            "#},
+        "Type mismatch for this call: expected {Int where _ >= 0}, found {Int where _ == -1}",
+    )
+}
+
+// The refinement body in the output type of `test` refers to `x`, which is in its scope, and
+// the body `x + 1` is checked as that sum.
+#[test]
+fn pi_type_scope() {
+    check_scalar(
+        indoc::indoc! {r#"
             def test(x: Int) => {Int where _ > x}:
                 x + 1
 
-            ()
+            test(1)
             "#},
-        "Annotation mismatch: annotated as {Int where _ > x}, but inferred as Int",
+        Value::int(2),
     )
 }
 
@@ -553,33 +565,29 @@ fn type_refined_input_only_self_equality() {
     )
 }
 
-// This should succeed eventually, but fails for now since refinements
-// are only compared by equality.
+/// The body is the parameter, so the result equals it, whatever the parameter's own refinement.
 #[test]
 fn type_refined_input_output() {
-    check_compile_error(
+    check_scalar(
         indoc::indoc! {r#"
-
             def f(x: {Int where _ == _}) => {Int where _ == x}:
                 x
-            ()
+            f(3)
             "#},
-        "Annotation mismatch: annotated as {Int where _ == x}, but inferred as {Int where _ == _}",
+        Value::int(3),
     )
 }
 
-// This should succeed eventually, but fails for now since refinements
-// are only compared by equality.
+/// The body is the parameter, so the result equals it.
 #[test]
 fn type_refined_output() {
-    check_compile_error(
+    check_scalar(
         indoc::indoc! {r#"
-
             def f(x: Int) => {Int where _ == x}:
                 x
-            ()
+            f(3)
             "#},
-        "Annotation mismatch: annotated as {Int where _ == x}, but inferred as Int",
+        Value::int(3),
     )
 }
 
@@ -1217,40 +1225,36 @@ fn a_field_read_of_the_parameter_and_of_a_record_in_scope() {
     )
 }
 
-/// A record equality in the *body* is accepted, and the refinement above it is what
-/// the program then fails: `Equatable` reads a product componentwise
-/// (`tests/it/type_check.rs`, `products_are_equatable_componentwise`), so `t == t` is an
-/// ordinary `Bool`, and a `Bool` carries no singleton for `Bool@true` to match.
-///
-/// A refinement is discharged by matching the predicate rather than by proving it, so
-/// the body being true at every argument does not reach the question.
+/// A record equality in the body is checked as the comparison it is: `Equatable` reads a
+/// product componentwise (`tests/it/type_check.rs`, `products_are_equatable_componentwise`), so
+/// `t == t` holds at every argument.
 #[test]
-fn a_record_equality_leaves_a_singleton_annotation_undischarged() {
-    check_compile_error(
+fn a_record_equality_in_the_body_discharges_a_singleton_annotation() {
+    check_scalar(
         indoc! {r#"
             def foo(t: {a:Int, b:Int}) => {Bool where _ == True}:
                 t == t
 
             foo((a=2, b=3))
         "#},
-        "Annotation mismatch: annotated as {Bool where _ == True}, but inferred as Bool",
+        Value::Bool(true),
     )
 }
 
-/// The same reading from inside a refinement *predicate*, where a record equality is the
-/// natural way to write "this value". The predicate typechecks, and what remains is the
-/// discharge: the body is the parameter itself, which carries no refinement to match
-/// `__elem == t` against.
+/// The same reading from inside a refinement predicate, where a record equality is the natural
+/// way to write "this value". The body is the parameter itself, which the check reads as `t`.
+/// Inlining writes the argument where the predicate named `t`, and the check after it reads the
+/// equality with that record component by component.
 #[test]
-fn a_record_equality_in_a_refinement_predicate_is_not_discharged() {
-    check_compile_error(
+fn a_record_equality_in_a_refinement_predicate_is_discharged_by_the_value() {
+    check_scalar(
         indoc! {r#"
             def foo(t: {a:Int, b:Int}) => {{a:Int, b:Int} where _ == t}:
                 t
 
             foo((a=1, b=2)).a
         "#},
-        "Annotation mismatch: annotated as {{a: Int, b: Int} where _ == t}, but inferred as {a: Int, b: Int}",
+        Value::int(1),
     )
 }
 
@@ -1591,29 +1595,40 @@ a == b
     )
 }
 
-/// An annotation inside a body demanding something of a parameter or loop variable in terms of
-/// a binder the body introduced panics: a read of the binder is its variable as-is, and that
-/// variable stands where the binder is bound, outside the body. The demand lands on it naming
-/// `y`, which nothing there binds (`src/ccl/design/type-inference.md`, "The invariant"). Both
-/// programs run, `y` being one more than the value annotated, so the panic is a compiler gap.
-#[rstest]
-#[case::a_parameter(indoc! {r#"
-    def f(x):
-        y = x + 1
-        z: {Int where _ < y} = x
-        z
-    f(3)
-"#})]
-#[case::a_loop_variable(indoc! {r#"
-    total := 0
-    for x in [1, 2, 3]:
-        y = x + 1
-        z: {Int where _ < y} = x
-        total += z
-    total
-"#})]
-fn a_demand_naming_a_body_binder_escapes_to_the_binder_variable(#[case] code: &str) {
-    check_compile_error(code, "open bound recorded");
+/// An annotation inside a body demanding something of an unannotated parameter in terms of a
+/// binder the body introduced is refused at the call. The demand lands on the parameter's
+/// variable, which stands where the parameter is bound, outside the body, so the call's
+/// argument is checked against a demand naming `y`, which nothing there binds
+/// (`src/ccl/design/type-inference.md`, "The invariant"). The program is valid, `y` being one
+/// more than the value annotated: once the demand is decided inside the body, this returns `3`.
+#[test]
+fn a_demand_naming_a_body_binder_escapes_to_the_parameters_variable() {
+    check_compile_error(
+        indoc! {r#"
+            def f(x):
+                y = x + 1
+                z: {Int where _ < y} = x
+                z
+            f(3)
+        "#},
+        "Type mismatch for this call: expected {Int where _ < y}, found {Int where _ == 3}",
+    );
+}
+
+/// The same demand of a loop variable is decided in the body, where the scope states `y`.
+#[test]
+fn a_demand_of_a_loop_variable_naming_a_body_binder() {
+    check_scalar(
+        indoc! {r#"
+            total := 0
+            for x in [1, 2, 3]:
+                y = x + 1
+                z: {Int where _ < y} = x
+                total += z
+            total
+        "#},
+        Value::int(6),
+    );
 }
 
 /// Reading a mutable variable introduces an opaque binder inside the body, so the
@@ -3511,4 +3526,282 @@ g(0)
         "#},
         Value::int(6),
     )
+}
+
+// ---------------------------------------------------------------------------
+// A check reads a term as its value
+// ---------------------------------------------------------------------------
+
+const REFINED_RECORDS: &str = indoc! {r#"
+    Pos = {{a: Int, b: Int} where _.a > 0 and _.b > 0}
+    Item = {{price: Int, cost: Int} where _.price >= _.cost}
+"#};
+
+/// A value checked against a refined type is read as the term that computes it
+/// (`src/ccl/design/type-inference.md`, "A check reads a term as its value"): a field read is
+/// that field of its record, a record built in place has each field's term, a block is its last
+/// expression with its bindings discharged, and a conditional is its branches under their
+/// guards. The check is an annotation's, an output annotation's, or a call's of its argument.
+#[rstest]
+#[case::a_field_of_a_refined_record(
+    indoc! {"
+        def f(v: Pos) => {Int where _ > 0}:
+            v.a
+        f((a=1, b=2))
+    "},
+    Value::int(1),
+)]
+#[case::a_record_keeping_a_field(
+    indoc! {"
+        def bump(v: Pos) => Pos:
+            (a=v.a, b=7)
+        bump((a=1, b=2)).b
+    "},
+    Value::int(7),
+)]
+#[case::a_record_rebuilt_from_its_fields(
+    indoc! {"
+        def f(i: Item) => Item:
+            (price=i.price, cost=i.cost)
+        f((price=10, cost=4)).cost
+    "},
+    Value::int(4),
+)]
+#[case::a_record_with_a_field_computed_from_another(
+    indoc! {"
+        def f(i: Item) => Item:
+            (price=i.price, cost=i.cost - 1)
+        f((price=10, cost=4)).cost
+    "},
+    Value::int(3),
+)]
+#[case::a_record_whose_fields_the_annotation_relates(
+    indoc! {"
+        def f(v: {a: Int, b: Int}) => {{a: Int, b: Int} where _.a == _.b}:
+            (a=v.b, b=v.b)
+        f((a=1, b=2)).a
+    "},
+    Value::int(2),
+)]
+#[case::a_block_ending_in_a_name(
+    indoc! {"
+        def f(v: Pos) => {Int where _ > 0}:
+            x = v.a
+            x
+        f((a=1, b=2))
+    "},
+    Value::int(1),
+)]
+#[case::a_block_ending_in_a_record(
+    indoc! {"
+        def f(i: Item) => Item:
+            c = i.cost - 1
+            (price=i.price, cost=c)
+        f((price=10, cost=4)).cost
+    "},
+    Value::int(3),
+)]
+#[case::a_calls_argument(
+    indoc! {"
+        def g(n: {Int where _ > 0}) => Int:
+            n
+        def f(v: Pos) => Int:
+            g(v.a)
+        f((a=1, b=2))
+    "},
+    Value::int(1),
+)]
+#[case::one_of_a_calls_arguments(
+    indoc! {"
+        def g(k: Int, n: {Int where _ > 0}) => Int:
+            n + k
+        def f(v: Pos) => Int:
+            g(1, v.a)
+        f((a=1, b=2))
+    "},
+    Value::int(2),
+)]
+#[case::an_argument_refined_by_the_parameter_ahead_of_it(
+    indoc! {"
+        def g(k: Int, n: {Int where _ > k}) => Int:
+            n + k
+        def f(v: Pos) => Int:
+            g(0, v.a)
+        f((a=1, b=2))
+    "},
+    Value::int(1),
+)]
+#[case::a_record_as_a_calls_argument(
+    indoc! {"
+        def g(p: Pos) => Int:
+            p.a
+        def f(v: Pos) => Int:
+            g((a=v.b, b=v.a))
+        f((a=1, b=2))
+    "},
+    Value::int(2),
+)]
+#[case::a_conditional_of_records(
+    indoc! {"
+        def f(i: Item, up: Bool) => Item:
+            (price=i.price + 1, cost=i.cost) if up else i
+        f((price=10, cost=4), True).price
+    "},
+    Value::int(11),
+)]
+#[case::a_conditional_whose_guard_proves_a_branch(
+    indoc! {"
+        def f(x: Int) => {Int where _ >= 0}:
+            x if x >= 0 else 0 - x
+        f(-3)
+    "},
+    Value::int(3),
+)]
+#[case::a_chain_of_guards(
+    indoc! {"
+        def f(x: Int) => {Int where _ >= 1}:
+            if x > 10:
+                x
+            elif x > 0:
+                x + 1
+            else:
+                1
+        f(-3)
+    "},
+    Value::int(1),
+)]
+fn a_check_reads_a_term_as_its_value(#[case] body: &str, #[case] expected: Value) {
+    check_scalar(&format!("{}\n{body}", REFINED_RECORDS.trim_end()), expected);
+}
+
+/// A call's argument read through a binder that a loop or a pattern introduces is proven where
+/// inference proves it and where inlining checks it again: both walks enter the binder
+/// (`src/ccl/design/type-inference.md`, "The scope a query runs in").
+#[rstest]
+#[case::a_for_target(
+    indoc! {"
+        total := 0
+        for v in [p, q]:
+            total += g(v.a)
+        total
+    "},
+    Value::int(4),
+)]
+#[case::a_function_called_in_a_for_loop(
+    indoc! {"
+        def h(v: Pos) => Int:
+            k = v.a
+            g(k)
+        total := 0
+        for v in [p, q]:
+            total += h(v)
+        total
+    "},
+    Value::int(4),
+)]
+#[case::a_constructor_payload(
+    indoc! {"
+        type Shape:
+            pos(v: Pos)
+            none
+        def h(s: Shape) => Int:
+            match s:
+                case Shape::pos(v): g(v.a)
+                case Shape::none: 0
+        h(Shape::pos(p))
+    "},
+    Value::int(1),
+)]
+fn a_term_read_through_a_loop_or_pattern_binder(#[case] body: &str, #[case] expected: Value) {
+    let scope = indoc! {"
+        def g(n: {Int where _ > 0}) => Int:
+            n
+        p: Pos = (a=1, b=2)
+        q: Pos = (a=3, b=4)
+    "};
+    check_scalar(
+        &format!("{}\n{scope}{body}", REFINED_RECORDS.trim_end()),
+        expected,
+    );
+}
+
+/// The term a check reads does not prove what its type's refinements and the scope leave open.
+/// The message names the type inference gave the value; a record or block read field by field is
+/// printed with each field's term.
+#[rstest]
+#[case::a_field_against_a_tighter_bound(
+    indoc! {"
+        def f(v: Pos) => {Int where _ > 5}:
+            v.a
+        f((a=1, b=2))
+    "},
+    "Annotation mismatch: annotated as {Int where _ > 5}, but inferred as Int"
+)]
+#[case::a_field_of_an_unrefined_record(
+    indoc! {"
+        def f(v: {a: Int, b: Int}) => Pos:
+            (a=v.a, b=7)
+        f((a=1, b=2)).b
+    "},
+    "Annotation mismatch: annotated as {{a: Int, b: Int} where _.a > 0 and _.b > 0}, but \
+     inferred as {a: Int, b: {Int where _ == 7}}"
+)]
+#[case::a_field_computed_past_the_refinement(
+    indoc! {"
+        def bump(v: Pos) => Pos:
+            (a=v.a - 1, b=7)
+        bump((a=1, b=2)).b
+    "},
+    "Annotation mismatch: annotated as {{a: Int, b: Int} where _.a > 0 and _.b > 0}, but \
+     inferred as {a: Int, b: {Int where _ == 7}}"
+)]
+#[case::a_block_binding_a_value_past_the_refinement(
+    indoc! {"
+        def f(i: Item) => Item:
+            c = i.cost + 1
+            (price=i.price, cost=c)
+        f((price=10, cost=4)).cost
+    "},
+    "Annotation mismatch: annotated as {{price: Int, cost: Int} where _.price >= _.cost}, but \
+     inferred as {cost: {Int where _ == i.cost + 1}, price: {Int where _ == i.price}}"
+)]
+#[case::a_calls_argument_against_a_tighter_bound(
+    indoc! {"
+        def g(n: {Int where _ > 5}) => Int:
+            n
+        def f(v: Pos) => Int:
+            g(v.a)
+        f((a=1, b=2))
+    "},
+    "Type mismatch for this call: expected {Int where _ > 5}, found Int"
+)]
+#[case::one_of_a_calls_arguments_against_a_tighter_bound(
+    indoc! {"
+        def g(k: Int, n: {Int where _ > 5}) => Int:
+            n + k
+        def f(v: Pos) => Int:
+            g(1, v.a)
+        f((a=1, b=2))
+    "},
+    "Type mismatch for this call: expected {Int where _ > 5}, found Int"
+)]
+#[case::a_conditional_with_a_branch_past_the_refinement(
+    indoc! {"
+        def f(i: Item, up: Bool) => Item:
+            (price=i.price - 1, cost=i.cost) if up else i
+        f((price=10, cost=4), True).price
+    "},
+    "Annotation mismatch: annotated as {{price: Int, cost: Int} where _.price >= _.cost}, but \
+     inferred as {cost: Int, price: Int}"
+)]
+#[case::a_conditional_whose_guard_does_not_prove_a_branch(
+    indoc! {"
+        def f(x: Int) => {Int where _ > 0}:
+            x if x >= 0 else 0 - x
+        f(-3)
+    "},
+    "Annotation mismatch: annotated as {Int where _ > 0}, but inferred as Int"
+)]
+fn a_term_that_does_not_prove_the_demand_is_refused(#[case] body: &str, #[case] message: &str) {
+    check_compile_error(&format!("{}\n{body}", REFINED_RECORDS.trim_end()), message);
 }

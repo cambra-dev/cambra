@@ -3028,6 +3028,34 @@ the variable. A `with begin():` block supplies the version to each call inside i
 that reads a mutable variable reads the variable where the type is written, as the function's body
 would.
 
+#### A value is checked as its expression
+
+A check against a refined type uses the expression being checked as well as its type. An
+expression's type can state less than the expression does: `x + 1` has type `Int`, and `v.a` has
+type `Int` where the record's type, not the field's, states `a > 0`. The check therefore also
+assumes that the value equals the expression. It applies where a value meets an annotation: a
+binding's, a function's output, or a parameter's at a call.
+
+**[Planned]** — a parameter with no annotation takes its refinement from the function's body, and
+a call's argument is checked against it by the argument's type alone.
+
+```python
+Pos = {{a: Int, b: Int} where _.a > 0 and _.b > 0}
+
+def bump(v: Pos) => Pos:
+    (a=v.a, b=7)        # `v.a` is the field `Pos` states positive
+
+def low(v: Pos) => Pos:
+    (a=v.a - 1, b=7)    # error: `v.a - 1` is not proven positive
+```
+
+- **A field read** is that field of its record, so what the record's type states of the field
+  holds of it.
+- **A record or tuple built in place** has each component's expression.
+- **A block** is its last expression, each binding ahead of it read as its definition.
+- **An `if`/`else`** is each branch, under its condition.
+- **A call of a function** is known by the function's result type.
+
 ### 6.5 Variants
 
 This section is the **type** side; construction is §3.15 and `match` is §4.10.

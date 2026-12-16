@@ -3210,12 +3210,18 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
                 let pattern_name = b.pattern.as_ref().map(|p| p.binding.name.clone());
                 let depth = ctx.binders.facts_len();
                 ctx.binders.extend_facts(facts);
+                if let Some(p) = &b.pattern {
+                    ctx.binders.push(&p.binding.name, p.binding.ty.clone());
+                }
                 with_shadows(ctx, pattern_name.clone(), |ctx| {
                     coalesce_node(solver, &mut b.guard, level, ctx);
                     ctx.binders
                         .extend_facts(super::solver::smt::guard_facts(solver, &b.guard));
                     coalesce_node(solver, &mut b.body, level, ctx);
                 });
+                if b.pattern.is_some() {
+                    ctx.binders.pop();
+                }
                 ctx.binders.truncate_facts(depth);
                 assert_none_placed(ctx, pattern_name.as_slice(), "pattern");
                 // Binder slot: resolve the pattern's payload-binding type.
@@ -3313,9 +3319,11 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
             coalesce_node(solver, iter, level, ctx);
             // The loop's position and target bind only inside the body.
             let names = [(**position).clone(), target.name.clone()];
+            ctx.binders.push(&target.name, target.ty.clone());
             with_shadows(ctx, names.clone(), |ctx| {
                 coalesce_node(solver, body, level, ctx)
             });
+            ctx.binders.pop();
             splice_placed(solver, ctx, &names, body);
             // The target's slot resolves in place, like `Loop` params (`emit_for` wrote the
             // slot var).

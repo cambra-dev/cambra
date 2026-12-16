@@ -1925,3 +1925,64 @@ fn a_try_around_raising_calls_tests_its_rows_inside_the_filters(
     assert!(!kinds.contains(&"VariantIs"), "{kinds:?}");
     check_scalar(&code, Value::int(expected));
 }
+
+/// A call in an `except` clause whose argument reads the caught value is checked against the
+/// parameter's refinement by what the clause's type states about that value, at inference and
+/// again where inlining substitutes the argument.
+#[rstest]
+#[case::by_the_caught_values_refinement(
+    indoc! {"
+        def g(n: {Int where _ > 0}) => Int:
+            n
+        def f(k: Int) => Int:
+            try:
+                if k > 3:
+                    b: {Int where _ > 0} = 4
+                    raise b
+                k
+            except {Int where _ > 0} as e:
+                g(e + 1)
+        f(7)
+    "},
+    Value::int(5),
+)]
+#[case::by_a_field_the_caught_records_type_refines(
+    indoc! {"
+        Bad = {{code: Int} where _.code > 0}
+        def g(n: {Int where _ > 0}) => Int:
+            n
+        def f(k: Int) => Int:
+            try:
+                if k > 3:
+                    b: Bad = (code=4)
+                    raise b
+                k
+            except Bad as e:
+                g(e.code)
+        f(7)
+    "},
+    Value::int(4),
+)]
+fn a_call_in_a_clause_reads_the_caught_value(#[case] code: &str, #[case] expected: Value) {
+    check_scalar(code, expected);
+}
+
+/// The clause's type states nothing about the caught value, so the call is refused.
+#[test]
+fn a_call_in_a_clause_is_refused_by_an_unrefined_caught_value() {
+    check_compile_error(
+        indoc! {"
+            def g(n: {Int where _ > 0}) => Int:
+                n
+            def f(k: Int) => Int:
+                try:
+                    if k > 3:
+                        raise k
+                    k
+                except Int as e:
+                    g(e + 1)
+            f(7)
+        "},
+        "Type mismatch for this call: expected {Int where _ > 0}, found Int",
+    );
+}
