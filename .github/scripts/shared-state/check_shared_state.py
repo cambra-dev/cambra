@@ -154,12 +154,6 @@ EXPECTED_EXCEPTIONS = [
     ("src/interpreter/tile_operators/aggregate.rs", "cell of `MapAggregateState`"),
     ("src/interpreter/tile_operators/extract_final.rs", "cell of `FinalValueState`"),
     ("src/interpreter/tile_operators/fanout.rs", "cell of `Tile`"),
-    # A store subscribes to the body before taking the driver's second port.
-    # This one-use link holds subscription handles only. No rows or predicates
-    # are read during construction. The reader gets a tile from that port.
-    ("src/interpreter/commit_operator/replies.rs", "cell of `Option<PendingPort>`"),
-    # The driver's second output states finished keys through an empty collection.
-    ("src/interpreter/commit_operator/replies.rs", "cell of `Predicate`"),
     # All reply ports of one writer publish the same exact completion.
     ("src/interpreter/commit_operator/replies.rs", "cell of `Progress`"),
     # The commit producer owns sparse rows behind one ordinary fan-out per tap.

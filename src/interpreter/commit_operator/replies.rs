@@ -2,137 +2,6 @@ use super::*;
 use crate::interpreter::tile_operators::FanOut;
 use std::sync::{Arc, Mutex, Weak};
 
-type PendingPort = (Weak<dyn BreakingProducer>, Arc<FinishedPort>);
-
-/// A driver's second output is an empty collection over the source domain.
-/// It proves finished positions even when no body runs. No source value,
-/// proposal step or commit tick travels on this edge.
-pub(crate) struct Finished {
-    base: OperatorBase,
-    // shared-state-ok: the store subscribes to the body first and then takes the
-    // matching driver handle and port when it subscribes to this second output.
-    pending: Mutex<Option<PendingPort>>,
-}
-
-impl Finished {
-    pub(crate) fn new(domain: Extent) -> Arc<Self> {
-        Arc::new(Self {
-            base: OperatorBase::new(read_tiling(domain, &Extent::Base(BaseType::UInt))),
-            pending: Mutex::new(None),
-        })
-    }
-
-    pub(super) fn bind(&self, driver: &dyn TileProducer, port: Arc<FinishedPort>) {
-        let handle = driver
-            .shared_breaker()
-            .expect("a transaction driver is a shared breaker");
-        let prior = self
-            .pending
-            .lock()
-            .unwrap()
-            .replace((Arc::downgrade(handle), port));
-        assert!(
-            prior.is_none(),
-            "each transaction body binds its finished output once"
-        );
-    }
-}
-
-/// One subscription publishes finished positions independently of body decisions.
-pub(super) struct FinishedPort {
-    // shared-state-ok: the reader sees only the completed positions of its own driver.
-    complete: Mutex<Predicate>,
-    // shared-state-ok: the one store reader supplies its route before planning begins.
-    output: std::sync::OnceLock<crate::interpreter::dispatcher::Output>,
-}
-
-impl FinishedPort {
-    pub(super) fn new() -> Arc<Self> {
-        Arc::new(Self {
-            complete: Mutex::new(Predicate::False),
-            output: std::sync::OnceLock::new(),
-        })
-    }
-
-    pub(super) fn output(&self) -> crate::interpreter::dispatcher::Output {
-        self.output
-            .get()
-            .expect("the store subscribes before the driver is planned")
-            .clone()
-    }
-
-    pub(super) fn include(&self, keys: &Predicate) {
-        let mut complete = self.complete.lock().unwrap();
-        *complete = complete.union(keys);
-    }
-    pub(super) fn keys(&self) -> Predicate {
-        self.complete.lock().unwrap().clone()
-    }
-}
-impl TileOperator for Finished {
-    impl_operator_base!();
-    fn visit_inputs(&self, _: &mut dyn FnMut(InputEdgeSpec<'_>)) {}
-    fn subscribe(
-        self: Arc<Self>,
-        _: TileGuard,
-        consumer: Box<dyn Consumer>,
-        cx: &mut SubscribeContext,
-    ) -> Box<dyn TileProducer> {
-        let (driver, output) = self
-            .pending
-            .lock()
-            .unwrap()
-            .take()
-            .expect("the body subscribes before the store reads finished positions");
-        let driver = driver
-            .upgrade()
-            .expect("the body owns its driver while the store subscribes");
-        assert!(
-            output
-                .output
-                .set(crate::interpreter::dispatcher::Output {
-                    tiling: self.tiling().clone(),
-                    downstream: shared_consumer(consumer),
-                })
-                .is_ok(),
-            "a driver's finished output has one store reader"
-        );
-        Box::new(FinishedReader {
-            driver,
-            base: ProducerBase::new(FinishedReader::alloc_id(), self.tiling(), self.clone(), cx),
-            output,
-        })
-    }
-}
-struct FinishedReader {
-    // shared-state-ok: the planner follows this edge to the breaker publishing finished positions.
-    driver: crate::interpreter::dispatcher::BreakerHandle,
-    base: ProducerBase,
-    output: Arc<FinishedPort>,
-}
-impl TileProducer for FinishedReader {
-    fn shared_breaker(&self) -> Option<&crate::interpreter::dispatcher::BreakerHandle> {
-        Some(&self.driver)
-    }
-    fn visit_chain_inputs(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
-        visit("publisher", &*self.driver);
-    }
-    impl_producer_base!();
-    fn get_impl(&self, guard: TileGuard) -> Tile {
-        let mut tile = self.tiling().empty_tile();
-        let Tile::DataFunction {
-            domain_predicate, ..
-        } = &mut tile
-        else {
-            unreachable!()
-        };
-        *domain_predicate = self.output.keys();
-        tile.restrict_to(&guard.projection_for(self), self.tiling());
-        tile
-    }
-    fn release_impl(&self, _: TileGuard) {}
-}
-
 /// All taps of one writer decide the same source positions, even if none fire.
 #[derive(Default)]
 pub(crate) struct WriterProgress {
@@ -152,9 +21,9 @@ impl Default for Progress {
     }
 }
 impl WriterProgress {
-    pub(super) fn include(&self, keys: &Predicate) {
+    pub(super) fn include(&self, items: &Predicate) {
         let mut state = self.state.lock().unwrap();
-        state.complete = state.complete.union(keys);
+        state.complete = state.complete.union(items);
     }
     pub(super) fn decide(&self, item: &Position) {
         let mut state = self.state.lock().unwrap();
@@ -590,7 +459,7 @@ mod tests {
         let pos = Position::new(Value::UInt(5));
         tap.stage(&pos, Value::UInt(42));
         tap.progress.decide(&pos);
-        tap.progress.include(&Predicate::point(Value::UInt(6)));
+        tap.progress.decide(&Position::new(Value::UInt(6)));
         let query = item(5).union(&item(6));
         std::thread::scope(|scope| {
             scope.spawn(|| {

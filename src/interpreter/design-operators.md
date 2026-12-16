@@ -1390,9 +1390,10 @@ Its observations record the value or absence of each entry read and each candida
 write. Its edits record the bindings to put or remove. A fired write can have no edits. An idle
 write carries no candidate and contributes no edits.
 
-For replies, a separate driver output tells the store which positions cannot produce another
-attempt. A checked lookup in the body pairs each candidate entry with its original binding
-or a statement that the key was absent.
+At a decided position with no item, the drive completes every step and snapshot tick. The body
+passes that completion to the writer, which withholds any attempt still waiting for a decision.
+The store uses `finished_items` to find positions where no further proposal can arrive. A terminal
+source settles absent positions even while the drive retains items waiting for a seed.
 
 The drive caches source rows between notifications and releases decided gaps and acknowledged
 items by key. Acknowledging a product key releases that key alone. A later delivery may contain a
@@ -1906,12 +1907,12 @@ its keys. The operator validates proposals and serializes commits on the store's
   Feedback identifies the enclosing store by its fan-out ID, avoiding an ownership cycle.
   External and feedback reads share one ordinary fan-out per tap.
 - Each writer has one completion predicate across its taps. A committed proposal decides its
-  exact item even if no tap fires. A stale proposal decides nothing. The driver's `Finished`
-  output is an empty collection over the source domain. Its statement includes positions
-  the source proves complete after subtracting every pending item, and items acknowledged by
-  the driver. This lets a filtered item complete while the source stays open and no proposal
-  arrives. A terminal source with pending items still leaves holes. Closing the writer decides
-  the remaining positions, even if a different writer keeps the store open.
+  exact item even if no tap fires. A stale proposal decides nothing. For a filtered position,
+  the driver states every step and snapshot tick at that position complete. The writer forwards
+  the body's statement on the proposal stream. It withholds the key of a visible attempt whose
+  decision is still pending. The store marks a position complete when the statement covers every
+  step and tick there. A trailing gap can therefore reach a reader before source closure, even
+  when no proposal follows it. Writer closure decides all remaining positions.
 - Only fired values occupy rows. The intersection of all readers' release guards reclaims
   whole rows without narrowing completion. Named slots remain protected through handover.
   When the last reader leaves outside a handover, the fan-out drops the subscription and

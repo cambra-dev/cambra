@@ -4280,11 +4280,11 @@ fn build_commit_store(
         fans.iter().map(|fan| fan.output()).collect(),
     );
     let setters: Vec<_> = (0..writers.len())
-        .map(|k| (commit.writer_input_setter(k), commit.finished_setter(k)))
+        .map(|k| commit.writer_input_setter(k))
         .collect();
     let store_fan = Arc::new(FanOut::new_cyclic(Arc::new(commit)));
 
-    for (writer, (((set_writer, set_finished), w), taps)) in setters
+    for (writer, ((set_writer, w), taps)) in setters
         .into_iter()
         .zip(writers.iter())
         .zip(per_writer_taps)
@@ -4378,12 +4378,6 @@ fn build_commit_store(
             drive_resume,
         );
         driver.ordered = w.ordered;
-        if !taps.is_empty() {
-            let finished =
-                crate::interpreter::commit_operator::Finished::new(item_positions.clone());
-            driver.finished = Some(finished.clone());
-            set_finished(finished);
-        }
         let body_op = convert_at(&w.body, Some(Arc::new(driver)), CurryLevel::new(1), ctx)?;
         // A tap travels in the proposal. Once accepted the store owns its replies.
         let mut tap_fields: Vec<Label> = Vec::with_capacity(taps.len());
