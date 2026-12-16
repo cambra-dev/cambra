@@ -473,6 +473,61 @@ mod tests {
     }
 
     #[test]
+    fn successive_reclaims_keep_the_live_map_suffix_sparse_after_restart() {
+        let map = Value::Unit;
+        let mut engine = CommitEngine::new(HashMap::from([(map.clone(), Value::Function(vec![]))]));
+        let mut rows = BTreeMap::new();
+        let mut expected = Vec::new();
+        for tick in 1..=6 {
+            let input = Value::UInt(tick % 3);
+            let output = Value::UInt(tick);
+            let effect = Effect {
+                snapshot: engine.watermark().clone(),
+                writes: HashMap::new(),
+            };
+            let decision = EntryDecision {
+                edits: HashMap::from([(map.clone(), vec![(input, Some(output))])]),
+                ..Default::default()
+            };
+            assert_eq!(
+                engine.attempt_static(std::slice::from_ref(&map), effect, Some(decision)),
+                CommitOutcome::Committed { ts: at(tick) },
+                "each edit commits at its own tick"
+            );
+            let value = Value::Function(
+                (1..=tick.min(3))
+                    .map(|first| crate::interpreter::FuncBinding {
+                        input: Value::UInt(first % 3),
+                        output: Value::UInt(first + 3 * ((tick - first) / 3)),
+                    })
+                    .collect(),
+            );
+            expected.push(value);
+        }
+        for through in [0, 2, 4, 5] {
+            engine.gc_released_prefix(&at(through));
+            let mut delta = Changes::default();
+            let frontier = delta.engine(&[], &mut engine);
+            apply(&mut rows, delta);
+            engine = Restored::read(rows.clone().into_iter().collect(), 0)
+                .unwrap()
+                .transaction(frontier)
+                .unwrap();
+            for tick in through + 1..=6 {
+                assert!(
+                    matches!(&engine.changes[&map][&at(tick)], StoreChange::Entries(edits) if edits.len() == 1),
+                    "a retained tick stores just its changed binding"
+                );
+                assert_eq!(
+                    engine.read_as_of(&at(tick), &map).as_ref(),
+                    Some(&expected[tick as usize - 1]),
+                    "the restored carry and suffix reproduce every live version in insertion order"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_late_seed_survives_without_another_commit() {
         let key = Value::UInt(1);
         let mut engine = CommitEngine::new(HashMap::from([(Value::Unit, Value::UInt(0))]));

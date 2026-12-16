@@ -87,6 +87,18 @@ const TXN_MAP: &str = indoc! {"
     sum(await_final(m))
 "};
 
+const TXN_REPEAT: &str = indoc! {"
+    def or_zero(o: Option(Int)) => Int:
+        match o:
+            case Option::some(v): v
+            case Option::none: 0
+    m: Cell(Map(Int, Int)) := box(map([(0, 7)]))
+    for k in [1, 2, 1, 2, 0]:
+        with begin():
+            m[k] := or_zero(m[k]) + 1
+    sum(await_final(m))
+"};
+
 const P_PLAIN: &str = indoc! {"
     total := 0
     for i in [1, 2, 3, 4, 5, 6, 7, 8]:
@@ -553,6 +565,7 @@ fn crash_at_each_point(
 #[case::loop_sum("loop", LOOP, 55)]
 #[case::txn("txn", TXN, 79)]
 #[case::txn_map("txn_map", TXN_MAP, 216)]
+#[case::txn_repeat("txn_repeat", TXN_REPEAT, 12)]
 #[case::p_plain("p_plain", P_PLAIN, 36)]
 #[case::p_comp("p_comp", P_COMP, 99)]
 #[case::p_gb("p_gb", P_GB, 360)]
@@ -755,6 +768,7 @@ fn repeated_crashes_recover_the_answer(
 #[case::loop_sum("loop", LOOP, 55)]
 #[case::txn("txn", TXN, 79)]
 #[case::txn_map("txn_map", TXN_MAP, 216)]
+#[case::txn_repeat("txn_repeat", TXN_REPEAT, 12)]
 #[case::p_plain("p_plain", P_PLAIN, 36)]
 #[case::p_comp("p_comp", P_COMP, 99)]
 #[case::p_gb("p_gb", P_GB, 360)]
