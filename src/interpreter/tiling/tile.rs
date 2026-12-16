@@ -1379,6 +1379,16 @@ impl Tile {
                         let Some(missing) = absent.get(name) else {
                             return (name.clone(), field.select_rows(rows));
                         };
+                        // A single record check after a field release only needs the
+                        // number of missing cells before this row, not a full offset table.
+                        if let &[row] = rows {
+                            if missing.contains(row) {
+                                out_absent.insert(name.clone(), BitSet::from_iter([0]));
+                                return (name.clone(), field.select_rows(&[]));
+                            }
+                            let at = row - missing.iter().take_while(|&r| r < row).count();
+                            return (name.clone(), field.select_rows(&[at]));
+                        }
                         let at = cell_positions(total, missing);
                         let picked: Vec<usize> = rows.iter().filter_map(|&r| at[r]).collect();
                         let gone: BitSet =
@@ -1750,6 +1760,12 @@ impl Tile {
     /// Memo records collection-valued completion on append, before any reader can
     /// observe the row. Releasing it needs no further pass over the cache.
     pub(crate) fn remove_guarded_stated(&mut self, guard: TileGuard) {
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(
+            self.unstated_complete_paths(),
+            None,
+            "release requires every complete collection-valued path to be stated before its values are removed"
+        );
         // Canonicalize a guard naming everything beneath a key to release the key too.
         self.remove_guarded_under(TileGuard::flatten_or(vec![guard]), &[Vec::new()], false);
     }
@@ -9428,7 +9444,7 @@ mod tests {
     /// Key 0 holding `{k: 1, items: [item ↦ item]}`, with `items` stating `items_stated` beneath
     /// key 0 and nothing stated at the outermost level. A part read through `items` alone carries
     /// no `k`.
-    fn part_of_row_zero(item: u64, items_stated: Predicate, with_k: bool) -> Tile {
+    pub(super) fn part_of_row_zero(item: u64, items_stated: Predicate, with_k: bool) -> Tile {
         let k = match with_k {
             true => Tile::Scalar(ColumnValue::ints(vec![1])),
             false => Tile::Scalar(ColumnValue::ints(vec![])),
@@ -9459,32 +9475,6 @@ mod tests {
             Predicate::False,
             BitSet::new(),
         )
-    }
-
-    #[test]
-    fn memo_closes_a_finite_domain_when_its_only_row_arrives_complete_in_parts() {
-        use crate::ccl::BaseType;
-        use crate::interpreter::Projection;
-        use intervalsets::Interval;
-
-        let first = Predicate::point(uint(0));
-        let mut delivery = part_of_row_zero(0, first.clone(), true);
-        delivery.merge(part_of_row_zero(1, Predicate::True.minus(&first), false));
-        assert!(is_complete(&delivery, 0));
-        assert!(!delivery.level_statement().contains(&uint(0)));
-
-        let int = Tiling::cells(Extent::Base(BaseType::Int));
-        let items = Tiling::data_function(Extent::Base(BaseType::UInt), int.clone());
-        let ty = Tiling::data_function(
-            Extent::UIntRange(Interval::closed(0, 0).into()),
-            Tiling::Record([("k".into(), int), ("items".into(), items)].into()),
-        );
-        let mut cache = ty.empty_tile();
-        cache.append(delivery, &Projection::Everything, &ty, &ty.empty_guard());
-        assert!(
-            cache.is_terminal(),
-            "key 0 covers the entire domain: {cache:?}"
-        );
     }
 
     fn release_k_only() -> TileGuard {

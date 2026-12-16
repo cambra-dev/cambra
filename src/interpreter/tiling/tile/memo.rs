@@ -7,6 +7,7 @@ use crate::interpreter::{Projection, tile_operators::guard_minus};
 // Track the tile on its worker thread; input tiles and the test oracle are independent.
 #[cfg(test)]
 thread_local! {
+    static OPEN_FIELD_APPENDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CACHE_SNAPSHOTS: std::cell::Cell<Option<(*const Tile, bool)>> = const { std::cell::Cell::new(None) };
 }
 
@@ -535,10 +536,11 @@ impl Tile {
             return None;
         }
         let runs = ItemParents::resolve(parents, added_parents)?;
-        let affected = runs.affected_row(&addition.level_statement());
+        let statement = addition.level_statement();
+        let affected = runs.affected_row(&statement);
         let arrived = existing.memo_item_delta(&runs, addition, closed_parents, affected)?;
         existing.append_item_runs(addition, &runs)?;
-        let completion = runs.completion(existing, affected);
+        let completion = runs.completion(existing, affected, &statement);
         let items = TileGuard::Function(FunctionGuard::Domain(arrived));
         Some(self.finish_field(tiling, name, items, completion))
     }
@@ -560,12 +562,30 @@ impl Tile {
         let delta =
             TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Record(fields))));
         let complete = match completion {
-            FieldCompletion::Open => return delta,
+            FieldCompletion::Open => {
+                #[cfg(test)]
+                OPEN_FIELD_APPENDS.set(OPEN_FIELD_APPENDS.get() + 1);
+                #[cfg(debug_assertions)]
+                debug_assert!(
+                    self.level_statement().subsumes(&self.complete_keys()),
+                    "an open field cannot complete a new record"
+                );
+                return delta;
+            }
             FieldCompletion::Closed(keys) if self.siblings_complete(name) => {
                 self.level_statement().union(&keys)
             }
-            _ => self.complete_keys(),
+            FieldCompletion::Closed(keys) => self.complete_field_rows(&keys),
+            FieldCompletion::Check(rows) => self.complete_selected_records(rows),
         };
+        #[cfg(debug_assertions)]
+        {
+            let expected = self.complete_keys();
+            debug_assert!(
+                complete.subsumes(&expected) && expected.subsumes(&complete),
+                "incremental field completion disagrees with complete_keys: {complete:?} vs {expected:?}"
+            );
+        }
         let Tile::DataFunction {
             domain_predicate, ..
         } = self
@@ -581,8 +601,49 @@ impl Tile {
         delta
     }
 
+    fn complete_field_rows(&self, keys: &Predicate) -> Predicate {
+        let Tile::DataFunction { domain, .. } = self else {
+            unreachable!()
+        };
+        let rows = if let Some(key) = keys.single_interval_value() {
+            find_parent(domain, key).into_iter().collect()
+        } else {
+            (0..domain.len())
+                .filter(|&row| keys.contains(&domain.index_at(row)))
+                .collect()
+        };
+        self.complete_selected_records(rows)
+    }
+
+    /// Check only changed records. A released field packs its remaining values, so
+    /// select the records together with their absence masks before checking them.
+    fn complete_selected_records(&self, mut rows: Vec<usize>) -> Predicate {
+        let Tile::DataFunction {
+            domain,
+            codomain,
+            deleted,
+            ..
+        } = self
+        else {
+            unreachable!()
+        };
+        let stated = self.level_statement();
+        rows.retain(|&row| !deleted.contains(row) && !stated.contains(&domain.index_at(row)));
+        if rows.is_empty() {
+            return stated;
+        }
+        let paths: Vec<_> = rows.iter().map(|&row| vec![domain.index_at(row)]).collect();
+        let complete = codomain.select_rows(&rows).rows_complete(&paths);
+        let closed: Vec<_> = rows
+            .into_iter()
+            .zip(complete)
+            .filter_map(|(row, ready)| ready.then_some(row))
+            .collect();
+        stated.union(&selected_outer_keys(domain, &closed))
+    }
+
     /// A closed field finishes its records immediately if every sibling is present
-    /// and complete throughout the column. Otherwise use the general query.
+    /// and complete throughout the column. Otherwise check the affected records.
     fn siblings_complete(&self, name: &SmolStr) -> bool {
         let Tile::DataFunction {
             domain,
@@ -1038,7 +1099,7 @@ impl MemoRows {
 enum FieldCompletion {
     Open,
     Closed(Predicate),
-    Check,
+    Check(Vec<usize>),
 }
 
 /// Resolve a single physical parent once, before computing the delta or moving items.
@@ -1082,7 +1143,12 @@ impl<'a> ItemParents<'a> {
             .then_some(row)
     }
 
-    fn completion(&self, field: &Tile, affected: Option<usize>) -> FieldCompletion {
+    fn completion(
+        &self,
+        field: &Tile,
+        affected: Option<usize>,
+        statement: &Predicate,
+    ) -> FieldCompletion {
         let Tile::DataFunction {
             domain,
             domain_predicate,
@@ -1096,14 +1162,28 @@ impl<'a> ItemParents<'a> {
         }
         if let Some(row) = affected {
             let key = self.cached.index_at(row);
-            if domain_predicate
-                .within(std::slice::from_ref(&key), 0)
-                .is_true()
-            {
+            let here = domain_predicate.within(std::slice::from_ref(&key), 0);
+            if here.is_true() {
                 return FieldCompletion::Closed(Predicate::point(key));
             }
+            // No finite run of integer or string keys covers the tail beyond a prefix.
+            if domain.needs_membership_statement()
+                && (here.is_false() || here.as_at_or_below().is_some())
+            {
+                return FieldCompletion::Open;
+            }
+            return FieldCompletion::Check(vec![row]);
         }
-        FieldCompletion::Check
+        // Physical items and statements can name different parents.
+        let present = outer_row_keys(self.added);
+        FieldCompletion::Check(
+            (0..self.cached.len())
+                .filter(|&row| {
+                    let key = self.cached.index_at(row);
+                    present.contains(&key) || !statement.within(&[key], 0).is_false()
+                })
+                .collect(),
+        )
     }
 }
 
@@ -1383,6 +1463,40 @@ mod tests {
 
     fn integer() -> Tiling {
         Tiling::cells(Extent::Base(crate::interpreter::BaseType::Int))
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "release requires every complete collection-valued path")]
+    fn stated_release_rejects_an_unstated_complete_row() {
+        let mut tile = super::super::tests::part_of_row_zero(0, Predicate::True, true);
+        tile.remove_guarded_stated(TileGuard::Function(FunctionGuard::Domain(Predicate::True)));
+    }
+
+    #[test]
+    fn memo_closes_a_finite_domain_when_its_only_row_arrives_complete_in_parts() {
+        use super::super::tests::part_of_row_zero;
+        use crate::ccl::BaseType;
+        use intervalsets::Interval;
+
+        let first = Predicate::point(Value::UInt(0));
+        let mut delivery = part_of_row_zero(0, first.clone(), true);
+        delivery.merge(part_of_row_zero(1, Predicate::True.minus(&first), false));
+        assert!(delivery.complete_keys().contains(&Value::UInt(0)));
+        assert!(!delivery.level_statement().contains(&Value::UInt(0)));
+
+        let int = Tiling::cells(Extent::Base(BaseType::Int));
+        let items = Tiling::data_function(Extent::Base(BaseType::UInt), int.clone());
+        let ty = Tiling::data_function(
+            Extent::UIntRange(Interval::closed(0, 0).into()),
+            Tiling::Record([("k".into(), int), ("items".into(), items)].into()),
+        );
+        let mut cache = ty.empty_tile();
+        cache.append(delivery, &Projection::Everything, &ty, &ty.empty_guard());
+        assert!(
+            cache.is_terminal(),
+            "key 0 covers the entire domain: {cache:?}"
+        );
     }
 
     fn customers_tiling(item: Tiling) -> Tiling {
@@ -2083,6 +2197,119 @@ mod tests {
             Predicate::point(Value::UInt(7)).union(&Predicate::point(Value::UInt(9))),
             Projection::of_field("history", Projection::Everything),
         )
+    }
+
+    #[test]
+    fn a_prefix_keeps_one_history_open_without_checking_other_parents() {
+        let ty = customers_tiling(integer());
+        let mut cache = customers(&[7, 8, 9], &[0, 1, 2], &[0, 0, 0], &[1, 2, 3]);
+        let parent = Predicate::point(Value::UInt(9));
+        let projection = Projection::within(
+            CurryLevel::OUTERMOST,
+            parent.clone(),
+            Projection::of_field("history", Projection::Everything),
+        );
+        for item in 1..=4 {
+            let mut input = customers(&[9], &[0], &[item], &[7]);
+            let Tile::Record { fields, .. } = input.deepest_values_mut() else {
+                unreachable!()
+            };
+            let Tile::DataFunction {
+                domain_predicate, ..
+            } = fields.get_mut("history").unwrap()
+            else {
+                unreachable!()
+            };
+            *domain_predicate =
+                Predicate::qualified(parent.clone(), Predicate::at_or_below(Value::UInt(item)));
+            let before = OPEN_FIELD_APPENDS.get();
+            cache.append_unreleased(input, &projection, &ty);
+            assert_eq!(
+                OPEN_FIELD_APPENDS.get(),
+                before + 1,
+                "prefix took the record check"
+            );
+            assert!(cache.level_statement().is_false());
+        }
+    }
+
+    #[test]
+    fn closing_a_history_checks_its_own_packed_and_collection_siblings() {
+        let mut cache = customers(&[7, 8, 9], &[0, 1, 2], &[0, 0, 0], &[1, 2, 3]);
+        let Tile::Record { fields, absent } = cache.deepest_values_mut() else {
+            unreachable!()
+        };
+        // The scalar was released at 7. Only 8 still has an open sibling collection.
+        fields.insert("id".into(), Tile::from_ints(vec![8, 9]));
+        absent.insert("id".into(), BitSet::from_iter([0]));
+        fields.insert(
+            "orders".into(),
+            Tile::grouped(
+                vec![0, 0, 0],
+                Tile::from_uints(vec![]),
+                Box::new(Tile::from_ints(vec![])),
+                Predicate::qualified(
+                    Predicate::point(Value::UInt(7)).union(&Predicate::point(Value::UInt(9))),
+                    Predicate::True,
+                ),
+                BitSet::new(),
+            ),
+        );
+        let ty = keyed(Tiling::Record(
+            [
+                ("history".into(), keyed(integer())),
+                ("orders".into(), keyed(integer())),
+                ("id".into(), integer()),
+            ]
+            .into(),
+        ));
+        for key in [7, 8, 9] {
+            let parent = Predicate::point(Value::UInt(key));
+            let projection = Projection::within(
+                CurryLevel::OUTERMOST,
+                parent.clone(),
+                Projection::of_field("history", Projection::Everything),
+            );
+            let mut input = ty.empty_tile();
+            let Tile::Record { fields, .. } = input.deepest_values_mut() else {
+                unreachable!()
+            };
+            let Tile::DataFunction {
+                domain_predicate, ..
+            } = fields.get_mut("history").unwrap()
+            else {
+                unreachable!()
+            };
+            *domain_predicate = Predicate::qualified(parent.clone(), Predicate::True);
+            cache.append_unreleased(input, &projection, &ty);
+            assert_eq!(
+                cache.level_statement(),
+                if key == 9 { parent } else { Predicate::False }
+            );
+        }
+    }
+
+    #[test]
+    fn a_held_item_fills_the_last_gap_of_only_its_history() {
+        let ty = customers_tiling(integer());
+        let mut cache = customers(&[7, 9], &[0, 1], &[1, 1], &[70, 90]);
+        let mut input = customers(&[], &[], &[], &[]);
+        let Tile::Record { fields, .. } = input.deepest_values_mut() else {
+            unreachable!()
+        };
+        let Tile::DataFunction {
+            domain_predicate, ..
+        } = fields.get_mut("history").unwrap()
+        else {
+            unreachable!()
+        };
+        let parent = Predicate::point(Value::UInt(9));
+        *domain_predicate = Predicate::qualified(
+            parent.clone(),
+            Predicate::True.minus(&Predicate::point(Value::UInt(1))),
+        );
+        cache.append_unreleased(input, &histories(), &ty);
+        assert_eq!(cache.level_statement(), parent);
     }
 
     #[test]

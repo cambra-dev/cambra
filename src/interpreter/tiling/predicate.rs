@@ -762,9 +762,8 @@ impl Predicate {
             | (_, Predicate::Record(RecordPredicate::Indexed(trie))) => {
                 trie.apply(self, other, Op::Minus)
             }
-            // Memo subtracts all previously closed keys from one incoming key.
-            // Look it up directly. Building the complement of many disjoint runs
-            // in intervalsets takes quadratic time.
+            // A single point minus an interval set is a membership test.
+            // intervalsets takes quadratic time to subtract many disjoint runs.
             (Predicate::Intervals(a), Predicate::Intervals(b)) => {
                 match self.single_interval_value() {
                     Some(key) if holds(b, key) => Predicate::False,

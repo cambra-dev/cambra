@@ -1127,6 +1127,8 @@ impl MapResultToConstProducer {
     /// collection constant adds levels of its own beneath those, and nothing in the input
     /// names them.
     fn open_live_rows(&self, live: &[Predicate], out: &mut Tile) {
+        // live_paths reads compacted input, so every live path has a live
+        // ancestor at each enclosing level, as unstate_down requires.
         out.unstate_down(live);
     }
 }
