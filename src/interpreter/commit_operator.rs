@@ -42,7 +42,9 @@
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ConsumeInPipeline as _;
 use bit_set::BitSet;
+mod change;
 mod replies;
+use change::Change;
 pub(crate) use replies::{TransactionReplies, WriterProgress};
 use smol_str::SmolStr;
 use std::borrow::Cow;
@@ -7001,10 +7003,12 @@ fn decided_paths(tile: &Tile) -> Vec<(Path, usize)> {
 }
 
 /// A complete body row. Whole values and fired replies follow the writer's
-/// key order. An idle key has no value.
+/// key order. A projected root has its assignments in `changes` and no whole
+/// value. An idle root has neither.
 struct BodyDecision {
     writes: Vec<Option<Value>>,
     entry_accesses: Option<Value>,
+    changes: HashMap<Value, Change>,
 }
 
 /// Read a decision only when every operand for this attempt is available.
@@ -7022,13 +7026,15 @@ fn body_decision_at(
         unreachable!("keeping whole decisions leaves a collection a collection")
     };
     let row = AttemptKey::steps(keys).iter().position(|&s| s == step)?;
-    let Value::Record(decision) = decisions.index_at(row) else {
+    let Value::Record(mut decision) = decisions.index_at(row) else {
         return None;
     };
-    let writes = decision_writes(&decision, write_keys, tap_fields)?;
+    let mut changes = HashMap::new();
+    let writes = decision_writes(&mut decision, write_keys, tap_fields, Some(&mut changes))?;
     Some(BodyDecision {
         writes,
-        entry_accesses: decision.get(&F_ENTRY_ACCESSES.runtime_key()).cloned(),
+        entry_accesses: decision.remove(&F_ENTRY_ACCESSES.runtime_key()),
+        changes,
     })
 }
 
@@ -7072,22 +7078,22 @@ fn decision_at_index(
     write_keys: &[Value],
     tap_fields: &[SmolStr],
 ) -> Option<Vec<Option<Value>>> {
-    let Value::Record(decision) = decisions.value_at(row)? else {
+    let Value::Record(mut decision) = decisions.value_at(row)? else {
         return None;
     };
-    decision_writes(&decision, write_keys, tap_fields)
+    decision_writes(&mut decision, write_keys, tap_fields, None)
 }
 
 fn decision_writes(
-    decision: &HashMap<SmolStr, Value>,
+    decision: &mut HashMap<SmolStr, Value>,
     write_keys: &[Value],
     tap_fields: &[SmolStr],
+    mut changes: Option<&mut HashMap<Value, Change>>,
 ) -> Option<Vec<Option<Value>>> {
     // The write set is keyed by the variable written, so it is read back by name, in
     // `write_keys` order — the order the caller aligns with. A store key is the variable's
-    // name as a tag over the data key it holds (`store_key`), so the name is the tag; the
-    // write set never keys by the data key, because a keyed write commits the whole
-    // collection at `` `reg(unit) ``. `write_keys` is carry keys ++ tap keys (the layout
+    // name as a tag over the data key it holds (`store_key`). Projected assignments carry
+    // their entry keys inside that variable’s slot. `write_keys` is carry keys ++ tap keys (the layout
     // `build_induction_store_single` and `build_commit_store` both set).
     assert!(
         write_keys.len() >= tap_fields.len(),
@@ -7097,8 +7103,8 @@ fn decision_writes(
     );
     let n_carry = write_keys.len() - tap_fields.len();
     let mut writes = Vec::with_capacity(write_keys.len());
-    match decision.get(&F_WRITES.runtime_key())? {
-        Value::Record(writes_rec) => {
+    match decision.remove(&F_WRITES.runtime_key())? {
+        Value::Record(mut writes_rec) => {
             debug_assert_eq!(
                 writes_rec.len(),
                 n_carry,
@@ -7112,8 +7118,32 @@ fn decision_writes(
                 else {
                     return None;
                 };
-                let Value::Union { tag, inner } = writes_rec.get(&name.runtime_key())?.clone()
-                else {
+                let slot = writes_rec.remove(&name.runtime_key())?;
+                if let Value::Record(mut fields) = slot {
+                    // A packet holds only guarded assignments. A pair with a packet
+                    // in its second slot also carries the original whole value.
+                    if matches!(fields.get(&tuple_field(1)), Some(Value::Record(_))) {
+                        let base = fields.remove(&tuple_field(0))?;
+                        let packet = fields.remove(&tuple_field(1))?;
+                        let change = Change::from_write(packet)
+                            .expect("a projected root has valid assignments");
+                        writes.push(change.map(|edit| {
+                            edit.apply(Some(base))
+                                .expect("the assignment matches the projected root")
+                        }));
+                        continue;
+                    }
+                    let slot = Value::Record(fields);
+                    let edits = changes.as_deref_mut()?;
+                    if let Some(change) = Change::from_write(slot)
+                        .expect("a typed edit slot carries valid assignments")
+                    {
+                        edits.insert(key.clone(), change);
+                    }
+                    writes.push(None);
+                    continue;
+                }
+                let Value::Union { tag, inner } = slot else {
                     return None;
                 };
                 writes.push(is_fired_tag(&tag).then_some(*inner));
@@ -7124,7 +7154,7 @@ fn decision_writes(
         _ => return None,
     }
     for tap in tap_fields {
-        let value = decision.get(tap)?.clone();
+        let value = decision.remove(tap)?;
         let Value::Union { tag, .. } = &value else {
             return None;
         };
@@ -7364,8 +7394,18 @@ impl TransactWriterProducer {
     /// The proposal carries the bindings the body observed at its original tick.
     fn proposal(&self, decision: BodyDecision, attempt: AttemptKey) -> InFlightProposal {
         let mut writes = self.proposal_writes(decision.writes);
+        debug_assert!(
+            decision.changes.is_empty() || decision.entry_accesses.is_some(),
+            "a projected write without a whole base has an entry plan"
+        );
         let entry_accesses = decision.entry_accesses.map(|plan| {
             let (plan, originals) = EntryAccesses::from_value(plan);
+            for (key, change) in decision.changes {
+                let value = change
+                    .apply(Some(originals[&key].clone()))
+                    .expect("the entry plan supplies the projected base");
+                writes.insert(key, value);
+            }
             let decision = plan.project(&mut writes, |key| originals[key].clone());
             decision.into_value(&self.entry_extents, &plan.writes)
         });

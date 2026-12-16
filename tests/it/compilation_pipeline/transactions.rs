@@ -9211,6 +9211,240 @@ fn an_array_cell_commits_whole() {
 }
 
 #[test]
+fn direct_path_key() {
+    check_scalar(
+        indoc! {r#"
+        type Sku = Int
+        instance Equatable(Sku, Sku)
+        m: Cell(Map(Sku, Int)) := empty_map()
+        for x in [32]:
+            with begin():
+                m[Sku::new(1)] := x
+        sum(await_final(m))
+    "#},
+        Value::int(32),
+    );
+}
+
+#[test]
+fn direct_path_compound() {
+    check_scalar(
+        indoc! {r#"
+        v: Cell(Array(2, {count: Int, extra: Int})) := [(count=1, extra=5), (count=2, extra=6)]
+        a = int_to_uint(0)
+        for x in [32]:
+            with begin():
+                v[a]!.count := x
+        sum([r.count for r in await_final(v)])
+    "#},
+        Value::int(34),
+    );
+}
+
+#[test]
+fn direct_path_array() {
+    check_scalar(
+        indoc! {r#"
+        v: Cell(Array(2, Int)) := [1, 2]
+        a = int_to_uint(0)
+        for x in [32]:
+            with begin():
+                v[a] := x
+        sum(await_final(v))
+    "#},
+        Value::int(34),
+    );
+}
+
+#[test]
+fn direct_path_nominal() {
+    check_scalar(
+        indoc! {r#"
+        type Price = {amount: Int, tax: Int}
+        v: Cell({inner: {price: Price, tax: Int}, extra: Int}) := (inner=(price=Price::new((amount=1, tax=2)), tax=1), extra=0)
+        for x in [32]:
+            with begin():
+                v.inner.price := Price::new((amount=x, tax=3))
+        Price::extract(await_final(v).inner.price).amount
+    "#},
+        Value::int(32),
+    );
+}
+
+#[test]
+fn direct_path_alias() {
+    check_scalar(
+        indoc! {r#"
+        def or_zero(o: Option(Int)) => Int:
+            match o:
+                case Option::some(v): v
+                case Option::none: 0
+        m: Cell(Map(Int, Int)) := box(map([(1, 1), (2, 2)]))
+        for x in [32]:
+            with begin():
+                m[1] := x
+                m[1] := or_zero(m[1]) + 3
+        sum(await_final(m))
+    "#},
+        Value::int(37),
+    );
+}
+
+#[test]
+fn direct_path_branch() {
+    check_scalar(
+        indoc! {r#"
+        m: Cell(Map(Int, Int)) := box(map([(1, 1), (2, 2)]))
+        for x in [19, 32]:
+            with begin():
+                if x < 20:
+                    m[1] := x
+                else:
+                    m[2] := x
+        sum(await_final(m))
+    "#},
+        Value::int(51),
+    );
+}
+
+#[test]
+fn direct_path_later_replacement_resets_prior_edits_and_keeps_following_children() {
+    check_scalar(
+        indoc! {r#"
+        v: Cell(Array(2, {count: Int, extra: Int})) := [(count=1, extra=5), (count=2, extra=6)]
+        a = int_to_uint(0)
+        with begin():
+            v[a]!.extra := 8
+            v[a] := (count=10, extra=9)
+            v[a]!.count := 7
+        sum([r.count * 10 + r.extra for r in await_final(v)])
+    "#},
+        Value::int(105),
+    );
+}
+
+#[test]
+fn direct_path_tuple_below_an_index_preserves_its_sibling() {
+    check_scalar(
+        indoc! {r#"
+        v: Cell(Array(2, {Int, Int})) := [(1, 5), (2, 6)]
+        a = int_to_uint(0)
+        with begin():
+            v[a]!.0 := 7
+        sum([r.0 * 10 + r.1 for r in await_final(v)])
+    "#},
+        Value::int(101),
+    );
+}
+
+#[test]
+fn direct_path_dynamic_aliases_follow_source_order() {
+    check_scalar(
+        indoc! {r#"
+        m: Cell(Map(Int, Int)) := empty_map()
+        for x in [1]:
+            with begin():
+                m[x + 1] := 2
+                m[x] := 2
+                m[1] := 5
+        sum(await_final(m))
+    "#},
+        Value::int(7),
+    );
+}
+
+#[test]
+fn direct_path_map_packet_contains_only_an_index_and_a_replacement() {
+    use cambra::ccl::{
+        Expr, TypedExprNode,
+        context::{Phase, compile_to},
+    };
+    fn collect(expr: &Expr, packets: &mut Vec<Type>) {
+        if let TypedExprNode::Transact { writers, .. } = &expr.node {
+            for writer in writers {
+                let Type::Record(fields) = writer.body.ty.codomain().unwrap() else {
+                    panic!()
+                };
+                let (_, Type::Record(slots)) = fields
+                    .into_iter()
+                    .find(|(k, _)| *k == cambra::ccl::F_WRITES)
+                    .unwrap()
+                else {
+                    panic!()
+                };
+                packets.extend(slots.into_iter().map(|(_, ty)| ty));
+            }
+        }
+        expr.walk_children(|child| collect(child, packets));
+    }
+    let code = indoc! {r#"
+        m: Cell(Map(Int, Int)) := empty_map()
+        for x in [1, 2]:
+            with begin():
+                m[x] := x + 1
+        await_final(m)
+    "#};
+    let mut plan = compile_to(&LoadedProgram::test(code), Phase::Planning).unwrap();
+    fn count_builtin(expr: &Expr, op: &cambra::ccl::Builtin) -> usize {
+        let mut count = usize::from(matches!(&expr.node,TypedExprNode::Builtin(b) if b==op));
+        expr.walk_children(|c| count += count_builtin(c, op));
+        count
+    }
+    assert_eq!(
+        count_builtin(&plan, &cambra::ccl::Builtin::PlaceWrites),
+        1,
+        "a checked projected root has just one place operation"
+    );
+    assert_eq!(
+        count_builtin(&plan, &cambra::ccl::Builtin::Insert),
+        0,
+        "the typed assignment does not also build an updated map"
+    );
+    let mut typed = vec![];
+    collect(&plan, &mut typed);
+    assert!(
+        matches!(typed.as_slice(), [Type::Variant(..)]),
+        "the checked writer still states a whole fired or idle value"
+    );
+    cambra::ccl::mut_elim::lower_executable_writes(&mut plan).unwrap();
+    assert_eq!(
+        count_builtin(&plan, &cambra::ccl::Builtin::PlaceWrites),
+        0,
+        "executable writers carry only the assignment operands"
+    );
+    let mut packets = vec![];
+    collect(&plan, &mut packets);
+    let [Type::Tuple(slots)] = packets.as_slice() else {
+        panic!("one projected root has one ordered packet")
+    };
+    let [Type::Variant(arms, _)] = slots.as_slice() else {
+        panic!("a single assignment has a single conditional slot")
+    };
+    let fields = arms
+        .iter()
+        .find_map(|(_, arm)| {
+            if let Type::Record(fields) = arm {
+                Some(fields)
+            } else {
+                None
+            }
+        })
+        .expect("a fired map assignment has a record payload");
+    assert_eq!(
+        fields.len(),
+        2,
+        "the packet contains exactly the index and its edit"
+    );
+    assert!(
+        fields
+            .iter()
+            .any(|(label, ty)| label.runtime_key() == "index"
+                && matches!(ty.peel_refinements(), Type::Base(BaseType::Int)))
+    );
+    assert!(fields.iter().any(|(label,ty)| label.runtime_key()=="edit" && matches!(ty,Type::Record(child) if child.len()==1 && child[0].0.runtime_key()=="replace" && matches!(child[0].1.peel_refinements(),Type::Base(BaseType::Int)))));
+}
+
+#[test]
 fn direct_path_conditional_read_after_write() {
     check_scalar(
         indoc! {r#"
@@ -9224,6 +9458,85 @@ fn direct_path_conditional_read_after_write() {
                     m[2] := x + 1
                 result := sum(m)
         await_final(result)
+    "#},
+        Value::int(7),
+    );
+}
+
+#[test]
+fn direct_path_abort_discards_a_branch_edit() {
+    check_scalar(
+        indoc! {r#"
+        m: Cell(Map(Int, Int)) := empty_map()
+        for x in [1, 2, 3]:
+            try:
+                with begin():
+                    if x < 3:
+                        m[1] := x
+                    else:
+                        m[2] := x
+                    if x == 2:
+                        raise x
+            except Int:
+                pass
+        sum(await_final(m))
+    "#},
+        Value::int(4),
+    );
+}
+
+#[test]
+fn direct_path_nested_guard_protects_the_update_operand() {
+    check_scalar(
+        indoc! {r#"
+        m: Cell(Map(Int, Int)) := empty_map()
+        for x in [0, 1, 2]:
+            with begin():
+                if x > 0:
+                    if x < 2:
+                        m[1] := 10 // x
+                    else:
+                        m[2] := 10 // x
+        sum(await_final(m))
+    "#},
+        Value::int(15),
+    );
+}
+
+#[test]
+fn direct_path_conditional_reply_sees_the_executed_write() {
+    check_tile(
+        indoc! {r#"
+        m: Cell(Map(Int, Int)) := empty_map()
+        out: Feed(_)
+        for x in [1, 2, 3]:
+            with begin():
+                if x > 1:
+                    m[1] := x + 1
+                    out << sum(m)
+                else:
+                    m[2] := 0
+        out
+    "#},
+        Tile::data_function(
+            Tile::Scalar(ColumnValue::UInts(vec![1, 2])),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![3, 4]))),
+            Predicate::True,
+            BitSet::new(),
+        ),
+    );
+}
+
+#[test]
+fn direct_path_root_replacement_discards_earlier_assignments() {
+    check_scalar(
+        indoc! {r#"
+        m: Cell(Map(Int, Int)) := empty_map()
+        with begin():
+            m[1] := 40
+            m := box(map([(2, 3)]))
+            m[3] := 4
+        sum(await_final(m))
     "#},
         Value::int(7),
     );
