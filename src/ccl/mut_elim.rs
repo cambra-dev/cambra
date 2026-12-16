@@ -1263,23 +1263,13 @@ fn rewrite(mut expr: Expr, declared: &mut Declared) -> Expr {
         // top-level `cnt += 1`, or an inlined borrowing writer
         // (`bump(&cnt)`) spliced between statements. There is no recurrence to
         // build; normalize it to a shadowing `let` (see `normalize_bare_write`).
-        if matches!(&effect.node, TypedExprNode::MutWrite { place, .. } if place.is_whole())
-            && let TypedExprNode::MutWrite { place, value } = effect.node
-        {
-            let Place {
-                root: PlaceRoot::Binding(name),
-                occurrence: name_occurrence,
-                ..
-            } = place
-            else {
-                unreachable!("reference places are resolved before induction lowering")
-            };
+        if let TypedExprNode::MutWrite { place, value } = effect.node {
             // The shadowing `let` this mints is captured against the statement
             // node it replaces, with the `MutWrite` blamed. Neither is claimed
             // dead: both are absent from the output tree, so the boundary
             // difference reports them.
             let _g = site.enter(BARE_WRITE_LABEL, provenance::Nature::Machinery);
-            return normalize_bare_write(name, name_occurrence, *value, *body, declared);
+            return normalize_bare_write(place, *value, *body, declared);
         }
         // Not a loop/write statement: rebuild and recurse.
         expr.node = TypedExprNode::ExprStmt {
@@ -1472,13 +1462,13 @@ fn end_with(body: Expr, end: &dyn Fn(Expr) -> Expr, ty: &Type) -> Expr {
 ///
 /// The write's applied occurrence becomes the shadowing binder's: the `let` stands where
 /// the write named the variable, and the write is gone.
-fn normalize_bare_write(
-    name: Name,
-    name_occurrence: Occurrence,
-    value: Expr,
-    cont: Expr,
-    declared: &mut Declared,
-) -> Expr {
+fn normalize_bare_write(place: Place, value: Expr, cont: Expr, declared: &mut Declared) -> Expr {
+    let (name, name_occurrence, value) = resolve_write(
+        place,
+        value,
+        |name| tvar(name, declared.value_ty(name).clone()),
+        std::convert::identity,
+    );
     let value = rewrite(value, declared);
     let vty = declared.value_ty(&name).clone();
     let fresh = Name::fresh_like(&name);
@@ -1492,8 +1482,8 @@ fn normalize_bare_write(
 }
 
 /// View each value a mutable variable takes — its seed and every whole-variable write — at
-/// the value type its binder declares, and rebuild induction writes as whole-value writes.
-/// Cell paths remain until transaction planning captures their evaluated entries.
+/// the value type its binder declares. Projected writes keep their paths until
+/// the statement that consumes them can supply the current root.
 ///
 /// A concrete collection is a value of an abstract collection type only through an
 /// introduction: entering a sum is a term and not a subtyping edge
@@ -1501,8 +1491,8 @@ fn normalize_bare_write(
 /// `Mut(Map(𝐾, 𝑉), _)` holds the abstract map, whose key domain grows with every write,
 /// while its seed names one key domain — so the seed reaches the mutable variable's type through
 /// [`Builtin::Box`]. A write `m := box(…)` names one key domain the same way. A keyed write
-/// needs no whole-value restatement: `rewrite_projected_writes` builds its `insert` at the
-/// variable's type. The history phases consume only whole-value writes.
+/// needs no whole-value restatement because [`resolve_write`] builds its `insert` at
+/// the variable's type.
 ///
 /// A seed built by a conditional still realizes — the fan-out acts on the inner,
 /// multi-candidate sum — while the introduction that states the mutable variable's type stands
@@ -1517,14 +1507,10 @@ fn normalize_bare_write(
 /// sum takes its seed field by field, so `(a=5, b=box(m))` against `{a: Int, b: Map(𝐾, 𝑉)}`
 /// restates `b`'s introduction at the field's sum. A value that is not a product literal is
 /// bound once and rebuilt from its projections.
-pub fn prepare_mutable_writes(expr: &mut Expr, cells: &HashSet<Name>) {
+pub fn prepare_mutable_writes(expr: &mut Expr) {
     let mut value_tys: HashMap<Name, Type> = HashMap::new();
     collect_mut_value_types(expr, &mut value_tys);
     view_values_at(expr, &value_tys);
-    // The transaction planner consumes cell paths before expanding the writes.
-    rewrite_projected_writes(expr, &|name| {
-        (!cells.contains(name)).then(|| value_tys[name].clone())
-    });
 }
 
 fn view_values_at(expr: &mut Expr, value_tys: &HashMap<Name, Type>) {
@@ -1690,42 +1676,34 @@ fn collect_mut_value_types(expr: &Expr, out: &mut HashMap<Name, Type>) {
     expr.walk_children(&mut |c| collect_mut_value_types(c, out));
 }
 
-/// Rebuild the value of each projected write from the current value of its root.
-pub(crate) fn rewrite_projected_writes(expr: &mut Expr, value_ty: &impl Fn(&Name) -> Option<Type>) {
-    expr.walk_children_mut(&mut |c| rewrite_projected_writes(c, value_ty));
-    let write_id = expr.node_id();
-    let TypedExprNode::MutWrite { place, value } = &mut expr.node else {
-        return;
-    };
+/// Resolves an assignment where it occurs. Sequential statements already name
+/// their current bindings. A writer reads its root and operands through its
+/// environment, including values assigned earlier in the same body.
+fn resolve_write(
+    mut place: Place,
+    mut value: Expr,
+    root: impl FnOnce(&Name) -> Expr,
+    resolve: impl Fn(Expr) -> Expr,
+) -> (Name, Occurrence, Expr) {
+    let name = place.binding_name().clone();
     if place.is_whole() {
-        return;
+        return (name, place.occurrence, resolve(value));
     }
-    let Some(root_ty) = value_ty(place.binding_name()) else {
-        return;
-    };
-    let _g = provenance::enter(
-        write_id,
-        "transact.projected_write",
-        provenance::Nature::Expansion,
-    );
-    let root = tvar(place.binding_name(), root_ty);
     // Inlining can expose a place reference where ANF had named a value read.
     // Name such operands at their read types before building the value algebra:
     // neither an insert argument nor a reconstructed product can contain a place.
     let mut reads = Vec::new();
     for index in place.indices_mut() {
         name_projection_operand(index, &mut reads);
+        *index = resolve(std::mem::take(index));
     }
-    name_projection_operand(value, &mut reads);
-    let path = std::mem::take(&mut place.path);
-    place.root_ty = None;
-    let written = std::mem::take(value.as_mut());
-    let mut updated = update_at_path(root, path.into_iter(), written);
+    name_projection_operand(&mut value, &mut reads);
+    let mut updated = update_at_path(root(&name), place.path.into_iter(), resolve(value));
     for (binding, init) in reads.into_iter().rev() {
         let ty = updated.ty.clone();
-        updated = Expr::let_in(binding, init, updated).with_ty(ty);
+        updated = Expr::let_in(binding, resolve(init), updated).with_ty(ty);
     }
-    **value = updated;
+    (name, place.occurrence, updated)
 }
 
 fn name_projection_operand(operand: &mut Expr, reads: &mut Vec<(TypedBinding, Expr)>) {
@@ -3624,49 +3602,6 @@ pub(crate) struct WriterWalk<'a> {
 }
 
 impl<'a> WriterWalk<'a> {
-    /// Resolve a write against the values in scope at this statement.
-    fn edit_write(
-        &self,
-        mut place: Place,
-        mut value: Expr,
-        kept: &mut Vec<Kept>,
-    ) -> (Name, Occurrence, Expr) {
-        let name = place.binding_name().clone();
-        if !place.is_whole() {
-            let root = self.env[&name].duplicate();
-            let mut reads = Vec::new();
-            for index in place.indices_mut() {
-                name_projection_operand(index, &mut reads);
-            }
-            name_projection_operand(&mut value, &mut reads);
-            for (b, init) in reads {
-                kept.push(Kept::Let(
-                    None,
-                    b,
-                    Subst::discharge_env_in_place(init, &self.env, crate::ccl::Ids::Fresh),
-                ));
-            }
-            for index in place.indices_mut() {
-                *index = Subst::discharge_env_in_place(
-                    std::mem::take(index),
-                    &self.env,
-                    crate::ccl::Ids::Fresh,
-                );
-            }
-            value = Subst::discharge_env_in_place(value, &self.env, crate::ccl::Ids::Fresh);
-            return (
-                name,
-                place.occurrence,
-                update_at_path(root, place.path.into_iter(), value),
-            );
-        }
-        (
-            name,
-            place.occurrence,
-            Subst::discharge_env_in_place(value, &self.env, crate::ccl::Ids::Fresh),
-        )
-    }
-
     pub(crate) fn new(
         env: HashMap<Name, Expr>,
         feed_counter: &'a mut usize,
@@ -3799,7 +3734,18 @@ impl<'a> WriterWalk<'a> {
                         self.walk_chain(*body, kept)
                     }
                     TypedExprNode::MutWrite { place, value } => {
-                        let (name, name_occurrence, value) = self.edit_write(place, *value, kept);
+                        let (name, name_occurrence, value) = resolve_write(
+                            place,
+                            *value,
+                            |name| self.env[name].duplicate(),
+                            |expr| {
+                                Subst::discharge_env_in_place(
+                                    expr,
+                                    &self.env,
+                                    crate::ccl::Ids::Fresh,
+                                )
+                            },
+                        );
                         // A block's writes target the variables its caller recorded, the
                         // only ones its write set holds: a write to any other name would
                         // be dropped from the decision.
