@@ -1927,6 +1927,14 @@ fn read_back_application(vars: &mut dyn Vars, input: &Expr, f: &Expr, ty: &Type)
 
 /// [`discharge_transparent_lets`] on a bare term, bottom-up so a chain of
 /// bindings collapses in one pass.
+///
+/// A `let` whose binder is still free after the discharge stays, as in the normal form
+/// ([`reduce_head`]). A position that holds only a name keeps naming the binder through a
+/// discharge (`Subst::retarget`): a `Feed` or `Define` target, or a channel domain. Such a `let`
+/// declares a handle rather than defining a value, as a generator's result place
+/// `let __result = defer in … feed(__result, 𝑣) …` does. The test here reads type slots, which
+/// the normal form's skips: the result goes into a type, where a name a type slot still holds
+/// would be out of scope.
 fn discharge_transparent_lets_in_term(vars: &mut dyn Vars, e: &Expr) -> Expr {
     let mut out = e.duplicate();
     out.map_children(|c| discharge_transparent_lets_in_term(vars, &c));
@@ -1939,7 +1947,9 @@ fn discharge_transparent_lets_in_term(vars: &mut dyn Vars, e: &Expr) -> Expr {
     {
         let mut body = body.as_ref().duplicate();
         Subst::discharge_in_place_in(vars, &mut body, &binding.name, bound_expr);
-        return body;
+        if !is_free(&binding.name, &body) {
+            return body;
+        }
     }
     out
 }
@@ -1949,9 +1959,9 @@ fn discharge_transparent_lets_in_term(vars: &mut dyn Vars, e: &Expr) -> Expr {
 /// (`src/ccl/design/type-inference.md`, "`let` binders and scope exit"). An opaque binder
 /// carries no definiens to discharge, so its name stays in the lifted type.
 ///
-/// The post-pass check reconstructs a `let`'s type with this, and [`Expr::let_in`] and
-/// [`Expr::let_in_preserving`] stamp it, so a `let` a pass builds through them carries the type
-/// the check expects.
+/// The post-pass check reconstructs a `let`'s type with this. [`Expr::let_in`],
+/// [`Expr::let_in_preserving`] and the specialization `let`s monomorphization builds
+/// (`specialization_let`) stamp it, so each of those `let`s carries the type the check expects.
 pub(crate) fn closed_let_type(
     vars: &mut dyn Vars,
     binding: &TypedBinding,

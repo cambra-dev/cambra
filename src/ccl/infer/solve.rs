@@ -5506,28 +5506,21 @@ fn specialization_let(
     parameter_mode: crate::ccl::place::ParameterMode,
     body: Expr,
 ) -> Expr {
-    // The discharge only does work when the specialization binder is free
-    // in the body type's refinement predicates; skip cloning `spec.def`
-    // otherwise (it is still moved into the rebuilt `let` below).
-    let body_ty = if transparency == BindingTransparency::Transparent
-        && crate::ccl::subst::type_free_vars(&body.ty).contains(&spec.name)
-    {
-        crate::ccl::subst::Subst::discharge(&spec.name, spec.def.clone_preserving_ids())
-            .apply_type_in(solver, &body.ty)
-    } else {
-        body.ty.clone()
+    let binding = TypedBinding {
+        parameter_mode,
+        name: spec.name,
+        // Each specialization is a copy of the generalized binder.
+        occurrence: crate::ccl::Occurrence::copied_from(occurrence),
+        ty: spec.def.ty.clone(),
+        user_annotation: None,
+        transparency,
+        site: None,
     };
+    // The type the post-inference check reconstructs for the same `let`.
+    let body_ty =
+        crate::ccl::ccl_utils::closed_let_type(solver, &binding, &spec.def, body.ty.clone());
     Expr::new(TypedExprNode::Let {
-        binding: TypedBinding {
-            parameter_mode,
-            name: spec.name,
-            // Each specialization is a copy of the generalized binder.
-            occurrence: crate::ccl::Occurrence::copied_from(occurrence),
-            ty: spec.def.ty.clone(),
-            user_annotation: None,
-            transparency,
-            site: None,
-        },
+        binding,
         bound_expr: Box::new(spec.def),
         body: Box::new(body),
     })
