@@ -160,8 +160,9 @@ fn run_memoized(mut expr: Expr) -> Result<Expr, LambdaElimError> {
     let mut ctx = ElimContext::new();
     compose_sum_generators(&mut expr);
     let point_free = elim_lambdas(&mut ctx, expr)?;
-    // Per design §6.3, lambda elimination **does not descend into refinement
-    // predicates** — they stay as bare boolean expressions (over the implicit
+    // Lambda elimination **does not descend into refinement predicates**
+    // (`src/ccl/design/type-inference.md`, "Predicate compilation after lambda elimination").
+    // They stay as bare boolean expressions (over the implicit
     // `REFINEMENT_BINDER`) in their type slots. Compiling them is deferred to
     // planning, which wraps each in `λ 𝑒 → …`, `𝑒` fresh, and runs the full lambda-elim
     // → simplify (→ planning) sub-pipeline when a refined type is iterated
@@ -2375,7 +2376,8 @@ fn elim_lambda_impl(
             // (`result_ty`): it is what inference closed over `v`'s scope, an
             // opaque output's barrier included. Where that type still reads `v`, any
             // refinement predicate mentioning `v` must have it discharged to the
-            // bound expression (design §6.2 move-site rule) — the same substitution
+            // bound expression (`src/ccl/design/type-inference.md`,
+            // "A type leaving a binder's scope") — the same substitution
             // inference's let-closing and `emit_let` apply, so the post-elim check's
             // reconstruction reconciles structurally. It is the eliminated body's
             // type that is discharged then, not `result_ty`: there `v` is still the

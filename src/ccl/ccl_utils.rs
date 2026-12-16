@@ -504,8 +504,9 @@ pub(crate) fn is_iterate_marker(e: &Expr) -> bool {
 /// `Compose` chains they head (`iterate ≫ src` ⟹ `src`).
 ///
 /// Used when a term value is substituted **into a type** (a refinement
-/// predicate — e.g. the §6.2 move-site discharge of a `let`-bound collection
-/// into a refined domain like a join predicate `{d | __elem ▷ (.0 ≫ a) …}`). A
+/// predicate — e.g. the discharge of a `let`-bound collection into a refined domain like a
+/// join predicate `{d | __elem ▷ (.0 ≫ a) …}`, applied as the `let`'s type leaves its scope;
+/// see `src/ccl/design/type-inference.md`, "A type leaving a binder's scope"). A
 /// refinement predicate is a *denotational* term; the `iterate` marker is a
 /// term-tree planning artifact with no meaning there, and leaving it in makes
 /// the predicate churn under `simplify` (nested-`Compose` vs `flatten_compose`)

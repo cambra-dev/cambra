@@ -149,7 +149,8 @@ pub(super) fn lower_generator_for(
     let iter_var = extract_name_target(target, "for-loop target")?;
 
     if for_body_has_yield(body) {
-        // A generator with loop-carried state (the mutability design notes' §4b) — yield
+        // A generator with loop-carried state (`src/ccl/design/lowering.md`,
+        // "Mutation-accumulation loops") — yield
         // alongside mutation of an outer-scope variable — routes through the
         // direct-mirror `For`/`MutWrite`/`Feed` path; the unified letrec
         // phase (src/ccl/design/mutability.md) builds the recurrence and
@@ -2356,7 +2357,7 @@ mod tests {
         assert!(matches!(err, LoweringError::Unsupported { .. }));
     }
 
-    /// Brainstorm §4b — a generator with loop-carried state lowers to a
+    /// A generator with loop-carried state lowers to a
     /// `Loop` whose body contains a raw `Feed(__result_*, …)` followed by
     /// a `(step: …)` Record, with the surrounding `let __result = defer`
     /// collecting the yields.  [`crate::ccl::channelize`] absorbs

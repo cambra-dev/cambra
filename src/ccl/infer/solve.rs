@@ -3297,11 +3297,12 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
         pending
     };
 
-    // Codomain extraction (design §6.2 move site): a `let x = v in body` node's
+    // Codomain extraction: a `let x = v in body` node's
     // type is the body's type, whose refinement predicates may close over `x`.
     // As the type is lifted out of the let's scope, discharge `[x ↦ v]` into it
     // so the lifted type is well-formed (closed over `x`) — the same
-    // term-substitution dependent application uses (§5). It is derived from the
+    // term-substitution dependent application uses (`src/ccl/design/type-inference.md`,
+    // "A type leaving a binder's scope"). It is derived from the
     // *body's* already-coalesced type rather than re-resolved from the let's own
     // var, so chained `let`s compose to fixpoint: an inner let has already
     // discharged its binding into `body.ty`, and this layer discharges `x` on
@@ -5287,7 +5288,8 @@ fn surviving_use(ctx: &CoalesceCtx, frame_idx: usize) -> bool {
 /// stamped with its resolved type during the body walk ([`specialize_use`]),
 /// so the spliced `let`s are ordinary monomorphic bindings — concrete
 /// definition, concrete binder slot. Each layer closes the lifted body type
-/// over its binding (`[name_i ↦ def_i]`, the §6.2 move site), exactly as
+/// over its binding (`[name_i ↦ def_i]`; `src/ccl/design/type-inference.md`,
+/// "A type leaving a binder's scope"), exactly as
 /// `coalesce_node`'s tail does for a monomorphic `let` — the specializations
 /// are concrete here, so the discharge splices resolved types. The definition
 /// itself is resolved for its diagnostics ([`typecheck_discarded_definition`])
