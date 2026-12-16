@@ -36,6 +36,13 @@ behaviour is the failure this process exists to prevent.
 
 {{CANDIDATE}}
 
+## Instances of the pattern
+
+{{INSTANCES}}
+
+Change every instance listed, not only the ones the candidate cites. Report any further instance
+you find while working.
+
 ## Budget (fixed at dispatch)
 
 - Files you may touch: {{FILES}}. Adding a test file or a design-doc fix the candidate names is
