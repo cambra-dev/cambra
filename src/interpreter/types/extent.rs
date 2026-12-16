@@ -93,6 +93,22 @@ pub struct NotifyOrSubscribeResult {
 }
 
 impl Extent {
+    /// Checks the underlying extent. A source supplies its element type under a
+    /// read lock that drops before the check descends into any fields.
+    pub(crate) fn check_element(&self, check: impl FnOnce(&Self) -> bool) -> bool {
+        match self {
+            Self::DataSourceDomain(source) => {
+                let element = source
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .element_extent();
+                check(&element)
+            }
+            Self::Restricted { base, .. } => check(base),
+            other => check(other),
+        }
+    }
+
     /// The iteration region whose presence or absence is decided by every source it reads.
     pub(crate) fn complete_region(&self) -> Predicate {
         match self {

@@ -8,7 +8,6 @@ use record_trie::{Op, RecordTrie};
 use smol_str::SmolStr;
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::sync::PoisonError;
 
 use bit_set::BitSet;
 use intervalsets::{
@@ -1633,7 +1632,7 @@ impl Predicate {
     /// claims has levels this one does not. [`is_applicable_over`](Self::is_applicable_over) is the
     /// form that carries them.
     pub fn is_applicable_to(&self, extent: &Extent) -> bool {
-        self.is_applicable_over(std::slice::from_ref(extent))
+        self.is_applicable_over(&[extent])
     }
 
     /// [`is_applicable_to`](Self::is_applicable_to) over the levels a path runs through,
@@ -1643,7 +1642,7 @@ impl Predicate {
     /// enclosing path is checked against that path's extents, so a component read
     /// against the wrong level is refused here rather than at the value that trips over
     /// it. Every other arm describes the innermost level alone.
-    pub fn is_applicable_over(&self, extents: &[Extent]) -> bool {
+    pub fn is_applicable_over(&self, extents: &[&Extent]) -> bool {
         match self {
             Predicate::Qualified { enclosing, here } => {
                 let Some((own, above)) = extents.split_last() else {
@@ -1651,26 +1650,17 @@ impl Predicate {
                 };
                 !above.is_empty()
                     && enclosing.is_applicable_over(above)
-                    && here.is_applicable_over(std::slice::from_ref(own))
+                    && here.is_applicable_to(own)
             }
             // An arm may name an enclosing path, so the levels go down whole.
             Predicate::Or(arms) => arms.iter().all(|p| p.is_applicable_over(extents)),
-            innermost => extents
-                .last()
-                .is_some_and(|extent| innermost.applies_to_level(extent)),
+            innermost => extents.last().is_some_and(|extent| {
+                extent.check_element(|element| innermost.applies_to_level(element))
+            }),
         }
     }
 
     fn applies_to_level(&self, extent: &Extent) -> bool {
-        // Resolve transparent extent wrappers before matching.
-        let extent = match extent {
-            Extent::DataSourceDomain(src) => src
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .element_extent(),
-            Extent::Restricted { base, .. } => *base.clone(),
-            other => other.clone(),
-        };
         match self {
             Predicate::True | Predicate::False => true,
             Predicate::Intervals(s) => {
@@ -1682,15 +1672,15 @@ impl Predicate {
                 else {
                     return true;
                 };
-                value_is_of_extent(sample, &extent)
+                value_is_of_extent(sample, extent)
             }
-            Predicate::Record(record) => record.applicable(&extent),
+            Predicate::Record(record) => record.applicable(extent),
             // Handled by `is_applicable_over`, which carries the levels these two need.
             Predicate::Qualified { .. } | Predicate::Or(_) => {
                 unreachable!("a path-shaped predicate is checked over its levels")
             }
             // Union: each per-variant predicate must be applicable to its variant extent.
-            Predicate::Union { tags, .. } => match &extent {
+            Predicate::Union { tags, .. } => match extent {
                 // Width subtyping: the predicate may name fewer tags than the extent
                 // declares, and `rest` covers the others, but every tag it does name must
                 // match that tag's extent.
@@ -2682,7 +2672,7 @@ mod tests {
             !box_.is_applicable_to(&range(2)),
             "it names an enclosing level the domain does not have"
         );
-        assert!(box_.is_applicable_over(&[range(2), range(2)]));
+        assert!(box_.is_applicable_over(&[&range(2), &range(2)]));
     }
 
     /// The half of the check that a predicate over one level cannot make: whether the
@@ -2691,7 +2681,7 @@ mod tests {
     fn a_qualified_predicates_enclosing_is_checked_against_the_level_above() {
         let box_ = Predicate::qualified(only(1), only(0));
         assert!(
-            !box_.is_applicable_over(&[bool_ext(), range(2)]),
+            !box_.is_applicable_over(&[&bool_ext(), &range(2)]),
             "the enclosing component is a key, not a boolean"
         );
     }
