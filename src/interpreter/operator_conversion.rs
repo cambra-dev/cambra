@@ -3195,12 +3195,10 @@ fn convert_impl_inner(
                             expr.ty
                         ))
                     })?;
-                    let domain = value_extent_at(input.tiling(), ctx.level());
                     let codomain = ctx.extent_of(&out_extent)?;
                     Ok(map_function(
                         input,
                         FunctionDef::Insert,
-                        domain,
                         codomain,
                         ctx.level(),
                     ))
@@ -6119,7 +6117,6 @@ fn proj_named_field(
     Ok(map_function(
         input,
         FunctionDef::RecordField(SmolStr::new(name)),
-        record_extent,
         field_extent,
         level,
     ))
@@ -6140,7 +6137,6 @@ fn apply_binop(
     Ok(map_function(
         input,
         FunctionDef::BinOp(op),
-        record_extent,
         out_extent,
         level,
     ))
@@ -6181,7 +6177,6 @@ fn convert_chain(
             result = Some(map_function(
                 input,
                 FunctionDef::Scalar(fused.program),
-                fused.domain,
                 fused.codomain,
                 ctx.level(),
             ));
@@ -6220,14 +6215,14 @@ fn fusable_prefix(
 }
 
 /// `MapResult(input, Constant(def))`: `def`, typed `domain ⇒ codomain`, applied to each value of
-/// `input` at `level`.
+/// `input` at `level`. The `domain` is the extent `input` holds at `level`.
 fn map_function(
     input: Arc<dyn TileOperator>,
     def: FunctionDef,
-    domain: Extent,
     codomain: Extent,
     level: CurryLevel,
 ) -> Arc<dyn TileOperator> {
+    let domain = value_extent_at(input.tiling(), level);
     let fn_value = Value::ComputableFunction(def);
     let fn_extent = Extent::Function {
         domain: Box::new(domain),
@@ -6427,11 +6422,9 @@ fn apply_primitive(
             p.spelling()
         )));
     }
-    let in_extent = value_extent_at(input.tiling(), level);
     Ok(map_function(
         input,
         FunctionDef::Primitive(p),
-        in_extent,
         codomain,
         level,
     ))
@@ -6446,12 +6439,10 @@ fn apply_unaryop(
     op: UnaryOpKind,
     level: CurryLevel,
 ) -> Result<Arc<dyn TileOperator>, ConversionError> {
-    let in_extent = value_extent_at(input.tiling(), level);
     let out_extent = unaryop_output_extent(&op);
     Ok(map_function(
         input,
         FunctionDef::UnaryOp(op),
-        in_extent,
         out_extent,
         level,
     ))
