@@ -12,6 +12,8 @@
       "Bash(cargo build *)",
       "Bash(cargo test)",
       "Bash(cargo test *)",
+      "Bash(cargo it)",
+      "Bash(cargo it *)",
       "Bash(cargo clippy *)",
       "Bash(cargo fmt)",
       "Bash(cargo fmt *)",

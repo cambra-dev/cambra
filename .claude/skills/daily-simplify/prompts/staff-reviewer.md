@@ -24,7 +24,7 @@ Read the surrounding code in `{{WS}}`.
 Run no builds and no existing tests: the commit passed `./ci.sh fast` before this review, and
 GitHub CI runs the full gate on the pushed PR. Try the test for an `incorrect` finding as the
 skill's "Trying a test in a temporary commit" describes, running cargo through
-`{{SKILL}}/scripts/in-workspace.sh {{WS}} 1800 cargo test …`, which uses the workspace's cargo
+`{{SKILL}}/scripts/in-workspace.sh {{WS}} 1800 cargo …`, which uses the workspace's cargo
 target and a timeout, and pass `-R {{WS}}` to every jj and `review-test.sh` command. The
 orchestrator compares the workspace's commit ids before and after your review: a temporary commit
 left at `@`, or any other edit, voids the review.
