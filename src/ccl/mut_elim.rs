@@ -3624,6 +3624,49 @@ pub(crate) struct WriterWalk<'a> {
 }
 
 impl<'a> WriterWalk<'a> {
+    /// Resolve a write against the values in scope at this statement.
+    fn edit_write(
+        &self,
+        mut place: Place,
+        mut value: Expr,
+        kept: &mut Vec<Kept>,
+    ) -> (Name, Occurrence, Expr) {
+        let name = place.binding_name().clone();
+        if !place.is_whole() {
+            let root = self.env[&name].duplicate();
+            let mut reads = Vec::new();
+            for index in place.indices_mut() {
+                name_projection_operand(index, &mut reads);
+            }
+            name_projection_operand(&mut value, &mut reads);
+            for (b, init) in reads {
+                kept.push(Kept::Let(
+                    None,
+                    b,
+                    Subst::discharge_env_in_place(init, &self.env, crate::ccl::Ids::Fresh),
+                ));
+            }
+            for index in place.indices_mut() {
+                *index = Subst::discharge_env_in_place(
+                    std::mem::take(index),
+                    &self.env,
+                    crate::ccl::Ids::Fresh,
+                );
+            }
+            value = Subst::discharge_env_in_place(value, &self.env, crate::ccl::Ids::Fresh);
+            return (
+                name,
+                place.occurrence,
+                update_at_path(root, place.path.into_iter(), value),
+            );
+        }
+        (
+            name,
+            place.occurrence,
+            Subst::discharge_env_in_place(value, &self.env, crate::ccl::Ids::Fresh),
+        )
+    }
+
     pub(crate) fn new(
         env: HashMap<Name, Expr>,
         feed_counter: &'a mut usize,
@@ -3755,15 +3798,8 @@ impl<'a> WriterWalk<'a> {
                         self.walk_case(branches, kept, None);
                         self.walk_chain(*body, kept)
                     }
-                    TypedExprNode::MutWrite {
-                        place:
-                            Place {
-                                root: PlaceRoot::Binding(name),
-                                occurrence: name_occurrence,
-                                ..
-                            },
-                        value,
-                    } => {
+                    TypedExprNode::MutWrite { place, value } => {
+                        let (name, name_occurrence, value) = self.edit_write(place, *value, kept);
                         // A block's writes target the variables its caller recorded, the
                         // only ones its write set holds: a write to any other name would
                         // be dropped from the decision.
@@ -3772,11 +3808,6 @@ impl<'a> WriterWalk<'a> {
                                 .is_none_or(|allowed| allowed.contains(&name)),
                             "writer walk: a write to `{name}`, which the writer's write set \
                              does not hold, would be dropped from the decision"
-                        );
-                        let value = Subst::discharge_env_in_place(
-                            *value,
-                            &self.env,
-                            crate::ccl::Ids::Fresh,
                         );
                         self.named_at.insert(name.clone(), name_occurrence.id());
                         let value = bind_value(kept, &name, name_occurrence, value);
