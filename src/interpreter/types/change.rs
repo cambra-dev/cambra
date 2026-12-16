@@ -3,7 +3,9 @@ use crate::interpreter::{FuncBinding, Value};
 use indexmap::IndexMap;
 use smol_str::SmolStr;
 
+#[derive(Clone, Debug)]
 pub(crate) enum Change {
+    Remove,
     Replace(Value),
     Fields(IndexMap<SmolStr, Change>),
     Entries(IndexMap<Value, Change>),
@@ -22,6 +24,13 @@ impl Change {
                 Ok(Value::Record(fields))
             }
             (Self::Entries(mut edits), Some(Value::Function(mut rows))) => {
+                if edits.values().any(|edit| matches!(edit, Self::Remove)) {
+                    rows.retain(|row| !matches!(edits.get(&row.input), Some(Self::Remove)));
+                    edits.retain(|_, edit| !matches!(edit, Self::Remove));
+                    if edits.is_empty() {
+                        return Ok(Value::Function(rows));
+                    }
+                }
                 if edits.len() == 1 {
                     let (input, edit) = edits.pop().unwrap();
                     if let Some(row) = rows.iter_mut().find(|row| row.input == input) {
@@ -69,6 +78,8 @@ impl Change {
     /// Compose in execution order. Replacing a parent discards earlier child writes.
     pub(crate) fn compose(self, later: Self) -> Result<Self, &'static str> {
         match (self, later) {
+            (_, Self::Remove) => Ok(Self::Remove),
+            (Self::Remove, _) => Err("reinsertion after removal needs a separate ordered change"),
             (_, replacement @ Self::Replace(_)) => Ok(replacement),
             (Self::Replace(value), edit) => edit.apply(Some(value)).map(Self::Replace),
             (Self::Fields(mut first), Self::Fields(second)) => {

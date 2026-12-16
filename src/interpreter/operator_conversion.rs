@@ -4416,14 +4416,27 @@ fn build_commit_store(
             value_extent.clone(),
             item_positions,
         );
-        let entries = match w.body.ty.codomain() {
-            Some(ty) => ty
-                .product_field(&ProjKey::Field(F_ENTRY_ACCESSES))
-                .map(|(_, ty)| ctx.extent_of(ty))
-                .transpose()?,
-            None => None,
+        let decision = w
+            .body
+            .ty
+            .codomain()
+            .expect("a transaction body yields a decision");
+        let entries = decision
+            .product_field(&ProjKey::Field(F_ENTRY_ACCESSES))
+            .map(|(_, ty)| ctx.extent_of(ty))
+            .transpose()?;
+        // A projected slot carries an ordered tuple of guarded assignments.
+        // Its store edit needs a column even when validation reads the whole cell.
+        let projected = match decision.product_field(&ProjKey::Field(crate::ccl::F_WRITES)) {
+            Some((_, Type::Record(slots))) => slots
+                .iter()
+                .filter(|(_, slot)| matches!(slot, Type::Tuple(_)))
+                .map(|(name, _)| name.runtime_key())
+                .collect(),
+            _ => Vec::new(),
         };
-        let writer = proposals.with_entry_accesses(entries, &read_keys[writer], &read_extents);
+        let writer =
+            proposals.with_entry_accesses(entries, &projected, &read_keys[writer], &read_extents);
         set_writer(Arc::new(writer));
     }
 
