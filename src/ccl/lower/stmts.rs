@@ -2290,13 +2290,8 @@ pub(super) fn pre_register_cell_decls(stmts: &[Spanned<ChlStmt>], ctx: &mut Lowe
     }
 }
 
-/// Whether a binder annotation is the `Mut(…)` form of a borrowed parameter.
-///
-/// Reads the annotation's *type* only. This runs during pre-registration, before
-/// the mode is validated, so a bounded `Mut(…)` still answers `true` here and is
-/// rejected where the parameter is lowered
-/// (`lower::functions::mut_parameter_type`) — registering it either way is
-/// harmless, since the rejection is what the program sees.
+/// Whether a binder annotation's type is `Mut(…)`. Reads the type only, so a bounded `Mut(…)`
+/// answers `true`; `lower::functions::mut_parameter_type` refuses that mode.
 pub(super) fn is_mut_annotation(annotation: &TypeAnnotation) -> bool {
     is_mut_type(&annotation.ty)
 }
