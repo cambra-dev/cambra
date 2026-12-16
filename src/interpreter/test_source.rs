@@ -59,10 +59,6 @@ impl TestDataSource {
         self.yield_predicate = predicate;
     }
 
-    pub fn set_has_data(&mut self, has_data: bool) {
-        self.has_data = has_data;
-    }
-
     pub fn add_data(&mut self, data: &[(Value, Value)]) {
         for (k, v) in data.iter() {
             self.data.insert(k.clone(), v.clone());
