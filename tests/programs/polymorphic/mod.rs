@@ -8,9 +8,9 @@
 //! `pre-inference → post-inference` and `post-inference → post-channelize`
 //! windows, asserted by `tests/it/inspector_wire.rs`.
 
-use super::common::expect_scalar;
+use super::common::expect_stdout;
 
 #[test]
 fn polymorphic() {
-    expect_scalar(include_str!("program.cambra"), "(1, 1)");
+    expect_stdout("polymorphic", &["(1, 1)"]);
 }

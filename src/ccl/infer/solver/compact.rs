@@ -5011,7 +5011,7 @@ mod tests {
         crate::ccl::Expr,
         crate::ccl::infer::solver::traits::InstanceTable,
     ) {
-        let mut lctx = crate::ccl::lower::LoweringContext::default();
+        let mut lctx = crate::ccl::lower::LoweringContext::for_value();
         let lowered = crate::ccl::lower::modules::lower_program(
             &crate::ccl::load::LoadedProgram::test(program),
             &mut lctx,
@@ -5148,7 +5148,7 @@ mod tests {
             program.push_str(&format!("c{i} = One::new(c{})\n", i - 1));
         }
         program.push_str(&format!("c{DEPTH}{}\n", ".extract()".repeat(DEPTH)));
-        let mut lctx = crate::ccl::lower::LoweringContext::default();
+        let mut lctx = crate::ccl::lower::LoweringContext::for_value();
         let lowered = crate::ccl::lower::modules::lower_program(
             &crate::ccl::load::LoadedProgram::test(&program),
             &mut lctx,

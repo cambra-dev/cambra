@@ -34,7 +34,6 @@ use cambra::{
 };
 
 use super::harness::{OneFile, stdin_across_reload};
-use super::serving::no_main;
 
 const ITEMS: &str = r#"["a", "b", "c", "d", "e", "f", "g", "h"]"#;
 
@@ -50,6 +49,10 @@ const ITEMS: &str = r#"["a", "b", "c", "d", "e", "f", "g", "h"]"#;
 ///
 /// `mark` is the edit: it changes only the second writer.
 fn feed(source: &str, reads_n: bool, mark: &str) -> String {
+    format!("{}out\n", feed_body(source, reads_n, mark))
+}
+
+fn feed_body(source: &str, reads_n: bool, mark: &str) -> String {
     let second = if reads_n { "n + y" } else { "y" };
     format!(
         indoc! {r#"
@@ -60,7 +63,6 @@ fn feed(source: &str, reads_n: bool, mark: &str) -> String {
                 out << n
             for y in [z for z in ["q"] if z == "x"]:
                 out << {second} + "{mark}"
-            out
         "#},
         source = source,
         second = second,
@@ -77,52 +79,21 @@ fn feed(source: &str, reads_n: bool, mark: &str) -> String {
 /// at its predecessor's release, not at the intersection.
 #[test]
 fn a_stdin_feed_resumes_after_the_cut_when_its_other_writer_is_edited() {
-    let (reply, out) = stdin_across_reload(
-        &format!(
-            "import std::io::stdin\n{}",
-            feed("stdin::lines()", true, "")
-        ),
-        &format!(
-            "import std::io::stdin\n{}",
-            feed("stdin::lines()", true, "!")
-        ),
-        "a\nb",
-        "c",
-    );
+    let program = |mark| {
+        let body = feed_body("stdin::lines()", true, mark);
+        indoc::formatdoc! {r#"
+            import std::io::stdout
+            import std::io::stdin
+            {body}for value in out:
+                stdout::writeln(value)
+            "#}
+    };
+    let (reply, out) = stdin_across_reload(&program(""), &program("!"), "a\nb", "c");
     assert!(
         reply.contains("reloaded"),
         "the reload is accepted: {reply}"
     );
-    // The driver prints each tile's `Debug` form, one string value per line of a `Strings`
-    // column. A channel's arm tags print quoted too, outside any `Strings` column.
-    let mut in_strings = false;
-    let mut printed: Vec<&str> = out
-        .lines()
-        .map(str::trim)
-        .filter_map(|l| {
-            match l {
-                "Strings(" => in_strings = true,
-                "]," | "]" => in_strings = false,
-                _ => {}
-            }
-            in_strings
-                .then(|| l.strip_prefix('"')?.strip_suffix("\","))
-                .flatten()
-        })
-        .collect();
-    // A `main` output hands each package's answer as the package finishes, in no order, so the
-    // values are compared sorted. Sorted, each value extends the one before it, as the
-    // accumulation built them.
-    printed.sort_unstable();
-    assert!(
-        printed.windows(2).all(|pair| pair[1].starts_with(pair[0])),
-        "each value extends the one before it: {printed:?}"
-    );
-    assert_eq!(
-        printed,
-        vec!["a", "ab", "abc"],
-        "each value prints once: {out}"
-    );
+    crate::it::cli::assert_stdout_lines(out.as_bytes(), &["a", "ab", "abc"]);
 }
 
 /// The values a feed of [`DELIVERED`] over a live `source1()` emits when the items arrive one at
@@ -169,7 +140,7 @@ impl LiveFeed {
             Extent::Base(BaseType::String),
         );
         ctx.register_source(source.clone());
-        let live = LiveProgram::start_text(&mut ctx, &feed("source1()", reads_n, ""), &no_main)
+        let live = LiveProgram::start_text(&mut ctx, &feed("source1()", reads_n, ""))
             .expect("v1 compiles");
         Self {
             ctx,
@@ -208,7 +179,6 @@ impl LiveFeed {
                 &mut self.ctx,
                 branch,
                 &feed("source1()", self.reads_n, mark),
-                &no_main,
             )
             .expect("only the second writer changed");
     }
@@ -306,18 +276,12 @@ fn a_loop_added_over_a_finite_collection_reads_its_whole_prefix() {
     let mut changed = Vec::new();
     for completed in [false, true] {
         let mut ctx = GlobalContext::default();
-        let mut live =
-            LiveProgram::start_text(&mut ctx, &fold("", "n"), &no_main).expect("compiles");
+        let mut live = LiveProgram::start_text(&mut ctx, &fold("", "n")).expect("compiles");
         if completed {
             super::serving::run_branch_to_idle(&mut live, MAIN_BRANCH);
         }
-        live.reload_text(
-            &mut ctx,
-            MAIN_BRANCH,
-            &fold(added, r#"n + "|" + p"#),
-            &no_main,
-        )
-        .expect("a loop over a list literal is a collection this version can build again");
+        live.reload_text(&mut ctx, MAIN_BRANCH, &fold(added, r#"n + "|" + p"#))
+            .expect("a loop over a list literal is a collection this version can build again");
         let value = drive_to_terminal(&mut ctx, &mut live);
         // The added loop folds `items` from the element the kept fold is on.
         let pinned = "abcdefgh|abcdefgh";
@@ -374,7 +338,6 @@ fn reloads_beside_a_kept_branch_keep_only_the_names_of_versions_still_held() {
             "old",
             MAIN_BRANCH,
             &self::feed("source1()", false, ""),
-            &no_main,
         )
         .expect("the branch compiles");
     let mut most = Vec::new();
@@ -508,9 +471,8 @@ fn rebuilt_readers_state_the_prefix_their_predecessors_released_complete() {
     let nums = int_source(&mut ctx, "nums");
     let a = ctx.register_test_sink("a");
     let b = ctx.register_test_sink("b");
-    let mut live =
-        LiveProgram::start_text(&mut ctx, &two_readers_of_a_feed(1, false, false), &no_main)
-            .expect("v1 compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, &two_readers_of_a_feed(1, false, false))
+        .expect("v1 compiles");
     add_nums(&nums, 0, 1);
     run_to_drained(&mut live);
     for (k, through) in [(2, 3), (3, 5)] {
@@ -518,7 +480,6 @@ fn rebuilt_readers_state_the_prefix_their_predecessors_released_complete() {
             &mut ctx,
             MAIN_BRANCH,
             &two_readers_of_a_feed(k, false, false),
-            &no_main,
         )
         .expect("only the writes changed");
         add_nums(&nums, through - 1, through);
@@ -558,16 +519,14 @@ fn rebuilt_readers_with_no_later_row_state_the_inherited_prefix_complete(
     let nums = int_source(&mut ctx, "nums");
     let a = ctx.register_test_sink("a");
     let b = ctx.register_test_sink("b");
-    let mut live =
-        LiveProgram::start_text(&mut ctx, &two_readers_of_a_feed(1, false, false), &no_main)
-            .expect("v1 compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, &two_readers_of_a_feed(1, false, false))
+        .expect("v1 compiles");
     add_nums(&nums, 0, 1);
     run_to_drained(&mut live);
     live.reload_text(
         &mut ctx,
         MAIN_BRANCH,
         &two_readers_of_a_feed(2, false, false),
-        &no_main,
     )
     .expect("only the writes changed");
     if drains_first {
@@ -613,11 +572,10 @@ fn a_rebuilt_direct_reader_states_positions_its_sibling_still_holds() {
     let hold_b = int_source(&mut ctx, "hold_b");
     let a = ctx.register_test_sink("a");
     let b = ctx.register_test_sink("b");
-    let mut live =
-        LiveProgram::start_text(&mut ctx, &program(false), &no_main).expect("v1 compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, &program(false)).expect("v1 compiles");
     add_nums(&nums, 0, 3);
     run_to_drained(&mut live);
-    live.reload_text(&mut ctx, MAIN_BRANCH, &program(true), &no_main)
+    live.reload_text(&mut ctx, MAIN_BRANCH, &program(true))
         .expect("only `a`'s write changed");
     run_to_drained(&mut live);
     assert!(!live.poll_finished(), "the sources are still open");
@@ -653,16 +611,14 @@ fn inherited_feed_keys_reach_rebuilt_readers_before_the_next_source_row() {
     let nums = int_source(&mut ctx, "nums");
     let a = ctx.register_test_sink("a");
     let b = ctx.register_test_sink("b");
-    let mut live =
-        LiveProgram::start_text(&mut ctx, &two_readers_of_a_feed(1, false, false), &no_main)
-            .expect("the first version compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, &two_readers_of_a_feed(1, false, false))
+        .expect("the first version compiles");
     add_nums(&nums, 0, 1);
     run_to_drained(&mut live);
     live.reload_text(
         &mut ctx,
         MAIN_BRANCH,
         &two_readers_of_a_feed(2, false, false),
-        &no_main,
     )
     .expect("the replacement compiles");
     let fans: Vec<_> = live
@@ -714,7 +670,7 @@ fn a_rebuilt_reader_releases_inherited_collection_keys_inside_a_shared_record() 
     let others = int_source(&mut ctx, "others");
     let a = ctx.register_test_sink("a");
     let b = ctx.register_test_sink("b");
-    let mut live = LiveProgram::start_text(&mut ctx, &program(2), &no_main).unwrap();
+    let mut live = LiveProgram::start_text(&mut ctx, &program(2)).unwrap();
     add_nums(&nums, 0, 1);
     add_nums(&others, 0, 0);
     run_to_drained(&mut live);
@@ -728,7 +684,7 @@ fn a_rebuilt_reader_releases_inherited_collection_keys_inside_a_shared_record() 
     };
     assert_eq!(writes(&a), [(0, 2), (1, 4)]);
     assert_eq!(writes(&b), [(0, 1)]);
-    live.reload_text(&mut ctx, MAIN_BRANCH, &program(3), &no_main)
+    live.reload_text(&mut ctx, MAIN_BRANCH, &program(3))
         .unwrap();
     let records: Vec<_> = live
         .held_operators(MAIN_BRANCH)
@@ -793,9 +749,8 @@ fn a_replacement_held_behind_its_sibling_starts_at_its_predecessors_release() {
     let hold_b = int_source(&mut ctx, "hold_b");
     let a = ctx.register_test_sink("a");
     let b = ctx.register_test_sink("b");
-    let mut live =
-        LiveProgram::start_text(&mut ctx, &two_readers_of_a_feed(1, false, false), &no_main)
-            .expect("v1 compiles");
+    let mut live = LiveProgram::start_text(&mut ctx, &two_readers_of_a_feed(1, false, false))
+        .expect("v1 compiles");
     add_nums(&nums, 0, 1);
     run_to_drained(&mut live);
     for (k, a_waits, b_waits, through) in [(2, false, true, 3), (3, true, true, 5)] {
@@ -803,7 +758,6 @@ fn a_replacement_held_behind_its_sibling_starts_at_its_predecessors_release() {
             &mut ctx,
             MAIN_BRANCH,
             &two_readers_of_a_feed(k, a_waits, b_waits),
-            &no_main,
         )
         .expect("only the writes changed");
         add_nums(&nums, through - 1, through);
@@ -813,7 +767,6 @@ fn a_replacement_held_behind_its_sibling_starts_at_its_predecessors_release() {
         &mut ctx,
         MAIN_BRANCH,
         &two_readers_of_a_feed(4, false, true),
-        &no_main,
     )
     .expect("only the writes changed");
     add_nums(&nums, 6, 7);
@@ -892,7 +845,7 @@ fn a_rebuilt_sink_over_a_tagged_live_collection_resumes_without_replay() {
     let nums = int_source(&mut ctx, "nums");
     let a = ctx.register_test_sink("a");
     let b = ctx.register_test_sink("b");
-    let mut live = LiveProgram::start_text(&mut ctx, &program(2), &no_main).unwrap();
+    let mut live = LiveProgram::start_text(&mut ctx, &program(2)).unwrap();
     add_nums(&nums, 0, 1);
     run_to_drained(&mut live);
     let writes = |sink: &TestSink| {
@@ -905,7 +858,7 @@ fn a_rebuilt_sink_over_a_tagged_live_collection_resumes_without_replay() {
     };
     assert_eq!(writes(&a), [(0, 2), (1, 4)]);
     assert_eq!(writes(&b), [(0, 1), (1, 2)]);
-    live.reload_text(&mut ctx, MAIN_BRANCH, &program(3), &no_main)
+    live.reload_text(&mut ctx, MAIN_BRANCH, &program(3))
         .unwrap();
     let fans: Vec<_> = live
         .held_operators(MAIN_BRANCH)

@@ -1,9 +1,12 @@
 # A program that imports `std::math`: each input line's length, clamped to at most 80, and that
 # length's remainder by 8.
 
+import std::io::stdout
 import std::math
 import std::string
 
 import std::io::stdin
 
-[(math::clamp(string::len(line), 0, 80), math::mod(string::len(line), 8)) for line in stdin::lines()]
+for line in stdin::lines():
+    length = string::len(line)
+    stdout::writeln(string::from_int(math::clamp(length, 0, 80)) + " " + string::from_int(math::mod(length, 8)))

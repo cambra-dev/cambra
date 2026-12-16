@@ -2,7 +2,7 @@
 //! and take the max — exercises UDF inlining all the way through to
 //! operator conversion.
 
-use super::common::expect_scalar;
+use super::common::expect_stdout;
 
 // Composes `positives` (filter to > 0) then `squared`, and takes the max:
 // `max(squared(positives([-3, 4, -1, 2, 5, -7])))` = 5² = 25. The filter in
@@ -12,5 +12,5 @@ use super::common::expect_scalar;
 // squaring. (Previously produced 49 = (-7)² because the filter was dropped.)
 #[test]
 fn generator_pipeline() {
-    expect_scalar(include_str!("program.cambra"), "25");
+    expect_stdout("generator_pipeline", &["25"]);
 }

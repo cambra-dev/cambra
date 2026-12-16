@@ -77,7 +77,6 @@ mod tests {
     use crate::ccl::context::{GlobalContext, compile_program};
     use crate::ccl::load::LoadedProgram;
 
-    use crate::interpreter::Consumer;
     use indoc::indoc;
     use serde_json::Value;
 
@@ -91,9 +90,8 @@ mod tests {
     /// Compile `code` and parse its `/api/snapshot` JSON back to a `Value`.
     fn snapshot_value(code: &str, name: &str) -> Value {
         let mut ctx = GlobalContext::default();
-        let consumer: Box<dyn Consumer> = Box::new(|| {});
-        let compiled = compile_program(&mut ctx, &LoadedProgram::test(code), consumer)
-            .expect("program compiles");
+        let compiled =
+            compile_program(&mut ctx, &LoadedProgram::test(code)).expect("program compiles");
         serde_json::from_str(&snapshot_json(&compiled, name)).expect("payload is valid JSON")
     }
 
@@ -250,9 +248,8 @@ mod tests {
             a
         "#};
         let mut ctx = GlobalContext::default();
-        let consumer: Box<dyn Consumer> = Box::new(|| {});
-        let compiled = compile_program(&mut ctx, &LoadedProgram::test(code), consumer)
-            .expect("program compiles");
+        let compiled =
+            compile_program(&mut ctx, &LoadedProgram::test(code)).expect("program compiles");
 
         let json = snapshot_json(&compiled, "poly.chl");
         let v: Value = serde_json::from_str(&json).expect("payload is valid JSON");
@@ -292,9 +289,8 @@ mod tests {
             a + b
         "#};
         let mut ctx = GlobalContext::default();
-        let consumer: Box<dyn Consumer> = Box::new(|| {});
-        let compiled = compile_program(&mut ctx, &LoadedProgram::test(code), consumer)
-            .expect("program compiles");
+        let compiled =
+            compile_program(&mut ctx, &LoadedProgram::test(code)).expect("program compiles");
 
         let json = snapshot_json(&compiled, "udf.chl");
         let v: Value = serde_json::from_str(&json).expect("payload is valid JSON");
@@ -351,9 +347,8 @@ mod tests {
             a ^+ b
         "#};
         let mut ctx = GlobalContext::default();
-        let consumer: Box<dyn Consumer> = Box::new(|| {});
-        let compiled = compile_program(&mut ctx, &LoadedProgram::test(code), consumer)
-            .expect("program compiles");
+        let compiled =
+            compile_program(&mut ctx, &LoadedProgram::test(code)).expect("program compiles");
 
         let json = snapshot_json(&compiled, "udf.chl");
         let v: Value = serde_json::from_str(&json).expect("payload is valid JSON");

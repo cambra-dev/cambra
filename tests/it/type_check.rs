@@ -255,7 +255,7 @@ fn infer_program(code: &str) -> Type {
 /// Like [`infer_program`] but with data sources pre-registered before lowering
 /// and inference. Each entry is `(source_name, element_type)`.
 fn infer_program_with_sources(code: &str, sources: &[(&str, Type)]) -> Type {
-    let mut lctx = LoweringContext::default();
+    let mut lctx = LoweringContext::for_value();
     for (name, elem_ty) in sources {
         let output_extent = match elem_ty {
             Type::Base(bt) => Extent::Base(bt.clone()),
@@ -274,7 +274,7 @@ fn infer_program_with_sources(code: &str, sources: &[(&str, Type)]) -> Type {
 
 /// Like [`infer_program`] but expects inference to fail and returns all errors.
 fn infer_program_err(code: &str) -> Vec<InferError> {
-    let mut lctx = LoweringContext::default();
+    let mut lctx = LoweringContext::for_value();
     let mut expr = lower_uniquified(code, &mut lctx);
     let mut ictx = TypeInferenceContext::with_instances(lctx.take_instances());
     infer(&mut expr, &mut ictx)
@@ -284,7 +284,7 @@ fn infer_program_err(code: &str) -> Vec<InferError> {
 
 /// Like [`infer_program_with_sources`] but expects inference to fail.
 fn infer_program_with_sources_err(code: &str, sources: &[(&str, Type)]) -> Vec<InferError> {
-    let mut lctx = LoweringContext::default();
+    let mut lctx = LoweringContext::for_value();
     for (name, elem_ty) in sources {
         let output_extent = match elem_ty {
             Type::Base(bt) => Extent::Base(bt.clone()),
@@ -1444,7 +1444,7 @@ fn a_live_use_sharing_a_dead_definitions_specialization_splices_it() {
         once = k(0)
         g(1)
     "#};
-    let mut lctx = LoweringContext::default();
+    let mut lctx = LoweringContext::for_value();
     let mut expr = lower_uniquified(code, &mut lctx);
     let mut ictx = TypeInferenceContext::with_instances(lctx.take_instances());
     infer(&mut expr, &mut ictx).expect("inference failed");
@@ -3421,7 +3421,7 @@ fn test_filtered_comprehension_has_refinement_on_domain() {
 /// errors — `compile_program` panics on them — so a rule that types a program
 /// must also survive its own re-run in Check mode.
 fn infer_and_check(code: &str) -> Type {
-    let mut lctx = LoweringContext::default();
+    let mut lctx = LoweringContext::for_value();
     let mut expr = lower_uniquified(code.trim(), &mut lctx);
     let mut ictx = TypeInferenceContext::with_instances(lctx.take_instances());
     let ty = infer(&mut expr, &mut ictx).expect("inference failed");
@@ -4408,7 +4408,7 @@ mod binder_slot_records_the_bound_at_type {
             });
             expr.walk_children(|c| find(c, name, out));
         }
-        let mut lctx = LoweringContext::default();
+        let mut lctx = LoweringContext::for_value();
         let mut expr = lower_uniquified(code, &mut lctx);
         infer(
             &mut expr,
@@ -4549,7 +4549,7 @@ mod binder_slot_records_the_bound_at_type {
             expr.walk_children(|child| surviving(child, visited, out));
         }
 
-        let mut lctx = LoweringContext::default();
+        let mut lctx = LoweringContext::for_value();
         let mut expr =
             lower_uniquified("[sum(g) for g in groupby([1, 1, 2], \\x -> x)]", &mut lctx);
         infer(
@@ -4881,7 +4881,7 @@ mod annotation_kinds {
     #[test]
     fn exact_param_collapses_specializations() {
         fn clones(code: &str) -> usize {
-            let mut lctx = LoweringContext::default();
+            let mut lctx = LoweringContext::for_value();
             let mut expr = lower_uniquified(code, &mut lctx);
             infer(
                 &mut expr,
@@ -6178,7 +6178,7 @@ fn no_sum_quantifies_an_index() {
         expr.walk_children(|c| walk(c, out));
     }
 
-    let mut lctx = LoweringContext::default();
+    let mut lctx = LoweringContext::for_value();
     let mut expr = lower_uniquified(
         indoc::indoc! {r#"
 
@@ -6400,7 +6400,7 @@ fn a_checked_lookup_is_not_an_application() {
 fn a_key_dependent_lookup_discharges_the_key_binder() {
     // The group-by's collection is bound to an A-normalization temp, which a diagnostic spells
     // as the term it names, as compilation does.
-    let mut lctx = LoweringContext::default();
+    let mut lctx = LoweringContext::for_value();
     let mut expr = lower_uniquified(
         indoc::indoc! {r#"
             g = groupby([1, 2, 3], \x -> x)

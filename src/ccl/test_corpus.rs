@@ -5,10 +5,8 @@
 //! it and `provenance.rs` counts predicate-sweep skips over it; a program added
 //! here moves both.
 
-/// The pane-measurement corpus: every demo-gallery program that compiles
-/// today, plus four inline programs covering the phases the gallery does not
-/// reach (a `with begin():` transaction, a group-by, a UDF chain, and a
-/// nested comprehension).
+/// The pane-measurement corpus includes selected runnable gallery programs and four inline
+/// test programs exercising transactions, group-by, a UDF chain and a feed loop.
 ///
 /// The gallery's remaining programs are excluded for reasons unrelated to
 /// provenance: most are deliberate *failure* fixtures (`while`, record-term

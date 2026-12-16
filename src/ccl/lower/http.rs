@@ -134,6 +134,7 @@ pub(super) fn lower_http_builtin(
                 route: Box::new(route),
                 responses: name.clone(),
                 span,
+                name_span: target.span,
             });
             Ok(ctx.tag_image(
                 Expr::let_bind_annotated(name, occurrence, channel, body, annotation),

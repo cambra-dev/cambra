@@ -6,9 +6,9 @@
 //! per iteration. Channelization fans both sites into one channel, so the
 //! `max` reads across both — `max(20, 1, 4, 9, 16)`.
 
-use super::common::expect_scalar;
+use super::common::expect_stdout;
 
 #[test]
 fn defer_generators() {
-    expect_scalar(include_str!("program.cambra"), "20");
+    expect_stdout("defer_generators", &["20"]);
 }

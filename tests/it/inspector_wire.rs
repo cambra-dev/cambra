@@ -15,6 +15,7 @@
 //! [`write_gallery_snapshots`] writes every gallery program's dump to a directory for the
 //! frontend's tests, which read real payloads rather than committed copies of them.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use cambra::ccl::{
@@ -37,11 +38,11 @@ fn program_path(example: &str) -> String {
 /// Run `cambra <program> --dump-snapshot` as a fresh process and return its raw stdout.
 fn dump(example: &str) -> Vec<u8> {
     let prog = program_path(example);
-    let output = crate::it::cli::command()
+    let mut command = crate::it::cli::command();
+    command
         .current_dir(repo_root())
-        .args([prog.as_str(), "--dump-snapshot"])
-        .output()
-        .expect("the command line spawns");
+        .args([prog.as_str(), "--dump-snapshot"]);
+    let output = crate::it::cli::run_output(command, crate::it::cli::ScratchDir::new(), "");
     assert!(
         output.status.success(),
         "--dump-snapshot failed for {example}: {}",
@@ -180,7 +181,7 @@ fn polymorphic_corpus_program_produces_fanout_edges() {
 }
 
 /// Every `nodeId` of a pane — its shipped node table, read directly.
-fn pane_node_ids(pane: &Value) -> std::collections::HashSet<u64> {
+fn pane_node_ids(pane: &Value) -> HashSet<u64> {
     pane["nodes"]
         .as_array()
         .expect("nodes is an array")
@@ -275,7 +276,7 @@ fn assert_store_edge_shapes(example: &str) {
         .find(|p| p["kind"] == "operators")
         .unwrap_or_else(|| panic!("{example}: no operator pane"));
 
-    let mut kinds: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut kinds: HashSet<String> = HashSet::new();
     let mut deferred = 0usize;
     let mut store_keyed = 0usize;
     for node in pane["nodes"].as_array().expect("nodes is an array") {
@@ -343,7 +344,7 @@ fn iterations_upstream(nodes: &[Value], id: u64) -> Vec<&Value> {
         .iter()
         .map(|n| (n["nodeId"].as_u64().expect("nodeId is a number"), n))
         .collect();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     let mut stack = vec![id];
     let mut found = Vec::new();
     while let Some(id) = stack.pop() {
@@ -456,10 +457,10 @@ fn a_store_over_a_source_domain_reads_its_final_value_from_the_store() {
 }
 
 /// Every `rewritten.via` a pane of `dump` carries.
-fn dump_vias(example: &str) -> std::collections::HashSet<String> {
+fn dump_vias(example: &str) -> HashSet<String> {
     let raw = dump(example);
     let v: Value = serde_json::from_slice(&raw).expect("valid JSON");
-    let mut out = std::collections::HashSet::new();
+    let mut out = HashSet::new();
     for pane in v["panes"].as_array().expect("panes is an array") {
         for node in pane["nodes"].as_array().expect("nodes is an array") {
             if let Some(via) = node["rewritten"]["via"].as_str() {
@@ -471,10 +472,10 @@ fn dump_vias(example: &str) -> std::collections::HashSet<String> {
 }
 
 /// The labels of the rewrites that produced `example`'s nodes, over every pane.
-fn dump_rewrite_labels(example: &str) -> std::collections::HashSet<String> {
+fn dump_rewrite_labels(example: &str) -> HashSet<String> {
     let raw = dump(example);
     let v: Value = serde_json::from_slice(&raw).expect("valid JSON");
-    let mut out = std::collections::HashSet::new();
+    let mut out = HashSet::new();
     for pane in v["panes"].as_array().expect("panes is an array") {
         for node in pane["nodes"].as_array().expect("nodes is an array") {
             if let Some(label) = node["rewritten"]["label"].as_str() {
@@ -554,9 +555,6 @@ const COMPILE_FAILS: &[&str] = &[
     "nonneg_inventory",
     "reachability",
     "refinement",
-    // The auxiliary `lines.cambra` is a module and ends in no program value.
-    // Its main program compiles and appears in MULTI_MODULE_DUMPS.
-    "source_two_runs",
     "storefront",
     "txn_kv",
     "type_error",
@@ -567,10 +565,11 @@ const COMPILE_FAILS: &[&str] = &[
 /// The sweep checks their compiler result separately from the degraded payload.
 const MULTI_MODULE_DUMPS: &[&str] = &["source_two_runs"];
 
-/// Every `*.cambra` source under `tests/programs/`, as (program-directory name,
-/// absolute path). Walks the directory rather than reading a list:
-/// the gallery's membership is the directory, and a source no test names is
-/// exactly the one this sweep is here to reach.
+/// Every program under `tests/programs/`, as (program-directory name, absolute path): each
+/// `*.cambra` source that no other source of its directory loads as a module. Walks the directory
+/// rather than reading a list: the gallery's membership is the directory, and a source no test
+/// names is exactly the one this sweep is here to reach. A module outputs nothing as a root, so
+/// running it is refused (`docs/chl-spec.md`, "9.17 No trailing expressions").
 fn gallery_sources() -> Vec<(String, PathBuf)> {
     let dir = repo_root().join("tests/programs");
     let mut out = Vec::new();
@@ -586,7 +585,13 @@ fn gallery_sources() -> Vec<(String, PathBuf)> {
             .filter(|p| p.extension().is_some_and(|e| e == "cambra"))
             .collect();
         sources.sort();
-        out.extend(sources.into_iter().map(|p| (name.clone(), p)));
+        let modules = modules_among(&sources);
+        out.extend(
+            sources
+                .into_iter()
+                .filter(|p| !modules.contains(p))
+                .map(|p| (name.clone(), p)),
+        );
     }
     out.sort();
     // A walk that stops reaching the directory is the failure this guards; the
@@ -601,6 +606,28 @@ fn gallery_sources() -> Vec<(String, PathBuf)> {
     out
 }
 
+/// The files of `sources`, which share a directory, that one of them loads as a module through a
+/// `run` or an `import`.
+fn modules_among(sources: &[PathBuf]) -> HashSet<PathBuf> {
+    let mut modules = HashSet::new();
+    for path in sources {
+        let dir = path.parent().expect("a gallery source has a directory");
+        let (root, mut files) = DiskFiles::open(path).expect("reading the gallery source");
+        let loaded = LoadedProgram::load(root, &mut files);
+        let map = loaded.sources();
+        let imported = map.files().filter(|file| *file != map.root());
+        for module in imported.filter_map(|file| map.module(file)) {
+            if !module.is_std() {
+                modules.insert(
+                    dir.join(module.segments().join("/"))
+                        .with_extension("cambra"),
+                );
+            }
+        }
+    }
+    modules
+}
+
 /// Dump `path` as a fresh process, spawned at its repo-relative path, substituting the
 /// `{PORT}` placeholder the HTTP programs carry so they reach the compiler as
 /// the program they describe rather than as a parse error. The placeholder becomes port 0:
@@ -608,40 +635,24 @@ fn gallery_sources() -> Vec<(String, PathBuf)> {
 /// process dumps the same program.
 fn dump_source(path: &Path) -> Option<Vec<u8>> {
     let text = std::fs::read_to_string(path).expect("a gallery source is readable");
-    let mut spawn_path = path.strip_prefix(repo_root()).unwrap_or(path).to_path_buf();
-    let mut scratch = None;
-    if text.contains("{PORT}") {
-        // The file keeps its name, which is the root's module path, in a directory of its own.
-        // The directory is unique to this call: suites in other workspaces and other tests in
-        // this one dump the same program concurrently, and a shared path lets one spawn read a
-        // file another is rewriting.
-        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let parent = path
-            .parent()
-            .and_then(Path::file_name)
-            .expect("a directory");
-        let dir = std::env::temp_dir().join(format!(
-            "cambra-sweep-{}-{call}-{}",
-            std::process::id(),
-            parent.to_string_lossy()
-        ));
-        std::fs::create_dir_all(&dir).expect("creating the directory");
-        spawn_path = dir.join(path.file_name().expect("a file name"));
-        std::fs::write(&spawn_path, text.replace("{PORT}", "0")).expect("writing the source");
-        scratch = Some(dir);
-    }
-    let output = crate::it::cli::command()
+    let dir = crate::it::cli::ScratchDir::new();
+    let spawn_path = if text.contains("{PORT}") {
+        // Keep the file's name, which is its root module path.
+        dir.write(
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .expect("a file name"),
+            &text.replace("{PORT}", "0"),
+        )
+    } else {
+        path.strip_prefix(repo_root()).unwrap_or(path).to_path_buf()
+    };
+    let mut command = crate::it::cli::command();
+    command
         .current_dir(repo_root())
-        .args([
-            spawn_path.to_str().expect("a UTF-8 path"),
-            "--dump-snapshot",
-        ])
-        .output()
-        .expect("the command line spawns");
-    if let Some(dir) = scratch {
-        std::fs::remove_dir_all(&dir).expect("removing the directory");
-    }
+        .arg(spawn_path)
+        .arg("--dump-snapshot");
+    let output = crate::it::cli::run_output(command, dir, "");
     output.status.success().then_some(output.stdout)
 }
 
@@ -681,7 +692,7 @@ fn every_gallery_program_produces_a_valid_payload() {
                         DiskFiles::open(&path).expect("reading the gallery source");
                     root.text = root.text.replace("{PORT}", "0");
                     let program = LoadedProgram::load(root, &mut files);
-                    let context = GlobalContext::default();
+                    let context = GlobalContext::for_sinks();
                     let compiled = context
                         .sources_and_sinks()
                         .compile_to(&program, Phase::Planning);
@@ -887,7 +898,6 @@ fn canonicalize_ids(v: &mut Value) {
 fn ids_are_the_only_difference_between_two_compiles() {
     use cambra::ccl::context::{GlobalContext, compile_program};
     use cambra::ccl::load::LoadedProgram;
-    use cambra::interpreter::Consumer;
 
     for example in [
         "udf_closure",
@@ -898,11 +908,9 @@ fn ids_are_the_only_difference_between_two_compiles() {
         let source = std::fs::read_to_string(repo_root().join(program_path(example)))
             .expect("a corpus program is readable");
         let payload = |name: &str| {
-            let mut ctx = GlobalContext::default();
-            let consumer: Box<dyn Consumer> = Box::new(|| {});
-            let compiled =
-                compile_program(&mut ctx, &LoadedProgram::from_text(name, &source), consumer)
-                    .expect("a corpus program compiles");
+            let mut ctx = GlobalContext::for_sinks();
+            let compiled = compile_program(&mut ctx, &LoadedProgram::from_text(name, &source))
+                .expect("a corpus program compiles");
             let mut v: Value =
                 serde_json::from_str(&cambra::inspector_server::snapshot_json(&compiled, name))
                     .expect("the payload is valid JSON");

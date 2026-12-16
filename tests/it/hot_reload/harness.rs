@@ -15,18 +15,32 @@ use cambra::interpreter::Value;
 use cambra::{
     ccl::context::{CompileError, GlobalContext, Phase},
     ccl::load::LoadedProgram,
-    live_program::{
-        BranchError, Created, DiffReport, LiveProgram, MainConsumerFactory, ReloadReport,
-    },
+    live_program::{BranchError, Created, DiffReport, LiveProgram, ReloadReport},
 };
 
 use super::serving::{raw_http, reserve_test_port};
+use crate::it::cli::{RunningProgram, ScratchDir};
+/// A streaming stdout program whose input row is `line`.
+pub(super) fn stdin_writer(expression: &str) -> String {
+    indoc::formatdoc! {r#"
+        import std::io::stdin
+        import std::io::stdout
+        for line in stdin::lines():
+            stdout::writeln({expression})
+        "#}
+}
+
+pub(super) const FINITE_STDOUT: &str = indoc::indoc! {r#"
+    import std::io::stdout
+    import std::string
+    for x in [1, 2, 3]:
+        stdout::writeln(string::from_int(x + 1))
+    "#};
+
 /// Run a `stdin`-sourced program under `--control`, feeding it `before`, then
 /// swapping it for `reloaded` and feeding it `after`.
 ///
-/// Driven as a subprocess because a `main` output belongs to the binary's own
-/// loop, not to a sink a test can pump. Such a program is not short-lived: its
-/// source is unbounded, so it keeps running and is as reloadable as any other.
+/// The executable reads stdin, writes its sinks, and serves the control port.
 pub(crate) fn stdin_across_reload(
     program: &str,
     reloaded: &str,
@@ -37,7 +51,7 @@ pub(crate) fn stdin_across_reload(
 
     let mut launched = launch_under_control(program);
     let control = launched.control;
-    let v2 = launched.spawned.program.dir.join("v2.cambra");
+    let v2 = launched.spawned.program.dir.path().join("v2.cambra");
     std::fs::write(&v2, reloaded).expect("write v2");
     let mut input = launched.spawned.input.take().expect("piped stdin");
     let collected = launched.spawned.collected.clone();
@@ -64,7 +78,7 @@ pub(crate) fn stdin_across_reload(
     launched
         .spawned
         .program
-        .wait_for_exit(Duration::from_secs(10));
+        .wait_for_success(Duration::from_secs(10));
     reader.join().expect("reader thread");
     let text = collected.lock().unwrap().clone();
     (reply, text)
@@ -115,15 +129,11 @@ impl Launched {
     /// Wait until the program has finished, and return the control port's whole
     /// response to the first request it no longer serves.
     ///
-    /// A program that ends prints its value and then leaves the driver loop, and
-    /// the control port answers `200` until it has. So this waits for the value,
-    /// then repeats `GET /branches` until the status is something else, failing
-    /// the test after `within`. Each request has a read timeout: a control port
-    /// that never answers fails the test rather than hanging it.
+    /// Repeat `GET /branches` until the driver has left its loop and the port refuses
+    /// the request. Each request has a read timeout.
     pub(crate) fn wait_until_finished(&self, within: Duration) -> String {
         use std::io::{Read, Write};
 
-        self.spawned.wait_for_output(&["Got value"], within);
         let control = self.control;
         let deadline = Instant::now() + within;
         loop {
@@ -166,13 +176,10 @@ pub(crate) fn launch_under_control_with(program: &str, extra: &[String]) -> Laun
     let control = reserve_test_port();
     let mut args = vec![format!("--control={control}")];
     args.extend_from_slice(extra);
-    let spawned = launch_with(program, &args);
-
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while std::net::TcpStream::connect(("127.0.0.1", control)).is_err() {
-        assert!(Instant::now() < deadline, "control port never opened");
-        thread::sleep(Duration::from_millis(50));
-    }
+    let mut spawned = launch_with(program, &args);
+    spawned
+        .program
+        .wait_for_port(control, Duration::from_secs(10));
 
     Launched { spawned, control }
 }
@@ -183,37 +190,19 @@ pub(crate) fn launch_with(program: &str, args: &[String]) -> Spawned {
     use std::io::{BufRead, BufReader};
     use std::process::Stdio;
 
-    // The process id keeps two test binaries apart, the counter two tests in one.
-    static LAUNCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let launch = LAUNCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("cambra-live-{}-{launch}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("scratch dir");
-    let v1 = dir.join("v1.cambra");
-    std::fs::write(&v1, program).expect("write v1");
-
-    let mut program = RunningProgram {
-        child: crate::it::cli::command()
+    let dir = ScratchDir::new();
+    let v1 = dir.write("v1.cambra", program);
+    let stderr = dir.create("stderr");
+    let mut program = RunningProgram::spawn(
+        crate::it::cli::command()
             .args(args)
             .arg(&v1)
             .env("CAMBRA_MORSEL_ROWS", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn cambra"),
+            .stderr(stderr),
         dir,
-        stderr: None,
-    };
-    let stderr = program.child.stderr.take().expect("piped stderr");
-    program.stderr = Some(thread::spawn(move || {
-        use std::io::Read;
-        let mut text = String::new();
-        BufReader::new(stderr)
-            .read_to_string(&mut text)
-            .expect("read stderr");
-        text
-    }));
-
+    );
     let input = program.child.stdin.take().expect("piped stdin");
     let out = program.child.stdout.take().expect("piped stdout");
     let collected = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
@@ -230,57 +219,6 @@ pub(crate) fn launch_with(program: &str, args: &[String]) -> Spawned {
         input: Some(input),
         collected,
         reader: Some(reader),
-    }
-}
-
-/// A spawned program and its scratch directory, both cleaned up on drop.
-///
-/// Every assertion between the spawn and the last read can fail, and a program
-/// left running holds the control port it bound. A port reservation's lock dies
-/// with the process that took it, so the next run's allocator hands that port
-/// out again and the bind fails.
-pub(crate) struct RunningProgram {
-    pub(crate) child: std::process::Child,
-    pub(crate) dir: std::path::PathBuf,
-    stderr: Option<thread::JoinHandle<String>>,
-}
-
-impl RunningProgram {
-    /// A dispatched program a test spawned itself, reading its stderr on its own.
-    pub(crate) fn from_child(child: std::process::Child, dir: std::path::PathBuf) -> Self {
-        Self {
-            child,
-            dir,
-            stderr: None,
-        }
-    }
-
-    /// Give the program `within` to exit on its own once its input has closed.
-    ///
-    /// Polled rather than waited on: a program that never exits fails the test
-    /// here instead of hanging the run.
-    pub(crate) fn wait_for_exit(&mut self, within: Duration) {
-        let deadline = Instant::now() + within;
-        while Instant::now() < deadline {
-            if self.child.try_wait().expect("wait on cambra").is_some() {
-                return;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        panic!("the program did not exit when its input closed");
-    }
-}
-
-impl Drop for RunningProgram {
-    fn drop(&mut self) {
-        // Both calls fail for a program that already exited, which is the
-        // ordinary path; reaping it is what has to happen either way.
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.dir);
-        if let Some(reader) = self.stderr.take() {
-            reader.join().expect("stderr reader");
-        }
     }
 }
 
@@ -1182,18 +1120,13 @@ pub(crate) mod fixtures {
 /// Every case writes a version as one program text. These build its one-file
 /// [`LoadedProgram`], so a case passes the text as it reads.
 pub(crate) trait OneFile: Sized {
-    fn start_text(
-        ctx: &mut GlobalContext,
-        text: &str,
-        main_consumer: MainConsumerFactory<'_>,
-    ) -> Result<Self, Vec<CompileError>>;
+    fn start_text(ctx: &mut GlobalContext, text: &str) -> Result<Self, Vec<CompileError>>;
 
     fn reload_text(
         &mut self,
         ctx: &mut GlobalContext,
         branch: &str,
         text: &str,
-        main_consumer: MainConsumerFactory<'_>,
     ) -> Result<ReloadReport, BranchError>;
 
     fn diff_text(
@@ -1210,17 +1143,12 @@ pub(crate) trait OneFile: Sized {
         name: &str,
         parent: &str,
         text: &str,
-        main_consumer: MainConsumerFactory<'_>,
     ) -> Result<Created, BranchError>;
 }
 
 impl OneFile for LiveProgram {
-    fn start_text(
-        ctx: &mut GlobalContext,
-        text: &str,
-        main_consumer: MainConsumerFactory<'_>,
-    ) -> Result<Self, Vec<CompileError>> {
-        LiveProgram::start(ctx, &LoadedProgram::test(text), main_consumer)
+    fn start_text(ctx: &mut GlobalContext, text: &str) -> Result<Self, Vec<CompileError>> {
+        LiveProgram::start(ctx, &LoadedProgram::test(text))
     }
 
     fn reload_text(
@@ -1228,9 +1156,8 @@ impl OneFile for LiveProgram {
         ctx: &mut GlobalContext,
         branch: &str,
         text: &str,
-        main_consumer: MainConsumerFactory<'_>,
     ) -> Result<ReloadReport, BranchError> {
-        self.reload(ctx, branch, &LoadedProgram::test(text), main_consumer)
+        self.reload(ctx, branch, &LoadedProgram::test(text))
     }
 
     fn diff_text(
@@ -1249,9 +1176,8 @@ impl OneFile for LiveProgram {
         name: &str,
         parent: &str,
         text: &str,
-        main_consumer: MainConsumerFactory<'_>,
     ) -> Result<Created, BranchError> {
-        self.create_branch(ctx, name, parent, &LoadedProgram::test(text), main_consumer)
+        self.create_branch(ctx, name, parent, &LoadedProgram::test(text))
     }
 }
 
@@ -1321,8 +1247,6 @@ pub(crate) fn int_value_across_a_reload_over_a_live_source(
         live_program::{LiveProgram, MAIN_BRANCH},
     };
 
-    use super::serving::no_main;
-
     let mut ctx = GlobalContext::default();
     let source = TestDataSource::new(
         "source1",
@@ -1341,8 +1265,7 @@ pub(crate) fn int_value_across_a_reload_over_a_live_source(
         crate::it::serving::run_branch_to_idle(live, MAIN_BRANCH)
     };
 
-    let mut live =
-        LiveProgram::start(&mut ctx, &LoadedProgram::test(v1), &no_main).expect("v1 compiles");
+    let mut live = LiveProgram::start(&mut ctx, &LoadedProgram::test(v1)).expect("v1 compiles");
     source
         .write()
         .unwrap_or_else(PoisonError::into_inner)
@@ -1354,7 +1277,7 @@ pub(crate) fn int_value_across_a_reload_over_a_live_source(
             before.len() - 1,
         )));
     pull(&mut ctx, &mut live);
-    live.reload(&mut ctx, MAIN_BRANCH, &LoadedProgram::test(v2), &no_main)
+    live.reload(&mut ctx, MAIN_BRANCH, &LoadedProgram::test(v2))
         .expect("v2 replaces v1");
     source
         .write()

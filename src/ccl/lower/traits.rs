@@ -2423,7 +2423,7 @@ impl LoweringContext {
 /// of a program of one literal).
 #[cfg(test)]
 pub fn std_instances() -> InstanceTable {
-    let mut ctx = LoweringContext::default();
+    let mut ctx = LoweringContext::for_value();
     let program = crate::ccl::load::LoadedProgram::test("1");
     modules::lower_program(&program, &mut ctx)
         .into_result()

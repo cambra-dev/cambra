@@ -2071,6 +2071,8 @@ An `if` chain produces a value when used as a block's final contributing stateme
 [assignment's right-hand side](#43-assignment-forms). In those positions it requires an `else`,
 and every branch must end in a value-producing statement. The chain's value is the selected
 branch's value. The [ternary expression](#36-ternary) provides the one-line form of this choice.
+In any other position, the chain is a nonterminal
+[expression statement](#49-expression-statement), rejected when it causes nothing.
 
 ### 4.6 `for` — iteration
 
@@ -2323,8 +2325,11 @@ Generator functions have a separate rule for bare `return`, specified under
 
 ### 4.9 Expression statement
 
-A final expression statement supplies its block's value. A nonterminal expression statement is
-evaluated only for what it causes
+A final expression statement supplies its block's value. An `if` chain, a `match` or a `try`
+written as a statement is an expression statement too. A module's top level has no value, so
+each of its expression statements, the last included, is nonterminal
+([9.17 No trailing expressions](#917-no-trailing-expressions)). A nonterminal expression statement
+is evaluated only for what it causes
 ([6.9 Capabilities](#69-capabilities)), so one that causes
 nothing is inert and is rejected. A statement that writes a variable, appends to a feed, commits a
 transaction, causes `AffectWorld` or may raise an exception is not inert. What it requires does not
@@ -7321,11 +7326,16 @@ constructors
 
 ### 9.17 No trailing expressions
 
-**[Planned]** — the rules of this section.
+A module's top level is a sequence of statements. Its final expression follows the same rule as
+any other [expression statement](#49-expression-statement) and must cause an effect. To write a
+computed string, call `std::io::stdout::writeln` ([10. Sinks](#10-sinks)).
 
-A trailing value expression is an error in every module, since what a module does is its sinks. A
-script-shaped root therefore writes its result with a sink such as `std::io::stdout::writeln`
-([10. Sinks](#10-sinks)).
+A program outputs only what causes `AffectWorld`
+([Output outside the program](#output-outside-the-program)). Running a program whose top level
+causes no `AffectWorld` is an error. The top level includes the modules it runs. An empty file and
+a program that imports `std::io::stdout` without writing to it are such programs.
+[Checking the root on its own](#914-checking-a-module-on-its-own) accepts them, as it accepts a
+library module.
 
 ### 9.18 Reloading a program of modules
 
@@ -7486,11 +7496,8 @@ pub type Capped = {Int where _ <= limit}
 
 ## 10. Sinks
 
-Sinks can be declared anywhere in the program, but all external side
-effects are lifted to the boundary of the program.  The program returns
-a Record of collections that need to be bound to each sink.  That Record is
-the whole of what the program produces: the value of its trailing expression
-is discarded.
+Every program output is a sink. The compiler lifts external effects to the program boundary,
+where each sink receives its collection from the compiled output record.
 
 Sinks may observe the indices of collections passed to them if needed.
 

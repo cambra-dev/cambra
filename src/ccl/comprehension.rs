@@ -569,7 +569,7 @@ mod tests {
     /// produces an encoding, minus the passes between that leave a
     /// comprehension alone.
     fn encoded(code: &str) -> String {
-        let mut lctx = LoweringContext::default();
+        let mut lctx = LoweringContext::for_value();
         let lowered = crate::ccl::lower::modules::lower_program(
             &crate::ccl::load::LoadedProgram::test(code),
             &mut lctx,
@@ -697,7 +697,7 @@ mod tests {
             g"#}
     )]
     fn no_binding_stands_inside_a_predicate(#[case] code: &str) {
-        let mut lctx = LoweringContext::default();
+        let mut lctx = LoweringContext::for_value();
         let lowered = crate::ccl::lower::modules::lower_program(
             &crate::ccl::load::LoadedProgram::test(code),
             &mut lctx,

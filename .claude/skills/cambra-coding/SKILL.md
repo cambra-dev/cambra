@@ -108,11 +108,11 @@ implemented, or syntax copied from a program that does not compile.
   `math::sign(n)`, `math::max_of(a, b)`, `math::min_of(a, b)`, `math::clamp(n, low, high)`, and
   `math::mod(a, b)`, Python's `a % b`, whose `b` must be known to be nonzero
   ([7.10 Math](../../../docs/chl-spec.md#710-math)).
-- **A program's value is its last expression.** A program with any sink, an HTTP route included,
-  produces only its sinks and discards its last expression without a diagnostic
-  ([10. Sinks](../../../docs/chl-spec.md#10-sinks)). Importing `std::io::stdout` binds a sink,
-  whether the program imports it directly or through another module, even one whose functions
-  nobody calls: `import std::io::stdout` then `42` prints nothing.
+- **A program produces output through sinks.** Write text with `stdout::writeln` or connect a
+  response feed to an HTTP route. Running a program that outputs nothing is an error, and
+  `cambra check` accepts it. Every top-level expression statement must cause an effect,
+  including the final one. An `if` or `match` written as a statement is an expression statement
+  ([9.17 No trailing expressions](../../../docs/chl-spec.md#917-no-trailing-expressions)).
 - **A function's type states its capabilities.** `requires` lists what a call takes from where it
   is made, such as `Transaction` or `ReadCell(x)`. `causes` lists what it does besides returning,
   such as `WriteCell(x)`, `Append(out)`, `Raise(T)` or `RunTransaction`. Inference derives both from
@@ -128,8 +128,8 @@ implemented, or syntax copied from a program that does not compile.
 
 ## Read an example before writing
 
-Each example is a complete program whose comments carry the rules, and the repository's tests run
-each one, so they compile on main. Read the one closest to the task first:
+Each example is a runnable program whose comments carry the rules. The tests exercise its sinks.
+Read the example closest to the task first.
 
 | Example | Shows |
 | --- | --- |
@@ -149,18 +149,14 @@ compiles it first, and every compile error prints before anything runs. Run unde
 because a run that never finishes prints nothing useful. macOS ships no `timeout`; there it is
 `gtimeout`, from coreutils.
 
-- **Finite program:** `cambra prog.cambra`. Each result prints as `Got value: <tile>`. A scalar
-  prints as `Scalar(Ints([3]))`. A list, map or feed prints as `DataFunction { domain: …,
-  codomain: … }`, whose `codomain` lists the values in the order of `domain`'s keys. A feed prints
-  only when it is the program's last expression: `out << v` with another last expression prints
-  that expression alone.
+- **Finite program:** `cambra prog.cambra`. To print a string, call `stdout::writeln(text)` after
+  `import std::io::stdout`. A loop can write a string for each row of a collection or Feed.
 - **`stdin::lines()` program:** `printf 'a\nb\n' | cambra prog.cambra`.
 - **HTTP program:** start it in the background, `curl` each route, then stop it.
 
 Test a program as in any language. Choose inputs that exercise each path: a literal list, a stdin
 file, a sequence of HTTP requests. Work out each expected output by hand before running, keep the
-inputs and outputs with the program, and rerun them after every change. A program is done when every
-run prints the value worked out by hand.
+inputs and outputs with the program, and rerun them after every change. Compare the sink output with the expected output. Stdout does not specify row order.
 
 A module that another file runs or imports has no run of its own. `cambra check lib.cambra` checks
 it alone and prints its interface: each `pub` member's contract, capabilities included

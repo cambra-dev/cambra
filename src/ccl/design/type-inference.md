@@ -5802,10 +5802,15 @@ directly or through a call, is refused at the node it entered the top level at
 refused as an inert statement is (`InferCtx::does_nothing`, `InferError::EmptyTransaction`); a
 statement inside such a block is not reported again.
 
-**Statements.** An expression statement a program writes before its block's last statement gets a
-capability variable of its own around its expression's, which keeps every capability, the enclosing
-function's own variables' included, as every node's does (`Typing::statement`; lowering labels each
-one `lower::EXPRESSION_STATEMENT`, which `lower::marked_nodes` reads). A parameter's capability is
+**Statements.** An expression statement whose value nothing reads gets a capability variable of its
+own around its expression's. That is one written before its block's last statement, or one at a
+module's top level, the last included, since a module has no value (`docs/chl-spec.md`, "9.17 No
+trailing expressions"). An `if` chain, a `match` or a `try` written as a statement is an expression
+statement too (`docs/chl-spec.md`, "4.9 Expression statement"). The root of a program a test compiles for its value is the exception: its
+last statement is that value (`LoweringContext::root_value`). The variable keeps every capability,
+the enclosing function's own variables' included, as every node's does (`Typing::statement`;
+lowering labels each such statement `lower::EXPRESSION_STATEMENT`, which `lower::marked_nodes`
+reads). A parameter's capability is
 bound by its function: it reaches the statement's variable and no type of that function. A statement
 whose variable causes nothing is inert (`InferError::InertStatement`), unless it reaches an open
 input each use adds to (`CapabilityVar::open_to_each_use`, `InferCtx::does_nothing`). An open input

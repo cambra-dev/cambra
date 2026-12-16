@@ -884,11 +884,9 @@ fn a_clause_naming_no_variable_is_reported_at_the_clause() {
             n
         f(1)
     "};
-    let consumer: Box<dyn cambra::interpreter::Consumer> = Box::new(|| {});
     let Err(errors) = cambra::ccl::context::compile_program(
         &mut GlobalContext::default(),
         &cambra::ccl::load::LoadedProgram::test(code),
-        consumer,
     ) else {
         panic!("expected a compile error");
     };
@@ -1082,14 +1080,93 @@ fn an_expression_statement_that_causes_nothing_is_refused(#[case] root: &str, #[
     );
 }
 
-/// The root's last statement is the program's value, so `cambra check` keeps it, as running the
-/// program does.
+/// A program compiled for its value ends in it, so checking it keeps the root's last statement.
 #[test]
 fn a_roots_last_statement_is_its_value() {
     interface_of(indoc! {"
         x = 1
         x + 1
     "});
+}
+
+/// A program whose outputs are its sinks has no value, so `cambra check` refuses a last statement
+/// that causes nothing, as running the program does.
+#[test]
+fn a_sink_programs_last_statement_is_a_statement() {
+    let errors = check_program(
+        &mut GlobalContext::for_sinks(),
+        &program(
+            indoc! {"
+                x = 1
+                x + 1
+            "},
+            &[],
+        ),
+    )
+    .expect_err("a trailing value is refused");
+    let errors = format!("{errors:?}");
+    assert!(
+        errors.contains("this statement causes nothing and its value is discarded"),
+        "{errors}"
+    );
+}
+
+/// An `if` chain or a `match` written as a statement is an expression statement, so one that
+/// causes nothing is refused, by `cambra check` and by a compile for the program's sinks
+/// (`docs/chl-spec.md`, "4.9 Expression statement"). Each case has one: at a sink program's end,
+/// before another statement, and in a `def` body.
+#[rstest]
+#[case::trailing_if(indoc! {r#"
+    import std::io::stdout
+    stdout::writeln("start")
+    x = 3
+    if x > 2:
+        x + 1
+    else:
+        x + 2
+"#})]
+#[case::middle_if(indoc! {r#"
+    import std::io::stdout
+    x = 3
+    if x > 2:
+        x + 1
+    else:
+        x + 2
+    stdout::writeln("end")
+"#})]
+#[case::if_in_a_def(indoc! {r#"
+    import std::io::stdout
+    def report(x: Int):
+        if x > 2:
+            x + 1
+        else:
+            x + 2
+        stdout::writeln("end")
+    report(3)
+"#})]
+#[case::trailing_match(indoc! {r#"
+    import std::io::stdout
+    stdout::writeln("start")
+    x = `some(7)
+    match x:
+        case `some(v):
+            v + 1
+        case `none:
+            0
+"#})]
+fn a_statement_if_or_match_that_causes_nothing_is_refused(#[case] source: &str) {
+    let loaded = program(source, &[]);
+    let checked = check_program(&mut GlobalContext::for_sinks(), &loaded)
+        .expect_err("`cambra check` refuses the statement");
+    let compiled = cambra::ccl::context::compile_program(&mut GlobalContext::for_sinks(), &loaded)
+        .err()
+        .expect("a compile for the program's sinks refuses the statement");
+    for errors in [format!("{checked:?}"), format!("{compiled:?}")] {
+        assert!(
+            errors.contains("this statement causes nothing and its value is discarded"),
+            "{errors}"
+        );
+    }
 }
 
 /// A statement calling a function parameter does what the function each use passes does,

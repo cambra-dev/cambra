@@ -378,8 +378,7 @@ mod tests {
 
     fn evaluate(source: &str, dop: usize) -> super::super::Run {
         let mut context = GlobalContext::default();
-        let mut program =
-            compile_program(&mut context, &LoadedProgram::test(source), Box::new(|| {})).unwrap();
+        let mut program = compile_program(&mut context, &LoadedProgram::test(source)).unwrap();
         run_program_with_workers(&mut program, 8, dop).unwrap()
     }
     struct PausedInput {
@@ -1583,8 +1582,7 @@ mod tests {
         });
         let mut context = GlobalContext::default();
         let sink = context.register_test_sink("out");
-        let program =
-            compile_program(&mut context, &LoadedProgram::test(source), Box::new(|| {})).unwrap();
+        let program = compile_program(&mut context, &LoadedProgram::test(source)).unwrap();
         let mut targets = Targets::default();
         targets.add_sinks(&program);
         let run = targets
