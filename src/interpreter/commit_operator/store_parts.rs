@@ -284,6 +284,155 @@ impl Restored {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_recovered_record_assignment_retries_after_a_whole_read_conflict() {
+        let key = store_key(&Label::fixed("account"));
+        let keys = std::slice::from_ref(&key);
+        let row = |tax, balance| {
+            Value::Record(HashMap::from([
+                ("tax".into(), Value::int(tax)),
+                ("balance".into(), Value::int(balance)),
+            ]))
+        };
+        let int = Extent::Base(BaseType::Int);
+        let record = Extent::Record(HashMap::from([
+            ("tax".into(), int.clone()),
+            ("balance".into(), int),
+        ]));
+        let slots = HashMap::from([(key.clone(), record)]);
+        let mut engine = CommitEngine::new(HashMap::from([(key.clone(), row(1, 2))]));
+        let proposal = |tick| {
+            let change = Change::Fields([("tax".into(), Change::Replace(Value::int(1)))].into());
+            let decision = EntryDecision {
+                edits: HashMap::from([(key.clone(), change)]),
+                ..Default::default()
+            };
+            InFlightProposal {
+                writes: HashMap::new(),
+                entry_accesses: Some(decision.into_value(&slots, [key.clone()])),
+                attempt: AttemptKey {
+                    step: tick,
+                    item: at(42),
+                    tick,
+                },
+            }
+        };
+        let writer = TransactWriterCheckpoint {
+            last_decided_step: Some(0),
+            complete: attempt_prefix(0),
+            emitted: vec![proposal(0)],
+        };
+        commit(&mut engine, HashMap::from([(key.clone(), row(3, 4))]));
+        let mut changes = Changes::default();
+        let frontier = changes.engine(&[], &mut engine);
+        let bytes = checkpoint::encode("pending field change", &(writer, frontier));
+        let mut rows = BTreeMap::new();
+        apply(&mut rows, changes);
+        let (mut writer, frontier): (TransactWriterCheckpoint, Frontier) =
+            checkpoint::decode("pending field change", &bytes);
+        let mut engine = Restored::read(rows.into_iter().collect(), 0)
+            .unwrap()
+            .transaction(frontier)
+            .unwrap();
+        let attempt = |engine: &mut CommitEngine, p: InFlightProposal| {
+            let decision = EntryDecision::from_value(p.entry_accesses.unwrap());
+            assert!(
+                matches!(&decision.edits[&key], Change::Fields(fields) if fields.len()==1 && fields.contains_key("tax")),
+                "an explicit same-value assignment survives the proposal"
+            );
+            engine.attempt_static(
+                keys,
+                Effect {
+                    snapshot: at(p.attempt.tick),
+                    writes: p.writes,
+                },
+                Some(decision),
+            )
+        };
+        assert_eq!(
+            attempt(&mut engine, writer.emitted.pop().unwrap()),
+            CommitOutcome::Stale
+        );
+        assert_eq!(engine.read_as_of(&at(1), &key), Some(row(3, 4)));
+        assert_eq!(
+            attempt(&mut engine, proposal(1)),
+            CommitOutcome::Committed { ts: at(2) }
+        );
+        assert_eq!(engine.read_as_of(&at(2), &key), Some(row(1, 4)));
+    }
+
+    #[test]
+    fn sibling_edits_survive_reclaim_and_two_reopens() {
+        let map = store_key(&Label::fixed("accounts"));
+        let account = Value::int(42);
+        let row = |tax, balance| {
+            Value::Record(HashMap::from([
+                ("tax".into(), Value::int(tax)),
+                ("balance".into(), Value::int(balance)),
+            ]))
+        };
+        let accounts = |tax, balance| {
+            Value::Function(vec![crate::interpreter::FuncBinding {
+                input: account.clone(),
+                output: row(tax, balance),
+            }])
+        };
+        let int = Extent::Base(BaseType::Int);
+        let record = Extent::Record(HashMap::from([
+            ("tax".into(), int.clone()),
+            ("balance".into(), int.clone()),
+        ]));
+        let extent = map_extent(&int, &record);
+        let mut engine = CommitEngine::new(HashMap::from([(map.clone(), accounts(1, 2))]));
+        let mut rows = BTreeMap::new();
+        for (tick, field, value) in [(1, "tax", 3), (2, "balance", 4)] {
+            let edit = Change::Fields([(field.into(), Change::Replace(Value::int(value)))].into());
+            let change = Change::Entries([(account.clone(), edit)].into());
+            let column = Tile::from_values(vec![change.to_tile(&extent)], &Change::extent(&extent));
+            let change = Change::from_tile(column.index_at(0));
+            let decision = EntryDecision {
+                edits: HashMap::from([(map.clone(), change)]),
+                ..Default::default()
+            };
+            let effect = Effect {
+                snapshot: engine.watermark().clone(),
+                writes: HashMap::new(),
+            };
+            assert_eq!(
+                engine.attempt_static(std::slice::from_ref(&map), effect, Some(decision)),
+                CommitOutcome::Committed { ts: at(tick) }
+            );
+        }
+        for through in [0, 1] {
+            engine.gc_released_prefix(&at(through));
+            let mut delta = Changes::default();
+            let frontier = delta.engine(&[], &mut engine);
+            apply(&mut rows, delta);
+            engine = Restored::read(rows.clone().into_iter().collect(), 0)
+                .unwrap()
+                .transaction(frontier)
+                .unwrap();
+            let history = &engine.changes[&map];
+            assert!(
+                matches!(&history[&at(2)],Change::Entries(edits) if matches!(&edits[&account],Change::Fields(fields) if fields.len()==1 && fields.contains_key("balance"))),
+                "the unreleased suffix retains just the changed field"
+            );
+            if through == 0 {
+                assert_eq!(engine.read_as_of(&at(1), &map), Some(accounts(3, 2)));
+            } else {
+                assert!(
+                    matches!(&history[&at(1)],Change::Replace(value) if *value == accounts(3,2)),
+                    "the reclaimed prefix persists its folded replacement"
+                );
+            }
+            assert_eq!(engine.read_as_of(&at(2), &map), Some(accounts(3, 4)));
+            assert_eq!(
+                Change::lookup(history.values().rev(), engine.seed.get(&map), &account),
+                Some(row(3, 4))
+            );
+        }
+    }
+
     fn at(i: u64) -> Position {
         Position::new(Value::UInt(i))
     }
@@ -470,6 +619,64 @@ mod tests {
                 .all(|(_, p, _)| p.as_ref() != Some(&at(1))),
             "reclaiming another variable leaves the existing map carry untouched"
         );
+    }
+
+    #[test]
+    fn successive_reclaims_keep_the_live_map_suffix_sparse_after_restart() {
+        let map = Value::Unit;
+        let mut engine = CommitEngine::new(HashMap::from([(map.clone(), Value::Function(vec![]))]));
+        let mut rows = BTreeMap::new();
+        let mut expected = Vec::new();
+        for tick in 1..=6 {
+            let input = Value::UInt(tick % 3);
+            let output = Value::UInt(tick);
+            let effect = Effect {
+                snapshot: engine.watermark().clone(),
+                writes: HashMap::new(),
+            };
+            let decision = EntryDecision {
+                edits: HashMap::from([(
+                    map.clone(),
+                    Change::bindings(vec![(input, Some(output))]),
+                )]),
+                ..Default::default()
+            };
+            assert_eq!(
+                engine.attempt_static(std::slice::from_ref(&map), effect, Some(decision)),
+                CommitOutcome::Committed { ts: at(tick) },
+                "each edit commits at its own tick"
+            );
+            let value = Value::Function(
+                (1..=tick.min(3))
+                    .map(|first| crate::interpreter::FuncBinding {
+                        input: Value::UInt(first % 3),
+                        output: Value::UInt(first + 3 * ((tick - first) / 3)),
+                    })
+                    .collect(),
+            );
+            expected.push(value);
+        }
+        for through in [0, 2, 4, 5] {
+            engine.gc_released_prefix(&at(through));
+            let mut delta = Changes::default();
+            let frontier = delta.engine(&[], &mut engine);
+            apply(&mut rows, delta);
+            engine = Restored::read(rows.clone().into_iter().collect(), 0)
+                .unwrap()
+                .transaction(frontier)
+                .unwrap();
+            for tick in through + 1..=6 {
+                assert!(
+                    matches!(&engine.changes[&map][&at(tick)], Change::Entries(edits) if edits.len() == 1),
+                    "a retained tick stores just its changed binding"
+                );
+                assert_eq!(
+                    engine.read_as_of(&at(tick), &map).as_ref(),
+                    Some(&expected[tick as usize - 1]),
+                    "the restored carry and suffix reproduce every live version in insertion order"
+                );
+            }
+        }
     }
 
     #[test]

@@ -1764,6 +1764,13 @@ only such writes survive. The frontier still includes the final decision,
 even if it wrote nothing. Recovery orders positions by their Cambra values.
 Live transaction ticks are consecutive. Induction positions can have gaps.
 
+A map tick records the changes to each affected entry. A nested assignment
+retains its path and replacement value. When reclamation drops a prefix,
+the last reachable write in that prefix carries the map folded through that
+write. The checkpoint replaces that position and deletes the earlier edits.
+After restart each live tick still holds its own changes. Reading a version
+applies them in tick order to the carry or seed, preserving insertion order.
+
 Each outstanding reply uses a separate key containing the tap index and
 the original source item. The store captures these records together with
 its writer outcomes and engine changes. Independent readers release a
