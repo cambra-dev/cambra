@@ -2344,3 +2344,52 @@ fn a_filtered_generator_reading_a_constant(
     assert!(planned.contains(planned_site), "{planned}");
     assert!(!planned.contains(absent), "{planned}");
 }
+
+/// The groups of `big([1, 2, 3, 2])`, which keeps the elements above 1: `2 -> 4`, `3 -> 3`.
+fn groups_of_a_generator() -> Tile {
+    Tile::data_function(
+        Tile::Scalar(ColumnValue::ints(vec![2, 3])),
+        Box::new(Tile::Scalar(ColumnValue::ints(vec![4, 3]))),
+        Predicate::True,
+        BitSet::new(),
+    )
+}
+
+/// BUG: `groupby` over a generator's result, bound to a name first, panics in the type check after
+/// inference. The two types the check compares print identically and differ in a refinement's
+/// occurrence of the generator's channel. The check runs with and without debug assertions. The
+/// same groups over a comprehension, `[x for x in [1, 2, 3, 2] if x > 1]`, compile. Remove
+/// `should_panic` when fixed.
+#[test]
+#[should_panic(expected = "post-inference produced an invalid tree")]
+fn bug_groupby_over_a_bound_generator_result() {
+    check_tile(
+        indoc! {"
+            def big(xs):
+                for x in xs:
+                    if x > 1:
+                        yield x
+            bs = big([1, 2, 3, 2])
+            [sum(g) for g in groupby(bs, \\x -> x)]
+        "},
+        groups_of_a_generator(),
+    );
+}
+
+/// BUG: `groupby` over a generator call written in place panics in the type check after
+/// inference, as [`bug_groupby_over_a_bound_generator_result`] does. The correct result is
+/// [`groups_of_a_generator`]. Remove `should_panic` when fixed.
+#[test]
+#[should_panic(expected = "post-inference produced an invalid tree")]
+fn bug_groupby_over_a_generator_call() {
+    check_tile(
+        indoc! {"
+            def big(xs):
+                for x in xs:
+                    if x > 1:
+                        yield x
+            [sum(g) for g in groupby(big([1, 2, 3, 2]), \\x -> x)]
+        "},
+        groups_of_a_generator(),
+    );
+}

@@ -1538,3 +1538,32 @@ fn each_nested_specialization_has_one_exception_per_use() {
     assert_eq!(keys("relay"), keys("fail"), "{instances:?}");
     check_scalar(code, Value::int(1));
 }
+
+/// BUG: a `try` around a comprehension whose elements may raise is refused when `groupby` groups
+/// the comprehension's value. Inference reports the `String` exception that the `try` catches as
+/// raised inside a refinement predicate, at the `groupby` call. No element raises a `String`, so
+/// the correct result maps `0 -> 0` and `150 -> 150`. This test pins the refusal and goes red when
+/// it changes. Then assert the result with `check_tile`.
+#[test]
+fn bug_a_try_around_a_raising_comprehension_grouped_into_a_returned_map() {
+    check_compile_error(
+        indoc! {r#"
+            def g(x):
+                try:
+                    if x > 0:
+                        x
+                    elif x == 0:
+                        raise 1
+                    else:
+                        raise "neg"
+                except Int:
+                    0
+            lines = try:
+                    [(name=s, total=g(s)) for s in [150, 0]]
+                except String:
+                    [(name=1, total=1), (name=2, total=2)]
+            [sum([l.total for l in grp]) for grp in groupby(lines, \l -> l.name)]
+        "#},
+        "inside a refinement predicate, which is part of a type and causes nothing",
+    );
+}
