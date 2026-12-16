@@ -19,6 +19,8 @@ import std use (
     Indexable,
     keys,
     values,
+    Replaces,
+    Appends,
 )
 
 # `std::txn` declares the default realm, which every cell, `with begin():` block and `Transaction`

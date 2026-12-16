@@ -4018,9 +4018,21 @@ fn expand_requirement(
         }
         return Err(unsatisfiable(&args));
     }
-    if !args.iter().all(is_requirement_operand) {
+    // A record copy's trait is about records, so a record stands at its positions, in the
+    // canonical order of its fields that an obligation compares an assumption's in
+    // (`docs/chl-spec.md`, "Replacing and appending fields").
+    let copies_records = trait_.reads_records().is_some();
+    if !args
+        .iter()
+        .all(|a| is_requirement_operand(a) || (copies_records && matches!(a, Type::Record(_))))
+    {
         return Err(unsatisfiable(&args));
     }
+    let args = if copies_records {
+        args.iter().map(Type::canonical).collect()
+    } else {
+        args
+    };
     match check {
         Satisfiable::Now(instances) => {
             if !requirement_satisfiable(&trait_, &args, &assoc, &[], instances) {

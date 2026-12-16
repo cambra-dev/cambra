@@ -817,7 +817,8 @@ fn reads_an_element(e: &TypedExpr) -> bool {
     })
 }
 
-/// How a reading of a term mints the nodes it builds ([`equal_to_term`]'s predicates).
+/// How a reading of a term mints the nodes it builds: [`equal_to_term`]'s predicates, and the
+/// record a copy is read as ([`copy_as_record`](crate::ccl::ccl_utils::copy_as_record)).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mint {
     /// As nodes of the program, under the caller's provenance recording: for a type a typing run
@@ -946,10 +947,10 @@ fn conditional_refinement(
 /// each by its own term, which the encoding assumes of a read of that component. A conditional
 /// is refined by what its branches state ([`conditional_refinement`]). Any other expression is
 /// read in its normal form ([`normal_form_in`]), as a scope reads a binder's definition
-/// ([`defined_as`]), so a block is its last expression with the bindings ahead of it discharged.
-/// `ty` is returned as it is for what [`type_may_state`] does not admit, for a type no query states
-/// anything of ([`has_subject`]), and at a position `demand` leaves to a variable, which would
-/// take the term as a bound.
+/// ([`defined_as`]), so a block is its last expression with the bindings ahead of it discharged,
+/// and a record copy is the record it makes. `ty` is returned as it is for what [`type_may_state`]
+/// does not admit, for a type no query states anything of ([`has_subject`]), and at a position
+/// `demand` leaves to a variable, which would take the term as a bound.
 ///
 /// [`normal_form_in`]: crate::ccl::ccl_utils::normal_form_in
 pub(crate) fn equal_to_term(
