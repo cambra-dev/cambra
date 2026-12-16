@@ -2309,6 +2309,12 @@ fn is_mut_type(ty: &Spanned<ChlExpr>) -> bool {
         if matches!(&func.node, ChlExpr::Name(head) if head.as_str() == "Mut"))
 }
 
+/// Whether `ty` is a `Feed(…)` type, recognised by its head as [`is_mut_type`] recognises `Mut`.
+pub(super) fn is_feed_type(ty: &Spanned<ChlExpr>) -> bool {
+    matches!(&ty.node, ChlExpr::Call { func, .. }
+        if matches!(&func.node, ChlExpr::Name(head) if head.as_str() == "Feed"))
+}
+
 /// Lower a binder's type annotation, applying its [`AnnotationMode`].
 ///
 /// `x: T` lowers to `T`; `x <: T` lowers to [`Type::BoundedHole`], the marker
@@ -4811,9 +4817,7 @@ fn lower_module_type(
             ));
         }
         // A place is never public, so no module could supply one for the entry.
-        if matches!(&field.value.node, ChlExpr::Call { func, .. }
-            if matches!(&func.node, ChlExpr::Name(head) if head == "Mut" || head == "Feed"))
-        {
+        if is_mut_type(&field.value) || is_feed_type(&field.value) {
             return Err(LoweringError::unsupported(
                 field.value.span,
                 format!(

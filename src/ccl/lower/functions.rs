@@ -139,15 +139,12 @@ pub(super) fn feed_annotation_type(
     name_span: Span,
     ctx: &mut LoweringContext,
 ) -> Option<Result<Type, LoweringError>> {
-    let ChlExpr::Call { func, args } = &annotation.ty.node else {
-        return None;
-    };
-    let ChlExpr::Name(head) = &func.node else {
-        return None;
-    };
-    if head.as_str() != "Feed" {
+    if !is_feed_type(&annotation.ty) {
         return None;
     }
+    let ChlExpr::Call { args, .. } = &annotation.ty.node else {
+        unreachable!("`is_feed_type` matched a call")
+    };
     // Exact for the reason `Mut` is: `Type::History` is invariant in both
     // payloads, so `<:` admits exactly what `:` does and claims nothing more.
     if annotation.mode == AnnotationMode::Bounded {

@@ -3104,3 +3104,17 @@ fn structural_iterable_is_summonable_without_any_rows() {
 fn indexable_values_wait_for_the_collection(#[case] code: &str, #[case] expected: &str) {
     super::helpers::check_sink(code, expected);
 }
+
+/// A `Feed` parameter in a trait's signature takes exactly one value type, refused with the
+/// borrowed-parameter diagnostic rather than the general type-application one.
+#[test]
+fn a_trait_signature_feed_parameter_takes_one_type_argument() {
+    check_compile_error(
+        indoc! {"
+            trait Put(T):
+                def put(t: T, o: Feed(Int, Int)) => Int
+            1
+        "},
+        "`Feed` takes one type argument: `Feed(T)`",
+    );
+}

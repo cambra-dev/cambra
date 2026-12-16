@@ -820,9 +820,7 @@ fn parameter_type(
     if let Some(value) = mut_annotation_value(annotation, ctx) {
         return Ok(Type::mutable(Type::Hole, value?));
     }
-    if matches!(&annotation.node, ChlExpr::Call { func, .. }
-        if matches!(&func.node, ChlExpr::Name(head) if head == "Feed"))
-    {
+    if is_feed_type(annotation) {
         let ChlExpr::Call { args, .. } = &annotation.node else {
             unreachable!("a `Feed` annotation is a call")
         };
