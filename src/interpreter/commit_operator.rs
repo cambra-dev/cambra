@@ -3468,8 +3468,15 @@ impl InductionStoreProducer {
         // a row's last position, and the level beneath it whole, before the level above learns
         // the row has ended, and a release of the row whole then leaves the store no step that
         // would read that.
+        // A statement through a row's last position is not `True`: the stepped prefix
+        // (`Predicate::at_or_below_in`) and the body's statement leave out the positions past the
+        // level's extent. A row is therefore whole where its stated keys cover that extent.
         for level in (0..state.complete_rows.len().saturating_sub(1)).rev() {
-            let whole = state.complete_rows[level + 1].rows_whole_beneath();
+            let extent = self
+                .tiling()
+                .values_at(CurryLevel::new(level + 1))
+                .domain_extent();
+            let whole = state.complete_rows[level + 1].rows_whole_beneath_in(extent.as_ref());
             state.complete_rows[level] = state.complete_rows[level].union(&whole);
         }
         state.complete_rows[0].close_over_tags(state.body_producer.tiling());
@@ -9209,6 +9216,108 @@ mod tests {
                 Some(int(value))
             );
         }
+    }
+
+    /// A nested store closes a row once the keys stated for it cover the inner extent, though
+    /// no statement of the row is `True`. Over two rows of the inner extent `0..3`, row 0
+    /// decides positions 0 and 1. The next pull omits that released prefix and states position 2
+    /// of row 0 complete with no decision. Row 0 is then complete and released whole, and row 1,
+    /// with no position stated, stays open.
+    #[test]
+    fn a_nested_store_closes_a_row_its_statements_cover() {
+        use crate::interpreter::tile_operators::test_helpers::NotifyingOp;
+
+        let (rows, positions) = (Extent::uint_range(2), Extent::uint_range(3));
+        let decisions = decision_extent("acc");
+        let tiling = Tiling::data_function(
+            rows.clone(),
+            Tiling::data_function(positions.clone(), Tiling::cells(decisions.clone())),
+        );
+        let (body, _, current, _) = NotifyingOp::scripted(tiling.empty_tile(), tiling);
+        let released = body.released();
+        let (seed, _) = NotifyingOp::new(
+            Tile::data_function(
+                Tile::from_uints(vec![0, 1]),
+                Box::new(Tile::from_ints(vec![0, 0])),
+                Predicate::True,
+                BitSet::new(),
+            ),
+            Tiling::data_function(rows.clone(), Tiling::cells(value_extent())),
+        );
+        let store = InductionStore::new(
+            vec![(acct("acc"), Arc::new(seed))],
+            vec![acct("acc")],
+            Vec::new(),
+            nested_store_tiling(rows, positions.clone(), store_values(&["acc"])),
+            None,
+        );
+        store.body_input_setter()(Arc::new(body));
+        let fan = Arc::new(FanOut::new_cyclic(Arc::new(store)));
+        let op = fan.slot();
+        let reader = op.clone().subscribe(
+            op.tiling().universal_guard(),
+            Box::new(|| {}),
+            &mut SubscribeContext::new(),
+        );
+        let row = |positions: Vec<u64>, values: Vec<Value>, stated: Predicate| {
+            Tile::data_function(
+                Tile::from_uints(vec![0]),
+                Box::new(Tile::grouped(
+                    vec![0],
+                    Tile::from_uints(positions),
+                    Box::new(Tile::from_values(values, &decisions)),
+                    stated,
+                    BitSet::new(),
+                )),
+                Predicate::False,
+                BitSet::new(),
+            )
+        };
+        let row_0 = Predicate::point(Value::UInt(0));
+        let pull = |tile: Tile| {
+            *current.write().unwrap() = tile;
+            let arrived = fan
+                .store()
+                .expect("the store is subscribed")
+                .write()
+                .as_breaking()
+                .unwrap()
+                .input_tiling(InputId::ONLY)
+                .universal_guard();
+            consume_input(&fan, 0, arrived);
+            reader.get(reader.tiling().universal_guard())
+        };
+        let first = pull(row(
+            vec![0, 1],
+            vec![
+                decision_value("acc", Some(int(1))),
+                decision_value("acc", Some(int(2))),
+            ],
+            Predicate::qualified(row_0.clone(), Predicate::at_or_below(Value::UInt(1))),
+        ));
+        assert!(
+            first.completion_at(CurryLevel::new(0)).is_false(),
+            "row 0 has stated positions 0 and 1 of 0..3: {first:?}"
+        );
+        let second = pull(row(
+            Vec::new(),
+            Vec::new(),
+            Predicate::qualified(row_0.clone(), Predicate::point(Value::UInt(2))),
+        ));
+        assert_eq!(
+            second.completion_at(CurryLevel::new(0)),
+            row_0,
+            "row 0 is complete and row 1 is open: {second:?}"
+        );
+        assert!(
+            released
+                .read()
+                .unwrap()
+                .iter()
+                .any(|guard| guard.covers_path(&[Value::UInt(0)])),
+            "row 0 is released whole: {:?}",
+            released.read().unwrap()
+        );
     }
 
     /// A single-key decision body: over its `(read, item)` input (a driver's tile), writes

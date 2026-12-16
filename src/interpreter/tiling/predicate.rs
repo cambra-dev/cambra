@@ -1356,9 +1356,19 @@ impl Predicate {
     /// united. A whole child domain closes its enclosing row, so a reader uniting statements made
     /// at the level beneath reads them there.
     pub(crate) fn rows_whole_beneath(&self) -> Predicate {
+        self.rows_whole_beneath_in(None)
+    }
+
+    /// [`rows_whole_beneath`](Self::rows_whole_beneath) where the level beneath has the domain
+    /// `extent`: a row is whole where the keys stated for it cover `extent`
+    /// ([`covers_extent`](Self::covers_extent)), which over a finite extent need not be `True`.
+    /// A row is whole only where some key of it is stated: `False` covers an empty extent, and
+    /// a statement of nothing closes no row.
+    pub(crate) fn rows_whole_beneath_in(&self, extent: Option<&Extent>) -> Predicate {
+        let covers = |keys: &Predicate| !keys.is_false() && keys.covers_extent(extent);
         // Unqualified child keys count toward the completion of every row.
         let shared_keys = self.unqualified_arms();
-        if shared_keys.is_true() {
+        if covers(&shared_keys) {
             return Predicate::True;
         }
         let qualified: Vec<(&Predicate, &Predicate)> = self
@@ -1375,18 +1385,33 @@ impl Predicate {
                 .filter(|(row, here)| {
                     let mut keys = here.union(&shared_keys);
                     for (covering, more) in &qualified {
-                        if keys.is_true() {
+                        if covers(&keys) {
                             break;
                         }
                         if !std::ptr::eq(*covering, *row) && covering.subsumes(row) {
                             keys = keys.union(more);
                         }
                     }
-                    keys.is_true()
+                    covers(&keys)
                 })
                 .map(|(row, _)| (*row).clone())
                 .collect(),
         )
+    }
+
+    /// Whether this predicate states every key of a domain whose extent is `extent`. `True`
+    /// covers every extent. A predicate covers a `UIntRange` where it subsumes each run
+    /// ([`covers_positions`](Self::covers_positions)), and `Unit` where an unqualified arm holds
+    /// `unit`. It covers any other extent, or no extent, only as `True`.
+    pub(crate) fn covers_extent(&self, extent: Option<&Extent>) -> bool {
+        if self.is_true() {
+            return true;
+        }
+        match extent {
+            Some(Extent::UIntRange(positions)) => self.covers_positions(positions),
+            Some(Extent::Base(BaseType::Unit)) => self.unqualified_arms().contains(&Value::Unit),
+            _ => false,
+        }
     }
 
     /// Whether this predicate admits every position of `positions`, a set of `UInt` positions
@@ -2079,6 +2104,72 @@ mod tests {
             short.rows_whole_beneath().is_false(),
             "key 3 of row 1 is not stated"
         );
+    }
+
+    /// Over the extent `0..3`, a row whose positions `0..=2` are stated is whole without a `True`
+    /// statement. Two arms state row 0 whole together when one arm's rows `≤ 1` subsume the
+    /// other's row `0`. A row stated through position 1 is not whole. With no extent, only `True`
+    /// closes a row. Over the empty extent `0..0`, a statement of nothing closes no row.
+    #[test]
+    fn a_row_stated_through_its_extent_is_whole() {
+        let uint = |n: u64| Value::UInt(n);
+        let extent = range(3);
+        let whole_row =
+            Predicate::qualified(Predicate::point(uint(0)), Predicate::at_or_below(uint(2)));
+        assert_eq!(
+            whole_row.rows_whole_beneath_in(Some(&extent)),
+            Predicate::point(uint(0))
+        );
+        assert!(
+            whole_row.rows_whole_beneath().is_false(),
+            "with no extent, positions past 2 are not stated"
+        );
+        let in_parts = Predicate::Or(vec![
+            Predicate::qualified(Predicate::point(uint(0)), Predicate::at_or_below(uint(0))),
+            Predicate::qualified(
+                Predicate::at_or_below(uint(1)),
+                Predicate::at_or_below(uint(2)).minus(&Predicate::at_or_below(uint(0))),
+            ),
+        ]);
+        assert_eq!(
+            in_parts.rows_whole_beneath_in(Some(&extent)),
+            Predicate::point(uint(0)),
+            "row 1's position 0 is not stated"
+        );
+        let short =
+            Predicate::qualified(Predicate::point(uint(0)), Predicate::at_or_below(uint(1)));
+        assert!(
+            short.rows_whole_beneath_in(Some(&extent)).is_false(),
+            "position 2 of row 0 is not stated"
+        );
+        assert!(
+            Predicate::False
+                .rows_whole_beneath_in(Some(&range(0)))
+                .is_false(),
+            "nothing is stated"
+        );
+        assert_eq!(
+            Predicate::at_or_below(uint(2)).rows_whole_beneath_in(Some(&extent)),
+            Predicate::True,
+            "unqualified positions covering the extent close every row"
+        );
+    }
+
+    /// A statement covers a finite extent where it holds each of its keys, and covers any other
+    /// extent only as `True`.
+    #[test]
+    fn a_statement_covers_an_extent_where_it_holds_every_key() {
+        let uint = |n: u64| Value::UInt(n);
+        let through_two = Predicate::at_or_below(uint(2));
+        assert!(through_two.covers_extent(Some(&range(3))));
+        assert!(!through_two.covers_extent(Some(&range(4))));
+        assert!(!through_two.covers_extent(None));
+        assert!(!through_two.covers_extent(Some(&Extent::Base(BaseType::UInt))));
+        assert!(Predicate::point(Value::Unit).covers_extent(Some(&Extent::Base(BaseType::Unit))));
+        assert!(Predicate::True.covers_extent(None));
+        let unbounded = Extent::UIntRange(Interval::unbounded().into());
+        assert!(Predicate::True.covers_extent(Some(&unbounded)));
+        assert!(!through_two.covers_extent(Some(&unbounded)));
     }
 
     /// A region is a prefix exactly where it equals every position through its last: `{0, 2}`
