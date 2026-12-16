@@ -414,10 +414,10 @@ impl Tile {
         };
         let touched = arrived.touched_keys();
         if touched.is_true()
-            || covers_domain(
-                &self.level_statement().union(&touched),
-                ty.domain_extent().as_ref(),
-            )
+            || self
+                .level_statement()
+                .union(&touched)
+                .covers_extent(ty.domain_extent().as_ref())
         {
             return self.to_guard();
         }
@@ -731,7 +731,7 @@ impl Tile {
         else {
             unreachable!()
         };
-        if !complete.is_true() && covers_domain(&complete, tiling.domain_extent().as_ref()) {
+        if !complete.is_true() && complete.covers_extent(tiling.domain_extent().as_ref()) {
             let rest = Predicate::True.minus(&complete);
             *domain_predicate = Predicate::True;
             return delta.union(&TileGuard::Function(FunctionGuard::Domain(rest)));
@@ -1141,7 +1141,7 @@ impl<'a> NestedAppend<'a> {
             let mut stated = chain.values_at(level).level_statement().union(&changed);
             // A statement covering the entire finite extent at a root-chain level
             // also covers future groups. An exact field delivery is scoped to its rows.
-            if field.is_none() && covers_domain(&stated, ext.as_ref()) {
+            if field.is_none() && stated.covers_extent(ext.as_ref()) {
                 stated = Predicate::True;
             }
             if stated.is_true() {
@@ -1393,7 +1393,7 @@ fn closed_memo_rows(
     let affected = Projection::keys_at(level, changed.clone()).above(level);
     let present = supplied.keys();
     let closes = |path: &[Value]| {
-        !changed.within(path, 0).is_false() && covers_domain(&stated.within(path, 0), extent)
+        !changed.within(path, 0).is_false() && stated.within(path, 0).covers_extent(extent)
     };
     let mut rows = if affected.minus(&Projection::keys_at(level.enclosing().unwrap(), present))
         == Projection::Nothing
@@ -1496,7 +1496,7 @@ impl NestedAnswer {
             let stated = node.level_statement();
             let extent = tiling.values_at(level).domain_extent();
             let Some(parent) = level.enclosing() else {
-                if covers_domain(&stated, extent.as_ref()) {
+                if stated.covers_extent(extent.as_ref()) {
                     let Tile::DataFunction {
                         domain_predicate, ..
                     } = cache
@@ -1523,16 +1523,6 @@ impl NestedAnswer {
             }
             level = parent;
         }
-    }
-}
-
-fn covers_domain(keys: &Predicate, extent: Option<&Extent>) -> bool {
-    match extent {
-        Some(Extent::UIntRange(positions)) => keys.covers_positions(positions),
-        Some(Extent::Base(crate::interpreter::BaseType::Unit)) => {
-            keys.unqualified_arms().contains(&Value::Unit)
-        }
-        _ => keys.is_true(),
     }
 }
 
@@ -1573,10 +1563,11 @@ fn position_closure(tile: &Tile, tiling: &Tiling) -> Option<Predicate> {
             &domain.select_indices(whole_held.iter().copied(), whole_held.len()),
         ))
     });
-    if covers_domain(
-        whole_rows.as_ref().unwrap_or(domain_predicate),
-        tiling.domain_extent().as_ref(),
-    ) {
+    if whole_rows
+        .as_ref()
+        .unwrap_or(domain_predicate)
+        .covers_extent(tiling.domain_extent().as_ref())
+    {
         Some(Predicate::True)
     } else {
         whole_rows.filter(|rows| rows != domain_predicate)
