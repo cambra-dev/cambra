@@ -4397,7 +4397,9 @@ fn group_operand_failures(
 /// iterates, so the key type reaches the position variable as an upper bound
 /// (`docs/chl-spec.md`, "Ordered loops"). A variable that resolves to a determined type is
 /// offered it here as a contribution, and the obligation judges it as it would one that
-/// arrived; one that stays a variable is offered nothing.
+/// arrived; one that stays a variable is offered nothing, and a record is not offered to a
+/// trait that can accept one (`src/ccl/design/type-inference.md`, "An operand nothing reaches is
+/// judged by its resolution").
 ///
 /// Runs over the program's variables after [`resolve_operand_requirements`], whose deposits are
 /// upper bounds too, and before the emission seal, since it narrows a definition's
@@ -4451,7 +4453,15 @@ fn deliver_resolution(
     if matches!(offered(&resolved), Offered::Unknown) {
         return Ok(());
     }
+    // A record upper bound lists only the fields the code reads (`{port: 𝑇}` for `d.port`), and
+    // the value can have more. A trait that accepts a record reads every field, so the bound
+    // cannot answer it: each use's clone answers it at the record the call passes. A trait that
+    // accepts no record refuses the bound as it would any wider record.
+    let open_record = matches!(resolved.peel_refinements(), Type::Record(_));
     for (obligation, pos) in watches {
+        if open_record && obligation.trait_.admits_product(&resolved) {
+            continue;
+        }
         deliver(solver, &obligation, pos, &resolved, None, cache)
             .map_err(|e| (e, obligation.operator_node_id))?;
     }

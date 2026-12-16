@@ -5192,6 +5192,19 @@ tied them to the use's types (`specialize_use`): the pin can bound an operand fr
 coalescing reads the clone's obligations' answers ([A call reads its obligation's
 answer](#a-call-reads-its-obligations-answer)).
 
+A record upper bound is a demand on the values that reach the variable, and does not describe
+them. In `def same(d, s)`, a body that reads `d.port` gives `d` the bound `{port: 𝑇}`. The bound
+checks each call, which must pass a record with a `port` field, and a call can pass
+`(port=80, host=7)`.
+
+`deliver_resolution` offers a record bound to an obligation only when the obligation's answer at
+the bound is its answer at every record with more fields. A trait that accepts no record, such as
+`Orderable`, refuses all of them, so it is offered the bound and the definition is refused whether
+or not anything calls it. A trait that can accept a record, such as `Equatable`, reads every field,
+so its answer at `{port: 𝑇}` is not its answer at `(port=80, host=7)`. It is offered nothing: the
+definition leaves the obligation undecided, and each call's specialization clone answers it at the
+record the call passes.
+
 #### The unit is a place, not a variable
 
 Every position of a requirement is an ordinary inference variable, but a requirement is *about* a value, and one value is generally several variables. A **place** is that value. It is named by a root variable plus the path of field selections reaching it — each element of the path a **step** — and the empty path names the root's own value. `places_under` returns, per place, the variables standing at it together with the requirements they carry; it is one *place*'s requirements that are read together.

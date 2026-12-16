@@ -2985,3 +2985,68 @@ fn an_instance_must_meet_its_refined_trait_result() {
         "Annotation mismatch: annotated as {Int where _ >= 0}",
     );
 }
+
+/// `==` on two parameters compares every field of the records a call passes, including a
+/// field the function never reads (`src/ccl/design/type-inference.md`, "An operand nothing
+/// reaches is judged by its resolution").
+#[rstest]
+#[case::equal("(version=3, owner=1)", 3)]
+#[case::differing_in_a_field_the_function_does_not_read("(version=3, owner=2)", 0)]
+fn equality_on_parameters_compares_whole_records(#[case] b: &str, #[case] expected: i64) {
+    let program = formatdoc! {"
+        def version_if_equal(a, b):
+            a.version if a == b else 0
+        version_if_equal((version=3, owner=1), {b})
+    "};
+    check_scalar(&program, Value::int(expected));
+}
+
+/// The comparison reads the whole record wherever the function stands and however it is called.
+#[rstest]
+#[case::a_record_nested_in_a_record(indoc! {"
+    def same(d, s):
+        x = d.inner.port + s.inner.port
+        x if d == s else 0
+    same((inner=defaults, k=1), (inner=other, k=1))
+"})]
+#[case::the_function_passed_as_a_value(indoc! {"
+    def same(d, s):
+        x = d.port + s.port
+        x if d == s else 0
+    def apply(f, a, b):
+        f(a, b)
+    apply(same, defaults, other)
+"})]
+#[case::a_nested_definition(indoc! {"
+    def outer(a, b):
+        def inner(d, s):
+            d.port if d == s else 0
+        inner(a, b)
+    outer(defaults, other)
+"})]
+#[case::an_applied_lambda(r"(\d, s -> (d.port if d == s else 0))(defaults, other)")]
+fn equality_on_parameters_differing_in_an_unread_field(#[case] body: &str) {
+    let records = indoc! {"
+        defaults = (port=80, host=7)
+        other = (port=80, host=9)
+    "};
+    check_scalar(&format!("{records}{body}"), Value::int(0));
+}
+
+/// A trait that accepts no record refuses a parameter's record where the function is defined:
+/// the fields the body reads bound the record, and no record with more fields is accepted either.
+#[rstest]
+#[case::ordering("1 if d < s else 0", "No Orderable instance")]
+#[case::adding("d + s", "No Addable instance")]
+fn a_trait_accepting_no_record_refuses_a_record_parameter_at_the_definition(
+    #[case] body: &str,
+    #[case] message: &str,
+) {
+    let program = formatdoc! {"
+        def f(d, s):
+            x = d.port
+            {body}
+        1
+    "};
+    check_compile_error(&program, message);
+}
